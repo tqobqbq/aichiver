@@ -44,8 +44,8 @@ Supported top-level keys:
 
 - `codec_version`, `page_type`, `sample_count`, `confidence`, `url_patterns`, `holes`
 - `contract_version`, `apex_hostname`, `record_schema`, `record_identity`
-- `semantic_policy`, `record_asserts`, `runtime_asserts`, `failure_policy`
-- `derives`, `volatiles`, `defaults`, `schema_migration`, `extraction_engine`
+- `semantic_policy`, `record_asserts`, `runtime_enrichment`, `runtime_asserts`, `failure_policy`
+- `derives`, `volatiles`, `defaults`, `schema_migration`, `extraction_engine`, `structural_decisions`
 - `meta`, `change_plan`, `owned_attr_prefixes`
 
 Supported per-hole metadata keys:
@@ -70,9 +70,36 @@ Unknown config keys and unknown hole metadata keys are rejected.
 - embedded JSON carriers include structural alignment metadata
 - root anchors, scopes, optionals, and iterators are structurally valid
 
+## Binding Invariants
+
+These owner decisions are normative even after the design logs that introduced
+them are removed:
+
+- Every numbered crawler `N.py` is paired with `N.codec.html`; both files are
+  governed package content and must be recorded in Git.
+- Numbered codec bindings are append-only. A new page form gets a new number;
+  it must not silently change the meaning of an existing number.
+- Drift is fail-closed. Runtime code does not use an LLM to reinterpret a page
+  that failed its codec. The offline reviewer must receive the complete available
+  evidence efficiently. Full record/custom-table content, retained raw HTML, and
+  explicit Artifact references are all valid authored representations; no batch
+  Artifact, mandatory sidecar, or uniform indirection layer is required.
+- Multi-form pages use one deterministic `oneof` contract. Form selection,
+  stored relations, derive operations, and rendering must produce the same
+  result for the same evidence.
+- Induction and derive helpers may validate or execute an authored relation;
+  they do not propose which fields are valuable.
+- If two source fields are required to be equal, both values remain stored and
+  the contract asserts equality. One side must not be discarded as an
+  optimization.
+- Whitespace inside `<pre>` is data and must be preserved through codec
+  serialization, extraction, and rendering.
+- Contract changes may be intentionally incompatible; do not retain obsolete
+  compatibility branches that weaken validation or make bindings ambiguous.
+
 ## Boundary
 
 `codec.html` is not a free-form template language. It is a governed route-package
-artifact for site-AI crawlers. Site-specific behavior belongs in numbered Python
-crawler scripts; `codec.html` should carry only the render/extract contract,
-hole metadata, and fixed page structure needed for replay and drift checks.
+artifact for Site-AI crawlers. Site-specific behavior belongs in numbered Python
+crawler scripts; `codec.html` carries only the render/extract contract, hole
+metadata, and fixed page structure needed for replay and drift checks.

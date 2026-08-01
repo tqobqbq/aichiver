@@ -38,6 +38,7 @@ from webarchiver.capture.escalation.login import attempt_login
 from webarchiver.capture.escalation.proxy_pool import ProxyPool
 from webarchiver.capture.escalation.session import ApexSessionState, ApexSessionStore
 from webarchiver.capture.playwright_capture import capture_with_playwright
+from webarchiver.capture.global_politeness import canonical_apex_hostname
 from webarchiver.capture.politeness import RateLimitDeferred, apex_throttle
 from webarchiver.capture.proxy_context import use_capture_session
 from webarchiver.capture.request_cost import (
@@ -51,16 +52,6 @@ from webarchiver.settings import Settings, get_settings
 from webarchiver.storage.shared import get_or_create_apex_domain
 
 _TIERS = ("requests", "browser")
-
-
-def _default_rate_limit_reserve(
-    apex_id: int,
-    *,
-    url: str,
-    cost: int,
-) -> RateLimitDecision:
-    _ = url
-    return apex_throttle().reserve(apex_id, cost=cost)
 
 
 class UnsafePostReplayError(RuntimeError):
@@ -77,13 +68,29 @@ class CaptureOrchestrator:
         cloudflare_solver=None,
         captcha_solver=None,
         rate_limit_reserve=None,
+        rate_limit_windows=None,
     ) -> None:
         self.settings = settings or get_settings()
         self.browser_transport = browser_transport
         self.captcha_token_transport = captcha_token_transport
         self.cloudflare_solver = cloudflare_solver
         self.captcha_solver = captcha_solver
-        self.rate_limit_reserve = rate_limit_reserve or _default_rate_limit_reserve
+        self.rate_limit_windows = rate_limit_windows
+        self.rate_limit_reserve = rate_limit_reserve or self._platform_rate_limit_reserve
+
+    def _platform_rate_limit_reserve(
+        self,
+        apex_hostname: str,
+        *,
+        url: str,
+        cost: int,
+    ) -> RateLimitDecision:
+        _ = url
+        return apex_throttle().reserve(
+            apex_hostname,
+            self.rate_limit_windows,
+            cost=cost,
+        )
 
     def capture(
         self,
@@ -96,7 +103,7 @@ class CaptureOrchestrator:
     ) -> CaptureResult:
         """Run one request spec (or a legacy URL string) through the ladder.
 
-        Passive capture paths reserve one process-local fixed-window cost
+        Passive capture paths reserve one database-coordinated fixed-window cost
         immediately before each ladder transport attempt. Document intent
         costs 10 and a known non-document costs 1 unless the request provides
         an explicit kind/cost. A denial prevents that attempt and raises
@@ -109,6 +116,7 @@ class CaptureOrchestrator:
 
         charge_active_fetch()
         url = _capture_request_url(request)
+        apex_hostname = canonical_apex_hostname(url)
         admission_cost = _capture_request_cost(
             request,
             url=url,
@@ -132,14 +140,18 @@ class CaptureOrchestrator:
             or not self.settings.escalation_enabled
             or not isinstance(db, Session)
         ):
-            if apex is not None:
-                self._reserve_rate_limit(
-                    int(apex.id),
-                    url=url,
-                    cost=admission_cost,
-                )
+            self._reserve_rate_limit(
+                apex_hostname,
+                url=url,
+                cost=admission_cost,
+            )
             return self._single_requests_fetch(request, requests_transport)
         if apex is None:
+            self._reserve_rate_limit(
+                apex_hostname,
+                url=url,
+                cost=admission_cost,
+            )
             return self._single_requests_fetch(request, requests_transport)
         return self._run(
             db,
@@ -153,16 +165,15 @@ class CaptureOrchestrator:
 
     def _reserve_rate_limit(
         self,
-        apex_id: int,
+        apex_hostname: str,
         *,
         url: str,
         cost: int,
         sent_count: int = 0,
     ) -> None:
-        decision = self.rate_limit_reserve(apex_id, url=url, cost=cost)
-        # A routed subclass may deliberately bypass fixed-window limiting for
-        # its URL by returning True. Denials need a full decision so the
-        # scheduler receives a meaningful retry delay and cost.
+        decision = self.rate_limit_reserve(apex_hostname, url=url, cost=cost)
+        # ``True`` remains an explicit injection seam for tests/embedding.
+        # Production script constructors use the platform callback above.
         if decision is True:
             return
         if decision is False:
@@ -188,6 +199,7 @@ class CaptureOrchestrator:
     ) -> CaptureResult:
         url = _capture_request_url(request)
         apex_id = apex.id
+        apex_hostname = canonical_apex_hostname(url)
         store = ApexSessionStore(db)
         state = store.load(apex_id)
         pool = ProxyPool(db, self.settings)
@@ -221,7 +233,7 @@ class CaptureOrchestrator:
 
         for _ in range(self.settings.escalation_max_tiers):
             self._reserve_rate_limit(
-                int(apex_id),
+                apex_hostname,
                 url=url,
                 cost=request_cost,
                 sent_count=sent_count,

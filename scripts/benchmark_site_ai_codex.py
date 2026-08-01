@@ -49,12 +49,19 @@ from webarchiver.site_ai.agent_prompts import (
     PROMPT_PROFILE,
 )
 from webarchiver.site_ai.agent_generation import AUTONOMOUS_SESSION_TIMEOUT_ENV
+from webarchiver.site_ai.agent_supervisor import MCP_PASSTHROUGH_ENV_NAMES
 from webarchiver.site_ai.generation_guide import (
     GENERATION_GUIDE_VERSION,
     read_generation_guide,
 )
 from webarchiver.site_ai.agent_lease import control_envelope_schema
 from webarchiver.site_ai.mcp_stdio_probe import probe_mcp_stdio
+from webarchiver.script_runtime.custom_tables import (
+    SQLITE_EVALUATION_ENV_FLAG,
+    sqlite_evaluation_custom_tables_enabled,
+)
+from webarchiver.capture.politeness import SQLITE_RATE_LIMIT_EVALUATION_ENV
+from webarchiver.time import unix_seconds
 
 
 PROFILE = "webarchiver-site-ai-codex-eval-v1"
@@ -66,11 +73,9 @@ DEFAULT_SWDE_HOLDOUT_IDS = ("0200", "0238")
 SUBJECT_TERMS_BY_APEX = {
     "pixiv.net": "マリア様がみてる",
 }
-# The probe is a validation watchdog, not the unbounded live exploration budget.
+# The probe is a validation watchdog, not a limit on the live exploration tool.
 # A tiny prompt should produce a tool call well before the normal session timeout.
 MODEL_MCP_PROBE_TIMEOUT_SECONDS = 180.0
-DEFAULT_LIVE_MAX_FETCHES = 24
-DEFAULT_LIVE_MIN_INTERVAL_SECONDS = 2.0
 DEFAULT_LIVE_PASSIVE_MAX_ROUNDS = 2
 DEFAULT_LIVE_PASSIVE_MAX_WAIT_SECONDS = 30.0
 DEFAULT_LIVE_PROXY_COOLDOWN_SECONDS = 5.0
@@ -107,6 +112,8 @@ _ENV_KEYS = (
     SITE_AI_CODEX_MODEL_ENV,
     SITE_AI_CODEX_REASONING_EFFORT_ENV,
     "WEBARCHIVER_TRIAL_DATABASE_URL",
+    SQLITE_EVALUATION_ENV_FLAG,
+    SQLITE_RATE_LIMIT_EVALUATION_ENV,
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "http_proxy",
@@ -260,24 +267,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="live fixture entry URL; repeatable, all must share one apex (required when --fixture=live)",
-    )
-    parser.add_argument(
-        "--live-max-fetches",
-        type=int,
-        default=DEFAULT_LIVE_MAX_FETCHES,
-        help=(
-            "live fixture: autonomous exploration fetch cap "
-            f"(default {DEFAULT_LIVE_MAX_FETCHES})"
-        ),
-    )
-    parser.add_argument(
-        "--live-min-interval-seconds",
-        type=float,
-        default=DEFAULT_LIVE_MIN_INTERVAL_SECONDS,
-        help=(
-            "live fixture: minimum exploration fetch interval "
-            f"(default {DEFAULT_LIVE_MIN_INTERVAL_SECONDS:g}s)"
-        ),
     )
     parser.add_argument(
         "--passive-max-rounds",
@@ -502,7 +491,7 @@ def run_benchmark(args: argparse.Namespace, *, paths: EvaluationPaths, started_a
             "fixture": args.fixture,
             "apex_hostname": apex_hostname,
             "production_entrypoint": "SiteAiCrawlerGenerationService.request_generation_for_apex",
-            "stop_after": "staging",
+            "stop_after": "staging_plus_bounded_live_and_plan_execution",
             "promotion_attempted": False,
             "secondary_llm_judge": False,
             "paths": paths.to_json(),
@@ -736,14 +725,10 @@ def proxy_audit(proxy: str | None) -> dict[str, object]:
 
 
 def live_environment_settings(args: argparse.Namespace) -> dict[str, str] | None:
-    """Environment overlay that arms bounded live exploration for one evaluation."""
+    """Environment overlay that arms live exploration for one evaluation."""
     if args.fixture != "live":
         return None
-    from webarchiver.site_ai.tool_live_fetch import (
-        LIVE_EXPLORE_ENV,
-        LIVE_MAX_FETCHES_ENV,
-        LIVE_MIN_INTERVAL_ENV,
-    )
+    from webarchiver.site_ai.tool_live_fetch import LIVE_EXPLORE_ENV
     from webarchiver.site_ai.draft_live_gate import (
         CHECK_TIMEOUT_SECONDS_ENV,
         DEFAULT_CHECK_TIMEOUT_SECONDS,
@@ -755,26 +740,17 @@ def live_environment_settings(args: argparse.Namespace) -> dict[str, str] | None
         TOTAL_TIMEOUT_SECONDS_ENV,
     )
 
-    overlay = {LIVE_EXPLORE_ENV: "1"}
+    overlay = {
+        LIVE_EXPLORE_ENV: "1",
+        # Production uses PostgreSQL custom tables. This disposable, isolated
+        # benchmark uses SQLite and must exercise the same authored plan CRUD
+        # instead of silently reporting every durable write as skipped.
+        SQLITE_EVALUATION_ENV_FLAG: "1",
+        SQLITE_RATE_LIMIT_EVALUATION_ENV: "1",
+    }
     # Heavy client-rendered pages can reach networkidle just around the default
     # 30s Playwright budget through a proxy; give live browser fetches slack.
     overlay.setdefault("WEBARCHIVER_DEFAULT_PLAYWRIGHT_TIMEOUT_SECONDS", "90")
-    max_fetches = getattr(args, "live_max_fetches", None)
-    if max_fetches is None:
-        max_fetches = DEFAULT_LIVE_MAX_FETCHES
-    if isinstance(max_fetches, bool) or int(max_fetches) <= 0:
-        raise ValueError("live-max-fetches must be positive")
-    overlay[LIVE_MAX_FETCHES_ENV] = str(int(max_fetches))
-    min_interval = getattr(args, "live_min_interval_seconds", None)
-    if min_interval is None:
-        min_interval = DEFAULT_LIVE_MIN_INTERVAL_SECONDS
-    if (
-        isinstance(min_interval, bool)
-        or not math.isfinite(float(min_interval))
-        or float(min_interval) < 0
-    ):
-        raise ValueError("live-min-interval-seconds must be finite and non-negative")
-    overlay[LIVE_MIN_INTERVAL_ENV] = str(float(min_interval))
     proxy_cooldown = getattr(args, "proxy_cooldown_seconds", None)
     if proxy_cooldown is None:
         proxy_cooldown = DEFAULT_LIVE_PROXY_COOLDOWN_SECONDS
@@ -1196,11 +1172,7 @@ def build_live_preflight(
     availability, notes file, and entry URL apex consistency."""
     import socket
 
-    from webarchiver.site_ai.tool_live_fetch import (
-        live_explore_enabled,
-        live_fetch_budget,
-        live_min_interval_seconds,
-    )
+    from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
     from webarchiver.settings import get_settings
     from webarchiver.site_ai.draft_live_gate import (
         CHECK_TIMEOUT_SECONDS_ENV,
@@ -1266,11 +1238,14 @@ def build_live_preflight(
         "proxy_reachable": proxy_reachable,
         "browser_transport_available": browser_available,
         "notes_parent_writable": os.access(notes_path.parent if notes_path.parent.exists() else notes_path.parent.parent, os.W_OK),
-        "exploration_fetch_budget_configured": live_fetch_budget() is not None,
-        "exploration_pacing_configured": live_min_interval_seconds() > 0,
         "passive_round_budget_configured": passive_max_rounds > 0,
         "plan_fetch_budget_configured": settings.plan_max_fetches > 0,
         "plan_time_budget_configured": settings.plan_max_seconds > 0,
+        "sqlite_plan_storage_enabled": (
+            paths.database_url.startswith("sqlite+pysqlite:")
+            and sqlite_evaluation_custom_tables_enabled()
+            and SQLITE_EVALUATION_ENV_FLAG in MCP_PASSTHROUGH_ENV_NAMES
+        ),
         "autonomous_session_deadline_configured": session_timeout_valid,
         "draft_live_budget_configured": all(
             value > 0
@@ -1297,8 +1272,6 @@ def build_live_preflight(
         "entry_urls": entries,
         "apexes": apexes,
         "budget": {
-            "max_fetches": live_fetch_budget(),
-            "min_interval_seconds": live_min_interval_seconds(),
             "passive_max_rounds": passive_max_rounds,
             "plan_max_fetches": settings.plan_max_fetches,
             "plan_max_seconds": settings.plan_max_seconds,
@@ -1345,7 +1318,10 @@ def run_real_evaluation(
     holdout: Sequence[EvaluationPage],
     recorder: GenerationRecorder,
 ) -> dict[str, object]:
-    prepare_workspace(paths.workspace_root)
+    prepare_workspace(
+        paths.workspace_root,
+        disposable_empty_files=(paths.database_path,),
+    )
     engine, db, seed = create_seeded_session(paths, apex_hostname=apex_hostname, pages=visible)
     started = time.perf_counter()
     try:
@@ -1436,8 +1412,13 @@ def run_initial_passive_crawl(
     from webarchiver.application.archive_service import ArchiveService
     from webarchiver.application.frontier import FrontierRunner
     from webarchiver.db.models import GetUrl
+    from webarchiver.url_identity import canonical_wire_url
 
-    expected = {str(url).strip() for url in entry_urls if str(url).strip()}
+    expected = {
+        canonical_wire_url(str(url).strip())
+        for url in entry_urls
+        if str(url).strip()
+    }
     if isinstance(max_rounds, bool) or int(max_rounds) < 1:
         raise ValueError("passive max_rounds must be a positive integer")
     if (
@@ -1472,7 +1453,16 @@ def run_initial_passive_crawl(
     attempt_counts: Counter[int] = Counter()
     deferral_counts: Counter[int] = Counter()
     max_attempts = len(initial_ids) * int(max_rounds)
-    max_polls = max_attempts + int(max_rounds) * 3
+    # Empty polls are real sweep-rollover boundaries and do not consume a URL
+    # attempt. Proxy cooldown deferrals plus excluded completed URLs can need
+    # several such boundaries before the remaining row becomes selectable.
+    # Keep a finite hot-loop guard, but give every allowed attempt multiple
+    # rollover opportunities so transient proxy recovery is not a false
+    # passive-crawl failure.
+    max_polls = max(
+        32,
+        4 * (max_attempts + len(initial_ids)),
+    )
     polls = 0
     rate_limit_wait_seconds = 0.0
     capture_deferred_wait_seconds = 0.0
@@ -1582,6 +1572,8 @@ def run_initial_passive_crawl(
         "success_count": len(successful_capture_ids),
         "passive_entry_capture_ids": sorted(successful_capture_ids.values()),
         "max_rounds": int(max_rounds),
+        "poll_count": polls,
+        "poll_budget": max_polls,
         "max_wait_seconds": float(max_wait_seconds),
         "attempt_counts": {
             str(url_id): int(attempt_counts[url_id])
@@ -1828,7 +1820,10 @@ def run_live_evaluation(
     recorder: GenerationRecorder,
     args: argparse.Namespace,
 ) -> dict[str, object]:
-    prepare_workspace(paths.workspace_root)
+    prepare_workspace(
+        paths.workspace_root,
+        disposable_empty_files=(paths.database_path,),
+    )
     from webarchiver.capture.escalation.proxy_pool import clear_proxy_endpoint_cache
 
     clear_proxy_endpoint_cache()
@@ -1848,11 +1843,11 @@ def run_live_evaluation(
     )
     notes_harvest: dict[str, object] | None = None
     mcp_visibility = {
-        "profile": "webarchiver-model-mcp-visibility-v3",
-        "status": "skipped",
-        "passed": True,
-        "skipped": True,
-        "reason": "stdio_preflight_is_authoritative",
+        "profile": "webarchiver-model-mcp-visibility-v4",
+        "status": "pending",
+        "passed": False,
+        "skipped": False,
+        "reason": "awaiting_autonomous_turn_tool_telemetry",
         "model_invoked": False,
         "extra_model_session_count": 0,
         "session_policy": "single_autonomous_session",
@@ -1915,6 +1910,7 @@ def run_live_evaluation(
 
         service = SiteAiCrawlerGenerationService(agent_generation_fn=recorder)
         service_result = service.request_generation_for_apex(db, apex_hostname=apex_hostname)
+        mcp_visibility = model_mcp_visibility_from_generation(recorder)
         wall_seconds = time.perf_counter() - started
         db_snapshot = database_snapshot(db, apex_hostname=apex_hostname)
         declared_source_capture_ids = declared_source_capture_ids_from_run(
@@ -1980,7 +1976,21 @@ def run_live_evaluation(
         live_execution_gate = (
             bool(live_execution.get("passed")) if live_execution is not None else False
         )
-        status = "ok" if staged and visible_quality_gate and live_execution_gate else "failed"
+        active_crawl_gate = bool(
+            nested_value(
+                live_execution or {},
+                ("active_crawl_gate", "passed"),
+            )
+        )
+        mcp_visibility_gate = mcp_visibility.get("passed") is True
+        status = (
+            "ok"
+            if staged
+            and visible_quality_gate
+            and live_execution_gate
+            and mcp_visibility_gate
+            else "failed"
+        )
         return {
             "status": status,
             "model_invoked": recorder.model_invoked,
@@ -2023,11 +2033,14 @@ def run_live_evaluation(
                 "negative_route_specificity": route_specificity_gate,
                 "query_fragment_route_invariance": route_stability_gate,
                 "live_execution": live_execution_gate,
+                "active_crawl_assessment": active_crawl_gate,
+                "model_mcp_visibility": mcp_visibility_gate,
                 "holdout_expansion_ready": evaluation.get("expansion_ready"),
                 "passed": status == "ok",
             },
         }
     except Exception as exc:
+        mcp_visibility = model_mcp_visibility_from_generation(recorder)
         payload = failed_real_evaluation_payload(recorder, exc)
         payload.update(
             {
@@ -2069,6 +2082,79 @@ def _successful_named_tool_calls(
         )
 
     return max(0, total(count_map) - total(error_map))
+
+
+def model_mcp_visibility_from_generation(
+    recorder: GenerationRecorder,
+) -> dict[str, object]:
+    """Derive model-visible MCP proof from the one real autonomous session.
+
+    The stdio preflight proves broker transport without a model.  This separate
+    gate requires the production turn's telemetry to contain at least one
+    actual named webarchiver call; it does not spend a second model session.
+    """
+
+    from webarchiver.site_ai.tool_catalog import BUILD_DIRECT_PATH_TOOL_NAMES
+
+    raw_metrics: object = None
+    if isinstance(recorder.result, Mapping):
+        raw_metrics = recorder.result.get("agent")
+    if not isinstance(raw_metrics, Mapping) and isinstance(recorder.error, Mapping):
+        raw_metrics = recorder.error.get("transport_metrics")
+    metrics = raw_metrics if isinstance(raw_metrics, Mapping) else {}
+    raw_counts = metrics.get("tool_name_counts")
+    raw_errors = metrics.get("tool_error_name_counts")
+    counts = raw_counts if isinstance(raw_counts, Mapping) else {}
+    errors = raw_errors if isinstance(raw_errors, Mapping) else {}
+
+    def matching_total(rows: Mapping[object, object], name: str) -> int:
+        return sum(
+            int(value)
+            for key, value in rows.items()
+            if str(key) == name or str(key).endswith(f"__{name}")
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and value > 0
+        )
+
+    named_calls = {
+        name: matching_total(counts, name)
+        for name in BUILD_DIRECT_PATH_TOOL_NAMES
+    }
+    named_calls = {
+        name: count for name, count in named_calls.items() if count > 0
+    }
+    named_errors = sum(
+        matching_total(errors, name) for name in BUILD_DIRECT_PATH_TOOL_NAMES
+    )
+    call_count = sum(named_calls.values())
+    boundary_violations = int(
+        metrics.get("filesystem_boundary_violation_count") or 0
+    )
+    model_invoked = bool(
+        recorder.model_invoked or telemetry_shows_model_invocation(metrics)
+    )
+    passed = bool(model_invoked and call_count > 0 and boundary_violations == 0)
+    return {
+        "profile": "webarchiver-model-mcp-visibility-v4",
+        "status": "observed" if call_count > 0 else "not_observed",
+        "passed": passed,
+        "skipped": False,
+        "reason": (
+            "autonomous_turn_named_mcp_call_observed"
+            if passed
+            else "no_named_mcp_call_observed"
+            if call_count == 0
+            else "filesystem_boundary_violation"
+        ),
+        "model_invoked": model_invoked,
+        "named_tool_call_count": call_count,
+        "named_tool_error_count": named_errors,
+        "named_tools": sorted(named_calls),
+        "filesystem_boundary_violation_count": boundary_violations,
+        "extra_model_session_count": 0,
+        "session_policy": "single_autonomous_session",
+    }
 
 
 def _model_mcp_probe_diagnostics(metrics: Mapping[str, object]) -> dict[str, object]:
@@ -2121,8 +2207,9 @@ def run_model_mcp_visibility_probe(
     """Prove the model, not only the stdio server, sees the live MCP surface."""
     from webarchiver.ai.cli_runtime import site_ai_agent_env
     from webarchiver.site_ai.agent_codex import (
+        cleanup_site_ai_codex_home,
         codex_agent_turn,
-        prepare_site_ai_codex_home,
+        prepare_site_ai_codex_runtime,
     )
 
     inherited = site_ai_agent_env()
@@ -2177,23 +2264,21 @@ def run_model_mcp_visibility_probe(
         prompt: str,
         timeout_seconds: float,
     ) -> dict[str, object]:
+        runtime: dict[str, Path] | None = None
         try:
-            with tempfile.TemporaryDirectory(
-                prefix="model-mcp-probe-codex-",
-                dir=paths.workspace_root,
-            ) as codex_home:
-                prepare_site_ai_codex_home(codex_home)
-                result = codex_agent_turn(
-                    phase="build",
-                    sandbox="read-only",
-                    cwd=paths.agent_reference_root,
-                    resume_session=None,
-                    prompt=prompt,
-                    output_schema=output_schema,
-                    mcp_env=mcp_env,
-                    timeout=timeout_seconds,
-                    codex_home=codex_home,
-                )
+            runtime = prepare_site_ai_codex_runtime()
+            result = codex_agent_turn(
+                phase="build",
+                sandbox="read-only",
+                cwd=runtime["workspace"],
+                resume_session=None,
+                prompt=prompt,
+                output_schema=output_schema,
+                mcp_env=mcp_env,
+                timeout=timeout_seconds,
+                codex_home=runtime["codex_home"],
+                anonymous_cli_runtime=True,
+            )
         except Exception as exc:
             raw_metrics = getattr(exc, "metrics", None)
             metrics = dict(raw_metrics) if isinstance(raw_metrics, Mapping) else {}
@@ -2221,6 +2306,9 @@ def run_model_mcp_visibility_probe(
                 "message": str(exc)[:500],
                 "metrics": json_safe(metrics),
             }
+        finally:
+            if runtime is not None:
+                cleanup_site_ai_codex_home(runtime["codex_home"])
         metrics = dict(result.metrics)
         diagnostics = _model_mcp_probe_diagnostics(metrics)
         return {
@@ -3647,26 +3735,10 @@ def _as_utc_datetime(value: object) -> datetime | None:
     return value.astimezone(UTC)
 
 
-def _parse_canonical_utc_datetime(value: object) -> datetime | None:
-    """Parse a platform record timestamp without accepting a local clock."""
+def _parse_unix_second(value: object) -> int | None:
+    """Accept only the platform's integer Unix-second timestamp contract."""
 
-    if not isinstance(value, str):
-        return None
-    candidate = value.strip()
-    if not candidate:
-        return None
-    if candidate.endswith("Z"):
-        candidate = f"{candidate[:-1]}+00:00"
-    try:
-        parsed = datetime.fromisoformat(candidate)
-    except (TypeError, ValueError):
-        return None
-    if parsed.tzinfo is None:
-        return None
-    try:
-        return parsed.astimezone(UTC)
-    except (OverflowError, ValueError):
-        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _record_activity_at(row: Any) -> datetime:
@@ -3918,14 +3990,14 @@ def _audit_live_checks(
         source_capture_mismatch_count = 0
         if execution_capture_ids is not None and matched:
             expected_capture_id = int(capture.id) if capture is not None else None
-            expected_crawl_time = capture_finished_value
+            expected_crawl_time = unix_seconds(capture_finished_value)
             for row in matched:
                 record_json = (
                     row.record_json
                     if isinstance(getattr(row, "record_json", None), dict)
                     else {}
                 )
-                record_crawl_time = _parse_canonical_utc_datetime(
+                record_crawl_time = _parse_unix_second(
                     record_json.get("crawl_time")
                 )
                 if record_crawl_time is None:
@@ -4091,6 +4163,16 @@ def run_live_execution(
         return {
             "status": "failed",
             "reason": "missing_live_checks",
+            "passed": False,
+        }
+    if manifest.active_crawl is None:
+        return {
+            "status": "failed",
+            "reason": "missing_active_crawl_assessment",
+            "active_crawl_gate": {
+                "declared": False,
+                "passed": False,
+            },
             "passed": False,
         }
     router = load_script_module(str(package_dir / manifest.entrypoints["router"]))
@@ -4337,6 +4419,11 @@ def run_live_execution(
         declaration.model_dump(mode="json")
         for declaration in manifest.plans
     ]
+    periodic_plan_entries = [
+        str(declaration.get("entry") or "")
+        for declaration in manifest_plans
+        if declaration.get("interval_seconds") is not None
+    ]
 
     plan_rows: list[dict[str, object]] = []
     plan_evidence_ok = True
@@ -4564,6 +4651,26 @@ def run_live_execution(
         )
     )
     plans_ok = plans_ok and plan_evidence_ok
+    periodic_rows = {
+        str(row.get("entry") or ""): row
+        for row in plan_rows
+        if row.get("entry") in periodic_plan_entries
+    }
+    active_crawl_runtime_ok = (
+        bool(periodic_plan_entries)
+        and len(periodic_rows) == len(periodic_plan_entries)
+        and all(bool(row.get("evidence_ok")) for row in periodic_rows.values())
+    ) if manifest.active_crawl.worthwhile else not manifest_plans
+    active_crawl_gate = {
+        "declared": True,
+        "worthwhile": bool(manifest.active_crawl.worthwhile),
+        "evidence_present": bool(manifest.active_crawl.evidence),
+        "reason_present": bool(manifest.active_crawl.reason),
+        "periodic_plan_count": len(periodic_plan_entries),
+        "periodic_plan_executed_count": len(periodic_rows),
+        "runtime_passed": active_crawl_runtime_ok,
+        "passed": active_crawl_runtime_ok,
+    }
     coverage = _audit_live_checks(
         db,
         apex=apex,
@@ -4593,6 +4700,7 @@ def run_live_execution(
         captures_ok
         and plans_ok
         and plans_scheduled
+        and active_crawl_gate["passed"] is True
         and bool(records)
         and bool(coverage["passed"])
         and finalize_consistent
@@ -4603,6 +4711,8 @@ def run_live_execution(
         "execution_urls": execution_urls,
         "captures": captures,
         "declared_plans": manifest_plans,
+        "active_crawl": manifest.active_crawl.model_dump(mode="json"),
+        "active_crawl_gate": active_crawl_gate,
         "plan_runs": plan_rows,
         "target_routing": target_routing,
         "live_check_coverage": coverage,
@@ -4730,9 +4840,37 @@ def failed_real_evaluation_payload(
     }
 
 
-def prepare_workspace(workspace: Path) -> None:
-    if workspace.exists() and any(workspace.iterdir()):
-        raise FileExistsError(f"evaluation workspace is not empty: {workspace}")
+def prepare_workspace(
+    workspace: Path,
+    *,
+    disposable_empty_files: Sequence[Path] = (),
+) -> None:
+    allowed: set[Path] = set()
+    for candidate in disposable_empty_files:
+        lexical = Path(candidate).expanduser()
+        if lexical.is_symlink():
+            raise FileExistsError("evaluation workspace contains an unsafe preflight residue")
+        resolved = lexical.resolve(strict=False)
+        if resolved.parent != workspace.resolve(strict=False):
+            raise ValueError("disposable preflight file must be a direct workspace child")
+        allowed.add(resolved)
+    if workspace.exists():
+        for child in workspace.iterdir():
+            resolved_child = child.resolve(strict=False)
+            if resolved_child not in allowed:
+                raise FileExistsError(
+                    f"evaluation workspace is not empty: {workspace}"
+                )
+            if (
+                child.is_symlink()
+                or not child.is_file()
+                or child.stat().st_size != 0
+            ):
+                raise FileExistsError(
+                    "evaluation workspace contains a non-empty preflight residue"
+                )
+        for candidate in allowed:
+            candidate.unlink(missing_ok=True)
     workspace.mkdir(parents=True, exist_ok=True)
 
 
@@ -4747,10 +4885,9 @@ def create_seeded_session(
     from webarchiver.db.session import Base, build_session_factory
     from webarchiver.storage.shared import get_or_create_url, store_artifact
     from webarchiver.db.codebooks import content_type_codes
-    from webarchiver.replay.urlkey_index import (
-        ReplayUrlkeyIndexPersistenceError,
-        first_unpersisted_replay_capture_identity,
-        upsert_replay_urlkey_capture_index,
+    from webarchiver.capture.persistence import (
+        CapturePersistenceError,
+        first_unpersisted_capture_identity,
     )
 
     paths.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4784,11 +4921,6 @@ def create_seeded_session(
         )
         db.add(capture)
         db.flush()
-        upsert_replay_urlkey_capture_index(
-            db,
-            capture_kind="get",
-            capture_id=int(capture.id),
-        )
         capture_identities.append(("get", int(capture.id)))
         url.last_capture_id = capture.id
         url.last_http_status = 200
@@ -4809,14 +4941,14 @@ def create_seeded_session(
     apex.crawl_count = len(pages)
     apex.success_count = len(pages)
     apex.failure_count = 0
-    invalid_replay_identity = first_unpersisted_replay_capture_identity(
+    invalid_capture_identity = first_unpersisted_capture_identity(
         db,
         capture_identities,
     )
-    if invalid_replay_identity is not None:
-        raise ReplayUrlkeyIndexPersistenceError(
-            "benchmark seed capture is missing its Replay identity: "
-            f"{invalid_replay_identity[0]}:{invalid_replay_identity[1]}"
+    if invalid_capture_identity is not None:
+        raise CapturePersistenceError(
+            "benchmark seed capture graph is incomplete: "
+            f"{invalid_capture_identity[0]}:{invalid_capture_identity[1]}"
         )
     db.commit()
     return engine, db, {
@@ -6021,8 +6153,32 @@ def write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(json_safe(payload), ensure_ascii=True, indent=2, sort_keys=True, allow_nan=False) + "\n"
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = -1
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+        path.chmod(0o600)
+        directory_descriptor = os.open(
+            path.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+        )
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
+    except BaseException:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def json_safe(value: Any) -> Any:

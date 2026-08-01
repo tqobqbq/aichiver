@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from webarchiver.application.script_execution import ScriptExecutionService
-from webarchiver.replay.urlkey_index import ReplayCaptureIdentityMismatchError
+from webarchiver.capture.persistence import CaptureIdentityMismatchError
 from webarchiver.script_runtime.binding import (
     PLATFORM_STORE_RECEIPT,
     CaptureRecordWriteReceipt,
@@ -71,7 +71,7 @@ def test_auxiliary_child_capture_joins_root_without_consuming_writer(
     writer.assert_not_called()
 
     monkeypatch.setattr(
-        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.script_runtime.binding.capture_is_persisted",
         lambda *_args, **_kwargs: True,
     )
     commit_runtime_unit_of_work(db, runtime)
@@ -143,12 +143,12 @@ def test_different_url_primary_capture_never_reaches_commit(monkeypatch) -> None
 
     def reject_wrong_url(_db, **kwargs):
         assert kwargs["expected_url"] == "https://example.com/root"
-        raise ReplayCaptureIdentityMismatchError(
+        raise CaptureIdentityMismatchError(
             "capture belongs to https://example.com/other"
         )
 
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         reject_wrong_url,
     )
     service = ScriptExecutionService(
@@ -161,7 +161,7 @@ def test_different_url_primary_capture_never_reaches_commit(monkeypatch) -> None
     )
     service._runtime = MagicMock(return_value=runtime)
 
-    with pytest.raises(ReplayCaptureIdentityMismatchError, match="belongs"):
+    with pytest.raises(CaptureIdentityMismatchError, match="belongs"):
         service.execute_with_script(
             db,
             url="https://example.com/root",

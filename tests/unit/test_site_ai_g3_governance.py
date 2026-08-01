@@ -31,7 +31,6 @@ from webarchiver.db.models import (
     FullDomain,
     GetCapture,
     PostCapture,
-    ReplayUrlkeyCaptureIndex,
     SchemeCode,
     SiteAiPackage,
     SiteAiRecordView,
@@ -39,7 +38,7 @@ from webarchiver.db.models import (
     GetUrl,
 )
 from webarchiver.db.session import Base, SavepointSettlementError
-from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
+from webarchiver.capture.persistence import capture_persistence_identity
 from webarchiver.script_runtime.binding import (
     PLATFORM_STORE_RECEIPT,
     RecordedCapture,
@@ -85,6 +84,13 @@ from webarchiver.site_ai.package_materialization import materialize_site_package
 from webarchiver.site_ai.package_paths import site_package_dir
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
+from webarchiver.time import unix_seconds
+
+
+_NO_ACTIVE_CRAWL = {
+    "worthwhile": False,
+    "reason": "no evidence-backed periodic discovery value",
+}
 
 
 class _ProductionReviewProvider:
@@ -115,6 +121,7 @@ def _agent_fn(result: dict[str, object], draft_root):
 
     def fn(*args, **kwargs):
         assert args and args[0].in_transaction() is False
+        assert "max_switches" not in kwargs
         if result.get("status") == "refused":
             return {"status": "refused", "generated_spec": result.get("generated_spec"), "refusal": result.get("refusal")}
         src = Path(str(result["script_path"]))
@@ -139,7 +146,12 @@ def _agent_fn(result: dict[str, object], draft_root):
                 or int(result["script_id"])
             ),
             "script_path": str(crawler),
-            "authored": {"scripts": [str(crawler)], "codecs": [str(codec)], "router": str(draft / "router.py")},
+            "authored": {
+                "scripts": [str(crawler)],
+                "codecs": [str(codec)],
+                "router": str(draft / "router.py"),
+                "active_crawl": _NO_ACTIVE_CRAWL,
+            },
             "lease": {"folder_key": "new", "draft_root": str(draft)},
         }
 
@@ -258,8 +270,25 @@ def test_generation_materializes_staging_package_without_production_route(db, tm
     assert apex.route_script_id == 0
     assert script.is_active is False
     assert package.status == "staging"
+    assert package.manifest_json["active_crawl"] == _NO_ACTIVE_CRAWL
+    assert result["active_crawl"] == _NO_ACTIVE_CRAWL
     assert trial.site_package_id == package.id
     assert prepare_transaction_states == [False]
+
+
+def test_generation_payload_requires_authored_active_crawl() -> None:
+    from webarchiver.site_ai.generation_payloads import authored_artifacts
+
+    with pytest.raises(RuntimeError, match="active_crawl"):
+        authored_artifacts(
+            {
+                "authored": {
+                    "scripts": ["0.py"],
+                    "codecs": ["0.codec.html"],
+                    "router": "router.py",
+                }
+            }
+        )
 
 
 def test_generation_durable_lease_blocks_overlapping_agent_run(db) -> None:
@@ -292,6 +321,11 @@ def test_generation_durable_lease_blocks_overlapping_agent_run(db) -> None:
         assert "site_ai_generation_lease" not in agent_apex.notes_json
         with other_session() as contender_db:
             contender_apex = contender_db.get(ApexDomain, apex_id)
+            generation_state = contender_apex.notes_json["site_ai_generation"]
+            lease_state = contender_apex.notes_json["site_ai_generation_lease"]
+            assert isinstance(generation_state["started_at"], int)
+            assert isinstance(lease_state["started_at"], int)
+            assert isinstance(lease_state["expires_at"], int)
             overlapping_results.append(
                 overlapping_service.generate_for_apex(
                     contender_db,
@@ -323,6 +357,7 @@ def test_generation_durable_lease_blocks_overlapping_agent_run(db) -> None:
     assert apex.site_ai_generation_attempt_count == 1
     assert current_generation_lease(apex) is None
     assert apex.notes_json["unrelated"] == {"preserved": True}
+    assert isinstance(apex.notes_json["site_ai_generation"]["finished_at"], int)
 
 
 def test_generation_reservation_failure_releases_apex_transaction(db) -> None:
@@ -505,6 +540,7 @@ def test_materialize_uses_authored_codec_change_plan_for_package_governance(db, 
 
     result = materialize_site_package(
         db,
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=script.id,
         scripts=[str(script_path)],
         codecs=[str(codec_path)],
@@ -624,6 +660,7 @@ def test_materialize_uses_superseding_crawler_codec_meta_for_package_governance(
 
     result = materialize_site_package(
         db,
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=primary_script.id,
         target_script_id=old_secondary.id,
         scripts=[str(script0), str(script1)],
@@ -681,6 +718,7 @@ def test_materialize_rejects_multiple_superseded_crawlers_for_single_governance_
     with pytest.raises(SitePackageError, match="one superseded crawler"):
         materialize_site_package(
             db,
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=primary_script.id,
             scripts=[str(path) for path in scripts],
             codecs=[str(path) for path in codecs],
@@ -2259,6 +2297,7 @@ def test_production_execution_marks_finalize_review_at_threshold(db, tmp_path) -
     assert package.review_checkpoint_json["action"] == "human_finalize_due"
     assert package.review_checkpoint_json["llm_review_status"] == "completed"
     assert package.review_checkpoint_json["threshold"] == PRODUCTION_FINALIZE_THRESHOLD
+    assert isinstance(package.review_checkpoint_json["created_at"], int)
 
 
 def test_production_success_uses_exactly_one_physical_root_commit(
@@ -2490,6 +2529,7 @@ def test_human_instruction_freezes_package_and_records_review_history(db, tmp_pa
     assert package.status == "frozen"
     assert apex.status == "paused"
     assert package.failure_summary_json["instruction"] == "Do not save recommendations"
+    assert isinstance(package.failure_summary_json["created_at"], int)
     assert "human_instruction" in history
     assert db.query(SiteAiRecordView).filter(SiteAiRecordView.is_deleted.is_(False)).count() == 0
     assert plan.status == "paused"
@@ -2834,7 +2874,7 @@ def test_platform_record_view_uses_capture_codec_extraction_over_script_payload(
     assert records[0]["body"] == f"Body text for {url}"
     assert row.record_json["title"] == "Title"
     assert row.record_json["body"] == f"Body text for {url}"
-    assert row.record_json["artifact_refs"]["useful_payload"]["artifact_id"] == artifact.id
+    assert row.record_json["artifact_refs"]["source_capture"]["artifact_id"] == artifact.id
     assert "record_view" not in result.result
 
 
@@ -2903,7 +2943,7 @@ def test_platform_overwrites_script_crawl_time_from_capture_finished_at(
         ),
     )
 
-    expected = "2026-07-21T12:34:56.789000+00:00"
+    expected = unix_seconds(capture.finished_at)
     row = db.query(SiteAiRecordView).filter(SiteAiRecordView.source_url == url).one()
     assert records[0]["crawl_time"] == expected
     assert records[0]["source_url"] == url
@@ -3078,7 +3118,7 @@ def test_trusted_capture_provenance_uses_successful_post_response_artifact(
         package_id=package.id,
     )
     assert provenance.source_url == "https://example.com/trusted-post-capture"
-    assert provenance.crawl_time == "2026-07-21T13:14:15+00:00"
+    assert provenance.crawl_time == unix_seconds(captured_at)
     assert provenance.artifact_id == artifact.id
     assert provenance.capture_kind == "post"
     assert provenance.content_type == "text/html"
@@ -3530,7 +3570,7 @@ def _add_html_capture_for_apex(
     )
     db.add(capture)
     db.flush()
-    upsert_replay_urlkey_capture_index(
+    capture_persistence_identity(
         db,
         capture_kind="get",
         capture_id=int(capture.id),
@@ -3632,12 +3672,11 @@ def _create_site_ai_package(
     return package, script, router_path, crawler_path
 
 
-def _durable_site_ai_counts(db) -> tuple[int, int, int, int, int]:
+def _durable_site_ai_counts(db) -> tuple[int, int, int, int]:
     return (
         db.query(Artifact).count(),
         db.query(GetCapture).count(),
         db.query(PostCapture).count(),
-        db.query(ReplayUrlkeyCaptureIndex).count(),
         db.query(SiteAiRecordView).count(),
     )
 

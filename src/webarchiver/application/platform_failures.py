@@ -6,11 +6,12 @@ from collections.abc import Iterator
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from webarchiver.db.session import SavepointSettlementError
-from webarchiver.replay.urlkey_index import (
-    ReplayCaptureIdentityMismatchError,
-    ReplayUrlkeyIndexPersistenceError,
+from webarchiver.capture.global_politeness import RateLimitUnavailable
+from webarchiver.capture.persistence import (
+    CaptureIdentityMismatchError,
+    CapturePersistenceError,
 )
+from webarchiver.db.session import SavepointSettlementError
 from webarchiver.script_runtime.binding import ScriptRecordPersistenceError
 from webarchiver.site_ai.errors import SiteAiPlatformPersistenceError
 from webarchiver.site_ai.governance_locks import SiteAiGovernanceConflict
@@ -25,8 +26,9 @@ _NON_DURABLE_PLATFORM_FAILURE_TYPES = (
     ArtifactReuseIntegrityError,
     RecordViewPersistenceError,
     ScriptRecordPersistenceError,
-    ReplayCaptureIdentityMismatchError,
-    ReplayUrlkeyIndexPersistenceError,
+    CaptureIdentityMismatchError,
+    CapturePersistenceError,
+    RateLimitUnavailable,
     SiteAiPlatformPersistenceError,
     SiteAiGovernanceConflict,
     SavepointSettlementError,

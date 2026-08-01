@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import difflib
+import hashlib
+from pathlib import Path
+
 from webarchiver.script_runtime.helpers import (
     ScriptHelperError,
     can_enable_real_ddl,
@@ -50,7 +54,7 @@ class GeneratedScriptFileService:
         return {"files": files}
 
     def preview_generated_script(self, script_name: str) -> dict[str, object]:
-        path = get_generated_scripts_dir() / f"{script_name}.py"
+        path = _generated_path(script_name)
         if not path.exists():
             raise FileNotFoundError("generated script not found")
         source = path.read_text(encoding="utf-8")
@@ -58,12 +62,13 @@ class GeneratedScriptFileService:
             "script_name": script_name,
             "script_path": str(path),
             "source": source,
-            "review_summary": {"has_source": True},
+            "sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+            "review_summary": {"has_source": True, "read_only": True},
         }
 
     def diff_generated_scripts(self, script_name: str, other_script_name: str) -> dict[str, object]:
-        first = get_generated_scripts_dir() / f"{script_name}.py"
-        second = get_generated_scripts_dir() / f"{other_script_name}.py"
+        first = _generated_path(script_name)
+        second = _generated_path(other_script_name)
         if not first.exists() or not second.exists():
             raise FileNotFoundError("one or both generated scripts not found")
         first_source = first.read_text(encoding="utf-8")
@@ -74,7 +79,24 @@ class GeneratedScriptFileService:
             "same_source": first_source == second_source,
             "first_size": len(first_source),
             "second_size": len(second_source),
+            "unified_diff": "".join(
+                difflib.unified_diff(
+                    first_source.splitlines(keepends=True),
+                    second_source.splitlines(keepends=True),
+                    fromfile=f"a/{first.name}",
+                    tofile=f"b/{second.name}",
+                )
+            ),
         }
+
+
+def _generated_path(script_name: str) -> Path:
+    name = str(script_name).strip()
+    if not name or Path(name).name != name or "\\" in name:
+        raise FileNotFoundError("generated script not found")
+    if not name.endswith(".py"):
+        name += ".py"
+    return get_generated_scripts_dir() / name
 
 
 ScriptGovernanceError = ScriptHelperError

@@ -1,11 +1,22 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.keyset import (
+    CursorError,
+    cursor_datetime,
+    cursor_http_error,
+    cursor_int,
+    decode_cursor,
+    encode_cursor,
+)
 from webarchiver.api.runtime import topic_review_service
 from webarchiver.application import topic_active_learning
+from webarchiver.application.failure_payloads import http_failure_detail
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
@@ -19,8 +30,21 @@ def _required_int(value: object, *, field_name: str) -> int:
 
 
 @router.get("/queue")
-def review_queue(limit: int = 25, db: Session = Depends(db_session)) -> dict[str, object]:
-    return {"items": topic_review_service.review_queue(db, limit=limit)}
+def review_queue(
+    cursor: str | None = None,
+    limit: int = Query(default=25, ge=1, le=100),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        after = _review_cursor(decode_cursor(cursor, "topic-review-queue")) if cursor else None
+    except CursorError as exc:
+        raise cursor_http_error(exc) from exc
+    result = topic_review_service.review_queue(db, limit=limit, after=after)
+    next_key = result.get("next_cursor")
+    return {
+        **result,
+        "next_cursor": encode_cursor("topic-review-queue", next_key) if isinstance(next_key, dict) else None,
+    }
 
 
 @router.get("/label-studio/tasks")
@@ -50,6 +74,35 @@ def record_label(payload: dict[str, object], db: Session = Depends(db_session)) 
         evidence=payload.get("evidence") if isinstance(payload.get("evidence"), dict) else None,
     )
     return {"id": row.id, "url_id": row.url_id, "label": row.label.value}
+
+
+@router.get("/labels/{url_id}/history")
+def page_label_history(
+    url_id: int,
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        before = _history_cursor(decode_cursor(cursor, "topic-label-history")) if cursor else None
+        result = topic_review_service.page_label_history(db, url_id=url_id, before=before, limit=limit)
+    except CursorError as exc:
+        raise cursor_http_error(exc) from exc
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=http_failure_detail(
+                error_kind="not_found",
+                reason="topic_review_url_not_found",
+                next_action="fix_request",
+                extras={"message": str(exc)},
+            ),
+        ) from exc
+    next_key = result.get("next_cursor")
+    return {
+        **result,
+        "next_cursor": encode_cursor("topic-label-history", next_key) if isinstance(next_key, dict) else None,
+    }
 
 
 @router.get("/term-candidates")
@@ -123,3 +176,16 @@ def active_learning_candidates(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _review_cursor(key: dict[str, object]) -> tuple[int, int, int, int]:
+    return (
+        cursor_int(key, "topic_score"),
+        cursor_int(key, "uncertainty"),
+        cursor_int(key, "priority"),
+        cursor_int(key, "url_id", minimum=1),
+    )
+
+
+def _history_cursor(key: dict[str, object]) -> tuple[datetime, int]:
+    return cursor_datetime(key, "created_us"), cursor_int(key, "id", minimum=1)

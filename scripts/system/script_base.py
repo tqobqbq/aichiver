@@ -217,7 +217,7 @@ class ScriptBase(CapturePipeline):
         return CaptureOrchestrator(
             settings=self.capture_settings(),
             browser_transport=execute_browser_get,
-            rate_limit_reserve=self.reserve_rate_limit,
+            rate_limit_windows=self.rate_limit_windows,
         )
 
     def capture_providers(self) -> tuple[object, ...]:
@@ -433,9 +433,6 @@ class ScriptBase(CapturePipeline):
         extracted = result.extracted
         record: dict[str, object] = {
             "source_url": capture_result.final_url or url,
-            "artifact_refs": {
-                "useful_payload": {"artifact_id": artifact_id, "script_id": script_id, "kind": "site_ai_useful_artifact"}
-            },
             "_codec_quality": _codec_quality(result.to_json()),
         }
         for key, value in extracted.items():
@@ -605,10 +602,17 @@ class ScriptBase(CapturePipeline):
         record_type = rows[0].record_type if rows else None
         plan = self._routed_codec_plan()
         if plan is not None and records:
+            from webarchiver.site_ai.contracts import TemplateContract
             from webarchiver.site_ai.template_tree.render import render
             from webarchiver.site_ai.template_tree.safety import sanitize
 
-            html = sanitize("".join(render(plan, rec) for rec in records))
+            contract = TemplateContract.from_template(plan)
+            html = sanitize(
+                "".join(
+                    render(plan, contract.codec_render_record(record))
+                    for record in records
+                )
+            )
             return {
                 "html": html,
                 "record_keys": [str(r.get("record_key") or r.get("source_url") or "") for r in records],

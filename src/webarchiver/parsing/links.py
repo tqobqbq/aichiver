@@ -35,7 +35,7 @@ class _ContainerMetrics:
 
 MAX_SURROUNDING_TEXT_LENGTH = 500
 CONTEXT_TAGS = {"article", "aside", "blockquote", "dd", "div", "dl", "dt", "footer", "li", "main", "nav", "p", "section", "td", "th"}
-NON_VISIBLE_TEXT_TAGS = {"script", "style", "noscript", "template"}
+NON_PAGE_TEXT_TAGS = frozenset({"head", "script", "style", "noscript", "template"})
 TAG_REGIONS = {
     "main": "main",
     "article": "article",
@@ -74,11 +74,17 @@ def _meaningful_ancestor(node: Node) -> Node | None:
     return fallback
 
 
-def _visible_subtree_text(current: Node | None) -> str:
+def _structural_page_text(current: Node | None) -> str:
+    ancestor = current
+    while ancestor is not None:
+        if ancestor.tag in NON_PAGE_TEXT_TAGS:
+            return ""
+        ancestor = ancestor.parent
+
     parts: list[str] = []
 
     def _collect(subtree: Node | None) -> None:
-        if subtree is None or subtree.tag in NON_VISIBLE_TEXT_TAGS:
+        if subtree is None or subtree.tag in NON_PAGE_TEXT_TAGS:
             return
         if subtree.tag == "-text":
             text = _normalized_or_none(subtree.text())
@@ -99,7 +105,7 @@ def _sibling_text(node: Node | None, direction: str) -> str:
     parts: list[str] = []
     current = node
     while current is not None:
-        text = _visible_subtree_text(current)
+        text = _structural_page_text(current)
         if text:
             if direction == "prev":
                 parts.insert(0, text)
@@ -211,7 +217,7 @@ def _body_level_sibling_text(node: Node | None, direction: str) -> str:
     while current is not None:
         if _is_body_level_context_boundary(current):
             break
-        text = _visible_subtree_text(current)
+        text = _structural_page_text(current)
         if text:
             if direction == "prev":
                 parts.insert(0, text)
@@ -267,7 +273,7 @@ def _container_metrics(
     metrics = _ContainerMetrics(
         link_positions={link.mem_id: index for index, link in enumerate(links)},
         link_count=len(links),
-        text_length=len(_visible_subtree_text(container)),
+        text_length=len(_structural_page_text(container)),
     )
     cache[container.mem_id] = metrics
     return metrics
@@ -303,7 +309,7 @@ def extract_links(
         href = node.attributes.get("href")
         if not href:
             continue
-        anchor_text = _normalized_or_none(_visible_subtree_text(node))
+        anchor_text = _normalized_or_none(_structural_page_text(node))
         links.append(
             ExtractedLink(
                 source_url=base_url,

@@ -99,6 +99,72 @@ def test_dispatch_scrubs_unhandled_exception_but_keeps_host_diagnostic(
 
 
 @pytest.mark.parametrize(
+    "target_url",
+    (
+        "https://www.example.test/tags/マリア様がみてる/novels",
+        (
+            "https://www.example.test/tags/"
+            "%E3%83%9E%E3%83%AA%E3%82%A2%E6%A7%98%E3%81%8C%E3%81%BF%E3%81%A6%E3%82%8B/novels"
+        ),
+    ),
+)
+def test_dispatch_preserves_complete_http_url_while_scrubbing_host_path(
+    tool_executor,
+    monkeypatch,
+    target_url,
+) -> None:
+    private_path = "/root/projects/aichiver/private/runtime.json"
+
+    def fail(*_args, **_kwargs):
+        raise ValueError(f"live check {target_url}: failed at {private_path}")
+
+    monkeypatch.setattr(tool_surface, "_query_apex_urls", fail)
+
+    result = tool_executor("query_apex_urls", {})
+
+    assert target_url in result["message"]
+    assert "[absolute-path-redacted]" in result["message"]
+    assert private_path not in result["message"]
+
+
+def test_dispatch_preserves_target_url_beside_redacted_proxy(
+    tool_executor,
+    monkeypatch,
+) -> None:
+    target_url = "https://www.example.test/tags/マリア様がみてる/novels"
+    proxy_url = "http://172.27.176.1:10808"
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError(f"target={target_url}; proxy {proxy_url} failed")
+
+    monkeypatch.setattr(tool_surface, "_query_apex_urls", fail)
+
+    result = tool_executor("query_apex_urls", {})
+
+    assert target_url in result["message"]
+    assert "[proxy-endpoint-redacted]" in result["message"]
+    assert "172.27.176.1" not in result["message"]
+    assert "10808" not in result["message"]
+
+
+def test_dispatch_preserves_url_path_but_redacts_query_secret(
+    tool_executor,
+    monkeypatch,
+) -> None:
+    def fail(*_args, **_kwargs):
+        raise ValueError(
+            "target=https://example.test/作品/1?token=private-value&lang=ja"
+        )
+
+    monkeypatch.setattr(tool_surface, "_query_apex_urls", fail)
+
+    result = tool_executor("query_apex_urls", {})
+
+    assert "https://example.test/作品/1?token=[redacted]&lang=ja" in result["message"]
+    assert "private-value" not in result["message"]
+
+
+@pytest.mark.parametrize(
     ("failure", "category"),
     [
         (ValueError("capture_ids must contain integers"), "validation_error"),
@@ -174,3 +240,234 @@ def test_dispatch_scrubs_nested_error_payload_without_touching_success_content(
     succeeded = tool_executor("query_apex_urls", {})
     assert succeeded["message"] == public_text
     assert succeeded["text"] == public_text
+
+
+@pytest.mark.parametrize(
+    "leaked_value",
+    (
+        "http://proxy-user:proxy-pass@172.27.176.1:10808",
+        "172.27.176.1",
+        "proxy-pass",
+    ),
+)
+def test_dispatch_blocks_exact_proxy_endpoint_fragments(
+    monkeypatch,
+    leaked_value,
+) -> None:
+    from webarchiver.db.models import ProxyEndpoint
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    session.add(
+        ProxyEndpoint(
+            proxy_url="http://proxy-user:proxy-pass@172.27.176.1:10808",
+            label="private-route",
+            enabled=True,
+            health="unknown",
+        )
+    )
+    session.flush()
+    context = tool_surface.SiteAiToolContext(
+        db=session,
+        apex_domain_id=1,
+        apex_hostname="example.test",
+        phase="build",
+        candidate_knowledge_baseline={},
+    )
+    monkeypatch.setattr(
+        tool_surface,
+        "_invoke_site_ai_tool",
+        lambda *_args, **_kwargs: {"status": "ok", "value": leaked_value},
+    )
+    execute = tool_surface.build_site_ai_tool_executor(context)
+    assert execute is not None
+    try:
+        result = execute("query_apex_urls", {})
+    finally:
+        session.close()
+        engine.dispose()
+
+    assert result["status"] == "error"
+    assert result["error"] == "model_visible_leakage_blocked"
+    assert result["leakage_audit"]["category_counts"]["proxy_endpoint"] >= 1
+    assert leaked_value not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        {"status": "ok", "proxy_port": 10808},
+        {"status": "ok", "proxy": {"username": "proxy-user"}},
+    ),
+)
+def test_dispatch_blocks_ambiguous_proxy_fragments_in_proxy_context(
+    monkeypatch,
+    payload,
+) -> None:
+    from webarchiver.db.models import ProxyEndpoint
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    session.add(
+        ProxyEndpoint(
+            proxy_url="http://proxy-user:proxy-pass@172.27.176.1:10808",
+            label="private-route",
+            enabled=True,
+            health="unknown",
+        )
+    )
+    session.flush()
+    context = tool_surface.SiteAiToolContext(
+        db=session,
+        apex_domain_id=1,
+        apex_hostname="example.test",
+        phase="build",
+        candidate_knowledge_baseline={},
+    )
+    monkeypatch.setattr(
+        tool_surface,
+        "_invoke_site_ai_tool",
+        lambda *_args, **_kwargs: payload,
+    )
+    execute = tool_surface.build_site_ai_tool_executor(context)
+    assert execute is not None
+    try:
+        result = execute("query_apex_urls", {})
+    finally:
+        session.close()
+        engine.dispose()
+
+    assert result["error"] == "model_visible_leakage_blocked"
+    assert "10808" not in repr(result)
+    assert "proxy-user" not in repr(result)
+
+
+def test_dispatch_allows_proxy_fragment_collisions_in_normal_content(
+    monkeypatch,
+) -> None:
+    from webarchiver.db.models import ProxyEndpoint
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    session.add(
+        ProxyEndpoint(
+            proxy_url="http://proxy-user@172.27.176.1:10808",
+            label="private-route",
+            enabled=True,
+            health="unknown",
+        )
+    )
+    session.flush()
+    public_payload = {
+        "status": "ok",
+        "record_count": 10808,
+        "author": "proxy-user",
+    }
+    context = tool_surface.SiteAiToolContext(
+        db=session,
+        apex_domain_id=1,
+        apex_hostname="example.test",
+        phase="build",
+        candidate_knowledge_baseline={},
+    )
+    monkeypatch.setattr(
+        tool_surface,
+        "_invoke_site_ai_tool",
+        lambda *_args, **_kwargs: public_payload,
+    )
+    execute = tool_surface.build_site_ai_tool_executor(context)
+    assert execute is not None
+    try:
+        assert execute("query_apex_urls", {}) == public_payload
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_proxy_fragment_scan_continues_after_malformed_endpoint(
+    monkeypatch,
+) -> None:
+    from webarchiver.db.models import ProxyEndpoint
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    session.add_all(
+        [
+            ProxyEndpoint(
+                proxy_url="http://malformed.test:99999",
+                label="malformed",
+                enabled=True,
+                health="unknown",
+            ),
+            ProxyEndpoint(
+                proxy_url="http://172.27.176.1:10808",
+                label="private-route",
+                enabled=True,
+                health="unknown",
+            ),
+        ]
+    )
+    session.flush()
+    context = tool_surface.SiteAiToolContext(
+        db=session,
+        apex_domain_id=1,
+        apex_hostname="example.test",
+        phase="build",
+        candidate_knowledge_baseline={},
+    )
+    monkeypatch.setattr(
+        tool_surface,
+        "_invoke_site_ai_tool",
+        lambda *_args, **_kwargs: {
+            "status": "ok",
+            "value": "172.27.176.1",
+        },
+    )
+    execute = tool_surface.build_site_ai_tool_executor(context)
+    assert execute is not None
+    try:
+        result = execute("query_apex_urls", {})
+    finally:
+        session.close()
+        engine.dispose()
+
+    assert result["error"] == "model_visible_leakage_blocked"
+    assert "172.27.176.1" not in repr(result)
+
+
+def test_proxy_inventory_failure_blocks_the_model_tool_boundary(
+    monkeypatch,
+) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    monkeypatch.setattr(
+        session,
+        "query",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("synthetic proxy inventory failure")
+        ),
+    )
+    context = tool_surface.SiteAiToolContext(
+        db=session,
+        apex_domain_id=1,
+        apex_hostname="example.test",
+        phase="build",
+        candidate_knowledge_baseline={},
+    )
+    execute = tool_surface.build_site_ai_tool_executor(context)
+    assert execute is not None
+    try:
+        result = execute("query_apex_urls", {})
+    finally:
+        session.close()
+        engine.dispose()
+
+    assert result == {
+        "status": "error",
+        "error": "model_visibility_scan_unavailable",
+    }

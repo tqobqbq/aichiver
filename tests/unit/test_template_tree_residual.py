@@ -59,8 +59,46 @@ def test_assert_extract_reports_multibyte_replaced_bytes_from_same_pass():
 
     assert result.status == "ok"
     assert result.extracted["title"] == "中"
-    assert result.residual_breakdown["unexplained_bytes"] == len(" 中 ".encode("utf-8"))
-    assert result.residual_breakdown["unexplained_replaced_bytes"] == len("中".encode("utf-8"))
+    assert result.residual_breakdown["declared_bytes"] == len(" 中 ".encode("utf-8"))
+    assert result.residual_breakdown["declared_replaced_bytes"] == len("中".encode("utf-8"))
+    assert result.residual_breakdown["unexplained_bytes"] == 0
+    assert result.quality["has_unexplained_residual"] is False
+
+
+def test_value_edge_source_spelling_is_declared_without_hiding_literal_whitespace():
+    t = Template(parts=["<main><p>", Hole(field="description"), "</p><b>fixed</b></main>"])
+    result = assert_extract(t, "<main><p>reader text </p> <b>fixed</b></main>")
+
+    assert result.status == "ok"
+    assert result.extracted == {"description": "reader text"}
+    assert result.residual_breakdown["declared_bytes"] == 1
+    assert result.residual_breakdown["unexplained_bytes"] == 1
+    assert result.quality["has_unexplained_residual"] is True
+    assert apply_residual(render(t, result.extracted), result.residual) == (
+        "<main><p>reader text </p> <b>fixed</b></main>"
+    )
+
+
+def test_derived_value_edge_source_spelling_is_declared_but_still_asserted():
+    t = Template(
+        parts=[
+            "<main><p>",
+            Hole(field="body"),
+            "</p><meta content=\"",
+            Hole(field="summary", derive=["identity", {"field": "body"}]),
+            '\"></main>',
+        ]
+    )
+    result = assert_extract(
+        t,
+        '<main><p>reader text</p><meta content="reader text "></main>',
+    )
+
+    assert result.status == "ok"
+    assert result.extracted == {"body": "reader text"}
+    assert result.residual_breakdown["declared_bytes"] == 1
+    assert result.residual_breakdown["unexplained_bytes"] == 0
+    assert result.quality["has_unexplained_residual"] is False
 
 
 def test_residual_reconstructs_entity_bearing_text():

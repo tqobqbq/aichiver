@@ -26,6 +26,16 @@ from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
 
+_NO_ACTIVE_CRAWL = {
+    "worthwhile": False,
+    "reason": "no evidence-backed periodic discovery value",
+}
+_ACTIVE_CRAWL = {
+    "worthwhile": True,
+    "evidence": "stable incremental discovery supports periodic crawling",
+}
+
+
 def _template() -> Template:
     return Template(
         page_type="article",
@@ -141,6 +151,7 @@ def _materialize_for_durability(db, tmp_path):
     db._primary_script.script_path = authored["scripts"][0]
     return materialize_site_package(
         db,
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=42,
         scripts=authored["scripts"],
         codecs=authored["codecs"],
@@ -472,6 +483,7 @@ def test_materialize_rejects_staging_symlink_before_rename_or_registration(
     authored = _author(tmp_path)
     root = tmp_path / "site_packages"
     prepared = prepare_site_package(
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=42,
         target_script_id=None,
         scripts=authored["scripts"],
@@ -508,6 +520,7 @@ def test_materialize_copies_authored_files_and_dissolves_contract_into_template(
 
     result = materialize_site_package(
         db,
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=42,
         scripts=authored["scripts"],
         codecs=authored["codecs"],
@@ -530,6 +543,9 @@ def test_materialize_copies_authored_files_and_dissolves_contract_into_template(
     assert manifest.apex_hostname == "example.com"
     assert manifest.status == "staging"
     assert manifest.entrypoints == {"router": "router.py"}
+    assert manifest.active_crawl is not None
+    assert manifest.active_crawl.model_dump(exclude_none=True) == _NO_ACTIVE_CRAWL
+    assert result["active_crawl"] == _NO_ACTIVE_CRAWL
     assert contract.record_schema.record_type == "article"
     assert contract.meta.extraction_engine == "codec"                       # D1: codec is the extractor
     assert set(contract.record_schema.required_fields) >= {"source_url", "title", "body"}   # schema = holes
@@ -577,6 +593,7 @@ def test_materialize_copies_authored_plans_and_declares_manifest_plans(tmp_path)
 
     materialize_site_package(
         _mock_db(script),
+        active_crawl=_ACTIVE_CRAWL,
         script_id=55,
         scripts=authored["scripts"],
         codecs=authored["codecs"],
@@ -599,6 +616,8 @@ def test_materialize_copies_authored_plans_and_declares_manifest_plans(tmp_path)
     package_dir = tmp_path / "site_packages" / "55"
     manifest = load_package_manifest(package_dir)
     assert (package_dir / "plans.py").exists()
+    assert manifest.active_crawl is not None
+    assert manifest.active_crawl.model_dump(exclude_none=True) == _ACTIVE_CRAWL
     assert {plan.entry: plan.interval_seconds for plan in manifest.plans} == {
         "plans.py:full": None,
         "plans.py:incremental": 86400,
@@ -608,6 +627,54 @@ def test_materialize_copies_authored_plans_and_declares_manifest_plans(tmp_path)
     assert incremental.no_progress_seconds == 60
 
 
+@pytest.mark.parametrize(
+    ("active_crawl", "plans", "message"),
+    [
+        (
+            _ACTIVE_CRAWL,
+            {},
+            "at least one plan with positive interval_seconds",
+        ),
+        (
+            _NO_ACTIVE_CRAWL,
+            {"plans.py:incremental": 3600},
+            "plans to be empty",
+        ),
+    ],
+)
+def test_materialize_rejects_active_crawl_plan_mismatch(
+    tmp_path,
+    active_crawl,
+    plans,
+    message,
+) -> None:
+    authored = _author(tmp_path)
+    draft = Path(authored["scripts"][0]).parent
+    plans_path = draft / "plans.py"
+    if plans:
+        plans_path.write_text(
+            "def incremental(ctx):\n    return None\n",
+            encoding="utf-8",
+        )
+    script = SimpleNamespace(id=155, script_path=authored["scripts"][0])
+
+    with pytest.raises(SitePackageError, match=message):
+        materialize_site_package(
+            _mock_db(script),
+            script_id=155,
+            scripts=authored["scripts"],
+            codecs=authored["codecs"],
+            router_path=authored["router"],
+            apex_hostname="example.com",
+            apex_domain_id=8,
+            active_crawl=active_crawl,
+            root=tmp_path / "site_packages",
+            round_trip_samples_by_codec=_round_trip_samples(),
+            plans_module_path=str(plans_path) if plans else None,
+            plans=plans,
+        )
+
+
 def test_materialize_rejects_plans_without_authored_module(tmp_path) -> None:
     authored = _author(tmp_path)
     script = SimpleNamespace(id=56, script_path=authored["scripts"][0])
@@ -615,6 +682,7 @@ def test_materialize_rejects_plans_without_authored_module(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="plans registrations require an authored plans.py"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_ACTIVE_CRAWL,
             script_id=56,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -636,6 +704,7 @@ def test_materialize_rejects_plan_entry_not_referencing_authored_module(tmp_path
     with pytest.raises(SitePackageError, match="does not reference the authored module"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_ACTIVE_CRAWL,
             script_id=57,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -661,6 +730,7 @@ def test_materialize_rejects_unproved_supersede_in_multi_crawler_package(tmp_pat
     with pytest.raises(SitePackageError, match="no deployed predecessor"):
         materialize_site_package(
             _mock_db(primary),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=101,
             scripts=[str(draft / "1.py"), str(draft / "2.py")],
             codecs=[str(draft / "1.codec.html"), str(draft / "2.codec.html")],
@@ -682,6 +752,7 @@ def test_materialize_rejects_unknown_crawler_supersedes_key(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="unknown authored crawler"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=42,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -700,6 +771,7 @@ def test_materialize_requires_round_trip_samples(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="missing round-trip samples for 0.codec.html"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=141,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -728,6 +800,7 @@ def test_materialize_rejects_unbound_json_decode_path(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="decoded path lacks matching decode base"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=147,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -761,6 +834,7 @@ def test_materialize_rejects_unbound_json_decode_volatile_path(tmp_path) -> None
     with pytest.raises(SitePackageError, match="decoded path lacks matching decode base"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=149,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -805,6 +879,7 @@ def test_materialize_accepts_json_volatile_path_without_volatile_hole(tmp_path) 
 
     result = materialize_site_package(
         _mock_db(script),
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=150,
         scripts=authored["scripts"],
         codecs=authored["codecs"],
@@ -844,6 +919,7 @@ def test_materialize_rejects_embedded_json_without_align_plan(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="lacks structural align plan"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=42,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -875,6 +951,7 @@ def test_materialize_rejects_json_decode_chain_over_supported_depth(tmp_path) ->
     with pytest.raises(SitePackageError, match="decode chain exceeds supported depth"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=148,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -891,6 +968,7 @@ def test_materialize_accepts_codec_round_trip_samples(tmp_path) -> None:
 
     result = materialize_site_package(
         _mock_db(script),
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=142,
         scripts=authored["scripts"],
         codecs=authored["codecs"],
@@ -922,6 +1000,7 @@ def test_materialize_accepts_masked_scope_round_trip_samples(tmp_path) -> None:
 
     result = materialize_site_package(
         _mock_db(script),
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=146,
         scripts=authored["scripts"],
         codecs=authored["codecs"],
@@ -944,6 +1023,7 @@ def test_materialize_rejects_codec_round_trip_sample_drift(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="round-trip sample 0.*failed status"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=143,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -962,6 +1042,7 @@ def test_materialize_rejects_missing_round_trip_samples_when_gate_is_enabled(tmp
     with pytest.raises(SitePackageError, match="missing round-trip samples for 0.codec.html"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=144,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -980,6 +1061,7 @@ def test_materialize_rejects_empty_round_trip_sample_list_when_gate_is_enabled(t
     with pytest.raises(SitePackageError, match="missing round-trip samples for 0.codec.html"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=145,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -998,6 +1080,7 @@ def test_materialize_rejects_missing_authored_script(tmp_path) -> None:
     with pytest.raises(FileNotFoundError):
         materialize_site_package(
             db,
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=43,
             scripts=[str(tmp_path / "missing.py")],
             codecs=authored["codecs"],
@@ -1017,6 +1100,7 @@ def test_materialize_rejects_invalid_derive_function(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="invalid derive"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=44,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1036,6 +1120,7 @@ def test_materialize_rejects_invalid_derive_arity(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="invalid derive"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=44,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1056,6 +1141,7 @@ def test_materialize_rejects_meta_only_derive_without_derived_hole(tmp_path) -> 
     with pytest.raises(SitePackageError, match="derive target is not a derived codec hole"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=46,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1075,6 +1161,7 @@ def test_materialize_rejects_record_assert_unknown_field(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="record_asserts reference unknown fields"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=45,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1129,6 +1216,7 @@ def test_materialize_accepts_json_projection_record_fields_in_governance(tmp_pat
 
     result = materialize_site_package(
         _mock_db(script),
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=48,
         scripts=authored["scripts"],
         codecs=authored["codecs"],
@@ -1190,6 +1278,7 @@ def test_materialize_rejects_unstored_json_projection_field_in_schema(tmp_path) 
     with pytest.raises(SitePackageError, match="path_fields reference unprojected"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=52,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1234,6 +1323,7 @@ def test_materialize_rejects_malformed_json_projection_align(tmp_path, align, me
     with pytest.raises(SitePackageError, match=message):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=53,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1253,6 +1343,7 @@ def test_materialize_rejects_derive_unknown_field_reference(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="not stored codec fields"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=47,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1272,6 +1363,7 @@ def test_materialize_rejects_derive_self_reference(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="not stored codec fields"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=49,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1291,6 +1383,7 @@ def test_materialize_rejects_record_identity_unknown_field(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="record_identity references unknown codec fields"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=50,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1310,6 +1403,7 @@ def test_materialize_rejects_volatile_meta_for_nonvolatile_hole(tmp_path) -> Non
     with pytest.raises(SitePackageError, match="not volatile holes"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=48,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1336,6 +1430,7 @@ def test_materialize_rejects_unanchored_iterator(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="iterator_unanchored"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=46,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1364,6 +1459,7 @@ def test_materialize_rejects_unanchored_optional(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="optional_unanchored"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=46,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1389,6 +1485,7 @@ def test_materialize_rejects_unanchored_scope(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="scope_unanchored"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=46,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1430,6 +1527,7 @@ def test_materialize_rejects_anchorless_codec(tmp_path) -> None:
     with pytest.raises(SitePackageError, match="at least one literal anchor"):
         materialize_site_package(
             _mock_db(script),
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=46,
             scripts=authored["scripts"],
             codecs=authored["codecs"],
@@ -1494,6 +1592,7 @@ def _materialize_into_staging(tmp_path, *, apex_domain_id: int, script_id: int |
     staging_root = staging_packages_root() / "run-xyz"
     result = materialize_site_package(
         db,
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=51,
         target_script_id=apex_domain_id if script_id is None else script_id,
         scripts=authored["scripts"],
@@ -1665,6 +1764,7 @@ def test_promote_is_append_only_keeps_prior_numbered_scripts(tmp_path, monkeypat
         staging1 = staging_packages_root() / "run-1"
         first = materialize_site_package(
             db,
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=script1.id,
             target_script_id=route.id,
             scripts=authored["scripts"],
@@ -1701,6 +1801,7 @@ def test_promote_is_append_only_keeps_prior_numbered_scripts(tmp_path, monkeypat
         staging2 = staging_packages_root() / "run-2"
         second = materialize_site_package(
             db, script_id=52, target_script_id=9,
+            active_crawl=_NO_ACTIVE_CRAWL,
             scripts=[str(draft2 / "1.py")], codecs=[str(draft2 / "1.codec.html")],
             router_path=str(draft2 / "router.py"), apex_hostname="example.com", apex_domain_id=9, root=staging2,
             round_trip_samples_by_codec=_round_trip_samples("1"),
@@ -1794,6 +1895,7 @@ def test_existing_zero_package_materializes_and_promotes_by_appending(tmp_path, 
         db.commit()
         result = materialize_site_package(
             db,
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=52,
             target_script_id=0,
             scripts=[str(draft / "1.py")],

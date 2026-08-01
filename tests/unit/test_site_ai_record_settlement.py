@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from webarchiver.application.script_execution import ScriptExecutionService
 from webarchiver.db.models import SiteAiRecordView
 from webarchiver.db.session import ScriptSessionCommitError
-from webarchiver.replay.urlkey_index import CaptureReplayPersistenceIdentity
+from webarchiver.capture.persistence import CapturePersistenceIdentity
 from webarchiver.script_runtime.binding import (
     PLATFORM_STORE_RECEIPT,
     CaptureSettlementReceipt,
@@ -134,7 +134,7 @@ def test_authored_render_commit_rolls_back_entire_script_transaction(
         lambda *_args, **_kwargs: None,
     )
     receipt = CaptureSettlementReceipt(
-        capture=CaptureReplayPersistenceIdentity("get", 77, "0" * 64),
+        capture=CapturePersistenceIdentity("get", 77, "0" * 64),
         artifacts=(),
     )
     monkeypatch.setattr(

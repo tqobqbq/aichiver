@@ -60,6 +60,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run bootstrap after recreating the schema",
     )
     subparsers.add_parser("generate-secret-key", help="Generate a WEBARCHIVER_SECRET_KEY value")
+    subparsers.add_parser(
+        "generate-multipart-boundary",
+        help="Generate a fixed WEBARCHIVER_MULTIPART_BOUNDARY value",
+    )
     subparsers.add_parser("readiness-snapshot", help="Print readiness snapshot from the configured database")
     subparsers.add_parser(
         "bootstrap",

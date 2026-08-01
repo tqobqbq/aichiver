@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from webarchiver.api.deps import db_session
 from webarchiver.api.failures import raise_http_failure
 from webarchiver.api.runtime import archive_service
+from webarchiver.time import unix_seconds
 from webarchiver.candidate_discovery.fast_feedback_policy import (
     RUNTIME_FAST_FEEDBACK_PROBABILITIES,
 )
@@ -25,8 +26,8 @@ def _serialize_url(item: GetUrl) -> dict[str, object]:
         "uncertainty_score": item.uncertainty,
         "priority_score": item.score,
         "suppression_reason": item.suppression_reason,
-        "last_attempted_at": item.last_attempted_at.isoformat() if item.last_attempted_at else None,
-        "last_success_at": item.last_success_at.isoformat() if item.last_success_at else None,
+        "last_attempted_at": unix_seconds(item.last_attempted_at),
+        "last_success_at": unix_seconds(item.last_success_at),
         "last_error_kind": item.last_error_kind,
         "consecutive_failures": item.consecutive_failures,
     }

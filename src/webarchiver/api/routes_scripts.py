@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import ScriptGovernanceError, archive_service, script_governance_service
+from webarchiver.time import unix_seconds
 from webarchiver.db.models import CrawlerScript
 
 router = APIRouter(prefix="/api/scripts", tags=["scripts"])
@@ -21,7 +22,7 @@ def list_scripts(db: Session = Depends(db_session)) -> dict[str, list]:
                 "id": item.id,
                 "script_path": item.script_path,
                 "status": item.status.value,
-                "reviewed_at": item.reviewed_at.isoformat() if item.reviewed_at else None,
+                "reviewed_at": unix_seconds(item.reviewed_at),
                 "review_note": item.review_note,
                 "is_active": item.is_active,
             }

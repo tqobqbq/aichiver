@@ -5,6 +5,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
+from webarchiver.time import unix_seconds
 from webarchiver.script_runtime.helpers import get_script_trial_summary
 from webarchiver.site_ai.trial_governance import package_for_script
 
@@ -32,7 +33,7 @@ class ReviewDashboardService:
                 "script_path": script.script_path,
                 "status": script.status.value,
                 "is_active": script.is_active,
-                "reviewed_at": script.reviewed_at.isoformat() if script.reviewed_at else None,
+                "reviewed_at": unix_seconds(script.reviewed_at),
                 "review_note": script.review_note,
             },
             "trial_summary": trial_summary,

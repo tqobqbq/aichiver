@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-import json
 
 from sqlalchemy.orm import Session
 
@@ -71,10 +70,9 @@ class CapturePipeline:
 
     script_tables = ["baseline_records"]
     codec_records = False
-    # ``None`` delegates to the operations default in Settings. Any explicit
-    # tuple replaces that policy for this routed script, including ``()`` to
-    # disable fixed-window limiting. A subclass may also override
-    # ``reserve_rate_limit`` for URL-specific or fully custom admission.
+    # ``None`` delegates to the operations default in Settings. Explicit
+    # windows can tighten existing durations or add AND-ed durations; the
+    # platform default remains mandatory.
     rate_limit_windows: tuple[tuple[float, int], ...] | None = None
 
     def _discovered_url_ingestor(self) -> DiscoveredUrlIngestor:
@@ -140,36 +138,6 @@ class CapturePipeline:
         fallback = "text/html" if is_html_capture(capture_result) else "application/octet-stream"
         return response_bytes, capture_result.content_type or fallback, 0
 
-    def record_artifact_payload(
-        self,
-        *,
-        url: str,
-        capture_result: CaptureResult,
-    ) -> tuple[bytes, str] | None:
-        """Return the script-owned derived payload, separate from raw capture bytes."""
-
-        if not self.codec_records or not is_html_capture(capture_result):
-            return None
-        source_text = (
-            capture_result.html
-            or capture_result.text_content
-            or (capture_result.raw_bytes or b"").decode("utf-8", errors="ignore")
-        )
-        useful_text = readable_text_preview(source_text)
-        payload = {
-            "profile": "site-ai-useful-artifact-v1",
-            "source_url": capture_result.final_url or url,
-            "source_content_type": capture_result.content_type,
-            "useful_text": useful_text,
-            "readability_signal": readability_signal(source_text),
-            "extraction_schema": getattr(self, "extraction_schema", None),
-            "save_policy": getattr(self, "generated_spec_save_policy", None),
-        }
-        return (
-            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8"),
-            "application/json; profile=webarchiver.site-ai-useful-artifact-v1",
-        )
-
     def fetch(self, url: str, *, db=None) -> CaptureResult:
         """Fetch a typed GET through the platform provider pipeline.
 
@@ -195,7 +163,7 @@ class CapturePipeline:
 
         return CaptureOrchestrator(
             browser_transport=execute_browser_get,
-            rate_limit_reserve=self.reserve_rate_limit,
+            rate_limit_windows=self.rate_limit_windows,
         ).capture(
             ScriptRequestSpec(method="get", url=url),
             requests_transport=execute_http_request,
@@ -209,12 +177,14 @@ class CapturePipeline:
         cost: int = 1,
         url: str | None = None,
     ):
-        """Reserve under this routed script's freely replaceable policy.
+        """Reserve under this routed script's optional stricter policy.
 
         ``url`` is supplied so subclasses can make route-local decisions. The
-        default implementation needs only the durable apex id and atomic cost.
+        default implementation uses the canonical hostname when a URL is
+        available and keeps numeric-id compatibility for direct test hooks.
         """
 
+        from webarchiver.capture.global_politeness import canonical_apex_hostname
         from webarchiver.capture.politeness import apex_throttle
 
         try:
@@ -226,7 +196,8 @@ class CapturePipeline:
         reserve = getattr(limiter, "reserve", None)
         if not callable(reserve):
             raise RuntimeError("script runtime rate limiter does not support reserve()")
-        return reserve(apex_id, self.rate_limit_windows, cost=cost)
+        apex_identity = canonical_apex_hostname(url) if url is not None else apex_id
+        return reserve(apex_identity, self.rate_limit_windows, cost=cost)
 
     def store_capture(
         self,
@@ -321,22 +292,11 @@ class CapturePipeline:
             capture_result=capture_result,
         )
         artifact = ctx.store_artifact(response_bytes, artifact_content_type)
-        record_artifact_id = artifact.id
-        derived_payload = self.record_artifact_payload(
-            url=url,
-            capture_result=capture_result,
-        )
-        if derived_payload is not None:
-            derived_bytes, derived_content_type = derived_payload
-            record_artifact_id = ctx.store_artifact(
-                derived_bytes,
-                derived_content_type,
-            ).id
         record_view = self.site_ai_record_view(
             script_id=ctx.script_id,
             url=url,
             capture_result=capture_result,
-            artifact_id=record_artifact_id,
+            artifact_id=artifact.id,
         )
         captured_at = datetime.now(UTC)
         final_url = capture_result.final_url or capture_result.request_url or url
@@ -380,14 +340,6 @@ class CapturePipeline:
         if capture_kind == "post":
             result["request_body_id"] = request_body_id
             result["response_artifact_id"] = artifact.id
-        from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
-
-        if isinstance(ctx.db, Session):
-            upsert_replay_urlkey_capture_index(
-                ctx.db,
-                capture_kind=capture_kind,
-                capture_id=int(capture.id),
-            )
         self._record_url_capture_state(
             ctx.db,
             url_id=url_row.id,
@@ -870,13 +822,6 @@ class CapturePipeline:
         record: dict[str, object] = {
             "source_url": source_url,
             "readability_signal": readability_signal(source_text),
-            "artifact_refs": {
-                "useful_payload": {
-                    "artifact_id": artifact_id,
-                    "script_id": script_id,
-                    "kind": "site_ai_useful_artifact",
-                }
-            },
         }
         if title:
             record["title"] = title

@@ -2,17 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import (
-    BigInteger,
-    DateTime,
-    Enum,
-    ForeignKey,
-    Index,
-    Integer,
-    String,
-    Text,
-    UniqueConstraint,
-)
+from sqlalchemy import BigInteger, DateTime, Enum, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from webarchiver.db.enums import CaptureStatus, TriggerType
@@ -118,27 +108,3 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class ReplayUrlkeyCaptureIndex(TimestampMixin, Base):
-    __tablename__ = "replay_urlkey_capture_index"
-    __table_args__ = (
-        UniqueConstraint("capture_kind", "capture_id", name="uq_replay_urlkey_capture_index_capture"),
-        Index("ix_replay_urlkey_capture_index_lookup", "urlkey_hash_prefix", "urlkey", "timestamp", "capture_kind", "capture_id"),
-        Index("ix_replay_urlkey_capture_index_capture_datetime", "capture_datetime"),
-    )
-
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    urlkey_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
-    urlkey: Mapped[str] = mapped_column(Text, nullable=False)
-    timestamp: Mapped[str] = mapped_column(String(14), nullable=False)
-    capture_datetime: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    capture_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    # get/post capture ids live in different tables; the polymorphic pair
-    # (capture_kind, capture_id) cannot carry a single FK, and neither can a
-    # url id that may point at either get_urls or post_urls.
-    url_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    mime: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    digest: Mapped[str | None] = mapped_column(String(64), nullable=True)

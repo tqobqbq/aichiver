@@ -733,7 +733,7 @@ def test_passive_capture_rate_limit_denial_happens_before_transport() -> None:
     try:
         apex_id = _apex_id(db)
         limiter = ApexThrottle(windows=((60.0, 10),))
-        assert limiter.reserve(apex_id, cost=10).allowed is True
+        assert limiter.reserve("example.com", cost=10).allowed is True
         calls: list[str] = []
         orch = CaptureOrchestrator(
             settings=Settings(escalation_enabled=False),
@@ -751,7 +751,7 @@ def test_passive_capture_rate_limit_denial_happens_before_transport() -> None:
             )
 
         assert calls == []
-        assert exc_info.value.decision.apex_id == apex_id
+        assert exc_info.value.decision.apex_id == "example.com"
         assert exc_info.value.decision.allowed is False
         assert exc_info.value.sent_count == 0
     finally:
@@ -759,17 +759,17 @@ def test_passive_capture_rate_limit_denial_happens_before_transport() -> None:
         engine.dispose()
 
 
-def test_routed_rate_limit_override_receives_url_and_may_return_true() -> None:
+def test_injected_rate_limit_seam_receives_canonical_apex_and_may_return_true() -> None:
     db, engine = _db()
-    observed: list[tuple[int, str, int]] = []
+    observed: list[tuple[str, str, int]] = []
     calls: list[str] = []
 
-    def reserve(apex_id: int, *, url: str, cost: int):
-        observed.append((apex_id, url, cost))
+    def reserve(apex_hostname: str, *, url: str, cost: int):
+        observed.append((apex_hostname, url, cost))
         return True
 
     try:
-        apex_id = _apex_id(db)
+        _apex_id(db)
         orch = CaptureOrchestrator(
             settings=Settings(escalation_enabled=False),
             rate_limit_reserve=reserve,
@@ -783,7 +783,7 @@ def test_routed_rate_limit_override_receives_url_and_may_return_true() -> None:
 
         assert result.status_code == 200
         assert observed == [
-            (apex_id, "https://example.com/unlimited-route", 10),
+            ("example.com", "https://example.com/unlimited-route", 10),
         ]
         assert calls == ["https://example.com/unlimited-route"]
     finally:

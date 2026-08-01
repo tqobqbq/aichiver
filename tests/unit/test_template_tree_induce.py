@@ -1186,3 +1186,75 @@ def test_iterator_void_closing_variants_use_a_common_anchor():
 
     assert len(templates) == 1 and templates[0].sample_count == len(pages)
     assert all(assert_extract(templates[0], html).status == "ok" for html in pages)
+
+
+def test_alternate_link_targets_generalize_beyond_induction_entities():
+    def page(entity_id):
+        target = f"https://example.test/items/{entity_id}"
+        encoded = f"https%3A%2F%2Fexample.test%2Fitems%2F{entity_id}"
+        return (
+            '<!DOCTYPE html><html><head>'
+            f'<link rel="alternate" hrefLang="ja" href="{target}"/>'
+            '<link rel="alternate" type="application/json+oembed" '
+            f'href="https://embed.test/oembed?url={encoded}"/>'
+            f'</head><body><h1>Item {entity_id}</h1></body></html>'
+        )
+
+    template = induce(
+        [
+            {"html": page(101), "url": "https://example.test/items/101"},
+            {"html": page(202), "url": "https://example.test/items/202"},
+        ]
+    )[0]
+    codec = to_codec_html(template)
+
+    assert "items/101" not in codec
+    assert "items/202" not in codec
+    assert assert_extract(template, page(303)).status == "ok"
+
+
+def test_robots_policy_is_optional_in_dom_and_ignored_in_embedded_state():
+    def page(entity_id, *, robots):
+        robots_meta = (
+            '<meta name="robots" content="max-image-preview:large"/>'
+            if robots
+            else ""
+        )
+        embedded_robots = ',"meta":{"robots":"max-image-preview:large"}' if robots else ""
+        return (
+            f'<html><head>{robots_meta}'
+            '<script id="__NEXT_DATA__" type="application/json">'
+            f'{{"props":{{"title":"Item {entity_id}"{embedded_robots}}}}}'
+            '</script></head>'
+            f'<body><h1>Item {entity_id}</h1></body></html>'
+        )
+
+    template = induce([page(1, robots=True), page(2, robots=True)])[0]
+    codec = to_codec_html(template)
+
+    assert "{{#if robots_meta_opt}}" in codec
+    assert assert_extract(template, page(3, robots=False)).status == "ok"
+
+
+def test_fingerprinted_deployment_assets_and_build_ids_do_not_freeze_codec():
+    def page(entity_id, fingerprint):
+        return (
+            '<html><head>'
+            '<link rel="stylesheet" '
+            f'href="https://cdn.example.test/_next/static/css/main-{fingerprint}.css"/>'
+            f'<script src="https://cdn.example.test/_next/static/{fingerprint}/app.js"></script>'
+            '<script id="__NEXT_DATA__" type="application/json">'
+            f'{{"buildId":"{fingerprint}","props":{{"title":"Item {entity_id}"}}}}'
+            '</script></head>'
+            f'<body><h1>Item {entity_id}</h1></body></html>'
+        )
+
+    original = "0123456789abcdef"
+    replacement = "fedcba9876543210"
+    template = induce([page(1, original), page(2, original)])[0]
+    codec = to_codec_html(template)
+
+    assert original not in codec
+    assert "@volatile:link_href_asset" in codec
+    assert "@volatile:script_src_asset" in codec
+    assert assert_extract(template, page(3, replacement)).status == "ok"

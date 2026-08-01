@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from urllib.parse import urlsplit
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from webarchiver.paths import (
     DEFAULT_GENERATED_SCRIPTS_DIR,
     DEFAULT_LOCAL_ARTIFACT_ROOT,
     DEFAULT_SCRIPTS_ROOT,
+)
+from webarchiver.request_identity import (
+    DEFAULT_MULTIPART_BOUNDARY,
+    validate_multipart_boundary,
 )
 
 
@@ -29,6 +34,8 @@ class Settings(BaseSettings):
     local_readiness_mode: bool = False
     host: str = "0.0.0.0"
     port: int = 8000
+    app_origin: str = "http://localhost:8000"
+    replay_origin: str = "http://replay.localhost:8000"
 
     database_url: str = "postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver"
     trial_database_url: str | None = None
@@ -42,6 +49,9 @@ class Settings(BaseSettings):
     generated_scripts_dir: str = str(DEFAULT_GENERATED_SCRIPTS_DIR)
     local_artifact_root: str = str(DEFAULT_LOCAL_ARTIFACT_ROOT)
     local_artifact_packfile_max_bytes: int = Field(default=10 * 1024 * 1024 * 1024, gt=0)
+    # Stable zero-config fallback for tests/local use. A deployment generates
+    # and pins its own value before the first multipart POST capture.
+    multipart_boundary: str = DEFAULT_MULTIPART_BOUNDARY
     topic_profile_path: str = "config/topic-profile.json"
 
     default_workspace_name: str = "default"
@@ -49,16 +59,15 @@ class Settings(BaseSettings):
     frontier_model_path: str = "data/frontier-visible-dom-v1.waft"
     frontier_model_save_every_updates: int = Field(default=200, gt=0)
     crawl_workers: int = Field(default=4, gt=0)
-    # Process-local fixed-window cost admission, encoded as JSON in environment
-    # configuration as [[duration_seconds, capacity], ...]. A document costs 10
-    # units and a known non-document costs 1. Fixed windows allow bursts and
-    # make no cross-process persistence guarantee.
+    # PostgreSQL-coordinated fixed-window cost admission, encoded as JSON in
+    # environment configuration as [[duration_seconds, capacity], ...]. A
+    # document costs 10 units and a known non-document costs 1.
     crawl_apex_rate_limit_windows: tuple[tuple[float, int], ...] = (
         (30.0, 30),
         (3600.0, 500),
         (86400.0, 1500),
     )
-    crawl_apex_rate_limit_lru_entries: int = Field(default=100_000, gt=0)
+    crawl_apex_rate_limit_lock_timeout_seconds: float = Field(default=5.0, gt=0)
     sweep_min_round_interval_seconds: float = Field(default=60.0, ge=0)
     # Active crawl plans: per-invocation slice budgets and failure handling.
     plan_max_fetches: int = Field(default=200, gt=0)
@@ -119,10 +128,46 @@ class Settings(BaseSettings):
     capsolver_api_key: str | None = None
 
     @model_validator(mode="after")
+    def _validate_replay_origins(self) -> "Settings":
+        origins = []
+        for field_name in ("app_origin", "replay_origin"):
+            raw = str(getattr(self, field_name)).strip().rstrip("/")
+            parsed = urlsplit(raw)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(f"{field_name} must be an absolute HTTP(S) origin without a path")
+            setattr(self, field_name, raw)
+            origins.append(
+                (
+                    parsed.scheme.casefold(),
+                    parsed.hostname.casefold(),
+                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                )
+            )
+        if origins[0] == origins[1]:
+            raise ValueError("app_origin and replay_origin must be different origins")
+        return self
+
+    @model_validator(mode="after")
     def _validate_trial_db_role_isolation(self) -> "Settings":
         if self.enable_trial_db_role_isolation and not (self.trial_database_url or "").strip():
             raise ValueError("trial_database_url is required when enable_trial_db_role_isolation is true")
         return self
+
+    @field_validator("multipart_boundary")
+    @classmethod
+    def _validate_multipart_boundary(cls, value: str) -> str:
+        normalized = validate_multipart_boundary(value, fixed=True)
+        if len(normalized) < 32:
+            raise ValueError("multipart_boundary must contain at least 32 characters")
+        return normalized
 
     @model_validator(mode="after")
     def _validate_plan_process_limits(self) -> "Settings":

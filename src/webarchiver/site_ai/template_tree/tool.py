@@ -33,6 +33,7 @@ from webarchiver.site_ai.template_tree.safety import value_profile
 
 
 _NON_DOM_RAW_TEXT_ELEMENTS = frozenset({"pre", "script", "style", "textarea", "title"})
+_UNFOCUSED_RELATION_FIELD_LIMIT = 128
 
 
 def induce_page_codec(samples: list[dict]) -> dict:
@@ -388,7 +389,12 @@ def _non_dom_excluded_reason(origin: dict[str, str]) -> str:
     }[origin["kind"]]
 
 
-def scan_codec_relations(codec_html: str, samples: list) -> dict:
+def scan_codec_relations(
+    codec_html: str,
+    samples: list,
+    *,
+    fields: list[str] | None = None,
+) -> dict:
     """Relations still present in a codec, verified on every extractable sample.
 
     Production induction has already converted proven exact equal stored leaves to
@@ -396,32 +402,72 @@ def scan_codec_relations(codec_html: str, samples: list) -> dict:
     codec; they and selected closed-vocabulary transforms are review signals.
 
     Read-only: a relation is reported only when it holds on ALL samples and the
-    fields actually vary (a single sample proves nothing and is never reported)."""
+    fields actually vary (a single sample proves nothing and is never reported).
+
+    When ``fields`` is supplied, relation discovery is restricted before the
+    combinatorial work begins while preserving the public "touches any named
+    field" meaning.  This matters for embedded-state records whose flattened
+    extraction can contain hundreds or thousands of scalar paths even though
+    the codec itself has only a small number of holes.
+    """
     sample_values, sample_reports = _sample_field_values(codec_html, samples)
     aligned = aligned_scalar_fields(sample_values)
     names = sorted(aligned)
+    requested = {
+        str(field).strip()
+        for field in (fields or [])
+        if str(field).strip()
+    }
+    focused = fields is not None
+    selected_names = [name for name in names if name in requested]
+    if not focused and len(names) > _UNFOCUSED_RELATION_FIELD_LIMIT:
+        return {
+            "status": "focused_fields_required",
+            **_evidence_summary(sample_values, sample_reports),
+            "field_count": len(names),
+            "unfocused_field_limit": _UNFOCUSED_RELATION_FIELD_LIMIT,
+            "instruction": (
+                "Pass fields containing every named candidate in the possible "
+                "equality or derive; do not use relation scanning as full-codec cleanup."
+            ),
+            "equal_pairs": [],
+            "derive_candidates": [],
+        }
+    if focused:
+        exact_pairs = sorted(
+            {
+                tuple(sorted((selected, candidate)))
+                for selected in selected_names
+                for candidate in names
+                if selected != candidate
+                and aligned[selected] == aligned[candidate]
+            }
+        )
+    else:
+        exact_pairs = list(exact_equal_pairs(sample_values))
     equal_pairs = [
         {"assert": "equal", "fields": [left, right], "verified_on": len(sample_values)}
-        for left, right in exact_equal_pairs(sample_values)
+        for left, right in exact_pairs
     ]
     derive_candidates = []
     unary = sorted(name for name, (lo, hi) in vocabulary().items() if (lo, hi) == (1, 1) and name != "identity")
     for target in names:
-        for source in names:
+        sources = names if not focused or target in requested else selected_names
+        for source in sources:
             if source == target or aligned[source] == aligned[target]:
                 continue
             for fn in unary:
                 spec = [fn, {"field": source}]
                 if _relation_holds(spec, {source: aligned[source]}, aligned[target]):
                     derive_candidates.append({"field": target, "fn": spec, "fields": [source], "verified_on": len(sample_values)})
-        if any("/" in value for value in aligned[target]):
-            for base in names:
-                for path in names:
-                    if len({base, path, target}) != 3:
-                        continue
-                    spec = ["url_join", {"field": base}, {"field": path}]
-                    if _relation_holds(spec, {base: aligned[base], path: aligned[path]}, aligned[target]):
-                        derive_candidates.append({"field": target, "fn": spec, "fields": [base, path], "verified_on": len(sample_values)})
+    derive_candidates.extend(
+        _url_join_relation_candidates(
+            aligned,
+            names,
+            requested=requested if focused else None,
+            verified_on=len(sample_values),
+        )
+    )
     return {
         "status": "ok",
         **_evidence_summary(sample_values, sample_reports),
@@ -429,6 +475,62 @@ def scan_codec_relations(codec_html: str, samples: list) -> dict:
         "equal_pairs": equal_pairs,
         "derive_candidates": derive_candidates,
     }
+
+
+def _url_join_relation_candidates(
+    aligned: dict[str, tuple[str, ...]],
+    names: list[str],
+    *,
+    requested: set[str] | None,
+    verified_on: int,
+) -> list[dict[str, object]]:
+    """Find url_join relations from first-sample split indexes, then verify all.
+
+    The old triple loop tried every target/base/path combination.  A valid
+    ``url_join`` must split the first target value at one of its slash
+    positions, so indexing canonical first-sample base/path values produces the
+    identical candidate set without cubic work.
+    """
+
+    bases: dict[str, list[str]] = {}
+    paths: dict[str, list[str]] = {}
+    for name in names:
+        first = aligned[name][0]
+        bases.setdefault(first.rstrip("/"), []).append(name)
+        paths.setdefault(first.lstrip("/"), []).append(name)
+
+    out: list[dict[str, object]] = []
+    for target in names:
+        if not any("/" in value for value in aligned[target]):
+            continue
+        first_target = aligned[target][0]
+        candidate_pairs: set[tuple[str, str]] = set()
+        for index, character in enumerate(first_target):
+            if character != "/":
+                continue
+            for base in bases.get(first_target[:index], []):
+                for path in paths.get(first_target[index + 1 :], []):
+                    if len({base, path, target}) != 3:
+                        continue
+                    if requested is not None and not ({base, path, target} & requested):
+                        continue
+                    candidate_pairs.add((base, path))
+        for base, path in sorted(candidate_pairs):
+            spec = ["url_join", {"field": base}, {"field": path}]
+            if _relation_holds(
+                spec,
+                {base: aligned[base], path: aligned[path]},
+                aligned[target],
+            ):
+                out.append(
+                    {
+                        "field": target,
+                        "fn": spec,
+                        "fields": [base, path],
+                        "verified_on": verified_on,
+                    }
+                )
+    return out
 
 
 def _relation_holds(spec: list, sources: dict[str, tuple[str, ...]], expected: tuple[str, ...]) -> bool:

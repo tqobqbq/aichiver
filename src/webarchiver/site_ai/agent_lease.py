@@ -11,13 +11,18 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from webarchiver.site_ai.contracts import LiveCheck
+from webarchiver.site_ai.contracts import (
+    ActiveCrawlAssessment,
+    LiveCheck,
+    NextUrlPagination,
+)
 
 
 class LeaseState(str, Enum):
     REQUESTED = "requested"
     ACTIVE = "active"
     FINISHED = "finished"
+    REFUSED = "refused"
     APPROVED = "approved"
     DISCARDED = "discarded"
     REVOKED = "revoked"
@@ -26,15 +31,26 @@ class LeaseState(str, Enum):
 _ALLOWED_TRANSITIONS: dict[LeaseState, frozenset[LeaseState]] = {
     LeaseState.REQUESTED: frozenset({LeaseState.ACTIVE, LeaseState.DISCARDED}),
     LeaseState.ACTIVE: frozenset(
-        {LeaseState.FINISHED, LeaseState.REVOKED, LeaseState.DISCARDED}
+        {
+            LeaseState.FINISHED,
+            LeaseState.REFUSED,
+            LeaseState.REVOKED,
+            LeaseState.DISCARDED,
+        }
     ),
     LeaseState.FINISHED: frozenset({LeaseState.APPROVED, LeaseState.DISCARDED}),
+    LeaseState.REFUSED: frozenset(),
     LeaseState.APPROVED: frozenset(),
     LeaseState.DISCARDED: frozenset(),
     LeaseState.REVOKED: frozenset(),
 }
 TERMINAL_STATES = frozenset(
-    {LeaseState.APPROVED, LeaseState.DISCARDED, LeaseState.REVOKED}
+    {
+        LeaseState.APPROVED,
+        LeaseState.REFUSED,
+        LeaseState.DISCARDED,
+        LeaseState.REVOKED,
+    }
 )
 
 
@@ -123,6 +139,7 @@ class FinishArtifacts(BaseModel):
     router: str
     supersedes: dict[str, int] = Field(default_factory=dict)
     plans: dict[str, int | None | dict[str, object]] = Field(default_factory=dict)
+    active_crawl: ActiveCrawlAssessment
     live_checks: list[LiveCheck] = Field(min_length=1)
     knowledge: KnowledgeDeclaration
 
@@ -194,6 +211,33 @@ class FinishArtifacts(BaseModel):
         return normalized
 
     @model_validator(mode="after")
+    def _validate_active_crawl(self) -> "FinishArtifacts":
+        periodic_entries = [
+            entry
+            for entry, declaration in self.plans.items()
+            if (
+                isinstance(declaration, int)
+                and not isinstance(declaration, bool)
+            )
+            or (
+                isinstance(declaration, Mapping)
+                and declaration.get("interval_seconds") is not None
+            )
+        ]
+        if self.active_crawl.worthwhile:
+            if not periodic_entries:
+                raise ValueError(
+                    "active_crawl worthwhile=true requires at least one plan "
+                    "with positive interval_seconds"
+                )
+            return self
+        if self.plans:
+            raise ValueError(
+                "active_crawl worthwhile=false requires plans to be empty"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_live_checks(self) -> "FinishArtifacts":
         scripts = set(self.scripts)
         checked = {check.crawler for check in self.live_checks}
@@ -203,18 +247,76 @@ class FinishArtifacts(BaseModel):
         uncovered = sorted(scripts - checked)
         if uncovered:
             raise ValueError(f"live_checks do not cover crawler(s): {uncovered}")
+
+        listing_checks = [
+            check for check in self.live_checks if check.page_role == "listing"
+        ]
+        detail_checks = [
+            check for check in self.live_checks if check.page_role == "detail"
+        ]
+        detail_targets = {
+            (check.crawler, check.page_type) for check in detail_checks
+        }
+        discovered_targets: set[tuple[str, str]] = set()
+        for listing in listing_checks:
+            for link in listing.discovery_links or ():
+                target = (link.target_crawler, link.target_page_type)
+                if target not in detail_targets:
+                    raise ValueError(
+                        "listing discovery_links target must match a declared "
+                        "detail live check by crawler and page_type: "
+                        f"{link.target_crawler!r}, {link.target_page_type!r}"
+                    )
+                discovered_targets.add(target)
+            pagination = listing.pagination
+            if (
+                isinstance(pagination, NextUrlPagination)
+                and pagination.target_crawler not in scripts
+            ):
+                raise ValueError(
+                    "listing next_url pagination references unknown crawler: "
+                    f"{pagination.target_crawler!r}"
+                )
+
+        if listing_checks:
+            undiscovered = sorted(
+                {
+                    (check.crawler, check.page_type)
+                    for check in detail_checks
+                    if (check.crawler, check.page_type) not in discovered_targets
+                }
+            )
+            if undiscovered:
+                raise ValueError(
+                    "detail live checks are not reachable from listing "
+                    f"discovery_links: {undiscovered}"
+                )
         return self
 
 
 class ControlEnvelope(BaseModel):
-    """Validated finish result; ``phase`` is host-only telemetry."""
+    """Validated terminal result; ``phase`` is host-only telemetry."""
 
     model_config = ConfigDict(extra="forbid")
 
     phase: Literal["build"] = "build"
-    action: Literal["finish"]
+    action: Literal["finish", "refuse"]
     reason: str
-    artifacts: FinishArtifacts
+    artifacts: FinishArtifacts | None = None
+
+    @model_validator(mode="after")
+    def _validate_terminal_action(self) -> "ControlEnvelope":
+        if self.action == "finish":
+            if self.artifacts is None:
+                raise ValueError("finish control envelope requires artifacts")
+            return self
+        reason = str(self.reason or "").strip()
+        if not reason:
+            raise ValueError("refuse control envelope requires a non-empty reason")
+        if self.artifacts is not None:
+            raise ValueError("refuse control envelope must not contain artifacts")
+        self.reason = reason
+        return self
 
 
 def control_envelope_schema() -> dict[str, object]:
@@ -223,13 +325,14 @@ def control_envelope_schema() -> dict[str, object]:
     return {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["finish"]},
+            "action": {"type": "string", "enum": ["finish", "refuse"]},
             "reason": {"type": "string", "description": "Concise outcome."},
             "payload_json": {
                 "type": "string",
                 "description": (
-                    "JSON-encoded artifacts object containing only scripts, codecs, "
-                    "router, supersedes, plans, live_checks, and knowledge."
+                    "For finish, a JSON-encoded artifacts object containing only "
+                    "scripts, codecs, router, supersedes, plans, active_crawl, "
+                    "live_checks, and knowledge. For refuse, exactly {}."
                 ),
             },
         },
@@ -257,6 +360,12 @@ def parse_control_envelope_json(raw: str) -> ControlEnvelope:
         raise ValueError(
             f"control envelope payload_json overrides wire field(s): {conflicts}"
         )
+    if decoded.get("action") == "refuse":
+        if payload:
+            raise ValueError(
+                "refuse control envelope payload_json must encode exactly an empty object"
+            )
+        return ControlEnvelope.model_validate(decoded)
     return ControlEnvelope.model_validate({**decoded, "artifacts": payload})
 
 

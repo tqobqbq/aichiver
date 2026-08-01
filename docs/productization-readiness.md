@@ -1,86 +1,63 @@
-# Productization Readiness
+# 本地产品化检查
 
-This document is the current release-readiness contract for WebArchiver. It is
-not a roadmap and it is not a success claim. It defines the gates that must be
-green before the project can be called productized.
+本文定义当前可执行的发布检查，不声称项目已经产品化。规范入口是 `make productize`；
+单独运行 `productization-gate` 只检查运行环境和数据库，不会运行测试或真实 Site-AI 生成。
 
-Do not mark the project productized until every gate is green.
+## 复合检查
 
-## Status Summary
-
-| Target State | Landed Now | Missing / Still To Verify |
-|---|---|---|
-| `productization-gate` is the release truth and exits 0 only when ready | Gate checks readiness, schema drift, AI provider smoke, config sanitization, and local operator surfaces | Current local blocker remains environment configuration such as a non-placeholder production secret key |
-| Schema drift is caught before runtime readiness claims | `schema-drift-check`, final-schema reset path, readiness schema summary, and Make targets are present | Operators still need to run the local reset/migrate path on old pre-squash databases |
-| Productization evidence is local and reproducible without GitHub Actions | Local Make/CLI targets cover test, config, readiness, gate, schema checks; live-network and local E2E smokes now live under opt-in integration tests | Current local blocker remains environment configuration such as a non-placeholder production secret key |
-
-## Required Gates
-
-Run these commands from the repository root:
-
-```bash
-python3 -m pytest -q
-python3 -m webarchiver.main print-config
-python3 -m webarchiver.main productization-gate
-```
-
-Equivalent Make targets:
+在按 `docs/setup-local.md` 配好 `.env.local`、PostgreSQL 和迁移后运行：
 
 ```bash
 make productize
-make test
-make gate
 ```
 
-`productization-gate` must return `status: "ready"` and exit with code 0.
+该 target 当前依次覆盖：
 
-## What The Gate Covers
+- `make test`：Python 测试；
+- `make local-readiness`：本地 readiness 诊断；
+- `make local-gate`：schema、运行时 readiness 和 CLI provider gate。
 
-- Python package import and unit contracts through `python3 -m pytest -q`
-- local Python configuration resolution through `python3 -m webarchiver.main print-config`
-- PostgreSQL connectivity through the readiness snapshot
-- database migration readiness through the operator startup path
-- configured non-placeholder `WEBARCHIVER_SECRET_KEY`
-- AI provider config resolution from Codex-compatible configuration
-- AI provider live smoke through the page-summary path
-- outer sandbox provider config is fail-closed; only `WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER=none` is supported today
-- sanitized output that does not expose API keys, tokens, passwords, or secrets
+任一步非零退出都不能宣称通过。若发布包含 Operator Dashboard，还必须另外运行
+`make frontend-build` 和 `make frontend-test`；它们当前没有接入 `make productize`。
+需要真实外网、浏览器或目标站点的验证也仍是显式 opt-in integration smoke，不在默认测试中。
 
-## Current Known Blockers
+## `productization-gate` 的准确范围
 
-These are environmental blockers, not green status:
+`python3 -m webarchiver.main productization-gate` 只有以下四个布尔门全部为真时才输出
+`status: "ready"` 并以 0 退出：
 
-- Local PostgreSQL and Python are required; Docker is not part of the supported runtime path.
-- PostgreSQL must be running and reachable at `WEBARCHIVER_DATABASE_URL`.
-- `alembic upgrade head` must complete against that database.
-- `WEBARCHIVER_SECRET_KEY` must be generated and must not be a documented placeholder.
-- The Codex config mounted at `CODEX_HOME` must resolve a Responses API provider.
-- `WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER` must be unset or `none`; `container` and `bubblewrap` remain future runtime boundaries.
-- AI provider live smoke must succeed; quota, token, provider, or network failures keep the project `not_ready`.
+- 所选 CLI provider 二进制在 `PATH`；默认 `codex`，显式选择 `claude` 时检查 `claude`；
+- 该二进制的 `--version` 探测成功且有输出；
+- 当前 schema checker 对 Alembic revision 和受管表结构返回 `ready`；
+- readiness summary 为 `ready`，其中包括数据库连接、非占位
+  `WEBARCHIVER_SECRET_KEY`、受支持的 outer sandbox 配置和治理状态。
 
-## Operator Sequence
+gate 输出会经过公共 payload 清理，但仍不得把凭据写入配置、命令行或日志。
+`WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER` 当前只支持未设置或 `none`；其他值 fail closed。
 
-For local productization validation:
+该 gate **不会**：
 
-```bash
-make secret
-cp .env.example .env.local   # never .env — pydantic auto-loads .env into pytest and breaks readiness-contract tests (see docs/setup-local.md §3)
-make local-migrate
-make local-bootstrap
-make local-gate
-```
+- 发起真实 LLM 请求或验证 token、quota、模型权限、provider 网络；
+- 验证一次 Site-AI 生成能成功；
+- 运行 Python、前端或 opt-in integration 测试；
+- 启动 HTTP 服务。
 
-The local sequence expects PostgreSQL to already be running at `WEBARCHIVER_DATABASE_URL`; `make local-*` targets source `.env.local` themselves. `make local-gate` runs the gate CLI and prints JSON — it does not start `webarchiver serve` (start that separately via `make local-serve` if you need `/health` on `${WEBARCHIVER_HTTP_PORT:-8000}`).
+因此，仅有 gate 通过不足以替代 `make productize` 和部署所需的真实路径验证。
 
-## No GitHub Actions Workflows
+## 常见阻断
 
-The repository owner explicitly forbids `.github/workflows/*.yml` files. The
-productization gate is run locally, not in GitHub Actions.
+- PostgreSQL 未运行、`WEBARCHIVER_DATABASE_URL` 不可达或迁移未到当前 head；
+- `.env.local` 仍使用示例 secret；可运行
+  `python3 -m webarchiver.main generate-secret-key` 生成值后手动写入 `.env.local`；
+- 所选 CLI 不在 `PATH`，或其 `--version` 返回失败；
+- 存在 active 但未经 review 的脚本，readiness 返回 `needs_review`；
+- outer sandbox provider 不是 `none`。
 
-- Run the gate locally via `make test`, `make productize`, or
-  `python3 -m pytest -q`.
-- Any contributor or tool that adds a GitHub Actions workflow must revert the
-  change; do not recreate the `.github/` directory.
-- This policy is enforced by
-  `test_repository_does_not_define_github_actions_workflows` in
-  `tests/unit/test_deployment_assets.py`.
+使用 `.env.local`，不要创建 `.env`；后者会被 `pydantic-settings` 自动加载并污染测试契约。
+数据库初始化、schema drift 检查和启动命令不在本文重复，统一见
+`docs/setup-local.md`。
+
+## 不使用 GitHub Actions
+
+owner 明确禁止 `.github/workflows/*.yml`。发布证据只通过上述本机 Make/CLI 命令产生；
+`tests/unit/test_deployment_assets.py` 会检查仓库没有 GitHub Actions workflow。

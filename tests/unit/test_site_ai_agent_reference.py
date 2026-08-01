@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import json
 import os
-import re
+import stat
 from pathlib import Path
 
 import pytest
 
 from webarchiver.site_ai.agent_reference import (
+    REFERENCE_MANIFEST_FILE,
+    REFERENCE_PROFILE,
     build_agent_reference_tree,
     list_reference_files,
     read_reference_file,
+    search_reference_files,
     validate_agent_reference_tree,
 )
 from webarchiver.site_ai.path_safety import PathSafetyError
@@ -19,304 +23,414 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def test_reference_tree_is_allowlisted_and_fingerprinted(tmp_path: Path) -> None:
-    first = build_agent_reference_tree(
-        _repo_root(),
-        tmp_path / "reference-1",
-    )
-    second = build_agent_reference_tree(
-        _repo_root(),
-        tmp_path / "reference-2",
-    )
-
-    assert first["profile"] == "webarchiver-site-ai-agent-reference-v9"
-    assert first["sha256"] == second["sha256"]
-    assert first["files"] == second["files"]
-    files = {str(row["path"]) for row in first["files"]}
-    assert files == {
-        "AGENT_REFERENCE.md",
-        "docs/script-runtime-capabilities.md",
-        "docs/script-runtime.md",
-        "scripts/system/site_script_base.py",
-        "src/webarchiver/script_api/__init__.py",
-    }
-    # Prompt aliases and the host control envelope are compatibility surfaces.
-    # Exposing either would teach an autonomous model the retired protocol.
-    assert "src/webarchiver/site_ai/agent_prompts.py" not in files
-    assert "src/webarchiver/site_ai/agent_lease.py" not in files
-    assert "src/webarchiver/site_ai/generation_guide.py" not in files
-    assert not any(path.startswith("src/webarchiver/site_ai/") for path in files)
-    assert not any(path.startswith("src/webarchiver/script_runtime/") for path in files)
-    assert "AGENT_REFERENCE.md" in files
-    assert all("__pycache__" not in path for path in files)
-    assert all(not path.endswith((".pyc", ".pyo")) for path in files)
-    assert all(
-        not any(
-            marker in path
-            for marker in (
-                ".artifacts",
-                "scripts/site_packages",
-                "benchmark_site_ai_codex.py",
-                ".codex",
-            )
-        )
-        for path in files
-    )
-    assert int(first["file_count"]) == len(files)
-    assert validate_agent_reference_tree(first["root"]) == {
-        "status": "ok",
-        "profile": "webarchiver-site-ai-agent-reference-v9",
-        "file_count": len(files),
-    }
-
-    target = Path(str(first["root"]))
-    assert (target / "AGENT_REFERENCE.md").is_file()
-    assert "do not inspect parent directories" in (
-        target / "AGENT_REFERENCE.md"
-    ).read_text(encoding="utf-8")
-    reference_readme = (target / "AGENT_REFERENCE.md").read_text(encoding="utf-8")
-    assert "webarchiver-site-ai-agent-reference-v9" in reference_readme
-    assert "Progressive entrypoints" in reference_readme
-    assert "Implementation escape hatches" not in reference_readme
-    assert "active_plan_public_api" in reference_readme
-    assert "runtime_capability_policy" in reference_readme
-    assert "implementation-source reads are unavailable" in reference_readme
-    copied_text = "\n".join(
-        (target / path).read_text(encoding="utf-8", errors="ignore")
-        for path in sorted(files)
-    )
-    assert re.search(r"(?<![A-Za-z0-9_])mission(?![A-Za-z0-9_])", copied_text, re.IGNORECASE) is None
-    assert "pixiv" not in copied_text.casefold()
-    assert "マリア様がみてる" not in copied_text
-    assert "beachaudio" not in copied_text.casefold()
-    assert "10808" not in copied_text
-    assert "legacy staged driver" not in copied_text.casefold()
-    assert "request_restart" not in copied_text
-    assert "ControlEnvelope" not in copied_text
-    for root, dirs, names in os.walk(target):
-        assert not any(Path(root, name).is_symlink() for name in (*dirs, *names))
-
-
-def test_reference_tree_rejects_non_empty_destination(tmp_path: Path) -> None:
-    destination = tmp_path / "reference"
-    destination.mkdir()
-    (destination / "unexpected.txt").write_text("do not overwrite", encoding="utf-8")
-
-    with pytest.raises(ValueError, match="not empty"):
-        build_agent_reference_tree(_repo_root(), destination)
-
-
-def test_reference_tree_validation_rejects_stale_marker_and_extra_entries(
-    tmp_path: Path,
-) -> None:
-    stale = tmp_path / "stale"
-    build_agent_reference_tree(_repo_root(), stale)
-    readme = stale / "AGENT_REFERENCE.md"
-    readme.write_text(
-        readme.read_text(encoding="utf-8").replace(
-            "webarchiver-site-ai-agent-reference-v9",
-            "webarchiver-site-ai-agent-reference-v8",
+def _fake_source(tmp_path: Path) -> Path:
+    source = tmp_path / "source"
+    files = {
+        "README.md": "# Project\n",
+        "Makefile": "test:\n\tpytest\n",
+        "pyproject.toml": "[project]\nname='example'\n",
+        "docs/script-runtime.md": "runtime contract\n",
+        "docs/script-runtime-capabilities.md": "capability contract\n",
+        "docs/architecture.md": "architecture\n",
+        "scripts/system/site_script_base.py": (
+            "from base import ScriptBase\n\nSiteScript = ScriptBase\n"
         ),
-        encoding="utf-8",
-    )
+        "src/webarchiver/script_api/__init__.py": (
+            "from contracts import (\n"
+            "    FetchResponse,\n"
+            "    Other,\n"
+            ")\n\n"
+            "def fetch_http(url: str) -> FetchResponse:\n"
+            "    return FetchResponse(url)\n"
+        ),
+        "src/webarchiver/site_ai/agent_prompts.py": "PROMPT = 'generic'\n",
+        "src/webarchiver/site_ai/tools.py": (
+            "TOOL_MARKER = 'NeedleLiteral'\n"
+            "def dispatch():\n"
+            "    return 'NeedleLiteral'\n"
+        ),
+        "src/webarchiver/core.py": (
+            "FIRST = 'NeedleLiteral'\n"
+            "SECOND = 'safe'\n"
+            "THIRD = 'NeedleLiteral'\n"
+        ),
+        # This simulates an untracked working-tree source file. The snapshot
+        # must use the physical tree rather than Git's index or HEAD.
+        "src/webarchiver/untracked_runtime.py": "UNTRACKED = True\n",
+        "migrations/env.py": "def migrate():\n    return None\n",
+        "migrations/script.py.mako": "revision = ${repr(up_revision)}\n",
+        "frontend/src/App.tsx": "export const App = () => <main />\n",
+        "frontend/package.json": '{"name":"frontend"}\n',
+        "config/url-filter-policy.json": '{"version":"safe"}\n',
+    }
+    for relative, content in files.items():
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    return source
 
-    with pytest.raises(ValueError, match="profile marker does not match"):
-        validate_agent_reference_tree(stale)
 
-    broad = tmp_path / "broad"
-    build_agent_reference_tree(_repo_root(), broad)
-    old_guide = broad / "src" / "webarchiver" / "site_ai" / "generation_guide.py"
-    old_guide.parent.mkdir(parents=True)
-    old_guide.write_text("legacy full guide", encoding="utf-8")
+def _excluded_residue(source: Path) -> None:
+    files = {
+        ".git/HEAD": "prior-commit",
+        ".artifacts/site-ai-codex-eval/prior.json": "prior-answer",
+        ".env": "TOKEN=private",
+        "AGENTS.md": "injected root instruction",
+        "config/topic-profile.json": "target-topic-private",
+        "scripts/benchmark_site_ai_codex.py": "target-topic-private",
+        "scripts/dev_live_smoke.py": "private-site-answer",
+        "scripts/site_packages/knowledge/index.md": "prior-global-note",
+        "tests/unit/test_private.py": "private-proxy-endpoint",
+        "src/webarchiver/AGENTS.override.md": "injected nested instruction",
+        "src/webarchiver/__pycache__/core.pyc": "runtime residue",
+        "src/webarchiver/g2_benchmarks/url_wpt.py": "private-proxy-endpoint",
+        "src/webarchiver/site_ai/codec_benchmark.py": "evaluation answer",
+        "src/webarchiver/application/generated_benchmarks.py": "evaluation answer",
+        "frontend/src/test/apiClient.test.ts": "evaluation answer",
+        "frontend/src/App.test.tsx": "evaluation answer",
+    }
+    for relative, content in files.items():
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
 
-    with pytest.raises(ValueError, match="entries outside"):
-        validate_agent_reference_tree(broad)
+
+def _build_fake_snapshot(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]:
+    source = _fake_source(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    result = build_agent_reference_tree(source, snapshot)
+    return source, snapshot, result
 
 
-def test_reference_tree_rejects_symlinks_in_allowlisted_path_parents(
+def test_production_snapshot_is_positive_scoped_stable_and_manifested(
     tmp_path: Path,
 ) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    outside_docs = tmp_path / "outside-docs"
-    outside_docs.mkdir()
-    (outside_docs / "script-runtime.md").write_text(
-        "SECRET = True\n",
-        encoding="utf-8",
+    source = _fake_source(tmp_path)
+    _excluded_residue(source)
+
+    first = build_agent_reference_tree(source, tmp_path / "reference-1")
+    second = build_agent_reference_tree(source, tmp_path / "reference-2")
+
+    assert first["profile"] == REFERENCE_PROFILE
+    assert first["sha256"] == second["sha256"]
+    assert first["manifest_sha256"] == second["manifest_sha256"]
+    assert first["files"] == second["files"]
+    paths = {str(row["path"]) for row in first["files"]}
+    assert {
+        "AGENT_REFERENCE.md",
+        REFERENCE_MANIFEST_FILE,
+        "docs/script-runtime.md",
+        "frontend/src/App.tsx",
+        "migrations/env.py",
+        "migrations/script.py.mako",
+        "scripts/system/site_script_base.py",
+        "src/webarchiver/core.py",
+        "src/webarchiver/script_api/__init__.py",
+        "src/webarchiver/site_ai/agent_prompts.py",
+        "src/webarchiver/site_ai/tools.py",
+        "src/webarchiver/untracked_runtime.py",
+    } <= paths
+    for forbidden in (
+        ".git",
+        ".artifacts",
+        ".env",
+        "AGENTS",
+        "benchmark",
+        "g2_benchmarks",
+        "site_packages",
+        "tests/",
+        "topic-profile",
+        "__pycache__",
+    ):
+        assert not any(forbidden.casefold() in path.casefold() for path in paths)
+
+    root = Path(str(first["root"]))
+    manifest_bytes = (root / REFERENCE_MANIFEST_FILE).read_bytes()
+    manifest = json.loads(manifest_bytes)
+    assert manifest["aggregate_sha256"] == first["sha256"]
+    assert manifest["file_count"] == first["content_file_count"]
+    assert REFERENCE_MANIFEST_FILE not in {
+        str(row["path"]) for row in manifest["files"]
+    }
+    assert str(source) not in manifest_bytes.decode("utf-8")
+    assert str(source) not in (root / "AGENT_REFERENCE.md").read_text(
+        encoding="utf-8"
     )
-    os.symlink(outside_docs, source / "docs", target_is_directory=True)
+    assert all(
+        stat.S_IMODE((root / str(row["path"])).stat().st_mode) & 0o222 == 0
+        for row in first["files"]
+    )
 
-    with pytest.raises(PathSafetyError, match="contains a symlink"):
-        build_agent_reference_tree(source, tmp_path / "reference")
+    validated = validate_agent_reference_tree(
+        root,
+        expected_sha256=str(first["sha256"]),
+    )
+    assert validated["status"] == "ok"
+    assert validated["profile"] == REFERENCE_PROFILE
+    assert validated["file_count"] == first["file_count"]
+    assert validated["sha256"] == first["sha256"]
 
 
-def test_reference_tree_skips_symlinked_allowlist_files(tmp_path: Path) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    script_dir = source / "scripts" / "system"
-    script_dir.mkdir(parents=True)
-    secret = tmp_path / "secret.py"
-    secret.write_text("SECRET = True\n", encoding="utf-8")
-    os.symlink(secret, script_dir / "site_script_base.py")
-
-    result = build_agent_reference_tree(source, tmp_path / "reference")
+def test_real_working_tree_snapshot_contains_current_production_code_only(
+    tmp_path: Path,
+) -> None:
+    result = build_agent_reference_tree(_repo_root(), tmp_path / "reference")
     paths = {str(row["path"]) for row in result["files"]}
-    assert "scripts/system/site_script_base.py" not in paths
-    assert not (
-        tmp_path / "reference" / "scripts/system/site_script_base.py"
-    ).exists()
+
+    assert "src/webarchiver/site_ai/codex_tool_guard.py" in paths
+    assert "src/webarchiver/site_ai/tool_draft_files.py" in paths
+    assert "src/webarchiver/site_ai/agent_reference.py" in paths
+    assert "scripts/benchmark_site_ai_codex.py" not in paths
+    assert "scripts/dev_live_smoke.py" not in paths
+    assert "config/topic-profile.json" not in paths
+    assert not any(path.startswith("tests/") for path in paths)
+    assert not any("/test/" in path.casefold() for path in paths)
+    assert not any(".test." in path.casefold() for path in paths)
+    assert not any("benchmark" in path.casefold() for path in paths)
+    root = Path(str(result["root"]))
+    visible_text = "\n".join(
+        (root / str(row["path"])).read_text(encoding="utf-8")
+        for row in result["files"]
+    ).casefold()
+    for forbidden in (
+        "pixiv",
+        "マリア様がみてる",
+        "172.27.176.1",
+        "10808",
+    ):
+        assert forbidden.casefold() not in visible_text
 
 
-def test_reference_tools_list_and_read_relative_text_with_pagination(
+@pytest.mark.parametrize("mutation", ("edit", "delete", "add", "manifest"))
+def test_snapshot_validation_detects_every_tree_mutation(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    _source, root, result = _build_fake_snapshot(tmp_path)
+    core = root / "src/webarchiver/core.py"
+    if mutation == "edit":
+        core.chmod(0o644)
+        core.write_text("changed\n", encoding="utf-8")
+    elif mutation == "delete":
+        core.unlink()
+    elif mutation == "add":
+        (root / "src/webarchiver/extra.py").write_text("extra\n", encoding="utf-8")
+    else:
+        manifest = root / REFERENCE_MANIFEST_FILE
+        manifest.chmod(0o644)
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        payload["aggregate_sha256"] = "0" * 64
+        manifest.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            + "\n",
+            encoding="utf-8",
+        )
+
+    with pytest.raises((ValueError, PathSafetyError)):
+        validate_agent_reference_tree(root, expected_sha256=str(result["sha256"]))
+
+
+def test_snapshot_rejects_nonempty_destination_symlinks_and_special_files(
     tmp_path: Path,
 ) -> None:
-    root = tmp_path / "reference"
-    (root / "docs").mkdir(parents=True)
-    capability_path = root / "docs" / "script-runtime-capabilities.md"
-    runtime_path = root / "docs" / "script-runtime.md"
-    capability_path.write_text("alpha-测试-omega", encoding="utf-8")
-    runtime_path.write_text("bravo", encoding="utf-8")
+    source = _fake_source(tmp_path)
+    destination = tmp_path / "nonempty"
+    destination.mkdir()
+    (destination / "keep.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="not empty"):
+        build_agent_reference_tree(source, destination)
 
-    first = list_reference_files(root, prefix="docs", limit=1, offset=0)
+    outside = tmp_path / "outside.py"
+    outside.write_text("SECRET = True\n", encoding="utf-8")
+    symlink_source = _fake_source(tmp_path / "symlink-case")
+    (symlink_source / "src/webarchiver/escape.py").symlink_to(outside)
+    with pytest.raises(PathSafetyError, match="symlink"):
+        build_agent_reference_tree(symlink_source, tmp_path / "symlink-reference")
+
+    if hasattr(os, "mkfifo"):
+        special_source = _fake_source(tmp_path / "special-case")
+        os.mkfifo(special_source / "src/webarchiver/runtime.pipe")
+        with pytest.raises(PathSafetyError, match="special"):
+            build_agent_reference_tree(
+                special_source,
+                tmp_path / "special-reference",
+            )
+
+
+def test_snapshot_rejects_forbidden_literals_and_credential_material(
+    tmp_path: Path,
+) -> None:
+    marker = "private-proxy-endpoint"
+    source = _fake_source(tmp_path / "literal-case")
+    (source / "src/webarchiver/core.py").write_text(marker, encoding="utf-8")
+    with pytest.raises(ValueError, match="forbidden literal") as caught:
+        build_agent_reference_tree(
+            source,
+            tmp_path / "literal-reference",
+            forbidden_literals=(marker,),
+        )
+    assert marker not in str(caught.value)
+
+    credential_source = _fake_source(tmp_path / "credential-case")
+    (credential_source / "src/webarchiver/core.py").write_text(
+        "TOKEN = 'sk-AAAAAAAAAAAAAAAAAAAAAAAA'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="credential material"):
+        build_agent_reference_tree(
+            credential_source,
+            tmp_path / "credential-reference",
+        )
+
+
+def test_snapshot_validation_rechecks_forbidden_literals(
+    tmp_path: Path,
+) -> None:
+    _source, root, result = _build_fake_snapshot(tmp_path)
+
+    with pytest.raises(ValueError, match="forbidden literal") as caught:
+        validate_agent_reference_tree(
+            root,
+            expected_sha256=str(result["sha256"]),
+            forbidden_literals=("NeedleLiteral",),
+        )
+    assert "NeedleLiteral" not in str(caught.value)
+
+
+def test_reference_list_read_and_symbol_projection_cover_snapshot_files(
+    tmp_path: Path,
+) -> None:
+    _source, root, _result = _build_fake_snapshot(tmp_path)
+
+    first = list_reference_files(root, prefix="src/webarchiver", limit=2, offset=0)
     second = list_reference_files(
         root,
-        prefix="docs",
-        limit=1,
+        prefix="src/webarchiver",
+        limit=2,
         offset=int(first["next_offset"]),
     )
-
-    assert first["items"] == [
-        {
-            "path": "docs/script-runtime-capabilities.md",
-            "bytes": len("alpha-测试-omega".encode("utf-8")),
-        }
-    ]
-    assert second["items"] == [{"path": "docs/script-runtime.md", "bytes": 5}]
-    assert first["next_offset"] == 1
-    assert second["next_offset"] is None
-    assert str(root) not in str(first)
-    assert "reference_workflow" not in first
-    assert "reference_workflow" not in second
+    assert len(first["items"]) == 2
+    assert all(str(item["path"]).startswith("src/webarchiver/") for item in first["items"])
+    assert all(len(str(item["sha256"])) == 64 for item in first["items"])
+    assert second["offset"] == 2
+    assert str(root) not in json.dumps([first, second])
 
     root_listing = list_reference_files(root, limit=1)
     workflow = root_listing["reference_workflow"]
-    assert workflow["profile"] == "webarchiver-site-ai-agent-reference-v9"
-    assert workflow["strategy"] == "progressive"
-    assert {item["path"] for item in workflow["entrypoints"]} == {
-        "docs/script-runtime-capabilities.md",
-        "docs/script-runtime.md",
-    }
-    assert workflow["implementation_escape_hatches"] == []
     assert root_listing["items"] == []
-    assert root_listing["total"] == 2
-    assert root_listing["next_offset"] is None
+    assert workflow["profile"] == REFERENCE_PROFILE
+    assert workflow["strategy"] == "progressive"
+    assert workflow["source_snapshot_available"] is True
+    assert workflow["literal_search_available"] is True
+    assert "complete clean-room production source snapshot" in workflow["instruction"]
 
     page = read_reference_file(
         root,
-        path="docs/script-runtime-capabilities.md",
-        offset=6,
-        max_chars=2,
+        path="src/webarchiver/core.py",
+        offset=8,
+        max_chars=13,
     )
-    assert page["profile"] == "webarchiver-site-ai-agent-reference-v9"
-    assert page["path"] == "docs/script-runtime-capabilities.md"
-    assert page["text"] == "测试"
-    assert page["next_offset"] == 8
-    assert page["total_chars"] == len("alpha-测试-omega")
-    assert str(root) not in str(page)
+    assert page["path"] == "src/webarchiver/core.py"
+    assert page["text"] == "'NeedleLitera"
+    assert str(root) not in json.dumps(page)
 
-
-def test_reference_root_listing_routes_to_existing_authoring_entrypoints(
-    tmp_path: Path,
-) -> None:
-    root = tmp_path / "reference"
-    scaffold = root / "scripts" / "system" / "site_script_base.py"
-    public_api = root / "src" / "webarchiver" / "script_api" / "__init__.py"
-    capability_policy = root / "docs" / "script-runtime-capabilities.md"
-    for path in (scaffold, public_api, capability_policy):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("# contract\n", encoding="utf-8")
-
-    listing = list_reference_files(root, limit=20)
-    workflow = listing["reference_workflow"]
-    entrypoints = {item["path"]: item for item in workflow["entrypoints"]}
-
-    assert workflow["strategy"] == "progressive"
-    assert workflow["profile"] == "webarchiver-site-ai-agent-reference-v9"
-    assert "implementation-source reads are unavailable" in workflow["instruction"]
-    assert entrypoints["scripts/system/site_script_base.py"] == {
-        "role": "generated_crawler_scaffold",
-        "purpose": "standard codec-backed crawler module and inherited hooks",
-        "path": "scripts/system/site_script_base.py",
-        "symbols": ["SiteScript"],
-    }
-    assert entrypoints["src/webarchiver/script_api/__init__.py"]["role"] == (
-        "active_plan_public_api"
+    assignment = read_reference_file(
+        root,
+        path="scripts/system/site_script_base.py",
+        symbol="SiteScript",
     )
-    assert entrypoints["docs/script-runtime-capabilities.md"]["role"] == (
-        "runtime_capability_policy"
+    imported = read_reference_file(
+        root,
+        path="src/webarchiver/script_api/__init__.py",
+        symbol="FetchResponse",
     )
-    assert workflow["implementation_escape_hatches"] == []
+    function = read_reference_file(
+        root,
+        path="src/webarchiver/script_api/__init__.py",
+        symbol="fetch_http",
+    )
+    unlisted_function = read_reference_file(
+        root,
+        path="src/webarchiver/site_ai/tools.py",
+        symbol="dispatch",
+    )
+    assert assignment["text"] == "SiteScript = ScriptBase"
+    assert imported["text"].startswith("from contracts import")
+    assert function["text"].startswith("def fetch_http")
+    assert unlisted_function["text"].startswith("def dispatch")
 
-
-def test_reference_tools_hide_files_outside_public_profile(tmp_path: Path) -> None:
-    root = tmp_path / "reference"
-    public = root / "docs" / "script-runtime.md"
-    private = root / "src" / "webarchiver" / "site_ai" / "generation_guide.py"
-    public.parent.mkdir(parents=True)
-    private.parent.mkdir(parents=True)
-    public.write_text("public contract", encoding="utf-8")
-    private.write_text("all guide topics", encoding="utf-8")
-
-    root_listing = list_reference_files(root)
-
-    assert root_listing["total"] == 1
-    assert root_listing["items"] == []
-    with pytest.raises(FileNotFoundError, match="prefix does not exist"):
-        list_reference_files(root, prefix="src/webarchiver/site_ai")
-    with pytest.raises(FileNotFoundError, match="public interface profile"):
+    with pytest.raises(ValueError, match="ASCII Python identifier"):
         read_reference_file(
             root,
-            path="src/webarchiver/site_ai/generation_guide.py",
+            path="src/webarchiver/site_ai/tools.py",
+            symbol="dispatch()",
         )
 
 
-@pytest.mark.parametrize("path", ["../secret.txt", "/tmp/secret.txt"])
-def test_reference_tools_reject_escape_and_absolute_paths(
+def test_bounded_literal_search_returns_only_locations_and_paginates(
+    tmp_path: Path,
+) -> None:
+    _source, root, _result = _build_fake_snapshot(tmp_path)
+
+    first = search_reference_files(
+        root,
+        query="NeedleLiteral",
+        prefix="src/webarchiver",
+        limit=2,
+    )
+    second = search_reference_files(
+        root,
+        query="NeedleLiteral",
+        prefix="src/webarchiver",
+        limit=2,
+        offset=int(first["next_offset"]),
+    )
+    assert first["total"] == 4
+    assert first["matched_file_count"] == 2
+    assert first["items"] == [
+        {"path": "src/webarchiver/core.py", "line": 1, "column": 10},
+        {"path": "src/webarchiver/core.py", "line": 3, "column": 10},
+    ]
+    assert second["items"] == [
+        {"path": "src/webarchiver/site_ai/tools.py", "line": 1, "column": 16},
+        {"path": "src/webarchiver/site_ai/tools.py", "line": 3, "column": 13},
+    ]
+    assert second["next_offset"] is None
+    assert all(set(item) == {"path", "line", "column"} for item in first["items"])
+    assert str(root) not in json.dumps([first, second])
+
+    with pytest.raises(ValueError, match="2 to"):
+        search_reference_files(root, query="x")
+    with pytest.raises(ValueError, match="2 to"):
+        search_reference_files(root, query="x" * 257)
+
+
+@pytest.mark.parametrize("path", ("../secret.txt", "/tmp/secret.txt"))
+def test_reference_apis_reject_escape_and_absolute_paths(
     tmp_path: Path,
     path: str,
 ) -> None:
-    root = tmp_path / "reference"
-    root.mkdir()
+    _source, root, _result = _build_fake_snapshot(tmp_path)
 
     with pytest.raises((ValueError, PathSafetyError)):
         read_reference_file(root, path=path)
     with pytest.raises((ValueError, PathSafetyError)):
         list_reference_files(root, prefix=path)
+    with pytest.raises((ValueError, PathSafetyError)):
+        search_reference_files(root, query="safe", prefix=path)
 
 
-def test_reference_tools_reject_symlinked_paths_and_binary_content(
-    tmp_path: Path,
-) -> None:
+def test_reference_apis_fail_closed_after_symlink_tampering(tmp_path: Path) -> None:
+    _source, root, _result = _build_fake_snapshot(tmp_path)
+    target = root / "src/webarchiver/core.py"
+    target.unlink()
     outside = tmp_path / "outside.txt"
     outside.write_text("secret", encoding="utf-8")
-    symlink_root = tmp_path / "symlink-reference"
-    symlink_docs = symlink_root / "docs"
-    symlink_docs.mkdir(parents=True)
-    (symlink_docs / "script-runtime.md").symlink_to(outside)
+    target.symlink_to(outside)
 
     with pytest.raises(PathSafetyError, match="symlink"):
-        read_reference_file(symlink_root, path="docs/script-runtime.md")
+        list_reference_files(root)
     with pytest.raises(PathSafetyError, match="symlink"):
-        list_reference_files(symlink_root)
-
-    binary_root = tmp_path / "binary-reference"
-    binary_docs = binary_root / "docs"
-    binary_docs.mkdir(parents=True)
-    (binary_docs / "script-runtime.md").write_bytes(b"\xff\xfe")
-    with pytest.raises(ValueError, match="UTF-8"):
-        read_reference_file(binary_root, path="docs/script-runtime.md")
-
-    root_link = tmp_path / "reference-link"
-    root_link.symlink_to(binary_root, target_is_directory=True)
-    with pytest.raises(PathSafetyError, match="root.*symlink"):
-        list_reference_files(root_link)
+        read_reference_file(root, path="src/webarchiver/core.py")
+    with pytest.raises(PathSafetyError, match="symlink"):
+        search_reference_files(root, query="secret")

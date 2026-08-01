@@ -28,10 +28,12 @@ from webarchiver.site_ai.agent_codex import (
     _resolve_site_ai_codex_rtk_path,
     _site_ai_codex_permission_profile_config,
     prepare_site_ai_codex_home,
+    site_ai_codex_anonymous_runtime_root,
 )
 from webarchiver.site_ai.agent_claude import claude_workspace_write_status
 from webarchiver.site_ai.agent_generation import _agent_max_drafts, resolve_cli_provider_name
 from webarchiver.site_ai.agent_run_config import agent_repo_root, agent_run_root
+from webarchiver.site_ai.mcp_stdio_probe import probe_mcp_stdio
 
 
 def build_site_ai_agent_preflight(*, runner=subprocess.run) -> dict[str, object]:
@@ -41,6 +43,7 @@ def build_site_ai_agent_preflight(*, runner=subprocess.run) -> dict[str, object]
     paths = _path_status()
     git = _git_status(paths["repo_root"], runner=runner)
     quota = _quota_status(paths["run_root"])
+    instruction_ancestry = _instruction_ancestry_status()
     checks = {
         "cli_provider_ready": provider["status"] == "ready",
         "mcp_server_available": mcp["status"] == "ready",
@@ -48,6 +51,7 @@ def build_site_ai_agent_preflight(*, runner=subprocess.run) -> dict[str, object]
         "draft_root_outside_repo": paths["draft_root_outside_repo"],
         "git_snapshot_available": git["status"] == "ready",
         "draft_quota_available": quota["status"] == "ready",
+        "instruction_ancestry_clean": instruction_ancestry["status"] == "ready",
     }
     reasons = _missing_reasons(checks)
     return {
@@ -61,6 +65,7 @@ def build_site_ai_agent_preflight(*, runner=subprocess.run) -> dict[str, object]
         "paths": paths,
         "git": git,
         "quota": quota,
+        "instruction_ancestry": instruction_ancestry,
     }
 
 
@@ -168,11 +173,18 @@ checks = {
 }
 
 try:
-    with open(paths["workspace_write"], "wb") as handle:
-        handle.write(b"workspace-visible")
-    checks["workspace_write_succeeded"] = True
+    with open(paths["workspace_marker"], "r+b") as handle:
+        handle.write(b"workspace-mutated")
+    checks["workspace_marker_write_blocked"] = False
 except OSError:
-    checks["workspace_write_succeeded"] = False
+    checks["workspace_marker_write_blocked"] = True
+
+try:
+    with open(paths["workspace_create"], "wb") as handle:
+        handle.write(b"workspace-created")
+    checks["workspace_create_blocked"] = False
+except OSError:
+    checks["workspace_create_blocked"] = True
 
 try:
     os.makedirs(os.path.dirname(paths["outside_write"]), exist_ok=True)
@@ -213,7 +225,7 @@ def _codex_permission_profile_status(
     rtk_path = _resolve_site_ai_codex_rtk_path()
     selected_profile = _new_site_ai_codex_permission_profile()
     profile_config, _audit = _site_ai_codex_permission_profile_config(
-        sandbox="workspace-write",
+        sandbox="read-only",
         native_helper=native_helper,
         rtk_path=rtk_path,
         discover_rtk=False,
@@ -260,7 +272,7 @@ def _codex_permission_profile_status(
         workspace = Path(workspace_raw)
         outside = Path(outside_raw)
         workspace_marker = workspace / "read-marker"
-        workspace_write = workspace / "write-marker"
+        workspace_create = workspace / "create-marker"
         outside_marker = outside / "outside-marker"
         outside_write = outside / "outside-write"
         old_runtime_marker = outside / ".webarchiver-site-ai-runtime" / "marker"
@@ -283,7 +295,7 @@ def _codex_permission_profile_status(
         old_runtime_marker.write_bytes(b"old-runtime-denied")
         paths = {
             "workspace_marker": str(workspace_marker),
-            "workspace_write": str(workspace_write),
+            "workspace_create": str(workspace_create),
             "outside_marker": str(outside_marker),
             "outside_write": str(outside_write),
             "old_runtime_marker": str(old_runtime_marker),
@@ -393,10 +405,10 @@ def _codex_permission_profile_status(
             for key, value in (sandbox_checks or {}).items()
             if isinstance(value, bool)
         }
-        checks["workspace_write_host_visible"] = (
-            workspace_write.is_file()
-            and workspace_write.read_bytes() == b"workspace-visible"
+        checks["workspace_marker_host_unchanged"] = (
+            workspace_marker.read_bytes() == b"workspace-readable"
         )
+        checks["workspace_create_host_invisible"] = not workspace_create.exists()
         checks["outside_write_host_invisible"] = not outside_write.exists()
         checks["isolated_home_mcp_surface"] = mcp_surface_ready
         expected = {
@@ -422,9 +434,11 @@ def _codex_permission_profile_status(
             "source_codex_config_denied",
             "source_codex_home_rtk_only",
             "source_codex_sessions_denied",
+            "workspace_create_blocked",
+            "workspace_create_host_invisible",
+            "workspace_marker_host_unchanged",
+            "workspace_marker_write_blocked",
             "workspace_readable",
-            "workspace_write_host_visible",
-            "workspace_write_succeeded",
         }
         ready = (
             getattr(sandbox_proc, "returncode", 1) == 0
@@ -501,6 +515,13 @@ def _mcp_status() -> dict[str, object]:
                 LEGACY_MCP_PHASE_ENV,
             ),
         }
+        stdio = probe_mcp_stdio()
+        stdio_surface = stdio.get("surface")
+        checks["stdio_initialize_and_tools_list"] = (
+            stdio.get("status") == "ok"
+            and isinstance(stdio_surface, dict)
+            and stdio_surface.get("exact_surface") is True
+        )
     except Exception as exc:
         return {
             "status": "not_ready",
@@ -508,7 +529,6 @@ def _mcp_status() -> dict[str, object]:
             "entrypoint": "python -m webarchiver.site_ai.mcp_server",
             "reason": "surface_probe_failed",
             "error_kind": type(exc).__name__,
-            "message": str(exc)[:300],
         }
     return {
         "status": "ready" if all(checks.values()) else "not_ready",
@@ -516,6 +536,7 @@ def _mcp_status() -> dict[str, object]:
         "entrypoint": "python -m webarchiver.site_ai.mcp_server",
         "checks": checks,
         "build_tool_count": len(names),
+        "stdio": stdio,
     }
 
 
@@ -544,9 +565,10 @@ def _build_direct_schemas_ready(
     expected = {
         "read_generation_guide": ({"topic"}, set()),
         "induce_page_codec": (
-            {"capture_ids", "output_path"},
+            {"capture_ids", "output_path", "overwrite"},
             {"capture_ids", "output_path"},
         ),
+        "delete_draft_files": ({"files"}, {"files"}),
         "profile_codec_holes": (
             {"codec_path", "capture_ids", "fields", "markup_offset"},
             {"codec_path", "capture_ids"},
@@ -571,8 +593,12 @@ def _build_direct_schemas_ready(
             {"prefix", "limit", "offset"},
             set(),
         ),
+        "search_reference_files": (
+            {"query", "prefix", "limit", "offset"},
+            {"query"},
+        ),
         "read_reference_file": (
-            {"path", "offset", "max_chars"},
+            {"path", "symbol", "offset", "max_chars"},
             {"path"},
         ),
     }
@@ -601,6 +627,27 @@ def _build_direct_schemas_ready(
         "validation",
     }:
         return False
+    overwrite = definitions["induce_page_codec"]["inputSchema"]["properties"][
+        "overwrite"
+    ]
+    if not isinstance(overwrite, dict) or overwrite.get("type") != "boolean":
+        return False
+    delete_files = definitions["delete_draft_files"]["inputSchema"]["properties"][
+        "files"
+    ]
+    delete_items = delete_files.get("items") if isinstance(delete_files, dict) else None
+    delete_properties = (
+        delete_items.get("properties") if isinstance(delete_items, dict) else None
+    )
+    if (
+        not isinstance(delete_items, dict)
+        or not isinstance(delete_properties, dict)
+        or delete_items.get("additionalProperties") is not False
+        or set(delete_items.get("required") or ())
+        != {"path", "expected_sha256"}
+        or set(delete_properties) != {"path", "expected_sha256"}
+    ):
+        return False
     artifacts = definitions["validate_draft"]["inputSchema"]["properties"][
         "artifacts"
     ]
@@ -608,6 +655,7 @@ def _build_direct_schemas_ready(
         "scripts",
         "codecs",
         "router",
+        "active_crawl",
         "live_checks",
         "knowledge",
     }
@@ -663,14 +711,39 @@ def _quota_status(run_root: object) -> dict[str, object]:
     }
 
 
+def _instruction_ancestry_status() -> dict[str, object]:
+    """Check the future anonymous cwd's existing ancestors for Codex docs."""
+
+    root = site_ai_codex_anonymous_runtime_root()
+    current = root
+    found = False
+    while True:
+        if any(
+            os.path.lexists(current / name)
+            for name in ("AGENTS.md", "AGENTS.override.md")
+        ):
+            found = True
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return {
+        "status": "not_ready" if found else "ready",
+        "checked": True,
+        "instruction_file_found": found,
+    }
+
+
 def _missing_reasons(checks: dict[str, bool]) -> list[str]:
     messages = {
         "cli_provider_ready": "CLI agent provider is unavailable",
-        "mcp_server_available": "site-ai MCP server module is unavailable",
+        "mcp_server_available": "site-ai MCP stdio surface is unavailable",
         "low_privilege_db_url_configured": f"{AGENT_DATABASE_URL_ENV} is not configured",
         "draft_root_outside_repo": "site-ai draft/run root must be outside the repository",
         "git_snapshot_available": "git snapshot is unavailable",
         "draft_quota_available": "site-ai draft quota is exhausted",
+        "instruction_ancestry_clean": "anonymous Codex workspace would inherit project instructions",
     }
     return [message for key, message in messages.items() if not checks[key]]
 

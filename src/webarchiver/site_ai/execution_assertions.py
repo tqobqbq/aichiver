@@ -128,8 +128,11 @@ def records_with_codec_extraction(
                 "codec_record_count": 1,
             },
         )
-    out = records or [{"source_url": url}]
-    artifact_id = artifact_id_from_ref(payload.get("artifact_id"), db=db)
+    out = (
+        [project_record_view(record, contract) for record in records]
+        if can_project
+        else records
+    ) or [{"source_url": url}]
     for index, record in enumerate(out):
         record.setdefault("source_url", url)
         # The script may return its first-pass codec record, but the platform's
@@ -138,17 +141,6 @@ def records_with_codec_extraction(
         # missing optional extraction cannot be filled by runtime code.
         for field in codec_owned_fields:
             record.pop(field, None)
-        if artifact_id is not None:
-            record.setdefault(
-                "artifact_refs",
-                {
-                    "useful_payload": {
-                        "artifact_id": artifact_id,
-                        "script_id": script_id,
-                        "kind": "site_ai_useful_artifact",
-                    }
-                },
-            )
         for field, value in extracted.items():
             if value is not None and value != "":
                 record[field] = value

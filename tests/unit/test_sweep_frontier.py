@@ -18,14 +18,13 @@ from webarchiver.db.models import (
     FullDomain,
     GetCapture,
     GetUrl,
-    ReplayUrlkeyCaptureIndex,
     SchemeCode,
     SweepState,
 )
 from webarchiver.db.session import Base
-from webarchiver.replay.urlkey_index import (
-    ReplayUrlkeyIndexPersistenceError,
-    upsert_replay_urlkey_capture_index,
+from webarchiver.capture.persistence import (
+    CapturePersistenceError,
+    capture_persistence_identity,
 )
 from webarchiver.script_runtime.binding import (
     CaptureSettlementReceipt,
@@ -114,7 +113,7 @@ def _seed_get_receipt(
     )
     db.add(capture)
     db.flush()
-    upsert_replay_urlkey_capture_index(
+    capture_persistence_identity(
         db,
         capture_kind="get",
         capture_id=int(capture.id),
@@ -630,7 +629,7 @@ def test_durable_success_and_reuse_require_a_matching_get_receipt(db) -> None:
         )
 
 
-@pytest.mark.parametrize("mutation", ["capture_soft_delete", "replay_change"])
+@pytest.mark.parametrize("mutation", ["capture_soft_delete", "artifact_change"])
 def test_capture_proof_failure_preserves_outcome_and_blocks_cursor(
     db,
     mutation: str,
@@ -653,17 +652,9 @@ def test_capture_proof_failure_preserves_outcome_and_blocks_cursor(
     if mutation == "capture_soft_delete":
         capture.is_deleted = True
     else:
-        replay = (
-            db.query(ReplayUrlkeyCaptureIndex)
-            .filter(
-                ReplayUrlkeyCaptureIndex.capture_kind == "get",
-                ReplayUrlkeyCaptureIndex.capture_id == capture.id,
-            )
-            .one()
-        )
-        replay.digest = "f" * 64
+        db.get(Artifact, capture.artifact_id).content_hash = "f" * 32
 
-    with pytest.raises(ReplayUrlkeyIndexPersistenceError):
+    with pytest.raises(CapturePersistenceError):
         sweep.flush(db)
 
     assert sweep.status()["unflushed_outcomes"] == 1

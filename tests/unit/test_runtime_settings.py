@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from webarchiver.api.app import create_app
+from webarchiver.application import runtime_settings
+from webarchiver.db.models import Base, RuntimeSetting
+
+
+@pytest.fixture()
+def db() -> Session:
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        future=True,
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    maker = sessionmaker(bind=engine, expire_on_commit=False)
+    session = maker()
+    runtime_settings.clear_overlay_cache()
+    yield session
+    session.close()
+    runtime_settings.clear_overlay_cache()
+    runtime_settings.restore_environment_baseline()
+
+
+def test_list_settings_reports_defaults_and_masks_sensitive_values(db: Session) -> None:
+    payload = runtime_settings.list_settings(db)
+
+    editable = {item["key"]: item for item in payload["editable"]}
+    assert "crawl_workers" in editable
+    assert editable["crawl_workers"]["override_value"] is None
+    assert editable["crawl_workers"]["active_value"] == editable["crawl_workers"]["default_value"]
+    assert editable["crawl_workers"]["apply_mode"] == "restart-required"
+    read_only = {item["key"]: item for item in payload["read_only"]}
+    assert "database_url" in read_only
+    assert "webarchiver:webarchiver@" not in str(read_only["database_url"]["value"])
+    # No sensitive key is ever editable.
+    assert not set(read_only) & set(editable)
+
+
+def test_set_setting_persists_and_overrides_effective_value(db: Session) -> None:
+    result = runtime_settings.set_setting(db, key="crawl_workers", value=8, updated_by="operator")
+
+    assert result["key"] == "crawl_workers"
+    assert result["override_value"] == 8
+    assert result["active_value"] == 4
+    assert result["pending_value"] == 8
+    assert runtime_settings.overlay_value(db, "crawl_workers") == 4
+    listed = {item["key"]: item for item in runtime_settings.list_settings(db)["editable"]}
+    assert listed["crawl_workers"]["override_value"] == 8
+    assert listed["crawl_workers"]["updated_by"] == "operator"
+
+
+def test_set_setting_rejects_out_of_bounds_and_wrong_type(db: Session) -> None:
+    with pytest.raises(ValueError):
+        runtime_settings.set_setting(db, key="crawl_workers", value=0)
+    with pytest.raises(ValueError):
+        runtime_settings.set_setting(db, key="crawl_workers", value="four")
+    with pytest.raises(ValueError):
+        runtime_settings.set_setting(db, key="escalation_enabled", value=1)
+    with pytest.raises(KeyError):
+        runtime_settings.set_setting(db, key="database_url", value="postgres://evil")
+
+
+def test_delete_setting_restores_environment_baseline(db: Session) -> None:
+    runtime_settings.set_setting(db, key="proxy_pool_enabled", value=True)
+    assert runtime_settings.overlay_value(db, "proxy_pool_enabled") is True
+
+    assert runtime_settings.delete_setting(db, key="proxy_pool_enabled") is True
+    assert runtime_settings.overlay_value(db, "proxy_pool_enabled") is False
+    assert runtime_settings.delete_setting(db, key="proxy_pool_enabled") is False
+
+
+def test_overlay_ignores_corrupt_or_unknown_rows(db: Session) -> None:
+    db.add(RuntimeSetting(key="not_a_real_key", value_json={"value": 1}))
+    db.add(RuntimeSetting(key="crawl_workers", value_json={"value": "corrupt"}))
+    db.commit()
+    runtime_settings.clear_overlay_cache()
+
+    # Corrupt/unknown rows fall back to the environment baseline.
+    assert runtime_settings.overlay_value(db, "crawl_workers") == 4
+
+
+def test_apply_runtime_overrides_keeps_restart_values_pending(db: Session) -> None:
+    from webarchiver.settings import get_settings
+
+    baseline = get_settings().crawl_workers
+    runtime_settings.set_setting(db, key="crawl_workers", value=baseline + 3)
+
+    assert get_settings().crawl_workers == baseline
+
+    runtime_settings.delete_setting(db, key="crawl_workers")
+    assert get_settings().crawl_workers == baseline
+
+
+def test_restart_override_activates_once_then_remains_pending_until_next_restart(db: Session) -> None:
+    from webarchiver.settings import get_settings
+
+    baseline = get_settings().crawl_workers
+    runtime_settings.set_setting(db, key="crawl_workers", value=baseline + 2)
+
+    runtime_settings.apply_runtime_overrides(db, activate_restart_required=True)
+    assert get_settings().crawl_workers == baseline + 2
+    assert runtime_settings.overlay_value(db, "crawl_workers") == baseline + 2
+    assert {
+        item["key"]: item for item in runtime_settings.list_settings(db)["editable"]
+    }["crawl_workers"]["pending_value"] is None
+
+    runtime_settings.set_setting(db, key="crawl_workers", value=baseline + 3)
+    assert get_settings().crawl_workers == baseline + 2
+    assert {
+        item["key"]: item for item in runtime_settings.list_settings(db)["editable"]
+    }["crawl_workers"]["pending_value"] == baseline + 3
+
+    runtime_settings.delete_setting(db, key="crawl_workers")
+    assert get_settings().crawl_workers == baseline + 2
+    assert {
+        item["key"]: item for item in runtime_settings.list_settings(db)["editable"]
+    }["crawl_workers"]["pending_value"] == baseline
+
+    runtime_settings.apply_runtime_overrides(db, activate_restart_required=True)
+    assert get_settings().crawl_workers == baseline
+
+
+def test_next_run_override_updates_process_snapshot(db: Session) -> None:
+    from webarchiver.settings import get_settings
+
+    baseline = get_settings().default_request_timeout_seconds
+    runtime_settings.set_setting(db, key="default_request_timeout_seconds", value=baseline + 3)
+    assert get_settings().default_request_timeout_seconds == baseline + 3
+    runtime_settings.delete_setting(db, key="default_request_timeout_seconds")
+    assert get_settings().default_request_timeout_seconds == baseline
+
+
+def _client_with_db(db: Session) -> TestClient:
+    from webarchiver.api.deps import db_session
+
+    app = create_app()
+    app.dependency_overrides[db_session] = lambda: db
+    return TestClient(app)
+
+
+def test_settings_routes_roundtrip(db: Session) -> None:
+    client = _client_with_db(db)
+
+    response = client.get("/api/settings")
+    assert response.status_code == 200
+    assert any(item["key"] == "crawl_workers" for item in response.json()["editable"])
+
+    response = client.put("/api/settings/crawl_workers", json={"value": 6, "updated_by": "operator"})
+    assert response.status_code == 200
+    assert response.json()["active_value"] == 4
+    assert response.json()["pending_value"] == 6
+
+    response = client.put("/api/settings/crawl_workers", json={"value": 9999})
+    assert response.status_code == 400
+
+    response = client.put("/api/settings/secret_key", json={"value": "x"})
+    assert response.status_code == 404
+
+    response = client.delete("/api/settings/crawl_workers")
+    assert response.status_code == 200
+    assert response.json() == {"key": "crawl_workers", "removed": True}

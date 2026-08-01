@@ -689,12 +689,14 @@ def _plan_child_main(
         from webarchiver.application.crawl_plans import PlanRunner
         from webarchiver.db.session import build_session_factory
 
-        # Process-local rate-limit state intentionally starts empty in each
-        # spawned plan slice. Script class overrides/settings are imported
-        # normally inside the child; no parent counters are transferred.
+        # Each plan child creates its own limiter client; counters remain in
+        # PostgreSQL and are shared with every other platform process.
         engine, session_factory = build_session_factory(str(database_url))
         db = session_factory()
         try:
+            from webarchiver.application.runtime_settings import apply_runtime_overrides
+
+            apply_runtime_overrides(db, activate_restart_required=True)
             _send_event(connection, {"kind": "started", "pid": os.getpid()})
             with bind_plan_progress(reporter):
                 runner_kwargs: dict[str, object] = {}

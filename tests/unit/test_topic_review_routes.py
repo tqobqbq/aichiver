@@ -13,20 +13,25 @@ def test_topic_review_queue_endpoint_returns_items(monkeypatch) -> None:
 
     monkeypatch.setattr(
         "webarchiver.api.routes_topic_review.topic_review_service.review_queue",
-        lambda db, limit=25: [
-            {
-                "url_id": 11,
-                "url": "https://example.com/topic",
-                "topic_hit_score": 58,
-                "topic_uncertainty_score": 77,
-            }
-        ],
+        lambda db, limit=25, after=None: {
+            "items": [
+                {
+                    "url_id": 11,
+                    "url": "https://example.com/topic",
+                    "topic_hit_score": 58,
+                    "topic_uncertainty_score": 77,
+                }
+            ],
+            "has_more": False,
+            "next_cursor": None,
+        },
     )
 
     response = client.get("/api/topic-review/queue")
 
     assert response.status_code == 200
     assert response.json()["items"][0]["topic_uncertainty_score"] == 77
+    assert response.json()["has_more"] is False
 
 
 def test_topic_review_label_studio_tasks_endpoint_returns_export(monkeypatch) -> None:

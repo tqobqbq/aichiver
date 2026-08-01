@@ -33,7 +33,7 @@ def test_frontier_trace_returns_recent_failed_attempts() -> None:
                 "id": 12,
                 "url_id": 12,
                 "url": "https://example.com/failed",
-                "last_attempted_at": attempted_at.isoformat(),
+                "last_attempted_at": int(attempted_at.timestamp()),
                 "last_error_kind": "timeout",
                 "last_capture_id": None,
                 "consecutive_failures": 2,

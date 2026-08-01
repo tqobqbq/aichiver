@@ -20,13 +20,17 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
 from collections import Counter
+from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -45,8 +49,13 @@ from webarchiver.ai.cli_runtime import (
 from webarchiver.runtime_safety import sqlalchemy_cext_disabled_env
 from webarchiver.site_ai.agent_lease import parse_control_envelope_json
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult
+from webarchiver.site_ai.codex_tool_guard import (
+    SITE_AI_CODEX_ALLOWED_TOOL_PREFIXES,
+    SITE_AI_CODEX_TOOL_GUARD_PROFILE,
+)
 from webarchiver.site_ai.model_visibility import (
     ModelVisibleLeakageError,
+    audit_codex_jsonl_model_visible_output,
     audit_codex_rollout,
     audit_model_visible_value,
     merge_model_visibility_audits,
@@ -126,12 +135,31 @@ SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT_ENV = (
 SITE_AI_CODEX_PROTOCOL_RECOVERY_LIMIT = 1
 SITE_AI_CODEX_INVALID_ENVELOPE_RECOVERY_LIMIT = 1
 SITE_AI_CODEX_PERMISSION_PROFILE = "webarchiver_site_ai_isolated"
-SITE_AI_CODEX_PERMISSION_RUNTIME = "minimal_runtime_plus_workspace"
+SITE_AI_CODEX_PERMISSION_RUNTIME = "minimal_runtime_readonly_workspace"
 SITE_AI_CODEX_MCP_SERVER = "webarchiver"
 SITE_AI_CODEX_HOME_ENV = "WEBARCHIVER_SITE_AI_CODEX_HOME"
 SITE_AI_CODEX_HOME_MARKER = ".webarchiver-site-ai-codex-home.json"
 SITE_AI_CODEX_HOME_PROFILE = "webarchiver-site-ai-codex-home-v1"
+SITE_AI_CODEX_HOME_MARKER_VERSION = 1
 SITE_AI_CODEX_STREAM_BUDGET_STATE = ".webarchiver-site-ai-stream-budget.json"
+SITE_AI_CODEX_ANONYMOUS_RUNTIME_DIR = "codex-agent-runtime"
+SITE_AI_CODEX_ANONYMOUS_SESSION_PREFIX = "session-"
+# ``web_search`` is a root Codex setting, not a model-provider transport
+# setting.  Non-strict user configurations historically ignored a nested
+# copy, but copying it into the strict, run-isolated home prevents the CLI
+# from starting.  Site-AI fixes the root setting to ``disabled`` on every
+# launch, so dropping only this inert nested copy preserves the effective
+# local provider configuration without hiding other provider-schema drift.
+SITE_AI_CODEX_INERT_PROVIDER_CONFIG_KEYS = frozenset({"web_search"})
+_CODEX_CREDENTIAL_KEY_MARKERS = (
+    "api_key",
+    "authorization",
+    "bearer",
+    "credential",
+    "password",
+    "secret",
+    "token",
+)
 SITE_AI_CODEX_DISABLED_FEATURES = (
     "apps",
     "browser_use",
@@ -140,7 +168,6 @@ SITE_AI_CODEX_DISABLED_FEATURES = (
     "computer_use",
     "enable_mcp_apps",
     "goals",
-    "hooks",
     "image_generation",
     "in_app_browser",
     "multi_agent",
@@ -872,6 +899,57 @@ def _resolve_site_ai_codex_rtk_path() -> Path | None:
     return resolved if stat.S_ISREG(info.st_mode) else None
 
 
+def _prepare_anonymous_codex_native_runtime(
+    codex_home: Path,
+    source_helper: Path,
+) -> tuple[Path, Path]:
+    """Map immutable CLI executables into the anonymous session tree."""
+
+    session_root = codex_home.parent
+    _anonymous_cli_path_literals(session_root / "workspace", codex_home)
+    native_root = session_root / "native-runtime"
+    source_zsh = (
+        source_helper.parent.parent
+        / "codex-resources"
+        / "zsh"
+        / "bin"
+        / "zsh"
+    )
+    if not _is_executable_elf(source_helper) or not _is_executable_elf(source_zsh):
+        raise CodexAgentTurnError("anonymous Codex native runtime source is invalid")
+
+    target_helper = native_root / "bin" / "codex"
+    target_zsh = native_root / "codex-resources" / "zsh" / "bin" / "zsh"
+    if not native_root.exists():
+        for parent in (target_helper.parent, target_zsh.parent):
+            parent.mkdir(mode=0o700, parents=True, exist_ok=False)
+        for source, target in (
+            (source_helper, target_helper),
+            (source_zsh, target_zsh),
+        ):
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copy2(source, target, follow_symlinks=False)
+    elif native_root.is_symlink():
+        raise CodexAgentTurnError("anonymous Codex native runtime is invalid")
+    for target in (target_helper, target_zsh):
+        if target.is_symlink() or not _is_executable_elf(target):
+            raise CodexAgentTurnError("anonymous Codex native runtime copy is invalid")
+    for directory in (
+        native_root,
+        target_helper.parent,
+        native_root / "codex-resources",
+        native_root / "codex-resources" / "zsh",
+        target_zsh.parent,
+    ):
+        _validate_owned_codex_home_directory(
+            directory,
+            label="anonymous native runtime",
+        )
+    return target_helper, native_root
+
+
 def _toml_literal(value: object) -> str:
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
@@ -944,7 +1022,13 @@ def _read_source_provider_config(source_home: Path) -> dict[str, object]:
                 raise CodexAgentTurnError(
                     "selected Codex model provider definition must be a table"
                 )
-            sanitized["model_providers"] = {selected: provider}
+            sanitized["model_providers"] = {
+                selected: {
+                    key: value
+                    for key, value in provider.items()
+                    if key not in SITE_AI_CODEX_INERT_PROVIDER_CONFIG_KEYS
+                }
+            }
     return sanitized
 
 
@@ -997,6 +1081,71 @@ def _validate_isolated_provider_config(config_path: Path) -> dict[str, object]:
     return payload
 
 
+def _isolated_codex_credential_values(codex_home: Path) -> tuple[str, ...]:
+    """Read credential leaves for host-only model-boundary matching.
+
+    Values returned here must never enter prompts, argv, exceptions, or metrics.
+    The caller uses them only as exact forbidden literals and the public audit
+    reports value-free category counts.
+    """
+
+    def collect(
+        value: object,
+        *,
+        sensitive_parent: bool = False,
+    ) -> set[str]:
+        found: set[str] = set()
+        if isinstance(value, dict):
+            for raw_key, child in value.items():
+                normalized_key = re.sub(
+                    r"[^a-z0-9]+",
+                    "_",
+                    str(raw_key).strip().casefold(),
+                ).strip("_")
+                sensitive = sensitive_parent or any(
+                    marker in normalized_key
+                    for marker in _CODEX_CREDENTIAL_KEY_MARKERS
+                )
+                found.update(collect(child, sensitive_parent=sensitive))
+            return found
+        if isinstance(value, list):
+            for child in value:
+                found.update(
+                    collect(child, sensitive_parent=sensitive_parent)
+                )
+            return found
+        if sensitive_parent and isinstance(value, str):
+            literal = value.strip()
+            if literal:
+                found.add(literal)
+        return found
+
+    values: set[str] = set()
+    config_path = codex_home / "config.toml"
+    if os.path.lexists(config_path):
+        values.update(collect(_validate_isolated_provider_config(config_path)))
+
+    auth_path = codex_home / "auth.json"
+    if os.path.lexists(auth_path):
+        if auth_path.is_symlink():
+            raise CodexAgentTurnError(
+                "isolated Codex credential inventory is unavailable"
+            )
+        try:
+            info = auth_path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                raise CodexAgentTurnError(
+                    "isolated Codex credential inventory is unavailable"
+                )
+            auth_payload = json.loads(auth_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise CodexAgentTurnError(
+                "isolated Codex credential inventory is unavailable"
+            ) from exc
+        values.update(collect(auth_payload))
+    return tuple(sorted(values))
+
+
 def _atomic_private_write(path: Path, payload: bytes) -> None:
     descriptor, raw_tmp = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -1036,6 +1185,329 @@ def _copy_source_auth(source_home: Path, target: Path) -> bool:
     return True
 
 
+def _codex_home_process_start_time(pid: int) -> str | None:
+    """Return Linux's boot-relative process start tick without exposing argv."""
+    try:
+        payload = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        # An unreadable live process must never be classified as stale.
+        return ""
+    _head, separator, tail = payload.rpartition(")")
+    fields = tail.strip().split() if separator else []
+    # ``tail`` starts at proc(5) field 3; starttime is field 22.
+    return fields[19] if len(fields) > 19 and fields[19].isdigit() else ""
+
+
+def _codex_home_boot_id() -> str:
+    try:
+        value = Path("/proc/sys/kernel/random/boot_id").read_text(
+            encoding="ascii"
+        ).strip()
+    except OSError:
+        return ""
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return ""
+
+
+def _current_codex_home_owner() -> dict[str, object]:
+    pid = os.getpid()
+    start_time = _codex_home_process_start_time(pid)
+    boot_id = _codex_home_boot_id()
+    if not start_time or not boot_id:
+        raise CodexAgentTurnError("isolated Codex home owner is unavailable")
+    return {
+        "pid": pid,
+        "process_start_time": start_time,
+        "boot_id": boot_id,
+    }
+
+
+def _new_codex_home_marker() -> dict[str, object]:
+    return {
+        "profile": SITE_AI_CODEX_HOME_PROFILE,
+        "version": SITE_AI_CODEX_HOME_MARKER_VERSION,
+        "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "owner": _current_codex_home_owner(),
+    }
+
+
+def _read_codex_home_marker(marker: Path, *, action: str) -> dict[str, object]:
+    marker_label = f"{action} marker" if action else "marker"
+    if marker.is_symlink() or not marker.is_file():
+        raise CodexAgentTurnError(
+            f"isolated Codex home {marker_label} is invalid"
+        )
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CodexAgentTurnError(
+            f"isolated Codex home {marker_label} is unreadable"
+        ) from exc
+    if not isinstance(payload, dict) or set(payload) != {
+        "profile",
+        "version",
+        "created_at",
+        "owner",
+    }:
+        raise CodexAgentTurnError(
+            f"isolated Codex home {marker_label} is invalid"
+        )
+    owner = payload.get("owner")
+    if (
+        payload.get("profile") != SITE_AI_CODEX_HOME_PROFILE
+        or payload.get("version") != SITE_AI_CODEX_HOME_MARKER_VERSION
+        or not isinstance(payload.get("created_at"), str)
+        or not isinstance(owner, dict)
+        or set(owner) != {"pid", "process_start_time", "boot_id"}
+        or not isinstance(owner.get("pid"), int)
+        or isinstance(owner.get("pid"), bool)
+        or int(owner["pid"]) <= 0
+        or not isinstance(owner.get("process_start_time"), str)
+        or not str(owner["process_start_time"]).isdigit()
+        or not isinstance(owner.get("boot_id"), str)
+    ):
+        raise CodexAgentTurnError(
+            f"isolated Codex home {marker_label} is invalid"
+        )
+    try:
+        created_at = datetime.fromisoformat(
+            str(payload["created_at"]).replace("Z", "+00:00")
+        )
+        boot_id = str(UUID(str(owner["boot_id"])))
+    except ValueError as exc:
+        raise CodexAgentTurnError(
+            f"isolated Codex home {marker_label} is invalid"
+        ) from exc
+    if (
+        not str(payload["created_at"]).endswith("Z")
+        or created_at.tzinfo is None
+        or created_at.utcoffset() != UTC.utcoffset(created_at)
+        or boot_id != owner["boot_id"]
+    ):
+        raise CodexAgentTurnError(
+            f"isolated Codex home {marker_label} is invalid"
+        )
+    return payload
+
+
+def _codex_home_owner_is_active(owner: dict[str, object]) -> bool:
+    current_boot_id = _codex_home_boot_id()
+    if not current_boot_id:
+        return True
+    if owner["boot_id"] != current_boot_id:
+        return False
+    start_time = _codex_home_process_start_time(int(owner["pid"]))
+    if start_time == "":
+        return True
+    return start_time is not None and start_time == owner["process_start_time"]
+
+
+def _validate_codex_home_secret_copies(target: Path) -> tuple[Path, ...]:
+    paths = tuple(target / name for name in ("config.toml", "auth.json"))
+    for path in paths:
+        if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+            raise CodexAgentTurnError(
+                "isolated Codex home secret copy is invalid"
+            )
+    return paths
+
+
+def _remove_codex_home_secret_copies(target: Path) -> None:
+    paths = _validate_codex_home_secret_copies(target)
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
+def _validate_owned_codex_home_directory(path: Path, *, label: str) -> None:
+    try:
+        info = path.stat(follow_symlinks=False)
+    except OSError as exc:
+        raise CodexAgentTurnError(f"Codex home scrub {label} is invalid") from exc
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) & 0o022
+    ):
+        raise CodexAgentTurnError(f"Codex home scrub {label} is invalid")
+
+
+def scrub_stale_site_ai_codex_homes(
+    run_root: str | os.PathLike[str],
+) -> dict[str, int]:
+    """Remove credentials from inactive immediate ``*/codex-home`` children.
+
+    The marker and all rollout/session evidence are deliberately retained for
+    host-side audit. Any ambiguous path, marker, owner, or secret-copy type
+    fails closed instead of being followed or removed.
+    """
+    lexical_root = Path(run_root).expanduser()
+    if not lexical_root.is_absolute() or lexical_root.is_symlink():
+        raise CodexAgentTurnError("Codex home scrub root is invalid")
+    root = lexical_root.resolve(strict=False)
+    if not root.exists():
+        return {"homes_checked": 0, "active_homes": 0, "stale_homes": 0}
+    if not root.is_dir():
+        raise CodexAgentTurnError("Codex home scrub root is invalid")
+    _validate_owned_codex_home_directory(root, label="root")
+    audit = {"homes_checked": 0, "active_homes": 0, "stale_homes": 0}
+    for run_dir in root.iterdir():
+        if run_dir.is_symlink():
+            raise CodexAgentTurnError("Codex home scrub run directory is invalid")
+        if not run_dir.is_dir():
+            continue
+        _validate_owned_codex_home_directory(run_dir, label="run directory")
+        target = run_dir / "codex-home"
+        if not os.path.lexists(target):
+            continue
+        audit["homes_checked"] += 1
+        if target.is_symlink() or not target.is_dir():
+            raise CodexAgentTurnError("Codex home scrub target is invalid")
+        _validate_owned_codex_home_directory(target, label="target")
+        resolved_target = target.resolve(strict=True)
+        if (
+            resolved_target.name != "codex-home"
+            or resolved_target.parent.parent != root
+        ):
+            raise CodexAgentTurnError("Codex home scrub target escaped its root")
+        marker = resolved_target / SITE_AI_CODEX_HOME_MARKER
+        if not os.path.lexists(marker):
+            secret_paths = _validate_codex_home_secret_copies(resolved_target)
+            if any(os.path.lexists(path) for path in secret_paths):
+                raise CodexAgentTurnError("Codex home scrub marker is missing")
+            continue
+        marker_payload = _read_codex_home_marker(marker, action="scrub")
+        owner = marker_payload["owner"]
+        assert isinstance(owner, dict)
+        if _codex_home_owner_is_active(owner):
+            audit["active_homes"] += 1
+            continue
+        _remove_codex_home_secret_copies(resolved_target)
+        audit["stale_homes"] += 1
+    return audit
+
+
+def site_ai_codex_anonymous_runtime_root() -> Path:
+    """Return the host-owned root for identity-free CLI workspace paths."""
+
+    return (
+        Path(tempfile.gettempdir()).resolve(strict=True)
+        / SITE_AI_CODEX_ANONYMOUS_RUNTIME_DIR
+    )
+
+
+def _assert_clean_codex_instruction_ancestry(workspace: Path) -> None:
+    """Reject hidden project instructions inherited above the clean-room cwd."""
+
+    try:
+        current = workspace.resolve(strict=True)
+    except OSError as exc:
+        raise CodexAgentTurnError(
+            "anonymous Codex workspace instruction ancestry is unavailable"
+        ) from exc
+    while True:
+        for name in ("AGENTS.md", "AGENTS.override.md"):
+            candidate = current / name
+            if os.path.lexists(candidate):
+                raise CodexAgentTurnError(
+                    "anonymous Codex workspace instruction ancestry is not clean"
+                )
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+
+
+def prepare_site_ai_codex_runtime() -> dict[str, Path]:
+    """Create one fresh anonymous workspace and Codex home.
+
+    The random segment is unrelated to any apex, repository, evaluation, or
+    generation run. Stale homes under this dedicated root are credential-
+    scrubbed first; their rollout evidence is never used as model input.
+    """
+
+    runtime_root = site_ai_codex_anonymous_runtime_root()
+    if runtime_root.is_symlink():
+        raise CodexAgentTurnError("anonymous Codex runtime root is invalid")
+    runtime_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    runtime_root.chmod(0o700)
+    _validate_owned_codex_home_directory(runtime_root, label="anonymous root")
+    scrub_stale_site_ai_codex_homes(runtime_root)
+
+    session_root: Path | None = None
+    for _attempt in range(8):
+        candidate = runtime_root / (
+            SITE_AI_CODEX_ANONYMOUS_SESSION_PREFIX + secrets.token_hex(16)
+        )
+        try:
+            candidate.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        session_root = candidate
+        break
+    if session_root is None:
+        raise CodexAgentTurnError("anonymous Codex runtime allocation failed")
+
+    workspace = session_root / "workspace"
+    workspace.mkdir(mode=0o700)
+    _assert_clean_codex_instruction_ancestry(workspace)
+    codex_home = session_root / "codex-home"
+    try:
+        prepare_site_ai_codex_home(codex_home)
+    except Exception:
+        with suppress(OSError):
+            codex_home.rmdir()
+        with suppress(OSError):
+            workspace.rmdir()
+        with suppress(OSError):
+            session_root.rmdir()
+        raise
+    return {
+        "session_root": session_root,
+        "workspace": workspace,
+        "codex_home": codex_home,
+    }
+
+
+def _anonymous_cli_path_literals(
+    workspace: Path,
+    codex_home: Path,
+) -> tuple[str, str]:
+    """Validate the only anonymous CLI roots allowed in model bootstrap."""
+
+    runtime_root = site_ai_codex_anonymous_runtime_root()
+    try:
+        resolved_root = runtime_root.resolve(strict=True)
+        resolved_workspace = workspace.resolve(strict=True)
+        resolved_home = codex_home.resolve(strict=True)
+    except OSError as exc:
+        raise CodexAgentTurnError("anonymous Codex CLI paths are unavailable") from exc
+    session_root = resolved_workspace.parent
+    if (
+        resolved_workspace.name != "workspace"
+        or resolved_home.name != "codex-home"
+        or resolved_home.parent != session_root
+        or session_root.parent != resolved_root
+        or re.fullmatch(
+            re.escape(SITE_AI_CODEX_ANONYMOUS_SESSION_PREFIX) + r"[0-9a-f]{32}",
+            session_root.name,
+        )
+        is None
+    ):
+        raise CodexAgentTurnError("anonymous Codex CLI paths are invalid")
+    for path, label in (
+        (resolved_root, "anonymous root"),
+        (session_root, "anonymous session"),
+        (resolved_workspace, "anonymous workspace"),
+        (resolved_home, "anonymous home"),
+    ):
+        _validate_owned_codex_home_directory(path, label=label)
+    return str(resolved_workspace), str(resolved_home)
+
+
 def prepare_site_ai_codex_home(
     codex_home: str | os.PathLike[str],
     *,
@@ -1054,15 +1526,12 @@ def prepare_site_ai_codex_home(
     marker = target / SITE_AI_CODEX_HOME_MARKER
     config_path = target / "config.toml"
     auth_path = target / "auth.json"
-    if marker.exists():
-        if marker.is_symlink() or not marker.is_file():
-            raise CodexAgentTurnError("isolated Codex home marker is invalid")
-        try:
-            marker_payload = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise CodexAgentTurnError("isolated Codex home marker is unreadable") from exc
-        if marker_payload != {"profile": SITE_AI_CODEX_HOME_PROFILE}:
-            raise CodexAgentTurnError("isolated Codex home marker is invalid")
+    if os.path.lexists(marker):
+        marker_payload = _read_codex_home_marker(marker, action="")
+        if marker_payload["owner"] != _current_codex_home_owner():
+            raise CodexAgentTurnError(
+                "isolated Codex home belongs to another process"
+            )
         provider = _validate_isolated_provider_config(config_path)
         if auth_path.exists() and (auth_path.is_symlink() or not auth_path.is_file()):
             raise CodexAgentTurnError("isolated Codex auth must be a regular file")
@@ -1078,22 +1547,31 @@ def prepare_site_ai_codex_home(
     target.chmod(0o700)
     try:
         provider = _read_source_provider_config(source)
+        # Establish ownership before the first temporary provider/auth byte is
+        # written, so every possible crash residue remains safely scrub-able.
+        _atomic_private_write(
+            marker,
+            json.dumps(
+                _new_codex_home_marker(),
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8"),
+        )
         _atomic_private_write(
             config_path,
             _encode_isolated_provider_config(provider).encode("utf-8"),
         )
         auth_copied = _copy_source_auth(source, auth_path)
-        _atomic_private_write(
-            marker,
-            json.dumps(
-                {"profile": SITE_AI_CODEX_HOME_PROFILE},
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8"),
-        )
     except Exception:
-        for partial_path in (config_path, auth_path, marker):
-            partial_path.unlink(missing_ok=True)
+        for partial_path in (config_path, auth_path):
+            # Cleanup is secondary to the provider/auth preparation error.
+            # A permission race may leave residue for the next stale scrubber,
+            # but must not replace the actionable root exception.
+            with suppress(Exception):
+                partial_path.unlink(missing_ok=True)
+        if not any(os.path.lexists(path) for path in (config_path, auth_path)):
+            with suppress(Exception):
+                marker.unlink(missing_ok=True)
         raise
     return {
         "isolated_codex_home": True,
@@ -1108,20 +1586,24 @@ def cleanup_site_ai_codex_home(codex_home: str | os.PathLike[str]) -> None:
     target = Path(codex_home).expanduser()
     if not target.is_absolute() or target.is_symlink():
         raise CodexAgentTurnError("isolated Codex home cleanup target is invalid")
+    if not target.exists():
+        return
     marker = target / SITE_AI_CODEX_HOME_MARKER
-    if marker.is_symlink() or not marker.is_file():
-        raise CodexAgentTurnError("isolated Codex home cleanup marker is invalid")
-    try:
-        marker_payload = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise CodexAgentTurnError("isolated Codex home cleanup marker is unreadable") from exc
-    if marker_payload != {"profile": SITE_AI_CODEX_HOME_PROFILE}:
-        raise CodexAgentTurnError("isolated Codex home cleanup marker is invalid")
-    for name in ("config.toml", "auth.json"):
-        path = target / name
-        if path.exists() and (path.is_symlink() or not path.is_file()):
-            raise CodexAgentTurnError("isolated Codex home secret copy is invalid")
-        path.unlink(missing_ok=True)
+    if not os.path.lexists(marker):
+        secret_paths = _validate_codex_home_secret_copies(target)
+        if any(os.path.lexists(path) for path in secret_paths):
+            raise CodexAgentTurnError(
+                "isolated Codex home cleanup marker is invalid"
+            )
+        # ``prepare`` removes its partial marker and copies itself. This makes
+        # the outer safety cleanup idempotent without weakening marked homes.
+        return
+    marker_payload = _read_codex_home_marker(marker, action="cleanup")
+    if marker_payload["owner"] != _current_codex_home_owner():
+        raise CodexAgentTurnError(
+            "isolated Codex home cleanup belongs to another process"
+        )
+    _remove_codex_home_secret_copies(target)
 
 
 def _new_site_ai_codex_permission_profile() -> str:
@@ -1193,11 +1675,15 @@ def _site_ai_codex_permission_flags(
     *,
     sandbox: str,
     native_helper: Path | None = None,
+    rtk_path: Path | None = None,
+    discover_rtk: bool = True,
 ) -> tuple[list[str], dict[str, object]]:
     selected_profile = _new_site_ai_codex_permission_profile()
     config, audit = _site_ai_codex_permission_profile_config(
         sandbox=sandbox,
         native_helper=native_helper,
+        rtk_path=rtk_path,
+        discover_rtk=discover_rtk,
         profile_name=selected_profile,
     )
     return (
@@ -1209,6 +1695,24 @@ def _site_ai_codex_permission_flags(
         ],
         audit,
     )
+
+
+def _site_ai_codex_tool_guard_flags() -> list[str]:
+    command = shlex.join(
+        [sys.executable, "-m", "webarchiver.site_ai.codex_tool_guard"]
+    )
+    config = (
+        "hooks.PreToolUse=[{matcher=\"*\",hooks=[{type=\"command\",command="
+        + json.dumps(command)
+        + ",timeout=5,statusMessage=\"Applying site-AI tool policy\"}]}]"
+    )
+    return [
+        "--enable",
+        "hooks",
+        "--dangerously-bypass-hook-trust",
+        "-c",
+        config,
+    ]
 
 
 def codex_agent_turn(
@@ -1223,6 +1727,7 @@ def codex_agent_turn(
     reasoning_effort: str | None = None,
     profile: str | None = None,
     codex_home: str | Path | None = None,
+    anonymous_cli_runtime: bool = False,
     config_overrides: list[str] | None = None,
     add_dirs: list[str] | None = None,
     mcp_env: dict[str, str] | None = None,
@@ -1258,8 +1763,21 @@ def codex_agent_turn(
         raise CodexAgentTurnError(
             "site-ai isolated Codex home must be outside the agent workspace"
         )
+    anonymous_cli_literals = (
+        _anonymous_cli_path_literals(workspace, resolved_isolated_home)
+        if anonymous_cli_runtime
+        else ()
+    )
     home_audit = prepare_site_ai_codex_home(resolved_isolated_home)
     native_helper = _resolve_native_codex_helper()
+    native_executable = "codex"
+    if anonymous_cli_runtime:
+        native_helper, native_root = _prepare_anonymous_codex_native_runtime(
+            resolved_isolated_home,
+            native_helper,
+        )
+        native_executable = str(native_helper)
+        anonymous_cli_literals = (*anonymous_cli_literals, str(native_root))
     model_policy = _validated_model_policy(model, reasoning_effort)
     effective_model = str(model_policy["model"])
     effective_reasoning_effort = str(model_policy["reasoning_effort"])
@@ -1306,16 +1824,32 @@ def codex_agent_turn(
         config_overrides if config_overrides is not None else codex_config_overrides()
     )
     _reject_reserved_overrides(overrides)
+    rtk_path = (
+        None if anonymous_cli_runtime else _resolve_site_ai_codex_rtk_path()
+    )
     permission_flags, permission_audit = _site_ai_codex_permission_flags(
         sandbox=sandbox,
         native_helper=native_helper,
+        rtk_path=rtk_path,
+        discover_rtk=False,
     )
     model_audit.update(permission_audit)
+    model_audit.update(
+        {
+            "native_tool_guard_enabled": True,
+            "native_tool_guard_profile": SITE_AI_CODEX_TOOL_GUARD_PROFILE,
+            "native_tool_guard_allowed_prefixes": list(
+                SITE_AI_CODEX_ALLOWED_TOOL_PREFIXES
+            ),
+            "native_tool_guard_hook_sources_isolated": True,
+            "native_tool_guard_trust_bypass_scoped": True,
+        }
+    )
     model_audit.update(home_audit)
     effective_mcp_env = sqlalchemy_cext_disabled_env(mcp_env) if mcp_env else None
     if effective_mcp_env is not None:
         # Every MCP entry point, including direct diagnostics, must resolve
-        # this checkout from a draft/reference cwd. Never trust a relative
+        # this checkout from an anonymous CLI cwd. Never trust a relative
         # inherited PYTHONPATH such as ``src:.`` for the broker process.
         effective_mcp_env["PYTHONPATH"] = site_ai_mcp_pythonpath(
             scripts_root=effective_mcp_env.get("WEBARCHIVER_SCRIPTS_ROOT")
@@ -1339,9 +1873,17 @@ def codex_agent_turn(
     ):
         run_env.pop(hidden_name, None)
     run_env.update(effective_mcp_env or {})
+    isolated_credential_environment = {
+        f"CODEX_ISOLATED_CREDENTIAL_{index}": value
+        for index, value in enumerate(
+            _isolated_codex_credential_values(resolved_isolated_home),
+            start=1,
+        )
+    }
     model_visibility_forbidden = model_boundary_forbidden_values(
         run_env,
         effective_mcp_env,
+        isolated_credential_environment,
     )
     allowed_model_literals = tuple(
         value
@@ -1352,7 +1894,7 @@ def codex_agent_turn(
         }
         and isinstance(value, str)
         and value
-    )
+    ) + anonymous_cli_literals + ((str(rtk_path),) if rtk_path is not None else ())
     prompt_visibility_audit = audit_model_visible_value(
         prompt,
         forbidden_values=model_visibility_forbidden,
@@ -1522,7 +2064,7 @@ def codex_agent_turn(
             )
             budget_attempt["model_visible_leakage_audit"] = (
                 merge_model_visibility_audits(
-                    audit_model_visible_value(
+                    audit_codex_jsonl_model_visible_output(
                         partial_stdout,
                         forbidden_values=model_visibility_forbidden,
                         allowed_literals=allowed_model_literals,
@@ -1604,7 +2146,7 @@ def codex_agent_turn(
             )
             timeout_attempt["model_visible_leakage_audit"] = (
                 merge_model_visibility_audits(
-                    audit_model_visible_value(
+                    audit_codex_jsonl_model_visible_output(
                         _subprocess_text(
                             exc.stdout if exc.stdout is not None else exc.output
                         ),
@@ -1686,7 +2228,7 @@ def codex_agent_turn(
         )
         attempt_metrics["model_visible_leakage_audit"] = (
             merge_model_visibility_audits(
-                audit_model_visible_value(
+                audit_codex_jsonl_model_visible_output(
                     proc.stdout,
                     forbidden_values=model_visibility_forbidden,
                     allowed_literals=allowed_model_literals,
@@ -1735,7 +2277,7 @@ def codex_agent_turn(
             encoding="utf-8",
         )
         argv = [
-            "codex",
+            native_executable,
             "exec",
             "--strict-config",
             "--cd", str(cwd),
@@ -1745,10 +2287,11 @@ def codex_agent_turn(
             "--enable", "unified_exec",
             "--disable", "shell_snapshot",
         ]
+        argv += _site_ai_codex_tool_guard_flags()
         for disabled_feature in SITE_AI_CODEX_DISABLED_FEATURES:
             argv += ["--disable", disabled_feature]
-        # The draft root is intentionally not a git repository. The supervisor
-        # owns its write boundary.
+        # The CLI workspace is intentionally empty and not a Git repository;
+        # the draft remains available only through the MCP boundary.
         argv.append("--skip-git-repo-check")
         append_codex_config_flags(argv, overrides)
         argv += ["-c", 'approval_policy="never"']
@@ -1777,8 +2320,6 @@ def codex_agent_turn(
         # empty-table override as defense in depth, register the one broker, and
         # verify the resulting effective surface before any model request.
         argv += ["-c", "mcp_servers={}"]
-        import sys
-
         argv += codex_mcp_config_flags(
             SITE_AI_CODEX_MCP_SERVER,
             command=sys.executable,
@@ -1820,9 +2361,11 @@ def codex_agent_turn(
         elif allow_incomplete_resume:
             continuation_prompt = (
                 "Continue the same autonomous session from the current workspace. "
-                "Make concrete forward progress with the available tools and local files, "
+                "Make concrete forward progress with the available MCP tools and isolated draft, "
                 "using action=continue with payload_json exactly '{}' if another provider turn "
-                "is needed. Emit finish only when the work is genuinely complete and validated."
+                "is needed. Emit finish only when the work is genuinely complete and validated, "
+                "or refuse with a concrete reason and an empty payload only when the evidence "
+                "proves no reliable package can be produced."
             )
             while not final_is_valid:
                 aggregate = _aggregate_attempts(attempts)
@@ -1905,8 +2448,9 @@ def codex_agent_turn(
                         "PROTOCOL RECOVERY: the previous response printed a tool invocation as assistant text, so it did "
                         "nothing. Call the real registered custom tool `exec` now and put JavaScript only in that tool "
                         "call; inside it use `tools.*` and wait for returned output. Never print tool syntax, patches, or "
-                        "commands as prose. Work only in draft `.` and read production interfaces only through the MCP "
-                        "reference tools. Use action=continue with payload_json exactly '{}' while work remains."
+                        "commands as prose. Access the draft only through MCP draft-file and codec tools; read production "
+                        "interfaces only through MCP reference tools. Use action=continue with payload_json exactly '{}' "
+                        "while work remains."
                     )
                 elif invalid_envelope_recovery:
                     invalid_envelope_recovery_count += 1
@@ -1914,7 +2458,8 @@ def codex_agent_turn(
                     attempt_prompt = (
                         "PROTOCOL RECOVERY: the previous final message did not satisfy the required control schema. "
                         "Continue the same autonomous work with real tools. Use action=continue with payload_json exactly "
-                        "'{}' while work remains; emit finish only after the draft is complete and validated."
+                        "'{}' while work remains; emit finish only after the draft is complete and validated, or emit a "
+                        "strict evidence-backed refusal with payload_json exactly '{}'."
                     )
                 else:
                     continuation_stop_reason = "in_progress"
@@ -1973,13 +2518,19 @@ def codex_agent_turn(
             metrics=turn_metrics,
         )
     if proc.returncode != 0:
+        stderr = _stderr_telemetry(proc.stderr)
+        categories = ",".join(sorted(stderr["stderr_category_counts"])) or "uncategorized"
         raise CodexAgentTurnError(
-            f"codex agent turn failed (rc={proc.returncode}): {proc.stderr.strip()[:500]}",
+            "codex agent turn failed "
+            f"(rc={proc.returncode}; stderr_categories={categories})",
             metrics=turn_metrics,
         )
     if not final.strip():
+        stderr = _stderr_telemetry(proc.stderr)
+        categories = ",".join(sorted(stderr["stderr_category_counts"])) or "uncategorized"
         raise CodexAgentTurnError(
-            f"codex agent turn produced no envelope (rc={proc.returncode}): {proc.stderr.strip()[:500]}",
+            "codex agent turn produced no envelope "
+            f"(rc={proc.returncode}; stderr_categories={categories})",
             metrics=turn_metrics,
         )
     try:
@@ -2143,7 +2694,11 @@ def _provider_output_schema(
     if not isinstance(action, dict):
         return output_schema
     values = action.get("enum")
-    if values != ["finish"] or _PROVIDER_CONTINUE_ACTION in values:
+    if (
+        not isinstance(values, list)
+        or "finish" not in values
+        or _PROVIDER_CONTINUE_ACTION in values
+    ):
         return schema
     action["enum"] = [_PROVIDER_CONTINUE_ACTION, *values]
     payload = properties.get("payload_json")
@@ -2237,6 +2792,7 @@ def _config_fingerprint(
         "mcp_default_tools_approval_mode": "approve",
         "unified_exec": SITE_AI_CODEX_UNIFIED_EXEC,
         "shell_snapshot": SITE_AI_CODEX_SHELL_SNAPSHOT,
+        "native_tool_guard": SITE_AI_CODEX_TOOL_GUARD_PROFILE,
         "model": model,
         "reasoning_effort": reasoning_effort,
         "profile": profile,

@@ -146,7 +146,7 @@ def test_combined_artifact_id_and_pack_path_must_name_the_same_active_row() -> N
         engine.dispose()
 
 
-def test_codec_merge_resolves_pack_reference_through_database_coordinates() -> None:
+def test_codec_merge_does_not_synthesize_artifact_reference_from_capture_payload() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
     Base.metadata.create_all(engine)
     db = sessionmaker(bind=engine, future=True)()
@@ -174,11 +174,12 @@ def test_codec_merge_resolves_pack_reference_through_database_coordinates() -> N
             codec_owned_fields=("title",),
         )
 
-        assert merged[0]["artifact_refs"]["useful_payload"] == {
-            "artifact_id": 73,
-            "script_id": 11,
-            "kind": "site_ai_useful_artifact",
-        }
+        assert merged == [
+            {
+                "source_url": "https://example.com/item",
+                "title": "Item",
+            }
+        ]
     finally:
         db.close()
         engine.dispose()

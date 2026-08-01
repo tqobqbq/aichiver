@@ -24,18 +24,15 @@ from webarchiver.db.models import (
     CrawlerScript,
     GetCapture,
     GetUrl,
-    ReplayUrlkeyCaptureIndex,
 )
 from webarchiver.db.session import Base, build_session_factory
 from webarchiver.site_ai import tool_live_fetch
 from webarchiver.site_ai.mcp_meta import SiteAiMetaTools, dispatch_meta_tool
 from webarchiver.site_ai.tool_live_fetch import (
     DIRECT_FETCH_ROUTE_ID,
-    DEFAULT_LIVE_MAX_FETCHES,
     fetch_live_url,
     list_fetch_routes,
     live_explore_enabled,
-    live_fetch_budget,
 )
 from webarchiver.site_ai.tool_queries_apex import (
     _SUMMARY_META_LIMIT,
@@ -75,15 +72,12 @@ def _context(db, **kwargs):
     )
 
 
-def _enable_live(monkeypatch, *, budget: int | None = None, interval: str = "0"):
+def _enable_live(monkeypatch):
     monkeypatch.setenv(tool_live_fetch.LIVE_EXPLORE_ENV, "1")
-    monkeypatch.setenv(tool_live_fetch.LIVE_MIN_INTERVAL_ENV, interval)
     monkeypatch.setenv("WEBARCHIVER_PROXY_POOL_ENABLED", "0")
     from webarchiver.settings import get_settings
 
     get_settings.cache_clear()
-    if budget is not None:
-        monkeypatch.setenv(tool_live_fetch.LIVE_MAX_FETCHES_ENV, str(budget))
 
 
 def _fake_capture(url: str, **overrides) -> CaptureResult:
@@ -136,22 +130,17 @@ def _fetch(context, url: str, **arguments):
     return fetch_live_url(context, payload)
 
 
-def test_disabled_by_default(db, monkeypatch):
+def test_enabled_by_default_and_can_be_explicitly_disabled(db, monkeypatch):
     monkeypatch.delenv(tool_live_fetch.LIVE_EXPLORE_ENV, raising=False)
+    assert live_explore_enabled() is True
+
+    monkeypatch.setenv(tool_live_fetch.LIVE_EXPLORE_ENV, "0")
     assert live_explore_enabled() is False
     result = fetch_live_url(_context(db), {"url": "https://example.test/a"})
     assert result == {"status": "error", "error": "live_exploration_disabled"}
 
-
-def test_env_budget_parsing(monkeypatch):
-    monkeypatch.delenv(tool_live_fetch.LIVE_MAX_FETCHES_ENV, raising=False)
-    assert live_fetch_budget() == DEFAULT_LIVE_MAX_FETCHES
-    monkeypatch.setenv(tool_live_fetch.LIVE_MAX_FETCHES_ENV, "7")
-    assert live_fetch_budget() == 7
-    monkeypatch.setenv(tool_live_fetch.LIVE_MAX_FETCHES_ENV, "junk")
-    assert live_fetch_budget() == DEFAULT_LIVE_MAX_FETCHES
-    monkeypatch.setenv(tool_live_fetch.LIVE_MAX_FETCHES_ENV, "-3")
-    assert live_fetch_budget() == DEFAULT_LIVE_MAX_FETCHES
+    monkeypatch.setenv(tool_live_fetch.LIVE_EXPLORE_ENV, "1")
+    assert live_explore_enabled() is True
 
 
 def test_cross_origin_urls_are_allowed_and_url_validation_remains(db, monkeypatch):
@@ -166,6 +155,55 @@ def test_cross_origin_urls_are_allowed_and_url_validation_remains(db, monkeypatc
     assert result["error"] == "invalid_url"
     result = _fetch(_context(db), "https://example.test/a", transport="warp")
     assert result["error"] == "invalid_transport"
+
+
+def test_live_fetch_reserves_global_canonical_apex_before_transport(db, monkeypatch):
+    from webarchiver.capture.politeness import configure_apex_throttle
+
+    _enable_live(monkeypatch)
+    configure_apex_throttle(windows=((60.0, 10),))
+    calls: list[str] = []
+
+    def fetch(url: str, **_kwargs) -> CaptureResult:
+        calls.append(url)
+        return _fake_capture(url)
+
+    monkeypatch.setattr("webarchiver.capture.requests_capture.fetch_url", fetch)
+
+    first = _fetch(_context(db), "https://example.test/a")
+    denied = _fetch(_context(db), "https://example.test/b")
+
+    assert first["status"] == "ok"
+    assert denied["status"] == "error"
+    assert denied["error"] == "rate_limited"
+    assert denied["cost"] == 10
+    assert denied["retry_after_seconds"] > 0
+    assert calls == ["https://example.test/a"]
+    assert db.query(GetCapture).count() == 1
+
+
+def test_live_fetch_fails_closed_when_global_limiter_is_unavailable(db, monkeypatch):
+    from webarchiver.capture.global_politeness import RateLimitUnavailable
+
+    _enable_live(monkeypatch)
+
+    class UnavailableLimiter:
+        def reserve(self, *_args, **_kwargs):
+            raise RateLimitUnavailable("unavailable")
+
+    monkeypatch.setattr(tool_live_fetch, "apex_throttle", lambda: UnavailableLimiter())
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda *_args, **_kwargs: pytest.fail("unadmitted request reached transport"),
+    )
+
+    result = _fetch(_context(db), "https://example.test/a")
+
+    assert result == {
+        "status": "error",
+        "error": "global_rate_limit_unavailable",
+    }
+    assert db.query(GetCapture).count() == 0
 
 
 @pytest.mark.parametrize(
@@ -385,11 +423,7 @@ def test_successful_http_fetch_stores_real_capture(db, monkeypatch):
     assert result["status"] == "ok"
     assert result["stored_artifact"] is True
     assert result["title"] == "Example Page"
-    assert result["budget"] == {
-        "used": 1,
-        "limit": DEFAULT_LIVE_MAX_FETCHES,
-        "remaining": None,
-    }
+    assert "budget" not in result
     assert "fetched_at" in result
 
     capture = db.query(GetCapture).one()
@@ -401,11 +435,7 @@ def test_successful_http_fetch_stores_real_capture(db, monkeypatch):
     assert url_row.last_capture_id == capture.id
     assert url_row.last_http_status == 200
     assert url_row.last_success_at is not None
-    replay = db.query(ReplayUrlkeyCaptureIndex).one()
-    assert replay.capture_kind == "get"
-    assert replay.capture_id == capture.id
-    assert replay.url_id == url_row.id
-    assert tool_live_fetch.replay_urlkey_capture_index_is_persisted(
+    assert tool_live_fetch.capture_is_persisted(
         db,
         capture_kind="get",
         capture_id=int(capture.id),
@@ -414,37 +444,36 @@ def test_successful_http_fetch_stores_real_capture(db, monkeypatch):
     )
 
 
-def test_live_fetch_replay_upsert_failure_rolls_back_without_commit(db, monkeypatch):
+def test_live_fetch_capture_verification_error_rolls_back_without_commit(db, monkeypatch):
     _enable_live(monkeypatch)
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
         lambda url, **_kwargs: _fake_capture(url),
     )
 
-    def fail_upsert(*_args, **_kwargs):
-        raise tool_live_fetch.ReplayUrlkeyIndexPersistenceError("forced upsert failure")
+    def fail_verification(*_args, **_kwargs):
+        raise tool_live_fetch.CapturePersistenceError("forced capture verification failure")
 
-    monkeypatch.setattr(tool_live_fetch, "upsert_replay_urlkey_capture_index", fail_upsert)
+    monkeypatch.setattr(tool_live_fetch, "capture_is_persisted", fail_verification)
     commit = MagicMock(wraps=db.commit)
     rollback = MagicMock(wraps=db.rollback)
     monkeypatch.setattr(db, "commit", commit)
     monkeypatch.setattr(db, "rollback", rollback)
 
     with pytest.raises(
-        tool_live_fetch.ReplayUrlkeyIndexPersistenceError,
-        match="forced upsert failure",
+        tool_live_fetch.CapturePersistenceError,
+        match="forced capture verification failure",
     ):
-        _fetch(_context(db), "https://example.test/upsert-fails")
+        _fetch(_context(db), "https://example.test/verification-errors")
 
     commit.assert_not_called()
     rollback.assert_called_once_with()
     assert db.query(GetCapture).count() == 0
-    assert db.query(ReplayUrlkeyCaptureIndex).count() == 0
     assert db.query(GetUrl).count() == 0
     assert db.query(Artifact).count() == 0
 
 
-def test_live_fetch_replay_verify_failure_rolls_back_without_commit(db, monkeypatch):
+def test_live_fetch_incomplete_capture_graph_rolls_back_without_commit(db, monkeypatch):
     _enable_live(monkeypatch)
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
@@ -452,7 +481,7 @@ def test_live_fetch_replay_verify_failure_rolls_back_without_commit(db, monkeypa
     )
     monkeypatch.setattr(
         tool_live_fetch,
-        "replay_urlkey_capture_index_is_persisted",
+        "capture_is_persisted",
         lambda *_args, **_kwargs: False,
     )
     commit = MagicMock(wraps=db.commit)
@@ -461,52 +490,16 @@ def test_live_fetch_replay_verify_failure_rolls_back_without_commit(db, monkeypa
     monkeypatch.setattr(db, "rollback", rollback)
 
     with pytest.raises(
-        tool_live_fetch.ReplayUrlkeyIndexPersistenceError,
-        match="missing its Replay identity",
+        tool_live_fetch.CapturePersistenceError,
+        match="capture graph is incomplete",
     ):
         _fetch(_context(db), "https://example.test/verify-fails")
 
     commit.assert_not_called()
     rollback.assert_called_once_with()
     assert db.query(GetCapture).count() == 0
-    assert db.query(ReplayUrlkeyCaptureIndex).count() == 0
     assert db.query(GetUrl).count() == 0
     assert db.query(Artifact).count() == 0
-
-
-def test_live_fetch_does_not_trust_forged_replay_upsert_return(db, monkeypatch):
-    _enable_live(monkeypatch)
-    monkeypatch.setattr(
-        "webarchiver.capture.requests_capture.fetch_url",
-        lambda url, **_kwargs: _fake_capture(url),
-    )
-    forged = ReplayUrlkeyCaptureIndex(
-        capture_kind="get",
-        capture_id=999,
-        urlkey_hash_prefix="0" * 16,
-        urlkey="com,example)/forged",
-        timestamp="19700101000000",
-    )
-    monkeypatch.setattr(
-        tool_live_fetch,
-        "upsert_replay_urlkey_capture_index",
-        lambda *_args, **_kwargs: forged,
-    )
-    commit = MagicMock(wraps=db.commit)
-    rollback = MagicMock(wraps=db.rollback)
-    monkeypatch.setattr(db, "commit", commit)
-    monkeypatch.setattr(db, "rollback", rollback)
-
-    with pytest.raises(
-        tool_live_fetch.ReplayUrlkeyIndexPersistenceError,
-        match="missing its Replay identity",
-    ):
-        _fetch(_context(db), "https://example.test/forged-replay")
-
-    commit.assert_not_called()
-    rollback.assert_called_once_with()
-    assert db.query(GetCapture).count() == 0
-    assert db.query(ReplayUrlkeyCaptureIndex).count() == 0
 
 
 def test_failed_fetch_stores_failed_capture_row(db, monkeypatch):
@@ -527,7 +520,7 @@ def test_failed_fetch_stores_failed_capture_row(db, monkeypatch):
     assert url_row.last_error_kind is not None
 
 
-def test_empty_success_response_stores_zero_byte_artifact_and_replay(db, monkeypatch):
+def test_empty_success_response_stores_zero_byte_artifact(db, monkeypatch):
     _enable_live(monkeypatch)
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
@@ -552,68 +545,37 @@ def test_empty_success_response_stores_zero_byte_artifact_and_replay(db, monkeyp
     assert capture.artifact_id == artifact.id
     assert artifact.size_bytes == 0
     assert url_row.last_capture_id == capture.id
-    assert db.query(ReplayUrlkeyCaptureIndex).count() == 1
+    assert tool_live_fetch.capture_is_persisted(
+        db,
+        capture_kind="get",
+        capture_id=int(capture.id),
+    )
 
 
-def test_budget_uses_the_durable_live_capture_ledger(db, monkeypatch):
-    _enable_live(monkeypatch, budget=2)
+def test_live_fetch_has_no_tool_local_budget_or_pacing(db, monkeypatch):
+    _enable_live(monkeypatch)
+    # These former controls may remain in a deployment environment during an
+    # upgrade. They are intentionally ignored instead of silently constraining
+    # the LLM exploration tool.
+    monkeypatch.setenv("WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES", "1")
+    monkeypatch.setenv("WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS", "999")
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
         lambda url, **_kwargs: _fake_capture(url),
     )
     context = _context(db)
-    assert _fetch(context, "https://example.test/1")["status"] == "ok"
-    assert _fetch(context, "https://example.test/2")["status"] == "ok"
-    third = _fetch(context, "https://example.test/3")
-    assert third["error"] == "live_fetch_budget_exhausted"
-    assert third["budget"] == {"used": 2, "limit": 2, "remaining": 0}
+    results = [
+        _fetch(context, f"https://example.test/{index}")
+        for index in range(3)
+    ]
+    assert [result["status"] for result in results] == ["ok", "ok", "ok"]
+    assert all("budget" not in result for result in results)
 
 
-def test_untracked_manual_capture_does_not_backfill_the_live_budget(db, monkeypatch):
-    _enable_live(monkeypatch, budget=1)
-    untracked = _store_passive_seed(
-        db,
-        "https://example.test/untracked",
-        html="<html><body>untracked manual capture</body></html>",
-    )
-    untracked.trigger_type = TriggerType.MANUAL
-    db.commit()
-    monkeypatch.setattr(
-        "webarchiver.capture.requests_capture.fetch_url",
-        lambda url, **_kwargs: _fake_capture(url),
-    )
-
-    first = _fetch(_context(db), "https://example.test/tracked")
-    assert first["status"] == "ok"
-    assert first["budget"] == {"used": 1, "limit": 1, "remaining": 0}
-    assert _fetch(_context(db), "https://example.test/exhausted")["error"] == (
-        "live_fetch_budget_exhausted"
-    )
-
-
-def test_optional_budget_counts_live_calls_not_passive_seed_rows(db, monkeypatch):
-    _enable_live(monkeypatch, budget=1)
-    _store_passive_seed(
-        db,
-        "https://example.test/seed",
-        html="<html><body>passive</body></html>",
-    )
-    monkeypatch.setattr(
-        "webarchiver.capture.requests_capture.fetch_url",
-        lambda url, **_kwargs: _fake_capture(url),
-    )
-    context = _context(db)
-    first = _fetch(context, "https://example.test/live")
-    assert first["status"] == "ok"
-    assert first["budget"] == {"used": 1, "limit": 1, "remaining": 0}
-    second = _fetch(context, "https://example.test/live-2")
-    assert second["error"] == "live_fetch_budget_exhausted"
-
-
-def test_refetch_supersedes_previous_capture_but_spends_budget(db, monkeypatch):
+def test_refetch_supersedes_previous_capture_without_tool_local_budget(db, monkeypatch):
     """Re-fetching one URL keeps exactly one live capture visible (the newest
-    rendered view wins for induction) while still consuming fetch budget."""
-    _enable_live(monkeypatch, budget=3)
+    rendered view wins for induction) without imposing an exploration quota."""
+    _enable_live(monkeypatch)
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
         lambda url, **_kwargs: _fake_capture(url, html="<html><title>Raw</title><body>raw</body></html>"),
@@ -630,14 +592,9 @@ def test_refetch_supersedes_previous_capture_but_spends_budget(db, monkeypatch):
 
     live_rows = db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).all()
     assert [int(row.id) for row in live_rows] == [second["capture_id"]]
-    replay_rows = db.query(ReplayUrlkeyCaptureIndex).all()
-    assert [int(row.capture_id) for row in replay_rows] == [second["capture_id"]]
-    assert second["budget"] == {"used": 2, "limit": 3, "remaining": 1}
     third = _fetch(context, "https://example.test/page")
     assert third["status"] == "ok"
-    assert third["budget"] == {"used": 3, "limit": 3, "remaining": 0}
-    exhausted = _fetch(context, "https://example.test/other")
-    assert exhausted["error"] == "live_fetch_budget_exhausted"
+    assert "budget" not in third
 
 
 def test_reuse_proof_blocks_pair_supersession_until_root_settlement(
@@ -654,7 +611,7 @@ def test_reuse_proof_blocks_pair_supersession_until_root_settlement(
     )
     first = _fetch(_context(db), url)
     old_capture_id = int(first["capture_id"])
-    db.rollback()  # close the post-response budget read transaction
+    db.rollback()  # close the post-response transaction
 
     engine = db.get_bind()
     Session = sessionmaker(bind=engine, future=True)
@@ -746,10 +703,11 @@ def test_reuse_proof_blocks_pair_supersession_until_root_settlement(
             (old_capture_id, True),
             (new_capture_id, False),
         ]
-        assert [
-            int(row.capture_id)
-            for row in verify.query(ReplayUrlkeyCaptureIndex).all()
-        ] == [new_capture_id]
+        assert tool_live_fetch.capture_is_persisted(
+            verify,
+            capture_kind="get",
+            capture_id=new_capture_id,
+        )
         assert verify.get(GetUrl, int(refreshed["url_id"])).last_capture_id == (
             new_capture_id
         )
@@ -781,7 +739,7 @@ def test_failed_refetch_preserves_last_successful_live_evidence(db, monkeypatch)
     assert url_row.last_capture_id == first["capture_id"]
 
 
-def test_refetch_refuses_to_supersede_capture_missing_replay(db, monkeypatch):
+def test_refetch_refuses_to_supersede_an_incompletely_locked_capture_set(db, monkeypatch):
     _enable_live(monkeypatch)
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
@@ -789,14 +747,11 @@ def test_refetch_refuses_to_supersede_capture_missing_replay(db, monkeypatch):
     )
     context = _context(db)
     first = _fetch(context, "https://example.test/page")
-    db.query(ReplayUrlkeyCaptureIndex).filter(
-        ReplayUrlkeyCaptureIndex.capture_id == first["capture_id"]
-    ).delete(synchronize_session=False)
-    db.commit()
+    monkeypatch.setattr(tool_live_fetch, "lock_captures", lambda *_args, **_kwargs: [])
 
     with pytest.raises(
-        tool_live_fetch.ReplayUrlkeyIndexPersistenceError,
-        match="incomplete Replay identity set",
+        tool_live_fetch.CapturePersistenceError,
+        match="incomplete capture set",
     ):
         _fetch(context, "https://example.test/page")
 
@@ -973,7 +928,10 @@ def test_update_notes_round_trip(db, tmp_path, monkeypatch):
     get_settings.cache_clear()
 
 
-def test_build_mcp_live_fetch_dispatch_is_gated_by_env(db, monkeypatch):
+def test_build_mcp_live_fetch_is_available_by_default_with_explicit_kill_switch(
+    db,
+    monkeypatch,
+):
     monkeypatch.delenv(tool_live_fetch.LIVE_EXPLORE_ENV, raising=False)
     meta = SiteAiMetaTools(_context(db))
     names = [item["name"] for item in meta.mcp_tool_definitions()]
@@ -986,6 +944,9 @@ def test_build_mcp_live_fetch_dispatch_is_gated_by_env(db, monkeypatch):
         "http",
         "browser",
     ]
+    assert dispatch_meta_tool(meta, "list_fetch_routes", {})["status"] == "ok"
+
+    monkeypatch.setenv(tool_live_fetch.LIVE_EXPLORE_ENV, "0")
     assert dispatch_meta_tool(meta, "fetch_live_url", {"url": "https://example.test/x"}) == {
         "status": "error",
         "error": "live_exploration_disabled",

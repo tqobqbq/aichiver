@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
+import sys
 from collections import Counter
 from collections.abc import Mapping
 from functools import partial
@@ -20,7 +22,8 @@ from webarchiver.site_ai.agent_claude import claude_agent_turn
 from webarchiver.site_ai.agent_codex import (
     cleanup_site_ai_codex_home,
     codex_agent_turn,
-    prepare_site_ai_codex_home,
+    prepare_site_ai_codex_runtime,
+    scrub_stale_site_ai_codex_homes,
     site_ai_codex_model_policy,
 )
 from webarchiver.site_ai.agent_draft_validation import (
@@ -43,6 +46,7 @@ from webarchiver.site_ai.agent_supervisor import (
     drive_autonomous_session,
 )
 from webarchiver.site_ai.agent_targets import build_db_target_validator
+from webarchiver.site_ai.induction_state import read_induction_state
 from webarchiver.site_ai.model_visibility import (
     audit_model_visible_tree,
     merge_model_visibility_audits,
@@ -57,6 +61,7 @@ from webarchiver.storage.factory import build_artifact_storage
 AUTONOMOUS_SESSION_TIMEOUT_ENV = (
     "WEBARCHIVER_SITE_AI_AUTONOMOUS_SESSION_TIMEOUT_SECONDS"
 )
+_LOGGER = logging.getLogger(__name__)
 
 
 class AgentGenerationError(RuntimeError):
@@ -195,7 +200,6 @@ def _live_explore_context(
             if (row := rows_by_url.get(url)) is not None
             and getattr(row, "last_capture_id", None) is not None
         ),
-        "passive_discovery_disabled": True,
         **({"subject_term": subject} if subject else {}),
     }
 
@@ -209,65 +213,6 @@ def _merge_live_explore_context(
     if live_context:
         merged.update(live_context)
     return merged or None
-
-
-def _knowledge_finish_issues(
-    artifacts: Any,
-    *,
-    apex_domain_id: int,
-    candidate_baseline: Mapping[str, str] | None = None,
-) -> list[str]:
-    declaration = getattr(artifacts, "knowledge", None)
-    if declaration is None:
-        return [
-            "finish artifacts require knowledge.updated_topics or "
-            "knowledge.no_candidate_reason"
-        ]
-    topics = list(getattr(declaration, "updated_topics", ()) or ())
-    if not topics:
-        return []
-    from webarchiver.site_ai.review_assets import (
-        candidate_knowledge_snapshot,
-        list_global_knowledge,
-    )
-
-    try:
-        rows = list_global_knowledge(
-            scope="candidate",
-            candidate_apex_domain_id=int(apex_domain_id),
-        )
-        current = (
-            candidate_knowledge_snapshot(apex_domain_id=int(apex_domain_id))
-            if candidate_baseline is not None
-            else None
-        )
-    except Exception as exc:
-        return [
-            "knowledge declaration could not be verified: "
-            f"{type(exc).__name__}: {str(exc)[:200]}"
-        ]
-    existing = {str(row.get("path") or "") for row in rows}
-    issues: list[str] = []
-    for raw_topic in topics:
-        topic = str(raw_topic).strip()
-        candidates = {
-            topic,
-            f"{topic}.md",
-            f"candidate/{topic}",
-            f"candidate/{topic}.md",
-        }
-        matches = candidates & existing
-        if not matches:
-            issues.append(
-                f"knowledge.updated_topics names {topic!r}, but no matching candidate exists"
-            )
-        elif current is not None and not any(
-            current.get(path) != candidate_baseline.get(path) for path in matches
-        ):
-            issues.append(
-                f"knowledge.updated_topics names unchanged candidate {topic!r}"
-            )
-    return issues
 
 
 def _autonomous_folder_request(
@@ -386,6 +331,11 @@ def run_agent_generation(
     provider = resolve_cli_provider_name()
     live_mode = live_explore_enabled()
     run = AgentRun(run_root, run_id, repo_root=repo_root).ensure_dirs()
+    if agent_turn is None and provider == "codex":
+        # A SIGKILL can bypass the normal finalizer. Scrub only credential
+        # copies owned by provably inactive prior runs before preparing this
+        # run's isolated home; markers and rollout evidence remain for audit.
+        scrub_stale_site_ai_codex_homes(run.root.parent)
     if live_mode:
         context = _merge_live_explore_context(
             context,
@@ -403,10 +353,32 @@ def run_agent_generation(
         validate_agent_reference_tree,
     )
 
+    visibility_values = _model_visibility_inputs(
+        db,
+        repo_root=repo_root,
+        reference_root=reference_root,
+        run=run,
+    )
+    forbidden = model_boundary_forbidden_values(
+        os.environ,
+        visibility_values,
+    )
+    snapshot_forbidden_literals = tuple(
+        literal
+        for values in forbidden.values()
+        for literal in values
+    )
     try:
         if not reference_root.exists() or not any(reference_root.iterdir()):
-            build_agent_reference_tree(repo_root, reference_root)
-        validate_agent_reference_tree(reference_root)
+            build_agent_reference_tree(
+                repo_root,
+                reference_root,
+                forbidden_literals=snapshot_forbidden_literals,
+            )
+        validate_agent_reference_tree(
+            reference_root,
+            forbidden_literals=snapshot_forbidden_literals,
+        )
     except (OSError, RuntimeError, ValueError) as exc:
         raise AgentGenerationError(
             "agent reference root failed the current public profile validation"
@@ -419,24 +391,32 @@ def run_agent_generation(
         quota=_agent_max_drafts(),
     )
     isolated_home: Path | None = None
-    if agent_turn is None:
-        agent_turn = _resolve_agent_turn_for_run(provider)
-        if provider == "codex":
-            isolated_home = run.root / "codex-home"
-            try:
-                prepare_site_ai_codex_home(isolated_home)
-            except Exception:
-                cleanup_site_ai_codex_home(isolated_home)
-                raise
-            agent_turn = partial(agent_turn, codex_home=isolated_home)
-    knowledge_baseline: dict[str, str] | None = None
-    if live_mode:
-        from webarchiver.site_ai.review_assets import candidate_knowledge_snapshot
-
-        knowledge_baseline = candidate_knowledge_snapshot(
-            apex_domain_id=int(apex.id)
-        )
+    model_workspace: Path | None = None
     try:
+        if agent_turn is None:
+            agent_turn = _resolve_agent_turn_for_run(provider)
+            if provider == "codex":
+                runtime = prepare_site_ai_codex_runtime()
+                isolated_home = runtime["codex_home"]
+                model_workspace = runtime["workspace"]
+                run.append_supervisor_event(
+                    {
+                        "event": "anonymous_codex_runtime",
+                        "session_root": str(runtime["session_root"]),
+                    }
+                )
+                agent_turn = partial(
+                    agent_turn,
+                    codex_home=isolated_home,
+                    anonymous_cli_runtime=True,
+                )
+        knowledge_baseline: dict[str, str] | None = None
+        if live_mode:
+            from webarchiver.site_ai.review_assets import candidate_knowledge_snapshot
+
+            knowledge_baseline = candidate_knowledge_snapshot(
+                apex_domain_id=int(apex.id)
+            )
         supervisor = SiteAiAgentSupervisor(
             run=run,
             repo_root=repo_root,
@@ -446,18 +426,9 @@ def run_agent_generation(
             agent_turn=agent_turn,
             validate_target=validator,
             provider=provider,
+            model_workspace=model_workspace,
             max_draft_bytes=max_draft_bytes,
             candidate_knowledge_baseline=knowledge_baseline,
-        )
-        visibility_values = _model_visibility_inputs(
-            db,
-            repo_root=repo_root,
-            reference_root=reference_root,
-            run=run,
-        )
-        forbidden = model_boundary_forbidden_values(
-            os.environ,
-            visibility_values,
         )
         allowed_literals: list[object] = [apex.apex_hostname]
         raw_context = dict(context or {})
@@ -473,6 +444,11 @@ def run_agent_generation(
         def validate_finish(lease: Any, envelope: Any) -> dict[str, object]:
             nonlocal semantic_targets
             artifacts = envelope.artifacts
+            if artifacts is None:
+                raise DraftValidationError(
+                    ["finish control envelope is missing artifacts"],
+                    {"status": "failed"},
+                )
             audit = audit_model_visible_tree(
                 lease.draft_root,
                 forbidden_values=forbidden,
@@ -502,6 +478,9 @@ def run_agent_generation(
                     storage_factory=storage_factory,
                     semantic_review_targets=semantic_targets,
                     strict_live_contract=True,
+                    induction_state=read_induction_state(
+                        supervisor.induction_state_path
+                    ),
                 )
             except DraftValidationError as exc:
                 raw_targets = exc.report.get("semantic_review_targets")
@@ -515,29 +494,6 @@ def run_agent_generation(
                         semantic_targets = parsed
                 raise
             report["model_visible_leakage_audit"] = audit
-            if live_mode:
-                issues = _knowledge_finish_issues(
-                    artifacts,
-                    apex_domain_id=apex.id,
-                    candidate_baseline=knowledge_baseline,
-                )
-                if issues:
-                    report["knowledge_issues"] = issues
-                    raise DraftValidationError(issues, report)
-                from webarchiver.site_ai.draft_live_gate import run_draft_live_gate
-
-                live_report = run_draft_live_gate(
-                    db,
-                    draft_root=lease.draft_root,
-                    artifacts=artifacts,
-                    apex_hostname=apex.apex_hostname,
-                )
-                report["draft_live_gate"] = live_report
-                if not live_report.get("passed"):
-                    raise DraftValidationError(
-                        [str(item) for item in live_report.get("issues", ())],
-                        report,
-                    )
             return report
 
         effective_prompt = (
@@ -568,7 +524,19 @@ def run_agent_generation(
         ) from exc
     finally:
         if isolated_home is not None:
-            cleanup_site_ai_codex_home(isolated_home)
+            primary_error = sys.exception()
+            try:
+                cleanup_site_ai_codex_home(isolated_home)
+            except Exception as cleanup_error:
+                if primary_error is None:
+                    raise
+                # Preserve the generation failure. Cleanup diagnostics are
+                # deliberately value-free; the next run will retry the scrub.
+                _LOGGER.error(
+                    "isolated Codex home cleanup failed while preserving "
+                    "the primary generation error; error_kind=%s",
+                    type(cleanup_error).__name__,
+                )
 
 
 def _run_autonomous_generation(
@@ -641,7 +609,34 @@ def _complete_agent_generation_result(
     register_script: Callable[[Session, str], Any],
 ) -> dict[str, object]:
     lease = outcome.lease
+    if outcome.envelope.action == "refuse":
+        recommended_action = (
+            "keep_default_capture"
+            if lease.target_script_id is None
+            else "human_review_required"
+        )
+        return {
+            "status": "refused",
+            "refusal": {
+                "reason": outcome.envelope.reason,
+                "recommended_action": recommended_action,
+            },
+            "lease": {
+                "folder_key": lease.folder_key,
+                "target_script_id": lease.target_script_id,
+                "draft_root": lease.draft_root,
+                "state": lease.state.value,
+                "draft_discarded": not Path(lease.draft_root).exists(),
+            },
+            "agent": _agent_metrics(
+                provider_name,
+                supervisor,
+                outcome.validation_revisions,
+            ),
+        }
     artifacts = outcome.envelope.artifacts
+    if artifacts is None:  # pragma: no cover - ControlEnvelope invariant
+        raise AgentGenerationError("agent finish result is missing artifacts")
     draft = Path(lease.draft_root)
     scripts = [_draft_path(draft, name) for name in artifacts.scripts]
     codecs = [_draft_path(draft, name) for name in artifacts.codecs]
@@ -669,6 +664,10 @@ def _complete_agent_generation_result(
             "codecs": [str(path) for path in codecs],
             "router": str(router_path),
             "supersedes": dict(artifacts.supersedes),
+            "active_crawl": artifacts.active_crawl.model_dump(
+                mode="json",
+                exclude_none=True,
+            ),
             "live_checks": [
                 check.model_dump(mode="json") for check in artifacts.live_checks
             ],

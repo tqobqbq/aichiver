@@ -3,7 +3,14 @@ from __future__ import annotations
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 
 PackageStatus = Literal["draft", "staging", "candidate", "approved", "finalized", "frozen", "refused"]
@@ -29,6 +36,7 @@ _MEDIA_FIELD_HINTS = frozenset(
 
 # Package statuses whose script serves live production traffic (vs trial/staging).
 PRODUCTION_PACKAGE_STATUSES = ("approved", "finalized")
+ACTIVE_CRAWL_TEXT_MAX_CHARS = 500
 
 
 class StoragePolicy(BaseModel):
@@ -52,6 +60,51 @@ class StoragePolicy(BaseModel):
     def validate_custom_tables(self) -> "StoragePolicy":
         if self.use_custom_tables and not self.custom_tables:
             raise ValueError("custom_tables must be declared when use_custom_tables is true")
+        return self
+
+
+class ActiveCrawlAssessment(BaseModel):
+    """Explicit evidence-based decision about periodic active crawling."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    worthwhile: StrictBool
+    evidence: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=ACTIVE_CRAWL_TEXT_MAX_CHARS,
+    )
+    reason: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=ACTIVE_CRAWL_TEXT_MAX_CHARS,
+    )
+
+    @field_validator("evidence", "reason", mode="before")
+    @classmethod
+    def _normalize_explanation(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _validate_branch(self) -> "ActiveCrawlAssessment":
+        if self.worthwhile:
+            if self.evidence is None:
+                raise ValueError(
+                    "active_crawl worthwhile=true requires non-empty evidence"
+                )
+            if self.reason is not None:
+                raise ValueError(
+                    "active_crawl worthwhile=true must not declare reason"
+                )
+            return self
+        if self.reason is None:
+            raise ValueError(
+                "active_crawl worthwhile=false requires a non-empty reason"
+            )
+        if self.evidence is not None:
+            raise ValueError(
+                "active_crawl worthwhile=false must not declare evidence"
+            )
         return self
 
 
@@ -88,6 +141,73 @@ class PlanRegistration(BaseModel):
         return str(value).strip()
 
 
+class DiscoveryLink(BaseModel):
+    """One listing field that yields URLs for a declared detail flow."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    field: str
+    target_crawler: str
+    target_page_type: str
+    min_urls: int = Field(default=1, ge=1)
+
+    @field_validator("field", "target_crawler", "target_page_type")
+    @classmethod
+    def _normalize_text(cls, value: str) -> str:
+        return _required_text(value)
+
+    @field_validator("min_urls", mode="before")
+    @classmethod
+    def _validate_min_urls(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("min_urls must be an integer greater than zero")
+        return value
+
+
+class NextUrlPagination(BaseModel):
+    """Pagination proven by a next URL emitted by the listing record."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    next_url_field: str
+    target_crawler: str
+
+    @field_validator("next_url_field", "target_crawler")
+    @classmethod
+    def _normalize_text(cls, value: str) -> str:
+        return _required_text(value)
+
+
+class CompleteCountPagination(BaseModel):
+    """Pagination proven complete by collected and advertised total counts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    collected_count_field: str
+    total_count_field: str
+
+    @field_validator("collected_count_field", "total_count_field")
+    @classmethod
+    def _normalize_text(cls, value: str) -> str:
+        return _required_text(value)
+
+
+class TerminalPagination(BaseModel):
+    """Pagination proven by an explicit terminal-state field."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    terminal_field: str
+
+    @field_validator("terminal_field")
+    @classmethod
+    def _normalize_text(cls, value: str) -> str:
+        return _required_text(value)
+
+
+PaginationContract = NextUrlPagination | CompleteCountPagination | TerminalPagination
+
+
 class LiveCheck(BaseModel):
     """One evidence-backed URL the staged package must execute successfully.
 
@@ -110,6 +230,10 @@ class LiveCheck(BaseModel):
     min_records: int = Field(default=1, ge=1)
     expect_media: bool = False
     media_fields: list[str] = Field(default_factory=list)
+    expected_media_count_field: str | None = None
+    discovery_links: list[DiscoveryLink] | None = Field(default=None, min_length=1)
+    inline_entity_fields: list[str] | None = Field(default=None, min_length=1)
+    pagination: PaginationContract | None = None
     reason: str = ""
 
     @field_validator("url")
@@ -139,6 +263,29 @@ class LiveCheck(BaseModel):
     def _normalize_optional_fields(cls, value: list[str]) -> list[str]:
         return _dedupe_non_empty(value)
 
+    @field_validator("expected_media_count_field")
+    @classmethod
+    def _normalize_expected_media_count_field(
+        cls,
+        value: str | None,
+    ) -> str | None:
+        if value is None:
+            return None
+        return _required_text(value)
+
+    @field_validator("inline_entity_fields")
+    @classmethod
+    def _normalize_inline_entity_fields(
+        cls,
+        value: list[str] | None,
+    ) -> list[str] | None:
+        if value is None:
+            return None
+        normalized = _dedupe_non_empty(value)
+        if not normalized:
+            raise ValueError("inline_entity_fields must contain a non-empty value")
+        return normalized
+
     @field_validator("source_capture_ids")
     @classmethod
     def _normalize_capture_ids(cls, value: list[int]) -> list[int]:
@@ -151,6 +298,55 @@ class LiveCheck(BaseModel):
         return out
 
     @model_validator(mode="after")
+    def _require_listing_flow_contract(self) -> "LiveCheck":
+        listing_fields_present = any(
+            value is not None
+            for value in (
+                self.discovery_links,
+                self.inline_entity_fields,
+                self.pagination,
+            )
+        )
+        if self.page_role != "listing":
+            if listing_fields_present:
+                raise ValueError(
+                    "discovery_links, inline_entity_fields, and pagination are "
+                    "allowed only for listing live checks"
+                )
+            return self
+
+        if self.pagination is None:
+            raise ValueError("listing live checks must declare pagination")
+        if not self.discovery_links and not self.inline_entity_fields:
+            raise ValueError(
+                "listing live checks must declare discovery_links or "
+                "inline_entity_fields"
+            )
+
+        evidence_fields = set(self.inline_entity_fields or ())
+        evidence_fields.update(
+            link.field for link in (self.discovery_links or ())
+        )
+        if isinstance(self.pagination, NextUrlPagination):
+            evidence_fields.add(self.pagination.next_url_field)
+        elif isinstance(self.pagination, CompleteCountPagination):
+            evidence_fields.update(
+                {
+                    self.pagination.collected_count_field,
+                    self.pagination.total_count_field,
+                }
+            )
+        else:
+            evidence_fields.add(self.pagination.terminal_field)
+        missing = sorted(evidence_fields - set(self.required_fields))
+        if missing:
+            raise ValueError(
+                "listing flow evidence fields must also be declared in "
+                f"required_fields: {missing}"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _require_meaningful_output(self) -> "LiveCheck":
         meaningful = [
             field
@@ -160,6 +356,16 @@ class LiveCheck(BaseModel):
         ]
         if self.expect_media and not self.media_fields:
             raise ValueError("live checks with expect_media must declare media_fields")
+        if self.expected_media_count_field is not None:
+            if not self.expect_media:
+                raise ValueError(
+                    "expected_media_count_field requires expect_media=true"
+                )
+            if self.expected_media_count_field not in self.required_fields:
+                raise ValueError(
+                    "expected_media_count_field must also be declared in "
+                    "required_fields"
+                )
         declared_output_fields = {*self.required_fields, *self.media_fields}
         unknown_primary = sorted(
             set(self.primary_content_fields) - declared_output_fields
@@ -249,6 +455,10 @@ class SiteAiPackageManifest(BaseModel):
         ]
     )
     storage_policy: StoragePolicy = Field(default_factory=StoragePolicy)
+    # Historical manifests predate the explicit decision. New materialization
+    # paths require and persist it; keeping this optional is read compatibility
+    # only, not permission to omit it while authoring a new package.
+    active_crawl: ActiveCrawlAssessment | None = None
     plans: list[PlanRegistration] = Field(default_factory=list)
     live_checks: list[LiveCheck] = Field(default_factory=list)
     trial_policy: dict[str, int] = Field(default_factory=lambda: {"required_consecutive_successes": 10, "max_rewrites": 5})
@@ -285,6 +495,21 @@ class SiteAiPackageManifest(BaseModel):
         entries = [plan.entry for plan in self.plans]
         if len(entries) != len(set(entries)):
             raise ValueError("plans entries must be unique per package")
+        if self.active_crawl is not None:
+            periodic_entries = [
+                plan.entry
+                for plan in self.plans
+                if plan.interval_seconds is not None
+            ]
+            if self.active_crawl.worthwhile and not periodic_entries:
+                raise ValueError(
+                    "active_crawl worthwhile=true requires at least one plan "
+                    "with positive interval_seconds"
+                )
+            if not self.active_crawl.worthwhile and self.plans:
+                raise ValueError(
+                    "active_crawl worthwhile=false requires plans to be empty"
+                )
         urls = [check.url for check in self.live_checks]
         if len(urls) != len(set(urls)):
             raise ValueError("live check urls must be unique per package")
@@ -566,28 +791,39 @@ class TemplateContract:
     assertions are the codec's literal anchors and are executed by ``assert_extract``.
     """
 
-    def __init__(self, *, meta: TemplateContractMeta, oneof_field: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        meta: TemplateContractMeta,
+        oneof_field: str | None = None,
+        oneof_forms: tuple[str, ...] = (),
+    ) -> None:
         self.meta = meta
         self._oneof_field = oneof_field
+        self._oneof_forms = oneof_forms
 
     @classmethod
     def from_template(cls, template) -> "TemplateContract":
         root = getattr(template, "template", template)
         meta = TemplateContractMeta.model_validate(contract_meta_payload(template.meta))
         oneof = _record_root_oneof(root)
+        arm_names = tuple(
+            str(name) for name, _arm in getattr(oneof, "arms", ()) or ()
+        )
         if isinstance(meta.record_schema, OneOfRecordSchemaContract):
             if oneof is None:
                 raise ValueError("record_schema.oneof_forms requires exactly one top-level record oneof")
-            arm_names = {str(name) for name, _arm in getattr(oneof, "arms", ()) or ()}
+            arm_name_set = set(arm_names)
             schema_names = set(meta.record_schema.oneof_forms)
-            if arm_names != schema_names:
+            if arm_name_set != schema_names:
                 raise ValueError(
                     "record_schema.oneof_forms must match top-level record oneof forms: "
-                    f"missing={sorted(arm_names - schema_names)}, extra={sorted(schema_names - arm_names)}"
+                    f"missing={sorted(arm_name_set - schema_names)}, extra={sorted(schema_names - arm_name_set)}"
                 )
         return cls(
             meta=meta,
             oneof_field=str(oneof.field) if oneof is not None else None,
+            oneof_forms=arm_names,
         )
 
     @property
@@ -600,7 +836,11 @@ class TemplateContract:
 
     def resolve_record(self, record: dict[str, Any]) -> tuple[RecordSchemaContract, dict[str, Any]]:
         schema = self.record_schema
-        if isinstance(schema, RecordSchemaContract):
+        if self._oneof_field is None:
+            if isinstance(schema, OneOfRecordSchemaContract):
+                raise ValueError(
+                    "record_schema.oneof_forms requires exactly one top-level record oneof"
+                )
             return schema, record
 
         candidates: list[tuple[str, dict[str, Any]]] = []
@@ -619,14 +859,32 @@ class TemplateContract:
                 payload.pop(self._oneof_field, None)
                 candidates.append((nested_form.strip(), payload))
         if not candidates:
-            raise ValueError("record_schema.oneof_forms requires an explicit record form")
+            raise ValueError("root-oneof record requires an explicit record form")
         if len(candidates) != 1:
             raise ValueError("record form is ambiguous between top-level and root-oneof payloads")
         form, payload = candidates[0]
-        selected = schema.schema_for(form)
+        if form not in self._oneof_forms:
+            raise ValueError(f"record form {form!r} is not declared by the root oneof")
+        selected = schema.schema_for(form) if isinstance(schema, OneOfRecordSchemaContract) else schema
         if self._oneof_field and self._oneof_field in {*selected.required_fields, *selected.optional_fields}:
             raise ValueError(f"record form {form!r} reserves root-oneof container field {self._oneof_field!r}")
         return selected, payload
+
+    def codec_render_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Adapt a public record to the codec's root-oneof render shape.
+
+        Public record views flatten a root oneof so persistence and runtime
+        assertions have one stable shape.  The codec renderer still selects an
+        arm from the original nested container.  Rebuild only that direct root
+        boundary; nested region oneofs keep their normal representation.
+        """
+
+        _schema, payload = self.resolve_record(record)
+        if self._oneof_field is None:
+            return payload
+        arm_payload = dict(payload)
+        arm_payload.pop(self._oneof_field, None)
+        return {**arm_payload, self._oneof_field: arm_payload}
 
     def record_schema_for(self, record: dict[str, Any]) -> RecordSchemaContract:
         schema, _payload = self.resolve_record(record)

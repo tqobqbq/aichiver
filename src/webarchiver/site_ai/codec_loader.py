@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 from webarchiver.site_ai import codec_source_cache
+from webarchiver.site_ai.codec_governance_validation import prepare_codec_template
 from webarchiver.site_ai.contracts import TemplateContract
 from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.template_tree.plan import Plan, compile_codec_html
 
 
 def load_template_contract(package_dir: Path, *, script_path: str | Path) -> TemplateContract:
-    return TemplateContract.from_template(load_codec(package_dir, script_path=script_path))
+    plan = load_codec(package_dir, script_path=script_path)
+    template = copy.deepcopy(plan.template)
+    prepared = prepare_codec_template(
+        template,
+        apex_hostname=str(template.meta.get("apex_hostname") or "").strip() or None,
+    )
+    return TemplateContract.from_template(prepared)
 
 
 def load_codec(package_dir: Path, *, script_path: str | Path) -> Plan:

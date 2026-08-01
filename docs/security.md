@@ -1,129 +1,75 @@
 # 安全、权限与合规
 
-## 文档定位
+本文描述当前安全边界和必须保持的 fail-closed 行为。产品需求以 `docs/requirements-and-framework.md` 为准，尚未实现的边界见 `docs/current-state-and-architecture-debt.md`。
 
-本文描述目标权限模型和当前已经明确的安全边界。它不假设所有身份与工作区能力已经完整落地；相关实现偏差请参考 `docs/current-state-and-architecture-debt.md`。
+## 运行与身份边界
 
-## 状态摘要
+当前产品是单用户本机模式，没有多用户、workspace 或浏览器扩展认证面。删除的 human handoff、`/api/handoff/*` 和 session-import 流程不是当前能力，也不作为默认远期承诺。
 
-| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
-|---|---|---|
-| 单用户本机模式下仍保护高风险凭据和操作 | credential encryption 设置检查、trial DB role preflight、runtime/security dashboard surfacing 已存在 | 真实 proxy pool 与凭据轮换仍需在外部目标上验证 |
-| AI/trial 代码默认不污染正式状态 | trial schema、restricted role、public schema write block、trial quota blocked result 已存在；外层 sandbox provider 配置已 fail-closed，当前只支持 `none` | OS/container sandbox、network egress policy 仍是未来独立 runtime boundary |
+以下材料不得出现在日志、模型上下文、运行时设置表或版本控制中：
 
-## 认证
+- 数据库和代理凭据
+- CLI provider token、配置和 session
+- 可复用登录 cookie、storage state 和 captcha/solver secret
+- `WEBARCHIVER_SECRET_KEY` 与 credential encryption key
 
-当前系统为单用户模式，不需要多用户认证体系。历史的 human handoff 浏览器扩展与 `/api/handoff/*` 通道已于 2026-07 随 POST fire-once 重构整体删除（`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md` §5）。
+静态登录凭据由 `capture/escalation/credentials.py` 加密保存。当前没有通用 session import、域名白名单、吊销或过期工作流；文档不能把这些写成已实现保护。
 
-## 高风险操作
+## URL 与网络硬门
 
-以下操作应有明确的操作确认或审计记录：
+- 本地/内网地址、URL 内嵌凭据、控制字符和畸形编码必须在发送前拒绝。
+- banned/paused apex 阻止候选准入和执行。
+- 默认升级链可使用 requests、browser、Cloudflare/captcha solver、login 和 proxy；全部失败时返回 `blocked`，没有人工 handoff tier。
+- POST 是脚本显式 fire-once。失败、挑战或不确定结果不得自动重放。
+- 平台 transport 使用 PostgreSQL per-apex fixed-window 全局额度；锁、数据库或 commit 不确定时在发送前 fail closed。直接第三方网络仍不属于平台可观测或保证的出站策略。
 
-- session import
-- 脚本或 route package rollout policy 修改
-- destructive delete
-- retention / policy 修改
+项目当前没有全局 outbound network sandbox。AI/trial 代码能否访问网络由实际 worker、CLI sandbox、脚本和 provider 路径共同决定，不能仅凭数据库隔离推断网络隔离。
 
-## 会话复用模型
+## AI Package 信任模型
 
-**当前已实现**：登录凭据静态加密保存（`capture/escalation/credentials.py`，Fernet）；Cloudflare/captcha 挑战由升级链路内部的 solver/浏览器 tier 处理，无法通过时以 `blocked` 结果收尾（不再有人工 handoff 回写通道）。
-
-**远期目标（未实现，非一期承诺）**：完整的"会话导入"通道及其安全约束——依赖 `docs/plugin.md` 尚未落地的浏览器扩展导入路径：
-
-- 导入材料静态加密保存
-- 允许域名或子域名由操作员显式控制（域名白名单）
-- allowlist 外复用被阻止
-- 会话可撤销、可过期
-- 会话使用可审计
-
-（代码中目前没有 session import 路径、域名白名单或吊销/过期机制。）
-
-## 数据边界
-
-- session credential、敏感 token、高风险操作保持操作级审计
-- 站点、抓取任务和结果共享同一运行空间
-
-## AI 包安全模型
-
-项目不把 AI 生成包永久视为低能力产物。它们先以受限信任状态产生审查证据，再在通过 trial 和人工审核后升级为 trusted package。
+AI 生成 package 先形成隔离 trial 证据，人工审核后才进入 trusted 路径。Trial packages may run real capture logic before review；这不等于允许它们污染正式状态。
 
 ### Trial packages
 
-Trial packages 在未确认前可以执行真实 capture 逻辑，但数据库写入和正式状态更新必须进入隔离路径：
+- 受控 ORM/helper 写入落到 isolated trial schema；trial context 不得回退到 `public`。唯一公共写例外是平台全局限速器对 `public.apex_rate_limit_windows` 的原子 UPSERT。
+- `route_packages/trial_staging.py` 只克隆 trial 所需平台表；其他显式 `public.*` 写操作仍由 session guard 阻止。限速器使用独立、窄作用域授权，不能借此写其他公共表。
+- local Artifact 写入使用 trial 专属物理目录；拒绝 trial 时清理该 namespace，不修改 production packfiles。
+- trial capture 禁用 browser escalation、proxy、login 和 solver，避免复制 production session/credential/challenge secrets。
+- trial 内先验证 capture、Artifact、codec、record 和 render；public settlement 按 row identity 重新读取、校验并提升允许的数据，不能携带未证明的完整 dict 越过 schema 边界。
+- artifact namespace 由 package id 和 trial run id 派生，不在 trial row 中重复保存。
+- trial 成功、失败或阻塞都不直接更新正式 URL/domain 成功统计。
 
-- normal helper / ORM writes 落入 isolated trial schema
-- trial database context fail-closed，不回退到 `public`
-- script-writable platform tables 在需要时克隆到 trial schema（当前克隆的表列表定义在 `src/webarchiver/route_packages/trial_staging.py` 的 `CORE_TRIAL_TABLES` 中，包括 `scheme_codes`、`content_type_codes`、`apex_domains`、`full_domains`、`script_trials`、`artifact_files`、`artifacts`、`request_bodies`、`get_urls`、`post_urls`、`get_captures`、`post_captures`）
-- 平台 SQLAlchemy 路径阻止显式 `public.*` 写入（通过 `db/session.py` 中的 `_block_public_schema_writes_during_trial` 实现，在 trial schema 绑定期间拦截所有对 `public` schema 的写操作）
-- local artifact bytes 使用 `<local_artifact_root>/trials/<safe-trial-schema>/packfiles` 独立物理目录；拒绝 trial 时同时删除该目录，production packfiles 不变
-- trial capture 只执行一次 requests transport；browser escalation、代理、登录与验证码 solver 均禁用，因此不会读取或复制 production 的 session、credential 或 challenge secrets
-- capture artifact 的读取和 codec 验证保持在 trial DB + artifact context 内；`SiteAiRecordView` 写入、依赖该记录的 render 验证与 trial 治理记录在退出 context 后使用 public
-- artifact namespace 由 package id 和 trial run id 派生，不作为 trial run 表字段重复保存
-- trial runs 记录 successful / failed URL counts、`acceptance_status` 和 `acceptance_reason`
-- trial URL limit 是 `RoutePackageService` 的进程内策略，不写入 trial run 表
-- trial 成功、失败、配额阻塞都不直接更新正式 URL success / capture 字段或正式 domain success / failure 计数
-
-当 runtime trial URL limit 用尽时，本次 capture/frontier attempt 返回并记录 `blocked_trial_quota`，而不是把 URL 写入持久 blocked 状态或单独 parking 表。
+阻塞通过进程内 `TrialBlockedResult` 表达，不创建 trial run row。当前真实原因只有 candidate 等待审核和 frozen apex；`trial_quota_exhausted` / `blocked_trial_quota` 是历史名称，代码没有真实 URL 计数配额门，而且该配额已明确推迟。该结果只影响当次 attempt，frontier 不写持久 blocked/parking 状态。
 
 ### Trusted packages
 
-通过人工审核后，package 可以晋升为 trusted active state。被晋升后的包具有与手写、审核通过包同等级的能力。
+Reviewed and promoted packages 使用正常数据库角色，并获得与审核通过的手写 package 同级的能力。晋升至少要求 accepted trial、人工 `review_note`、审核时间和可验证的 package/Git 证据。
 
-当前 promotion 记录至少应包括：
-
-- 被审核的 trial run
-- `review_note`
-- 审核时间
-- trial acceptance 状态与理由
-
-当前 MVP 只实现 accepted trial schema 整体晋升和 `reject` 拒绝路径；promotion 只把审核通过的 staging 包整体晋升，不把可配置 promotion policy 作为持久字段。包模型是 `SiteAiPackage`（`db/model_site_ai.py`），生命周期状态为 `staging`、`candidate`、`approved`、`frozen`、`refused`、`autonomous`、`finalized`（`route_packages/lifecycle.py`）；没有 `active`/`validated`/`rolled_back` 状态。selected promotion is reserved for a later phase。
+当前 package 状态是 `staging`、`candidate`、`approved`、`finalized`、`frozen`、`refused`。没有 `active`、`validated` 或 `rolled_back` 状态；恢复上一稳定 package 也尚未实现。
 
 ## Trial DB Role Isolation
 
-当 `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true` 时：
+启用 `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true` 时：
 
-- route-package trial 路由与 capture execution 在 worker subprocess 中运行
-- `WEBARCHIVER_DATABASE_URL` 被替换为 `WEBARCHIVER_TRIAL_DATABASE_URL`
-- 该 trial URL 应使用 restricted PostgreSQL role
+- route-package trial 在 worker subprocess 中运行。
+- worker receives `WEBARCHIVER_TRIAL_DATABASE_URL` as its project database URL。
+- 该 URL 必须使用 restricted PostgreSQL role，并把 search path 固定到目标 trial schema。
+- 控制面使用正常角色创建 schema、克隆表并授予最小权限。
 
-控制面仍使用正常数据库角色去：
+restricted role 只应获得目标 schema 的 `USAGE` / `CREATE`、所需表权限和 sequence privileges；公共 schema 只额外授予 `apex_rate_limit_windows` 的 `SELECT` / `INSERT` / `UPDATE`，用于所有 trial transport 共用的全局限速结算，不授予其他公共表写权限。
 
-- 创建 trial schema
-- 克隆脚本可写平台表
-- 向 `WEBARCHIVER_TRIAL_DB_ROLE_NAME` 授权
+这个模式是本机 worker process + 数据库角色/搜索路径隔离，不是完整 hostile-code sandbox、network egress policy 或 OS-level resource boundary。`WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER` 当前只支持 `none`；其他值 fail closed，不得静默降级。
 
-restricted PostgreSQL role 应只获得：
+## 自定义表与 DDL
 
-- 目标 trial schema 的 `USAGE`
-- 目标 trial schema 的 `CREATE`
-- trial schema 内所需表和 sequence privileges
+- trial schema 中可执行受控 DDL；生产 DDL 仍要求成功 trial、人工 review 和显式环境开关。
+- 自定义表名映射到脚本 namespace，标识符和列类型走白名单，值使用 bind parameter；不接受裸 SQL。
+- 内容表示由脚本决定：JSON/JSONB/TEXT 列可以保存完整结构化结果、正文或 raw HTML，`record_json` 也可以保存完整 record；平台不做语义过滤，也不因 payload 大小强制 Artifact indirection。
+- `store_artifact` 是脚本可显式调用的对象/二进制持久化工具。被动 capture 的 source-response Artifact 由平台结算，但不会自动追加 derived useful 或 batch Artifact。
+- restricted DB role 不是脚本安全沙箱；trusted code 仍需要 code review 和 package governance。
 
-它不应获得 `public` schema 写权限。
+## 高风险操作与删除
 
-这个模式的边界必须讲清楚：
+schema reset、hard delete、credential 变更、package approve/reject/freeze/finalize 和 retention 修改必须有显式操作确认或审计证据。
 
-- 它在 trial role correctly restricted 时提供项目数据库写隔离
-- 它不是完整 hostile-code sandbox
-- 它不是 network egress policy
-- 它不是 OS-level resource boundary
-- 项目当前支持本机 worker process + 数据库角色/搜索路径隔离，不把 Docker / compose 作为运行前提
-- `WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER` 当前唯一支持值是 `none`；设置 `container`、`bubblewrap` 或未知值会 fail-closed，而不是悄悄降级为无沙箱执行
-
-## 合规控制
-
-当前落地：
-
-- domain allowlists / denylists（apex 状态 banned/paused 直接挡准入与执行）
-- URL 安全硬门：本地/内网地址、URL 内嵌凭据、控制字符、畸形编码一律拒绝
-- 对敏感操作的 audit logs
-
-知情取舍（2026-07 fast-feedback 重构）：robots.txt 处理与独立 crawl rate limits 已整体删除——原实现是零调用方的虚构礼貌层；待真实礼貌需求出现时再按最小实现重建。
-
-## 删除语义
-
-系统需要同时支持：
-
-- soft delete：用于可恢复流程
-- hard delete：用于敏感或合规性清理
-
-默认应优先 soft delete，除非存在明确的硬删除要求。
+普通生命周期优先 soft delete；敏感清理或已明确的数据删除可以 hard delete。任何删除都必须先证明引用关系，允许留下无引用物理尾部，但禁止保留指向已删除或未可靠落盘对象的数据库引用。

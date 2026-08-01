@@ -18,7 +18,8 @@ from webarchiver.api.app import create_app
 from webarchiver.api.deps import db_session
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.candidate_discovery.config import cached_url_filter_policy
-from webarchiver.db.models import Artifact, GetCapture, ReplayUrlkeyCaptureIndex
+from webarchiver.capture.persistence import capture_is_persisted
+from webarchiver.db.models import Artifact, GetCapture
 from webarchiver.db.session import Base
 from webarchiver.search.service import search_captures
 from webarchiver.settings import Settings, get_settings
@@ -56,6 +57,7 @@ def test_capture_storage_replay_search_local_smoke(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr("webarchiver.capture.requests_capture.get_settings", lambda: settings)
     monkeypatch.setattr("webarchiver.capture.escalation.orchestrator.get_settings", lambda: settings)
     monkeypatch.setattr("webarchiver.api.app.get_settings", lambda: settings)
+    monkeypatch.setattr("webarchiver.api.routes_replay.get_settings", lambda: settings)
     monkeypatch.setattr("scripts.system.baseline_script_base.get_settings", lambda: settings)
     # The fixture owns this loopback server. Bypass the transport SSRF gate
     # only for the local smoke; production remains fail-closed.
@@ -90,14 +92,18 @@ def test_capture_storage_replay_search_local_smoke(tmp_path, monkeypatch) -> Non
             assert capture_kind == "get"
             assert capture.http_status == 200
             assert build_artifact_storage().get_bytes(artifact.storage_path).decode("utf-8").startswith("<!doctype html>")
-            assert db.query(ReplayUrlkeyCaptureIndex).filter_by(capture_kind="get", capture_id=capture_id).one().http_status == 200
+            assert capture_is_persisted(db, capture_kind="get", capture_id=capture_id)
 
-            with _replay_client(db, service) as client:
-                replay = client.get(f"/api/replay/get/{capture_id}/render")
+            with _replay_client(db, service, settings) as client:
+                timestamp = int(capture.finished_at.timestamp())
+                replay = client.get(
+                    f"/render/{timestamp}/{url}",
+                    headers={"Sec-Fetch-Dest": "iframe", "Sec-Fetch-Site": "same-site"},
+                )
                 assert replay.status_code == 200
                 assert "Memento-Datetime" in replay.headers
                 assert "Local Smoke Archive Article" in replay.text
-                assert f"/api/replay/get/{capture_id}/resource?url=" in replay.text
+                assert "data-webarchiver-replay-runtime" in replay.text
 
             [match] = search_captures(db, "article", deduplicate=True)
             assert match["capture_kind"] == "get"
@@ -138,7 +144,7 @@ def _bind_baseline_script_session(monkeypatch, db: Session) -> None:
 
 
 @contextmanager
-def _replay_client(db: Session, service: ArchiveService) -> Iterator[TestClient]:
+def _replay_client(db: Session, service: ArchiveService, settings: Settings) -> Iterator[TestClient]:
     maintenance = BackgroundMaintenanceService(
         frontier_runner=service.frontier_runner,
         session_factory=lambda: db,
@@ -150,15 +156,8 @@ def _replay_client(db: Session, service: ArchiveService) -> Iterator[TestClient]
         yield db
 
     app.dependency_overrides[db_session] = override_db
-    import webarchiver.api.routes_replay as routes_replay
-
-    previous_service = routes_replay.service
-    routes_replay.service = service
-    try:
-        with TestClient(app) as client:
-            yield client
-    finally:
-        routes_replay.service = previous_service
+    with TestClient(app, base_url=settings.replay_origin) as client:
+        yield client
 
 
 @contextmanager

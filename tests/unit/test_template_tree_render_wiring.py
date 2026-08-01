@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 
+from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.template_tree import extract, induce, render
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
@@ -131,6 +132,7 @@ def test_site_script_public_render_sanitizes_codec_output(tmp_path):
         Hole(field="body", content_kind="rich_html"),
         "</section></article>",
     ])
+    template = prepare_codec_template(template, apex_hostname="example.com")
     (tmp_path / "0.codec.html").write_text(to_codec_html(template), encoding="utf-8")
 
     class _S(SiteScript):

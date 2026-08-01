@@ -19,7 +19,7 @@ from uuid import UUID
 DISABLED_AGENT_DATABASE_URL = "postgresql+psycopg://site_ai_agent_disabled:disabled@127.0.0.1:1/webarchiver"
 AGENT_DATABASE_URL_ENV = "WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL"
 CODEX_CONFIG_OVERRIDES_ENV = "WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON"
-_CODEX_REQUIRED_INSTRUCTIONS_PATH = "/root/.codex/RTK.md"
+_CODEX_REQUIRED_INSTRUCTIONS_PATH = str(Path.home() / ".codex" / "RTK.md")
 _CODEX_REQUIRED_INSTRUCTIONS_READ_COMMANDS = frozenset(
     {"cat", "head", "nl", "tail", "wc"}
 )

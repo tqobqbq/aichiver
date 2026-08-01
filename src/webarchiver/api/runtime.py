@@ -24,6 +24,12 @@ def _frontier_runner_from_env() -> FrontierRunner:
     return FrontierRunner()
 
 
+def refresh_restart_bound_services() -> None:
+    """Rebuild construction-time services after startup settings activation."""
+
+    archive_service.frontier_runner = _frontier_runner_from_env()
+
+
 archive_service = ArchiveService(frontier_runner=_frontier_runner_from_env())
 generated_script_file_service = GeneratedScriptFileService()
 review_dashboard_service = ReviewDashboardService()
@@ -37,6 +43,7 @@ __all__ = [
     "archive_service",
     "generated_script_file_service",
     "review_dashboard_service",
+    "refresh_restart_bound_services",
     "search_service",
     "ScriptGovernanceError",
     "script_governance_service",

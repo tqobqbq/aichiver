@@ -12,12 +12,12 @@ from sqlalchemy.orm import sessionmaker
 from scripts.system.baseline_script_base import BaselineCrawlerScript
 from webarchiver.application.script_execution import ScriptExecutionService
 from webarchiver.capture.base import CaptureResult
+from webarchiver.capture.persistence import capture_is_persisted
 from webarchiver.db.models import (
     ApexDomain,
     Artifact,
     GetCapture,
     GetUrl,
-    ReplayUrlkeyCaptureIndex,
     SiteAiPackage,
     SiteAiRecordView,
 )
@@ -162,6 +162,10 @@ def _agent_fn(db, *, repo: Path):
                 "codecs": [str(draft.codec_path)],
                 "router": str(draft.router_path),
                 "supersedes": {},
+                "active_crawl": {
+                    "worthwhile": False,
+                    "reason": "no evidence-backed periodic discovery value",
+                },
             },
             "lease": {"folder_key": "new", "draft_root": str(draft.draft_root)},
             "generated_spec": {
@@ -233,6 +237,10 @@ class _FakeAgent:
                 scripts=[self._script_name],
                 codecs=[self._codec_name],
                 router="router.py",
+                active_crawl={
+                    "worthwhile": False,
+                    "reason": "no evidence-backed periodic discovery value",
+                },
                 live_checks=[{
                     "url": "https://example.com/",
                     "page_type": "page",
@@ -365,15 +373,12 @@ def _assert_complete_capture_bundle(
     artifact = db.get(Artifact, capture.artifact_id)
     assert artifact is not None
     assert storage.get_bytes(artifact.storage_path) == _matching_codec_html(url).encode("utf-8")
-    replay = (
-        db.query(ReplayUrlkeyCaptureIndex)
-        .filter(
-            ReplayUrlkeyCaptureIndex.capture_kind == "get",
-            ReplayUrlkeyCaptureIndex.capture_id == capture.id,
-        )
-        .one()
+    assert capture_is_persisted(
+        db,
+        capture_kind="get",
+        capture_id=int(capture.id),
+        expected_url_id=int(url_row.id),
     )
-    assert replay.url_id == url_row.id
 
 
 def _manual_signal(apex: ApexDomain) -> ApexGenerationSignal:

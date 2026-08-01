@@ -49,6 +49,23 @@ def test_readable_text_preview_does_not_use_layout_attributes_to_suppress_text()
     )
 
 
+def test_readable_text_preview_uses_only_static_structural_exclusions() -> None:
+    html = (
+        "<html><head><title>head title</title></head><body>"
+        "<a hidden>hidden attribute text</a>"
+        "<span aria-hidden='true'>ARIA text</span>"
+        "<div style='display:none'>CSS-hidden text</div>"
+        "<title>body title text</title>"
+        "<script>script text</script><style>style text</style>"
+        "<noscript>noscript text</noscript><template>template text</template>"
+        "</body></html>"
+    )
+
+    assert readable_text_preview(html) == (
+        "hidden attribute text ARIA text CSS-hidden text body title text"
+    )
+
+
 def test_readability_signal_marks_article_like_html_as_probably_readable() -> None:
     html = (
         "<html><body><main><article>"
@@ -64,7 +81,7 @@ def test_readability_signal_marks_article_like_html_as_probably_readable() -> No
 
     signal = readable_text.readability_signal(html)
 
-    assert signal["version"] == "2026-07-26.1"
+    assert signal["version"] == "2026-07-29.1"
     assert signal["is_probably_readable"] is True
     assert signal["text_length"] >= 180
     assert signal["paragraph_count"] == 2
@@ -237,7 +254,7 @@ def test_readability_signal_records_boilerpipe_inspired_text_block_density_witho
 
 def test_readable_text_extraction_descriptor_is_versioned() -> None:
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["extractor"] == "webarchiver-readable-html-text-fallback"
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["version"] == "2026-07-26.1"
+    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["version"] == "2026-07-29.1"
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["template_noise_policy"] == (
         "skip_non_content_tags_and_template_regions"
     )

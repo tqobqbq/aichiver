@@ -1,288 +1,0 @@
-﻿Fast Topical Crawling Without Per-Page LLMs
-Executive summary
-It is feasible to build the crawler component you described without per-page LLM inference, and the historical literature strongly suggests that a well-designed focused crawler can already achieve large gains in yield over naive breadth-first traversal. Classical focused crawling, context-graph methods, and reinforcement-learning spiders all predate modern LLMs and were explicitly designed to maximize relevant-page acquisition while minimizing irrelevant fetches. In published studies, focused crawlers were able to keep acquiring relevant pages where standard crawlers drift, context-graph methods improved multi-hop discovery by modeling link neighborhoods around targets, and reinforcement-learning spiders reported roughly threefold efficiency improvements over breadth-first baselines on real tasks. Those results do not prove your exact use case, but they do show that the problem class is solvable with non-LLM methods. [1]
-The webarchiver repository already points in the same direction. Its current “single-topic frontier” reads config/topic-profile.json, ranks discovered URLs by topical relevance, supports operator review of uncertain pages, and emphasizes sweep-based iteration with admission scoring at discovery time. It also explicitly prioritizes forums, blogs, and personal sites in the current phase. That is a natural fit for a coordinated design with: a lightweight page/site-type learner, a fetch-time and pre-fetch link-value model, and an evolving vocab/segmentation layer for Chinese and other no-space languages. [2]
-My overall recommendation is a hybrid but mostly non-LLM architecture. The core runtime should be pure rules plus online learning: URL canonicalization, duplicate suppression, boilerplate stripping, sparse feature extraction, online classifiers/regressors, host/template priors, and a delayed-reward “bridge value” estimator for multi-hop links. If you allow rare LLM use, use it only for cold-start rule synthesis, hard-negative discovery, and periodic compression of learned feature weights into human-readable rules. Over time, the LLM should become a maintenance tool rather than part of the runtime decision loop. This is the highest-leverage design under your constraints because it preserves low latency and low cost while still accelerating initial convergence. [3]
-What the target system should optimize
-The crawler should not optimize a single scalar like “topic relevance.” In practice it needs a frontier score that captures at least five things at once: immediate topicality, downstream discovery value, duplicate risk, site-type priors, and crawl cost. The standard crawler architecture literature separates the frontier, duplicate-URL eliminator, link extractor, URL prioritizer, and fetcher; modern focused crawling work adds adaptive ranking and multi-hop credit assignment on top of that. That decomposition is still the right one here. [4]
-A practical frontier objective is:
-"FrontierScore" (u)=w_r⋅P("topic-hit" |u)+w_b⋅V_"bridge"  (u)+w_h⋅P("high-value-host/template" |u)-w_d⋅P("duplicate/noise" |u)-w_c⋅"cost" (u)+w_e⋅"exploration" (u)
-where P("topic-hit" |u) is the probability that fetching the URL yields a directly relevant page, V_"bridge"  (u) estimates whether the URL is a useful intermediate step to later valuable pages, and "exploration" (u) makes the system keep testing uncertain but plausible patterns instead of overfitting early. This is not a literature formula; it is an engineering synthesis of frontier prioritization, RL-style future reward, and context-graph style path modeling. The important point is that you need two signals, not one: an immediate hit score and a future yield score. The classical literature is clear that only optimizing short-term gains makes crawlers miss bridge pages. [5]
-The strongest non-LLM baseline for your setting is therefore:
-
-This architecture aligns with the standard crawler split between frontier, prioritizer, DUE/UST, and fetcher, while adding the topic frontier and review loop already present in webarchiver. [6]
-Evaluation should also be multi-objective. The most useful system-level metrics for your goals are: precision@budget, recall@budget, relevant pages per 100 fetches, time-to-first-N relevant pages, duplicate suppression rate, bridge recall (the share of relevant pages reachable only through low-immediate-relevance intermediates), and cost per relevant unique page. Focused crawling work is traditionally evaluated as relevant-yield versus number of downloads; your version should extend that with unique-page yield and bridge-specific metrics. [7]
-Capability one
-What to classify
-You should classify at three coordinated levels rather than one. First, a page-type classifier for individual pages: article, thread, post, forum index, blog index, tag page, profile page, search results page, redirect/doorway page, login wall, e-commerce category, product page, pagination, file list, personal homepage, and “other.” Second, a template or path-pattern classifier at the intra-site level: /thread/, /post/, /search, /tag/, /products, etc. Third, a site or host-type classifier that aggregates evidence across fetched pages and can say “this host behaves like a forum/blog/personal site/e-commerce/search engine.” The repository’s current target sites—forums, blogs, personal pages—make these levels especially important because host priors can materially improve link ranking after only a handful of fetches. [2]
-Recommended architecture
-The best design here is semi-supervised online classification with novelty-aware clustering. Use a lightweight supervised model for known types and a streaming clustering layer for discovering unknown recurring patterns. The supervised side should be a sparse one-vs-rest linear model such as online logistic regression, Passive-Aggressive, or FTRL-style linear learning. River supports online classification, clustering, and drift detection; Vowpal Wabbit is strong when you want hashed sparse features, online updates, and contextual-bandit extensions later. [8]
-For unsupervised discovery, use a micro-cluster method such as DenStream on compact page vectors. DenStream is specifically designed for evolving data streams and is robust to noise and outliers, which is exactly what you want on the web because the long tail is full of one-off weird templates. Pair it with ADWIN or a similar drift detector on class posterior errors and host-level yield rates so you can tell when a site template changes or when the current topic neighborhood has shifted. [9]
-A practical implementation is:
-• Per page, compute a hashed sparse vector.
-• Run the supervised classifier to get a probability distribution over known types.
-• If max probability is below a threshold, also send the page into streaming clustering.
-• When a cluster becomes stable and sufficiently large, have a human or rare LLM label the cluster once, then convert it into a new class or rule.
-That gives you fast known-class recognition and controlled discovery of new types.
-Features that work well without LLMs
-The feature set should emphasize cheap signals available before or just after fetch. The literature on webpage/website genre and function classification repeatedly shows that URL, HTML, structural, and lexical cues are useful. A pure URL-based genre classifier can already work surprisingly well, which matters because pre-fetch decisions must often be made from the URL alone. Functional website classification work also shows value from URL depth/length, address elements, site size, and anchor text. Visual and structural features such as tag depths, image counts, JavaScript statistics, link analysis, and form analysis have also been shown to improve genre detection. [10]
-I would use the following feature groups:
-Feature groupExamplesWhy it mattersURL lexicalhost tokens, subdomain, path depth, digit ratio, query length, parameter names, char 3–5 gramsWorks pre-fetch; strongly predictive for search pages, product pages, threads, profiles, tag pages. [11]Anchor and link contextanchor char n-grams, surrounding text, CSS class/id tokens, DOM depthDistinguishes “next page,” “search,” “buy,” “reply,” “profile,” “download,” and topic-bearing links. [12]DOM structurenumber of forms, inputs, selects, tables, comments blocks, pagination signatures, repeated nav blocksSearch engines, e-commerce, and forums are often more separable structurally than semantically. [13]Content-shapetext length, boilerplate ratio, title length, anchor/text ratio, repeated template shinglesHelps distinguish index/list/search pages from content pages. [14]Site graph/contextinternal/outbound ratio, path fan-out, sibling URL patterns, host entropySite-level behavior stabilizes early and improves page-type priors. [15]Topic lexiconsseed terms, discovered terms, anti-topic lexicons by languageEspecially useful for topic pages and page-type cues in Chinese or mixed-language sites. [16]Training requirements and evaluation
-Cold start is not expensive. You can bootstrap with a few hundred to a few thousand labels, especially if you use active learning and host-level propagation. Because the repository already has an uncertain-page review queue, use that queue to label a balanced batch across: page types, site types, and false positives. Then dynamically relabel only cases where model uncertainty is high or where clusters become dense. The webarchiver review API is a good operational fit for this. [2]
-For capability-one evaluation, use:
-• Macro F1 and balanced accuracy for page-type classes.
-• Host-level accuracy after 5, 10, and 20 pages from a host.
-• Cluster purity and NMI/ARI for the unsupervised component.
-• Unknown-type discovery precision for cluster-to-rule promotion.
-• Calibration of posteriors, because downstream ranking uses them.
-Expected tradeoffs are straightforward. Online linear models are the easiest win: they are fast, robust, and easy to update. Hoeffding trees can capture nonlinear interactions but are usually more brittle under drift and harder to debug. Pure clustering is useful for discovery but not reliable enough by itself for production control. My recommendation is therefore online sparse linear supervision + DenStream for novelty + ADWIN for drift. [17]
-Capability two
-The central design choice
-The key mistake to avoid is using a single relevance model to decide crawling. A crawler that only predicts “Is this next page on topic?” will over-prune bridge pages such as forum indexes, author pages, category hubs, or search-result pages that are weak topical hits themselves but reliably lead to strong hits. This is exactly the credit-assignment problem highlighted in RL spidering and context-graph focused crawling. The non-LLM answer is to separate immediate value from downstream value. [18]
-I recommend three coordinated models:
-1. Immediate hit classifier
-Predicts whether fetching the URL will yield a directly relevant content page.
-2. Noise/duplicate/low-value classifier
-Predicts search pages, redirects, arbitrary filters/sorts, login walls, spam, mirrors, duplicate templates, or thin pages.
-3. Bridge-value estimator
-Predicts expected downstream gain within a fixed horizon, such as “number of unique relevant pages discovered within the next 2–3 hops and 20 descendant fetches.”
-This last model can be implemented as a regression or bucketed classifier trained from delayed outcomes. It is a simpler, more controllable version of full RL.
-Pre-fetch and post-fetch stages
-A robust system splits link decisions into pre-fetch and post-fetch stages.
-Pre-fetch should use URL canonicalization, URL fingerprinting, DUST-like rewrite rules, source-page type, anchor text, DOM context, host priors, and language/topic lexicons. Canonicalization is important before the duplicate-URL eliminator: w3lib canonicalization sorts query arguments, normalizes encodings, and strips fragments by default; Scrapy’s request fingerprinting builds on canonicalized URLs. The crawler survey also makes the same structural point: normalize and dedupe before the frontier whenever possible. [19]
-Post-fetch should extract main text, compute a content fingerprint, detect mirrors/near-duplicates, infer page language, update host/template priors, and log the delayed descendants outcome for bridge learning. For near-duplicate detection, the classic stack still works well: w-shingling/MinHash for stronger offline comparisons and SimHash for fast large-scale near-duplicate screening. Google’s published SimHash work found 64-bit fingerprints practical for very large repositories. For URL aliasing before fetch, DUST-style rule induction is directly relevant: it detects “different URLs with similar text” and learns rewrite/canonicalization rules. The crawler survey explicitly recommends using such inferred rules before the duplicate URL eliminator and frontier. [20]
-Rules first, then learning
-The highest ROI implementation is a layered decision policy:
-
-This flow is faithful to both standard crawler architecture and focused-crawling literature, with the bridge-value path added to preserve multi-hop recall. [21]
-The pre-fetch rule layer should aggressively catch pages you already know are bad bets. For example:
-• Search-result URLs: parameter names like q, query, search, keyword.
-• Sort/filter duplicates: sort=, order=, view=, pagination-only variants.
-• Cart/login/account paths on e-commerce sites.
-• Session/tracking parameters and print/mobile duplicates.
-• Large faceted-navigation explosions.
-• Repeated “same-template, low-yield” path families on a host.
-The DUST and URL-rewrite literature is especially relevant here: rules do not need to be universal to be valuable; host- or path-family-specific normalization rules are often where real savings come from. [22]
-The concrete models I would choose
-For the immediate hit classifier, use online logistic regression or FTRL over hashed sparse features. This is fast, simple, well calibrated, and easy to inspect. The feature vocabulary should include URL char n-grams, anchor/context n-grams, source-page type posteriors, host priors, DOM location, path-pattern flags, and topic lexicon overlaps. FTRL-style learners are especially strong when you have many sparse lexical features and want continual updates. [23]
-For the noise/duplicate classifier, use a mostly rule-based system with a small online model for exceptions. In practice, this subsystem benefits more from human-readable rules than from complex ML because you often want deterministic behavior for clearly bad URL families. Use DUST-like normalization, query-parameter allowlists/denylists, host-specific rewrite rules, content-type gates, and template-level duplicate suppression. Then add a very small classifier for cases where structure is ambiguous. [24]
-For the bridge-value estimator, start with a supervised delayed-label model before trying full RL. A good training target is:
-Y(u)=#{"unique relevant descendants within " h" hops and budget " b}
-or a discounted variant. Use a regression model or ordinal buckets such as 0, 1, 2–3, 4+. Features should include source page type, source topicality, anchor text, sibling-link yield on the same template, host/template priors, same-site versus cross-site, and pattern-level historical yield. This is the pragmatic version of RL spidering: you are still learning future value, but in a controlled supervised setup. Once stable, you can graduate to a contextual-bandit or TD-learning update scheme in Vowpal Wabbit. [25]
-Expected performance and complexity
-A good first implementation should improve precision@budget substantially without hurting recall too much, especially once template and host priors start accumulating. The literature gives confidence that future-value modeling matters: context graphs help when relevant material is reached through structured hierarchies, and RL spiders outperform myopic baselines precisely because they value delayed reward. The main failure mode is over-pruning bridge pages too early; that is why the bridge estimator and explicit exploration budget are essential. [26]
-Implementation complexity is moderate if you stage it correctly:
-• Low complexity: canonicalization, request fingerprints, URL rules, SimHash, shingling, linear immediate-hit model.
-• Medium complexity: host/template priors, delayed-reward labels, bridge regression, active learning queue.
-• High complexity: contextual bandits, TD learning across variable-depth paths, cross-host path policy learning.
-So the right sequence is rules + linear models first, then delayed-reward bridge modeling, then only later bandits/RL if you need extra efficiency.
-Capability three
-Why this matters to crawling
-For Chinese and other no-space languages, segmentation is not only an NLP detail. It directly affects link ranking, page-type detection, and lexicon growth. If you segment badly, you lose page-type cues, topic terms, and anti-topic terms, and your crawler becomes more dependent on brittle character n-gram proxies. The good news is that you do not need a large neural segmenter at runtime to solve this. Classical unsupervised or semi-supervised segmentation and new-word discovery remain very relevant here. [27]
-Recommended architecture
-Use a three-layer tokenization stack:
-1. Character n-grams
-Always available, language-agnostic, and excellent for URL, anchor, and template classification.
-2. Fast dictionary-based or statistical segmenter
-Use Jieba, pkuseg, or SentencePiece-style subwords depending on your deployment constraints.
-3. Online lexicon expansion
-Continuously add newly discovered topic terms and page-type cues to custom dictionaries.
-This makes the system robust. Character n-grams keep working even when segmentation is poor. The segmenter improves semantic precision. Online lexicon growth adapts the crawler to the topic and the domain over time.
-Algorithms that fit your requirements
-For new-word discovery, the most directly relevant classical ideas are accessor variety, branching entropy, and contextual entropy. Accessor variety measures how many distinct left/right contexts a substring appears with, which helps distinguish true words from accidental substrings. Branching entropy and contextual entropy capture boundary uncertainty and likewise support unsupervised segmentation. ACL and related Chinese segmentation literature shows these methods are effective for unsupervised or lightly supervised segmentation, especially when dictionary-only methods miss unknown words. A later joint unsupervised model also combines branching-entropy-derived knowledge with generative models, reinforcing that these signals remain useful. [28]
-A practical crawler-oriented pipeline is:
-• Maintain per-language positive and negative corpora from fetched pages.
-• Generate candidate substrings of length 2–6 characters.
-• Score candidates by frequency, accessor variety or branching entropy, and class-contrastive lift between positive and negative corpora.
-• Promote candidates into:
-• topic lexicon,
-• anti-topic lexicon,
-• page-type lexicon,
-• host-specific lexicon.
-This is more useful than trying to build a universal lexicon. You care about what helps crawl decisions, not perfect linguistic coverage.
-I would compute:
-• Positive log-odds of candidate on topic-positive vs topic-negative pages.
-• Page-type lift for classes such as forum, blog, product, search.
-• Boundary confidence via branching entropy or accessor variety.
-• Stability over time across crawl rounds.
-• Host breadth so you do not overfit to one site’s jargon.
-Candidates with high positive log-odds and good boundary confidence become topic terms. Candidates with high negative log-odds become anti-topic terms. Candidates that predict search/filter/profile/cart/forum/product become page-type lexicon entries.
-Which segmenters and toolkits are actually reusable
-The most reusable non-LLM options are:
-Toolkit or modelWhat it gives youLicense statusApplicabilityJiebaDAG + dynamic programming segmentation; HMM for unknown words; custom dictionaries; search-engine modeMIT. [29]Excellent baseline for Chinese crawling and lexicon injection.pkusegMulti-domain Chinese segmentation with news, web, medicine, tourism, mixed models; user training supportMIT. [30]Best off-the-shelf option when you expect web-domain Chinese and want domain-aware segmentation.THULACHigh-quality Chinese segmentation and POS tagging; very fast; trained on large corporaGitHub displays MIT, but README also says commercial users should negotiate a license, so treat as license-ambiguous for commercial deployment. [31]Strong technically; use only after legal review.SentencePieceUnsupervised subword tokenization from raw text; language-independentApache-2.0. [32]Very useful when you want one multilingual subword layer and minimal language-specific preprocessing.THUOCLChinese lexicons with document-frequency statsLicense not verified here; review before use. [33]Handy seed lexicon source for topic/page-type word lists.The best overall runtime stack is usually char n-grams + pkuseg/Jieba + custom lexicon injection + optional SentencePiece subwords. That combination is cheaper and more controllable than large neural tokenizers and gives you an explicit path for online vocabulary accretion. [34]
-Training and evaluation
-Training data needs are modest if you use the crawler itself as a corpus generator. Start with:
-• a seed topic lexicon,
-• a small set of seed positive pages,
-• a background negative corpus from the crawl,
-• optional generic segmentation tool output.
-Then evaluate on three levels:
-• Lexicon quality: precision@k of new discovered topic terms.
-• Segmentation utility: downstream delta in link-ranking AUC or page-type F1 after lexicon injection.
-• Topic discrimination: lift or log-odds separation between positive and negative pages using discovered terms.
-This last point is important. For a crawler, a lexicon is only valuable if it improves crawling decisions, not merely if it looks linguistically plausible.
-Pure machine learning versus rare LLM assistance
-Pure machine learning only
-A pure ML-only design is technically viable and should be your default target. The historical record is on its side: focused crawling, context graphs, genre-aware focused crawling, URL- and structure-based genre classification, streaming clustering, and online linear learning all existed long before LLMs and were designed for exactly this sort of constrained decision problem. The open-source runtime stack is also mature: River for continual learning, Vowpal Wabbit for fast sparse online learning and bandits, Jieba/pkuseg/SentencePiece for Chinese, and standard duplicate/canonicalization primitives for crawler hygiene. [35]
-The strengths of pure ML-only are low operating cost, predictable latency, reproducibility, full debuggability, and easier governance. The weaknesses are mostly about cold start: early lexicons are weaker, host-specific rewrite rules take longer to discover, and humans may need to label more ambiguous clusters before the system becomes highly efficient.
-Hybrid with rare LLM assistance
-A hybrid design should use LLMs offline and sparsely, not in the page-by-page loop. The ideal workflow is:
-1. Cold start
-2. Give the LLM a small set of labeled examples and ask for:
-o URL regex candidates,
-o page-type lexicon seeds by language,
-o anti-topic vocabulary,
-o host/template normalization suggestions,
-o labeling instructions for reviewers.
-3. Cluster labeling
-4. Once streaming clustering identifies a dense unknown cluster, serialize representative URLs, titles, and lightweight DOM summaries and ask the LLM to propose a class label and a short rule set.
-5. Rule distillation
-6. Periodically convert top feature weights and high-yield path families into human-readable rules so operators can approve them and remove reliance on the model for obvious cases.
-7. Error analysis only
-8. Invoke the LLM only on persistent false-positive or false-negative clusters, not on ordinary pages.
-That workflow makes the LLM a bootstrapping and governance accelerator rather than a runtime dependency.
-What gains are realistic
-The following numbers are engineering estimates, not benchmarked guarantees for your repository. They are inferred from the magnitude of gains historically achieved by focused-crawling methods over naive baselines, plus the fact that many early crawler errors come from rule gaps and vocabulary gaps rather than intrinsic model limitations. [36]
-In the first few crawl runs, rare LLM assistance is likely to provide:
-• roughly 30–60% less manual rule authoring effort,
-• about 5–15 percentage points improvement in early precision@100 URLs ranked,
-• around 10–25% fewer wasted fetches from obvious search/filter/duplicate URL families,
-• modestly faster convergence of Chinese topic lexicons.
-Once the non-LLM models mature, the expected steady-state gain should shrink a lot, often to small single-digit percentage improvements. In other words, LLMs are most valuable early, least valuable late. If your goal is to make LLM dependence decrease over time, that is perfectly aligned with the economics of the problem.
-Bottom-line comparison
-ApproachExpected accuracyRuntime latencyData needsImplementation complexityLLM dependenceRecommendationRules onlyGood on known patterns, weak on drift and long tailVery lowLowLowNoneNecessary layer, but insufficient aloneOnline linear ML onlyStrong baselineVery lowModerateMediumNoneBest default starting pointML + streaming clusteringBetter unknown-type discoveryLowModerateMedium-highNoneAdd after basic classifier is stableML + delayed-reward bridge modelBest multi-hop recall/cost tradeoffLow-mediumModerate-highHighNoneCore differentiator for your use caseSparse hybrid with rare LLM offlineBest early convergence, best governance ergonomicsSame runtime as ML-onlyLowest human labeling burdenHighLow and decliningBest if allowed, but keep out of runtimeThe strongest production target is therefore online ML + bridge modeling + sparse offline LLM help during bootstrap, then gradually distill the learned behavior into rules and smaller models.
-Reusable systems and sources worth building on
-Academic foundations that matter most
-The most important academic sources for your problem are unusually old, which is good news because it means the methods are stable. The core chain is:
-• Focused Crawler for topical traversal and frontier prioritization. [37]
-• Context Graphs for multi-hop discovery, layer classification, and distinguishing valuable bridges from irrelevant pages. [38]
-• RL spidering for future-value estimation and non-myopic link selection. [39]
-• Genre-aware focused crawling for using page type in frontier decisions. [40]
-• Focused-crawling evaluations of adaptation and exploration/exploitation for balancing model certainty and discovery. [41]
-• URL ordering and search-impact ordering for the broader importance-ranking perspective. [42]
-• DUST, shingling/MinHash, SimHash, and mirror studies for low-duplication crawling. [43]
-If you only read a handful of papers before implementing, those are the ones.
-Open-source components with direct reuse value
-ProjectWhat it contributesEvidence of maturityLicenseFit for your componentScrapyFetching, scheduling, request fingerprints, ecosystem~63k GitHub stars. [44]License not verified hereVery good fetcher/scheduler substrate, but frontier intelligence must be custom.HeritrixArchival-quality crawler, web-scale crawling3.3k stars; Internet Archive project. [45]Apache-2.0 implied by IA/ASF ecosystem pages not independently verified hereStrong for archiving discipline, weaker for adaptive topical ranking out of the box.StormCrawlerDistributed crawling atop Apache Storm982 stars. [46]Apache-2.0 on repo license page. [47]Good if you need distributed fetch/extract at scale.FronteraFrontier framework, policies, prioritizationExplicitly a crawl-frontier framework. [48]License not verified hereHighly relevant if you want to swap in a custom priority model.CrawleeModern crawler orchestration, browser and HTTP supportApache-2.0; active ecosystem. [49]Apache-2.0Useful as an execution substrate, not a complete focused frontier.RiverOnline classification, clustering, drift detection5.9k stars. [50]BSD-3-ClauseExcellent for page/site typing and drift-aware online learning.Vowpal WabbitFast sparse online learning, bandits, learning-to-search8.7k stars. [51]BSD-style per GitHub org listings; verify exact repo license before shipping. [52]Excellent for scalable link scoring and exploration policies.JiebaChinese segmentation with custom dictionaries35.1k stars. [53]MITGood fast baseline for Chinese lexicon injection.pkusegMulti-domain Chinese segmentationMIT; web-domain pretraining. [54]MITProbably the best off-the-shelf Chinese segmenter for this use case.SentencePieceUnsupervised multilingual subwordsApache-2.0. [32]Apache-2.0Excellent as a language-independent backup tokenization layer.BoilerPy3 / boilerpipeMain-text extraction and boilerplate removalApache-2.0; designed for boilerplate/fulltext extraction. [55]Apache-2.0Important for reducing duplicate/template noise before content hashing.TrafilaturaText extraction plus crawling utilitiesCurrent releases note license change to Apache-2.0. [56]Apache-2.0 in recent releasesStrong off-the-shelf choice for extraction if you want higher-level utilities.Mature products with partial relevance
-Commercial products tend to be good at operational crawling, not at your exact frontier-learning problem. Elastic’s web crawler is a mature production crawler that supports scheduling, crawl rules, authenticated content, and PDFs, but it is primarily oriented toward site indexing rather than adaptive topic frontier learning. That makes it a good benchmark for operational requirements and observability, but not a drop-in solution. [57]
-In practice, the frontier intelligence you want still needs to be custom. Mature platforms can host the fetch and storage pipeline, but they do not replace a learned link-value model with delayed reward.
-Experiments, roadmap, and recommended design
-The experiments that matter most
-The most important experiment is not “which classifier has the highest offline AUC?” It is which frontier policy yields the most unique relevant pages per fetch budget. Historical crawler papers evaluate yield curves over download count, and you should do the same with your own topic tasks. [58]
-Run the following experiments in order:
-ExperimentQuestion answeredMain metricsPriorityURL hygiene ablationHow much budget is wasted before learning even matters?duplicate-URL rate, canonicalization collapse rate, wasted-fetch reductionHighestPage/site type classifierDo host and template priors improve frontier precision?macro F1, host accuracy after N pages, precision@100 frontier entriesHighestImmediate-hit model vs rules-onlyIs online ML already better than handcrafted heuristics?precision@k, recall@budget, relevant pages/100 fetchesHighestAdd bridge estimatorDo multi-hop pages materially improve recall at acceptable cost?bridge recall, unique relevant yield, cost per relevant pageHighestStreaming clustering for unknown typesDoes novelty discovery reduce long-tail blind spots?cluster purity, promoted-cluster precision, downstream yield liftMediumChinese lexicon growthDo discovered terms improve link scoring and page typing?new-term precision@k, downstream AUC/F1 gainMediumRare LLM bootstrapDoes sparse LLM help justify the added complexity?manual labeling hours saved, early precision@100 gainMediumA useful offline protocol is crawl replay. Save the discovered-link graph and page features from several full or semi-full crawls, then simulate alternative frontier policies over the same discovered universe. That lets you compare scoring policies reproducibly before live deployment.
-Recommended implementation order
-The correct roadmap is not “train a big model.” It is:
-First step
-Implement a hard crawler hygiene layer:
-• URL canonicalization and fingerprinting,
-• DUST-style host/path normalization rules,
-• duplicate URL eliminator,
-• main-text extraction,
-• SimHash on cleaned content,
-• mirror detection for same-host and cross-host replicas,
-• filesystem/database support for per-template and per-host stats.
-This is boring work, but it is what turns “machine learning” into actual crawl savings. The web-crawling survey is explicit that modern crawlers revolve around the frontier and duplicate-seen structures, and duplicate avoidance before frontier admission is a first-order effect. [59]
-Next step
-Add the page/site-type subsystem:
-• start with page and site types most relevant to your repository phase: forum, blog, personal site, search page, product page, profile page, tag/archive, thread index, thread/post, article,
-• use online sparse linear models,
-• aggregate host posteriors as exponentially weighted moving averages,
-• propagate host priors back into link scoring.
-This will often yield surprisingly large improvements even before topic models get strong, because many crawler mistakes are page-type mistakes, not topic mistakes.
-Then
-Add the link immediate-hit model and frontier score.
-Start with deterministic rules plus one online linear classifier. Use your human review queue only for the highest-uncertainty or highest-impact false positives.
-Then
-Add the bridge-value estimator.
-This is the feature that most clearly differentiates your design from basic focused crawling. If implemented well, it is where a lot of recall-at-budget comes from.
-After that
-Add streaming clustering and drift detection for page/template novelty and site changes.
-Finally
-Add Chinese and multilingual lexicon growth, then optional rare LLM aids for rule distillation and cluster naming.
-My recommended target architecture
-For your exact goals, I would build the following stack:
-• Fetcher/execution: Scrapy or Crawlee for HTTP/browser fetches, depending on your preferred language/runtime. [60]
-• Frontier intelligence: custom service, potentially using Frontera concepts but with your own scoring. [61]
-• Online learning: River first; Vowpal Wabbit if you outgrow River or need contextual bandits. [62]
-• Content extraction: BoilerPy3 or Trafilatura. [63]
-• Duplicate control: canonicalized URL fingerprints + DUST-like rewrite rules + SimHash + optional shingling for audit-quality dedupe. [64]
-• Chinese/no-space tokenization: char n-grams plus pkuseg or Jieba, with custom lexicon injection and optional SentencePiece backup. [65]
-If you follow that order, the result should be a crawler component that is fast, accurate, duplication-aware, and increasingly self-improving, while keeping LLM use rare, auditable, and non-essential to the runtime path. That is not only feasible; it is the design most consistent with both the focused-crawling literature and the operating model implied by webarchiver today. [66]
-
-[1] [7] [35] [36] [37] [58] [66] ra.ethz.ch
-https://www.ra.ethz.ch/cdstore/www8/data/2178/pdf/pd1.pdf
-[2] GitHub - tqobqbq/webarchiver · GitHub
-https://github.com/tqobqbq/webarchiver
-[3] [4] [6] [15] [21] [59] ccs.neu.edu
-https://www.ccs.neu.edu/home/vip/teach/IRcourse/IR_surveys/olston-najork%40web-crawling10-crop.pdf
-[5] [18] [26] [38] Focused Crawling Using Context Graphs
-https://www.vldb.org/conf/2000/P527.pdf
-[8] [17] [50] [62] GitHub - online-ml/river: Online machine learning in Python · GitHub
-https://github.com/online-ml/river
-[9] DenStream
-https://riverml.xyz/dev/api/cluster/DenStream/?utm_source=chatgpt.com
-[10] [11] (PDF) A Pure URL-Based Genre Classification of Web Pages
-https://www.researchgate.net/publication/289721074_A_Pure_URL-Based_Genre_Classification_of_Web_Pages
-[12] (PDF) Adaptive Focused Crawling
-https://www.researchgate.net/publication/220800392_Adaptive_Focused_Crawling
-[13] webseer.sourceforge.net
-https://webseer.sourceforge.net/papers/ht07.pdf
-[14] de.l3s.boilerpipe:boilerpipe - Maven Central - Sonatype
-https://central.sonatype.com/artifact/de.l3s.boilerpipe/boilerpipe?utm_source=chatgpt.com
-[16] [28] Accessor Variety Criteria for Chinese Word Extraction *
-https://madsys.cs.tsinghua.edu.cn/publication/accessor-variety-criteria-for-chinese-word-extraction/JCL2004-feng.pdf?utm_source=chatgpt.com
-[19] [64] w3lib Package — w3lib 2.4.1 documentation
-https://w3lib.readthedocs.io/en/latest/w3lib.html?utm_source=chatgpt.com
-[20] Detecting Near-Duplicates for Web Crawling
-https://research.google.com/pubs/archive/33026.pdf?utm_source=chatgpt.com
-[22] [24] [43] Do Not Crawl in the DUST: Different URLs with Similar Text
-https://research.google.com/pubs/archive/35210.pdf?utm_source=chatgpt.com
-[23] Ad Click Prediction: a View from the Trenches
-https://research.google/pubs/ad-click-prediction-a-view-from-the-trenches/?utm_source=chatgpt.com
-[25] [39] Using Reinforcement Learning to Spider the Web Efficiently
-https://www.researchgate.net/publication/2944715_Using_Reinforcement_Learning_to_Spider_the_Web_Efficiently?utm_source=chatgpt.com
-[27] Chinese Word Segmentation Based on Contextual Entropy
-https://aclanthology.org/Y03-1017.pdf?utm_source=chatgpt.com
-[29] [53] GitHub - fxsjy/jieba: 结巴中文分词 · GitHub
-https://github.com/fxsjy/jieba
-[30] [34] [54] [65] GitHub - explosion/spacy-pkuseg: pkuseg多领域中文分词工具; The pkuseg toolkit for multi-domain Chinese word segmentation · GitHub
-https://github.com/explosion/spacy-pkuseg
-[31] GitHub - thunlp/THULAC-Python: An Efficient Lexical Analyzer for Chinese · GitHub
-https://github.com/thunlp/THULAC-Python
-[32] GitHub - google/sentencepiece: Unsupervised text tokenizer for Neural Network-based text generation. · GitHub
-https://github.com/google/sentencepiece
-[33] THUOCL（THU Open Chinese Lexicon）中文词库
-https://github.com/thunlp/THUOCL?utm_source=chatgpt.com
-[40] A Genre-Aware Approach to Focused Crawling | SpringerLink
-https://link.springer.com/article/10.1007/s11280-009-0063-7?utm_source=chatgpt.com
-[41] oz.stern.nyu.edu
-https://oz.stern.nyu.edu/seminar/0205.pdf
-[42] (PDF) Efficient Crawling Through URL Ordering
-https://www.researchgate.net/publication/222489237_Efficient_Crawling_Through_URL_Ordering?utm_source=chatgpt.com
-[44] Releases · scrapy/scrapy
-https://github.com/scrapy/scrapy/releases?utm_source=chatgpt.com
-[45] internetarchive/heritrix3: Heritrix is the Internet Archive's ...
-https://github.com/internetarchive/heritrix3?utm_source=chatgpt.com
-[46] HTTP Protocol reads the whole content when calling close ...
-https://github.com/DigitalPebble/storm-crawler/issues/463?utm_source=chatgpt.com
-[47] stormcrawler/LICENSE at main
-https://github.com/DigitalPebble/storm-crawler/blob/master/LICENSE?utm_source=chatgpt.com
-[48] scrapinghub/frontera: A scalable frontier for web crawlers
-https://github.com/scrapinghub/frontera?utm_source=chatgpt.com
-[49] Crawlee—A web scraping and browser automation library ...
-https://github.com/apify/crawlee?utm_source=chatgpt.com
-[51] GitHub - VowpalWabbit/vowpal_wabbit: Vowpal Wabbit is a machine learning system which pushes the frontier of machine learning with techniques such as online, hashing, allreduce, reductions, learning2search, active, and interactive learning. · GitHub
-https://github.com/VowpalWabbit/vowpal_wabbit
-[52] VowpalWabbit repositories
-https://github.com/orgs/VowpalWabbit/repositories?utm_source=chatgpt.com
-[55] [63] jmriebold/BoilerPy3: Python port of Boilerpipe library
-https://github.com/jmriebold/BoilerPy3?utm_source=chatgpt.com
-[56] Trafilatura: Discover and Extract Text Data on the Web
-https://github.com/adbar/trafilatura?utm_source=chatgpt.com
-[57] What is a Web Crawler?
-https://www.elastic.co/what-is/web-crawler?utm_source=chatgpt.com
-[60] Scrapy, a fast high-level web crawling & scraping ...
-https://github.com/scrapy/scrapy?utm_source=chatgpt.com
-[61] frontera/docs/source/topics/what-is-cf.rst at master
-https://github.com/scrapinghub/frontera/blob/master/docs/source/topics/what-is-cf.rst?utm_source=chatgpt.com

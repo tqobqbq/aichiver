@@ -26,6 +26,10 @@ _authorized_script_session_commits: ContextVar[tuple[Session, ...]] = ContextVar
     "webarchiver_authorized_script_session_commits",
     default=(),
 )
+_authorized_global_rate_limit_writes: ContextVar[int] = ContextVar(
+    "webarchiver_authorized_global_rate_limit_writes",
+    default=0,
+)
 _PUBLIC_SCHEMA_REF = r'(?:"public"|public)\s*\.'
 _PUBLIC_SCHEMA_NAME = r'(?:"public"|public)\b'
 _PUBLIC_SCHEMA_WRITE_RE = re.compile(
@@ -38,6 +42,11 @@ _PUBLIC_SCHEMA_WRITE_RE = re.compile(
     + r"|\b(?:drop|alter)\s+schema\s+"
     + _PUBLIC_SCHEMA_NAME,
     re.IGNORECASE | re.DOTALL,
+)
+_GLOBAL_RATE_LIMIT_INSERT_RE = re.compile(
+    r'^\s*insert\s+into\s+(?:"public"|public)\s*\.\s*'
+    r'(?:"apex_rate_limit_windows"|apex_rate_limit_windows)\b',
+    re.IGNORECASE,
 )
 
 
@@ -75,6 +84,19 @@ def authorize_script_session_commit(db: Session) -> Iterator[None]:
         yield
     finally:
         _authorized_script_session_commits.reset(token)
+
+
+@contextmanager
+def authorize_global_rate_limit_write() -> Iterator[None]:
+    """Authorize only the platform limiter's public-table UPSERT in a trial."""
+
+    token = _authorized_global_rate_limit_writes.set(
+        _authorized_global_rate_limit_writes.get() + 1
+    )
+    try:
+        yield
+    finally:
+        _authorized_global_rate_limit_writes.reset(token)
 
 
 def bind_trial_schema(schema_name: str) -> Token[str | None]:
@@ -261,6 +283,12 @@ def _block_public_schema_writes_during_trial(
     if _trial_schema_context.get() is None:
         return
     if _PUBLIC_SCHEMA_WRITE_RE.search(statement):
+        if (
+            _authorized_global_rate_limit_writes.get() > 0
+            and _GLOBAL_RATE_LIMIT_INSERT_RE.match(statement)
+            and ";" not in statement
+        ):
+            return
         raise ValueError("Trial execution cannot write to public schema")
 
 

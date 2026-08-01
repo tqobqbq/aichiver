@@ -30,7 +30,7 @@ from webarchiver.db.models import (
     SweepState,
 )
 from webarchiver.db.session import Base
-from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
+from webarchiver.capture.persistence import capture_persistence_identity
 from webarchiver.script_runtime.binding import capture_settlement_receipt
 from webarchiver.script_runtime.contracts import CaptureDeferred, RateLimitDecision
 
@@ -125,7 +125,7 @@ def _capture_result(db, url_id: int):
     )
     db.add(capture)
     db.flush()
-    upsert_replay_urlkey_capture_index(
+    capture_persistence_identity(
         db,
         capture_kind="get",
         capture_id=capture.id,

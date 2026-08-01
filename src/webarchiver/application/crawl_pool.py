@@ -6,14 +6,13 @@ thread pool gets 2–4 cores of effective parallelism.
 
 Passive politeness lives at the platform-managed capture point
 (``capture/politeness.py``): sweep and nested routed captures cross
-``CaptureOrchestrator.capture``, which atomically reserves process-local
-fixed-window quota before each top-level transport attempt. Active
-``fetch_http``/``fetch_playwright`` calls only consume the plan slice budget;
-they use the limiter only when the script explicitly calls
-``reserve_rate_limit``. The routed script's reserve hook is authoritative,
-because a script may replace the default windows, disable limiting, or override
-the function entirely. The pool therefore does not apply a platform policy in
-advance. A worker-side ``RateLimitDeferred`` result atomically returns that URL
+``CaptureOrchestrator.capture``, which atomically reserves PostgreSQL-backed
+global fixed-window quota before each top-level transport attempt. Active
+``fetch_http``/``fetch_playwright`` calls reserve the same quota automatically;
+direct third-party networking is outside the platform guarantee unless the
+script explicitly reserves. Script windows may tighten or add to, but cannot
+disable, the platform floor. The pool does not reserve in advance. A
+worker-side ``RateLimitDeferred`` result atomically returns that URL
 to the process-local FIFO tail. The coordinator gives every queued URL at most
 one attempt per admission cycle and waits only when the entire completed cycle
 was denied. Execution fans out to workers, each opening its own session.
@@ -95,7 +94,7 @@ class CrawlPool:
             self.plan_scheduler = None
         if throttle is not None:
             # Compatibility/diagnostic handle only. Authoritative admission is
-            # performed by the routed script at the capture point.
+            # performed at the platform capture/gateway transport point.
             self.throttle = throttle
         else:
             self.throttle = apex_throttle()

@@ -10,6 +10,7 @@ from webarchiver.db.models import Base
 EXPECTED_TABLES = {
     "apex_credentials",
     "apex_domains",
+    "apex_rate_limit_windows",
     "apex_sessions",
     "artifact_files",
     "artifacts",
@@ -19,11 +20,13 @@ EXPECTED_TABLES = {
     "full_domains",
     "get_captures",
     "get_urls",
+    "human_labels",
+    "llm_jobs",
     "post_captures",
     "post_urls",
     "proxy_endpoints",
-    "replay_urlkey_capture_index",
     "request_bodies",
+    "runtime_settings",
     "scheme_codes",
     "script_trials",
     "site_ai_packages",
@@ -41,23 +44,13 @@ def test_final_schema_is_tight_and_has_no_deleted_tables() -> None:
     assert table_names == EXPECTED_TABLES
 
 
-def test_codebooks_and_replay_urlkey_index_stay_persisted() -> None:
+def test_codebooks_stay_persisted_without_a_replay_projection() -> None:
     for table_name in ("scheme_codes", "content_type_codes"):
         table = Base.metadata.tables[table_name]
         assert {"id", "name", "created_at"}.issubset(table.c.keys())
         assert any(index.name == f"ix_{table_name}_name" for index in table.indexes)
 
-    replay = Base.metadata.tables["replay_urlkey_capture_index"]
-    assert {
-        "urlkey",
-        "capture_kind",
-        "capture_id",
-        "capture_datetime",
-        "url_id",
-        "http_status",
-        "digest",
-        "mime",
-    }.issubset(replay.c.keys())
+    assert "replay_urlkey_capture_index" not in Base.metadata.tables
 
 
 def test_direct_frontier_state_tables_have_current_columns_only() -> None:
@@ -77,6 +70,27 @@ def test_direct_frontier_state_tables_have_current_columns_only() -> None:
         "updated_at",
         "is_deleted",
         "deleted_at",
+    }
+
+
+def test_global_apex_rate_limit_table_has_atomic_window_identity() -> None:
+    table = Base.metadata.tables["apex_rate_limit_windows"]
+
+    assert set(table.c.keys()) == {
+        "apex_hostname",
+        "duration_ns",
+        "window_started_at",
+        "window_ends_at",
+        "used_cost",
+    }
+    assert {column.name for column in table.primary_key.columns} == {
+        "apex_hostname",
+        "duration_ns",
+    }
+    assert {constraint.name for constraint in table.constraints} >= {
+        "ck_apex_rate_limit_duration_positive",
+        "ck_apex_rate_limit_used_cost_nonnegative",
+        "ck_apex_rate_limit_window_order",
     }
 
 
@@ -210,8 +224,12 @@ def test_alembic_revision_graph_has_squashed_base_and_current_head() -> None:
         "0100_drop_crawl_plans_due_index.py",
         "0101_site_ai_record_type_identity.py",
         "0102_drop_get_url_content_signature.py",
+        "0103_console_tables.py",
+        "0104_global_apex_rate_limits.py",
+        "0105_remove_replay_index_normalize_multipart.py",
+        "0106_unix_json_times.py",
     ]
-    assert script.get_heads() == ["0102_drop_url_content_signature"]
+    assert script.get_heads() == ["0106_unix_json_times"]
     assert script.get_revision("0099_final_schema").down_revision is None
     assert (
         script.get_revision("0100_drop_crawl_plans_due_index").down_revision
@@ -224,6 +242,22 @@ def test_alembic_revision_graph_has_squashed_base_and_current_head() -> None:
     assert (
         script.get_revision("0102_drop_url_content_signature").down_revision
         == "0101_site_ai_record_identity"
+    )
+    assert (
+        script.get_revision("0103_console_tables").down_revision
+        == "0102_drop_url_content_signature"
+    )
+    assert (
+        script.get_revision("0104_global_apex_rate_limits").down_revision
+        == "0103_console_tables"
+    )
+    assert (
+        script.get_revision("0105_direct_capture_replay").down_revision
+        == "0104_global_apex_rate_limits"
+    )
+    assert (
+        script.get_revision("0106_unix_json_times").down_revision
+        == "0105_direct_capture_replay"
     )
 
 

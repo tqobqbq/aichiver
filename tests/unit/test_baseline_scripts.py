@@ -1,5 +1,4 @@
 from pathlib import Path
-import json
 
 
 def test_requests_baseline_script_exists() -> None:
@@ -104,7 +103,7 @@ def test_all_route_modules_expose_kind_aware_render_capture() -> None:
         assert "render_capture = _SCRIPT.render_capture" in module.read_text(), module
 
 
-def test_generated_style_script_record_artifact_keeps_simple_visible_dom_text() -> None:
+def test_generated_style_script_record_keeps_content_without_implicit_artifact_ref() -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
     from webarchiver.capture.base import CaptureResult
 
@@ -114,8 +113,10 @@ def test_generated_style_script_record_artifact_keeps_simple_visible_dom_text() 
         generated_spec_save_policy = {"useful_information": ["article body"], "template_noise": ["nav"]}
 
     html = "<html><body><nav>Home Menu</nav><main><h1>Title</h1><p>Useful body text here.</p></main></body></html>"
-    derived = GeneratedStyleScript().record_artifact_payload(
+    record = GeneratedStyleScript().site_ai_record_view(
+        script_id=7,
         url="https://example.com/a",
+        artifact_id=11,
         capture_result=CaptureResult(
             request_url="https://example.com/a",
             final_url="https://example.com/a",
@@ -126,12 +127,65 @@ def test_generated_style_script_record_artifact_keeps_simple_visible_dom_text() 
         ),
     )
 
-    assert derived is not None
-    payload_bytes, content_type = derived
-    payload = json.loads(payload_bytes.decode("utf-8"))
-    assert content_type.startswith("application/json")
-    assert "Useful body text here." in payload["useful_text"]
-    assert "Home Menu" in payload["useful_text"]
+    assert record is not None
+    assert "Useful body text here." in record["body"]
+    assert "Home Menu" in record["body"]
+    assert "artifact_refs" not in record
+
+
+def test_codec_capture_stores_only_the_source_response_by_default() -> None:
+    from types import SimpleNamespace
+
+    from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.capture.base import CaptureResult
+
+    class FakeDb:
+        def __init__(self) -> None:
+            self.rows: list[object] = []
+
+        def add(self, row: object) -> None:
+            self.rows.append(row)
+
+        def flush(self) -> None:
+            for index, row in enumerate(self.rows, start=1):
+                if getattr(row, "id", None) is None:
+                    row.id = index
+
+    class FakeContext:
+        def __init__(self) -> None:
+            self.db = FakeDb()
+            self.script_id = 7
+            self.artifacts: list[bytes] = []
+
+        def get_or_create_url(self, _url: str):
+            return SimpleNamespace(id=13)
+
+        def store_artifact(self, data: bytes, _content_type: str | None):
+            self.artifacts.append(data)
+            return SimpleNamespace(id=17)
+
+    class Script(BaselineCrawlerScript):
+        codec_records = True
+
+        def site_ai_record_view(self, **_kwargs):
+            return None
+
+    html = "<html><body><main>complete record content</main></body></html>"
+    context = FakeContext()
+    Script()._persist_capture(
+        context,
+        "https://example.com/a",
+        CaptureResult(
+            request_url="https://example.com/a",
+            final_url="https://example.com/a",
+            status_code=200,
+            content_type="text/html",
+            raw_bytes=html.encode("utf-8"),
+            html=html,
+        ),
+    )
+
+    assert context.artifacts == [html.encode("utf-8")]
 
 
 def test_baseline_render_returns_no_capture_result_for_unknown_url() -> None:
@@ -489,10 +543,6 @@ def test_baseline_capture_fetches_network_resource_again_without_pending_cache(m
             request_url=url,
             metadata={},
         ),
-    )
-    monkeypatch.setattr(
-        "webarchiver.replay.urlkey_index.upsert_replay_urlkey_capture_index",
-        lambda *_args, **_kwargs: None,
     )
     result = BaselineCrawlerScript().capture_url(9, "https://cdn.example.com/app.js")
 

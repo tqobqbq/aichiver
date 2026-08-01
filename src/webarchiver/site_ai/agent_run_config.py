@@ -52,10 +52,6 @@ def agent_run_id(apex: object, now: datetime) -> str:
     return f"wa-siteai-{slug}-build-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:8]}"
 
 
-def agent_max_switches() -> int:
-    return positive_env_int("WEBARCHIVER_SITE_AI_AGENT_MAX_SWITCHES", default=3)
-
-
 def agent_max_draft_bytes() -> int:
     return positive_env_int("WEBARCHIVER_SITE_AI_AGENT_MAX_DRAFT_BYTES", default=10_485_760)
 

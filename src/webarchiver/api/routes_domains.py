@@ -1,18 +1,67 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+import sqlalchemy as sa
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.db.models import ApexDomain, CrawlerScript, FullDomain, GetCapture, PostCapture, GetUrl
+from webarchiver.api.keyset import (
+    CursorError,
+    cursor_http_error,
+    cursor_int,
+    cursor_text,
+    datetime_cursor_value,
+    decode_cursor,
+    encode_cursor,
+)
+from webarchiver.db.models import ApexDomain, CrawlerScript, FullDomain, GetCapture, GetUrl, PostCapture, PostUrl
 from webarchiver.scheduler.url_identity import public_suffix_identity_profile
+from webarchiver.time import unix_seconds
 
 router = APIRouter(prefix="/api/domains", tags=["domains"])
 
 
 @router.get("")
-def list_apex_domains(db: Session = Depends(db_session)) -> dict[str, list]:
-    items = db.query(ApexDomain).order_by(ApexDomain.apex_hostname.asc()).all()
+def list_apex_domains(
+    q: str = Query(default="", max_length=255),
+    status: str | None = Query(default=None, max_length=50),
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    query_text = q.strip()
+    normalized_status = status.strip().lower() if status and status.strip() else None
+    filters = {"q": query_text, "status": normalized_status}
+    try:
+        key = decode_cursor(cursor, "apex-domains", filters=filters) if cursor else None
+        after = (
+            cursor_text(key, "hostname", maximum=255),
+            cursor_int(key, "id", minimum=1),
+        ) if key is not None else None
+    except CursorError as exc:
+        raise cursor_http_error(exc) from exc
+    query = db.query(ApexDomain).filter(ApexDomain.is_deleted.is_(False))
+    if query_text:
+        query = query.filter(ApexDomain.apex_hostname.ilike(f"%{query_text}%"))
+    if normalized_status:
+        query = query.filter(ApexDomain.status == normalized_status)
+    if after is not None:
+        hostname, apex_id = after
+        query = query.filter(
+            sa.or_(
+                ApexDomain.apex_hostname > hostname,
+                sa.and_(ApexDomain.apex_hostname == hostname, ApexDomain.id > apex_id),
+            )
+        )
+    rows = query.order_by(ApexDomain.apex_hostname.asc(), ApexDomain.id.asc()).limit(limit + 1).all()
+    page = rows[:limit]
+    next_cursor = None
+    if len(rows) > limit and page:
+        next_cursor = encode_cursor(
+            "apex-domains",
+            {"hostname": page[-1].apex_hostname, "id": page[-1].id},
+            filters=filters,
+        )
     return {
         "items": [
             {
@@ -26,8 +75,10 @@ def list_apex_domains(db: Session = Depends(db_session)) -> dict[str, list]:
                 "failure_count": item.failure_count,
                 "route_script_id": item.route_script_id,
             }
-            for item in items
-        ]
+            for item in page
+        ],
+        "has_more": len(rows) > limit,
+        "next_cursor": next_cursor,
     }
 
 
@@ -54,45 +105,120 @@ def update_domain_status(
 
 
 @router.get("/{apex_domain_id}/captures")
-def list_domain_captures(apex_domain_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
-    apex = db.query(ApexDomain).filter(ApexDomain.id == apex_domain_id).one_or_none()
+def list_domain_captures(
+    apex_domain_id: int,
+    cursor: str | None = None,
+    limit: int = Query(default=30, ge=1, le=100),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    apex = (
+        db.query(ApexDomain)
+        .filter(ApexDomain.id == apex_domain_id, ApexDomain.is_deleted.is_(False))
+        .one_or_none()
+    )
     if apex is None:
         raise HTTPException(status_code=404, detail="apex domain not found")
-    full_domain_ids = [row.id for row in db.query(FullDomain).filter(FullDomain.apex_domain_id == apex_domain_id).all()]
-    url_ids = [row.id for row in db.query(GetUrl).filter(GetUrl.full_domain_id.in_(full_domain_ids)).all()] if full_domain_ids else []
-    get_captures = db.query(GetCapture).filter(GetCapture.url_id.in_(url_ids)).order_by(GetCapture.id.desc()).limit(50).all() if url_ids else []
-    post_captures = db.query(PostCapture).filter(PostCapture.url_id.in_(url_ids)).order_by(PostCapture.id.desc()).limit(50).all() if url_ids else []
-    script_ids = sorted({item.script_id for item in get_captures} | {item.script_id for item in post_captures})
+    filters = {"apex_domain_id": apex_domain_id}
+    try:
+        key = decode_cursor(cursor, "domain-captures", filters=filters) if cursor else None
+        positions = {
+            source: cursor_int(key, f"{source}_max_id")
+            for source in _CAPTURE_SOURCES
+        } if key is not None else {}
+    except CursorError as exc:
+        raise cursor_http_error(exc) from exc
+
+    candidates: list[tuple[tuple[int, int, int], str, object]] = []
+    for source, capture_model, url_model, kind_order in (
+        ("get", GetCapture, GetUrl, 1),
+        ("post", PostCapture, PostUrl, 0),
+    ):
+        rows = _domain_capture_rows(
+            db,
+            capture_model=capture_model,
+            url_model=url_model,
+            apex_domain_id=apex_domain_id,
+            max_id=positions.get(source),
+            limit=limit,
+        )
+        if source not in positions:
+            positions[source] = int(rows[0].id) if rows else 0
+        candidates.extend(
+            ((_domain_capture_key(row, kind_order), source, row) for row in rows)
+        )
+    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+    page = candidates[:limit]
+    next_positions = dict(positions)
+    for _key, source, row in page:
+        next_positions[source] = min(next_positions[source], int(row.id) - 1)
+
+    script_ids = sorted({row.script_id for _, _, row in page})
     scripts = {row.id: row.script_path for row in db.query(CrawlerScript).filter(CrawlerScript.id.in_(script_ids)).all()} if script_ids else {}
+    has_more = len(candidates) > limit
     return {
         "domain": {
             "id": apex.id,
             "apex_hostname": apex.apex_hostname,
+            "status": apex.status,
             "crawl_count": apex.crawl_count,
             "success_count": apex.success_count,
             "failure_count": apex.failure_count,
             "route_script_id": apex.route_script_id,
         },
-        "captures": {
-            "get": [
-                {
-                    "id": item.id,
-                    "final_url": item.final_url,
-                    "http_status": item.http_status,
-                    "script_id": item.script_id,
-                    "script_path": scripts.get(item.script_id),
-                }
-                for item in get_captures
-            ],
-            "post": [
-                {
-                    "id": item.id,
-                    "final_url": item.final_url,
-                    "http_status": item.http_status,
-                    "script_id": item.script_id,
-                    "script_path": scripts.get(item.script_id),
-                }
-                for item in post_captures
-            ],
-        },
+        "items": [
+            {
+                "kind": source,
+                "id": row.id,
+                "final_url": row.final_url,
+                "http_status": row.http_status,
+                "status": row.status.value,
+                "script_id": row.script_id,
+                "script_path": scripts.get(row.script_id),
+                "occurred_at": unix_seconds(row.created_at),
+                "captured_at": unix_seconds(row.finished_at),
+            }
+            for _, source, row in page
+        ],
+        "has_more": has_more,
+        "next_cursor": (
+            encode_cursor(
+                "domain-captures",
+                {f"{source}_max_id": next_positions[source] for source in _CAPTURE_SOURCES},
+                filters=filters,
+            )
+            if has_more and page
+            else None
+        ),
     }
+
+
+_CAPTURE_SOURCES = ("get", "post")
+
+
+def _domain_capture_rows(
+    db: Session,
+    *,
+    capture_model,
+    url_model,
+    apex_domain_id: int,
+    max_id: int | None,
+    limit: int,
+) -> list[object]:
+    query = (
+        db.query(capture_model)
+        .join(url_model, capture_model.url_id == url_model.id)
+        .join(FullDomain, url_model.full_domain_id == FullDomain.id)
+        .filter(
+            FullDomain.apex_domain_id == apex_domain_id,
+            FullDomain.is_deleted.is_(False),
+            url_model.is_deleted.is_(False),
+            capture_model.is_deleted.is_(False),
+        )
+    )
+    if max_id is not None:
+        query = query.filter(capture_model.id <= max_id)
+    return query.order_by(capture_model.id.desc()).limit(limit + 1).all()
+
+
+def _domain_capture_key(row: object, kind_order: int) -> tuple[int, int, int]:
+    return datetime_cursor_value(row.created_at), kind_order, int(row.id)

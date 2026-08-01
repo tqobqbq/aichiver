@@ -9,7 +9,9 @@ from typing import Any, Iterable, Sequence
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.budget import BudgetExhausted, charge_active_fetch
+from webarchiver.capture.global_politeness import canonical_apex_hostname
 from webarchiver.capture.network_policy import require_public_http_url
+from webarchiver.capture.politeness import RateLimitDeferred
 from webarchiver.capture.playwright_capture import capture_with_playwright
 from webarchiver.capture.request_cost import (
     request_cost_for_url,
@@ -60,9 +62,9 @@ class NetworkGateway:
 
     Fetching uses the active crawl-plan budget and does not create URL, capture,
     or artifact rows; scripts choose separately what to persist. Active fetches
-    are not rate limited automatically. A script may explicitly reserve from
-    the process-local fixed-window LRU before using this gateway or another
-    networking library. This is a convenience capability, not a sandbox.
+    are automatically admitted by the database-coordinated platform policy.
+    Scripts may explicitly reserve before using another networking library;
+    this gateway remains a convenience capability, not a sandbox.
     """
 
     def __init__(self, runtime: ScriptRuntime) -> None:
@@ -79,6 +81,7 @@ class NetworkGateway:
         content_type: str | None = None,
         params: object | None = None,
         timeout: float | None = None,
+        rate_limit_windows: Sequence[tuple[float, int]] | None = None,
     ) -> FetchResponse:
         """Fetch one GET or POST with the shared plain-HTTP transport.
 
@@ -101,6 +104,8 @@ class NetworkGateway:
         capture = _run_gateway_transport(
             url,
             lambda: _gateway_request_transport(request),
+            runtime=self.runtime,
+            rate_limit_windows=rate_limit_windows,
         )
         return _capture_response(capture)
 
@@ -110,6 +115,7 @@ class NetworkGateway:
         *,
         storage_state: dict | None = None,
         user_agent: str | None = None,
+        rate_limit_windows: Sequence[tuple[float, int]] | None = None,
     ) -> FetchResponse:
         """Render one GET in Playwright and return one fetch response.
 
@@ -127,6 +133,8 @@ class NetworkGateway:
                 fallback_to_requests=False,
                 url_validator=require_public_http_url,
             ),
+            runtime=self.runtime,
+            rate_limit_windows=rate_limit_windows,
         )
         return _capture_response(capture)
 
@@ -137,33 +145,23 @@ class NetworkGateway:
         windows: Sequence[tuple[float, int]] | None = None,
         cost: int | None = None,
     ) -> RateLimitDecision:
-        """Optionally consume request-cost units from the per-apex policy.
+        """Consume request-cost units before a script-managed network call.
 
-        Active fetch helpers do not call this automatically. Plans that want
-        the shared in-process policy reserve explicitly before using either a
-        gateway transport or their own network client. When ``cost`` is omitted,
-        the URL is classified before sending: document/unknown intent costs 10
-        and a known non-document costs 1. An explicit positive integer overrides
-        that classification.
+        Platform fetch helpers already call this automatically. This explicit
+        tool is for direct third-party clients, whose requests cannot otherwise
+        be observed by the platform. When ``cost`` is omitted, the URL is
+        classified before sending: document/unknown intent costs 10 and a known
+        non-document costs 1. An explicit positive integer overrides it.
         """
-
-        from webarchiver.storage.shared import get_or_create_apex_domain
 
         normalized_cost = (
             request_cost_for_url(url) if cost is None else validate_request_cost(cost)
         )
-
-        apex = get_or_create_apex_domain(self.runtime.db, url)
-        if apex is None:
-            raise ValueError("rate limiting requires a valid HTTP(S) URL")
-        self.runtime.db.flush()
-        apex_id = getattr(apex, "id", None)
-        if not isinstance(apex_id, int):
-            raise RuntimeError("apex domain did not receive an id")
+        apex_hostname = canonical_apex_hostname(url)
         reserve = getattr(self.runtime.rate_limiter, "reserve", None)
         if not callable(reserve):
             raise RuntimeError("script runtime rate limiter does not support reserve()")
-        return reserve(apex_id, windows, cost=normalized_cost)
+        return reserve(apex_hostname, windows, cost=normalized_cost)
 
 
 class RoutedUrlGateway:
@@ -510,9 +508,29 @@ def _gateway_request_transport(request: _GatewayRequest) -> CaptureResult:
     )
 
 
-def _run_gateway_transport(url: str, transport) -> CaptureResult:
+def _run_gateway_transport(
+    url: str,
+    transport,
+    *,
+    runtime: ScriptRuntime,
+    rate_limit_windows: Sequence[tuple[float, int]] | None = None,
+) -> CaptureResult:
     require_public_http_url(url)
     charge_active_fetch()
+    normalized_cost = request_cost_for_url(url)
+    apex_hostname = canonical_apex_hostname(url)
+    reserve = getattr(runtime.rate_limiter, "reserve", None)
+    if not callable(reserve):
+        raise RuntimeError("script runtime rate limiter does not support reserve()")
+    decision = reserve(
+        apex_hostname,
+        rate_limit_windows,
+        cost=normalized_cost,
+    )
+    if not isinstance(decision, RateLimitDecision):
+        raise TypeError("script runtime rate limiter must return RateLimitDecision")
+    if not decision.allowed:
+        raise RateLimitDeferred(decision)
     # A transport start is a real progress edge for an isolated plan.  If the
     # request itself hangs, the parent watchdog measures from this edge rather
     # than treating mere process liveness as progress.

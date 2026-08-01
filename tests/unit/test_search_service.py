@@ -51,7 +51,7 @@ def test_search_captures_uses_capture_and_url_metadata() -> None:
         {
             "capture_id": 11,
             "capture_kind": "get",
-            "captured_at": "2026-05-11T00:00:00+00:00",
+            "captured_at": int(captured_at.timestamp()),
             "final_url": "https://example.com/thread/1",
             "http_status": 200,
             "original_url": None,

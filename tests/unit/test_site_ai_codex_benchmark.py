@@ -13,6 +13,7 @@ import pytest
 
 from scripts import benchmark_site_ai_codex as benchmark
 from webarchiver.db.enums import CaptureStatus
+from webarchiver.time import unix_seconds
 
 
 _UNSET = object()
@@ -126,21 +127,21 @@ def test_parser_rejects_unknown_codex_effort() -> None:
         benchmark.build_parser().parse_args(["--effort", "extreme"])
 
 
-def test_live_parser_defaults_are_bounded_for_real_site_evaluation() -> None:
+def test_live_parser_defaults_cover_bounded_validation_and_plan_work() -> None:
     args = benchmark.build_parser().parse_args(["--fixture", "live"])
 
-    assert args.live_max_fetches == 24
-    assert args.live_min_interval_seconds == 2.0
     assert args.passive_max_rounds == 2
     assert args.passive_max_wait_seconds == 30.0
     assert args.proxy_cooldown_seconds == 5.0
     assert args.autonomous_session_timeout_seconds == 1800.0
     overlay = benchmark.live_environment_settings(args)
     assert overlay is not None
-    assert overlay["WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES"] == "24"
-    assert overlay["WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS"] == "2.0"
+    assert "WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES" not in overlay
+    assert "WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS" not in overlay
     assert overlay["WEBARCHIVER_PLAN_MAX_FETCHES"] == "20"
     assert overlay["WEBARCHIVER_PLAN_MAX_SECONDS"] == "120.0"
+    assert overlay[benchmark.SQLITE_EVALUATION_ENV_FLAG] == "1"
+    assert overlay[benchmark.SQLITE_RATE_LIMIT_EVALUATION_ENV] == "1"
     assert overlay[benchmark.AUTONOMOUS_SESSION_TIMEOUT_ENV] == "1800.0"
     assert overlay["WEBARCHIVER_SITE_AI_DRAFT_LIVE_MAX_CHECKS"] == "12"
     assert (
@@ -471,7 +472,7 @@ def test_knowledge_harvest_is_current_apex_only_and_empty_is_not_changed(tmp_pat
     assert empty["reason"] == "no_candidate_knowledge"
 
 
-def test_live_evaluation_skips_extra_model_probe(
+def test_live_evaluation_uses_single_session_telemetry_for_model_visibility(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -488,7 +489,11 @@ def test_live_evaluation_skips_extra_model_probe(
     closed = {"db": 0, "engine": 0, "harvest": 0}
     db = SimpleNamespace(close=lambda: closed.__setitem__("db", closed["db"] + 1))
     engine = SimpleNamespace(dispose=lambda: closed.__setitem__("engine", closed["engine"] + 1))
-    monkeypatch.setattr(benchmark, "prepare_workspace", lambda _workspace: None)
+    monkeypatch.setattr(
+        benchmark,
+        "prepare_workspace",
+        lambda _workspace, **_kwargs: None,
+    )
     monkeypatch.setattr(proxy_pool, "clear_proxy_endpoint_cache", lambda: None)
     monkeypatch.setattr(agent_reference, "build_agent_reference_tree", lambda *_args: {"files": 1})
     monkeypatch.setattr(benchmark, "notes_file_path", lambda *_args: tmp_path / "approved")
@@ -540,12 +545,16 @@ def test_live_evaluation_skips_extra_model_probe(
 
     assert result["benchmark_error"]["error_kind"] == "RuntimeError"
     assert result["model_mcp_visibility"] == {
-        "profile": "webarchiver-model-mcp-visibility-v3",
-        "status": "skipped",
-        "passed": True,
-        "skipped": True,
-        "reason": "stdio_preflight_is_authoritative",
+        "profile": "webarchiver-model-mcp-visibility-v4",
+        "status": "not_observed",
+        "passed": False,
+        "skipped": False,
+        "reason": "no_named_mcp_call_observed",
         "model_invoked": False,
+        "named_tool_call_count": 0,
+        "named_tool_error_count": 0,
+        "named_tools": [],
+        "filesystem_boundary_violation_count": 0,
         "extra_model_session_count": 0,
         "session_policy": "single_autonomous_session",
     }
@@ -574,7 +583,11 @@ def test_live_generation_exception_reports_candidate_harvest_once(
     closed = {"db": 0, "engine": 0, "harvest": 0}
     db = SimpleNamespace(close=lambda: closed.__setitem__("db", closed["db"] + 1))
     engine = SimpleNamespace(dispose=lambda: closed.__setitem__("engine", closed["engine"] + 1))
-    monkeypatch.setattr(benchmark, "prepare_workspace", lambda _workspace: None)
+    monkeypatch.setattr(
+        benchmark,
+        "prepare_workspace",
+        lambda _workspace, **_kwargs: None,
+    )
     monkeypatch.setattr(proxy_pool, "clear_proxy_endpoint_cache", lambda: None)
     monkeypatch.setattr(agent_reference, "build_agent_reference_tree", lambda *_args: {"files": 1})
     monkeypatch.setattr(benchmark, "notes_file_path", lambda *_args: tmp_path / "approved")
@@ -640,10 +653,40 @@ def test_live_generation_exception_reports_candidate_harvest_once(
             "approved_unchanged": True,
         },
     }
-    assert result["model_mcp_visibility"]["status"] == "skipped"
+    assert result["model_mcp_visibility"]["status"] == "not_observed"
+    assert result["model_mcp_visibility"]["passed"] is False
     assert result["model_mcp_visibility"]["extra_model_session_count"] == 0
     assert result["model_mcp_visibility"]["session_policy"] == "single_autonomous_session"
     assert closed == {"db": 1, "engine": 1, "harvest": 1}
+
+
+def test_model_mcp_visibility_is_proven_by_the_production_turn_telemetry() -> None:
+    recorder = benchmark.GenerationRecorder()
+    recorder.model_invoked = True
+    recorder.result = {
+        "agent": {
+            "tool_name_counts": {
+                "mcp__webarchiver__inspect_apex_evidence": 1,
+                "mcp__webarchiver__list_fetch_routes": 1,
+            },
+            "tool_error_name_counts": {
+                "mcp__webarchiver__list_fetch_routes": 1,
+            },
+            "filesystem_boundary_violation_count": 0,
+        }
+    }
+
+    visibility = benchmark.model_mcp_visibility_from_generation(recorder)
+
+    assert visibility["status"] == "observed"
+    assert visibility["passed"] is True
+    assert visibility["named_tool_call_count"] == 2
+    assert visibility["named_tool_error_count"] == 1
+    assert visibility["named_tools"] == [
+        "inspect_apex_evidence",
+        "list_fetch_routes",
+    ]
+    assert visibility["extra_model_session_count"] == 0
 
 
 def test_model_mcp_visibility_probe_requires_one_successful_live_route_call(
@@ -906,7 +949,7 @@ def test_initial_passive_crawl_retries_in_a_new_sweep_round(
     db = factory()
 
     urls = [
-        "https://example.test/one",
+        "https://example.test/标签/マリア",
         "https://example.test/two",
         "https://example.test/three",
     ]
@@ -1008,6 +1051,73 @@ def test_initial_passive_crawl_retries_in_a_new_sweep_round(
             {rows[1].id, rows[2].id},
             {rows[1].id, rows[2].id},
         ]
+    finally:
+        db.close()
+        engine.dispose()
+        benchmark._clear_codebook_caches()
+
+
+def test_initial_passive_crawl_allows_bounded_empty_rollover_polls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from webarchiver.application import archive_service, frontier
+    from webarchiver.db.session import Base, build_session_factory
+    from webarchiver.storage.shared import get_or_create_url
+
+    engine, factory = build_session_factory(
+        f"sqlite+pysqlite:///{tmp_path / 'passive-rollovers.sqlite3'}"
+    )
+    Base.metadata.create_all(engine)
+    db = factory()
+    url = "https://example.test/one"
+    row = get_or_create_url(db, url)
+    db.commit()
+    outcomes = [
+        {"url_id": row.id, "url": url, "status": "failed"},
+        *([None] * 8),
+        {
+            "url_id": row.id,
+            "url": url,
+            "status": "captured",
+            "capture_id": 101,
+        },
+    ]
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def clear_runtime_frontier_queue(self):
+            pass
+
+        def flush(self, _db):
+            return 0
+
+    class FakeService:
+        def __init__(self, *, frontier_runner, site_ai_generation_policy):
+            self.frontier_runner = frontier_runner
+            self.site_ai_generation_policy = site_ai_generation_policy
+
+        def run_next_frontier(self, _db, *, discover, exclude_url_ids=None):
+            assert discover is False
+            return outcomes.pop(0)
+
+    monkeypatch.setattr(frontier, "FrontierRunner", FakeRunner)
+    monkeypatch.setattr(archive_service, "ArchiveService", FakeService)
+
+    try:
+        result = benchmark.run_initial_passive_crawl(
+            db,
+            entry_urls=[url],
+            max_rounds=2,
+        )
+
+        assert result["passed"] is True
+        assert result["attempt_counts"] == {str(row.id): 2}
+        assert result["poll_count"] == 10
+        assert result["poll_budget"] == 32
+        assert outcomes == []
     finally:
         db.close()
         engine.dispose()
@@ -1272,6 +1382,7 @@ def test_atomic_report_replaces_target_without_leaving_temporary_file(tmp_path: 
     benchmark.write_json_atomic(output, {"status": "second"})
 
     assert json.loads(output.read_text(encoding="utf-8")) == {"status": "second"}
+    assert output.stat().st_mode & 0o777 == 0o600
     assert list(output.parent.glob("*.tmp")) == []
 
 
@@ -1293,6 +1404,49 @@ def test_main_harness_exception_does_not_falsely_claim_no_model_invocation(
     assert report["requested_real_llm"] is True
     assert report["uses_real_llm"] is None
     assert report["model_invocation_status"] == "unknown_after_harness_exception"
+
+
+def test_prepare_workspace_removes_expected_zero_byte_preflight_database(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "runtime"
+    database = workspace / "evaluation.sqlite3"
+    workspace.mkdir()
+    database.touch()
+
+    benchmark.prepare_workspace(
+        workspace,
+        disposable_empty_files=(database,),
+    )
+
+    assert workspace.is_dir()
+    assert list(workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize("residue_kind", ["nonempty", "symlink", "unexpected"])
+def test_prepare_workspace_rejects_unsafe_or_unexpected_preflight_residue(
+    tmp_path: Path,
+    residue_kind: str,
+) -> None:
+    workspace = tmp_path / "runtime"
+    database = workspace / "evaluation.sqlite3"
+    workspace.mkdir()
+    if residue_kind == "nonempty":
+        database.write_bytes(b"not disposable")
+    elif residue_kind == "symlink":
+        outside = tmp_path / "outside.sqlite3"
+        outside.touch()
+        database.symlink_to(outside)
+    else:
+        (workspace / "unexpected.txt").touch()
+
+    with pytest.raises(FileExistsError):
+        benchmark.prepare_workspace(
+            workspace,
+            disposable_empty_files=(database,),
+        )
+
+    assert workspace.exists()
 
 
 def test_seed_uses_file_sqlite_and_real_local_artifact_storage(tmp_path: Path) -> None:
@@ -1317,13 +1471,11 @@ def test_seed_uses_file_sqlite_and_real_local_artifact_storage(tmp_path: Path) -
                 Artifact,
                 GetCapture,
                 GetUrl,
-                ReplayUrlkeyCaptureIndex,
             )
             from webarchiver.storage.factory import build_artifact_storage
 
             assert db.query(GetUrl).count() == 2
             assert db.query(GetCapture).count() == 2
-            assert db.query(ReplayUrlkeyCaptureIndex).count() == 2
             assert db.query(Artifact).count() == 2
             first = seed["captures"][0]
             assert build_artifact_storage().get_bytes(first["artifact_key"]) == visible[0].html.encode("utf-8")
@@ -2977,7 +3129,7 @@ def test_live_check_normalizes_sqlite_naive_capture_timestamps() -> None:
                 url,
                 record_json={
                     "title": "One",
-                    "crawl_time": f"{execution_started.isoformat()[:-6]}Z",
+                    "crawl_time": unix_seconds(execution_started),
                     "source_capture_id": 99,
                 },
                 created_at=sqlite_time,
@@ -2995,8 +3147,8 @@ def test_live_check_normalizes_sqlite_naive_capture_timestamps() -> None:
 
 @pytest.mark.parametrize(
     "crawl_time",
-    [None, "", "not-a-timestamp", "2026-07-25T12:00:00"],
-    ids=("missing", "empty", "invalid", "naive"),
+    [None, "", "not-a-timestamp", "2026-07-25T12:00:00Z", True],
+    ids=("missing", "empty", "invalid", "iso", "boolean"),
 )
 def test_live_check_requires_platform_canonical_crawl_time(crawl_time) -> None:
     url = "https://example.test/works/1"
@@ -3056,7 +3208,7 @@ def test_live_check_rejects_fresh_db_write_with_wrong_canonical_crawl_time() -> 
                 url,
                 record_json={
                     "title": "One",
-                    "crawl_time": "2026-07-25T11:59:59+00:00",
+                    "crawl_time": unix_seconds(captured_at) - 1,
                     "source_capture_id": 99,
                 },
                 created_at=captured_at + timedelta(seconds=1),
@@ -3095,7 +3247,7 @@ def test_live_check_rejects_record_bound_to_another_capture() -> None:
                 url,
                 record_json={
                     "title": "One",
-                    "crawl_time": captured_at.isoformat(),
+                    "crawl_time": unix_seconds(captured_at),
                     "source_capture_id": 41,
                 },
                 created_at=captured_at,
@@ -3118,6 +3270,7 @@ def test_live_check_rejects_record_bound_to_another_capture() -> None:
 
 def _runtime_manifest(url: str, *, with_plan: bool):
     from webarchiver.site_ai.contracts import (
+        ActiveCrawlAssessment,
         CrawlerArtifactManifest,
         LiveCheck,
         PlanRegistration,
@@ -3139,6 +3292,14 @@ def _runtime_manifest(url: str, *, with_plan: bool):
             if with_plan
             else []
         ),
+        active_crawl=ActiveCrawlAssessment(
+            worthwhile=with_plan,
+            **(
+                {"evidence": "stable incremental listing evidence"}
+                if with_plan
+                else {"reason": "no efficient periodic discovery evidence"}
+            ),
+        ),
         live_checks=[
             LiveCheck(
                 url=url,
@@ -3156,6 +3317,39 @@ _POST_STAGE_TARGET_SUBJECT = "非公開の主題"
 _POST_STAGE_TARGET_ENTRY = (
     f"https://example.test/tags/{_POST_STAGE_TARGET_SUBJECT}/novels"
 )
+
+
+def test_run_live_execution_requires_active_crawl_assessment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from webarchiver.site_ai import package_lineage
+
+    manifest = _runtime_manifest(
+        "https://example.test/works/1",
+        with_plan=False,
+    ).model_copy(update={"active_crawl": None})
+    monkeypatch.setattr(
+        package_lineage,
+        "load_package_manifest",
+        lambda _path: manifest,
+    )
+
+    result = benchmark.run_live_execution(
+        SimpleNamespace(),
+        paths=SimpleNamespace(),
+        apex_hostname="example.test",
+        service_result={"script_folder": {"folder_path": str(tmp_path)}},
+        args=Namespace(proxy=None),
+        passive_entry_capture_ids=[],
+    )
+
+    assert result["reason"] == "missing_active_crawl_assessment"
+    assert result["active_crawl_gate"] == {
+        "declared": False,
+        "passed": False,
+    }
+    assert result["passed"] is False
 
 
 def _post_stage_structural_router(url: str) -> str:
@@ -3583,7 +3777,7 @@ def test_run_live_execution_requires_durable_plan_evidence(
                     url,
                     record_json={
                         "title": "fresh",
-                        "crawl_time": captured_at.isoformat(),
+                        "crawl_time": unix_seconds(captured_at),
                         "source_capture_id": 100,
                     },
                     created_at=captured_at,
@@ -3633,6 +3827,8 @@ def test_run_live_execution_requires_durable_plan_evidence(
 
     plan_run = result["plan_runs"][0]
     assert plan_run["evidence_ok"] is expected_evidence
+    assert result["active_crawl_gate"]["worthwhile"] is True
+    assert result["active_crawl_gate"]["passed"] is expected_evidence
     assert result["passed"] is expected_evidence
     if plan_effect == "fetch_only":
         assert plan_run["fetches"] == 1
@@ -3848,7 +4044,7 @@ def test_run_live_execution_waits_and_retries_rate_limit_defer(
                     url,
                     record_json={
                         "title": "fresh",
-                        "crawl_time": now.isoformat(),
+                        "crawl_time": unix_seconds(now),
                         "source_capture_id": 100,
                     },
                     created_at=now,
@@ -3941,7 +4137,7 @@ def test_run_live_execution_accepts_only_same_run_capture_and_record_deltas(
                     url,
                     record_json={
                         "title": "fresh",
-                        "crawl_time": now.isoformat(),
+                        "crawl_time": unix_seconds(now),
                         "source_capture_id": 100,
                     },
                     created_at=now,

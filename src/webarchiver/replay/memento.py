@@ -1,198 +1,101 @@
 from __future__ import annotations
 
 import hashlib
-import math
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import format_datetime
 from urllib.parse import quote
 
+from webarchiver.url_identity import replay_url
 from webarchiver.scheduler.url_identity import surt_canonical_key
+from webarchiver.settings import get_settings
+from webarchiver.time import unix_seconds
 
 
-def memento_headers_for_capture(capture: object) -> dict[str, str]:
-    original_url = _value(capture, "final_url")
-    memento_datetime = _memento_datetime(capture)
-    if not isinstance(original_url, str) or not original_url.strip() or memento_datetime is None:
+def memento_headers_for_capture(capture: object, *, original_url: str | None = None) -> dict[str, str]:
+    original = original_url or _string_value(capture, "final_url")
+    instant = _capture_datetime(capture)
+    if not original or instant is None:
         return {}
-    original = original_url.strip()
     return {
-        "Memento-Datetime": memento_datetime,
+        "Memento-Datetime": format_datetime(instant, usegmt=True),
         "Link": _memento_link_header(original),
     }
 
 
-def memento_descriptor_for_capture(capture: object, *, capture_kind: str, capture_id: int) -> dict[str, object]:
-    headers = memento_headers_for_capture(capture)
-    original_url = _value(capture, "final_url")
+def memento_descriptor_for_capture(
+    capture: object,
+    *,
+    capture_kind: str,
+    original_url: str | None = None,
+) -> dict[str, object]:
+    original = original_url or _string_value(capture, "final_url")
+    instant = _capture_datetime(capture)
     missing = []
-    if not isinstance(original_url, str) or not original_url.strip():
-        missing.append("final_url")
-    if _memento_datetime(capture) is None:
-        missing.append("capture_datetime")
+    if not original:
+        missing.append("original_url")
+    if instant is None:
+        missing.append("finished_at")
+    if capture_kind != "get":
+        return {
+            "status": "post_requires_exact_request_identity",
+            "missing": missing,
+            "memento_available": False,
+        }
     descriptor: dict[str, object] = {
         "status": "uri_m_headers_ready" if not missing else "uri_m_headers_not_available",
-        "memento_url": f"/api/replay/{capture_kind}/{capture_id}/render",
         "missing": missing,
+        "memento_available": not missing,
     }
-    if isinstance(original_url, str) and original_url.strip():
-        original = original_url.strip()
-        descriptor["timegate_url"] = f"/api/replay/timegate?url={quote(original, safe='')}"
-        descriptor["timemap_url"] = f"/api/replay/timemap?url={quote(original, safe='')}"
-        descriptor["timemap_urls"] = _timemap_urls(original)
-        descriptor["original_url"] = original
-    if headers:
-        descriptor["headers"] = headers
+    if original:
+        descriptor.update(
+            {
+                "original_url": original,
+                "timegate_url": timegate_url(original),
+                "timemap_url": timemap_urls(original)["json"],
+                "timemap_urls": timemap_urls(original),
+            }
+        )
+    if original and instant is not None:
+        timestamp = unix_seconds(instant)
+        assert timestamp is not None
+        descriptor["timestamp"] = timestamp
+        descriptor["memento_url"] = replay_url(get_settings().app_origin, timestamp, original)
+        descriptor["headers"] = memento_headers_for_capture(capture, original_url=original)
     return descriptor
 
 
-def memento_timemap_entry_for_capture(capture: object, *, capture_kind: str) -> dict[str, object] | None:
-    capture_id = _value(capture, "id")
-    if not isinstance(capture_id, int):
-        return None
-    descriptor = memento_descriptor_for_capture(capture, capture_kind=capture_kind, capture_id=capture_id)
-    headers = descriptor.get("headers")
-    if not isinstance(headers, dict) or not isinstance(headers.get("Memento-Datetime"), str):
-        return None
+def timemap_entry(
+    *,
+    capture_id: int,
+    capture_second: int,
+    original_url: str,
+) -> dict[str, object]:
     return {
-        "capture_kind": capture_kind,
+        "capture_kind": "get",
         "capture_id": capture_id,
-        "datetime": headers["Memento-Datetime"],
-        "memento_url": descriptor["memento_url"],
+        "timestamp": capture_second,
+        "memento_url": replay_url(get_settings().app_origin, capture_second, original_url),
     }
 
 
 def timemap_link_relations(original_url: str) -> list[str]:
-    safe_original = _link_uri(original_url)
-    encoded_original = quote(safe_original, safe="")
-    timemap_url = f"/api/replay/timemap?url={encoded_original}"
+    urls = timemap_urls(original_url)
     return [
-        f'<{timemap_url}>; rel="timemap"; type="application/json"',
-        f'<{timemap_url}&format=link>; rel="timemap"; type="application/link-format"',
-        f'<{timemap_url}&format=cdxj>; rel="timemap"; type="application/cdxj+plain"',
-        f'<{timemap_url}&format=ndjson>; rel="timemap"; type="application/x-ndjson"',
+        f'<{urls["json"]}>; rel="timemap"; type="application/json"',
+        f'<{urls["link"]}>; rel="timemap"; type="application/link-format"',
+        f'<{urls["cdxj"]}>; rel="timemap"; type="application/cdxj+plain"',
+        f'<{urls["ndjson"]}>; rel="timemap"; type="application/x-ndjson"',
     ]
 
 
-def cdxj_lookup_key_evidence(url: str, *, capture_datetime: datetime) -> dict[str, object]:
-    urlkey = cdxj_urlkey(url)
-    timestamp = cdxj_timestamp(capture_datetime)
-    return {
-        "profile": "pywb-cdxj-inspired-replay-lookup-key-v1",
-        "source": "replay.memento.cdxj_lookup_key_evidence",
-        "lookup_scope": "urlkey_timestamp",
-        "urlkey": urlkey,
-        "timestamp": timestamp,
-        "lookup_key": f"{urlkey} {timestamp}",
-        "urlkey_hash_prefix": hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16],
-        "raw_url_persisted": False,
-        "limitations": [
-            "diagnostic_lookup_key_only",
-            "not_runtime_lookup",
-            "not_global_cdx_server",
-            "not_archive_record_locator",
-            "not_access_control_decision",
-        ],
-    }
+def timegate_url(original_url: str) -> str:
+    return f"/api/replay/timegate?url={quote(_link_uri(original_url), safe='')}"
 
 
-def replay_urlkey_index_plan(
-    *,
-    expected_url_count: int = 1_000_000_000,
-    expected_capture_count: int = 100_000_000_000,
-    average_index_record_bytes: int = 192,
-    average_latest_pointer_bytes: int = 80,
-    shard_count: int = 1024,
-) -> dict[str, object]:
-    if isinstance(expected_url_count, bool) or expected_url_count < 1:
-        raise ValueError("expected_url_count must be >= 1")
-    if isinstance(expected_capture_count, bool) or expected_capture_count < 1:
-        raise ValueError("expected_capture_count must be >= 1")
-    if isinstance(average_index_record_bytes, bool) or average_index_record_bytes < 1:
-        raise ValueError("average_index_record_bytes must be >= 1")
-    if isinstance(average_latest_pointer_bytes, bool) or average_latest_pointer_bytes < 1:
-        raise ValueError("average_latest_pointer_bytes must be >= 1")
-    if isinstance(shard_count, bool) or shard_count < 1:
-        raise ValueError("shard_count must be >= 1")
-
-    capture_index_bytes = expected_capture_count * average_index_record_bytes
-    latest_pointer_bytes = expected_url_count * average_latest_pointer_bytes
-    per_shard_capture_count = math.ceil(expected_capture_count / shard_count)
-    per_shard_url_count = math.ceil(expected_url_count / shard_count)
-    per_shard_capture_bytes = per_shard_capture_count * average_index_record_bytes
-    per_shard_latest_bytes = per_shard_url_count * average_latest_pointer_bytes
-
-    return {
-        "profile": "pywb-outbackcdx-inspired-replay-urlkey-index-plan-v1",
-        "source": "replay.memento.replay_urlkey_index_plan",
-        "index_model": "persistent_urlkey_timestamp_capture_lookup",
-        "expected_url_count": expected_url_count,
-        "expected_capture_count": expected_capture_count,
-        "mean_captures_per_url": round(expected_capture_count / expected_url_count, 3),
-        "key_shape": {
-            "partition_key": "urlkey_hash_prefix",
-            "sort_key_fields": ["urlkey", "timestamp", "capture_kind", "capture_id"],
-            "lookup_patterns": ["exact_urlkey_nearest_timestamp", "urlkey_prefix_range"],
-            "timestamp_order": "ascending_cdxj_timestamp",
-            "canonicalization": "scheduler.url_identity.surt_canonical_key",
-        },
-        "index_record_fields": [
-            "urlkey",
-            "timestamp",
-            "capture_kind",
-            "capture_id",
-            "status",
-            "mime",
-            "digest",
-            "archive_filename",
-            "archive_offset",
-            "archive_length",
-        ],
-        "capture_index": {
-            "average_record_bytes": average_index_record_bytes,
-            "estimated_bytes": capture_index_bytes,
-            "estimated_tebibytes": round(capture_index_bytes / (1024**4), 3),
-            "shard_count": shard_count,
-            "per_shard_capture_count": per_shard_capture_count,
-            "per_shard_estimated_bytes": per_shard_capture_bytes,
-            "per_shard_estimated_gibibytes": round(per_shard_capture_bytes / (1024**3), 3),
-        },
-        "latest_pointer_index": {
-            "average_record_bytes": average_latest_pointer_bytes,
-            "estimated_bytes": latest_pointer_bytes,
-            "estimated_gibibytes": round(latest_pointer_bytes / (1024**3), 3),
-            "per_shard_url_count": per_shard_url_count,
-            "per_shard_estimated_bytes": per_shard_latest_bytes,
-            "per_shard_estimated_mibibytes": round(per_shard_latest_bytes / (1024**2), 3),
-        },
-        "raw_url_persisted": False,
-        "raw_payload_persisted": False,
-        "limitations": [
-            "capacity_plan_only",
-            "minimal_persisted_index_exists",
-            "not_latest_pointer_index",
-            "not_global_cdx_server",
-            "not_archive_record_locator_source_of_truth",
-            "not_access_control_decision",
-            "surt_lookup_key_runtime",
-        ],
-    }
-
-
-def cdxj_urlkey(url: str) -> str:
-    return surt_canonical_key(url)
-
-
-def cdxj_timestamp(value: datetime) -> str:
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S")
-
-
-def _timemap_urls(original_url: str) -> dict[str, str]:
-    safe_original = _link_uri(original_url)
-    encoded_original = quote(safe_original, safe="")
-    base = f"/api/replay/timemap?url={encoded_original}"
+def timemap_urls(original_url: str) -> dict[str, str]:
+    encoded = quote(_link_uri(original_url), safe="")
+    base = f"/api/replay/timemap?url={encoded}"
     return {
         "json": base,
         "link": f"{base}&format=link",
@@ -201,19 +104,54 @@ def _timemap_urls(original_url: str) -> dict[str, str]:
     }
 
 
-def _value(capture: object, field: str) -> object:
-    if isinstance(capture, Mapping):
-        return capture.get(field)
-    return getattr(capture, field, None)
+def cdxj_lookup_key_evidence(url: str, *, capture_second: int) -> dict[str, object]:
+    urlkey = cdxj_urlkey(url)
+    timestamp = cdxj_timestamp(capture_second)
+    return {
+        "profile": "cdxj-format-key-v1",
+        "source": "replay.memento.cdxj_lookup_key_evidence",
+        "lookup_scope": "format_adapter_only",
+        "urlkey": urlkey,
+        "timestamp": timestamp,
+        "lookup_key": f"{urlkey} {timestamp}",
+        "urlkey_hash_prefix": hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16],
+        "runtime_lookup_source": "get_captures",
+        "limitations": ["diagnostic_format_only", "not_runtime_identity", "not_archive_record_locator"],
+    }
 
 
-def _memento_datetime(capture: object) -> str | None:
-    value = _value(capture, "finished_at") or _value(capture, "started_at")
+def cdxj_urlkey(url: str) -> str:
+    return surt_canonical_key(url)
+
+
+def cdxj_timestamp(value: int | datetime) -> str:
+    if isinstance(value, int) and not isinstance(value, bool):
+        instant = datetime.fromtimestamp(value, tz=UTC)
+    elif isinstance(value, datetime):
+        instant = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    else:
+        raise TypeError("CDXJ timestamp requires Unix seconds or datetime")
+    return instant.strftime("%Y%m%d%H%M%S")
+
+
+def http_datetime(timestamp: int) -> str:
+    return format_datetime(datetime.fromtimestamp(timestamp, tz=UTC), usegmt=True)
+
+
+def _capture_datetime(capture: object) -> datetime | None:
+    value = _value(capture, "finished_at")
     if not isinstance(value, datetime):
         return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return format_datetime(value.astimezone(timezone.utc), usegmt=True)
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _value(capture: object, field: str) -> object:
+    return capture.get(field) if isinstance(capture, Mapping) else getattr(capture, field, None)
+
+
+def _string_value(capture: object, field: str) -> str | None:
+    value = _value(capture, field)
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _link_uri(value: str) -> str:
@@ -222,10 +160,23 @@ def _link_uri(value: str) -> str:
 
 def _memento_link_header(original_url: str) -> str:
     safe_original = _link_uri(original_url)
-    encoded_original = quote(safe_original, safe="")
     links = [
         f'<{safe_original}>; rel="original"',
-        f'</api/replay/timegate?url={encoded_original}>; rel="timegate"',
+        f'<{timegate_url(safe_original)}>; rel="timegate"',
         *timemap_link_relations(safe_original),
     ]
     return ", ".join(links)
+
+
+__all__ = [
+    "cdxj_lookup_key_evidence",
+    "cdxj_timestamp",
+    "cdxj_urlkey",
+    "http_datetime",
+    "memento_descriptor_for_capture",
+    "memento_headers_for_capture",
+    "timegate_url",
+    "timemap_entry",
+    "timemap_link_relations",
+    "timemap_urls",
+]

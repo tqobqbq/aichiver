@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.orm import Session
@@ -13,6 +14,7 @@ from webarchiver.site_ai.agent_draft_validation import (
 )
 from webarchiver.site_ai.agent_lease import FinishArtifacts
 from webarchiver.site_ai.codec_governance import prepare_codec_template
+from webarchiver.site_ai.induction_state import INDUCTION_STATE_PROFILE
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 from webarchiver.site_ai.template_tree.plan import compile_codec_html
@@ -41,11 +43,15 @@ def _codec_source() -> str:
     )
 
 
-def _review_codec_source(parts: list[str | Hole]) -> str:
+def _review_codec_source(
+    parts: list[str | Hole],
+    *,
+    page_type: str = "article",
+) -> str:
     fields = [part.field for part in parts if isinstance(part, Hole)]
     return to_codec_html(
         Template(
-            page_type="article",
+            page_type=page_type,
             url_patterns=("/items/*",),
             meta={
                 "apex_hostname": "example.com",
@@ -97,8 +103,151 @@ def _write_valid_draft(root: Path, *, with_plans: bool = False) -> FinishArtifac
         codecs=["0.codec.html"],
         router="router.py",
         plans=plans,
-        live_checks=[{"url": "https://example.com/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}],
+        active_crawl=(
+            {
+                "worthwhile": True,
+                "evidence": "stable incremental discovery supports periodic crawling",
+            }
+            if plans
+            else {
+                "worthwhile": False,
+                "reason": "no evidence-backed periodic discovery value",
+            }
+        ),
+        live_checks=[{"url": "https://example.com/", "page_type": "article", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["article"], "required_fields": ["source_url", "title"], "min_records": 1}],
         knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
+    )
+
+
+def _write_listing_flow_draft(
+    root: Path,
+    *,
+    submission_call: bool,
+) -> FinishArtifacts:
+    root.mkdir()
+    script = _script_source()
+    if submission_call:
+        script = (
+            "from scripts.system.script_base import ScriptBase\n"
+            "from webarchiver.script_api import submit_url as enqueue\n"
+            "class GeneratedScript(ScriptBase):\n"
+            "    def site_ai_record_view(self, *, script_id, url, capture_result, artifact_id):\n"
+            "        record = super().site_ai_record_view(script_id=script_id, url=url, capture_result=capture_result, artifact_id=artifact_id)\n"
+            "        for discovered_url in record['detail_urls']:\n"
+            "            enqueue(discovered_url)\n"
+            "        enqueue(record['next_url'])\n"
+            "        return record\n"
+            "_SCRIPT = GeneratedScript()\n"
+            "simulate_schema = _SCRIPT.simulate_schema\n"
+            "apply_schema = _SCRIPT.apply_schema\n"
+            "receive_url = _SCRIPT.receive_url\n"
+            "capture_url = _SCRIPT.capture_url\n"
+            "analyze_html = _SCRIPT.analyze_html\n"
+            "render_url = _SCRIPT.render_url\n"
+            "render_capture = _SCRIPT.render_capture\n"
+        )
+    (root / "0.py").write_text(script, encoding="utf-8")
+    (root / "1.py").write_text(_script_source(), encoding="utf-8")
+    (root / "0.codec.html").write_text(
+        to_codec_html(
+            Template(
+                page_type="item-listing",
+                url_patterns=("/items*",),
+                meta={
+                    "apex_hostname": "example.com",
+                    "record_schema": {
+                        "record_type": "item-listing",
+                        "required_fields": ["detail_urls", "next_url"],
+                        "optional_fields": [],
+                        "key_fields": ["detail_urls"],
+                    },
+                    "semantic_policy": {
+                        "useful_data": ["detail_urls", "next_url"],
+                        "noise_even_if_variable": [],
+                    },
+                },
+                parts=[
+                    '<main><a class="detail" href="',
+                    Hole(field="detail_urls"),
+                    '">detail</a><a class="next" href="',
+                    Hole(field="next_url"),
+                    '">next</a></main>',
+                ],
+            )
+        ),
+        encoding="utf-8",
+    )
+    (root / "1.codec.html").write_text(
+        to_codec_html(
+            Template(
+                page_type="item-detail",
+                url_patterns=("/items/*",),
+                meta={
+                    "apex_hostname": "example.com",
+                    "record_schema": {
+                        "record_type": "item",
+                        "required_fields": ["body"],
+                        "optional_fields": [],
+                        "key_fields": ["body"],
+                    },
+                    "semantic_policy": {
+                        "useful_data": ["body"],
+                        "noise_even_if_variable": [],
+                    },
+                },
+                parts=["<main><article>", Hole(field="body"), "</article></main>"],
+            )
+        ),
+        encoding="utf-8",
+    )
+    (root / "router.py").write_text(
+        "from urllib.parse import urlsplit\n"
+        "def route_url(url):\n"
+        "    path = urlsplit(url).path\n"
+        "    return '1.py' if path.startswith('/items/') else '0.py'\n",
+        encoding="utf-8",
+    )
+    return FinishArtifacts(
+        scripts=["0.py", "1.py"],
+        codecs=["0.codec.html", "1.codec.html"],
+        router="router.py",
+        active_crawl={
+            "worthwhile": False,
+            "reason": "no evidence-backed periodic discovery value",
+        },
+        live_checks=[
+            {
+                "url": "https://example.com/items",
+                "page_type": "item-listing",
+                "page_role": "listing",
+                "crawler": "0.py",
+                "source_capture_ids": [1],
+                "record_types": ["item-listing"],
+                "required_fields": ["source_url", "detail_urls", "next_url"],
+                "discovery_links": [
+                    {
+                        "field": "detail_urls",
+                        "target_crawler": "1.py",
+                        "target_page_type": "item-detail",
+                    }
+                ],
+                "pagination": {
+                    "next_url_field": "next_url",
+                    "target_crawler": "0.py",
+                },
+            },
+            {
+                "url": "https://example.com/items/1",
+                "page_type": "item-detail",
+                "page_role": "detail",
+                "crawler": "1.py",
+                "source_capture_ids": [2],
+                "record_types": ["item"],
+                "required_fields": ["source_url", "body"],
+                "primary_content_fields": ["body"],
+            },
+        ],
+        knowledge={"no_candidate_reason": "no reusable lesson"},
     )
 
 
@@ -164,6 +313,48 @@ def test_validate_agent_draft_accepts_complete_package_and_reports_hashes(
     assert all(len(digest) == 64 for digest in hashes.values())
 
 
+def test_validate_agent_draft_rejects_induced_codec_without_certification(
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    induction_state = {
+        "profile": INDUCTION_STATE_PROFILE,
+        "evidence": {
+            "0.codec.html": [
+                {
+                    "structure_group_id": "structure-test",
+                    "capture_ids": [11, 12],
+                    "instance_urls": [
+                        "https://example.com/items/11",
+                        "https://example.com/items/12",
+                    ],
+                }
+            ]
+        },
+        "certifications": {},
+    }
+
+    with pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            induction_state=induction_state,
+        )
+
+    holdout = raised.value.report["induction_holdout"]
+    assert holdout["passed"] is False
+    assert holdout["required_codec_count"] == 1
+    assert holdout["certified_codec_count"] == 0
+    assert holdout["repair_codec_names"] == ["0.codec.html"]
+    assert holdout["category_counts"] == {"certification_missing": 1}
+    assert any(
+        issue.startswith("0.codec.html: induced codec requires validate_codec success")
+        for issue in raised.value.issues
+    )
+
+
 def test_validate_agent_draft_rejects_every_undeclared_python_file(
     tmp_path,
 ) -> None:
@@ -227,10 +418,14 @@ def test_validate_agent_draft_accepts_live_check_matching_codec_contract(
         scripts=base.scripts,
         codecs=base.codecs,
         router=base.router,
+        active_crawl={
+            "worthwhile": False,
+            "reason": "no evidence-backed periodic discovery value",
+        },
         live_checks=[
             {
                 "url": "https://example.com/items/1",
-                "page_type": "article detail",
+                "page_type": "article",
                 "crawler": "0.py",
                 "source_capture_ids": [1, 2],
                 "record_types": ["article"],
@@ -261,6 +456,148 @@ def test_validate_agent_draft_accepts_live_check_matching_codec_contract(
     ]
 
 
+def test_validate_agent_draft_rejects_retained_listing_urls_without_submission(
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_listing_flow_draft(root, submission_call=False)
+
+    with pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            strict_live_contract=True,
+        )
+
+    assert raised.value.report["live_check_contract_issues"] == [
+        "live check 0.py: listing declares discovery or next-page URLs, but its "
+        "crawler has no call to capture_routed_url, submit_url, or submit_urls; "
+        "retaining or emitting URLs does not submit them to the passive flow"
+    ]
+
+
+def test_validate_agent_draft_accepts_import_aliased_listing_submission_call(
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_listing_flow_draft(root, submission_call=True)
+
+    report = validate_agent_draft(
+        draft_root=root,
+        artifacts=artifacts,
+        apex_hostname="example.com",
+        strict_live_contract=True,
+    )
+
+    assert report["status"] == "ok"
+    assert report["live_check_contract_issues"] == []
+
+
+def test_validate_agent_draft_rejects_unrouted_code_owned_entries_without_echo(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    (root / "0.py").write_text(
+        _script_source()
+        + "\nimport re\ndef parse(value):\n"
+        + "    match = re.search(r'(x)', value)\n"
+        + "    return match.group(1) if match else None\n",
+        encoding="utf-8",
+    )
+    secret_entry = "https://example.com/tags/private-subject/manga"
+    monkeypatch.setattr(
+        agent_draft_validation,
+        "audit_code_owned_target_routing",
+        lambda *_args, **_kwargs: {
+            "profile": "webarchiver-target-routing-v1",
+            "configured": True,
+            "subject_entry_count": 2,
+            "generalized_probe_count": 1,
+            "live_check_near_miss_count": 0,
+            "violation_count": 1,
+            "category_counts": {"target_entry_unrouted": 1},
+            "passed": False,
+        },
+    )
+
+    with pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            strict_live_contract=True,
+        )
+
+    assert raised.value.report["target_routing"]["status"] == "failed"
+    assert raised.value.report["target_routing"]["category_counts"] == {
+        "target_entry_unrouted": 1
+    }
+    assert raised.value.report["generated_code_capability_policy"]["passed"] is False
+    assert any(
+        issue == "target routing contract failed: target_entry_unrouted (1)"
+        for issue in raised.value.issues
+    )
+    assert secret_entry not in repr(raised.value.report)
+
+
+def test_validate_agent_draft_target_routing_forwards_only_query_detail_identity_urls(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    base = _write_listing_flow_draft(root, submission_call=True)
+    payload = base.model_dump(mode="python")
+    listing, path_detail = payload["live_checks"]
+    listing["url"] = "https://example.com/items?page=private-listing"
+    query_detail = dict(path_detail)
+    query_detail["url"] = (
+        "https://example.com/show.php?private_identity_key=987654"
+    )
+    payload["live_checks"] = [listing, path_detail, query_detail]
+    artifacts = FinishArtifacts.model_validate(payload)
+    observed: dict[str, tuple[str, ...]] = {}
+
+    def reject_query_identity(*_args, **kwargs):
+        observed["live_check_urls"] = tuple(kwargs["live_check_urls"])
+        observed["query_identity_urls"] = tuple(kwargs["query_identity_urls"])
+        return {
+            "profile": "webarchiver-target-routing-v1",
+            "configured": True,
+            "violation_count": 1,
+            "category_counts": {"required_query_key_not_enforced": 1},
+            "passed": False,
+        }
+
+    monkeypatch.setattr(
+        agent_draft_validation,
+        "audit_code_owned_target_routing",
+        reject_query_identity,
+    )
+
+    with pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            strict_live_contract=True,
+        )
+
+    assert observed["live_check_urls"] == tuple(
+        check.url for check in artifacts.live_checks
+    )
+    assert observed["query_identity_urls"] == (query_detail["url"],)
+    assert raised.value.report["target_routing"]["category_counts"] == {
+        "required_query_key_not_enforced": 1
+    }
+    encoded = repr(raised.value.report)
+    assert query_detail["url"] not in encoded
+    assert "private_identity_key" not in encoded
+    assert "987654" not in encoded
+
+
 def test_validate_agent_draft_rejects_unexecutable_live_check_contract(
     tmp_path,
 ) -> None:
@@ -284,6 +621,10 @@ def test_validate_agent_draft_rejects_unexecutable_live_check_contract(
         scripts=base.scripts,
         codecs=base.codecs,
         router=base.router,
+        active_crawl={
+            "worthwhile": False,
+            "reason": "no evidence-backed periodic discovery value",
+        },
         live_checks=[
             {
                 "url": "https://example.com/items/1",
@@ -337,6 +678,190 @@ def test_validate_agent_draft_rejects_unexecutable_live_check_contract(
         "meta_content",
         "source_url",
     ]
+
+
+def test_validate_live_check_contract_rejects_page_type_mismatch(tmp_path) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    artifacts.live_checks[0].page_type = "different-page"
+
+    with pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            strict_live_contract=True,
+        )
+
+    assert any(
+        "page_type 'different-page' does not match codec page_type 'article'"
+        in issue
+        for issue in raised.value.report["live_check_contract_issues"]
+    )
+
+
+def test_validate_live_check_contract_rejects_next_page_targeting_detail_codec() -> None:
+    artifacts = FinishArtifacts(
+        scripts=["0.py", "1.py"],
+        codecs=["0.codec.html", "1.codec.html"],
+        router="router.py",
+        active_crawl={
+            "worthwhile": False,
+            "reason": "no evidence-backed periodic discovery value",
+        },
+        live_checks=[
+            {
+                "url": "https://example.com/items",
+                "page_type": "item-listing",
+                "page_role": "listing",
+                "crawler": "0.py",
+                "source_capture_ids": [1],
+                "record_types": ["item-listing"],
+                "required_fields": ["source_url", "detail_urls", "next_url"],
+                "discovery_links": [
+                    {
+                        "field": "detail_urls",
+                        "target_crawler": "1.py",
+                        "target_page_type": "item-detail",
+                    }
+                ],
+                "pagination": {
+                    "next_url_field": "next_url",
+                    "target_crawler": "1.py",
+                },
+            },
+            {
+                "url": "https://example.com/items/1",
+                "page_type": "item-detail",
+                "page_role": "detail",
+                "crawler": "1.py",
+                "source_capture_ids": [2],
+                "record_types": ["item"],
+                "required_fields": ["source_url", "body"],
+                "primary_content_fields": ["body"],
+            },
+        ],
+        knowledge={"no_candidate_reason": "no reusable lesson"},
+    )
+    listing = Template(
+        page_type="item-listing",
+        meta={
+            "record_schema": {
+                "record_type": "item-listing",
+                "required_fields": ["source_url", "detail_urls", "next_url"],
+                "key_fields": ["source_url"],
+            },
+            "semantic_policy": {
+                "useful_data": ["detail_urls", "next_url"],
+                "noise_even_if_variable": [],
+            },
+        },
+    )
+    detail = Template(
+        page_type="item-detail",
+        meta={
+            "record_schema": {
+                "record_type": "item",
+                "required_fields": ["source_url", "body"],
+                "key_fields": ["source_url"],
+            },
+            "semantic_policy": {
+                "useful_data": ["body"],
+                "noise_even_if_variable": [],
+            },
+        },
+    )
+
+    issues, _summaries = agent_draft_validation._validate_live_check_contracts(
+        artifacts,
+        {"0.codec.html": listing, "1.codec.html": detail},
+    )
+
+    assert any(
+        "next_url target crawler '1.py' has codec page_type 'item-detail', "
+        "expected listing page_type 'item-listing'" in issue
+        for issue in issues
+    )
+
+
+def test_validate_live_check_contract_rejects_next_page_incompatible_schema() -> None:
+    artifacts = FinishArtifacts(
+        scripts=["0.py", "1.py"],
+        codecs=["0.codec.html", "1.codec.html"],
+        router="router.py",
+        active_crawl={
+            "worthwhile": False,
+            "reason": "no evidence-backed periodic discovery value",
+        },
+        live_checks=[
+            {
+                "url": "https://example.com/items?page=1",
+                "page_type": "item-listing",
+                "page_role": "listing",
+                "crawler": "0.py",
+                "source_capture_ids": [1],
+                "record_types": ["item-listing"],
+                "required_fields": ["source_url", "entities", "next_url"],
+                "inline_entity_fields": ["entities"],
+                "pagination": {
+                    "next_url_field": "next_url",
+                    "target_crawler": "1.py",
+                },
+            },
+            {
+                "url": "https://example.com/items?page=2",
+                "page_type": "item-listing",
+                "page_role": "listing",
+                "crawler": "1.py",
+                "source_capture_ids": [2],
+                "record_types": ["other-listing"],
+                "required_fields": ["source_url", "other_entities", "is_terminal"],
+                "inline_entity_fields": ["other_entities"],
+                "pagination": {"terminal_field": "is_terminal"},
+            },
+        ],
+        knowledge={"no_candidate_reason": "no reusable lesson"},
+    )
+
+    def listing_template(record_type: str, fields: list[str]) -> Template:
+        return Template(
+            page_type="item-listing",
+            meta={
+                "record_schema": {
+                    "record_type": record_type,
+                    "required_fields": fields,
+                    "key_fields": ["source_url"],
+                },
+                "semantic_policy": {
+                    "useful_data": fields[1:],
+                    "noise_even_if_variable": [],
+                },
+            },
+        )
+
+    issues, _summaries = agent_draft_validation._validate_live_check_contracts(
+        artifacts,
+        {
+            "0.codec.html": listing_template(
+                "item-listing", ["source_url", "entities", "next_url"]
+            ),
+            "1.codec.html": listing_template(
+                "other-listing",
+                ["source_url", "other_entities", "is_terminal"],
+            ),
+        },
+    )
+
+    assert any(
+        "next_url target crawler '1.py' cannot satisfy record_types "
+        "['item-listing']" in issue
+        for issue in issues
+    )
+    assert any(
+        "next_url target crawler '1.py' cannot satisfy required_fields "
+        "['entities', 'next_url']" in issue
+        for issue in issues
+    )
 
 
 def test_validate_agent_draft_reports_all_python_contract_failures(tmp_path) -> None:
@@ -408,16 +933,216 @@ def test_generated_code_capability_policy_accepts_public_script_interfaces(
     source = tmp_path / "crawler.py"
     source.write_text(
         "from pathlib import Path as _Path\n"
-        "from urllib.parse import urlsplit\n"
+        "from urllib.parse import parse_qs, urlsplit\n"
         "from webarchiver.script_api import fetch_http, store_artifact\n"
         "package_dir = str(_Path(__file__).resolve().parent)\n"
         "def fetch(url):\n"
         "    host = urlsplit(url).hostname\n"
-        "    return fetch_http(url) if host else None\n",
+        "    query = parse_qs(urlsplit(url)[3])\n"
+        "    return fetch_http(url) if host or query else None\n",
         encoding="utf-8",
     )
 
     assert agent_draft_validation.validate_generated_code_capabilities(source) == []
+
+
+def test_generated_code_capability_policy_rejects_crawler_render_overrides(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "from scripts.system.site_script_base import SiteScript\n"
+        "class Crawler(SiteScript):\n"
+        "    def render_url(self, url, *, db=None, stage='production'):\n"
+        "        return {'html': '<article>placeholder</article>'}\n"
+        "    def render_capture(self, capture_kind, capture_id):\n"
+        "        return '<article>placeholder</article>'\n"
+        "_SCRIPT = Crawler()\n"
+        "render_url = _SCRIPT.render_url\n"
+        "render_capture = _SCRIPT.render_capture\n",
+        encoding="utf-8",
+    )
+
+    issues = agent_draft_validation.validate_generated_code_capabilities(source)
+
+    assert len(issues) == 2
+    assert all("overrides platform-owned render_" in issue for issue in issues)
+    assert all("cannot repair codec historical validation" in issue for issue in issues)
+    assert all("production replay" in issue for issue in issues)
+    assert all("never return fixed placeholder HTML" in issue for issue in issues)
+
+
+def test_generated_code_capability_policy_allows_standard_render_exports(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(_script_source(), encoding="utf-8")
+
+    assert agent_draft_validation.validate_generated_code_capabilities(source) == []
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "page_number * len(items) < total_count",
+        "len(items) * page_number < total_count",
+    ],
+)
+def test_generated_code_capability_policy_rejects_variable_page_length_boundary(
+    tmp_path,
+    boundary: str,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(f"has_next_page = {boundary}\n", encoding="utf-8")
+
+    assert agent_draft_validation.validate_generated_code_capabilities(source) == [
+        "crawler.py: generated-code capability policy: current-page length "
+        "multiplied by page number is not a reliable total-count pagination "
+        "boundary; use an explicit next/last-page/cursor signal or a proven "
+        "fixed page size"
+    ]
+
+
+def test_generated_code_capability_policy_rejects_aliased_page_length_boundary(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "covered = page_number * len(items)\n"
+        "available = listing.get('total', 0)\n"
+        "has_next_page = covered < available\n",
+        encoding="utf-8",
+    )
+
+    issues = agent_draft_validation.validate_generated_code_capabilities(source)
+
+    assert len(issues) == 1
+    assert "current-page length multiplied by page number" in issues[0]
+
+
+def test_generated_code_capability_policy_rejects_boundary_driving_next_url(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "if total_count > len(items) * current_page_number:\n"
+        "    record['next_url'] = next_url\n",
+        encoding="utf-8",
+    )
+
+    issues = agent_draft_validation.validate_generated_code_capabilities(source)
+
+    assert len(issues) == 1
+    assert "current-page length multiplied by page number" in issues[0]
+
+
+def test_generated_code_capability_policy_bounds_pagination_arithmetic_rule(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "pixel_count = width * len(rows)\n"
+        "estimated_bytes = len(chunks) * chunk_size\n"
+        "covered = page_size * page_number\n"
+        "diagnostic_only = page_number * len(items) < total_count\n"
+        "has_next_page = page_number < last_page\n",
+        encoding="utf-8",
+    )
+
+    assert agent_draft_validation.validate_generated_code_capabilities(source) == []
+
+
+def test_variable_page_length_boundary_rule_is_crawler_only(tmp_path) -> None:
+    source = tmp_path / "router.py"
+    source.write_text(
+        "has_next_page = page_number * len(items) < total_count\n",
+        encoding="utf-8",
+    )
+
+    assert agent_draft_validation.validate_generated_code_capabilities(source) == []
+
+
+def test_generated_code_capability_policy_explains_url_query_alternative(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "from urllib.parse import urlsplit\n"
+        "def query(url):\n"
+        "    return urlsplit(url).query\n",
+        encoding="utf-8",
+    )
+
+    assert agent_draft_validation.validate_generated_code_capabilities(source) == [
+        "crawler.py: generated-code capability policy: attribute query is not "
+        "allowed; for URL query text use parse_qs(urlsplit(url)[3])"
+    ]
+
+
+def test_generated_code_capability_policy_explains_urlparse_alternative(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "from urllib.parse import urlparse\n"
+        "def path(url):\n"
+        "    return urlparse(url).path\n",
+        encoding="utf-8",
+    )
+
+    assert agent_draft_validation.validate_generated_code_capabilities(source) == [
+        "crawler.py: generated-code capability policy: import urlparse from "
+        "urllib.parse is not in the generated-code allowlist; import urlsplit instead"
+    ]
+
+
+def test_generated_code_capability_policy_explains_regex_group_alternative(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "import re as _re\n"
+        "def capture(value):\n"
+        "    match = _re.search(r'(?P<name>value)', value)\n"
+        "    return match.group(1) if match else None\n",
+        encoding="utf-8",
+    )
+
+    assert agent_draft_validation.validate_generated_code_capabilities(source) == [
+        "crawler.py: generated-code capability policy: attribute group is not "
+        "allowed; for re.Match captures use subscription instead: "
+        'm[0], m[1], or m["name"]'
+    ]
+
+
+def test_generated_code_capability_policy_accepts_regex_match_subscriptions(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "import re as _re\n"
+        "def captures(value):\n"
+        "    match = _re.search(r'(?P<name>value)', value)\n"
+        "    return (match[0], match[1], match['name']) if match else None\n",
+        encoding="utf-8",
+    )
+
+    assert agent_draft_validation.validate_generated_code_capabilities(source) == []
+
+
+def test_generated_code_capability_policy_still_rejects_path_group(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "from pathlib import Path as _Path\n"
+        "def package_group():\n"
+        "    return _Path(__file__).group()\n",
+        encoding="utf-8",
+    )
+
+    issues = agent_draft_validation.validate_generated_code_capabilities(source)
+    assert any("attribute group is not allowed" in issue for issue in issues)
 
 
 def test_generated_code_capability_policy_is_scoped_by_module_role(
@@ -624,6 +1349,10 @@ def test_validate_agent_draft_rejects_unsafe_paths_and_non_bijective_artifacts(
         scripts=["0.py", "0.py"],
         codecs=["1.codec.html"],
         router="../router.py",
+        active_crawl={
+            "worthwhile": False,
+            "reason": "no evidence-backed periodic discovery value",
+        },
         live_checks=[{"url": "https://example.com/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}],
         knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
     )
@@ -776,8 +1505,21 @@ def test_validate_agent_draft_runs_historical_router_and_round_trip_gate(
     ]
     observed: dict[str, object] = {}
 
-    def fake_historical(db, *, apex_domain_id, storage_factory, limit):
-        observed["historical"] = (db, apex_domain_id, storage_factory, limit)
+    def fake_historical(
+        db,
+        *,
+        apex_domain_id,
+        storage_factory,
+        limit,
+        preferred_capture_ids,
+    ):
+        observed["historical"] = (
+            db,
+            apex_domain_id,
+            storage_factory,
+            limit,
+            preferred_capture_ids,
+        )
         return samples
 
     def fake_script_codec_names(*, scripts, codecs):
@@ -826,7 +1568,7 @@ def test_validate_agent_draft_runs_historical_router_and_round_trip_gate(
 
     assert report["status"] == "ok"
     assert report["historical_sample_count"] == 1
-    assert observed["historical"] == (db, 7, storage_factory, 10)
+    assert observed["historical"] == (db, 7, storage_factory, 10, (1,))
     assert observed["round_trip"][1:] == (samples,)
 
 
@@ -1107,6 +1849,250 @@ def test_historical_pure_anchor_failure_keeps_all_anchor_targets() -> None:
         "</article></main>",
     ]
     assert all(target["codec_span"]["match_kind"] == "literal" for target in targets)
+
+
+def test_root_anchor_failure_in_successful_route_dom_group_is_codec_underfit() -> None:
+    samples = [
+        {
+            "capture_id": 71,
+            "url": "https://example.com/items?page=1",
+            "html": "<main><h1>First</h1></main>",
+        },
+        {
+            "capture_id": 72,
+            "url": "https://example.com/items?page=2",
+            "html": "<main><h1>Second</h1></main>",
+        },
+    ]
+    observations = [
+        {
+            "index": 0,
+            "capture_id": 71,
+            "url": samples[0]["url"],
+            "status": "ok",
+            "passed": True,
+        },
+        {
+            "index": 1,
+            "capture_id": 72,
+            "url": samples[1]["url"],
+            "status": "route_mismatch",
+            "passed": False,
+            "drift": [
+                {
+                    "field": "page",
+                    "kind": "route",
+                    "reason": "root_anchor_absent",
+                    "expected": "<main><h1>First",
+                }
+            ],
+        },
+    ]
+
+    failures = agent_draft_validation._diagnose_codec_underfit_literal_anchors(
+        observations,
+        samples,
+    )
+    targets = _historical_repair_targets(failures, "<main><h1>First</h1></main>")
+
+    [target] = targets
+    assert target["kind"] == "codec_underfit_literal_anchor"
+    assert target["successful_capture_ids"] == [71]
+    assert target["failing_capture_ids"] == [72]
+    assert target["recommended_capture_ids"] == [71, 72]
+    assert "router already assigned" in target["required_action"]
+    assert "different URL instances" in target["required_action"]
+
+
+def test_root_anchor_failure_in_another_dom_group_requires_split_codec() -> None:
+    samples = [
+        {
+            "capture_id": 71,
+            "url": "https://example.com/items?page=1",
+            "html": "<main><h1>First</h1></main>",
+        },
+        {
+            "capture_id": 72,
+            "url": "https://example.com/items?page=2",
+            "html": "<main><h1>Second</h1></main>",
+        },
+        {
+            "capture_id": 81,
+            "url": "https://example.com/cards?page=1",
+            "html": "<main><article><p>First</p></article></main>",
+        },
+        {
+            "capture_id": 82,
+            "url": "https://example.com/cards?page=2",
+            "html": "<main><article><p>Second</p></article></main>",
+        },
+    ]
+    observations = [
+        {
+            "index": 0,
+            "capture_id": 71,
+            "url": samples[0]["url"],
+            "status": "ok",
+            "passed": True,
+        },
+        {
+            "index": 1,
+            "capture_id": 72,
+            "url": samples[1]["url"],
+            "status": "ok",
+            "passed": True,
+        },
+        *[
+            {
+                "index": index,
+                "capture_id": capture_id,
+                "url": samples[index]["url"],
+                "status": "route_mismatch",
+                "passed": False,
+                "drift": [
+                    {
+                        "field": "listing",
+                        "kind": "route",
+                        "reason": "root_anchor_absent",
+                        "expected": "<main><h1>First",
+                    }
+                ],
+            }
+            for index, capture_id in ((2, 81), (3, 82))
+        ],
+    ]
+
+    failures = agent_draft_validation._diagnose_codec_underfit_literal_anchors(
+        observations,
+        samples,
+    )
+    targets = _historical_repair_targets(
+        failures,
+        "<main><h1>First</h1></main>",
+    )
+
+    [target] = targets
+    assert target["kind"] == "codec_route_structure_mismatch"
+    assert target["successful_capture_ids"] == [71, 72]
+    assert target["failing_capture_ids"] == [81, 82]
+    assert target["recommended_capture_ids"] == [81, 82]
+    assert "separate numbered crawler/codec pair" in target["required_action"]
+    assert "do not change page_type or URL patterns" in target["required_action"]
+    issue = agent_draft_validation._historical_round_trip_issue(
+        "0.codec.html",
+        failures,
+    )
+    assert "sample_indices=[2,3]" in issue
+    assert "capture_ids=[81,82]" in issue
+
+
+def test_root_anchor_failure_across_multiple_groups_without_any_success_requires_split() -> None:
+    samples = [
+        {
+            "capture_id": 71,
+            "url": "https://example.com/items?page=1",
+            "html": "<main><h1>First</h1></main>",
+        },
+        {
+            "capture_id": 72,
+            "url": "https://example.com/items?page=2",
+            "html": "<main><h1>Second</h1></main>",
+        },
+        {
+            "capture_id": 81,
+            "url": "https://example.com/cards?page=1",
+            "html": "<main><article>First</article></main>",
+        },
+        {
+            "capture_id": 82,
+            "url": "https://example.com/cards?page=2",
+            "html": "<main><article>Second</article></main>",
+        },
+    ]
+    observations = [
+        {
+            "index": index,
+            "capture_id": sample["capture_id"],
+            "url": sample["url"],
+            "status": "route_mismatch",
+            "passed": False,
+            "drift": [
+                {
+                    "field": "listing",
+                    "kind": "route",
+                    "reason": "root_anchor_absent",
+                    "expected": "<main><section>",
+                }
+            ],
+        }
+        for index, sample in enumerate(samples)
+    ]
+
+    diagnosed = agent_draft_validation._diagnose_codec_underfit_literal_anchors(
+        observations,
+        samples,
+    )
+
+    assert {
+        row["diagnosis"]["classification"]
+        for row in diagnosed
+    } == {"codec_route_structure_mismatch"}
+    assert all(row["diagnosis"]["successful_capture_ids"] == [] for row in diagnosed)
+    assert all(
+        "validates none of the multiple observed structure groups"
+        in row["diagnosis"]["required_action"]
+        for row in diagnosed
+    )
+    assert {
+        tuple(row["diagnosis"]["recommended_capture_ids"])
+        for row in diagnosed
+    } == {(71, 72), (81, 82)}
+
+
+def test_root_anchor_failure_in_one_group_without_success_requires_reinduction() -> None:
+    samples = [
+        {
+            "capture_id": 71,
+            "url": "https://example.com/items?page=1",
+            "html": "<main><h1>First</h1></main>",
+        },
+        {
+            "capture_id": 72,
+            "url": "https://example.com/items?page=2",
+            "html": "<main><h1>Second</h1></main>",
+        },
+    ]
+    observations = [
+        {
+            "index": index,
+            "capture_id": sample["capture_id"],
+            "url": sample["url"],
+            "passed": False,
+            "drift": [
+                {
+                    "field": "listing",
+                    "kind": "route",
+                    "reason": "root_anchor_absent",
+                }
+            ],
+        }
+        for index, sample in enumerate(samples)
+    ]
+
+    diagnosed = agent_draft_validation._diagnose_codec_underfit_literal_anchors(
+        observations,
+        samples,
+    )
+
+    assert {
+        row["diagnosis"]["classification"]
+        for row in diagnosed
+    } == {"codec_underfit_literal_anchor"}
+    assert all(
+        "sole observed route/DOM structure"
+        in row["diagnosis"]["required_action"]
+        for row in diagnosed
+    )
 
 
 def test_historical_slot_targets_group_samples_across_failures() -> None:
@@ -1874,18 +2860,26 @@ def test_validate_agent_draft_accepts_rich_values_without_shared_markup_candidat
     }
 
 
-def _detail_artifacts(*, primary_field: str) -> FinishArtifacts:
+def _detail_artifacts(
+    *,
+    primary_field: str,
+    source_capture_ids: tuple[int, ...] = (1,),
+) -> FinishArtifacts:
     return FinishArtifacts(
         scripts=["0.py"],
         codecs=["0.codec.html"],
         router="router.py",
+        active_crawl={
+            "worthwhile": False,
+            "reason": "no evidence-backed periodic discovery value",
+        },
         live_checks=[
             {
                 "url": "https://example.com/items/1",
                 "page_type": "article-detail",
                 "page_role": "detail",
                 "crawler": "0.py",
-                "source_capture_ids": [1],
+                "source_capture_ids": list(source_capture_ids),
                 "record_types": ["article"],
                 "required_fields": ["source_url", "title", primary_field],
                 "primary_content_fields": [primary_field],
@@ -1909,7 +2903,8 @@ def test_validate_agent_draft_rejects_metadata_only_detail_primary_content(
                 '"></head><body><main><h1>',
                 Hole(field="title"),
                 "</h1></main></body></html>",
-            ]
+            ],
+            page_type="article-detail",
         ),
         encoding="utf-8",
     )
@@ -1963,7 +2958,8 @@ def test_validate_agent_draft_accepts_reader_facing_detail_primary_content(
                 "</h1><article>",
                 Hole(field="body"),
                 "</article></main></body></html>",
-            ]
+            ],
+            page_type="article-detail",
         ),
         encoding="utf-8",
     )
@@ -2075,11 +3071,125 @@ def test_validate_agent_draft_rejects_runtime_only_detail_primary_content(
 
     report = excinfo.value.report
     assert any(
-        "deferred to runtime_enrichment" in issue for issue in excinfo.value.issues
+        "no valid structured auxiliary source-capture provenance" in issue
+        for issue in excinfo.value.issues
     )
     assert report["primary_content_evidence"][0][
         "runtime_enrichment_fields_deferred_to_live"
     ] == ["body"]
+
+
+def test_validate_agent_draft_defers_runtime_primary_with_api_provenance(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    _write_valid_draft(root)
+    (root / "0.codec.html").write_text(
+        to_codec_html(
+            Template(
+                page_type="article-detail",
+                url_patterns=("/items/*",),
+                meta={
+                    "apex_hostname": "example.com",
+                    "record_schema": {
+                        "record_type": "article",
+                        "required_fields": ["source_url", "title", "body"],
+                        "optional_fields": [],
+                        "key_fields": ["source_url"],
+                    },
+                    "semantic_policy": {"useful_data": ["title", "body"]},
+                    "runtime_enrichment": {"fields": ["body"]},
+                    "runtime_asserts": {
+                        "body_not_empty": True,
+                        "render_must_include": ["title", "body"],
+                    },
+                },
+                parts=[
+                    "<html><body><main><h1>",
+                    Hole(field="title"),
+                    "</h1></main></body></html>",
+                ],
+            )
+        ),
+        encoding="utf-8",
+    )
+    page_url = "https://example.com/items/1"
+    _install_historical_samples(
+        monkeypatch,
+        [
+            {
+                "capture_id": 1,
+                "url": page_url,
+                "html": "<html><body><main><h1>Alpha</h1></main></body></html>",
+            },
+            {
+                "capture_id": 3,
+                "url": "https://example.com/items/2",
+                "html": "<html><body><main><h1>Beta</h1></main></body></html>",
+            },
+        ],
+    )
+    page_capture = SimpleNamespace(
+        id=1,
+        final_url=page_url,
+        status="completed",
+        http_status=200,
+        artifact_id=101,
+        is_deleted=False,
+    )
+    api_capture = SimpleNamespace(
+        id=2,
+        final_url="https://example.com/api/items/1",
+        status="completed",
+        http_status=200,
+        response_artifact_id=202,
+        is_deleted=False,
+    )
+    monkeypatch.setattr(agent_draft_validation, "_session_has_bind", lambda _db: True)
+    monkeypatch.setattr(
+        agent_draft_validation,
+        "capture_evidence_rows",
+        lambda _db, *, capture_ids: [
+            row
+            for row in (
+                (page_capture, SimpleNamespace(original_url=page_url), 7, "text/html"),
+                (
+                    api_capture,
+                    SimpleNamespace(original_url=api_capture.final_url),
+                    7,
+                    "application/json",
+                ),
+            )
+            if row[0].id in capture_ids
+        ],
+    )
+
+    with Session() as db:
+        report = validate_agent_draft(
+            draft_root=root,
+            artifacts=_detail_artifacts(
+                primary_field="body",
+                source_capture_ids=(1, 2),
+            ),
+            apex_hostname="example.com",
+            db=db,
+            apex_domain_id=7,
+            storage_factory=lambda: object(),
+            strict_live_contract=True,
+        )
+
+    assert report["status"] == "ok"
+    assert report["source_capture_provenance"]["passed"] is True
+    primary = report["primary_content_evidence"][0]
+    assert primary["runtime_enrichment_validation"] == "deferred_to_live_gate"
+    assert primary["runtime_enrichment_provenance"] == {
+        "fields": ["body"],
+        "auxiliary_capture_ids": [2],
+        "auxiliary_capture_kinds": ["post"],
+        "content_types": ["application/json"],
+        "live_gate_required": True,
+    }
 
 
 def test_runtime_contract_projects_unlisted_codec_fields_before_assertion() -> None:
@@ -2127,6 +3237,81 @@ def test_runtime_contract_projects_unlisted_codec_fields_before_assertion() -> N
     )
 
     assert failures == []
+    assert all(row["record_view"] is True and row["render"] is True for row in checks)
+
+
+def test_runtime_contract_renders_projected_identical_schema_root_oneof() -> None:
+    template = prepare_codec_template(
+        Template(
+            page_type="article-detail",
+            meta={
+                "apex_hostname": "example.com",
+                "record_schema": {
+                    "record_type": "article",
+                    "required_fields": ["source_url", "title", "body"],
+                    "optional_fields": [],
+                    "key_fields": ["source_url"],
+                },
+                "semantic_policy": {"useful_data": ["title"]},
+                "runtime_enrichment": {"fields": ["body"]},
+                "runtime_asserts": {
+                    "body_not_empty": False,
+                    "render_must_include": ["title"],
+                },
+            },
+            parts=[
+                Hole(
+                    field="page",
+                    kind="oneof",
+                    arms=[
+                        (
+                            "card",
+                            Template(
+                                parts=[
+                                    '<article class="card"><h1>',
+                                    Hole(field="title"),
+                                    "</h1></article>",
+                                ]
+                            ),
+                        ),
+                        (
+                            "feature",
+                            Template(
+                                parts=[
+                                    '<article class="feature"><h1>',
+                                    Hole(field="title"),
+                                    "</h1></article>",
+                                ]
+                            ),
+                        ),
+                    ],
+                )
+            ],
+        ),
+        apex_hostname="example.com",
+    )
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+
+    checks, failures = agent_draft_validation._validate_runtime_contract_samples(
+        "0.codec.html",
+        template,
+        plan,
+        [
+            {
+                "capture_id": 1,
+                "url": "https://example.com/card/1",
+                "html": '<article class="card"><h1>Alpha</h1></article>',
+            },
+            {
+                "capture_id": 2,
+                "url": "https://example.com/feature/2",
+                "html": '<article class="feature"><h1>Beta</h1></article>',
+            },
+        ],
+    )
+
+    assert failures == []
+    assert len(checks) == 2
     assert all(row["record_view"] is True and row["render"] is True for row in checks)
 
 
@@ -2199,12 +3384,71 @@ def test_router_contract_failure_is_a_replace_entire_file_target() -> None:
             "https://example.com/items/001",
             "https://example.com/items/002",
         ],
+        "required_action": (
+            "replace route_url so the evidence-backed route shape maps to the "
+            "only authored numbered crawler"
+        ),
         "expected_routes": [
             {"url": "https://example.com/items/001", "script": "0.py"},
             {"url": "https://example.com/items/002", "script": "0.py"},
         ],
         "replace_entire_file": True,
     }
+
+
+def test_multi_codec_router_target_never_assigns_every_sample_to_first_script() -> None:
+    samples = [
+        {
+            "capture_id": 1,
+            "url": "https://example.com/items?page=1",
+            "html": "<main><h1>First</h1></main>",
+        },
+        {
+            "capture_id": 2,
+            "url": "https://example.com/items?page=2",
+            "html": "<main><h1>Second</h1></main>",
+        },
+        {
+            "capture_id": 3,
+            "url": "https://example.com/cards?page=1",
+            "html": "<main><article>First</article></main>",
+        },
+        {
+            "capture_id": 4,
+            "url": "https://example.com/cards?page=2",
+            "html": "<main><article>Second</article></main>",
+        },
+    ]
+
+    target = agent_draft_validation._router_repair_target(
+        error="router left codec(s) without historical samples",
+        router_name="router.py",
+        samples=samples,
+        script_codecs={
+            "/draft/0.py": "0.codec.html",
+            "/draft/1.py": "1.codec.html",
+        },
+        declared_routes=[
+            {"url": samples[0]["url"], "script": "0.py"},
+            {"url": samples[2]["url"], "script": "1.py"},
+        ],
+    )
+
+    assert target["allowed_scripts"] == ["0.py", "1.py"]
+    assert target["expected_routes"] == [
+        {"url": samples[0]["url"], "script": "0.py"},
+        {"url": samples[2]["url"], "script": "1.py"},
+    ]
+    assert {route["script"] for route in target["expected_routes"]} == {
+        "0.py",
+        "1.py",
+    }
+    assert len(target["structure_groups"]) == 2
+    assert all(
+        group["recommended_capture_ids"]
+        for group in target["structure_groups"]
+    )
+    assert "do not route all groups to the first crawler" in target["required_action"]
 
 
 def _overmask_template(parts: list) -> tuple:

@@ -2,6 +2,8 @@ import pytest
 from pydantic import ValidationError
 
 from webarchiver.site_ai.contracts import (
+    ACTIVE_CRAWL_TEXT_MAX_CHARS,
+    ActiveCrawlAssessment,
     ChangePlan,
     CrawlerArtifactManifest,
     LiveCheck,
@@ -41,6 +43,50 @@ def _contract() -> TemplateContract:
         ),
     )
     return TemplateContract(meta=meta)
+
+
+def test_active_crawl_assessment_has_two_strict_compact_forms() -> None:
+    worthwhile = ActiveCrawlAssessment(
+        worthwhile=True,
+        evidence="  stable freshness ordering and identifiers were observed  ",
+    )
+    declined = ActiveCrawlAssessment(
+        worthwhile=False,
+        reason="  no repeatable source of new entities was observed  ",
+    )
+
+    assert worthwhile.model_dump(exclude_none=True) == {
+        "worthwhile": True,
+        "evidence": "stable freshness ordering and identifiers were observed",
+    }
+    assert declined.model_dump(exclude_none=True) == {
+        "worthwhile": False,
+        "reason": "no repeatable source of new entities was observed",
+    }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"worthwhile": 1, "evidence": "observed"},
+        {"worthwhile": True},
+        {"worthwhile": True, "evidence": " ", "reason": "conflict"},
+        {"worthwhile": True, "evidence": "observed", "reason": "conflict"},
+        {"worthwhile": False},
+        {"worthwhile": False, "reason": " ", "evidence": "conflict"},
+        {"worthwhile": False, "reason": "not useful", "evidence": "conflict"},
+        {"worthwhile": False, "reason": "not useful", "extra": True},
+        {
+            "worthwhile": True,
+            "evidence": "x" * (ACTIVE_CRAWL_TEXT_MAX_CHARS + 1),
+        },
+    ],
+)
+def test_active_crawl_assessment_rejects_ambiguous_or_unbounded_forms(
+    payload: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError):
+        ActiveCrawlAssessment.model_validate(payload)
 
 
 def test_artifact_reference_existence_cannot_be_disabled_by_contract() -> None:
@@ -158,6 +204,34 @@ def test_live_check_requires_meaningful_data_or_declared_media_fields() -> None:
     assert media.media_fields == ["media.original"]
 
 
+def test_live_check_media_count_requires_media_and_a_required_field() -> None:
+    base = {
+        "url": "https://example.com/items/1",
+        "page_type": "item",
+        "crawler": "0.py",
+        "source_capture_ids": [7],
+        "record_types": ["item"],
+        "required_fields": ["source_url", "media_count"],
+        "media_fields": ["media_items"],
+    }
+
+    with pytest.raises(ValidationError, match="requires expect_media=true"):
+        LiveCheck(**base, expected_media_count_field="media_count")
+    with pytest.raises(ValidationError, match="required_fields"):
+        LiveCheck(
+            **{**base, "required_fields": ["source_url", "title"]},
+            expect_media=True,
+            expected_media_count_field="media_count",
+        )
+
+    check = LiveCheck(
+        **base,
+        expect_media=True,
+        expected_media_count_field=" media_count ",
+    )
+    assert check.expected_media_count_field == "media_count"
+
+
 def test_detail_live_check_requires_declared_primary_content() -> None:
     base = {
         "url": "https://example.com/items/1",
@@ -179,6 +253,130 @@ def test_detail_live_check_requires_declared_primary_content() -> None:
     assert check.primary_content_fields == ["body"]
 
 
+def _listing_live_check(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "url": "https://example.com/items",
+        "page_type": "item-listing",
+        "page_role": "listing",
+        "crawler": "0.py",
+        "source_capture_ids": [7],
+        "record_types": ["item-listing"],
+        "required_fields": ["source_url", "detail_urls", "next_url"],
+        "discovery_links": [
+            {
+                "field": "detail_urls",
+                "target_crawler": "1.py",
+                "target_page_type": "item-detail",
+                "min_urls": 2,
+            }
+        ],
+        "pagination": {
+            "next_url_field": "next_url",
+            "target_crawler": "0.py",
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("pagination", "required_fields"),
+    [
+        (
+            {"next_url_field": "next_url", "target_crawler": "0.py"},
+            ["source_url", "entities", "next_url"],
+        ),
+        (
+            {
+                "collected_count_field": "collected_count",
+                "total_count_field": "total_count",
+            },
+            ["source_url", "entities", "collected_count", "total_count"],
+        ),
+        (
+            {"terminal_field": "is_terminal"},
+            ["source_url", "entities", "is_terminal"],
+        ),
+    ],
+)
+def test_listing_live_check_accepts_each_strict_pagination_proof(
+    pagination: dict[str, object],
+    required_fields: list[str],
+) -> None:
+    check = LiveCheck.model_validate(
+        _listing_live_check(
+            required_fields=required_fields,
+            discovery_links=None,
+            inline_entity_fields=["entities"],
+            pagination=pagination,
+        )
+    )
+
+    assert check.inline_entity_fields == ["entities"]
+    assert check.pagination is not None
+
+
+def test_listing_live_check_requires_flow_and_required_evidence_fields() -> None:
+    with pytest.raises(ValidationError, match="must declare pagination"):
+        LiveCheck.model_validate(_listing_live_check(pagination=None))
+    with pytest.raises(ValidationError, match="discovery_links or inline_entity_fields"):
+        LiveCheck.model_validate(
+            _listing_live_check(discovery_links=None, inline_entity_fields=None)
+        )
+    with pytest.raises(ValidationError, match="evidence fields"):
+        LiveCheck.model_validate(
+            _listing_live_check(required_fields=["source_url", "title"])
+        )
+
+
+def test_listing_flow_shapes_forbid_extra_and_mixed_pagination_fields() -> None:
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        LiveCheck.model_validate(
+            _listing_live_check(
+                discovery_links=[
+                    {
+                        "field": "detail_urls",
+                        "target_crawler": "1.py",
+                        "target_page_type": "item-detail",
+                        "site_hint": "forbidden",
+                    }
+                ]
+            )
+        )
+    with pytest.raises(ValidationError):
+        LiveCheck.model_validate(
+            _listing_live_check(
+                pagination={
+                    "next_url_field": "next_url",
+                    "target_crawler": "0.py",
+                    "terminal_field": "is_terminal",
+                }
+            )
+        )
+
+
+def test_non_listing_live_check_forbids_listing_flow_fields() -> None:
+    for field, value in (
+        ("discovery_links", _listing_live_check()["discovery_links"]),
+        ("inline_entity_fields", ["entities"]),
+        ("pagination", {"terminal_field": "is_terminal"}),
+    ):
+        with pytest.raises(ValidationError, match="allowed only for listing"):
+            LiveCheck.model_validate(
+                {
+                    "url": "https://example.com/items/1",
+                    "page_type": "item-detail",
+                    "page_role": "detail",
+                    "crawler": "1.py",
+                    "source_capture_ids": [8],
+                    "record_types": ["item"],
+                    "required_fields": ["source_url", "body", "is_terminal"],
+                    "primary_content_fields": ["body"],
+                    field: value,
+                }
+            )
+
+
 def test_manifest_keeps_legacy_empty_live_checks_valid() -> None:
     crawler = CrawlerArtifactManifest(
         script_id=1,
@@ -196,6 +394,46 @@ def test_manifest_keeps_legacy_empty_live_checks_valid() -> None:
 
     assert omitted.live_checks == []
     assert explicit.live_checks == []
+
+
+def test_manifest_active_crawl_is_optional_only_for_legacy_payloads() -> None:
+    legacy = SiteAiPackageManifest(apex_hostname="example.com")
+    assert legacy.active_crawl is None
+
+    declined = SiteAiPackageManifest(
+        apex_hostname="example.com",
+        active_crawl={
+            "worthwhile": False,
+            "reason": "no evidence-backed periodic discovery value",
+        },
+    )
+    assert declined.model_dump(mode="json", exclude_none=True)["active_crawl"] == {
+        "worthwhile": False,
+        "reason": "no evidence-backed periodic discovery value",
+    }
+
+    periodic = SiteAiPackageManifest(
+        apex_hostname="example.com",
+        active_crawl={
+            "worthwhile": True,
+            "evidence": "stable incremental discovery supports periodic crawling",
+        },
+        plans=[{"entry": "plans.py:incremental", "interval_seconds": 3600}],
+    )
+    assert periodic.active_crawl is not None
+    assert periodic.active_crawl.worthwhile is True
+
+    with pytest.raises(ValidationError, match="at least one plan"):
+        SiteAiPackageManifest(
+            apex_hostname="example.com",
+            active_crawl={"worthwhile": True, "evidence": "observed"},
+        )
+    with pytest.raises(ValidationError, match="plans to be empty"):
+        SiteAiPackageManifest(
+            apex_hostname="example.com",
+            active_crawl={"worthwhile": False, "reason": "not worthwhile"},
+            plans=[{"entry": "plans.py:full"}],
+        )
 
 
 def test_nonempty_manifest_live_checks_cover_every_crawler() -> None:

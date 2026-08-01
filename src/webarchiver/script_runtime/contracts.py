@@ -58,11 +58,13 @@ class RateLimitDecision:
     authoritative consuming operation exposed to scripts and capture paths.
     ``cost`` is the atomic unit amount tested against and, on a successful
     reservation, added to every window in the policy.
-    Internal window end times use a monotonic clock and are intentionally not
-    exposed; callers receive only relative reset/retry durations.
+    Internal window end times use the limiter's authoritative clock and are
+    intentionally not exposed; callers receive only relative reset/retry
+    durations. Production decisions identify the canonical apex hostname;
+    explicitly injected in-memory limiters may retain a numeric apex id.
     """
 
-    apex_id: int
+    apex_id: int | str
     allowed: bool
     reserved: bool
     retry_after_seconds: float

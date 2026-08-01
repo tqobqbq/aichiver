@@ -41,13 +41,13 @@ from webarchiver.application.sweep_frontier import (
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, FastFeedbackTicket
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.capture.base import is_html_content_type
+from webarchiver.capture.persistence import (
+    CaptureIdentityMismatchError,
+    CapturePersistenceError,
+)
 from webarchiver.capture.politeness import RateLimitDeferred
 from webarchiver.db.enums import CaptureStatus
 from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, GetUrl
-from webarchiver.replay.urlkey_index import (
-    ReplayCaptureIdentityMismatchError,
-    ReplayUrlkeyIndexPersistenceError,
-)
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.script_runtime.binding import CaptureSettlementReceipt
 from webarchiver.script_runtime.contracts import CaptureDeferred
@@ -268,9 +268,8 @@ class FrontierRunner:
                 **execution_kwargs,
             )
         except RateLimitDeferred as exc:
-            # The routed script's reserve hook is authoritative: it may replace
-            # the default policy, disable limiting, or implement its own URL
-            # logic. Treat a rejection as a non-durable scheduling deferral and
+            # The platform transport reserve is authoritative. Treat a
+            # rejection as a non-durable scheduling deferral and
             # atomically move the item to the ordinary FIFO tail. Remote GET
             # side effects may nevertheless already exist after an earlier
             # escalation tier.
@@ -302,7 +301,7 @@ class FrontierRunner:
                     now=run_now,
                 ),
             )
-        except ReplayCaptureIdentityMismatchError as exc:
+        except CaptureIdentityMismatchError as exc:
             return self._defer_capture_identity_mismatch(
                 db,
                 selected,
@@ -311,13 +310,13 @@ class FrontierRunner:
             )
         except Exception as exc:
             if is_non_durable_platform_failure(exc):
-                replay_failure = exception_graph_contains(
+                capture_failure = exception_graph_contains(
                     exc,
-                    ReplayUrlkeyIndexPersistenceError,
+                    CapturePersistenceError,
                 )
                 error_kind = (
-                    "replay_persistence_failed"
-                    if replay_failure
+                    "capture_persistence_failed"
+                    if capture_failure
                     else "platform_persistence_failed"
                 )
                 return self._defer_selected_non_durable(
@@ -388,7 +387,7 @@ class FrontierRunner:
             )
 
         if isinstance(result, TrialCapturedResult):
-            # Trial governance succeeded, but its Capture+Replay rows live in
+            # Trial governance succeeded, but its capture rows live in
             # an isolated schema and are not a durable outcome for this public
             # URL. Keep the public selection pending in FIFO order.
             if selected.feedback_attempt_id is not None:

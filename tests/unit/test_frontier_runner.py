@@ -37,10 +37,11 @@ from webarchiver.db.models import (
     SweepState,
 )
 from webarchiver.db.session import Base, SavepointSettlementError, ScriptSessionCommitError
-from webarchiver.replay.urlkey_index import (
-    ReplayCaptureIdentityMismatchError,
-    ReplayUrlkeyIndexPersistenceError,
-    upsert_replay_urlkey_capture_index as persist_replay_index,
+from webarchiver.capture.persistence import (
+    CaptureIdentityMismatchError,
+    CapturePersistenceError,
+    capture_is_persisted,
+    capture_persistence_identity as persist_capture_identity,
 )
 from webarchiver.script_runtime.binding import (
     RecordPersistenceIdentity,
@@ -161,7 +162,7 @@ def _capture_result(
     )
     db.add(capture)
     db.flush()
-    persist_replay_index(
+    persist_capture_identity(
         db,
         capture_kind="get",
         capture_id=capture.id,
@@ -185,7 +186,7 @@ def _capture_result(
             else f"http_{http_status}"
         )
         url_row.consecutive_failures = int(url_row.consecutive_failures or 0) + 1
-    # ScriptExecutionService settles the complete Capture+Replay bundle before
+    # ScriptExecutionService settles the complete capture graph before
     # returning to Frontier; this fake executor must preserve that boundary.
     db.commit()
     return ScriptExecutionResult(
@@ -296,7 +297,7 @@ def test_frontier_propagates_only_typed_saved_record_count(db) -> None:
     assert payload["saved_information_summary"] == {"saved_record_count": 4}
 
 
-def test_frontier_has_no_outer_replay_upsert(db) -> None:
+def test_frontier_has_no_outer_capture_persistence_write(db) -> None:
     (row,) = _seed(db)
     result = _capture_result(db, row)
 
@@ -305,15 +306,15 @@ def test_frontier_has_no_outer_replay_upsert(db) -> None:
     assert payload["status"] == "captured"
     import webarchiver.application.frontier as frontier_module
 
-    assert not hasattr(frontier_module, "upsert_replay_urlkey_capture_index")
+    assert not hasattr(frontier_module, "capture_persistence_identity")
 
 
-def test_platform_store_replay_verification_error_is_non_durable(db) -> None:
+def test_platform_store_capture_verification_error_is_non_durable(db) -> None:
     (row,) = _seed(db)
     runner = _runner(
         MagicMock(
-            side_effect=ReplayUrlkeyIndexPersistenceError(
-                "platform store is missing its replay row"
+            side_effect=CapturePersistenceError(
+                "platform store capture graph is incomplete"
             )
         )
     )
@@ -322,8 +323,8 @@ def test_platform_store_replay_verification_error_is_non_durable(db) -> None:
 
     db.refresh(row)
     state = db.get(SweepState, 1)
-    assert payload["status"] == "replay_persistence_failed"
-    assert payload["error_kind"] == "replay_persistence_failed"
+    assert payload["status"] == "capture_persistence_failed"
+    assert payload["error_kind"] == "capture_persistence_failed"
     assert row.last_success_at is None
     assert row.last_attempted_at is None
     assert row.last_error_kind is None
@@ -588,7 +589,7 @@ def test_capture_for_another_url_is_rejected_without_advancing_watermark(db) -> 
     selected, _other = _seed(db, 2)
     runner = _runner(
         MagicMock(
-            side_effect=ReplayCaptureIdentityMismatchError(
+            side_effect=CaptureIdentityMismatchError(
                 "capture belongs to another requested URL"
             )
         )
@@ -1155,11 +1156,9 @@ def test_runtime_queue_status_and_clear(db) -> None:
     assert PENDING_TRAINING_FEATURES.size() == 0
 
 
-def test_atomic_capture_and_replay_survive_frontier_success_commit(db) -> None:
-    """The script store's Capture+Replay pair rides the frontier root commit."""
+def test_capture_graph_survives_frontier_success_commit(db) -> None:
+    """The script store's capture graph rides the frontier root commit."""
     from datetime import UTC, datetime
-
-    from webarchiver.db.models import ReplayUrlkeyCaptureIndex
 
     (row,) = _seed(db)
 
@@ -1182,13 +1181,14 @@ def test_atomic_capture_and_replay_survive_frontier_success_commit(db) -> None:
             script_id=0,
             artifact_id=artifact.id,
             content_type_code=content_type.id,
+            status=CaptureStatus.COMPLETED,
             http_status=200,
             final_url=row.original_url,
             finished_at=datetime.now(UTC),
         )
         db.add(capture)
         db.flush()
-        persist_replay_index(
+        persist_capture_identity(
             db,
             capture_kind="get",
             capture_id=capture.id,
@@ -1211,4 +1211,5 @@ def test_atomic_capture_and_replay_survive_frontier_success_commit(db) -> None:
     _runner(execute).run_next(db)
     db.rollback()  # simulate the caller closing the session without commit
 
-    assert db.query(ReplayUrlkeyCaptureIndex).count() == 1
+    capture = db.query(GetCapture).one()
+    assert capture_is_persisted(db, capture_kind="get", capture_id=capture.id)

@@ -1,135 +1,96 @@
 # WebArchiver
 
-面向论坛、博客和个人站点的 Python-first 归档爬虫平台。
+面向论坛、博客和个人站点的 Python-first 归档爬虫平台。系统以 PostgreSQL 记录事实，以脚本和受治理的 route package 承载站点特化逻辑，并通过 trial、审核和晋升控制 AI 生成代码进入可信执行路径。
 
-## 项目定位
+README 只提供入口和导航，不是需求或架构的独立权威来源。
 
-WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个以归档证据、脚本化领域特化、治理式上线为核心的系统。当前主方向是：
+## 三条主线
 
-- 以 PostgreSQL 作为系统记录源
-- 由 AI 生成脚本或受治理路由包决定唯一主 payload；数据库只保存 `payload_storage_key`、hash、size、类型和最小调度/评分元数据
-- 以动态脚本或路由包承载领域特化抓取逻辑
-- 以 `render_capture(capture_kind, capture_id)` 作为唯一、无歧义的 capture 回放面；`render_view(capture_id)` 仅保留为 GET 兼容 hook
-- 以 AI 分析和生成脚本作为增量能力，而不是旁路工具
+1. **网页保存**：保存 capture 与 artifact，并通过只依赖存储数据的路径回放。
+2. **主题 frontier**：按 `get_urls.id` 做可恢复的轮转扫描，在发现阶段使用主题相关性准入和在线学习。
+3. **Site-AI**：生成站点专用脚本、codec 和 router，在隔离 trial 中验证后由人工审核晋升。
 
-## 当前仓库状态
+共同原则是“脚本能力最大、平台主线最小”：领域抓取、持久化和渲染逻辑优先属于脚本；平台负责身份、调度、治理、隔离和最小事实面。
 
-主文档描述的是目标框架和后续实现契约，不等同于“所有内容都已经完全落地”。当前仓库处于目标态与过渡实现并存阶段：
+## 当前实现摘要
 
-- `application/`、`api/`、`route_packages/`、`worker/` 已经明确了推荐边界
-- 根级 orchestration facade 已删除；旧路由流和若干过渡 API 仍然存在
-- Alembic 迁移、ORM 映射、挂载 API、运维入口之间仍有未收敛差异
+- 当前事实基线是本地 dirty working tree，包括未提交和未跟踪的实现；不能只从 `HEAD` 推断现状。
+- 本机 Python 3.11+ 与 PostgreSQL 是推荐运行方式；Docker / Compose 不是运行前提。
+- 对外 HTTP 面以 `src/webarchiver/api/app.py` 实际挂载的 router 为准。
+- Alembic 当前 head 是 `0106_unix_json_times`。
+- `get_urls` 是 GET frontier 事实表；`post_urls` 是 fire-once POST 端点注册表。
+- GET 调度保持 id-watermark sweep：按发现顺序扫描，不按 `topic_score` 重排；主题分只控制发现准入。
+- G2 主题特征只读取 DOM 抽取文本和有限结构，不读取 URL、host、path、query、title 或 aria；当前解析器尚未完整计算 CSS/hidden 可见性。
+- apex 的 `route_script_id` 选择数值 route package；`script_id=0` 是合法、可修改的默认包，仓库已跟踪 `scripts/site_packages/0/0.py` 与 `router.py`。
+- route package 支持 staging、trial、审核、晋升、冻结和重写；当前没有可恢复上一稳定包的通用 rollback 操作。
+- 运维控制台源代码位于 `frontend/`，使用 React、TypeScript 和 Vite；构建结果写入 `src/webarchiver/web/dist/` 并由 FastAPI 挂载。
+- 项目不提供 WARC / WACZ，不实施页面正文去重、`content_signature`、SimHash 或 duplicate reward，也不添加 GitHub Actions。
 
-这些现实差异集中记录在 `docs/current-state-and-architecture-debt.md`，供后续实现和排期使用。
+实现与明确需求之间的差距集中记录在 `docs/current-state-and-architecture-debt.md`，不能用当前代码反向改写需求。
 
-## 核心目标
+## 文档权威与角色
 
-系统应当支持：
+发生冲突时按以下顺序解释：
 
-- 通过多种采集方式归档页面
-- 以轮转扫描(sweep)按发现序遍历 `get_urls`、用准入分在发现阶段过滤入口、支持无限轮次重访的方式迭代发现高价值 URL
-- 使用脚本持久化领域特定结果
-- 使用 AI 分析已抓取页面并生成新脚本
-- 让 AI 生成的路由包先试运行，再经人工审核晋升为受信任包
-- 通过只依赖存储数据的渲染路径回看归档结果
+1. `docs/requirements-and-framework.md`：产品需求和明确约束
+2. `docs/architecture.md`：当前 as-built 运行时架构
+3. `docs/persistence-principles.md`：持久化边界与数据语义
+4. `docs/repository-structure.md`：代码归属和目录导航
 
-## Single-topic frontier
+辅助文档：
 
-The Stage 1 topic frontier reads `config/topic-profile.json` and ranks
-discovered URLs by topic relevance. Operators can review uncertain pages through
-`/api/topic-review/queue` and persist labels through
-`/api/topic-review/labels`.
+- `docs/review-decisions.md`：当前明确决定的精简登记，不另造一套架构
+- `docs/current-state-and-architecture-debt.md`：dirty working tree 的实现事实与未落地需求
+- `docs/open-questions.md`：真正未决或已接受但尚未实现的事项
+- `docs/api-route-inventory.md`：当前 mounted API 清单
+- `docs/setup-local.md`：本机安装、配置和启动
+- `docs/operator-console.md`：七页控制台、回放、参数、脚本/LLM 和人工审核操作
+- `docs/security.md`、`docs/rollout.md`：安全边界与发布治理
+- `docs/research-index.md`：研究与历史材料索引；历史材料不具有规范效力
 
-## 一期范围
+明确 owner 决定优先保留。发现它与主文档冲突时，应先更新需求或决定登记并记录实现债务，不得静默删除或按代码现状覆盖。
 
-当前优先站点类型：
+## 代码入口
 
-- 论坛
-- 博客
-- 个人站点
+- `src/webarchiver/application/`：平台编排
+- `src/webarchiver/api/`：FastAPI 路由和 HTTP 组装
+- `src/webarchiver/db/`：ORM、codebook、session 与 schema 状态
+- `src/webarchiver/route_packages/`：route package 生命周期与 trial staging
+- `src/webarchiver/site_ai/`：Site-AI 生成、验证、评估和治理
+- `src/webarchiver/worker/`：受限 trial 子进程
+- `src/webarchiver/script_runtime/`：动态脚本运行时契约
+- `scripts/`：动态脚本与数值 site package
+- `frontend/`：运维控制台源代码
+- `tests/`：单元、契约和 opt-in integration tests
 
-当前实现重点：
+## 本机运行
 
-- 脚本优先的抓取与持久化
-- 路由包试运行与治理式上线
-- 以 `get_urls` 轮转扫描(sweep 轮次 + 完成水位)为基础、准入分只在发现时过滤的迭代调度
-- requests / Playwright / POST 基线脚本
+前置条件：Python 3.11+、PostgreSQL；构建控制台时另需 Node.js/npm。
 
-## 核心技术栈
+常用入口：
 
-- Python 3.11+
-- FastAPI
-- SQLAlchemy 2.x
-- Alembic
-- PostgreSQL
-- Playwright
-- 对象存储风格的 artifact 持久化，开发环境可退回本地目录
+```bash
+make local-install
+make local-migrate
+make local-bootstrap
+make local-readiness
+make local-serve
+```
 
-## 文档阅读顺序
+主题爬取与检查：
 
-建议按下面顺序理解项目：
+```bash
+make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"
+make local-schema-drift-check
+make local-gate
+```
 
-1. `docs/requirements-and-framework.md`
-2. `docs/architecture.md`
-3. `docs/persistence-principles.md`
-4. `docs/repository-structure.md`
-5. `docs/2026-05-28-three-mainline-simplification-log.md`
-6. `docs/current-state-and-architecture-debt.md`
-7. `docs/productization-readiness.md`
-8. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`
+控制台开发与验证：
 
-## 文档判定规则
+```bash
+make frontend-build
+make frontend-dev
+make frontend-test
+```
 
-- 顶层 `docs/` 主文档是当前产品方向和架构边界的工作契约。
-- 如果代码与主文档冲突，默认把它视为实现债务，除非主文档被明确修订。
-- `docs/current-state-and-architecture-debt.md` 负责解释当前仓库与目标框架之间的现实偏差。
-- `docs/2026-05-28-three-mainline-simplification-log.md` 记录三主线简化的关键决策与执行历史。
-
-当主文档之间需要解释优先级时，使用以下顺序：
-
-1. `docs/requirements-and-framework.md`
-2. `docs/architecture.md`
-3. `docs/persistence-principles.md`
-4. `docs/repository-structure.md`
-
-## 代码结构摘要
-
-- `src/webarchiver/application/`：推荐的编排层入口
-- `src/webarchiver/api/`：FastAPI 路由和 HTTP 组装层
-- `src/webarchiver/db/`：数据库模型、枚举、session、bootstrap
-- `src/webarchiver/route_packages/`：路由包治理、试运行、激活、回滚
-- `src/webarchiver/worker/`：试运行包受限子进程执行
-- `src/webarchiver/scheduler/`：共享调度、URL 身份和运行时选择策略
-- `scripts/`：动态加载脚本和路由包目录
-- `tests/unit/`：契约、边界和回归测试
-
-## 运行入口
-
-当前 CLI 入口是 `webarchiver.main:main`，常用命令：
-
-- `webarchiver serve`
-- `webarchiver bootstrap`
-- `python3 -m webarchiver.main serve`
-- `python3 -m webarchiver.main print-config`
-- `python3 -m webarchiver.main run-topic`
-- `python3 -m webarchiver.main productization-gate`
-- `python3 -m webarchiver.main bootstrap`
-
-数据库迁移仍然通过 Alembic 进行：
-
-- `alembic upgrade head`
-
-本机直装路径是当前推荐运行方式，见 `docs/setup-local.md`。常用 Make 入口：
-
-- `make local-migrate`
-- `make local-bootstrap`
-- `make local-readiness`
-- `make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"`
-- `make local-serve`
-
-## 现阶段最重要的事实
-
-- 已挂载 API 以 `src/webarchiver/api/app.py` 为准，不以“文件存在”作为接口存在的判断。
-- apex 的 `route_script_id` 选择受治理 route package；默认值 `0` 执行已注册的 `scripts/site_packages/0/router.py → 0.py`。`0` 是合法、可修改的 `script_id`，不会回退到 `domain/requests_baseline.py`；顶层 `scripts/router.py` 已删除。
-- `db/models.py` 当前并未映射初始迁移中的身份与工作区表（这些表已决策移除）。
-- `script_routes` 相关表与 runtime 已退休，主文档不再把它视为未来默认路由真相。
+完整配置、数据库初始化和数据清理警告见 `docs/setup-local.md`。

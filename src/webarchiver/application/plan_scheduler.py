@@ -27,6 +27,7 @@ from datetime import UTC, datetime
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlPlan
+from webarchiver.time import unix_seconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +223,7 @@ class ActivePlanScheduler:
             "parked": self._parked,
             "parked_exclude_ids": sorted(self._parked_exclude_ids),
             "has_active_plans": self._has_active_plans,
-            "next_run_at": self._next_run_at.isoformat() if self._next_run_at else None,
+            "next_run_at": unix_seconds(self._next_run_at),
         }
 
     # -- internals ------------------------------------------------------

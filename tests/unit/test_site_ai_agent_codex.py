@@ -36,6 +36,7 @@ from webarchiver.site_ai.agent_codex import (
     site_ai_codex_model_policy,
 )
 from webarchiver.site_ai.agent_lease import control_envelope_schema
+from webarchiver.site_ai.induction_state import INDUCTION_STATE_ENV
 from webarchiver.site_ai.tool_catalog import BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME
 
 
@@ -172,6 +173,111 @@ def test_codex_permission_profile_is_minimal_and_path_scoped(
     assert audit["rtk_guide_readable"] is True
 
 
+def test_anonymous_codex_runtime_paths_are_fresh_empty_and_allowlisted(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "codex-agent-runtime"
+    monkeypatch.setattr(
+        agent_codex,
+        "site_ai_codex_anonymous_runtime_root",
+        lambda: runtime_root,
+    )
+
+    def prepare_home(path, **_kwargs):
+        Path(path).mkdir(mode=0o700)
+        return {}
+
+    monkeypatch.setattr(agent_codex, "prepare_site_ai_codex_home", prepare_home)
+    runtime = agent_codex.prepare_site_ai_codex_runtime()
+    workspace = runtime["workspace"]
+    codex_home = runtime["codex_home"]
+
+    assert workspace.parent == codex_home.parent == runtime["session_root"]
+    assert workspace.name == "workspace"
+    assert codex_home.name == "codex-home"
+    assert list(workspace.iterdir()) == []
+    literals = agent_codex._anonymous_cli_path_literals(workspace, codex_home)
+    assert literals == (str(workspace.resolve()), str(codex_home.resolve()))
+
+    audit = agent_codex.audit_model_visible_value(
+        {"cwd": str(workspace), "skills": str(codex_home / "skills")},
+        forbidden_values={"host_path": literals},
+        allowed_literals=literals,
+    )
+    assert audit["passed"] is True
+
+    outside = tmp_path / "evaluation-run" / "workspace"
+    outside.mkdir(parents=True)
+    with pytest.raises(CodexAgentTurnError, match="anonymous Codex CLI paths"):
+        agent_codex._anonymous_cli_path_literals(outside, codex_home)
+
+
+def test_anonymous_codex_runtime_rejects_inherited_project_instructions(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "codex-agent-runtime"
+    (tmp_path / "AGENTS.md").write_text("hidden instructions", encoding="utf-8")
+    monkeypatch.setattr(
+        agent_codex,
+        "site_ai_codex_anonymous_runtime_root",
+        lambda: runtime_root,
+    )
+
+    with pytest.raises(CodexAgentTurnError, match="instruction ancestry is not clean"):
+        agent_codex.prepare_site_ai_codex_runtime()
+
+
+def test_anonymous_native_runtime_maps_cli_and_shell_under_session(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    runtime_root = tmp_path / "codex-agent-runtime"
+    monkeypatch.setattr(
+        agent_codex,
+        "site_ai_codex_anonymous_runtime_root",
+        lambda: runtime_root,
+    )
+    session_root = runtime_root / ("session-" + "a" * 32)
+    workspace = session_root / "workspace"
+    codex_home = session_root / "codex-home"
+    workspace.mkdir(parents=True)
+    codex_home.mkdir()
+    source_root = tmp_path / "source-native"
+    source_helper = source_root / "bin" / "codex"
+    source_zsh = source_root / "codex-resources" / "zsh" / "bin" / "zsh"
+    source_helper.parent.mkdir(parents=True)
+    source_zsh.parent.mkdir(parents=True)
+    for source in (source_helper, source_zsh):
+        source.write_bytes(b"\x7fELFtest")
+        source.chmod(0o755)
+
+    helper, native_root = agent_codex._prepare_anonymous_codex_native_runtime(
+        codex_home,
+        source_helper,
+    )
+
+    assert helper == native_root / "bin" / "codex"
+    assert (native_root / "codex-resources/zsh/bin/zsh").is_file()
+    assert helper.stat().st_ino == source_helper.stat().st_ino
+    assert agent_codex.audit_model_visible_value(
+        {
+            "helper": str(helper),
+            "shell": str(native_root / "codex-resources/zsh/bin/zsh"),
+        },
+        forbidden_values={"host_path": [str(source_root)]},
+        allowed_literals=[str(native_root)],
+    )["passed"] is True
+    repeated_helper, repeated_root = (
+        agent_codex._prepare_anonymous_codex_native_runtime(
+            codex_home,
+            source_helper,
+        )
+    )
+    assert (repeated_helper, repeated_root) == (helper, native_root)
+
+
 def test_isolated_codex_home_keeps_only_selected_provider_and_auth(tmp_path) -> None:
     source = tmp_path / "source-home"
     target = tmp_path / "run-a" / "codex-home"
@@ -191,6 +297,7 @@ command = "/bin/false"
 base_url = "https://provider.invalid"
 env_key = "PROVIDER_KEY"
 wire_api = "responses"
+web_search = "live"
 
 [model_providers.unused]
 base_url = "https://unused.invalid"
@@ -226,12 +333,121 @@ sandbox_mode = "danger-full-access"
     assert (target / "auth.json").stat().st_mode & 0o777 == 0o600
     assert (target / "config.toml").stat().st_mode & 0o777 == 0o600
     assert target.stat().st_mode & 0o777 == 0o700
+    marker_payload = json.loads(
+        (target / agent_codex.SITE_AI_CODEX_HOME_MARKER).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert set(marker_payload) == {"profile", "version", "created_at", "owner"}
+    assert marker_payload["version"] == 1
+    assert marker_payload["created_at"].endswith("Z")
+    assert set(marker_payload["owner"]) == {
+        "pid",
+        "process_start_time",
+        "boot_id",
+    }
     assert audit == {
         "isolated_codex_home": True,
         "provider_selected": True,
         "provider_table_copied": True,
         "auth_copied": True,
     }
+
+
+def test_isolated_codex_credential_inventory_reads_only_sensitive_leaves(
+    tmp_path,
+) -> None:
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    provider_secret = "provider-opaque-value-91f72"
+    auth_secret = "auth-opaque-value-480bd"
+    access_secret = "access-opaque-value-a376e"
+    account_identifier = "account-opaque-value-31ed0"
+    (codex_home / "config.toml").write_text(
+        f'''model_provider = "private"
+[model_providers.private]
+base_url = "https://provider.invalid"
+experimental_bearer_token = "{provider_secret}"
+''',
+        encoding="utf-8",
+    )
+    (codex_home / "auth.json").write_text(
+        json.dumps(
+            {
+                "auth_mode": "apikey",
+                "OPENAI_API_KEY": auth_secret,
+                "tokens": {
+                    "access_token": access_secret,
+                    "account_id": account_identifier,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    values = agent_codex._isolated_codex_credential_values(codex_home)
+
+    assert values == tuple(
+        sorted(
+            {
+                provider_secret,
+                auth_secret,
+                access_secret,
+                account_identifier,
+            }
+        )
+    )
+    assert "https://provider.invalid" not in values
+    assert "apikey" not in values
+
+
+def test_codex_turn_blocks_isolated_provider_secret_before_model_launch(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    codex_home = tmp_path.parent / f".{tmp_path.name}-credential-home"
+    codex_home.mkdir()
+    provider_secret = "q7VJ9mK4pX2cN8sR6tY3"
+    (codex_home / "config.toml").write_text(
+        f'''model_provider = "private"
+[model_providers.private]
+experimental_bearer_token = "{provider_secret}"
+''',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        lambda *_args, **_kwargs: pytest.fail("provider must not start"),
+    )
+
+    with pytest.raises(CodexAgentTurnError, match="model-visible leakage gate") as raised:
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt=provider_secret,
+            output_schema=control_envelope_schema(),
+            codex_home=codex_home,
+        )
+
+    assert raised.value.metrics["model_invoked"] is False
+    assert raised.value.metrics["model_visible_leakage_audit"]["passed"] is False
+    assert provider_secret not in str(raised.value)
+    assert provider_secret not in json.dumps(raised.value.metrics, ensure_ascii=False)
+
+
+def test_isolated_codex_credential_inventory_rejects_dangling_auth_symlink(
+    tmp_path,
+) -> None:
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text("", encoding="utf-8")
+    (codex_home / "auth.json").symlink_to(tmp_path / "missing-auth.json")
+
+    with pytest.raises(CodexAgentTurnError, match="inventory is unavailable"):
+        agent_codex._isolated_codex_credential_values(codex_home)
 
 
 def test_isolated_codex_home_rejects_later_config_widening(tmp_path) -> None:
@@ -261,12 +477,151 @@ def test_isolated_codex_home_cleanup_removes_only_secret_copies(tmp_path) -> Non
     rollout.write_text("audit", encoding="utf-8")
 
     agent_codex.cleanup_site_ai_codex_home(target)
+    agent_codex.cleanup_site_ai_codex_home(target)
 
     assert not (target / "config.toml").exists()
     assert not (target / "auth.json").exists()
     assert rollout.read_text(encoding="utf-8") == "audit"
     assert (source / "config.toml").exists()
     assert (source / "auth.json").exists()
+
+
+def _mark_isolated_codex_home_owner_stale(target: Path) -> None:
+    marker = target / agent_codex.SITE_AI_CODEX_HOME_MARKER
+    payload = json.loads(marker.read_text(encoding="utf-8"))
+    payload["owner"]["pid"] = 2_000_000_000
+    marker.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_stale_codex_home_scrub_removes_only_secret_copies(tmp_path) -> None:
+    source = tmp_path / "source-home"
+    target = tmp_path / "runs" / "run-a" / "codex-home"
+    source.mkdir()
+    (source / "config.toml").write_text("", encoding="utf-8")
+    (source / "auth.json").write_bytes(b'{"synthetic":"credential"}')
+    _REAL_PREPARE_SITE_AI_CODEX_HOME(target, source_codex_home=source)
+    rollout = target / "sessions" / "rollout.jsonl"
+    rollout.parent.mkdir()
+    rollout.write_text("audit", encoding="utf-8")
+    _mark_isolated_codex_home_owner_stale(target)
+
+    audit = agent_codex.scrub_stale_site_ai_codex_homes(tmp_path / "runs")
+
+    assert audit == {"homes_checked": 1, "active_homes": 0, "stale_homes": 1}
+    assert not (target / "config.toml").exists()
+    assert not (target / "auth.json").exists()
+    assert rollout.read_text(encoding="utf-8") == "audit"
+    assert (target / agent_codex.SITE_AI_CODEX_HOME_MARKER).is_file()
+    # A repeated crash scrub is state-idempotent and retains audit evidence.
+    agent_codex.scrub_stale_site_ai_codex_homes(tmp_path / "runs")
+    assert rollout.read_text(encoding="utf-8") == "audit"
+
+
+def test_stale_codex_home_scrub_preserves_active_home(tmp_path) -> None:
+    source = tmp_path / "source-home"
+    target = tmp_path / "runs" / "run-a" / "codex-home"
+    source.mkdir()
+    (source / "config.toml").write_text("", encoding="utf-8")
+    (source / "auth.json").write_bytes(b'{"synthetic":"credential"}')
+    _REAL_PREPARE_SITE_AI_CODEX_HOME(target, source_codex_home=source)
+
+    audit = agent_codex.scrub_stale_site_ai_codex_homes(tmp_path / "runs")
+
+    assert audit == {"homes_checked": 1, "active_homes": 1, "stale_homes": 0}
+    assert (target / "config.toml").is_file()
+    assert (target / "auth.json").is_file()
+
+
+def test_stale_codex_home_scrub_rejects_fake_marker(tmp_path) -> None:
+    target = tmp_path / "runs" / "run-a" / "codex-home"
+    target.mkdir(parents=True)
+    secret = target / "auth.json"
+    secret.write_text("do-not-delete", encoding="utf-8")
+    (target / agent_codex.SITE_AI_CODEX_HOME_MARKER).write_text(
+        json.dumps({"profile": agent_codex.SITE_AI_CODEX_HOME_PROFILE}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CodexAgentTurnError, match="scrub marker is invalid"):
+        agent_codex.scrub_stale_site_ai_codex_homes(tmp_path / "runs")
+
+    assert secret.read_text(encoding="utf-8") == "do-not-delete"
+
+
+def test_stale_codex_home_scrub_rejects_symlink_escape(tmp_path) -> None:
+    runs = tmp_path / "runs"
+    run = runs / "run-a"
+    outside = tmp_path / "outside"
+    run.mkdir(parents=True)
+    outside.mkdir()
+    secret = outside / "auth.json"
+    secret.write_text("do-not-delete", encoding="utf-8")
+    (run / "codex-home").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(CodexAgentTurnError, match="scrub target is invalid"):
+        agent_codex.scrub_stale_site_ai_codex_homes(runs)
+
+    assert secret.read_text(encoding="utf-8") == "do-not-delete"
+
+
+def test_stale_codex_home_scrub_rejects_symlink_secret_atomically(
+    tmp_path,
+) -> None:
+    source = tmp_path / "source-home"
+    target = tmp_path / "runs" / "run-a" / "codex-home"
+    source.mkdir()
+    (source / "config.toml").write_text("", encoding="utf-8")
+    (source / "auth.json").write_text("copied", encoding="utf-8")
+    _REAL_PREPARE_SITE_AI_CODEX_HOME(target, source_codex_home=source)
+    outside = tmp_path / "outside-secret"
+    outside.write_text("do-not-delete", encoding="utf-8")
+    (target / "auth.json").unlink()
+    (target / "auth.json").symlink_to(outside)
+    _mark_isolated_codex_home_owner_stale(target)
+
+    with pytest.raises(CodexAgentTurnError, match="secret copy is invalid"):
+        agent_codex.scrub_stale_site_ai_codex_homes(tmp_path / "runs")
+
+    assert (target / "config.toml").is_file()
+    assert outside.read_text(encoding="utf-8") == "do-not-delete"
+
+
+def test_prepare_codex_home_cleanup_does_not_mask_root_error(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    source = tmp_path / "source-home"
+    target = tmp_path / "runs" / "run-a" / "codex-home"
+    source.mkdir()
+    (source / "config.toml").write_text("", encoding="utf-8")
+    root_error = RuntimeError("synthetic auth-copy failure")
+    monkeypatch.setattr(
+        agent_codex,
+        "_copy_source_auth",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(root_error),
+    )
+    original_unlink = Path.unlink
+
+    def _flaky_unlink(path: Path, *, missing_ok: bool = False) -> None:
+        if path == target / "config.toml":
+            raise PermissionError("synthetic cleanup failure")
+        original_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _flaky_unlink)
+
+    with pytest.raises(RuntimeError) as raised:
+        _REAL_PREPARE_SITE_AI_CODEX_HOME(target, source_codex_home=source)
+
+    assert raised.value is root_error
+    assert (target / agent_codex.SITE_AI_CODEX_HOME_MARKER).is_file()
+    assert (target / "config.toml").is_file()
+    monkeypatch.setattr(Path, "unlink", original_unlink)
+    _mark_isolated_codex_home_owner_stale(target)
+
+    agent_codex.scrub_stale_site_ai_codex_homes(tmp_path / "runs")
+
+    assert not (target / "config.toml").exists()
+    assert (target / agent_codex.SITE_AI_CODEX_HOME_MARKER).is_file()
 
 
 def test_effective_mcp_probe_rejects_same_name_transport_residue() -> None:
@@ -350,11 +705,15 @@ def _valid_build_finish_envelope(reason: str = "done") -> dict[str, object]:
                 "scripts": ["0.py"],
                 "codecs": ["0.codec.html"],
                 "router": "router.py",
+                "active_crawl": {
+                    "worthwhile": False,
+                    "reason": "fixture has no periodic discovery evidence",
+                },
                 "live_checks": [
                     {
                         "url": "https://example.test/",
                         "page_type": "page",
-                        "page_role": "listing",
+                        "page_role": "other",
                         "crawler": "0.py",
                         "source_capture_ids": [1],
                         "record_types": ["page"],
@@ -408,6 +767,11 @@ def test_codex_agent_turn_starts_a_fresh_build(monkeypatch, tmp_path) -> None:
     assert argv[argv.index("-m") + 1] == SITE_AI_CODEX_MODEL
     assert f'model_reasoning_effort="{SITE_AI_CODEX_DEFAULT_REASONING_EFFORT}"' in argv
     assert argv[argv.index("--enable") + 1] == "unified_exec"
+    assert any(
+        argv[index : index + 2] == ["--enable", "hooks"]
+        for index in range(len(argv) - 1)
+    )
+    assert "--dangerously-bypass-hook-trust" in argv
     assert argv[argv.index("--disable") + 1] == "shell_snapshot"
     for feature in agent_codex.SITE_AI_CODEX_DISABLED_FEATURES:
         assert any(
@@ -428,6 +792,11 @@ def test_codex_agent_turn_starts_a_fresh_build(monkeypatch, tmp_path) -> None:
     assert f'"{_TEST_NATIVE_CODEX_HELPER}"="read"' in permission_config
     assert "network={enabled=false}" in permission_config
     assert 'web_search="disabled"' in config_values
+    hook_config = next(
+        value for value in config_values if value.startswith("hooks.PreToolUse=")
+    )
+    assert 'matcher="*"' in hook_config
+    assert "webarchiver.site_ai.codex_tool_guard" in hook_config
     mcp_reset_index = argv.index("mcp_servers={}")
     mcp_configs = [value for value in config_values if value.startswith("mcp_servers")]
     assert mcp_configs[0] == "mcp_servers={}"
@@ -445,6 +814,13 @@ def test_codex_agent_turn_starts_a_fresh_build(monkeypatch, tmp_path) -> None:
     assert result.metrics["unified_exec_enabled"] is SITE_AI_CODEX_UNIFIED_EXEC is True
     assert result.metrics["shell_snapshot_enabled"] is SITE_AI_CODEX_SHELL_SNAPSHOT is False
     assert result.metrics["mcp_tool_transport"] == "unified_exec"
+    assert result.metrics["native_tool_guard_enabled"] is True
+    assert result.metrics["native_tool_guard_profile"] == (
+        agent_codex.SITE_AI_CODEX_TOOL_GUARD_PROFILE
+    )
+    assert result.metrics["native_tool_guard_allowed_prefixes"] == [
+        "mcp__webarchiver__"
+    ]
     assert result.metrics["permission_profile"] == SITE_AI_CODEX_PERMISSION_PROFILE
     assert result.metrics["permission_profile_instance_randomized"] is True
     assert result.metrics["permission_runtime"] == SITE_AI_CODEX_PERMISSION_RUNTIME
@@ -490,6 +866,10 @@ def test_codex_agent_turn_keeps_prompt_and_schema_metrics_on_invalid_envelope(
                         "scripts": ["0.py"],
                         "codecs": ["0.codec.html"],
                         "router": "router.py",
+                        "active_crawl": {
+                            "worthwhile": False,
+                            "reason": "fixture has no periodic discovery evidence",
+                        },
                         "live_checks": [{
                             "url": "https://example.test/", "page_type": "page",
                             "crawler": "0.py", "source_capture_ids": [1],
@@ -672,6 +1052,46 @@ def test_codex_agent_turn_resume_failure_never_opens_a_fresh_session(
     assert raised.value.metrics["resume_attempted"] is True
 
 
+@pytest.mark.parametrize("returncode", [0, 9])
+def test_codex_agent_turn_never_exposes_raw_stderr_in_failures(
+    monkeypatch,
+    tmp_path,
+    returncode: int,
+) -> None:
+    secret = "private-proxy.invalid:54321/private/repository"
+
+    def fake_run(
+        _argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
+        return SimpleNamespace(
+            returncode=returncode,
+            stdout="",
+            stderr=f"network failure contained {secret}",
+        )
+
+    monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
+
+    with pytest.raises(CodexAgentTurnError) as raised:
+        codex_agent_turn(
+            phase="build",
+            sandbox="workspace-write",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="build autonomously",
+            output_schema=control_envelope_schema(),
+        )
+
+    assert secret not in str(raised.value)
+    assert secret not in json.dumps(raised.value.metrics, ensure_ascii=False)
+    assert "stderr_categories=network" in str(raised.value)
+
+
 def test_codex_agent_turn_can_continue_same_session_after_tool_progress_without_envelope(
     monkeypatch,
     tmp_path,
@@ -700,11 +1120,15 @@ def test_codex_agent_turn_can_continue_same_session_after_tool_progress_without_
                                 "scripts": ["0.py"],
                                 "codecs": ["0.codec.html"],
                                 "router": "router.py",
+                                "active_crawl": {
+                                    "worthwhile": False,
+                                    "reason": "fixture has no periodic discovery evidence",
+                                },
                                 "live_checks": [
                                     {
                                         "url": "https://example.test/",
                                         "page_type": "page",
-                                        "page_role": "listing",
+                                        "page_role": "other",
                                         "crawler": "0.py",
                                         "source_capture_ids": [1],
                                         "record_types": ["page"],
@@ -951,15 +1375,40 @@ def test_codex_agent_turn_consumes_provider_continue_and_resumes_same_session(
     assert result.envelope.action == "finish"
     assert len(captured) == 2
     assert captured[1]["argv"][-3:] == ["resume", "sess-9", "-"]
-    assert business_schema["properties"]["action"]["enum"] == ["finish"]
+    assert business_schema["properties"]["action"]["enum"] == [
+        "finish",
+        "refuse",
+    ]
     assert all(
         item["schema"]["properties"]["action"]["enum"]
-        == ["continue", "finish"]
+        == ["continue", "finish", "refuse"]
         for item in captured
     )
     assert result.metrics["provider_continue_enabled"] is True
     assert result.metrics["provider_continue_count"] == 1
     assert result.metrics["same_session_continuation_count"] == 1
+
+
+def test_refusal_is_a_terminal_business_envelope_not_provider_continuation() -> None:
+    raw = json.dumps(
+        {
+            "action": "refuse",
+            "reason": "no stable deterministic schema",
+            "payload_json": "{}",
+        }
+    )
+    provider_schema = agent_codex._provider_output_schema(
+        output_schema=control_envelope_schema(),
+        allow_incomplete_resume=True,
+    )
+
+    assert provider_schema["properties"]["action"]["enum"] == [
+        "continue",
+        "finish",
+        "refuse",
+    ]
+    assert agent_codex._is_valid_control_envelope(raw) is True
+    assert agent_codex._is_provider_continue_envelope(raw) is False
 
 
 def test_codex_agent_turn_provider_continue_without_tool_progress_fails_closed(
@@ -1213,11 +1662,15 @@ def test_codex_agent_turn_continues_after_tool_progress_with_an_agent_message(
                                 "scripts": ["0.py"],
                                 "codecs": ["0.codec.html"],
                                 "router": "router.py",
+                                "active_crawl": {
+                                    "worthwhile": False,
+                                    "reason": "fixture has no periodic discovery evidence",
+                                },
                                 "live_checks": [
                                     {
                                         "url": "https://example.test/",
                                         "page_type": "page",
-                                        "page_role": "listing",
+                                        "page_role": "other",
                                         "crawler": "0.py",
                                         "source_capture_ids": [1],
                                         "record_types": ["page"],
@@ -1734,11 +2187,15 @@ def test_codex_agent_turn_defaults_to_unbounded_progress_continuation(
                                 "scripts": ["0.py"],
                                 "codecs": ["0.codec.html"],
                                 "router": "router.py",
+                                "active_crawl": {
+                                    "worthwhile": False,
+                                    "reason": "fixture has no periodic discovery evidence",
+                                },
                                 "live_checks": [
                                     {
                                         "url": "https://example.test/",
                                         "page_type": "page",
-                                        "page_role": "listing",
+                                        "page_role": "other",
                                         "crawler": "0.py",
                                         "source_capture_ids": [1],
                                         "record_types": ["page"],
@@ -2030,6 +2487,9 @@ def test_codex_agent_turn_does_not_retry_after_boundary_violation(
 
 def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None:
     captured: dict = {}
+    induction_state_path = str(
+        tmp_path.parent / f".{tmp_path.name}-private-induction-state.json"
+    )
     monkeypatch.setenv("PYTHONPATH", "/private/repo:/private/reference")
     monkeypatch.setenv("OPENAI_API_KEY", "provider-secret")
     monkeypatch.setenv("HOME", "/private/home")
@@ -2052,6 +2512,7 @@ def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None
         mcp_env={
             "WEBARCHIVER_SITE_AI_MCP_APEX_ID": "7",
             "WEBARCHIVER_DATABASE_URL": "postgresql://site_ai_agent:pw@db/webarchiver",
+            INDUCTION_STATE_ENV: induction_state_path,
         },
     )
 
@@ -2075,6 +2536,7 @@ def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None
     assert "OPENAI_API_KEY" in excluded_names
     assert "HOME" in excluded_names
     assert "WEBARCHIVER_SITE_AI_MCP_APEX_ID" in excluded_names
+    assert INDUCTION_STATE_ENV in excluded_names
     assert "WEBARCHIVER_DATABASE_URL" in excluded_names
     assert SQLALCHEMY_CEXT_RUNTIME_ENV in excluded_names
     assert SQLALCHEMY_CEXT_RUNTIME_ENV in " ".join(argv)
@@ -2092,6 +2554,8 @@ def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None
     assert broker_pythonpath not in " ".join(argv)
     assert captured["envs"][0]["OPENAI_API_KEY"] == "provider-secret"
     assert "provider-secret" not in " ".join(argv)
+    assert induction_state_path not in " ".join(argv)
+    assert captured["envs"][0][INDUCTION_STATE_ENV] == induction_state_path
 
 
 def test_codex_agent_turn_rejects_additional_workspace_roots(monkeypatch, tmp_path) -> None:
@@ -2365,7 +2829,14 @@ def test_codex_agent_turn_never_retries_with_another_model(monkeypatch, tmp_path
         stdout_line_observer=None,
     ):
         captured.append(argv)
-        return SimpleNamespace(returncode=1, stdout="", stderr="selected model unavailable")
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr=(
+                "selected model unavailable through "
+                "http://private-user:private-pass@172.27.176.1:10808"
+            ),
+        )
 
     monkeypatch.setattr(agent_codex, "run_process_tree", unavailable)
 
@@ -2396,6 +2867,9 @@ def test_codex_agent_turn_never_retries_with_another_model(monkeypatch, tmp_path
     assert raised.value.metrics["model_invoked"] is False
     assert raised.value.metrics["unified_exec_enabled"] is True
     assert raised.value.metrics["mcp_tool_transport"] == "unified_exec"
+    assert "172.27.176.1" not in str(raised.value)
+    assert "10808" not in str(raised.value)
+    assert "private-pass" not in str(raised.value)
     assert len(raised.value.metrics["prompt_sha256"]) == 64
     assert raised.value.metrics["model_policy"]["fallback_policy"] == {
         "mode": "explicit_new_run_only",
@@ -2582,6 +3056,58 @@ def test_codex_agent_turn_stream_watchdog_stops_at_completed_tool_limit(
     assert metrics["tool_call_count"] == 2
 
 
+def test_stream_budget_does_not_treat_cli_file_change_path_as_model_visible(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    session_id = "019f865b-b3f6-7ea3-ac75-69d4df55ef57"
+    codex_home = tmp_path.parent / f".{tmp_path.name}-stream-file-home"
+    codex_home.mkdir()
+    private_root = tmp_path.parent / "private-artifacts"
+    monkeypatch.setenv("WEBARCHIVER_LOCAL_ARTIFACT_ROOT", str(private_root))
+    monkeypatch.setenv(
+        agent_codex.SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS_ENV,
+        "2",
+    )
+    events = [
+        {"type": "thread.started", "thread_id": session_id},
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "patch-1",
+                "type": "file_change",
+                "changes": [
+                    {
+                        "path": str(private_root / "plans.py"),
+                        "kind": "update",
+                    }
+                ],
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {"id": "tool-2", "type": "mcp_tool_call", "name": "two"},
+        },
+    ]
+    monkeypatch.setattr(agent_codex, "run_process_tree", _streaming_run(events))
+
+    with pytest.raises(CodexAgentTurnError, match="stream budget exhausted") as raised:
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="explore",
+            output_schema=control_envelope_schema(),
+            codex_home=codex_home,
+        )
+
+    assert raised.value.budget_exhausted is True
+    audit = raised.value.metrics["model_visible_leakage_audit"]
+    assert audit["passed"] is True
+    assert audit["category_counts"] == {}
+
+
 @pytest.mark.parametrize(
     ("limit_name", "limit_env", "limit_value", "expected_observed"),
     (
@@ -2704,6 +3230,10 @@ def test_codex_stream_tool_budget_persists_across_host_validation_resume(
                 "scripts": ["0.py"],
                 "codecs": ["0.codec.html"],
                 "router": "router.py",
+                "active_crawl": {
+                    "worthwhile": False,
+                    "reason": "fixture has no periodic discovery evidence",
+                },
                 "live_checks": [
                     {
                         "url": "https://example.test/item",
@@ -2863,6 +3393,11 @@ def test_codex_agent_turn_allows_codex_injected_rtk_instruction_read(
     tmp_path,
 ) -> None:
     captured: dict = {}
+    monkeypatch.setattr(
+        agent_codex,
+        "_resolve_site_ai_codex_rtk_path",
+        lambda: Path("/root/.codex/RTK.md"),
+    )
     command = shlex.join(
         [
             "/bin/bash",

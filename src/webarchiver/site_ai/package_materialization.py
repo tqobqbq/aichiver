@@ -20,6 +20,7 @@ from webarchiver.db.models import (
 from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.codec_loader import codec_relative_for_script
 from webarchiver.site_ai.contracts import (
+    ActiveCrawlAssessment,
     CrawlerArtifactManifest,
     LiveCheck,
     PlanRegistration,
@@ -86,6 +87,7 @@ class PreparedSitePackage:
     crawlers: tuple[PreparedCrawler, ...]
     explicit_supersedes: tuple[tuple[str, int], ...]
     templates_by_stem: dict[str, Template]
+    active_crawl: ActiveCrawlAssessment
     plan_registrations: tuple[PlanRegistration, ...]
     plans_module_name: str | None
     live_checks: tuple[LiveCheck | dict[str, object], ...]
@@ -112,6 +114,7 @@ def materialize_site_package(
     root: Path | None = None,
     round_trip_samples_by_codec: dict[str, list[dict | str]] | None = None,
     crawler_supersedes: dict[str, int] | None = None,
+    active_crawl: ActiveCrawlAssessment | dict[str, object],
     plans_module_path: str | None = None,
     plans: dict[str, int | None | dict[str, object]] | None = None,
     live_checks: list[LiveCheck | dict[str, object]] | None = None,
@@ -136,6 +139,7 @@ def materialize_site_package(
         final_root=final_root,
         round_trip_samples_by_codec=round_trip_samples_by_codec,
         crawler_supersedes=crawler_supersedes,
+        active_crawl=active_crawl,
         plans_module_path=plans_module_path,
         plans=plans,
         live_checks=live_checks,
@@ -156,6 +160,7 @@ def prepare_site_package(
     final_root: Path,
     round_trip_samples_by_codec: dict[str, list[dict | str]] | None = None,
     crawler_supersedes: dict[str, int] | None = None,
+    active_crawl: ActiveCrawlAssessment | dict[str, object],
     plans_module_path: str | None = None,
     plans: dict[str, int | None | dict[str, object]] | None = None,
     live_checks: list[LiveCheck | dict[str, object]] | None = None,
@@ -168,6 +173,10 @@ def prepare_site_package(
         raise SitePackageError("at least one authored codec is required")
     if plans and not plans_module_path:
         raise SitePackageError("plans registrations require an authored plans.py")
+    try:
+        active_crawl_assessment = ActiveCrawlAssessment.model_validate(active_crawl)
+    except ValueError as exc:
+        raise SitePackageError("active_crawl assessment is invalid") from exc
 
     reserved_script_id = nonnegative_script_id(script_id)
     resolved_target_script_id = nonnegative_script_id(
@@ -227,6 +236,20 @@ def prepare_site_package(
         plans_module_path=plans_module_path,
         plans=plans or {},
     )
+    periodic_entries = [
+        plan.entry
+        for plan in plan_registrations
+        if plan.interval_seconds is not None
+    ]
+    if active_crawl_assessment.worthwhile and not periodic_entries:
+        raise SitePackageError(
+            "active_crawl worthwhile=true requires at least one plan with "
+            "positive interval_seconds"
+        )
+    if not active_crawl_assessment.worthwhile and plan_registrations:
+        raise SitePackageError(
+            "active_crawl worthwhile=false requires plans to be empty"
+        )
     assert_numbered_bijection(staging_package_dir)
     _ensure_package_assets(staging_package_dir)
     # These are fixed, code-owned empty scaffolds shared by every package in
@@ -248,6 +271,7 @@ def prepare_site_package(
         crawlers=tuple(prepared_crawlers),
         explicit_supersedes=tuple(sorted(explicit_supersedes.items())),
         templates_by_stem=dict(templates_by_stem),
+        active_crawl=active_crawl_assessment,
         plan_registrations=tuple(plan_registrations),
         plans_module_name=(
             Path(plans_module_path).name if plans_module_path else None
@@ -306,6 +330,7 @@ def _publish_prepared_site_package(
         apex_domain_id=prepared.apex_domain_id,
         script_id=prepared.target_script_id,
         crawlers=crawler_manifest,
+        active_crawl=prepared.active_crawl,
         plans=list(prepared.plan_registrations),
         live_checks=list(prepared.live_checks),
         status="staging",
@@ -372,6 +397,10 @@ def _publish_prepared_site_package(
             for crawler in prepared.crawlers
         ],
         "manifest_path": str(package_dir / "manifest.json"),
+        "active_crawl": prepared.active_crawl.model_dump(
+            mode="json",
+            exclude_none=True,
+        ),
         "live_checks": [
             check.model_dump(mode="json") for check in manifest.live_checks
         ],

@@ -8,10 +8,10 @@ from sqlalchemy.orm import Session
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import SessionLocal, bind_trial_schema, reset_trial_schema
 from webarchiver.paths import site_package_dir_in
-from webarchiver.replay.urlkey_index import (
-    ReplayCaptureIdentityMismatchError,
-    ReplayUrlkeyIndexPersistenceError,
-    replay_urlkey_capture_index_is_persisted,
+from webarchiver.capture.persistence import (
+    CaptureIdentityMismatchError,
+    CapturePersistenceError,
+    capture_is_persisted,
 )
 from webarchiver.script_runtime.binding import (
     PLATFORM_STORE_RECEIPT,
@@ -29,7 +29,7 @@ from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, Tri
 _CAPTURE_RESERVED_KEYS = {"script_id", "url", "discover"}
 _CAPTURE_SCHEMA_VERSION = 1
 _CAPTURE_IDENTITY_ERROR_PREFIX = "capture_identity_mismatch:"
-_CAPTURE_PERSISTENCE_ERROR_PREFIX = "replay_persistence_failed:"
+_CAPTURE_PERSISTENCE_ERROR_PREFIX = "capture_persistence_failed:"
 
 
 def _capture_payload(
@@ -43,7 +43,7 @@ def _capture_payload(
     if recorded is None:
         return {"schema_version": _CAPTURE_SCHEMA_VERSION, "capture": None}
     if recorded.persistence_receipt != PLATFORM_STORE_RECEIPT:
-        raise ReplayUrlkeyIndexPersistenceError(
+        raise CapturePersistenceError(
             "runtime capture is missing its platform store receipt"
         )
     capture_kind = recorded.kind
@@ -53,7 +53,7 @@ def _capture_payload(
         or capture_kind not in {"get", "post"}
         or capture_id is None
     ):
-        raise ReplayCaptureIdentityMismatchError(
+        raise CaptureIdentityMismatchError(
             "runtime capture returned an invalid capture identity"
         )
 
@@ -62,24 +62,24 @@ def _capture_payload(
         capture_id,
     )
     try:
-        is_persisted = replay_urlkey_capture_index_is_persisted(
+        is_persisted = capture_is_persisted(
             runtime.db,
             capture_kind=capture_kind,
             capture_id=capture_id,
             expected_url=expected_url,
         )
-    except ReplayCaptureIdentityMismatchError:
+    except CaptureIdentityMismatchError:
         raise
-    except ReplayUrlkeyIndexPersistenceError:
+    except CapturePersistenceError:
         raise
     except SQLAlchemyError as exc:
-        raise ReplayUrlkeyIndexPersistenceError(
+        raise CapturePersistenceError(
             "runtime capture persistence verification failed"
         ) from exc
     if not is_persisted:
         persistence_mode = "store" if is_platform_store else "reuse"
-        raise ReplayUrlkeyIndexPersistenceError(
-            f"runtime {persistence_mode} capture is missing its Capture+Replay proof: "
+        raise CapturePersistenceError(
+            f"runtime {persistence_mode} capture graph is incomplete: "
             f"{capture_kind}:{capture_id}"
         )
 
@@ -129,7 +129,7 @@ def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
             root_settlement_started = True
             commit_runtime_unit_of_work(db, runtime)
         return WorkerResult(ok=True, payload=payload)
-    except ReplayCaptureIdentityMismatchError as exc:
+    except CaptureIdentityMismatchError as exc:
         rollback = getattr(db, "rollback", None)
         if not root_settlement_started and callable(rollback):
             rollback()
@@ -140,7 +140,7 @@ def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
                 + (str(exc) or type(exc).__name__)
             )[:1000],
         )
-    except (ReplayUrlkeyIndexPersistenceError, SQLAlchemyError) as exc:
+    except (CapturePersistenceError, SQLAlchemyError) as exc:
         rollback = getattr(db, "rollback", None)
         if not root_settlement_started and callable(rollback):
             rollback()

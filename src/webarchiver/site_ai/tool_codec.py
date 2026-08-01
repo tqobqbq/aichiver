@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import errno
 import hashlib
 import json
@@ -11,6 +12,7 @@ from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from webarchiver.db.models import (
     Artifact,
@@ -21,8 +23,23 @@ from webarchiver.db.models import (
 )
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.codec_governance import prepare_codec_template
+from webarchiver.site_ai.codec_governance_meta import (
+    _codec_record_fields,
+    _contract_record_fields,
+    _form_record_fields,
+    _json_volatile_fields,
+    _leading_oneof,
+)
 from webarchiver.site_ai.drift_hints import drift_hint
-from webarchiver.site_ai.induction_groups import induction_capture_groups
+from webarchiver.site_ai.induction_groups import (
+    _capture_instance_url,
+    induction_capture_groups,
+)
+from webarchiver.site_ai.induction_state import (
+    INDUCTION_STATE_PROFILE,
+    evidence_sha256,
+    write_induction_state,
+)
 from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
 from webarchiver.site_ai.round_trip_evidence import round_trip_difference
 from webarchiver.site_ai.round_trip_samples import is_html_content_type
@@ -43,6 +60,10 @@ from webarchiver.site_ai.template_tree.record_addresses import (
     StoredAddressCollisionError,
     validate_stored_record_addresses,
 )
+from webarchiver.site_ai.template_tree.relations import (
+    resolve_identity_relation_scope,
+    verify_exact_identity_relation,
+)
 from webarchiver.site_ai.template_tree.render import render
 from webarchiver.site_ai.template_tree.residual import residual_round_trip_equal
 from webarchiver.site_ai.template_tree.tool import (
@@ -52,6 +73,12 @@ from webarchiver.site_ai.template_tree.tool import (
     profile_codec_holes,
     render_codec_preview,
     scan_codec_relations,
+)
+from webarchiver.site_ai.tool_draft_files import (
+    ABSENT_SHA256,
+    DRAFT_FILE_MAX_BYTES,
+    DRAFT_FILE_PATH_MAX_CHARS,
+    DraftFileConflictError,
 )
 from webarchiver.site_ai.tool_queries_support import (
     _bounded_int,
@@ -63,9 +90,12 @@ _MAX_CAPTURE_IDS = 30
 _MAX_PROFILE_FIELDS = 12
 _COMPACT_PROFILE_PAGE_SIZE = min(6, SHARED_MARKUP_PAGE_SIZE)
 _COMPACT_PROFILE_ALERT_LIMIT = 6
+_COMPACT_EDIT_TARGET_LIMIT = 128
+_COMPACT_EMBEDDED_PREFIX_LIMIT = 48
 _COMPACT_RELATION_PAGE_SIZE = 12
 _COMPACT_RELATION_MAX_PAGE_SIZE = 40
 _COMPACT_VALIDATION_FIELD_LIMIT = 16
+_FOCUSED_SEMANTIC_REPAIR_TARGET_LIMIT = 32
 _COMPACT_LIVE_CONTRACT_FIELD_LIMIT = 64
 _COMPACT_LIVE_CONTRACT_FIELD_BYTES = 4_096
 _COMPACT_INDUCTION_CANDIDATE_LIMIT = 8
@@ -76,6 +106,21 @@ _FOCUSED_SAMPLE_TEXT_LIMIT = 280
 _FOCUSED_MARKUP_SAMPLE_LIMIT = 360
 _TEXT_LIMIT = 160
 _EDIT_CODEC_ACTION_LIMIT = 64
+_EDIT_EMBEDDED_PREFIX_LIMIT = 16
+_EDIT_EMBEDDED_PREFIX_CHARS = 256
+_MERGE_CODEC_FORM_LIMIT = 8
+_MERGE_CODEC_ARGUMENT_KEYS = frozenset(
+    {"forms", "output_path", "expected_sha256"}
+)
+_LOWER_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_SAFE_FORM_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_NUMBERED_CODEC_PATH_RE = re.compile(
+    r"(?:0|[1-9][0-9]{0,3})[.]codec[.]html"
+)
+_HOLDOUT_UUID_PATH_SEGMENT_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
 _EDIT_CODEC_CONTRACT_KEYS = frozenset(
     {
         "record_schema",
@@ -87,6 +132,17 @@ _EDIT_CODEC_CONTRACT_KEYS = frozenset(
         "failure_policy",
         "defaults",
         "volatiles",
+    }
+)
+_EDIT_CODEC_ARGUMENT_KEYS = frozenset(
+    {
+        "codec_path",
+        "page_type",
+        "url_patterns",
+        "contract",
+        "field_actions",
+        "equal_relations",
+        "capture_ids",
     }
 )
 
@@ -141,8 +197,19 @@ def _induce_page_codec(context: Any, arguments: dict[str, object]) -> dict[str, 
             **result,
             "capture_ids_used": _sample_capture_ids(samples),
             "structure_group_id": structure_groups[0]["group_id"],
+            "evidence_quality": structure_groups[0]["evidence_quality"],
+            "distinct_url_count": structure_groups[0]["distinct_url_count"],
             "detail": detail,
         }
+        if structure_groups[0].get("evidence_quality") == "temporal_only":
+            result["evidence_warning"] = (
+                "selected captures repeat one normalized URL; temporal duplicates can leave "
+                "page-instance values frozen as literals"
+            )
+            result["next_action"] = (
+                "before final validation, fetch and induce with a different URL instance from "
+                "this same route/DOM group; prefer the returned recommended_capture_ids"
+            )
         codec_html = result.get("codec_html")
         if isinstance(codec_html, str):
             result.update(_codec_reference(codec_html, source="induced"))
@@ -151,6 +218,11 @@ def _induce_page_codec(context: Any, arguments: dict[str, object]) -> dict[str, 
                 raise RuntimeError("successful induction did not produce codec_html")
             root_fd, relative, relative_text, overwrite = output
             _atomic_write_codec(root_fd, relative, codec_html, overwrite=overwrite)
+            _replace_codec_induction_evidence(
+                context,
+                relative_text,
+                (_induction_evidence_group(samples, structure_groups[0]),),
+            )
             result.pop("codec_html", None)
             result.update(
                 {
@@ -222,21 +294,53 @@ def _induction_output(
 
 
 def _atomic_write_codec(
-    root_fd: int, relative: Path, codec_html: str, *, overwrite: bool
+    root_fd: int,
+    relative: Path,
+    codec_html: str,
+    *,
+    overwrite: bool,
+    expected_sha256: str | None = None,
+    source_digests: tuple[tuple[Path, str], ...] = (),
 ) -> None:
     payload = codec_html.encode("utf-8")
+    if expected_sha256 is not None:
+        _validate_expected_codec_digest(expected_sha256)
+        if (expected_sha256 == ABSENT_SHA256) == overwrite:
+            raise ValueError("codec overwrite mode does not match expected_sha256")
     parent_fd = _open_output_parent(root_fd, relative)
     temporary = ""
     try:
-        _validate_output_target(
-            parent_fd, relative.name, relative.as_posix(), overwrite=overwrite
-        )
+        if expected_sha256 is None:
+            _validate_output_target(
+                parent_fd, relative.name, relative.as_posix(), overwrite=overwrite
+            )
+        else:
+            _check_expected_codec_digest(
+                parent_fd,
+                relative.name,
+                relative.as_posix(),
+                expected_sha256,
+            )
         fd, temporary = _create_codec_temp(parent_fd, relative.name)
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fchmod(handle.fileno(), 0o644)
             os.fsync(handle.fileno())
+        for source_path, source_digest in source_digests:
+            current = _read_draft_codec_bytes(root_fd, source_path)
+            if hashlib.sha256(current).hexdigest() != source_digest:
+                raise DraftFileConflictError(
+                    "draft codec changed; reread before merging: "
+                    f"{source_path.as_posix()}"
+                )
+        if expected_sha256 is not None:
+            _check_expected_codec_digest(
+                parent_fd,
+                relative.name,
+                relative.as_posix(),
+                expected_sha256,
+            )
         if overwrite:
             os.replace(
                 temporary,
@@ -254,6 +358,11 @@ def _atomic_write_codec(
                     follow_symlinks=False,
                 )
             except FileExistsError as exc:
+                if expected_sha256 is not None:
+                    raise DraftFileConflictError(
+                        "draft codec changed; reread before writing: "
+                        f"{relative.as_posix()}"
+                    ) from exc
                 raise FileExistsError(
                     f"refusing to overwrite existing codec: {relative.as_posix()}"
                 ) from exc
@@ -267,6 +376,40 @@ def _atomic_write_codec(
             except FileNotFoundError:
                 pass
         os.close(parent_fd)
+
+
+def _validate_expected_codec_digest(value: object) -> str:
+    if not isinstance(value, str) or not (
+        value == ABSENT_SHA256 or _LOWER_SHA256_RE.fullmatch(value)
+    ):
+        raise ValueError(
+            "expected_sha256 must be 'absent' or an exact lowercase SHA-256 digest"
+        )
+    return value
+
+
+def _check_expected_codec_digest(
+    parent_fd: int,
+    name: str,
+    relative: str,
+    expected_sha256: str,
+) -> None:
+    try:
+        payload = _read_codec_leaf_bytes(parent_fd, name, relative)
+    except FileNotFoundError:
+        if expected_sha256 == ABSENT_SHA256:
+            return
+        raise DraftFileConflictError(
+            f"draft codec changed; reread before writing: {relative}"
+        ) from None
+    if expected_sha256 == ABSENT_SHA256:
+        raise DraftFileConflictError(
+            f"draft codec already exists; reread before writing: {relative}"
+        )
+    if hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise DraftFileConflictError(
+            f"draft codec changed; reread before writing: {relative}"
+        )
 
 
 def _open_output_parent(root_fd: int, relative: Path) -> int:
@@ -309,6 +452,65 @@ def _open_output_parent(root_fd: int, relative: Path) -> int:
     except Exception:
         os.close(current_fd)
         raise
+
+
+def _read_draft_codec_bytes(root_fd: int, relative: Path) -> bytes:
+    parent_fd = _open_output_parent(root_fd, relative)
+    try:
+        return _read_codec_leaf_bytes(
+            parent_fd,
+            relative.name,
+            relative.as_posix(),
+        )
+    finally:
+        os.close(parent_fd)
+
+
+def _read_codec_leaf_bytes(parent_fd: int, name: str, relative: str) -> bytes:
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=parent_fd,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PathSafetyError(
+                f"draft codec must not be a symlink: {relative}"
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise FileNotFoundError(
+                f"draft codec does not exist: {relative}"
+            ) from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise PathSafetyError(
+                f"draft codec must be a regular file: {relative}"
+            )
+        if info.st_size > DRAFT_FILE_MAX_BYTES:
+            raise ValueError(
+                f"draft codec exceeds the {DRAFT_FILE_MAX_BYTES}-byte limit: "
+                f"{relative}"
+            )
+        chunks: list[bytes] = []
+        remaining = DRAFT_FILE_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        payload = b"".join(chunks)
+        if len(payload) > DRAFT_FILE_MAX_BYTES:
+            raise ValueError(
+                f"draft codec exceeds the {DRAFT_FILE_MAX_BYTES}-byte limit: "
+                f"{relative}"
+            )
+        return payload
+    finally:
+        os.close(fd)
 
 
 def _validate_output_target(
@@ -389,6 +591,11 @@ def _canonicalize_codec(
             os.close(parent_fd)
         before = before_bytes.decode("utf-8")
         after = to_codec_html(from_codec_html(before))
+        fixed_point = to_codec_html(from_codec_html(after)) == after
+        if not fixed_point:
+            raise ValueError(
+                "canonicalize_codec result is not a codec fixed point"
+            )
         changed = after != before
         if changed:
             _atomic_write_codec(root_fd, relative, after, overwrite=True)
@@ -400,7 +607,7 @@ def _canonicalize_codec(
             "after_sha256": hashlib.sha256(after.encode("utf-8")).hexdigest(),
             "before_chars": len(before),
             "after_chars": len(after),
-            "text_fixed_point": to_codec_html(from_codec_html(after)) == after,
+            "text_fixed_point": fixed_point,
             "next_tool": "validate_codec",
         }
     finally:
@@ -417,14 +624,37 @@ def _edit_codec_contract(
     hand-editing the large serialized HTML/JSON artifact.
     """
 
+    unknown_arguments = sorted(set(arguments) - _EDIT_CODEC_ARGUMENT_KEYS)
+    if unknown_arguments:
+        raise ValueError(
+            f"edit_codec_contract contains unsupported arguments: {unknown_arguments}"
+        )
+
     raw_path = _required_text(arguments.get("codec_path"), "codec_path")
+    actions = arguments.get("field_actions", [])
+    if not isinstance(actions, list):
+        raise ValueError("field_actions must be a list")
+    raw_relations = arguments.get("equal_relations", [])
+    if not isinstance(raw_relations, list):
+        raise ValueError("equal_relations must be a list")
+    contract_patch = arguments.get("contract")
+    if contract_patch is not None and not isinstance(contract_patch, dict):
+        raise ValueError("contract must be an object")
+    explicit_edit = (
+        "page_type" in arguments
+        or "url_patterns" in arguments
+        or bool(actions)
+        or bool(raw_relations)
+        or bool(contract_patch)
+    )
+    if not explicit_edit:
+        raise ValueError(
+            "edit_codec_contract requires at least one explicit contract, field, page_type, or url_patterns edit"
+        )
     if not raw_path.endswith(".codec.html"):
         raise ValueError("codec_path must name a .codec.html file")
     codec_html, reference = _codec_source(context, {"codec_path": raw_path})
     template = from_codec_html(codec_html)
-    actions = arguments.get("field_actions", [])
-    if not isinstance(actions, list):
-        raise ValueError("field_actions must be a list")
     if len(actions) > _EDIT_CODEC_ACTION_LIMIT:
         raise ValueError(
             f"field_actions exceeds the {_EDIT_CODEC_ACTION_LIMIT}-action limit; group only verified edits"
@@ -443,15 +673,37 @@ def _edit_codec_contract(
             "volatile",
             "derive_identity",
             "assert_scope",
+            "project_embedded",
         }:
             raise ValueError(
                 "field action must be one of rename, opaque, unopaque, noextract, "
-                "volatile, derive_identity, assert_scope"
+                "volatile, derive_identity, assert_scope, project_embedded"
+            )
+        action_extras = {
+            "rename": {"new_field"},
+            "derive_identity": {"source_field"},
+            "assert_scope": {"assert_depth"},
+            "project_embedded": {"mode", "path_prefixes"},
+        }.get(action, set())
+        unknown_action_keys = sorted(
+            set(raw_action) - {"action", "field", *action_extras}
+        )
+        if unknown_action_keys:
+            raise ValueError(
+                f"{action} contains unsupported properties: {unknown_action_keys}"
             )
         requested = _required_text(raw_action.get("field"), "field_actions.field")
         paths = _codec_hole_paths(template)
         path, hole = _resolve_codec_hole(paths, requested)
         old_field = hole.field
+        if action == "rename" and hole.kind == "scope":
+            raise ValueError(
+                "rename cannot target a scope because codec scope fields are not encoded"
+            )
+        if action in {"opaque", "unopaque", "volatile"} and hole.kind != "var":
+            raise ValueError(
+                f"{action} requires an encodable leaf hole; use assert_scope/noextract for scopes"
+            )
         if action == "rename":
             new_field = _required_text(
                 raw_action.get("new_field"), "field_actions.new_field"
@@ -460,13 +712,49 @@ def _edit_codec_contract(
                 raise ValueError("new_field must be a marker-safe [A-Za-z0-9_.-] token")
             if new_field == old_field:
                 raise ValueError("new_field must differ from the existing field")
-            if sum(candidate.field == old_field for candidate in template.walk_holes()) != 1:
+            if any(
+                candidate is not hole and candidate.field == new_field
+                for candidate in template.walk_holes()
+            ):
                 raise ValueError(
-                    f"rename requires a unique codec field; {old_field!r} appears more than once"
+                    f"new_field {new_field!r} already names another codec hole"
                 )
-            _replace_codec_field_references(template, old_field, new_field)
+            matching_holes = [
+                candidate
+                for candidate in template.walk_holes()
+                if candidate.field == old_field
+            ]
+            if len(matching_holes) == 1:
+                _replace_codec_field_references(template, old_field, new_field)
+            else:
+                # An exact path deliberately selects one occurrence of a
+                # repeated nested field.  Global metadata references cannot
+                # distinguish those occurrences, so leave them on the still-
+                # existing old field and rename only the selected hole.
+                hole.field = new_field
             applied.append({"action": action, "path": path, "old_field": old_field, "new_field": new_field})
         elif action == "opaque":
+            scoped_dependents: list[tuple[str, Any]] = []
+            for dependent_path, dependent in _codec_hole_paths(template).items():
+                if (
+                    dependent is hole
+                    or not isinstance(dependent.derive, list)
+                    or len(dependent.derive) != 2
+                    or dependent.derive[0] != "identity"
+                    or not isinstance(dependent.derive[1], dict)
+                    or dependent.derive[1].get("field") != old_field
+                ):
+                    continue
+                try:
+                    resolve_identity_relation_scope(
+                        template,
+                        hole,
+                        dependent,
+                        target_must_be_stored=False,
+                    )
+                except ValueError:
+                    continue
+                scoped_dependents.append((dependent_path, dependent))
             hole.opaque = True
             hole.default = False
             hole.volatile = False
@@ -475,27 +763,19 @@ def _edit_codec_contract(
             # An identity-derived copy carries the same value as its source:
             # confirmed-boilerplate source means the copy is boilerplate too.
             # Cascade so opaque never strands a dangling derive reference.
-            for dependent_path, dependent in _codec_hole_paths(template).items():
-                if (
-                    dependent is not hole
-                    and isinstance(dependent.derive, list)
-                    and len(dependent.derive) == 2
-                    and dependent.derive[0] == "identity"
-                    and isinstance(dependent.derive[1], dict)
-                    and dependent.derive[1].get("field") == old_field
-                ):
-                    dependent.opaque = True
-                    dependent.default = False
-                    dependent.volatile = False
-                    dependent.derive = None
-                    applied.append(
-                        {
-                            "action": "opaque",
-                            "path": dependent_path,
-                            "field": dependent.field,
-                            "cascaded_from": old_field,
-                        }
-                    )
+            for dependent_path, dependent in scoped_dependents:
+                dependent.opaque = True
+                dependent.default = False
+                dependent.volatile = False
+                dependent.derive = None
+                applied.append(
+                    {
+                        "action": "opaque",
+                        "path": dependent_path,
+                        "field": dependent.field,
+                        "cascaded_from": old_field,
+                    }
+                )
         elif action == "unopaque":
             # Anti-overmask remedy: restore assertion/extraction on a hole
             # previously hidden behind opaque so validation sees real data.
@@ -509,7 +789,7 @@ def _edit_codec_contract(
                 )
             if hole.kind != "scope":
                 raise ValueError(
-                    f"field {requested!r} is not a scope; assert_scope requires a scope node"
+                    f"field {requested!r} is not a scope (kind={hole.kind!r}); assert_scope requires a path from edit_target_summary.scope_paths"
                 )
             old_depth = hole.assert_depth
             hole.assert_depth = depth
@@ -527,7 +807,7 @@ def _edit_codec_contract(
         elif action == "noextract":
             if hole.kind != "scope":
                 raise ValueError(
-                    f"field {requested!r} is not a scope; noextract requires a bounded scope node"
+                    f"field {requested!r} is not a scope (kind={hole.kind!r}); noextract requires a bounded path from edit_target_summary.scope_paths"
                 )
             hole.extract = False
             applied.append({"action": action, "path": path, "field": old_field})
@@ -537,7 +817,32 @@ def _edit_codec_contract(
             hole.opaque = False
             hole.derive = None
             applied.append({"action": action, "path": path, "field": old_field})
-        else:
+        elif action == "project_embedded":
+            if any(
+                candidate is not hole
+                and candidate.embedded_align is hole.embedded_align
+                and hole.embedded_align is not None
+                for candidate in template.walk_holes()
+            ):
+                raise ValueError(
+                    "project_embedded requires a unique encodable carrier path; "
+                    "rename a repeated exact-path carrier first"
+                )
+            projection = _edit_embedded_projection(
+                template,
+                hole,
+                mode=raw_action.get("mode"),
+                raw_prefixes=raw_action.get("path_prefixes"),
+            )
+            applied.append(
+                {
+                    "action": action,
+                    "path": path,
+                    "field": old_field,
+                    **projection,
+                }
+            )
+        else:  # derive_identity
             source = _required_text(
                 raw_action.get("source_field"),
                 "field_actions.source_field",
@@ -546,6 +851,7 @@ def _edit_codec_contract(
             source_field = source_hole.field
             if source_field == old_field:
                 raise ValueError("derive_identity source_field must differ from field")
+            resolve_identity_relation_scope(template, source_hole, hole)
             hole.derive = ["identity", {"field": source_field}]
             hole.opaque = False
             hole.default = False
@@ -559,15 +865,14 @@ def _edit_codec_contract(
                 }
             )
 
-    raw_relations = arguments.get("equal_relations", [])
     if raw_relations not in (None, []):
-        if not isinstance(raw_relations, list):
-            raise ValueError("equal_relations must be a list")
         if len(raw_relations) > _EDIT_CODEC_ACTION_LIMIT:
             raise ValueError(
                 f"equal_relations exceeds the {_EDIT_CODEC_ACTION_LIMIT}-relation limit"
             )
         capture_ids = _capture_ids(arguments.get("capture_ids"), minimum=2)
+        if capture_ids is None:
+            raise ValueError("equal_relations requires capture_ids")
         samples = _selected_html_samples(
             context,
             len(capture_ids),
@@ -575,11 +880,15 @@ def _edit_codec_contract(
         )
         if len(samples) != len(capture_ids):
             raise ValueError("equal_relations requires every requested capture_id")
+        sample_html = [str(sample.get("html") or "") for sample in samples]
         plan = compile_codec_html(to_codec_html(template), cache=False)
-        extracted_rows = [
-            assert_extract(plan, str(sample.get("html") or "")).extracted
-            for sample in samples
-        ]
+        extraction_results = [assert_extract(plan, html) for html in sample_html]
+        for capture_id, result in zip(capture_ids, extraction_results):
+            if result.status != "ok":
+                raise ValueError(
+                    f"equal_relations requires a clean extraction for capture {capture_id}"
+                )
+        extracted_rows = [result.extracted for result in extraction_results]
         for raw_relation in raw_relations:
             if not isinstance(raw_relation, dict):
                 raise ValueError("each equal_relations item must be an object")
@@ -592,16 +901,16 @@ def _edit_codec_contract(
             target_field = target_hole.field
             if source_field == target_field:
                 raise ValueError("equal relation fields must differ")
-            values = [_codec_value(row, source_field) for row in extracted_rows]
-            target_values = [_codec_value(row, target_field) for row in extracted_rows]
-            if any(value is None for value in (*values, *target_values)):
-                raise ValueError(
-                    f"equal relation {source_field!r} -> {target_field!r} is absent from at least one capture"
-                )
-            if not all(value == target_value for value, target_value in zip(values, target_values)):
-                raise ValueError(
-                    f"equal relation {source_field!r} -> {target_field!r} is not exact on every capture"
-                )
+            relation = resolve_identity_relation_scope(
+                template,
+                source_hole,
+                target_hole,
+            )
+            verify_exact_identity_relation(
+                relation,
+                extracted_rows,
+                capture_ids,
+            )
             target_hole.derive = ["identity", {"field": source_field}]
             target_hole.opaque = False
             target_hole.default = False
@@ -615,6 +924,13 @@ def _edit_codec_contract(
                     "verified_capture_ids": list(capture_ids),
                 }
             )
+        verified_plan = compile_codec_html(to_codec_html(template), cache=False)
+        for capture_id, html in zip(capture_ids, sample_html):
+            if assert_extract(verified_plan, html).status != "ok":
+                raise ValueError(
+                    "equal_relations produced a codec that does not cleanly "
+                    f"extract capture {capture_id}"
+                )
 
     if "page_type" in arguments:
         page_type = _required_text(arguments.get("page_type"), "page_type")
@@ -627,10 +943,7 @@ def _edit_codec_contract(
             raise ValueError("url_patterns must be a list of non-empty strings")
         template.url_patterns = tuple(str(item) for item in raw_patterns)
 
-    contract_patch = arguments.get("contract")
     if contract_patch is not None:
-        if not isinstance(contract_patch, dict):
-            raise ValueError("contract must be an object")
         unknown = sorted(set(contract_patch) - _EDIT_CODEC_CONTRACT_KEYS)
         if unknown:
             raise ValueError(f"contract contains unsupported keys: {unknown}")
@@ -640,11 +953,19 @@ def _edit_codec_contract(
             template.meta[key] = value
 
     _prune_dangling_derive_rules(template)
+    after = to_codec_html(template)
+    reparsed = from_codec_html(after)
+    if to_codec_html(reparsed) != after:
+        raise ValueError("edit_codec_contract result is not a codec fixed point")
+    # Governance completion is a validation view, not authored codec state.
+    # In particular, embedded JSON carriers can project thousands of fields;
+    # materializing the derived record schema and semantic policy on every
+    # small edit duplicates those paths in the draft.  Validate a detached
+    # completed view while persisting only the explicit contract/hole edits.
     prepared = prepare_codec_template(
-        template,
+        copy.deepcopy(reparsed),
         apex_hostname=str(getattr(context, "apex_hostname", "") or "") or None,
     )
-    after = to_codec_html(prepared)
     output = _induction_output(
         context,
         {"output_path": raw_path, "overwrite": True},
@@ -691,22 +1012,387 @@ def _prune_dangling_derive_rules(template: Any) -> None:
         meta.pop("derives", None)
 
 
+def _edit_embedded_projection(
+    template: Any,
+    hole: Any,
+    *,
+    mode: object,
+    raw_prefixes: object,
+) -> dict[str, object]:
+    """Keep or ignore selected embedded-JSON branches as one atomic edit."""
+
+    projection_mode = str(mode or "").strip().lower()
+    if projection_mode not in {"retain", "ignore"}:
+        raise ValueError(
+            "project_embedded mode must be one of retain, ignore"
+        )
+    if not isinstance(raw_prefixes, list) or not raw_prefixes:
+        raise ValueError(
+            "project_embedded path_prefixes must be a non-empty list"
+        )
+    if len(raw_prefixes) > _EDIT_EMBEDDED_PREFIX_LIMIT:
+        raise ValueError(
+            "project_embedded path_prefixes exceeds the "
+            f"{_EDIT_EMBEDDED_PREFIX_LIMIT}-prefix limit"
+        )
+    prefixes: list[str] = []
+    for raw_prefix in raw_prefixes:
+        if not isinstance(raw_prefix, str):
+            raise ValueError(
+                "project_embedded path_prefixes must contain strings"
+            )
+        prefix = raw_prefix.strip()
+        if prefix.startswith("$."):
+            prefix = prefix[2:]
+        elif prefix.startswith("$"):
+            prefix = prefix[1:].lstrip(".")
+        if (
+            not prefix
+            or len(prefix) > _EDIT_EMBEDDED_PREFIX_CHARS
+            or "\x00" in prefix
+            or prefix.endswith((".", "[", "~"))
+        ):
+            raise ValueError(
+                "project_embedded path_prefixes must contain bounded JSON path prefixes"
+            )
+        if prefix not in prefixes:
+            prefixes.append(prefix)
+
+    align = hole.embedded_align
+    if (
+        hole.kind != "var"
+        or hole.content_kind != "rich_html"
+        or not hole.embedded
+        or not isinstance(align, dict)
+    ):
+        raise ValueError(
+            "project_embedded requires a rich-html var embedded JSON carrier with an alignment plan"
+        )
+    data_paths = [str(path) for path in align.get("data_paths", ()) or ()]
+    constants = (
+        dict(align.get("constant"))
+        if isinstance(align.get("constant"), dict)
+        else {}
+    )
+    decode_paths = [str(path) for path in align.get("decode", ()) or ()]
+    path_fields = (
+        dict(align.get("path_fields"))
+        if isinstance(align.get("path_fields"), dict)
+        else {}
+    )
+    string_parts = (
+        dict(align.get("string_parts"))
+        if isinstance(align.get("string_parts"), dict)
+        else {}
+    )
+    volatile_paths = (
+        dict(align.get("volatile_paths"))
+        if isinstance(align.get("volatile_paths"), dict)
+        else {}
+    )
+    aligned_paths = {
+        *data_paths,
+        *constants,
+        *decode_paths,
+        *(str(path) for path in path_fields),
+        *(str(path) for path in string_parts),
+        *(str(path) for path in volatile_paths),
+    }
+    matched_paths = {
+        path
+        for path in aligned_paths
+        if any(_embedded_path_has_prefix(path, prefix) for prefix in prefixes)
+    }
+    if not matched_paths:
+        raise ValueError(
+            "project_embedded path_prefixes did not match any aligned JSON path"
+        )
+
+    before_fields = _embedded_projection_record_fields(hole)
+    before_volatile_fields = {
+        str(field) for field in volatile_paths.values() if str(field).strip()
+    }
+
+    def keep(path: str) -> bool:
+        matched = any(
+            _embedded_path_has_prefix(path, prefix) for prefix in prefixes
+        )
+        return matched if projection_mode == "retain" else not matched
+
+    kept_data_paths = [path for path in data_paths if keep(path)]
+    kept_constants = {
+        path: value for path, value in constants.items() if keep(str(path))
+    }
+    kept_volatile_paths = {
+        path: field
+        for path, field in volatile_paths.items()
+        if keep(str(path))
+    }
+    kept_leaf_paths = {
+        *kept_data_paths,
+        *(str(path) for path in kept_constants),
+        *(str(path) for path in kept_volatile_paths),
+    }
+    if not kept_leaf_paths:
+        raise ValueError(
+            "project_embedded would remove every aligned JSON leaf; use opaque "
+            "for an intentionally ignored whole carrier"
+        )
+    kept_decode_paths = [
+        path
+        for path in decode_paths
+        if any(
+            leaf == path or leaf.startswith(path + "~")
+            for leaf in kept_leaf_paths
+        )
+    ]
+    kept_data_set = set(kept_data_paths)
+    kept_path_fields = {
+        path: field
+        for path, field in path_fields.items()
+        if str(path) in kept_data_set
+    }
+    kept_string_parts = {
+        path: spec
+        for path, spec in string_parts.items()
+        if str(path) in kept_data_set
+    }
+
+    align["data_paths"] = kept_data_paths
+    align["constant"] = kept_constants
+    align["decode"] = kept_decode_paths
+    if path_fields or "path_fields" in align:
+        align["path_fields"] = kept_path_fields
+    if string_parts or "string_parts" in align:
+        align["string_parts"] = kept_string_parts
+    if volatile_paths or "volatile_paths" in align:
+        align["volatile_paths"] = kept_volatile_paths
+    after_fields = _embedded_projection_record_fields(hole)
+    removed_fields = before_fields - after_fields
+    removed_volatile_fields = before_volatile_fields - {
+        str(field)
+        for field in kept_volatile_paths.values()
+        if str(field).strip()
+    }
+    _prune_removed_projection_contract_fields(
+        template,
+        target_hole=hole,
+        removed_fields=removed_fields,
+        removed_volatile_fields=removed_volatile_fields,
+    )
+    return {
+        "mode": projection_mode,
+        "path_prefixes": prefixes,
+        "before": {
+            "data_paths": len(data_paths),
+            "constant_paths": len(constants),
+            "decode_paths": len(decode_paths),
+            "volatile_paths": len(volatile_paths),
+        },
+        "after": {
+            "data_paths": len(kept_data_paths),
+            "constant_paths": len(kept_constants),
+            "decode_paths": len(kept_decode_paths),
+            "volatile_paths": len(kept_volatile_paths),
+        },
+        "removed_record_field_count": len(removed_fields),
+    }
+
+
+def _embedded_path_has_prefix(path: str, prefix: str) -> bool:
+    if path == prefix:
+        return True
+    if not path.startswith(prefix):
+        return False
+    suffix = path[len(prefix) : len(prefix) + 1]
+    return suffix in {".", "[", "~"}
+
+
+def _embedded_projection_record_fields(hole: Any) -> set[str]:
+    align = hole.embedded_align if isinstance(hole.embedded_align, dict) else {}
+    path_fields = (
+        align.get("path_fields")
+        if isinstance(align.get("path_fields"), dict)
+        else {}
+    )
+    string_parts = (
+        align.get("string_parts")
+        if isinstance(align.get("string_parts"), dict)
+        else {}
+    )
+    fields: set[str] = set()
+    for raw_path in align.get("data_paths", ()) or ():
+        path = str(raw_path)
+        spec = string_parts.get(path)
+        if isinstance(spec, dict):
+            for chunk in spec.get("chunks", ()) or ():
+                if isinstance(chunk, dict) and chunk.get("field"):
+                    fields.add(str(chunk["field"]))
+        else:
+            fields.add(str(path_fields.get(path) or f"{hole.field}.{path}"))
+    return fields
+
+
+def _prune_removed_projection_contract_fields(
+    template: Any,
+    *,
+    target_hole: Any,
+    removed_fields: set[str],
+    removed_volatile_fields: set[str],
+) -> None:
+    meta = template.meta if isinstance(template.meta, dict) else {}
+    schema = meta.get("record_schema")
+    schema_scope = _projection_contract_scope(template, target_hole)
+
+    def prune_schema(value: object, still_available: set[str]) -> None:
+        if not isinstance(value, dict):
+            return
+        optional = value.get("optional_fields")
+        if isinstance(optional, list):
+            value["optional_fields"] = [
+                field
+                for field in optional
+                if str(field) not in removed_fields
+                or str(field) in still_available
+            ]
+
+    leading_oneof = _leading_oneof(template)
+    forms = schema.get("oneof_forms") if isinstance(schema, dict) else None
+    if schema_scope == ("root", None):
+        if leading_oneof is not None and isinstance(forms, dict):
+            arms = dict(leading_oneof.arms or ())
+            for name, form_schema in forms.items():
+                arm = arms.get(name)
+                if arm is not None:
+                    prune_schema(
+                        form_schema,
+                        _form_record_fields(template, leading_oneof, arm),
+                    )
+        else:
+            prune_schema(schema, _codec_record_fields(template))
+    elif (
+        schema_scope is not None
+        and schema_scope[0] == "form"
+        and leading_oneof is not None
+        and isinstance(forms, dict)
+    ):
+        form_name = schema_scope[1]
+        arm = dict(leading_oneof.arms or ()).get(form_name)
+        if arm is not None:
+            prune_schema(
+                forms.get(form_name),
+                _form_record_fields(template, leading_oneof, arm),
+            )
+
+    remaining_contract_fields = _contract_record_fields(template)
+    globally_removed_fields = removed_fields - remaining_contract_fields
+    semantic_policy = meta.get("semantic_policy")
+    if isinstance(semantic_policy, dict):
+        useful_data = semantic_policy.get("useful_data")
+        if isinstance(useful_data, list):
+            remaining_useful = [
+                item
+                for item in useful_data
+                if str(item) not in globally_removed_fields
+            ]
+            if remaining_useful:
+                semantic_policy["useful_data"] = remaining_useful
+            else:
+                # Let governance derive the minimal valid policy instead of
+                # persisting an authored declaration with no useful fields.
+                meta.pop("semantic_policy", None)
+        noise = semantic_policy.get("noise_even_if_variable")
+        if isinstance(noise, list):
+            semantic_policy["noise_even_if_variable"] = [
+                item
+                for item in noise
+                if str(item) not in globally_removed_fields
+            ]
+    volatiles = meta.get("volatiles")
+    if isinstance(volatiles, dict):
+        remaining_volatile_fields = {
+            hole.field for hole in template.walk_holes() if hole.volatile
+        }
+        remaining_volatile_fields.update(_json_volatile_fields(template))
+        for field in removed_volatile_fields - remaining_volatile_fields:
+            volatiles.pop(field, None)
+        if not volatiles:
+            meta.pop("volatiles", None)
+
+
+def _projection_contract_scope(
+    template: Any,
+    target_hole: Any,
+) -> tuple[str, str | None] | None:
+    """Return the flat contract schema scope that directly owns a carrier.
+
+    Root fields are declared by the root schema (or every root-oneof form),
+    while direct fields in a leading record oneof belong to just that form.
+    Values nested under iter/opt/regional-oneof containers belong to child
+    records and must never prune a flat parent schema by bare field name.
+    """
+
+    leading_oneof = _leading_oneof(template)
+    matches: list[tuple[str, str | None] | None] = []
+
+    def visit(
+        current: Any,
+        scope: tuple[str, str | None] | None,
+    ) -> None:
+        for hole in current.holes():
+            if hole is target_hole:
+                matches.append(scope)
+            if (
+                hole.kind == "scope"
+                and not hole.opaque
+                and hole.body is not None
+                and hole.extract
+                and hole.assert_depth == "deep"
+            ):
+                visit(hole.body, scope)
+            elif hole is leading_oneof:
+                for form_name, arm in hole.arms or ():
+                    visit(arm, ("form", str(form_name)))
+            else:
+                for child in (hole.item, hole.body):
+                    if child is not None:
+                        visit(child, None)
+                for _form_name, arm in hole.arms or ():
+                    visit(arm, None)
+
+    visit(template, ("root", None))
+    return matches[0] if len(matches) == 1 else None
+
+
 def _codec_hole_paths(template: Any) -> dict[str, Any]:
-    paths: dict[str, Any] = {}
+    entries: list[tuple[str, Any]] = []
 
     def visit(current: Any, prefix: str) -> None:
         for hole in current.parts:
             if isinstance(hole, str):
                 continue
             path = f"{prefix}/{hole.field}" if prefix else hole.field
-            paths[path] = hole
-            for child in (hole.item, hole.separator, hole.body):
-                if child is not None:
-                    visit(child, path)
+            entries.append((path, hole))
+            if hole.item is not None:
+                visit(hole.item, path)
+            if hole.separator is not None:
+                visit(hole.separator, f"{path}/@separator")
+            if hole.body is not None:
+                visit(hole.body, path)
             for name, arm in hole.arms or ():
                 visit(arm, f"{path}/{name}")
 
     visit(template, "")
+    grouped: dict[str, list[Any]] = {}
+    for path, hole in entries:
+        grouped.setdefault(path, []).append(hole)
+    paths: dict[str, Any] = {}
+    for path, holes in grouped.items():
+        if len(holes) == 1:
+            paths[path] = holes[0]
+            continue
+        for index, hole in enumerate(holes, 1):
+            paths[f"{path}#{index}"] = hole
     return paths
 
 
@@ -717,7 +1403,9 @@ def _resolve_codec_hole(paths: dict[str, Any], requested: str) -> tuple[str, Any
     if len(matches) == 1:
         return matches[0]
     if not matches:
-        raise ValueError(f"codec hole not found: {requested}")
+        raise ValueError(
+            f"codec hole not found: {requested}; profile missing_fields are record paths, not action targets; use edit_target_summary.exact_paths"
+        )
     raise ValueError(
         f"codec hole {requested!r} is ambiguous; use one exact path: "
         + ", ".join(path for path, _hole in matches[:8])
@@ -725,48 +1413,165 @@ def _resolve_codec_hole(paths: dict[str, Any], requested: str) -> tuple[str, Any
 
 
 def _replace_codec_field_references(template: Any, old: str, new: str) -> None:
-    template.meta = _replace_codec_field_value(template.meta, old, new)
+    _rewrite_codec_meta_field_references(template.meta, old, new)
     for hole in template.walk_holes():
         if hole.field == old:
             hole.field = new
         if hole.derive is not None:
-            hole.derive = _replace_codec_field_value(hole.derive, old, new)
-        if hole.embedded_align is not None:
-            hole.embedded_align = _replace_codec_field_value(
-                hole.embedded_align,
+            _rewrite_derive_field_references(hole.derive, old, new)
+        if isinstance(hole.embedded_align, dict):
+            _rewrite_embedded_field_references(hole.embedded_align, old, new)
+
+
+def _rewrite_codec_meta_field_references(meta: Any, old: str, new: str) -> None:
+    if not isinstance(meta, dict):
+        return
+    _rewrite_record_schema_field_references(meta.get("record_schema"), old, new)
+
+    identity = meta.get("record_identity")
+    if isinstance(identity, dict):
+        for key in ("source_url_field", "render_key"):
+            if identity.get(key) == old:
+                identity[key] = new
+
+    semantic_policy = meta.get("semantic_policy")
+    if isinstance(semantic_policy, dict):
+        for key in ("useful_data", "noise_even_if_variable"):
+            _rewrite_field_list(semantic_policy, key, old, new)
+
+    assertions = meta.get("record_asserts")
+    if isinstance(assertions, list):
+        for assertion in assertions:
+            if isinstance(assertion, dict):
+                _rewrite_field_list(assertion, "fields", old, new)
+
+    runtime_enrichment = meta.get("runtime_enrichment")
+    if isinstance(runtime_enrichment, dict):
+        _rewrite_field_list(runtime_enrichment, "fields", old, new)
+
+    runtime_asserts = meta.get("runtime_asserts")
+    if isinstance(runtime_asserts, dict):
+        _rewrite_field_list(runtime_asserts, "render_must_include", old, new)
+
+    derives = meta.get("derives")
+    if isinstance(derives, dict):
+        _rewrite_mapping_key(derives, old, new, label="meta.derives")
+        for rule in derives.values():
+            if isinstance(rule, dict):
+                _rewrite_derive_field_references(rule.get("fn"), old, new)
+
+    for key in ("defaults", "volatiles"):
+        mapping = meta.get(key)
+        if isinstance(mapping, dict):
+            _rewrite_mapping_key(mapping, old, new, label=f"meta.{key}")
+
+    migration = meta.get("schema_migration")
+    if isinstance(migration, dict):
+        renamed = migration.get("renamed")
+        if isinstance(renamed, dict):
+            for source, target in list(renamed.items()):
+                if target == old:
+                    renamed[source] = new
+        _rewrite_field_list(migration, "added", old, new)
+        key_migration = migration.get("key_migration")
+        if isinstance(key_migration, dict):
+            _rewrite_mapping_key(
+                key_migration,
                 old,
                 new,
+                label="meta.schema_migration.key_migration",
             )
 
-
-def _replace_codec_field_value(value: Any, old: str, new: str) -> Any:
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            value[index] = _replace_codec_field_value(item, old, new)
-        return value
-    if isinstance(value, dict):
-        for key in list(value):
-            replacement = new if key == old else key
-            item = value.pop(key)
-            value[replacement] = _replace_codec_field_value(item, old, new)
-        return value
-    return new if value == old else value
+    decisions = meta.get("structural_decisions")
+    if isinstance(decisions, list):
+        for decision in decisions:
+            if isinstance(decision, dict) and decision.get("field") == old:
+                decision["field"] = new
 
 
-def _codec_value(record: object, field: str) -> object:
-    if isinstance(record, dict):
-        if field in record:
-            return record[field]
-        for value in record.values():
-            found = _codec_value(value, field)
-            if found is not None:
-                return found
-    elif isinstance(record, list):
-        for value in record:
-            found = _codec_value(value, field)
-            if found is not None:
-                return found
-    return None
+def _rewrite_record_schema_field_references(
+    schema: Any,
+    old: str,
+    new: str,
+) -> None:
+    if not isinstance(schema, dict):
+        return
+    forms = schema.get("oneof_forms")
+    if isinstance(forms, dict):
+        for form in forms.values():
+            _rewrite_record_schema_field_references(form, old, new)
+        return
+    for key in ("required_fields", "optional_fields", "key_fields"):
+        _rewrite_field_list(schema, key, old, new)
+
+
+def _rewrite_derive_field_references(spec: Any, old: str, new: str) -> None:
+    if isinstance(spec, list):
+        for item in spec[1:]:
+            _rewrite_derive_field_references(item, old, new)
+    elif isinstance(spec, dict) and set(spec) == {"field"}:
+        if spec.get("field") == old:
+            spec["field"] = new
+
+
+def _rewrite_embedded_field_references(
+    align: dict[str, Any],
+    old: str,
+    new: str,
+) -> None:
+    for key in ("path_fields", "volatile_paths"):
+        mapping = align.get(key)
+        if isinstance(mapping, dict):
+            for path, field in list(mapping.items()):
+                if field == old:
+                    mapping[path] = new
+
+    string_parts = align.get("string_parts")
+    if not isinstance(string_parts, dict):
+        return
+    for spec in string_parts.values():
+        if not isinstance(spec, dict):
+            continue
+        chunks = spec.get("chunks")
+        if not isinstance(chunks, list):
+            continue
+        for chunk in chunks:
+            if (
+                isinstance(chunk, dict)
+                and set(chunk) == {"field"}
+                and chunk.get("field") == old
+            ):
+                chunk["field"] = new
+
+
+def _rewrite_field_list(
+    container: dict[str, Any],
+    key: str,
+    old: str,
+    new: str,
+) -> None:
+    values = container.get(key)
+    if isinstance(values, list):
+        container[key] = [new if value == old else value for value in values]
+
+
+def _rewrite_mapping_key(
+    mapping: dict[Any, Any],
+    old: str,
+    new: str,
+    *,
+    label: str,
+) -> None:
+    if old not in mapping:
+        return
+    if new in mapping:
+        raise ValueError(f"{label} already contains field {new!r}")
+    items = [
+        (new if key == old else key, value)
+        for key, value in mapping.items()
+    ]
+    mapping.clear()
+    mapping.update(items)
 
 
 def _validate_codec(context: Any, arguments: dict[str, object]) -> dict[str, object]:
@@ -791,6 +1596,7 @@ def _validate_codec(context: Any, arguments: dict[str, object]) -> dict[str, obj
         "governance": None,
         "compile": None,
         "shared_markup": None,
+        "semantic_fields": None,
     }
     response: dict[str, object] = {**reference, "detail": detail, "checks": checks}
 
@@ -846,6 +1652,29 @@ def _validate_codec(context: Any, arguments: dict[str, object]) -> dict[str, obj
     )
     requested = capture_ids[:limit] if capture_ids is not None else None
     samples = _selected_html_samples(context, limit, requested)
+    induction_holdout = _induction_holdout_summary(
+        context,
+        reference,
+        samples,
+    )
+    if induction_holdout is not None:
+        response["induction_holdout"] = induction_holdout
+        if induction_holdout["passed"] is not True:
+            response.update(
+                {
+                    "status": "validation_failed",
+                    "reason": "induction_holdout_required",
+                    "capture_ids_requested": requested or [],
+                    "capture_ids_used": _sample_capture_ids(samples),
+                    "pages": [],
+                    "next_action": (
+                        "rerun validate_codec with capture_ids including an eligible_holdout_capture_id "
+                        "for every missing group; each must be unused in induction, a different URL "
+                        "entity, and the same route/DOM structure"
+                    ),
+                }
+            )
+            return response
     by_capture = {
         int(sample["capture_id"]): sample
         for sample in samples
@@ -904,6 +1733,58 @@ def _validate_codec(context: Any, arguments: dict[str, object]) -> dict[str, obj
     except Exception as exc:
         checks["shared_markup"] = False
         return _invalid_codec_response(response, "shared_markup", exc)
+
+    if pages and all(page.get("passed") is True for page in pages):
+        try:
+            from webarchiver.site_ai.agent_draft_validation import (
+                generic_stored_field_repair_targets,
+                review_generic_stored_fields,
+            )
+
+            must_lift_fields = {
+                str(row.get("field") or "").rsplit(".", 1)[-1]
+                for row in shared_markup.get("must_lift_shared_markup", [])
+                if isinstance(row, dict)
+            }
+            codec_name = str(reference.get("codec_path") or "inline.codec.html")
+            semantic_review = review_generic_stored_fields(
+                codec_name,
+                prepared,
+                plan,
+                samples,
+                profile_rows=profile_rows,
+                excluded_fields=must_lift_fields,
+            )
+            semantic_fields = list(semantic_review["target_fields"])
+            checks["semantic_fields"] = not semantic_fields
+            if semantic_fields:
+                repair_targets = generic_stored_field_repair_targets(
+                    codec_name,
+                    semantic_fields,
+                    semantic_review["evidence"],
+                    codec_source=codec_html,
+                )
+                total_targets = len(repair_targets)
+                repair_targets = repair_targets[
+                    :_FOCUSED_SEMANTIC_REPAIR_TARGET_LIMIT
+                ]
+                response["semantic_review"] = {
+                    "issue": semantic_review["issue"],
+                    "target_fields": semantic_fields,
+                    "target_count": len(semantic_fields),
+                }
+                response["repair_targets"] = repair_targets
+                response["repair_target_page"] = {
+                    "limit": _FOCUSED_SEMANTIC_REPAIR_TARGET_LIMIT,
+                    "returned": len(repair_targets),
+                    "total": total_targets,
+                    "omitted": total_targets - len(repair_targets),
+                    "has_more": total_targets > len(repair_targets),
+                    "page_complete": True,
+                }
+        except Exception as exc:
+            checks["semantic_fields"] = False
+            return _invalid_codec_response(response, "semantic_fields", exc)
     checks_ok = all(value is True for value in checks.values())
     if not pages:
         response["status"] = "insufficient_samples"
@@ -916,13 +1797,351 @@ def _validate_codec(context: Any, arguments: dict[str, object]) -> dict[str, obj
             response["reason"] = "codec_text_fixed_point_failed"
         elif checks["shared_markup"] is False:
             response["reason"] = "shared_markup_must_be_lifted"
+        elif checks["semantic_fields"] is False:
+            response["reason"] = "generic_stored_fields_require_semantic_resolution"
         elif any(
             isinstance(page.get("quality"), dict)
             and bool(page["quality"].get("has_unexplained_residual"))
             for page in pages
         ):
             response["reason"] = "unexplained_residual_must_be_declared"
+    if response.get("status") == "ok" and induction_holdout is not None:
+        _record_codec_induction_certification(
+            context,
+            reference,
+        )
     return response if detail == "full" else _compact_validation_response(response)
+
+
+def _induction_evidence_group(
+    samples: list[dict[str, object]],
+    structure_group: dict[str, object],
+) -> dict[str, object]:
+    """Return bounded provenance for one successful induction write."""
+
+    return {
+        "structure_group_id": str(structure_group.get("group_id") or ""),
+        "capture_ids": tuple(_sample_capture_ids(samples)),
+        "instance_urls": tuple(
+            sorted(
+                {
+                    _holdout_entity_url(str(sample.get("url") or ""))
+                    for sample in samples
+                    if str(sample.get("url") or "").strip()
+                }
+            )
+        ),
+    }
+
+
+def _codec_induction_registry(
+    context: Any,
+) -> dict[str, tuple[dict[str, object], ...]] | None:
+    registry = getattr(context, "codec_induction_evidence", None)
+    return registry if isinstance(registry, dict) else None
+
+
+def _codec_induction_evidence(
+    context: Any,
+    codec_path: str,
+) -> tuple[dict[str, object], ...]:
+    registry = _codec_induction_registry(context)
+    if registry is None:
+        return ()
+    raw = registry.get(codec_path, ())
+    if not isinstance(raw, tuple):
+        return ()
+    return tuple(item for item in raw if isinstance(item, dict))
+
+
+def _replace_codec_induction_evidence(
+    context: Any,
+    codec_path: str,
+    groups: tuple[dict[str, object], ...],
+) -> None:
+    registry = _codec_induction_registry(context)
+    if registry is None:
+        registry = {}
+        try:
+            setattr(context, "codec_induction_evidence", registry)
+        except (AttributeError, TypeError):
+            return
+    deduplicated: list[dict[str, object]] = []
+    seen: set[tuple[object, ...]] = set()
+    for group in groups:
+        key = (
+            str(group.get("structure_group_id") or ""),
+            tuple(group.get("capture_ids") or ()),
+            tuple(group.get("instance_urls") or ()),
+        )
+        if not key[0] or key in seen:
+            continue
+        seen.add(key)
+        deduplicated.append(
+            {
+                "structure_group_id": key[0],
+                "capture_ids": key[1],
+                "instance_urls": key[2],
+            }
+        )
+    if deduplicated:
+        registry[codec_path] = tuple(deduplicated)
+    else:
+        registry.pop(codec_path, None)
+    certifications = _codec_induction_certification_registry(context)
+    if certifications is not None:
+        certifications.pop(codec_path, None)
+    _persist_codec_induction_state(context)
+
+
+def _codec_induction_certification_registry(
+    context: Any,
+) -> dict[str, dict[str, str]] | None:
+    registry = getattr(context, "codec_induction_certifications", None)
+    if isinstance(registry, dict):
+        return registry
+    try:
+        registry = {}
+        setattr(context, "codec_induction_certifications", registry)
+    except (AttributeError, TypeError):
+        return None
+    return registry
+
+
+def _record_codec_induction_certification(
+    context: Any,
+    reference: dict[str, object],
+) -> None:
+    codec_path = reference.get("codec_path")
+    codec_sha256 = reference.get("codec_sha256")
+    if not isinstance(codec_path, str) or not isinstance(codec_sha256, str):
+        return
+    evidence = _codec_induction_evidence(context, codec_path)
+    if not evidence:
+        return
+    certifications = _codec_induction_certification_registry(context)
+    if certifications is None:
+        return
+    certifications[codec_path] = {
+        "codec_sha256": codec_sha256,
+        "evidence_sha256": evidence_sha256(evidence),
+    }
+    _persist_codec_induction_state(context)
+
+
+def _persist_codec_induction_state(context: Any) -> None:
+    evidence = _codec_induction_registry(context)
+    certifications = _codec_induction_certification_registry(context)
+    if evidence is None or certifications is None:
+        return
+    write_induction_state(
+        getattr(context, "induction_state_path", None),
+        {
+            "profile": INDUCTION_STATE_PROFILE,
+            "evidence": evidence,
+            "certifications": certifications,
+        },
+    )
+
+
+def _induction_holdout_summary(
+    context: Any,
+    reference: dict[str, object],
+    samples: list[dict[str, object]],
+) -> dict[str, object] | None:
+    codec_path = reference.get("codec_path")
+    if not isinstance(codec_path, str):
+        return None
+    evidence = _codec_induction_evidence(context, codec_path)
+    if not evidence:
+        return None
+
+    selected_by_group = _holdout_candidates_by_group(samples, evidence)
+    missing_indexes = [
+        index for index in range(len(evidence)) if not selected_by_group[index]
+    ]
+    eligible_by_group: dict[int, list[int]] = {}
+    if missing_indexes:
+        available = _selected_html_samples(context, _MAX_CAPTURE_IDS, None)
+        eligible_by_group = _holdout_candidates_by_group(available, evidence)
+
+    groups: list[dict[str, object]] = []
+    for index, group in enumerate(evidence):
+        selected_ids = selected_by_group[index]
+        row: dict[str, object] = {
+            "structure_group_id": str(group.get("structure_group_id") or ""),
+            "induction_capture_ids": [
+                int(value) for value in group.get("capture_ids", ())
+            ],
+            "holdout_capture_ids": selected_ids,
+            "passed": bool(selected_ids),
+        }
+        if not selected_ids:
+            row["eligible_holdout_capture_ids"] = eligible_by_group.get(index, [])[:8]
+        groups.append(row)
+    return {
+        "required_group_count": len(evidence),
+        "passed_group_count": len(evidence) - len(missing_indexes),
+        "passed": not missing_indexes,
+        "groups": groups,
+    }
+
+
+def _holdout_candidates_by_group(
+    samples: list[dict[str, object]],
+    evidence: tuple[dict[str, object], ...],
+) -> dict[int, list[int]]:
+    sample_group_ids: dict[int, str] = {}
+    for group in induction_capture_groups(samples):
+        group_id = str(group.get("group_id") or "")
+        for capture_id in group.get("capture_ids", []):
+            if isinstance(capture_id, int) and not isinstance(capture_id, bool):
+                sample_group_ids[capture_id] = group_id
+
+    induction_capture_ids = {
+        int(value)
+        for group in evidence
+        for value in group.get("capture_ids", ())
+        if isinstance(value, int) and not isinstance(value, bool)
+    }
+    induction_instance_urls = {
+        str(value)
+        for group in evidence
+        for value in group.get("instance_urls", ())
+        if isinstance(value, str)
+    }
+    matches = {index: [] for index in range(len(evidence))}
+    for sample in samples:
+        capture_id = sample.get("capture_id")
+        if not isinstance(capture_id, int) or isinstance(capture_id, bool):
+            continue
+        instance_url = _holdout_entity_url(str(sample.get("url") or ""))
+        if (
+            capture_id in induction_capture_ids
+            or instance_url in induction_instance_urls
+        ):
+            continue
+        eligible_indexes = [
+            index
+            for index, group in enumerate(evidence)
+            if sample_group_ids.get(capture_id)
+            == str(group.get("structure_group_id") or "")
+            and _holdout_entity_is_distinct(
+                instance_url,
+                tuple(
+                    str(value)
+                    for value in group.get("instance_urls", ())
+                    if isinstance(value, str)
+                ),
+            )
+        ]
+        if eligible_indexes:
+            # One capture is one independent observation. In defensive duplicate-
+            # group state, distribute captures instead of satisfying every group
+            # with the same page.
+            selected_index = min(
+                eligible_indexes,
+                key=lambda index: (len(matches[index]), index),
+            )
+            matches[selected_index].append(capture_id)
+    return matches
+
+
+def _holdout_entity_url(url: str) -> str:
+    """Canonicalize representation-only URL differences for holdout identity."""
+
+    normalized = _capture_instance_url(url)
+    try:
+        parsed = urlsplit(normalized)
+        port = parsed.port
+    except ValueError:
+        return normalized
+    if not parsed.hostname:
+        return normalized
+    if (parsed.scheme == "http" and port == 80) or (
+        parsed.scheme == "https" and port == 443
+    ):
+        port = None
+    hostname = parsed.hostname.casefold()
+    authority = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None:
+        authority = f"{authority}:{port}"
+    query = urlencode(
+        sorted(parse_qsl(parsed.query, keep_blank_values=True)),
+        doseq=True,
+    )
+    path = "/".join(
+        _holdout_entity_path_segment(segment)
+        for segment in (parsed.path or "/").split("/")
+    )
+    return urlunsplit((parsed.scheme.casefold(), authority, path, query, ""))
+
+
+def _holdout_entity_path_segment(segment: str) -> str:
+    decoded = unquote(segment)
+    return _normalized_obvious_identifier(decoded) or segment
+
+
+def _normalized_obvious_identifier(value: str) -> str | None:
+    if re.fullmatch(r"[0-9]+", value):
+        return value.lstrip("0") or "0"
+    if _HOLDOUT_UUID_PATH_SEGMENT_RE.fullmatch(value):
+        return value.casefold()
+    return None
+
+
+def _holdout_entity_is_distinct(
+    candidate_url: str,
+    induction_urls: tuple[str, ...],
+) -> bool:
+    """Reject query decoration unless induction proved that query dimension."""
+
+    try:
+        candidate = urlsplit(candidate_url)
+        trained = [urlsplit(value) for value in induction_urls]
+    except ValueError:
+        return False
+    candidate_location = (candidate.scheme, candidate.netloc, candidate.path)
+    trained_locations = {
+        (item.scheme, item.netloc, item.path) for item in trained
+    }
+    if candidate_location not in trained_locations:
+        return True
+
+    query_rows = [
+        _query_value_map(item.query)
+        for item in trained
+        if (item.scheme, item.netloc, item.path) == candidate_location
+    ]
+    candidate_query = _query_value_map(candidate.query)
+    query_keys = {key for row in query_rows for key in row}
+    for key in query_keys:
+        observed = {row.get(key, ()) for row in query_rows}
+        candidate_values = candidate_query.get(key, ())
+        observed_values = {value for row in observed for value in row}
+        candidate_is_implicit_default = (
+            () in observed
+            and bool(candidate_values)
+            and set(candidate_values) <= {"", "0", "1"}
+        )
+        if (
+            len(observed) >= 2
+            and candidate_values not in observed
+            and bool(candidate_values)
+            and not candidate_is_implicit_default
+            and set(candidate_values).isdisjoint(observed_values)
+        ):
+            return True
+    return False
+
+
+def _query_value_map(query: str) -> dict[str, tuple[str, ...]]:
+    values: dict[str, list[str]] = {}
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        values.setdefault(key, []).append(
+            _normalized_obvious_identifier(value) or value
+        )
+    return {key: tuple(sorted(items)) for key, items in values.items()}
 
 
 def _codec_live_contract_summary(
@@ -1106,26 +2325,223 @@ def _render_codec_preview(arguments: dict[str, object]) -> dict[str, object]:
     )
 
 
-def _merge_page_codecs(arguments: dict[str, object]) -> dict[str, object]:
-    codecs = arguments.get("codecs")
-    form_names = arguments.get("form_names")
-    if not isinstance(codecs, list) or not all(
-        isinstance(item, str) and item.strip() for item in codecs
+def _merge_page_codecs(
+    context: Any,
+    arguments: dict[str, object],
+) -> dict[str, object]:
+    """Merge draft codecs into one validated root-oneof artifact.
+
+    Codec bodies never cross the model boundary. The complete inputs are read
+    through no-follow draft descriptors, normalized in memory, compiled, and
+    only then installed with an explicit create-or-CAS assertion.
+    """
+
+    unknown_arguments = sorted(set(arguments) - _MERGE_CODEC_ARGUMENT_KEYS)
+    if unknown_arguments:
+        raise ValueError(
+            f"merge_page_codecs contains unsupported arguments: {unknown_arguments}"
+        )
+    raw_forms = arguments.get("forms")
+    if not isinstance(raw_forms, list) or not (
+        2 <= len(raw_forms) <= _MERGE_CODEC_FORM_LIMIT
     ):
+        raise ValueError(
+            "forms must contain between 2 and "
+            f"{_MERGE_CODEC_FORM_LIMIT} codec_path/form_name objects"
+        )
+
+    forms: list[tuple[Path, str]] = []
+    seen_paths: set[str] = set()
+    seen_names: set[str] = set()
+    for index, raw_form in enumerate(raw_forms):
+        if not isinstance(raw_form, dict) or set(raw_form) != {
+            "codec_path",
+            "form_name",
+        }:
+            raise ValueError(
+                f"forms[{index}] must contain exactly codec_path and form_name"
+            )
+        relative = _draft_codec_path(
+            raw_form.get("codec_path"),
+            f"forms[{index}].codec_path",
+        )
+        form_name = _required_text(
+            raw_form.get("form_name"),
+            f"forms[{index}].form_name",
+        )
+        if len(form_name) > 64 or not _SAFE_FORM_NAME_RE.fullmatch(form_name):
+            raise ValueError(
+                f"forms[{index}].form_name must be a marker-safe "
+                "[A-Za-z0-9_.-] token"
+            )
+        relative_text = relative.as_posix()
+        if relative_text in seen_paths:
+            raise ValueError("forms codec_path values must be unique")
+        if form_name in seen_names:
+            raise ValueError("forms form_name values must be unique")
+        seen_paths.add(relative_text)
+        seen_names.add(form_name)
+        forms.append((relative, form_name))
+
+    output_relative = _draft_codec_path(
+        arguments.get("output_path"),
+        "output_path",
+    )
+    expected_sha256 = _validate_expected_codec_digest(
+        arguments.get("expected_sha256", ABSENT_SHA256)
+    )
+    overwrite = expected_sha256 != ABSENT_SHA256
+    try:
+        output = _induction_output(
+            context,
+            {
+                "output_path": output_relative.as_posix(),
+                "overwrite": overwrite,
+            },
+        )
+    except FileExistsError as exc:
+        raise DraftFileConflictError(
+            "draft codec already exists; reread before writing: "
+            f"{output_relative.as_posix()}"
+        ) from exc
+    if output is None:  # pragma: no cover - output_path is required above
+        raise RuntimeError("merge_page_codecs did not resolve an output")
+
+    root_fd, output_relative, output_text, _overwrite = output
+    try:
+        codecs: list[str] = []
+        form_names: list[str] = []
+        input_summaries: list[dict[str, object]] = []
+        source_digests: list[tuple[Path, str]] = []
+        page_types: set[str] = set()
+        inherited_induction_evidence: list[dict[str, object]] = []
+        induction_group_sources: dict[str, str] = {}
+        for relative, form_name in forms:
+            payload = _read_draft_codec_bytes(root_fd, relative)
+            try:
+                codec_html = payload.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    f"draft codec is not valid UTF-8: {relative.as_posix()}"
+                ) from exc
+            digest = hashlib.sha256(payload).hexdigest()
+            input_template = from_codec_html(codec_html)
+            canonical_input = to_codec_html(input_template)
+            codecs.append(canonical_input)
+            form_names.append(form_name)
+            page_types.add(input_template.page_type)
+            source_digests.append((relative, digest))
+            input_summaries.append(
+                {
+                    "form_name": form_name,
+                    "codec_path": relative.as_posix(),
+                    "codec_sha256": digest,
+                    "codec_bytes": len(payload),
+                    "codec_chars": len(codec_html),
+                }
+            )
+            input_induction_evidence = _codec_induction_evidence(
+                context, relative.as_posix()
+            )
+            for group in input_induction_evidence:
+                group_id = str(group.get("structure_group_id") or "")
+                prior_source = induction_group_sources.get(group_id)
+                if group_id and prior_source is not None:
+                    raise ValueError(
+                        "input codecs share one induction structure group; "
+                        "strengthen or overwrite one codec instead of merging "
+                        "same-structure forms"
+                    )
+                if group_id:
+                    induction_group_sources[group_id] = relative.as_posix()
+            inherited_induction_evidence.extend(input_induction_evidence)
+        if len(page_types) != 1:
+            raise ValueError(
+                "input codecs must use one shared page_type before merging"
+            )
+
+        merged = merge_page_codecs(codecs, form_names)
+        merged_html = merged.get("codec_html")
+        if merged.get("status") != "ok" or not isinstance(merged_html, str):
+            raise ValueError("merge_page_codecs core did not produce a codec")
+        canonical = to_codec_html(from_codec_html(merged_html))
+        fixed_point = to_codec_html(from_codec_html(canonical)) == canonical
+        if not fixed_point:
+            raise ValueError("merge_page_codecs result is not a codec fixed point")
+        plan = compile_codec_html(canonical)
+        leading = _leading_oneof(plan.template)
+        actual_form_names = (
+            [name for name, _arm in leading.arms or ()]
+            if leading is not None
+            else []
+        )
+        nested_oneofs = [
+            hole
+            for hole in plan.walk_holes()
+            if hole.kind == "oneof" and hole is not leading
+        ]
+        if (
+            leading is None
+            or leading.field != "page"
+            or actual_form_names != form_names
+            or nested_oneofs
+        ):
+            raise ValueError(
+                "merge_page_codecs result is not the requested root-oneof structure"
+            )
+
+        output_bytes = canonical.encode("utf-8")
+        if len(output_bytes) > DRAFT_FILE_MAX_BYTES:
+            raise ValueError(
+                f"merged codec exceeds the {DRAFT_FILE_MAX_BYTES}-byte limit"
+            )
+        _atomic_write_codec(
+            root_fd,
+            output_relative,
+            canonical,
+            overwrite=overwrite,
+            expected_sha256=expected_sha256,
+            source_digests=tuple(source_digests),
+        )
+        _replace_codec_induction_evidence(
+            context,
+            output_text,
+            tuple(inherited_induction_evidence),
+        )
         return {
-            "status": "error",
-            "error": "invalid_arguments",
-            "message": "codecs must be a list of codec.html strings",
+            "status": "ok",
+            "unified": True,
+            "form_count": len(form_names),
+            "form_names": form_names,
+            "input_codecs": input_summaries,
+            "codec_source": "written",
+            "codec_path": output_text,
+            "action": "replaced" if overwrite else "created",
+            "codec_sha256": hashlib.sha256(output_bytes).hexdigest(),
+            "codec_bytes": len(output_bytes),
+            "codec_chars": len(canonical),
+            "hole_count": len(list(plan.walk_holes())),
+            "text_fixed_point": fixed_point,
+            "compiled": True,
+            "next_tool": "validate_codec",
         }
-    if not isinstance(form_names, list) or not all(
-        isinstance(item, str) and item.strip() for item in form_names
+    finally:
+        os.close(root_fd)
+
+
+def _draft_codec_path(value: object, name: str) -> Path:
+    raw = _required_text(value, name)
+    if (
+        len(raw) > DRAFT_FILE_PATH_MAX_CHARS
+        or "\x00" in raw
+        or "\\" in raw
     ):
-        return {
-            "status": "error",
-            "error": "invalid_arguments",
-            "message": "form_names must be a list of form name strings",
-        }
-    return merge_page_codecs(codecs, form_names)
+        raise ValueError(f"{name} is not a canonical draft-relative path")
+    if not _NUMBERED_CODEC_PATH_RE.fullmatch(raw):
+        raise ValueError(
+            f"{name} must name a root-level numbered N.codec.html draft file"
+        )
+    return Path(raw)
 
 
 def _profile_codec_holes(
@@ -1157,6 +2573,7 @@ def _profile_codec_holes(
         ]
         result["requested_fields"] = fields
         result["missing_fields"] = [field for field in fields if field not in available]
+    result["edit_target_summary"] = _codec_edit_target_summary(codec_html)
     result.update(reference)
     result["capture_ids_used"] = _sample_capture_ids(samples)
     result["detail"] = _detail(arguments)
@@ -1185,8 +2602,8 @@ def _scan_codec_relations(
             "reason": "relations_need_at_least_two_samples",
             **reference,
         }
-    result = scan_codec_relations(codec_html, samples)
     fields = _profile_fields(arguments.get("fields"))
+    result = scan_codec_relations(codec_html, samples, fields=fields)
     if fields is not None:
         selected = set(fields)
         for key in ("equal_pairs", "derive_candidates"):
@@ -1502,10 +2919,101 @@ def _compact_profile(
     }
     if summary is not None:
         compact["hole_summary"] = summary
-    for key in ("requested_fields", "missing_fields"):
+    for key in ("requested_fields", "missing_fields", "edit_target_summary"):
         if key in result:
             compact[key] = result[key]
     return compact
+
+
+def _codec_edit_target_summary(codec_html: str) -> dict[str, object]:
+    """Separate editable codec holes from flattened extracted record paths."""
+
+    paths = _codec_hole_paths(from_codec_html(codec_html))
+    exact_paths = sorted(paths)
+    returned_paths = exact_paths[:_COMPACT_EDIT_TARGET_LIMIT]
+    scope_paths = [
+        path for path in returned_paths if paths[path].kind == "scope"
+    ]
+    embedded_paths = [
+        path for path in returned_paths if bool(paths[path].embedded)
+    ]
+    project_embedded_paths = [
+        path
+        for path in embedded_paths
+        if paths[path].kind == "var"
+        and paths[path].content_kind == "rich_html"
+        and isinstance(paths[path].embedded_align, dict)
+    ]
+    embedded_prefixes = {
+        path: _embedded_prefix_summary(paths[path]) for path in embedded_paths
+    }
+    field_counts = Counter(hole.field for hole in paths.values())
+    ambiguous = sorted(
+        field for field, count in field_counts.items() if count > 1
+    )[:_COMPACT_PROFILE_ALERT_LIMIT]
+    return {
+        "target_count": len(exact_paths),
+        "exact_paths": returned_paths,
+        "exact_paths_omitted": max(0, len(exact_paths) - len(returned_paths)),
+        "path_kinds": {
+            "default": "var",
+            "overrides": {
+                path: paths[path].kind
+                for path in returned_paths
+                if paths[path].kind != "var"
+            },
+        },
+        "scope_paths": scope_paths,
+        "embedded_paths": embedded_paths,
+        "project_embedded_paths": project_embedded_paths,
+        "embedded_prefixes": embedded_prefixes,
+        "action_requirements": {
+            "rename": "not scope; pass new_field",
+            "opaque|unopaque|volatile": "var only",
+            "derive_identity": "atomic var pair in one record scope",
+            "assert_scope|noextract": "scope_paths only",
+            "project_embedded": "project_embedded_paths + listed prefix",
+        },
+        "ambiguous_bare_fields": ambiguous,
+        "profile_fields_are_record_paths": True,
+        "missing_fields_are_action_targets": False,
+    }
+
+
+def _embedded_prefix_summary(hole: Any) -> dict[str, object]:
+    align = hole.embedded_align if isinstance(hole.embedded_align, dict) else {}
+    constants = align.get("constant") if isinstance(align.get("constant"), dict) else {}
+    volatile = (
+        align.get("volatile_paths")
+        if isinstance(align.get("volatile_paths"), dict)
+        else {}
+    )
+    aligned_paths = {
+        *(str(path) for path in align.get("data_paths", ()) or ()),
+        *(str(path) for path in constants),
+        *(str(path) for path in volatile),
+    }
+    counts: Counter[str] = Counter()
+    for path in aligned_paths:
+        counts.update(_embedded_path_prefixes(path, depth=2))
+    ordered = sorted(counts, key=lambda prefix: (-counts[prefix], prefix))
+    returned = ordered[:_COMPACT_EMBEDDED_PREFIX_LIMIT]
+    return {
+        "aligned_path_count": len(aligned_paths),
+        "prefixes": [
+            {"prefix": prefix, "aligned_paths": counts[prefix]}
+            for prefix in returned
+        ],
+        "prefixes_omitted": max(0, len(ordered) - len(returned)),
+    }
+
+
+def _embedded_path_prefixes(path: str, *, depth: int) -> list[str]:
+    boundaries = [
+        index for index, char in enumerate(str(path)) if char in {".", "[", "~"}
+    ]
+    ends = [*boundaries, len(str(path))]
+    return [str(path)[:end] for end in ends[:depth] if end > 0]
 
 
 def _focused_profile_row(
@@ -1867,6 +3375,9 @@ def _compact_evidence(
         "partial_sample_count",
         "skipped_sample_count",
         "status_counts",
+        "field_count",
+        "unfocused_field_limit",
+        "instruction",
     )
     compact = {key: result[key] for key in keys if key in result}
     for name in ("partial_samples", "skipped_samples"):
@@ -2227,6 +3738,9 @@ def _mixed_induction_groups_result(
                 "dom_shape_sha256",
                 "capture_ids",
                 "capture_count",
+                "distinct_url_count",
+                "recommended_capture_ids",
+                "evidence_quality",
                 "ready_for_induction",
             )
             if key in group

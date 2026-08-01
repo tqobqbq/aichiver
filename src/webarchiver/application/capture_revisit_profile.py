@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import Artifact, GetCapture, PostCapture
+from webarchiver.time import unix_seconds
 
 
 def capture_revisit_candidate_profile(
@@ -156,7 +157,7 @@ def _capture_revisit_reference_match_rows(
             matches.append((kind, capture, matched_artifact))
     matches.sort(
         key=lambda item: (
-            str(_isoformat_or_none(getattr(item[1], "finished_at", None)) or ""),
+            int(_unix_or_none(getattr(item[1], "finished_at", None)) or 0),
             item[0],
             int(getattr(item[1], "id", 0) or 0),
         )
@@ -200,7 +201,7 @@ def _capture_revisit_subject(capture_kind: str, capture: object, artifact: objec
         "payload_digest": _artifact_payload_digest(artifact),
         "content_length": int(getattr(artifact, "size_bytes", 0) or 0) if artifact is not None else None,
         "content_type_code": getattr(capture, "content_type_code", None),
-        "finished_at": _isoformat_or_none(getattr(capture, "finished_at", None)),
+        "finished_at": _unix_or_none(getattr(capture, "finished_at", None)),
     }
 
 
@@ -237,8 +238,8 @@ def _capture_revisit_limitations() -> list[str]:
     ]
 
 
-def _isoformat_or_none(value: object) -> str | None:
-    return value.isoformat() if hasattr(value, "isoformat") else None
+def _unix_or_none(value: object) -> int | None:
+    return unix_seconds(value)
 
 
 def _datetime_or_none(value: object) -> datetime | None:

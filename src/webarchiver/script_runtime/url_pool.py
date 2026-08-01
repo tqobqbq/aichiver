@@ -21,6 +21,7 @@ from webarchiver.storage.shared import (
     path_with_query,
     persisted_url_identity,
 )
+from webarchiver.url_identity import canonical_wire_url
 
 
 K = TypeVar("K")
@@ -216,6 +217,7 @@ class UrlOperationPool:
     ) -> tuple[str, str, str]:
         """Add one write without I/O while enforcing the configured hard bounds."""
 
+        url = canonical_wire_url(url)
         score = _score(score, field="score")
         topic_score = _score(topic_score, field="topic_score")
         uncertainty = _score(uncertainty, field="uncertainty")

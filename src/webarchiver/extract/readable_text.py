@@ -7,7 +7,7 @@ from webarchiver.scoring.text_tokens import text_tokens
 
 READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
     "extractor": "webarchiver-readable-html-text-fallback",
-    "version": "2026-07-26.1",
+    "version": "2026-07-29.1",
     "input": "artifact_preview",
     "template_noise_policy": "skip_non_content_tags_and_template_regions",
     "retention_policy": "diagnostic_response_only",
@@ -16,7 +16,7 @@ READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
 }
 
 
-READABILITY_SIGNAL_VERSION = "2026-07-26.1"
+READABILITY_SIGNAL_VERSION = "2026-07-29.1"
 TEXT_BLOCK_DENSITY_PROFILE = "boilerpipe-inspired-readable-text-block-density-v1"
 
 
@@ -105,7 +105,7 @@ def _is_probably_readable(
 class _ReadableHtmlTextParser(HTMLParser):
     # This is deliberately a cheap DOM approximation.  CSS visibility and
     # presentation metadata are outside the topic evidence contract.
-    _SKIP_TAGS = {"script", "style", "template", "noscript", "head", "title"}
+    _SKIP_TAGS = {"head", "script", "style", "noscript", "template"}
     _BLOCK_TAGS = {"article", "main", "section", "div", "p", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
 
     def __init__(self, *, extra_skip_tags: set[str] | None = None) -> None:

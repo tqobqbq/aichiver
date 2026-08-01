@@ -356,7 +356,7 @@ def test_root_and_subdomain_full_domain_identity_is_unique_and_race_safe(
     db.rollback()
 
 
-def test_request_content_type_preserves_case_sensitive_parameter_values(request_identity_db) -> None:
+def test_multipart_request_identity_replaces_random_boundary(request_identity_db) -> None:
     db, storage = request_identity_db
 
     first = shared_storage.get_or_create_request_body(
@@ -369,19 +369,36 @@ def test_request_content_type_preserves_case_sensitive_parameter_values(request_
         b"--AaB03X--",
         'multipart/form-data; boundary="AaB03X"',
     )
-    different = shared_storage.get_or_create_request_body(
+    random_boundary_equivalent = shared_storage.get_or_create_request_body(
         db,
-        b"--AaB03X--",
+        b"--OtherBoundary--",
+        "multipart/form-data; boundary=OtherBoundary",
+    )
+    different_parameter = shared_storage.get_or_create_request_body(
+        db,
+        b"--AaB03x--",
         "multipart/form-data; boundary=AaB03x",
+    )
+    first_url = shared_storage.get_or_create_post_url(
+        db,
+        "https://example.com/upload",
+        request_content_type="multipart/form-data; boundary=AaB03X",
+    )
+    random_boundary_url = shared_storage.get_or_create_post_url(
+        db,
+        "https://example.com/upload",
+        request_content_type="multipart/form-data; boundary=OtherBoundary",
     )
 
     first_code = db.get(models.ContentTypeCode, first.request_content_type_code)
-    different_code = db.get(models.ContentTypeCode, different.request_content_type_code)
     assert equivalent.id == first.id
-    assert different.id != first.id
-    assert first_code.name == 'multipart/form-data; boundary="AaB03X"'
-    assert different_code.name == 'multipart/form-data; boundary="AaB03x"'
-    assert storage.writes == [(b"--AaB03X--", 'multipart/form-data; boundary="AaB03X"')]
+    assert random_boundary_equivalent.id == first.id
+    assert different_parameter.id == first.id
+    assert random_boundary_url.id == first_url.id
+    assert first_url.request_content_type_code == first.request_content_type_code
+    assert first_code.name == "multipart/form-data"
+    fixed = shared_storage.get_settings().multipart_boundary.encode("ascii")
+    assert storage.writes == [(b"--" + fixed + b"--", "multipart/form-data")]
 
 
 def test_response_content_type_codebook_accepts_normalized_values_longer_than_request_limit(
@@ -442,6 +459,24 @@ def test_get_and_post_url_identity_is_unique_at_the_database_level(request_ident
     with pytest.raises(IntegrityError):
         db.flush()
     db.rollback()
+
+
+def test_new_url_rows_use_the_shared_browser_wire_identity(request_identity_db) -> None:
+    db, _storage = request_identity_db
+    unicode_url = "https://bücher.example/über?q=红"
+    canonical_url = "https://xn--bcher-kva.example/%C3%BCber?q=%E7%BA%A2"
+
+    get_url = shared_storage.get_or_create_url(db, unicode_url)
+    same_get_url = shared_storage.get_or_create_url(db, canonical_url)
+    post_url = shared_storage.get_or_create_post_url(
+        db,
+        unicode_url,
+        request_content_type="application/json",
+    )
+
+    assert get_url.id == same_get_url.id
+    assert get_url.original_url == canonical_url
+    assert post_url.original_url == canonical_url
 
 
 def test_request_artifact_content_type_is_inferred_through_request_body(request_identity_db) -> None:

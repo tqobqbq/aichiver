@@ -29,7 +29,6 @@ from webarchiver.db.models import (
     FullDomain,
     GetCapture,
     GetUrl,
-    ReplayUrlkeyCaptureIndex,
     ScriptTrial,
 )
 from webarchiver.db.session import Base, SavepointSettlementError
@@ -52,7 +51,7 @@ from webarchiver.script_runtime.binding import (
     bind_runtime,
     current_runtime,
 )
-from webarchiver.replay.urlkey_index import CaptureReplayPersistenceIdentity
+from webarchiver.capture.persistence import CapturePersistenceIdentity, capture_is_persisted
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.script_runtime.contracts import CaptureDeferred, UrlDecision, UrlState
 from webarchiver.script_runtime.routing import RoutedScript
@@ -71,7 +70,7 @@ from webarchiver.storage.shared import (
 
 def _capture_receipt(capture_id: int) -> CaptureSettlementReceipt:
     return CaptureSettlementReceipt(
-        capture=CaptureReplayPersistenceIdentity("get", capture_id, "0" * 64),
+        capture=CapturePersistenceIdentity("get", capture_id, "0" * 64),
         artifacts=(),
     )
 
@@ -1493,7 +1492,7 @@ def test_successful_nested_standard_capture_stays_in_parent_transaction(monkeypa
         assert recorded.kind == "get"
         assert db.in_transaction()
         assert db.query(GetCapture).count() == 1
-        assert db.query(ReplayUrlkeyCaptureIndex).count() == 1
+        assert capture_is_persisted(db, capture_kind="get", capture_id=recorded.id)
         assert db.query(ScriptTrial).count() == 1
         # capture_routed_url may store several child captures. They remain
         # child-frame outcomes instead of becoming an arbitrary parent primary.
@@ -1502,7 +1501,7 @@ def test_successful_nested_standard_capture_stays_in_parent_transaction(monkeypa
         db.commit()
         assert db.get(CrawlerScript, 3).review_note == "outer transaction"
         assert db.query(GetCapture).count() == 1
-        assert db.query(ReplayUrlkeyCaptureIndex).count() == 1
+        assert capture_is_persisted(db, capture_kind="get", capture_id=recorded.id)
         assert db.query(ScriptTrial).count() == 1
     finally:
         db.close()

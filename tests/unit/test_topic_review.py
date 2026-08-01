@@ -42,16 +42,20 @@ def test_review_queue_serializes_reviewable_candidates() -> None:
 
     result = TopicReviewService().review_queue(db, limit=5)
 
-    assert result == [
-        {
-            "url_id": 10,
-            "url": "https://example.com/topic",
-            "topic_hit_score": 80,
-            "topic_uncertainty_score": 20,
-            "priority_score": 70,
-            "review_reason": "high-topic",
-        }
-    ]
+    assert result == {
+        "items": [
+            {
+                "url_id": 10,
+                "url": "https://example.com/topic",
+                "topic_hit_score": 80,
+                "topic_uncertainty_score": 20,
+                "priority_score": 70,
+                "review_reason": "high-topic",
+            }
+        ],
+        "has_more": False,
+        "next_cursor": None,
+    }
 
 
 def test_record_page_label_applies_label_to_url_suppression_and_scores() -> None:

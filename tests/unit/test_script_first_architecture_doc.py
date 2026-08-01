@@ -20,7 +20,8 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "storage_lifecycle.py" in architecture
     assert "搜索只覆盖 URL、状态和 capture 元数据" in architecture
     assert "不跨请求、跨 worker 暂存响应体" in architecture
-    assert "ReplayUrlkeyCaptureIndex" in architecture
+    assert "回放直接把精确 URL 身份解析到 `get_captures` / `post_captures` 事实" in architecture
+    assert "不保留派生 replay projection 或专用表" in architecture
     assert "replay_qa" in architecture
     assert "用户已明确决定不提供" in architecture
     assert "只保留内部 capture manifest、dependency index、render/replay 与 payload reuse 证据" in architecture
@@ -46,12 +47,14 @@ def test_security_describes_trial_to_trusted_generated_packages() -> None:
 
 def test_rollout_describes_package_promotion() -> None:
     rollout = _read("docs/rollout.md")
-    assert "Package trust promotion" in rollout
-    assert "promote_all" in rollout
+    assert "整体晋升" in rollout
+    assert "site_ai/records.py" in rollout
+    assert "package_promotion.py" in rollout
+    assert "acceptance_status=accepted" in rollout
     assert "blocked_trial_quota" in rollout
-    assert "selected promotion is reserved for a later phase" in rollout
-    assert "trial quota block 不落盘" in rollout
-    assert "artifact namespace derived from package id and trial run id" in rollout
+    assert "没有 selected promotion" in rollout
+    assert "不落盘为 URL blocked/parking 状态" in rollout
+    assert "artifact namespace 由 package id 和 trial run id 派生" in rollout
 
 
 def test_security_and_architecture_describe_trial_db_role_isolation() -> None:

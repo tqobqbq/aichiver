@@ -13,11 +13,12 @@ handles without returning proxy URLs, hosts, ports, labels, or credentials.
 ``fetch_live_url`` resolves the selected handle server-side and records the
 chosen ``proxy_endpoint_id`` on the capture.
 
-Exploration is disabled unless ``WEBARCHIVER_SITE_AI_LIVE_EXPLORE=1``. There is
-no default fetch-count or pacing limit; deployments may set the environment
-controls when they explicitly need one. Cross-origin HTTP(S) URLs are accepted
-so an agent can inspect public API and media origins discovered while
-understanding a site.
+Exploration is available by default and can be disabled explicitly with
+``WEBARCHIVER_SITE_AI_LIVE_EXPLORE=0``. The tool adds no fetch-count budget or
+local pacing layer. Every actual transport still consumes the mandatory
+PostgreSQL global per-apex policy. Cross-origin HTTP(S) URLs are accepted so an
+agent can inspect public API and media origins discovered while understanding a
+site.
 """
 
 from __future__ import annotations
@@ -26,31 +27,30 @@ import hashlib
 import hmac
 import os
 import secrets
-import threading
-import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, text
 
+from webarchiver.capture.global_politeness import (
+    RateLimitUnavailable,
+    canonical_apex_hostname,
+)
 from webarchiver.capture.network_policy import (
     NetworkTargetBlocked,
     require_public_http_url,
 )
-from webarchiver.db.session import ensure_savepoint_parent_transaction
-from webarchiver.replay.urlkey_index import (
-    ReplayUrlkeyIndexPersistenceError,
-    lock_capture_replay_settlement,
-    replay_urlkey_capture_index_is_persisted,
-    upsert_replay_urlkey_capture_index,
+from webarchiver.capture.politeness import apex_throttle
+from webarchiver.capture.persistence import (
+    CapturePersistenceError,
+    capture_is_persisted,
+    lock_captures,
 )
+from webarchiver.capture.request_cost import request_cost_for_url
+from webarchiver.db.session import ensure_savepoint_parent_transaction
 
 LIVE_EXPLORE_ENV = "WEBARCHIVER_SITE_AI_LIVE_EXPLORE"
-LIVE_MAX_FETCHES_ENV = "WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES"
-LIVE_MIN_INTERVAL_ENV = "WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS"
-DEFAULT_LIVE_MAX_FETCHES: int | None = None
-DEFAULT_LIVE_MIN_INTERVAL_SECONDS = 0.0
 DIRECT_FETCH_ROUTE_ID = "direct"
 AUTO_POOL_FETCH_ROUTE_ID = "pool:auto"
 DEFAULT_FETCH_ROUTE_ID = AUTO_POOL_FETCH_ROUTE_ID
@@ -65,9 +65,6 @@ _VALID_TRANSPORTS = frozenset({"http", "browser"})
 _ROUTE_BLOCK_STATUSES = frozenset({403, 407, 429})
 _MAX_LIVE_SUPERSEDE_ROWS = 256
 
-_throttle_lock = threading.Lock()
-_last_fetch_monotonic: float | None = None
-
 
 @dataclass(slots=True)
 class _ResolvedFetchRoute:
@@ -81,60 +78,8 @@ class _ResolvedFetchRoute:
 
 def live_explore_enabled(env: dict[str, str] | None = None) -> bool:
     source = os.environ if env is None else env
-    return str(source.get(LIVE_EXPLORE_ENV, "")).strip() == "1"
-
-
-def live_fetch_budget(env: dict[str, str] | None = None) -> int | None:
-    source = os.environ if env is None else env
-    raw = str(source.get(LIVE_MAX_FETCHES_ENV, "")).strip()
-    if not raw or raw.casefold() in {"0", "none", "unlimited", "infinite"}:
-        return None
-    try:
-        value = int(raw)
-    except ValueError:
-        return DEFAULT_LIVE_MAX_FETCHES
-    return value if value > 0 else None
-
-
-def live_min_interval_seconds(env: dict[str, str] | None = None) -> float:
-    source = os.environ if env is None else env
-    raw = str(source.get(LIVE_MIN_INTERVAL_ENV, "")).strip()
-    try:
-        value = float(raw) if raw else DEFAULT_LIVE_MIN_INTERVAL_SECONDS
-    except ValueError:
-        return DEFAULT_LIVE_MIN_INTERVAL_SECONDS
-    return value if value >= 0 else DEFAULT_LIVE_MIN_INTERVAL_SECONDS
-
-
-def _apex_capture_count(context: Any) -> int:
-    from webarchiver.db.models import ApexDomain
-
-    apex = (
-        context.db.query(ApexDomain)
-        .filter(ApexDomain.id == int(context.apex_domain_id))
-        .one_or_none()
-    )
-    return len({
-        int(item)
-        for item in ((apex.notes_json or {}).get("site_ai_live_capture_ids", []) if apex else [])
-        if isinstance(item, int) and not isinstance(item, bool)
-    })
-
-
-def _live_fetch_budget_payload(
-    context: Any,
-    *,
-    used: int | None = None,
-) -> dict[str, int | None]:
-    """Return model-safe exploration budget telemetry without route material."""
-
-    limit = live_fetch_budget()
-    consumed = _apex_capture_count(context) if used is None else max(0, int(used))
-    return {
-        "used": consumed,
-        "limit": limit,
-        "remaining": None if limit is None else max(0, limit - consumed),
-    }
+    value = str(source.get(LIVE_EXPLORE_ENV, "")).strip().casefold()
+    return value not in {"0", "false", "no", "off", "disabled"}
 
 
 def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
@@ -142,7 +87,7 @@ def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
     versions: soft-delete this URL's earlier live captures (script_id=0) so
     induction and historical validation see exactly one DOM per URL."""
     from webarchiver.db.enums import TriggerType
-    from webarchiver.db.models import GetCapture, GetUrl, ReplayUrlkeyCaptureIndex
+    from webarchiver.db.models import GetCapture, GetUrl
 
     bind = context.db.get_bind()
     dialect = bind.dialect.name if bind is not None else ""
@@ -156,7 +101,7 @@ def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
         url_query = url_query.with_for_update()
     url_row = url_query.one_or_none()
     if url_row is None:
-        raise ReplayUrlkeyIndexPersistenceError(
+        raise CapturePersistenceError(
             "live capture supersession lost its URL identity"
         )
 
@@ -178,30 +123,30 @@ def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
     if not capture_ids:
         return 0
     if len(capture_ids) > _MAX_LIVE_SUPERSEDE_ROWS:
-        raise ReplayUrlkeyIndexPersistenceError(
+        raise CapturePersistenceError(
             "live capture supersession exceeds its row limit"
         )
-    captures, replays = lock_capture_replay_settlement(
+    captures = lock_captures(
         context.db,
         capture_kind="get",
         capture_ids=capture_ids,
         max_rows=_MAX_LIVE_SUPERSEDE_ROWS,
         exclusive=True,
     )
-    if {int(row.id) for row in captures} != set(capture_ids) or {
-        int(row.capture_id) for row in replays
-    } != set(capture_ids):
-        raise ReplayUrlkeyIndexPersistenceError(
-            "live capture supersession found an incomplete Replay identity set"
+    if {int(row.id) for row in captures} != set(capture_ids):
+        raise CapturePersistenceError(
+            "live capture supersession found an incomplete capture set"
         )
-    deleted_replays = context.db.query(ReplayUrlkeyCaptureIndex).filter(
-        ReplayUrlkeyCaptureIndex.capture_kind == "get",
-        ReplayUrlkeyCaptureIndex.capture_id.in_(capture_ids),
-    ).delete(synchronize_session="fetch")
-    if deleted_replays != len(capture_ids):
-        raise ReplayUrlkeyIndexPersistenceError(
-            "live capture supersession found an incomplete Replay identity set"
-        )
+    for capture_id in capture_ids:
+        if not capture_is_persisted(
+            context.db,
+            capture_kind="get",
+            capture_id=capture_id,
+            expected_url_id=url_id,
+        ):
+            raise CapturePersistenceError(
+                "live capture supersession found an incomplete capture graph"
+            )
     superseded_at = datetime.now(UTC)
     updated = (
         context.db.query(GetCapture)
@@ -219,21 +164,10 @@ def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
         )
     )
     if updated != len(capture_ids):
-        raise ReplayUrlkeyIndexPersistenceError(
+        raise CapturePersistenceError(
             "live capture supersession changed an unexpected number of rows"
         )
     return int(updated)
-
-
-def _throttle(min_interval: float) -> None:
-    global _last_fetch_monotonic
-    with _throttle_lock:
-        now = time.monotonic()
-        if _last_fetch_monotonic is not None:
-            wait = min_interval - (now - _last_fetch_monotonic)
-            if wait > 0:
-                time.sleep(wait)
-        _last_fetch_monotonic = time.monotonic()
 
 
 def _title_of(html: str | None) -> str | None:
@@ -410,7 +344,6 @@ def list_fetch_routes(context: Any, _arguments: dict[str, object] | None = None)
         "status": "ok",
         "default_route_id": default_route_id,
         "recommended_route_id": recommended_route_id,
-        "budget": _live_fetch_budget_payload(context),
         "probe_guidance": (
             "Representative success can justify reusing a route for similar requests. "
             "On connect, timeout, TLS, or blocking failure, retry through another available route."
@@ -515,22 +448,29 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
             "error": "invalid_transport",
             "transport": transport[:40],
         }
-    budget = _live_fetch_budget_payload(context)
-    used = int(budget["used"] or 0)
-    limit = budget["limit"]
-    if limit is not None and used >= limit:
-        return {
-            "status": "error",
-            "error": "live_fetch_budget_exhausted",
-            "budget": budget,
-        }
-
     route, route_error = _resolve_fetch_route(context, route_id)
     if route_error is not None:
         return route_error
     assert route is not None
 
-    _throttle(live_min_interval_seconds())
+    try:
+        rate_limit_decision = apex_throttle().reserve(
+            canonical_apex_hostname(url),
+            cost=request_cost_for_url(url),
+        )
+    except RateLimitUnavailable:
+        return {
+            "status": "error",
+            "error": "global_rate_limit_unavailable",
+        }
+    if not rate_limit_decision.allowed:
+        return {
+            "status": "error",
+            "error": "rate_limited",
+            "retry_after_seconds": rate_limit_decision.retry_after_seconds,
+            "cost": rate_limit_decision.cost,
+        }
+
     started_at = datetime.now(UTC)
     try:
         if transport == "browser":
@@ -585,7 +525,7 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         http_status = None
         # A transport exception has no response URL, but the attempted public
         # request URL is still the authoritative capture URL. Keeping it here
-        # lets failed captures receive the same strict Replay identity as
+        # lets failed captures receive the same strict capture identity as
         # successful responses instead of creating orphan Capture rows.
         final_url = url
         if capture_result is not None:
@@ -632,11 +572,6 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         )
         context.db.add(capture)
         context.db.flush()
-        upsert_replay_urlkey_capture_index(
-            context.db,
-            capture_kind="get",
-            capture_id=int(capture.id),
-        )
         from webarchiver.db.models import ApexDomain
 
         apex_row = (
@@ -676,15 +611,15 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         else:
             url_row.consecutive_failures = int(url_row.consecutive_failures or 0) + 1
             url_row.last_error_kind = (fetch_error or f"http_{http_status}")[:64]
-        if not replay_urlkey_capture_index_is_persisted(
+        if not capture_is_persisted(
             context.db,
             capture_kind="get",
             capture_id=int(capture.id),
             expected_url_id=int(url_row.id),
             expected_url=url,
         ):
-            raise ReplayUrlkeyIndexPersistenceError(
-                f"live fetch capture is missing its Replay identity: get:{int(capture.id)}"
+            raise CapturePersistenceError(
+                f"live fetch capture graph is incomplete: get:{int(capture.id)}"
             )
         context.db.commit()
     except Exception:
@@ -704,7 +639,6 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         **({"artifact_id": int(artifact.id)} if artifact is not None else {}),
         "fetched_at": finished_at.isoformat(),
         **({"superseded_previous_captures": superseded} if superseded else {}),
-        "budget": _live_fetch_budget_payload(context, used=used + 1),
     }
     if capture_result is not None:
         title = _title_of(capture_result.html)
@@ -750,15 +684,9 @@ def _route_response_ok(capture_result: object, http_status: object) -> bool:
 __all__ = [
     "AUTO_POOL_FETCH_ROUTE_ID",
     "DEFAULT_FETCH_ROUTE_ID",
-    "DEFAULT_LIVE_MAX_FETCHES",
-    "DEFAULT_LIVE_MIN_INTERVAL_SECONDS",
     "DIRECT_FETCH_ROUTE_ID",
     "LIVE_EXPLORE_ENV",
-    "LIVE_MAX_FETCHES_ENV",
-    "LIVE_MIN_INTERVAL_ENV",
     "fetch_live_url",
     "list_fetch_routes",
     "live_explore_enabled",
-    "live_fetch_budget",
-    "live_min_interval_seconds",
 ]

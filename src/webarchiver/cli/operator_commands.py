@@ -23,6 +23,7 @@ from webarchiver.cli.output import (
 )
 from webarchiver.db.schema_status import build_schema_status, reset_schema
 from webarchiver.db.session import SessionLocal
+from webarchiver.request_identity import generate_multipart_boundary
 from webarchiver.site_ai.preflight import build_site_ai_agent_preflight
 from webarchiver.site_ai.template_tree.hot_path_profile import codec_hot_path_profile
 
@@ -134,6 +135,19 @@ def run_reset_local_schema(args: object, *, archive_service: object) -> None:
 
 def run_generate_secret_key() -> None:
     print(json.dumps({"env": "WEBARCHIVER_SECRET_KEY", "value": generate_secret_key()}, indent=2, sort_keys=True))
+
+
+def run_generate_multipart_boundary() -> None:
+    print(
+        json.dumps(
+            {
+                "env": "WEBARCHIVER_MULTIPART_BOUNDARY",
+                "value": generate_multipart_boundary(),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
 
 
 def run_readiness_snapshot() -> None:

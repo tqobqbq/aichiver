@@ -5,10 +5,11 @@ import json
 import math
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.dialects.postgresql import JSONB
@@ -41,6 +42,13 @@ ALLOWED_COLUMN_TYPES: dict[str, str] = {
 }
 
 DDL_ENV_FLAG = "WEBARCHIVER_SITE_AI_APPLY_SCRIPT_DDL"
+SQLITE_EVALUATION_ENV_FLAG = (
+    "WEBARCHIVER_SITE_AI_SQLITE_EVALUATION_CUSTOM_TABLES"
+)
+_CUSTOM_TABLE_READ_OBSERVER: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "webarchiver_custom_table_read_observer",
+    default=None,
+)
 _CUSTOM_TABLE_PREFIX = "wa_custom_"
 _POSTGRES_IDENTIFIER_MAX_BYTES = 63
 _MAX_SCRIPT_ID = 2**63 - 1
@@ -52,6 +60,14 @@ _CATALOG_TYPES = {
     "BOOLEAN": "boolean",
     "JSONB": "jsonb",
     "TIMESTAMPTZ": "timestamp with time zone",
+}
+_SQLITE_COLUMN_TYPES = {
+    "TEXT": "TEXT",
+    "BIGINT": "INTEGER",
+    "DOUBLE PRECISION": "REAL",
+    "BOOLEAN": "BOOLEAN",
+    "JSONB": "JSON",
+    "TIMESTAMPTZ": "TIMESTAMP",
 }
 _CUSTOM_TABLE_SCHEMA_SQL = text(
     """
@@ -134,6 +150,25 @@ class CustomTableLimitError(CustomTableError):
 
 class CustomTablePersistenceError(RuntimeError):
     pass
+
+
+@contextmanager
+def bind_custom_table_read_observer(
+    observer: Callable[[str], None] | None,
+) -> Iterator[None]:
+    """Observe successful authored reads by physical table name."""
+
+    token = _CUSTOM_TABLE_READ_OBSERVER.set(observer)
+    try:
+        yield
+    finally:
+        _CUSTOM_TABLE_READ_OBSERVER.reset(token)
+
+
+def _report_custom_table_read(table: str) -> None:
+    observer = _CUSTOM_TABLE_READ_OBSERVER.get()
+    if observer is not None:
+        observer(table)
 
 
 def _require_limits(limits: CustomTableLimits) -> None:
@@ -287,8 +322,9 @@ def ensure_custom_table(
       - in production it requires the post-review DDL gate (can_enable_real_ddl)
         plus an explicit env flag, mirroring apply_autonomy_resources.
 
-    DDL only runs on PostgreSQL; on any other dialect (e.g. the sqlite unit
-    suite) it is a no-op that reports status "skipped".
+    Production DDL runs only on PostgreSQL. The isolated live-evaluation
+    harness may explicitly enable a SQLite-compatible implementation; it is
+    off by default and never changes production authorization.
     """
     plan, column_defs = _custom_table_plan(
         script_id=script_id,
@@ -303,8 +339,27 @@ def ensure_custom_table(
         "migration_id": plan["migration_id"],
         "sql_preview": plan["sql_preview"],
     }
-    if not _is_postgres(db):
+    backend = _custom_table_backend(db)
+    if backend is None:
         return {**payload, "status": "skipped", "reason": "postgresql_required"}
+    if backend == "sqlite_evaluation":
+        ddl = _sqlite_custom_table_ddl(
+            table=str(plan["physical_table"]),
+            columns=column_defs,
+        )
+        with fail_closed_savepoint(db):
+            db.execute(text(ddl))
+            _assert_sqlite_custom_table_schema(
+                db,
+                table=str(plan["physical_table"]),
+                columns=column_defs,
+            )
+        return {
+            **payload,
+            "status": "applied",
+            "mode": "sqlite_evaluation",
+            "ddl": ddl,
+        }
     auth = _authorize_ddl(db, script_id)
     if not auth["allowed"]:
         return {**payload, "status": "skipped", "reason": auth["reason"]}
@@ -444,6 +499,183 @@ def _assert_custom_table_schema(
             )
 
 
+def _sqlite_custom_table_ddl(
+    *,
+    table: str,
+    columns: list[tuple[str, str]],
+) -> str:
+    column_sql = ", ".join(
+        f'{_quote(name)} {_SQLITE_COLUMN_TYPES[sql_type]}'
+        for name, sql_type in columns
+    )
+    return (
+        f"CREATE TABLE IF NOT EXISTS {_quote(table)} "
+        f"(id INTEGER PRIMARY KEY AUTOINCREMENT, {column_sql})"
+    )
+
+
+def _sqlite_schema_rows(db: Session, *, table: str) -> list[dict[str, object]]:
+    rows = db.execute(
+        text(f"PRAGMA table_info({_quote(table)})")
+    ).mappings()
+    return [dict(row) for row in rows]
+
+
+def _assert_sqlite_custom_table_schema(
+    db: Session,
+    *,
+    table: str,
+    columns: list[tuple[str, str]],
+) -> None:
+    rows = _sqlite_schema_rows(db, table=table)
+    expected_count = len(columns) + 1
+    if len(rows) != expected_count:
+        raise CustomTablePersistenceError(
+            f"custom table {table!r} has an incompatible column count: "
+            f"expected={expected_count}, actual={len(rows)}"
+        )
+    identifier = rows[0]
+    if (
+        identifier.get("name") != "id"
+        or str(identifier.get("type") or "").upper() != "INTEGER"
+        or int(identifier.get("pk") or 0) != 1
+    ):
+        raise CustomTablePersistenceError(
+            f"custom table {table!r} has an incompatible id column"
+        )
+    for position, ((name, sql_type), actual) in enumerate(
+        zip(columns, rows[1:], strict=True),
+        start=2,
+    ):
+        expected_type = _SQLITE_COLUMN_TYPES[sql_type]
+        if (
+            actual.get("name") != name
+            or str(actual.get("type") or "").upper() != expected_type
+            or int(actual.get("pk") or 0) != 0
+            or actual.get("dflt_value") is not None
+        ):
+            raise CustomTablePersistenceError(
+                f"custom table {table!r} has an incompatible column at "
+                f"position {position}: expected={name}:{expected_type}"
+            )
+
+
+def _sqlite_custom_column_types(
+    db: Session,
+    *,
+    table: str,
+) -> dict[str, str]:
+    rows = _sqlite_schema_rows(db, table=table)
+    if not rows:
+        raise CustomTablePersistenceError(
+            f"custom table {table!r} does not exist"
+        )
+    columns: dict[str, str] = {}
+    for row in rows:
+        name = str(row.get("name") or "")
+        column_type = str(row.get("type") or "").upper()
+        if not name or column_type not in {
+            "INTEGER",
+            "REAL",
+            "TEXT",
+            "BOOLEAN",
+            "JSON",
+            "TIMESTAMP",
+        }:
+            raise CustomTablePersistenceError(
+                f"custom table {table!r} has an unsupported SQLite schema"
+            )
+        columns[name] = column_type
+    if columns.get("id") != "INTEGER":
+        raise CustomTablePersistenceError(
+            f"custom table {table!r} has an incompatible id column"
+        )
+    return columns
+
+
+def _sqlite_encode_custom_value(value: Any, *, column_type: str) -> Any:
+    if column_type == "JSON":
+        try:
+            return json.dumps(
+                value,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        except (TypeError, ValueError) as exc:
+            raise CustomTableError(
+                "custom table JSON values must be JSON-serializable"
+            ) from exc
+    if column_type == "TIMESTAMP" and isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if column_type == "REAL" and isinstance(value, Decimal):
+        return float(value)
+    if column_type == "BOOLEAN" and isinstance(value, bool):
+        return int(value)
+    if isinstance(value, memoryview):
+        return bytes(value)
+    if isinstance(value, (Mapping, list, tuple)):
+        raise CustomTableError(
+            "structured custom table values require a JSON column"
+        )
+    return value
+
+
+def _sqlite_decode_custom_value(value: Any, *, column_type: str) -> Any:
+    if value is None:
+        return None
+    if column_type == "JSON":
+        if not isinstance(value, str):
+            raise CustomTablePersistenceError(
+                "custom table SQLite JSON value has an invalid storage type"
+            )
+        try:
+            return json.loads(value)
+        except ValueError as exc:
+            raise CustomTablePersistenceError(
+                "custom table SQLite JSON value is invalid"
+            ) from exc
+    if column_type == "BOOLEAN":
+        if value not in (0, 1, False, True):
+            raise CustomTablePersistenceError(
+                "custom table SQLite boolean value is invalid"
+            )
+        return bool(value)
+    if column_type == "TIMESTAMP" and isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise CustomTablePersistenceError(
+                "custom table SQLite timestamp value is invalid"
+            ) from exc
+    return value
+
+
+def _sqlite_normalize_named_params(
+    params: Mapping[str, Any],
+    *,
+    column_types: Mapping[str, str],
+) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for name, value in params.items():
+        if name.startswith("set_"):
+            column = name[4:]
+        elif name.startswith("w_"):
+            column = name[2:]
+        else:
+            column = None
+        normalized[name] = (
+            _sqlite_encode_custom_value(
+                value,
+                column_type=column_types[column],
+            )
+            if column is not None and column in column_types
+            else value
+        )
+    return normalized
+
+
 def write_custom_rows(
     db: Session,
     *,
@@ -467,12 +699,18 @@ def write_custom_rows(
         "physical_table": physical_table,
         "row_count": len(prepared),
     }
-    if not _is_postgres(db):
+    backend = _custom_table_backend(db)
+    if backend is None:
         return {**payload, "status": "skipped", "reason": "postgresql_required"}
     if not prepared:
         return {**payload, "status": "written", "written": 0}
 
     written = 0
+    sqlite_column_types = (
+        _sqlite_custom_column_types(db, table=physical_table)
+        if backend == "sqlite_evaluation"
+        else None
+    )
     with _custom_table_budget_guard(uow), fail_closed_savepoint(db):
         if uow is not None:
             uow.reserve_write(
@@ -484,6 +722,7 @@ def write_custom_rows(
                 db,
                 table=physical_table,
                 rows=chunk,
+                sqlite_column_types=sqlite_column_types,
             )
         if written != len(prepared):  # pragma: no cover - chunk proof is exact
             raise CustomTablePersistenceError(
@@ -516,7 +755,8 @@ def select_custom_rows(
     requested_limit = _select_limit(limit, hard_limit=limits.read_rows)
     if not isinstance(descending, bool):
         raise CustomTableError("custom table descending must be a boolean")
-    if not _is_postgres(db):
+    backend = _custom_table_backend(db)
+    if backend is None:
         return []
     condition, params = _where_clause(
         where,
@@ -533,6 +773,16 @@ def select_custom_rows(
         sql += f' ORDER BY {_quote(_validate_column_name(order_by))}{direction}'
     if requested_limit == 0:
         return []
+    sqlite_column_types = (
+        _sqlite_custom_column_types(db, table=physical_table)
+        if backend == "sqlite_evaluation"
+        else None
+    )
+    if sqlite_column_types is not None:
+        params = _sqlite_normalize_named_params(
+            params,
+            column_types=sqlite_column_types,
+        )
     params["_limit"] = (
         requested_limit if limit is not None else limits.read_rows + 1
     )
@@ -542,12 +792,15 @@ def select_custom_rows(
         max_row_buffer=min(requested_limit + int(limit is None), 256),
     )
     result = db.execute(statement, params)
-    return _bounded_custom_result_rows(
+    rows = _bounded_custom_result_rows(
         result,
         requested_limit=requested_limit,
         implicit_limit=limit is None,
         limits=limits,
+        sqlite_column_types=sqlite_column_types,
     )
+    _report_custom_table_read(physical_table)
+    return rows
 
 
 def update_custom_rows(
@@ -594,7 +847,8 @@ def update_custom_rows(
         "table": logical_table,
         "physical_table": physical_table,
     }
-    if not _is_postgres(db):
+    backend = _custom_table_backend(db)
+    if backend is None:
         return {**payload, "status": "skipped", "reason": "postgresql_required"}
     _assert_custom_parameter_bytes(
         params,
@@ -606,6 +860,19 @@ def update_custom_rows(
         operation="update",
         uow=uow,
     )
+    if backend == "sqlite_evaluation":
+        sqlite_column_types = _sqlite_custom_column_types(
+            db,
+            table=physical_table,
+        )
+        params = _sqlite_normalize_named_params(
+            params,
+            column_types=sqlite_column_types,
+        )
+        where_params = _sqlite_normalize_named_params(
+            where_params,
+            column_types=sqlite_column_types,
+        )
     with _custom_table_budget_guard(uow), fail_closed_savepoint(db):
         target_ids = _locked_custom_row_ids(
             db,
@@ -614,6 +881,7 @@ def update_custom_rows(
             params=where_params,
             max_rows=target_limit,
             overflow_limit=overflow_limit,
+            lock_rows=backend == "postgresql",
         )
         if uow is not None:
             uow.reserve_mutation(len(target_ids))
@@ -657,7 +925,8 @@ def delete_custom_rows(
         "table": logical_table,
         "physical_table": physical_table,
     }
-    if not _is_postgres(db):
+    backend = _custom_table_backend(db)
+    if backend is None:
         return {**payload, "status": "skipped", "reason": "postgresql_required"}
     _assert_custom_parameter_bytes(
         params,
@@ -669,6 +938,14 @@ def delete_custom_rows(
         operation="delete",
         uow=uow,
     )
+    if backend == "sqlite_evaluation":
+        params = _sqlite_normalize_named_params(
+            params,
+            column_types=_sqlite_custom_column_types(
+                db,
+                table=physical_table,
+            ),
+        )
     with _custom_table_budget_guard(uow), fail_closed_savepoint(db):
         target_ids = _locked_custom_row_ids(
             db,
@@ -677,6 +954,7 @@ def delete_custom_rows(
             params=params,
             max_rows=target_limit,
             overflow_limit=overflow_limit,
+            lock_rows=backend == "postgresql",
         )
         if uow is not None:
             uow.reserve_mutation(len(target_ids))
@@ -926,6 +1204,7 @@ def _insert_custom_chunk(
     *,
     table: str,
     rows: list[_PreparedCustomRow],
+    sqlite_column_types: Mapping[str, str] | None = None,
 ) -> int:
     if not rows:
         return 0
@@ -938,9 +1217,18 @@ def _insert_custom_chunk(
                 "custom table batch mixed incompatible column sets"
             )
         placeholders: list[str] = []
-        for column_index, value in enumerate(row.values):
+        for column_index, (column, value) in enumerate(
+            zip(row.columns, row.values, strict=True)
+        ):
             parameter = f"v_{row_index}_{column_index}"
-            params[parameter] = value
+            params[parameter] = (
+                _sqlite_encode_custom_value(
+                    value,
+                    column_type=sqlite_column_types[column],
+                )
+                if sqlite_column_types is not None
+                else value
+            )
             placeholders.append(f":{parameter}")
         value_groups.append(f"({', '.join(placeholders)})")
     column_sql = ", ".join(_quote(column) for column in columns)
@@ -982,6 +1270,7 @@ def _bounded_custom_result_rows(
     requested_limit: int,
     implicit_limit: bool,
     limits: CustomTableLimits,
+    sqlite_column_types: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     total_bytes = 0
@@ -1003,6 +1292,14 @@ def _bounded_custom_result_rows(
                     "custom table select row exceeds its column limit"
                 )
             row = dict(mapping)
+            if sqlite_column_types is not None:
+                row = {
+                    key: _sqlite_decode_custom_value(
+                        value,
+                        column_type=sqlite_column_types.get(key, ""),
+                    )
+                    for key, value in row.items()
+                }
             remaining = limits.read_total_bytes - total_bytes
             estimated_bytes = _bounded_custom_value_bytes(
                 row,
@@ -1065,11 +1362,13 @@ def _locked_custom_row_ids(
     params: dict[str, Any],
     max_rows: int,
     overflow_limit: str = "hard row limit",
+    lock_rows: bool = True,
 ) -> list[int]:
     selection_params = {**params, "_mutation_limit": max_rows + 1}
     statement = _custom_text(
         f'SELECT "id" FROM {_quote(table)}{condition} '
-        'ORDER BY "id" LIMIT :_mutation_limit FOR UPDATE',
+        'ORDER BY "id" LIMIT :_mutation_limit'
+        + (" FOR UPDATE" if lock_rows else ""),
         selection_params,
     )
     values = db.execute(statement, selection_params).scalars().all()
@@ -1284,3 +1583,23 @@ def _validate_column_name(value: object) -> str:
 def _is_postgres(db: Session) -> bool:
     bind = db.get_bind()
     return bind is not None and bind.dialect.name == "postgresql"
+
+
+def sqlite_evaluation_custom_tables_enabled() -> bool:
+    """Return the explicit host-only SQLite evaluation compatibility switch."""
+
+    return os.environ.get(SQLITE_EVALUATION_ENV_FLAG, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _custom_table_backend(db: Session) -> str | None:
+    bind = db.get_bind()
+    dialect = str(getattr(getattr(bind, "dialect", None), "name", ""))
+    if dialect == "postgresql":
+        return "postgresql"
+    if dialect == "sqlite" and sqlite_evaluation_custom_tables_enabled():
+        return "sqlite_evaluation"
+    return None

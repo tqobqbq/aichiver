@@ -17,9 +17,13 @@ from webarchiver.site_ai.agent_generation import AgentGenerationError, run_agent
 from webarchiver.site_ai.agent_lease import (
     ControlEnvelope,
     FinishArtifacts,
-    KnowledgeDeclaration,
 )
 from webarchiver.site_ai.agent_run import AgentRun
+from webarchiver.site_ai.induction_state import (
+    INDUCTION_STATE_ENV,
+    INDUCTION_STATE_PROFILE,
+    write_induction_state,
+)
 from webarchiver.site_ai.agent_supervisor import (
     AgentTurnResult,
     ResolvedTarget,
@@ -69,7 +73,12 @@ class _AuthoringAgent:
 
     def __call__(self, **kwargs) -> AgentTurnResult:
         self.calls.append(kwargs)
-        draft = Path(kwargs["cwd"])
+        mcp_env = kwargs.get("mcp_env")
+        draft = Path(
+            mcp_env["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"]
+            if isinstance(mcp_env, dict)
+            else kwargs["cwd"]
+        )
         for relative in self.written_files:
             target = draft / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -90,6 +99,17 @@ class _AuthoringAgent:
                     router=self.router,
                     supersedes=self.supersedes,
                     plans=self.plans,
+                    active_crawl=(
+                        {
+                            "worthwhile": True,
+                            "evidence": "stable incremental discovery supports periodic crawling",
+                        }
+                        if self.plans
+                        else {
+                            "worthwhile": False,
+                            "reason": "no evidence-backed periodic discovery value",
+                        }
+                    ),
                     live_checks=[_live_check(self.script)],
                     knowledge={"no_candidate_reason": "site-specific result"},
                 ),
@@ -106,6 +126,36 @@ class _AuthoringAgent:
         )
 
 
+class _RefusingAgent:
+    def __init__(self, reason: str = "no stable deterministic schema") -> None:
+        self.reason = reason
+        self.calls: list[dict[str, object]] = []
+
+    def __call__(self, **kwargs) -> AgentTurnResult:
+        self.calls.append(kwargs)
+        mcp_env = kwargs.get("mcp_env")
+        draft = Path(mcp_env["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"])
+        (draft / "partial.py").write_text("# incomplete\n", encoding="utf-8")
+        return AgentTurnResult(
+            envelope=ControlEnvelope(action="refuse", reason=self.reason),
+            session_id="refusal-session",
+            metrics={"model_invoked": True, "tool_call_count": 1},
+        )
+
+
+def _fake_codex_runtime(tmp_path: Path) -> dict[str, Path]:
+    session_root = tmp_path / "anonymous-runtime" / "session-0123456789abcdef0123456789abcdef"
+    workspace = session_root / "workspace"
+    codex_home = session_root / "codex-home"
+    workspace.mkdir(parents=True)
+    codex_home.mkdir()
+    return {
+        "session_root": session_root,
+        "workspace": workspace,
+        "codex_home": codex_home,
+    }
+
+
 def _run(
     monkeypatch,
     tmp_path: Path,
@@ -115,8 +165,25 @@ def _run(
     validate=None,
     run_id: str = "generation",
     provider: str = "codex",
+    live_mode: bool = False,
     **overrides,
 ):
+    if "agent_reference_root" not in overrides:
+        from webarchiver.site_ai import agent_reference
+
+        monkeypatch.setattr(
+            agent_reference,
+            "build_agent_reference_tree",
+            lambda _source, target, **_kwargs: Path(target).mkdir(
+                parents=True,
+                exist_ok=True,
+            ),
+        )
+        monkeypatch.setattr(
+            agent_reference,
+            "validate_agent_reference_tree",
+            lambda *_args, **_kwargs: None,
+        )
     resolved = target or ResolvedTarget(
         folder_key="new",
         source_dir=None,
@@ -140,11 +207,15 @@ def _run(
         "validate_agent_draft",
         validate or (lambda **_kwargs: {"status": "ok"}),
     )
-    monkeypatch.setattr(agent_generation, "live_explore_enabled", lambda: False)
+    monkeypatch.setattr(
+        agent_generation,
+        "live_explore_enabled",
+        lambda: live_mode,
+    )
     monkeypatch.setattr(
         agent_generation,
         "model_boundary_forbidden_values",
-        lambda *_args, **_kwargs: (),
+        lambda *_args, **_kwargs: {},
     )
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_PROVIDER", provider)
     repo = tmp_path / "repo"
@@ -203,14 +274,12 @@ def test_live_exploration_context_is_merged_and_code_owned_data_wins() -> None:
         {
             "entry_urls": ["https://current.example/"],
             "passive_capture_count": 3,
-            "passive_discovery_disabled": True,
             "subject_term": "code value",
         },
     ) == {
         "rewrite_context": {"package_id": 4},
         "entry_urls": ["https://current.example/"],
         "passive_capture_count": 3,
-        "passive_discovery_disabled": True,
         "subject_term": "code value",
     }
     assert agent_generation._merge_live_explore_context(
@@ -248,8 +317,25 @@ def test_live_exploration_context_preserves_frozen_entry_strings(
         assert agent_generation._live_explore_context(db, apex=apex) == {
             "entry_urls": frozen,
             "passive_capture_count": 0,
-            "passive_discovery_disabled": True,
             "subject_term": "正確",
+        }
+        prompt, target_context = agent_generation._autonomous_prompt_and_context(
+            db,
+            apex=apex,
+            base_prompt="BASE",
+            context={"subject_term": "caller value"},
+        )
+        visible_context = json.loads(prompt.rsplit(": ", 1)[1])
+        assert visible_context == {
+            "apex": "example.test",
+            "apex_id": int(apex.id),
+            "entry_urls": frozen,
+            "passive_capture_count": 0,
+            "subject_term": "正確",
+        }
+        assert target_context == {
+            "entry_urls": frozen,
+            "passive_capture_count": 0,
         }
     finally:
         db.close()
@@ -272,6 +358,10 @@ def test_run_agent_generation_registers_finished_build(
     assert result["authored"]["codecs"][0].endswith("/0.codec.html")
     assert result["authored"]["router"].endswith("/router.py")
     assert result["authored"]["supersedes"] == {}
+    assert result["authored"]["active_crawl"] == {
+        "worthwhile": False,
+        "reason": "no evidence-backed periodic discovery value",
+    }
     assert result["lease"]["folder_key"] == "new"
     assert result["validation"]["status"] == "ok"
     assert result["validation"]["model_visible_leakage_audit"]["passed"] is True
@@ -279,6 +369,226 @@ def test_run_agent_generation_registers_finished_build(
     assert result["agent"]["build_turn_count"] == 1
     assert result["agent"]["turn_count"] == 1
     assert [call["phase"] for call in agent.calls] == ["build"]
+
+
+def test_supervisor_hides_induction_path_and_host_finish_reads_same_state(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    agent = _AuthoringAgent()
+    persisted_state = {
+        "profile": INDUCTION_STATE_PROFILE,
+        "evidence": {
+            "0.codec.html": [
+                {
+                    "structure_group_id": "structure-test",
+                    "capture_ids": [11, 12],
+                    "instance_urls": [
+                        "https://example.test/items/11",
+                        "https://example.test/items/12",
+                    ],
+                }
+            ]
+        },
+        "certifications": {
+            "0.codec.html": {
+                "codec_sha256": "a" * 64,
+                "evidence_sha256": "b" * 64,
+            }
+        },
+    }
+    read_paths: list[Path] = []
+    validated_states: list[object] = []
+    real_read_state = agent_generation.read_induction_state
+
+    def read_state(path: str | Path) -> dict[str, object]:
+        read_paths.append(Path(path))
+        return real_read_state(path)
+
+    def writing_agent(**kwargs) -> AgentTurnResult:
+        result = agent(**kwargs)
+        write_induction_state(
+            kwargs["mcp_env"][INDUCTION_STATE_ENV],
+            persisted_state,
+        )
+        return result
+
+    def validate(**kwargs) -> dict[str, object]:
+        validated_states.append(kwargs.get("induction_state"))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(agent_generation, "read_induction_state", read_state)
+    result = _run(
+        monkeypatch,
+        tmp_path,
+        writing_agent,
+        validate=validate,
+        run_id="induction-host-finish",
+    )
+
+    [call] = agent.calls
+    mcp_env = call["mcp_env"]
+    state_path = Path(mcp_env[INDUCTION_STATE_ENV])
+    draft_path = Path(mcp_env["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"])
+    assert state_path.is_file()
+    assert state_path.parent.name == "audit"
+    assert not state_path.is_relative_to(draft_path)
+    assert str(state_path) not in str(call["prompt"])
+    assert str(state_path) not in "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in draft_path.rglob("*")
+        if path.is_file()
+    )
+    assert read_paths == [state_path]
+    assert validated_states == [persisted_state]
+    assert result["validation"]["status"] == "ok"
+
+
+def test_run_agent_generation_returns_audited_refusal_without_registration(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    agent = _RefusingAgent("site evidence has no stable entity boundary")
+
+    result = _run(
+        monkeypatch,
+        tmp_path,
+        agent,
+        register_script=lambda *_args, **_kwargs: pytest.fail(
+            "refusal must not register a script"
+        ),
+    )
+
+    assert result["status"] == "refused"
+    assert result["refusal"] == {
+        "reason": "site evidence has no stable entity boundary",
+        "recommended_action": "keep_default_capture",
+    }
+    assert result["lease"]["state"] == "refused"
+    assert result["lease"]["draft_discarded"] is True
+    assert not Path(result["lease"]["draft_root"]).exists()
+    assert result["agent"]["build_turn_count"] == 1
+    output_root = tmp_path / "runs" / "generation" / "output"
+    assert json.loads((output_root / "decision.json").read_text())["action"] == "refuse"
+    assert json.loads((output_root / "final.json").read_text())["decision"] == "refused"
+
+
+def test_rewrite_agent_refusal_requires_human_review(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source-package"
+    source.mkdir()
+    agent = _RefusingAgent()
+
+    result = _run(
+        monkeypatch,
+        tmp_path,
+        agent,
+        target=ResolvedTarget(
+            folder_key="package-41",
+            source_dir=source,
+            target_script_id=41,
+        ),
+    )
+
+    assert result["status"] == "refused"
+    assert result["refusal"]["recommended_action"] == "human_review_required"
+    assert result["lease"]["target_script_id"] == 41
+
+
+def test_finish_with_plans_does_not_implicitly_run_live_or_plan_tools(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    from webarchiver.site_ai import draft_live_gate, draft_plan_gate, review_assets
+
+    agent = _AuthoringAgent(plans={"plans.py:incremental": 3600})
+    monkeypatch.setattr(
+        agent_generation,
+        "_live_explore_context",
+        lambda *_args, **_kwargs: {
+            "entry_urls": ["https://example.test/items/1"],
+            "passive_capture_count": 1,
+        },
+    )
+    monkeypatch.setattr(
+        review_assets,
+        "candidate_knowledge_snapshot",
+        lambda **_kwargs: {},
+    )
+    monkeypatch.setattr(
+        draft_live_gate,
+        "run_draft_live_gate",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("finish must not invoke the optional live-check tool")
+        ),
+    )
+    monkeypatch.setattr(
+        draft_plan_gate,
+        "run_draft_plan_gate",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("finish must not execute a generated plan")
+        ),
+    )
+
+    result = _run(
+        monkeypatch,
+        tmp_path,
+        agent,
+        live_mode=True,
+        run_id="plan-retry",
+    )
+
+    assert "draft_live_gate" not in result["validation"]
+    assert "draft_plan_gate" not in result["validation"]
+    assert [call["resume_session"] for call in agent.calls] == [None]
+
+
+def test_finish_without_plans_does_not_implicitly_run_live_or_plan_tools(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    from webarchiver.site_ai import draft_live_gate, draft_plan_gate, review_assets
+
+    monkeypatch.setattr(
+        agent_generation,
+        "_live_explore_context",
+        lambda *_args, **_kwargs: {
+            "entry_urls": ["https://example.test/items/1"],
+            "passive_capture_count": 1,
+        },
+    )
+    monkeypatch.setattr(
+        review_assets,
+        "candidate_knowledge_snapshot",
+        lambda **_kwargs: {},
+    )
+    monkeypatch.setattr(
+        draft_live_gate,
+        "run_draft_live_gate",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("finish must not invoke the optional live-check tool")
+        ),
+    )
+    monkeypatch.setattr(
+        draft_plan_gate,
+        "run_draft_plan_gate",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("plan gate must not run without declarations")
+        ),
+    )
+
+    result = _run(
+        monkeypatch,
+        tmp_path,
+        _AuthoringAgent(),
+        live_mode=True,
+        run_id="no-plan-gate",
+    )
+
+    assert "draft_live_gate" not in result["validation"]
+    assert "draft_plan_gate" not in result["validation"]
 
 
 def test_existing_target_build_is_append_only_and_preserves_target_identity(
@@ -359,6 +669,10 @@ def test_generation_returns_declared_plans_and_lineage(
     )
 
     assert result["authored"]["supersedes"] == {"0.py": 77}
+    assert result["authored"]["active_crawl"] == {
+        "worthwhile": True,
+        "evidence": "stable incremental discovery supports periodic crawling",
+    }
     assert result["authored"]["plans"] == plans
     assert result["authored"]["plans_module"].endswith("/plans.py")
 
@@ -427,7 +741,7 @@ def test_generation_rejects_stale_reference_before_agent_turn(
             agent_reference_root=stale,
         )
 
-    assert "profile marker does not match" in str(raised.value.__cause__)
+    assert "manifest is unavailable" in str(raised.value.__cause__)
     assert agent.calls == []
 
 
@@ -529,59 +843,6 @@ def test_agent_metrics_preserve_budget_exhaustion_as_inconclusive(
     assert metrics["evaluation_classification"] == "inconclusive"
 
 
-def test_knowledge_finish_issues_require_real_current_session_topics(
-    monkeypatch,
-) -> None:
-    from webarchiver.site_ai import review_assets
-
-    assert agent_generation._knowledge_finish_issues(
-        SimpleNamespace(knowledge=None), apex_domain_id=7
-    ) == [
-        "finish artifacts require knowledge.updated_topics or knowledge.no_candidate_reason"
-    ]
-    assert agent_generation._knowledge_finish_issues(
-        SimpleNamespace(
-            knowledge=KnowledgeDeclaration(no_candidate_reason="nothing reusable")
-        ),
-        apex_domain_id=7,
-    ) == []
-
-    current = {"candidate/general.md": "same"}
-    monkeypatch.setattr(
-        review_assets,
-        "list_global_knowledge",
-        lambda **_kwargs: [{"path": "candidate/general.md"}],
-    )
-    monkeypatch.setattr(
-        review_assets,
-        "candidate_knowledge_snapshot",
-        lambda **_kwargs: dict(current),
-    )
-    artifacts = SimpleNamespace(
-        knowledge=KnowledgeDeclaration(updated_topics=["candidate/general.md"])
-    )
-    unchanged = agent_generation._knowledge_finish_issues(
-        artifacts,
-        apex_domain_id=7,
-        candidate_baseline={"candidate/general.md": "same"},
-    )
-    assert unchanged and "unchanged candidate" in unchanged[0]
-
-    current["candidate/general.md"] = "changed"
-    assert agent_generation._knowledge_finish_issues(
-        artifacts,
-        apex_domain_id=7,
-        candidate_baseline={"candidate/general.md": "same"},
-    ) == []
-    missing = agent_generation._knowledge_finish_issues(
-        SimpleNamespace(
-            knowledge=KnowledgeDeclaration(updated_topics=["candidate/missing.md"])
-        ),
-        apex_domain_id=7,
-    )
-    assert missing and "no matching candidate" in missing[0]
-
-
 def test_autonomous_session_timeout_is_opt_in(monkeypatch) -> None:
     monkeypatch.delenv(agent_generation.AUTONOMOUS_SESSION_TIMEOUT_ENV, raising=False)
     assert agent_generation._autonomous_session_timeout_seconds() is None
@@ -628,14 +889,16 @@ def test_agent_repo_root_falls_back_outside_git(monkeypatch, tmp_path: Path) -> 
     assert agent_repo_root() == str(plain)
 
 
-def test_production_codex_home_is_cleaned_after_setup_failure(
+def test_production_codex_runtime_is_not_prepared_after_visibility_failure(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
+    scrubbed: list[Path] = []
     prepared: list[Path] = []
     cleaned: list[Path] = []
     repo = tmp_path / "repo"
     repo.mkdir()
+    runtime = _fake_codex_runtime(tmp_path)
     monkeypatch.setattr(agent_generation, "live_explore_enabled", lambda: False)
     monkeypatch.setattr(agent_generation, "resolve_cli_provider_name", lambda: "codex")
     monkeypatch.setattr(
@@ -652,8 +915,16 @@ def test_production_codex_home_is_cleaned_after_setup_failure(
     )
     monkeypatch.setattr(
         agent_generation,
-        "prepare_site_ai_codex_home",
-        lambda path: prepared.append(Path(path)),
+        "prepare_site_ai_codex_runtime",
+        lambda: (
+            prepared.append(runtime["session_root"])
+            or runtime
+        ),
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "scrub_stale_site_ai_codex_homes",
+        lambda path: scrubbed.append(Path(path)),
     )
     monkeypatch.setattr(
         agent_generation,
@@ -676,5 +947,185 @@ def test_production_codex_home_is_cleaned_after_setup_failure(
             script_root=repo / "scripts",
         )
 
-    assert prepared == [tmp_path / "runs" / "cleanup" / "codex-home"]
-    assert cleaned == prepared
+    assert scrubbed == [tmp_path / "runs"]
+    assert prepared == []
+    assert cleaned == []
+
+
+def test_production_codex_home_cleanup_failure_preserves_generation_error(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    root_error = RuntimeError("supervisor setup failed")
+    cleanup_error = RuntimeError("secondary cleanup failure")
+    cleaned: list[Path] = []
+    runtime = _fake_codex_runtime(tmp_path)
+    monkeypatch.setattr(
+        agent_generation,
+        "_resolve_agent_turn_for_run",
+        lambda _provider: lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("must fail before model turn")
+        ),
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "scrub_stale_site_ai_codex_homes",
+        lambda _path: None,
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "prepare_site_ai_codex_runtime",
+        lambda: runtime,
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "cleanup_site_ai_codex_home",
+        lambda path: (
+            cleaned.append(Path(path))
+            or (_ for _ in ()).throw(cleanup_error)
+        ),
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "SiteAiAgentSupervisor",
+        lambda **_kwargs: (_ for _ in ()).throw(root_error),
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        _run(
+            monkeypatch,
+            tmp_path,
+            _AuthoringAgent(),
+            agent_turn=None,
+            run_id="preserve-root",
+        )
+
+    assert raised.value is root_error
+    assert cleaned == [runtime["codex_home"]]
+
+
+def test_production_codex_home_cleanup_failure_propagates_after_success(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    agent = _AuthoringAgent()
+    cleanup_error = RuntimeError("cleanup failed")
+    runtime = _fake_codex_runtime(tmp_path)
+    monkeypatch.setattr(
+        agent_generation,
+        "_resolve_agent_turn_for_run",
+        lambda _provider: agent,
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "scrub_stale_site_ai_codex_homes",
+        lambda _path: None,
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "prepare_site_ai_codex_runtime",
+        lambda: runtime,
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "cleanup_site_ai_codex_home",
+        lambda _path: (_ for _ in ()).throw(cleanup_error),
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        _run(
+            monkeypatch,
+            tmp_path,
+            agent,
+            agent_turn=None,
+            run_id="cleanup-fails-after-success",
+        )
+
+    assert raised.value is cleanup_error
+
+
+def test_production_codex_home_prepare_failure_is_not_recleaned(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    agent = _AuthoringAgent()
+    prepare_error = RuntimeError("prepare failed")
+    cleaned: list[Path] = []
+    monkeypatch.setattr(
+        agent_generation,
+        "_resolve_agent_turn_for_run",
+        lambda _provider: agent,
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "scrub_stale_site_ai_codex_homes",
+        lambda _path: None,
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "prepare_site_ai_codex_runtime",
+        lambda: (_ for _ in ()).throw(prepare_error),
+    )
+    monkeypatch.setattr(
+        agent_generation,
+        "cleanup_site_ai_codex_home",
+        lambda path: cleaned.append(Path(path)),
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        _run(
+            monkeypatch,
+            tmp_path,
+            agent,
+            agent_turn=None,
+            run_id="prepare-fails",
+        )
+
+    assert raised.value is prepare_error
+    assert cleaned == []
+
+
+def test_production_wrapper_really_prepares_and_cleans_isolated_codex_home(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    from webarchiver.site_ai import agent_codex
+
+    source_home = tmp_path / "source-codex-home"
+    source_home.mkdir()
+    (source_home / "config.toml").write_text("", encoding="utf-8")
+    (source_home / "auth.json").write_text(
+        '{"synthetic":"credential"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    anonymous_root = tmp_path / "codex-agent-runtime"
+    monkeypatch.setattr(
+        agent_codex,
+        "site_ai_codex_anonymous_runtime_root",
+        lambda: anonymous_root,
+    )
+    agent = _AuthoringAgent()
+    monkeypatch.setattr(
+        agent_generation,
+        "_resolve_agent_turn_for_run",
+        lambda _provider: agent,
+    )
+
+    result = _run(
+        monkeypatch,
+        tmp_path,
+        agent,
+        agent_turn=None,
+        run_id="real-codex-home-wrapper",
+    )
+
+    assert result["status"] == "agent_authored"
+    [isolated] = list(anonymous_root.glob("session-*/codex-home"))
+    assert (isolated / agent_codex.SITE_AI_CODEX_HOME_MARKER).is_file()
+    assert not (isolated / "config.toml").exists()
+    assert not (isolated / "auth.json").exists()
+    [call] = agent.calls
+    assert Path(call["cwd"]).name == "workspace"
+    assert Path(call["cwd"]).parent == isolated.parent
+    assert call["anonymous_cli_runtime"] is True

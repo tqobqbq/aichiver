@@ -40,6 +40,7 @@ from webarchiver.site_ai.governance_locks import (
 )
 from webarchiver.site_ai.historical_acceptance import assert_historical_acceptance
 from webarchiver.site_ai.records import STAGING_STAGE, clear_staging_records, promote_staging_records
+from webarchiver.time import unix_seconds
 
 PRODUCTION_FINALIZE_THRESHOLD = 10
 
@@ -318,19 +319,53 @@ def record_refused_generation(
     package_dir: Path,
     generated_spec: dict[str, object] | None,
     refusal: dict[str, object],
+    predecessor_package_id: int | None = None,
 ) -> SiteAiPackage:
-    change_plan = _refusal_change_plan(generated_spec, refusal)
+    from webarchiver.site_ai.package_paths import site_packages_root
+    from webarchiver.site_ai.path_safety import path_is_under
+
+    refusal_root = Path(package_dir).expanduser().resolve(strict=False)
+    production_root = site_packages_root().expanduser().resolve(strict=False)
+    if path_is_under(refusal_root, production_root):
+        raise ValueError(
+            "refused generation audit must not use a production package directory"
+        )
+    normalized_refusal = dict(refusal)
+    normalized_refusal["recommended_action"] = (
+        "human_review_required"
+        if predecessor_package_id is not None
+        else "keep_default_capture"
+    )
+    change_plan = _refusal_change_plan(generated_spec, normalized_refusal)
+    if predecessor_package_id is not None:
+        if (
+            isinstance(predecessor_package_id, bool)
+            or int(predecessor_package_id) <= 0
+        ):
+            raise ValueError("predecessor_package_id must be a positive integer")
+        change_plan["predecessor_package_id"] = int(predecessor_package_id)
+    manifest: dict[str, object] = {
+        "profile": "site-ai-refused-package-v1",
+        "status": "refused",
+        "apex_hostname": apex_hostname,
+        "review_only": True,
+        "production_eligible": False,
+    }
+    if predecessor_package_id is not None:
+        manifest["predecessor_package_id"] = int(predecessor_package_id)
     package = SiteAiPackage(
         apex_domain_id=apex_domain_id,
         apex_hostname=apex_hostname,
         script_id=None,
-        package_path=str(package_dir),
+        package_path=str(refusal_root),
         package_version="refused",
         status="refused",
-        manifest_json={"status": "refused", "apex_hostname": apex_hostname},
+        manifest_json=manifest,
         contract_json=generated_spec or {},
         change_plan_json=change_plan,
-        review_note=str(refusal.get("reason") or "LLM refused generation"),
+        review_note=str(
+            normalized_refusal.get("reason") or "LLM refused generation"
+        ),
     )
     db.add(package)
     db.flush()
@@ -366,7 +401,7 @@ def record_production_success(
             "production_success_count": package.production_success_count,
             "action": decision.action,
             "raw_html_included": False,
-            "created_at": datetime.now(UTC).isoformat(),
+            "created_at": unix_seconds(datetime.now(UTC)),
         }
     db.flush()
     return package
@@ -416,18 +451,28 @@ def _drop_trial_schemas(db: Session, *, package: SiteAiPackage) -> None:
 
 
 def _refusal_change_plan(generated_spec: dict[str, object] | None, refusal: dict[str, object]) -> dict[str, object]:
+    reason = str(refusal.get("reason") or "LLM refused generation")
     if isinstance(generated_spec, dict) and isinstance(generated_spec.get("change_plan"), dict):
         plan = dict(generated_spec["change_plan"])
-        plan.setdefault("recommended_action", refusal.get("recommended_action") or "keep_default_capture")
-        return plan
-    return {
-        "decision": "refuse_generation",
-        "reason": str(refusal.get("reason") or "LLM refused generation"),
-        "change_type": "refusal",
-        "recommended_action": refusal.get("recommended_action") or "keep_default_capture",
-        "render_impact": "No site AI renderer will be promoted.",
-        "rollback_plan": "Continue default capture.",
-    }
+    else:
+        plan = {}
+    plan.update(
+        {
+            "decision": "refuse_generation",
+            "reason": reason,
+            "change_type": "refusal",
+            "recommended_action": (
+                refusal.get("recommended_action") or "keep_default_capture"
+            ),
+        }
+    )
+    plan.setdefault("render_impact", "No site AI renderer will be promoted.")
+    plan["rollback_plan"] = (
+        "Keep the apex paused and the predecessor frozen pending human review."
+        if plan["recommended_action"] == "human_review_required"
+        else "Continue default capture."
+    )
+    return plan
 
 
 __all__ = [

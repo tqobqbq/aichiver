@@ -54,7 +54,11 @@ def handle_request(meta: SiteAiMetaTools, request: dict[str, Any]) -> dict[str, 
         result = {"tools": meta.mcp_tool_definitions()}
     elif method == "tools/call":
         params = request.get("params") or {}
-        payload = dispatch_meta_tool(meta, str(params.get("name") or ""), params.get("arguments") or {})
+        payload = dispatch_meta_tool(
+            meta,
+            str(params.get("name") or ""),
+            params.get("arguments", {}),
+        )
         result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
         if payload.get("status") == "error":
             result["isError"] = True
@@ -94,6 +98,10 @@ def build_context_from_env() -> Any:
     from webarchiver.application.archive_service import ArchiveService
     from webarchiver.db.session import SessionLocal
     from webarchiver.site_ai.tools import SiteAiToolContext
+    from webarchiver.site_ai.induction_state import (
+        INDUCTION_STATE_ENV,
+        read_induction_state,
+    )
     from webarchiver.site_ai.review_assets import CANDIDATE_KNOWLEDGE_BASELINE_ENV
     from webarchiver.storage.factory import build_artifact_storage
 
@@ -109,6 +117,14 @@ def build_context_from_env() -> Any:
             str(path): str(digest)
             for path, digest in parsed_baseline.items()
         }
+    induction_state_path = os.environ.get(INDUCTION_STATE_ENV) or None
+    induction_state = read_induction_state(induction_state_path)
+    raw_evidence = induction_state["evidence"]
+    raw_certifications = induction_state["certifications"]
+    if not isinstance(raw_evidence, dict) or not isinstance(
+        raw_certifications, dict
+    ):  # pragma: no cover - strict state loader guarantees both mappings
+        raise ValueError("invalid induction state")
     return SiteAiToolContext(
         db=SessionLocal(),
         apex_domain_id=apex_id,
@@ -120,6 +136,15 @@ def build_context_from_env() -> Any:
         reference_root=os.environ.get("WEBARCHIVER_SITE_AI_MCP_REFERENCE_ROOT") or None,
         script_table_names=script_tables,
         candidate_knowledge_baseline=candidate_baseline,
+        codec_induction_evidence={
+            str(path): tuple(dict(group) for group in groups)
+            for path, groups in raw_evidence.items()
+        },
+        codec_induction_certifications={
+            str(path): {str(key): str(value) for key, value in certification.items()}
+            for path, certification in raw_certifications.items()
+        },
+        induction_state_path=induction_state_path,
     )
 
 

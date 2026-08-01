@@ -1,212 +1,101 @@
 # 需求与框架总览
 
-本文件同时记录两件事：
-
-1. WebArchiver 的产品意图和关键工程约束
-2. 当前仓库已经确认的目标框架决定
-
-它不是“当前代码实现说明书”。如果需要了解现有实现与目标框架的偏差，请同时阅读 `docs/current-state-and-architecture-debt.md`。
-
-## 状态摘要
-
-| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
-|---|---|---|
-| Python-first 归档平台，以 PostgreSQL 和对象存储式 artifact 为核心 | ORM/final schema、artifact storage、capture/replay、metadata-only search、schema drift gate 已存在 | productization gate 当前仍受本机 `WEBARCHIVER_SECRET_KEY` 等环境项阻塞 |
-| 采集方式覆盖 requests、Playwright、POST 与治理后的站点脚本 | baseline requests、Playwright fallback metadata、POST baseline、capability policy、route package trial 路径已接通 | 浏览器扩展采集不在一期承诺；扩展已整体删除 |
-| AI 生成站点脚本经过 trial、评估、审核再进入可信路径 | `site_ai/` 生成、materialize、trial、review governance 和 AI smoke surface 已存在；site-ai dry-run smoke 与 Operator Dashboard 已落地 | 真实 LLM / 第三方站点的长链路仍需 operator 验证 |
-
-## 文档角色
-
-- 本文负责回答“项目应该做成什么样”
-- `docs/architecture.md` 负责回答“运行时怎么拆分”
-- `docs/repository-structure.md` 负责回答“代码应该放在哪里”
-- `docs/current-state-and-architecture-debt.md` 负责回答“当前仓库离目标态还差什么”
-
-## 产品目标
-
-WebArchiver 是一个 Python-first 的归档抓取系统，目标上更接近“可治理、可演进的归档平台”，而不是一次性脚本工具。
-
-系统应当支持：
-
-- 以 PostgreSQL 记录核心状态
-- 通过多种采集方式保留页面证据
-- 通过迭代 crawl frontier 持续扩展高价值 URL 集合
-- 让脚本承载领域特定抓取逻辑、持久化逻辑和渲染逻辑
-- 让 AI 分析已抓取页面并生成新的领域脚本或路由包
-- 让 AI 产物先试运行，再经审核晋升为受信任执行单元
-
-## 一期优先站点
-
-当前优先处理：
-
-- 论坛
-- 博客
-- 个人站点
-
-这意味着一期能力应偏向：
-
-- 列表页与详情页的发现关系
-- 线程、文章、归档页等常见 URL 结构
-- HTML 为主的证据保存与离线重建
-
-## 采集方式
-
-目标框架需要支持以下采集方式：
-
-- requests / httpx 风格采集
-- Playwright 采集
-- 浏览器扩展单页采集（**远期目标，未实现**：扩展已整体删除，见 `docs/plugin.md`）
-- 浏览器扩展时间窗口采集（**远期目标，未实现**，同上）
-
-这些方式共享一套平台治理、持久化和渲染契约，但各自可以有不同的 transport 行为。浏览器扩展采集不属于一期承诺，扩展代码已删除。
-
-## AI 脚本生成职责
-
-AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与脚本或路由包生成。
-
-预期流程：
-
-1. 先抓取并保存页面证据
-2. 让 AI 分析样本页面和 URL 模式
-3. 生成新的领域脚本或路由包
-4. 写入项目脚本目录并登记
-5. 挂接到目标 apex domain 或进入试运行
-6. 在通过试运行、自验证和人工审核后晋升为受信任包
-
-## 渲染要求
-
-项目当前坚持以下渲染约束：
-
-- 只有一个无歧义的 capture 回放面：`render_capture(capture_kind, capture_id)`；`render_view(capture_id)` 仅作为旧 GET 脚本兼容 hook
-- 没有独立的“回放产品面”
-- 渲染必须只依赖已存储的 capture / artifact 数据
-- 渲染不能访问线上实时网络
-- 目标是尽可能逼近原页面，而不是只输出抽取结果
-
-## Artifact 与存储规则
-
-以下是当前稳定约束：
-
-- 默认主存储只允许一份主 payload，并且数据库不内联保存主内容。
-- 主 payload 只能通过 `payload_storage_key` 指向 artifact / object storage；数据库只保存 URL、状态、hash、size、payload kind、content type、评分、调度和必要 lineage 元数据。
-- AI 生成脚本或受治理路由包可以决定主 payload 是原始 response body、压缩后的正文 payload、或由脚本生成的有用信息 payload；但即使是 AI 抽取结果，也必须序列化为对象存储 payload，再由 `payload_storage_key` 引用，不能作为 `structured JSON` 直接塞进数据库主记录。
-- 平台可以提供截图、PDF、正文清洗结果、结构化字段等能力作为可选派生能力，但默认不额外保存；启用时必须经过明确策略或人工/治理门控。用户已明确不要 WARC/WACZ 导出，该能力不是可选项，不应在代码、路由或文档中重新设计为待启用功能。
-- AI 生成脚本如确实需要建立站点专用表，应只保存索引、状态、统计、关系、payload 指针和必要治理元数据；不把大正文、完整结构化结果或网页模板内容内联到表里。
-- 对重复框架噪声的抑制属于 AI 脚本和保存策略的一部分；是否保存完整模板框架由脚本策略决定
-- GET capture 使用 GET artifact 保存响应体
-- POST 请求体规范化为 `RequestBody(artifact_id, request_content_type_code)`（内容寻址，同一表单体复用一行），由 `post_captures.request_body_id` 引用——请求体记录在 capture 上，不在 URL 上；`post_urls` 只承载端点身份，响应体使用独立 artifact
-- artifact 复用键为 `(size, hash)`
-
-## 域名与 URL 模型
-
-目标模型保持以下决定：
-
-- 保留两张域名表：
-  - `apex_domains`
-  - `full_domains`
-- `full_domains` 指向 `apex_domains`
-- apex 域名的 `subdomain` 为 `NULL`
-- GET 与 POST 分离为两张表：`get_urls`（轮转扫描的唯一对象，目标 10^9 行的巨表，保持最窄）与 `post_urls`（端点注册表，无调度语义）
-- `get_urls` 唯一性基于：
-  - `full_domain_id`
-  - `scheme_code`
-  - `path`
-- `post_urls` 唯一性多一列端点方言 `request_content_type_code`（form vs JSON）；不含 request_body_id/调度列
-- `path` 包含 query，不包含 fragment；HTTP 方法由表名承载，无 `method_code` 码表
-
-## 脚本与路由模型
-
-当前目标方向不是把领域抓取逻辑吸进平台内核，而是保持脚本优先。
-
-稳定约束：
-
-- 领域行为由脚本或路由包承载
-- 主程序负责选择执行单元、提供受控上下文、记录治理证据
-- 路由选择首先看受治理的 route package 选择
-- 对没有专用受治理选择的域名，执行 `script_id=0` 的默认 route package
-- 主文档不再把数据库路由表视为默认未来方向
-
-## 信任与治理模型
-
-系统采用“脚本优先 + 试运行晋升”的治理模式。
-
-关键规则：
-
-- 新生成的路由包先进入 trial 状态
-- trial 包可以执行真实抓取逻辑，但写入受隔离的 trial schema
-- trial 成功只产生审查证据，不直接记为正式归档成功
-- trial 配额耗尽时，本次 attempt 返回并记录 `blocked_trial_quota`，不把 URL 写入持久 blocked 状态
-- 人工审核后，trial 包可以晋升为 trusted active package
-
-## DDL 安全模型
-
-脚本默认不能立刻执行正式 DDL。
-
-目标规则：
-
-- 脚本从 `simulate` 模式开始
-- 至少累计 10 次成功且自验证通过的 trial
-- 同时存在人工审核元数据
-- 之后才允许真实 DDL
-
-route package trial 写入通过隔离 trial schema 承载；晋升后的脚本继续通过 `apply_schema()` 与治理 API 执行 DDL，不再保留未接入 runtime 的 standalone structured-table placement helper。
-
-这个门控属于平台治理职责，脚本作者不应绕开它自造规则。
-
-## Frontier 与调度模型
-
-调度模型先服务“当前单 topic frontier”。“可恢复、可审计、可学习”已由 2026-07-10 GET/POST 分离 + 轮转扫描重构落地（完成水位 cursor 崩溃恢复、`get_urls` 单表事实、FTRL 在线学习）；礼貌层现为进程内 per-apex fixed-window LRU，淘汰/重启可重置且不保证同 apex 串行。
-
-当前边界：
-
-- `get_urls` 表是唯一 frontier 持久化表：身份三元组（full_domain_id/scheme_code/path）、最新抓取摘要（最近尝试/成功/capture/HTTP/error、连续失败数），加 frontier 列——`score`、`topic_score`、`uncertainty`、`suppression_reason` 与 seen 时间戳。没有 state 状态机、claim 租约或页面内容签名。
-- `post_urls` 是端点注册表（身份含 request_content_type_code），无任何调度语义；POST 由脚本在 capture 会话中 fire-once 显式发起，请求体记录在 `post_captures.request_body_id` 上。
-- `sweep_state` 是单行调度 meta 表（完成水位 cursor、sweep_started_at、round_number），与完成攒批同事务更新。
-- `apex_domains` 表保留域名身份和健康摘要：域名状态、成功/失败计数、crawl count 和人工备注。
-- FTRL 在线模型是单个磁盘 WAFT 权重文件（原子写、单写者、可丢失重学）。
-
-`get_urls` 不是执行队列表。运行时由 `SweepFrontier` 做轮转游标扫描：按 id 升序补批，轮次判据 `last_attempted_at < sweep_started_at`，不排序（topic_score 只在发现时准入过滤），fast-feedback lane 优先出队并按相同门槛重新校验。互斥由进程内锁 + 单爬取进程契约承担；失败即完成，本轮不重试；完成事实攒批批量刷库并与完成水位同事务推进；轮次切换有屏障。等待、公平性、分组、per-apex fixed-window 计数/重试时钟和 worker 协调都不落盘（进程内存）。
-
-下一阶段需要补齐：
-
-- 更完整的学习画像：从 get_urls 列和 topic labels 生成 reward / ranking / drift 视图
-- 可选的离线重试命令（按 error kind/时间窗清 last_attempted_at，让失败行本轮即重新可选）
-- 人工审查后的 compact metadata 写回：审查证据归属到 label 或产生该事实的 row，不新增 standalone learning-event 表
-
-基本原则：
-
-- 让脚本发现新 URL 并写入 `get_urls` 表（攒批批量 INSERT，冲突忽略）
-- 平台调度层负责通用重访轮次、失败退避与抑制（per-apex fixed-window LRU 在进程内存），短期执行控制保留在内存中
-- 领域特定抓取策略仍然留在 trusted package 中
-- 平台调度层提供共享宿主级策略，而不是接管全部领域策略
-- 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须把证据记录在产生该事实的 row 上，后续允许追加审查 metadata；scorer 权重/阈值是代码常量，不再有 scorer 版本表
-- 已审查的学习证据保留在 label 或 get_urls 列上，不维护独立 append-only event 表
-- 新脚本、新 DDL、capability policy 扩权和高风险执行逻辑仍然需要 trial、review 和 promotion
-
-## 当前已确认的框架边界
-
-以下边界已经足够稳定，后续新代码应按此推进：
-
-- 新编排代码优先放到 `src/webarchiver/application/`
-- FastAPI 共享组装优先走 `src/webarchiver/api/runtime.py`
-- 路由包治理逻辑优先集中在 `src/webarchiver/route_packages/`
-- trial 隔离优先通过 `src/webarchiver/worker/` 和 trial DB role 路径实现
-- 动态脚本仍保留在 `scripts/`，不把它们迁回 `src/`
-
-## 当前已存在的运行面
-
-仓库已经围绕以下运行面构建：
-
-- FastAPI 应用
-- PostgreSQL
-- artifact storage
-- route package control plane
-- restricted trial worker
-
-（浏览器扩展客户端已整体删除，不再是运行面。）
-
-## 使用本文时的判定原则
-
-- 如果实现细节与本文冲突，优先修正文档债务认知，再决定是否改代码
-- 如果主文档之间冲突，按 README 中声明的优先级解释
-- 如果需要确认仓库现状，不要从本文倒推，请改看 `docs/current-state-and-architecture-debt.md`
+本文是 WebArchiver 的产品需求和工程约束入口。它回答“系统必须做什么、不能做什么”，不把当前实现反写成需求。当前运行时事实见 `docs/architecture.md`，实现差距见 `docs/current-state-and-architecture-debt.md`。
+
+## 权威与解释规则
+
+- 用户明确指定的需求优先于仓库文档。
+- 文档冲突时依次采用：本文、`docs/architecture.md`、`docs/persistence-principles.md`、`docs/repository-structure.md`。
+- README 只提供入口，不是独立权威来源；历史设计、研究和逐轮评测不具有规范效力。
+- 代码与本文冲突时，应记录为实现债务或先向 owner 确认文档是否过时，不能静默按代码改写需求。
+- 审计以当前 dirty working tree 为事实基线，包括 staged、unstaged 和 untracked 文件，不能只看 `HEAD`。
+
+## 产品目标与范围
+
+WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取平台。系统应当：
+
+- 以 PostgreSQL 保存核心事实和脚本选择的结构化/文本记录，以 Artifact/object storage 保存平台 capture 响应和脚本显式选择的对象。
+- 支持 requests/httpx 风格采集、Playwright 采集和脚本显式发起的 POST。
+- 通过可恢复的 GET frontier 持续发现和重访高价值 URL。
+- 让脚本或受治理 route package 承载站点特化的抓取、持久化、发现和渲染逻辑。
+- 让 Site-AI 基于已保存证据生成站点脚本、codec 和 router，并经过 trial、验证和人工审核后晋升。
+- 通过只依赖持久数据的路径回放 capture。
+
+浏览器扩展已经删除，不是当前运行面或一期承诺。若未来重新提出扩展采集，必须作为新需求评审，不能从历史代码或文档推导。
+
+## 全局硬约束
+
+- 数据正确性优先于吞吐量、兼容性和表面完整度。
+- 脚本能力最大，平台主线最小：站点特化行为属于脚本，平台只保留身份、调度、治理、隔离和必要事实。
+- 跨边界只返回最小、可验证的结果，不扩张通用 payload 或兼容返回面。
+- 证据不足时允许整组数据不落库；禁止生成错误的 capture、artifact 或跨记录引用。
+- 不追求旧数据模型、旧路由流或旧 Python facade 兼容；必要时可以删除过往数据并按当前 schema 重建。
+- 不提供 WARC/WACZ，也不把它们保留为可启用或待实现能力。
+- 不添加 GitHub Actions workflow；测试和发布门通过本机命令运行。
+
+## Capture、Payload 与回放
+
+- 被动 routed capture 由平台事务性保存一份 source-response Artifact，并把 capture、来源 URL、抓取时间和 Artifact provenance 结算为同一组可信事实。
+- 平台不得再为 Site-AI record 自动派生所谓 useful-payload 或 batch Artifact。source-response Artifact 之外的持久化是脚本接口能力，由生成代码按站点需求显式选择。
+- Site-AI 可以把完整 record 写入 `site_ai_record_views.record_json`，也可以在受治理自定义表的 JSON、JSONB 或 TEXT 列保存完整结构化结果、正文或 raw HTML；这些内容不因大小或语义被强制改写成 Artifact 引用。
+- `store_artifact` 仍是显式工具，适合脚本决定独立保存的二进制、媒体、响应或其他对象；不得把 batch Artifact/indirection 设为所有记录的必经层。
+- 生成脚本应根据站点内容、查询和回放需求选择高效表示并保存完整有效数据；平台只实施类型、SQL 安全、trial 隔离、事务和引用完整性约束，不替 LLM 制定统一内容语义。
+- Artifact 只按 `(size_bytes, content_hash)` 复用完全相同的字节。这不是页面内容去重。
+- 不实现页面正文去重、`content_signature`、SimHash、duplicate reward 或相似页面唯一索引。
+- 公开浏览器回放身份必须是 `/render/{unix_seconds}/{original_url:path}`，不暴露 capture ID。APP origin 只返回受控 wrapper，REPLAY origin 只返回 payload，两者必须是不同 origin。
+- `render_capture(capture_kind, capture_id)` 是脚本/CLI 的内部精确诊断 hook；`render_view(capture_id)` 只作为旧 GET 脚本兼容 hook，都不得作为公开 Web 身份。
+- 渲染只能读取已保存 capture/artifact，不得访问线上网络；匹配失败必须在本站失败，不得回源。Timemap/Timegate 只包含 GET，POST 只在归档页面发起相同 URL、规范 Content-Type 和请求字节时回放。
+
+## 域名、URL 与请求身份
+
+- 域名模型保留 `apex_domains` 和 `full_domains`；`full_domains` 指向 apex，apex 自身的 `subdomain` 为 `NULL`。
+- GET 与 POST 分表。`get_urls` 是 GET frontier 唯一持久化对象；`post_urls` 是无调度语义的 fire-once 端点注册表。
+- `get_urls` 身份为 `(full_domain_id, scheme_code, path)`。
+- `post_urls` 身份为 `(full_domain_id, scheme_code, path, request_content_type_code)`。
+- `path` 包含 query、不含 fragment；HTTP method 由表名承载。
+- POST 请求 body 不参与 URL 身份。请求字节保存为 Artifact，并与规范化 Content-Type 组成 `RequestBody`；每条 `post_captures.request_body_id` 引用实际发送的请求体，响应使用独立 Artifact。
+- POST 只能由脚本显式发起，平台不得将其加入 GET frontier 或自动重试。
+
+## Frontier 与主题学习
+
+- GET 调度保持 id-watermark sweep：按 `get_urls.id` 升序扫描，以持久完成水位恢复，不改成持久优先队列。
+- `topic_score` 和在线模型只控制发现阶段的准入；已准入 URL 不按主题分重排。
+- fast-feedback lane 可以在普通 FIFO 前执行，但仍受同一准入、安全和限速门约束，且不改变持久 sweep 身份。
+- `get_urls` 保存 URL 身份、评分、抑制、seen/attempt/success 时间和最近抓取摘要；不增加持久执行状态机或 claim lease。
+- 失败也是本轮完成；本轮不重试，下轮按 sweep 语义自然重访。
+- FTRL 特征只来自结构型页面文本和有限 DOM 结构：`head/script/style/noscript/template` 及其后代不贡献文本；不检查 `hidden`、`aria-hidden`、CSS 或 computed style，带这些属性的 `<a>` 按普通 `<a>` 处理。URL、host、path、query、document title 和 aria 属性值不进入模型。
+- 平台 transport 必须按规范 apex hostname 共用 PostgreSQL 全局 fixed-window 额度：数据库时钟定义过期，per-apex advisory transaction lock 串行判断，拒绝零 counter 写入，允许时原子 upsert 全部 AND window；不确定故障 fail closed。平台默认 policy 不可放宽，脚本只能加严或添加窗口。直接第三方网络不在平台保证范围内。
+
+## 脚本、Route Package 与 DDL
+
+- apex 的 `route_script_id` 选择数值 route package；`script_id=0` 是合法、可修改的默认包，不回退到旧 router map 或 requests baseline 路由流。
+- 脚本负责站点抓取、持久化、发现和渲染；平台负责选择执行单元、提供受控上下文并记录治理证据。
+- 新 package 先进入 staging/trial；trial 可以执行真实抓取，但正式状态和 trial 写入必须隔离。
+- trial URL 数量配额已明确推迟，不是当前实现要求；`blocked_trial_quota` / `trial_quota_exhausted` 只保留为历史结果名，不得声称存在真实计数门。未来若重启该需求需重新评审计数和并发语义。
+- trial 成功只形成审查证据，不直接等同于正式归档成功。
+- 脚本默认从 DDL simulate 开始；真实 DDL 至少要求 10 次成功且自验证通过的 trial、人工审核元数据和显式生产开关。
+- 受控 DDL 和自定义表操作必须通过平台 helper；脚本不得绕过 gate 拼接任意正式 DDL。
+- restricted PostgreSQL role 与 trial schema 只构成数据库/进程隔离，不得描述成完整 hostile-code sandbox 或网络出站隔离。
+
+## Site-AI 生成约束
+
+- 生成后端是 CLI agent loop；agent 在仓库外的 run-scoped draft 中直接编写同号 `N.py`、`N.codec.html` 和 `router.py`，通过确定性校验后再物化。
+- `N.py` 与同号 codec 都必须进入受治理 package 并记录在 Git；编号工件及其绑定保持 append-only，router/manifest 只作为可变指针层；跨字段相等必须分别保存并由断言验证。
+- codec 漂移处理必须 fail closed；运行时不使用 LLM 仲裁，LLM 只参与离线生成、审查或修复。
+- 多形态页面使用确定性的统一 one-of/关系契约；平台的 induce/derive 代码不得替 LLM 提出价值判断。
+- LLM 可以拒绝生成站点脚本。拒绝必须是显式、可审查的终态，不能用占位或低质量 package 代替。
+- 现场探索只作为 LLM 自主选择的 MCP 工具，不是生成主线固定步骤；工具不设置抓取次数预算或本地 pacing，真实发送仍受平台全局 apex policy 约束。
+- Site-AI 不使用站点级 `mission`。主题词以结构化代码数据传入，所有站点共用通用 prompt，代理地址和凭据不向模型暴露。
+- Luna、xhigh、Pixiv、具体代理设置和评测归档层级只属于当次评测参数，不是持续产品约束。
+
+## 实现与维护入口
+
+- 当前 as-built 架构：`docs/architecture.md`
+- 持久化边界：`docs/persistence-principles.md`
+- 目录归属：`docs/repository-structure.md`
+- 当前明确决定：`docs/review-decisions.md`
+- 实现差距：`docs/current-state-and-architecture-debt.md`
+- 未决与已接受未实现事项：`docs/open-questions.md`
+- mounted API：`docs/api-route-inventory.md`
+
+新需求先更新本文；实现完成后再同步架构、差距、领域文档和验证测试。不要在历史日志中建立新的规范入口。

@@ -32,6 +32,7 @@ from webarchiver.script_runtime.contracts import CaptureDeferred
 from webarchiver.settings import get_settings
 from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 from webarchiver.storage.factory import build_artifact_storage
+from webarchiver.time import unix_seconds
 
 
 _READABILITY_PREVIEW_BYTES = 65536
@@ -165,11 +166,7 @@ class ArchiveService:
                 next_action="retry_later",
                 extras={
                     "url": url,
-                    "not_before": (
-                        exc.not_before.isoformat()
-                        if exc.not_before is not None
-                        else None
-                    ),
+                    "not_before": unix_seconds(exc.not_before),
                 },
             )
         if isinstance(result, TrialBlockedResult):

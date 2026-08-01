@@ -1,0 +1,103 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, api, replayRenderHref } from '../api/client';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('api client', () => {
+  it('builds raw Wayback-style replay render hrefs', () => {
+    expect(replayRenderHref(42, 'https://example.com/a?x=1')).toBe('/render/42/https://example.com/a?x=1');
+  });
+
+  it('sends JSON bodies with content-type on POST', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }),
+    );
+
+    await api.captureExecute('https://example.com/', null);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('/api/captures/execute');
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ url: 'https://example.com/', proxy_url: null });
+    expect(new Headers(init?.headers).get('content-type')).toBe('application/json');
+  });
+
+  it('surfaces FastAPI error detail in thrown ApiError', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ detail: 'no eligible frontier URL' }), {
+        status: 409,
+        statusText: 'Conflict',
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    const error = await api.frontierRunNext(null).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(409);
+    expect((error as ApiError).message).toContain('no eligible frontier URL');
+  });
+
+  it('renders structured failure envelopes as concise operator errors', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ detail: { status: 'error', reason: 'capture_not_found', error_kind: 'not_found', next_action: 'fix_request' } }), {
+        status: 404,
+        statusText: 'Not Found',
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    const error = await api.captureDetail('get', 99).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).message).toContain('capture_not_found (not_found) Next: fix_request');
+  });
+
+  it('prefers displayable English messages while preserving the machine reason', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ detail: { status: 'error', message: 'Reload this list.', reason: 'invalid_cursor', error_kind: 'validation_error', next_action: 'fix_request' } }), {
+        status: 400,
+        statusText: 'Bad Request',
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    const error = await api.domains('bad-cursor').catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).message).toContain('Reload this list. [invalid_cursor]');
+  });
+
+  it('encodes query and path params', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () =>
+        new Response('{"items": []}', { status: 200, headers: { 'content-type': 'application/json' } }),
+      );
+
+    await api.search('a b&c');
+    await api.tableRows('get_captures', { limit: 50 });
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/search?q=a%20b%26c');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/tables/get_captures?limit=50');
+  });
+
+  it('carries opaque cursors for every operator list contract', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response('{"items": []}', { status: 200, headers: { 'content-type': 'application/json' } }),
+    );
+
+    await api.domains('domain/cursor', 25);
+    await api.executions('execution/cursor', 30);
+    await api.topicReviewQueue('topic/cursor', 15);
+    await api.topicLabelHistory(7, 'history/cursor');
+    await api.siteAiPackages('package/cursor', 'candidate', 10);
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/domains?cursor=domain%2Fcursor&limit=25',
+      '/api/executions/recent?cursor=execution%2Fcursor&limit=30',
+      '/api/topic-review/queue?cursor=topic%2Fcursor&limit=15',
+      '/api/topic-review/labels/7/history?cursor=history%2Fcursor',
+      '/api/site-ai/packages?cursor=package%2Fcursor&status=candidate&limit=10',
+    ]);
+  });
+});

@@ -2,7 +2,19 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from webarchiver.db.model_base import Base, BigIntPk, JSONB, SoftDeleteMixin, TimestampMixin
@@ -23,6 +35,33 @@ class ApexDomain(TimestampMixin, SoftDeleteMixin, Base):
     site_ai_generation_attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     route_script_id: Mapped[int] = mapped_column(BigIntPk, default=0, nullable=False)
     notes_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class ApexRateLimitWindow(Base):
+    """One database-clock fixed window shared by every crawler process."""
+
+    __tablename__ = "apex_rate_limit_windows"
+    __table_args__ = (
+        CheckConstraint("duration_ns > 0", name="ck_apex_rate_limit_duration_positive"),
+        CheckConstraint("used_cost >= 0", name="ck_apex_rate_limit_used_cost_nonnegative"),
+        CheckConstraint(
+            "window_ends_at > window_started_at",
+            name="ck_apex_rate_limit_window_order",
+        ),
+        Index("ix_apex_rate_limit_windows_end", "window_ends_at"),
+    )
+
+    apex_hostname: Mapped[str] = mapped_column(String(255), primary_key=True)
+    duration_ns: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    window_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    window_ends_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    used_cost: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
 class SiteAiPackage(TimestampMixin, Base):

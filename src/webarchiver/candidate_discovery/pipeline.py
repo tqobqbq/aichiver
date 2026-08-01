@@ -33,6 +33,7 @@ from webarchiver.parsing.links import extract_links
 from webarchiver.scoring.scale import clamp_score
 from webarchiver.scoring.topic_profile import TopicProfile
 from webarchiver.script_runtime.url_pool import UrlWriteSetFull
+from webarchiver.settings import get_settings
 
 if TYPE_CHECKING:
     from selectolax.parser import HTMLParser
@@ -228,7 +229,11 @@ class DiscoveredUrlIngestor:
         *,
         probabilistic: bool,
     ) -> bool:
-        if len(admitted) >= self.policy.page_admit_safety_limit:
+        limit = min(
+            self.policy.page_admit_safety_limit,
+            int(get_settings().max_link_candidates_per_page),
+        )
+        if len(admitted) >= limit:
             candidate.admission_reason = "safety-limit"
             return False
         if not eligible_for_frontier(ctx, candidate.url):

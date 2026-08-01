@@ -7,8 +7,6 @@ import multiprocessing
 import os
 from pathlib import Path
 import signal
-import subprocess
-import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -16,6 +14,8 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+
+from spawn_test_targets import run_with_term_ignoring_descendant
 
 from webarchiver.application.plan_process import (
     PlanProcessExecutor,
@@ -100,21 +100,6 @@ def _settings(db_url: str, scripts_root, *, no_progress: float = 2.0):
     )
 
 
-def _run_with_term_ignoring_descendant(pid_path: str) -> None:
-    """Own a process group whose leader exits on TERM but child does not."""
-
-    os.setsid()
-    code = (
-        "import os, signal, sys, time\n"
-        "from pathlib import Path\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
-        "time.sleep(30)\n"
-    )
-    subprocess.Popen([sys.executable, "-c", code, pid_path])
-    time.sleep(30)
-
-
 def _pid_is_live(pid: int) -> bool:
     try:
         os.kill(int(pid), 0)
@@ -144,7 +129,7 @@ def test_progress_report_is_noop_without_sink() -> None:
 def test_terminate_process_group_kills_descendant_after_leader_exits(tmp_path) -> None:
     pid_path = tmp_path / "term-ignoring-descendant.pid"
     process = multiprocessing.get_context("spawn").Process(
-        target=_run_with_term_ignoring_descendant,
+        target=run_with_term_ignoring_descendant,
         args=(str(pid_path),),
     )
     descendant_pid: int | None = None
@@ -157,7 +142,11 @@ def test_terminate_process_group_kills_descendant_after_leader_exits(tmp_path) -
         descendant_pid = int(pid_path.read_text(encoding="utf-8"))
 
         assert terminate_process_group(process, grace_seconds=0.1) is True
-        deadline = time.monotonic() + 2.0
+        # SIGKILL delivery is immediate, but a loaded/virtualized kernel can
+        # take a few scheduler turns to expose the descendant's terminal
+        # state in /proc.  This remains an observation bound, not a grace
+        # period granted to the child.
+        deadline = time.monotonic() + 5.0
         while _pid_is_live(descendant_pid) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert not _pid_is_live(descendant_pid)
@@ -199,6 +188,10 @@ def test_manifest_contract_accepts_legacy_and_watchdog_plan_declarations() -> No
                 "max_run_seconds": 90,
                 "no_progress_seconds": 15,
             },
+        },
+        active_crawl={
+            "worthwhile": True,
+            "evidence": "stable incremental discovery supports periodic crawling",
         },
         live_checks=[{"url": "https://example.test/", "page_type": "page", "crawler": "1.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}],
         knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
@@ -267,9 +260,7 @@ def test_plan_process_success_returns_normal_plan_outcome(tmp_path) -> None:
         engine.dispose()
 
 
-def test_plan_child_starts_with_empty_process_local_rate_limit_state(tmp_path) -> None:
-    from webarchiver.capture.politeness import configure_apex_throttle
-
+def test_plan_child_builds_database_coordinated_rate_limiter_client(tmp_path) -> None:
     engine, factory = _factory(tmp_path)
     evidence_path = tmp_path / "child-throttle.json"
     try:
@@ -283,12 +274,6 @@ def test_plan_child_starts_with_empty_process_local_rate_limit_state(tmp_path) -
             f"    Path({str(evidence_path)!r}).write_text("
             "json.dumps(apex_throttle().status()), encoding='utf-8')\n",
         )
-        configure_apex_throttle(
-            windows=((60.0, 1),),
-        )
-        from webarchiver.capture.politeness import apex_throttle
-
-        apex_throttle().reserve(99)
         settings = _settings(
             f"sqlite+pysqlite:///{tmp_path / 'plans.sqlite'}",
             tmp_path / "scripts",
@@ -301,9 +286,9 @@ def test_plan_child_starts_with_empty_process_local_rate_limit_state(tmp_path) -
 
         assert report.status == "rescheduled"
         evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
-        assert evidence["source"] == "process_local_memory"
-        assert evidence["coordination_scope"] == "current_process"
-        assert evidence["tracked_apex_count"] == 0
+        assert evidence["source"] == "postgresql_database"
+        assert evidence["coordination_scope"] == "all_platform_processes"
+        assert evidence["clock_source"] == "postgresql_clock_timestamp"
     finally:
         engine.dispose()
 
@@ -516,7 +501,9 @@ def test_running_plan_keeps_old_frame_and_commits_after_publication(tmp_path) ->
         reports = []
         thread = threading.Thread(target=lambda: reports.append(executor.execute(plan_id)))
         thread.start()
-        deadline = time.monotonic() + 5.0
+        # This assertion observes the real production child, whose startup
+        # contract explicitly allows imports and DB setup for up to 30s.
+        deadline = time.monotonic() + 30.0
         while not started.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert started.exists(), "plan child did not start"

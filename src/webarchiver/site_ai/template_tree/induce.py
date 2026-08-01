@@ -89,8 +89,33 @@ def _induction_gc_guard():
 # --------------------------------------------------------------------------- #
 # Iterator pre-pass: collapse repeated sibling units into one ITER token
 # --------------------------------------------------------------------------- #
-_ITER_IDENTITY_ATTRS = frozenset({"http-equiv", "itemprop", "name", "property", "rel", "role", "type"})
+_ITER_IDENTITY_ATTRS = frozenset({
+    "as",
+    "hreflang",
+    "http-equiv",
+    "itemprop",
+    "media",
+    "name",
+    "property",
+    "rel",
+    "role",
+    "type",
+})
 _ITER_RESOURCE_ATTRS = {"link": frozenset({"href"}), "script": frozenset({"src"})}
+_LINK_RESOURCE_RELATIONS = frozenset({
+    "dns-prefetch",
+    "icon",
+    "manifest",
+    "modulepreload",
+    "preconnect",
+    "prefetch",
+    "preload",
+    "stylesheet",
+})
+_RESOURCE_PATH_COMPONENTS = frozenset(
+    {"_next", "asset", "assets", "build", "chunk", "chunks", "dist", "static"}
+)
+_RESOURCE_FINGERPRINT_RE = re.compile(r"(?i)(?:^|[._/-])[0-9a-f]{8,}(?=[._/-]|$)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,12 +172,14 @@ def _iter_token_key(tok: Tok) -> tuple:
         return tok.key
     resource_attrs = _ITER_RESOURCE_ATTRS.get(tok.name, ())
     rel_tokens = _html_space_tokens(tok.attr_map.get("rel", ""))
-    # A canonical link identifies the current page.  Its href is data, unlike a
-    # stylesheet/script resource identity, so it must align and relax to a var.
-    # ``rel`` is an unordered HTML token-list; extra tokens and token order do
-    # not turn a canonical link into a different DOM structure.
-    canonical_link = tok.name == "link" and "canonical" in rel_tokens
-    if canonical_link:
+    # Navigational and alternate link targets are page data. Their rel/type/
+    # hreflang shape identifies the node, while href must align and relax to a
+    # value hole. Only fetchable resource relations use href to distinguish
+    # otherwise-identical sibling resources during alignment.
+    resource_link = tok.name == "link" and bool(
+        rel_tokens & _LINK_RESOURCE_RELATIONS
+    )
+    if tok.name == "link" and not resource_link:
         resource_attrs = ()
     attrs = []
     for name, value, _quote in tok.attrs:
@@ -163,7 +190,7 @@ def _iter_token_key(tok: Tok) -> tuple:
         if name == "rel":
             value = (
                 "canonical"
-                if canonical_link
+                if tok.name == "link" and "canonical" in rel_tokens
                 else " ".join(sorted(_html_space_tokens(value)))
             )
         attrs.append((name, value))
@@ -1439,6 +1466,26 @@ def _emit_tag(
     hole (keeps ``<tag`` / ``>`` as stable anchors). Nothing is dropped or judged (U11):
     marking a varying value volatile is the LLM's call, made from profile_codec_holes
     evidence (§5.5)."""
+    dynamic_resource = _fingerprinted_resource_attribute(tok)
+    if len(set(raws)) == 1 and dynamic_resource is not None:
+        name, value, quote = dynamic_resource
+        split = _split_attribute_value(tok.raw, name=name, value=value, quote=quote)
+        if split is not None:
+            before, after = split
+            lit.append(before)
+            flush()
+            base = tok.classes[-1] if tok.classes else tok.name
+            parts.append(
+                Hole(
+                    field=namer.name(f"{base}_{name}_asset"),
+                    kind="var",
+                    samples=(value,) * max(1, len(raws)),
+                    volatile=True,
+                )
+            )
+            lit.append(after)
+            flush()
+            return
     if len(attrsets) <= 1 or len(set(raws)) == 1:
         lit.append(tok.raw)
         return
@@ -1511,6 +1558,50 @@ def _emit_tag(
     lit.append(end)
     if dynamic:
         flush()
+
+
+def _fingerprinted_resource_attribute(tok: Tok) -> tuple[str, str, str] | None:
+    candidate_name = ""
+    if tok.name == "script":
+        candidate_name = "src"
+    elif tok.name == "link":
+        rel_tokens = _html_space_tokens(tok.attr_map.get("rel", ""))
+        if rel_tokens & _LINK_RESOURCE_RELATIONS:
+            candidate_name = "href"
+    if not candidate_name:
+        return None
+    entry = next((entry for entry in tok.attrs if entry[0] == candidate_name), None)
+    if entry is None or not entry[1]:
+        return None
+    _name, value, quote = entry
+    path = urlparse(value).path
+    components = {part.casefold() for part in path.split("/") if part}
+    if not components.intersection(_RESOURCE_PATH_COMPONENTS):
+        return None
+    if _RESOURCE_FINGERPRINT_RE.search(path) is None:
+        return None
+    return candidate_name, value, quote
+
+
+def _split_attribute_value(
+    raw: str,
+    *,
+    name: str,
+    value: str,
+    quote: str,
+) -> tuple[str, str] | None:
+    name_pattern = re.escape(name)
+    value_pattern = re.escape(value)
+    if quote:
+        pattern = re.compile(
+            rf"(?i)(?:^|\s){name_pattern}\s*=\s*{re.escape(quote)}({value_pattern}){re.escape(quote)}"
+        )
+    else:
+        pattern = re.compile(rf"(?i)(?:^|\s){name_pattern}\s*=\s*({value_pattern})(?=\s|/?>)")
+    match = pattern.search(raw)
+    if match is None:
+        return None
+    return raw[: match.start(1)], raw[match.end(1) :]
 
 def _attr_text(name: str, value: str, quote: str) -> str:
     """One attribute, byte-faithful: ``name`` / ``name=value`` / ``name="value"`` per source quoting."""
@@ -1739,11 +1830,62 @@ def induce(samples: Iterable[dict | str]) -> list[Template]:
             certified=certified,
         )
         template = _maximal_shared_markup_refinement(template, ordered_pages)
+        template = _relax_standard_optional_directives(template)
         collapse_exact_equal_fields(
             template,
             ("".join(token.raw for token in page) for page in ordered_pages),
         )
         return [template]
+
+
+def _relax_standard_optional_directives(template: Template) -> Template:
+    """Let non-content document policy directives appear or disappear.
+
+    A robots directive is deployment/search policy rather than reader-facing
+    page structure. Sites commonly add or remove it independently of the
+    underlying route. Keeping a full-sample directive as a mandatory literal
+    overfits a codec even when every content-bearing node is unchanged.
+    """
+
+    relaxed = copy.deepcopy(template)
+    namer = _Namer()
+    namer.reserve(hole.field for hole in relaxed.walk_holes())
+
+    def append_literal(parts: list[object], value: str) -> None:
+        if not value:
+            return
+        if parts and isinstance(parts[-1], str):
+            parts[-1] += value
+        else:
+            parts.append(value)
+
+    def visit(current: Template) -> None:
+        parts: list[object] = []
+        for part in current.parts:
+            if isinstance(part, Hole):
+                for child in part.subtemplates():
+                    visit(child)
+                parts.append(part)
+                continue
+            for token in tokenize(part):
+                if (
+                    token.kind == "void"
+                    and token.name == "meta"
+                    and token.attr_map.get("name", "").casefold() == "robots"
+                ):
+                    parts.append(
+                        Hole(
+                            field=namer.name("robots_meta_opt"),
+                            kind="opt",
+                            body=Template(parts=[token.raw], page_type="region"),
+                        )
+                    )
+                else:
+                    append_literal(parts, token.raw)
+        current.parts = parts
+
+    visit(relaxed)
+    return relaxed
 
 
 def induce_incremental(samples: Iterable[dict | str]) -> list[Template]:

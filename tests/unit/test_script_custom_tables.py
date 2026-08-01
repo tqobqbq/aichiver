@@ -1,8 +1,9 @@
 from collections import deque
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import sessionmaker
 
@@ -20,6 +21,7 @@ from webarchiver.script_runtime.custom_tables import (
     CustomTablePersistenceError,
     CustomTableError,
     CustomTableUnitOfWork,
+    SQLITE_EVALUATION_ENV_FLAG,
     _authorize_ddl,
     _custom_text,
     _where_clause,
@@ -163,6 +165,113 @@ def test_ensure_custom_table_skipped_on_non_postgres(db) -> None:
         'CREATE TABLE IF NOT EXISTS "wa_custom_1_my_table" '
         '(id BIGSERIAL PRIMARY KEY, "title" TEXT, "score" BIGINT)'
     )
+
+
+def test_opt_in_sqlite_evaluation_custom_tables_round_trip(
+    db,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv(SQLITE_EVALUATION_ENV_FLAG, "1")
+    created = ensure_custom_table(
+        db,
+        script_id=7,
+        name="entities",
+        columns={
+            "stable_id": "text",
+            "payload": "json",
+            "fresh": "bool",
+            "fetched_at": "timestamp",
+        },
+    )
+    assert created["status"] == "applied"
+    assert created["mode"] == "sqlite_evaluation"
+
+    fetched_at = datetime(2026, 7, 26, 12, 30, tzinfo=UTC)
+    uow = CustomTableUnitOfWork()
+    written = write_custom_rows(
+        db,
+        script_id=7,
+        name="entities",
+        rows=[
+            {
+                "stable_id": "item-1",
+                "payload": {"title": "first", "tags": ["a", "b"]},
+                "fresh": True,
+                "fetched_at": fetched_at,
+            }
+        ],
+        uow=uow,
+    )
+    assert written["status"] == "written"
+    assert written["written"] == 1
+    assert uow.write_rows == 1
+    assert select_custom_rows(
+        db,
+        script_id=7,
+        name="entities",
+        where={"stable_id": "item-1"},
+        limit=1,
+    ) == [
+        {
+            "id": 1,
+            "stable_id": "item-1",
+            "payload": {"tags": ["a", "b"], "title": "first"},
+            "fresh": True,
+            "fetched_at": fetched_at,
+        }
+    ]
+
+    updated = update_custom_rows(
+        db,
+        script_id=7,
+        name="entities",
+        values={"payload": {"title": "updated"}, "fresh": False},
+        where={"stable_id": "item-1"},
+        uow=uow,
+    )
+    assert updated["updated"] == 1
+    assert select_custom_rows(
+        db,
+        script_id=7,
+        name="entities",
+        limit=1,
+    )[0]["payload"] == {"title": "updated"}
+
+    deleted = delete_custom_rows(
+        db,
+        script_id=7,
+        name="entities",
+        where={"stable_id": "item-1"},
+        uow=uow,
+    )
+    assert deleted["deleted"] == 1
+    assert select_custom_rows(
+        db,
+        script_id=7,
+        name="entities",
+        limit=1,
+    ) == []
+
+
+def test_opt_in_sqlite_evaluation_rejects_incompatible_existing_schema(
+    db,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv(SQLITE_EVALUATION_ENV_FLAG, "1")
+    db.execute(
+        text(
+            'CREATE TABLE "wa_custom_7_entities" '
+            '(id INTEGER PRIMARY KEY AUTOINCREMENT, "stable_id" REAL)'
+        )
+    )
+
+    with pytest.raises(CustomTablePersistenceError, match="incompatible column"):
+        ensure_custom_table(
+            db,
+            script_id=7,
+            name="entities",
+            columns={"stable_id": "text"},
+        )
 
 
 def test_preview_custom_table_ddl_returns_stable_migration_plan() -> None:

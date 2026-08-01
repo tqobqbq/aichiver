@@ -47,8 +47,6 @@ def main() -> int:
             "WEBARCHIVER_GENERATED_SCRIPTS_DIR": str(scripts_root / "generated"),
             "WEBARCHIVER_SITE_AI_RUN_ROOT": str(WORKSPACE / "agent-runs"),
             "WEBARCHIVER_SITE_AI_LIVE_EXPLORE": "1",
-            "WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES": "8",
-            "WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS": "1.5",
             "WEBARCHIVER_PROXY_POOL_ENABLED": "true",
             "WEBARCHIVER_DEFAULT_PLAYWRIGHT_TIMEOUT_SECONDS": "90",
             "HTTP_PROXY": PROXY,

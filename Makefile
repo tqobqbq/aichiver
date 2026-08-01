@@ -1,4 +1,4 @@
-.PHONY: test test-integration productize migrate bootstrap provision-site-ai-role readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-provision-site-ai-role local-setup local-readiness local-schema-drift-check local-reset-schema local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture
+.PHONY: test test-integration productize migrate bootstrap provision-site-ai-role readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-provision-site-ai-role local-setup local-readiness local-schema-drift-check local-reset-schema local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture frontend-install frontend-build frontend-dev frontend-test
 
 # Helper: source local .env.local before running a webarchiver subcommand.
 # Usage:  make archive-url URL='http://example.com'
@@ -89,3 +89,16 @@ archive-url:
 replay-capture:
 	@if [ -z "$(ID)" ]; then echo 'usage: make replay-capture ID=12 [KIND=get] [OUTPUT=.artifacts/cap.html]'; exit 2; fi
 	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main replay-capture --kind "$(or $(KIND),get)" --id "$(ID)" $(if $(OUTPUT),--output "$(OUTPUT)",)
+
+# Frontend targets (not wired into make test; run manually when developing the console UI)
+frontend-install:
+	cd frontend && npm install
+
+frontend-build: frontend-install
+	cd frontend && npm run build
+
+frontend-dev: frontend-install
+	cd frontend && npm run dev
+
+frontend-test: frontend-install
+	cd frontend && npm run test

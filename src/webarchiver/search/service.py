@@ -4,6 +4,8 @@ import re
 
 from sqlalchemy.orm import Session
 
+from webarchiver.time import unix_seconds
+
 from webarchiver.db.models import GetCapture, PostCapture, GetUrl
 from webarchiver.search.query import SearchFilters
 
@@ -219,7 +221,7 @@ def search_captures(
             {
                 "capture_id": row.id,
                 "capture_kind": kind,
-                "captured_at": row.finished_at.isoformat() if row.finished_at else None,
+                "captured_at": unix_seconds(row.finished_at),
                 "final_url": row.final_url,
                 "http_status": row.http_status,
                 "original_url": url_row.original_url if url_row else None,

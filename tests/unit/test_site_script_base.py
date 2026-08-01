@@ -55,7 +55,7 @@ def test_fetch_without_explicit_db_uses_bound_runtime_session() -> None:
     assert observed["db"] is db
 
 
-def test_script_rate_limit_windows_freely_replace_platform_default() -> None:
+def test_script_rate_limit_windows_cannot_loosen_platform_default() -> None:
     from webarchiver.capture.politeness import ApexThrottle
     from webarchiver.script_runtime.binding import bind_runtime
 
@@ -70,14 +70,14 @@ def test_script_rate_limit_windows_freely_replace_platform_default() -> None:
 
     assert first.allowed is True
     assert [(window.duration_seconds, window.capacity) for window in first.windows] == [
-        (60.0, 99),
+        (60.0, 1),
         (3600.0, 2),
     ]
-    assert second.allowed is True
+    assert second.allowed is False
     assert third.allowed is False
 
 
-def test_script_empty_rate_limit_windows_disables_fixed_window_policy() -> None:
+def test_script_empty_rate_limit_windows_keeps_platform_default() -> None:
     from webarchiver.capture.politeness import ApexThrottle
     from webarchiver.script_runtime.binding import bind_runtime
 
@@ -88,9 +88,9 @@ def test_script_empty_rate_limit_windows_disables_fixed_window_policy() -> None:
     with bind_runtime(_runtime(object(), rate_limiter=limiter)):
         decisions = [Script().reserve_rate_limit(7) for _ in range(3)]
 
-    assert all(decision.allowed for decision in decisions)
-    assert all(decision.windows == () for decision in decisions)
-    assert limiter.status()["tracked_apex_count"] == 0
+    assert [decision.allowed for decision in decisions] == [True, False, False]
+    assert all(len(decision.windows) == 1 for decision in decisions)
+    assert limiter.status()["tracked_apex_count"] == 1
 
 
 def test_site_script_request_spec_distinguishes_get_and_post_identity_inputs() -> None:
@@ -342,6 +342,59 @@ def test_site_script_fetch_uses_same_provider_pipeline_for_post_and_preserves_ex
 
 def test_site_script_defaults_to_codec_record_extraction() -> None:
     assert SiteScript.codec_records is True
+
+
+def test_site_script_renders_flat_persisted_root_oneof_record() -> None:
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+
+    template = prepare_codec_template(
+        Template(
+            parts=[
+                Hole(
+                    field="page",
+                    kind="oneof",
+                    arms=[
+                        ("card", Template(parts=["<h1>", Hole(field="title"), "</h1>"])),
+                        ("feature", Template(parts=["<h2>", Hole(field="title"), "</h2>"])),
+                    ],
+                )
+            ],
+            meta={
+                "record_schema": {
+                    "record_type": "article",
+                    "required_fields": ["source_url", "title"],
+                    "optional_fields": [],
+                    "key_fields": ["source_url"],
+                },
+                "runtime_asserts": {"body_not_empty": False},
+            },
+        ),
+        apex_hostname="example.com",
+    )
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    script = SiteScript()
+    script._manifest = lambda: SimpleNamespace(package_version="draft")
+    script._routed_codec_plan = lambda: plan
+
+    rendered = script._render_rows(
+        [
+            SimpleNamespace(
+                record_type="article",
+                record_json={
+                    "source_url": "https://example.com/a",
+                    "record_key": "a",
+                    "form": "card",
+                    "title": "Alpha",
+                },
+            )
+        ]
+    )
+
+    assert rendered["html"] == "<h1>Alpha</h1>"
+    assert rendered["record_keys"] == ["a"]
 
 
 def test_site_script_rejects_legacy_url_only_transport_at_class_definition() -> None:

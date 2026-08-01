@@ -1,133 +1,76 @@
-# G1 — Pillar 1: 单 URL 归档端到端
+# G1：单 URL 归档与回放
 
-最后更新：2026-05-26（G1 完成）
+G1 是最短的 capture -> Artifact -> replay 路径。它保存归档证据并从本地数据重新渲染，不承诺 WARC/WACZ 或正文搜索。
 
-## 目的
+## CLI
 
-把"提交一个 URL → 抓取 → 持久化 → 在本地重新渲染原页"的最短路径跑通，
-让支柱 1（Wayback 式归档）从架构图变成可触发的命令。
-
-## 状态摘要
-
-| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
-|---|---|---|
-| 单 URL capture 能保存证据并只用本地数据 replay | `archive-url`、artifact storage、GET/POST capture、charset-aware render、replay-capture 已接通；`tests/integration/test_capture_replay_search_smoke.py` 覆盖本机 capture → storage → replay → metadata search | replay QA 和 storage health 仍可继续扩展诊断 |
-| 归档面不承诺 WARC/WACZ 或正文搜索 | capture manifest、dependency/readiness、metadata-only search 已对齐 | replay QA 和 storage health 仍可继续扩展诊断 |
-| 无专用 governed selection 时使用稳定默认包 | `site_packages/0/router.py → 0.py` 同时支持 GET/POST；浏览器能力走 provider/orchestrator | 需要 JS 的站点仍应通过 provider 或专用 route package 显式接入 |
-
-## 入口
-
-### CLI（推荐）
+归档单个 URL：
 
 ```bash
-set -a && source .env.local && set +a
-python3 -m webarchiver.main archive-url "http://zentan.web.fc2.com/menu.html" \
-    --save-render .artifacts/zentan.html
+set -a
+source .env.local
+set +a
+python3 -m webarchiver.main archive-url "https://example.com/" \
+  --save-render .artifacts/example.html
 ```
 
-或：
+等价 Make 入口：
 
 ```bash
-make archive-url URL='http://zentan.web.fc2.com/menu.html' \
-    SAVE_RENDER=.artifacts/zentan.html
+make archive-url URL="https://example.com/" SAVE_RENDER=.artifacts/example.html
 ```
 
-返回 JSON：
+命令返回 `url`、`script_id`、`capture_kind`、`capture_id`、Artifact/capture 结果和有界 discovery 摘要。不要依赖脚本返回的任意 dict 推断持久成功；平台只接受 runtime 的 typed capture settlement。
 
-```json
-{
-  "url": "http://zentan.web.fc2.com/menu.html",
-  "capture_id": 11,
-  "capture_kind": "get",
-  "script_id": 0,
-  "script_path": ".../scripts/site_packages/0/0.py",
-  "result": {
-    "artifact_id": 6,
-    "capture_id": 11,
-    "capture_kind": "get",
-    "discovered_count": 22
-  }
-}
-```
-
-随后 `.artifacts/zentan.html` 会保存 `render_capture(capture_kind, capture_id)` 的输出（Shift_JIS
-站点会被正确解码，参见 §charset detection）。
-
-### 重新渲染已归档 capture
+重新渲染已保存 capture：
 
 ```bash
 python3 -m webarchiver.main replay-capture --kind get --id 11 \
-    --output .artifacts/zentan-replay.html
-# 或
-make replay-capture KIND=get ID=11 OUTPUT=.artifacts/zentan-replay.html
+  --output .artifacts/capture-11.html
+make replay-capture KIND=get ID=11 OUTPUT=.artifacts/capture-11.html
 ```
 
-### HTTP
+`render_capture(capture_kind, capture_id)` 只读取已保存数据，不访问线上网络。`render_view(capture_id)` 只是旧 GET hook，不应用于区分不明确的 capture。
+上述命令是本机精确 capture 诊断；可分享的浏览器回放地址为 `/render/{unix_seconds}/{original_url:path}`，它按 URL 历史选择 capture，不暴露 capture ID。
 
-`POST /api/scripts/{script_id}/trial-batch` 已经可以接受一组 URL 进入归档管道。
-单 URL 直接走 CLI 即可；本期没有引入新的 HTTP archive endpoint，避免在 governance
-层之外开新的写入面。
+## 运行路径
 
-## 运行时路径
-
-```
-ArchiveService.capture_url(db, url)        (application/archive_service.py:96)
-  └─ ScriptExecutionService.execute_url    (application/script_execution.py:71)
-     ├─ 1. apex 命中专用 route package → governed route + trial 流程
-     └─ 2. 无专用 selection → scripts/site_packages/0/router.py → 0.py
-        └─ SiteScript provider/orchestrator → method-aware transport
-           └─ httpx GET/POST → CaptureResult{raw_bytes, status_code, headers, html?}
-        ↓
-   BaselineCrawlerScript.capture_url
-      ├─ 写 get_urls / post_urls / apex_domains / full_domains
-      ├─ 写 artifacts (payload 落到本地 packfile artifact storage)
-      ├─ 写 get_captures (含 final_url, http_status, content_type_code)
-      ├─ 抽链经概率准入攒批批量写 get_urls 行（分数落列，无独立 frontier 表）
-      └─ upsert_replay_urlkey_capture_index
+```text
+ArchiveService.capture_url
+  -> ScriptExecutionService.execute_url
+  -> apex route_script_id 对应的 route package
+     -> 未专门选择时使用 scripts/site_packages/0/router.py -> 0.py
+  -> typed request transport / CaptureOrchestrator
+  -> script 保存 URL、Artifact 和 GET/POST capture
+  -> settlement 直接校验 capture/URL/domain/request body/Artifact/content-type 关系
+  -> HTML 候选经发现准入批量写 get_urls
 ```
 
-## Charset detection（G1 内引入）
+`script_id=0` 是合法、可修改的默认 package，不是“未路由”哨兵，也不回退到旧顶层 router 或 requests baseline 路由流。
 
-之前 `webarchiver.replay.render_interpretation.build_render_context` 只尝试 UTF-8 解
-码。日文 fc2 站点几乎都是 Shift_JIS，会触发 fallback stub "utf-8 decode failed"，
-导致 replay 看到的是空壳。
+## GET 与 POST
 
-修改后：
+- GET 响应字节写 Artifact，`get_captures.artifact_id` 引用该响应。
+- POST 端点身份只由 `(full_domain_id, scheme_code, path, request_content_type_code)` 决定。
+- POST body 写 Artifact，再归一化为 `RequestBody`；`post_captures.request_body_id` 引用请求，`response_artifact_id` 引用响应。
+- POST 由脚本显式 fire-once，不进入 GET frontier，也不自动重试。
+- replay 不维护派生 URL-key 投影：GET 按精确 URL 身份解析 `get_urls`，通过 `get_captures.url_id` 读取已完成候选并以 O(k) 选择最近秒；POST 还要求归一化后的 content type 与请求体字节身份精确匹配。
 
-1. 如果 content type 是文本型（text/\*, application/json|xml|xhtml+xml|javascript
-   |ld+json|rss+xml|atom+xml, image/svg+xml），按以下顺序尝试解码：
-   - `Content-Type: ...; charset=X` 中的 X
-   - `<meta charset="X">` 或 `<meta http-equiv="Content-Type" content="...charset=X">`
-   - 静态后备：utf-8 → shift_jis → euc_jp → gb18030 → cp1252
-   - 全部失败时输出 `decode_error_summary="utf-8 decode failed"`（保留旧契约）
-2. 如果 content type 是二进制（application/octet-stream, image/\*, video/\*…），
-   只尝试严格 UTF-8，失败即报 "utf-8 decode failed" — 保留原行为，避免误把二进制
-   渲染成 cp1252 乱码。
+## 文本解码
 
-回归测试见 `tests/unit/test_render_interpretation.py`：
-- `test_build_render_context_decodes_shift_jis_text_html_via_header_charset`
-- `test_build_render_context_decodes_shift_jis_via_meta_charset_when_header_missing`
-- `test_build_render_context_skips_encoding_fallbacks_for_binary_content_type`
+replay 对文本 payload 依次使用 HTTP charset、HTML meta charset 和受控 fallback（包括 UTF-8、Shift_JIS、EUC-JP、GB18030、CP1252）。二进制类型不尝试宽松文本 fallback，避免把任意 bytes 渲染成乱码。
 
-## 端到端验证（2026-05-26）
+解码只影响 render interpretation；Artifact 始终保存 transport 原始字节。
 
-主题 `マリア様がみてる` 的三个 seed 全部跑通：
+## HTTP 与验证
 
-| seed | capture_id | rendered bytes | discovered links |
-|---|---|---|---|
-| http://zentan.web.fc2.com/menu.html | 11 | 4 355 (Shift_JIS) | 22 |
-| https://www.baka-tsuki.org/project/index.php?title=Maria-sama_ga_Miteru | 9 | 149 826 (UTF-8) | 633 |
-| http://wato.skr.jp/marimite-tt/?continueFlag=... | 10 | 9 406 | 47 |
+`POST /api/captures/execute` 是普通单 URL 写入口，支持 GET/POST capture；POST 使用 `request_method`、`request_body` 和 `request_content_type` 表达请求。`POST /api/scripts/{script_id}/trial-batch` 则是受治理的批量 trial 入口，不能与普通持久 capture 混同。CLI 仍是本机单 URL 归档入口。
 
-## 已知遗留 / 不在 G1 范围
+本机 capture/replay/search smoke 位于 `tests/integration/test_capture_replay_search_smoke.py`。第三方网络测试必须显式设置 `WEBARCHIVER_LIVE_SMOKE=1`；默认单元测试不访问外网。
 
-- 浏览器扩展已整体删除（连同 human handoff 链路，见 2026-07-10 GET/POST 分离重构）；G1 限于 CLI/HTTP 主链路。
-- 默认 `0.py` 同时支持 GET/POST；认证、captcha、Cloudflare 与浏览器升级位于 provider/orchestrator 边界。
-- Playwright 渲染路径（需要 JS 的页面）需 `playwright install chromium`；需要浏览器时应由 provider 或专用 route package 显式升级。
-- route package 治理路径仍按 `application/script_execution.py` 中 execute_url 的默认路由回退逻辑工作，
-  G1 没有改动。
+## 限制
 
-## 下一步
-
-G2 把"调度→抓取→主题打分→重排队列"循环跑起来；同一组 seed 接 topic profile
-`マリア様がみてる`，frontier worker 自动展开。
+- 需要 JavaScript 的页面必须由脚本/provider 显式进入 Playwright/browser tier。
+- 认证、captcha、Cloudflare、proxy 和 blocked 语义见 `docs/g5-fetch-escalation-antibot-design.md`。
+- metadata search 不索引正文。
+- Site-AI trial capture 不等于 public durable capture；只有完成 public settlement 的 capture 才能推进正式 URL 成功事实。

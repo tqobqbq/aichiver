@@ -42,6 +42,7 @@ def fetch_http(
     content_type: str | None = None,
     params: object | None = None,
     timeout: float | None = None,
+    rate_limit_windows: Sequence[tuple[float, int]] | None = None,
 ) -> FetchResponse:
     """Fetch with the gateway's plain HTTP transport."""
 
@@ -54,6 +55,7 @@ def fetch_http(
         content_type=content_type,
         params=params,
         timeout=timeout,
+        rate_limit_windows=rate_limit_windows,
     )
 
 
@@ -62,6 +64,7 @@ def fetch_playwright(
     *,
     storage_state: dict | None = None,
     user_agent: str | None = None,
+    rate_limit_windows: Sequence[tuple[float, int]] | None = None,
 ) -> FetchResponse:
     """Fetch with the gateway's explicit Playwright transport."""
 
@@ -69,6 +72,7 @@ def fetch_playwright(
         url,
         storage_state=storage_state,
         user_agent=user_agent,
+        rate_limit_windows=rate_limit_windows,
     )
 
 
@@ -80,11 +84,12 @@ def reserve_rate_limit(
 ) -> RateLimitDecision:
     """Atomically reserve request-cost units for ``url``.
 
-    Active fetch helpers deliberately do not call this function themselves.
-    Scripts may inspect ``allowed`` and ``retry_after_seconds`` and decide
-    whether to wait, yield a plan slice, or skip the request. With no explicit
-    ``cost``, document/unknown URL intent costs 10 and a known non-document
-    costs 1; pass a positive integer to override that pre-send classification.
+    Platform fetch helpers reserve automatically. Use this function before a
+    direct third-party network client; scripts may inspect ``allowed`` and
+    ``retry_after_seconds`` and decide whether to wait, yield a plan slice, or
+    skip the request. With no explicit ``cost``, document/unknown URL intent
+    costs 10 and a known non-document costs 1; pass a positive integer to
+    override that pre-send classification.
     """
 
     return network_gateway().reserve_rate_limit(url, windows=windows, cost=cost)

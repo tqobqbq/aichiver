@@ -1,14 +1,41 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from webarchiver.db.models import SiteAiPackage
 from webarchiver.site_ai.errors import SitePackageError
-from webarchiver.site_ai.package_paths import site_package_dir
+from webarchiver.site_ai.package_paths import (
+    positive_apex_domain_id,
+    site_packages_root,
+    staging_packages_root,
+)
+from webarchiver.site_ai.path_safety import path_is_under
 
 
-def refusal_package_dir(script_id: int) -> Path:
-    path = site_package_dir(script_id)
+SITE_AI_REVIEW_ONLY_DIRNAME = ".site_ai_reviews"
+_SAFE_DECISION_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+
+def refusal_package_dir(apex_domain_id: int, decision_token: str) -> Path:
+    """Allocate a review-only refusal path outside production package roots."""
+
+    apex_id = positive_apex_domain_id(apex_domain_id)
+    token = str(decision_token or "").strip()
+    if not _SAFE_DECISION_TOKEN_RE.fullmatch(token) or token in {".", ".."}:
+        raise ValueError("refusal decision token must be a safe path segment")
+    scripts_root = staging_packages_root().parent.resolve(strict=False)
+    review_root = (scripts_root / SITE_AI_REVIEW_ONLY_DIRNAME).resolve(strict=False)
+    if not path_is_under(review_root, scripts_root):
+        raise ValueError("refusal review root must remain under the scripts root")
+    path = (
+        review_root
+        / "refusals"
+        / str(apex_id)
+        / token
+    ).resolve(strict=False)
+    if path_is_under(path, site_packages_root()):
+        raise ValueError("refusal review path must remain outside production packages")
     (path / "reviews").mkdir(parents=True, exist_ok=True)
     return path
 
@@ -45,8 +72,17 @@ def mapping_or_empty(value: object) -> dict[str, object]:
 
 def authored_artifacts(result: dict[str, object]) -> dict[str, object]:
     authored = result.get("authored") if isinstance(result, dict) else None
-    if not isinstance(authored, dict) or not authored.get("scripts") or not authored.get("codecs") or not authored.get("router"):
-        raise RuntimeError("agent generation result is missing authored scripts/codecs/router")
+    if (
+        not isinstance(authored, dict)
+        or not authored.get("scripts")
+        or not authored.get("codecs")
+        or not authored.get("router")
+        or authored.get("active_crawl") is None
+    ):
+        raise RuntimeError(
+            "agent generation result is missing authored "
+            "scripts/codecs/router/active_crawl"
+        )
     return authored
 
 

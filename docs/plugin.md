@@ -1,49 +1,20 @@
-# Browser Extension: Current Reality and Future Plan
+# 浏览器扩展边界
 
-## 当前现实（2026-07）
+浏览器扩展已经删除，不是当前产品运行面或一期承诺。`extension/`、human handoff 路由和相关 token 设置均不存在；`routes_plugin.py` 只报告能力状态，不提供 browser ingest。
 
-浏览器扩展已整体删除。它此前唯一承担的 human handoff 通道（operator 轮询 `/api/handoff/next`、人工解挑战后回传 cookies）随 POST fire-once 重构一并移除（`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md` §5）：`extension/` 目录、`api/routes_human_handoff.py` 与 `human_handoff_token` 设置均不复存在。
+当前稳定事实：
 
-当前插件面只是一个空占位。代码状态端点是权威事实源，`api/routes_plugin.py` 明确报告：
+- `stable_capabilities=[]`
+- `browser_ingest_supported=false`
+- 没有单页提交、时间窗口采集、离线缓冲、session import 或 handoff queue
+- 反爬升级失败以 `blocked` 收尾，不等待浏览器扩展人工回写
 
-- `stable_capabilities: []`
-- `experimental_capabilities: []`
-- `browser_ingest_supported: false`
-- `offline_queue_supported: false`
+如果未来重新提出扩展采集，必须作为新需求单独定义并审核：
 
-数据库中没有 browser session / navigation-event 表，也没有 capture-ingest 或 session-import 端点。
+- 上传数据格式、大小和幂等身份
+- 域名 allowlist、登录材料作用域和加密
+- token 签发、过期、吊销和审计
+- 离线队列的保留、重试和冲突语义
+- 扩展与 capture/artifact 的事务边界
 
-安全边界见 `docs/security.md`（会话复用模型一节区分了已实现与远期部分）。
-
----
-
-## 远期方案（未实现，非一期承诺）
-
-以下为保留的产品方向，实现前不应被文档或集成方当作现有能力；若重启浏览器扩展，也将从零开始实现（无可复用的 handoff 扩展代码）。
-
-### Single-page capture（远期）
-
-扩展收集 URL、title、页面 HTML/DOM capture、可见链接、可选截图元数据,payload 发送到后端并由 routed crawler script 处理。
-
-### Time-window capture（远期）
-
-扩展记录 navigation events、active tab URL 变化、周期性 DOM capture、时间戳与会话标识;后端存入 browser session 表,并可把重要页面晋升为常规脚本 capture。
-
-### Offline buffering（远期）
-
-浏览器暂时离线时本地排队未发送事件,重连后按序重放,并标记上传状态避免重复。
-
-### Session import（远期）
-
-认证抓取的会话材料导入通道:
-
-- 只采集最小必要浏览器状态
-- operator 显式控制允许的域名/子域名（白名单）
-- 加密上传会话材料
-- 支持吊销与过期
-
-安全边界:allowlist 外禁止会话复用;导入与复用全程审计;敏感数据与普通抓取状态分离。
-
-### 目标浏览器（远期）
-
-v1 优先 Chromium 系（Chrome、Edge 及其他兼容浏览器）。
+在这些问题被明确批准前，不创建占位扩展目录、兼容 API 或安全承诺。需要 JavaScript 页面时，当前主线使用受治理脚本的 Playwright/browser provider，而不是浏览器扩展。

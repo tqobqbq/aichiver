@@ -9,7 +9,7 @@ from webarchiver.application.script_execution_types import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.replay.urlkey_index import ReplayUrlkeyIndexPersistenceError
+from webarchiver.capture.persistence import CapturePersistenceError
 from webarchiver.storage.factory import build_artifact_storage
 
 
@@ -116,11 +116,11 @@ def test_capture_url_propagates_execution_boundary_persistence_failure() -> None
     db = MagicMock()
     service = ArchiveService()
     service.script_execution = MagicMock()
-    service.script_execution.execute_url.side_effect = ReplayUrlkeyIndexPersistenceError(
-        "index unavailable"
+    service.script_execution.execute_url.side_effect = CapturePersistenceError(
+        "capture graph unavailable"
     )
 
-    with pytest.raises(ReplayUrlkeyIndexPersistenceError, match="index unavailable"):
+    with pytest.raises(CapturePersistenceError, match="capture graph unavailable"):
         service.capture_url(db, url="https://example.com")
 
 

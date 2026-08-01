@@ -91,7 +91,10 @@ def _emit(t: Template, holes: dict, path: str) -> str:
         if not _SAFE_FIELD.match(p.field):
             raise ValueError(f"codec.html: unsafe hole field name {p.field!r} (must be a [A-Za-z0-9_.-] token)")
         hp = f"{path}/{p.field}" if path else p.field
-        _record(holes, hp, p)
+        metadata_path = (
+            f"{path}/__json" if path else "__json"
+        ) if _authored_json_hole(p) else hp
+        _record(holes, metadata_path, p)
         if p.kind == "iter":
             item = _inject_iter_count(_emit(p.item, holes, hp), p)
             separator = (

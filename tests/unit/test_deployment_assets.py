@@ -33,10 +33,10 @@ def test_makefile_keeps_local_runtime_targets_without_docker_targets() -> None:
 
 
 def test_web_search_placeholder_does_not_claim_body_search() -> None:
-    index_html = (ROOT / "src/webarchiver/web/templates/index.html").read_text(encoding="utf-8")
+    archive_page = (ROOT / "frontend/src/pages/ArchivePage.tsx").read_text(encoding="utf-8")
 
-    assert "Search captures by URL, status, or metadata" in index_html
-    assert "page text" not in index_html
+    assert "URL or hostname" in archive_page
+    assert "page text" not in archive_page
 
 
 def test_repository_does_not_define_github_actions_workflows() -> None:

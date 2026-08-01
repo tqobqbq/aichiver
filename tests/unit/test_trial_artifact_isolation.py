@@ -30,9 +30,9 @@ from webarchiver.db.session import (
     reset_trial_schema,
 )
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
-from webarchiver.replay.urlkey_index import (
-    ReplayCaptureIdentityMismatchError,
-    ReplayUrlkeyIndexPersistenceError,
+from webarchiver.capture.persistence import (
+    CaptureIdentityMismatchError,
+    CapturePersistenceError,
 )
 from webarchiver.script_runtime.binding import (
     CaptureRecordWriteRequest,
@@ -55,6 +55,7 @@ from webarchiver.storage.factory import (
     trial_artifact_storage_root,
 )
 from webarchiver.storage.shared import ArtifactReuseIntegrityError, store_artifact
+from webarchiver.time import unix_seconds
 
 
 class _FakeDb:
@@ -963,7 +964,7 @@ def test_success_commit_failure_rolls_back_without_freezing_package(
             db.commit()
         except Exception as exc:
             db.rollback()
-            raise ReplayUrlkeyIndexPersistenceError(
+            raise CapturePersistenceError(
                 "script capture transaction failed"
             ) from exc
         return execution_result
@@ -1001,7 +1002,7 @@ def test_success_commit_failure_rolls_back_without_freezing_package(
     )
 
     with pytest.raises(
-        ReplayUrlkeyIndexPersistenceError,
+        CapturePersistenceError,
         match="script capture transaction failed",
     ):
         service.execute_package(
@@ -1026,7 +1027,7 @@ def test_success_commit_failure_rolls_back_without_freezing_package(
         SQLAlchemyError("database write failed"),
         OSError("artifact fsync failed"),
         ArtifactReuseIntegrityError("artifact identity mismatch"),
-        ReplayCaptureIdentityMismatchError("replay identity mismatch"),
+        CaptureIdentityMismatchError("replay identity mismatch"),
         RecordViewPersistenceError("record returning mismatch"),
         SiteAiAssertionError(
             "trusted capture disappeared",
@@ -1555,7 +1556,7 @@ def test_isolated_trial_commits_before_public_artifact_promotion_and_record_writ
         assert record["capture_id"] == 41
         assert record["request_body_id"] == 19
         assert record["body"] == f"literal {trial_values['derived_path']}"
-        assert record["crawl_time"] == captured_at.isoformat()
+        assert record["crawl_time"] == unix_seconds(captured_at)
         assert "source_capture_id" not in record
         assert public_db.get(Artifact, production_artifact.id) is cached_production
         public_storage = build_artifact_storage()
@@ -1847,7 +1848,7 @@ def test_platform_source_capture_missing_is_integrity_failure(monkeypatch) -> No
         "_trusted_capture_provenance",
         lambda *_args, **_kwargs: execution_module._TrustedCaptureProvenance(
             source_url="https://example.com/a",
-            crawl_time="2026-07-25T00:00:00+00:00",
+            crawl_time=1_753_401_600,
             artifact_id=777,
             capture_kind="get",
             content_type="text/html",

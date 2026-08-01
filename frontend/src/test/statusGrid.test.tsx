@@ -1,0 +1,74 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ReactNode } from 'react';
+import { StatusGrid } from '../panels/StatusGrid';
+
+const wrapper = ({ children }: { children: ReactNode }) => (
+  <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    {children}
+  </QueryClientProvider>
+);
+
+const jsonResponse = (payload: unknown): Response =>
+  new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('StatusGrid', () => {
+  it('renders readiness, provider, search, governance, and frontier cards from API payloads', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/api/readiness') {
+        return jsonResponse({
+          readiness_summary: { status: 'ready', reasons: ['all checks passed'] },
+          ai_provider: { status: 'configured', provider_name: 'codex', transport: 'cli' },
+          search: { capture_count: 12, metadata_search_visible: true, content_search_enabled: false, ranking_visible: true },
+          governance: { active_script_count: 3, status_counts: { trial: 1, validated: 2 } },
+        });
+      }
+      if (url === '/api/frontier/summary') {
+        return jsonResponse({
+          eligible_count: 4,
+          failed_count: 1,
+          suppressed_count: 2,
+          total_count: 7,
+          sweep: { round_number: 5 },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+
+    render(<StatusGrid />, { wrapper });
+
+    await waitFor(() => {
+      expect(screen.getByText('ready')).toBeInTheDocument();
+    });
+    expect(screen.getByText('configured')).toBeInTheDocument();
+    expect(screen.getByText('codex / cli')).toBeInTheDocument();
+    expect(screen.getByText('12 captures')).toBeInTheDocument();
+    expect(screen.getByText('metadata only / ranked search visible')).toBeInTheDocument();
+    expect(screen.getByText('3 active')).toBeInTheDocument();
+    expect(screen.getByText('2 validated / 1 trial')).toBeInTheDocument();
+    expect(screen.getByText('4 ready')).toBeInTheDocument();
+    expect(screen.getByText('7 total / 1 failed / 2 suppressed / sweep round 5')).toBeInTheDocument();
+  });
+
+  it('shows unavailable cards when the readiness endpoint fails', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/api/readiness') {
+        return new Response('boom', { status: 500, statusText: 'Internal Server Error' });
+      }
+      return jsonResponse({ eligible_count: 0, failed_count: 0, suppressed_count: 0, total_count: 0, sweep: {} });
+    });
+
+    render(<StatusGrid />, { wrapper });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('unavailable').length).toBeGreaterThanOrEqual(4);
+    });
+  });
+});

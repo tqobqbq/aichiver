@@ -24,11 +24,18 @@ discover_urls(ctx, url, capture_result, ...)  # orchestration + batch admission
 
 `HtmlDiscoveryContext` exposes the source URL, raw HTML, a lazily parsed
 `document`, source-page topic score, topic profile, and URL policy. Each
-`UrlCandidate` carries the local evidence: raw attribute value, anchor/title
-text, surrounding text, DOM region, relation, and source selector. A site
+`UrlCandidate` carries the local evidence: raw attribute value, DOM-extracted
+anchor text, surrounding text, bounded DOM context, and source selector. `title`,
+`aria-*`, host, path, and query text are not topic evidence. A site
 script normally overrides `evaluate_url_candidate`, calls `super()`, then
 rejects or adjusts the returned candidate. It can override
 `extract_url_candidates` when the site has nonstandard link markup.
+
+Page text uses a static structural rule: `head/script/style/noscript/template`
+and their descendants contribute no text. The extractor deliberately does not
+evaluate CSS, `hidden`, `aria-hidden`, or computed style; an `<a>` carrying those
+attributes behaves like any other anchor. This is the complete product contract,
+not an approximation to a future rendered-visibility filter.
 
 This source-side evaluation is deliberately separate from `receive_url`.
 `receive_url` belongs to the target routed script and answers whether an
@@ -71,17 +78,22 @@ must not import another numbered crawler directly.
 `fetch_playwright` explicitly renders one GET in Playwright. Both return the
 same `FetchResponse`: `body` is always `bytes`, while
 `status_code`, `content_type`, and normalized `cookies` expose the common response
-metadata without publishing the full header map. They use an active plan's slice budget, but active fetches are not
-rate limited automatically. A rate-limit policy is a group of AND-ed
-`(duration_seconds, capacity)` windows. A plan may call
-`reserve_rate_limit(url, windows=..., cost=...)` to atomically test and consume
-the same positive integer cost in every window of its process-local shared LRU.
+metadata without publishing the full header map. They use an active plan's
+slice budget and are sent only after the PostgreSQL-coordinated global per-apex
+limiter admits them. A rate-limit policy is a group of AND-ed
+`(duration_seconds, capacity)` windows. Pass `rate_limit_windows=...` directly
+to a fetch helper to tighten an existing duration or add another window
+atomically; the platform default remains a mandatory floor. Do not manually
+reserve before a gateway fetch, because that would charge the request twice.
+`reserve_rate_limit(url, windows=..., cost=...)` is the explicit tool for a
+direct third-party network client.
 When `cost` is omitted, the active API uses the same pre-send URL classification
 as passive capture: document/HTML or unknown intent costs 10, while a known
 non-document costs 1. An explicit positive integer overrides that classification.
 A cost larger than any selected window capacity is invalid and raises
 `ValueError`, because waiting cannot make such a request admissible. The helpers
-do not create URL, capture, artifact, or escalation-learning rows.
+and limiter do not create apex, URL, capture, artifact, or escalation-learning
+rows.
 Use `require_rate_limit(decision)` immediately after a reservation when the
 request is required: a denied decision raises the platform's deferred-plan
 signal so prior durable progress is committed and the next slice is scheduled;
@@ -89,29 +101,31 @@ do not turn denial into an empty successful result.
 The HTTP transport does not auto-escalate to a browser; the Playwright
 transport fails if Playwright is unavailable instead of silently becoming an
 HTTP fetch. `store_artifact` is a separate explicit persistence choice.
+Passive routed capture is the one exception: the platform settles exactly one
+source-response Capture Artifact and its provenance. It does not create a
+derived useful-payload or batch Artifact. Site-AI code may keep complete
+`record_json`, JSON/JSONB/TEXT custom-table content (including raw HTML), or call
+`store_artifact` for additional objects; the runtime does not impose a semantic
+payload restriction or mandatory indirection among those choices.
 For rendered HTML, Playwright's `page.content()` is encoded as UTF-8 and the
 returned `content_type` is normalized to the same `charset=utf-8`; non-HTML
 responses retain their original response bytes and content type.
 Scripts are not prohibited from using another network library; those requests
-do not receive gateway budget accounting, and consume rate limits only if the
-script explicitly reserves first.
+do not receive gateway budget accounting or a platform rate-limit guarantee.
+They consume the shared policy only when the script explicitly reserves first.
 
-Passive routed captures use `ScriptBase.rate_limit_windows`. `None` selects the
-operations default, while any explicit tuple replaces it completely; scripts
-may make the policy stricter or looser, and `()` disables fixed-window limiting
-for that routed script. For URL-specific logic, a subclass may override
-`reserve_rate_limit(apex_id, *, url, cost)`; returning `True` allows the request
-without consuming the shared LRU, while returning a `RateLimitDecision` keeps
-the ordinary allow/deny and retry metadata. The URL keyword is omitted when an
-older callback does not declare it.
+Passive routed captures use `ScriptBase.rate_limit_windows`. `None` or `()`
+keeps the operations default. An explicit tuple may lower the capacity at an
+existing duration or add another AND-ed duration; it cannot loosen or disable
+the platform floor.
 
 Production active-plan entry points run each slice in a killable subprocess.
 The supervisor enforces a wall-clock timeout and an optional no-progress
 timeout. Gateway start/completion, successful table/artifact writes, and
 explicit `plan_progress()` calls refresh progress; process liveness alone does
-not. Every spawned plan slice owns a fresh in-memory limiter; counts are shared
-only by threads and nested script frames in that process. They are intentionally
-not transferred from the scheduler parent and disappear when the slice exits.
+not. Plan children, trial workers, API workers, and passive crawl workers
+coordinate by canonical apex hostname through the same PostgreSQL table and
+database clock. Lock/database/commit uncertainty fails closed before transport.
 
 The three URL choices are intentionally distinct:
 

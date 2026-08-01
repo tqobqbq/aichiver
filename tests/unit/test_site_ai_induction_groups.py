@@ -77,3 +77,47 @@ def test_duplicate_capture_id_cannot_manufacture_readiness() -> None:
     assert len(groups) == 1
     assert groups[0]["capture_ids"] == [7]
     assert groups[0]["ready_for_induction"] is False
+
+
+def test_group_reports_route_instance_diversity_and_recommended_order() -> None:
+    [group] = induction_capture_groups(
+        [
+            {
+                "capture_id": 1,
+                "url": "https://EXAMPLE.test/items?page=1#top",
+                "html": _DOM,
+            },
+            {
+                "capture_id": 2,
+                "url": "https://example.test/items?page=1#later",
+                "html": _DOM.replace("Title", "Reloaded"),
+            },
+            {
+                "capture_id": 3,
+                "url": "https://example.test/items?page=2",
+                "html": _DOM.replace("Title", "Next"),
+            },
+        ]
+    )
+
+    assert group["distinct_url_count"] == 2
+    assert group["recommended_capture_ids"] == [1, 3, 2]
+    assert group["evidence_quality"] == "route_instance_diverse"
+
+
+def test_temporal_duplicates_remain_compatible_but_are_identified() -> None:
+    [group] = induction_capture_groups(
+        [
+            {"capture_id": 7, "url": "https://example.test/items/7", "html": _DOM},
+            {
+                "capture_id": 8,
+                "url": "https://example.test/items/7#reload",
+                "html": _DOM.replace("Title", "Later"),
+            },
+        ]
+    )
+
+    assert group["ready_for_induction"] is True
+    assert group["distinct_url_count"] == 1
+    assert group["recommended_capture_ids"] == [7, 8]
+    assert group["evidence_quality"] == "temporal_only"

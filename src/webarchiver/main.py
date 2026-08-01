@@ -11,6 +11,7 @@ from webarchiver.cli.operator_commands import (
     run_ai_response_cache_maintenance,
     run_background_maintenance,
     run_codec_hot_path_profile,
+    run_generate_multipart_boundary,
     run_generate_secret_key,
     run_print_config,
     run_productization_gate,
@@ -47,6 +48,7 @@ from webarchiver.settings import get_settings
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    _load_runtime_overrides()
     settings = get_settings()
 
     command_handlers = {
@@ -61,6 +63,7 @@ def main() -> None:
         "schema-drift-check": run_schema_drift_check,
         "reset-local-schema": lambda: run_reset_local_schema(args, archive_service=archive_service),
         "generate-secret-key": run_generate_secret_key,
+        "generate-multipart-boundary": run_generate_multipart_boundary,
         "readiness-snapshot": run_readiness_snapshot,
         "bootstrap": lambda: run_bootstrap(archive_service=archive_service),
         "provision-site-ai-role": run_provision_site_ai_role,
@@ -85,5 +88,25 @@ def main() -> None:
     if handler is None:
         parser.error(f"Unknown command: {args.command}")
     handler()
+
+
+def _load_runtime_overrides() -> None:
+    """Activate DB overlays before a CLI command snapshots process settings."""
+    from webarchiver.application.runtime_settings import apply_runtime_overrides
+    from webarchiver.db.session import SessionLocal
+
+    try:
+        with SessionLocal() as db:
+            apply_runtime_overrides(db, activate_restart_required=True)
+    except Exception:
+        # Commands such as bootstrap and config diagnostics must remain usable
+        # before the database or runtime_settings table exists.
+        return
+
+    from webarchiver.api.runtime import refresh_restart_bound_services
+
+    refresh_restart_bound_services()
+
+
 if __name__ == "__main__":
     main()

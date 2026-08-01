@@ -149,10 +149,9 @@ def test_http_transport_never_escalates_to_playwright(monkeypatch) -> None:
         assert fetch_http("https://example.com/protected").body == b"challenge"
 
 
-def test_active_gateway_rate_limit_is_explicit_and_uses_runtime_lru(monkeypatch) -> None:
+def test_active_gateway_auto_reserves_and_explicit_tool_supports_direct_clients(monkeypatch) -> None:
     from webarchiver.capture.politeness import ApexThrottle
     from webarchiver.script_runtime import gateway as gateway_module
-    from webarchiver.storage import shared as storage_shared
 
     sends: list[str] = []
     limiter = ApexThrottle(windows=((60.0, 18),))
@@ -162,12 +161,6 @@ def test_active_gateway_rate_limit_is_explicit_and_uses_runtime_lru(monkeypatch)
         return CaptureResult(request_url=url, raw_bytes=b"ok")
 
     monkeypatch.setattr(gateway_module, "request_url", fake_request_url)
-    monkeypatch.setattr(
-        storage_shared,
-        "get_or_create_apex_domain",
-        lambda _db, _url: SimpleNamespace(id=17),
-    )
-
     with bind_runtime(_runtime(rate_limiter=limiter)):
         assert fetch_http("https://www.example.com/article").body == b"ok"
         document = reserve_rate_limit("https://www.example.com/article")
@@ -176,11 +169,7 @@ def test_active_gateway_rate_limit_is_explicit_and_uses_runtime_lru(monkeypatch)
         blocked = reserve_rate_limit("https://www.example.com/another-article")
 
     assert sends == ["https://www.example.com/article"]
-    assert (
-        document.allowed is True
-        and document.reserved is True
-        and document.cost == 10
-    )
+    assert document.allowed is False and document.cost == 10
     assert asset.allowed is True and asset.reserved is True and asset.cost == 1
     assert (
         explicit.allowed is True
@@ -191,7 +180,36 @@ def test_active_gateway_rate_limit_is_explicit_and_uses_runtime_lru(monkeypatch)
     assert blocked.retry_after_seconds > 0
 
 
-def test_active_rate_limit_rejects_invalid_cost_before_apex_write() -> None:
+def test_gateway_rate_limit_windows_tighten_atomically_without_manual_reserve(
+    monkeypatch,
+) -> None:
+    from webarchiver.capture.politeness import ApexThrottle, RateLimitDeferred
+    from webarchiver.script_runtime import gateway as gateway_module
+
+    sends: list[str] = []
+    limiter = ApexThrottle(windows=((60.0, 100),))
+    monkeypatch.setattr(
+        gateway_module,
+        "request_url",
+        lambda url, **_kwargs: sends.append(url)
+        or CaptureResult(request_url=url, raw_bytes=b"ok"),
+    )
+
+    with bind_runtime(_runtime(rate_limiter=limiter)):
+        assert fetch_http(
+            "https://example.com/first",
+            rate_limit_windows=((60.0, 10),),
+        ).body == b"ok"
+        with pytest.raises(RateLimitDeferred):
+            fetch_http(
+                "https://example.com/second",
+                rate_limit_windows=((60.0, 10),),
+            )
+
+    assert sends == ["https://example.com/first"]
+
+
+def test_active_rate_limit_rejects_invalid_cost_without_database_write() -> None:
     db = _FakeDb()
     with bind_runtime(_runtime(db)), pytest.raises(ValueError, match="request cost"):
         reserve_rate_limit("https://example.com/data", cost=0)

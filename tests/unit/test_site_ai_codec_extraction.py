@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from webarchiver.site_ai.codec_governance import derive_codec_meta
+from webarchiver.site_ai.codec_loader import load_template_contract
 from webarchiver.site_ai.template_tree import induce
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
@@ -88,7 +89,7 @@ def test_codec_engine_record_view_extracts_via_codec(tmp_path):
     )
     assert rec["source_url"] == "https://shop.example/p/99"
     assert rec["h1"] == "Item 99" and rec["price"] == "$109.00"   # record built by the codec engine
-    assert rec["artifact_refs"]["useful_payload"]["artifact_id"] == 7
+    assert "artifact_refs" not in rec
     assert rec["_codec_quality"]["residual_bytes"] >= 0
     assert "unexplained_bytes" in rec["_codec_quality"]
 
@@ -125,6 +126,30 @@ def test_codec_engine_record_view_preserves_empty_containers(tmp_path):
 
     assert rec["promo"] == {}
     assert rec["items"] == []
+
+
+def test_runtime_contract_loader_derives_the_same_missing_meta_as_validation(tmp_path):
+    pkg = tmp_path / "pkg-derived-contract"
+    pkg.mkdir(parents=True)
+    script = pkg / "0.py"
+    script.write_text("# routed crawler\n", encoding="utf-8")
+    tree = Template(
+        page_type="article",
+        parts=["<main><h1>", Hole(field="title"), "</h1></main>"],
+    )
+    tree.meta = {
+        "record_schema": {
+            "record_type": "article",
+            "required_fields": ["source_url", "title"],
+            "optional_fields": [],
+        }
+    }
+    (pkg / "0.codec.html").write_text(to_codec_html(tree), encoding="utf-8")
+
+    contract = load_template_contract(pkg, script_path=script)
+
+    assert contract.record_schema.record_type == "article"
+    assert contract.semantic_policy.useful_data == ["title"]
 
 
 def test_codec_engine_raw_bytes_fallback_does_not_ignore_invalid_utf8(tmp_path):
@@ -398,6 +423,57 @@ def test_codec_merge_projects_mechanical_extraction_fields_out_of_public_record(
     )
 
     assert merged == [{"source_url": "https://example.com/a", "title": "HTML title"}]
+
+
+def test_codec_merge_normalizes_script_root_oneof_before_authoritative_merge() -> None:
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
+    from webarchiver.site_ai.contracts import TemplateContract
+    from webarchiver.site_ai.execution_assertions import records_with_codec_extraction
+
+    template = Template(
+        parts=[
+            Hole(
+                field="page",
+                kind="oneof",
+                arms=[
+                    ("card", Template(parts=["<h1>", Hole(field="title"), "</h1>"])),
+                    ("feature", Template(parts=["<h2>", Hole(field="title"), "</h2>"])),
+                ],
+            )
+        ],
+        meta={
+            "record_schema": {
+                "record_type": "article",
+                "required_fields": ["source_url", "title"],
+                "optional_fields": [],
+                "key_fields": ["source_url"],
+            },
+            "runtime_asserts": {"body_not_empty": False},
+        },
+    )
+    contract = TemplateContract.from_template(
+        prepare_codec_template(template, apex_hostname="example.com")
+    )
+    nested = {"page": {"form": "card", "title": "HTML title"}}
+
+    merged = records_with_codec_extraction(
+        [{"source_url": "https://example.com/a", **nested}],
+        {"extracted": nested},
+        db=None,
+        payload={},
+        url="https://example.com/a",
+        script_id=3,
+        codec_owned_fields=["title"],
+        contract=contract,
+    )
+
+    assert merged == [
+        {
+            "source_url": "https://example.com/a",
+            "form": "card",
+            "title": "HTML title",
+        }
+    ]
 
 
 def test_codec_merge_rejects_codec_output_for_runtime_owned_field() -> None:

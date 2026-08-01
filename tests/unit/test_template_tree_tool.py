@@ -266,6 +266,103 @@ def test_scan_codec_relations_reports_vocabulary_verified_candidates():
     assert all(row["verified_on"] == 6 for row in scan["derive_candidates"])
 
 
+def test_focused_relation_scan_matches_full_relations_touching_named_fields():
+    from webarchiver.site_ai.template_tree.induce import induce as induce_templates
+    from webarchiver.site_ai.template_tree.tool import scan_codec_relations
+
+    samples = [{"html": _relation_page(i)} for i in range(6)]
+    codec = to_codec_html(induce_templates(samples)[0])
+    full = scan_codec_relations(codec, samples)
+    focused = scan_codec_relations(codec, samples, fields=["site"])
+
+    def touches_site(row):
+        return row.get("field") == "site" or "site" in row.get("fields", [])
+
+    assert focused["equal_pairs"] == [
+        row for row in full["equal_pairs"] if touches_site(row)
+    ]
+    assert focused["derive_candidates"] == [
+        row for row in full["derive_candidates"] if touches_site(row)
+    ]
+    assert any(
+        row["field"] == "a_href" and row["fields"] == ["site", "path"]
+        for row in focused["derive_candidates"]
+    )
+
+
+def _wide_relation_fixture(field_count):
+    template = Template(
+        parts=[
+            "<main>",
+            *[
+                part
+                for index in range(field_count)
+                for part in (
+                    f'<i data-field="{index}">',
+                    Hole(field=f"field_{index}"),
+                    "</i>",
+                )
+            ],
+            "</main>",
+        ]
+    )
+    samples = [
+        {
+            "html": "<main>"
+            + "".join(
+                f'<i data-field="{index}">value-{index}-{sample}</i>'
+                for index in range(field_count)
+            )
+            + "</main>"
+        }
+        for sample in range(2)
+    ]
+    return to_codec_html(template), samples
+
+
+def test_focused_relation_scan_bounds_transform_candidates_before_evaluation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    field_count = 180
+    codec, samples = _wide_relation_fixture(field_count)
+    checked = 0
+
+    def reject_relation(_spec, _sources, _expected):
+        nonlocal checked
+        checked += 1
+        return False
+
+    monkeypatch.setattr(codec_tools, "_relation_holds", reject_relation)
+    result = codec_tools.scan_codec_relations(
+        codec,
+        samples,
+        fields=["field_0", "field_1"],
+    )
+
+    assert result["status"] == "ok"
+    assert result["derive_candidates"] == []
+    assert checked < 4_000
+
+
+def test_unfocused_relation_scan_fails_fast_for_large_extracted_field_sets(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    codec, samples = _wide_relation_fixture(180)
+
+    def must_not_evaluate(*_args, **_kwargs):
+        raise AssertionError("large unfocused scan reached relation evaluation")
+
+    monkeypatch.setattr(codec_tools, "_relation_holds", must_not_evaluate)
+    result = codec_tools.scan_codec_relations(codec, samples)
+
+    assert result["status"] == "focused_fields_required"
+    assert result["field_count"] == 180
+    assert result["unfocused_field_limit"] == 128
+    assert result["equal_pairs"] == []
+    assert result["derive_candidates"] == []
+    assert "Pass fields" in result["instruction"]
+
+
 def test_scan_codec_relations_never_claims_from_one_sample_or_partial_equality():
     from webarchiver.site_ai.template_tree.codec import to_codec_html
     from webarchiver.site_ai.template_tree.induce import induce as induce_templates
@@ -392,7 +489,9 @@ def test_merge_and_relation_tools_are_reachable_through_the_executor():
     )
     execute = tool_surface.build_site_ai_tool_executor(context)
     result = execute("merge_page_codecs", {"codecs": ["x"], "form_names": ["a"]})
-    assert result["status"] == "error" and result["error"] == "invalid_arguments" or "at least two" in str(result)
+    assert result["status"] == "error"
+    assert result["category"] == "validation_error"
+    assert "unsupported arguments" in result["message"]
     names = {tool["name"] for tool in tool_surface.site_ai_tool_definitions()}
     assert {"merge_page_codecs", "profile_codec_holes", "scan_codec_relations"} <= names
 

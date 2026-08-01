@@ -25,6 +25,7 @@ from webarchiver.site_ai.agent_supervisor import (
     SiteAiAgentSupervisor,
     SupervisorStateError,
     _bounded_validation_payload,
+    _validation_retry_prompt,
     drive_autonomous_session,
 )
 
@@ -33,6 +34,10 @@ _ARTIFACTS = FinishArtifacts(
     scripts=["0.py"],
     codecs=["0.codec.html"],
     router="router.py",
+    active_crawl={
+        "worthwhile": False,
+        "reason": "no evidence-backed periodic discovery value",
+    },
     live_checks=[
         {
             "url": "https://example.com/items/1",
@@ -159,12 +164,13 @@ def test_autonomous_session_uses_one_build_turn_and_persists_finish_outputs(
     assert len(agent.calls) == 1
     call = agent.calls[0]
     assert call["phase"] == "build"
-    assert call["sandbox"] == "workspace-write"
+    assert call["sandbox"] == "read-only"
     assert call["resume"] is None
     assert call["allow_incomplete_resume"] is True
     assert call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"] == call["cwd"]
     assert "AUTONOMOUS WORKSPACE" in str(call["prompt"])
-    assert "intentionally not a Git repository" in str(call["prompt"])
+    assert "isolated, non-draft root" in str(call["prompt"])
+    assert "read-only clean-room production-source snapshot" in str(call["prompt"])
     assert "tools.mcp__webarchiver__<name>" in str(call["prompt"])
     assert "validate_draft, execute_live_check" in str(call["prompt"])
     assert "without scanning ALL_TOOLS or the runtime registry" in str(call["prompt"])
@@ -173,11 +179,60 @@ def test_autonomous_session_uses_one_build_turn_and_persists_finish_outputs(
         "reason",
         "payload_json",
     }
-    assert call["output_schema"]["properties"]["action"]["enum"] == ["finish"]
+    assert call["output_schema"]["properties"]["action"]["enum"] == [
+        "finish",
+        "refuse",
+    ]
     assert [turn["phase"] for turn in supervisor.turn_metrics] == ["build"]
     assert json.loads(supervisor.run.read_output("validation.json") or "{}")["status"] == "ok"
     assert json.loads(supervisor.run.read_output("decision.json") or "{}")["action"] == "finish"
     assert json.loads(supervisor.run.read_output("final.json") or "{}")["decision"] == "finished"
+
+
+def test_explicit_refusal_skips_finish_validation_discards_draft_and_keeps_audit(
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    def refusing_agent(**kwargs) -> AgentTurnResult:
+        calls.append(kwargs)
+        draft = Path(kwargs["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"])
+        (draft / "partial.py").write_text("# incomplete\n", encoding="utf-8")
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                action="refuse",
+                reason="stored and live evidence expose no stable deterministic schema",
+            ),
+            session_id="refusal-session",
+            metrics={"model_invoked": True, "tool_call_count": 2},
+        )
+
+    supervisor = _supervisor(tmp_path, refusing_agent)
+
+    outcome = drive_autonomous_session(
+        supervisor,
+        prompt="AUTONOMOUS BUILD",
+        target=_target(),
+        validate_finish=lambda *_args: pytest.fail(
+            "refusal must not enter finish validation"
+        ),
+    )
+
+    assert len(calls) == 1
+    assert outcome.decision == "refused"
+    assert outcome.lease.state is LeaseState.REFUSED
+    assert not Path(outcome.lease.draft_root).exists()
+    decision = json.loads(supervisor.run.read_output("decision.json") or "{}")
+    assert decision == {
+        "phase": "build",
+        "action": "refuse",
+        "reason": "stored and live evidence expose no stable deterministic schema",
+    }
+    assert supervisor.run.read_output("validation.json") is None
+    final = json.loads(supervisor.run.read_output("final.json") or "{}")
+    assert final["decision"] == "refused"
+    assert final["lease"]["state"] == "refused"
+    assert supervisor.run.latest_lease_event()["event"] == "refuse"
 
 
 def test_validation_failure_resumes_the_same_build_session_with_bounded_evidence(
@@ -252,6 +307,136 @@ def test_repair_targets_are_only_bounded_validation_evidence() -> None:
     assert payload["repair_targets_total"] == 140
     assert payload["repair_targets_omitted"] == 12
     assert payload["repair_target_page"] == {"offset": 0, "limit": 128}
+
+
+def test_plan_gate_retry_evidence_is_bounded_and_does_not_leak_locations() -> None:
+    exc = DraftValidationError(
+        [
+            "172.27.176.1:10808",
+            "old-run-secret-without-path-markers",
+        ],
+        {
+            "draft_plan_gate": {
+                "profile": "host-private-profile",
+                "status": "failed",
+                "passed": False,
+                "proxy": "http://127.0.0.1:10808",
+                "draft_root": "/private/draft",
+                "issues": [
+                    "sandbox_failed",
+                    "172.27.176.1:10808",
+                    "old-run-secret-without-path-markers",
+                ],
+                "plans": [
+                    {
+                        "entry": "plans.py:incremental",
+                        "status": "no_effective_progress",
+                        "passed": False,
+                        "fetches": 3,
+                        "capture_count": 0,
+                        "record_count": 0,
+                        "custom_write_rows": 0,
+                        "custom_mutation_rows": 1,
+                        "url_count": 85,
+                        "slice_count": 2,
+                        "periodic_restart_required": True,
+                        "periodic_restart_checked": True,
+                        "periodic_restart_passed": False,
+                        "periodic_restart_fetches": 1,
+                        "media_reference_count": 2,
+                        "media_valid_count": 1,
+                        "media_invalid_count": 1,
+                        "budget_exhausted": False,
+                        "execution_error_kind": "mapping_key_missing",
+                        "failure_phase": "periodic_restart",
+                        "issues": ["no_effective_progress"],
+                        "url": "https://secret.example/items",
+                        "error": "RuntimeError: /private/draft/plans.py",
+                    },
+                    {
+                        "entry": "../escape.py:run",
+                        "status": "unexpected-private-status",
+                        "issues": [
+                            "https://secret.example/leak",
+                            "172.27.176.1:10808",
+                            "old-run-secret-without-path-markers",
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+
+    payload = _bounded_validation_payload(exc)
+
+    assert payload["issues"] == [
+        "active_plan_check:sandbox_failed",
+        "active_plan_check:plan_check_failed",
+        "active_plan_check:plan_check_failed",
+        "active_plan_check:plans.py:incremental:no_effective_progress",
+        "active_plan_check:[invalid-entry]:plan_check_failed",
+        "active_plan_check:[invalid-entry]:plan_check_failed",
+        "active_plan_check:[invalid-entry]:plan_check_failed",
+    ]
+    assert payload["draft_plan_gate"] == {
+        "profile": "webarchiver-draft-plan-gate-v1",
+        "status": "failed",
+        "passed": False,
+        "issues": [
+            "sandbox_failed",
+            "plan_check_failed",
+            "plan_check_failed",
+        ],
+        "plans": [
+            {
+                "entry": "plans.py:incremental",
+                "status": "no_effective_progress",
+                "passed": False,
+                "fetches": 3,
+                "capture_count": 0,
+                "record_count": 0,
+                "custom_write_rows": 0,
+                "custom_mutation_rows": 1,
+                "url_count": 85,
+                "slice_count": 2,
+                "periodic_restart_fetches": 1,
+                "media_reference_count": 2,
+                "media_valid_count": 1,
+                "media_invalid_count": 1,
+                "periodic_restart_required": True,
+                "periodic_restart_checked": True,
+                "periodic_restart_passed": False,
+                "budget_exhausted": False,
+                "execution_error_kind": "mapping_key_missing",
+                "failure_phase": "periodic_restart",
+                "issues": ["no_effective_progress"],
+            },
+            {
+                "entry": "[invalid-entry]",
+                "status": "failed",
+                "passed": False,
+                "budget_exhausted": False,
+                "issues": [
+                    "plan_check_failed",
+                    "plan_check_failed",
+                    "plan_check_failed",
+                ],
+            },
+        ],
+    }
+    encoded = json.dumps(payload, ensure_ascii=False)
+    assert "127.0.0.1" not in encoded
+    assert "172.27.176.1" not in encoded
+    assert "10808" not in encoded
+    assert "old-run-secret" not in encoded
+    assert "secret.example" not in encoded
+    assert "/private/draft" not in encoded
+    retry_prompt = _validation_retry_prompt(exc)
+    assert "host will rerun the active-plan check" in retry_prompt
+    assert "runtime-enriched primary content" in retry_prompt
+    assert "172.27.176.1" not in retry_prompt
+    assert "10808" not in retry_prompt
+    assert "old-run-secret" not in retry_prompt
 
 
 def test_validation_limit_revokes_lease_without_partial_finish(tmp_path: Path) -> None:
@@ -400,6 +585,42 @@ def test_deadline_exceeded_is_typed_audited_and_does_not_finish(tmp_path: Path) 
     assert supervisor.run.supervisor_event_count("autonomous_session_deadline_exceeded") == 1
     assert supervisor.lease is not None
     assert supervisor.lease.state is LeaseState.ACTIVE
+
+
+def test_deadline_does_not_replace_a_model_visible_leakage_failure(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+
+    class LeakageError(RuntimeError):
+        def __init__(self) -> None:
+            self.metrics = {
+                "model_invoked": True,
+                "timed_out": True,
+                "model_visible_leakage_audit": {"passed": False},
+            }
+            super().__init__("model-visible leakage gate failed")
+
+    def agent(**_kwargs):
+        clock.advance(6.0)
+        raise LeakageError()
+
+    supervisor = _supervisor(tmp_path, agent)
+    with pytest.raises(LeakageError):
+        drive_autonomous_session(
+            supervisor,
+            prompt="build",
+            target=_target(),
+            session_timeout_seconds=5.0,
+            _clock=clock,
+        )
+
+    assert supervisor.turn_metrics[-1]["action"] == "model_visible_leakage"
+    assert supervisor.turn_metrics[-1]["timed_out"] is True
+    assert supervisor.autonomous_session_budget["deadline_exceeded"] is True
+    assert supervisor.run.supervisor_event_count(
+        "autonomous_session_deadline_exceeded"
+    ) == 1
 
 
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True])

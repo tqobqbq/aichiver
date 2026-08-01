@@ -12,12 +12,12 @@ import xxhash
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from webarchiver.replay.urlkey_index import (
-    CaptureReplayPersistenceIdentity,
-    ReplayUrlkeyIndexPersistenceError,
-    capture_replay_persistence_identity,
-    first_changed_capture_replay_identity,
-    replay_urlkey_capture_index_is_persisted,
+from webarchiver.capture.persistence import (
+    CapturePersistenceError,
+    CapturePersistenceIdentity,
+    capture_is_persisted,
+    capture_persistence_identity,
+    first_changed_capture_identity,
 )
 from webarchiver.script_runtime.custom_tables import CustomTableUnitOfWork
 from webarchiver.script_runtime.url_pool import UrlOperationPool
@@ -77,7 +77,7 @@ class RecordedCapture:
     persistence receipt identifies the platform store channel. Hand-constructed
     values have no receipt unless a platform persistence primitive explicitly
     supplies one; the receipt is still only a classification hint, while the
-    UoW ledger and Capture+Replay database facts are authoritative.
+    UoW ledger and direct capture facts are authoritative.
     """
 
     kind: str
@@ -341,18 +341,18 @@ class CapturePersistenceUnitOfWork:
         del self.pending_reuses[checkpoint[1] :]
 
     def verify_pending_platform_stores(self, db: Session) -> None:
-        """Reject missing or changed Capture+Replay relationship bundles."""
+        """Reject missing or changed capture relationship bundles."""
 
         if not isinstance(db, Session):
             for receipt in self.settlement_receipts():
-                if replay_urlkey_capture_index_is_persisted(
+                if capture_is_persisted(
                     db,
                     capture_kind=receipt.capture.capture_kind,
                     capture_id=receipt.capture.capture_id,
                 ):
                     continue
-                raise ReplayUrlkeyIndexPersistenceError(
-                    "platform store is missing its capture or replay index row: "
+                raise CapturePersistenceError(
+                    "platform store is missing its capture graph: "
                     f"{receipt.capture.capture_kind}:{receipt.capture.capture_id}"
                 )
             return
@@ -547,7 +547,7 @@ def verify_artifact_persistence_identities(
 class CaptureSettlementReceipt:
     """Compact store-time proof carried to later scheduling settlement."""
 
-    capture: CaptureReplayPersistenceIdentity
+    capture: CapturePersistenceIdentity
     artifacts: tuple[ArtifactPersistenceIdentity, ...]
 
 
@@ -570,7 +570,7 @@ def capture_artifact_persistence_identities(
         lock_for_settlement=lock_for_settlement,
     )
     if key not in identities:
-        raise ReplayUrlkeyIndexPersistenceError(
+        raise CapturePersistenceError(
             f"Capture disappeared while issuing Artifact receipts: {capture_kind}:{capture_id}"
         )
     return identities[key]
@@ -654,11 +654,11 @@ def _capture_artifact_identities_by_key(
         status = getattr(capture, "status", None)
         status_value = getattr(status, "value", status)
         if response_reference is not None and response_id is None:
-            raise ReplayUrlkeyIndexPersistenceError(
+            raise CapturePersistenceError(
                 f"Capture has an invalid response Artifact reference: {key[0]}:{key[1]}"
             )
         if status_value == "completed" and response_id is None:
-            raise ReplayUrlkeyIndexPersistenceError(
+            raise CapturePersistenceError(
                 f"completed {key[0].upper()} Capture has no response Artifact: {key[1]}"
             )
         if response_id is not None:
@@ -669,14 +669,14 @@ def _capture_artifact_identities_by_key(
             )
             request = requests.get(request_id)
             if request_id is None or request is None:
-                raise ReplayUrlkeyIndexPersistenceError(
+                raise CapturePersistenceError(
                     f"POST Capture has no persisted RequestBody: {key[1]}"
                 )
             request_artifact_id = normalize_capture_id(
                 getattr(request, "artifact_id", None)
             )
             if request_artifact_id is None:
-                raise ReplayUrlkeyIndexPersistenceError(
+                raise CapturePersistenceError(
                     f"POST RequestBody has no valid Artifact: {key[1]}"
                 )
             artifact_ids.append(request_artifact_id)
@@ -707,7 +707,7 @@ def _capture_artifact_identities_by_key(
         )
     for key, artifact_ids in artifact_ids_by_key.items():
         if any(artifact_id not in artifacts for artifact_id in artifact_ids):
-            raise ReplayUrlkeyIndexPersistenceError(
+            raise CapturePersistenceError(
                 f"Capture references a missing active Artifact: {key[0]}:{key[1]}"
             )
     return {
@@ -725,10 +725,10 @@ def capture_settlement_receipt(
     capture_kind: str,
     capture_id: int,
 ) -> CaptureSettlementReceipt:
-    """Issue the compact Capture+Replay+Artifact receipt at store visibility."""
+    """Issue a compact capture-and-artifact receipt at store visibility."""
 
     return CaptureSettlementReceipt(
-        capture=capture_replay_persistence_identity(
+        capture=capture_persistence_identity(
             db,
             capture_kind=capture_kind,
             capture_id=capture_id,
@@ -769,16 +769,16 @@ def verify_capture_settlement_relationships(
     if any(not isinstance(receipt, CaptureSettlementReceipt) for receipt in receipts):
         raise TypeError("Capture settlement requires typed receipts")
     if len(receipts) > DEFAULT_CAPTURE_TRANSACTION_MAX_ROWS:
-        raise ReplayUrlkeyIndexPersistenceError(
+        raise CapturePersistenceError(
             "Capture settlement exceeds its bounded receipt limit"
         )
-    invalid = first_changed_capture_replay_identity(
+    invalid = first_changed_capture_identity(
         db,
         tuple(receipt.capture for receipt in receipts),
     )
     if invalid is not None:
-        raise ReplayUrlkeyIndexPersistenceError(
-            "buffered Capture+Replay state changed before settlement: "
+        raise CapturePersistenceError(
+            "buffered capture state changed before settlement: "
             f"{invalid.capture_kind}:{invalid.capture_id}"
         )
     current_by_key = _capture_artifact_identities_by_key(
@@ -788,7 +788,7 @@ def verify_capture_settlement_relationships(
     )
     for receipt in receipts:
         if current_by_key.get(receipt.capture.key) != receipt.artifacts:
-            raise ReplayUrlkeyIndexPersistenceError(
+            raise CapturePersistenceError(
                 "Capture Artifact dependencies changed before settlement: "
                 f"{receipt.capture.capture_kind}:{receipt.capture.capture_id}"
             )
@@ -895,8 +895,8 @@ class ScriptRuntime:
     scripts_root: Path
     route_resolver: object
     url_pool: UrlOperationPool = field(default_factory=lambda: _default_url_pool())
-    # One process-local, thread-safe limiter is shared by parent/child script
-    # frames. A spawned plan process builds its own empty singleton by design.
+    # Parent/child script frames share one client for the PostgreSQL-coordinated
+    # global limiter. Explicit tests may inject the in-memory implementation.
     rate_limiter: object = field(default_factory=lambda: _default_rate_limiter())
     call_stack: tuple[tuple[str, str, str], ...] = ()
     max_route_depth: int = 16
@@ -1018,7 +1018,7 @@ class ScriptRuntime:
         if self.transaction_depth > 0:
             if record_view is not None:
                 self.record_uow.reject_nested_capture()
-            # Auxiliary child captures remain first-class Capture+Replay facts,
+            # Auxiliary child captures remain first-class capture facts,
             # but only the root frame owns the Site-AI record writer.
             return capture
         if self._capture_record_receipt is not None:
@@ -1253,7 +1253,7 @@ def _adapter_capture_settlement_receipt(
     """Represent lightweight non-SQLAlchemy adapters; production never uses it."""
 
     return CaptureSettlementReceipt(
-        capture=CaptureReplayPersistenceIdentity(
+        capture=CapturePersistenceIdentity(
             capture_kind=capture.kind,
             capture_id=capture.id,
             content_hash="0" * 64,

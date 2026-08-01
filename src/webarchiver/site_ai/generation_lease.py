@@ -8,6 +8,7 @@ import json
 from uuid import uuid4
 
 from webarchiver.db.models import ApexDomain
+from webarchiver.time import unix_seconds
 
 
 GENERATION_LEASE_TTL = timedelta(hours=24)
@@ -51,7 +52,7 @@ def reserve_generation_lease(
     now: datetime,
     package_id: int | None = None,
 ) -> GenerationLease | None:
-    instant = _utc(now)
+    instant = _utc(now).replace(microsecond=0)
     current = current_generation_lease(apex)
     if current is not None and current.expires_at > instant:
         return None
@@ -154,8 +155,8 @@ def _lease_payload(lease: GenerationLease) -> dict[str, object]:
         "operation": lease.operation,
         "package_id": lease.package_id,
         "subject_version": lease.subject_version,
-        "started_at": lease.started_at.isoformat(),
-        "expires_at": lease.expires_at.isoformat(),
+        "started_at": unix_seconds(lease.started_at),
+        "expires_at": unix_seconds(lease.expires_at),
     }
 
 
@@ -194,9 +195,12 @@ def _package_id(operation: str, value: object) -> int | None:
 
 
 def _parse_instant(value: object) -> datetime:
-    if not isinstance(value, str):
-        raise ValueError("generation lease timestamp must be an ISO string")
-    return _utc(datetime.fromisoformat(value))
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("generation lease timestamp must be an integer Unix second")
+    try:
+        return datetime.fromtimestamp(value, tz=UTC)
+    except (OSError, OverflowError, ValueError) as exc:
+        raise ValueError("generation lease timestamp is out of range") from exc
 
 
 def _utc(value: datetime) -> datetime:

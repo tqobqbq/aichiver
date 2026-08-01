@@ -15,6 +15,7 @@ from webarchiver.site_ai.governance_locks import (
     lock_production_package_governance,
 )
 from webarchiver.site_ai.records import clear_staging_records
+from webarchiver.time import unix_seconds
 
 
 def record_human_instruction(
@@ -48,7 +49,7 @@ def record_human_instruction(
             "instruction": text[:1000],
             "reviewer": reviewer,
             "raw_html_included": False,
-            "created_at": now.isoformat(),
+            "created_at": unix_seconds(now),
         },
     )
     if prior_status in {"staging", "candidate"}:
@@ -98,7 +99,7 @@ def record_production_review_decision(
         "reviewer": reviewer,
         "note": note,
         "raw_html_included": False,
-        "created_at": datetime.now(UTC).isoformat(),
+        "created_at": unix_seconds(datetime.now(UTC)),
     }
     if normalized in {"freeze_and_rewrite", "request_human_review"}:
         freeze_package(package)

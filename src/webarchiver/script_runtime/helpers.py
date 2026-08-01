@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.codebooks import content_type_codes, scheme_codes
 from webarchiver.db.enums import DdlMode, ScriptStatus
 from webarchiver.db.models import CrawlerScript, ScriptTrial, SiteAiPackage
+from webarchiver.time import unix_seconds
 
 
 class ScriptHelperError(RuntimeError):
@@ -100,7 +101,7 @@ def recent_script_trials(db: Session, script_id: int, limit: int = 10) -> list[d
             "success": row.success,
             "self_validation_passed": row.self_validation_passed,
             "validation_report_json": row.validation_report_json,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "created_at": unix_seconds(row.created_at),
         }
         for row in rows
     ]
@@ -184,7 +185,7 @@ def get_script_trial_summary(db: Session, script_id: int) -> dict[str, object]:
         "script_id": script.id,
         "script_path": script.script_path,
         "status": script.status.value,
-        "reviewed_at": script.reviewed_at.isoformat() if script.reviewed_at else None,
+        "reviewed_at": unix_seconds(script.reviewed_at),
         "review_note": script.review_note,
         "successful_validated_trials": successful_trials,
         "trial_success_threshold": TRIAL_SUCCESS_THRESHOLD,

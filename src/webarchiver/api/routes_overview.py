@@ -15,6 +15,7 @@ from webarchiver.db.models import (
     ScriptTrial,
     SiteAiPackage,
 )
+from webarchiver.time import unix_seconds
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
 service = archive_service
@@ -31,10 +32,6 @@ _RUNTIME_SURFACE_KEYS = (
 )
 _RUNTIME_BAD_STATUSES = {"error", "not_configured", "not_ready", "unsupported"}
 _RUNTIME_WARN_STATUSES = {"degraded", "needs_attention", "needs_review", "unknown", "warning"}
-
-
-def _isoformat(value: object) -> str | None:
-    return value.isoformat() if value else None
 
 
 def _status_value(value: object) -> str:
@@ -116,7 +113,7 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
                     "capture_kind": row.capture_kind,
                     "success": row.success,
                     "self_validation_passed": row.self_validation_passed,
-                    "created_at": _isoformat(row.created_at),
+                    "created_at": unix_seconds(row.created_at),
                 }
                 for row in recent_trials
             ],
@@ -338,7 +335,7 @@ def _site_ai_operator_summary(rows: list[SiteAiPackage]) -> dict[str, object]:
                 "status": row.status,
                 "consecutive_successes": row.consecutive_successes,
                 "production_success_count": row.production_success_count,
-                "reviewed_at": _isoformat(row.reviewed_at),
+                "reviewed_at": unix_seconds(row.reviewed_at),
             }
             for row in rows[:8]
         ],

@@ -7,6 +7,11 @@ from typing import Any, Callable
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from webarchiver.capture.persistence import (
+    CaptureIdentityMismatchError,
+    CapturePersistenceError,
+    capture_is_persisted,
+)
 from webarchiver.db.bootstrap import ensure_default_route_script_registration
 from webarchiver.db.models import (
     ApexDomain,
@@ -18,11 +23,6 @@ from webarchiver.db.models import (
     RequestBody,
 )
 from webarchiver.scheduler.domain_identity import extract_apex_domain
-from webarchiver.replay.urlkey_index import (
-    ReplayCaptureIdentityMismatchError,
-    ReplayUrlkeyIndexPersistenceError,
-    replay_urlkey_capture_index_is_persisted,
-)
 from webarchiver.script_runtime.binding import (
     PLATFORM_STORE_RECEIPT,
     CaptureRecordWriter,
@@ -62,7 +62,7 @@ from webarchiver.worker.service import WorkerExecutionService
 
 _WORKER_CAPTURE_SCHEMA_VERSION = 1
 _WORKER_CAPTURE_IDENTITY_ERROR_PREFIX = "capture_identity_mismatch:"
-_WORKER_CAPTURE_PERSISTENCE_ERROR_PREFIX = "replay_persistence_failed:"
+_WORKER_CAPTURE_PERSISTENCE_ERROR_PREFIX = "capture_persistence_failed:"
 
 
 def _capture_outcome_from_runtime(
@@ -81,7 +81,7 @@ def _capture_outcome_from_runtime(
     if recorded is None:
         return None, None, {}
     if recorded.persistence_receipt != PLATFORM_STORE_RECEIPT:
-        raise ReplayUrlkeyIndexPersistenceError(
+        raise CapturePersistenceError(
             "runtime capture is missing its platform store receipt"
         )
     capture_kind = recorded.kind
@@ -91,7 +91,7 @@ def _capture_outcome_from_runtime(
         or capture_kind not in {"get", "post"}
         or capture_id is None
     ):
-        raise ReplayCaptureIdentityMismatchError(
+        raise CaptureIdentityMismatchError(
             "runtime capture returned an invalid capture identity"
         )
 
@@ -100,25 +100,25 @@ def _capture_outcome_from_runtime(
         capture_id,
     )
     try:
-        is_persisted = replay_urlkey_capture_index_is_persisted(
+        is_persisted = capture_is_persisted(
             db,
             capture_kind=capture_kind,
             capture_id=capture_id,
             expected_url=expected_url,
             lock_for_settlement=not is_platform_store,
         )
-    except ReplayCaptureIdentityMismatchError:
+    except CaptureIdentityMismatchError:
         raise
-    except ReplayUrlkeyIndexPersistenceError:
+    except CapturePersistenceError:
         raise
     except SQLAlchemyError as exc:
-        raise ReplayUrlkeyIndexPersistenceError(
+        raise CapturePersistenceError(
             "runtime capture persistence verification failed"
         ) from exc
     if not is_persisted:
         persistence_mode = "store" if is_platform_store else "reuse"
-        raise ReplayUrlkeyIndexPersistenceError(
-            f"runtime {persistence_mode} capture is missing its Capture+Replay proof: "
+        raise CapturePersistenceError(
+            f"runtime {persistence_mode} capture graph is incomplete: "
             f"{capture_kind}:{capture_id}"
         )
     evidence = dict(recorded.result) if isinstance(recorded.result, dict) else {}
@@ -153,7 +153,7 @@ def _decode_worker_capture_envelope(
         or capture_kind not in {"get", "post"}
         or capture_id is None
     ):
-        raise ReplayCaptureIdentityMismatchError(
+        raise CaptureIdentityMismatchError(
             "capture worker returned an invalid capture identity"
         )
     if not isinstance(evidence, dict) or any(
@@ -192,7 +192,7 @@ def _trusted_platform_capture_evidence(
         .one_or_none()
     )
     if capture is None:
-        raise ReplayCaptureIdentityMismatchError(
+        raise CaptureIdentityMismatchError(
             f"platform capture is missing: {capture_kind}:{capture_id}"
         )
 
@@ -509,7 +509,7 @@ class ScriptExecutionService:
                 )
                 if capture_kind is not None and capture_id is not None:
                     if len(matching_receipts) != 1:
-                        raise ReplayUrlkeyIndexPersistenceError(
+                        raise CapturePersistenceError(
                             "primary capture is missing its store-time settlement receipt"
                         )
                     settlement_receipt = matching_receipts[0]
@@ -524,12 +524,12 @@ class ScriptExecutionService:
                     commit_runtime_unit_of_work(db, runtime)
                 except (
                     NestedCaptureRecordError,
-                    ReplayUrlkeyIndexPersistenceError,
+                    CapturePersistenceError,
                     ScriptRecordPersistenceError,
                 ):
                     raise
                 except Exception as exc:
-                    raise ReplayUrlkeyIndexPersistenceError(
+                    raise CapturePersistenceError(
                         "script capture transaction failed"
                     ) from exc
         except BaseException as failure:
@@ -595,12 +595,12 @@ class ScriptExecutionService:
         if not worker_result.ok:
             worker_error = str(worker_result.error or "")
             if worker_error.startswith(_WORKER_CAPTURE_IDENTITY_ERROR_PREFIX):
-                raise ReplayCaptureIdentityMismatchError(
+                raise CaptureIdentityMismatchError(
                     worker_error[len(_WORKER_CAPTURE_IDENTITY_ERROR_PREFIX) :]
                     or "capture worker returned an invalid capture identity"
                 )
             if worker_error.startswith(_WORKER_CAPTURE_PERSISTENCE_ERROR_PREFIX):
-                raise ReplayUrlkeyIndexPersistenceError(
+                raise CapturePersistenceError(
                     worker_error[len(_WORKER_CAPTURE_PERSISTENCE_ERROR_PREFIX) :]
                     or "capture worker persistence failed"
                 )
@@ -611,23 +611,23 @@ class ScriptExecutionService:
         settlement_receipt = None
         if capture_kind is not None and capture_id is not None:
             try:
-                is_persisted = replay_urlkey_capture_index_is_persisted(
+                is_persisted = capture_is_persisted(
                     db,
                     capture_kind=capture_kind,
                     capture_id=capture_id,
                     expected_url=url,
                 )
-            except ReplayCaptureIdentityMismatchError:
+            except CaptureIdentityMismatchError:
                 raise
-            except ReplayUrlkeyIndexPersistenceError:
+            except CapturePersistenceError:
                 raise
             except SQLAlchemyError as exc:
-                raise ReplayUrlkeyIndexPersistenceError(
+                raise CapturePersistenceError(
                     "capture worker persistence verification failed"
                 ) from exc
             if not is_persisted:
-                raise ReplayUrlkeyIndexPersistenceError(
-                    "capture worker returned a capture without durable Capture+Replay proof: "
+                raise CapturePersistenceError(
+                    "capture worker returned an incomplete capture graph: "
                     f"{capture_kind}:{capture_id}"
                 )
             if isinstance(db, Session):

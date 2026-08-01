@@ -100,6 +100,8 @@ _HOST_PATH_RE = re.compile(
     r"""(?ix)
     (?:
         /(?:root/projects|workspace|workspaces)/[^\s'"<>]+|
+        /root/[.](?:codex|nvm)(?:/[^\s'"<>]+)?|
+        /home/[^/\s'"<>]+/[.](?:codex|nvm)(?:/[^\s'"<>]+)?|
         [a-z]:\\(?:users|workspace|workspaces)\\[^\s'"<>]+|
         /tmp/[^\s'"<>]*(?:report|run)\.json\b|
         /[^\s'"<>]*(?:evaluation|webarchiver)[.]sqlite3?\b
@@ -144,12 +146,63 @@ def audit_model_visible_value(
 ) -> dict[str, object]:
     """Return a value-free leakage audit for one model-visible value."""
 
+    return _audit_model_visible_value(
+        value,
+        forbidden_values=forbidden_values,
+        allowed_literals=allowed_literals,
+        trusted_source=False,
+    )
+
+
+def audit_model_visible_source_value(
+    value: object,
+    *,
+    forbidden_values: Mapping[str, Iterable[object]] | None = None,
+    allowed_literals: Iterable[object] = (),
+) -> dict[str, object]:
+    """Audit a manifest-verified production-source projection.
+
+    Source code necessarily names credential fields, connection formats, and
+    evaluation guards. Keep exact run-sensitive values plus concrete secret,
+    proxy, and host-path patterns blocked without treating those identifiers
+    and syntax fragments as leaked runtime data.
+    """
+
+    return _audit_model_visible_value(
+        value,
+        forbidden_values=forbidden_values,
+        allowed_literals=allowed_literals,
+        trusted_source=True,
+    )
+
+
+def _audit_model_visible_value(
+    value: object,
+    *,
+    forbidden_values: Mapping[str, Iterable[object]] | None,
+    allowed_literals: Iterable[object],
+    trusted_source: bool,
+) -> dict[str, object]:
+
     text = _model_visible_text(value)
     allowed = {
         literal
         for item in allowed_literals
         if (literal := _literal(item))
     }
+    pattern_text = text
+    # ``allowed_literals`` is explicit caller authority for code-owned values,
+    # not merely an exemption from the contextual forbidden-value inventory.
+    # Mask longest values first so an approved anonymous workspace/home root
+    # also covers its CLI-generated skill and arg0 descendants.  Evaluation,
+    # repository, database, and proxy paths must never be added by callers.
+    for index, literal in enumerate(
+        sorted(allowed, key=lambda item: (-len(item), item))
+    ):
+        pattern_text = pattern_text.replace(
+            literal,
+            f"[allowed-model-literal-{index}]",
+        )
     counts: Counter[str] = Counter()
     for category, values in (forbidden_values or {}).items():
         normalized_category = str(category).strip().casefold()
@@ -165,27 +218,36 @@ def audit_model_visible_value(
             )
 
     patterns = (
-        ("credential_or_connection_string", _URL_USERINFO_RE),
-        ("credential_or_connection_string", _SECRET_TOKEN_RE),
-        ("database_or_environment_connection", _DATABASE_DSN_RE),
-        ("database_or_environment_connection", _ENV_CONNECTION_RE),
-        ("proxy_endpoint", _PROXY_ENDPOINT_RE),
-        ("host_path", _HOST_PATH_RE),
-        ("prior_workspace_or_evaluation", _PRIOR_EVALUATION_RE),
+        (
+            ("credential_or_connection_string", _SECRET_TOKEN_RE),
+            ("proxy_endpoint", _PROXY_ENDPOINT_RE),
+            ("host_path", _HOST_PATH_RE),
+        )
+        if trusted_source
+        else (
+            ("credential_or_connection_string", _URL_USERINFO_RE),
+            ("credential_or_connection_string", _SECRET_TOKEN_RE),
+            ("database_or_environment_connection", _DATABASE_DSN_RE),
+            ("database_or_environment_connection", _ENV_CONNECTION_RE),
+            ("proxy_endpoint", _PROXY_ENDPOINT_RE),
+            ("host_path", _HOST_PATH_RE),
+            ("prior_workspace_or_evaluation", _PRIOR_EVALUATION_RE),
+        )
     )
     for category, pattern in patterns:
         counts[category] += min(
             _MAX_REPORTED_COUNT,
-            sum(1 for _match in pattern.finditer(text)),
+            sum(1 for _match in pattern.finditer(pattern_text)),
         )
-    counts["credential_or_connection_string"] += min(
-        _MAX_REPORTED_COUNT,
-        sum(
-            1
-            for match in _CREDENTIAL_ASSIGNMENT_RE.finditer(text)
-            if not _credential_assignment_is_fixed_redaction(match)
-        ),
-    )
+    if not trusted_source:
+        counts["credential_or_connection_string"] += min(
+            _MAX_REPORTED_COUNT,
+            sum(
+                1
+                for match in _CREDENTIAL_ASSIGNMENT_RE.finditer(pattern_text)
+                if not _credential_assignment_is_fixed_redaction(match)
+            ),
+        )
     return _audit_from_counts(counts, checked_chars=len(text), checked_sources=1)
 
 
@@ -242,14 +304,14 @@ def audit_codex_rollout(
     forbidden_values: Mapping[str, Iterable[object]] | None = None,
     allowed_literals: Iterable[object] = (),
 ) -> dict[str, object]:
-    """Scan model outputs and tool returns in one isolated Codex rollout.
+    """Scan every actual conversation item in one isolated Codex rollout.
 
-    Codex records its own developer/user input envelope as ``response_item``
-    rows. Those rows repeat the already-audited project prompt and add only
-    CLI-owned current-run context such as the opaque cwd, isolated skill paths,
-    and temporary arg0 path. They are allowed CLI input, not rollout output;
-    including them makes every correctly isolated run look like prior-workspace
-    leakage. Assistant messages, calls, and tool results remain fully audited.
+    ``response_item`` is the canonical model conversation boundary.  It
+    includes CLI-injected system/developer/user bootstrap messages as well as
+    assistant calls and tool results, so all roles must be audited.  Sibling
+    ``session_meta``, ``world_state``, and ``turn_context`` rows are internal
+    recorder state, not additional messages; auditing them would report paths
+    that were never sent unless they also occur in a ``response_item``.
     """
 
     raw_session_id = str(session_id or "").strip().casefold()
@@ -297,14 +359,9 @@ def audit_codex_rollout(
                 if not isinstance(event, Mapping):
                     continue
                 if event.get("type") == "response_item":
-                    payload = event.get("payload")
-                    if (
-                        isinstance(payload, Mapping)
-                        and payload.get("type") == "message"
-                        and payload.get("role") in {"developer", "system", "user"}
-                    ):
-                        continue
-                    visible_items.append(payload)
+                    visible_items.append(
+                        _rollout_model_visible_payload(event.get("payload"))
+                    )
     except (OSError, UnicodeError):
         return _audit_from_counts(
             Counter({"scan_unavailable": 1}),
@@ -316,6 +373,131 @@ def audit_codex_rollout(
         forbidden_values=forbidden_values,
         allowed_literals=allowed_literals,
     )
+
+
+_ROLLOUT_INTERNAL_PAYLOAD_KEYS = frozenset(
+    {
+        # Provider bookkeeping is stored beside the conversation item but is
+        # not part of the item supplied to the model.
+        "internal_chat_message_metadata_passthrough",
+        # Reasoning ciphertext is an at-rest provider representation.  A
+        # plaintext summary, when present, remains audited.
+        "encrypted_content",
+    }
+)
+
+
+def _rollout_model_visible_payload(value: object) -> object:
+    """Remove only documented recorder-only fields from a response item."""
+
+    if isinstance(value, Mapping):
+        return {
+            str(key): _rollout_model_visible_payload(item)
+            for key, item in value.items()
+            if str(key) not in _ROLLOUT_INTERNAL_PAYLOAD_KEYS
+        }
+    if isinstance(value, list):
+        return [_rollout_model_visible_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_rollout_model_visible_payload(item) for item in value)
+    return value
+
+
+def audit_codex_jsonl_model_visible_output(
+    stdout: object,
+    *,
+    forbidden_values: Mapping[str, Iterable[object]] | None = None,
+    allowed_literals: Iterable[object] = (),
+) -> dict[str, object]:
+    """Audit model-visible values in ``codex exec --json`` output.
+
+    The JSONL stream is a user-facing projection of the conversation, not the
+    conversation itself.  In particular, ``file_change`` items are synthesized
+    from Codex's ``patch_apply_end`` observer event and contain canonical host
+    paths even when the model supplied a draft-relative patch.  Those path
+    fields are neither returned to the model nor present in the canonical
+    rollout ``response_item`` records, which are audited separately by
+    :func:`audit_codex_rollout`.
+
+    Agent messages and the substantive portions of command/tool items remain
+    fully audited.  Malformed non-JSON lines are audited verbatim so a broken
+    stream cannot bypass the boundary.
+    """
+
+    visible_items: list[object] = []
+    for line in _model_visible_text(stdout).splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            visible_items.append(line)
+            continue
+        if not isinstance(event, Mapping):
+            visible_items.append(event)
+            continue
+        if event.get("type") in {"error", "turn.failed"}:
+            visible_items.append(
+                _selected_mapping_values(
+                    event,
+                    ("error", "message", "details"),
+                )
+            )
+            continue
+        if event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if not isinstance(item, Mapping):
+            continue
+        item_type = str(item.get("type") or "")
+        if item_type == "agent_message":
+            visible_items.append(
+                _selected_mapping_values(item, ("text", "content"))
+            )
+            continue
+        if item_type == "file_change":
+            # ``changes[*].path`` is CLI observer metadata.  Patch arguments
+            # and the actual custom-tool result live in rollout response items
+            # and are therefore still covered by ``audit_codex_rollout``.
+            visible_items.append(
+                _selected_mapping_values(
+                    item,
+                    ("error", "message", "stdout", "stderr"),
+                )
+            )
+            continue
+        visible_items.append(
+            _selected_mapping_values(
+                item,
+                (
+                    "arguments",
+                    "input",
+                    "result",
+                    "output",
+                    "content",
+                    "error",
+                    "message",
+                    "text",
+                    "command",
+                    "cmd",
+                    "aggregated_output",
+                    "stdout",
+                    "stderr",
+                ),
+            )
+        )
+    return audit_model_visible_value(
+        visible_items,
+        forbidden_values=forbidden_values,
+        allowed_literals=allowed_literals,
+    )
+
+
+def _selected_mapping_values(
+    value: Mapping[str, object],
+    keys: Iterable[str],
+) -> dict[str, object]:
+    return {key: value[key] for key in keys if key in value}
 
 
 def merge_model_visibility_audits(
@@ -470,8 +652,10 @@ __all__ = [
     "MODEL_VISIBILITY_AUDIT_PROFILE",
     "MODEL_VISIBILITY_CATEGORIES",
     "ModelVisibleLeakageError",
+    "audit_codex_jsonl_model_visible_output",
     "audit_codex_rollout",
     "audit_model_visible_tree",
+    "audit_model_visible_source_value",
     "audit_model_visible_value",
     "merge_model_visibility_audits",
     "model_boundary_forbidden_values",

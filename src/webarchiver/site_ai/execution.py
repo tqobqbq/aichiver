@@ -115,6 +115,7 @@ from webarchiver.site_ai.runtime_assertions import (
 )
 from webarchiver.storage.factory import build_artifact_storage
 from webarchiver.storage.shared import store_artifact
+from webarchiver.time import unix_seconds
 
 
 ExecuteWithScript = Callable[..., ScriptExecutionResult]
@@ -144,7 +145,7 @@ class _ResolvedArtifactReferences:
 @dataclass(frozen=True, slots=True)
 class _TrustedCaptureProvenance:
     source_url: str
-    crawl_time: str
+    crawl_time: int
     artifact_id: int
     capture_kind: str
     content_type: str
@@ -1089,7 +1090,7 @@ def _trusted_capture_provenance(
     source_url = str(getattr(capture, "final_url", None) or url).strip()
     return _TrustedCaptureProvenance(
         source_url=source_url,
-        crawl_time=normalized.isoformat(),
+        crawl_time=unix_seconds(normalized),
         artifact_id=int(artifact_id),
         capture_kind=capture_kind,
         content_type=execution_assertions.capture_content_type(db, capture)
@@ -1310,7 +1311,7 @@ def _promote_trial_output_to_public(
             artifact_ids=artifact_ids,
             storage_paths=storage_paths,
         )
-        # The isolated Capture+Replay rows are deliberately not promoted into
+        # The isolated capture rows are deliberately not promoted into
         # the public schema. Keeping their numeric id would create either a
         # dangling provenance claim or, after an id collision, a false one.
         rewritten.pop("source_capture_id", None)

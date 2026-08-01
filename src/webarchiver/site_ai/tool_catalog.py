@@ -2,9 +2,27 @@ from __future__ import annotations
 
 import os
 
+from webarchiver.site_ai.contracts import ACTIVE_CRAWL_TEXT_MAX_CHARS
+from webarchiver.site_ai.tool_draft_files import (
+    ABSENT_SHA256,
+    DRAFT_FILE_DELETE_MAX_ITEMS,
+    DRAFT_FILE_LIST_DEFAULT_LIMIT,
+    DRAFT_FILE_LIST_MAX_LIMIT,
+    DRAFT_FILE_PATH_MAX_CHARS,
+    DRAFT_FILE_READ_DEFAULT_CHARS,
+    DRAFT_FILE_READ_MAX_CHARS,
+    DRAFT_FILE_READ_MAX_ITEMS,
+    DRAFT_FILE_WRITE_MAX_BYTES,
+    DRAFT_FILE_WRITE_MAX_ITEMS,
+)
+
 
 BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME = "inspect_apex_evidence"
 BUILD_DIRECT_TOOL_NAMES = (
+    "list_draft_files",
+    "read_draft_files",
+    "write_draft_files",
+    "delete_draft_files",
     "list_fetch_routes",
     "fetch_live_url",
     "fetch_capture_summary",
@@ -14,9 +32,11 @@ BUILD_DIRECT_TOOL_NAMES = (
     "read_knowledge",
     "update_notes",
     "list_reference_files",
+    "search_reference_files",
     "read_reference_file",
     "read_generation_guide",
     "induce_page_codec",
+    "merge_page_codecs",
     "profile_codec_holes",
     "scan_codec_relations",
     "canonicalize_codec",
@@ -24,6 +44,7 @@ BUILD_DIRECT_TOOL_NAMES = (
     "validate_codec",
     "validate_draft",
     "execute_live_check",
+    "execute_plan_check",
 )
 BUILD_DIRECT_PATH_TOOL_NAMES = (
     BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
@@ -36,26 +57,20 @@ def autonomous_tool_prompt_hint(provider: str | None = None) -> str:
 
     direct_names = ", ".join(BUILD_DIRECT_PATH_TOOL_NAMES)
     resolved = (provider or os.environ.get("WEBARCHIVER_LLM_CLI_PROVIDER", "")).strip().lower()
-    if resolved == "claude":
-        return (
-            "Call the MCP tools directly as `mcp__webarchiver__<name>`. Direct names: "
-            + direct_names
-            + ". Edit draft files with your built-in file tools on relative paths. Read production code only with "
-            "the MCP reference tools. For a missing named capability, call `mcp__webarchiver__list_tools`, then "
-            "`mcp__webarchiver__describe_tool`/`mcp__webarchiver__call_tool`. The map covers normal work; use tools "
-            "in any evidence-driven order."
-        )
+    namespace = (
+        "`mcp__webarchiver__<name>`"
+        if resolved == "claude"
+        else "`tools.mcp__webarchiver__<name>` inside `exec`"
+    )
     return (
-        "Invoke the registered Codex custom tool `exec` with JavaScript; only inside that real call use "
-        "`tools.mcp__webarchiver__<name>({...})`. "
-        "Direct names: "
+        f"TOOL MAP ({namespace}): exact zero-argument calls are "
+        "inspect_apex_evidence({}), list_fetch_routes({}), read_notes({}), "
+        "list_reference_files({}), and read_generation_guide({}) for its index. "
+        "Guide topics are index, evidence, knowledge, codec, package, plans, finish. "
+        "All direct names: "
         + direct_names
-        + ". Inside `exec`, edit with `tools.apply_patch` and inspect/test with `tools.exec_command`. Never put "
-        "`to=...`, tool JavaScript, patches, or commands in assistant text; wait for tool output to confirm execution. "
-        "Shell paths stay inside draft `.`; read production code only with the MCP reference tools. For a missing "
-        "named capability, call `tools.mcp__webarchiver__list_tools({})`, then "
-        "`tools.mcp__webarchiver__describe_tool`/`tools.mcp__webarchiver__call_tool`. The map covers "
-        "normal work; use tools in any evidence-driven order without scanning ALL_TOOLS or the runtime registry."
+        + ". Tool schemas are authoritative; use the map in any evidence-driven order "
+        "without scanning ALL_TOOLS or the runtime registry."
     )
 
 
@@ -83,6 +98,130 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
                 }
             },
             required=[],
+        ),
+        _tool(
+            "list_draft_files",
+            "List generated package files in the active draft with relative path, type, byte size, and SHA-256. "
+            "Use pagination; physical host paths are never returned.",
+            {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": DRAFT_FILE_LIST_MAX_LIMIT,
+                    "default": DRAFT_FILE_LIST_DEFAULT_LIMIT,
+                },
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+        ),
+        _tool(
+            "read_draft_files",
+            "Read bounded UTF-8 ranges from generated package files. Always use the returned SHA-256 as "
+            "expected_sha256 for a later replacement and follow next_offset only when more content is needed.",
+            {
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": DRAFT_FILE_READ_MAX_ITEMS,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": DRAFT_FILE_PATH_MAX_CHARS,
+                            },
+                            "offset": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "default": 0,
+                            },
+                            "max_chars": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": DRAFT_FILE_READ_MAX_CHARS,
+                                "default": DRAFT_FILE_READ_DEFAULT_CHARS,
+                            },
+                        },
+                        "required": ["path"],
+                    },
+                }
+            },
+            required=["files"],
+        ),
+        _tool(
+            "write_draft_files",
+            "Create or fully replace generated Python files atomically per file. Batch related files; "
+            "omit expected_sha256 only for creation, otherwise use the exact digest from read/list. "
+            "On any conflict reread current hashes. Codec files must use structured codec tools.",
+            {
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": DRAFT_FILE_WRITE_MAX_ITEMS,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": DRAFT_FILE_PATH_MAX_CHARS,
+                            },
+                            "content": {
+                                "type": "string",
+                                "maxLength": DRAFT_FILE_WRITE_MAX_BYTES,
+                            },
+                            "expected_sha256": {
+                                "type": "string",
+                                "pattern": "^(?:absent|[0-9a-f]{64})$",
+                                "default": "absent",
+                                "description": (
+                                    "Omit only to create a file that must not exist; "
+                                    "replacement requires the exact current SHA-256."
+                                ),
+                            },
+                        },
+                        "required": ["path", "content"],
+                    },
+                }
+            },
+            required=["files"],
+        ),
+        _tool(
+            "delete_draft_files",
+            "Delete generated root package files as one CAS-preflighted batch. Use exact current hashes from "
+            "read/list; if a same-number crawler and codec both exist, include both in one request. An orphan, "
+            "router.py, or plans.py may be deleted alone. Any invalid path, hash, pairing, or file type leaves "
+            "the whole batch intact.",
+            {
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": DRAFT_FILE_DELETE_MAX_ITEMS,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": DRAFT_FILE_PATH_MAX_CHARS,
+                            },
+                            "expected_sha256": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{64}$",
+                                "description": (
+                                    "Exact current SHA-256 from list_draft_files "
+                                    "or read_draft_files."
+                                ),
+                            },
+                        },
+                        "required": ["path", "expected_sha256"],
+                    },
+                }
+            },
+            required=["files"],
         ),
         _tool(
             "query_apex_urls",
@@ -280,10 +419,9 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         ),
         _tool(
             "list_reference_files",
-            "Return the complete compact role/symbol catalog for the small public-interface reference profile at the "
-            "root without enumerating files. Choose one relevant entrypoint, then use a narrow non-empty prefix and "
-            "pagination for metadata. Repository/implementation files, absolute paths, and parent traversal are "
-            "unavailable.",
+            "Return compact entrypoints for the complete clean-room production-source snapshot at the root without "
+            "enumerating it. Use a narrow non-empty prefix and pagination only when targeted file metadata is needed. "
+            "Absolute paths and parent traversal are unavailable.",
             {
                 "prefix": {"type": "string", "default": ""},
                 "limit": {
@@ -296,12 +434,41 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             },
         ),
         _tool(
+            "search_reference_files",
+            "Search the read-only clean-room production source for one exact case-sensitive literal and return only "
+            "relative path/line/column locations. Use a narrow prefix when known, then read only the smallest relevant "
+            "file or top-level Python symbol range. This is not regex or bulk-content retrieval.",
+            {
+                "query": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 256,
+                },
+                "prefix": {"type": "string", "default": ""},
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 50,
+                },
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+            required=["query"],
+        ),
+        _tool(
             "read_reference_file",
-            "Read one catalogued UTF-8 public-interface file by relative path with character pagination. Files "
-            "outside the reference profile are unavailable. Load a file only when guides and tool schemas leave "
-            "one concrete interface question unresolved.",
+            "Read one manifest-listed UTF-8 production-source file by relative path with character pagination. For "
+            "Python, prefer any exact top-level symbol for a focused definition; offsets then apply within that symbol. "
+            "Load only what resolves one concrete implementation question.",
             {
                 "path": {"type": "string", "minLength": 1},
+                "symbol": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                    "description": "Optional exact top-level Python symbol in this file.",
+                },
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
                 "max_chars": {
                     "type": "integer",
@@ -317,8 +484,7 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "EXPLORE. List direct access, automatic proxy-pool selection, and anonymous endpoint route IDs. "
             "The result never includes proxy URLs, hosts, ports, labels, or credentials. Returned IDs are the valid "
             "route_id values for fetch_live_url; recommended_route_id is useful for a representative probe, and another "
-            "route can be selected after connect/timeout/TLS/blocking failure. The result includes safe exploration budget "
-            "used/limit/remaining values. direct bypasses environment proxy settings.",
+            "route can be selected after connect/timeout/TLS/blocking failure. direct bypasses environment proxy settings.",
             {},
         ),
         _tool(
@@ -328,8 +494,8 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "returned by list_fetch_routes. direct explicitly bypasses environment proxy "
             "settings; pool:auto selects a healthy configured endpoint. transport 'http' is the raw response (fast); "
             "use 'browser' only when rendered DOM differs and matters. Representative success can support route reuse. "
-            "The result reports safe exploration budget used/limit/remaining values; honor a finite limit, avoid redundant "
-            "requests, and summarize useful evidence as you explore.",
+            "The tool has no local request-count budget or pacing layer; avoid redundant requests and summarize useful "
+            "evidence as you explore.",
             {
                 "url": {"type": "string", "minLength": 1},
                 "route_id": {
@@ -356,7 +522,9 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "for field values. Full output includes structural_decisions and the recursive region_digest. Pass "
             "output_path as the same-number N.codec.html "
             "relative to the active write draft to atomically write the complete codec in this call; existing files are "
-            "refused unless overwrite=true. Autonomous MCP calls require capture_ids and output_path, and compact/full "
+            "refused unless overwrite=true. Overwrite that same codec when stronger samples for the same route/schema "
+            "arrive; do not allocate a new crawler/codec pair for query or fragment variants. Autonomous MCP calls "
+            "require capture_ids and output_path, and compact/full "
             "both omit codec_html and return only codec_path/hash/chars plus bounded evidence. "
             "Value differences never create forms here; scope-safe full-sample exact equality becomes identity derives.",
             {
@@ -414,7 +582,11 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "edit_codec_contract",
             "Atomically apply structured contract and hole edits to an existing draft codec. "
             "Use this for page_type/record_schema/runtime metadata, verified field renames, "
-            "explicitly irrelevant opaque/noextract/volatile fields, and exact equal derives; "
+            "explicitly irrelevant opaque/noextract/volatile fields, evidence-backed embedded "
+            "path projection, and exact equal derives. An identity source and target must be "
+            "ordinary atomic leaves in the same executable record scope, with the source earlier. "
+            "Contract sections must be nested as "
+            "contract:{record_schema:{...},runtime_enrichment:{fields:[...]}}; "
             "it parses and revalidates the result before writing, so do not hand-edit the large "
             "codec config block. Run validate_codec afterwards.",
             {
@@ -434,58 +606,26 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
                     "items": {"type": "string", "minLength": 1},
                     "uniqueItems": True,
                 },
-                "contract": {
-                    "type": "object",
-                    "additionalProperties": True,
-                    "description": (
-                        "Partial replacement for record_schema, record_identity, semantic_policy, "
-                        "record_asserts, runtime_enrichment, runtime_asserts, failure_policy, defaults, or volatiles."
-                    ),
-                },
-                "field_actions": {
-                    "type": "array",
-                    "maxItems": 64,
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {
-                            "action": {
-                                "type": "string",
-                                "enum": [
-                                    "rename",
-                                    "opaque",
-                                    "unopaque",
-                                    "noextract",
-                                    "volatile",
-                                    "derive_identity",
-                                    "assert_scope",
-                                ],
-                            },
-                            "field": {"type": "string", "minLength": 1},
-                            "new_field": {"type": "string", "minLength": 1},
-                            "source_field": {"type": "string", "minLength": 1},
-                            "assert_depth": {
-                                "type": "string",
-                                "enum": ["deep", "structure", "self", "none"],
-                                "description": (
-                                    "assert_scope only: subtree assertion depth. Prefer deep/structure; "
-                                    "none masks the subtree entirely and broad none scopes fail the "
-                                    "overmask gate."
-                                ),
-                            },
-                        },
-                        "required": ["action", "field"],
-                    },
-                },
+                "contract": _edit_codec_contract_schema(),
+                "field_actions": _edit_codec_field_actions_schema(),
                 "equal_relations": {
                     "type": "array",
+                    "minItems": 1,
                     "maxItems": 64,
                     "items": {
                         "type": "object",
                         "additionalProperties": False,
                         "properties": {
-                            "source_field": {"type": "string", "minLength": 1},
-                            "target_field": {"type": "string", "minLength": 1},
+                            "source_field": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Earlier ordinary atomic leaf in the target's executable record scope; use an exact hole path when repeated.",
+                            },
+                            "target_field": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Later stored ordinary atomic leaf in the same executable record scope; use an exact hole path when repeated.",
+                            },
                         },
                         "required": ["source_field", "target_field"],
                     },
@@ -499,11 +639,29 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
                     "description": "Required when equal_relations is non-empty; every relation is verified on these captures.",
                 },
             },
+            required=["codec_path"],
+            parameter_constraints={
+                "anyOf": [
+                    {"required": [name]}
+                    for name in (
+                        "page_type",
+                        "url_patterns",
+                        "contract",
+                        "field_actions",
+                        "equal_relations",
+                    )
+                ],
+                "dependentRequired": {"equal_relations": ["capture_ids"]},
+            },
         ),
         _tool(
             "validate_codec",
             "Validate one authored codec against a batch of stored captures. Pass exactly one of codec_path "
-            "(relative to the active draft) or codec_html. Compact output reports fixed point, governance, compile, "
+            "(relative to the active draft) or codec_html. "
+            "A codec induced in this session must validate an independent same-structure holdout for every inherited "
+            "induction group; each holdout must use a normalized URL entity absent from all induction evidence, and "
+            "omission returns eligible capture IDs. "
+            "Compact output reports fixed point, governance, compile, "
             "stored-address collision targets, per-capture assert/round-trip, field-key counts, drift hints, and the "
             "shared-markup maximality gate. live_contract.record_types/fields are exact flat declarations for live "
             "checks; compact returns a bounded priority page (key, required, runtime, then optional fields). Follow "
@@ -549,13 +707,56 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         ),
         _tool(
             "merge_page_codecs",
-            "Mechanically wrap several legacy single-form codec.html artifacts into one root {{#oneof}} codec. "
-            "Inputs that already contain any oneof fail closed; declaration order is match priority.",
+            "Atomically merge 2-8 existing draft codecs into one root {{#oneof}} codec. "
+            "Each form binds one root-level numbered codec path to its marker-safe form name; declaration order is "
+            "match priority. Inputs must share page_type; duplicate paths/names and codecs already containing oneof "
+            "fail closed. The merged codec "
+            "is normalized, reparsed, compiled, and installed with create-only or exact SHA-256 CAS semantics. "
+            "Returns only compact path/hash/count summaries, never codec text; run validate_codec afterwards.",
             {
-                "codecs": {"type": "array", "items": {"type": "string"}},
-                "form_names": {"type": "array", "items": {"type": "string"}},
+                "forms": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "codec_path": {
+                                "type": "string",
+                                "minLength": 12,
+                                "maxLength": DRAFT_FILE_PATH_MAX_CHARS,
+                                "pattern": "^(?:0|[1-9][0-9]{0,3})[.]codec[.]html$",
+                                "description": "Existing codec in the active draft root.",
+                            },
+                            "form_name": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 64,
+                                "pattern": "^[A-Za-z0-9_.-]+$",
+                            },
+                        },
+                        "required": ["codec_path", "form_name"],
+                    },
+                },
+                "output_path": {
+                    "type": "string",
+                    "minLength": 12,
+                    "maxLength": DRAFT_FILE_PATH_MAX_CHARS,
+                    "pattern": "^(?:0|[1-9][0-9]{0,3})[.]codec[.]html$",
+                    "description": "Created or replaced codec in the active draft root.",
+                },
+                "expected_sha256": {
+                    "type": "string",
+                    "pattern": "^(?:absent|[0-9a-f]{64})$",
+                    "default": ABSENT_SHA256,
+                    "description": (
+                        "Omit only to create a target that must not exist; replacement "
+                        "requires the exact current target SHA-256 from list/read."
+                    ),
+                },
             },
-            required=["codecs", "form_names"],
+            required=["forms", "output_path"],
         ),
         _tool(
             "profile_codec_holes",
@@ -563,7 +764,9 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "distinct counts, entropy, URL shape, markup warnings, and skipped-sample counts. Default compact output is a bounded "
             "summary, bounded generic plain-field digests with nearby literal context, and a page of shared-markup candidates; follow next_markup_offset when present. Pass fields to return only "
             "selected holes with longer head/tail values, nearby literal text, and markup shape evidence. Use it to review "
-            "maximality; must_lift_shared_markup=true requires restoring common structure rather than renaming the hole. "
+            "maximality. edit_target_summary separately lists real editable hole paths, path_kinds, and action_requirements; "
+            "missing_fields are record paths, not edit targets. "
+            "must_lift_shared_markup=true requires restoring common structure rather than renaming the hole. "
             "Nothing is auto-edited. Volatile is only for proven nonce/CSRF-like non-data; opaque is only "
             "for an explicitly irrelevant bounded subtree, never a shortcut around maximality or drift.",
             {
@@ -645,18 +848,53 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         _tool(
             "validate_draft",
             "Run the same fail-closed package validation used by final handoff against the active draft. "
-            "Pass the exact artifacts object intended for finish; fix every reported issue and rerun until status=ok.",
+            'Call validate_draft({"artifacts": {...}}) with the exact artifacts object intended for finish. '
+            'Inside each listing live check, nest next-URL proof as "pagination": '
+            '{"next_url_field": "...", "target_crawler": "N.py"}; do not put either field at the '
+            "live-check or tool top level. Fix every reported issue and rerun until status=ok.",
             {"artifacts": _finish_artifacts_schema()},
             required=["artifacts"],
         ),
         _tool(
             "execute_live_check",
-            "Execute one declared live check from the current draft against the real site and audit the "
+            "Pass successful validate_draft's complete live_check_request; this check must pass for listing "
+            "discovery/pagination, runtime-enriched primary content, or expect_media=true. The tool is stateless, so {} "
+            "and an empty checks array are invalid and no prior validate_draft arguments are remembered. Execute the full "
+            "declared check set together from the current draft against the real site and audit the "
             "produced records: non-empty required/primary fields, trusted capture timestamp, record types, "
-            "and stored media bytes when expect_media=true. This is the same gate finish must pass; run it "
-            "per live check and fix issues before emitting finish. One real fetch per call — do not loop it.",
-            {"check": _live_check_schema()},
-            required=["check"],
+            "stored media bytes when expect_media=true, and listing discovery/pagination flow. Repeat validate_draft and "
+            "the complete check set after later changes to checked behavior or declarations.",
+            {
+                "checks": {
+                    "type": "array",
+                    "items": _live_check_schema(),
+                    "minItems": 1,
+                    "description": (
+                        "The complete ordered LiveCheck array, wrapped as "
+                        "{\"checks\": [<objects>]}. Copy validate_draft's singular "
+                        "live_check_request without dropping checks."
+                    ),
+                }
+            },
+            required=["checks"],
+        ),
+        _tool(
+            "execute_plan_check",
+            "Explicitly execute every included active-plan declaration in the current draft through a bounded, rollback-only "
+            "production-runtime sandbox. Pass validate_draft's complete plan_check_request after the latest plan mutation; "
+            "final handoff never runs plans implicitly. Fix every issue and repeat after later plan changes.",
+            {
+                "plans": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": _plan_declaration_schema(),
+                    "description": (
+                        "The complete non-empty plans mapping copied from "
+                        "validate_draft.plan_check_request without dropping entries."
+                    ),
+                }
+            },
+            required=["plans"],
         ),
     ]
 
@@ -668,6 +906,317 @@ def _codec_source_properties() -> dict[str, object]:
             "description": "Path relative to the active draft root.",
         },
         "codec_html": {"type": "string", "description": "Inline codec.html content."},
+    }
+
+
+def _edit_codec_field_actions_schema() -> dict[str, object]:
+    field = {
+        "type": "string",
+        "minLength": 1,
+        "description": (
+            "Exact hole path returned by profile/validation; a bare field name is valid only "
+            "when it identifies exactly one hole."
+        ),
+    }
+
+    def action_schema(
+        action: str,
+        extra_properties: dict[str, object] | None = None,
+        *,
+        description: str | None = None,
+    ) -> dict[str, object]:
+        extras = extra_properties or {}
+        schema: dict[str, object] = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "action": {"type": "string", "enum": [action]},
+                "field": field,
+                **extras,
+            },
+            "required": ["action", "field", *extras],
+        }
+        if description:
+            schema["description"] = description
+        return schema
+
+    return {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 64,
+        "items": {
+            "oneOf": [
+                action_schema(
+                    "rename",
+                    {
+                        "new_field": {
+                            "type": "string",
+                            "minLength": 1,
+                            "pattern": "^[A-Za-z0-9_.-]+$",
+                            "description": "New unique marker-safe semantic field name.",
+                        }
+                    },
+                ),
+                action_schema(
+                    "opaque",
+                    description="Only valid for an encodable leaf hole; use assert_scope for a scope and do not target containers.",
+                ),
+                action_schema(
+                    "unopaque",
+                    description="Only valid for an encoded opaque leaf hole; do not target scope/iter/opt/oneof containers.",
+                ),
+                action_schema(
+                    "noextract",
+                    description="Only valid for a bounded scope hole; leaf holes cannot disable extraction.",
+                ),
+                action_schema(
+                    "volatile",
+                    description="Only valid for an encodable leaf hole; do not target scope/iter/opt/oneof containers.",
+                ),
+                action_schema(
+                    "derive_identity",
+                    {
+                        "source_field": {
+                            **field,
+                            "description": (
+                                "Exact source hole path (or a globally unique field name) whose "
+                                "value is proven identical to the later target in the same "
+                                "executable record scope."
+                            ),
+                        }
+                    },
+                ),
+                action_schema(
+                    "assert_scope",
+                    {
+                        "assert_depth": {
+                            "type": "string",
+                            "enum": ["deep", "structure", "self", "none"],
+                            "description": (
+                                "Subtree assertion depth for a scope hole. Prefer deep/structure; "
+                                "none masks the subtree and broad none scopes fail the overmask gate."
+                            ),
+                        }
+                    },
+                    description="Only valid for a scope hole.",
+                ),
+                action_schema(
+                    "project_embedded",
+                    {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["retain", "ignore"],
+                            "description": (
+                                "Retain only matching aligned JSON prefixes, or ignore matching prefixes."
+                            ),
+                        },
+                        "path_prefixes": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 256,
+                            },
+                            "minItems": 1,
+                            "maxItems": 16,
+                            "uniqueItems": True,
+                            "description": "Bounded prefixes from the embedded alignment paths.",
+                        },
+                    },
+                    description=(
+                        "Narrow an embedded JSON carrier to evidence-backed aligned path prefixes."
+                    ),
+                ),
+            ]
+        },
+    }
+
+
+def _edit_codec_contract_schema() -> dict[str, object]:
+    field_name = {"type": "string", "minLength": 1}
+    field_list = {
+        "type": "array",
+        "items": field_name,
+        "uniqueItems": True,
+    }
+    record_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "record_type": field_name,
+            "required_fields": {**field_list, "minItems": 1},
+            "optional_fields": field_list,
+            "key_fields": {**field_list, "minItems": 1},
+        },
+        "required": ["record_type", "required_fields", "key_fields"],
+    }
+    record_schema_choice = {
+        "oneOf": [
+            record_schema,
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "oneof_forms": {
+                        "type": "object",
+                        "minProperties": 2,
+                        "propertyNames": {
+                            "type": "string",
+                            "minLength": 1,
+                            "pattern": "^\\S(?:.*\\S)?$",
+                        },
+                        "additionalProperties": record_schema,
+                        "description": (
+                            "Map each top-level codec oneof arm name to its complete record schema."
+                        ),
+                    }
+                },
+                "required": ["oneof_forms"],
+            },
+        ],
+        "description": (
+            "Complete single-record schema, or oneof_forms matching every top-level record oneof arm."
+        ),
+    }
+    match_mode = {
+        "type": "string",
+        "description": (
+            "One of exact, normalized, numeric, regex, or numeric followed by a non-negative "
+            "epsilon using numeric+/-N, numeric+-N, or numeric±N."
+        ),
+    }
+    failure_action = {
+        "type": "string",
+        "enum": ["freeze_apex_and_request_llm_rewrite", "hold_for_human"],
+    }
+    nullable_non_negative_integer = {
+        "anyOf": [
+            {"type": "null"},
+            {"type": "integer", "minimum": 0},
+        ]
+    }
+    volatile_spec = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "type": {"type": "string", "enum": ["string", "number"]},
+            "charset": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+            "min_len": nullable_non_negative_integer,
+            "max_len": nullable_non_negative_integer,
+            "digits": nullable_non_negative_integer,
+            "range": {
+                "anyOf": [
+                    {"type": "null"},
+                    {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                    },
+                ]
+            },
+        },
+    }
+    properties: dict[str, object] = {
+        "record_schema": record_schema_choice,
+        "record_identity": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "source_url_field": field_name,
+                "render_key": field_name,
+                "url_to_record_cardinality": {
+                    "type": "string",
+                    "enum": ["one", "many", "none"],
+                },
+                "upsert_policy": {
+                    "type": "string",
+                    "enum": [
+                        "replace_latest",
+                        "keep_versions",
+                        "merge_fields",
+                        "llm_decides",
+                    ],
+                },
+            },
+        },
+        "semantic_policy": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "useful_data": {**field_list, "minItems": 1},
+                "noise_even_if_variable": field_list,
+                "llm_decides_borderline_cases": {"type": "boolean"},
+            },
+            "required": ["useful_data"],
+        },
+        "record_asserts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "assert": {"type": "string", "enum": ["equal"]},
+                    "fields": {**field_list, "minItems": 2},
+                    "tol": match_mode,
+                },
+                "required": ["fields"],
+            },
+        },
+        "runtime_enrichment": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "fields": {
+                    **field_list,
+                    "description": (
+                        "Fields supplied by deterministic runtime work; source_url, form, and "
+                        "underscore-prefixed names are reserved."
+                    ),
+                }
+            },
+        },
+        "runtime_asserts": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "body_not_empty": {"type": "boolean"},
+                "body_min_chars": {"type": "integer", "minimum": 0},
+                "title_min_chars": {"type": "integer", "minimum": 0},
+                "artifact_refs_must_exist": {"type": "boolean", "enum": [True]},
+                "render_must_include": field_list,
+            },
+        },
+        "failure_policy": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "on_unknown_route": failure_action,
+                "on_structure_assert_fail": failure_action,
+                "on_record_assert_fail": failure_action,
+                "on_render_assert_fail": failure_action,
+            },
+        },
+        "defaults": {
+            "type": "object",
+            "additionalProperties": True,
+            "description": "Map record field names to deterministic JSON default values.",
+        },
+        "volatiles": {
+            "type": "object",
+            "additionalProperties": volatile_spec,
+            "description": "Map volatile record field names to exact volatility specifications.",
+        },
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "minProperties": 1,
+        "description": (
+            "Optional section-level replacements. Each supplied section replaces that entire "
+            "section and must match its schema exactly; omitted sections remain unchanged."
+        ),
+        "properties": properties,
     }
 
 
@@ -713,6 +1262,99 @@ def _live_check_schema() -> dict[str, object]:
                 "uniqueItems": True,
                 "default": [],
             },
+            "expected_media_count_field": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Optional required record field containing a source-advertised "
+                    "positive collection count. Requires expect_media=true; every "
+                    "declared media field must contain exactly this many items."
+                ),
+            },
+            "discovery_links": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "field": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Required record field containing discovered detail URLs.",
+                        },
+                        "target_crawler": {"type": "string", "minLength": 1},
+                        "target_page_type": {"type": "string", "minLength": 1},
+                        "min_urls": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 1,
+                        },
+                    },
+                    "required": [
+                        "field",
+                        "target_crawler",
+                        "target_page_type",
+                    ],
+                },
+                "description": (
+                    "Listing-only detail discovery declarations. Every field must also "
+                    "appear in required_fields."
+                ),
+            },
+            "inline_entity_fields": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "minItems": 1,
+                "uniqueItems": True,
+                "description": (
+                    "Listing-only fields containing complete inline entity collections; "
+                    "every item must also appear in required_fields."
+                ),
+            },
+            "pagination": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "next_url_field": {"type": "string", "minLength": 1},
+                            "target_crawler": {"type": "string", "minLength": 1},
+                        },
+                        "required": ["next_url_field", "target_crawler"],
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "collected_count_field": {
+                                "type": "string",
+                                "minLength": 1,
+                            },
+                            "total_count_field": {
+                                "type": "string",
+                                "minLength": 1,
+                            },
+                        },
+                        "required": [
+                            "collected_count_field",
+                            "total_count_field",
+                        ],
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "terminal_field": {"type": "string", "minLength": 1},
+                        },
+                        "required": ["terminal_field"],
+                    },
+                ],
+                "description": (
+                    "Listing-only strict pagination proof. Evidence fields must also "
+                    "appear in required_fields."
+                ),
+            },
             "reason": {
                 "type": "string",
                 "minLength": 1,
@@ -729,18 +1371,35 @@ def _live_check_schema() -> dict[str, object]:
             "required_fields",
             "reason",
         ],
+        "allOf": [
+            {
+                "if": {
+                    "properties": {"page_role": {"const": "listing"}},
+                    "required": ["page_role"],
+                },
+                "then": {
+                    "required": ["pagination"],
+                    "anyOf": [
+                        {"required": ["discovery_links"]},
+                        {"required": ["inline_entity_fields"]},
+                    ],
+                },
+                "else": {
+                    "not": {
+                        "anyOf": [
+                            {"required": ["discovery_links"]},
+                            {"required": ["inline_entity_fields"]},
+                            {"required": ["pagination"]},
+                        ]
+                    }
+                },
+            }
+        ],
     }
 
 
-def _finish_artifacts_schema() -> dict[str, object]:
-    live_check = _live_check_schema()
-    string_list = {
-        "type": "array",
-        "items": {"type": "string", "minLength": 1},
-        "minItems": 1,
-        "uniqueItems": True,
-    }
-    plan_declaration = {
+def _plan_declaration_schema() -> dict[str, object]:
+    return {
         "anyOf": [
             {"type": "null"},
             {"type": "integer", "minimum": 1},
@@ -763,6 +1422,54 @@ def _finish_artifacts_schema() -> dict[str, object]:
             },
         ]
     }
+
+
+def _active_crawl_schema() -> dict[str, object]:
+    return {
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "worthwhile": {"type": "boolean", "const": True},
+                    "evidence": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": ACTIVE_CRAWL_TEXT_MAX_CHARS,
+                    },
+                },
+                "required": ["worthwhile", "evidence"],
+            },
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "worthwhile": {"type": "boolean", "const": False},
+                    "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": ACTIVE_CRAWL_TEXT_MAX_CHARS,
+                    },
+                },
+                "required": ["worthwhile", "reason"],
+            },
+        ],
+        "description": (
+            "Evidence-based periodic active-crawl decision. worthwhile=true "
+            "requires evidence and at least one positive-interval plan; false "
+            "requires a reason and plans={}."
+        ),
+    }
+
+
+def _finish_artifacts_schema() -> dict[str, object]:
+    live_check = _live_check_schema()
+    string_list = {
+        "type": "array",
+        "items": {"type": "string", "minLength": 1},
+        "minItems": 1,
+        "uniqueItems": True,
+    }
     return {
         "type": "object",
         "additionalProperties": False,
@@ -777,9 +1484,10 @@ def _finish_artifacts_schema() -> dict[str, object]:
             },
             "plans": {
                 "type": "object",
-                "additionalProperties": plan_declaration,
+                "additionalProperties": _plan_declaration_schema(),
                 "default": {},
             },
+            "active_crawl": _active_crawl_schema(),
             "live_checks": {
                 "type": "array",
                 "items": live_check,
@@ -808,11 +1516,25 @@ def _finish_artifacts_schema() -> dict[str, object]:
                 ],
             },
         },
-        "required": ["scripts", "codecs", "router", "live_checks", "knowledge"],
+        "required": [
+            "scripts",
+            "codecs",
+            "router",
+            "active_crawl",
+            "live_checks",
+            "knowledge",
+        ],
     }
 
 
-def _tool(name: str, description: str, properties: dict[str, object], *, required: list[str] | None = None) -> dict[str, object]:
+def _tool(
+    name: str,
+    description: str,
+    properties: dict[str, object],
+    *,
+    required: list[str] | None = None,
+    parameter_constraints: dict[str, object] | None = None,
+) -> dict[str, object]:
     return {
         "type": "function",
         "name": name,
@@ -822,5 +1544,6 @@ def _tool(name: str, description: str, properties: dict[str, object], *, require
             "additionalProperties": False,
             "properties": properties,
             "required": required or [],
+            **(parameter_constraints or {}),
         },
     }

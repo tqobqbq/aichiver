@@ -13,7 +13,6 @@ from webarchiver.api.routes_captures import (
     execute_capture,
     get_capture,
     list_captures,
-    render_capture,
 )
 
 def test_revisit_candidate_profile_route_returns_compact_capture_profile() -> None:
@@ -404,16 +403,6 @@ def test_get_post_capture_returns_normalized_request_identity() -> None:
         "request_content_type_code": 13,
         "response_artifact_id": 101,
     }
-
-
-def test_render_capture_calls_service() -> None:
-    db = MagicMock()
-
-    with patch("webarchiver.api.routes_captures.service.render_capture", return_value="<html>ok</html>") as mock_render:
-        result = render_capture("get", 7, db=db)
-
-    assert result == "<html>ok</html>"
-    mock_render.assert_called_once_with(db, capture_kind="get", capture_id=7)
 
 
 def test_capture_manifest_returns_page_manifest() -> None:

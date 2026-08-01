@@ -1,173 +1,287 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import func, or_
+import xxhash
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture
-from webarchiver.replay import memento_formats
-from webarchiver.replay.memento import memento_timemap_entry_for_capture
+from webarchiver.db.enums import CaptureStatus
+from webarchiver.db.models import (
+    ApexDomain,
+    Artifact,
+    ContentTypeCode,
+    FullDomain,
+    GetCapture,
+    GetUrl,
+    PostCapture,
+    PostUrl,
+    RequestBody,
+    SchemeCode,
+)
+from webarchiver.url_identity import equivalent_persisted_urls
+from webarchiver.request_identity import NormalizedRequestIdentity
+from webarchiver.scheduler.domain_identity import extract_domain_parts
 from webarchiver.storage.factory import build_artifact_storage
-from webarchiver.storage.shared import persisted_url_identity
+from webarchiver.storage.shared import exact_persisted_url_identity, find_exact_get_url_by_identity
+from webarchiver.time import unix_seconds
 
 
-def capture_row(db: Session, *, capture_kind: str, capture_id: int) -> object | None:
-    if capture_kind == "get":
-        return db.query(GetCapture).filter(GetCapture.id == capture_id, GetCapture.is_deleted.is_(False)).one_or_none()
-    if capture_kind == "post":
-        return db.query(PostCapture).filter(PostCapture.id == capture_id, PostCapture.is_deleted.is_(False)).one_or_none()
-    return None
+class ReplayStorageError(RuntimeError):
+    """An archived identity exists but its immutable payload is unavailable."""
 
 
-def response_capture_for_url(db: Session, url: str, *, not_after: datetime | None = None) -> object | None:
-    """Return the newest replay-safe GET response for one HTTP(S) identity.
+@dataclass(frozen=True, slots=True)
+class ReplaySelection:
+    kind: str
+    capture: GetCapture | PostCapture
+    artifact: Artifact
+    original_url: str
+    capture_second: int
+    candidate_count: int
 
-    POST responses are intentionally excluded: loading an ordinary page
-    dependency must never substitute the result of a state-changing request.
-    """
 
-    target_identity = _http_url_identity(url)
-    if target_identity is None:
-        return None
+def get_url_rows(db: Session, url: str) -> tuple[GetUrl, ...]:
+    rows: dict[int, GetUrl] = {}
+    for candidate in equivalent_persisted_urls(url):
+        row = find_exact_get_url_by_identity(db, candidate)
+        if row is not None:
+            rows[int(row.id)] = row
+    return tuple(rows.values())
 
-    query = db.query(GetCapture).filter(
-        GetCapture.final_url.is_not(None),
-        GetCapture.is_deleted.is_(False),
+
+def post_url_rows(db: Session, url: str, content_type: str) -> tuple[PostUrl, ...]:
+    rows: dict[int, PostUrl] = {}
+    for candidate in equivalent_persisted_urls(url):
+        row = _find_post_url_by_identity(db, candidate, content_type)
+        if row is not None:
+            rows[int(row.id)] = row
+    return tuple(rows.values())
+
+
+def get_capture_records(db: Session, url: str) -> list[ReplaySelection]:
+    url_rows = get_url_rows(db, url)
+    if not url_rows:
+        return []
+    ids = [int(row.id) for row in url_rows]
+    original_by_id = {int(row.id): str(row.original_url) for row in url_rows}
+    rows = (
+        db.query(GetCapture, Artifact)
+        .join(Artifact, Artifact.id == GetCapture.artifact_id)
+        .filter(
+            GetCapture.url_id.in_(ids),
+            GetCapture.status == CaptureStatus.COMPLETED,
+            GetCapture.finished_at.is_not(None),
+            GetCapture.is_deleted.is_(False),
+            Artifact.is_deleted.is_(False),
+        )
+        .all()
     )
-    if not_after is not None:
-        query = query.filter(GetCapture.finished_at <= not_after)
-    candidates = query.order_by(
-        GetCapture.finished_at.desc().nullslast(),
-        GetCapture.id.desc(),
-    ).all()
-    for capture in candidates:
-        if _http_url_identity(getattr(capture, "final_url", None)) == target_identity:
-            setattr(capture, "kind", "get")
-            return capture
-    return None
+    count = len(rows)
+    return [
+        ReplaySelection(
+            kind="get",
+            capture=capture,
+            artifact=artifact,
+            original_url=original_by_id[int(capture.url_id)],
+            capture_second=capture_second(capture.finished_at),
+            candidate_count=count,
+        )
+        for capture, artifact in rows
+    ]
 
 
-def _http_url_identity(value: object) -> tuple[str, str, str] | None:
-    if not isinstance(value, str):
+def nearest_get_capture(db: Session, url: str, target_second: int | None) -> ReplaySelection | None:
+    return select_nearest_capture(get_capture_records(db, url), target_second)
+
+
+def nearest_post_capture(
+    db: Session,
+    url: str,
+    request: NormalizedRequestIdentity,
+    target_second: int,
+) -> ReplaySelection | None:
+    url_rows = post_url_rows(db, url, request.content_type)
+    if not url_rows:
+        return None
+    request_artifact = _exact_request_artifact(db, request.body)
+    if request_artifact is None:
+        return None
+    url_ids = [int(row.id) for row in url_rows]
+    original_by_id = {int(row.id): str(row.original_url) for row in url_rows}
+    content_type_codes = {int(row.request_content_type_code) for row in url_rows}
+    request_body_ids = [
+        int(row.id)
+        for row in db.query(RequestBody)
+        .filter(
+            RequestBody.artifact_id == request_artifact.id,
+            RequestBody.request_content_type_code.in_(content_type_codes),
+        )
+        .all()
+    ]
+    if not request_body_ids:
+        return None
+    rows = (
+        db.query(PostCapture, Artifact)
+        .join(Artifact, Artifact.id == PostCapture.response_artifact_id)
+        .filter(
+            PostCapture.url_id.in_(url_ids),
+            PostCapture.request_body_id.in_(request_body_ids),
+            PostCapture.status == CaptureStatus.COMPLETED,
+            PostCapture.finished_at.is_not(None),
+            PostCapture.is_deleted.is_(False),
+            Artifact.is_deleted.is_(False),
+        )
+        .all()
+    )
+    count = len(rows)
+    candidates = [
+        ReplaySelection(
+            kind="post",
+            capture=capture,
+            artifact=artifact,
+            original_url=original_by_id[int(capture.url_id)],
+            capture_second=capture_second(capture.finished_at),
+            candidate_count=count,
+        )
+        for capture, artifact in rows
+    ]
+    return select_nearest_capture(candidates, target_second)
+
+
+def read_selection_bytes(selection: ReplaySelection) -> bytes:
+    try:
+        payload = build_artifact_storage().get_bytes(selection.artifact.storage_path)
+    except Exception as exc:
+        raise ReplayStorageError(
+            f"archived {selection.kind} capture {selection.capture.id} payload is unavailable"
+        ) from exc
+    if not isinstance(payload, bytes) or len(payload) != int(selection.artifact.size_bytes):
+        raise ReplayStorageError(
+            f"archived {selection.kind} capture {selection.capture.id} payload is corrupt"
+        )
+    if xxhash.xxh3_128_hexdigest(payload) != str(selection.artifact.content_hash):
+        raise ReplayStorageError(
+            f"archived {selection.kind} capture {selection.capture.id} payload digest is invalid"
+        )
+    return payload
+
+
+def response_content_type(db: Session, selection: ReplaySelection) -> str | None:
+    code_id = selection.capture.content_type_code
+    if code_id is None:
+        return None
+    row = db.query(ContentTypeCode).filter(ContentTypeCode.id == code_id).one_or_none()
+    return str(row.name).strip() if row is not None and row.name else None
+
+
+def response_status(selection: ReplaySelection) -> int:
+    value = selection.capture.http_status
+    return int(value) if isinstance(value, int) and 100 <= value <= 599 else 200
+
+
+def capture_second(value: datetime) -> int:
+    second = unix_seconds(value)
+    if second is None:
+        raise TypeError("capture timestamp must be a datetime")
+    return second
+
+
+def select_nearest_capture(
+    candidates: list[ReplaySelection],
+    target_second: int | None,
+) -> ReplaySelection | None:
+    if not candidates:
+        return None
+    if target_second is None:
+        return max(candidates, key=lambda item: (item.capture_second, int(item.capture.id)))
+    return min(
+        candidates,
+        key=lambda item: (
+            abs(item.capture_second - target_second),
+            item.capture_second,
+            int(item.capture.id),
+        ),
+    )
+
+
+def _exact_request_artifact(db: Session, body: bytes) -> Artifact | None:
+    artifact = (
+        db.query(Artifact)
+        .filter(
+            Artifact.size_bytes == len(body),
+            Artifact.content_hash == xxhash.xxh3_128_hexdigest(body),
+            Artifact.is_deleted.is_(False),
+        )
+        .one_or_none()
+    )
+    if artifact is None:
         return None
     try:
-        return persisted_url_identity(value)
-    except ValueError:
+        persisted = build_artifact_storage().get_bytes(artifact.storage_path)
+    except Exception as exc:
+        raise ReplayStorageError("archived POST request body is unavailable") from exc
+    if (
+        not isinstance(persisted, bytes)
+        or len(persisted) != int(artifact.size_bytes)
+        or xxhash.xxh3_128_hexdigest(persisted) != str(artifact.content_hash)
+    ):
+        raise ReplayStorageError("archived POST request body is corrupt")
+    return artifact if persisted == body else None
+
+
+def _find_post_url_by_identity(db: Session, url: str, content_type: str) -> PostUrl | None:
+    scheme, _host, path = exact_persisted_url_identity(url)
+    apex, subdomain = extract_domain_parts(url)
+    if not apex:
         return None
-
-
-def capture_lookup_sort_key(capture: object, capture_kind: str) -> tuple[int, str, int, int]:
-    finished_at = getattr(capture, "finished_at", None)
-    return (
-        1 if hasattr(finished_at, "isoformat") else 0,
-        finished_at.isoformat() if hasattr(finished_at, "isoformat") else "",
-        int(getattr(capture, "id", 0) or 0),
-        0 if capture_kind == "get" else 1,
-    )
-
-
-def memento_captures_for_url(db: Session, url: str) -> list[tuple[str, object]]:
-    get_captures = (
-        db.query(GetCapture)
-        .filter(GetCapture.final_url == url, GetCapture.is_deleted.is_(False))
-        .order_by(GetCapture.id.asc())
-        .all()
-    )
-    post_captures = (
-        db.query(PostCapture)
-        .filter(PostCapture.final_url == url, PostCapture.is_deleted.is_(False))
-        .order_by(PostCapture.id.asc())
-        .all()
-    )
-    return [("get", capture) for capture in get_captures] + [("post", capture) for capture in post_captures]
-
-
-def fallback_timemap_records_for_url(
-    db: Session,
-    url: str,
-    *,
-    limit: int,
-    after: tuple[str, str, int] | None,
-) -> list[tuple[dict[str, object], object]]:
-    records: list[tuple[dict[str, object], object]] = []
-    records.extend(fallback_timemap_records_for_model(db, GetCapture, "get", url, limit=limit, after=after))
-    records.extend(fallback_timemap_records_for_model(db, PostCapture, "post", url, limit=limit, after=after))
-    records.sort(key=lambda item: memento_formats.timemap_entry_sort_key(item[0]))
-    return records[:limit]
-
-
-def fallback_timemap_records_for_model(
-    db: Session,
-    model: type[GetCapture] | type[PostCapture],
-    capture_kind: str,
-    url: str,
-    *,
-    limit: int,
-    after: tuple[str, str, int] | None,
-) -> list[tuple[dict[str, object], object]]:
-    capture_datetime = func.coalesce(model.finished_at, model.started_at)
-    query = db.query(model).filter(
-        model.final_url == url,
-        model.is_deleted.is_(False),
-        capture_datetime.is_not(None),
-    )
-    if after is not None:
-        after_timestamp, after_capture_kind, after_capture_id = after
-        after_datetime = memento_formats.timemap_cursor_datetime(after_timestamp)
-        same_timestamp = capture_datetime == after_datetime
-        if capture_kind > after_capture_kind:
-            query = query.filter(or_(capture_datetime > after_datetime, same_timestamp))
-        elif capture_kind == after_capture_kind:
-            query = query.filter(or_(capture_datetime > after_datetime, same_timestamp & (model.id > after_capture_id)))
-        else:
-            query = query.filter(capture_datetime > after_datetime)
-    rows = query.order_by(capture_datetime.asc(), model.id.asc()).limit(limit).all()
-    records: list[tuple[dict[str, object], object]] = []
-    for capture in rows:
-        entry = memento_timemap_entry_for_capture(capture, capture_kind=capture_kind)
-        if entry is not None and memento_formats.timemap_cursor_after(entry, after=after):
-            records.append((entry, capture))
-    return records
-
-
-def response_artifact_id(capture: object) -> int | None:
-    if getattr(capture, "kind", "get") == "post":
-        value = getattr(capture, "response_artifact_id", None)
-    else:
-        value = getattr(capture, "artifact_id", None)
-    return value if isinstance(value, int) else None
-
-
-def artifact_row(db: Session, artifact_id: int | None) -> Artifact | None:
-    if artifact_id is None:
-        return None
-    return db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
-
-
-def read_artifact_bytes(storage_key: str) -> bytes:
-    return build_artifact_storage().get_bytes(storage_key)
-
-
-def resolve_content_type(db: Session, *, capture: object, artifact: object) -> str | None:
-    _ = artifact
-    code_id = getattr(capture, "content_type_code", None)
-    if code_id is not None:
-        row = db.query(ContentTypeCode).filter(ContentTypeCode.id == code_id).one_or_none()
-        if row is not None and getattr(row, "name", None):
-            return str(row.name).strip().lower()
-    return None
+    no_autoflush = getattr(db, "no_autoflush", nullcontext())
+    with no_autoflush:
+        apex_row = (
+            db.query(ApexDomain)
+            .filter(ApexDomain.apex_hostname == apex, ApexDomain.is_deleted.is_(False))
+            .one_or_none()
+        )
+        if apex_row is None:
+            return None
+        domain = (
+            db.query(FullDomain)
+            .filter(
+                FullDomain.apex_domain_id == apex_row.id,
+                FullDomain.subdomain == subdomain,
+                FullDomain.is_deleted.is_(False),
+            )
+            .one_or_none()
+        )
+        scheme_row = db.query(SchemeCode).filter(SchemeCode.name == scheme).one_or_none()
+        content_type_row = db.query(ContentTypeCode).filter(ContentTypeCode.name == content_type).one_or_none()
+        if domain is None or scheme_row is None or content_type_row is None:
+            return None
+        return (
+            db.query(PostUrl)
+            .filter(
+                PostUrl.full_domain_id == domain.id,
+                PostUrl.scheme_code == scheme_row.id,
+                PostUrl.path == path,
+                PostUrl.request_content_type_code == content_type_row.id,
+                PostUrl.is_deleted.is_(False),
+            )
+            .one_or_none()
+        )
 
 
 __all__ = [
-    "artifact_row",
-    "capture_lookup_sort_key",
-    "capture_row",
-    "fallback_timemap_records_for_model",
-    "fallback_timemap_records_for_url",
-    "memento_captures_for_url",
-    "read_artifact_bytes",
-    "resolve_content_type",
-    "response_artifact_id",
-    "response_capture_for_url",
+    "ReplaySelection",
+    "ReplayStorageError",
+    "capture_second",
+    "get_capture_records",
+    "get_url_rows",
+    "nearest_get_capture",
+    "nearest_post_capture",
+    "post_url_rows",
+    "read_selection_bytes",
+    "response_content_type",
+    "response_status",
+    "select_nearest_capture",
 ]

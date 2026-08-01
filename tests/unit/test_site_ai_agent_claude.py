@@ -20,6 +20,10 @@ def _finish_result(reason: str = "done") -> dict[str, object]:
                 "scripts": ["0.py"],
                 "codecs": ["0.codec.html"],
                 "router": "router.py",
+                "active_crawl": {
+                    "worthwhile": False,
+                    "reason": "test fixture has no periodic discovery evidence",
+                },
                 "live_checks": [
                     {
                         "url": "https://example.test/",
@@ -28,8 +32,15 @@ def _finish_result(reason: str = "done") -> dict[str, object]:
                         "crawler": "0.py",
                         "source_capture_ids": [1],
                         "record_types": ["page"],
-                        "required_fields": ["source_url", "title"],
+                        "required_fields": [
+                            "source_url",
+                            "title",
+                            "items",
+                            "is_terminal",
+                        ],
                         "min_records": 1,
+                        "inline_entity_fields": ["items"],
+                        "pagination": {"terminal_field": "is_terminal"},
                     }
                 ],
                 "knowledge": {
@@ -174,6 +185,35 @@ def test_claude_agent_turn_read_only_returns_sanitized_metrics(
     assert argv[:2] == ["claude", "-p"]
     assert argv[argv.index("--permission-mode") + 1] == "plan"
     assert captured["cwds"][0] == str(tmp_path)
+
+
+def test_claude_agent_turn_accepts_strict_refusal(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    monkeypatch.setattr(
+        agent_claude,
+        "run_process_tree",
+        _fake_claude_run(
+            captured,
+            {
+                "action": "refuse",
+                "reason": "no stable deterministic schema",
+                "payload_json": "{}",
+            },
+        ),
+    )
+
+    result = claude_agent_turn(
+        phase="build",
+        sandbox="read-only",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="inspect",
+        output_schema=control_envelope_schema(),
+    )
+
+    assert result.envelope.action == "refuse"
+    assert result.envelope.reason == "no stable deterministic schema"
+    assert result.envelope.artifacts is None
 
 
 def test_claude_agent_turn_build_resumes_session(monkeypatch, tmp_path) -> None:

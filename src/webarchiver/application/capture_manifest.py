@@ -6,10 +6,13 @@ from webarchiver.application.capture_replay_interpretation import build_capture_
 from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, GetUrl, PostCapture, PostUrl, RequestBody
 from webarchiver.http_content_type import normalize_content_type_header
 from webarchiver.replay.memento import memento_descriptor_for_capture
+from webarchiver.settings import get_settings
+from webarchiver.time import unix_seconds
+from webarchiver.url_identity import replay_url
 
-MANIFEST_VERSION = "2026-05-11.1"
-DEBUG_PACKAGE_VERSION = "2026-05-12.2"
-REPLAY_QA_VERSION = "2026-05-12.1"
+MANIFEST_VERSION = "2026-07-29.1"
+DEBUG_PACKAGE_VERSION = "2026-07-29.1"
+REPLAY_QA_VERSION = "2026-07-29.1"
 
 
 def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -> dict[str, object] | None:
@@ -72,8 +75,15 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
     topic_relevance = _topic_relevance_metadata(url)
     if topic_relevance is not None:
         capture_payload["topic_relevance"] = topic_relevance
-    render_url = f"/api/captures/{capture_kind}/{capture.id}/render"
+    capture_second = unix_seconds(capture.finished_at)
+    original_url = getattr(url, "original_url", None)
+    render_url = (
+        replay_url(get_settings().app_origin, capture_second, original_url)
+        if capture_kind == "get" and capture_second is not None and isinstance(original_url, str)
+        else None
+    )
     replay_qa = _replay_qa(
+        capture_kind=capture_kind,
         capture=capture_payload,
         artifacts=present_artifacts,
         missing_artifacts=missing_artifacts,
@@ -87,7 +97,11 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
             "render_url": render_url,
             "replay_ready": replay_qa["status"] == "passed",
             "missing_artifacts": missing_artifacts,
-            "memento": memento_descriptor_for_capture(capture, capture_kind=capture_kind, capture_id=int(capture.id)),
+            "memento": memento_descriptor_for_capture(
+                capture,
+                capture_kind=capture_kind,
+                original_url=getattr(url, "original_url", None),
+            ),
         },
         "replay_qa": replay_qa,
     }
@@ -226,8 +240,8 @@ def _capture_manifest(
         "status": _public_value(capture.status),
         "http_status": capture.http_status,
         "content_type_code": capture.content_type_code,
-        "started_at": capture.started_at.isoformat() if capture.started_at else None,
-        "finished_at": capture.finished_at.isoformat() if capture.finished_at else None,
+        "started_at": unix_seconds(capture.started_at),
+        "finished_at": unix_seconds(capture.finished_at),
         # RequestBody records POST identity only; no transport/session provenance is persisted yet.
         "used_session_reuse": False,
     }
@@ -255,17 +269,22 @@ def _missing_artifact_roles(artifacts: list[dict[str, object] | None]) -> list[s
 
 def _replay_qa(
     *,
+    capture_kind: str,
     capture: dict[str, object],
     artifacts: list[dict[str, object]],
     missing_artifacts: list[str],
-    render_url: str,
+    render_url: str | None,
 ) -> dict[str, object]:
     checks = {
         "response_artifact_present": "response" not in missing_artifacts,
         "required_artifacts_present": not missing_artifacts,
         "artifact_hashes_present": _artifacts_have_hashes(artifacts),
         "artifact_sizes_present": _artifacts_have_sizes(artifacts),
-        "render_url_present": bool(render_url),
+        "replay_entrypoint_available": (
+            bool(render_url)
+            if capture_kind == "get"
+            else isinstance(capture.get("finished_at"), int)
+        ),
         "capture_completed": capture["status"] == "completed",
     }
     failures = []
@@ -277,8 +296,8 @@ def _replay_qa(
         failures.append("artifact_hashes_missing")
     if not checks["artifact_sizes_present"]:
         failures.append("artifact_sizes_missing")
-    if not checks["render_url_present"]:
-        failures.append("render_url_missing")
+    if not checks["replay_entrypoint_available"]:
+        failures.append("replay_entrypoint_missing")
     if not checks["capture_completed"]:
         failures.append("capture_not_completed")
     return {

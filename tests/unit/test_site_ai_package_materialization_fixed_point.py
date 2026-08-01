@@ -13,6 +13,13 @@ from webarchiver.site_ai.template_tree.model import Hole, Template
 from webarchiver.site_ai.template_tree.plan import compile_codec_html
 from webarchiver.site_ai.template_tree.residual import residual_round_trip_equal
 
+
+_NO_ACTIVE_CRAWL = {
+    "worthwhile": False,
+    "reason": "no evidence-backed periodic discovery value",
+}
+
+
 def _hole_signature(template: Template) -> list[tuple[str, str, str, object]]:
     return [
         (hole.field, hole.kind, hole.content_kind, hole.derive)
@@ -68,6 +75,7 @@ def test_materialization_preserves_codec_fixed_point_and_semantics(tmp_path) -> 
         db.commit()
         result = materialize_site_package(
             db,
+            active_crawl=_NO_ACTIVE_CRAWL,
             script_id=script.id,
             scripts=[str(script_path)],
             codecs=[str(codec_path)],

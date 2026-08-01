@@ -4,17 +4,23 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from webarchiver.application.failure_payloads import exception_error_kind
+from webarchiver.site_ai.contracts import LiveCheck
 from webarchiver.site_ai.generation_guide import (
     canonical_generation_guide_topic,
     read_generation_guide,
 )
 from webarchiver.site_ai.induction_groups import induction_capture_groups
 from webarchiver.site_ai.model_visibility import (
+    MODEL_VISIBILITY_AUDIT_PROFILE,
+    audit_model_visible_source_value,
     audit_model_visible_value,
+    merge_model_visibility_audits,
     model_boundary_forbidden_values,
 )
 from webarchiver.site_ai.tool_catalog import (
@@ -33,6 +39,12 @@ from webarchiver.site_ai.tool_codec import (
     _render_codec_preview,
     _scan_codec_relations,
     _validate_codec,
+)
+from webarchiver.site_ai.tool_draft_files import (
+    delete_draft_files,
+    list_draft_files,
+    read_draft_files,
+    write_draft_files,
 )
 from webarchiver.site_ai.tool_live_fetch import fetch_live_url, list_fetch_routes
 from webarchiver.site_ai.tool_queries_apex import (
@@ -143,10 +155,6 @@ _PROXY_URL_RE = re.compile(
     (?:https?|socks4a?|socks5h?)://[^\s'"<>]+
     """
 )
-_PROXY_SCHEME_AUTHORITY_RE = re.compile(
-    r"(?i)(?P<scheme>(?:https?|socks4a?|socks5h?)://)[^/\s'\"<>]+"
-)
-_PROXY_MESSAGE_RE = re.compile(r"(?i)\bproxy\b")
 _PROXY_ENDPOINT_RE = re.compile(
     r"""(?ix)
     (?P<label>\bproxy\b(?:\s+(?:endpoint|host|server))?\s*(?:=|:|at|is|via)?\s*)
@@ -179,6 +187,7 @@ _IP_ADDRESS_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 _LABELED_PORT_RE = re.compile(
     r"(?i)\b(?P<label>port\s*(?:=|:|is)?\s*)\d{1,5}\b"
 )
+_HTTP_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>]+")
 _FILE_URL_RE = re.compile(r"""(?i)\bfile:(?://)?/[^\s'"<>]+""")
 _QUOTED_ABSOLUTE_PATH_RE = re.compile(
     r"(?P<quote>['\"])(?:/(?!/)[^'\"\r\n]+|[a-zA-Z]:\\[^'\"\r\n]+|\\\\[^'\"\r\n]+)(?P=quote)"
@@ -212,6 +221,20 @@ class SiteAiToolContext:
     # Host-captured virtual candidate path -> SHA-256 at session start. Knowledge
     # tools expose only topics whose current digest differs from this baseline.
     candidate_knowledge_baseline: dict[str, str] | None = None
+    # Draft-relative codec path -> session-local induction provenance. The
+    # codec tools use this only to require an independent same-structure
+    # holdout after a codec was induced in this context; pre-existing codecs
+    # have no entry and retain their existing validation behavior.
+    codec_induction_evidence: dict[
+        str, tuple[dict[str, object], ...]
+    ] = field(default_factory=dict)
+    # Successful independent holdouts are bound to both the current codec bytes
+    # and the induction evidence.  The host persists these maps outside the
+    # model-visible draft so a resumed Codex turn cannot bypass the finish gate.
+    codec_induction_certifications: dict[str, dict[str, str]] = field(
+        default_factory=dict
+    )
+    induction_state_path: str | None = None
     phase: str | None = None
 
 
@@ -426,11 +449,6 @@ def _scrub_model_error_message(
         message,
     )
     message = _DATABASE_DSN_RE.sub("[database-connection-redacted]", message)
-    if _PROXY_MESSAGE_RE.search(message):
-        message = _PROXY_SCHEME_AUTHORITY_RE.sub(
-            lambda match: f"{match.group('scheme')}[proxy-endpoint-redacted]",
-            message,
-        )
     message = _PROXY_URL_RE.sub(
         lambda match: f"{match.group('label')}[proxy-endpoint-redacted]",
         message,
@@ -447,6 +465,7 @@ def _scrub_model_error_message(
         lambda match: f"{match.group('label')}[redacted]",
         message,
     )
+    message, protected_http_urls = _protect_http_urls(message)
     message = _NAMED_SECRET_RE.sub(
         lambda match: f"{match.group('label')}=[redacted]",
         message,
@@ -473,10 +492,42 @@ def _scrub_model_error_message(
     message = _WINDOWS_ABSOLUTE_PATH_RE.sub("[absolute-path-redacted]", message)
     message = _UNIX_ABSOLUTE_PATH_RE.sub("[absolute-path-redacted]", message)
     message = _SECRET_TOKEN_RE.sub("[secret-redacted]", message)
+    for marker, url in protected_http_urls:
+        message = message.replace(marker, url)
     message = " ".join(message.split())
     if not message:
         message = "tool execution failed; inspect the error category and arguments"
     return message[: max(1, int(max_chars))]
+
+
+def _protect_http_urls(value: str) -> tuple[str, list[tuple[str, str]]]:
+    """Temporarily shield complete HTTP(S) URLs from filesystem scrubbers.
+
+    Credential, query-secret, and labeled-proxy redaction runs before this
+    helper; generic endpoint and filesystem redaction runs afterward.  Only
+    syntactically complete URLs are protected, and the original spelling is
+    restored so a code-owned non-ASCII target remains useful in a bounded
+    error diagnostic.
+    """
+
+    protected: list[tuple[str, str]] = []
+    marker_prefix = "WAHTTPURLPROTECTED"
+    while marker_prefix in value:
+        marker_prefix += "X"
+
+    def protect(match: re.Match[str]) -> str:
+        url = match.group(0)
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return url
+        if parsed.scheme.casefold() not in {"http", "https"} or not parsed.netloc:
+            return url
+        marker = f"{marker_prefix}{len(protected):06d}"
+        protected.append((marker, url))
+        return marker
+
+    return _HTTP_URL_RE.sub(protect, value), protected
 
 
 def _scrub_model_error_payload(
@@ -540,6 +591,14 @@ def _invoke_site_ai_tool(
 ) -> dict[str, object]:
     if name == "read_generation_guide":
         return read_generation_guide(str(arguments.get("topic") or "index"))
+    if name == "list_draft_files":
+        return list_draft_files(context, arguments)
+    if name == "read_draft_files":
+        return read_draft_files(context, arguments)
+    if name == "write_draft_files":
+        return write_draft_files(context, arguments)
+    if name == "delete_draft_files":
+        return delete_draft_files(context, arguments)
     if name == "query_apex_urls":
         return _query_apex_urls(context, arguments)
     if name == "count_apex_evidence":
@@ -568,6 +627,8 @@ def _invoke_site_ai_tool(
         return _update_notes(context, arguments)
     if name == "list_reference_files":
         return _list_reference_files(context, arguments)
+    if name == "search_reference_files":
+        return _search_reference_files(context, arguments)
     if name == "read_reference_file":
         return _read_reference_file(context, arguments)
     if name == "list_fetch_routes":
@@ -587,7 +648,7 @@ def _invoke_site_ai_tool(
     if name == "render_codec_preview":
         return _render_codec_preview(arguments)
     if name == "merge_page_codecs":
-        return _merge_page_codecs(arguments)
+        return _merge_page_codecs(context, arguments)
     if name == "profile_codec_holes":
         return _profile_codec_holes(context, arguments)
     if name == "scan_codec_relations":
@@ -596,18 +657,23 @@ def _invoke_site_ai_tool(
         return _validate_draft(context, arguments)
     if name == "execute_live_check":
         return _execute_live_check(context, arguments)
+    if name == "execute_plan_check":
+        return _execute_plan_check(context, arguments)
     return {"status": "error", "error": "unknown_tool", "tool": name}
 
 
 def _tool_model_visibility_forbidden_values(
     context: SiteAiToolContext,
-) -> dict[str, tuple[str, ...]]:
+) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...], bool]:
     boundary_values: dict[str, object] = {
         "WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH": getattr(
             context, "package_path", None
         ),
         "WEBARCHIVER_SITE_AI_MCP_REFERENCE_ROOT": getattr(
             context, "reference_root", None
+        ),
+        "WEBARCHIVER_SITE_AI_MCP_INDUCTION_STATE_PATH": getattr(
+            context, "induction_state_path", None
         ),
     }
     try:
@@ -621,7 +687,105 @@ def _tool_model_visibility_forbidden_values(
         # Generic DSN/credential patterns remain active even when a test double
         # or disconnected session cannot expose its bind URL.
         pass
-    return model_boundary_forbidden_values(boundary_values)
+    proxy_scan_ready = True
+    contextual_proxy_fragments: set[str] = set()
+    rows: list[object] = []
+    # Lightweight test contexts have no production database authority and no
+    # proxy pool to enumerate. A real Session must fail closed if the endpoint
+    # inventory cannot be read: regex-only screening does not catch a bare
+    # internal host or credential fragment.
+    if isinstance(getattr(context, "db", None), Session):
+        try:
+            from webarchiver.db.models import ProxyEndpoint
+
+            rows = list(
+                context.db.query(ProxyEndpoint.proxy_url)
+                .filter(ProxyEndpoint.is_deleted.is_(False))
+                .all()
+            )
+        except Exception:
+            proxy_scan_ready = False
+    for index, row in enumerate(rows):
+        proxy_url = (
+            row[0]
+            if isinstance(row, tuple)
+            else getattr(row, "proxy_url", None)
+        )
+        if not isinstance(proxy_url, str) or not proxy_url.strip():
+            continue
+        proxy_url = proxy_url.strip()
+        # Retain the full value even if one component is malformed. Parsing a
+        # bad row must never prevent later valid rows from entering the gate.
+        boundary_values[f"WEBARCHIVER_PROXY_URL_{index}"] = proxy_url
+        try:
+            parsed = urlsplit(proxy_url)
+            hostname = parsed.hostname
+            username = parsed.username
+            password = parsed.password
+        except ValueError:
+            continue
+        if hostname:
+            boundary_values[f"WEBARCHIVER_PROXY_HOST_{index}"] = hostname
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is not None:
+            contextual_proxy_fragments.add(str(port))
+        if username:
+            contextual_proxy_fragments.add(username)
+        if password:
+            boundary_values[f"WEBARCHIVER_PROXY_PASSWORD_{index}"] = password
+    return (
+        model_boundary_forbidden_values(boundary_values),
+        tuple(sorted(contextual_proxy_fragments)),
+        proxy_scan_ready,
+    )
+
+
+def _contextual_proxy_fragment_audit(
+    value: object,
+    *,
+    fragments: tuple[str, ...],
+) -> dict[str, object]:
+    """Detect ambiguous endpoint fragments only inside proxy-shaped fields.
+
+    A bare numeric port or common username can be legitimate page content, a
+    record count, or an entity author. Full URLs, endpoint hosts, and passwords
+    remain globally forbidden; these shorter fragments require structural
+    proxy/endpoint context to avoid blocking unrelated tool results.
+    """
+
+    count = 0
+
+    def walk(item: object, *, proxy_context: bool = False) -> None:
+        nonlocal count
+        if isinstance(item, dict):
+            for raw_key, child in item.items():
+                key = str(raw_key).strip().casefold().replace("-", "_")
+                child_context = proxy_context or "proxy" in key or "endpoint" in key
+                if child_context and isinstance(
+                    child,
+                    (str, int, float),
+                ) and not isinstance(child, bool):
+                    text = str(child).strip()
+                    count += sum(1 for fragment in fragments if fragment in text)
+                walk(child, proxy_context=child_context)
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                walk(child, proxy_context=proxy_context)
+
+    if fragments:
+        walk(value)
+    category_counts = {"proxy_endpoint": count} if count else {}
+    return {
+        "profile": MODEL_VISIBILITY_AUDIT_PROFILE,
+        "passed": count == 0,
+        "violation_count": count,
+        "category_counts": category_counts,
+        "checked_sources": 1,
+        "checked_chars": 0,
+    }
 
 
 def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecutor | None:
@@ -637,9 +801,18 @@ def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecut
             apex_domain_id=int(context.apex_domain_id)
         )
     phase = getattr(context, "phase", None)
-    model_visibility_forbidden = _tool_model_visibility_forbidden_values(context)
+    (
+        model_visibility_forbidden,
+        contextual_proxy_fragments,
+        model_visibility_scan_ready,
+    ) = _tool_model_visibility_forbidden_values(context)
 
     def execute(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        if not model_visibility_scan_ready:
+            return {
+                "status": "error",
+                "error": "model_visibility_scan_unavailable",
+            }
         if name not in _SITE_AI_TOOL_NAMES:
             return {"status": "error", "error": "unknown_tool", "tool": name}
         if not tool_available_in_phase(name, phase):
@@ -655,10 +828,21 @@ def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecut
             payload = _scrub_model_error_payload(
                 _invoke_site_ai_tool(context, name, arguments)
             )
-            leakage_audit = audit_model_visible_value(
-                payload,
-                forbidden_values=model_visibility_forbidden,
-                allowed_literals=(context.apex_hostname,),
+            audit_value = (
+                audit_model_visible_source_value
+                if name == "read_reference_file"
+                else audit_model_visible_value
+            )
+            leakage_audit = merge_model_visibility_audits(
+                audit_value(
+                    payload,
+                    forbidden_values=model_visibility_forbidden,
+                    allowed_literals=(context.apex_hostname,),
+                ),
+                _contextual_proxy_fragment_audit(
+                    payload,
+                    fragments=contextual_proxy_fragments,
+                ),
             )
             if leakage_audit["passed"] is not True:
                 _LOGGER.error(
@@ -725,8 +909,35 @@ def _read_reference_file(
     return read_reference_file(
         root,
         path=str(arguments.get("path") or ""),
+        symbol=(
+            str(arguments["symbol"])
+            if arguments.get("symbol") is not None
+            else None
+        ),
         offset=arguments.get("offset", 0),
         max_chars=arguments.get("max_chars", 12_000),
+    )
+
+
+def _search_reference_files(
+    context: SiteAiToolContext,
+    arguments: dict[str, object],
+) -> dict[str, object]:
+    root = _reference_root_or_error(context)
+    if root is None:
+        return {
+            "status": "error",
+            "error": "reference_unavailable",
+            "message": "the verified production source snapshot is unavailable",
+        }
+    from webarchiver.site_ai.agent_reference import search_reference_files
+
+    return search_reference_files(
+        root,
+        query=str(arguments.get("query") or ""),
+        prefix=str(arguments.get("prefix") or ""),
+        limit=arguments.get("limit", 50),
+        offset=arguments.get("offset", 0),
     )
 
 
@@ -735,6 +946,7 @@ _DRAFT_VALIDATION_REPORT_KEYS = (
     "status",
     "script_count",
     "codec_count",
+    "active_crawl",
     "historical_sample_count",
     "runtime_contract_checks",
     "runtime_contract_issues",
@@ -750,17 +962,36 @@ _DRAFT_VALIDATION_REPORT_KEYS = (
     "router_repair_targets",
     "live_check_contracts",
     "live_check_contract_issues",
+    "primary_content_evidence",
+    "target_routing",
+    "induction_holdout",
+    "source_capture_provenance",
     "generated_code_capability_policy",
     "artifact_sha256",
 )
+
+# Keep validation responses small while returning enough independently useful
+# fixes for one edit cycle. Selection below spreads this budget across files and
+# target kinds so a large early codec cannot hide later work.
+_DRAFT_VALIDATION_REPAIR_TARGET_LIMIT = 24
+
+
+class _LiveCheckBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    checks: list[LiveCheck] = Field(min_length=1)
+
+
+class _PlanCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    plans: dict[str, int | None | dict[str, object]] = Field(min_length=1)
 
 
 def _validate_draft(
     context: SiteAiToolContext,
     arguments: dict[str, object],
 ) -> dict[str, object]:
-    from pydantic import ValidationError
-
     from webarchiver.site_ai.agent_draft_validation import (
         DraftValidationError,
         validate_agent_draft,
@@ -791,10 +1022,32 @@ def _validate_draft(
             "issue_count": exc.error_count(),
             "expected_shape": {
                 "artifacts": {
-                    "scripts": ["0.py"],
-                    "codecs": ["0.codec.html"],
+                    "scripts": ["N.py"],
+                    "codecs": ["N.codec.html"],
                     "router": "router.py",
-                    "live_checks": ["..."],
+                    "active_crawl": {
+                        "worthwhile": False,
+                        "reason": "evidence-backed concise reason",
+                    },
+                    "plans": {},
+                    "live_checks": [
+                        {
+                            "url": "https://...",
+                            "page_type": "...",
+                            "page_role": "listing",
+                            "crawler": "N.py",
+                            "source_capture_ids": [1],
+                            "record_types": ["..."],
+                            "required_fields": ["next_url", "..."],
+                            "inline_entity_fields": ["..."],
+                            "pagination": {
+                                "next_url_field": "next_url",
+                                "target_crawler": "N.py",
+                            },
+                            "reason": "evidence-backed reason",
+                        }
+                    ],
+                    "knowledge": {"no_candidate_reason": "concrete reason"},
                 }
             },
         }
@@ -802,6 +1055,13 @@ def _validate_draft(
     storage_factory = (
         (lambda: context.storage) if context.storage is not None else None
     )
+    from webarchiver.site_ai.induction_state import INDUCTION_STATE_PROFILE
+
+    induction_state = {
+        "profile": INDUCTION_STATE_PROFILE,
+        "evidence": dict(context.codec_induction_evidence),
+        "certifications": dict(context.codec_induction_certifications),
+    }
     try:
         report = validate_agent_draft(
             draft_root=root,
@@ -811,24 +1071,45 @@ def _validate_draft(
             apex_domain_id=context.apex_domain_id,
             storage_factory=storage_factory,
             strict_live_contract=True,
+            induction_state=induction_state,
         )
     except DraftValidationError as exc:
-        return _bounded_draft_validation_report(exc.report, status="failed")
-    return _bounded_draft_validation_report(report, status="ok")
+        result = _bounded_draft_validation_report(exc.report, status="failed")
+    else:
+        result = _bounded_draft_validation_report(report, status="ok")
+    result["live_check_request"] = {
+        "checks": [
+            check.model_dump(mode="json", exclude_none=True)
+            for check in artifacts.live_checks
+        ]
+    }
+    result["live_check_instruction"] = (
+        "After status=ok, pass the complete live_check_request to execute_live_check "
+        "when checks cover listing discovery/pagination, runtime-enriched primary content, "
+        "or expect_media=true; every check must pass. Repeat both checks after later changes "
+        "to checked behavior or declarations. The tool is stateless; {} or an empty checks "
+        "array is invalid, and final handoff never calls it implicitly."
+    )
+    if artifacts.plans:
+        result["plan_check_request"] = {"plans": artifacts.plans}
+        result["plan_check_instruction"] = (
+            "Because this draft declares plans, pass the complete plan_check_request "
+            "to execute_plan_check after the latest plan mutation. It is explicit, "
+            "bounded, rollback-only, and never runs during final handoff."
+        )
+    return result
 
 
 def _execute_live_check(
     context: SiteAiToolContext,
     arguments: dict[str, object],
 ) -> dict[str, object]:
-    """Execute one declared live check from the current draft, live, and audit
-    the produced records against the full codec contract.  This is the
-    self-check form of the finish-time draft live gate: fix issues here before
-    emitting finish so the final gate passes first try."""
+    """Execute the complete declared live-check set from the current draft.
 
-    from pydantic import ValidationError
+    Running the array together preserves cross-route flow evidence and the
+    check's shared budget semantics. Final handoff does not call it implicitly.
+    """
 
-    from webarchiver.site_ai.contracts import LiveCheck
     from webarchiver.site_ai.draft_live_gate import run_draft_live_gate
     from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
 
@@ -842,37 +1123,86 @@ def _execute_live_check(
             "message": "execute_live_check requires an active draft package path",
         }
     try:
-        check = LiveCheck.model_validate(arguments.get("check"))
+        request = _LiveCheckBatchRequest.model_validate(arguments)
     except ValidationError as exc:
         return {
             "status": "error",
-            "error": "invalid_check",
+            "error": "invalid_checks",
             "issues": [
                 {
                     "path": ".".join(str(part) for part in row.get("loc", ())),
                     "message": str(row.get("msg") or "")[:300],
+                    "type": str(row.get("type") or "")[:100],
                 }
-                for row in exc.errors(include_url=False)[:32]
+                for row in exc.errors(include_url=False)[:64]
             ],
+            "issue_count": exc.error_count(),
             "expected_shape": {
-                "check": {
-                    "url": "https://...",
-                    "page_type": "...",
-                    "page_role": "listing|detail|other",
-                    "crawler": "N.py",
-                    "source_capture_ids": [1],
-                    "record_types": ["..."],
-                    "required_fields": ["source_url", "..."],
-                }
+                "checks": [
+                    {
+                        "url": "https://...",
+                        "page_type": "...",
+                        "page_role": "listing|detail|other",
+                        "crawler": "N.py",
+                        "source_capture_ids": [1],
+                        "record_types": ["..."],
+                        "required_fields": ["source_url", "..."],
+                    }
+                ]
             },
         }
     report = run_draft_live_gate(
         context.db,
         draft_root=root,
-        checks=[check],
+        checks=request.checks,
         apex_hostname=context.apex_hostname,
     )
     return report
+
+
+def _execute_plan_check(
+    context: SiteAiToolContext,
+    arguments: dict[str, object],
+) -> dict[str, object]:
+    """Execute declared plans explicitly in a rollback-only production sandbox."""
+
+    from webarchiver.site_ai.draft_plan_gate import run_draft_plan_gate
+    from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
+
+    if not live_explore_enabled():
+        return {"status": "error", "error": "live_exploration_disabled"}
+    root = str(context.package_path or "").strip()
+    if not root:
+        return {
+            "status": "error",
+            "error": "draft_unavailable",
+            "message": "execute_plan_check requires an active draft package path",
+        }
+    try:
+        request = _PlanCheckRequest.model_validate(arguments)
+    except ValidationError as exc:
+        return {
+            "status": "error",
+            "error": "invalid_plans",
+            "issues": [
+                {
+                    "path": ".".join(str(part) for part in row.get("loc", ())),
+                    "message": str(row.get("msg") or "")[:300],
+                    "type": str(row.get("type") or "")[:100],
+                }
+                for row in exc.errors(include_url=False)[:64]
+            ],
+            "issue_count": exc.error_count(),
+            "expected_shape": {
+                "plans": {"plans.py:function": None},
+            },
+        }
+    return run_draft_plan_gate(
+        context.db,
+        draft_root=root,
+        plans=request.plans,
+        apex_hostname=context.apex_hostname,
+    )
 
 
 def _bounded_draft_validation_report(
@@ -900,14 +1230,18 @@ def _bounded_draft_validation_report(
             payload[f"{key}_omitted"] = max(0, len(rows) - 6)
     raw_targets = payload.get("repair_targets")
     if isinstance(raw_targets, list):
-        target_limit = 10
+        target_limit = _DRAFT_VALIDATION_REPAIR_TARGET_LIMIT
+        selected_targets = _stratified_repair_targets(
+            raw_targets,
+            limit=target_limit,
+        )
         payload["repair_targets"] = [
-            _compact_repair_target(target) for target in raw_targets[:target_limit]
+            _compact_repair_target(target) for target in selected_targets
         ]
         payload.setdefault("repair_targets_total", len(raw_targets))
-        payload["repair_targets_returned"] = min(len(raw_targets), target_limit)
+        payload["repair_targets_returned"] = len(selected_targets)
         payload["repair_targets_omitted_from_response"] = max(
-            0, len(raw_targets) - target_limit
+            0, len(raw_targets) - len(selected_targets)
         )
     raw_semantic = payload.get("semantic_review_targets")
     if isinstance(raw_semantic, dict):
@@ -926,13 +1260,101 @@ def _bounded_draft_validation_report(
         ]
         payload["live_check_contracts_total"] = len(raw_live)
         payload["live_check_contracts_omitted"] = max(0, len(raw_live) - 6)
-    for key in ("primary_content_evidence", "router_repair_targets"):
-        rows = payload.get(key)
-        if isinstance(rows, list):
-            payload[key] = [_compact_evidence_row(row) for row in rows[:6]]
-            payload[f"{key}_total"] = len(rows)
-            payload[f"{key}_omitted"] = max(0, len(rows) - 6)
+    rows = payload.get("primary_content_evidence")
+    if isinstance(rows, list):
+        payload["primary_content_evidence"] = [
+            _compact_evidence_row(row) for row in rows[:6]
+        ]
+        payload["primary_content_evidence_total"] = len(rows)
+        payload["primary_content_evidence_omitted"] = max(0, len(rows) - 6)
+    rows = payload.get("router_repair_targets")
+    if isinstance(rows, list):
+        payload["router_repair_targets"] = [
+            _compact_repair_target(row) for row in rows[:6]
+        ]
+        payload["router_repair_targets_total"] = len(rows)
+        payload["router_repair_targets_omitted"] = max(0, len(rows) - 6)
+    provenance = payload.get("source_capture_provenance")
+    if isinstance(provenance, dict):
+        payload["source_capture_provenance"] = (
+            _compact_source_capture_provenance(provenance)
+        )
     return payload
+
+
+def _stratified_repair_targets(
+    values: list[object],
+    *,
+    limit: int,
+) -> list[object]:
+    """Select a deterministic, file- and kind-balanced target subset.
+
+    Selection rotates across codec/file owners, then across kinds within each
+    owner. Sorting the chosen indexes before projection retains the validator's
+    original relative order without allowing an early high-volume owner to
+    consume the complete response budget.
+    """
+
+    bounded_limit = max(0, int(limit))
+    if len(values) <= bounded_limit:
+        return list(values)
+    if bounded_limit == 0:
+        return []
+
+    owner_kinds: dict[tuple[str, str], dict[str, list[int]]] = {}
+    for index, value in enumerate(values):
+        owner, kind = _repair_target_stratum(value)
+        owner_kinds.setdefault(owner, {}).setdefault(kind, []).append(index)
+
+    bucket_offsets = {
+        (owner, kind): 0
+        for owner, kinds in owner_kinds.items()
+        for kind in kinds
+    }
+    kind_offsets = {owner: 0 for owner in owner_kinds}
+    selected_indexes: list[int] = []
+
+    while len(selected_indexes) < bounded_limit:
+        made_progress = False
+        for owner, kinds in owner_kinds.items():
+            kind_names = tuple(kinds)
+            start = kind_offsets[owner]
+            for distance in range(len(kind_names)):
+                kind_index = (start + distance) % len(kind_names)
+                kind = kind_names[kind_index]
+                bucket = kinds[kind]
+                offset_key = (owner, kind)
+                bucket_offset = bucket_offsets[offset_key]
+                if bucket_offset >= len(bucket):
+                    continue
+                selected_indexes.append(bucket[bucket_offset])
+                bucket_offsets[offset_key] = bucket_offset + 1
+                kind_offsets[owner] = (kind_index + 1) % len(kind_names)
+                made_progress = True
+                break
+            if len(selected_indexes) >= bounded_limit:
+                break
+        if not made_progress:
+            break
+
+    return [values[index] for index in sorted(selected_indexes)]
+
+
+def _repair_target_stratum(value: object) -> tuple[tuple[str, str], str]:
+    if not isinstance(value, dict):
+        return (("unscoped", ""), "unknown")
+    codec = value.get("codec")
+    if isinstance(codec, str) and codec:
+        owner = ("codec", codec)
+    else:
+        file_name = value.get("file")
+        owner = (
+            ("file", file_name)
+            if isinstance(file_name, str) and file_name
+            else ("unscoped", "")
+        )
+    kind = value.get("kind")
+    return owner, kind if isinstance(kind, str) and kind else "unknown"
 
 
 def _compact_contract_row(value: object) -> dict[str, object]:
@@ -968,18 +1390,103 @@ def _compact_repair_target(value: object) -> dict[str, object]:
     for key in (
         "codec",
         "kind",
+        "file",
+        "error",
+        "required_export",
+        "replace_entire_file",
+        "codec_sha256",
         "field",
         "source",
         "target",
+        "status",
+        "round_trip_equal",
         "required_action",
+        "drift_kind",
+        "reason",
         "failure_kind",
         "message",
         "address_offset",
         "address_total",
         "count",
+        "successful_capture_ids",
+        "failing_capture_ids",
+        "structure_group_id",
+        "recommended_capture_ids",
+        "shape_count",
     ):
         if key in value:
             out[key] = value[key]
+    for key in (
+        "expected",
+        "observed",
+        "expected_meta",
+        "observed_meta",
+        "first_difference",
+        "round_trip_difference",
+        "error_meta",
+    ):
+        if key in value:
+            out[key] = value[key]
+    for key in ("allowed_scripts", "sample_urls", "common_tags"):
+        items = value.get(key)
+        if isinstance(items, list):
+            out[key] = [str(item)[:300] for item in items[:12]]
+            if len(items) > 12:
+                out[f"{key}_omitted"] = len(items) - 12
+    expected_routes = value.get("expected_routes")
+    if isinstance(expected_routes, list):
+        out["expected_routes"] = [
+            {
+                key: str(route[key])[:300]
+                for key in ("url", "script")
+                if key in route
+            }
+            for route in expected_routes[:8]
+            if isinstance(route, dict)
+        ]
+        if len(expected_routes) > 8:
+            out["expected_routes_omitted"] = len(expected_routes) - 8
+    structure_groups = value.get("structure_groups")
+    if isinstance(structure_groups, list):
+        out["structure_groups"] = [
+            _compact_router_structure_group(group)
+            for group in structure_groups[:8]
+            if isinstance(group, dict)
+        ]
+        if len(structure_groups) > 8:
+            out["structure_groups_omitted"] = len(structure_groups) - 8
+    common_shape = value.get("common_shape")
+    if isinstance(common_shape, list):
+        out["common_shape"] = common_shape[:12]
+        if len(common_shape) > 12:
+            out["common_shape_omitted"] = len(common_shape) - 12
+    profiled_values = value.get("profiled_values")
+    if isinstance(profiled_values, list):
+        out["profiled_values"] = [str(item)[:180] for item in profiled_values[:8]]
+        if len(profiled_values) > 8:
+            out["profiled_values_omitted"] = len(profiled_values) - 8
+    elif profiled_values is not None:
+        out["profiled_values"] = profiled_values
+    sample = value.get("sample")
+    if isinstance(sample, dict):
+        out["sample"] = {
+            key: sample[key]
+            for key in ("index", "capture_id", "url")
+            if key in sample
+        }
+    samples = value.get("samples")
+    if isinstance(samples, list):
+        out["samples"] = [
+            {
+                key: sample[key]
+                for key in ("index", "capture_id", "url")
+                if key in sample
+            }
+            for sample in samples[:8]
+            if isinstance(sample, dict)
+        ]
+        if len(samples) > 8:
+            out["samples_omitted"] = len(samples) - 8
     addresses = value.get("addresses")
     if isinstance(addresses, list):
         out["addresses"] = [str(item)[:180] for item in addresses[:8]]
@@ -990,18 +1497,141 @@ def _compact_repair_target(value: object) -> dict[str, object]:
         out["evidence"] = _compact_evidence(evidence)
     span = value.get("codec_span")
     if isinstance(span, dict):
-        out["codec_span"] = {
-            key: span[key]
-            for key in (
-                "file",
-                "field",
-                "match_start",
-                "match_end",
-                "excerpt",
-                "excerpt_truncated",
-            )
-            if key in span
+        out["codec_span"] = _compact_codec_span(span)
+    return out
+
+
+def _compact_router_structure_group(value: dict[str, object]) -> dict[str, object]:
+    out = {
+        key: str(value[key])[:300]
+        for key in ("group_id", "route_pattern")
+        if key in value
+    }
+    for key in ("capture_ids", "recommended_capture_ids"):
+        items = value.get(key)
+        if isinstance(items, list):
+            out[key] = [
+                int(item)
+                for item in items[:12]
+                if isinstance(item, int) and not isinstance(item, bool)
+            ]
+    urls = value.get("sample_urls")
+    if isinstance(urls, list):
+        out["sample_urls"] = [str(item)[:300] for item in urls[:4]]
+    return out
+
+
+def _compact_codec_span(value: dict[str, object]) -> dict[str, object]:
+    out = {
+        key: value[key]
+        for key in (
+            "file",
+            "field",
+            "match_kind",
+            "occurrence_count",
+        )
+        if key in value
+    }
+    spans = value.get("spans")
+    if isinstance(spans, list):
+        out["spans"] = [
+            {
+                key: span[key]
+                for key in (
+                    "match_start",
+                    "match_end",
+                    "excerpt",
+                    "excerpt_start",
+                    "excerpt_end",
+                    "excerpt_truncated",
+                    "sha256",
+                )
+                if key in span
+            }
+            for span in spans[:2]
+            if isinstance(span, dict)
+        ]
+        if len(spans) > 2:
+            out["spans_omitted"] = len(spans) - 2
+    return out
+
+
+def _compact_source_capture_provenance(
+    value: dict[str, object],
+) -> dict[str, object]:
+    out = {
+        key: value[key]
+        for key in (
+            "profile",
+            "result_schema_version",
+            "passed",
+            "issue_count",
+            "issues_omitted",
+            "counts",
+            "reason_counts",
+        )
+        if key in value
+    }
+    checks = value.get("checks")
+    if not isinstance(checks, list):
+        return out
+    compact_checks: list[dict[str, object]] = []
+    for raw_check in checks[:8]:
+        if not isinstance(raw_check, dict):
+            continue
+        check = {
+            key: raw_check[key]
+            for key in ("crawler", "counts", "passed")
+            if key in raw_check
         }
+        for key in (
+            "declared_capture_ids",
+            "runtime_enrichment_fields",
+            "issues",
+        ):
+            items = raw_check.get(key)
+            if isinstance(items, list):
+                check[key] = [
+                    item if isinstance(item, int) and not isinstance(item, bool)
+                    else str(item)[:160]
+                    for item in items[:12]
+                ]
+                if len(items) > 12:
+                    check[f"{key}_omitted"] = len(items) - 12
+        for key in ("primary", "auxiliary", "invalid"):
+            rows = raw_check.get(key)
+            if not isinstance(rows, list):
+                continue
+            check[key] = [
+                {
+                    field: (
+                        row[field]
+                        if isinstance(row[field], (int, bool))
+                        or row[field] is None
+                        else str(row[field])[:160]
+                    )
+                    for field in (
+                        "capture_id",
+                        "capture_kind",
+                        "content_type",
+                        "reason",
+                        "failure_reason",
+                        "declaration",
+                        "ownership",
+                        "routed",
+                        "url_matches_check",
+                    )
+                    if field in row
+                }
+                for row in rows[:8]
+                if isinstance(row, dict)
+            ]
+            if len(rows) > 8:
+                check[f"{key}_omitted"] = len(rows) - 8
+        compact_checks.append(check)
+    out["checks"] = compact_checks
+    if len(checks) > 8:
+        out["checks_omitted"] = len(checks) - 8
     return out
 
 

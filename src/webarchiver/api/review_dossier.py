@@ -8,6 +8,7 @@ from webarchiver.site_ai.package_runtime import render_url as render_site_packag
 from webarchiver.site_ai.production_review import codec_contracts_summary
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE, records_for_package, render_records
 from webarchiver.site_ai.review_assets import read_global_assets, read_package_assets
+from webarchiver.time import unix_seconds
 
 
 def package_review_payload(db: Session, *, package: SiteAiPackage, url: str | None) -> dict[str, object]:
@@ -53,8 +54,8 @@ def package_summary(db: Session, package: SiteAiPackage) -> dict[str, object]:
         "staging_run_id": package.staging_run_id,
         "consecutive_successes": package.consecutive_successes,
         "rewrite_failures": package.rewrite_failures,
-        "reviewed_at": package.reviewed_at.isoformat() if package.reviewed_at else None,
-        "approved_at": package.approved_at.isoformat() if package.approved_at else None,
+        "reviewed_at": unix_seconds(package.reviewed_at),
+        "approved_at": unix_seconds(package.approved_at),
         "review_note": package.review_note,
         "candidate_git_ref": package.candidate_git_ref,
         "approved_git_commit": package.approved_git_commit,
@@ -159,8 +160,8 @@ def _crawl_plans_payload(db: Session, package: SiteAiPackage) -> list[dict[str, 
             "entrypoint": row.entrypoint,
             "interval_seconds": row.interval_seconds,
             "status": row.status,
-            "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
-            "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None,
+            "next_run_at": unix_seconds(row.next_run_at),
+            "last_run_at": unix_seconds(row.last_run_at),
             "consecutive_failures": row.consecutive_failures,
             "last_error": row.last_error,
         }
@@ -265,4 +266,3 @@ def _trial_success_requirement(manifest: dict[str, object]) -> int:
         return 10
     value = trial_policy.get("required_consecutive_successes", 10)
     return value if isinstance(value, int) and not isinstance(value, bool) else 10
-

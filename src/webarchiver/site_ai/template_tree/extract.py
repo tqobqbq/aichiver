@@ -681,12 +681,14 @@ def _extract(
             elif p.derive is not None:
                 _assert_derived(p, value, record, meta, drift, name, store=(mode != "no_store"), plan=plan)
                 rendered = resolve(p, record)
+                state.span(name, "source_spelling", rstart, rstart + len(rendered))
             elif p.volatile:
                 _assert_volatile(p.field, value, meta, drift, name, plan)
                 rendered = ""
                 state.span(name, "volatile", rstart, rstart)
             elif mode != "no_store":
                 rendered = _stable_record_text(record, p.field, value, drift, name)
+                state.span(name, "source_spelling", rstart, rstart + len(rendered))
             else:
                 rendered = ""
             if p.volatile:
@@ -761,12 +763,14 @@ def _consume_dynamic_value(
     elif hole.derive is not None:
         _assert_derived(hole, value, record, meta, drift, name, store=(mode != "no_store"), plan=plan)
         rendered = resolve(hole, record)
+        state.span(name, "source_spelling", rpos, rpos + len(rendered))
     elif hole.volatile:
         _assert_volatile(hole.field, value, meta, drift, name, plan)
         rendered = ""
         state.span(name, "volatile", rpos, rpos)
     elif mode != "no_store":
         rendered = _stable_record_text(record, hole.field, value, drift, name)
+        state.span(name, "source_spelling", rpos, rpos + len(rendered))
     else:
         rendered = ""
     if _requires_present_value(hole) and not value:

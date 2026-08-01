@@ -26,8 +26,8 @@ def test_embedded_json_split_is_induced():
     hole = next(h for h in _tree().walk_holes() if h.embedded)
     align = hole.embedded_align
     assert align is not None
-    # buildId + kind are constant across pages → asserted; id + title vary → data paths
-    assert "buildId" in align["constant"] and align["constant"]["buildId"] == "static-build"
+    # Deployment build IDs are operational metadata; semantic constants still assert.
+    assert "buildId" in align["ignored_paths"]
     assert any(p.endswith("kind") for p in align["constant"])
     assert any("title" in p for p in align["data_paths"]) and any(p.endswith("id") for p in align["data_paths"])
 

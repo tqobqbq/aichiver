@@ -2,13 +2,26 @@ from __future__ import annotations
 
 import pickle
 import threading
+import uuid
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+import sqlalchemy as sa
 
+from webarchiver.application.platform_failures import (
+    is_non_durable_platform_failure,
+)
 from webarchiver.capture.politeness import (
     ApexThrottle,
     RateLimitDeferred,
+    _normalize_windows,
+)
+from webarchiver.capture.global_politeness import (
+    PostgresApexThrottle,
+    RateLimitUnavailable,
+    _database_decision,
+    canonical_apex_hostname,
 )
 from webarchiver.capture.request_cost import (
     classify_request_kind,
@@ -113,6 +126,218 @@ def test_same_duration_with_different_capacities_shares_the_counter() -> None:
 
     assert throttle.peek(5, ((60.0, 1),)).allowed is False
     assert throttle.peek(5, ((60.0, 3),)).allowed is True
+
+
+def test_override_policy_can_only_tighten_or_add_to_default() -> None:
+    throttle = ApexThrottle(windows=((60.0, 3),))
+
+    first = throttle.reserve(
+        "example.com",
+        ((60.0, 99), (3600.0, 2)),
+    )
+    second = throttle.reserve("example.com", ())
+    third = throttle.reserve("example.com", ())
+    denied = throttle.reserve("example.com", ())
+
+    assert [(window.duration_seconds, window.capacity) for window in first.windows] == [
+        (60.0, 3),
+        (3600.0, 2),
+    ]
+    assert first.allowed and second.allowed and third.allowed
+    assert denied.allowed is False
+
+
+def test_canonical_apex_hostname_is_shared_by_subdomains() -> None:
+    assert canonical_apex_hostname("https://news.example.co.uk/a") == "example.co.uk"
+    assert canonical_apex_hostname("https://api.example.co.uk/b") == "example.co.uk"
+
+
+def test_database_decision_denial_has_no_window_updates() -> None:
+    now = datetime(2026, 7, 29, tzinfo=UTC)
+    specs = _normalize_windows(((10.0, 1), (100.0, 2)))
+    rows = {
+        10_000_000_000: (now - timedelta(seconds=20), now, 1),
+        100_000_000_000: (
+            now - timedelta(seconds=10),
+            now + timedelta(seconds=90),
+            2,
+        ),
+    }
+
+    decision, updates = _database_decision(
+        "example.com",
+        specs,
+        rows,
+        now=now,
+        cost=1,
+        consume=True,
+    )
+
+    assert decision.allowed is False
+    assert decision.retry_after_seconds == pytest.approx(90.0)
+    assert [window.count for window in decision.windows] == [0, 2]
+    assert updates == []
+
+
+def test_database_decision_success_upserts_every_effective_window() -> None:
+    now = datetime(2026, 7, 29, tzinfo=UTC)
+    specs = _normalize_windows(((10.0, 2), (100.0, 3)))
+
+    decision, updates = _database_decision(
+        "example.com",
+        specs,
+        {},
+        now=now,
+        cost=1,
+        consume=True,
+    )
+
+    assert decision.allowed and decision.reserved
+    assert [window.count for window in decision.windows] == [1, 1]
+    assert {int(update["duration_ns"]) for update in updates} == {
+        10_000_000_000,
+        100_000_000_000,
+    }
+
+
+def test_postgres_limiter_fails_closed_when_transaction_cannot_start() -> None:
+    class BrokenEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def begin(self):
+            raise OSError("database unavailable")
+
+    throttle = PostgresApexThrottle(
+        engine=BrokenEngine(),  # type: ignore[arg-type]
+        windows=((60.0, 10),),
+    )
+
+    with pytest.raises(RateLimitUnavailable, match="could not be settled"):
+        throttle.reserve("example.com", cost=10)
+    assert throttle.status()["observed_error_count"] == 1
+
+
+def test_disposable_sqlite_evaluation_uses_process_local_limiter(
+    monkeypatch,
+) -> None:
+    from webarchiver.capture import politeness
+    from webarchiver.db import session as db_session
+
+    politeness.reset_apex_throttle()
+    monkeypatch.setenv(politeness.SQLITE_RATE_LIMIT_EVALUATION_ENV, "1")
+    monkeypatch.setattr(
+        db_session,
+        "engine",
+        SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
+    )
+
+    throttle = politeness.apex_throttle()
+
+    assert isinstance(throttle, ApexThrottle)
+    assert throttle.reserve("example.com").allowed is True
+
+
+def test_rate_limit_unavailable_is_a_non_durable_platform_failure() -> None:
+    assert is_non_durable_platform_failure(
+        RateLimitUnavailable("global admission could not be settled")
+    )
+
+
+def test_postgres_limiter_coordinates_concurrent_instances() -> None:
+    import os
+
+    database_url = os.getenv("WEBARCHIVER_TEST_POSTGRES_URL", "").strip()
+    if not database_url:
+        pytest.skip("set WEBARCHIVER_TEST_POSTGRES_URL for global limiter concurrency")
+
+    from webarchiver.db.model_site_ai import ApexRateLimitWindow
+
+    engine = sa.create_engine(database_url, future=True)
+    ApexRateLimitWindow.__table__.create(bind=engine, checkfirst=True)
+    hostname = f"rate-limit-{uuid.uuid4().hex}.example"
+    first = PostgresApexThrottle(engine=engine, windows=((60.0, 10),))
+    second = PostgresApexThrottle(engine=engine, windows=((60.0, 10),))
+    barrier = threading.Barrier(21)
+    outcomes: list[bool] = []
+    errors: list[BaseException] = []
+    result_lock = threading.Lock()
+
+    def run(index: int) -> None:
+        try:
+            barrier.wait(timeout=10.0)
+            decision = (first if index % 2 else second).reserve(hostname)
+            with result_lock:
+                outcomes.append(decision.allowed)
+        except BaseException as exc:
+            with result_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(index,)) for index in range(20)]
+    try:
+        for thread in threads:
+            thread.start()
+        barrier.wait(timeout=10.0)
+        for thread in threads:
+            thread.join(timeout=10.0)
+
+        assert errors == []
+        assert len(outcomes) == 20
+        assert sum(outcomes) == 10
+    finally:
+        with engine.begin() as connection:
+            connection.execute(
+                sa.delete(ApexRateLimitWindow).where(
+                    ApexRateLimitWindow.apex_hostname == hostname
+                )
+            )
+        engine.dispose()
+
+
+def test_trial_context_reserves_public_global_window_but_blocks_other_public_write() -> None:
+    import os
+
+    database_url = os.getenv("WEBARCHIVER_TEST_POSTGRES_URL", "").strip()
+    if not database_url:
+        pytest.skip("set WEBARCHIVER_TEST_POSTGRES_URL for trial limiter isolation")
+
+    from webarchiver.db.model_site_ai import ApexRateLimitWindow
+    from webarchiver.db.session import bind_trial_schema, reset_trial_schema
+
+    engine = sa.create_engine(database_url, future=True)
+    ApexRateLimitWindow.__table__.create(bind=engine, checkfirst=True)
+    hostname = f"trial-rate-limit-{uuid.uuid4().hex}.example"
+    throttle = PostgresApexThrottle(engine=engine, windows=((60.0, 1),))
+    token = bind_trial_schema(f"trial_pkg_1_run_{uuid.uuid4().hex[:12]}")
+    try:
+        assert throttle.reserve(hostname).allowed is True
+        assert throttle.reserve(hostname).allowed is False
+        with pytest.raises(ValueError, match="cannot write to public schema"):
+            with engine.begin() as connection:
+                connection.execute(
+                    sa.text(
+                        "INSERT INTO public.apex_rate_limit_windows "
+                        "(apex_hostname, duration_ns, window_started_at, "
+                        "window_ends_at, used_cost) VALUES "
+                        "('forbidden.example', 1, clock_timestamp(), "
+                        "clock_timestamp() + interval '1 second', 0)"
+                    )
+                )
+    finally:
+        reset_trial_schema(token)
+        with engine.begin() as connection:
+            row = connection.execute(
+                sa.select(ApexRateLimitWindow.used_cost).where(
+                    ApexRateLimitWindow.apex_hostname == hostname
+                )
+            ).scalar_one_or_none()
+            connection.execute(
+                sa.delete(ApexRateLimitWindow).where(
+                    ApexRateLimitWindow.apex_hostname == hostname
+                )
+            )
+        engine.dispose()
+
+    assert row == 1
 
 
 def test_denied_access_touches_lru_before_next_eviction() -> None:

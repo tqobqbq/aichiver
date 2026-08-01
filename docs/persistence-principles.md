@@ -1,37 +1,71 @@
-# Persistence Principles
+# 持久化原则
 
-WebArchiver keeps PostgreSQL as the system record source, but it does not turn every runtime decision into a table. The current schema is intentionally small: durable rows are for archived evidence, reviewable domain knowledge, replay lookup, and compact learning facts. Transient scheduling mechanics stay in memory or are recomputed from persisted facts.
+PostgreSQL 保存身份、关系、调度结果、治理事实，以及脚本选择的结构化/文本记录；
+Artifact/object storage 保存平台 capture 响应和脚本显式选择的对象；在线主题模型保存为本地
+WAFT 文件。不要因为某个 worker 需要协调下一步，就把每个瞬时决定扩张为数据库表。
 
-## What Stays Durable
+## 必须持久化的事实
 
-- Archived URL identity and capture evidence: `get_urls` / `post_urls`, domain rows, artifact rows, captures, and route package trial records. `sweep_state` remains the frontier completion watermark; `crawl_plans` is the separate durable active-plan schedule (`next_run_at`, status, failure/degraded facts).
-- Compact topic state: frontier facts live directly on `get_urls` (score, topic_score, uncertainty, content signature, latest fetch summary — no state machine columns), plus topic labels and current term candidate decisions. Scorer weights/thresholds are code constants, not versioned rows.
-- Online-model weights: a single binary WAFT file on disk (`frontier_model_path`), written atomically by the single frontier-loop writer; losing it means retraining from zero, which is acceptable.
-- AI-generated script facts: registered script rows, script trial results, capture facts, route-package governance, and artifacts. Generation summaries are immediate response data, not a separate persistence family.
-- Replay lookup: `replay_urlkey_capture_index`, because Memento/Wayback-style URL key plus timestamp lookup needs a stable disk index.
-- Codebooks: `scheme_codes` and `content_type_codes`. These are shared canonical vocabularies and must survive process restarts. A table is acceptable; another disk-backed representation would also be acceptable if it remains explicit and queryable. (There is no `request_method_codes` codebook: method is carried by table name, `get_urls` vs `post_urls`.)
+- URL 与域名身份：`apex_domains`、`full_domains`、`get_urls` 和 `post_urls`。
+- Capture 与 payload 引用：`get_captures` / `post_captures`、`request_bodies`、
+  `artifacts` / `artifact_files` 及其直接 URL/domain/content-type 关系。回放从这些事实按精确
+  URL 身份查询，不保存派生 replay projection 或专用查找表。
+- GET frontier 的结果事实和完成水位：评分、抑制、attempt/success 摘要保存在
+  `get_urls`，`sweep_state` 保存 id-watermark；不得改成持久优先队列或 URL 状态机。
+- 主动计划：`crawl_plans` 保存 schedule、status 和 failure/degraded facts。它与 GET sweep
+  分离，当前没有跨 scheduler claim lease。
+- 主题审查：`topic_page_labels`、`topic_term_candidates` 及其紧凑证据。FTRL 权重和
+  digest-bound calibration sidecar 位于 `frontier_model_path`，不是数据库训练事件流。
+- 脚本与 Site-AI 治理：codebook、`crawler_scripts`、script trials、captures、artifacts、
+  route-package / Site-AI package、trial 和 record-view facts，以及必要的 apex session、
+  credential 和 proxy facts。
+- 当前控制台：`runtime_settings` 是已挂载 `/api/settings` 的白名单运行时覆盖，密钥和连接串
+  禁止写入。`llm_jobs` 保存可恢复的受控文件 rewrite 生命周期，由单实例后台 worker 认领，
+  candidate/diff 留在受限 draft 目录；`human_labels` 以 append-only 事实保存四类人工判断。
+  除 Topic Relevance 的既有学习链路外，没有明确消费者的标签不得描述为会改变模型或调度。
 
-## What Does Not Get A Table
+被动 routed capture 必须保存一份平台拥有的 source-response Artifact 与 provenance；平台不再自动
+生成第二份 useful-payload 或 batch Artifact。除此之外，Site-AI 的持久化是生成脚本的显式选择：
+完整 `record_json`、自定义表 JSON/JSONB/TEXT、正文、raw HTML 和 `store_artifact` 都是合法接口。
+类型、SQL 安全、trial 隔离、事务和引用完整性约束仍然有效，但平台不按 payload 语义或大小强制
+Artifact indirection，也不要求用 batch Artifact 搬运数据库记录。
 
-- Network response reuse between requests or workers. A needed resource can be requested again; response bodies are not parked in a short-lived reuse table.
-- Body/content search documents. Search remains metadata-only unless a future product requirement explicitly changes that.
-- Payload digest lookup beyond artifact identity and replay needs. Digest values can live on the artifact/capture facts that already own the payload.
-- Frontier execution queues or coordination rows. `FrontierRunner` keeps a process-local queue (plus a fast-feedback lane) refilled by the sweep's cursor scan over `get_urls`, but that queue is never a table and there are no claim leases. Fast-lane ids are re-validated against the same row and apex gates before execution; the durable outcome is the updated `get_urls` row (attempt stamps, error kind) and the capture facts it points to, with only the `sweep_state` watermark persisted for restart. Active plans are the deliberate exception: `crawl_plans` stores their durable schedule, but currently has no cross-process claim lease.
-- Frontier attempt/decision-audit tables. Execution history is the capture rows plus process logs; per-run selection evidence is immediate response data, not a persistence family. The active frontier strategy is code/configured runtime policy, not a database table.
-- Host or domain short-term control rows. Per-apex request limits are explicitly process-local fixed-window LRU state: eviction, subprocess boundaries, and restarts may reset counts, so no throttle table or compatibility row belongs in the schema.
-- AI generation logs, generated crawler registries, and generated payload stores. The generation flow returns its evidence directly; durable follow-up uses script rows, trial/capture facts, route-package governance, and artifacts.
-- Route package trial parking rows. Trial capacity blocks are immediate runtime outcomes, not a separate persistent URL parking state.
-- Route package trial limits or promotion policy switches. Trial URL limits are process-local service policy; promotion currently has one explicit path: accepted trial schema promoted as a whole. The database records the resulting trial facts, not the runtime limit or a configurable policy placeholder.
-- Crawl proxy secrets and per-action routing state. The g5 escalation proxy pool is a deliberate durable exception: `proxy_endpoints` stores the reviewed pool with health/weight facts, `apex_sessions.sticky_proxy_id` pins the session proxy, and each capture row records the proxy actually used via `get_captures.proxy_endpoint_id` / `post_captures.proxy_endpoint_id` (NULL = no proxy). What stays out of the database is any transient per-request proxy negotiation state beyond those facts.
-- Topic term approval history rows. The current term decision lives on `topic_term_candidates.status`; reviewer/time context is compact metadata on the candidate, not a separate append-only table.
-- Topic learning event rows. Decision evidence belongs on the fact that produced it: topic label evidence on the label row. Training is an immediate in-place FTRL update persisted to the single model file (the `topic_scorer_versions` table and its training pipeline were deleted; rule weights are code constants); there is no separate event/run table unless a future requirement needs resumable offline training.
+## 保持易失或按事实重建的状态
 
-## Design Rule
+- GET sweep 的 FIFO、在飞集合、完成缓冲、fast-feedback lane、pending feature cache 和概率
+  controller；它们由 `get_urls` 与 `sweep_state` 重建。
+- 候选发现的 source-target edge、anchor/DOM 诊断和概率拒绝；当前不保存通用 link graph。
+- 网络 response reuse、短期资源 body、通用执行/选择审计和 AI agent transcript。需要长期保留
+  的结果应落到真实 script、trial、capture、package、record/custom-table 或 artifact fact。
+- body/content search document；当前搜索是 metadata-only。
+- proxy 选择的短 TTL/LRU 顺序和单次请求协商；durable pool、sticky assignment 和 capture
+  实际 proxy 引用仍保存在现有事实表。
 
-Before adding a table, ask whether the data is a durable fact a human or replay path must inspect later. If the answer is only “it helps this worker coordinate the next action,” keep it in memory, recompute it, or derive it from existing durable facts unless the product explicitly requires coordination across killable processes/Pods and no existing durable fact can enforce it. Such an exception should persist the minimum coordination value, not grow into an execution-history family.
+平台限速 counter 是明确的共享协调事实，保存在
+`apex_rate_limit_windows`；所有平台 transport 以数据库时钟和 per-apex
+transaction advisory lock 原子结算。内存版 `ApexThrottle` 只保留给测试和显式注入。
 
-For frontier scheduler internals, prefer the tightest process-local structure that works. Queues and fairness state must be reconstructible from `get_urls`, the `sweep_state` watermark, and domain rows; ephemeral rate-limit windows and delay clocks may instead reset safely on eviction or process restart. Active crawl plans are a separate explicit product feature and use `crawl_plans`; do not add compatibility tables, fake rows, or migration-era facades for removed scheduler concepts.
+## 正确性与精简规则
 
-For AI generation, do not preserve a deleted persistence concept as an ORM-like dataclass, empty service, or placeholder API. If a generated-script flow needs reviewable state, attach it to the real durable object: script registration, script trials, captures, route packages, or artifacts.
+- 正确性优先于吞吐和表面完整度。证据不足时可以整组不写入；不得生成错误的 capture、
+  artifact 或跨记录引用。
+- Capture 结算直接指纹校验 capture、URL/domain、request body、Artifact 和 content-type
+  关系。GET 回放先用现有 `get_captures.url_id` 取得 k 个已完成候选，再以 O(k) 选择目标秒
+  最近的 capture；不为这个单实例查询复制一份可漂移的投影。
+- 不做页面正文去重，不添加 `content_signature`、SimHash、duplicate reward 或相似页面唯一
+  索引。Artifact 的 `(size_bytes, content_hash)` 完全字节复用和同批 canonical URL 去重
+  不属于页面正文去重。
+- 平台只持久化通用治理与必要事实；站点特化状态优先附着在脚本和其真实 durable object，
+  不增加通用占位表、空 service 或兼容 facade。
+- 不为旧数据模型、旧路由或已删除概念保留兼容表；删除持久概念时同时删除 route、service、
+  tests 和 docs。WARC/WACZ 也不是待启用的持久化目标。
 
-When removing a table, also remove its route surface, service methods, tests, and docs. Do not keep placeholder APIs or compatibility helpers that only translate old concepts into the new model; update the flow so callers use the new durable fact directly.
+## 已接受的实现边界
+
+trial URL 数量配额已由 owner 明确推迟，不属于当前持久化需求。当前
+`blocked_trial_quota` / `trial_quota_exhausted` 名称和 trial 计数字段都不能证明存在配额门；
+未来若重新提出配额，必须作为新需求评审真实计数、并发结算和最小共享事实。
+
+新增表之前必须回答：这是人、回放或恢复路径之后必须读取的 durable fact，还是只帮助当前
+worker 安排下一步？只有前者默认进入 schema；跨进程协调等明确需求是例外，但也只保存能
+保证正确性的最小共享事实。

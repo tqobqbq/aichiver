@@ -33,7 +33,7 @@ def test_frontier_trace_serializes_recent_attempts() -> None:
                 "id": 21,
                 "url_id": 21,
                 "url": "https://example.com/thread/1",
-                "last_attempted_at": attempted_at.isoformat(),
+                    "last_attempted_at": int(attempted_at.timestamp()),
                 "last_error_kind": None,
                 "last_capture_id": 8,
                 "consecutive_failures": 0,

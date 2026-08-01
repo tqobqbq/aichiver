@@ -30,18 +30,24 @@ from webarchiver.worker.trial_subprocess import RESULT_OUTPUT_LIMIT_CHARS, RESUL
 
 
 def _execute_capture(request: CaptureRequest) -> WorkerResult:
-    memory_log = worker_memory_limit_log("capture", "spawn_process", get_settings().worker_memory_limit_mb)
     db = SessionLocal()
     try:
+        from webarchiver.application.runtime_settings import apply_runtime_overrides
+
+        apply_runtime_overrides(db, activate_restart_required=True)
+        memory_log = worker_memory_limit_log("capture", "spawn_process", get_settings().worker_memory_limit_mb)
         return _with_logs(run_capture(db, request), prefix=[memory_log])
     finally:
         db.close()
 
 
 def _execute_apply_schema(request: ApplySchemaRequest) -> WorkerResult:
-    memory_log = worker_memory_limit_log("apply_schema", "spawn_process", get_settings().worker_memory_limit_mb)
     db = SessionLocal()
     try:
+        from webarchiver.application.runtime_settings import apply_runtime_overrides
+
+        apply_runtime_overrides(db, activate_restart_required=True)
+        memory_log = worker_memory_limit_log("apply_schema", "spawn_process", get_settings().worker_memory_limit_mb)
         return _with_logs(run_apply_schema(db, request), prefix=[memory_log])
     finally:
         db.close()
@@ -432,7 +438,11 @@ class WorkerExecutionService:
                 self._retire(running)
 
     def execute_capture(self, request: CaptureRequest) -> WorkerResult:
-        return self._execute("capture", request, timeout=self.capture_timeout)
+        return self._execute(
+            "capture",
+            request,
+            timeout=float(get_settings().worker_capture_timeout_seconds),
+        )
 
     def execute_apply_schema(self, request: ApplySchemaRequest) -> WorkerResult:
         return self._execute("apply_schema", request, timeout=self.apply_schema_timeout)

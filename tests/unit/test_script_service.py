@@ -5,9 +5,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from webarchiver.application.script_execution import ScriptExecutionService
-from webarchiver.replay.urlkey_index import (
-    ReplayCaptureIdentityMismatchError,
-    ReplayUrlkeyIndexPersistenceError,
+from webarchiver.capture.persistence import (
+    CaptureIdentityMismatchError,
+    CapturePersistenceError,
 )
 from webarchiver.script_runtime.binding import (
     CaptureRecordWriteReceipt,
@@ -203,7 +203,7 @@ def test_execute_with_script_can_run_versioned_capture_in_worker_boundary(
     load_script_module = MagicMock(side_effect=AssertionError("generated trial capture must not load in parent"))
     service = ScriptExecutionService(worker_execution=worker, load_script_module_fn=load_script_module)
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -237,7 +237,7 @@ def test_worker_boundary_rejects_inexact_capture_id() -> None:
     service = ScriptExecutionService(worker_execution=worker)
 
     with pytest.raises(
-        ReplayCaptureIdentityMismatchError,
+        CaptureIdentityMismatchError,
         match="invalid capture identity",
     ):
         service.execute_with_script(
@@ -329,13 +329,13 @@ def test_worker_boundary_accepts_canonical_no_capture_envelope() -> None:
     ("worker_error", "error_type", "message"),
     [
         (
-            "replay_persistence_failed:commit failed",
-            ReplayUrlkeyIndexPersistenceError,
+            "capture_persistence_failed:commit failed",
+            CapturePersistenceError,
             "commit failed",
         ),
         (
             "capture_identity_mismatch:wrong URL",
-            ReplayCaptureIdentityMismatchError,
+            CaptureIdentityMismatchError,
             "wrong URL",
         ),
     ],
@@ -399,7 +399,7 @@ def test_execute_with_script_worker_keeps_discovery_policy_out_of_extra(
     db.query.return_value.filter.return_value.one_or_none.return_value = script
     service = ScriptExecutionService(worker_execution=worker)
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -419,7 +419,7 @@ def test_execute_with_script_worker_keeps_discovery_policy_out_of_extra(
 def test_execute_with_script_ignores_explicit_child_recorded_capture_return(monkeypatch) -> None:
     persisted = MagicMock(return_value=True)
     monkeypatch.setattr(
-        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.script_runtime.binding.capture_is_persisted",
         persisted,
     )
     recorded = RecordedCapture(
@@ -481,7 +481,7 @@ def test_execute_with_script_ignores_explicit_child_recorded_capture_return(monk
 def test_execute_with_script_commits_platform_store_from_ignored_child(monkeypatch) -> None:
     persisted = MagicMock(return_value=True)
     monkeypatch.setattr(
-        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.script_runtime.binding.capture_is_persisted",
         persisted,
     )
     recorded = RecordedCapture(
@@ -534,11 +534,11 @@ def test_execute_with_script_commits_platform_store_from_ignored_child(monkeypat
 def test_execute_with_script_rolls_back_forged_pending_platform_store(monkeypatch) -> None:
     persisted = MagicMock(return_value=False)
     monkeypatch.setattr(
-        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.script_runtime.binding.capture_is_persisted",
         persisted,
     )
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         persisted,
     )
     forged = RecordedCapture(
@@ -569,7 +569,7 @@ def test_execute_with_script_rolls_back_forged_pending_platform_store(monkeypatc
     service = ScriptExecutionService(load_script_module_fn=MagicMock(return_value=fake_module))
     service._runtime = MagicMock(return_value=runtime)
 
-    with pytest.raises(ReplayUrlkeyIndexPersistenceError, match=r"Capture\+Replay proof"):
+    with pytest.raises(CapturePersistenceError, match="capture graph is incomplete"):
         service.execute_with_script(
             db,
             url="https://example.com",
@@ -631,7 +631,7 @@ def test_execute_with_script_projects_before_platform_commit(
     )
     service._runtime = MagicMock(return_value=runtime)
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         MagicMock(return_value=True),
     )
     monkeypatch.setattr(
@@ -742,11 +742,11 @@ def test_execute_with_script_uses_typed_record_receipt_before_projection_and_com
     )
     service._runtime = MagicMock(return_value=runtime)
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         proof,
     )
     monkeypatch.setattr(
-        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.script_runtime.binding.capture_is_persisted",
         root_proof,
     )
     monkeypatch.setattr(
@@ -833,7 +833,7 @@ def test_execute_with_script_record_writer_failure_rolls_back_before_projection_
     service._runtime = MagicMock(return_value=runtime)
     capture_proof = MagicMock(return_value=True)
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         capture_proof,
     )
     projector = MagicMock()
@@ -931,11 +931,11 @@ def test_execute_with_script_rejects_missing_record_receipt_row_before_commit(
     )
     service._runtime = MagicMock(return_value=runtime)
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         lambda *_args, **_kwargs: True,
     )
     monkeypatch.setattr(
-        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.script_runtime.binding.capture_is_persisted",
         lambda *_args, **_kwargs: True,
     )
 
@@ -1027,7 +1027,7 @@ def test_execute_with_script_rejects_runtime_capture_without_platform_receipt() 
     service._runtime = MagicMock(return_value=runtime)
 
     with pytest.raises(
-        ReplayUrlkeyIndexPersistenceError,
+        CapturePersistenceError,
         match="platform store receipt",
     ):
         service.execute_with_script(
@@ -1069,11 +1069,11 @@ def test_execute_with_script_commits_auxiliary_writes_with_reused_capture(monkey
     service._runtime = MagicMock(return_value=runtime)
     persisted = MagicMock(return_value=True)
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         persisted,
     )
     monkeypatch.setattr(
-        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.script_runtime.binding.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -1121,11 +1121,11 @@ def test_execute_with_script_rejects_reuse_without_db_proof(monkeypatch) -> None
     )
     service._runtime = MagicMock(return_value=runtime)
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         MagicMock(return_value=False),
     )
 
-    with pytest.raises(ReplayUrlkeyIndexPersistenceError, match="reuse capture"):
+    with pytest.raises(CapturePersistenceError, match="reuse capture"):
         service.execute_with_script(
             db,
             url="https://example.com",
@@ -1167,7 +1167,7 @@ def test_execute_with_script_worker_accepts_db_verified_capture_envelope(
 
     persisted = MagicMock(return_value=True)
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         persisted,
     )
     worker = MagicMock()
@@ -1203,7 +1203,7 @@ def test_execute_with_script_worker_rejects_unpersisted_capture_without_downgrad
     from webarchiver.worker.contracts import WorkerResult
 
     monkeypatch.setattr(
-        "webarchiver.application.script_execution.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.application.script_execution.capture_is_persisted",
         MagicMock(return_value=False),
     )
     worker = MagicMock()
@@ -1216,7 +1216,7 @@ def test_execute_with_script_worker_rejects_unpersisted_capture_without_downgrad
     db.query.return_value.filter.return_value.one_or_none.return_value = script
     service = ScriptExecutionService(worker_execution=worker)
 
-    with pytest.raises(ReplayUrlkeyIndexPersistenceError, match="without durable"):
+    with pytest.raises(CapturePersistenceError, match="incomplete capture graph"):
         service.execute_with_script(
             db,
             url="https://example.com",

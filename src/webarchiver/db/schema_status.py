@@ -12,7 +12,7 @@ from webarchiver.db.alembic_version import (
 )
 from webarchiver.db.models import Base
 
-FINAL_SCHEMA_REVISION = "0102_drop_url_content_signature"
+FINAL_SCHEMA_REVISION = "0106_unix_json_times"
 
 
 def build_schema_status(bind: Engine | Connection) -> dict[str, object]:

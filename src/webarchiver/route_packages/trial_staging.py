@@ -35,7 +35,6 @@ CORE_TRIAL_TABLES = (
     "post_urls",
     "get_captures",
     "post_captures",
-    "replay_urlkey_capture_index",
     "site_ai_record_views",
 )
 
@@ -240,6 +239,15 @@ class RoutePackageTrialStaging:
         db.execute(text(f"GRANT USAGE, CREATE ON SCHEMA {schema} TO {role}"))
         db.execute(text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role}"))
         db.execute(text(f"GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA {schema} TO {role}"))
+        # Trial transports share the platform's global limiter even though all
+        # capture persistence remains confined to the cloned trial schema.
+        db.execute(text(f"GRANT USAGE ON SCHEMA public TO {role}"))
+        db.execute(
+            text(
+                "GRANT SELECT, INSERT, UPDATE ON TABLE "
+                f"public.apex_rate_limit_windows TO {role}"
+            )
+        )
         db.execute(
             text(
                 f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} "

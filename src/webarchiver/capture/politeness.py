@@ -1,10 +1,8 @@
-"""Process-local per-apex fixed-window request admission.
+"""Per-apex fixed-window request admission.
 
-The limiter is deliberately small and ephemeral.  One Python process owns one
-bounded LRU keyed only by ``ApexDomain.id``; threads in that process share it,
-while subprocesses, other workers, and restarts begin with empty state.  There
-is no database table, durable lease, same-apex serial slot, or minimum-interval
-clock.
+``ApexThrottle`` is the bounded in-memory implementation retained for tests and
+explicit embedding. Production callers obtain the PostgreSQL-backed global
+implementation from :func:`apex_throttle`.
 
 Each admission policy is an AND of fixed windows expressed as
 ``(duration_seconds, capacity)``.  One operation has a positive integer
@@ -21,11 +19,13 @@ and denial metrics is the only mutation.
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from threading import RLock
+from typing import Protocol
 
 from webarchiver.capture.request_cost import validate_request_cost
 from webarchiver.script_runtime.contracts import RateLimitDecision, RateLimitWindowStatus
@@ -35,7 +35,31 @@ from webarchiver.settings import get_settings
 RateLimitWindow = tuple[float, int]
 RateLimitWindows = tuple[RateLimitWindow, ...]
 
-# Conservative process-local defaults. Fixed windows intentionally allow bursts;
+
+class Throttle(Protocol):
+    def peek(
+        self,
+        apex_id: int | str,
+        windows: Sequence[RateLimitWindow] | None = None,
+        *,
+        cost: int = 1,
+    ) -> RateLimitDecision:
+        ...
+
+    def reserve(
+        self,
+        apex_id: int | str,
+        windows: Sequence[RateLimitWindow] | None = None,
+        *,
+        cost: int = 1,
+    ) -> RateLimitDecision:
+        ...
+
+    def status(self) -> dict[str, object]:
+        ...
+SQLITE_RATE_LIMIT_EVALUATION_ENV = "WEBARCHIVER_SITE_AI_SQLITE_EVALUATION"
+
+# Conservative platform defaults. Fixed windows intentionally allow bursts;
 # operators may replace this tuple through Settings.
 DEFAULT_RATE_LIMIT_WINDOWS: RateLimitWindows = (
     (30.0, 30),
@@ -134,7 +158,7 @@ class ApexThrottle:
         self.max_entries = max_entries
         self._clock = clock
         self._lock = RLock()
-        self._states: OrderedDict[int, _ApexState] = OrderedDict()
+        self._states: OrderedDict[int | str, _ApexState] = OrderedDict()
         self._allowed_count = 0
         self._denied_count = 0
         self._peek_count = 0
@@ -142,19 +166,19 @@ class ApexThrottle:
 
     def peek(
         self,
-        apex_id: int,
+        apex_id: int | str,
         windows: Sequence[RateLimitWindow] | None = None,
         *,
         cost: int = 1,
     ) -> RateLimitDecision:
         """Return eligibility for ``cost`` units without consuming them."""
 
-        key = _validate_apex_id(apex_id)
+        key = _validate_apex_key(apex_id)
         normalized_cost = validate_request_cost(cost)
-        specs = (
-            self.default_windows
-            if windows is None
-            else _normalize_windows(windows, max_windows=self.max_windows_per_policy)
+        specs = _effective_window_specs(
+            self.default_windows,
+            windows,
+            max_windows=self.max_windows_per_policy,
         )
         _validate_cost_fits_policy(normalized_cost, specs)
         with self._lock:
@@ -174,7 +198,7 @@ class ApexThrottle:
 
     def would_admit(
         self,
-        apex_id: int,
+        apex_id: int | str,
         windows: Sequence[RateLimitWindow] | None = None,
         *,
         cost: int = 1,
@@ -185,19 +209,19 @@ class ApexThrottle:
 
     def reserve(
         self,
-        apex_id: int,
+        apex_id: int | str,
         windows: Sequence[RateLimitWindow] | None = None,
         *,
         cost: int = 1,
     ) -> RateLimitDecision:
         """Atomically consume ``cost`` units from every configured window."""
 
-        key = _validate_apex_id(apex_id)
+        key = _validate_apex_key(apex_id)
         normalized_cost = validate_request_cost(cost)
-        specs = (
-            self.default_windows
-            if windows is None
-            else _normalize_windows(windows, max_windows=self.max_windows_per_policy)
+        specs = _effective_window_specs(
+            self.default_windows,
+            windows,
+            max_windows=self.max_windows_per_policy,
         )
         _validate_cost_fits_policy(normalized_cost, specs)
         with self._lock:
@@ -253,7 +277,7 @@ class ApexThrottle:
 
     def _decide(
         self,
-        apex_id: int,
+        apex_id: int | str,
         specs: tuple[_WindowSpec, ...],
         state: _ApexState | None,
         *,
@@ -339,33 +363,56 @@ class ApexThrottle:
             }
 
 
-Throttle = ApexThrottle
-
-_THROTTLE: ApexThrottle | None = None
+_THROTTLE: Throttle | None = None
 _THROTTLE_LOCK = RLock()
 
 
-def apex_throttle() -> ApexThrottle:
-    """Return the current process's shared limiter singleton."""
+def apex_throttle() -> Throttle:
+    """Return the database-coordinated limiter singleton.
+
+    ``configure_apex_throttle`` remains the explicit test/embedding hook for
+    replacing this with the in-memory implementation.
+    """
 
     global _THROTTLE
     with _THROTTLE_LOCK:
         if _THROTTLE is None:
             settings = get_settings()
-            _THROTTLE = ApexThrottle(
-                windows=getattr(
-                    settings,
-                    "crawl_apex_rate_limit_windows",
-                    DEFAULT_RATE_LIMIT_WINDOWS,
-                ),
-                max_entries=int(
-                    getattr(
-                        settings,
-                        "crawl_apex_rate_limit_lru_entries",
-                        DEFAULT_RATE_LIMIT_LRU_ENTRIES,
-                    )
-                ),
+            from webarchiver.capture.global_politeness import PostgresApexThrottle
+            from webarchiver.db.session import engine
+
+            windows = getattr(
+                settings,
+                "crawl_apex_rate_limit_windows",
+                DEFAULT_RATE_LIMIT_WINDOWS,
             )
+            sqlite_evaluation = os.environ.get(
+                SQLITE_RATE_LIMIT_EVALUATION_ENV,
+                "",
+            ).strip().casefold() in {"1", "true", "yes", "on"}
+            if sqlite_evaluation:
+                _THROTTLE = ApexThrottle(
+                    windows=windows,
+                    max_entries=int(
+                        getattr(
+                            settings,
+                            "crawl_apex_rate_limit_lru_entries",
+                            DEFAULT_RATE_LIMIT_LRU_ENTRIES,
+                        )
+                    ),
+                )
+            else:
+                _THROTTLE = PostgresApexThrottle(
+                    engine=engine,
+                    windows=windows,
+                    lock_timeout_seconds=float(
+                        getattr(
+                            settings,
+                            "crawl_apex_rate_limit_lock_timeout_seconds",
+                            5.0,
+                        )
+                    ),
+                )
         return _THROTTLE
 
 
@@ -430,10 +477,46 @@ def _normalize_windows(
     return tuple(normalized)
 
 
-def _validate_apex_id(apex_id: int) -> int:
-    if isinstance(apex_id, bool) or not isinstance(apex_id, int) or apex_id < 1:
-        raise ValueError("apex_id must be an integer >= 1")
-    return apex_id
+def _validate_apex_key(apex_id: int | str) -> int | str:
+    if isinstance(apex_id, bool):
+        raise ValueError("apex identity must be an integer id or canonical hostname")
+    if isinstance(apex_id, int):
+        if apex_id < 1:
+            raise ValueError("apex_id must be an integer >= 1")
+        return apex_id
+    if isinstance(apex_id, str):
+        value = apex_id.strip().lower().rstrip(".")
+        if not value or len(value) > 255:
+            raise ValueError("apex hostname must contain 1 to 255 characters")
+        return value
+    raise TypeError("apex identity must be an integer id or canonical hostname")
+
+
+def _effective_window_specs(
+    defaults: tuple[_WindowSpec, ...],
+    windows: Sequence[RateLimitWindow] | None,
+    *,
+    max_windows: int,
+) -> tuple[_WindowSpec, ...]:
+    """Merge a caller policy into the mandatory platform floor.
+
+    A new duration adds another AND-ed window. For a duration already present
+    in the platform policy, only a lower capacity can take effect.
+    """
+
+    if windows is None:
+        return defaults
+    overrides = _normalize_windows(windows, max_windows=max_windows)
+    merged = {spec.duration_ns: spec for spec in defaults}
+    for spec in overrides:
+        current = merged.get(spec.duration_ns)
+        if current is None or spec.limit < current.limit:
+            merged[spec.duration_ns] = spec
+    if len(merged) > max_windows:
+        raise ValueError(
+            f"effective rate-limit policy may contain at most {max_windows} windows"
+        )
+    return tuple(merged[duration] for duration in sorted(merged))
 
 
 def _validate_cost_fits_policy(
@@ -472,4 +555,5 @@ __all__ = [
     "apex_throttle",
     "configure_apex_throttle",
     "reset_apex_throttle",
+    "SQLITE_RATE_LIMIT_EVALUATION_ENV",
 ]

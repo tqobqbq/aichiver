@@ -5,7 +5,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import pytest
 
@@ -16,6 +16,7 @@ from webarchiver.site_ai.draft_live_gate import (
     DraftLiveCheckResult,
     run_draft_live_gate,
 )
+from webarchiver.time import unix_seconds
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +32,10 @@ def _artifacts() -> FinishArtifacts:
         scripts=["0.py"],
         codecs=["0.codec.html"],
         router="router.py",
+        active_crawl={
+            "worthwhile": False,
+            "reason": "no evidence-backed periodic discovery value",
+        },
         live_checks=[
             {
                 "url": "https://example.com/items/1",
@@ -49,7 +54,21 @@ def _artifacts() -> FinishArtifacts:
                 "crawler": "0.py",
                 "source_capture_ids": [2],
                 "record_types": ["listing"],
-                "required_fields": ["source_url", "title"],
+                "required_fields": [
+                    "source_url",
+                    "title",
+                    "detail_urls",
+                    "is_terminal",
+                ],
+                "discovery_links": [
+                    {
+                        "field": "detail_urls",
+                        "target_crawler": "0.py",
+                        "target_page_type": "article-detail",
+                        "min_urls": 1,
+                    }
+                ],
+                "pagination": {"terminal_field": "is_terminal"},
             },
         ],
         knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
@@ -69,7 +88,14 @@ def _target_live_check(url: str = _TARGET_ENTRY) -> LiveCheck:
             "crawler": "0.py",
             "source_capture_ids": [1],
             "record_types": ["novel"],
-            "required_fields": ["source_url", "title"],
+            "required_fields": [
+                "source_url",
+                "title",
+                "inline_novels",
+                "is_terminal",
+            ],
+            "inline_entity_fields": ["inline_novels"],
+            "pagination": {"terminal_field": "is_terminal"},
         }
     )
 
@@ -136,13 +162,28 @@ def proof_db(tmp_path, monkeypatch):
         get_settings.cache_clear()
 
 
-def _store_platform_capture(db, url: str):
+def _store_platform_capture(db, url: str, *, with_flow_record: bool = False):
     from scripts.system.baseline_script_base import BaselineCrawlerScript
     from webarchiver.capture.base import CaptureResult
     from webarchiver.script_runtime.context import ScriptContext
 
     html = "<html><body><article><h1>Title</h1><p>Body</p></article></body></html>"
-    recorded = BaselineCrawlerScript().store_capture(
+    class RecordCrawler(BaselineCrawlerScript):
+        codec_records = True
+
+        def site_ai_record_view(self, **_kwargs):
+            return {
+                "record_type": "article",
+                "source_url": url,
+                "title": "Title",
+                "body": "Body",
+                "detail_urls": ["https://example.com/items/2"],
+                "inline_novels": [{"id": "novel-1", "title": "Novel"}],
+                "is_terminal": True,
+            }
+
+    crawler = RecordCrawler() if with_flow_record else BaselineCrawlerScript()
+    recorded = crawler.store_capture(
         ScriptContext(db=db, script_id=0),
         url,
         CaptureResult(
@@ -154,12 +195,13 @@ def _store_platform_capture(db, url: str):
             raw_bytes=html.encode("utf-8"),
         ),
     )
-    recorded.result["record_view"] = {
-        "record_type": "article",
-        "source_url": url,
-        "title": "Title",
-        "body": "Body",
-    }
+    if not with_flow_record:
+        recorded.result["record_view"] = {
+            "record_type": "article",
+            "source_url": url,
+            "title": "Title",
+            "body": "Body",
+        }
     return recorded
 
 
@@ -281,6 +323,7 @@ def test_draft_live_gate_accepts_code_owned_subject_as_structural_segment(
         capture_url=lambda **kwargs: _store_platform_capture(
             proof_db,
             str(kwargs["url"]),
+            with_flow_record=True,
         ),
     )
 
@@ -363,6 +406,89 @@ def test_draft_live_gate_rejects_target_specific_routing_without_echoing_target(
         assert secret not in serialized
 
 
+def test_code_owned_route_rejects_query_detail_path_only_router_without_echo() -> None:
+    identity_url = (
+        "https://example.com/show.php?private_identity_key=987654"
+        "&utm_source=private-marker"
+    )
+    check = _artifacts().live_checks[0].model_copy(update={"url": identity_url})
+    result = DraftLiveCheckResult(url=check.url, crawler=check.crawler)
+
+    accepted = draft_live_gate._audit_code_owned_route(
+        None,
+        check=check,
+        apex_hostname="example.com",
+        result=result,
+        resolver=SimpleNamespace(
+            authored_route_url=lambda url: (
+                "0.py" if urlsplit(url).path == "/show.php" else ""
+            )
+        ),
+    )
+
+    assert accepted is False
+    assert result.url == "[target-redacted]"
+    assert result.issues == [
+        "target routing contract failed: required_query_key_not_enforced (1)"
+    ]
+    encoded = repr(result)
+    for secret in (
+        "example.com",
+        "private_identity_key",
+        "987654",
+        "utm_source",
+        "private-marker",
+    ):
+        assert secret not in encoded
+
+
+def test_code_owned_route_accepts_generalized_query_detail_identity_key() -> None:
+    identity_url = "https://example.com/show.php?id=123&utm_source=tracking"
+    check = _artifacts().live_checks[0].model_copy(update={"url": identity_url})
+    result = DraftLiveCheckResult(url=check.url, crawler=check.crawler)
+
+    def keyed_router(url: str) -> str:
+        parsed = urlsplit(url)
+        query = parse_qs(parsed.query)
+        return (
+            "0.py"
+            if parsed.path == "/show.php" and query.get("id")
+            else ""
+        )
+
+    accepted = draft_live_gate._audit_code_owned_route(
+        None,
+        check=check,
+        apex_hostname="example.com",
+        result=result,
+        resolver=SimpleNamespace(authored_route_url=keyed_router),
+    )
+
+    assert accepted is True
+    assert result.issues == []
+
+
+def test_code_owned_route_does_not_treat_listing_query_as_identity() -> None:
+    listing_url = "https://example.com/items?page=2"
+    check = _target_live_check(listing_url)
+    result = DraftLiveCheckResult(url=check.url, crawler=check.crawler)
+
+    accepted = draft_live_gate._audit_code_owned_route(
+        None,
+        check=check,
+        apex_hostname="example.com",
+        result=result,
+        resolver=SimpleNamespace(
+            authored_route_url=lambda url: (
+                "0.py" if urlsplit(url).path == "/items" else ""
+            )
+        ),
+    )
+
+    assert accepted is True
+    assert result.issues == []
+
+
 def test_run_draft_live_gate_aggregates_executor_issues(tmp_path) -> None:
     def executor(db, *, draft_root, check, apex_hostname, result) -> None:
         if check.page_role == "detail":
@@ -392,7 +518,7 @@ def test_run_draft_live_gate_passes_when_every_check_passes(tmp_path) -> None:
     def executor(db, *, draft_root, check, apex_hostname, result) -> None:
         result.record_count = 2
         result.capture_id = 11
-        result.capture_finished_at = datetime.now(UTC).isoformat()
+        result.capture_finished_at = unix_seconds(datetime.now(UTC))
 
     report = run_draft_live_gate(
         None,
@@ -427,6 +553,151 @@ def test_run_draft_live_gate_executor_exception_is_a_structured_issue(
     )
     assert "secret" not in repr(report)
     assert "10808" not in repr(report)
+
+
+def test_run_draft_live_gate_pydantic_error_exposes_location_not_input(
+    tmp_path,
+) -> None:
+    from pydantic import BaseModel, ValidationError
+
+    class Payload(BaseModel):
+        semantic_policy: str
+
+    def executor(db, **_kwargs) -> None:
+        try:
+            Payload.model_validate({"private": "http://user:secret@127.0.0.1:10808"})
+        except ValidationError as exc:
+            raise exc
+
+    report = run_draft_live_gate(
+        None,
+        draft_root=tmp_path,
+        artifacts=_artifacts(),
+        apex_hostname="example.com",
+        execute_check=executor,
+    )
+
+    encoded = repr(report)
+    assert "ValidationError: semantic_policy: Field required" in encoded
+    assert "private" not in encoded
+    assert "secret" not in encoded
+    assert "10808" not in encoded
+
+
+def test_run_draft_live_gate_assertion_error_exposes_repair_safe_structure(
+    tmp_path,
+) -> None:
+    from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
+
+    def executor(db, **_kwargs) -> None:
+        raise SiteAiAssertionError(
+            "private response value must not be returned",
+            failure_kind="record_assert_fail",
+            evidence={
+                "status": "extract_incomplete",
+                "record_type": "listing_record",
+                "missing_fields": ["detail_urls", "total_count"],
+                "actual_chars": 0,
+                "min_chars": 12,
+                "drift_total": 1,
+                "drift": [
+                    {
+                        "field": "items.title",
+                        "kind": "json",
+                        "reason": "json_path_changed",
+                        "observed": "private response value",
+                        "expected": "another private value",
+                    }
+                ],
+            },
+        )
+
+    report = run_draft_live_gate(
+        None,
+        draft_root=tmp_path,
+        artifacts=_artifacts(),
+        apex_hostname="example.com",
+        execute_check=executor,
+    )
+
+    encoded = repr(report)
+    assert "failure_kind=record_assert_fail" in encoded
+    assert "status=extract_incomplete" in encoded
+    assert "record_type=listing_record" in encoded
+    assert "missing_fields=detail_urls,total_count" in encoded
+    assert "actual_chars=0" in encoded
+    assert "min_chars=12" in encoded
+    assert "drift_total=1" in encoded
+    assert "drift[0]=json/json_path_changed:items.title" in encoded
+    assert "private response value" not in encoded
+    assert "another private value" not in encoded
+
+
+def test_run_draft_live_gate_assertion_error_redacts_malicious_evidence(
+    tmp_path,
+) -> None:
+    from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
+
+    def executor(db, **_kwargs) -> None:
+        raise SiteAiAssertionError(
+            "token=message-secret",
+            failure_kind="https://evil.invalid/failure?token=failure-secret",
+            evidence={
+                "url": "https://evil.invalid/private?token=url-secret",
+                "storage_path": "/root/private/path-secret",
+                "endpoint": "http://127.0.0.1:10808/private",
+                "artifact_id": 987654321,
+                "status": "token=status-secret",
+                "record_type": "/root/type-secret",
+                "missing_fields": [
+                    "safe_field",
+                    "https://evil.invalid/field-secret",
+                    "/root/field-path-secret",
+                ],
+                "drift": [
+                    {
+                        "field": "safe.path",
+                        "kind": "json",
+                        "reason": "json_path_changed",
+                        "observed": "token=observed-secret",
+                        "expected": "https://evil.invalid/expected-secret",
+                    },
+                    {
+                        "field": "https://evil.invalid/drift-secret",
+                        "kind": "json",
+                        "reason": "json_path_changed",
+                    },
+                ],
+            },
+        )
+
+    report = run_draft_live_gate(
+        None,
+        draft_root=tmp_path,
+        artifacts=_artifacts(),
+        apex_hostname="example.com",
+        execute_check=executor,
+    )
+
+    encoded = repr(report)
+    assert "live gate execution error: SiteAiAssertionError" in encoded
+    assert "missing_fields=safe_field" in encoded
+    assert "drift[0]=json/json_path_changed:safe.path" in encoded
+    for secret in (
+        "message-secret",
+        "failure-secret",
+        "url-secret",
+        "path-secret",
+        "10808",
+        "987654321",
+        "status-secret",
+        "type-secret",
+        "field-secret",
+        "observed-secret",
+        "expected-secret",
+        "drift-secret",
+    ):
+        assert secret not in encoded
 
 
 def test_run_draft_live_gate_retries_rate_limit_deferred(tmp_path, monkeypatch) -> None:
@@ -753,11 +1024,9 @@ def test_execute_draft_check_rejects_authored_dict_for_fresh_stored_capture(
     url = "https://example.com/items/1"
     stored = _store_platform_capture(proof_db, url)
     proof_db.commit()
-    from webarchiver.replay.urlkey_index import (
-        replay_urlkey_capture_index_is_persisted,
-    )
+    from webarchiver.capture.persistence import capture_is_persisted
 
-    assert replay_urlkey_capture_index_is_persisted(
+    assert capture_is_persisted(
         proof_db,
         capture_kind=stored.kind,
         capture_id=stored.id,
@@ -777,6 +1046,61 @@ def test_execute_draft_check_rejects_authored_dict_for_fresh_stored_capture(
 
     assert any("no runtime-recorded capture" in issue for issue in result.issues)
     audit.assert_not_called()
+
+
+def test_execute_draft_check_collects_private_record_for_audit_only(
+    proof_db,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.capture.base import CaptureResult
+    from webarchiver.script_runtime.context import ScriptContext
+
+    url = "https://example.com/items/1"
+    expected_record = {
+        "record_type": "article",
+        "source_url": url,
+        "title": "Title",
+        "body": "Body",
+    }
+    recorded_results = []
+
+    class RecordCrawler(BaselineCrawlerScript):
+        codec_records = True
+
+        def site_ai_record_view(self, **_kwargs):
+            return dict(expected_record)
+
+    def capture_url(**_kwargs):
+        html = "<html><body><h1>Title</h1><p>Body</p></body></html>"
+        recorded = RecordCrawler().store_capture(
+            ScriptContext(db=proof_db, script_id=0),
+            url,
+            CaptureResult(
+                request_url=url,
+                final_url=url,
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                html=html,
+                raw_bytes=html.encode("utf-8"),
+            ),
+        )
+        recorded_results.append(recorded)
+        return recorded.result
+
+    result, audit = _execute_test_draft_module(
+        proof_db,
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        capture_url=capture_url,
+    )
+
+    assert result.issues == []
+    audit.assert_called_once()
+    assert audit.call_args.kwargs["records"] == [expected_record]
+    assert "record_view" not in recorded_results[0].result
+    assert "saved_records" not in recorded_results[0].result
 
 
 def test_runtime_capture_rejects_forged_receipt_without_uow_ledger(
@@ -877,7 +1201,7 @@ class _Record(dict):
     pass
 
 
-def test_audit_media_bytes_rejects_url_only_records() -> None:
+def test_audit_media_integrity_rejects_url_only_records() -> None:
     check = LiveCheck.model_validate(
         {
             "url": "https://example.com/items/1",
@@ -892,13 +1216,22 @@ def test_audit_media_bytes_rejects_url_only_records() -> None:
             "media_fields": ["image_url"],
         }
     )
-    media = draft_live_gate._audit_media_bytes(
+    media = draft_live_gate._audit_media_integrity(
         None,
-        records=[{"source_url": "https://example.com/items/1", "image_url": "https://cdn.example.com/a.jpg"}],
+        records=[
+            {
+                "source_url": "https://example.com/items/1",
+                "image_url": "https://cdn.example.com/a.jpg",
+            }
+        ],
         check=check,
         stored_artifact_ids=(),
     )
-    assert any("media URLs alone" in str(item) for item in media["issues"])
+    assert media["passed"] is False
+    assert any(
+        item["code"] == "media_artifact_ref_missing_or_ambiguous"
+        for item in media["issues"]
+    )
 
 
 def test_audit_capture_overwrites_authored_provenance_before_validation(
@@ -963,7 +1296,7 @@ def test_audit_capture_overwrites_authored_provenance_before_validation(
     )
 
     assert result.issues == []
-    assert result.capture_finished_at == "2026-07-25T04:05:06.789000+00:00"
+    assert result.capture_finished_at == unix_seconds(finished_at)
     assert projected_records == [
         {
             "source_url": capture.final_url,
@@ -974,10 +1307,10 @@ def test_audit_capture_overwrites_authored_provenance_before_validation(
     ]
 
 
-def test_audit_media_bytes_rejects_old_reference_not_stored_this_check() -> None:
+def test_audit_media_integrity_rejects_old_reference_not_stored_this_check() -> None:
     check = SimpleNamespace(media_fields=("image",))
 
-    media = draft_live_gate._audit_media_bytes(
+    media = draft_live_gate._audit_media_integrity(
         None,
         records=[
             {
@@ -989,12 +1322,14 @@ def test_audit_media_bytes_rejects_old_reference_not_stored_this_check() -> None
         stored_artifact_ids=(),
     )
 
-    assert media["probed"] == []
-    assert media["unproven_artifact_ref_count"] == 1
-    assert any("not returned by store_artifact" in item for item in media["issues"])
+    assert media["passed"] is False
+    assert any(
+        item["code"] == "media_artifact_not_from_current_run"
+        for item in media["issues"]
+    )
 
 
-def test_audit_media_bytes_accepts_existing_id_returned_this_check(
+def test_audit_media_integrity_accepts_existing_id_returned_this_check(
     monkeypatch,
 ) -> None:
     artifact = SimpleNamespace(
@@ -1004,26 +1339,724 @@ def test_audit_media_bytes_accepts_existing_id_returned_this_check(
         size_bytes=8,
     )
     db = MagicMock()
+    db.get.return_value = artifact
     db.query.return_value.filter.return_value.one_or_none.return_value = artifact
-    storage = SimpleNamespace(get_bytes=lambda _path: b"\x89PNG\r\n\x1a\n")
+    storage = SimpleNamespace(
+        get_bytes_prefix=lambda _path, _max_bytes: b"\x89PNG\r\n\x1a\n"
+    )
     monkeypatch.setattr(
         "webarchiver.storage.factory.build_artifact_storage",
         lambda: storage,
     )
     check = SimpleNamespace(media_fields=("image",))
 
-    media = draft_live_gate._audit_media_bytes(
+    media = draft_live_gate._audit_media_integrity(
         db,
         records=[{"image": {"artifact_id": 9}}],
         check=check,
         stored_artifact_ids=(9,),
     )
 
+    assert media["passed"] is True
     assert media["issues"] == []
-    assert media["current_store_ref_count"] == 1
-    assert media["probed"] == [
-        {"artifact_id": 9, "bytes": 8, "looks_html": False}
+    assert media["counts"]["checked_items"] == 1
+    assert "records" not in media
+
+
+def test_draft_route_resolver_rejects_undeclared_numbered_crawler(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    (tmp_path / "router.py").write_text(
+        "def route_url(url):\n    return '1.py'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "0.py").write_text("# declared\n", encoding="utf-8")
+    (tmp_path / "1.py").write_text("# undeclared\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "webarchiver.site_ai.agent_draft_validation.validate_generated_code_capabilities",
+        lambda _path: [],
+    )
+    resolver = draft_live_gate._DraftRouteResolver(
+        tmp_path,
+        crawlers=("0.py", "not-numbered.py"),
+    )
+
+    with pytest.raises(RuntimeError, match="undeclared crawler"):
+        resolver.resolve(None, "https://example.com/items/1")
+
+
+def test_submission_trace_restores_with_url_pool_savepoint() -> None:
+    pool = draft_live_gate._TracingUrlOperationPool()
+    first = "https://example.com/items/1"
+    second = "https://example.com/items/2"
+    pool.stage(first)
+    checkpoint = pool.checkpoint()
+    pool.stage(second)
+
+    pool.restore(checkpoint)
+
+    assert pool.accepted_canonical_urls == [first]
+
+
+def test_submission_trace_contains_only_gateway_accepted_canonical_urls(
+    proof_db,
+    tmp_path,
+) -> None:
+    from webarchiver.script_runtime.binding import ScriptRuntime
+    from webarchiver.script_runtime.contracts import UrlDecision
+    from webarchiver.script_runtime.gateway import RoutedUrlGateway
+    from webarchiver.script_runtime.routing import RoutedScript
+
+    alias = "https://example.com/items/alias"
+    canonical = "https://example.com/items/canonical"
+    rejected = "https://example.com/items/rejected"
+
+    def receive(url: str, **_kwargs):
+        if url == rejected:
+            return UrlDecision.reject(url, reason="not_selected")
+        return UrlDecision.accept(canonical)
+
+    module = SimpleNamespace(receive_url=receive)
+    resolver = SimpleNamespace(
+        resolve=lambda _db, _url: RoutedScript(
+            route_script_id=0,
+            script_id=0,
+            script_path=tmp_path / "0.py",
+            module=module,
+        )
+    )
+    pool = draft_live_gate._TracingUrlOperationPool()
+    runtime = ScriptRuntime(
+        db=proof_db,
+        script_id=0,
+        script_path=str(tmp_path / "0.py"),
+        scripts_root=tmp_path,
+        route_resolver=resolver,
+        url_pool=pool,
+        discovery_enabled=False,
+        defer_commit=True,
+    )
+    gateway = RoutedUrlGateway(runtime)
+
+    accepted_result = gateway.submit(alias)
+    rejected_result = gateway.submit(rejected)
+
+    assert accepted_result.accepted is True
+    assert rejected_result.accepted is False
+    assert pool.accepted_canonical_urls == [canonical]
+    assert alias not in pool.accepted_canonical_urls
+    assert rejected not in pool.accepted_canonical_urls
+
+
+def _flow_context(tmp_path, checks, resolver):
+    return draft_live_gate._DraftBatchContext(
+        root=tmp_path,
+        checks=tuple(checks),
+        resolver=resolver,
+        apex_hostname="example.com",
+    )
+
+
+def _successful_follow(
+    crawler: str = "0.py",
+    *,
+    records=(),
+    accepted_canonical_urls=(),
+):
+    result = DraftLiveCheckResult(url="[follow]", crawler=crawler)
+    return draft_live_gate._PrivateCaptureEvidence(
+        [dict(record) for record in records],
+        tuple(accepted_canonical_urls),
+        result,
+    )
+
+
+def _failed_follow(*issues: str, crawler: str = "0.py"):
+    result = DraftLiveCheckResult(url="[follow]", crawler=crawler)
+    result.issues.extend(issues)
+    return draft_live_gate._PrivateCaptureEvidence([], (), result)
+
+
+def test_listing_discovery_requires_accepted_route_and_follows_detail_once(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    detail, listing = _artifacts().live_checks
+    discovered = "https://example.com/items/77"
+    resolver = SimpleNamespace(
+        resolve=lambda _db, _url: SimpleNamespace(script_path=tmp_path / "0.py")
+    )
+    follows: list[str] = []
+
+    def follow(_db, *, url, **_kwargs):
+        follows.append(url)
+        return _successful_follow()
+
+    monkeypatch.setattr(draft_live_gate, "_follow_capture", follow)
+    result = DraftLiveCheckResult(url=listing.url, crawler=listing.crawler)
+    evidence = draft_live_gate._PrivateCaptureEvidence(
+        records=[
+            {
+                "source_url": listing.url,
+                "title": "Listing",
+                "detail_urls": [discovered],
+                "is_terminal": True,
+            }
+        ],
+        accepted_canonical_urls=(discovered,),
+        result=result,
+    )
+
+    draft_live_gate._audit_listing_flow(
+        None,
+        check=listing,
+        evidence=evidence,
+        context=_flow_context(tmp_path, (detail, listing), resolver),
+        result=result,
+    )
+
+    assert result.issues == []
+    assert result.flow == {
+        "discovery_url_count": 1,
+        "inline_entity_count": 0,
+        "detail_follow_count": 1,
+        "next_follow_count": 0,
+    }
+    assert follows == [discovered]
+    assert discovered not in repr(result.flow)
+
+
+def test_listing_detail_follow_failure_reports_safe_repair_context(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    detail, listing = _artifacts().live_checks
+    discovered = "https://example.com/items/private-detail"
+    resolver = SimpleNamespace(
+        resolve=lambda _db, _url: SimpleNamespace(script_path=tmp_path / "0.py")
+    )
+    secret_issue = (
+        "record_view validation error: RuntimeError: "
+        "http://user:secret@127.0.0.1:10808/private capture_id=991337 "
+        "artifact_id=881337 /root/private/crawler.py"
+    )
+    monkeypatch.setattr(
+        draft_live_gate,
+        "_follow_capture",
+        lambda *_args, **_kwargs: _failed_follow(
+            "required field missing on a record: body",
+            "media_artifact_missing field=image_url",
+            secret_issue,
+        ),
+    )
+    result = DraftLiveCheckResult(url=listing.url, crawler=listing.crawler)
+
+    draft_live_gate._audit_listing_flow(
+        None,
+        check=listing,
+        evidence=draft_live_gate._PrivateCaptureEvidence(
+            records=[{"detail_urls": [discovered], "is_terminal": True}],
+            accepted_canonical_urls=(discovered,),
+            result=result,
+        ),
+        context=_flow_context(tmp_path, (detail, listing), resolver),
+        result=result,
+    )
+
+    assert result.issues == ["flow_detail_follow_failed field=detail_urls"]
+    assert result.flow["detail_follow_count"] == 0
+    assert result.flow["next_follow_count"] == 0
+    assert result.flow["follow_failures"] == [
+        {
+            "kind": "detail",
+            "target_crawler": "0.py",
+            "target_page_type": "article-detail",
+            "issues": [
+                {"code": "required_field_missing", "field": "body"},
+                {"code": "media_artifact_missing", "field": "image_url"},
+                {"code": "record_view_validation_failed"},
+            ],
+        }
     ]
+    encoded = repr(result.flow)
+    for private_value in (
+        discovered,
+        "secret",
+        "10808",
+        "991337",
+        "881337",
+        "/root/private",
+    ):
+        assert private_value not in encoded
+
+
+def test_listing_discovery_rejects_unsubmitted_url_without_following(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    detail, listing = _artifacts().live_checks
+    discovered = "https://example.com/items/private-path"
+    resolver = SimpleNamespace(
+        resolve=lambda _db, _url: SimpleNamespace(script_path=tmp_path / "0.py")
+    )
+    monkeypatch.setattr(
+        draft_live_gate,
+        "_follow_capture",
+        lambda *_args, **_kwargs: pytest.fail("unsubmitted URL was followed"),
+    )
+    result = DraftLiveCheckResult(url=listing.url, crawler=listing.crawler)
+    evidence = draft_live_gate._PrivateCaptureEvidence(
+        records=[
+            {
+                "detail_urls": [discovered],
+                "is_terminal": True,
+            }
+        ],
+        accepted_canonical_urls=(),
+        result=result,
+    )
+
+    draft_live_gate._audit_listing_flow(
+        None,
+        check=listing,
+        evidence=evidence,
+        context=_flow_context(tmp_path, (detail, listing), resolver),
+        result=result,
+    )
+
+    assert result.issues == ["flow_discovery_url_not_submitted field=detail_urls"]
+    assert discovered not in repr(result.issues)
+
+
+def test_listing_inline_complete_count_uses_structured_unique_entities(
+    tmp_path,
+) -> None:
+    check = LiveCheck.model_validate(
+        {
+            "url": "https://example.com/list",
+            "page_type": "listing",
+            "page_role": "listing",
+            "crawler": "0.py",
+            "source_capture_ids": [1],
+            "record_types": ["listing"],
+            "required_fields": [
+                "source_url",
+                "entities",
+                "collected_count",
+                "total_count",
+            ],
+            "inline_entity_fields": ["entities"],
+            "pagination": {
+                "collected_count_field": "collected_count",
+                "total_count_field": "total_count",
+            },
+        }
+    )
+    result = DraftLiveCheckResult(url=check.url, crawler=check.crawler)
+    evidence = draft_live_gate._PrivateCaptureEvidence(
+        records=[
+            {
+                "entities": [{"id": "a"}, {"id": "b"}, {"id": "a"}],
+                "collected_count": 2,
+                "total_count": 2,
+            }
+        ],
+        accepted_canonical_urls=(),
+        result=result,
+    )
+
+    draft_live_gate._audit_listing_flow(
+        None,
+        check=check,
+        evidence=evidence,
+        context=_flow_context(tmp_path, (check,), SimpleNamespace()),
+        result=result,
+    )
+
+    assert result.issues == []
+    assert result.flow["inline_entity_count"] == 2
+
+
+def test_listing_complete_count_rejects_bool_and_terminal_requires_true(
+    tmp_path,
+) -> None:
+    complete = LiveCheck.model_validate(
+        {
+            "url": "https://example.com/list",
+            "page_type": "listing",
+            "page_role": "listing",
+            "crawler": "0.py",
+            "source_capture_ids": [1],
+            "record_types": ["listing"],
+            "required_fields": ["source_url", "entities", "collected", "total"],
+            "inline_entity_fields": ["entities"],
+            "pagination": {
+                "collected_count_field": "collected",
+                "total_count_field": "total",
+            },
+        }
+    )
+    terminal = _target_live_check()
+    for check, record, expected in (
+        (
+            complete,
+            {"entities": [{"id": "a"}], "collected": True, "total": True},
+            "flow_count_not_integer field=collected",
+        ),
+        (
+            terminal,
+            {"inline_novels": [{"id": "a"}], "is_terminal": 1},
+            "flow_terminal_not_true field=is_terminal",
+        ),
+    ):
+        result = DraftLiveCheckResult(url=check.url, crawler=check.crawler)
+        draft_live_gate._audit_listing_flow(
+            None,
+            check=check,
+            evidence=draft_live_gate._PrivateCaptureEvidence(
+                records=[record],
+                accepted_canonical_urls=(),
+                result=result,
+            ),
+            context=_flow_context(tmp_path, (check,), SimpleNamespace()),
+            result=result,
+        )
+        assert expected in result.issues
+
+
+def test_next_url_must_be_submitted_routed_and_is_followed_once(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    next_url = "https://example.com/list?view=compact&cursor=second"
+    following_url = "https://example.com/list?cursor=third&view=compact"
+    check = LiveCheck.model_validate(
+        {
+            "url": "https://example.com/list?cursor=first&view=compact",
+            "page_type": "listing",
+            "page_role": "listing",
+            "crawler": "0.py",
+            "source_capture_ids": [1],
+            "record_types": ["listing"],
+            "required_fields": ["source_url", "entities", "next_url"],
+            "inline_entity_fields": ["entities"],
+            "pagination": {"next_url_field": "next_url", "target_crawler": "0.py"},
+        }
+    )
+    resolver = SimpleNamespace(
+        resolve=lambda _db, _url: SimpleNamespace(script_path=tmp_path / "0.py")
+    )
+    follows: list[str] = []
+
+    def follow(_db, *, url, **_kwargs):
+        follows.append(url)
+        return _successful_follow(
+            records=[{"entities": [{"id": "b"}], "next_url": following_url}],
+            accepted_canonical_urls=(following_url,),
+        )
+
+    monkeypatch.setattr(draft_live_gate, "_follow_capture", follow)
+    result = DraftLiveCheckResult(url=check.url, crawler=check.crawler)
+    draft_live_gate._audit_listing_flow(
+        None,
+        check=check,
+        evidence=draft_live_gate._PrivateCaptureEvidence(
+            records=[{"entities": [{"id": "a"}], "next_url": next_url}],
+            accepted_canonical_urls=(next_url,),
+            result=result,
+        ),
+        context=_flow_context(tmp_path, (check,), resolver),
+        result=result,
+    )
+
+    assert result.issues == []
+    assert result.flow["next_follow_count"] == 1
+    assert follows == [next_url]
+
+
+@pytest.mark.parametrize(
+    ("next_url", "expected_issue"),
+    [
+        (
+            "https://EXAMPLE.com:443/list?view=compact&cursor=first#ignored",
+            "flow_next_url_not_advanced field=next_url",
+        ),
+        (
+            "https://example.com/list?cursor=first&cursor=second&view=compact",
+            "flow_next_query_value_appended field=next_url",
+        ),
+    ],
+)
+def test_next_url_rejects_normalized_stasis_and_appended_query_values(
+    tmp_path,
+    monkeypatch,
+    next_url,
+    expected_issue,
+) -> None:
+    check = LiveCheck.model_validate(
+        {
+            "url": "https://example.com/list?cursor=first&view=compact",
+            "page_type": "listing",
+            "page_role": "listing",
+            "crawler": "0.py",
+            "source_capture_ids": [1],
+            "record_types": ["listing"],
+            "required_fields": ["source_url", "entities", "next_url"],
+            "inline_entity_fields": ["entities"],
+            "pagination": {"next_url_field": "next_url", "target_crawler": "0.py"},
+        }
+    )
+    resolver = SimpleNamespace(
+        resolve=lambda _db, _url: SimpleNamespace(script_path=tmp_path / "0.py")
+    )
+    monkeypatch.setattr(
+        draft_live_gate,
+        "_follow_capture",
+        lambda *_args, **_kwargs: pytest.fail("non-advancing URL was followed"),
+    )
+    result = DraftLiveCheckResult(url=check.url, crawler=check.crawler)
+
+    draft_live_gate._audit_listing_flow(
+        None,
+        check=check,
+        evidence=draft_live_gate._PrivateCaptureEvidence(
+            records=[{"entities": [{"id": "a"}], "next_url": next_url}],
+            accepted_canonical_urls=(next_url,),
+            result=result,
+        ),
+        context=_flow_context(tmp_path, (check,), resolver),
+        result=result,
+    )
+
+    assert result.issues == [expected_issue]
+    assert result.flow["next_follow_count"] == 0
+
+
+def test_followed_listing_rejects_appending_the_current_query_value(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    next_url = "https://example.com/list?mode=full&offset=20"
+    following_url = "https://example.com/list?offset=20&offset=40&mode=full"
+    check = LiveCheck.model_validate(
+        {
+            "url": "https://example.com/list?offset=0&mode=full",
+            "page_type": "listing",
+            "page_role": "listing",
+            "crawler": "0.py",
+            "source_capture_ids": [1],
+            "record_types": ["listing"],
+            "required_fields": ["source_url", "entities", "next_url"],
+            "inline_entity_fields": ["entities"],
+            "pagination": {"next_url_field": "next_url", "target_crawler": "0.py"},
+        }
+    )
+    resolver = SimpleNamespace(
+        resolve=lambda _db, _url: SimpleNamespace(script_path=tmp_path / "0.py")
+    )
+    monkeypatch.setattr(
+        draft_live_gate,
+        "_follow_capture",
+        lambda *_args, **_kwargs: _successful_follow(
+            records=[{"entities": [{"id": "b"}], "next_url": following_url}],
+            accepted_canonical_urls=(following_url,),
+        ),
+    )
+    result = DraftLiveCheckResult(url=check.url, crawler=check.crawler)
+
+    draft_live_gate._audit_listing_flow(
+        None,
+        check=check,
+        evidence=draft_live_gate._PrivateCaptureEvidence(
+            records=[{"entities": [{"id": "a"}], "next_url": next_url}],
+            accepted_canonical_urls=(next_url,),
+            result=result,
+        ),
+        context=_flow_context(tmp_path, (check,), resolver),
+        result=result,
+    )
+
+    assert result.issues == ["flow_next_query_value_appended field=next_url"]
+    assert result.flow["next_follow_count"] == 1
+
+
+def test_next_follow_failure_reports_safe_repair_context(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    next_url = "https://example.com/list?page=private"
+    check = LiveCheck.model_validate(
+        {
+            "url": "https://example.com/list?page=1",
+            "page_type": "listing",
+            "page_role": "listing",
+            "crawler": "0.py",
+            "source_capture_ids": [1],
+            "record_types": ["listing"],
+            "required_fields": ["source_url", "entities", "next_url"],
+            "inline_entity_fields": ["entities"],
+            "pagination": {"next_url_field": "next_url", "target_crawler": "0.py"},
+        }
+    )
+    resolver = SimpleNamespace(
+        resolve=lambda _db, _url: SimpleNamespace(script_path=tmp_path / "0.py")
+    )
+    monkeypatch.setattr(
+        draft_live_gate,
+        "_follow_capture",
+        lambda *_args, **_kwargs: _failed_follow(
+            "capture http_status is not 2xx: 503",
+            "codec contract failed to load: http://127.0.0.1:10808/private",
+        ),
+    )
+    result = DraftLiveCheckResult(url=check.url, crawler=check.crawler)
+
+    draft_live_gate._audit_listing_flow(
+        None,
+        check=check,
+        evidence=draft_live_gate._PrivateCaptureEvidence(
+            records=[{"entities": [{"id": "a"}], "next_url": next_url}],
+            accepted_canonical_urls=(next_url,),
+            result=result,
+        ),
+        context=_flow_context(tmp_path, (check,), resolver),
+        result=result,
+    )
+
+    assert result.issues == ["flow_next_follow_failed field=next_url"]
+    assert result.flow["detail_follow_count"] == 0
+    assert result.flow["next_follow_count"] == 0
+    assert result.flow["follow_failures"] == [
+        {
+            "kind": "next",
+            "target_crawler": "0.py",
+            "target_page_type": "listing",
+            "issues": [
+                {"code": "capture_http_status_not_2xx"},
+                {"code": "codec_contract_load_failed"},
+            ],
+        }
+    ]
+    assert next_url not in repr(result.flow)
+    assert "10808" not in repr(result.flow)
+
+
+def test_follow_failure_feedback_is_bounded_and_redacts_unsafe_labels() -> None:
+    failures: list[dict[str, object]] = []
+    private_page_type = "http://127.0.0.1:10808/root/private"
+    private_crawler = "/root/private/991337.py"
+    for _index in range(draft_live_gate.MAX_FOLLOW_FAILURES + 3):
+        draft_live_gate._append_follow_failure(
+            failures,
+            kind="detail",
+            target_crawler=private_crawler,
+            target_page_type=private_page_type,
+            issues=[
+                "unknown failure http://secret.example/private capture_id=991337",
+                "required field missing on a record: /root/private/artifact_id=881337",
+            ],
+        )
+
+    assert len(failures) == draft_live_gate.MAX_FOLLOW_FAILURES
+    assert all(row["target_crawler"] == "[redacted]" for row in failures)
+    assert all(row["target_page_type"] == "[redacted]" for row in failures)
+    assert all(
+        row["issues"]
+        == [
+            {"code": "follow_validation_failed"},
+            {"code": "required_field_missing"},
+        ]
+        for row in failures
+    )
+    encoded = repr(failures)
+    for private_value in ("127.0.0.1", "10808", "/root/private", "991337", "881337"):
+        assert private_value not in encoded
+
+
+def test_follow_capture_cache_avoids_duplicate_fetch(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    detail = _artifacts().live_checks[0]
+    url = "https://example.com/items/88"
+    context = _flow_context(tmp_path, (detail,), SimpleNamespace())
+    calls: list[str] = []
+
+    def execute(_db, *, check, result, **_kwargs):
+        calls.append(check.url)
+        result.record_count = 1
+        return draft_live_gate._PrivateCaptureEvidence(
+            records=[{"source_url": check.url, "body": "Body"}],
+            accepted_canonical_urls=(),
+            result=result,
+        )
+
+    monkeypatch.setattr(draft_live_gate, "_execute_draft_capture", execute)
+
+    first = draft_live_gate._follow_capture(
+        None,
+        context=context,
+        template=detail,
+        url=url,
+    )
+    second = draft_live_gate._follow_capture(
+        None,
+        context=context,
+        template=detail,
+        url=url,
+    )
+
+    assert first is second
+    assert calls == [url]
+
+
+def test_media_integrity_report_does_not_expose_private_identity_or_url(
+    monkeypatch,
+) -> None:
+    secret_url = "https://cdn.example.com/private/object.png"
+    monkeypatch.setattr(
+        "webarchiver.site_ai.media_integrity.validate_record_media_integrity",
+        lambda *_args, **_kwargs: {
+            "profile": "webarchiver-record-media-integrity-v1",
+            "passed": False,
+            "records": [{"record_identity": secret_url}],
+            "issues": [
+                {
+                    "code": "media_artifact_missing",
+                    "field": "image_url",
+                    "artifact_id": 99,
+                    "url_fingerprint": "private-fingerprint",
+                }
+            ],
+            "issue_count": 1,
+            "counts": {"checked_items": 1},
+            "bounds": {"prefix_bytes": 4096},
+        },
+    )
+    monkeypatch.setattr(
+        "webarchiver.storage.factory.build_artifact_storage",
+        lambda: object(),
+    )
+
+    report = draft_live_gate._audit_media_integrity(
+        None,
+        records=[{"image_url": secret_url, "record_key": "private-key"}],
+        check=SimpleNamespace(
+            media_fields=("image_url",),
+            expected_media_count_field="image_count",
+        ),
+        stored_artifact_ids=(99,),
+    )
+
+    encoded = repr(report)
+    assert report["issues"] == [
+        {"code": "media_artifact_missing", "field": "image_url"}
+    ]
+    assert "private-key" not in encoded
+    assert secret_url not in encoded
+    assert "private-fingerprint" not in encoded
+    assert "artifact_id" not in encoded
 
 
 def test_field_present_semantics() -> None:

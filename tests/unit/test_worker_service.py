@@ -11,13 +11,14 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
-from webarchiver.db.models import CrawlerScript, GetCapture
+from webarchiver.db.enums import CaptureStatus
+from webarchiver.db.models import Artifact, ArtifactFile, CrawlerScript, GetCapture
 from webarchiver.db.session import Base, build_session_factory
-from webarchiver.replay.urlkey_index import (
-    CaptureReplayPersistenceIdentity,
-    ReplayCaptureIdentityMismatchError,
-    replay_urlkey_capture_index_is_persisted,
-    upsert_replay_urlkey_capture_index,
+from webarchiver.capture.persistence import (
+    CapturePersistenceIdentity,
+    CaptureIdentityMismatchError,
+    capture_is_persisted,
+    capture_persistence_identity,
 )
 from webarchiver.script_runtime.binding import (
     PLATFORM_STORE_RECEIPT,
@@ -36,6 +37,7 @@ from webarchiver.worker.contracts import (
     WorkerResult,
 )
 from webarchiver.worker.runtime import _capture_payload, run_apply_schema, run_capture
+from spawn_test_targets import blocking_worker
 
 
 TRIAL_SCRIPT_PATH = str(SCRIPT_ROOT / "site_packages" / "10" / "capture.py")
@@ -58,18 +60,6 @@ def _successful_worker(connection, operation: str, request: object) -> None:
             payload={"operation": operation, "script_id": request.script_id},
         ),
     )
-    connection.close()
-
-
-def _blocking_worker(connection, operation: str, request: CaptureRequest) -> None:
-    _start_worker_session()
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    Path(str(request.extra["started_path"])).write_text(
-        f"{os.getpid()}:{time.monotonic()}",
-        encoding="utf-8",
-    )
-    time.sleep(float(request.extra["late_delay_seconds"]))
-    Path(str(request.extra["late_path"])).write_text(operation, encoding="utf-8")
     connection.close()
 
 
@@ -151,16 +141,30 @@ def _record_runtime_capture(capture_id: int, *, kind: str = "get") -> RecordedCa
 def _stage_real_get_capture(db, *, script_id: int, url: str) -> RecordedCapture:
     url_row = get_or_create_url(db, url)
     captured_at = datetime.now(UTC)
+    artifact_file = ArtifactFile(written_bytes=1)
+    db.add(artifact_file)
+    db.flush()
+    artifact = Artifact(
+        file_id=artifact_file.id,
+        offset=0,
+        size_bytes=1,
+        content_hash="a" * 32,
+    )
+    db.add(artifact)
+    db.flush()
     capture = GetCapture(
         url_id=url_row.id,
         script_id=script_id,
+        artifact_id=artifact.id,
+        status=CaptureStatus.COMPLETED,
+        http_status=200,
         final_url=url,
         started_at=captured_at,
         finished_at=captured_at,
     )
     db.add(capture)
     db.flush()
-    upsert_replay_urlkey_capture_index(
+    capture_persistence_identity(
         db,
         capture_kind="get",
         capture_id=capture.id,
@@ -263,7 +267,7 @@ def test_capture_payload_projects_versioned_runtime_capture(monkeypatch) -> None
         db=object(),
     )
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -295,7 +299,7 @@ def test_capture_payload_allows_reused_primary_with_new_auxiliary_stores(
     uow = CapturePersistenceUnitOfWork()
     uow.record_platform_store(
         CaptureSettlementReceipt(
-            CaptureReplayPersistenceIdentity("get", 20, "0" * 64),
+            CapturePersistenceIdentity("get", 20, "0" * 64),
             (),
         )
     )
@@ -306,7 +310,7 @@ def test_capture_payload_allows_reused_primary_with_new_auxiliary_stores(
     )
     persisted = MagicMock(return_value=True)
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         persisted,
     )
 
@@ -366,11 +370,11 @@ def test_run_capture_commits_platform_recorded_return(monkeypatch) -> None:
         lambda path: SimpleNamespace(capture_url=capture_url),
     )
     monkeypatch.setattr(
-        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.script_runtime.binding.capture_is_persisted",
         MagicMock(return_value=True),
     )
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
     db = MagicMock()
@@ -397,6 +401,10 @@ def test_run_capture_commit_is_immediately_verifiable_by_parent_session(
 ) -> None:
     worker_db, parent_db, script_id = file_backed_worker_sessions
     requested_url = "https://example.com/worker-durability"
+    monkeypatch.setattr(
+        "webarchiver.storage.factory.build_artifact_storage",
+        lambda: SimpleNamespace(matches_content_identity=lambda *_args, **_kwargs: True),
+    )
 
     def capture_url(*, script_id: int, url: str, **_kwargs) -> RecordedCapture:
         runtime = current_runtime()
@@ -417,14 +425,14 @@ def test_run_capture_commit_is_immediately_verifiable_by_parent_session(
 
     assert result.ok is True
     identity = result.payload["capture"]
-    assert replay_urlkey_capture_index_is_persisted(
+    assert capture_is_persisted(
         parent_db,
         capture_kind=identity["kind"],
         capture_id=identity["id"],
         expected_url=requested_url,
     )
-    with pytest.raises(ReplayCaptureIdentityMismatchError):
-        replay_urlkey_capture_index_is_persisted(
+    with pytest.raises(CaptureIdentityMismatchError):
+        capture_is_persisted(
             parent_db,
             capture_kind=identity["kind"],
             capture_id=identity["id"],
@@ -443,13 +451,13 @@ def test_parent_session_rejects_uncommitted_and_rolled_back_worker_capture(
         url=requested_url,
     )
 
-    assert replay_urlkey_capture_index_is_persisted(
+    assert capture_is_persisted(
         worker_db,
         capture_kind=recorded.kind,
         capture_id=recorded.id,
         expected_url=requested_url,
     )
-    assert not replay_urlkey_capture_index_is_persisted(
+    assert not capture_is_persisted(
         parent_db,
         capture_kind=recorded.kind,
         capture_id=recorded.id,
@@ -458,7 +466,7 @@ def test_parent_session_rejects_uncommitted_and_rolled_back_worker_capture(
 
     worker_db.rollback()
 
-    assert not replay_urlkey_capture_index_is_persisted(
+    assert not capture_is_persisted(
         parent_db,
         capture_kind=recorded.kind,
         capture_id=recorded.id,
@@ -489,7 +497,7 @@ def test_run_capture_commits_reuse_with_auxiliary_artifact_and_orm_write(
         lambda _path: SimpleNamespace(capture_url=capture_url),
     )
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
     db = MagicMock()
@@ -524,7 +532,7 @@ def test_run_capture_projects_before_platform_commit(monkeypatch) -> None:
         lambda _path: SimpleNamespace(capture_url=capture_url),
     )
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
     monkeypatch.setattr(
@@ -561,11 +569,11 @@ def test_run_capture_rejects_unverified_platform_store_before_commit(monkeypatch
         lambda path: SimpleNamespace(capture_url=capture_url),
     )
     monkeypatch.setattr(
-        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.script_runtime.binding.capture_is_persisted",
         MagicMock(return_value=False),
     )
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=False),
     )
     db = MagicMock()
@@ -574,7 +582,7 @@ def test_run_capture_rejects_unverified_platform_store_before_commit(monkeypatch
     result = run_capture(db, CaptureRequest(url="https://example.com", script_id=3))
 
     assert result.ok is False
-    assert "Capture+Replay proof" in str(result.error)
+    assert "capture graph is incomplete" in str(result.error)
     db.commit.assert_not_called()
     db.rollback.assert_called_once_with()
 
@@ -684,7 +692,7 @@ def test_run_trial_capture_routes_and_executes_script_inside_worker(monkeypatch)
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -726,7 +734,7 @@ def test_run_trial_capture_commits_reused_capture_before_worker_session_close(
     monkeypatch.setattr("webarchiver.worker.runtime.SessionLocal", lambda: db)
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -750,7 +758,7 @@ def test_run_trial_capture_resolves_relative_router_script_against_package_root(
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -781,7 +789,7 @@ def test_run_trial_capture_uses_configured_script_root(monkeypatch, tmp_path) ->
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -826,7 +834,7 @@ def test_run_trial_capture_binds_and_resets_trial_schema(monkeypatch) -> None:
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -851,7 +859,7 @@ def test_run_trial_capture_filters_reserved_extra_keys(monkeypatch) -> None:
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
     monkeypatch.setattr(
-        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        "webarchiver.worker.runtime.capture_is_persisted",
         MagicMock(return_value=True),
     )
 
@@ -1235,6 +1243,10 @@ def test_worker_capture_child_applies_configured_memory_budget(monkeypatch) -> N
 
     db = DbFake()
     monkeypatch.setattr(service_mod, "SessionLocal", lambda: db)
+    monkeypatch.setattr(
+        "webarchiver.application.runtime_settings.apply_runtime_overrides",
+        MagicMock(),
+    )
     monkeypatch.setattr(service_mod, "get_settings", lambda: SimpleNamespace(worker_memory_limit_mb=384))
     monkeypatch.setattr(
         service_mod,
@@ -1312,14 +1324,22 @@ def test_worker_interruption_terminates_child_and_releases_slot(monkeypatch) -> 
     svc._slots.release()
 
 
-def test_worker_execution_timeout_kills_and_reaps_running_child(tmp_path) -> None:
+def test_worker_execution_timeout_kills_and_reaps_running_child(
+    tmp_path,
+    monkeypatch,
+) -> None:
     import webarchiver.worker.service as service_mod
 
     started_path = tmp_path / "started"
     late_path = tmp_path / "late-write"
-    svc = service_mod.WorkerExecutionService(process_target=_blocking_worker)
+    svc = service_mod.WorkerExecutionService(process_target=blocking_worker)
     svc.capture_timeout = 2.0
     svc.terminate_grace_seconds = 0.05
+    monkeypatch.setattr(
+        service_mod,
+        "get_settings",
+        lambda: SimpleNamespace(worker_capture_timeout_seconds=2.0),
+    )
     request = CaptureRequest(
         url="https://example.com",
         script_id=2,

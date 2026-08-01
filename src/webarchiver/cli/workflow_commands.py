@@ -395,6 +395,37 @@ def run_mine_topic_terms_content(args: object) -> None:
     print(json.dumps(evidence, indent=2, sort_keys=True, default=str))
 
 
+_EXTRACTOR_APEX_ROWS_SQL = sa_text(
+    "SELECT ad.id AS apex_id, ad.apex_hostname, ad.route_script_id, "
+    "       (coalesce(ad.success_count, 0) + "
+    "        coalesce(ad.failure_count, 0)) AS capture_count "
+    "FROM apex_domains ad "
+    "WHERE ad.is_deleted=false AND "
+    "      (coalesce(ad.success_count, 0) + "
+    "       coalesce(ad.failure_count, 0)) >= :min_captures "
+    "ORDER BY capture_count DESC, ad.id ASC "
+    "LIMIT :top"
+)
+
+
+def _extractor_apex_rows(*, top: int, min_captures: int) -> list[object]:
+    if isinstance(top, bool) or not isinstance(top, int) or top < 1:
+        raise ValueError("extractor_top_apex must be at least 1")
+    if (
+        isinstance(min_captures, bool)
+        or not isinstance(min_captures, int)
+        or min_captures < 1
+    ):
+        raise ValueError("extractor_min_captures must be at least 1")
+    with SessionLocal() as db:
+        return list(
+            db.execute(
+                _EXTRACTOR_APEX_ROWS_SQL,
+                {"top": top, "min_captures": min_captures},
+            ).all()
+        )
+
+
 def run_topic(args: object, *, archive_service: object) -> None:
     from webarchiver.ai.online_model import save_model
     from webarchiver.scoring.topic_profile import load_topic_profile
@@ -432,18 +463,12 @@ def run_topic(args: object, *, archive_service: object) -> None:
     extractor_results: list[dict[str, object]] = []
     if not getattr(args, "no_extractor"):
         site_ai_generation = SiteAiCrawlerGenerationService()
-        with SessionLocal() as db:
-            apex_rows = db.execute(
-                sa_text(
-                    "SELECT ad.id AS apex_id, ad.apex_hostname, ad.route_script_id, "
-                    "       ad.success_count, ad.failure_count "
-                    "FROM apex_domains ad "
-                    "WHERE ad.is_deleted=false "
-                    "ORDER BY (coalesce(ad.success_count, 0) + coalesce(ad.failure_count, 0)) DESC, ad.id ASC "
-                    "LIMIT :top "
-                ),
-                {"top": getattr(args, "extractor_top_apex")},
-            ).all()
+        extractor_top_apex = int(getattr(args, "extractor_top_apex"))
+        extractor_min_captures = int(getattr(args, "extractor_min_captures"))
+        apex_rows = _extractor_apex_rows(
+            top=extractor_top_apex,
+            min_captures=extractor_min_captures,
+        )
         for apex_row in apex_rows:
             apex_id, apex_hostname, route_script_id = int(apex_row[0]), str(apex_row[1]), int(apex_row[2] or 0)
             try:

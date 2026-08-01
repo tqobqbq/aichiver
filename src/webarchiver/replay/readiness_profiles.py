@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+
 from webarchiver.replay.memento import memento_headers_for_capture
-from webarchiver.replay.memento_profiles import hash_prefix
 
 
 def replay_readiness_profile(
@@ -95,7 +96,7 @@ def dependency_readiness_summary(replay_interpretation: dict[str, object]) -> di
 
 def optional_url_hash_prefix(value: object) -> str | None:
     text = optional_str_value(value)
-    return hash_prefix(text) if text is not None else None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text is not None else None
 
 
 def optional_str_value(value: object) -> str | None:

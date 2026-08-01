@@ -252,6 +252,68 @@ def test_extract_links_excludes_non_text_tags_inside_anchor() -> None:
     assert links[0].surrounding_text == "Visible anchor"
 
 
+def test_extract_links_excludes_text_from_non_page_text_ancestors() -> None:
+    html = """
+    <html>
+      <head>
+        <template><a href="/head-template">head template link</a></template>
+      </head>
+      <body>
+        <main>
+          <p>
+            Before
+            <noscript><a href="/noscript">noscript link</a></noscript>
+            <template><a href="/template">template link</a></template>
+            <a href="/visible">visible link</a>
+            after
+          </p>
+        </main>
+      </body>
+    </html>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert [link.raw_href for link in links] == [
+        "/head-template",
+        "/noscript",
+        "/template",
+        "/visible",
+    ]
+    assert [link.anchor_text for link in links] == [None, None, None, "visible link"]
+    assert links[-1].surrounding_text == "Before visible link after"
+    assert links[-1].dom.container_text_length_bucket == "1-39"
+
+
+def test_extract_links_does_not_interpret_visibility_attributes_or_css() -> None:
+    html = """
+    <main>
+      <p>
+        <a hidden href="/hidden">hidden attribute</a>
+        <a aria-hidden="true" href="/aria-hidden">aria attribute</a>
+        <a style="display: none" href="/css-hidden">inline style</a>
+        <a href="/plain">plain link</a>
+      </p>
+    </main>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert [link.raw_href for link in links] == [
+        "/hidden",
+        "/aria-hidden",
+        "/css-hidden",
+        "/plain",
+    ]
+    assert [link.anchor_text for link in links] == [
+        "hidden attribute",
+        "aria attribute",
+        "inline style",
+        "plain link",
+    ]
+    assert [link.dom.link_position for link in links] == ["first", "middle", "middle", "last"]
+
+
 def test_compute_features_defaults_for_context_fields() -> None:
     features = compute_features()
 

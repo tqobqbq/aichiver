@@ -1,23 +1,44 @@
 from __future__ import annotations
 
-from webarchiver.api.review_dossier import bounded_limit, package_review_payload, package_summary
+from pathlib import Path
+
+from webarchiver.api.review_dossier import package_review_payload, package_summary
 from webarchiver.db.models import SiteAiPackage
 from webarchiver.site_ai.package_governance import approve_candidate_package, reject_candidate_package
-from webarchiver.site_ai.review_assets import write_global_asset, write_package_asset
 from webarchiver.site_ai.review_governance import record_human_instruction, record_production_review_decision
 from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
+
+# Read-only console browsing limits: packages are small (a handful of scripts,
+# notes and review logs), so these bounds only guard against pathological dirs.
+_MAX_LISTED_FILES = 500
+_MAX_FILE_BYTES = 2_000_000
 
 
 class SiteAiReviewService:
     def __init__(self, *, generation_service: SiteAiCrawlerGenerationService | None = None) -> None:
         self.generation_service = generation_service or SiteAiCrawlerGenerationService()
 
-    def list_packages(self, db, *, status: str | None = None, limit: int = 50) -> dict[str, object]:
+    def list_packages(
+        self,
+        db,
+        *,
+        status: str | None = None,
+        before_id: int | None = None,
+        limit: int = 50,
+    ) -> dict[str, object]:
         query = db.query(SiteAiPackage)
         if status:
             query = query.filter(SiteAiPackage.status == status)
-        rows = query.order_by(SiteAiPackage.id.desc()).limit(bounded_limit(limit)).all()
-        return {"items": [package_summary(db, package) for package in rows]}
+        if before_id is not None:
+            query = query.filter(SiteAiPackage.id < before_id)
+        page_limit = max(1, min(int(limit), 200))
+        rows = query.order_by(SiteAiPackage.id.desc()).limit(page_limit + 1).all()
+        page = rows[:page_limit]
+        return {
+            "items": [package_summary(db, package) for package in page],
+            "has_more": len(rows) > page_limit,
+            "next_cursor": page[-1].id if len(rows) > page_limit and page else None,
+        }
 
     def request_generation(
         self,
@@ -76,24 +97,40 @@ class SiteAiReviewService:
             result["review"] = self.package_review(db, package_id=new_package_id)
         return result
 
-    def update_asset(
-        self,
-        db,
-        *,
-        package_id: int | None,
-        key: str,
-        content: str,
-        scope: str,
-    ) -> dict[str, object]:
-        text = str(content)
-        if scope == "global":
-            path = write_global_asset(key, text)
-            return {"scope": scope, "key": key, "path": path, "content": text}
-        if scope != "package" or package_id is None:
-            raise ValueError("package asset updates require package_id")
+    def list_package_files(self, db, *, package_id: int) -> dict[str, object]:
         package = _package(db, package_id)
-        path = write_package_asset(package.package_path, key, text)
-        return {"scope": scope, "key": key, "path": path, "content": text}
+        root = _package_root(package)
+        files: list[dict[str, object]] = []
+        if root.is_dir():
+            for path in sorted(root.rglob("*")):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                relative = path.relative_to(root).as_posix()
+                files.append({"path": relative, "size": path.stat().st_size})
+                if len(files) >= _MAX_LISTED_FILES:
+                    break
+        return {
+            "package_id": package.id,
+            "package_path": package.package_path,
+            "items": files,
+        }
+
+    def read_package_file(self, db, *, package_id: int, relative_path: str) -> dict[str, object]:
+        package = _package(db, package_id)
+        root = _package_root(package)
+        target = _safe_package_file(root, relative_path)
+        if target is None or target.is_symlink() or not target.is_file():
+            raise LookupError(f"package file not found: {relative_path}")
+        raw = target.read_bytes()
+        truncated = len(raw) > _MAX_FILE_BYTES
+        text = raw[:_MAX_FILE_BYTES].decode("utf-8", errors="replace")
+        return {
+            "package_id": package.id,
+            "path": target.relative_to(root).as_posix(),
+            "size": len(raw),
+            "truncated": truncated,
+            "content": text,
+        }
 
     def record_production_review(
         self,
@@ -120,6 +157,21 @@ def _package(db, package_id: int) -> SiteAiPackage:
     if package is None:
         raise LookupError("site AI package not found")
     return package
+
+
+def _package_root(package: SiteAiPackage) -> Path:
+    return Path(package.package_path).expanduser().resolve(strict=False)
+
+
+def _safe_package_file(root: Path, relative_path: str) -> Path | None:
+    """Resolve a browse path strictly inside the package dir (no traversal)."""
+    candidate = Path(relative_path)
+    if candidate.is_absolute() or any(part in ("..", "") for part in candidate.parts):
+        return None
+    resolved = (root / candidate).resolve(strict=False)
+    if resolved == root or root not in resolved.parents:
+        return None
+    return resolved
 
 
 __all__ = ["SiteAiReviewService"]

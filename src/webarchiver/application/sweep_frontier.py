@@ -45,6 +45,7 @@ from webarchiver.script_runtime.binding import (
     CaptureSettlementReceipt,
     verify_capture_settlement_receipts,
 )
+from webarchiver.time import unix_seconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,9 +434,7 @@ class SweepFrontier:
                 "profile": "sweep-frontier-status-v1",
                 "source": "process_local_memory",
                 "round_number": self._round_number,
-                "sweep_started_at": (
-                    self._sweep_started_at.isoformat() if self._sweep_started_at else None
-                ),
+                "sweep_started_at": unix_seconds(self._sweep_started_at),
                 "scan_id": self._scan_id,
                 "watermark": self._watermark,
                 "round_tail_id": self._round_tail_id,

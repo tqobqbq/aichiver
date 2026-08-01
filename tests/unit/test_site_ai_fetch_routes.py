@@ -26,8 +26,6 @@ from webarchiver.site_ai.tools import SiteAiToolContext
 def db(tmp_path, monkeypatch):
     monkeypatch.setenv("WEBARCHIVER_SITE_AI_LIVE_EXPLORE", "1")
     monkeypatch.setenv("WEBARCHIVER_PROXY_POOL_ENABLED", "1")
-    monkeypatch.delenv("WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES", raising=False)
-    monkeypatch.setenv("WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS", "0")
     get_settings.cache_clear()
     clear_proxy_endpoint_cache()
     monkeypatch.setattr(
@@ -85,7 +83,7 @@ def test_list_routes_is_opaque_and_reports_pool_state(db):
     assert result["default_route_id"] == AUTO_POOL_FETCH_ROUTE_ID
     assert result["recommended_route_id"] == AUTO_POOL_FETCH_ROUTE_ID
     assert result["routes"][0]["route_id"] == AUTO_POOL_FETCH_ROUTE_ID
-    assert result["budget"] == {"used": 0, "limit": None, "remaining": None}
+    assert "budget" not in result
     assert "Representative success can justify reusing a route" in result["probe_guidance"]
     assert "before batching" not in result["probe_guidance"]
     serialized = repr(result)
@@ -100,11 +98,11 @@ def test_list_routes_is_opaque_and_reports_pool_state(db):
     assert endpoint_routes[0]["route_id"].startswith("pool:")
 
 
-def test_list_routes_reports_finite_budget_before_fetch_without_route_material(
+def test_legacy_local_budget_setting_does_not_change_route_contract(
     db,
     monkeypatch,
 ):
-    monkeypatch.setenv("WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES", "2")
+    monkeypatch.setenv("WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES", "1")
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
         lambda url, **_kwargs: _capture(url),
@@ -112,14 +110,19 @@ def test_list_routes_reports_finite_budget_before_fetch_without_route_material(
     context = _context(db)
 
     before = list_fetch_routes(context)
-    assert before["budget"] == {"used": 0, "limit": 2, "remaining": 2}
-    first = fetch_live_url(
-        context,
-        {"url": "https://example.test/one", "route_id": DIRECT_FETCH_ROUTE_ID},
-    )
-    assert first["budget"] == {"used": 1, "limit": 2, "remaining": 1}
+    assert "budget" not in before
+    for suffix in ("one", "two"):
+        result = fetch_live_url(
+            context,
+            {
+                "url": f"https://example.test/{suffix}",
+                "route_id": DIRECT_FETCH_ROUTE_ID,
+            },
+        )
+        assert result["status"] == "ok"
+        assert "budget" not in result
     after = list_fetch_routes(context)
-    assert after["budget"] == {"used": 1, "limit": 2, "remaining": 1}
+    assert "budget" not in after
     serialized = repr(after)
     assert "10808" not in serialized
     assert "127.0.0.1" not in serialized
@@ -345,7 +348,7 @@ def test_proxy_http_failure_is_not_reported_as_healthy(
     assert endpoint.cooldown_until is not None
 
 
-def test_route_budget_is_unlimited_by_default(db, monkeypatch):
+def test_route_tool_has_no_local_request_quota(db, monkeypatch):
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
         lambda url, **_kwargs: _capture(url),

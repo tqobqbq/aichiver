@@ -22,8 +22,15 @@ from webarchiver.db.models import (
 from webarchiver.http_content_type import (
     normalize_request_content_type_header,
 )
+from webarchiver.request_identity import (
+    NormalizedRequestIdentity,
+    normalize_request_content_type_identity,
+    normalize_request_identity,
+)
 from webarchiver.scheduler.domain_identity import extract_domain_parts
+from webarchiver.settings import get_settings
 from webarchiver.storage.factory import build_artifact_storage
+from webarchiver.url_identity import canonical_wire_url
 
 
 _DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443}
@@ -43,7 +50,7 @@ def path_with_query(url: str) -> str:
     remaining compatible with the existing path column.
     """
 
-    return _identity_path(_validated_http_url(url))
+    return _identity_path(_validated_http_url(canonical_wire_url(url)))
 
 
 def persisted_url_identity(url: str) -> tuple[str, str, str]:
@@ -54,6 +61,12 @@ def persisted_url_identity(url: str) -> tuple[str, str, str]:
     order, and tracking parameters are not normalized away. Userinfo and
     unsupported/non-HTTP URLs fail validation.
     """
+
+    return exact_persisted_url_identity(canonical_wire_url(url))
+
+
+def exact_persisted_url_identity(url: str) -> tuple[str, str, str]:
+    """Return an already-serialized URL identity for bounded legacy reads."""
 
     parts = _validated_http_url(url)
     hostname = parts.hostname
@@ -112,6 +125,8 @@ def _mark_apex_seen_schemes(row: ApexDomain, schemes: Collection[str]) -> None:
 
 
 def get_or_create_apex_domain(db, url: str) -> ApexDomain | None:
+    _validated_http_url(url)
+    url = canonical_wire_url(url)
     apex, _subdomain = extract_domain_parts(url)
     if not apex:
         return None
@@ -132,6 +147,8 @@ def get_or_create_full_domain(
     *,
     seen_schemes: Collection[str] | None = None,
 ) -> FullDomain | None:
+    _validated_http_url(url)
+    url = canonical_wire_url(url)
     apex, subdomain = extract_domain_parts(url)
     if not apex:
         return None
@@ -159,11 +176,23 @@ def get_or_create_full_domain(
 
 
 def get_or_create_request_body(db, data: bytes, content_type: str) -> RequestBody:
-    normalized_content_type = normalize_request_content_type_header(content_type)
-    if not normalized_content_type:
-        raise ValueError("request body content type must not be empty")
-    artifact = store_artifact(db, data, normalized_content_type)
-    request_content_type_code = content_type_codes.get_or_create(db, normalized_content_type)
+    identity = normalize_request_identity(
+        content_type,
+        data,
+        fixed_boundary=get_settings().multipart_boundary,
+    )
+    return _get_or_create_normalized_request_body(db, identity)
+
+
+def _get_or_create_normalized_request_body(
+    db,
+    identity: NormalizedRequestIdentity,
+) -> RequestBody:
+    artifact = store_artifact(db, identity.body, identity.content_type)
+    request_content_type_code = content_type_codes.get_or_create(
+        db,
+        identity.content_type,
+    )
     def lookup():
         return (
             db.query(RequestBody)
@@ -194,6 +223,21 @@ def find_get_url_by_identity(
     include_deleted: bool = False,
 ) -> GetUrl | None:
     """Find an existing canonical GET identity without creating or updating rows."""
+
+    return find_exact_get_url_by_identity(
+        db,
+        canonical_wire_url(url),
+        include_deleted=include_deleted,
+    )
+
+
+def find_exact_get_url_by_identity(
+    db,
+    url: str,
+    *,
+    include_deleted: bool = False,
+) -> GetUrl | None:
+    """Find one pre-serialized canonical or legacy GET identity exactly."""
 
     parts = _validated_http_url(url)
     apex, subdomain = extract_domain_parts(url)
@@ -240,6 +284,8 @@ def find_get_url_by_identity(
 def get_or_create_url(db, url: str) -> GetUrl:
     """Get-or-create the canonical GET row for an HTTP(S) URL."""
 
+    _validated_http_url(url)
+    url = canonical_wire_url(url)
     parts = _validated_http_url(url)
     full_domain = get_or_create_full_domain(db, url=url)
     scheme_code = scheme_codes.get_or_create(db, parts.scheme.lower())
@@ -274,10 +320,13 @@ def get_or_create_url(db, url: str) -> GetUrl:
 def get_or_create_post_url(db, url: str, *, request_content_type: str) -> PostUrl:
     """Get-or-create the POST endpoint row (endpoint identity, no body)."""
 
+    _validated_http_url(url)
+    url = canonical_wire_url(url)
     parts = _validated_http_url(url)
-    normalized_content_type = normalize_request_content_type_header(request_content_type)
-    if not normalized_content_type:
-        raise ValueError("POST endpoint content type must not be empty")
+    normalized_content_type = normalize_request_content_type_identity(
+        request_content_type,
+        fixed_boundary=get_settings().multipart_boundary,
+    )
     full_domain = get_or_create_full_domain(db, url=url)
     scheme_code = scheme_codes.get_or_create(db, parts.scheme.lower())
     content_type_code = content_type_codes.get_or_create(db, normalized_content_type)

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from webarchiver.application.topic_term_mining import mine_topic_terms_from_content
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.db.models import TopicPageLabelRecord, TopicTermCandidate, GetUrl
+from webarchiver.db.models import GetUrl, TopicPageLabelRecord, TopicTermCandidate
 from webarchiver.application.topic_review_payloads import (
     LABEL_STUDIO_IMPORT_PROFILE,
     is_reviewable_url,
@@ -24,11 +25,18 @@ from webarchiver.application.topic_review_payloads import (
     training_dataset_evaluation_report,
 )
 from webarchiver.scoring.term_mining import TermMiningParameters
+from webarchiver.time import unix_microseconds, unix_seconds
 
 
 class TopicReviewService:
-    def review_queue(self, db: Session, *, limit: int = 25) -> list[dict[str, object]]:
-        rows = (
+    def review_queue(
+        self,
+        db: Session,
+        *,
+        limit: int = 25,
+        after: tuple[int, int, int, int] | None = None,
+    ) -> dict[str, object]:
+        query = (
             db.query(GetUrl, TopicPageLabelRecord)
             .outerjoin(TopicPageLabelRecord, TopicPageLabelRecord.url_id == GetUrl.id)
             .filter(
@@ -36,40 +44,63 @@ class TopicReviewService:
                 TopicPageLabelRecord.id.is_(None),
                 GetUrl.suppression_reason.is_(None),
             )
-            .order_by(
+        )
+        if after is not None:
+            topic_score, uncertainty, priority, url_id = after
+            query = query.filter(
+                sa.or_(
+                    GetUrl.topic_score < topic_score,
+                    sa.and_(GetUrl.topic_score == topic_score, GetUrl.uncertainty < uncertainty),
+                    sa.and_(
+                        GetUrl.topic_score == topic_score,
+                        GetUrl.uncertainty == uncertainty,
+                        GetUrl.score < priority,
+                    ),
+                    sa.and_(
+                        GetUrl.topic_score == topic_score,
+                        GetUrl.uncertainty == uncertainty,
+                        GetUrl.score == priority,
+                        GetUrl.id > url_id,
+                    ),
+                )
+            )
+        rows = (
+            query.order_by(
                 GetUrl.topic_score.desc(),
                 GetUrl.uncertainty.desc(),
                 GetUrl.score.desc(),
                 GetUrl.id.asc(),
             )
-            .limit(max(limit * 5, limit))
+            .limit(limit + 1)
             .all()
         )
-        candidates = [
-            serialize_review_candidate(url)
-            for url, label in rows
-            if label is None and is_reviewable_url(url)
-        ]
-        candidates.sort(
-            key=lambda item: (
-                -int(item["topic_hit_score"]),
-                -int(item["topic_uncertainty_score"]),
-                -int(item["priority_score"]),
-                int(item["url_id"]),
-            )
-        )
-        return candidates[:limit]
+        page = rows[:limit]
+        items = [serialize_review_candidate(url) for url, label in page if label is None and is_reviewable_url(url)]
+        next_cursor = None
+        if len(rows) > limit and page:
+            last = page[-1][0]
+            next_cursor = {
+                "topic_score": int(last.topic_score),
+                "uncertainty": int(last.uncertainty),
+                "priority": int(last.score),
+                "url_id": int(last.id),
+            }
+        return {
+            "items": items,
+            "has_more": len(rows) > limit,
+            "next_cursor": next_cursor,
+        }
 
     def export_label_studio_tasks(self, db: Session, *, limit: int = 25) -> dict[str, object]:
-        items_probe = self.review_queue(db, limit=limit + 1)
-        items = items_probe[:limit]
+        page = self.review_queue(db, limit=limit)
+        items = page["items"]
         tasks = [label_studio_task(item) for item in items]
         return {
             "profile": "label-studio-inspired-topic-review-task-export-v1",
             "source": "urls_review_queue",
             "task_count": len(tasks),
             "task_limit": limit,
-            "task_truncated": len(items_probe) > limit,
+            "task_truncated": bool(page["has_more"]),
             "label_config": {
                 "data_object": "url",
                 "choice_from_name": "topic_label",
@@ -150,7 +181,7 @@ class TopicReviewService:
         reviews = evidence.get("reviews")
         if not isinstance(reviews, list):
             reviews = []
-        reviewed_at = datetime.now(UTC).isoformat()
+        reviewed_at = unix_seconds(datetime.now(UTC))
         review = {"status": status.value, "reviewer": reviewer, "reviewed_at": reviewed_at}
         evidence["last_review"] = review
         evidence["reviews"] = [*reviews[-9:], review]
@@ -189,6 +220,51 @@ class TopicReviewService:
         self._apply_page_label_to_url(db, url_id=url_id, label=label)
         db.commit()
         return row
+
+    def page_label_history(
+        self,
+        db: Session,
+        *,
+        url_id: int,
+        before: tuple[datetime, int] | None,
+        limit: int,
+    ) -> dict[str, object]:
+        url = db.query(GetUrl).filter(GetUrl.id == url_id).one_or_none()
+        if url is None:
+            raise LookupError("Topic review URL not found.")
+        query = db.query(TopicPageLabelRecord).filter(TopicPageLabelRecord.url_id == url_id)
+        latest = query.order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc()).first()
+        if before is not None:
+            created_at, label_id = before
+            query = query.filter(
+                sa.or_(
+                    TopicPageLabelRecord.created_at < created_at,
+                    sa.and_(TopicPageLabelRecord.created_at == created_at, TopicPageLabelRecord.id < label_id),
+                )
+            )
+        rows = (
+            query.order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+            .limit(limit + 1)
+            .all()
+        )
+        page = rows[:limit]
+        next_cursor = None
+        if len(rows) > limit and page:
+            next_cursor = {
+                "created_us": unix_microseconds(page[-1].created_at),
+                "id": int(page[-1].id),
+            }
+        return {
+            "subject": {
+                "url_id": url.id,
+                "url": url.original_url,
+                "is_deleted": bool(url.is_deleted),
+            },
+            "items": [self._page_label(row) for row in page],
+            "latest": self._page_label(latest) if latest is not None else None,
+            "has_more": len(rows) > limit,
+            "next_cursor": next_cursor,
+        }
 
     def export_training_examples(
         self,
@@ -234,3 +310,14 @@ class TopicReviewService:
             url.score = min(int(url.score or 0), 40)
             url.topic_score = min(int(url.topic_score or 0), 40)
             url.uncertainty = max(int(url.uncertainty or 0), 60)
+
+    @staticmethod
+    def _page_label(row: TopicPageLabelRecord) -> dict[str, object]:
+        return {
+            "id": row.id,
+            "url_id": row.url_id,
+            "label": row.label.value,
+            "reviewer": row.reviewer,
+            "evidence": row.evidence_json,
+            "created_at": unix_seconds(row.created_at),
+        }

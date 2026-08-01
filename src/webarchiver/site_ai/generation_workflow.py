@@ -13,7 +13,6 @@ from webarchiver.db.models import ApexDomain, CrawlPlan, SiteAiPackage
 from webarchiver.db.session import ensure_savepoint_parent_transaction
 from webarchiver.site_ai.agent_run_config import (
     agent_max_draft_bytes,
-    agent_max_switches,
     agent_reference_root,
     agent_repo_root,
     agent_review_package_root,
@@ -53,8 +52,12 @@ from webarchiver.site_ai.package_materialization import (
     publish_prepared_site_package,
 )
 from webarchiver.site_ai.policy import ApexGenerationSignal
-from webarchiver.site_ai.round_trip_samples import round_trip_samples_for_apex
+from webarchiver.site_ai.round_trip_samples import (
+    preferred_round_trip_capture_ids,
+    round_trip_samples_for_apex,
+)
 from webarchiver.site_ai.routing import route_script_id_for_apex
+from webarchiver.time import unix_seconds
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -98,7 +101,6 @@ def generate_for_apex(
             run_id=agent_run_id(apex, now_fn()),
             repo_root=agent_repo_root(),
             agent_reference_root=agent_reference_root(),
-            max_switches=agent_max_switches(),
             max_draft_bytes=agent_max_draft_bytes(),
         )
         db.commit()
@@ -141,8 +143,9 @@ def generate_for_apex(
                 "target_script_id": folder["target_script_id"],
                 "site_package_id": folder.get("site_package_id"),
                 "trial_run_id": folder.get("trial_run_id"),
-                "finished_at": now_fn().isoformat(),
+                "finished_at": unix_seconds(now_fn()),
                 "acceptance": generation_result.get("acceptance"),
+                "active_crawl": folder["active_crawl"],
             },
         )
         if not release_generation_lease(apex, lease):
@@ -161,6 +164,7 @@ def generate_for_apex(
             "script_folder": folder,
             "site_package_id": folder.get("site_package_id"),
             "trial_run_id": folder.get("trial_run_id"),
+            "active_crawl": folder["active_crawl"],
             "acceptance": generation_result.get("acceptance"),
             "validation": generation_result.get("validation"),
             "agent": generation_result.get("agent"),
@@ -224,7 +228,6 @@ def rewrite_frozen_package(
             context={"rewrite_context": rewrite_context},
             repo_root=agent_repo_root(),
             agent_reference_root=agent_reference_root(),
-            max_switches=agent_max_switches(),
             max_draft_bytes=agent_max_draft_bytes(),
         )
         db.commit()
@@ -239,17 +242,14 @@ def rewrite_frozen_package(
                 db,
                 apex_domain_id=apex.id,
                 apex_hostname=apex.apex_hostname,
-                package_dir=refusal_package_dir(route_script_id_for_apex(apex)),
+                package_dir=refusal_package_dir(apex.id, lease.token),
                 generated_spec=mapping_or_none(
                     generation_result.get("generated_spec")
                 ),
                 refusal=mapping_or_empty(generation_result.get("refusal")),
+                predecessor_package_id=package.id,
             )
-            mark_package_rewrite_started(
-                db,
-                package=package,
-                rewrite_package_id=refused.id,
-            )
+            settled_refusal = _settled_refusal_payload(refused)
             if not release_generation_lease(apex, lease):
                 raise GenerationLeaseConflict(
                     "site AI rewrite lease changed before commit"
@@ -258,7 +258,10 @@ def rewrite_frozen_package(
             return {
                 "status": "refused",
                 "site_package_id": refused.id,
-                "refusal": generation_result.get("refusal"),
+                "previous_package_id": package.id,
+                "previous_package_status": package.status,
+                "apex_status": apex.status,
+                "refusal": settled_refusal,
                 "agent": generation_result.get("agent"),
                 "rewrite_context": current_context,
             }
@@ -302,6 +305,7 @@ def rewrite_frozen_package(
             "trial_run_id": folder.get("trial_run_id"),
             "script_id": int(folder["script_id"]),
             "script_path": folder["script_path"],
+            "active_crawl": folder["active_crawl"],
             "rewrite_context": current_context,
             "validation": generation_result.get("validation"),
             "agent": generation_result.get("agent"),
@@ -377,7 +381,7 @@ def _reserve_generation_transaction(
         status="running",
         signal=signal,
         extra={
-            "started_at": now.isoformat(),
+            "started_at": unix_seconds(now),
             "site_ai_generation_attempt_count": (
                 apex.site_ai_generation_attempt_count
             ),
@@ -463,18 +467,19 @@ def _settle_generation_refusal(
         db,
         apex_domain_id=apex.id,
         apex_hostname=apex.apex_hostname,
-        package_dir=refusal_package_dir(route_script_id_for_apex(apex)),
+        package_dir=refusal_package_dir(apex.id, lease.token),
         generated_spec=mapping_or_none(generation_result.get("generated_spec")),
         refusal=mapping_or_empty(generation_result.get("refusal")),
     )
+    settled_refusal = _settled_refusal_payload(package)
     _write_generation_note(
         apex,
         status="refused",
         signal=signal,
         extra={
             "site_package_id": package.id,
-            "finished_at": now_fn().isoformat(),
-            "refusal": generation_result.get("refusal"),
+            "finished_at": unix_seconds(now_fn()),
+            "refusal": settled_refusal,
         },
     )
     if not release_generation_lease(apex, lease):
@@ -486,8 +491,22 @@ def _settle_generation_refusal(
         "apex_hostname": apex.apex_hostname,
         "signal": signal.as_dict(),
         "site_package_id": package.id,
-        "refusal": generation_result.get("refusal"),
+        "refusal": settled_refusal,
         "agent": generation_result.get("agent"),
+    }
+
+
+def _settled_refusal_payload(package: SiteAiPackage) -> dict[str, object]:
+    plan = (
+        package.change_plan_json
+        if isinstance(package.change_plan_json, dict)
+        else {}
+    )
+    return {
+        "reason": plan.get("reason") or package.review_note or "LLM refused generation",
+        "recommended_action": (
+            plan.get("recommended_action") or "keep_default_capture"
+        ),
     }
 
 
@@ -553,7 +572,7 @@ def _settle_failed_lease(
                 "error_kind": exception_error_kind(failure),
                 "reason": "site_ai_generation_failed",
                 "next_action": "inspect_logs",
-                "finished_at": now_fn().isoformat(),
+                "finished_at": unix_seconds(now_fn()),
             },
         )
 
@@ -719,6 +738,9 @@ def _prepare_generation_result(
         codecs=authored["codecs"],
         router_path=authored["router"],
         storage_factory=storage_factory,
+        preferred_capture_ids=preferred_round_trip_capture_ids(
+            authored.get("live_checks")
+        ),
     )
     db.commit()
     staging_root = review_root.parent / (
@@ -738,6 +760,7 @@ def _prepare_generation_result(
         final_root=review_root,
         round_trip_samples_by_codec=round_trip_samples,
         crawler_supersedes=crawler_supersedes(authored),
+        active_crawl=authored["active_crawl"],
         plans_module_path=str(authored["plans_module"]) if authored.get("plans_module") else None,
         plans=authored.get("plans") if isinstance(authored.get("plans"), dict) else None,
         live_checks=(

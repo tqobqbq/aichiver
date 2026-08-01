@@ -305,6 +305,12 @@ def test_grant_trial_schema_access_emits_schema_table_sequence_and_default_privi
             "GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA trial_pkg_12_run_34 TO webarchiver_trial",
             {},
         ),
+        ("GRANT USAGE ON SCHEMA public TO webarchiver_trial", {}),
+        (
+            "GRANT SELECT, INSERT, UPDATE ON TABLE "
+            "public.apex_rate_limit_windows TO webarchiver_trial",
+            {},
+        ),
         (
             "ALTER DEFAULT PRIVILEGES IN SCHEMA trial_pkg_12_run_34 "
             "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO webarchiver_trial",
@@ -342,7 +348,6 @@ def test_core_trial_tables_include_script_writable_platform_tables() -> None:
         "post_urls",
         "get_captures",
         "post_captures",
-        "replay_urlkey_capture_index",
         "site_ai_record_views",
     )
 
@@ -482,6 +487,53 @@ def test_trial_sql_guard_blocks_explicit_public_schema_writes() -> None:
         db_session.reset_trial_schema(token)
 
 
+def test_trial_sql_guard_narrowly_authorizes_platform_limiter_upsert() -> None:
+    from webarchiver.db import session as db_session
+
+    token = db_session.bind_trial_schema("trial_pkg_12_run_34")
+    try:
+        with db_session.authorize_global_rate_limit_write():
+            db_session._block_public_schema_writes_during_trial(
+                None,
+                None,
+                "INSERT INTO public.apex_rate_limit_windows "
+                "(apex_hostname, duration_ns) VALUES ('example.com', 1) "
+                "ON CONFLICT (apex_hostname, duration_ns) DO UPDATE SET used_cost = 1",
+                None,
+                None,
+                False,
+            )
+            with pytest.raises(
+                ValueError,
+                match="Trial execution cannot write to public schema",
+            ):
+                db_session._block_public_schema_writes_during_trial(
+                    None,
+                    None,
+                    "INSERT INTO public.urls (original_url) "
+                    "VALUES ('https://example.com')",
+                    None,
+                    None,
+                    False,
+                )
+            with pytest.raises(
+                ValueError,
+                match="Trial execution cannot write to public schema",
+            ):
+                db_session._block_public_schema_writes_during_trial(
+                    None,
+                    None,
+                    "INSERT INTO public.apex_rate_limit_windows "
+                    "(apex_hostname, duration_ns) VALUES ('example.com', 1); "
+                    "DELETE FROM public.urls",
+                    None,
+                    None,
+                    False,
+                )
+    finally:
+        db_session.reset_trial_schema(token)
+
+
 @pytest.mark.parametrize(
     "statement",
     [
@@ -539,6 +591,10 @@ def test_trial_role_can_write_trial_schema_but_not_public_schema_in_postgres() -
     from sqlalchemy.engine import make_url
     from sqlalchemy.exc import SQLAlchemyError
 
+    from webarchiver.capture.global_politeness import PostgresApexThrottle
+    from webarchiver.db.model_site_ai import ApexRateLimitWindow
+    from webarchiver.db.session import bind_trial_schema, reset_trial_schema
+
     postgres_url = os.environ.get("WEBARCHIVER_TEST_POSTGRES_URL")
     if not postgres_url:
         pytest.skip("set WEBARCHIVER_TEST_POSTGRES_URL to run PostgreSQL trial role permission test")
@@ -549,6 +605,7 @@ def test_trial_role_can_write_trial_schema_but_not_public_schema_in_postgres() -
     password = f"trial_{suffix}_password"
     public_table = f"wa_trial_public_guard_{suffix}"
     admin_engine = create_engine(postgres_url, future=True)
+    ApexRateLimitWindow.__table__.create(bind=admin_engine, checkfirst=True)
     restricted_engine = None
     role_created = False
     try:
@@ -572,13 +629,36 @@ def test_trial_role_can_write_trial_schema_but_not_public_schema_in_postgres() -
                 db.execute(text(f"INSERT INTO public.{public_table} (id) VALUES (1)"))
         with restricted_engine.begin() as db:
             db.execute(text(f"INSERT INTO {schema_name}.urls (id) VALUES (1)"))
+        token = bind_trial_schema(schema_name)
+        try:
+            decision = PostgresApexThrottle(
+                engine=restricted_engine,
+                windows=((60.0, 1),),
+            ).reserve(f"{suffix}.trial.example")
+            assert decision.allowed is True
+        finally:
+            reset_trial_schema(token)
     finally:
         if restricted_engine is not None:
             restricted_engine.dispose()
         with admin_engine.begin() as db:
+            db.execute(
+                text(
+                    "DELETE FROM public.apex_rate_limit_windows "
+                    "WHERE apex_hostname = :hostname"
+                ),
+                {"hostname": f"{suffix}.trial.example"},
+            )
             db.execute(text(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
             db.execute(text(f"DROP TABLE IF EXISTS public.{public_table} CASCADE"))
             if role_created:
+                db.execute(
+                    text(
+                        "REVOKE SELECT, INSERT, UPDATE ON TABLE "
+                        f"public.apex_rate_limit_windows FROM {role_name}"
+                    )
+                )
+                db.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {role_name}"))
                 db.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
         admin_engine.dispose()
 

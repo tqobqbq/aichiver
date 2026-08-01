@@ -257,6 +257,49 @@ def test_rawtext_standalone_triple_stash_remains_rich_hole():
     assert hole.embedded == "__NEXT_DATA__"
 
 
+def test_rawtext_start_tag_with_optional_attributes_is_a_fixed_point():
+    template = Template(
+        parts=[
+            "<head>",
+            Hole(
+                field="head_items",
+                kind="iter",
+                item=Template(
+                    parts=[
+                        "<script",
+                        Hole(
+                            field="script_id_opt",
+                            kind="opt",
+                            body=Template(
+                                parts=[
+                                    ' id="',
+                                    Hole(field="script_id", opaque=True),
+                                    '"',
+                                ]
+                            ),
+                        ),
+                        ">",
+                        Hole(field="script", opaque=True),
+                        "</script>",
+                    ]
+                ),
+                count=(1, 1, 2),
+            ),
+            "</head>",
+        ]
+    )
+
+    codec = to_codec_html(template)
+    reparsed = from_codec_html(codec)
+
+    assert "<script{{#if script_id_opt}}" in codec
+    assert to_codec_html(reparsed) == codec
+    assert assert_extract(
+        reparsed,
+        '<head><script id="bootstrap">window.value = 1;</script></head>',
+    ).status == "ok"
+
+
 def test_atomic_hole_inside_rawtext_survives_semantic_round_trip():
     template = Template(parts=[
         "<html><head><title>",

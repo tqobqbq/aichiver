@@ -9,7 +9,7 @@
 - 主程序负责选择执行单元
 - 脚本负责抓取、持久化、发现和渲染
 - 主程序只接受受控输出
-- 正式 capture 回放统一走 `render_capture(capture_kind, capture_id)`；`render_view(capture_id)` 仅保留为 GET 兼容 hook
+- 脚本内部的精确 capture 渲染统一走 `render_capture(capture_kind, capture_id)`；`render_view(capture_id)` 仅保留为 GET 兼容 hook，公开浏览器回放则使用 `/render/{unix_seconds}/{original_url:path}`
 
 trial route package 在信任边界上是例外：worker 会在受限 trial 数据库上下文中执行 trial router 和 capture 脚本，主程序只接收 trial evidence。
 
@@ -23,7 +23,7 @@ trial route package 在信任边界上是例外：worker 会在受限 trial 数�
 - `analyze_html(script_id, capture_kind, capture_id)`
 - `render_capture(capture_kind, capture_id)`
 
-`render_view(capture_id)` 不是新契约的必需 hook，只作为旧 GET 脚本的兼容入口。
+`render_view(capture_id)` 不是新契约的必需 hook，只作为旧 GET 脚本的兼容入口。`receive_url` 与 `render_url` 是 routed gateway 实际使用的 URL 级入口，但也不属于 loader 对普通 crawler script 的最小必需集合。
 
 当前运行时仍然主要依赖 hook 名称约定，因此新增 hook 时必须同步修改文档、模板、helper 和测试。
 
@@ -82,12 +82,10 @@ When generated-script samples include stored HTML or text, the platform adds det
 
 - `simulate_schema()` 在 trial 期间总能工作
 - `apply_schema()` 必须检查 gate 状态
-- 真实 DDL 只在满足以下条件后开放：
-  - 至少 10 次成功且自验证通过的 trial
-  - 存在人工审核元数据
+- 真实 DDL 只在至少 10 次成功且自验证通过的 trial、`reviewed_at` 已设置后开放
 - route package trial 写入必须留在隔离 trial schema；正式 DDL 继续通过 `apply_schema()` 和治理 API 执行
 
-应优先使用平台提供的受控 helper，而不是自行拼装 DDL gate 逻辑。
+应优先使用平台提供的受控 helper，而不是自行拼装 DDL gate 逻辑。生产 custom-table DDL 还要求显式启用 `WEBARCHIVER_SITE_AI_APPLY_SCRIPT_DDL`；通过 trial/review gate 本身不会自动执行 DDL。
 
 ## `ScriptContext`
 
@@ -100,11 +98,26 @@ When generated-script samples include stored HTML or text, the platform adds det
 - DDL gate 状态（`can_enable_real_ddl`）
 - trial summary（`trial_summary`）
 - codebook 访问（`scheme_code`、`content_type_code`）
-- domain / URL upsert（`get_or_create_apex_domain`、`get_or_create_full_domain`、`get_or_create_url`）
+- domain / URL upsert（`get_or_create_apex_domain`、`get_or_create_full_domain`、`get_or_create_url`、`get_or_create_post_url`）
+- POST body 持久化（`get_or_create_request_body`）
 - URL 发现写入（`ingest_discovered_url`）
 - artifact 持久化（`store_artifact`）
+- 受治理自定义表 CRUD（`ensure_custom_table`、`write_custom_rows`、`select_custom_rows`、`update_custom_rows`、`delete_custom_rows`）
 
 注意：`ScriptContext` 的 domain/URL/artifact 方法底层调用 `src/webarchiver/storage/shared.py`。
+
+## Site-AI 存储选择
+
+被动 routed capture 的平台结算固定保存一份 source-response Artifact，并把可信的 capture id、来源 URL、抓取时间和 Artifact provenance 关联到 record。它不会再自动生成第二份 `site-ai-useful-artifact` 或 batch Artifact。
+
+其余持久化由生成脚本按站点需求显式选择：
+
+- `site_ai_record_views.record_json` 可以保存完整 record。
+- 受治理自定义表的 JSON、JSONB 或 TEXT 列可以保存完整结构化结果、正文或 raw HTML。
+- `store_artifact` 可用于需要独立对象身份的媒体、二进制、响应或其他内容，并把返回 id 放入可解析的 record/table 字段。
+- 不需要为了统一格式把多条 record 包装成 batch Artifact，也不要求用 Artifact 引用代替数据库中的完整文本或结构化内容。
+
+平台仍校验列类型、标识符、bind parameter、trial schema、事务和引用完整性，但不按内容语义决定脚本必须选哪种存储。生成代码应以完整信息、查询效率和站点特化回放为依据作出选择。
 
 ## Trial 与 Trusted 的能力边界
 
@@ -114,7 +127,7 @@ Trial package code may run real capture logic before review，但应理解它与
 
 - 新 `SessionLocal()` 会继承 trial schema binding
 - trial search path 不会回退到 `public`
-- 平台 SQLAlchemy 路径会阻止显式 `public.*` 写入
+- 平台 SQLAlchemy 路径会阻止显式 `public.*` 写入；唯一例外是平台限速器对 `public.apex_rate_limit_windows` 的窄授权 UPSERT
 - 通过项目 helper 与 `SessionLocal()` 产生的写入将落到指定 trial schema
 
 Reviewed and promoted packages 会走正常 trusted execution path，而不再处于 trial DB role isolation 约束下。
@@ -139,10 +152,10 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 
 适用于：
 
-- 请求体本身有保存价值并参与 URL 身份
-- 请求体 artifact 与规范化 Content-Type 组成 `RequestBody`
-- URL 与 `PostCapture` 引用同一 `request_body_id`
-- 响应体进入独立 `artifacts`
+- `post_urls` 注册端点，其唯一身份是 `(full_domain_id, scheme_code, path, request_content_type_code)`
+- 请求 body **不参与 URL 身份**；body 字节先保存为 Artifact，再与规范化请求 Content-Type 组成 `RequestBody(artifact_id, request_content_type_code)`
+- 每次 `post_captures.request_body_id` 引用该次实际发送的 `RequestBody`，响应体由独立的 `response_artifact_id` 引用
+- POST 由脚本显式 fire-once，不进入 frontier，框架不自动重试
 
 ### 示例脚本
 
@@ -150,9 +163,9 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 
 ### SiteScript 默认抓取与反爬 hook
 
-AI / route package 里的编号脚本默认继承 `scripts.system.site_script_base.SiteScript`。这个基类先把 GET/POST 归一化为 `ScriptRequestSpec`，再由 `request_transport(request_spec)` 执行平台受网络策略保护的 HTTP 请求；模板不携带 transport module 参数。确需特殊传输的手写脚本只能覆盖这一 typed hook，并对完整 spec 明确支持或拒绝，不能定义 URL-only transport。默认 `fetch()` 走平台 `CaptureOrchestrator`，先 requests，再按检测结果进入 browser、Cloudflare/captcha 外部 solver、login 或 proxy tier；升级链路无法通过时以 `blocked` 结果收尾（没有人工 handoff tier）。需要定制时可覆盖 provider seam——`capture_settings()`、`capture_orchestrator()`、`capture_providers()`、`capture_postprocessors()`（`scripts/system/site_script_base.py`）。被动限速也属于脚本扩展点：`rate_limit_windows=None` 使用运维默认，显式 tuple 完整替换默认（可以加严或放宽），`()` 表示该 routed script 不限速；需要按 URL 决策时可覆盖 `reserve_rate_limit(apex_id, *, url, cost)`，直接返回 `True` 放行而不消费 LRU。
+AI / route package 里的编号脚本默认继承 `scripts.system.site_script_base.SiteScript`。这个基类先把 GET/POST 归一化为 `ScriptRequestSpec`，再由 `request_transport(request_spec)` 执行平台受网络策略保护的 HTTP 请求；模板不携带 transport module 参数。确需特殊传输的手写脚本只能覆盖这一 typed hook，并对完整 spec 明确支持或拒绝，不能定义 URL-only transport。默认 `fetch()` 走平台 `CaptureOrchestrator`，先 requests，再按检测结果进入 browser、Cloudflare/captcha 外部 solver、login 或 proxy tier；升级链路无法通过时以 `blocked` 结果收尾（没有人工 handoff tier）。需要定制时可覆盖 provider seam——`capture_settings()`、`capture_orchestrator()`、`capture_providers()`、`capture_postprocessors()`（`scripts/system/site_script_base.py`）。平台会在每次 transport 前按规范 apex hostname 消费 PostgreSQL 全局额度。`rate_limit_windows=None` 或 `()` 保留运维默认；显式 tuple 只能降低同 duration 的 capacity 或新增 AND window，不能放宽或关闭平台底线。
 
-主动计划和自由函数脚本可使用 `webarchiver.script_api.network_gateway()`，或直接调用 `fetch_http` / `fetch_playwright`。`fetch_http` 固定走普通 HTTP GET/POST，`fetch_playwright` 固定走 Playwright 浏览器 GET；两者返回同一种 `FetchResponse`：`body` 始终是原始 `bytes`，另有 `status_code`、`content_type` 和规范化的 `cookies`，不公开完整响应 headers。它们自动计入主动计划的切片预算，但**不自动限速**；需要礼貌限速时，脚本先显式调用 `reserve_rate_limit(url, windows=..., cost=...)`，消费该 plan 子进程内共享的 apex fixed-window LRU。policy 是一组 AND 关系的 `(duration_seconds, capacity)` windows；一次 reserve 的正整数 cost 会在允许后原子加入所有窗口。未显式给 cost 时，主动 API 按发送前 URL 分类：document/HTML 或无法判断的类型 cost=10，明确非 HTML 静态资源、数据或压缩包 cost=1；显式正整数可覆盖分类。若 cost 大于任一窗口 capacity，则该请求永远无法准入，API 会立即抛 `ValueError`，不会返回零等待重试。它们也不建 `get_urls`、capture 或 artifact 行。文本和 JSON 由脚本按站点实际编码自行解码。需要保存时显式调用 `store_artifact`/表 API，需要完整平台捕获时显式调用 `capture_routed_url`，需要被动复扫时显式调用 `submit_url`。长 CPU/DB 循环应只在游标或批次真正推进后调用 `plan_progress()`，供无进展 watchdog 判断。脚本也可直接使用其他网络库；这类请求既不自动计入 gateway 预算，也不自动限速，除非脚本在发送前同样显式 reserve。当前自定义表使用数据库全局表名；schema 相同时可由多个域名共享并用域名/计划键区分，平台不做自动隔离。
+主动计划和自由函数脚本可使用 `webarchiver.script_api.network_gateway()`，或直接调用 `fetch_http` / `fetch_playwright`。`fetch_http` 固定走普通 HTTP GET/POST，`fetch_playwright` 固定走 Playwright 浏览器 GET；两者返回同一种 `FetchResponse`：`body` 始终是原始 `bytes`，另有 `status_code`、`content_type` 和规范化的 `cookies`，不公开完整响应 headers。它们自动计入主动计划的切片预算，并在 transport 前自动消费 PostgreSQL 全局限速额度；需要更严格的站点 policy 时，把 `rate_limit_windows=...` 直接传给 fetch helper，不要先手工 reserve 造成双重计费。policy 是一组 AND 关系的 `(duration_seconds, capacity)` windows；document/HTML 或无法判断的类型 cost=10，明确非 HTML 静态资源、数据或压缩包 cost=1。它们不建 apex、`get_urls`、capture 或 artifact 行。文本和 JSON 由脚本按站点实际编码自行解码。需要保存时显式调用 `store_artifact`/表 API，需要完整平台捕获时显式调用 `capture_routed_url`，需要被动复扫时显式调用 `submit_url`。长 CPU/DB 循环应只在游标或批次真正推进后调用 `plan_progress()`，供无进展 watchdog 判断。脚本也可直接使用其他网络库；平台无法保证或观测这类请求的限速，脚本若希望共用额度，应在发送前调用 `require_rate_limit(reserve_rate_limit(...))`。当前自定义表使用数据库全局表名；schema 相同时可由多个域名共享并用域名/计划键区分，平台不做自动隔离。
 
 ## 脚本模板
 
@@ -177,18 +190,7 @@ AI / route package 里的编号脚本默认继承 `scripts.system.site_script_ba
 
 ## Artifact 规则
 
-### GET capture
-
-- 一个 `get_capture`
-- 一个 `get_artifact`
-
-### POST capture
-
-- 一个规范化 `request_body`（请求 artifact + 请求 Content-Type）
-- 一个引用同一 `request_body_id` 的 `post_capture`
-- 一个响应 artifact
-
-artifact 复用键为 `(size, hash)`。
+所有实际写入 Artifact 的字节统一按 `(size_bytes, content_hash)` 复用。被动 GET 的 `get_captures.artifact_id` 引用平台保存的唯一 source-response Artifact；POST 的请求 Artifact 经 `request_bodies` 归一化后由 `post_captures.request_body_id` 引用，响应 Artifact 则由 `post_captures.response_artifact_id` 独立引用。不要根据请求 body 创建新的 `post_urls` 身份，也不要为 Site-AI record 自动派生 useful/batch Artifact；其他 Artifact 写入由脚本显式调用 `store_artifact`。
 
 ## 基线 URL 发现规则
 
@@ -212,6 +214,8 @@ artifact 复用键为 `(size, hash)`。
 ## AI 生成脚本建议
 
 AI 生成走 CLI agent loop（`site_ai/agent_generation.py`，唯一后端）：agent 在仓库外租约草稿目录中**直接编写**编号 `N.py`（SiteScript 子类）、同号 `N.codec.html` 与 `router.py`；程序侧以 AST 契约检查（`_validate_site_script_contract`）+ codec round-trip 校验把关，然后照常进入 script/trial 治理流程（trial schema 隔离、10 次试跑 DDL 门、人工审批晋升）。历史的 "profile → 受限 plan → 平台模板写入" 分阶段 provider 流程已删除。
+
+`list_fetch_routes` 和 `fetch_live_url` 是可选的现场探索工具，不是生成主线自动执行的抓取阶段。LLM 可自行决定是否使用 direct、proxy pool、HTTP 或 browser 获取公开 HTTP(S) 页面、跨域 API 和媒体；工具不实现 fetch 次数预算或本地 pacing，每次发送仍由平台全局 apex 限速器准入。LLM 也可返回严格 `action=refuse`：reason 必须非空，不得携带 payload 或 Artifact；拒绝不会注册脚本或把占位包放入 production package root。
 
 generated-script trial evaluation calls the platform worker capture boundary for each trial URL. This keeps generated capture execution on the same timeout-managed worker path as other script capture work, instead of loading generated capture code directly in the workflow process.
 

@@ -32,6 +32,12 @@ from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
 
+_NO_ACTIVE_CRAWL = {
+    "worthwhile": False,
+    "reason": "no evidence-backed periodic discovery value",
+}
+
+
 @pytest.fixture
 def database(tmp_path):
     engine = create_engine(
@@ -94,6 +100,7 @@ def _prepare(
     supersedes: dict[str, int] | None = None,
 ):
     return prepare_site_package(
+        active_crawl=_NO_ACTIVE_CRAWL,
         script_id=script_id,
         target_script_id=target_script_id,
         scripts=authored["scripts"],

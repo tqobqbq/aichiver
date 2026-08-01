@@ -13,8 +13,6 @@ from webarchiver.api.routes_site_ai import (
     request_site_ai_generation,
     rewrite_site_ai_package,
     site_ai_package_review,
-    update_site_ai_global_asset,
-    update_site_ai_package_asset,
 )
 from webarchiver.site_ai.package_runtime import SitePackageRuntimeError
 
@@ -90,13 +88,13 @@ def test_render_site_ai_url_returns_structured_failure_for_runtime_conflict() ->
 
 def test_list_site_ai_packages_calls_review_service() -> None:
     db = MagicMock()
-    expected = {"items": [{"id": 1}]}
+    expected = {"items": [{"id": 1}], "has_more": False, "next_cursor": None}
 
     with patch("webarchiver.api.routes_site_ai.review_service.list_packages", return_value=expected) as mock_list:
         result = list_site_ai_packages(status=" candidate ", limit=5, db=db)
 
     assert result == expected
-    mock_list.assert_called_once_with(db, status="candidate", limit=5)
+    mock_list.assert_called_once_with(db, status="candidate", before_id=None, limit=5)
 
 
 def test_request_site_ai_generation_forwards_apex_identity() -> None:
@@ -161,28 +159,6 @@ def test_rewrite_site_ai_package_forwards_instruction() -> None:
 
     assert result == expected
     mock_rewrite.assert_called_once_with(db, package_id=4, instruction="fix body")
-
-
-def test_update_site_ai_assets_forward_scope_and_content() -> None:
-    db = MagicMock()
-    expected = {"path": "x"}
-
-    with patch("webarchiver.api.routes_site_ai.review_service.update_asset", return_value=expected) as mock_asset:
-        assert update_site_ai_package_asset(4, "local_notes", {"content": " note "}, db=db) == expected
-        assert update_site_ai_global_asset("global_prompt", {"content": "prompt"}, db=db) == expected
-
-    assert mock_asset.call_args_list[0].kwargs == {
-        "package_id": 4,
-        "key": "local_notes",
-        "content": " note ",
-        "scope": "package",
-    }
-    assert mock_asset.call_args_list[1].kwargs == {
-        "package_id": None,
-        "key": "global_prompt",
-        "content": "prompt",
-        "scope": "global",
-    }
 
 
 def test_record_site_ai_production_review_forwards_decision() -> None:

@@ -40,10 +40,19 @@ _LIVE_CHECK = {
     "required_fields": ["source_url", "title"],
     "min_records": 1,
 }
+_NO_ACTIVE_CRAWL = {
+    "worthwhile": False,
+    "reason": "periodic active crawling has no evidence-backed value",
+}
+_ACTIVE_CRAWL = {
+    "worthwhile": True,
+    "evidence": "stable identifiers and a freshness boundary support periodic discovery",
+}
 _ARTIFACTS = FinishArtifacts(
     scripts=["0.py"],
     codecs=["0.codec.html"],
     router="router.py",
+    active_crawl=_NO_ACTIVE_CRAWL,
     live_checks=[_LIVE_CHECK],
     knowledge={"no_candidate_reason": "no reusable cross-site lesson"},
 )
@@ -75,6 +84,7 @@ def _supervisor(
     run_id: str = "run",
     source_dir: Path | None = None,
     reference_root: Path | None = None,
+    model_workspace: Path | None = None,
     max_draft_bytes: int | None = 1024,
     candidate_knowledge_baseline: dict[str, str] | None = None,
 ) -> SiteAiAgentSupervisor:
@@ -87,6 +97,7 @@ def _supervisor(
         apex_domain_id=7,
         apex_hostname="example.test",
         agent_turn=agent_turn,
+        model_workspace=model_workspace,
         validate_target=lambda _request: ResolvedTarget(
             folder_key="target",
             source_dir=source_dir,
@@ -114,7 +125,7 @@ def test_lease_rejects_skipping_the_active_build() -> None:
         _lease().transition(LeaseState.APPROVED)
 
 
-def test_control_envelope_is_finish_only() -> None:
+def test_control_envelope_accepts_only_strict_terminal_actions() -> None:
     envelope = _finish()
     assert envelope.phase == "build"
     assert envelope.action == "finish"
@@ -136,6 +147,17 @@ def test_control_envelope_is_finish_only() -> None:
                 "folder": {"choice": "new", "new_folder_name": "x"},
             }
         )
+    refusal = ControlEnvelope(action="refuse", reason="  no stable schema  ")
+    assert refusal.reason == "no stable schema"
+    assert refusal.artifacts is None
+    with pytest.raises(ValidationError, match="non-empty reason"):
+        ControlEnvelope(action="refuse", reason="  ")
+    with pytest.raises(ValidationError, match="must not contain artifacts"):
+        ControlEnvelope(
+            action="refuse",
+            reason="no stable schema",
+            artifacts=_ARTIFACTS,
+        )
 
 
 def test_finish_artifacts_validate_lineage_plans_and_live_coverage() -> None:
@@ -152,6 +174,7 @@ def test_finish_artifacts_validate_lineage_plans_and_live_coverage() -> None:
                 "no_progress_seconds": 10,
             },
         },
+        active_crawl=_ACTIVE_CRAWL,
         live_checks=[{**_LIVE_CHECK, "crawler": "1.py"}],
         knowledge={"no_candidate_reason": "site-specific behavior"},
     )
@@ -168,6 +191,7 @@ def test_finish_artifacts_validate_lineage_plans_and_live_coverage() -> None:
             codecs=["1.codec.html"],
             router="router.py",
             supersedes={"1.py": -1},
+            active_crawl=_NO_ACTIVE_CRAWL,
             live_checks=[{**_LIVE_CHECK, "crawler": "1.py"}],
             knowledge={"no_candidate_reason": "site-specific behavior"},
         )
@@ -177,6 +201,7 @@ def test_finish_artifacts_validate_lineage_plans_and_live_coverage() -> None:
             codecs=["1.codec.html"],
             router="router.py",
             plans={"plans.py:full": 0},
+            active_crawl=_ACTIVE_CRAWL,
             live_checks=[{**_LIVE_CHECK, "crawler": "1.py"}],
             knowledge={"no_candidate_reason": "site-specific behavior"},
         )
@@ -185,6 +210,7 @@ def test_finish_artifacts_validate_lineage_plans_and_live_coverage() -> None:
             scripts=["0.py"],
             codecs=["0.codec.html"],
             router="router.py",
+            active_crawl=_NO_ACTIVE_CRAWL,
             live_checks=[{**_LIVE_CHECK, "crawler": "1.py"}],
             knowledge={"no_candidate_reason": "site-specific behavior"},
         )
@@ -193,7 +219,166 @@ def test_finish_artifacts_validate_lineage_plans_and_live_coverage() -> None:
             scripts=["0.py", "1.py"],
             codecs=["0.codec.html", "1.codec.html"],
             router="router.py",
+            active_crawl=_NO_ACTIVE_CRAWL,
             live_checks=[_LIVE_CHECK],
+            knowledge={"no_candidate_reason": "site-specific behavior"},
+        )
+
+
+def test_finish_artifacts_require_active_crawl_and_align_it_with_plans() -> None:
+    common = {
+        "scripts": ["0.py"],
+        "codecs": ["0.codec.html"],
+        "router": "router.py",
+        "live_checks": [_LIVE_CHECK],
+        "knowledge": {"no_candidate_reason": "site-specific behavior"},
+    }
+
+    with pytest.raises(ValidationError, match="active_crawl"):
+        FinishArtifacts.model_validate(common)
+    with pytest.raises(ValidationError, match="at least one plan"):
+        FinishArtifacts.model_validate(
+            {**common, "active_crawl": _ACTIVE_CRAWL, "plans": {}}
+        )
+    with pytest.raises(ValidationError, match="positive interval_seconds"):
+        FinishArtifacts.model_validate(
+            {
+                **common,
+                "active_crawl": _ACTIVE_CRAWL,
+                "plans": {"plans.py:full": None},
+            }
+        )
+    with pytest.raises(ValidationError, match="plans to be empty"):
+        FinishArtifacts.model_validate(
+            {
+                **common,
+                "active_crawl": _NO_ACTIVE_CRAWL,
+                "plans": {"plans.py:incremental": 3600},
+            }
+        )
+
+    combined = FinishArtifacts.model_validate(
+        {
+            **common,
+            "active_crawl": _ACTIVE_CRAWL,
+            "plans": {
+                "plans.py:full": None,
+                "plans.py:incremental": 3600,
+            },
+        }
+    )
+    assert combined.active_crawl.worthwhile is True
+    assert combined.plans["plans.py:incremental"] == 3600
+
+
+def _flow_live_checks() -> list[dict[str, object]]:
+    return [
+        {
+            "url": "https://example.test/items",
+            "page_type": "item-listing",
+            "page_role": "listing",
+            "crawler": "0.py",
+            "source_capture_ids": [1],
+            "record_types": ["item-listing"],
+            "required_fields": ["source_url", "detail_urls", "next_url"],
+            "discovery_links": [
+                {
+                    "field": "detail_urls",
+                    "target_crawler": "1.py",
+                    "target_page_type": "item-detail",
+                    "min_urls": 1,
+                }
+            ],
+            "pagination": {
+                "next_url_field": "next_url",
+                "target_crawler": "0.py",
+            },
+        },
+        {
+            "url": "https://example.test/items/1",
+            "page_type": "item-detail",
+            "page_role": "detail",
+            "crawler": "1.py",
+            "source_capture_ids": [2],
+            "record_types": ["item"],
+            "required_fields": ["source_url", "body"],
+            "primary_content_fields": ["body"],
+        },
+    ]
+
+
+def test_finish_artifacts_accepts_declared_listing_to_detail_flow() -> None:
+    artifacts = FinishArtifacts(
+        scripts=["0.py", "1.py"],
+        codecs=["0.codec.html", "1.codec.html"],
+        router="router.py",
+        active_crawl=_NO_ACTIVE_CRAWL,
+        live_checks=_flow_live_checks(),
+        knowledge={"no_candidate_reason": "site-specific behavior"},
+    )
+
+    listing, detail = artifacts.live_checks
+    assert listing.discovery_links is not None
+    assert listing.discovery_links[0].target_crawler == detail.crawler
+    assert listing.discovery_links[0].target_page_type == detail.page_type
+
+
+def test_finish_artifacts_rejects_unknown_discovery_and_next_crawlers() -> None:
+    checks = _flow_live_checks()
+    checks[0]["discovery_links"] = [
+        {
+            "field": "detail_urls",
+            "target_crawler": "1.py",
+            "target_page_type": "unknown-detail",
+        }
+    ]
+    with pytest.raises(ValidationError, match="must match a declared detail"):
+        FinishArtifacts(
+            scripts=["0.py", "1.py"],
+            codecs=["0.codec.html", "1.codec.html"],
+            router="router.py",
+            active_crawl=_NO_ACTIVE_CRAWL,
+            live_checks=checks,
+            knowledge={"no_candidate_reason": "site-specific behavior"},
+        )
+
+    checks = _flow_live_checks()
+    checks[0]["pagination"] = {
+        "next_url_field": "next_url",
+        "target_crawler": "missing.py",
+    }
+    with pytest.raises(ValidationError, match="next_url pagination references unknown"):
+        FinishArtifacts(
+            scripts=["0.py", "1.py"],
+            codecs=["0.codec.html", "1.codec.html"],
+            router="router.py",
+            active_crawl=_NO_ACTIVE_CRAWL,
+            live_checks=checks,
+            knowledge={"no_candidate_reason": "site-specific behavior"},
+        )
+
+
+def test_finish_artifacts_requires_every_detail_check_to_be_discovered() -> None:
+    checks = _flow_live_checks()
+    checks.append(
+        {
+            "url": "https://example.test/articles/1",
+            "page_type": "article-detail",
+            "page_role": "detail",
+            "crawler": "2.py",
+            "source_capture_ids": [3],
+            "record_types": ["article"],
+            "required_fields": ["source_url", "body"],
+            "primary_content_fields": ["body"],
+        }
+    )
+    with pytest.raises(ValidationError, match="not reachable"):
+        FinishArtifacts(
+            scripts=["0.py", "1.py", "2.py"],
+            codecs=["0.codec.html", "1.codec.html", "2.codec.html"],
+            router="router.py",
+            active_crawl=_NO_ACTIVE_CRAWL,
+            live_checks=checks,
             knowledge={"no_candidate_reason": "site-specific behavior"},
         )
 
@@ -231,10 +416,10 @@ def test_folder_request_accepts_each_host_owned_target_kind() -> None:
     assert FolderRequest(choice="apex", apex_domain_id=9).apex_domain_id == 9
 
 
-def test_control_envelope_schema_is_compact_finish_only_wire() -> None:
+def test_control_envelope_schema_is_compact_terminal_wire() -> None:
     schema = control_envelope_schema()
     assert set(schema["properties"]) == {"action", "reason", "payload_json"}
-    assert schema["properties"]["action"]["enum"] == ["finish"]
+    assert schema["properties"]["action"]["enum"] == ["finish", "refuse"]
     assert schema["required"] == ["action", "reason", "payload_json"]
     assert schema["additionalProperties"] is False
     encoded = json.dumps(schema, separators=(",", ":"))
@@ -265,6 +450,25 @@ def test_control_envelope_scalar_wire_round_trips_strict_artifacts() -> None:
     ):
         with pytest.raises((ValueError, ValidationError), match=message):
             parse_control_envelope_json(json.dumps(payload))
+
+
+def test_control_envelope_refusal_wire_requires_reason_and_empty_payload() -> None:
+    wire = {
+        "action": "refuse",
+        "reason": "representative pages have incompatible schemas",
+        "payload_json": "{}",
+    }
+
+    assert parse_control_envelope_json(json.dumps(wire)) == ControlEnvelope(
+        action="refuse",
+        reason="representative pages have incompatible schemas",
+    )
+    with pytest.raises((ValueError, ValidationError), match="non-empty reason"):
+        parse_control_envelope_json(json.dumps({**wire, "reason": "  "}))
+    with pytest.raises(ValueError, match="exactly an empty object"):
+        parse_control_envelope_json(
+            json.dumps({**wire, "payload_json": '{"scripts":[]}'})
+        )
 
 
 def test_agent_run_round_trips_io_sessions_and_events(tmp_path: Path) -> None:
@@ -361,14 +565,15 @@ def test_supervisor_build_is_single_finish_only_turn(tmp_path: Path) -> None:
     assert len(calls) == 1
     call = calls[0]
     assert call["phase"] == "build"
-    assert call["sandbox"] == "workspace-write"
+    assert call["sandbox"] == "read-only"
     assert call["resume_session"] is None
     assert call["add_dirs"] is None
     assert call["output_schema"] == control_envelope_schema()
     assert call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"] == lease.draft_root
     assert call["mcp_env"][SQLALCHEMY_CEXT_RUNTIME_ENV] == SQLALCHEMY_CEXT_RUNTIME_DISABLED
     assert "AUTONOMOUS WORKSPACE" in call["prompt"]
-    assert "CODE-SUPPLIED TARGET DATA" in call["prompt"]
+    assert "CODE-SUPPLIED TARGET DATA" not in call["prompt"]
+    assert "Apex=" not in call["prompt"]
     assert supervisor.turn_metrics[0]["phase"] == "build"
 
     assert supervisor.finish().state is LeaseState.FINISHED
@@ -376,9 +581,51 @@ def test_supervisor_build_is_single_finish_only_turn(tmp_path: Path) -> None:
     assert "target" not in supervisor.run.active_folder_locks()
 
 
+def test_supervisor_keeps_cli_workspace_separate_from_mcp_draft(
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, object]] = []
+    workspace = tmp_path / "anonymous-cli" / "workspace"
+    workspace.mkdir(parents=True)
+
+    def agent_turn(**kwargs) -> AgentTurnResult:
+        calls.append(kwargs)
+        return AgentTurnResult(envelope=_finish(), session_id="session-1")
+
+    supervisor = _supervisor(
+        tmp_path,
+        agent_turn,
+        run_id="separate-workspace",
+        model_workspace=workspace,
+    )
+    lease = supervisor.grant(
+        FolderRequest(choice="new", new_folder_name="example")
+    )
+    supervisor.build(
+        prompt="TARGET CONTEXT: one authoritative copy",
+        context={"entry_urls": ["https://example.test/"]},
+    )
+
+    [call] = calls
+    assert Path(call["cwd"]) == workspace.resolve()
+    assert call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"] == lease.draft_root
+    assert Path(call["cwd"]) != Path(lease.draft_root)
+    assert list(workspace.iterdir()) == []
+    assert str(call["prompt"]).count("TARGET CONTEXT") == 1
+
+
 @pytest.mark.parametrize(
     ("provider_metrics", "expected_action", "model_invoked"),
     [
+        (
+            {
+                "model_invoked": True,
+                "timed_out": True,
+                "model_visible_leakage_audit": {"passed": False},
+            },
+            "model_visible_leakage",
+            True,
+        ),
         ({"model_invoked": True, "timed_out": True}, "timeout", True),
         ({"model_invoked": True, "is_error": True}, "transport_error", True),
         ({}, "transport_error", False),
@@ -504,6 +751,11 @@ def test_supervisor_mcp_env_exposes_only_validated_roots_and_baseline(
     monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "sqlite+pysqlite:///test.sqlite3")
     monkeypatch.setenv("WEBARCHIVER_PROXY_POOL_ENABLED", "true")
     monkeypatch.setenv("WEBARCHIVER_PROXY_COOLDOWN_SECONDS", "5.0")
+    monkeypatch.setenv("WEBARCHIVER_SITE_AI_SQLITE_EVALUATION", "1")
+    monkeypatch.setenv(
+        "WEBARCHIVER_SITE_AI_SQLITE_EVALUATION_CUSTOM_TABLES",
+        "1",
+    )
     supervisor = _supervisor(
         tmp_path,
         lambda **_kwargs: AgentTurnResult(envelope=_finish()),
@@ -521,6 +773,8 @@ def test_supervisor_mcp_env_exposes_only_validated_roots_and_baseline(
     assert os.path.isabs(env["PYTHONPATH"].split(os.pathsep)[0])
     assert env["WEBARCHIVER_PROXY_POOL_ENABLED"] == "true"
     assert env["WEBARCHIVER_PROXY_COOLDOWN_SECONDS"] == "5.0"
+    assert env["WEBARCHIVER_SITE_AI_SQLITE_EVALUATION"] == "1"
+    assert env["WEBARCHIVER_SITE_AI_SQLITE_EVALUATION_CUSTOM_TABLES"] == "1"
     assert env[SQLALCHEMY_CEXT_RUNTIME_ENV] == SQLALCHEMY_CEXT_RUNTIME_DISABLED
 
 

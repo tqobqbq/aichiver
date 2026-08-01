@@ -91,10 +91,37 @@ def induction_capture_groups(
     rows: list[dict[str, object]] = []
     for group in groups.values():
         capture_ids = list(group["capture_ids"])
+        captures = list(group["captures"])
+        normalized_urls = [
+            _capture_instance_url(str(capture["url"]))
+            for capture in captures
+        ]
+        distinct_url_count = len(set(normalized_urls))
+        recommended_capture_ids: list[int] = []
+        seen_urls: set[str] = set()
+        for capture, normalized_url in zip(captures, normalized_urls, strict=True):
+            if normalized_url in seen_urls:
+                continue
+            seen_urls.add(normalized_url)
+            recommended_capture_ids.append(int(capture["capture_id"]))
+        recommended_capture_ids.extend(
+            int(capture["capture_id"])
+            for capture in captures
+            if int(capture["capture_id"]) not in recommended_capture_ids
+        )
         rows.append(
             {
                 **group,
                 "capture_count": len(capture_ids),
+                "distinct_url_count": distinct_url_count,
+                "recommended_capture_ids": recommended_capture_ids,
+                "evidence_quality": (
+                    "route_instance_diverse"
+                    if distinct_url_count >= 2
+                    else "temporal_only"
+                    if len(capture_ids) >= 2
+                    else "insufficient"
+                ),
                 "ready_for_induction": len(capture_ids) >= 2,
             }
         )
@@ -131,6 +158,25 @@ def induction_route_pattern(url: str) -> str:
     if not path:
         path = "/"
     return f"{scheme}://{authority}{path}"
+
+
+def _capture_instance_url(url: str) -> str:
+    """Normalize one page instance while retaining query-level pagination."""
+
+    try:
+        parsed = urlsplit(str(url or "").strip())
+        scheme = parsed.scheme.casefold()
+        hostname = (parsed.hostname or "").casefold()
+        port = parsed.port
+    except ValueError:
+        return str(url or "").strip()
+    if scheme not in {"http", "https"} or not hostname:
+        return str(url or "").strip()
+    host_literal = f"[{hostname}]" if ":" in hostname else hostname
+    authority = host_literal if port is None else f"{host_literal}:{port}"
+    return f"{scheme}://{authority}{parsed.path or '/'}" + (
+        f"?{parsed.query}" if parsed.query else ""
+    )
 
 
 def induction_dom_shape_sha256(html: str) -> str | None:

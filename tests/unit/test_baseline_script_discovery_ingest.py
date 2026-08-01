@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import random
 import sys
 from pathlib import Path
@@ -22,7 +21,6 @@ from webarchiver.db.models import (
     CrawlerScript,
     GetCapture,
     GetUrl,
-    ReplayUrlkeyCaptureIndex,
     ScriptTrial,
     TopicTermCandidate,
 )
@@ -199,7 +197,7 @@ def test_release_redundant_html_raw_bytes_keeps_the_only_available_body() -> Non
     assert binary.raw_bytes == b"\x00\x01"
 
 
-def test_capture_and_record_artifact_payloads_have_separate_semantics() -> None:
+def test_capture_payload_is_the_only_default_artifact_payload() -> None:
     module = _load_baseline_module()
     script = _script(module)
     script.codec_records = True
@@ -216,12 +214,6 @@ def test_capture_and_record_artifact_payloads_have_separate_semantics() -> None:
     assert content_type == "text/html"
     assert processor_script_id == 0
 
-    derived = script.record_artifact_payload(url="u", capture_result=html)
-    assert derived is not None
-    derived_payload, derived_content_type = derived
-    assert derived_content_type.startswith("application/json")
-    assert b"Useful body text." in derived_payload
-
     empty_raw = CaptureResult(
         request_url="u",
         content_type="text/html",
@@ -232,7 +224,7 @@ def test_capture_and_record_artifact_payloads_have_separate_semantics() -> None:
     assert payload == b""
 
 
-def test_store_capture_keeps_raw_response_separate_from_derived_record_artifact(
+def test_store_capture_keeps_one_source_response_artifact_without_derived_artifact(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -293,24 +285,17 @@ def test_store_capture_keeps_raw_response_separate_from_derived_record_artifact(
         raw_artifact = db.get(Artifact, capture.artifact_id)
         assert written_request is not None
         assert written_request.record_view is not None
-        record_ref = written_request.record_view["artifact_refs"]["useful_payload"]
-        derived_artifact = db.get(Artifact, record_ref["artifact_id"])
-        assert raw_artifact is not None and derived_artifact is not None
-        assert raw_artifact.id != derived_artifact.id
+        assert "artifact_refs" not in written_request.record_view
+        assert db.query(Artifact).count() == 1
+        assert raw_artifact is not None
         assert capture.artifact_processor_script_id == 0
         assert storage.get_bytes(raw_artifact.storage_path) == raw_response
-
-        derived = json.loads(storage.get_bytes(derived_artifact.storage_path))
-        assert derived["profile"] == "site-ai-useful-artifact-v1"
-        assert derived["source_url"] == capture_result.final_url
-        assert "Exact response bytes." in derived["useful_text"]
 
         db.rollback()
         assert db.query(CrawlerScript).count() == 0
         assert db.query(GetUrl).count() == 0
         assert db.query(Artifact).count() == 0
         assert db.query(GetCapture).count() == 0
-        assert db.query(ReplayUrlkeyCaptureIndex).count() == 0
         assert db.query(ScriptTrial).count() == 0
     finally:
         db.rollback()
@@ -383,7 +368,6 @@ def test_store_capture_uncertain_release_aborts_root_without_relational_leak(
             assert check.query(GetUrl).count() == 0
             assert check.query(Artifact).count() == 0
             assert check.query(GetCapture).count() == 0
-            assert check.query(ReplayUrlkeyCaptureIndex).count() == 0
             assert check.query(ScriptTrial).count() == 0
     finally:
         db.rollback()

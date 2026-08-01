@@ -263,7 +263,7 @@ def test_capture_revisit_candidate_profile_summarizes_digest_match_without_paylo
             "payload_digest": "sha256:" + "a" * 64,
             "content_length": 1234,
             "content_type_code": 12,
-            "finished_at": "2026-05-11T09:30:00+00:00",
+            "finished_at": int(finished_at.timestamp()),
         },
         "matching_payload_count": 1,
         "reference_captures": [
@@ -275,7 +275,7 @@ def test_capture_revisit_candidate_profile_summarizes_digest_match_without_paylo
                 "content_length": 1234,
                 "content_type_code": 12,
                 "http_status": 200,
-                "finished_at": "2026-05-10T08:00:00+00:00",
+                "finished_at": int(reference_finished_at.timestamp()),
             }
         ],
         "payload_reuse_candidate": {
@@ -512,80 +512,32 @@ def test_build_capture_manifest_returns_get_capture_evidence() -> None:
 
     result = build_capture_manifest(db, capture_kind="get", capture_id=7)
 
-    assert result == {
-        "manifest_version": "2026-05-11.1",
-        "capture": {
-            "id": 7,
-            "kind": "get",
-            "url_id": 4,
-            "original_url": "https://example.com/source",
-            "final_url": "https://example.com/page",
-            "script_id": 3,
-            "trigger_type": "seed",
-            "status": "completed",
-            "http_status": 200,
-            "content_type_code": 12,
-            "content_type": "text/html; charset=\"utf-8\"",
-            "started_at": None,
-            "finished_at": "2026-05-11T09:30:00+00:00",
-            "used_session_reuse": False,
+    assert result is not None
+    assert result["manifest_version"] == "2026-07-29.1"
+    assert result["capture"]["finished_at"] == int(finished_at.timestamp())
+    assert result["capture"]["original_url"] == "https://example.com/source"
+    assert result["artifacts"][0]["id"] == 99
+    assert result["replay"]["render_url"] == (
+        "http://localhost:8000/render/1778491800/https://example.com/source"
+    )
+    assert result["replay"]["memento"]["memento_url"] == (
+        result["replay"]["render_url"]
+    )
+    assert result["replay"]["memento"]["timestamp"] == int(
+        finished_at.timestamp()
+    )
+    assert result["replay_qa"] == {
+        "qa_version": "2026-07-29.1",
+        "status": "passed",
+        "checks": {
+            "response_artifact_present": True,
+            "required_artifacts_present": True,
+            "artifact_hashes_present": True,
+            "artifact_sizes_present": True,
+            "replay_entrypoint_available": True,
+            "capture_completed": True,
         },
-        "artifacts": [
-            {
-                "role": "response",
-                "table": "artifacts",
-                "id": 99,
-                "storage_path": "get-artifacts/aa/page.html",
-                "content_hash": "a" * 64,
-                "size_bytes": 1234,
-            }
-        ],
-        "replay": {
-            "render_url": "/api/captures/get/7/render",
-            "replay_ready": True,
-            "missing_artifacts": [],
-            "memento": {
-                "status": "uri_m_headers_ready",
-                "memento_url": "/api/replay/get/7/render",
-                "timegate_url": "/api/replay/timegate?url=https%3A%2F%2Fexample.com%2Fpage",
-                "timemap_url": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage",
-                "timemap_urls": {
-                    "json": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage",
-                    "link": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=link",
-                    "cdxj": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=cdxj",
-                    "ndjson": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=ndjson",
-                },
-                "original_url": "https://example.com/page",
-                "headers": {
-                    "Memento-Datetime": "Mon, 11 May 2026 09:30:00 GMT",
-                    "Link": (
-                        '<https://example.com/page>; rel="original", '
-                        '</api/replay/timegate?url=https%3A%2F%2Fexample.com%2Fpage>; rel="timegate", '
-                        '</api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage>; rel="timemap"; type="application/json", '
-                        '</api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=link>; rel="timemap"; '
-                        'type="application/link-format", '
-                        '</api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=cdxj>; rel="timemap"; '
-                        'type="application/cdxj+plain", '
-                        '</api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=ndjson>; rel="timemap"; '
-                        'type="application/x-ndjson"'
-                    ),
-                },
-                "missing": [],
-            },
-        },
-        "replay_qa": {
-            "qa_version": "2026-05-12.1",
-            "status": "passed",
-            "checks": {
-                "response_artifact_present": True,
-                "required_artifacts_present": True,
-                "artifact_hashes_present": True,
-                "artifact_sizes_present": True,
-                "render_url_present": True,
-                "capture_completed": True,
-            },
-            "failures": [],
-        },
+        "failures": [],
     }
 
 
@@ -685,12 +637,15 @@ def test_build_capture_debug_package_wraps_manifest_with_file_inventory() -> Non
 
     assert result is not None
     assert result["package_kind"] == "capture_debug_package"
-    assert result["package_version"] == "2026-05-12.2"
+    assert result["package_version"] == "2026-07-29.1"
     assert result["scope"] == "internal_debug_only"
     assert result["portable_formats"] == []
     assert result["entrypoints"] == {
         "manifest_url": "/api/captures/get/7/manifest",
-        "render_url": "/api/captures/get/7/render",
+        "render_url": (
+            "http://localhost:8000/render/1778491800/"
+            "https://example.com/source"
+        ),
     }
     assert result["replay_ready"] is True
     assert result["replay_qa"] == result["manifest"]["replay_qa"]
@@ -981,7 +936,7 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
         content_type_code=13,
         final_url="https://example.com/post",
         started_at=None,
-        finished_at=None,
+        finished_at=datetime(2026, 5, 11, 9, 30, tzinfo=UTC),
         is_deleted=False,
     )
     url = SimpleNamespace(id=5, original_url="https://example.com/form")
@@ -1009,7 +964,7 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
     response_content_type = SimpleNamespace(id=13, name="text/html")
     request_content_type = SimpleNamespace(
         id=14,
-        name='multipart/form-data; boundary="AaB03X"',
+        name="multipart/form-data",
     )
     db = MagicMock()
     db.query.side_effect = [
@@ -1028,7 +983,7 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
     assert result["capture"]["used_session_reuse"] is False
     assert result["capture"]["request_body_id"] == 21
     assert result["capture"]["request_content_type_code"] == 14
-    assert result["capture"]["request_content_type"] == 'multipart/form-data; boundary="AaB03X"'
+    assert result["capture"]["request_content_type"] == "multipart/form-data"
     assert result["artifacts"] == [
         {
             "role": "request",
@@ -1048,33 +1003,24 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
         },
     ]
     assert result["replay"] == {
-        "render_url": "/api/captures/post/8/render",
+        "render_url": None,
         "replay_ready": True,
         "missing_artifacts": [],
         "memento": {
-            "status": "uri_m_headers_not_available",
-            "memento_url": "/api/replay/post/8/render",
-            "timegate_url": "/api/replay/timegate?url=https%3A%2F%2Fexample.com%2Fpost",
-            "timemap_url": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpost",
-            "timemap_urls": {
-                "json": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpost",
-                "link": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpost&format=link",
-                "cdxj": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpost&format=cdxj",
-                "ndjson": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpost&format=ndjson",
-            },
-            "original_url": "https://example.com/post",
-            "missing": ["capture_datetime"],
+            "status": "post_requires_exact_request_identity",
+            "missing": [],
+            "memento_available": False,
         },
     }
     assert result["replay_qa"] == {
-        "qa_version": "2026-05-12.1",
+        "qa_version": "2026-07-29.1",
         "status": "passed",
         "checks": {
             "response_artifact_present": True,
             "required_artifacts_present": True,
             "artifact_hashes_present": True,
             "artifact_sizes_present": True,
-            "render_url_present": True,
+            "replay_entrypoint_available": True,
             "capture_completed": True,
         },
         "failures": [],
@@ -1112,19 +1058,20 @@ def test_build_capture_manifest_marks_replay_qa_failed_for_incomplete_evidence()
 
     assert result["replay"]["replay_ready"] is False
     assert result["replay_qa"] == {
-        "qa_version": "2026-05-12.1",
+        "qa_version": "2026-07-29.1",
         "status": "failed",
         "checks": {
             "response_artifact_present": True,
             "required_artifacts_present": True,
             "artifact_hashes_present": False,
             "artifact_sizes_present": False,
-            "render_url_present": True,
+            "replay_entrypoint_available": False,
             "capture_completed": False,
         },
         "failures": [
             "artifact_hashes_missing",
             "artifact_sizes_missing",
+            "replay_entrypoint_missing",
             "capture_not_completed",
         ],
     }

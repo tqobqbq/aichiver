@@ -137,6 +137,14 @@ def test_parser_includes_generate_secret_key_command() -> None:
     assert args.command == "generate-secret-key"
 
 
+def test_parser_includes_generate_multipart_boundary_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["generate-multipart-boundary"])
+
+    assert args.command == "generate-multipart-boundary"
+
+
 def test_parser_includes_readiness_snapshot_command() -> None:
     parser = build_parser()
 
@@ -761,6 +769,20 @@ def test_generate_secret_key_returns_urlsafe_secret() -> None:
     assert "\n" not in secret
     assert " " not in secret
     assert secret not in {"change-me-in-production", "replace-with-at-least-32-random-characters"}
+
+
+def test_generate_multipart_boundary_returns_high_entropy_token() -> None:
+    from webarchiver.request_identity import (
+        generate_multipart_boundary,
+        validate_multipart_boundary,
+    )
+
+    first = generate_multipart_boundary()
+    second = generate_multipart_boundary()
+
+    assert first != second
+    assert len(first) == 64
+    assert validate_multipart_boundary(first, fixed=True) == first
 
 
 def test_build_productization_gate_requires_configured_provider_and_version_smoke() -> None:
@@ -1545,7 +1567,6 @@ def test_main_background_maintenance_daemon_prints_summary(capsys) -> None:
 
     daemon.assert_called_once_with(max_run_seconds=0.0, force_enabled=True)
     assert json.loads(capsys.readouterr().out) == payload
-
 
 
 

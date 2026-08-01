@@ -9,6 +9,7 @@ import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
@@ -25,8 +26,15 @@ from webarchiver.site_ai.package_crawlers import (
 )
 from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
 from webarchiver.site_ai.contracts import (
+    NextUrlPagination,
     OneOfRecordSchemaContract,
     TemplateContract,
+)
+from webarchiver.site_ai.induction_groups import induction_capture_groups
+from webarchiver.site_ai.induction_state import (
+    INDUCTION_COMPLETION_PROFILE,
+    InductionStateError,
+    audit_induction_completion,
 )
 from webarchiver.site_ai.runtime_assertions import (
     SiteAiAssertionError,
@@ -35,9 +43,19 @@ from webarchiver.site_ai.runtime_assertions import (
     project_record_view,
 )
 from webarchiver.site_ai.round_trip_samples import (
+    ROUND_TRIP_SAMPLE_LIMIT,
     historical_html_samples_for_apex,
+    preferred_round_trip_capture_ids,
     route_samples_to_codecs,
     script_codec_names,
+)
+from webarchiver.site_ai.source_capture_provenance import (
+    capture_evidence_rows,
+    validate_source_capture_provenance,
+)
+from webarchiver.site_ai.target_routing import (
+    audit_code_owned_target_routing,
+    target_routing_issue_messages,
 )
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract
@@ -124,6 +142,9 @@ _LIVE_PROVENANCE_FIELDS = frozenset(
 _OVERMASK_PAGE_RATIO = 0.95
 _MAX_OVERMASK_FIELD_EVIDENCE = 4
 _GENERATED_CODE_POLICY_PROFILE = "webarchiver-generated-code-capabilities-v2"
+_PASSIVE_FLOW_SUBMISSION_CALLS = frozenset(
+    {"capture_routed_url", "submit_url", "submit_urls"}
+)
 _FORBIDDEN_IMPORT_ROOTS = frozenset(
     {
         "builtins",
@@ -228,6 +249,14 @@ _FORBIDDEN_ATTRIBUTE_NAMES = frozenset(
 # handle, or networking client under any alias.  Keep imports default-deny and
 # expose only the deterministic helpers each generated role actually needs.
 _GENERATED_CODE_ROLES = frozenset({"crawler", "router", "plans"})
+_PLATFORM_OWNED_CRAWLER_RENDER_METHODS = frozenset(
+    {"render_capture", "render_url"}
+)
+_UNRELIABLE_PAGE_LENGTH_BOUNDARY_FINDING = (
+    "current-page length multiplied by page number is not a reliable "
+    "total-count pagination boundary; use an explicit next/last-page/cursor "
+    "signal or a proven fixed page size"
+)
 _CRAWLER_AND_PLAN_MODULE_IMPORTS = frozenset(
     {
         "base64",
@@ -362,6 +391,15 @@ class DraftValidationError(RuntimeError):
         super().__init__("; ".join(issues))
 
 
+def _session_has_bind(db: Any) -> bool:
+    if not isinstance(db, Session):
+        return False
+    try:
+        return db.get_bind() is not None
+    except Exception:
+        return False
+
+
 def validate_agent_draft(
     *,
     draft_root: str | Path,
@@ -372,6 +410,7 @@ def validate_agent_draft(
     storage_factory: Callable[[], Any] | None = None,
     semantic_review_targets: dict[str, tuple[str, ...]] | None = None,
     strict_live_contract: bool = False,
+    induction_state: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     root = Path(draft_root)
     issues: list[str] = []
@@ -379,6 +418,48 @@ def validate_agent_draft(
     codecs = _paths(root, artifacts.codecs, "codec", issues)
     router = _path(root, artifacts.router, "router", issues)
     plans = _path(root, "plans.py", "plans", issues) if artifacts.plans else None
+
+    induction_holdout: dict[str, object] = {
+        "profile": INDUCTION_COMPLETION_PROFILE,
+        "declared_codec_count": len(artifacts.codecs),
+        "required_codec_count": 0,
+        "certified_codec_count": 0,
+        "repair_codec_count": 0,
+        "repair_codec_names": [],
+        "violation_count": 0,
+        "category_counts": {},
+        "passed": True,
+    }
+    if induction_state is not None:
+        try:
+            induction_holdout = audit_induction_completion(
+                root,
+                artifacts.codecs,
+                induction_state,
+            )
+        except InductionStateError:
+            induction_holdout = {
+                **induction_holdout,
+                "repair_codec_count": len(artifacts.codecs),
+                "repair_codec_names": sorted(Path(name).name for name in artifacts.codecs),
+                "violation_count": 1,
+                "category_counts": {"state_invalid": 1},
+                "passed": False,
+            }
+        if induction_holdout.get("passed") is not True:
+            repair_names = induction_holdout.get("repair_codec_names")
+            names = (
+                [str(name) for name in repair_names]
+                if isinstance(repair_names, list)
+                else []
+            )
+            if names:
+                issues.extend(
+                    f"{name}: induced codec requires validate_codec success on its independent holdout after the latest mutation"
+                    for name in names
+                )
+            else:
+                issues.append("induction holdout completion validation failed")
 
     script_stems = {
         path.stem for path in scripts if path.suffix == ".py" and path.stem.isdigit()
@@ -467,11 +548,134 @@ def validate_agent_draft(
             issues.append(f"{path.name}: {type(exc).__name__}: {str(exc)[:240]}")
 
     if strict_live_contract and templates_by_codec:
+        passive_submission_calls: dict[str, bool] = {}
+        for path in scripts:
+            result = _generated_crawler_has_passive_submission_call(path)
+            if result is not None:
+                passive_submission_calls[path.name] = result
         live_check_contract_issues, live_check_contracts = _validate_live_check_contracts(
             artifacts,
             templates_by_codec,
+            passive_submission_calls=passive_submission_calls,
         )
         issues.extend(live_check_contract_issues)
+
+    target_routing: dict[str, object] = {
+        "profile": "webarchiver-target-routing-v1",
+        "status": "not_run",
+        "passed": None,
+        "reason": "strict_live_contract_disabled",
+    }
+    authored_route_url: Callable[[str], object] | None = None
+    if strict_live_contract:
+        target_routing["reason"] = "validation_prerequisites_failed"
+        if (
+            router is not None
+            and router.name not in generated_code_capability_issues
+            and not generated_code_path_issues
+        ):
+            try:
+                from webarchiver.script_runtime.loader import load_script_module
+
+                router_module = load_script_module(str(router))
+                candidate = getattr(router_module, "route_url", None)
+                if not callable(candidate):
+                    raise RuntimeError("router route_url is not callable")
+                authored_route_url = candidate
+                target_routing = audit_code_owned_target_routing(
+                    db,
+                    apex_hostname=apex_hostname,
+                    route_url=authored_route_url,
+                    live_check_urls=(check.url for check in artifacts.live_checks),
+                    query_identity_urls=(
+                        check.url
+                        for check in artifacts.live_checks
+                        if check.page_role == "detail" and urlsplit(check.url).query
+                    ),
+                )
+                target_routing["status"] = (
+                    "ok" if target_routing.get("passed") is True else "failed"
+                )
+                if target_routing.get("passed") is not True:
+                    issues.extend(target_routing_issue_messages(target_routing))
+            except Exception as exc:
+                issue = f"target routing validation error: {type(exc).__name__}"
+                issues.append(issue)
+                target_routing = {
+                    "profile": "webarchiver-target-routing-v1",
+                    "status": "failed",
+                    "passed": False,
+                    "issues": [issue],
+                }
+
+    source_capture_provenance: dict[str, object] = {
+        "profile": "webarchiver-source-capture-provenance-v1",
+        "status": "not_run",
+        "passed": None,
+        "reason": "strict_live_contract_disabled",
+    }
+    if strict_live_contract:
+        source_capture_provenance["reason"] = "database_unavailable"
+        provenance_prerequisites = (
+            _session_has_bind(db)
+            and isinstance(apex_domain_id, int)
+            and not isinstance(apex_domain_id, bool)
+            and apex_domain_id > 0
+            and router is not None
+            and router.name not in generated_code_capability_issues
+            and not generated_code_path_issues
+            and authored_route_url is not None
+            and target_routing.get("passed") is True
+            and len(templates_by_codec) == len(codecs)
+        )
+        if provenance_prerequisites:
+            try:
+                runtime_fields_by_crawler = {
+                    f"{Path(codec_name).name.removesuffix('.codec.html')}.py": tuple(
+                        TemplateContract.from_template(template)
+                        .runtime_enrichment.fields
+                    )
+                    for codec_name, template in templates_by_codec.items()
+                }
+                source_capture_provenance = validate_source_capture_provenance(
+                    db,
+                    checks=artifacts.live_checks,
+                    apex_domain_id=int(apex_domain_id),
+                    route_url=authored_route_url,
+                    capture_rows=capture_evidence_rows,
+                    runtime_enrichment_fields_by_crawler=runtime_fields_by_crawler,
+                )
+                source_capture_provenance["status"] = (
+                    "ok"
+                    if source_capture_provenance.get("passed") is True
+                    else "failed"
+                )
+                if source_capture_provenance.get("passed") is not True:
+                    provenance_issues = source_capture_provenance.get("issues", ())
+                    issues.extend(
+                        f"source capture provenance: {str(item)[:300]}"
+                        for item in provenance_issues
+                    )
+                    if not provenance_issues:
+                        issues.append("source capture provenance validation failed")
+            except Exception as exc:
+                issue = (
+                    "source capture provenance validation error: "
+                    f"{type(exc).__name__}"
+                )
+                issues.append(issue)
+                source_capture_provenance = {
+                    "profile": "webarchiver-source-capture-provenance-v1",
+                    "status": "failed",
+                    "passed": False,
+                    "issues": [issue],
+                }
+        elif (
+            _session_has_bind(db)
+            and isinstance(apex_domain_id, int)
+            and apex_domain_id > 0
+        ):
+            source_capture_provenance["reason"] = "validation_prerequisites_failed"
 
     historical_sample_count = 0
     review_targets: dict[str, list[str]] = {}
@@ -498,9 +702,9 @@ def validate_agent_draft(
         # Never import or execute a generated router after its capability
         # policy failed.  Continue the data-only codec checks so the model gets
         # a useful combined report, but make this branch a real pre-import gate.
-        and not generated_code_capability_issues
-        and not generated_code_path_issues
         and router is not None
+        and router.name not in generated_code_capability_issues
+        and not generated_code_path_issues
         and codecs
         and len(plans_by_codec) == len(codecs)
         and len(templates_by_codec) == len(codecs)
@@ -508,11 +712,15 @@ def validate_agent_draft(
         samples: list[dict[str, object]] = []
         script_codecs: dict[str, str] = {}
         try:
+            preferred_capture_ids = preferred_round_trip_capture_ids(
+                artifacts.live_checks
+            )
             samples = historical_html_samples_for_apex(
                 db,
                 apex_domain_id=apex_domain_id,
                 storage_factory=storage_factory,
-                limit=10,
+                limit=ROUND_TRIP_SAMPLE_LIMIT,
+                preferred_capture_ids=preferred_capture_ids,
             )
             historical_sample_count = len(samples)
             if not samples:
@@ -541,6 +749,10 @@ def validate_agent_draft(
                     router_name=artifacts.router,
                     samples=samples,
                     script_codecs=script_codecs,
+                    declared_routes=(
+                        {"url": check.url, "script": check.crawler}
+                        for check in artifacts.live_checks
+                    ),
                 )
             )
         else:
@@ -550,6 +762,7 @@ def validate_agent_draft(
                         artifacts,
                         plans_by_codec,
                         grouped,
+                        source_capture_provenance=source_capture_provenance,
                     )
                 )
                 issues.extend(primary_content_issues)
@@ -561,6 +774,10 @@ def validate_agent_draft(
                 )
                 failures = [row for row in observations if row.get("passed") is not True]
                 if failures:
+                    failures = _diagnose_codec_underfit_literal_anchors(
+                        observations,
+                        codec_samples,
+                    )
                     historical_round_trip_failures[codec_name] = failures
                     issues.append(_historical_round_trip_issue(codec_name, failures))
                     continue
@@ -676,25 +893,24 @@ def validate_agent_draft(
                     else None
                 )
                 try:
-                    issue, selected_targets = _semantic_review_issue(
+                    semantic_review = review_generic_stored_fields(
                         codec_name,
                         templates_by_codec[codec_name],
                         plans_by_codec[codec_name],
                         codec_samples,
+                        profile_rows=profile_rows,
                         target_fields=frozen_targets,
                         excluded_fields={
                             _leaf_name(str(row.get("field") or ""))
                             for row in must_lift
                         },
                     )
+                    issue = semantic_review["issue"]
+                    selected_targets = semantic_review["target_fields"]
                     review_targets[codec_name] = list(selected_targets)
                     if selected_targets:
-                        semantic_review_evidence[codec_name] = _profile_evidence(
-                            profile_rows,
-                            list(selected_targets),
-                            contexts=_leaf_literal_contexts(
-                                templates_by_codec[codec_name]
-                            ),
+                        semantic_review_evidence[codec_name] = list(
+                            semantic_review["evidence"]
                         )
                     if issue:
                         issues.append(issue)
@@ -721,6 +937,22 @@ def validate_agent_draft(
         "status": "ok" if not issues else "failed",
         "script_count": len(scripts),
         "codec_count": len(codecs),
+        "active_crawl": {
+            "worthwhile": bool(artifacts.active_crawl.worthwhile),
+            "periodic_plan_count": sum(
+                1
+                for declaration in artifacts.plans.values()
+                if (
+                    isinstance(declaration, int)
+                    and not isinstance(declaration, bool)
+                )
+                or (
+                    isinstance(declaration, Mapping)
+                    and declaration.get("interval_seconds") is not None
+                )
+            ),
+            "passed": True,
+        },
         "historical_sample_count": historical_sample_count,
         "historical_round_trip_failures": historical_round_trip_failures,
         "runtime_contract_checks": runtime_contract_checks,
@@ -747,6 +979,9 @@ def validate_agent_draft(
         "live_check_contract_issues": live_check_contract_issues,
         "primary_content_evidence": primary_content_evidence,
         "primary_content_issues": primary_content_issues,
+        "target_routing": target_routing,
+        "induction_holdout": induction_holdout,
+        "source_capture_provenance": source_capture_provenance,
         "generated_code_capability_policy": {
             "profile": _GENERATED_CODE_POLICY_PROFILE,
             "passed": not generated_code_capability_issues
@@ -783,6 +1018,8 @@ def validate_agent_draft(
 def _validate_live_check_contracts(
     artifacts: FinishArtifacts,
     templates_by_codec: Mapping[str, Template],
+    *,
+    passive_submission_calls: Mapping[str, bool] | None = None,
 ) -> tuple[list[str], list[dict[str, object]]]:
     """Check declared live expectations against the codec contract they exercise.
 
@@ -821,11 +1058,84 @@ def _validate_live_check_contracts(
                 f"live check {crawler}: codec page/record type is provisional "
                 f"({page_type!r}, {provisional_types}); use evidence-derived semantic names"
             )
+        if str(check.page_type) != page_type:
+            check_issues.append(
+                f"live check {crawler}: page_type {check.page_type!r} does not "
+                f"match codec page_type {page_type!r}"
+            )
         missing_types = sorted(set(str(item) for item in check.record_types) - record_types)
         if missing_types:
             check_issues.append(
                 f"live check {crawler}: record_types {missing_types} do not match codec types {sorted(record_types)}"
             )
+
+        pagination = check.pagination
+        requires_passive_submission = bool(check.discovery_links) or isinstance(
+            pagination, NextUrlPagination
+        )
+        if (
+            check.page_role == "listing"
+            and requires_passive_submission
+            and passive_submission_calls is not None
+            and passive_submission_calls.get(crawler) is False
+        ):
+            check_issues.append(
+                f"live check {crawler}: listing declares discovery or next-page "
+                "URLs, but its crawler has no call to capture_routed_url, "
+                "submit_url, or submit_urls; retaining or emitting URLs does not "
+                "submit them to the passive flow"
+            )
+        if isinstance(pagination, NextUrlPagination):
+            target_codec = f"{Path(pagination.target_crawler).stem}.codec.html"
+            target_template = templates_by_codec.get(target_codec)
+            if target_template is None:
+                check_issues.append(
+                    f"live check {crawler}: next_url target crawler "
+                    f"{pagination.target_crawler!r} has no matching codec contract"
+                )
+            else:
+                target_page_type = str(target_template.page_type or "")
+                if target_page_type != page_type:
+                    check_issues.append(
+                        f"live check {crawler}: next_url target crawler "
+                        f"{pagination.target_crawler!r} has codec page_type "
+                        f"{target_page_type!r}, expected listing page_type "
+                        f"{page_type!r}"
+                    )
+                target_record_types, target_known_fields = _codec_live_contract(
+                    target_template
+                )
+                missing_target_types = sorted(
+                    set(str(item) for item in check.record_types)
+                    - target_record_types
+                )
+                if missing_target_types:
+                    check_issues.append(
+                        f"live check {crawler}: next_url target crawler "
+                        f"{pagination.target_crawler!r} cannot satisfy record_types "
+                        f"{missing_target_types}; target codec types are "
+                        f"{sorted(target_record_types)}"
+                    )
+                for kind, fields in (
+                    ("required_fields", check.required_fields),
+                    ("media_fields", check.media_fields),
+                    ("primary_content_fields", check.primary_content_fields),
+                ):
+                    missing_target_fields = sorted(
+                        str(field)
+                        for field in fields
+                        if _live_field_contract_reason(
+                            str(field), target_known_fields
+                        )
+                        is not None
+                    )
+                    if missing_target_fields:
+                        check_issues.append(
+                            f"live check {crawler}: next_url target crawler "
+                            f"{pagination.target_crawler!r} cannot satisfy {kind} "
+                            f"{missing_target_fields}; target codec known_fields are "
+                            f"{sorted(target_known_fields)}"
+                        )
 
         for kind, fields in (
             ("required_fields", check.required_fields),
@@ -880,6 +1190,39 @@ def _validate_live_check_contracts(
             summary["runtime_enrichment_fields"] = list(runtime_enrichment)
         summaries.append(summary)
     return issues, summaries
+
+
+def _generated_crawler_has_passive_submission_call(path: Path) -> bool | None:
+    """Return whether a parseable crawler can enter the passive URL flow.
+
+    This deliberately proves only the presence of a possible call. Runtime live
+    checks remain responsible for branches, arguments, targets, and receipts.
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError):
+        return None
+
+    callable_names = set(_PASSIVE_FLOW_SUBMISSION_CALLS)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.level or str(node.module or "") != "webarchiver.script_api":
+            continue
+        for alias in node.names:
+            if alias.name in _PASSIVE_FLOW_SUBMISSION_CALLS:
+                callable_names.add(str(alias.asname or alias.name))
+
+    return any(
+        isinstance(node, ast.Call)
+        and (
+            isinstance(node.func, ast.Name)
+            and node.func.id in callable_names
+            or isinstance(node.func, ast.Attribute)
+            and node.func.attr in _PASSIVE_FLOW_SUBMISSION_CALLS
+        )
+        for node in ast.walk(tree)
+    )
 
 
 def _codec_live_contract(template: Template) -> tuple[set[str], set[str]]:
@@ -960,6 +1303,8 @@ def _validate_primary_content_samples(
     artifacts: FinishArtifacts,
     plans_by_codec: Mapping[str, Plan],
     grouped_samples: Mapping[str, list[dict | str]],
+    *,
+    source_capture_provenance: Mapping[str, object] | None = None,
 ) -> tuple[list[str], list[dict[str, object]]]:
     """Prove declared detail content is actually extracted from routed evidence."""
     issues: list[str] = []
@@ -999,19 +1344,31 @@ def _validate_primary_content_samples(
             row["runtime_enrichment_fields_deferred_to_live"] = (
                 deferred_primary_fields
             )
-        if check.primary_content_fields and not codec_primary_fields:
-            # Every declared primary field is deferred to runtime enrichment,
-            # so historical evidence proves nothing about detail content and
-            # the static gate would pass on extraction that never happens
-            # (the r104 overmask false positive). Primary detail content must
-            # be owned by the codec data path.
-            issue = (
-                f"live check {crawler}: every primary_content_field is deferred "
-                "to runtime_enrichment; the codec itself must extract at least "
-                "one primary content field from page evidence"
+            runtime_proof = _runtime_primary_provenance(
+                check,
+                deferred_primary_fields,
+                source_capture_provenance,
             )
-            issues.append(issue)
-            row["issues"] = [issue]
+            if runtime_proof is None:
+                issue = (
+                    f"live check {crawler}: runtime-enriched primary content "
+                    f"{deferred_primary_fields} has no valid structured auxiliary "
+                    "source-capture provenance; declare the successful same-apex "
+                    "API capture together with the routed HTML page, then prove "
+                    "the fields in the live gate"
+                )
+                issues.append(issue)
+                row["issues"] = [issue]
+                evidence.append(row)
+                continue
+            row["runtime_enrichment_provenance"] = runtime_proof
+            row["runtime_enrichment_validation"] = "deferred_to_live_gate"
+        if check.primary_content_fields and not codec_primary_fields:
+            # The static codec cannot prove these fields, but the source gate
+            # has tied them to structured auxiliary evidence and the finish
+            # path's live gate requires every declared primary field to be
+            # present on the real runtime records.
+            row["missing_by_sample"] = []
             evidence.append(row)
             continue
         if plan is None or not samples:
@@ -1079,6 +1436,77 @@ def _validate_primary_content_samples(
     return issues, evidence
 
 
+def _runtime_primary_provenance(
+    check: Any,
+    fields: Sequence[str],
+    report: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    """Return compact proof that runtime primary fields have API evidence.
+
+    This proves only the static half of the contract.  The draft live gate is
+    still authoritative for whether the generated crawler actually emits each
+    field on real records.
+    """
+
+    if not isinstance(report, Mapping) or report.get("passed") is not True:
+        return None
+    rows = report.get("checks")
+    if not isinstance(rows, list):
+        return None
+    declared_ids = [int(item) for item in getattr(check, "source_capture_ids", ())]
+    for raw_row in rows:
+        if not isinstance(raw_row, Mapping):
+            continue
+        if (
+            raw_row.get("passed") is not True
+            or str(raw_row.get("url") or "") != str(getattr(check, "url", ""))
+            or str(raw_row.get("crawler") or "")
+            != str(getattr(check, "crawler", ""))
+            or list(raw_row.get("declared_capture_ids") or ()) != declared_ids
+        ):
+            continue
+        runtime_fields = {
+            str(item)
+            for item in raw_row.get("runtime_enrichment_fields", ())
+            if str(item).strip()
+        }
+        if not set(str(field) for field in fields).issubset(runtime_fields):
+            return None
+        auxiliary = [
+            item
+            for item in raw_row.get("auxiliary", ())
+            if isinstance(item, Mapping)
+            and item.get("declaration") == "runtime_enrichment"
+        ]
+        if not auxiliary:
+            return None
+        return {
+            "fields": list(fields),
+            "auxiliary_capture_ids": [
+                int(item["capture_id"])
+                for item in auxiliary
+                if isinstance(item.get("capture_id"), int)
+                and not isinstance(item.get("capture_id"), bool)
+            ],
+            "auxiliary_capture_kinds": sorted(
+                {
+                    str(item.get("capture_kind") or "")
+                    for item in auxiliary
+                    if str(item.get("capture_kind") or "")
+                }
+            ),
+            "content_types": sorted(
+                {
+                    str(item.get("content_type") or "")
+                    for item in auxiliary
+                    if str(item.get("content_type") or "")
+                }
+            ),
+            "live_gate_required": True,
+        }
+    return None
+
+
 def _overmask_audit(
     codec_name: str,
     template: Template,
@@ -1092,7 +1520,7 @@ def _overmask_audit(
     proving it. This audit fails deterministically when routed samples yield an
     empty stored record or when declared masks cover nearly the whole page, so
     static validation can no longer report success on extraction that never
-    happened (the r104 false positive).
+    happened.
     """
 
     stored_fields = {
@@ -1220,7 +1648,7 @@ def _validate_runtime_contract_samples(
                     enrichment_fields
                 )
             rendered = {
-                "html": sanitize(render(plan, record)),
+                "html": sanitize(render(plan, historical_contract.codec_render_record(record))),
                 "record_keys": [source_url],
                 "record_type": contract.record_schema_for(record).record_type,
                 "template_version": "codec.html",
@@ -1290,6 +1718,7 @@ def _contract_without_runtime_enrichment(
     return TemplateContract(
         meta=meta,
         oneof_field=getattr(contract, "_oneof_field", None),
+        oneof_forms=getattr(contract, "_oneof_forms", ()),
     )
 
 
@@ -1356,6 +1785,14 @@ def _historical_round_trip_issue(
     indices = ",".join(str(row.get("index")) for row in failures[:8])
     if len(failures) > 8:
         indices += f",+{len(failures) - 8}"
+    capture_ids = ",".join(
+        str(row["capture_id"])
+        for row in failures[:8]
+        if isinstance(row.get("capture_id"), int)
+        and not isinstance(row.get("capture_id"), bool)
+    )
+    if len(failures) > 8:
+        capture_ids += f",+{len(failures) - 8}"
     detail = next(
         (
             str(row.get("drift_hint") or "")
@@ -1373,7 +1810,8 @@ def _historical_round_trip_issue(
             else f"status={first.get('status')}, round_trip_equal={first.get('round_trip_equal')}"
         )
     return (
-        f"{codec_name}: historical assert/round-trip failed samples [{indices}]: "
+        f"{codec_name}: historical assert/round-trip failed "
+        f"sample_indices=[{indices}], capture_ids=[{capture_ids}]: "
         f"{detail}"
     )[:_MAX_VALIDATION_ISSUE_CHARS]
 
@@ -1481,24 +1919,13 @@ def _repair_targets(
             for row in exact_equal_relation_targets[codec_name]
         )
     for codec_name in sorted(semantic_review_targets):
-        evidence = {
-            _leaf_name(str(row.get("field") or "")): row
-            for row in semantic_review_evidence.get(codec_name, [])
-        }
-        for field in semantic_review_targets[codec_name]:
-            targets.append(
-                {
-                    key: value
-                    for key, value in {
-                        "codec": codec_name,
-                        "kind": "resolve_generic_field",
-                        "field": field,
-                        "required_action": "semantic_name_or_nonstored_boilerplate",
-                        "evidence": evidence.get(_leaf_name(field)),
-                    }.items()
-                    if value not in (None, [], {})
-                }
+        targets.extend(
+            generic_stored_field_repair_targets(
+                codec_name,
+                semantic_review_targets[codec_name],
+                semantic_review_evidence.get(codec_name, []),
             )
+        )
     for codec_name in sorted(duplicate_stored_address_targets):
         addresses = duplicate_stored_address_targets[codec_name]
         total_addresses = len(addresses)
@@ -1588,6 +2015,8 @@ def _repair_target_with_codec_span(
     kind = target.get("kind")
     if kind not in {
         "historical_drift",
+        "codec_underfit_literal_anchor",
+        "codec_route_structure_mismatch",
         "historical_sample_failure",
         "lift_shared_markup",
         "resolve_generic_field",
@@ -1602,11 +2031,14 @@ def _repair_target_with_codec_span(
         **target,
         "codec_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
     }
-    if kind == "historical_sample_failure":
+    if kind in {
+        "historical_sample_failure",
+        "codec_route_structure_mismatch",
+    }:
         return enriched
 
     field = str(target.get("field") or "")
-    if kind == "historical_drift":
+    if kind in {"historical_drift", "codec_underfit_literal_anchor"}:
         expected = target.get("expected")
         if target.get("drift_kind") == "anchor" and isinstance(expected, str) and expected:
             try:
@@ -1645,6 +2077,7 @@ def _router_repair_target(
     router_name: str,
     samples: list[dict[str, object]],
     script_codecs: dict[str, str],
+    declared_routes: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, object]:
     urls = [
         str(sample.get("url"))
@@ -1654,23 +2087,80 @@ def _router_repair_target(
     allowed_scripts = sorted(
         Path(path).name for path in script_codecs if Path(path).name.endswith(".py")
     ) or ["0.py"]
-    expected_routes = [
-        {
-            "url": url,
-            "script": allowed_scripts[0],
-        }
-        for url in urls
-    ]
-    return {
+    expected_routes: list[dict[str, str]] = []
+    seen_expected_urls: set[str] = set()
+    for raw_route in declared_routes:
+        url = str(raw_route.get("url") or "").strip()
+        script = Path(str(raw_route.get("script") or "")).name
+        if (
+            not url
+            or url in seen_expected_urls
+            or script not in allowed_scripts
+        ):
+            continue
+        seen_expected_urls.add(url)
+        expected_routes.append({"url": url[:300], "script": script})
+        if len(expected_routes) >= 8:
+            break
+    # With one authored crawler there is no routing ambiguity, so historical
+    # samples can safely be projected as exact expectations.  For a multi-codec
+    # package, never invent a mapping to the first script: only the model's
+    # validated live-check declarations are authoritative assignments.
+    if len(allowed_scripts) == 1:
+        for url in urls:
+            if url in seen_expected_urls:
+                continue
+            seen_expected_urls.add(url)
+            expected_routes.append({"url": url, "script": allowed_scripts[0]})
+
+    structure_groups = []
+    for group in induction_capture_groups(samples)[:8]:
+        captures = group.get("captures")
+        structure_groups.append(
+            {
+                key: value
+                for key, value in {
+                    "group_id": group.get("group_id"),
+                    "route_pattern": group.get("route_pattern"),
+                    "capture_ids": list(group.get("capture_ids", []))[:10],
+                    "recommended_capture_ids": list(
+                        group.get("recommended_capture_ids", [])
+                    )[:10],
+                    "sample_urls": [
+                        str(capture.get("url") or "")[:300]
+                        for capture in (
+                            captures if isinstance(captures, list) else []
+                        )[:4]
+                        if isinstance(capture, Mapping)
+                        and str(capture.get("url") or "").strip()
+                    ],
+                }.items()
+                if value not in (None, [], "")
+            }
+        )
+
+    target: dict[str, object] = {
         "kind": "router_contract",
         "file": router_name,
         "error": _bounded_text(error, limit=300, collapse=True),
         "required_export": "route_url",
         "allowed_scripts": allowed_scripts,
         "sample_urls": urls,
-        "expected_routes": expected_routes,
+        "required_action": (
+            "replace route_url so every declared expected route and every distinct "
+            "evidence-backed structure group maps to its paired numbered crawler; "
+            "do not route all groups to the first crawler"
+            if len(allowed_scripts) > 1
+            else "replace route_url so the evidence-backed route shape maps to the "
+            "only authored numbered crawler"
+        ),
         "replace_entire_file": True,
     }
+    if expected_routes:
+        target["expected_routes"] = expected_routes
+    if structure_groups:
+        target["structure_groups"] = structure_groups
+    return target
 
 
 def _historical_drift_targets(
@@ -1709,6 +2199,19 @@ def _historical_drift_targets(
             )
             continue
         for row in actionable:
+            diagnosis = failure.get("diagnosis")
+            diagnosis_hint = (
+                diagnosis
+                if isinstance(diagnosis, dict)
+                and diagnosis.get("classification")
+                in {
+                    "codec_underfit_literal_anchor",
+                    "codec_route_structure_mismatch",
+                }
+                and row.get("kind") == "route"
+                and row.get("reason") == "root_anchor_absent"
+                else None
+            )
             raw_expected = row.get("expected")
             raw_observed = row.get("observed")
             expected, expected_meta = _bounded_repair_value(raw_expected)
@@ -1721,6 +2224,12 @@ def _historical_drift_targets(
                     row.get("reason"),
                     _repair_value_fingerprint(raw_expected),
                     _repair_value_fingerprint(raw_observed),
+                    diagnosis_hint.get("classification")
+                    if diagnosis_hint
+                    else None,
+                    diagnosis_hint.get("structure_group_id")
+                    if diagnosis_hint
+                    else None,
                 ],
                 ensure_ascii=False,
                 sort_keys=True,
@@ -1730,7 +2239,11 @@ def _historical_drift_targets(
             if target is None:
                 target = {
                     "codec": codec_name,
-                    "kind": "historical_drift",
+                    "kind": (
+                        str(diagnosis_hint["classification"])
+                        if diagnosis_hint
+                        else "historical_drift"
+                    ),
                     "field": field,
                     "drift_kind": str(row.get("kind") or "unknown")[:40],
                     "reason": str(row.get("reason") or "unknown")[:80],
@@ -1738,6 +2251,24 @@ def _historical_drift_targets(
                     "observed": observed,
                     "samples": [],
                 }
+                if diagnosis_hint:
+                    target.update(
+                        {
+                            "required_action": diagnosis_hint["required_action"],
+                            "successful_capture_ids": diagnosis_hint[
+                                "successful_capture_ids"
+                            ],
+                            "failing_capture_ids": diagnosis_hint[
+                                "failing_capture_ids"
+                            ],
+                            "structure_group_id": diagnosis_hint[
+                                "structure_group_id"
+                            ],
+                            "recommended_capture_ids": diagnosis_hint[
+                                "recommended_capture_ids"
+                            ],
+                        }
+                    )
                 if expected_meta is not None:
                     target["expected_meta"] = expected_meta
                 if observed_meta is not None:
@@ -1759,6 +2290,113 @@ def _historical_drift_targets(
                 if sample not in samples:
                     samples.append(sample)
     return [*grouped.values(), *fallback]
+
+
+def _diagnose_codec_underfit_literal_anchors(
+    observations: list[dict[str, object]],
+    samples: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Diagnose a literal underfit or a router that merged distinct structures."""
+
+    groups = induction_capture_groups(samples)
+    group_by_capture = {
+        int(capture_id): group
+        for group in groups
+        for capture_id in group.get("capture_ids", [])
+        if isinstance(capture_id, int) and not isinstance(capture_id, bool)
+    }
+    successful_by_group: dict[str, list[int]] = {}
+    for observation in observations:
+        capture_id = observation.get("capture_id")
+        group = group_by_capture.get(capture_id) if isinstance(capture_id, int) else None
+        if group is None or observation.get("passed") is not True:
+            continue
+        successful_by_group.setdefault(str(group["group_id"]), []).append(capture_id)
+    all_successful_capture_ids = sorted(
+        {
+            capture_id
+            for capture_ids in successful_by_group.values()
+            for capture_id in capture_ids
+        }
+    )
+
+    diagnosed: list[dict[str, object]] = []
+    for observation in observations:
+        if observation.get("passed") is True:
+            continue
+        row = dict(observation)
+        drift = row.get("drift")
+        has_root_anchor_failure = isinstance(drift, list) and any(
+            isinstance(item, dict)
+            and item.get("kind") == "route"
+            and item.get("reason") == "root_anchor_absent"
+            for item in drift
+        )
+        capture_id = row.get("capture_id")
+        group = group_by_capture.get(capture_id) if isinstance(capture_id, int) else None
+        if not has_root_anchor_failure or group is None:
+            diagnosed.append(row)
+            continue
+        group_id = str(group["group_id"])
+        same_group_successful_capture_ids = successful_by_group.get(group_id, [])
+        failing_capture_ids = [
+            int(candidate.get("capture_id"))
+            for candidate in observations
+            if isinstance(candidate.get("capture_id"), int)
+            and candidate.get("passed") is not True
+            and group_by_capture.get(candidate.get("capture_id")) is group
+        ]
+        if same_group_successful_capture_ids:
+            classification = "codec_underfit_literal_anchor"
+            relevant_successful_capture_ids = same_group_successful_capture_ids
+            required_action = (
+                "router already assigned this same route/DOM structure; re-induce or merge the "
+                "codec using different URL instances from recommended_capture_ids so changing "
+                "page values become fields instead of root literals"
+            )
+        elif relevant_successful_capture_ids := [
+            capture_id
+            for capture_id in all_successful_capture_ids
+            if capture_id not in failing_capture_ids
+        ]:
+            classification = "codec_route_structure_mismatch"
+            required_action = (
+                "router assigned this crawler/codec to a different observed structure group; "
+                "create a separate numbered crawler/codec pair from recommended_capture_ids "
+                "and split route_url by the evidence-backed route shape; do not change "
+                "page_type or URL patterns to hide DOM drift"
+            )
+        elif len(groups) > 1:
+            classification = "codec_route_structure_mismatch"
+            relevant_successful_capture_ids = []
+            required_action = (
+                "this crawler/codec validates none of the multiple observed structure groups; "
+                "choose one evidence-backed group and re-induce the current codec from its "
+                "recommended_capture_ids, then create separate numbered crawler/codec pairs "
+                "for every other distinguishable route group; do not change page_type or URL "
+                "patterns to hide DOM drift"
+            )
+        else:
+            classification = "codec_underfit_literal_anchor"
+            relevant_successful_capture_ids = []
+            required_action = (
+                "the codec validates no capture in this sole observed route/DOM structure; "
+                "re-induce or merge it from different URL instances in "
+                "recommended_capture_ids so changing page values become fields instead of "
+                "root literals"
+            )
+        row["diagnosis"] = {
+            "classification": classification,
+            "structure_group_id": group_id,
+            "successful_capture_ids": sorted(
+                set(relevant_successful_capture_ids)
+            ),
+            "failing_capture_ids": sorted(set(failing_capture_ids)),
+            "recommended_capture_ids": list(group.get("recommended_capture_ids", [])),
+            "required_action": required_action,
+        }
+        diagnosed.append(row)
+    return diagnosed
 
 
 def _normalized_drift_field(value: object) -> str:
@@ -2020,6 +2658,301 @@ def _validate_crawler_script(path: Path) -> list[str]:
     return issues
 
 
+def _generated_expression_labels(node: ast.AST) -> set[str]:
+    labels: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            labels.add(child.id)
+        elif isinstance(child, ast.Attribute):
+            labels.add(child.attr)
+        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+            labels.add(child.value)
+    return labels
+
+
+def _generated_label_parts(label: str) -> set[str]:
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", label)
+    return set(re.findall(r"[a-z0-9]+", snake.casefold()))
+
+
+def _generated_expression_parts(node: ast.AST) -> set[str]:
+    return {
+        part
+        for label in _generated_expression_labels(node)
+        for part in _generated_label_parts(label)
+    }
+
+
+def _looks_like_page_number(node: ast.AST) -> bool:
+    if isinstance(node, ast.Call):
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "int"
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            return _looks_like_page_number(node.args[0])
+        return False
+    if not isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        return False
+    for label in _generated_expression_labels(node):
+        parts = _generated_label_parts(label)
+        if "page" not in parts or parts & {"count", "limit", "size", "total"}:
+            continue
+        if len(parts) == 1 or parts & {"current", "index", "no", "num", "number"}:
+            return True
+    return False
+
+
+def _is_len_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "len"
+        and len(node.args) == 1
+        and not node.keywords
+    )
+
+
+def _is_current_page_length_product(node: ast.AST) -> bool:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Mult):
+        return False
+    return (_is_len_call(node.left) and _looks_like_page_number(node.right)) or (
+        _is_len_call(node.right) and _looks_like_page_number(node.left)
+    )
+
+
+def _looks_like_total_count(node: ast.AST, aliases: set[str]) -> bool:
+    if isinstance(node, ast.Name) and node.id in aliases:
+        return True
+    if not isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)):
+        return False
+    for label in _generated_expression_labels(node):
+        parts = _generated_label_parts(label)
+        if "total" in parts or "count" in parts or {"num", "found"} <= parts:
+            return True
+    return False
+
+
+def _simple_assignment_targets(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, ast.Assign):
+        return list(node.targets)
+    if isinstance(node, ast.AnnAssign):
+        return [node.target]
+    if isinstance(node, ast.NamedExpr):
+        return [node.target]
+    return []
+
+
+def _simple_assignment_value(node: ast.AST) -> ast.AST | None:
+    if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+        return node.value
+    return None
+
+
+def _enclosing_generated_scope(
+    node: ast.AST,
+    parents: Mapping[ast.AST, ast.AST],
+) -> ast.AST:
+    scope_types = (
+        ast.Module,
+        ast.ClassDef,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.Lambda,
+    )
+    current = node
+    while current in parents:
+        current = parents[current]
+        if isinstance(current, scope_types):
+            return current
+    return current
+
+
+def _pagination_assignment_aliases(
+    tree: ast.Module,
+    parents: Mapping[ast.AST, ast.AST],
+) -> tuple[dict[ast.AST, set[str]], dict[ast.AST, set[str]]]:
+    assignments: dict[ast.AST, dict[str, list[ast.AST]]] = {}
+    for node in ast.walk(tree):
+        value = _simple_assignment_value(node)
+        if value is None:
+            continue
+        names = [
+            target.id
+            for target in _simple_assignment_targets(node)
+            if isinstance(target, ast.Name)
+        ]
+        if not names:
+            continue
+        scope = _enclosing_generated_scope(node, parents)
+        scoped = assignments.setdefault(scope, {})
+        for name in names:
+            scoped.setdefault(name, []).append(value)
+
+    product_aliases: dict[ast.AST, set[str]] = {}
+    total_aliases: dict[ast.AST, set[str]] = {}
+    for scope, scoped in assignments.items():
+        product_aliases[scope] = {
+            name
+            for name, values in scoped.items()
+            if len(values) == 1 and _is_current_page_length_product(values[0])
+        }
+        totals: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for name, values in scoped.items():
+                if (
+                    name not in totals
+                    and len(values) == 1
+                    and _looks_like_total_count(values[0], totals)
+                ):
+                    totals.add(name)
+                    changed = True
+        total_aliases[scope] = totals
+    return product_aliases, total_aliases
+
+
+def _is_unreliable_page_length_comparison(
+    node: ast.AST,
+    *,
+    product_aliases: set[str],
+    total_aliases: set[str],
+) -> bool:
+    if (
+        not isinstance(node, ast.Compare)
+        or len(node.ops) != 1
+        or len(node.comparators) != 1
+        or not isinstance(node.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE))
+    ):
+        return False
+    left, right = node.left, node.comparators[0]
+
+    def is_product(candidate: ast.AST) -> bool:
+        return _is_current_page_length_product(candidate) or (
+            isinstance(candidate, ast.Name) and candidate.id in product_aliases
+        )
+
+    return (
+        is_product(left) and _looks_like_total_count(right, total_aliases)
+    ) or (is_product(right) and _looks_like_total_count(left, total_aliases))
+
+
+def _contains_unreliable_page_length_comparison(
+    node: ast.AST,
+    *,
+    product_aliases: set[str],
+    total_aliases: set[str],
+) -> bool:
+    return any(
+        _is_unreliable_page_length_comparison(
+            child,
+            product_aliases=product_aliases,
+            total_aliases=total_aliases,
+        )
+        for child in ast.walk(node)
+    )
+
+
+def _is_next_page_decision_target(target: ast.AST) -> bool:
+    parts = _generated_expression_parts(target)
+    return (
+        {"next", "page"} <= parts
+        or {"has", "next"} <= parts
+        or {"has", "more"} <= parts
+        or ("more" in parts and bool(parts & {"items", "pages", "records", "results"}))
+        or (
+            "continue" in parts
+            and bool(parts & {"crawl", "page", "pagination", "should"})
+        )
+        or {"last", "page"} <= parts
+    )
+
+
+def _is_next_page_output_target(target: ast.AST) -> bool:
+    parts = _generated_expression_parts(target)
+    return "next" in parts and bool(parts & {"cursor", "page", "url"})
+
+
+def _node_assigns_next_page_output(node: ast.AST) -> bool:
+    if isinstance(
+        node,
+        (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda),
+    ):
+        return False
+    if any(
+        _is_next_page_output_target(target)
+        for target in _simple_assignment_targets(node)
+    ):
+        return True
+    return any(
+        _node_assigns_next_page_output(child)
+        for child in ast.iter_child_nodes(node)
+    )
+
+
+def _generated_crawler_pagination_findings(tree: ast.Module) -> set[str]:
+    parents = {
+        child: parent
+        for parent in ast.walk(tree)
+        for child in ast.iter_child_nodes(parent)
+    }
+    products_by_scope, totals_by_scope = _pagination_assignment_aliases(tree, parents)
+
+    for node in ast.walk(tree):
+        scope = _enclosing_generated_scope(node, parents)
+        product_aliases = products_by_scope.get(scope, set())
+        total_aliases = totals_by_scope.get(scope, set())
+
+        value = _simple_assignment_value(node)
+        targets = _simple_assignment_targets(node)
+        if (
+            value is not None
+            and any(
+                _is_next_page_decision_target(target)
+                or _is_next_page_output_target(target)
+                for target in targets
+            )
+            and _contains_unreliable_page_length_comparison(
+                value,
+                product_aliases=product_aliases,
+                total_aliases=total_aliases,
+            )
+        ):
+            return {_UNRELIABLE_PAGE_LENGTH_BOUNDARY_FINDING}
+
+        if isinstance(node, (ast.If, ast.While)) and any(
+            _node_assigns_next_page_output(statement) for statement in node.body
+        ):
+            if _contains_unreliable_page_length_comparison(
+                node.test,
+                product_aliases=product_aliases,
+                total_aliases=total_aliases,
+            ):
+                return {_UNRELIABLE_PAGE_LENGTH_BOUNDARY_FINDING}
+
+        if isinstance(node, ast.Return):
+            function = parents.get(node)
+            while function is not None and not isinstance(
+                function,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda),
+            ):
+                function = parents.get(function)
+            if (
+                isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _is_next_page_decision_target(ast.Name(id=function.name))
+                and node.value is not None
+                and _contains_unreliable_page_length_comparison(
+                    node.value,
+                    product_aliases=product_aliases,
+                    total_aliases=total_aliases,
+                )
+            ):
+                return {_UNRELIABLE_PAGE_LENGTH_BOUNDARY_FINDING}
+    return set()
+
+
 def validate_generated_code_capabilities(
     path: str | Path,
     *,
@@ -2049,6 +2982,19 @@ def validate_generated_code_capabilities(
         ]
 
     findings: set[str] = set()
+    if generated_role == "crawler":
+        findings.update(_generated_crawler_pagination_findings(tree))
+        for class_node in _generated_crawler_classes(tree):
+            for method_name in sorted(
+                _class_bound_names(class_node)
+                & _PLATFORM_OWNED_CRAWLER_RENDER_METHODS
+            ):
+                findings.add(
+                    f"crawler class {class_node.name} overrides platform-owned "
+                    f"{method_name}; crawler render overrides cannot repair codec "
+                    "historical validation or production replay; repair the codec "
+                    "instead, and never return fixed placeholder HTML"
+                )
     pathlib_aliases = {
         str(alias.asname or alias.name)
         for node in ast.walk(tree)
@@ -2126,14 +3072,83 @@ def validate_generated_code_capabilities(
                     )
         if isinstance(node, ast.Attribute):
             if node.attr in _FORBIDDEN_ATTRIBUTE_NAMES:
-                findings.add(f"attribute {node.attr} is not allowed")
+                finding = f"attribute {node.attr} is not allowed"
+                if node.attr == "query":
+                    finding += (
+                        "; for URL query text use "
+                        "parse_qs(urlsplit(url)[3])"
+                    )
+                elif node.attr == "group":
+                    finding += (
+                        "; for re.Match captures use subscription instead: "
+                        'm[0], m[1], or m["name"]'
+                    )
+                findings.add(finding)
             elif node.attr.startswith("_"):
-                findings.add(f"private attribute {node.attr} is not allowed")
+                findings.add(
+                    f"private attribute {node.attr} is not allowed; use public "
+                    "script API helpers or public attributes"
+                )
 
     return [
         f"{path.name}: generated-code capability policy: {finding}"
         for finding in sorted(findings)
     ]
+
+
+def _generated_crawler_classes(tree: ast.Module) -> list[ast.ClassDef]:
+    """Return top-level classes inheriting the generated crawler bases."""
+
+    base_names = {"ScriptBase", "SiteScript"}
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.module not in {
+            "scripts.system.script_base",
+            "scripts.system.site_script_base",
+        }:
+            continue
+        for alias in node.names:
+            if alias.name in base_names:
+                base_names.add(str(alias.asname or alias.name))
+
+    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    selected_names: set[str] = set()
+    selected: list[ast.ClassDef] = []
+    while True:
+        added = False
+        for node in classes:
+            if node.name in selected_names:
+                continue
+            if any(
+                (isinstance(base, ast.Name) and base.id in base_names | selected_names)
+                or (
+                    isinstance(base, ast.Attribute)
+                    and base.attr in {"ScriptBase", "SiteScript"}
+                )
+                for base in node.bases
+            ):
+                selected_names.add(node.name)
+                selected.append(node)
+                added = True
+        if not added:
+            return selected
+
+
+def _class_bound_names(node: ast.ClassDef) -> set[str]:
+    names: set[str] = set()
+    for statement in node.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(statement.name)
+        elif isinstance(statement, ast.Assign):
+            names.update(
+                target.id for target in statement.targets if isinstance(target, ast.Name)
+            )
+        elif isinstance(statement, ast.AnnAssign) and isinstance(
+            statement.target, ast.Name
+        ):
+            names.add(statement.target.id)
+    return names
 
 
 def _generated_code_role(path: Path, role: str | None) -> str:
@@ -2188,9 +3203,88 @@ def _check_generated_import(
     if name == "*":
         findings.add(f"wildcard import from {normalized} is not allowed")
     elif name not in allowed_names:
-        findings.add(
+        finding = (
             f"import {name} from {normalized} is not in the generated-code allowlist"
         )
+        if normalized == "urllib.parse" and name == "urlparse":
+            finding += "; import urlsplit instead"
+        findings.add(finding)
+
+
+def review_generic_stored_fields(
+    codec_name: str,
+    template: Template,
+    plan: Plan,
+    samples: list[dict | str],
+    *,
+    profile_rows: list[dict[str, object]],
+    target_fields: tuple[str, ...] | None = None,
+    excluded_fields: set[str] | None = None,
+) -> dict[str, object]:
+    """Return the shared evidence-backed review for provisional stored fields.
+
+    Both focused codec validation and complete draft validation call this pure
+    review so a codec cannot pass locally and reveal the same semantic debt
+    only at package finish.
+    """
+
+    issue, selected = _semantic_review_issue(
+        codec_name,
+        template,
+        plan,
+        samples,
+        target_fields=target_fields,
+        excluded_fields=excluded_fields,
+    )
+    evidence = (
+        _profile_evidence(
+            profile_rows,
+            list(selected),
+            contexts=_leaf_literal_contexts(template),
+        )
+        if selected
+        else []
+    )
+    return {
+        "issue": issue,
+        "target_fields": selected,
+        "evidence": tuple(evidence),
+    }
+
+
+def generic_stored_field_repair_targets(
+    codec_name: str,
+    fields: Sequence[str],
+    evidence_rows: Sequence[Mapping[str, object]],
+    *,
+    codec_source: str | None = None,
+) -> list[dict[str, object]]:
+    """Build the canonical actionable targets for one codec's generic fields."""
+
+    evidence = {
+        _leaf_name(str(row.get("field") or "")): dict(row)
+        for row in evidence_rows
+    }
+    targets = [
+        {
+            key: value
+            for key, value in {
+                "codec": codec_name,
+                "kind": "resolve_generic_field",
+                "field": field,
+                "required_action": "semantic_name_or_nonstored_boilerplate",
+                "evidence": evidence.get(_leaf_name(field)),
+            }.items()
+            if value not in (None, [], {})
+        }
+        for field in fields
+    ]
+    if codec_source is None:
+        return targets
+    return [
+        _repair_target_with_codec_span(target, {codec_name: codec_source})
+        for target in targets
+    ]
 
 
 def _semantic_review_issue(
@@ -2439,6 +3533,8 @@ def _sha256(path: Path) -> str:
 __all__ = [
     "DraftValidationError",
     "REQUIRED_CRAWLER_EXPORTS",
+    "generic_stored_field_repair_targets",
+    "review_generic_stored_fields",
     "validate_generated_code_capabilities",
     "validate_agent_draft",
 ]

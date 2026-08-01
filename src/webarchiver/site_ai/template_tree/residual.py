@@ -24,7 +24,19 @@ from webarchiver.site_ai.template_tree.plan import Plan
 from webarchiver.site_ai.template_tree.render import RenderedSpan, render_with_spans
 
 Residual = list[tuple[int, int, str]]      # (start, end) in the rendering → original bytes to substitute
-_DECLARED_SPAN_KINDS = frozenset({"embedded", "volatile", "opaque", "scope", "default"})
+_DECLARED_SPAN_KINDS = frozenset(
+    {
+        "embedded",
+        "volatile",
+        "opaque",
+        "scope",
+        "default",
+        # Atomic extraction intentionally strips value-edge whitespace before
+        # storing a semantic field.  The exact source spelling still belongs
+        # to that known field boundary; it is not an unknown page region.
+        "source_spelling",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)

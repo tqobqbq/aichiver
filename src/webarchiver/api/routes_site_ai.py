@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import HTMLResponse, Response
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.failures import raise_http_failure
+from webarchiver.api.keyset import CursorError, cursor_http_error, cursor_int, decode_cursor, encode_cursor
 from webarchiver.api.runtime import archive_service, site_ai_review_service
 from webarchiver.script_runtime.loader import ScriptNotFoundError
 from webarchiver.site_ai.package_runtime import SitePackageRuntimeError
@@ -17,11 +18,28 @@ review_service = site_ai_review_service
 
 @router.get("/packages")
 def list_site_ai_packages(
-    status: str | None = None,
-    limit: int = 50,
+    status: str | None = Query(default=None, max_length=32),
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
-    return review_service.list_packages(db, status=_optional_text(status), limit=limit)
+    normalized_status = _optional_text(status)
+    filters = {"status": normalized_status}
+    try:
+        key = decode_cursor(cursor, "site-ai-packages", filters=filters) if cursor else None
+        before_id = cursor_int(key, "package_id", minimum=1) if key is not None else None
+    except CursorError as exc:
+        raise cursor_http_error(exc) from exc
+    result = review_service.list_packages(db, status=normalized_status, before_id=before_id, limit=limit)
+    next_id = result.get("next_cursor")
+    return {
+        **result,
+        "next_cursor": (
+            encode_cursor("site-ai-packages", {"package_id": next_id}, filters=filters)
+            if isinstance(next_id, int)
+            else None
+        ),
+    }
 
 
 @router.post("/generate")
@@ -51,6 +69,26 @@ def site_ai_package_review(
         return review_service.package_review(db, package_id=package_id, url=_optional_text(url))
     except LookupError as exc:
         _raise_not_found("site_ai_package_not_found", exc)
+
+
+@router.get("/packages/{package_id}/files")
+def list_site_ai_package_files(package_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    try:
+        return review_service.list_package_files(db, package_id=package_id)
+    except LookupError as exc:
+        _raise_not_found("site_ai_package_not_found", exc)
+
+
+@router.get("/packages/{package_id}/files/{relative_path:path}")
+def read_site_ai_package_file(
+    package_id: int,
+    relative_path: str,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.read_package_file(db, package_id=package_id, relative_path=relative_path)
+    except LookupError as exc:
+        _raise_not_found("site_ai_package_file_not_found", exc)
 
 
 @router.post("/packages/{package_id}/approve")
@@ -116,45 +154,6 @@ def rewrite_site_ai_package(
         _raise_not_found("site_ai_package_not_found", exc)
     except ValueError as exc:
         _raise_conflict("site_ai_package_not_rewritable", exc)
-
-
-@router.post("/packages/{package_id}/assets/{key}")
-def update_site_ai_package_asset(
-    package_id: int,
-    key: str,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.update_asset(
-            db,
-            package_id=package_id,
-            key=key,
-            content=_required_content(payload),
-            scope="package",
-        )
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-    except ValueError as exc:
-        _raise_validation("invalid_site_ai_asset", exc)
-
-
-@router.post("/assets/{key}")
-def update_site_ai_global_asset(
-    key: str,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.update_asset(
-            db,
-            package_id=None,
-            key=key,
-            content=_required_content(payload),
-            scope="global",
-        )
-    except ValueError as exc:
-        _raise_validation("invalid_site_ai_asset", exc)
 
 
 @router.post("/packages/{package_id}/production-review")
@@ -245,12 +244,6 @@ def _required_instruction(payload: dict[str, object]) -> str:
     if text is None:
         raise ValueError("instruction is required")
     return text
-
-
-def _required_content(payload: dict[str, object]) -> str:
-    if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
-        raise ValueError("content is required")
-    return str(payload["content"])
 
 
 def _required_decision(payload: dict[str, object]) -> str:

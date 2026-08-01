@@ -8,3 +8,7 @@ __pycache__/
 src/webarchiver.egg-info/
 scripts/generated/*.py
 !scripts/generated/__init__.py
+frontend/node_modules/
+*.tsbuildinfo
+src/webarchiver/web/dist/
+build/

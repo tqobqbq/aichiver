@@ -42,3 +42,22 @@ class TopicTermStatus(str, Enum):
     PENDING = "pending"
     APPROVED = "approved"
     REJECTED = "rejected"
+
+
+class LlmJobKind(str, Enum):
+    GENERATE = "generate"
+    REWRITE = "rewrite"
+
+
+class LlmJobStatus(str, Enum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class HumanLabelKind(str, Enum):
+    SEARCH_RELEVANCE = "search_relevance"
+    CAPTURE_QUALITY = "capture_quality"
+    LINK_IMPORTANCE = "link_importance"
+    EXTRACTION_QUALITY = "extraction_quality"

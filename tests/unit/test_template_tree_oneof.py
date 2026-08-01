@@ -5,9 +5,17 @@ import json
 import pytest
 
 from webarchiver.site_ai.codec_governance import prepare_codec_template
-from webarchiver.site_ai.contracts import OneOfRecordSchemaContract, TemplateContract
+from webarchiver.site_ai.contracts import (
+    OneOfRecordSchemaContract,
+    RecordSchemaContract,
+    TemplateContract,
+)
 from webarchiver.site_ai.errors import SitePackageError
-from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError, assert_record_view
+from webarchiver.site_ai.runtime_assertions import (
+    SiteAiAssertionError,
+    assert_record_view,
+    project_record_view,
+)
 from webarchiver.site_ai.template_tree import assert_extract, render
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
@@ -339,6 +347,95 @@ def test_root_oneof_governance_preserves_form_schemas_through_runtime_contract()
         {"source_url": "https://shop.example/l/1", "page": {"form": "list", "item": "Bolt"}},
         contract,
     )
+
+
+def test_root_oneof_public_record_projection_renders_each_form():
+    template = prepare_codec_template(
+        _root_oneof_template(
+            meta={
+                "record_schema": {
+                    "oneof_forms": {
+                        "grid": {
+                            "record_type": "grid",
+                            "required_fields": ["source_url", "title", "price"],
+                            "key_fields": ["source_url"],
+                        },
+                        "list": {
+                            "record_type": "list",
+                            "required_fields": ["source_url", "item", "note"],
+                            "key_fields": ["source_url"],
+                        },
+                    }
+                },
+                "runtime_asserts": {"body_not_empty": False},
+            }
+        ),
+        apex_hostname="shop.example",
+    )
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    contract = TemplateContract.from_template(plan)
+
+    for page, form in ((_GRID_PAGE, "grid"), (_LIST_PAGE, "list")):
+        extracted = assert_extract(plan, page).extracted
+        public = project_record_view(
+            {"source_url": f"https://shop.example/{form}/1", **extracted},
+            contract,
+        )
+
+        assert public["form"] == form
+        assert "page" not in public
+        assert render(plan, contract.codec_render_record(public)) == page
+
+
+def test_identical_schema_root_oneof_keeps_form_through_public_render_boundary():
+    common_meta = {
+        "record_schema": {
+            "record_type": "article",
+            "required_fields": ["source_url", "title"],
+            "optional_fields": [],
+            "key_fields": ["source_url"],
+        },
+        "runtime_asserts": {"body_not_empty": False},
+    }
+    card = to_codec_html(
+        Template(
+            parts=['<article class="card"><h1>', Hole(field="title"), "</h1></article>"],
+            meta=common_meta,
+        )
+    )
+    feature = to_codec_html(
+        Template(
+            parts=['<article class="feature"><h1>', Hole(field="title"), "</h1></article>"],
+            meta=common_meta,
+        )
+    )
+    merged = merge_page_codecs([card, feature], ["card", "feature"])
+    template = prepare_codec_template(
+        from_codec_html(merged["codec_html"]),
+        apex_hostname="news.example",
+    )
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    contract = TemplateContract.from_template(plan)
+
+    assert isinstance(contract.record_schema, RecordSchemaContract)
+    for page, form in (
+        ('<article class="card"><h1>Alpha</h1></article>', "card"),
+        ('<article class="feature"><h1>Beta</h1></article>', "feature"),
+    ):
+        public = project_record_view(
+            {
+                "source_url": f"https://news.example/{form}/1",
+                **assert_extract(plan, page).extracted,
+            },
+            contract,
+        )
+
+        assert public == {
+            "source_url": f"https://news.example/{form}/1",
+            "form": form,
+            "title": "Alpha" if form == "card" else "Beta",
+        }
+        assert render(plan, contract.codec_render_record(public)) == page
 
 
 def test_root_oneof_runtime_schema_selection_fails_closed():

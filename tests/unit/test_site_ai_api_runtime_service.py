@@ -103,7 +103,7 @@ def test_package_review_reports_registered_crawl_plans(tmp_path, monkeypatch) ->
 
         assert "autonomy_resource_plan" not in review
         [plan] = review["crawl_plans"]
-        assert plan["next_run_at"].startswith("2026-07-14T00:00:00")  # sqlite drops tzinfo
+        assert plan["next_run_at"] == int(datetime(2026, 7, 14, tzinfo=UTC).timestamp())
         del plan["next_run_at"]
         assert plan == {
             "entrypoint": "plans.py:incremental",

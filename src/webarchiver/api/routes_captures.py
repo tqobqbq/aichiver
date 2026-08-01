@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
-from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.failures import raise_http_failure
 from webarchiver.api.runtime import archive_service
+from webarchiver.time import unix_seconds
 from webarchiver.application.capture_manifest import (
     build_capture_debug_package,
     build_capture_dependency_index,
@@ -41,7 +41,7 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
             "kind": "get",
             "final_url": item.final_url,
             "http_status": item.http_status,
-            "captured_at": item.finished_at.isoformat() if item.finished_at else None,
+            "captured_at": unix_seconds(item.finished_at),
             "script_id": item.script_id,
             "artifact_id": item.artifact_id,
             "artifact_processor_script_id": getattr(item, "artifact_processor_script_id", 0),
@@ -57,7 +57,7 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
                 "kind": "post",
                 "final_url": item.final_url,
                 "http_status": item.http_status,
-                "captured_at": item.finished_at.isoformat() if item.finished_at else None,
+                "captured_at": unix_seconds(item.finished_at),
                 "script_id": item.script_id,
                 **request_identity,
                 "response_artifact_id": item.response_artifact_id,
@@ -170,7 +170,7 @@ def get_capture(capture_kind: str, capture_id: int, db: Session = Depends(db_ses
         "kind": capture_kind,
         "final_url": capture.final_url,
         "http_status": capture.http_status,
-        "captured_at": capture.finished_at.isoformat() if capture.finished_at else None,
+        "captured_at": unix_seconds(capture.finished_at),
         "script_id": capture.script_id,
         "script_path": script.script_path if script else None,
         "artifact_processor_script_id": getattr(capture, "artifact_processor_script_id", 0),
@@ -240,8 +240,3 @@ def capture_revisit_candidate_profile_route(
     if profile is None:
         raise_http_failure(404, error_kind="not_found", reason="capture_not_found", next_action="fix_request")
     return profile
-
-
-@router.get("/{capture_kind}/{capture_id}/render", response_class=HTMLResponse)
-def render_capture(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> str:
-    return service.render_capture(db, capture_kind=capture_kind, capture_id=capture_id)
