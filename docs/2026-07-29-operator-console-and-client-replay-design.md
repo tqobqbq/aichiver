@@ -1,14 +1,19 @@
 # Web 控制台与纯客户端存档回放：讨论结论及执行方案
 
+> 历史设计说明：本文保留 2026-07-29 的控制台和显式 archive-capture 回放方案，不是当前
+> Site-AI 默认持久化规范。普通 Site-AI fetch、package/record/trial 的现行需求以
+> `docs/requirements-and-framework.md` 和 `docs/site-ai-package-storage-simplification-plan.md` 为准；
+> 本文中固定 source capture/Artifact、`site_ai_record_views` 或按 script 身份的假设均不得用于新实现。
+
 | Status | Value |
 | --- | --- |
-| Authority | Confirmed implementation baseline |
+| Authority | Historical design; lower than current requirements |
 | Date | 2026-07-29 |
 | Scope | Single-instance, single-topic WebArchiver |
 
-本文汇总本轮关于 Web 控制台、存档历史、网页回放、运行参数、脚本与笔记、LLM 修改、数据统计和
-人工打标的讨论结论，并给出按依赖排序的执行方案。后续实现若与本文冲突，以本文为准；确需改变
-边界时，应先更新本文，而不是在代码中保留两套语义。
+本文汇总当轮关于 Web 控制台、存档历史、网页回放、运行参数、脚本与笔记、LLM 修改、数据统计和
+人工打标的讨论结论，并给出当时的执行方案。它只解释脚本显式选择保存的 archive capture；与当前
+需求冲突时以 `requirements-and-framework.md` 为准，不得在代码中保留两套 Site-AI 默认持久语义。
 
 本文描述的是目标状态。文中明确标为“现有”的能力可以复用；其余均为待实现内容，不能因为已有
 路由、ORM 或空表就宣称功能已经完成。

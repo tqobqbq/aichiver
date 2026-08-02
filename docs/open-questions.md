@@ -33,7 +33,9 @@ owner 已决定当前不做 trial URL 数量配额，因此它不是待实现债
 
 ### Package 治理
 
-- 没有可恢复上一稳定 package 的通用 rollback；当前 rewrite 会拒绝旧包并创建新 staging 包。
 - 没有带版本、范围、限额和失败阈值的 rollout record，也没有指标越阈后的自动质量熔断。
-- 当前 `manifest.json` 只是轻量入口清单；是否升级为完整 reviewed route-rule artifact 仍需真实消费者驱动。
 - 异构双模型交叉审查尚未实现；当前 production review 只有一个注入 runner。
+
+owner 已明确不要求 package predecessor/content hash/version chain 或通用 rollback，也不要求把
+manifest 升级为数据库 reviewed artifact；这些不是待实现缺口。若未来重新提出，必须作为新需求
+评审，不能从旧实现恢复。

@@ -25,8 +25,8 @@
 - **约束**：不提供 WARC / WACZ 导出，也不把它们保留为待启用功能。
 - **约束**：不添加 GitHub Actions；测试和发布门通过本机命令执行。
 - **约束**：不兼容旧数据模型、旧路由流或旧 Python facade；需要时可以删除过往数据并重新迁移。
-- **约束 / 已落地**：被动 routed capture 保存一份平台 source-response Artifact 与 provenance；平台不自动创建 derived useful 或 batch Artifact。
-- **约束 / 已落地**：Site-AI 生成代码自主选择附加持久化。完整 `record_json`、自定义表 JSON/JSONB/TEXT、正文、raw HTML 和显式 `store_artifact` 都允许；平台不按内容语义或大小强制 Artifact 中转。
+- **约束 / 未落地**：Site-AI fetch 默认零内容持久化。平台不得隐式创建 domain/URL、capture、request body、Artifact、record 或内容到 package 的 provenance；只有脚本显式调用对应写入 API 才产生 durable effect。
+- **约束 / 未落地**：`site_ai_record_views` 彻底删除且不增加统一 record/index/locator 替代表。脚本可以自建表、显式保存 archive capture/Artifact，或什么都不保存；平台不规定内容表示和保留周期。
 - **已推迟**：trial URL 数量配额不是当前实现要求。历史 `blocked_trial_quota` / `trial_quota_exhausted` 名称不表示真实计数门；未来重启需重新评审。
 
 ## Frontier 与主题学习
@@ -39,20 +39,21 @@
 
 ## 脚本、存储与 Site-AI
 
-- **约束 / 已落地**：数值 route package 是唯一当前路由模型；`script_id=0` 是合法、可修改的默认包，不回退到旧 router 或 requests baseline 路由流。
-- **约束 / 已落地**：平台只固定结算被动 capture 的 source-response Artifact 和可信 provenance；额外 Artifact/custom-table/record 存储是提供给生成代码的接口，不属于平台固定主线。
-- **约束 / 已落地**：Site-AI 可按站点需要永久保存 raw HTML、完整正文或完整结构化结果；不要求生成 batch Artifact 或统一 payload indirection。生成脚本仍须保存其 record contract 声明的完整有效数据。
-- **约束 / 已落地**：LLM 可以用严格 `action=refuse` 拒绝生成站点脚本；拒绝不携带 payload/Artifact、不注册脚本，只保存 review-only 审查事实。首次生成保留默认 route，rewrite 保留 frozen predecessor 与 paused apex，不伪造低质量 package。
+- **约束 / 未落地**：`site_ai_packages` 是唯一 package 注册表，一包一行且可被多个 apex 复用；`apex_domains.site_ai_package_id` 指向包。删除 `crawler_scripts`，不增加 package/file/script 同义表，package 不反向保存 apex 身份。
+- **约束 / 未落地**：package ID 决定固定目录，平台不保存逐文件 `script_path`、审核状态或 trial；包内所有文件只接受一次 package 级审核。
+- **约束 / 未落地**：`site_ai_packages` 不保存 `package_kind`、`predecessor_package_id`、`content_sha256`、版本链、apex 生产计数和五个现有 JSON 大字段，只保留最小生命周期状态、聚合 trial 成功计数、紧凑状态原因和必要时间。
+- **约束 / 未落地**：删除 `script_trials` 与 `site_ai_trial_runs`。trial 成功只原子增加 package 计数；可归因于包的失败设置状态和原因；每次 trial 不永久保存 capture、Artifact、record 或事件行。
+- **约束 / 未落地**：LLM 可以用严格 `action=refuse` 拒绝生成；拒绝是 job 结果，不得创建没有可执行代码的 `site_ai_packages` 行。
 - **约束 / 已落地**：LLM live exploration 只是自主调用的 MCP 工具，不是 generation 主线步骤；direct/proxy pool 与 HTTP/browser 都可选择，工具不另设次数预算或本地 pacing，实际发送仍消费全局 apex 额度。
 - **约束**：Site-AI 不使用站点级 `mission`；主题词作为结构化代码数据传入，所有站点共用通用 prompt，代理地址不向模型暴露。
 - **约束**：Luna、xhigh、Pixiv、具体代理配置和评测归档层级只属于当次评测参数，不是持续产品约束。
 
 ## 主动计划
 
-- **约束 / 已落地**：被动入口（URL -> router -> 编号脚本）与主动入口（scheduler -> package plan）并存；主动计划不依赖主 URL 表或发现边。
-- **约束 / 已落地**：持久化控制反转到脚本和平台原语。平台不恢复固定的通用 fetch/save/discover 流程，也不解析任意脚本返回 dict 来猜测持久事实。
-- **约束 / 已落地**：主动 plan 正常返回即本次切片成功，抛异常即失败；被动 capture 身份只接受 runtime 的 typed proof。
-- **约束 / 已落地**：主动 fetch 首选可计切片预算的 gateway，但不自动创建 `get_urls`、capture 或 artifact；脚本可以显式 routed capture、`submit_url` 或保存 Artifact。
+- **约束**：被动入口（URL -> apex 当前 package）与主动入口（scheduler -> apex plan -> 当前 package）并存；同一 package 可服务多个 apex，计划和运行失败仍按 apex 隔离。
+- **约束 / 未落地**：持久化控制反转到脚本和显式平台原语。主动 gateway 已具备零副作用 fetch，但普通 Site-AI routed fetch 尚未满足整体目标；平台不得保留固定的 fetch/save/discover 主线，也不解析任意返回 dict 来猜测持久事实。
+- **约束**：普通 Site-AI fetch 正常返回且内存验证通过即可成功；只有脚本显式选择 durable archive capture 时才要求 runtime typed persistence proof。
+- **约束 / 已落地**：主动 gateway fetch 不自动创建 `get_urls`、capture 或 Artifact；该零副作用语义必须扩展为普通 Site-AI fetch 的默认行为，脚本可以显式 `submit_url`、保存 archive capture/Artifact 或写自定义表。
 - **约束 / 已落地**：平台 `fetch_http` / `fetch_playwright` 自动限速；脚本可把更严窗口直接传给 fetch。直接使用其他网络库不会获得平台预算或限速保证，只有脚本显式 `reserve_rate_limit` 才会消费共享额度。
 - **约束 / 已落地**：`crawl_plans` 保存调度事实；scheduler 按 plan id 轮转到有界 ready pool，以切片预算和自动续跑控制执行。
 - **约束**：站点逻辑断言使用普通 Python 代码；平台不新增通用逻辑断言 DSL，断言失败本身也不自动冻结 apex。

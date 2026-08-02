@@ -23,7 +23,8 @@
 
 ## 已收敛且不得回流的边界
 
-- 当前路由真相是“apex 治理选择 + `script_id=0` 默认包”，不是旧 `script_routes`、顶层 router map 或 `/api/router`。
+- 路由不恢复旧 `script_routes`、顶层 router map 或 `/api/router`。当前仍由 `route_script_id`/
+  `script_id=0` 选择；目标迁移为 `apex_domains.site_ai_package_id` 直接选择现有 package 表。
 - `application/` 是默认编排边界；不恢复根级 orchestration facade、旧 import alias 或旧数据模型兼容层。
 - GET 调度没有持久 `state` 状态机或 claim lease；`get_urls` 保存结果事实，`sweep_state.cursor` 保存连续完成水位。
 - 页面正文不计算或持久化去重签名；不重新引入 `content_signature`、SimHash 或 duplicate reward。artifact 的 `(size, hash)` 字节复用不属于页面正文去重。
@@ -31,24 +32,26 @@
 - route package 可以晋升、冻结和重写，但当前没有“恢复上一稳定版本”的通用 rollback 操作。
 - 旧数据不属于兼容目标；必要时允许删除并按当前迁移重建。
 - G2 文本边界是确定性的静态 DOM 结构规则：`head/script/style/noscript/template` 及其后代不贡献页面文本；不读取 `hidden`、`aria-hidden`、CSS 或 computed style，带这些属性的 `<a>` 按普通 `<a>` 处理。
-- Site-AI 内容存储已由 owner 定义为脚本选择，不再是“主 payload 必须外置”的架构债务。完整 `SiteAiRecordView.record_json`、自定义表 JSON/JSONB/TEXT、正文、raw HTML 和显式 `store_artifact` 都允许；平台不自动生成 derived useful/batch Artifact。
+- Site-AI 内容存储已由 owner 定义为完全由脚本显式选择；目标中不存在平台统一 record backend，也不存在自动 source capture/Artifact/provenance。当前被动执行仍固定保存 source Artifact/capture 并把审批绑定到 `SiteAiRecordView.record_json`，这是明确架构债务，不得描述成最终边界。
 - trial URL 数量配额已明确推迟，不属于当前现实差距。历史 quota 名称不证明有真实计数门；未来重启时重新评审。
 - 平台默认限速 policy 是不可放宽的底线；脚本可以加严或添加 AND window。直接第三方网络仍不在平台保证范围内，除非脚本主动调用 reserve 工具。
 - LLM live exploration 是可选 MCP 工具，不是 generation 主线的自动步骤。LLM 可自行选择是否通过 direct、proxy pool、HTTP 或 browser 抓取任意公开 HTTP(S) 页面、API 或媒体；工具不设置次数预算或本地 pacing 层，但每次实际发送仍消费全局 apex 额度。
-- `action=refuse` 是严格终态：拒绝不得携带 payload 或 Artifact，不注册脚本。首次生成拒绝保留默认路由；rewrite 拒绝保留 frozen predecessor 并维持 apex paused；审查事实只写 `.site_ai_reviews/refusals/`。
+- `action=refuse` 是严格终态：拒绝不得携带 payload/Artifact，也不得创建脚本或假 package。当前
+  rewrite refusal 仍修改 predecessor/package 状态并写 review 目录；移除该 package lineage 行为属于本次迁移。
 
-## 本轮代码差距结算
+## 最新确认但尚未实现的差距
 
-本文原先跟踪的代码差距已经按 owner 决策结算：
+owner 已确认 package-only、默认零内容持久化目标，代码仍未迁移：
 
-- trial URL 数量配额由 owner 明确推迟，未添加无消费者的持久计数。
-- Site-AI 存储保留脚本选择权，删除自动 useful/batch Artifact 派生，同时保留平台 source-response Artifact 与可信 provenance。
-- G2 可见文本改为静态结构规则，不引入 CSS、`hidden` 或 ARIA 可见性推断。
-- 跨进程全局限速已由 PostgreSQL 协调，并覆盖平台 capture、gateway、trial 和 LLM live fetch。
-- LLM 显式拒绝已进入 control envelope、lease/supervisor 结算、generation 路由和 review-only 持久路径。
-- `run-topic --extractor-min-captures` 已接入 generation apex 选择查询。
+- `crawler_scripts` 仍是文件级注册表；capture、worker、API、DDL、plan 和 Site-AI 治理仍依赖 `script_id`。目标是由 `site_ai_packages` 一包一行承载，多个 apex 通过 `apex_domains.site_ai_package_id` 复用同一包，不增加替代注册表。
+- `SiteAiPackage` 仍反向持有 `apex_domain_id/apex_hostname/script_id/package_path`、五个 JSON 及版本/审查字段。目标表只保留最小 package 状态、聚合 trial 成功计数、状态原因和必要时间。
+- `script_trials` 仍逐 capture 写事件，`site_ai_trial_runs` 又保存包级聚合。目标删除两表并只在 package 行原子计数。
+- `standard_capture` 仍固定创建 URL、Artifact 和 GET/POST capture，Site-AI 执行仍要求 record writer 和 source provenance。目标普通 fetch 默认只在内存中处理，所有内容写入均由脚本显式选择。
+- `site_ai_record_views` 仍被 execution、审批、历史验收、production review、render 和 human label 读取。目标彻底删除且不建统一替代表。
+- 当前拒绝生成会创建 `status=refused` 的假 package 行；目标只让真实可执行 package 进入 `site_ai_packages`。
+- 当前 package 与治理锁假设一包只属于一个 apex；目标必须拆开 package 全局状态与 apex 运行状态，单个 apex 故障不得冻结共享包。
 
-其余已接受但尚未实现的目标集中维护在 `docs/open-questions.md`，不把本轮已完成项继续列为债务。
+详细依赖顺序、破坏性迁移和完成门见 `docs/site-ai-package-storage-simplification-plan.md`。在该方案完成前，`docs/architecture.md` 继续如实描述现有实现，不得提前改写成已落地。
 
 ## 运维解释边界
 

@@ -9,6 +9,7 @@
 - codec 格式与绑定：`docs/template-tree-codec-contract-reference.md`
 - 脚本与主动计划：`docs/script-authoring.md`、`docs/script-runtime.md`
 - Site-AI、trial 与晋升：`docs/architecture.md`、`docs/security.md`、`docs/rollout.md`
+- Site-AI package-only 与零强制持久化目标：`docs/site-ai-package-storage-simplification-plan.md`
 - 真正未实现或待决定事项：`docs/open-questions.md`
 
 ## 链接发现研究结论
@@ -35,8 +36,9 @@
 
 - Site-AI 只使用通用 prompt；主题是结构化输入，不使用站点 `mission`，代理地址不向模型暴露。
 - LLM 可以显式拒绝生成；当前 wire action 尚未完成，列为实现债务。
-- 被动 Site-AI capture 固定保存一个 source-response Artifact 与 provenance，不自动派生 useful/batch Artifact；生成脚本可自主选择完整 `record_json`、JSON/JSONB/TEXT custom table、raw HTML 或显式 `store_artifact`。
-- 编号 `N.py` 与 `N.codec.html` 一一绑定、进入 Git，并保持编号工件 append-only；router/manifest 是可变指针层。
+- Site-AI 普通 fetch 默认只在内存中处理，不自动创建 URL/capture/Artifact/record/provenance；脚本可以显式写 custom table、保存 archive capture/Artifact，或什么都不保存。统一 `site_ai_record_views` 属于待删除实现债务。
+- crawler、codec、router 和 plan 只是 package 内部文件，不形成逐文件数据库身份、append-only
+  registry 或版本 lineage；是否使用编号和 Git 属于 package/开发流程，不是平台持久化要求。
 - codec 对漂移零容忍；离线审查应获得完整可用证据，但不强制用 batch Artifact 或统一 indirection 搬运记录。
 - 多形态使用统一 one-of，关系执行必须确定；induce/derive 代码不提出价值判断。
 
