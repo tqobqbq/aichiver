@@ -39,9 +39,7 @@ async def _run_background_maintenance_daemon_async(
         raise ValueError("force_enabled must be a boolean")
     if service is None:
         if service_factory is None:
-            from webarchiver.api.background_maintenance import build_default_background_maintenance_service
-
-            service_factory = build_default_background_maintenance_service
+            raise ValueError("background maintenance service is required")
         service = service_factory()
     config = getattr(service, "config", None)
     if force_enabled and config is not None:

@@ -6,7 +6,6 @@ import httpx
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from webarchiver.capture.escalation import session as session_mod
 from webarchiver.capture.escalation.session import (
     ApexSessionState,
     ApexSessionStore,
@@ -15,7 +14,7 @@ from webarchiver.capture.escalation.session import (
 )
 from webarchiver.capture.requests_capture import fetch_url
 from webarchiver.db.models import ApexSession
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 
 
 def _memory_session():

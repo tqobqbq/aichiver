@@ -20,11 +20,10 @@ from webarchiver.db.models import (
     RequestBody,
     SchemeCode,
 )
-from webarchiver.url_identity import equivalent_persisted_urls
 from webarchiver.request_identity import NormalizedRequestIdentity
 from webarchiver.scheduler.domain_identity import extract_domain_parts
 from webarchiver.storage.factory import build_artifact_storage
-from webarchiver.storage.shared import exact_persisted_url_identity, find_exact_get_url_by_identity
+from webarchiver.storage.shared import find_get_url_by_identity, persisted_url_identity
 from webarchiver.time import unix_seconds
 
 
@@ -43,21 +42,13 @@ class ReplaySelection:
 
 
 def get_url_rows(db: Session, url: str) -> tuple[GetUrl, ...]:
-    rows: dict[int, GetUrl] = {}
-    for candidate in equivalent_persisted_urls(url):
-        row = find_exact_get_url_by_identity(db, candidate)
-        if row is not None:
-            rows[int(row.id)] = row
-    return tuple(rows.values())
+    row = find_get_url_by_identity(db, url)
+    return () if row is None else (row,)
 
 
 def post_url_rows(db: Session, url: str, content_type: str) -> tuple[PostUrl, ...]:
-    rows: dict[int, PostUrl] = {}
-    for candidate in equivalent_persisted_urls(url):
-        row = _find_post_url_by_identity(db, candidate, content_type)
-        if row is not None:
-            rows[int(row.id)] = row
-    return tuple(rows.values())
+    row = _find_post_url_by_identity(db, url, content_type)
+    return () if row is None else (row,)
 
 
 def get_capture_records(db: Session, url: str) -> list[ReplaySelection]:
@@ -232,7 +223,7 @@ def _exact_request_artifact(db: Session, body: bytes) -> Artifact | None:
 
 
 def _find_post_url_by_identity(db: Session, url: str, content_type: str) -> PostUrl | None:
-    scheme, _host, path = exact_persisted_url_identity(url)
+    scheme, _host, path = persisted_url_identity(url)
     apex, subdomain = extract_domain_parts(url)
     if not apex:
         return None

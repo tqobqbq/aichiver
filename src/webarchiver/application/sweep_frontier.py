@@ -11,17 +11,15 @@ Scheduling model (docs/2026-07-10-get-post-split-and-sweep-frontier-design.md §
   snapshots the maximum URL id at round start, so concurrent inserts join the
   next round instead of extending this one forever.
 - Two positions, two meanings. The in-memory ``scan_id`` is the read frontier
-  and may run ahead. The persisted ``cursor`` is the completion watermark: it
-  only advances, inside the same transaction as the outcome flush, once every
-  selected id at or below it has its outcome recorded. Restart rescans from
-  the watermark; re-attempts are bounded by one flush window.
+  and may run ahead. The persisted ``cursor`` is the completion watermark. It
+  advances only from durable per-round completion markers, and marker deletion
+  is committed in the same transaction as the new cursor.
 - Round barrier. A new round starts only after the queue is drained, no
-  selection is outstanding, and outcomes are flushed — otherwise leftover
+  selection is outstanding, and completion notices are flushed — otherwise leftover
   in-flight items would be misread against the new ``sweep_started_at``.
 
 The process-local queue is a real FIFO ``deque`` of plain ``SweepItem`` values
-(never ORM instances), so items may cross thread boundaries; each worker
-records its outcome with its own session.  A rate-limit deferral moves the
+(never ORM instances), so items may cross thread boundaries. A rate-limit deferral moves the
 selected item to the back of this same queue without stamping ``get_urls``.
 Single crawl process per database: mutual exclusion lives in this object's
 lock, not in row leases.
@@ -33,17 +31,17 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import AbstractSet, Literal
-
-from sqlalchemy import bindparam, func, text, update
-from sqlalchemy.orm import Session
 from threading import RLock
+from typing import AbstractSet, Callable, Literal
 
-from webarchiver.db.models import ApexDomain, FullDomain, GetUrl, SweepState
-from webarchiver.scheduler.domain_identity import extract_apex_domain
-from webarchiver.script_runtime.binding import (
-    CaptureSettlementReceipt,
-    verify_capture_settlement_receipts,
+from sqlalchemy.orm import Session
+
+from webarchiver.db.models import (
+    ApexDomain,
+    FullDomain,
+    GetUrl,
+    SweepCompletion,
+    SweepState,
 )
 from webarchiver.time import unix_seconds
 
@@ -52,27 +50,25 @@ from webarchiver.time import unix_seconds
 class SweepItem:
     """One selected URL, detached from any session.
 
-    ``apex_id`` is the durable fixed-window admission key. ``apex_key`` keeps
-    the parsed hostname as compatibility/diagnostic data; scheduling decisions
-    do not use it.
+    Apex identity comes from the joined durable row, never by reparsing the URL.
     """
 
     url_id: int
     url: str
     apex_id: int
+    apex_hostname: str
     topic_score: int | None = None
-    apex_key: str = ""
     feedback_attempt_id: int | None = None
+    last_attempted_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class SweepPoll:
     """One explicit coordinator observation of the sweep state.
 
-    ``next_url`` historically collapsed every non-item state to ``None``.
-    Coordinators need the distinction to avoid mistaking an outstanding-item
-    barrier for a completed round, and to combine the sweep's minimum-round
-    delay with limiter and active-plan wakeups without inspecting ``status``.
+    Explicit kinds keep coordinators from mistaking an outstanding-item
+    barrier for a completed round and let them combine the sweep's minimum
+    delay with limiter and active-plan wakeups without inspecting ORM state.
     """
 
     kind: Literal["item", "barrier", "queue_cycle", "round_wait", "rollover"]
@@ -80,79 +76,6 @@ class SweepPoll:
     item: SweepItem | None = None
     completed_round_number: int | None = None
     wait_seconds: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SweepOutcome:
-    """One completed attempt, buffered until the next flush.
-
-    ``durable=False`` is reserved for
-    :meth:`SweepFrontier.defer_selected_to_back`: an unverified result must
-    remain pending in the FIFO and must never settle a completion watermark.
-    """
-
-    url_id: int
-    attempted_at: datetime
-    error_kind: str | None = None
-    http_status: int | None = None
-    capture_id: int | None = None
-    durable: bool = True
-    write_url_state: bool = True
-    capture_receipt: CaptureSettlementReceipt | None = None
-
-    def __post_init__(self) -> None:
-        capture_id = _positive_int(self.capture_id)
-        receipt = self.capture_receipt
-        requires_capture = self.durable and (
-            self.error_kind is None or not self.write_url_state
-        )
-        if self.capture_id is not None and capture_id is None:
-            raise ValueError("capture_id must be a positive integer")
-        if requires_capture and capture_id is None:
-            raise ValueError("a durable successful or reuse outcome requires a GET capture")
-        if capture_id is not None or receipt is not None:
-            if not isinstance(receipt, CaptureSettlementReceipt):
-                raise ValueError("a capture outcome requires a typed settlement receipt")
-            identity = receipt.capture
-            if identity.capture_kind != "get" or identity.capture_id != capture_id:
-                raise ValueError("Sweep outcome and GET Capture receipt do not match")
-
-
-_GET_URLS = GetUrl.__table__
-
-# Core-table statements: executemany-safe (no ORM bulk-by-pk semantics) and
-# expression-preserving (coalesce / counter increment run in the database).
-_SUCCESS_UPDATE = (
-    update(_GET_URLS)
-    .where(
-        _GET_URLS.c.id == bindparam("b_id"),
-        (_GET_URLS.c.last_attempted_at.is_(None))
-        | (_GET_URLS.c.last_attempted_at < bindparam("b_at")),
-    )
-    .values(
-        last_attempted_at=bindparam("b_at"),
-        last_http_status=bindparam("b_status"),
-        last_success_at=bindparam("b_at"),
-        last_error_kind=None,
-        consecutive_failures=0,
-        last_capture_id=func.coalesce(bindparam("b_capture"), _GET_URLS.c.last_capture_id),
-    )
-)
-
-_FAILURE_UPDATE = (
-    update(_GET_URLS)
-    .where(
-        _GET_URLS.c.id == bindparam("b_id"),
-        (_GET_URLS.c.last_attempted_at.is_(None))
-        | (_GET_URLS.c.last_attempted_at < bindparam("b_at")),
-    )
-    .values(
-        last_attempted_at=bindparam("b_at"),
-        last_http_status=bindparam("b_status"),
-        last_error_kind=bindparam("b_error"),
-        consecutive_failures=_GET_URLS.c.consecutive_failures + 1,
-    )
-)
 
 
 class SweepFrontier:
@@ -179,8 +102,8 @@ class SweepFrontier:
         self._lock = RLock()
         self._queue: deque[SweepItem] = deque()
         self._selected: set[int] = set()
-        self._outcomes: list[SweepOutcome] = []
-        self._oldest_outcome_at: float | None = None
+        self._completions: list[int] = []
+        self._oldest_completion_at: float | None = None
         self._round_started_monotonic = 0.0
         self._scan_id = 0
         self._watermark = 0
@@ -191,27 +114,17 @@ class SweepFrontier:
         # current-round claims until rollover so the normal refill and repeated
         # fast-lane notifications cannot select the same URL twice.
         self._fast_lane_claims: set[int] = set()
-        self._outcome_ids: set[int] = set()
+        self._completion_ids: set[int] = set()
         self._loaded = False
 
     # -- selection ----------------------------------------------------------
-
-    def next_url(self, db: Session) -> SweepItem | None:
-        """Compatibility wrapper returning only item events.
-
-        New coordinators should use :meth:`poll_next` so they can distinguish a
-        barrier, a timed round wait, and the rollover event.  The legacy
-        boundary behavior remains unchanged: every non-item event is ``None``.
-        """
-
-        poll = self.poll_next(db)
-        return poll.item if poll.kind == "item" else None
 
     def poll_next(
         self,
         db: Session,
         *,
         exclude_url_ids: AbstractSet[int] | None = None,
+        before_commit: Callable[[], None] | None = None,
     ) -> SweepPoll:
         """Return the next item or an explicit round-control event.
 
@@ -219,52 +132,83 @@ class SweepFrontier:
         Excluded queued items are rotated to the back, never removed.  When a
         complete pass finds no eligible queued item, ``queue_cycle`` tells the
         coordinator to wait for outstanding results and decide whether the
-        whole cycle was rate-limited.  Legacy/direct callers omit the set and
-        retain ordinary FIFO behavior.
+        whole cycle was rate-limited.
         """
 
         with self._lock:
-            self._ensure_loaded(db)
-            if not self._queue:
-                self._refill(db)
-            if self._queue:
-                excluded = exclude_url_ids or frozenset()
-                for _ in range(len(self._queue)):
-                    item = self._queue.popleft()
-                    if item.url_id in excluded:
-                        self._queue.append(item)
+            self._ensure_loaded(db, before_commit=before_commit)
+            while True:
+                if not self._queue:
+                    self._refill(db)
+                    self._recover_visible_completions(
+                        db,
+                        before_commit=before_commit,
+                    )
+                if self._queue:
+                    excluded = exclude_url_ids or frozenset()
+                    consumed_completion = False
+                    for _ in range(len(self._queue)):
+                        item = self._queue.popleft()
+                        if item.url_id in excluded:
+                            self._queue.append(item)
+                            continue
+                        if self._has_committed_completion(db, item.url_id):
+                            consumed_completion = True
+                            self._buffer_completion(
+                                db,
+                                item.url_id,
+                                before_commit=before_commit,
+                            )
+                            continue
+                        self._selected.add(item.url_id)
+                        return SweepPoll(
+                            kind="item",
+                            round_number=self._round_number,
+                            item=item,
+                        )
+                    if self._queue:
+                        return SweepPoll(
+                            kind="queue_cycle",
+                            round_number=self._round_number,
+                        )
+                    if consumed_completion:
                         continue
-                    self._selected.add(item.url_id)
-                    return SweepPoll(kind="item", round_number=self._round_number, item=item)
-                return SweepPoll(kind="queue_cycle", round_number=self._round_number)
-            if self._selected:
-                return SweepPoll(kind="barrier", round_number=self._round_number)
-            wait_seconds = self._round_interval_remaining()
-            if wait_seconds > 0:
+                if self._selected:
+                    return SweepPoll(kind="barrier", round_number=self._round_number)
+                if self._completions:
+                    self.flush(db, before_commit=before_commit)
+                wait_seconds = self._round_interval_remaining()
+                if wait_seconds > 0:
+                    return SweepPoll(
+                        kind="round_wait",
+                        round_number=self._round_number,
+                        wait_seconds=wait_seconds,
+                    )
+                completed_round_number = self._round_number
+                self._rollover(db, before_commit=before_commit)
                 return SweepPoll(
-                    kind="round_wait",
+                    kind="rollover",
                     round_number=self._round_number,
-                    wait_seconds=wait_seconds,
+                    completed_round_number=completed_round_number,
                 )
-            completed_round_number = self._round_number
-            self._rollover(db)
-            return SweepPoll(
-                kind="rollover",
-                round_number=self._round_number,
-                completed_round_number=completed_round_number,
-            )
 
-    def register_fast_lane(self, db: Session, item: SweepItem) -> SweepPoll | None:
+    def register_fast_lane(
+        self,
+        db: Session,
+        item: SweepItem,
+        *,
+        before_commit: Callable[[], None] | None = None,
+    ) -> SweepPoll | None:
         """Register a fast-lane selection against the ordinary round barrier.
 
         The fast lane is allowed to jump beyond the current ``round_tail_id``.
         It is nevertheless one current-round selection: rollover waits for its
-        outcome, a queued copy is removed, and repeated notifications are
+        completion, a queued copy is removed, and repeated notifications are
         ignored until the next round.
         """
 
         with self._lock:
-            self._ensure_loaded(db)
+            self._ensure_loaded(db, before_commit=before_commit)
             url_id = int(item.url_id)
             # The persisted cursor is the current round's completion proof.
             # In particular, a verified Capture reuse settles the URL without
@@ -274,7 +218,8 @@ class SweepFrontier:
                 url_id <= self._watermark
                 or url_id in self._selected
                 or url_id in self._fast_lane_claims
-                or url_id in self._outcome_ids
+                or url_id in self._completion_ids
+                or self._has_committed_completion(db, url_id)
             ):
                 return None
             attempted_at = (
@@ -302,107 +247,129 @@ class SweepFrontier:
         elapsed = time.monotonic() - self._round_started_monotonic
         return max(0.0, self.min_round_interval_seconds - elapsed)
 
-    def record_outcome(self, db: Session, outcome: SweepOutcome) -> None:
-        """Buffer a completed attempt; flush on the count or age cap."""
-
-        if not outcome.durable:
-            raise ValueError(
-                "a non-durable selection must be deferred to the FIFO tail"
-            )
-        with self._lock:
-            self._selected.discard(outcome.url_id)
-            self._buffer_outcome(db, outcome)
-
-    def defer_selected_to_back(
+    def record_completion(
         self,
         db: Session,
-        item: SweepItem,
-        outcome: SweepOutcome,
+        url_id: int,
+        *,
+        before_commit: Callable[[], None] | None = None,
     ) -> None:
-        """Atomically release a deferred selection and append it to the FIFO.
+        """Buffer notice of a marker already committed for a selected URL."""
 
-        Enqueueing happens before a possible outcome-triggered flush.  This is
-        essential for crash recovery: the queued id remains an unsettled lower
-        bound while the watermark is calculated, so a non-durable deferral can
-        never advance the persisted cursor past the URL.
-        """
-
-        if outcome.url_id != item.url_id:
-            raise ValueError("deferred outcome url_id must match the selected item")
-        if outcome.durable:
-            raise ValueError("a queue deferral must use a non-durable outcome")
         with self._lock:
-            was_selected = item.url_id in self._selected
-            self._selected.discard(item.url_id)
-            already_queued = any(
-                queued.url_id == item.url_id for queued in self._queue
+            identifier = int(url_id)
+            if identifier not in self._selected:
+                if identifier in self._completion_ids:
+                    return
+                raise RuntimeError("sweep completion does not own a selected URL")
+            self._selected.remove(identifier)
+            self._buffer_completion(
+                db,
+                identifier,
+                before_commit=before_commit,
             )
-            if not already_queued:
-                self._queue.append(item)
-            if was_selected:
-                self._buffer_outcome(db, outcome)
 
-    def _buffer_outcome(self, db: Session, outcome: SweepOutcome) -> None:
-        """Buffer one outcome; caller must hold ``_lock``."""
-
-        self._outcomes.append(outcome)
-        self._outcome_ids.add(outcome.url_id)
-        if self._oldest_outcome_at is None:
-            self._oldest_outcome_at = time.monotonic()
-        if (
-            len(self._outcomes) >= self.flush_every
-            or time.monotonic() - self._oldest_outcome_at >= self.flush_interval_seconds
-        ):
-            self.flush(db)
-
-    def flush(self, db: Session) -> int:
-        """Write buffered outcomes and advance the watermark in one commit.
-
-        The commit is fact recording, not coordination: on PostgreSQL it can
-        skip the WAL-fsync wait (``SET LOCAL synchronous_commit = off``). A
-        crash loses at most the last flush window, and because the watermark
-        moves in this same transaction the loss stays consistent — restart
-        simply re-attempts those URLs.
-        """
+    def defer_selected_to_back(self, item: SweepItem) -> bool:
+        """Release one uncommitted selection to the FIFO without DB effects."""
 
         with self._lock:
-            if not self._outcomes:
+            if item.url_id not in self._selected:
+                return False
+            self._selected.remove(item.url_id)
+            if not any(queued.url_id == item.url_id for queued in self._queue):
+                self._queue.append(item)
+            return True
+
+    def _buffer_completion(
+        self,
+        db: Session,
+        url_id: int,
+        *,
+        before_commit: Callable[[], None] | None,
+    ) -> None:
+        """Buffer one committed marker notice; caller holds ``_lock``."""
+
+        self._buffer_completions(
+            db,
+            (url_id,),
+            before_commit=before_commit,
+        )
+
+    def _buffer_completions(
+        self,
+        db: Session,
+        url_ids: tuple[int, ...],
+        *,
+        before_commit: Callable[[], None] | None,
+    ) -> None:
+        added = False
+        for url_id in url_ids:
+            if url_id in self._completion_ids:
+                continue
+            self._completions.append(url_id)
+            self._completion_ids.add(url_id)
+            added = True
+        if not added:
+            return
+        if self._oldest_completion_at is None:
+            self._oldest_completion_at = time.monotonic()
+        if (
+            len(self._completions) >= self.flush_every
+            or time.monotonic() - self._oldest_completion_at
+            >= self.flush_interval_seconds
+        ):
+            self.flush(db, before_commit=before_commit)
+
+    def flush(
+        self,
+        db: Session,
+        *,
+        before_commit: Callable[[], None] | None = None,
+    ) -> int:
+        """Advance the continuous watermark and consume its durable markers."""
+
+        with self._lock:
+            if not self._completions:
                 return 0
+            flushed = len(self._completions)
             try:
-                verify_capture_settlement_receipts(
-                    db,
-                    _distinct_capture_receipts(self._outcomes),
+                state = (
+                    db.query(SweepState)
+                    .filter(SweepState.id == 1)
+                    .populate_existing()
+                    .one()
                 )
-                if db.get_bind().dialect.name == "postgresql":
-                    db.execute(text("SET LOCAL synchronous_commit = off"))
-                successes = []
-                failures = []
-                for outcome in self._outcomes:
-                    if not outcome.durable or not outcome.write_url_state:
-                        continue
-                    if outcome.error_kind is None:
-                        successes.append(
-                            {
-                                "b_id": outcome.url_id,
-                                "b_at": outcome.attempted_at,
-                                "b_status": outcome.http_status,
-                                "b_capture": outcome.capture_id,
-                            }
-                        )
-                    else:
-                        failures.append(
-                            {
-                                "b_id": outcome.url_id,
-                                "b_at": outcome.attempted_at,
-                                "b_status": outcome.http_status,
-                                "b_error": outcome.error_kind,
-                            }
-                        )
-                if successes:
-                    db.execute(_SUCCESS_UPDATE, successes)
-                if failures:
-                    db.execute(_FAILURE_UPDATE, failures)
-                db.expire_all()
+                if (
+                    int(state.round_number) == self._round_number
+                    and int(state.cursor) > self._watermark
+                ):
+                    self._watermark = int(state.cursor)
+                    self._completions = [
+                        url_id
+                        for url_id in self._completions
+                        if url_id > self._watermark
+                    ]
+                    self._completion_ids = set(self._completions)
+                    if not self._completions:
+                        self._oldest_completion_at = None
+                        db.rollback()
+                        return flushed
+
+                committed = {
+                    int(url_id)
+                    for (url_id,) in db.query(SweepCompletion.url_id)
+                    .filter(
+                        SweepCompletion.round_number == self._round_number,
+                        SweepCompletion.url_id.in_(self._completion_ids),
+                    )
+                    .all()
+                }
+                missing = self._completion_ids - committed
+                if missing:
+                    raise RuntimeError(
+                        "sweep completion marker is not durably visible: "
+                        + ",".join(str(value) for value in sorted(missing))
+                    )
                 pending_ids = [item.url_id for item in self._queue]
                 pending_ids.extend(self._selected)
                 watermark = (
@@ -410,21 +377,26 @@ class SweepFrontier:
                     if pending_ids
                     else self._scan_id
                 )
+                db.query(SweepCompletion).filter(
+                    SweepCompletion.round_number == self._round_number,
+                    SweepCompletion.url_id <= watermark,
+                ).delete(synchronize_session=False)
                 self._persist_state(db, cursor=watermark)
+                if before_commit is not None:
+                    before_commit()
                 db.commit()
             except BaseException as error:
                 try:
                     db.rollback()
                 except BaseException as rollback_error:
                     raise BaseExceptionGroup(
-                        "sweep outcome flush and rollback both failed",
+                        "sweep completion flush and rollback both failed",
                         [error, rollback_error],
                     ) from None
                 raise
-            flushed = len(self._outcomes)
-            self._outcomes.clear()
-            self._outcome_ids.clear()
-            self._oldest_outcome_at = None
+            self._completions.clear()
+            self._completion_ids.clear()
+            self._oldest_completion_at = None
             self._watermark = watermark
             return flushed
 
@@ -440,7 +412,7 @@ class SweepFrontier:
                 "round_tail_id": self._round_tail_id,
                 "queue_size": len(self._queue),
                 "selected_count": len(self._selected),
-                "unflushed_outcomes": len(self._outcomes),
+                "unflushed_completions": len(self._completions),
                 "batch_size": self.batch_size,
                 "flush_every": self.flush_every,
                 "flush_interval_seconds": self.flush_interval_seconds,
@@ -453,26 +425,72 @@ class SweepFrontier:
         with self._lock:
             self._queue.clear()
             self._selected.clear()
-            self._outcomes.clear()
-            self._oldest_outcome_at = None
+            self._completions.clear()
+            self._oldest_completion_at = None
             self._scan_id = 0
             self._watermark = 0
             self._round_tail_id = 0
             self._round_number = 1
             self._sweep_started_at = None
             self._fast_lane_claims.clear()
-            self._outcome_ids.clear()
+            self._completion_ids.clear()
             self._loaded = False
 
     # -- internals ----------------------------------------------------------
 
-    def _ensure_loaded(self, db: Session) -> None:
+    def _has_committed_completion(self, db: Session, url_id: int) -> bool:
+        return (
+            db.query(SweepCompletion.url_id)
+            .filter(
+                SweepCompletion.round_number == self._round_number,
+                SweepCompletion.url_id == url_id,
+            )
+            .scalar()
+            is not None
+        )
+
+    def _recover_visible_completions(
+        self,
+        db: Session,
+        *,
+        before_commit: Callable[[], None] | None,
+    ) -> None:
+        """Recover markers whose ids are now behind the durable scan frontier."""
+
+        if self._scan_id <= self._watermark:
+            return
+        marker_ids = tuple(
+            int(url_id)
+            for (url_id,) in db.query(SweepCompletion.url_id)
+            .filter(
+                SweepCompletion.round_number == self._round_number,
+                SweepCompletion.url_id > self._watermark,
+                SweepCompletion.url_id <= self._scan_id,
+            )
+            .order_by(SweepCompletion.url_id.asc())
+            .all()
+        )
+        if marker_ids:
+            self._buffer_completions(
+                db,
+                marker_ids,
+                before_commit=before_commit,
+            )
+
+    def _ensure_loaded(
+        self,
+        db: Session,
+        *,
+        before_commit: Callable[[], None] | None,
+    ) -> None:
         if self._loaded:
             return
         state = db.get(SweepState, 1)
         if state is None:
             state = SweepState(id=1, cursor=0, sweep_started_at=datetime.now(UTC), round_number=1)
             db.add(state)
+            if before_commit is not None:
+                before_commit()
             db.commit()
         self._watermark = state.cursor
         self._scan_id = state.cursor
@@ -484,7 +502,14 @@ class SweepFrontier:
 
     def _refill(self, db: Session) -> None:
         rows = (
-            db.query(GetUrl.id, GetUrl.original_url, ApexDomain.id, GetUrl.topic_score)
+            db.query(
+                GetUrl.id,
+                GetUrl.original_url,
+                ApexDomain.id,
+                ApexDomain.apex_hostname,
+                GetUrl.topic_score,
+                GetUrl.last_attempted_at,
+            )
             .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
             .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
             .filter(
@@ -511,8 +536,9 @@ class SweepFrontier:
                     url_id=row[0],
                     url=row[1],
                     apex_id=row[2],
-                    topic_score=row[3],
-                    apex_key=extract_apex_domain(row[1]) or "",
+                    apex_hostname=str(row[3]),
+                    topic_score=row[4],
+                    last_attempted_at=_as_utc(row[5]),
                 )
                 for row in rows
             )
@@ -521,12 +547,21 @@ class SweepFrontier:
             # watermark can advance past skipped (already-attempted) rows.
             self._scan_id = max(self._scan_id, self._round_tail_id)
 
-    def _rollover(self, db: Session) -> None:
+    def _rollover(
+        self,
+        db: Session,
+        *,
+        before_commit: Callable[[], None] | None,
+    ) -> None:
         """Round barrier passed (queue empty, nothing outstanding): flush and
         restart the scan from id 0 with a fresh round timestamp."""
 
-        self.flush(db)
+        self.flush(db, before_commit=before_commit)
         try:
+            completed_round = self._round_number
+            db.query(SweepCompletion).filter(
+                SweepCompletion.round_number == completed_round
+            ).delete(synchronize_session=False)
             self._round_number += 1
             self._sweep_started_at = datetime.now(UTC)
             self._round_started_monotonic = time.monotonic()
@@ -535,6 +570,8 @@ class SweepFrontier:
             self._round_tail_id = self._snapshot_round_tail(db)
             self._fast_lane_claims.clear()
             self._persist_state(db, cursor=0)
+            if before_commit is not None:
+                before_commit()
             db.commit()
         except BaseException as error:
             recovery_errors: list[BaseException] = []
@@ -546,7 +583,7 @@ class SweepFrontier:
             if not recovery_errors:
                 try:
                     db.expire_all()
-                    self._ensure_loaded(db)
+                    self._ensure_loaded(db, before_commit=before_commit)
                 except BaseException as reload_error:
                     recovery_errors.append(reload_error)
             if recovery_errors:
@@ -576,26 +613,4 @@ def _as_utc(value: datetime | None) -> datetime | None:
         return None
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
-
-def _positive_int(value: object) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return value
-    return None
-
-
-def _distinct_capture_receipts(
-    outcomes: list[SweepOutcome],
-) -> tuple[CaptureSettlementReceipt, ...]:
-    receipts: dict[tuple[str, int], CaptureSettlementReceipt] = {}
-    for outcome in outcomes:
-        receipt = outcome.capture_receipt
-        if receipt is None:
-            continue
-        key = receipt.capture.key
-        previous = receipts.setdefault(key, receipt)
-        if previous != receipt:
-            raise ValueError("conflicting Capture receipts in one sweep flush")
-    return tuple(receipts.values())
-
-
-__all__ = ["SweepFrontier", "SweepItem", "SweepOutcome", "SweepPoll"]
+__all__ = ["SweepFrontier", "SweepItem", "SweepPoll"]

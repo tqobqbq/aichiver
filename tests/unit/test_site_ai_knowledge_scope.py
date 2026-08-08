@@ -23,7 +23,7 @@ def test_candidate_knowledge_is_apex_private_with_virtual_paths(
     monkeypatch,
 ) -> None:
     scripts_root = tmp_path / "scripts"
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: scripts_root)
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
     first = _executor(11)
     second = _executor(22)
 
@@ -71,7 +71,7 @@ def test_candidate_listing_never_exposes_other_apex_or_physical_namespace(
     monkeypatch,
 ) -> None:
     scripts_root = tmp_path / "scripts"
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: scripts_root)
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
     review_assets.ensure_global_knowledge([("shared.md", "approved guidance")])
     current_session = _executor(11)
     candidate_path = "candidate/principles/general.md"
@@ -96,7 +96,7 @@ def test_prior_run_candidate_is_hidden_until_current_session_replaces_it(
     monkeypatch,
 ) -> None:
     scripts_root = tmp_path / "scripts"
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: scripts_root)
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
     review_assets.ensure_global_knowledge(
         [("principles/provenance.md", "approved provenance guidance")]
     )
@@ -167,11 +167,81 @@ def test_prior_run_candidate_is_hidden_until_current_session_replaces_it(
     )["content"] == replacement
 
 
+def test_reviewed_candidate_promotes_to_approved_with_digest_cas(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    scripts_root = tmp_path / "scripts"
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
+    candidate_path = "candidate/principles/retries.md"
+    session = _executor(11)
+    assert session(
+        "update_notes",
+        {
+            "path": candidate_path,
+            "content": "Bound retries by failure class and preserve durable progress.",
+        },
+    )["status"] == "ok"
+    digest = review_assets.candidate_knowledge_snapshot(apex_domain_id=11)[
+        candidate_path
+    ]
+
+    promoted = review_assets.promote_candidate_knowledge(
+        candidate_path,
+        "principles/retries.md",
+        "Bound retries by stable failure class and checkpoint completed work.",
+        apex_domain_id=11,
+        expected_candidate_sha256=digest,
+    )
+
+    assert promoted.endswith("knowledge/principles/retries.md")
+    assert review_assets.read_global_knowledge("principles/retries.md")[
+        "content"
+    ].startswith("Bound retries")
+    with pytest.raises(ValueError, match="changed during review"):
+        review_assets.promote_candidate_knowledge(
+            candidate_path,
+            "principles/retries.md",
+            "A second reviewed value.",
+            apex_domain_id=11,
+            expected_candidate_sha256="0" * 64,
+        )
+
+
+def test_promotion_rechecks_site_noise_after_human_edit(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
+    candidate_path = "candidate/site-types/forums/checkpoints.md"
+    session = _executor(11)
+    session(
+        "update_notes",
+        {
+            "path": candidate_path,
+            "content": "Checkpoint nested replies independently from thread pages.",
+        },
+    )
+    digest = review_assets.candidate_knowledge_snapshot(apex_domain_id=11)[
+        candidate_path
+    ]
+
+    with pytest.raises(review_assets.CandidateKnowledgeNoiseError):
+        review_assets.promote_candidate_knowledge(
+            candidate_path,
+            "site-types/forums/checkpoints.md",
+            "Use currenttopic as the concrete schema key.",
+            apex_domain_id=11,
+            expected_candidate_sha256=digest,
+            forbidden_terms=("currenttopic",),
+        )
+
+
 def test_candidate_virtual_path_cannot_select_an_apex_namespace(
     tmp_path,
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: tmp_path / "scripts")
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
     result = _executor(11)(
         "update_notes",
         {"path": "candidate/apex-22/general.md", "content": "cross-apex attempt"},
@@ -206,7 +276,7 @@ def test_candidate_writes_require_a_categorized_topic_path(
     monkeypatch,
     path: str,
 ) -> None:
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: tmp_path / "scripts")
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
 
     result = _executor(11)(
         "update_notes",
@@ -217,13 +287,13 @@ def test_candidate_writes_require_a_categorized_topic_path(
     assert result["error"] == "invalid_knowledge_path"
 
 
-def test_uncategorized_legacy_candidates_are_not_generation_visible(
+def test_uncategorized_candidate_files_are_not_generation_visible(
     tmp_path,
     monkeypatch,
 ) -> None:
     scripts_root = tmp_path / "scripts"
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: scripts_root)
-    legacy = (
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
+    uncategorized = (
         scripts_root
         / "site_packages"
         / "knowledge"
@@ -231,8 +301,8 @@ def test_uncategorized_legacy_candidates_are_not_generation_visible(
         / "apex-11"
         / "general.md"
     )
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text("legacy candidate secret", encoding="utf-8")
+    uncategorized.parent.mkdir(parents=True)
+    uncategorized.write_text("uncategorized candidate secret", encoding="utf-8")
 
     assert review_assets.candidate_knowledge_snapshot(apex_domain_id=11) == {}
     assert review_assets.list_global_knowledge(
@@ -263,7 +333,7 @@ def test_unscoped_global_helpers_cannot_seed_or_write_candidate_topics(
     tmp_path,
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: tmp_path / "scripts")
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
 
     with pytest.raises(ValueError, match="apex-scoped candidate writer"):
         review_assets.write_global_knowledge(
@@ -280,7 +350,7 @@ def test_candidate_storage_helpers_fail_closed_without_apex_scope(
     tmp_path,
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: tmp_path / "scripts")
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
 
     with pytest.raises(ValueError, match="listing requires an apex scope"):
         review_assets.list_global_knowledge(scope="candidate")
@@ -292,7 +362,7 @@ def test_topic_prefix_progressively_lists_approved_and_current_candidate(
     tmp_path,
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: tmp_path / "scripts")
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
     review_assets.ensure_global_knowledge(
         [
             ("principles/provenance.md", "approved provenance guidance"),
@@ -342,7 +412,7 @@ def test_candidate_replacement_is_de_noised_and_never_mutates_approved(
     tmp_path,
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: tmp_path / "scripts")
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
     approved_path = "site-types/forums/pagination.md"
     candidate_path = "candidate/site-types/forums/pagination.md"
     review_assets.ensure_global_knowledge([(approved_path, "frozen approved")])
@@ -396,7 +466,7 @@ def test_candidate_knowledge_enforces_host_byte_and_apex_budgets(
     tmp_path,
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: tmp_path / "scripts")
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
     executor = _executor(11)
 
     monkeypatch.setattr(review_assets, "CANDIDATE_KNOWLEDGE_MAX_TOPIC_BYTES", 8)
@@ -428,7 +498,7 @@ def test_candidate_knowledge_enforces_host_byte_and_apex_budgets(
 
 
 def test_candidate_knowledge_snapshot_uses_virtual_paths(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: tmp_path / "scripts")
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
     executor = _executor(11)
     written = executor(
         "update_notes",
@@ -447,7 +517,7 @@ def test_read_notes_never_exposes_the_physical_draft_path(
     scripts_root = tmp_path / "scripts"
     draft = tmp_path / "runs" / "secret-evaluation" / "drafts" / "new"
     draft.mkdir(parents=True)
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: scripts_root)
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
     context = SiteAiToolContext(
         db=object(),
         apex_domain_id=11,
@@ -463,29 +533,3 @@ def test_read_notes_never_exposes_the_physical_draft_path(
     assert result["status"] == "ok"
     assert "package_path" not in result
     assert str(draft) not in str(result)
-
-
-def test_read_notes_does_not_expose_legacy_global_prompt_or_notes(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    scripts_root = tmp_path / "scripts"
-    site_packages = scripts_root / "site_packages"
-    site_packages.mkdir(parents=True)
-    (site_packages / "global_prompt.md").write_text(
-        "legacy prompt sentinel",
-        encoding="utf-8",
-    )
-    (site_packages / "global_notes.md").write_text(
-        "legacy notes sentinel",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(review_assets, "get_script_root", lambda: scripts_root)
-
-    result = _executor(11)("read_notes", {})
-
-    assert result["status"] == "ok"
-    assert "global_prompt" not in result
-    assert "legacy_global_notes" not in result
-    assert "legacy prompt sentinel" not in str(result)
-    assert "legacy notes sentinel" not in str(result)

@@ -6,7 +6,7 @@ import tracemalloc
 from pathlib import Path
 from typing import Any
 
-from webarchiver.site_ai.codec_loader import load_codec
+from webarchiver.site_ai.template_tree.plan import compile_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract
 from webarchiver.site_ai.template_tree.render import render
 from webarchiver.site_ai.template_tree.residual import residual_round_trip_equal, text_byte_len
@@ -14,19 +14,17 @@ from webarchiver.site_ai.template_tree.residual import residual_round_trip_equal
 
 def codec_hot_path_profile(
     *,
-    package_dir: str | Path,
-    script_path: str | Path,
+    codec_path: str | Path,
     html: str,
     iterations: int = 5,
     warmup: int = 1,
     verify_round_trip: bool = False,
 ) -> dict[str, Any]:
-    """Profile routed codec extraction on a supplied page.
+    """Profile one codec's extraction on a supplied page.
 
-    This is an operator-facing R8 evidence helper, not part of the capture hot path.
-    It times the stable routed Plan load separately from repeated warm
-    ``assert_extract`` calls, and optionally verifies masked byte-exact round-trip
-    outside the timed extraction loop.
+    It times compilation separately from repeated warm ``assert_extract``
+    calls and optionally verifies masked byte-exact round-trip outside the
+    timed extraction loop.
     """
     if iterations < 1:
         raise ValueError("iterations must be >= 1")
@@ -41,7 +39,8 @@ def codec_hot_path_profile(
     started = time.perf_counter()
     try:
         load_started = time.perf_counter()
-        plan = load_codec(Path(package_dir), script_path=script_path)
+        source = Path(codec_path).read_text(encoding="utf-8")
+        plan = compile_codec_html(source)
         load_seconds = time.perf_counter() - load_started
 
         for _ in range(warmup):
@@ -72,8 +71,7 @@ def codec_hot_path_profile(
     sorted_elapsed = sorted(elapsed)
     return {
         "profile": "site-ai-codec-hot-path-profile-v1",
-        "package_dir": str(Path(package_dir)),
-        "script_path": str(script_path),
+        "codec_path": str(Path(codec_path)),
         "codec_digest": plan.digest,
         "page_bytes": text_byte_len(html),
         "iterations": iterations,

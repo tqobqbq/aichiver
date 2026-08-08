@@ -10,15 +10,31 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
 
-DISABLED_AGENT_DATABASE_URL = "postgresql+psycopg://site_ai_agent_disabled:disabled@127.0.0.1:1/webarchiver"
-AGENT_DATABASE_URL_ENV = "WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL"
+class _ChildProcessLease(Protocol):
+    @property
+    def pass_fds(self) -> tuple[int, ...]: ...
+
+    def validate(self) -> None: ...
+
+
+class AuthoringProcessHandoff(Protocol):
+    """Structural capability for keeping a caller-owned lock in one child."""
+
+    def open(self) -> AbstractContextManager[_ChildProcessLease]: ...
+
+
 CODEX_CONFIG_OVERRIDES_ENV = "WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON"
+_SITE_AI_CLI_DATABASE_ENV_NAMES = (
+    "WEBARCHIVER_DATABASE_URL",
+    "WEBARCHIVER_SITE_AI_DATA_DATABASE_URL",
+    "WEBARCHIVER_SITE_AI_BACKEND_CONTROL_DATABASE_URL",
+)
 _CODEX_REQUIRED_INSTRUCTIONS_PATH = str(Path.home() / ".codex" / "RTK.md")
 _CODEX_REQUIRED_INSTRUCTIONS_READ_COMMANDS = frozenset(
     {"cat", "head", "nl", "tail", "wc"}
@@ -206,39 +222,70 @@ def run_process_tree(
     env: Mapping[str, str],
     cwd: str | None = None,
     stdout_line_observer: Callable[[str], None] | None = None,
+    authoring_handoff: AuthoringProcessHandoff | None = None,
 ) -> subprocess.CompletedProcess[str]:
     argv = wrap_with_sandbox(argv)  # honor + fail-closed validate the outer-sandbox config
-    proc = subprocess.Popen(
+    proc = _spawn_process_tree(
         argv,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        authoring_handoff=authoring_handoff,
         env=dict(env),
         cwd=cwd,
-        start_new_session=True,
     )
-    if stdout_line_observer is not None:
-        return _communicate_with_stdout_observer(
-            proc,
-            argv=argv,
-            input=input,
-            timeout=timeout,
-            observer=stdout_line_observer,
-        )
     try:
-        stdout, stderr = proc.communicate(input=input, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        _kill_process_group(proc.pid, signal.SIGTERM)
+        if stdout_line_observer is not None:
+            return _communicate_with_stdout_observer(
+                proc,
+                argv=argv,
+                input=input,
+                timeout=timeout,
+                observer=stdout_line_observer,
+            )
         try:
-            stdout, stderr = proc.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc.pid, signal.SIGKILL)
-            stdout, stderr = proc.communicate()
-        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr) from exc
+            stdout, stderr = proc.communicate(input=input, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_group(proc.pid, signal.SIGTERM)
+            try:
+                stdout, stderr = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc.pid, signal.SIGKILL)
+                stdout, stderr = proc.communicate()
+            raise subprocess.TimeoutExpired(
+                argv,
+                timeout,
+                output=stdout,
+                stderr=stderr,
+            ) from exc
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     finally:
-        _kill_process_group(proc.pid, signal.SIGTERM)
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        _terminate_and_reap_process_tree(proc)
+
+
+def _spawn_process_tree(
+    argv: list[str],
+    *,
+    authoring_handoff: AuthoringProcessHandoff | None,
+    env: Mapping[str, str],
+    cwd: str | None,
+) -> subprocess.Popen[str]:
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "env": dict(env),
+        "cwd": cwd,
+        "start_new_session": True,
+        "close_fds": True,
+    }
+    if authoring_handoff is None:
+        return subprocess.Popen(argv, **kwargs)
+    with authoring_handoff.open() as child_lease:
+        child_lease.validate()
+        return subprocess.Popen(
+            argv,
+            **kwargs,
+            pass_fds=child_lease.pass_fds,
+        )
 
 
 def _communicate_with_stdout_observer(
@@ -300,6 +347,12 @@ def _communicate_with_stdout_observer(
                 proc.stdin.close()
         deadline = time.monotonic() + timeout if timeout is not None else None
         while proc.poll() is None and not observer_errors:
+            try:
+                _poll_stdout_observer(observer)
+            except BaseException as exc:
+                observer_errors.append(exc)
+                _kill_process_group(proc.pid, signal.SIGTERM)
+                break
             remaining = deadline - time.monotonic() if deadline is not None else None
             if remaining is not None and remaining <= 0:
                 _kill_process_group(proc.pid, signal.SIGTERM)
@@ -341,7 +394,19 @@ def _communicate_with_stdout_observer(
             "".join(stderr_chunks),
         )
     finally:
-        _kill_process_group(proc.pid, signal.SIGTERM)
+        _terminate_and_reap_process_tree(proc)
+        stdout_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
+
+
+def _poll_stdout_observer(observer: Callable[[str], None]) -> None:
+    """Let stateful observers enforce time-based bounds between output lines."""
+
+    poll = getattr(observer, "poll", None)
+    if not callable(poll):
+        poll = getattr(getattr(observer, "__self__", None), "poll", None)
+    if callable(poll):
+        poll()
 
 
 # -- Claude Code CLI transport (peer of codex; see site_ai/agent_claude.py) ---------
@@ -583,6 +648,7 @@ def parse_codex_jsonl_telemetry(
     """
     event_types: Counter[str] = Counter()
     completed_item_types: Counter[str] = Counter()
+    completed_error_categories: Counter[str] = Counter()
     tool_names: Counter[str] = Counter()
     tool_error_names: Counter[str] = Counter()
     command_shape_counts: Counter[str] = Counter()
@@ -633,6 +699,8 @@ def parse_codex_jsonl_telemetry(
             completed_item_ids.add(item_id)
         item_type = str(item.get("type") or "unknown")
         completed_item_types[item_type] += 1
+        if item_type == "error":
+            completed_error_categories[_failure_text_category(item)] += 1
         if item_type == "agent_message" and _looks_like_simulated_tool_call(item):
             simulated_tool_call_message_count += 1
         if "tool" not in item_type and item_type not in {"command_execution", "file_change"}:
@@ -668,6 +736,9 @@ def parse_codex_jsonl_telemetry(
         "event_type_counts": dict(sorted(event_types.items())),
         "completed_item_count": sum(completed_item_types.values()),
         "completed_item_type_counts": dict(sorted(completed_item_types.items())),
+        "completed_error_category_counts": dict(
+            sorted(completed_error_categories.items())
+        ),
         "completed_agent_message_item_count": int(completed_item_types["agent_message"]),
         "simulated_tool_call_message_count": simulated_tool_call_message_count,
         "tool_call_count": sum(tool_names.values()),
@@ -905,8 +976,8 @@ def _failure_text_category(value: object) -> str:
         ("mcp", ("mcp", "tool server", "tools/call")),
         ("session", ("session", "resume", "thread")),
         ("schema", ("schema", "structured output", "json")),
-        ("model", ("model", "provider", "inference")),
         ("quota", ("quota", "capacity", "overloaded", "unavailable")),
+        ("model", ("model", "inference")),
         ("command", ("command", "shell", "exec", "exit code")),
         ("cancelled", ("cancelled", "canceled", "aborted")),
         ("internal", ("internal", "server error", "unexpected")),
@@ -1072,22 +1143,41 @@ def parse_claude_result(stdout: str) -> tuple[str | None, str | None]:
     return None, session_id
 
 
-def site_ai_agent_env(
+def site_ai_cli_env(
     *,
     base_env: Mapping[str, str] | None = None,
-    agent_database_url: str | None = None,
 ) -> dict[str, str]:
+    """Return the provider environment without project database credentials.
+
+    Authoring receives only its host-broker socket and token through an
+    explicit build-scoped environment. The CLI provider baseline must never
+    inherit application, data, or control credentials.
+    """
+
     env = dict(os.environ if base_env is None else base_env)
-    low_privilege_url = (agent_database_url if agent_database_url is not None else env.get(AGENT_DATABASE_URL_ENV, "")).strip()
-    env["WEBARCHIVER_DATABASE_URL"] = low_privilege_url or DISABLED_AGENT_DATABASE_URL
-    env.pop("WEBARCHIVER_TRIAL_DATABASE_URL", None)
-    env["WEBARCHIVER_SITE_AI_AGENT_DB_ENV"] = "enabled" if low_privilege_url else "disabled"
+    for name in _SITE_AI_CLI_DATABASE_ENV_NAMES:
+        env.pop(name, None)
     return env
 
 
 def _kill_process_group(pid: int, sig: int) -> None:
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(pid, sig)
+
+
+def _terminate_and_reap_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Leave no live direct child or inherited authoring-lock descriptor."""
+
+    _kill_process_group(proc.pid, signal.SIGTERM)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc.pid, signal.SIGKILL)
+            proc.wait()
+    # The CLI may have exited before one of its descendants.  They share the
+    # new process group and must not retain an authoring handoff after return.
+    _kill_process_group(proc.pid, signal.SIGKILL)
 
 
 def _codex_config_value(value: Any) -> str:
@@ -1139,7 +1229,7 @@ def run_structured_cli(
     multi-turn transports (:mod:`agent_codex`/:mod:`agent_claude`); this is the
     one-shot structured-output primitive for production review etc.
     """
-    run_env = dict(env if env is not None else site_ai_agent_env())
+    run_env = dict(env if env is not None else site_ai_cli_env())
     root = Path(repo_root)
     if (provider or "").strip().lower() == "claude":
         argv = build_claude_argv(

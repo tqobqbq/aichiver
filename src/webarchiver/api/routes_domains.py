@@ -14,7 +14,7 @@ from webarchiver.api.keyset import (
     decode_cursor,
     encode_cursor,
 )
-from webarchiver.db.models import ApexDomain, CrawlerScript, FullDomain, GetCapture, GetUrl, PostCapture, PostUrl
+from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, GetUrl, PostCapture, PostUrl
 from webarchiver.scheduler.url_identity import public_suffix_identity_profile
 from webarchiver.time import unix_seconds
 
@@ -73,7 +73,9 @@ def list_apex_domains(
                 "crawl_count": item.crawl_count,
                 "success_count": item.success_count,
                 "failure_count": item.failure_count,
-                "route_script_id": item.route_script_id,
+                "site_ai_package_id": item.site_ai_package_id,
+                "pending_site_ai_package_id": item.pending_site_ai_package_id,
+                "site_ai_package_waiting": item.site_ai_package_waiting,
             }
             for item in page
         ],
@@ -152,8 +154,6 @@ def list_domain_captures(
     for _key, source, row in page:
         next_positions[source] = min(next_positions[source], int(row.id) - 1)
 
-    script_ids = sorted({row.script_id for _, _, row in page})
-    scripts = {row.id: row.script_path for row in db.query(CrawlerScript).filter(CrawlerScript.id.in_(script_ids)).all()} if script_ids else {}
     has_more = len(candidates) > limit
     return {
         "domain": {
@@ -163,7 +163,9 @@ def list_domain_captures(
             "crawl_count": apex.crawl_count,
             "success_count": apex.success_count,
             "failure_count": apex.failure_count,
-            "route_script_id": apex.route_script_id,
+            "site_ai_package_id": apex.site_ai_package_id,
+            "pending_site_ai_package_id": apex.pending_site_ai_package_id,
+            "site_ai_package_waiting": apex.site_ai_package_waiting,
         },
         "items": [
             {
@@ -172,8 +174,6 @@ def list_domain_captures(
                 "final_url": row.final_url,
                 "http_status": row.http_status,
                 "status": row.status.value,
-                "script_id": row.script_id,
-                "script_path": scripts.get(row.script_id),
                 "occurred_at": unix_seconds(row.created_at),
                 "captured_at": unix_seconds(row.finished_at),
             }

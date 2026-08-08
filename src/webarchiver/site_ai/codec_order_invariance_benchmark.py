@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import hashlib
 import time
 from collections import Counter, defaultdict
@@ -9,7 +8,6 @@ from typing import Any
 
 from webarchiver.site_ai.codec_benchmark import _hole_signatures
 from webarchiver.site_ai.codec_benchmark_datasets import BenchmarkPage, load_swde_groups
-from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract
 from webarchiver.site_ai.template_tree.induce import induce
@@ -214,8 +212,6 @@ def _run_order(
         artifact.pop("_plan", None)
     all_fixed = bool(artifacts) and all(bool(artifact["text_fixed_point"]) for artifact in artifacts)
     all_semantic = bool(artifacts) and all(bool(artifact["semantic_fixed_point"]) for artifact in artifacts)
-    all_governed = bool(artifacts) and all(bool(artifact["governance_passed"]) for artifact in artifacts)
-    all_compiled = bool(artifacts) and all(bool(artifact["compile_passed"]) for artifact in artifacts)
     sample_count_matches = unified and int(artifacts[0]["sample_count"]) == len(pages)
     hard_gates = {
         "same_input_set": same_input_set,
@@ -223,8 +219,6 @@ def _run_order(
         "sample_count_matches_input": sample_count_matches,
         "codec_text_fixed_point": all_fixed,
         "codec_semantic_fixed_point": all_semantic,
-        "governance_passed": all_governed,
-        "compile_passed": all_compiled,
         "generated_pages_zero_drift": bool(page_metrics and page_metrics["zero_drift_count"] == len(pages)),
         "masked_round_trip_all": bool(page_metrics and page_metrics["round_trip_passed"] == len(pages)),
         "no_unexpected_forms": bool(page_metrics and page_metrics["unexpected_form_count"] == 0),
@@ -261,13 +255,6 @@ def _codec_artifact(template: Template) -> dict[str, Any]:
     reparsed = from_codec_html(serialized)
     canonical = to_codec_html(reparsed)
     plan = compile_codec_html(serialized, cache=False)
-    governance_error = None
-    try:
-        prepare_codec_template(copy.deepcopy(template), apex_hostname=None)
-        governance_passed = True
-    except Exception as exc:
-        governance_passed = False
-        governance_error = f"{type(exc).__name__}: {exc}"
     oneofs = [hole for hole in plan.walk_holes() if hole.kind == "oneof"]
     return {
         "codec_sha256": hashlib.sha256(canonical.encode("utf-8", errors="surrogatepass")).hexdigest(),
@@ -278,9 +265,6 @@ def _codec_artifact(template: Template) -> dict[str, Any]:
         "form_count": sum(len(hole.arms or ()) for hole in oneofs),
         "text_fixed_point": canonical == serialized,
         "semantic_fixed_point": canonical == serialized and _hole_signatures(template) == _hole_signatures(reparsed),
-        "governance_passed": governance_passed,
-        "governance_error": governance_error,
-        "compile_passed": True,
         "_canonical_codec": canonical,
         "_plan": plan,
     }

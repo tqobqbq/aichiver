@@ -1,340 +1,251 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy.orm import Session
 
+from webarchiver.application.archive_capture import ArchiveCaptureRequest
 from webarchiver.application.archive_service import ArchiveService
-from webarchiver.application.script_execution_types import (
-    ScriptExecutionResult,
-    TrialBlockedResult,
-    TrialCapturedResult,
-    TrialExecutionError,
-)
-from webarchiver.capture.persistence import CapturePersistenceError
 from webarchiver.storage.factory import build_artifact_storage
 
 
-def test_archive_service_uses_script_execution() -> None:
+def _capture_service(payload: dict[str, object]) -> MagicMock:
+    service = MagicMock()
+    service.capture.return_value.as_dict.return_value = payload
+    return service
+
+
+def _execution_fence() -> SimpleNamespace:
+    return SimpleNamespace(
+        assert_active=MagicMock(),
+        quarantine=MagicMock(),
+    )
+
+
+def test_archive_service_builds_current_dependencies() -> None:
     service = ArchiveService()
-    assert service.script_execution is not None
+
+    assert service.archive_capture is not None
+    assert service.frontier_runner is None
 
 
-def test_render_capture_signature_exists() -> None:
-    service = ArchiveService()
-    assert callable(service.render_capture)
+def test_archive_capture_fails_before_transport_when_execution_fence_is_lost() -> None:
+    from webarchiver.application.archive_capture import ArchiveCaptureService
+
+    failure = ConnectionError("execution fence lost")
+    execution_scope = SimpleNamespace(
+        assert_active=MagicMock(side_effect=failure),
+        quarantine=MagicMock(),
+    )
+    transport = MagicMock()
+    service = ArchiveCaptureService(transport=transport)
+
+    with pytest.raises(ConnectionError, match="execution fence lost"):
+        service.capture(
+            MagicMock(spec=Session),
+            ArchiveCaptureRequest(url="https://example.com"),
+            execution_scope=execution_scope,
+        )
+
+    execution_scope.quarantine.assert_called_once_with(failure)
+    transport.assert_not_called()
 
 
-def test_run_next_frontier_forwards_only_direct_runtime_fields() -> None:
+def test_capture_url_archives_get_and_commits() -> None:
     db = MagicMock()
-    service = ArchiveService()
-    service.frontier_runner = MagicMock()
-    service.frontier_runner.run_next.return_value = {"status": "captured"}
+    archive_capture = _capture_service(
+        {
+            "capture_kind": "get",
+            "capture_id": 12,
+            "url_id": 4,
+            "artifact_id": 9,
+        }
+    )
+    service = ArchiveService(archive_capture=archive_capture)
+    execution_scope = _execution_fence()
 
-    result = service.run_next_frontier(db)
+    result = service.capture_url(
+        db,
+        url="https://example.com/page",
+        execution_scope=execution_scope,
+    )
+
+    archive_capture.capture.assert_called_once_with(
+        db,
+        ArchiveCaptureRequest(url="https://example.com/page"),
+        execution_scope=execution_scope,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+    assert result == {
+        "url": "https://example.com/page",
+        "capture_kind": "get",
+        "capture_id": 12,
+        "url_id": 4,
+        "artifact_id": 9,
+    }
+
+
+def test_capture_url_builds_post_request_from_text_body() -> None:
+    db = MagicMock()
+    archive_capture = _capture_service({"capture_kind": "post", "capture_id": 3})
+    service = ArchiveService(archive_capture=archive_capture)
+    execution_scope = _execution_fence()
+
+    service.capture_url(
+        db,
+        url="https://example.com/search",
+        request_body="q=archive",
+        request_content_type="application/x-www-form-urlencoded",
+        execution_scope=execution_scope,
+    )
+
+    archive_capture.capture.assert_called_once_with(
+        db,
+        ArchiveCaptureRequest(
+            url="https://example.com/search",
+            method="post",
+            body=b"q=archive",
+            content_type="application/x-www-form-urlencoded",
+        ),
+        execution_scope=execution_scope,
+    )
+
+
+def test_capture_url_accepts_bytes_like_body() -> None:
+    db = MagicMock()
+    archive_capture = _capture_service({"capture_kind": "post", "capture_id": 3})
+    service = ArchiveService(archive_capture=archive_capture)
+
+    service.capture_url(
+        db,
+        url="https://example.com/upload",
+        request_method="post",
+        request_body=memoryview(b"payload"),
+        execution_scope=_execution_fence(),
+    )
+
+    request = archive_capture.capture.call_args.args[1]
+    assert request.body == b"payload"
+    assert request.content_type == "application/octet-stream"
+
+
+def test_capture_url_rolls_back_archive_failure() -> None:
+    db = MagicMock()
+    archive_capture = MagicMock()
+    archive_capture.capture.side_effect = RuntimeError("archive unavailable")
+    service = ArchiveService(archive_capture=archive_capture)
+
+    with pytest.raises(RuntimeError, match="archive unavailable"):
+        service.capture_url(
+            db,
+            url="https://example.com",
+            execution_scope=_execution_fence(),
+        )
+
+    db.rollback.assert_called_once_with()
+    db.commit.assert_not_called()
+
+
+def test_capture_url_rejects_non_bytes_non_text_body() -> None:
+    service = ArchiveService(archive_capture=MagicMock())
+
+    with pytest.raises(TypeError, match="bytes or text"):
+        service.capture_url(
+            MagicMock(),
+            url="https://example.com",
+            request_body={"q": 1},
+            execution_scope=_execution_fence(),
+        )
+
+
+def test_capture_url_sets_selected_proxy_context() -> None:
+    db = MagicMock()
+    archive_capture = _capture_service({"capture_kind": "get", "capture_id": 12})
+    service = ArchiveService(archive_capture=archive_capture)
+
+    with patch("webarchiver.application.archive_service.use_capture_proxy") as proxy_context:
+        result = service.capture_url(
+            db,
+            url="https://example.com",
+            proxy_url="http://proxy.local:8080",
+            execution_scope=_execution_fence(),
+        )
+
+    proxy_context.assert_called_once_with("http://proxy.local:8080")
+    assert result["capture_id"] == 12
+
+
+def test_render_capture_reads_explicit_archive_bytes() -> None:
+    db = MagicMock()
+    capture = SimpleNamespace(artifact_id=9, is_deleted=False)
+    artifact = SimpleNamespace(storage_path="artifact-pack://1/0/20", is_deleted=False)
+    db.get.side_effect = (capture, artifact)
+    storage = MagicMock()
+    storage.get_bytes.return_value = b"<html>capture</html>"
+
+    with patch(
+        "webarchiver.application.archive_service.build_artifact_storage",
+        return_value=storage,
+    ):
+        result = ArchiveService().render_capture(
+            db,
+            capture_kind="get",
+            capture_id=3,
+        )
+
+    assert result == "<html>capture</html>"
+    storage.get_bytes.assert_called_once_with("artifact-pack://1/0/20")
+
+
+def test_render_capture_rejects_unknown_kind_without_querying() -> None:
+    db = MagicMock()
+
+    with pytest.raises(ValueError, match="capture_kind must be get or post"):
+        ArchiveService().render_capture(db, capture_kind="put", capture_id=3)
+
+    db.get.assert_not_called()
+
+
+def test_render_capture_fails_closed_when_capture_is_missing() -> None:
+    db = MagicMock()
+    db.get.return_value = None
+
+    with pytest.raises(LookupError, match="archive capture not found"):
+        ArchiveService().render_capture(db, capture_kind="post", capture_id=3)
+
+
+def test_run_next_frontier_forwards_only_requested_runtime_fields() -> None:
+    db = MagicMock()
+    frontier_runner = MagicMock()
+    frontier_runner.run_next.return_value = {"status": "captured"}
+    service = ArchiveService(frontier_runner=frontier_runner)
+
+    result = service.run_next_frontier(
+        db,
+        proxy_url="http://proxy.local:8080",
+        discover=False,
+        exclude_url_ids={3, 7},
+    )
 
     assert result == {"status": "captured"}
-    service.frontier_runner.run_next.assert_called_once_with(db)
-
-
-def test_run_next_frontier_can_disable_discovery_for_one_capture() -> None:
-    db = MagicMock()
-    service = ArchiveService()
-    service.frontier_runner = MagicMock()
-    service.frontier_runner.run_next.return_value = {"status": "captured"}
-
-    result = service.run_next_frontier(db, discover=False)
-
-    assert result == {"status": "captured"}
-    service.frontier_runner.run_next.assert_called_once_with(db, discover=False)
-
-
-def test_run_next_frontier_forwards_excluded_urls() -> None:
-    db = MagicMock()
-    service = ArchiveService()
-    service.frontier_runner = MagicMock()
-    service.frontier_runner.run_next.return_value = {"status": "captured"}
-
-    result = service.run_next_frontier(db, discover=False, exclude_url_ids={3, 7})
-
-    assert result == {"status": "captured"}
-    service.frontier_runner.run_next.assert_called_once_with(
+    frontier_runner.run_next.assert_called_once_with(
         db,
         discover=False,
         exclude_url_ids={3, 7},
     )
 
 
-def test_capture_url_uses_script_execution() -> None:
+def test_run_next_frontier_default_call_has_no_optional_kwargs() -> None:
     db = MagicMock()
-    execution_result = ScriptExecutionResult(
-        script_path="/tmp/script.py",
-        script_id=4,
-        capture_id=12,
-        capture_kind="get",
-        result={"ok": True},
-    )
-    service = ArchiveService()
-    service.script_execution = MagicMock()
-    service.script_execution.execute_url.return_value = execution_result
+    frontier_runner = MagicMock()
+    service = ArchiveService(frontier_runner=frontier_runner)
 
-    result = service.capture_url(db, url="https://example.com")
+    service.run_next_frontier(db)
 
-    service.script_execution.execute_url.assert_called_once_with(db, url="https://example.com")
-    assert result == {
-        "url": "https://example.com",
-        "script_path": "/tmp/script.py",
-        "script_id": 4,
-        "capture_id": 12,
-        "capture_kind": "get",
-        "result": {},
-    }
-
-
-def test_capture_url_can_disable_discovery_without_changing_default_call() -> None:
-    db = MagicMock()
-    execution_result = ScriptExecutionResult(
-        script_path="/tmp/script.py",
-        script_id=4,
-        capture_id=12,
-        capture_kind="get",
-        result={"ok": True},
-    )
-    service = ArchiveService()
-    service.site_ai_generation = None
-    service.script_execution = MagicMock()
-    service.script_execution.execute_url.return_value = execution_result
-
-    service.capture_url(db, url="https://example.com", discover=False)
-
-    service.script_execution.execute_url.assert_called_once_with(
-        db,
-        url="https://example.com",
-        discover=False,
-    )
-
-
-def test_capture_url_propagates_execution_boundary_persistence_failure() -> None:
-    db = MagicMock()
-    service = ArchiveService()
-    service.script_execution = MagicMock()
-    service.script_execution.execute_url.side_effect = CapturePersistenceError(
-        "capture graph unavailable"
-    )
-
-    with pytest.raises(CapturePersistenceError, match="capture graph unavailable"):
-        service.capture_url(db, url="https://example.com")
-
-
-def test_capture_url_respects_site_ai_generation_policy() -> None:
-    db = MagicMock()
-    execution_result = ScriptExecutionResult(
-        script_path="/tmp/script.py",
-        script_id=4,
-        capture_id=12,
-        capture_kind="get",
-        result={"ok": True},
-    )
-    generation = MagicMock()
-    service = ArchiveService(site_ai_generation=generation, site_ai_generation_policy=lambda payload, url: False)
-    service.script_execution = MagicMock()
-    service.script_execution.execute_url.return_value = execution_result
-
-    result = service.capture_url(db, url="https://example.com")
-
-    generation.maybe_generate_after_capture_result.assert_not_called()
-    assert "site_ai_generation" not in result
-
-
-def test_capture_url_projects_auto_generation_before_attaching_to_archive_payload() -> None:
-    db = MagicMock()
-    huge = "generation-marker-" + ("x" * 1_000_000)
-    execution_result = ScriptExecutionResult(
-        script_path="/tmp/script.py",
-        script_id=4,
-        capture_id=12,
-        capture_kind="get",
-        result={},
-    )
-    generation = MagicMock()
-    generation.maybe_generate_after_capture_result.return_value = {
-        "status": "staging",
-        "apex_domain_id": 3,
-        "route_script_id": 0,
-        "script_id": 7,
-        "site_package_id": 8,
-        "trial_run_id": 9,
-        "signal": {"eligible": True, "reason": "threshold", "raw": huge},
-        "agent": {"turns": [huge]},
-        "validation": {"html": huge},
-        "script_folder": {"source": huge},
-    }
-    service = ArchiveService(site_ai_generation=generation)
-    service.script_execution = MagicMock()
-    service.script_execution.execute_url.return_value = execution_result
-
-    result = service.capture_url(db, url="https://example.com")
-
-    assert result["site_ai_generation"] == {
-        "status": "staging",
-        "apex_domain_id": 3,
-        "route_script_id": 0,
-        "script_id": 7,
-        "site_package_id": 8,
-        "trial_run_id": 9,
-        "signal": {"eligible": True, "reason": "threshold"},
-    }
-    assert "generation-marker" not in repr(result)
-
-
-def test_capture_url_sets_selected_proxy_context() -> None:
-    db = MagicMock()
-    execution_result = ScriptExecutionResult(
-        script_path="/tmp/script.py",
-        script_id=4,
-        capture_id=12,
-        capture_kind="get",
-        result={"ok": True},
-    )
-    service = ArchiveService()
-    service.script_execution = MagicMock()
-    service.script_execution.execute_url.return_value = execution_result
-
-    with patch(
-        "webarchiver.application.archive_service.use_capture_proxy"
-    ) as mock_proxy_context:
-        mock_proxy_context.return_value.__enter__.return_value = None
-        mock_proxy_context.return_value.__exit__.return_value = None
-        result = service.capture_url(db, url="https://example.com", proxy_url="http://proxy.local:8080")
-
-    assert result["capture_id"] == 12
-    mock_proxy_context.assert_called_once_with("http://proxy.local:8080")
-
-
-def test_capture_url_with_script_uses_script_execution() -> None:
-    db = MagicMock()
-    execution_result = ScriptExecutionResult(
-        script_path="/tmp/script.py",
-        script_id=9,
-        capture_id=15,
-        capture_kind="post",
-        result=None,
-    )
-    service = ArchiveService()
-    service.script_execution = MagicMock()
-    service.script_execution.execute_with_script.return_value = execution_result
-
-    result = service.capture_url_with_script(
-        db,
-        url="https://example.com",
-        script_id=9,
-    )
-
-    service.script_execution.execute_with_script.assert_called_once_with(
-        db,
-        url="https://example.com",
-        script_id=9,
-        use_worker=False,
-    )
-    assert result == {
-        "url": "https://example.com",
-        "script_path": "/tmp/script.py",
-        "script_id": 9,
-        "capture_id": 15,
-        "capture_kind": "post",
-        "result": {},
-    }
-
-
-def test_capture_url_serializes_trial_blocked_result() -> None:
-    db = MagicMock()
-    service = ArchiveService()
-    service.script_execution = MagicMock()
-    service.script_execution.execute_url.return_value = TrialBlockedResult(
-        package_id=5,
-        trial_run_id=9,
-        url="https://example.com/a",
-    )
-
-    result = service.capture_url(db, url="https://example.com/a")
-
-    assert result == {
-        "url": "https://example.com/a",
-        "status": "blocked_trial_quota",
-        "error_kind": "quota_exhausted",
-        "package_id": 5,
-        "trial_run_id": 9,
-        "reason": "trial_quota_exhausted",
-        "next_action": "retry_later",
-    }
-
-
-def test_capture_url_serializes_hard_isolated_trial_success_without_child_fields() -> None:
-    db = MagicMock()
-    service = ArchiveService()
-    service.script_execution = MagicMock()
-    service.script_execution.execute_url.return_value = TrialCapturedResult(package_id=5, trial_run_id=9)
-
-    result = service.capture_url(db, url="https://example.com/a")
-
-    assert result == {
-        "url": "https://example.com/a",
-        "status": "trial_captured",
-        "package_id": 5,
-        "trial_run_id": 9,
-    }
-    assert "capture_id" not in result
-    assert "capture_kind" not in result
-    assert "script_id" not in result
-    assert "script_path" not in result
-    assert "payload" not in result
-    assert "error" not in result
-
-
-def test_capture_url_serializes_trial_execution_failure() -> None:
-    db = MagicMock()
-    service = ArchiveService()
-    service.script_execution = MagicMock()
-    service.script_execution.execute_url.side_effect = TrialExecutionError(
-        package_id=5,
-        trial_run_id=9,
-        url="https://example.com/a",
-        error_kind="RuntimeError",
-    )
-
-    result = service.capture_url(db, url="https://example.com/a")
-
-    assert result == {
-        "url": "https://example.com/a",
-        "status": "trial_failed",
-        "error_kind": "runtime_error",
-        "reason": "trial_execution_failed",
-        "next_action": "review_package",
-        "package_id": 5,
-        "trial_run_id": 9,
-    }
-
-
-def test_render_capture_uses_script_execution() -> None:
-    db = MagicMock()
-    service = ArchiveService()
-    service.script_execution = MagicMock()
-    service.script_execution.render_capture.return_value = "<html>capture</html>"
-
-    result = service.render_capture(db, capture_kind="get", capture_id=3)
-
-    assert result == "<html>capture</html>"
-    service.script_execution.render_capture.assert_called_once_with(db, capture_kind="get", capture_id=3)
-
-
-def test_run_next_frontier_uses_runner() -> None:
-    db = MagicMock()
-    service = ArchiveService()
-    service.frontier_runner = MagicMock()
-    service.frontier_runner.run_next.return_value = {"capture_id": 2}
-
-    result = service.run_next_frontier(db)
-
-    assert result == {"capture_id": 2}
-    service.frontier_runner.run_next.assert_called_once_with(db)
+    frontier_runner.run_next.assert_called_once_with(db)
 
 
 def test_build_artifact_storage_uses_configured_local_root(tmp_path) -> None:
@@ -355,31 +266,16 @@ def test_build_artifact_storage_uses_configured_local_root(tmp_path) -> None:
     assert storage.packfile_max_bytes == 4096
 
 
-def test_bootstrap_uses_configured_scripts_root(tmp_path) -> None:
-    scripts_root = tmp_path / "scripts"
-    settings = type("Settings", (), {"scripts_root": str(scripts_root)})()
+def test_bootstrap_delegates_to_database_initializer() -> None:
     db = MagicMock()
-    create_tables_fn = MagicMock()
-    ensure_codebooks_fn = MagicMock()
-    ensure_seed_script_registration_fn = MagicMock()
-    ensure_default_route_script_registration_fn = MagicMock()
+    bootstrap_database_fn = MagicMock(return_value={"default_package_id": 0})
 
-    service = ArchiveService(
-        settings_provider=lambda: settings,
-        create_tables_fn=create_tables_fn,
-        ensure_codebooks_fn=ensure_codebooks_fn,
-        ensure_seed_script_registration_fn=ensure_seed_script_registration_fn,
-        ensure_default_route_script_registration_fn=ensure_default_route_script_registration_fn,
-    )
-    result = service.bootstrap(db)
+    service = ArchiveService()
+    with patch(
+        "webarchiver.application.archive_service.bootstrap_database",
+        bootstrap_database_fn,
+    ):
+        result = service.bootstrap(db)
 
-    create_tables_fn.assert_called_once_with()
-    ensure_codebooks_fn.assert_called_once_with(db)
-    ensure_default_route_script_registration_fn.assert_called_once_with(db, scripts_root)
-    registered_paths = [call.args[1] for call in ensure_seed_script_registration_fn.call_args_list]
-    assert registered_paths == [
-        str(scripts_root / "domain" / "example_com.py"),
-        str(scripts_root / "domain" / "playwright_baseline.py"),
-        str(scripts_root / "domain" / "post_baseline.py"),
-    ]
-    assert result == {"seed_script_count": 4}
+    bootstrap_database_fn.assert_called_once_with(db)
+    assert result == {"default_package_id": 0}

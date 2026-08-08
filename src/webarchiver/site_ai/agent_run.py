@@ -1,6 +1,6 @@
 """Per-run on-disk workspace + realpath-guarded draft folders for the agent.
 
-Layout (``WEBARCHIVER_SITE_AI_RUN_ROOT``, default ``<repo-parent>/.webarchiver-site-ai/runs``)::
+Layout (``Settings.site_ai_agent_run_root``)::
 
     runs/<run_id>/
       input/     evidence.json  prompt.md  control_schema.json
@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import shutil
-from contextlib import suppress
 from pathlib import Path
 
 from webarchiver.site_ai.path_safety import (
@@ -127,43 +126,6 @@ class AgentRun:
             if isinstance(event, dict):
                 latest = event
         return latest
-
-    # -- cross-run folder locks ----------------------------------------------------
-    def acquire_folder_lock(self, folder_key: str, *, lease_id: str) -> Path:
-        lock_dir = self.root.parent / ".locks" / _safe_segment(folder_key)
-        payload = {"run_id": self.run_id, "lease_id": lease_id, "folder_key": folder_key}
-        try:
-            lock_dir.mkdir(parents=True)
-        except FileExistsError as exc:
-            owner_path = lock_dir / "owner.json"
-            owner = owner_path.read_text(encoding="utf-8") if owner_path.exists() else "unknown"
-            raise AgentRunError(f"folder lease is already locked: {folder_key} owner={owner}") from exc
-        self._write(lock_dir / "owner.json", json.dumps(payload, ensure_ascii=False))
-        return lock_dir
-
-    def active_folder_locks(self) -> frozenset[str]:
-        """Folder keys currently locked by any run sharing this run root."""
-        locks_dir = self.root.parent / ".locks"
-        if not locks_dir.is_dir():
-            return frozenset()
-        return frozenset(entry.name for entry in locks_dir.iterdir() if entry.is_dir())
-
-    def release_folder_lock(self, folder_key: str, *, lease_id: str) -> bool:
-        lock_dir = self.root.parent / ".locks" / _safe_segment(folder_key)
-        owner_path = lock_dir / "owner.json"
-        if not owner_path.exists():
-            return False
-        try:
-            owner = json.loads(owner_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            return False
-        if owner.get("run_id") != self.run_id or owner.get("lease_id") != lease_id:
-            return False
-        with suppress(FileNotFoundError):
-            owner_path.unlink()
-        with suppress(OSError):
-            lock_dir.rmdir()
-        return True
 
     # -- draft folders -------------------------------------------------------------
     def draft_root(self, folder_key: str) -> Path:

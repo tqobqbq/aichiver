@@ -14,7 +14,7 @@ from webarchiver.capture.escalation.proxy_pool import (
 )
 from webarchiver.capture.escalation.session import ApexSessionState
 from webarchiver.db.models import ProxyEndpoint
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 from webarchiver.settings import Settings
 
 

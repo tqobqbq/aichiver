@@ -17,6 +17,10 @@ SparseFeatureVector = tuple[int, ...]
 """Sorted hashed feature ids; every present feature has implicit value 1.0."""
 
 
+class DiscoveryBufferFull(RuntimeError):
+    """The current discovered-URL write batch must be flushed before retrying."""
+
+
 class FastFeedbackClass(StrEnum):
     """Target history at the instant before the current URL batch is inserted."""
 

@@ -17,7 +17,7 @@ def test_round_trip_induced_template_is_lossless():
     assert to_codec_html(from_codec_html(codec)) == codec
 
 
-def test_contract_meta_order_is_canonical_before_first_serialization():
+def test_template_meta_order_is_canonical_before_first_serialization():
     template = Template(
         parts=[
             "<main><h1>",
@@ -27,20 +27,19 @@ def test_contract_meta_order_is_canonical_before_first_serialization():
             "</span></main>",
         ],
         meta={
-            "extraction_engine": "codec",
             "derives": {
                 "title_copy": {
                     "fn": ["identity", {"field": "title"}],
-                    "type": "string",
                     "on_fail": "hard_fail",
                 }
             },
+            "annotation": "fixture",
         },
     )
 
     codec = to_codec_html(template)
 
-    assert codec.index('"derives"') < codec.index('"extraction_engine"')
+    assert codec.index('"derives"') < codec.index('"annotation"')
     assert to_codec_html(from_codec_html(codec)) == codec
 
 
@@ -60,7 +59,7 @@ def test_round_trip_all_hole_kinds_and_metadata():
             "</main>",
         ],
         page_type="product", sample_count=6, confidence=0.95, url_patterns=("/p/*",),
-        meta={"record_schema": {"title": "text"}, "record_identity": ["slug"], "defaults": {"ad_slot": "sample ad"}},
+        meta={"record_schema": {"title": "text"}, "defaults": {"ad_slot": "sample ad"}},
     )
     codec = to_codec_html(t)
     assert to_codec_html(from_codec_html(codec)) == codec   # codec is a stable fixed point (no kind/metadata lost)
@@ -326,35 +325,29 @@ def test_codec_html_is_the_page_skeleton_plus_config():
     assert "{{#each related_items}}" in codec
 
 
-def test_codec_config_writes_contract_fields_at_top_level():
+def test_codec_config_nests_template_metadata():
     codec = to_codec_html(Template(
         parts=["<h1>", Hole(field="title"), "</h1>"],
         meta={
             "record_schema": {"record_type": "product", "required_fields": ["source_url", "title"], "key_fields": ["source_url"]},
-            "semantic_policy": {"useful_data": ["title"]},
             "record_asserts": [{"assert": "equal", "fields": ["title", "json.title"], "tol": "normalized"}],
         },
     ))
     config = json.loads(codec.split("</script>", 1)[0].split(">\n", 1)[1])
-    assert "meta" not in config
-    assert config["record_schema"]["record_type"] == "product"
-    assert config["semantic_policy"]["useful_data"] == ["title"]
-    assert config["record_asserts"][0]["assert"] == "equal"
+    assert "record_schema" not in config
+    assert config["meta"]["record_schema"]["record_type"] == "product"
+    assert config["meta"]["record_asserts"][0]["assert"] == "equal"
 
 
-def test_codec_config_preserves_change_plan_without_entering_contract_fields():
-    plan = {"decision": "rewrite", "reason": "Route product detail to new crawler.", "change_type": "site_redesign"}
+def test_codec_config_preserves_inert_extension_metadata():
+    annotation = {"source": "fixture", "reviewed": True}
     codec = to_codec_html(Template(
         parts=["<h1>", Hole(field="title"), "</h1>"],
-        meta={
-            "record_schema": {"record_type": "product", "required_fields": ["source_url", "title"], "key_fields": ["source_url"]},
-            "semantic_policy": {"useful_data": ["title"]},
-            "change_plan": plan,
-        },
+        meta={"annotation": annotation},
     ))
     rt = from_codec_html(codec)
 
-    assert rt.meta["change_plan"] == plan
+    assert rt.meta["annotation"] == annotation
 
 
 def test_opaque_skips_nested_subtree_to_matching_close():
@@ -480,7 +473,7 @@ def test_owned_attr_prefixes_preserve_site_data_wa_attrs():
         "codec_version": 1,
         "page_type": "article",
         "sample_count": 1,
-        "owned_attr_prefixes": ["data-wa--assert-depth"],
+        "meta": {"owned_attr_prefixes": ["data-wa--assert-depth"]},
     }
     codec = (
         '<script type="application/webarchiver+codec">\n'
@@ -542,10 +535,20 @@ def test_codec_config_and_hole_metadata_are_fail_closed():
 
     with pytest.raises(ValueError, match="unknown config key"):
         from_codec_html(codec({"mystery": True}))
+    with pytest.raises(ValueError, match="unsupported codec_version"):
+        from_codec_html(codec({"codec_version": True}))
+    with pytest.raises(ValueError, match="page_type"):
+        from_codec_html(codec({"page_type": ""}))
+    with pytest.raises(ValueError, match="sample_count"):
+        from_codec_html(codec({"sample_count": -1}))
+    with pytest.raises(ValueError, match="confidence"):
+        from_codec_html(codec({"confidence": "certain"}))
+    with pytest.raises(ValueError, match="url_patterns"):
+        from_codec_html(codec({"url_patterns": "/articles/*"}))
     with pytest.raises(ValueError, match="holes must be an object"):
         from_codec_html(codec({"holes": []}))
     with pytest.raises(ValueError, match="owned_attr_prefixes"):
-        from_codec_html(codec({"owned_attr_prefixes": "data-wa--"}))
+        from_codec_html(codec({"meta": {"owned_attr_prefixes": "data-wa--"}}))
     with pytest.raises(ValueError, match="unknown holes metadata key"):
         from_codec_html(codec({"holes": {"title": {"selector": "h1"}}}))
     with pytest.raises(ValueError, match="unknown hole path"):

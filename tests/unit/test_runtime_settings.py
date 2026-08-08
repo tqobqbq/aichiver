@@ -9,6 +9,36 @@ from sqlalchemy.pool import StaticPool
 from webarchiver.api.app import create_app
 from webarchiver.application import runtime_settings
 from webarchiver.db.models import Base, RuntimeSetting
+from webarchiver.settings import Settings
+
+
+SITE_AI_LIMIT_KEYS = {
+    f"site_ai_{phase}_{name}"
+    for phase in ("validation", "runtime")
+    for name in (
+        "wall_seconds",
+        "memory_bytes",
+        "pids",
+        "scratch_bytes",
+        "result_bytes",
+        "log_bytes",
+        "rpc_bytes",
+    )
+}
+
+LEGACY_SETTING_KEYS = {
+    "generated_scripts_dir",
+    "default_workspace_name",
+    "plan_max_fetches",
+    "plan_max_seconds",
+}
+LEGACY_SETTING_PREFIXES = (
+    "trial_",
+    "enable_trial_",
+    "plan_process_",
+    "script_",
+    "worker_",
+)
 
 
 @pytest.fixture()
@@ -42,6 +72,50 @@ def test_list_settings_reports_defaults_and_masks_sensitive_values(db: Session) 
     assert "webarchiver:webarchiver@" not in str(read_only["database_url"]["value"])
     # No sensitive key is ever editable.
     assert not set(read_only) & set(editable)
+
+
+def test_only_fresh_site_ai_limits_are_exposed_without_hard_maximum(db: Session) -> None:
+    payload = runtime_settings.list_settings(db)
+    editable = {item["key"]: item for item in payload["editable"]}
+
+    assert SITE_AI_LIMIT_KEYS <= editable.keys()
+    assert all(editable[key]["maximum"] is None for key in SITE_AI_LIMIT_KEYS)
+    exposed = (
+        Settings.model_fields.keys()
+        | editable.keys()
+        | {item["key"] for item in payload["read_only"]}
+    )
+    assert not LEGACY_SETTING_KEYS & exposed
+    assert not any(key.startswith(LEGACY_SETTING_PREFIXES) for key in exposed)
+
+
+def test_site_ai_limit_spec_accepts_values_above_any_old_platform_ceiling() -> None:
+    assert runtime_settings.SETTING_SPECS[
+        "site_ai_validation_wall_seconds"
+    ].validate(10**100) == float(10**100)
+    assert runtime_settings.SETTING_SPECS[
+        "site_ai_runtime_memory_bytes"
+    ].validate(10**100) == 10**100
+
+
+def test_site_ai_wall_limit_accepts_any_finite_positive_value() -> None:
+    spec = runtime_settings.SETTING_SPECS["site_ai_validation_wall_seconds"]
+
+    assert spec.maximum is None
+    assert spec.validate(1e-300) == 1e-300
+    for invalid in (
+        0,
+        -1,
+        10**1_000,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ):
+        with pytest.raises(ValueError):
+            spec.validate(invalid)
+
+    with pytest.raises(ValueError):
+        Settings(site_ai_validation_wall_seconds=float("inf"))
 
 
 def test_set_setting_persists_and_overrides_effective_value(db: Session) -> None:

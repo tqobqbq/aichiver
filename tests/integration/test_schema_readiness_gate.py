@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -23,7 +24,13 @@ def _database_url() -> str:
 def test_postgres_schema_status_matches_final_schema_revision() -> None:
     engine = create_engine(_database_url(), future=True)
     try:
-        status = build_schema_status(engine)
+        status = build_schema_status(
+            engine,
+            execution_scope=SimpleNamespace(
+                assert_active=lambda: None,
+                quarantine=lambda _cause=None: None,
+            ),
+        )
     finally:
         engine.dispose()
 

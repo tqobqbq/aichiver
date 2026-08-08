@@ -37,7 +37,7 @@ _UNFOCUSED_RELATION_FIELD_LIMIT = 128
 
 
 def induce_page_codec(samples: list[dict]) -> dict:
-    """Induce exactly one unified codec; multiple templates violate the engine contract."""
+    """Induce exactly one unified codec."""
     templates = induce(samples)
     if not templates:
         return {
@@ -51,7 +51,7 @@ def induce_page_codec(samples: list[dict]) -> dict:
         }
     if len(templates) != 1:
         return {
-            "status": "induction_contract_violation",
+            "status": "multiple_templates",
             "reason": "expected_one_unified_template",
             "template_count": len(templates),
             "sample_count": len(samples),

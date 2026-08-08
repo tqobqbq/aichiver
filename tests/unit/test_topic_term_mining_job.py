@@ -23,7 +23,7 @@ from webarchiver.db.models import (
     TopicPageLabelRecord,
     TopicTermCandidate,
 )
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 from webarchiver.scoring.term_mining import (
     MinedTerm,
     MiningReport,
@@ -47,7 +47,7 @@ def db():
 def _seed_url(db, *, host: str, path: str, topic_score: int, capture_id: int) -> GetUrl:
     apex = db.query(ApexDomain).filter(ApexDomain.apex_hostname == host).one_or_none()
     if apex is None:
-        apex = ApexDomain(apex_hostname=host, route_script_id=0)
+        apex = ApexDomain(apex_hostname=host, site_ai_package_id=0)
         db.add(apex)
         db.flush()
     full_domain = (
@@ -57,7 +57,7 @@ def _seed_url(db, *, host: str, path: str, topic_score: int, capture_id: int) ->
         full_domain = FullDomain(apex_domain_id=apex.id, subdomain=None)
         db.add(full_domain)
         db.flush()
-    capture = GetCapture(id=capture_id, url_id=0, script_id=0, artifact_id=None, http_status=200)
+    capture = GetCapture(id=capture_id, url_id=0, artifact_id=None, http_status=200)
     db.add(capture)
     row = GetUrl(
         full_domain_id=full_domain.id,

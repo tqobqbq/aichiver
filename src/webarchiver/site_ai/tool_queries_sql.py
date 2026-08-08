@@ -76,10 +76,10 @@ def _query_table(context: Any, arguments: dict[str, object]) -> dict[str, object
     table = str(arguments.get("table") or "").strip()
     if not SCRIPT_TABLE_RE.fullmatch(table):
         return {"status": "error", "error": "invalid_table_name", "table": table}
-    bind = context.db.get_bind()
-    if bind is None:
+    connection = context.db.connection()
+    if connection is None:
         return {"status": "error", "error": "database_bind_unavailable"}
-    inspector = inspect(bind)
+    inspector = inspect(connection)
     if table not in set(inspector.get_table_names()):
         return {"status": "error", "error": "unknown_table", "table": table}
     available_columns = {str(item["name"]) for item in inspector.get_columns(table)}
@@ -645,8 +645,8 @@ def _artifact_belongs_to_context(context: Any, artifact_id: int) -> bool:
     a current-apex GET/POST capture are visible.  Live exploration may record
     a cross-origin GET capture in the host-issued ``site_ai_live_capture_ids``
     note; those IDs are accepted only with the additional live-capture
-    provenance (manual trigger, script id 0), never as an arbitrary artifact
-    allow-list.  RequestBody artifacts intentionally have no accepted path.
+    provenance (manual trigger), never as an arbitrary artifact allow-list.
+    RequestBody artifacts intentionally have no accepted path.
     """
 
     from webarchiver.db.enums import TriggerType
@@ -709,7 +709,6 @@ def _artifact_belongs_to_context(context: Any, artifact_id: int) -> bool:
         .filter(
             GetCapture.id.in_(sorted(live_ids)),
             GetCapture.artifact_id == artifact_id,
-            GetCapture.script_id == 0,
             GetCapture.trigger_type == TriggerType.MANUAL,
             GetCapture.is_deleted.is_(False),
         )

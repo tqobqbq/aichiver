@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from webarchiver.api.app import create_app
-from webarchiver.db.models import Base, CrawlPlan
+from webarchiver.db.models import ApexDomain, Base, CrawlPlan, SiteAiPackage
 
 
 def _client_and_session():
@@ -21,23 +21,27 @@ def _client_and_session():
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine, expire_on_commit=False)
     db = Session()
+    db.add(SiteAiPackage(id=0, status="active"))
+    apex = ApexDomain(apex_hostname="plans.example", site_ai_package_id=0)
+    db.add(apex)
+    db.commit()
     from webarchiver.api.deps import db_session
 
     app = create_app()
     app.dependency_overrides[db_session] = lambda: db
-    return TestClient(app), db
+    return TestClient(app), db, int(apex.id)
 
 
 def test_crawl_plan_list_uses_id_cursor_and_unix_seconds() -> None:
-    client, db = _client_and_session()
+    client, db, apex_id = _client_and_session()
     when = datetime(2026, 7, 29, 12, 30, tzinfo=timezone.utc)
     try:
         for identifier in range(1, 4):
             db.add(
                 CrawlPlan(
                     id=identifier,
-                    route_script_id=10,
-                    entrypoint=f"plans.py:plan_{identifier}",
+                    apex_domain_id=apex_id,
+                    entrypoint=f"plan.{identifier}",
                     interval_seconds=60,
                     status="active",
                     next_run_at=when,
@@ -53,6 +57,8 @@ def test_crawl_plan_list_uses_id_cursor_and_unix_seconds() -> None:
         ).json()
 
         assert [item["id"] for item in first["items"]] == [1, 2]
+        assert first["items"][0]["apex_domain_id"] == apex_id
+        assert first["items"][0]["entrypoint"] == "plan.1"
         assert first["items"][0]["next_run_at"] == int(when.timestamp())
         assert first["has_more"] is True
         assert [item["id"] for item in second["items"]] == [3]
@@ -62,13 +68,13 @@ def test_crawl_plan_list_uses_id_cursor_and_unix_seconds() -> None:
 
 
 def test_crawl_plan_pause_resume_and_validation() -> None:
-    client, db = _client_and_session()
+    client, db, apex_id = _client_and_session()
     try:
         db.add(
             CrawlPlan(
                 id=1,
-                route_script_id=10,
-                entrypoint="plans.py:incremental",
+                apex_domain_id=apex_id,
+                entrypoint="incremental",
                 interval_seconds=60,
                 status="active",
                 next_run_at=datetime.now(timezone.utc),

@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import subprocess
 import sys
 
 import pytest
 
+from webarchiver.ai import cli_runtime
 from webarchiver.ai.cli_runtime import (
     CliRuntimeConfigError,
     build_claude_argv,
@@ -20,6 +22,8 @@ from webarchiver.ai.cli_runtime import (
     run_process_tree,
     wrap_with_sandbox,
 )
+from webarchiver.site_ai.package_asset_lock import package_asset_lock
+from webarchiver.site_ai.package_layout import PackageLayout
 
 
 # -- WS10: outer-sandbox config is honored + fail-closed validated -----------------
@@ -74,6 +78,157 @@ def test_run_process_tree_stdout_observer_can_stop_live_process() -> None:
     assert seen == ["one", "two"]
     assert "one\ntwo\n" == raised.value.output
     assert raised.value.stderr == ""
+
+
+def test_run_process_tree_polls_stateful_observer_between_output_lines() -> None:
+    class ProgressStall(RuntimeError):
+        pass
+
+    class Observer:
+        def __init__(self) -> None:
+            self.poll_count = 0
+
+        def __call__(self, _line: str) -> None:
+            return None
+
+        def poll(self) -> None:
+            self.poll_count += 1
+            if self.poll_count >= 2:
+                raise ProgressStall("provider stall")
+
+    observer = Observer()
+    with pytest.raises(ProgressStall, match="provider stall") as raised:
+        run_process_tree(
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                "import time; time.sleep(30)",
+            ],
+            input="",
+            timeout=5.0,
+            env=os.environ,
+            stdout_line_observer=observer,
+        )
+
+    assert observer.poll_count >= 2
+    assert raised.value.output == ""
+
+
+def test_run_process_tree_passes_asset_fd_only_to_explicit_authoring_child(
+    tmp_path,
+) -> None:
+    project = tmp_path / "project"
+    default = project / "scripts" / "site_packages" / "0"
+    default.mkdir(parents=True)
+    layout = PackageLayout(
+        state_root=tmp_path / "state",
+        default_package_root=default,
+        project_root=project,
+    )
+    probe = (
+        "import os,sys; expected=tuple(map(int,sys.argv[1:])); found=False\n"
+        "for fd in range(3, 512):\n"
+        " try: st=os.fstat(fd)\n"
+        " except OSError: continue\n"
+        " if (st.st_dev,st.st_ino)==expected: found=True; break\n"
+        "raise SystemExit(0 if found else 9)"
+    )
+
+    with package_asset_lock(layout, 7) as lease:
+        metadata = os.fstat(lease.fileno())
+        argv = [
+            sys.executable,
+            "-c",
+            probe,
+            str(metadata.st_dev),
+            str(metadata.st_ino),
+        ]
+        ordinary = run_process_tree(
+            argv,
+            input="",
+            timeout=5.0,
+            env=os.environ,
+        )
+        authoring = run_process_tree(
+            argv,
+            input="",
+            timeout=5.0,
+            env=os.environ,
+            authoring_handoff=lease.authoring_handoff(),
+        )
+
+    assert ordinary.returncode == 9
+    assert authoring.returncode == 0
+
+
+def test_run_process_tree_closes_handoff_when_spawn_fails(monkeypatch) -> None:
+    events: list[str] = []
+
+    class ChildLease:
+        pass_fds = (99,)
+
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def validate(self) -> None:
+            events.append("validate")
+
+        def __exit__(self, *_exc: object) -> None:
+            events.append("close")
+
+    class Handoff:
+        def open(self) -> ChildLease:
+            events.append("open")
+            return ChildLease()
+
+    def fail_spawn(*_args, **kwargs):
+        assert kwargs["pass_fds"] == (99,)
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(cli_runtime.subprocess, "Popen", fail_spawn)
+
+    with pytest.raises(OSError, match="spawn failed"):
+        run_process_tree(
+            ["provider"],
+            input="",
+            timeout=1.0,
+            env={},
+            authoring_handoff=Handoff(),  # type: ignore[arg-type]
+        )
+
+    assert events == ["open", "enter", "validate", "close"]
+
+
+def test_run_process_tree_timeout_kills_and_reaps_authoring_child(tmp_path) -> None:
+    project = tmp_path / "project"
+    default = project / "scripts" / "site_packages" / "0"
+    default.mkdir(parents=True)
+    layout = PackageLayout(
+        state_root=tmp_path / "state",
+        default_package_root=default,
+        project_root=project,
+    )
+
+    with package_asset_lock(layout, 8) as lease:
+        with pytest.raises(subprocess.TimeoutExpired) as raised:
+            run_process_tree(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    "import os,time; print(os.getpid(), flush=True); time.sleep(30)",
+                ],
+                input="",
+                timeout=0.1,
+                env=os.environ,
+                authoring_handoff=lease.authoring_handoff(),
+            )
+
+    child_pid = int(str(raised.value.output).strip())
+    with pytest.raises(ChildProcessError):
+        os.waitpid(child_pid, os.WNOHANG)
 
 
 def test_codex_shell_environment_exclusions_keep_only_runtime_basics() -> None:
@@ -267,6 +422,38 @@ def test_parse_codex_jsonl_telemetry_counts_completed_items_without_payloads() -
     assert telemetry["usage"]["total_tokens"] == 120
     assert telemetry["filesystem_boundary_violation_count"] == 0
     assert "payload-secret" not in json.dumps(telemetry)
+
+
+def test_parse_codex_jsonl_telemetry_classifies_completed_error_items() -> None:
+    stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "error-1",
+                        "type": "error",
+                        "message": "provider overloaded; retry later",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "error-2",
+                        "type": "error",
+                        "message": "provider overloaded; retry later",
+                    },
+                }
+            ),
+        ]
+    )
+
+    telemetry = parse_codex_jsonl_telemetry(stdout)
+
+    assert telemetry["completed_error_category_counts"] == {"quota": 2}
+    assert "overloaded" not in json.dumps(telemetry)
 
 
 def test_parse_codex_jsonl_telemetry_uses_last_cumulative_token_count() -> None:

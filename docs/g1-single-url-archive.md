@@ -1,76 +1,98 @@
-# G1：单 URL 归档与回放
+# G1：显式单 URL 归档与回放
 
-G1 是最短的 capture -> Artifact -> replay 路径。它保存归档证据并从本地数据重新渲染，不承诺 WARC/WACZ 或正文搜索。
+G1 是明确选择的 `URL/request body → Artifact → capture → replay` 路径。它与普通 Site-AI routed fetch
+分离：普通 fetch 默认不写任何内容，只有 package/operator显式调用 archive-capture API才进入 G1。
 
-## CLI
+## HTTP 入口
 
-归档单个 URL：
+```http
+POST /api/archive/captures
+Content-Type: application/json
 
-```bash
-set -a
-source .env.local
-set +a
-python3 -m webarchiver.main archive-url "https://example.com/" \
-  --save-render .artifacts/example.html
+{
+  "url": "https://example.com/",
+  "method": "GET"
+}
 ```
 
-等价 Make 入口：
+POST archive需要明确body和Content-Type：
 
-```bash
-make archive-url URL="https://example.com/" SAVE_RENDER=.artifacts/example.html
+```json
+{
+  "url": "https://example.com/api",
+  "method": "POST",
+  "body": "{\"id\": 1}",
+  "content_type": "application/json"
+}
 ```
 
-命令返回 `url`、`script_id`、`capture_kind`、`capture_id`、Artifact/capture 结果和有界 discovery 摘要。不要依赖脚本返回的任意 dict 推断持久成功；平台只接受 runtime 的 typed capture settlement。
+控制台 Archive/Crawl页面或package `ctx.archive_capture(...)` 使用同一显式语义。mounted operator写入口
+是`POST /api/archive/captures`；普通router没有隐式capture适配层。
 
-重新渲染已保存 capture：
+## 写入边界
 
-```bash
-python3 -m webarchiver.main replay-capture --kind get --id 11 \
-  --output .artifacts/capture-11.html
-make replay-capture KIND=get ID=11 OUTPUT=.artifacts/capture-11.html
-```
+一次成功显式archive transaction原子创建或关联：
 
-`render_capture(capture_kind, capture_id)` 只读取已保存数据，不访问线上网络。`render_view(capture_id)` 只是旧 GET hook，不应用于区分不明确的 capture。
-上述命令是本机精确 capture 诊断；可分享的浏览器回放地址为 `/render/{unix_seconds}/{original_url:path}`，它按 URL 历史选择 capture，不暴露 capture ID。
+- domain和GET/POST URL identity；
+- response Artifact；
+- GET或POST capture；
+- POST时的request-body Artifact、规范Content-Type和`RequestBody`。
 
-## 运行路径
+GET identity是`(full_domain_id, scheme_code, path)`；POST identity另含
+`request_content_type_code`。`path`包含query、不含fragment。POST body不参与endpoint identity，只参与
+该次capture的request identity。
+
+输入先统一为`canonical_wire_url`，再派生domain/path并持久化。archive写入、查询、回放和Memento只读取
+这一种identity；不尝试Unicode旧格式、percent-decoded变体或`equivalent_persisted_urls`。`%2F`、`%23`
+等reserved escape和query顺序保持身份语义，canonical未命中即本站未命中。
+
+Artifact按`(size_bytes, content_hash)`复用exact bytes。平台不创建统一record、package provenance或
+正文去重签名。
+
+## 与 Site-AI runtime 的关系
 
 ```text
-ArchiveService.capture_url
-  -> ScriptExecutionService.execute_url
-  -> apex route_script_id 对应的 route package
-     -> 未专门选择时使用 scripts/site_packages/0/router.py -> 0.py
-  -> typed request transport / CaptureOrchestrator
-  -> script 保存 URL、Artifact 和 GET/POST capture
-  -> settlement 直接校验 capture/URL/domain/request body/Artifact/content-type 关系
-  -> HTML 候选经发现准入批量写 get_urls
+router.run / prepare / trial
+  ├─ ctx.http / ctx.browser / direct network → memory only
+  ├─ ctx.submit_url                       → GET frontier only
+  ├─ ctx.store_artifact                   → explicit bytes only
+  ├─ ctx.db                               → explicit SQL only
+  └─ ctx.archive_capture                  → G1 replayable graph
 ```
 
-`script_id=0` 是合法、可修改的默认 package，不是“未路由”哨兵，也不回退到旧顶层 router 或 requests baseline 路由流。
+package ID、candidate digest或router返回值不会自动进入capture。Validation调用archive API可能产生受当前
+transaction控制的项目数据库写入，但网络/外部效果仍不可rollback；正式持久成功必须等待transaction
+settlement明确完成。
 
-## GET 与 POST
+## 回放
 
-- GET 响应字节写 Artifact，`get_captures.artifact_id` 引用该响应。
-- POST 端点身份只由 `(full_domain_id, scheme_code, path, request_content_type_code)` 决定。
-- POST body 写 Artifact，再归一化为 `RequestBody`；`post_captures.request_body_id` 引用请求，`response_artifact_id` 引用响应。
-- POST 由脚本显式 fire-once，不进入 GET frontier，也不自动重试。
-- replay 不维护派生 URL-key 投影：GET 按精确 URL 身份解析 `get_urls`，通过 `get_captures.url_id` 读取已完成候选并以 O(k) 选择最近秒；POST 还要求归一化后的 content type 与请求体字节身份精确匹配。
+可分享URL为：
 
-## 文本解码
+```text
+{APP_ORIGIN}/render/{unix_second}/{canonical_wire_url}
+```
 
-replay 对文本 payload 依次使用 HTTP charset、HTML meta charset 和受控 fallback（包括 UTF-8、Shift_JIS、EUC-JP、GB18030、CP1252）。二进制类型不尝试宽松文本 fallback，避免把任意 bytes 渲染成乱码。
+APP origin返回wrapper，REPLAY origin返回payload；二者必须不同。GET按精确URL identity取得已完成capture
+候选，再确定性选择目标秒最近者。POST replay还要求URL、规范Content-Type和完整request bytes匹配。
 
-解码只影响 render interpretation；Artifact 始终保存 transport 原始字节。
+回放只读取已保存数据：
 
-## HTTP 与验证
+- 未归档资源返回本站缺失/失败，不回源；
+- Timemap/Timegate只覆盖GET；
+- HTML/CSS/module和动态请求改写到REPLAY origin；
+- Artifact损坏fail closed；
+- 文本解码只影响render interpretation，不改变保存的原始bytes。
 
-`POST /api/captures/execute` 是普通单 URL 写入口，支持 GET/POST capture；POST 使用 `request_method`、`request_body` 和 `request_content_type` 表达请求。`POST /api/scripts/{script_id}/trial-batch` 则是受治理的批量 trial 入口，不能与普通持久 capture 混同。CLI 仍是本机单 URL 归档入口。
+## CLI 与验证
 
-本机 capture/replay/search smoke 位于 `tests/integration/test_capture_replay_search_smoke.py`。第三方网络测试必须显式设置 `WEBARCHIVER_LIVE_SMOKE=1`；默认单元测试不访问外网。
+本机CLI的精确命令以`python3 -m webarchiver.main --help`和当前parser为准；不要从历史script ID、trial
+endpoint或render hook推断API。HTTP mounted真相见`docs/api-route-inventory.md`。
 
-## 限制
+核心integration应证明：
 
-- 需要 JavaScript 的页面必须由脚本/provider 显式进入 Playwright/browser tier。
-- 认证、captcha、Cloudflare、proxy 和 blocked 语义见 `docs/g5-fetch-escalation-antibot-design.md`。
-- metadata search 不索引正文。
-- Site-AI trial capture 不等于 public durable capture；只有完成 public settlement 的 capture 才能推进正式 URL 成功事实。
+- 显式GET/POST archive原子写入并可离线回放；
+- 普通GET/POST/Playwright routed fetch前后内容表和object bytes不增长；
+- replay缺失不回源；
+- database/Artifact故障不会生成半个capture graph。
+
+平台不提供WARC/WACZ或正文搜索。

@@ -8,14 +8,13 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from webarchiver.api.app import create_app
-from webarchiver.db.enums import CaptureStatus, ScriptStatus, TriggerType
+from webarchiver.db.enums import CaptureStatus, TriggerType
 from webarchiver.db.models import (
     Artifact,
     ArtifactFile,
     ApexDomain,
     Base,
     ContentTypeCode,
-    CrawlerScript,
     GetCapture,
     GetUrl,
     FullDomain,
@@ -23,6 +22,7 @@ from webarchiver.db.models import (
     PostUrl,
     RequestBody,
     SchemeCode,
+    SiteAiPackage,
 )
 
 
@@ -51,17 +51,12 @@ def _seed_history(db) -> None:
     url = "https://example.com/page?x=1"
     db.add_all(
         [
+            SiteAiPackage(id=0, status="active"),
             ApexDomain(id=1, apex_hostname="example.com"),
             FullDomain(id=1, apex_domain_id=1, subdomain=None),
             SchemeCode(id=1, name="https"),
             ContentTypeCode(id=1, name="text/html"),
             ContentTypeCode(id=2, name="application/json"),
-            CrawlerScript(
-                id=1,
-                script_path="scripts/domain/example.py",
-                status=ScriptStatus.ACTIVE,
-                is_active=True,
-            ),
             ArtifactFile(id=1, written_bytes=1024),
             Artifact(
                 id=1,
@@ -90,7 +85,6 @@ def _seed_history(db) -> None:
             GetCapture(
                 id=1,
                 url_id=1,
-                script_id=1,
                 status=CaptureStatus.COMPLETED,
                 trigger_type=TriggerType.SEED,
                 http_status=200,
@@ -100,7 +94,6 @@ def _seed_history(db) -> None:
             GetCapture(
                 id=2,
                 url_id=1,
-                script_id=1,
                 status=CaptureStatus.COMPLETED,
                 trigger_type=TriggerType.RECRAWL,
                 http_status=201,
@@ -110,7 +103,6 @@ def _seed_history(db) -> None:
             PostCapture(
                 id=3,
                 url_id=1,
-                script_id=1,
                 request_body_id=1,
                 status=CaptureStatus.COMPLETED,
                 trigger_type=TriggerType.MANUAL,

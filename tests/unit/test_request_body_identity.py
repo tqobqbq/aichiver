@@ -74,7 +74,7 @@ def request_identity_db(monkeypatch):
         db.add_all(
             [
                 models.ArtifactFile(id=1, written_bytes=0),
-                models.CrawlerScript(id=1, script_path="scripts/site_packages/0/0.py"),
+                models.SiteAiPackage(id=0, status="active"),
             ]
         )
         db.commit()
@@ -490,7 +490,6 @@ def test_request_artifact_content_type_is_inferred_through_request_body(request_
     db.add(
         models.PostCapture(
             url_id=post_url.id,
-            script_id=1,
             request_body_id=request_body.id,
             response_artifact_id=None,
             content_type_code=None,

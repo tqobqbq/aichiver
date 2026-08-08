@@ -49,7 +49,7 @@ def update_crawl_plan_status(
 def _serialize(row: CrawlPlan) -> dict[str, object]:
     return {
         "id": row.id,
-        "route_script_id": row.route_script_id,
+        "apex_domain_id": row.apex_domain_id,
         "entrypoint": row.entrypoint,
         "interval_seconds": row.interval_seconds,
         "status": row.status,

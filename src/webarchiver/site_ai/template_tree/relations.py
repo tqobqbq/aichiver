@@ -14,7 +14,7 @@ from typing import Iterable, Sequence
 
 from webarchiver.site_ai.template_tree.extract import assert_extract
 from webarchiver.site_ai.template_tree.model import Hole, Template
-from webarchiver.site_ai.template_tree.plan import compile_template
+from webarchiver.site_ai.template_tree.plan import compile_template, stored_record_fields
 
 
 def aligned_scalar_fields(
@@ -431,11 +431,7 @@ def _is_scalar(value: object) -> bool:
 
 
 def _derive_scope_fields(template: Template) -> set[str]:
-    # Local import avoids the template_tree package initialisation cycle while
-    # keeping induction and production governance on the same scope semantics.
-    from webarchiver.site_ai.codec_governance_meta import _codec_record_fields
-
-    return _codec_record_fields(template)
+    return stored_record_fields(template)
 
 
 def _rollback(changed: list[Hole]) -> None:

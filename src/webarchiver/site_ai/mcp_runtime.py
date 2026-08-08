@@ -6,6 +6,10 @@ import os
 from pathlib import Path
 
 
+BROKER_SOCKET_ENV = "WEBARCHIVER_SITE_AI_MCP_BROKER_SOCKET"
+BROKER_TOKEN_ENV = "WEBARCHIVER_SITE_AI_MCP_BROKER_TOKEN"
+
+
 def site_ai_mcp_pythonpath(*, scripts_root: str | os.PathLike[str] | None = None) -> str:
     """Return absolute import roots for the broker, independent of its cwd.
 
@@ -26,4 +30,4 @@ def site_ai_mcp_pythonpath(*, scripts_root: str | os.PathLike[str] | None = None
     return os.pathsep.join(str(path) for path in roots)
 
 
-__all__ = ["site_ai_mcp_pythonpath"]
+__all__ = ["BROKER_SOCKET_ENV", "BROKER_TOKEN_ENV", "site_ai_mcp_pythonpath"]

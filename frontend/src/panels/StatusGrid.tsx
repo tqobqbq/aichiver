@@ -23,10 +23,9 @@ export const StatusGrid = () => {
   const contentSearch = search.content_search_enabled === true ? 'content enabled' : 'metadata only';
   const searchToneValue: StatusTone = metadataVisible ? (searchableCaptures > 0 ? 'ok' : 'info') : 'bad';
 
-  const statusCounts = governance.status_counts ?? {};
-  const activeScripts = governance.active_script_count ?? 0;
-  const trialScripts = statusCounts.trial ?? 0;
-  const validatedScripts = statusCounts.validated ?? 0;
+  const activePackages = governance.active_package_count ?? 0;
+  const updatingPackages = governance.updating_package_count ?? 0;
+  const waitingApexes = governance.waiting_apex_count ?? 0;
 
   const frontierData = frontier.data;
   const eligible = frontierData?.eligible_count ?? 0;
@@ -81,14 +80,14 @@ export const StatusGrid = () => {
         />
       )}
       {readiness.isError ? (
-        errorCard('Site Crawlers', readiness.error)
+        errorCard('Site AI', readiness.error)
       ) : (
         <StatusCard
-          label="Site Crawlers"
+          label="Site AI"
           loading={readiness.isPending}
-          value={`${activeScripts} active`}
-          tone={activeScripts > 0 ? 'ok' : validatedScripts > 0 ? 'warn' : 'info'}
-          detail={`${validatedScripts} validated / ${trialScripts} trial`}
+          value={`${activePackages} active`}
+          tone={updatingPackages > 0 || waitingApexes > 0 ? 'warn' : activePackages > 0 ? 'ok' : 'info'}
+          detail={`${updatingPackages} updating / ${waitingApexes} waiting apex / ${governance.unfinished_job_count ?? 0} unfinished jobs`}
         />
       )}
     </section>

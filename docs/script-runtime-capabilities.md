@@ -1,70 +1,40 @@
-# Script Runtime Capabilities
+# Site-AI Runtime Capabilities
 
-Runtime capability policy version: `2026-05-16.1`.
-Generated-script wrapper policy version: `2026-07-25.1`.
+Fresh package没有持久capability grant、manifest allowlist或`ScriptBase` capability report。固定平台契约只有
+`router.run`、`lifecycle.prepare/trial`和`LIMITS`。
 
-Scripts may declare capabilities in `capability_policy.requested_capabilities`.
-`load_script_module()` includes them in `__webarchiver_contract_report__`, and
-`webarchiver script-doctor <script.py>` prints the same contract report.
-This import/report path does not enforce a syscall, filesystem, or outbound
-network sandbox, and capability declarations alone do not grant or remove
-Python process privileges.
+## Package 可用能力
 
-## Capability Vocabulary
+三个入口都可以：
 
-Requests / data capabilities:
+- 通过`ctx.db`操作任意项目表；
+- 使用`ctx.http`/`ctx.browser`平台helper；
+- 显式`submit_url`、`store_artifact`或保存archive capture；
+- 自建requests/httpx等client；
+- 使用raw socket；
+- 启动子进程；
+- 读写当前invocation scratch。
 
-- `requests_fetch`
-- `proxy_fetch`
-- `extract_structured`
-- `collect_links`
-- `emit_capture`
-- `emit_discovered_url`
+平台不要求package事先声明这些能力，也不通过AST禁止直接网络或subprocess。人工审核应查看真实diff、
+effective limits和validation结果，而不是依赖声明式capability list。
 
-Browser capabilities:
+## 平台 helper 的保证
 
-- `browser_navigate`
-- `browser_click`
-- `browser_type`
-- `browser_wait`
-- `browser_scroll`
-- `browser_screenshot`
+helper可以提供URL安全检查、HTTP/Playwright封装、apex fixed-window rate limit和更细的request boundary。
+这些保证只覆盖helper调用。直接网络不会自动经过helper policy，也不会自动消费apex counter，只可靠受到
+invocation总wall/memory/PID等资源边界约束。
 
-`evaluate_runtime_capability_policy()` blocks unknown capability names when it
-is called. The generated-script wrapper builder revalidates declarations under
-its separate policy. Autonomous draft governance uses a separate AST/role
-allowlist to inspect generated source before import; it does not derive that
-source gate from `requested_capabilities`. Importing an arbitrary hand-written
-script with `load_script_module()` only reports its declarations and issues; it
-does not independently apply either generated-script gate.
+普通helper fetch默认零内容持久化。持久URL、Artifact和archive capture必须由package显式调用对应接口。
 
-## Runtime Modes
+## 不可获得的项目能力
 
-These modes are policy-helper vocabulary, not a persisted per-script grant
-control plane. The current browser-needed detector calls the helper with
-`requests_only` and `requests_fetch`.
+package不能得到项目DSN、SQLAlchemy Session/engine、原生connection/cursor、bare Git、candidate、其他
+package source或宿主凭据。`ctx.db` broker拒绝transaction/session/role/cluster/server-file管理命令。
 
-| Mode | Allows | Notes |
-|---|---|---|
-| `requests_only` | Requests / data capabilities only | Browser capabilities are blocked and recommend `selective_render` |
-| `selective_render` | Requests / data and browser capabilities | Used when render signals justify browser escalation |
-| `browser_first` | Requests / data and browser capabilities | Allowed only when the caller passes `reviewed_browser_first=True` |
+这些限制保护transaction和发布来源，不提供package间表隔离或防数据外传；任意表读取加任意网络决定了
+package属于trusted-code模型。
 
-## Escalation Signals
+## 可选算法/旧构件
 
-`decide_browser_escalation()` may recommend `selective_render` when requests-only
-capture produces one of these signals:
-
-- `empty_response`
-- `js_required_marker`
-- `rendered_content_required`
-
-It may recommend `browser_first` when interaction or session state is required:
-
-- requested `browser_click` or `browser_scroll`
-- `interaction_required`
-- `session_required`
-
-`evaluate_runtime_capability_policy()` blocks `browser_first` unless its caller
-passes `reviewed_browser_first=True`; current production code does not persist
-or supply a per-script reviewed-browser-first grant.
+仓库中的browser escalation、template-tree codec或非Site-AI脚本capability helper可以继续服务其明确
+调用方，但不能成为fresh package发布门，也不能恢复编号script、manifest或旧runtime mode状态。

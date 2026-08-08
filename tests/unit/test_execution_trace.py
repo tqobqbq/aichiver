@@ -44,7 +44,7 @@ def test_frontier_trace_serializes_recent_attempts() -> None:
 
 
 def test_execution_trace_returns_no_frontier_children_without_persisted_lineage() -> None:
-    capture = SimpleNamespace(id=8, script_id=11, final_url="https://example.com/root", http_status=200)
+    capture = SimpleNamespace(id=8, final_url="https://example.com/root", http_status=200)
     db = MagicMock()
     db.query.return_value.filter.return_value.one_or_none.return_value = capture
 
@@ -54,7 +54,6 @@ def test_execution_trace_returns_no_frontier_children_without_persisted_lineage(
         "capture": {
             "id": 8,
             "kind": "get",
-            "script_id": 11,
             "final_url": "https://example.com/root",
             "http_status": 200,
         },

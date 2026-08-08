@@ -6,17 +6,6 @@ from webarchiver.api.app import create_app
 
 
 class _Maintenance:
-    async def start(self) -> None:
-        pass
-
-    async def stop(self) -> None:
-        pass
-
-    def status_snapshot(self) -> dict[str, object]:
-        return {"enabled": False}
-
-
-class _Worker:
     def __init__(self) -> None:
         self.started = 0
         self.stopped = 0
@@ -28,17 +17,17 @@ class _Worker:
         self.stopped += 1
 
     def status_snapshot(self) -> dict[str, object]:
-        return {"name": "llm_job_worker", "status": "active", "last_error": None}
+        return {"enabled": False}
 
 
 def _app():
-    worker = _Worker()
-    app = create_app(background_maintenance_service=_Maintenance(), llm_job_worker=worker)
-    return app, worker
+    maintenance = _Maintenance()
+    app = create_app(background_maintenance_service=maintenance)
+    return app, maintenance
 
 
 def test_spa_routes_refresh_without_swallowing_api_or_render_paths() -> None:
-    app, _worker = _app()
+    app, _maintenance = _app()
     client = TestClient(app)
 
     page = client.get("/archive", headers={"host": "localhost:8000"})
@@ -53,7 +42,7 @@ def test_spa_routes_refresh_without_swallowing_api_or_render_paths() -> None:
 
 
 def test_replay_origin_exposes_only_render_namespace() -> None:
-    app, _worker = _app()
+    app, _maintenance = _app()
     client = TestClient(app)
 
     for path in ("/", "/archive", "/api/readiness", "/health", "/assets/missing.js"):
@@ -62,11 +51,11 @@ def test_replay_origin_exposes_only_render_namespace() -> None:
         assert response.json() == {"detail": "not found"}
 
 
-def test_app_lifespan_starts_and_stops_the_llm_worker() -> None:
-    app, worker = _app()
+def test_app_lifespan_starts_and_stops_background_maintenance() -> None:
+    app, maintenance = _app()
 
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
-        assert worker.started == 1
+        assert maintenance.started == 1
 
-    assert worker.stopped == 1
+    assert maintenance.stopped == 1

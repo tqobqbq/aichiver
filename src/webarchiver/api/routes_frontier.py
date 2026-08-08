@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Request
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.failures import raise_http_failure
-from webarchiver.api.runtime import archive_service
 from webarchiver.time import unix_seconds
 from webarchiver.candidate_discovery.fast_feedback_policy import (
     RUNTIME_FAST_FEEDBACK_PROBABILITIES,
@@ -14,7 +13,18 @@ from webarchiver.db.models import GetUrl
 from webarchiver.scheduler.url_identity import frontier_url_seen_filter_key as build_frontier_url_seen_filter_key
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
-service = archive_service
+
+
+def _archive_service(request: Request):
+    try:
+        return request.app.state.site_ai_runtime.require_archive_service()
+    except Exception as exc:
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=503,
+            detail="execution boundary unavailable",
+        ) from exc
 
 
 def _serialize_url(item: GetUrl) -> dict[str, object]:
@@ -46,7 +56,10 @@ def list_frontier(limit: int = 500, db: Session = Depends(db_session)) -> dict[s
 
 
 @router.get("/summary")
-def frontier_summary(db: Session = Depends(db_session)) -> dict[str, object]:
+def frontier_summary(
+    db: Session = Depends(db_session),
+    service=Depends(_archive_service),
+) -> dict[str, object]:
     total = db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).count()
     suppressed = (
         db.query(GetUrl)
@@ -68,7 +81,9 @@ def frontier_summary(db: Session = Depends(db_session)) -> dict[str, object]:
 
 
 @router.get("/runtime-queue")
-def runtime_frontier_queue() -> dict[str, object]:
+def runtime_frontier_queue(
+    service=Depends(_archive_service),
+) -> dict[str, object]:
     return service.frontier_runner.runtime_frontier_queue_status()
 
 
@@ -138,9 +153,18 @@ def frontier_page(
 
 
 @router.post("/run-next")
-def run_next_frontier(payload: dict[str, object] | None = Body(default=None), db: Session = Depends(db_session)) -> dict[str, object]:
+def run_next_frontier(
+    request: Request,
+    payload: dict[str, object] | None = Body(default=None),
+    db: Session = Depends(db_session),
+    service=Depends(_archive_service),
+) -> dict[str, object]:
     body = payload if isinstance(payload, dict) else {}
-    result = service.run_next_frontier(db, proxy_url=_optional_proxy_url(body.get("proxy_url")))
+    result = service.run_next_frontier(
+        db,
+        proxy_url=_optional_proxy_url(body.get("proxy_url")),
+        global_scope=getattr(request.state, "global_execution_scope", None),
+    )
     if result is None:
         raise_http_failure(404, error_kind="not_found", reason="no_eligible_frontier_item", next_action="retry_later")
     return result

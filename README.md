@@ -1,14 +1,17 @@
 # WebArchiver
 
-面向论坛、博客和个人站点的 Python-first 归档爬虫平台。系统以 PostgreSQL 记录事实，以脚本和受治理的 route package 承载站点特化逻辑，并通过 trial、审核和晋升控制 AI 生成代码进入可信执行路径。
+面向论坛、博客和个人站点的 Python-first 归档爬虫平台。系统以 PostgreSQL 记录最小身份、调度和协调
+事实，以受治理的 Site-AI package 承载站点特化逻辑；candidate经过rollback型`prepare + trial`和人工
+审核后才发布。
 
 README 只提供入口和导航，不是需求或架构的独立权威来源。
 
 ## 三条主线
 
-1. **网页保存**：保存 capture 与 artifact，并通过只依赖存储数据的路径回放。
+1. **网页保存**：显式保存 archive capture 与 Artifact，并通过只依赖存储数据的路径回放。
 2. **主题 frontier**：按 `get_urls.id` 做可恢复的轮转扫描，在发现阶段使用主题相关性准入和在线学习。
-3. **Site-AI**：生成站点专用脚本、codec 和 router，在隔离 trial 中验证后由人工审核晋升。
+3. **Site-AI**：生成或修改完整package，在同一transaction中验证`prepare + trial`并rollback，人工接受后
+   才commit、正式prepare和激活。
 
 共同原则是“脚本能力最大、平台主线最小”：领域抓取、持久化和渲染逻辑优先属于脚本；平台负责身份、调度、治理、隔离和最小事实面。
 
@@ -17,12 +20,17 @@ README 只提供入口和导航，不是需求或架构的独立权威来源。
 - 当前事实基线是本地 dirty working tree，包括未提交和未跟踪的实现；不能只从 `HEAD` 推断现状。
 - 本机 Python 3.11+ 与 PostgreSQL 是推荐运行方式；Docker / Compose 不是运行前提。
 - 对外 HTTP 面以 `src/webarchiver/api/app.py` 实际挂载的 router 为准。
-- Alembic 当前 head 是 `0106_unix_json_times`。
+- Alembic唯一baseline/head是`0001_fresh_schema`；项目不提供旧库upgrade、backfill或兼容路径。
 - `get_urls` 是 GET frontier 事实表；`post_urls` 是 fire-once POST 端点注册表。
 - GET 调度保持 id-watermark sweep：按发现顺序扫描，不按 `topic_score` 重排；主题分只控制发现准入。
-- G2 主题特征只读取 DOM 抽取文本和有限结构，不读取 URL、host、path、query、title 或 aria；当前解析器尚未完整计算 CSS/hidden 可见性。
-- apex 的 `route_script_id` 选择数值 route package；`script_id=0` 是合法、可修改的默认包，仓库已跟踪 `scripts/site_packages/0/0.py` 与 `router.py`。
-- route package 支持 staging、trial、审核、晋升、冻结和重写；当前没有可恢复上一稳定包的通用 rollback 操作。
+- G2主题特征只读取静态DOM文本和有限结构，不读取URL、host、path、query、title或aria，也不计算
+  CSS/hidden/computed visibility。
+- apex以current/pending/waiting协调package；current默认active package`0`且NOT NULL。package状态只有
+  `updating/active`。
+- 固定package入口只有`router.py:run`和`lifecycle.py:prepare/trial/LIMITS`；内部文件不要求编号、
+  manifest或codec配对。
+- 非零package共用独立bare Git，每包有accepted ref；只有人工accept产生commit。普通fetch默认零内容
+  持久化，只有package显式调用才写frontier、Artifact、archive capture或业务表。
 - 运维控制台源代码位于 `frontend/`，使用 React、TypeScript 和 Vite；构建结果写入 `src/webarchiver/web/dist/` 并由 FastAPI 挂载。
 - 项目不提供 WARC / WACZ，不实施页面正文去重、`content_signature`、SimHash 或 duplicate reward，也不添加 GitHub Actions。
 
@@ -44,7 +52,7 @@ README 只提供入口和导航，不是需求或架构的独立权威来源。
 - `docs/open-questions.md`：真正未决或已接受但尚未实现的事项
 - `docs/api-route-inventory.md`：当前 mounted API 清单
 - `docs/setup-local.md`：本机安装、配置和启动
-- `docs/operator-console.md`：七页控制台、回放、参数、脚本/LLM 和人工审核操作
+- `docs/operator-console.md`：七页控制台、回放、参数、Site-AI workflow 和人工审核操作
 - `docs/security.md`、`docs/rollout.md`：安全边界与发布治理
 - `docs/research-index.md`：研究与历史材料索引；历史材料不具有规范效力
 
@@ -55,11 +63,10 @@ README 只提供入口和导航，不是需求或架构的独立权威来源。
 - `src/webarchiver/application/`：平台编排
 - `src/webarchiver/api/`：FastAPI 路由和 HTTP 组装
 - `src/webarchiver/db/`：ORM、codebook、session 与 schema 状态
-- `src/webarchiver/route_packages/`：route package 生命周期与 trial staging
-- `src/webarchiver/site_ai/`：Site-AI 生成、验证、评估和治理
-- `src/webarchiver/worker/`：受限 trial 子进程
-- `src/webarchiver/script_runtime/`：动态脚本运行时契约
-- `scripts/`：动态脚本与数值 site package
+- `src/webarchiver/route_packages/`：global/package执行gate和可靠路由准入
+- `src/webarchiver/site_ai/`：candidate、Git/release、workflow/review、lifecycle、broker和invocation supervisor
+- `scripts/site_packages/0/`：跟随主项目Git的默认package
+- 非零package bare Git/runtime roots：由部署配置管理，不是主项目源码目录
 - `frontend/`：运维控制台源代码
 - `tests/`：单元、契约和 opt-in integration tests
 

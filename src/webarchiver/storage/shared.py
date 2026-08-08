@@ -19,9 +19,6 @@ from webarchiver.db.models import (
     RequestBody,
     SchemeCode,
 )
-from webarchiver.http_content_type import (
-    normalize_request_content_type_header,
-)
 from webarchiver.request_identity import (
     NormalizedRequestIdentity,
     normalize_request_content_type_identity,
@@ -44,10 +41,9 @@ class ArtifactReuseIntegrityError(RuntimeError):
 def path_with_query(url: str) -> str:
     """Return the persisted request-target identity for an HTTP(S) URL.
 
-    Existing/default-port URLs keep their historical /path?query form. A
-    non-default origin port is prefixed outside the valid path-abempty
-    namespace, so it cannot collide with a default-port request target while
-    remaining compatible with the existing path column.
+    Default ports use the ordinary ``/path?query`` form. A non-default origin
+    port is prefixed outside the valid path-abempty namespace so it cannot
+    collide with a default-port request target.
     """
 
     return _identity_path(_validated_http_url(canonical_wire_url(url)))
@@ -62,13 +58,7 @@ def persisted_url_identity(url: str) -> tuple[str, str, str]:
     unsupported/non-HTTP URLs fail validation.
     """
 
-    return exact_persisted_url_identity(canonical_wire_url(url))
-
-
-def exact_persisted_url_identity(url: str) -> tuple[str, str, str]:
-    """Return an already-serialized URL identity for bounded legacy reads."""
-
-    parts = _validated_http_url(url)
+    parts = _validated_http_url(canonical_wire_url(url))
     hostname = parts.hostname
     if hostname is None:  # guarded by _validated_http_url; keeps typing exact
         raise ValueError("URL must include a hostname")
@@ -224,20 +214,20 @@ def find_get_url_by_identity(
 ) -> GetUrl | None:
     """Find an existing canonical GET identity without creating or updating rows."""
 
-    return find_exact_get_url_by_identity(
+    return _find_get_url_by_identity(
         db,
         canonical_wire_url(url),
         include_deleted=include_deleted,
     )
 
 
-def find_exact_get_url_by_identity(
+def _find_get_url_by_identity(
     db,
     url: str,
     *,
     include_deleted: bool = False,
 ) -> GetUrl | None:
-    """Find one pre-serialized canonical or legacy GET identity exactly."""
+    """Find one canonical persisted GET identity exactly."""
 
     parts = _validated_http_url(url)
     apex, subdomain = extract_domain_parts(url)

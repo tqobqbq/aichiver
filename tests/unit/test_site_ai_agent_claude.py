@@ -15,41 +15,7 @@ def _finish_result(reason: str = "done") -> dict[str, object]:
     return {
         "action": "finish",
         "reason": reason,
-        "payload_json": json.dumps(
-            {
-                "scripts": ["0.py"],
-                "codecs": ["0.codec.html"],
-                "router": "router.py",
-                "active_crawl": {
-                    "worthwhile": False,
-                    "reason": "test fixture has no periodic discovery evidence",
-                },
-                "live_checks": [
-                    {
-                        "url": "https://example.test/",
-                        "page_type": "page",
-                        "page_role": "listing",
-                        "crawler": "0.py",
-                        "source_capture_ids": [1],
-                        "record_types": ["page"],
-                        "required_fields": [
-                            "source_url",
-                            "title",
-                            "items",
-                            "is_terminal",
-                        ],
-                        "min_records": 1,
-                        "inline_entity_fields": ["items"],
-                        "pagination": {"terminal_field": "is_terminal"},
-                    }
-                ],
-                "knowledge": {
-                    "no_candidate_reason": (
-                        "test fixture produced no reusable cross-site lesson"
-                    )
-                },
-            }
-        ),
+        "payload_json": "{}",
     }
 
 
@@ -60,10 +26,19 @@ def _fake_claude_run(
     session_id: str = "sess-9",
     telemetry: dict[str, object] | None = None,
 ):
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        authoring_handoff=None,
+    ):
         captured.setdefault("argvs", []).append(argv)
         captured.setdefault("envs", []).append(env)
         captured.setdefault("cwds", []).append(cwd)
+        captured.setdefault("authoring_handoffs", []).append(authoring_handoff)
         stdout = "\n".join(
             (
                 json.dumps(
@@ -163,7 +138,7 @@ def test_claude_agent_turn_read_only_returns_sanitized_metrics(
     )
 
     assert result.envelope.action == "finish"
-    assert result.envelope.phase == "build"
+    assert result.envelope.payload_json == "{}"
     assert result.session_id == "sess-9"
     assert result.metrics["model_invoked"] is True
     assert result.metrics["subtype"] == "success"
@@ -185,6 +160,28 @@ def test_claude_agent_turn_read_only_returns_sanitized_metrics(
     assert argv[:2] == ["claude", "-p"]
     assert argv[argv.index("--permission-mode") + 1] == "plan"
     assert captured["cwds"][0] == str(tmp_path)
+
+
+def test_claude_agent_turn_forwards_authoring_handoff(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    handoff = object()
+    monkeypatch.setattr(
+        agent_claude,
+        "run_process_tree",
+        _fake_claude_run(captured, _finish_result()),
+    )
+
+    claude_agent_turn(
+        phase="build",
+        sandbox="read-only",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="author",
+        output_schema=control_envelope_schema(),
+        authoring_handoff=handoff,  # type: ignore[arg-type]
+    )
+
+    assert captured["authoring_handoffs"] == [handoff]
 
 
 def test_claude_agent_turn_accepts_strict_refusal(monkeypatch, tmp_path) -> None:
@@ -213,7 +210,7 @@ def test_claude_agent_turn_accepts_strict_refusal(monkeypatch, tmp_path) -> None
 
     assert result.envelope.action == "refuse"
     assert result.envelope.reason == "no stable deterministic schema"
-    assert result.envelope.artifacts is None
+    assert result.envelope.payload_json == "{}"
 
 
 def test_claude_agent_turn_build_resumes_session(monkeypatch, tmp_path) -> None:
@@ -308,15 +305,22 @@ def test_claude_agent_turn_rejects_phase_in_provider_schema(tmp_path) -> None:
         )
 
 
-def test_claude_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None:
+def test_claude_agent_turn_strips_project_database_credentials(
+    monkeypatch,
+    tmp_path,
+) -> None:
     captured: dict = {}
     monkeypatch.setenv(
         "WEBARCHIVER_DATABASE_URL",
         "postgresql://owner:secret@db/webarchiver",
     )
     monkeypatch.setenv(
-        "WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL",
-        "postgresql://site_ai_agent:pw@db/webarchiver",
+        "WEBARCHIVER_SITE_AI_DATA_DATABASE_URL",
+        "postgresql://site_ai_data:pw@db/webarchiver",
+    )
+    monkeypatch.setenv(
+        "WEBARCHIVER_SITE_AI_BACKEND_CONTROL_DATABASE_URL",
+        "postgresql://site_ai_control:pw@db/webarchiver",
     )
     monkeypatch.setattr(
         agent_claude,
@@ -333,8 +337,11 @@ def test_claude_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> Non
         output_schema=control_envelope_schema(),
     )
 
-    assert captured["envs"][0]["WEBARCHIVER_DATABASE_URL"] == (
-        "postgresql://site_ai_agent:pw@db/webarchiver"
+    assert "WEBARCHIVER_DATABASE_URL" not in captured["envs"][0]
+    assert "WEBARCHIVER_SITE_AI_DATA_DATABASE_URL" not in captured["envs"][0]
+    assert (
+        "WEBARCHIVER_SITE_AI_BACKEND_CONTROL_DATABASE_URL"
+        not in captured["envs"][0]
     )
 
 

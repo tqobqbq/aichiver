@@ -12,29 +12,23 @@ from webarchiver.api.background_maintenance import (
     build_default_background_maintenance_service,
     maintenance_lifespan,
 )
-from webarchiver.application.llm_job_worker import LlmJobWorker, build_default_llm_job_worker
 from webarchiver.api.routes_archive import router as archive_router
 from webarchiver.api.routes_captures import router as captures_router
 from webarchiver.api.routes_crawl_plans import router as crawl_plans_router
 from webarchiver.api.routes_domains import router as domains_router
 from webarchiver.api.routes_executions import router as executions_router
 from webarchiver.api.routes_frontier import router as frontier_router
-from webarchiver.api.routes_files import router as files_router
-from webarchiver.api.routes_generated_scripts import router as generated_scripts_router
 from webarchiver.api.routes_human_labels import router as human_labels_router
-from webarchiver.api.routes_llm_jobs import router as llm_jobs_router
 from webarchiver.api.routes_overview import router as overview_router
 from webarchiver.api.routes_plugin import router as plugin_router
 from webarchiver.api.routes_replay import render_router, router as replay_router
 from webarchiver.api.routes_readiness import router as readiness_router
-from webarchiver.api.routes_review_dashboard import router as review_dashboard_router
-from webarchiver.api.routes_scripts import router as scripts_router
-from webarchiver.api.routes_script_templates import router as script_templates_router
 from webarchiver.api.routes_search import router as search_router
 from webarchiver.api.routes_settings import router as settings_router
 from webarchiver.api.routes_site_ai import router as site_ai_router
 from webarchiver.api.routes_topic_review import router as topic_review_router
 from webarchiver.api.routes_tables import router as tables_router
+from webarchiver.api.runtime import SiteAiRuntimeManager
 from webarchiver.settings import get_settings
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
@@ -63,25 +57,37 @@ _FRONTEND_NOT_BUILT_PAGE = """<!doctype html>
 def create_app(
     *,
     background_maintenance_service: BackgroundMaintenanceService | None = None,
-    llm_job_worker: LlmJobWorker | None = None,
+    site_ai_runtime: SiteAiRuntimeManager | None = None,
 ) -> FastAPI:
     settings = get_settings()
-    maintenance_service = background_maintenance_service or build_default_background_maintenance_service()
-    job_worker = llm_job_worker or build_default_llm_job_worker()
+    runtime = site_ai_runtime or SiteAiRuntimeManager()
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
-        _activate_startup_settings()
-        await job_worker.start()
+        await runtime.start()
+        maintenance_service = background_maintenance_service
+        if maintenance_service is None:
+            try:
+                frontier_runner = runtime.require_runtime().frontier_runner
+            except Exception:
+                maintenance_service = None
+            else:
+                maintenance_service = build_default_background_maintenance_service(
+                    frontier_runner=frontier_runner,
+                )
+        app.state.background_maintenance_service = maintenance_service
         try:
-            async with maintenance_lifespan(maintenance_service):
+            if maintenance_service is None:
                 yield
+            else:
+                async with maintenance_lifespan(maintenance_service):
+                    yield
         finally:
-            await job_worker.stop()
+            await runtime.stop()
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
-    app.state.background_maintenance_service = maintenance_service
-    app.state.llm_job_worker = job_worker
+    app.state.site_ai_runtime = runtime
+    app.state.background_maintenance_service = background_maintenance_service
 
     @app.middleware("http")
     async def isolate_replay_origin(request, call_next):
@@ -93,18 +99,23 @@ def create_app(
 
     @app.get("/health")
     def health() -> JSONResponse:
-        background_maintenance = maintenance_service.status_snapshot()
-        llm_jobs = job_worker.status_snapshot()
-        status = "degraded" if (
-            _background_maintenance_has_current_error(background_maintenance)
-            or bool(llm_jobs.get("last_error"))
-        ) else "ok"
+        maintenance_service = app.state.background_maintenance_service
+        background_maintenance = (
+            maintenance_service.status_snapshot()
+            if maintenance_service is not None
+            else _inactive_background_maintenance_snapshot()
+        )
+        site_ai = runtime.status_snapshot()
+        # Liveness is deliberately DB- and gate-free. Component readiness is
+        # observable below and enforced by /api dependencies, but cannot turn
+        # the process-alive probe into a database probe.
+        status = "ok"
         return JSONResponse(
             {
                 "status": status,
                 "app": settings.app_name,
+                "site_ai_runtime": site_ai,
                 "background_maintenance": background_maintenance,
-                "llm_job_worker": llm_jobs,
                 "operations_profile": _health_operations_profile(
                     service_status=status,
                     background_maintenance=background_maintenance,
@@ -125,12 +136,6 @@ def create_app(
     app.include_router(captures_router)
     app.include_router(crawl_plans_router)
     app.include_router(frontier_router)
-    app.include_router(review_dashboard_router)
-    app.include_router(scripts_router)
-    app.include_router(script_templates_router)
-    app.include_router(generated_scripts_router)
-    app.include_router(files_router)
-    app.include_router(llm_jobs_router)
     app.include_router(human_labels_router)
     app.include_router(search_router)
     app.include_router(settings_router)
@@ -153,22 +158,6 @@ def create_app(
     return app
 
 
-def _activate_startup_settings() -> None:
-    """Apply restart-bound DB overlays before the app accepts requests."""
-
-    from webarchiver.api.runtime import refresh_restart_bound_services
-    from webarchiver.application.runtime_settings import apply_runtime_overrides
-    from webarchiver.db.session import SessionLocal
-
-    try:
-        with SessionLocal() as db:
-            apply_runtime_overrides(db, activate_restart_required=True)
-    except Exception:
-        # Bootstrap and schema diagnostics must still work before migration.
-        return
-    refresh_restart_bound_services()
-
-
 def _request_uses_origin(request, configured_origin: str) -> bool:
     from urllib.parse import urlsplit
 
@@ -187,6 +176,20 @@ def _background_maintenance_has_current_error(snapshot: dict[str, object]) -> bo
         isinstance(task_snapshot, dict) and bool(task_snapshot.get("last_error"))
         for task_snapshot in snapshot.values()
     )
+
+
+def _inactive_background_maintenance_snapshot() -> dict[str, object]:
+    return {
+        "enabled": False,
+        "runtime_frontier_queue": {
+            "name": "runtime_frontier_queue",
+            "status": "disabled",
+            "tick_count": 0,
+            "error_count": 0,
+            "last_error": None,
+            "last_result": None,
+        },
+    }
 
 
 def _health_operations_profile(

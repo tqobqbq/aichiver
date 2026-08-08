@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from webarchiver.settings import get_settings
 
 try:  # pragma: no cover - import guard exercised via integration
     import tldextract as _tldextract
@@ -27,12 +28,12 @@ _SURT_TRACKING_QUERY_KEYS = {
 }
 
 
-def _truthy_env(name: str) -> bool:
-    return os.getenv(name, "").lower() in {"1", "true", "yes"}
-
-
 def _configured_psl_snapshot_path() -> str:
-    return os.getenv("WEBARCHIVER_PUBLIC_SUFFIX_LIST_PATH", "").strip()
+    return str(get_settings().public_suffix_list_path or "").strip()
+
+
+def _tldextract_offline() -> bool:
+    return get_settings().tldextract_offline
 
 
 def _psl_snapshot_file_url(snapshot_path: str) -> str:
@@ -70,7 +71,7 @@ def _public_suffix_extractor():
         return _PSL_EXTRACTOR
     if _tldextract is None:
         return None
-    offline = _truthy_env("WEBARCHIVER_TLDEXTRACT_OFFLINE")
+    offline = _tldextract_offline()
     snapshot_path = _configured_psl_snapshot_path()
     snapshot_available = _psl_snapshot_available(snapshot_path)
     suffix_urls: tuple[str, ...] = ()
@@ -150,7 +151,7 @@ def public_suffix_identity_profile(sample_urls: list[str] | None = None) -> dict
     ]
     extractor = _public_suffix_extractor()
     extractor_available = extractor is not None
-    offline = _truthy_env("WEBARCHIVER_TLDEXTRACT_OFFLINE")
+    offline = _tldextract_offline()
     snapshot_path = _configured_psl_snapshot_path()
     snapshot_digest_prefix = _psl_snapshot_digest_prefix(snapshot_path)
     snapshot_configured = bool(snapshot_path)

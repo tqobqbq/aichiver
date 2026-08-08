@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-_SENSITIVE_CONFIG_FIELDS = {"database_url", "trial_database_url", "secret_key"}
+_SENSITIVE_CONFIG_FIELDS = {"secret_key"}
 _SECRET_VALUE_PATTERN = re.compile(
     "(" + "sk" + r"-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})"
 )
@@ -44,7 +44,9 @@ def _redact_secret_values(text: str) -> str:
 def _public_settings_payload(settings: object) -> dict[str, object]:
     payload = settings.model_dump()
     return {
-        key: "[REDACTED]" if key in _SENSITIVE_CONFIG_FIELDS and value is not None else value
+        key: "[REDACTED]"
+        if value is not None and (key in _SENSITIVE_CONFIG_FIELDS or key.endswith("database_url"))
+        else value
         for key, value in payload.items()
     }
 

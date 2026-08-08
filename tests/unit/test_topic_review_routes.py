@@ -1,11 +1,25 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
+import pytest
 
 from webarchiver.api.app import app
+from webarchiver.api.deps import db_session
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
+
+
+@pytest.fixture(autouse=True)
+def _project_db_dependency() -> None:
+    """Route tests inject a DB double instead of bypassing production gates."""
+
+    app.dependency_overrides[db_session] = lambda: MagicMock()
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(db_session, None)
 
 
 def test_topic_review_queue_endpoint_returns_items(monkeypatch) -> None:

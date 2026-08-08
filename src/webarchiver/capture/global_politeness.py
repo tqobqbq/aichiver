@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from threading import Lock
@@ -11,7 +12,12 @@ from urllib.parse import urlsplit
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
 
+from webarchiver.capture.contracts import (
+    RateLimitDecision,
+    RateLimitWindowStatus,
+)
 from webarchiver.capture.politeness import (
     DEFAULT_RATE_LIMIT_MAX_WINDOWS_PER_POLICY,
     DEFAULT_RATE_LIMIT_WINDOWS,
@@ -25,12 +31,10 @@ from webarchiver.capture.politeness import (
 )
 from webarchiver.capture.request_cost import validate_request_cost
 from webarchiver.db.model_site_ai import ApexDomain, ApexRateLimitWindow
-from webarchiver.db.session import authorize_global_rate_limit_write
+from webarchiver.db.session import ProjectSession, commit_outcome_may_be_unknown
+from webarchiver.route_packages.execution_context import ExecutionFence
+from webarchiver.route_packages.gates import DataTransactionFence, GateMode
 from webarchiver.scheduler.domain_identity import extract_apex_domain
-from webarchiver.script_runtime.contracts import (
-    RateLimitDecision,
-    RateLimitWindowStatus,
-)
 
 
 _PUBLIC_METADATA = sa.MetaData()
@@ -46,6 +50,29 @@ _PUBLIC_RATE_LIMIT_WINDOWS = ApexRateLimitWindow.__table__.to_metadata(
 
 class RateLimitUnavailable(RuntimeError):
     """The global admission decision could not be settled with certainty."""
+
+
+def _assert_execution_scope(scope: ExecutionFence) -> None:
+    try:
+        scope.assert_active()
+    except BaseException as failure:
+        scope.quarantine(failure)
+        raise
+
+
+def _bounded_timeout_ms(limit_ms: int, deadline_monotonic: float | None) -> int:
+    if deadline_monotonic is None:
+        return limit_ms
+    if (
+        isinstance(deadline_monotonic, bool)
+        or not isinstance(deadline_monotonic, (int, float))
+        or not math.isfinite(deadline_monotonic)
+    ):
+        raise TypeError("rate-limit deadline must be finite")
+    remaining = float(deadline_monotonic) - time.monotonic()
+    if remaining <= 0:
+        raise RateLimitUnavailable("rate-limit deadline exceeded")
+    return max(1, min(limit_ms, math.ceil(remaining * 1000.0)))
 
 
 def canonical_apex_hostname(url: str) -> str:
@@ -118,17 +145,19 @@ class PostgresApexThrottle:
         windows: Sequence[RateLimitWindow] | None = None,
         *,
         cost: int = 1,
+        execution_scope: ExecutionFence | None = None,
+        parent_data_transaction_fence: DataTransactionFence | None = None,
+        deadline_monotonic: float | None = None,
     ) -> RateLimitDecision:
-        return self._admit(apex_id, windows, cost=cost, consume=False)
-
-    def would_admit(
-        self,
-        apex_id: int | str,
-        windows: Sequence[RateLimitWindow] | None = None,
-        *,
-        cost: int = 1,
-    ) -> bool:
-        return self.peek(apex_id, windows, cost=cost).allowed
+        return self._admit(
+            apex_id,
+            windows,
+            cost=cost,
+            consume=False,
+            execution_scope=execution_scope,
+            parent_data_transaction_fence=parent_data_transaction_fence,
+            deadline_monotonic=deadline_monotonic,
+        )
 
     def reserve(
         self,
@@ -136,8 +165,19 @@ class PostgresApexThrottle:
         windows: Sequence[RateLimitWindow] | None = None,
         *,
         cost: int = 1,
+        execution_scope: ExecutionFence | None = None,
+        parent_data_transaction_fence: DataTransactionFence | None = None,
+        deadline_monotonic: float | None = None,
     ) -> RateLimitDecision:
-        return self._admit(apex_id, windows, cost=cost, consume=True)
+        return self._admit(
+            apex_id,
+            windows,
+            cost=cost,
+            consume=True,
+            execution_scope=execution_scope,
+            parent_data_transaction_fence=parent_data_transaction_fence,
+            deadline_monotonic=deadline_monotonic,
+        )
 
     def _admit(
         self,
@@ -146,6 +186,9 @@ class PostgresApexThrottle:
         *,
         cost: int,
         consume: bool,
+        execution_scope: ExecutionFence | None,
+        parent_data_transaction_fence: DataTransactionFence | None,
+        deadline_monotonic: float | None,
     ) -> RateLimitDecision:
         identity = _validate_apex_key(apex_id)
         normalized_cost = validate_request_cost(cost)
@@ -162,38 +205,88 @@ class PostgresApexThrottle:
             raise RateLimitUnavailable(
                 "global rate limiting requires a PostgreSQL database"
             )
+        if execution_scope is None:
+            self._note_error()
+            raise RateLimitUnavailable(
+                "global rate limiting requires an execution fence"
+            )
+        if parent_data_transaction_fence is not None and not isinstance(
+            parent_data_transaction_fence,
+            DataTransactionFence,
+        ):
+            raise TypeError(
+                "parent_data_transaction_fence must be a DataTransactionFence"
+            )
+        borrowed_exclusive_fence = (
+            parent_data_transaction_fence is not None
+            and parent_data_transaction_fence.global_mode is GateMode.EXCLUSIVE
+        )
 
+        db: Session | None = None
         try:
-            with self.engine.begin() as connection:
-                connection.execute(
-                    sa.text(
-                        "SELECT set_config('lock_timeout', :timeout, true), "
-                        "set_config('statement_timeout', :timeout, true)"
-                    ),
-                    {"timeout": f"{self.lock_timeout_ms}ms"},
+            _assert_execution_scope(execution_scope)
+            if borrowed_exclusive_fence:
+                # The invocation's broker transaction already owns the global
+                # exclusive data fence. This fixed platform side effect must
+                # commit independently from candidate rollback, so a second
+                # connection borrows that proof instead of self-deadlocking on
+                # another global-shared advisory lock.
+                db = Session(
+                    bind=self.engine,
+                    autoflush=False,
+                    expire_on_commit=False,
                 )
-                hostname = self._resolve_hostname(connection, identity)
-                connection.execute(
-                    sa.text(
-                        "SELECT pg_advisory_xact_lock("
-                        "hashtextextended(:apex_hostname, 0))"
-                    ),
-                    {"apex_hostname": hostname},
+            else:
+                db = ProjectSession(
+                    bind=self.engine,
+                    autoflush=False,
+                    expire_on_commit=False,
+                    execution_scope=execution_scope,
                 )
-                now = connection.execute(
-                    sa.text("SELECT clock_timestamp()")
-                ).scalar_one()
-                rows = self._read_windows(connection, hostname, specs)
-                decision, updates = _database_decision(
-                    hostname,
-                    specs,
-                    rows,
-                    now=now,
-                    cost=normalized_cost,
-                    consume=consume,
-                )
-                if updates:
-                    self._upsert_windows(connection, updates)
+            timeout_ms = _bounded_timeout_ms(
+                self.lock_timeout_ms,
+                deadline_monotonic,
+            )
+            db.execute(
+                sa.text(
+                    "SELECT set_config('lock_timeout', :timeout, true), "
+                    "set_config('statement_timeout', :timeout, true)"
+                ),
+                {"timeout": f"{timeout_ms}ms"},
+            )
+            hostname = self._resolve_hostname(db, identity)
+            db.execute(
+                sa.text(
+                    "SELECT pg_advisory_xact_lock("
+                    "hashtextextended(:apex_hostname, 0))"
+                ),
+                {"apex_hostname": hostname},
+            )
+            now = db.execute(
+                sa.text("SELECT clock_timestamp()")
+            ).scalar_one()
+            rows = self._read_windows(db, hostname, specs)
+            decision, updates = _database_decision(
+                hostname,
+                specs,
+                rows,
+                now=now,
+                cost=normalized_cost,
+                consume=consume,
+            )
+            if updates:
+                self._upsert_windows(db, updates)
+            _bounded_timeout_ms(self.lock_timeout_ms, deadline_monotonic)
+            _assert_execution_scope(execution_scope)
+            try:
+                db.commit()
+            except BaseException as failure:
+                if borrowed_exclusive_fence and commit_outcome_may_be_unknown(
+                    failure
+                ):
+                    execution_scope.quarantine(failure)
+                raise
+            _assert_execution_scope(execution_scope)
         except RateLimitUnavailable:
             self._note_error()
             raise
@@ -202,6 +295,14 @@ class PostgresApexThrottle:
             raise RateLimitUnavailable(
                 "global rate-limit reservation could not be settled"
             ) from exc
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except BaseException as failure:
+                    if borrowed_exclusive_fence:
+                        execution_scope.quarantine(failure)
+                    raise
 
         with self._metrics_lock:
             if not consume:
@@ -269,8 +370,7 @@ class PostgresApexThrottle:
                 "used_cost": statement.excluded.used_cost,
             },
         )
-        with authorize_global_rate_limit_write():
-            connection.execute(statement)
+        connection.execute(statement)
 
     def _note_error(self) -> None:
         with self._metrics_lock:

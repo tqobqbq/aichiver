@@ -18,9 +18,13 @@ describe('api client', () => {
     await api.captureExecute('https://example.com/', null);
 
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe('/api/captures/execute');
+    expect(url).toBe('/api/archive/captures');
     expect(init?.method).toBe('POST');
-    expect(JSON.parse(String(init?.body))).toEqual({ url: 'https://example.com/', proxy_url: null });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      url: 'https://example.com/',
+      method: 'get',
+      proxy_url: null,
+    });
     expect(new Headers(init?.headers).get('content-type')).toBe('application/json');
   });
 
@@ -76,9 +80,15 @@ describe('api client', () => {
 
     await api.search('a b&c');
     await api.tableRows('get_captures', { limit: 50 });
+    await api.siteAiJobDiff(7, 'a'.repeat(64), 128, 4096);
+    await api.siteAiCandidateFile(7, 'a'.repeat(64), 'nested/a b.bin', 64, 1024);
 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/search?q=a%20b%26c');
     expect(fetchMock.mock.calls[1][0]).toBe('/api/tables/get_captures?limit=50');
+    expect(fetchMock.mock.calls[2][0]).toBe(`/api/site-ai/jobs/7/candidate/diff?candidate_digest=${'a'.repeat(64)}&offset=128&limit=4096`);
+    expect(fetchMock.mock.calls[3][0]).toBe(`/api/site-ai/jobs/7/candidate/files/nested/a%20b.bin?candidate_digest=${'a'.repeat(64)}&offset=64&limit=1024`);
+    expect(fetchMock.mock.calls[2][1]?.cache).toBe('no-store');
+    expect(fetchMock.mock.calls[3][1]?.cache).toBe('no-store');
   });
 
   it('carries opaque cursors for every operator list contract', async () => {
@@ -90,14 +100,31 @@ describe('api client', () => {
     await api.executions('execution/cursor', 30);
     await api.topicReviewQueue('topic/cursor', 15);
     await api.topicLabelHistory(7, 'history/cursor');
-    await api.siteAiPackages('package/cursor', 'candidate', 10);
+    await api.siteAiPackages('package/cursor', 'active', 10);
 
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       '/api/domains?cursor=domain%2Fcursor&limit=25',
       '/api/executions/recent?cursor=execution%2Fcursor&limit=30',
       '/api/topic-review/queue?cursor=topic%2Fcursor&limit=15',
       '/api/topic-review/labels/7/history?cursor=history%2Fcursor',
-      '/api/site-ai/packages?cursor=package%2Fcursor&status=candidate&limit=10',
+      '/api/site-ai/packages?cursor=package%2Fcursor&status=active&limit=10',
     ]);
+  });
+
+  it('uses only the fresh Site-AI select operation on the wire', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('{"job_id":9,"state":"generating"}', {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    await api.siteAiStartJob({ apex_domain_id: 7, operation: 'select' });
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/site-ai/jobs');
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      apex_domain_id: 7,
+      operation: 'select',
+    });
   });
 });

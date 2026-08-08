@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.capture.escalation import credentials
 from webarchiver.capture.escalation.credentials import build_credential_encryption_status
 from webarchiver.db.models import ApexCredential
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 from webarchiver.settings import Settings
 
 
@@ -71,6 +70,38 @@ def test_store_credential_upserts_single_row() -> None:
         assert len(rows) == 1
         assert credentials.load_credential(db, 1).username == "b"
         assert credentials.load_credential(db, 1).login_url == "https://x/login2"
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_deleted_credential_is_removed_and_can_be_recreated() -> None:
+    db, engine = _memory_session()
+    try:
+        original = credentials.store_credential(
+            db,
+            apex_domain_id=1,
+            login_url="https://x/login",
+            username="a",
+            secret="1",
+        )
+        db.commit()
+
+        db.delete(original)
+        db.commit()
+        assert db.query(ApexCredential).count() == 0
+
+        replacement = credentials.store_credential(
+            db,
+            apex_domain_id=1,
+            login_url="https://x/login2",
+            username="b",
+            secret="2",
+        )
+        db.commit()
+
+        assert db.query(ApexCredential).one() is replacement
+        assert credentials.load_credential(db, 1).username == "b"
     finally:
         db.close()
         engine.dispose()

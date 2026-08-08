@@ -4,7 +4,7 @@ A codec.html file is the page skeleton itself: FIXED literals are the page's own
 bytes, holes are ``{{field}}`` / ``{{{rich}}}`` / ``{{#each}}`` / ``{{#if}}`` /
 ``{{#oneof}}…{{#form name}}…{{/form}}…{{/oneof}}`` / ``{{@volatile:name}}`` markers,
 and an inert ``<script type="application/webarchiver+codec">`` config block carries
-the dissolved contract plus the per-hole metadata that is not implied by the marker
+template metadata plus the per-hole metadata that is not implied by the marker
 (count, presence, derive, embedded handler). ``to_codec_html``/``from_codec_html``
 round-trip the renderable artifact losslessly:
 ``to_codec_html(from_codec_html(codec)) == codec``.
@@ -14,6 +14,7 @@ A literal ``{{`` in site content is escaped ``\\{{`` so it is never read as a ho
 from __future__ import annotations
 
 import json
+import math
 import re
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -71,13 +72,15 @@ def to_codec_html(t: Template) -> str:
     body = _emit(t, holes, "")
     config = {
         "codec_version": 1,
-        **_ordered_codec_meta(t.meta),
         "page_type": t.page_type,
         "sample_count": t.sample_count,
         "confidence": round(t.confidence, 3),
         "url_patterns": list(t.url_patterns),
-        "holes": holes,
     }
+    meta = _ordered_template_meta(t.meta)
+    if meta:
+        config["meta"] = meta
+    config["holes"] = holes
     cfg = json.dumps(config, ensure_ascii=False, indent=1).replace("</", "<\\/")   # never close the script early
     return f"{_CONFIG_OPEN}\n{cfg}\n</script>\n{body}"
 
@@ -186,38 +189,33 @@ def from_codec_html(s: str) -> Template:
         sample_count=int(config.get("sample_count", 0)),
         confidence=float(config.get("confidence", 0.0)),
         url_patterns=tuple(config.get("url_patterns", ())),
-        meta=_contract_meta(config),
+        meta=_template_meta(config),
     )
 
 
-_CONTRACT_KEYS = (
-    "contract_version",
-    "apex_hostname",
+_META_KEYS = (
     "record_schema",
-    "record_identity",
-    "semantic_policy",
     "record_asserts",
-    "runtime_enrichment",
-    "runtime_asserts",
-    "failure_policy",
     "derives",
     "volatiles",
     "defaults",
-    "schema_migration",
-    "extraction_engine",
     "structural_decisions",
+    "owned_attr_prefixes",
 )
 
 
-def _ordered_codec_meta(meta: dict | None) -> dict:
-    """Match parser reconstruction order so the first serialization is canonical."""
+def _ordered_template_meta(meta: dict | None) -> dict:
+    """Canonicalize metadata keys without constraining inert extensions."""
+
     values = dict(meta or {})
+    if any(not isinstance(key, str) or not key for key in values):
+        raise ValueError("codec.html: meta keys must be non-empty strings")
     ordered = {
         key: values.pop(key)
-        for key in (*_CONTRACT_KEYS, "change_plan", "owned_attr_prefixes")
+        for key in _META_KEYS
         if key in values
     }
-    ordered.update(values)
+    ordered.update((key, values[key]) for key in sorted(values))
     return ordered
 
 
@@ -229,9 +227,6 @@ _CONFIG_KEYS = frozenset({
     "url_patterns",
     "holes",
     "meta",
-    "change_plan",
-    "owned_attr_prefixes",
-    *_CONTRACT_KEYS,
 })
 _HOLE_META_KEYS = frozenset({"presence", "count", "derive", "embedded", "embedded_align"})
 
@@ -242,17 +237,45 @@ def _validate_config(config: object) -> None:
     unknown = sorted(set(config) - _CONFIG_KEYS)
     if unknown:
         raise ValueError(f"codec.html: unknown config key(s): {unknown}")
-    version = config.get("codec_version", 1)
-    if version != 1:
+    version = config.get("codec_version")
+    if isinstance(version, bool) or version != 1:
         raise ValueError(f"codec.html: unsupported codec_version: {version}")
+    page_type = config.get("page_type", "type-0")
+    if not isinstance(page_type, str) or not page_type.strip():
+        raise ValueError("codec.html: page_type must be a non-empty string")
+    sample_count = config.get("sample_count", 0)
+    if (
+        isinstance(sample_count, bool)
+        or not isinstance(sample_count, int)
+        or sample_count < 0
+    ):
+        raise ValueError("codec.html: sample_count must be a non-negative integer")
+    confidence = config.get("confidence", 0.0)
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not math.isfinite(float(confidence))
+        or not 0 <= confidence <= 1
+    ):
+        raise ValueError("codec.html: confidence must be a finite number in [0, 1]")
+    patterns = config.get("url_patterns", [])
+    if not isinstance(patterns, list) or any(
+        not isinstance(pattern, str) or not pattern for pattern in patterns
+    ):
+        raise ValueError("codec.html: url_patterns must be a list of non-empty strings")
     if "meta" in config and not isinstance(config["meta"], dict):
         raise ValueError("codec.html: meta must be an object")
-    if "change_plan" in config and not isinstance(config["change_plan"], dict):
-        raise ValueError("codec.html: change_plan must be an object")
-    if "owned_attr_prefixes" in config:
-        prefixes = config["owned_attr_prefixes"]
-        if not isinstance(prefixes, list) or any(not isinstance(item, str) or not item for item in prefixes):
-            raise ValueError("codec.html: owned_attr_prefixes must be a list of non-empty strings")
+    metadata = config.get("meta") if isinstance(config.get("meta"), dict) else {}
+    if any(not isinstance(key, str) or not key for key in metadata):
+        raise ValueError("codec.html: meta keys must be non-empty strings")
+    if "owned_attr_prefixes" in metadata:
+        prefixes = metadata["owned_attr_prefixes"]
+        if (
+            not isinstance(prefixes, list)
+            or any(not isinstance(item, str) or not item for item in prefixes)
+            or len(prefixes) != len(set(prefixes))
+        ):
+            raise ValueError("codec.html: meta.owned_attr_prefixes must be a list of non-empty strings")
     holes = config.get("holes", {})
     if not isinstance(holes, dict):
         raise ValueError("codec.html: holes must be an object")
@@ -271,27 +294,14 @@ def _holes_config(config: dict) -> dict[str, dict]:
     return holes if isinstance(holes, dict) else {}
 
 
-def _contract_meta(config: dict) -> dict:
-    if isinstance(config.get("meta"), dict):
-        meta = dict(config["meta"])
-        for key in _CONTRACT_KEYS:
-            if key in config:
-                meta[key] = config[key]
-        if isinstance(config.get("change_plan"), dict):
-            meta["change_plan"] = config["change_plan"]
-        if isinstance(config.get("owned_attr_prefixes"), list):
-            meta["owned_attr_prefixes"] = config["owned_attr_prefixes"]
-        return meta
-    meta = {key: config[key] for key in _CONTRACT_KEYS if key in config}
-    if isinstance(config.get("change_plan"), dict):
-        meta["change_plan"] = config["change_plan"]
-    if isinstance(config.get("owned_attr_prefixes"), list):
-        meta["owned_attr_prefixes"] = config["owned_attr_prefixes"]
-    return meta
+def _template_meta(config: dict) -> dict:
+    meta = config.get("meta")
+    return dict(meta) if isinstance(meta, dict) else {}
 
 
 def _owned_attr_prefixes(config: dict) -> tuple[str, ...]:
-    prefixes = config.get("owned_attr_prefixes", ())
+    meta = config.get("meta") if isinstance(config.get("meta"), dict) else {}
+    prefixes = meta.get("owned_attr_prefixes", ())
     return tuple(str(item).lower() for item in prefixes) if isinstance(prefixes, list) else ()
 
 

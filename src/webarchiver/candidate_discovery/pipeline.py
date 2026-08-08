@@ -24,6 +24,7 @@ from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.candidate_discovery.priority import fuse_priority
 from webarchiver.candidate_discovery.rule_scorer import score_candidate
 from webarchiver.candidate_discovery.types import (
+    DiscoveryBufferFull,
     DiscoveredUrlStage,
     FastFeedbackClass,
     HtmlDiscoveryContext,
@@ -32,7 +33,6 @@ from webarchiver.candidate_discovery.types import (
 from webarchiver.parsing.links import extract_links
 from webarchiver.scoring.scale import clamp_score
 from webarchiver.scoring.topic_profile import TopicProfile
-from webarchiver.script_runtime.url_pool import UrlWriteSetFull
 from webarchiver.settings import get_settings
 
 if TYPE_CHECKING:
@@ -246,7 +246,7 @@ class DiscoveredUrlIngestor:
                 topic_score=candidate.score.relevance_score,
                 uncertainty=candidate.score.uncertainty_score,
             )
-        except UrlWriteSetFull:
+        except DiscoveryBufferFull:
             self._flush_discovered_urls(ctx, admitted, force=True)
             staged = ctx.ingest_discovered_url(
                 candidate.url,

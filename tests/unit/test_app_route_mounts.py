@@ -46,7 +46,7 @@ def test_health_status_ok_when_background_probes_have_no_current_errors() -> Non
     assert response.json()["status"] == "ok"
 
 
-def test_health_status_degraded_when_background_probe_has_current_error() -> None:
+def test_health_liveness_stays_ok_when_background_probe_has_an_error() -> None:
     service = _FakeBackgroundMaintenanceService(
         {
             "enabled": True,
@@ -58,7 +58,12 @@ def test_health_status_degraded_when_background_probe_has_current_error() -> Non
     response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.json()["status"] == "degraded"
+    payload = response.json()
+    assert payload["status"] == "ok"
+    assert (
+        payload["background_maintenance"]["runtime_frontier_queue"]["last_error"]
+        == "RuntimeError: failed"
+    )
 
 
 def test_app_routes_expose_current_frontier_surface() -> None:

@@ -4,18 +4,6 @@ import json
 
 import pytest
 
-from webarchiver.site_ai.codec_governance import prepare_codec_template
-from webarchiver.site_ai.contracts import (
-    OneOfRecordSchemaContract,
-    RecordSchemaContract,
-    TemplateContract,
-)
-from webarchiver.site_ai.errors import SitePackageError
-from webarchiver.site_ai.runtime_assertions import (
-    SiteAiAssertionError,
-    assert_record_view,
-    project_record_view,
-)
 from webarchiver.site_ai.template_tree import assert_extract, render
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
@@ -92,21 +80,8 @@ def test_root_oneof_extracts_both_forms_and_renders_bytes_back():
         assert render(plan.template, result.extracted) == page  # template walk agrees with plan walk
 
 
-def test_shared_chrome_top_level_oneof_derives_form_schemas_and_contract():
-    prepared = prepare_codec_template(
-        _shared_chrome_oneof_template(meta={
-            "record_identity": {"render_key": "site"},
-            "runtime_asserts": {"body_not_empty": False},
-        }),
-        apex_hostname="shop.example",
-    )
-    forms = prepared.meta["record_schema"]["oneof_forms"]
-    assert set(forms) == {"article", "table"}
-    assert forms["article"]["required_fields"] == ["source_url", "site", "title", "locale"]
-    assert forms["table"]["required_fields"] == ["source_url", "site", "cell", "locale"]
-
-    plan = compile_codec_html(to_codec_html(prepared))
-    contract = TemplateContract.from_template(plan)
+def test_shared_chrome_top_level_oneof_extracts_and_renders_each_form():
+    plan = compile_codec_html(to_codec_html(_shared_chrome_oneof_template()))
     pages = (
         (
             '<header><b class="site">Docs</b></header><main><article><h1>Guide</h1></article>'
@@ -124,7 +99,6 @@ def test_shared_chrome_top_level_oneof_derives_form_schemas_and_contract():
         assert result.status == "ok"
         assert result.extracted == expected
         assert render(plan, result.extracted) == html
-        assert_record_view({"source_url": "https://shop.example/x", **result.extracted}, contract)
 
 
 def test_root_oneof_alien_page_is_route_mismatch_with_arm_leads():
@@ -277,12 +251,12 @@ def test_merge_page_codecs_assembles_a_working_root_oneof():
     grid = to_codec_html(Template(
         parts=['<html><body><div class="grid"><h1>', Hole(field="title"), "</h1></div></body></html>"],
         page_type="grid-page", sample_count=3, confidence=0.9, url_patterns=("/g/*",),
-        meta={"record_schema": {"record_type": "grid", "key_fields": ["title"]}, "defaults": {"ad": "x"}},
+        meta={"record_schema": {"record_type": "grid", "key_fields": ["title"]}},
     ))
     listing = to_codec_html(Template(
         parts=['<html><body><ul class="list"><li>', Hole(field="item"), "</li></ul></body></html>"],
         page_type="list-page", sample_count=2, confidence=0.8, url_patterns=("/l/*",),
-        meta={"record_schema": {"record_type": "list", "key_fields": ["item"]}, "defaults": {"footer": "y"}},
+        meta={"record_schema": {"record_type": "list", "key_fields": ["item"]}},
     ))
     out = merge_page_codecs([grid, listing], ["grid", "list"])
     assert out["status"] == "ok"
@@ -291,7 +265,6 @@ def test_merge_page_codecs_assembles_a_working_root_oneof():
         "grid": {"record_type": "grid", "key_fields": ["title"]},
         "list": {"record_type": "list", "key_fields": ["item"]},
     }}
-    assert plan.meta["defaults"] == {"ad": "x", "footer": "y"}
     grid_page = '<html><body><div class="grid"><h1>Lamp</h1></div></body></html>'
     list_page = '<html><body><ul class="list"><li>Bolt</li></ul></body></html>'
     for page, form in ((grid_page, "grid"), (list_page, "list")):
@@ -304,288 +277,17 @@ def test_merge_page_codecs_assembles_a_working_root_oneof():
     assert [form["form"] for form in digest_row["forms"]] == ["grid", "list"]
 
 
-def test_root_oneof_governance_preserves_form_schemas_through_runtime_contract():
-    common = {"runtime_asserts": {"body_not_empty": False}}
-    grid = to_codec_html(Template(
-        parts=['<main class="grid"><h1>', Hole(field="title"), "</h1></main>"],
-        meta={
-            **common,
-            "record_schema": {"record_type": "grid", "key_fields": ["title"]},
-        },
-    ))
-    listing = to_codec_html(Template(
-        parts=['<main class="list"><p>', Hole(field="item"), "</p></main>"],
-        meta={
-            **common,
-            "record_schema": {"record_type": "listing", "key_fields": ["item"]},
-        },
-    ))
-    merged = merge_page_codecs([grid, listing], ["grid", "list"])
-    prepared = prepare_codec_template(from_codec_html(merged["codec_html"]), apex_hostname="shop.example")
-    plan = compile_codec_html(to_codec_html(prepared))
-    contract = TemplateContract.from_template(plan)
-
-    assert isinstance(contract.record_schema, OneOfRecordSchemaContract)
-    assert prepared.meta["record_schema"] == {
-        "oneof_forms": {
-            "grid": {
-                "record_type": "grid",
-                "required_fields": ["source_url", "title"],
-                "optional_fields": [],
-                "key_fields": ["title"],
-            },
-            "list": {
-                "record_type": "listing",
-                "required_fields": ["source_url", "item"],
-                "optional_fields": [],
-                "key_fields": ["item"],
-            },
-        },
-    }
-    assert_record_view({"form": "grid", "source_url": "https://shop.example/g/1", "title": "Lamp"}, contract)
-    assert_record_view(
-        {"source_url": "https://shop.example/l/1", "page": {"form": "list", "item": "Bolt"}},
-        contract,
-    )
-
-
-def test_root_oneof_public_record_projection_renders_each_form():
-    template = prepare_codec_template(
-        _root_oneof_template(
-            meta={
-                "record_schema": {
-                    "oneof_forms": {
-                        "grid": {
-                            "record_type": "grid",
-                            "required_fields": ["source_url", "title", "price"],
-                            "key_fields": ["source_url"],
-                        },
-                        "list": {
-                            "record_type": "list",
-                            "required_fields": ["source_url", "item", "note"],
-                            "key_fields": ["source_url"],
-                        },
-                    }
-                },
-                "runtime_asserts": {"body_not_empty": False},
-            }
-        ),
-        apex_hostname="shop.example",
-    )
-    plan = compile_codec_html(to_codec_html(template), cache=False)
-    contract = TemplateContract.from_template(plan)
-
-    for page, form in ((_GRID_PAGE, "grid"), (_LIST_PAGE, "list")):
-        extracted = assert_extract(plan, page).extracted
-        public = project_record_view(
-            {"source_url": f"https://shop.example/{form}/1", **extracted},
-            contract,
-        )
-
-        assert public["form"] == form
-        assert "page" not in public
-        assert render(plan, contract.codec_render_record(public)) == page
-
-
-def test_identical_schema_root_oneof_keeps_form_through_public_render_boundary():
-    common_meta = {
-        "record_schema": {
-            "record_type": "article",
-            "required_fields": ["source_url", "title"],
-            "optional_fields": [],
-            "key_fields": ["source_url"],
-        },
-        "runtime_asserts": {"body_not_empty": False},
-    }
-    card = to_codec_html(
-        Template(
-            parts=['<article class="card"><h1>', Hole(field="title"), "</h1></article>"],
-            meta=common_meta,
-        )
-    )
-    feature = to_codec_html(
-        Template(
-            parts=['<article class="feature"><h1>', Hole(field="title"), "</h1></article>"],
-            meta=common_meta,
-        )
-    )
-    merged = merge_page_codecs([card, feature], ["card", "feature"])
-    template = prepare_codec_template(
-        from_codec_html(merged["codec_html"]),
-        apex_hostname="news.example",
-    )
-    plan = compile_codec_html(to_codec_html(template), cache=False)
-    contract = TemplateContract.from_template(plan)
-
-    assert isinstance(contract.record_schema, RecordSchemaContract)
-    for page, form in (
-        ('<article class="card"><h1>Alpha</h1></article>', "card"),
-        ('<article class="feature"><h1>Beta</h1></article>', "feature"),
-    ):
-        public = project_record_view(
-            {
-                "source_url": f"https://news.example/{form}/1",
-                **assert_extract(plan, page).extracted,
-            },
-            contract,
-        )
-
-        assert public == {
-            "source_url": f"https://news.example/{form}/1",
-            "form": form,
-            "title": "Alpha" if form == "card" else "Beta",
-        }
-        assert render(plan, contract.codec_render_record(public)) == page
-
-
-def test_root_oneof_runtime_schema_selection_fails_closed():
-    template = _root_oneof_template(meta={
-        "record_schema": {
-            "oneof_forms": {
-                "grid": {
-                    "record_type": "grid",
-                    "required_fields": ["source_url", "title", "price"],
-                    "optional_fields": [],
-                    "key_fields": ["source_url"],
-                },
-                "list": {
-                    "record_type": "list",
-                    "required_fields": ["source_url", "item", "note"],
-                    "optional_fields": [],
-                    "key_fields": ["source_url"],
-                },
-            },
-        },
-        "runtime_asserts": {"body_not_empty": False},
-    })
-    contract = TemplateContract.from_template(prepare_codec_template(template, apex_hostname="shop.example"))
-
-    for record, message in (
-        ({"source_url": "u"}, "requires an explicit record form"),
-        ({"form": "detail", "source_url": "u"}, "is not declared"),
-        (
-            {"form": "grid", "source_url": "u", "page": {"form": "list", "item": "Bolt", "note": "bulk"}},
-            "ambiguous",
-        ),
-    ):
-        with pytest.raises(SiteAiAssertionError, match="does not select a valid record form") as exc:
-            assert_record_view(record, contract)
-        assert message in exc.value.evidence["record_schema_error"]
-
-
-def test_root_oneof_governance_rejects_unanchored_or_mismatched_forms():
-    unanchored = Template(parts=[Hole(field="page", kind="oneof", arms=[
-        ("grid", Template(parts=[Hole(field="title"), "</h1>"])),
-        ("list", Template(parts=["<p>", Hole(field="item"), "</p>"])),
-    ])])
-    with pytest.raises(SitePackageError, match="oneof_arm_unanchored: page.grid"):
-        prepare_codec_template(unanchored, apex_hostname="shop.example")
-
-    mismatched = _root_oneof_template(meta={
-        "record_schema": {
-            "oneof_forms": {
-                "grid": {
-                    "record_type": "grid",
-                    "required_fields": ["source_url", "item"],
-                    "optional_fields": [],
-                    "key_fields": ["source_url"],
-                },
-                "list": {
-                    "record_type": "list",
-                    "required_fields": ["source_url", "item", "note"],
-                    "optional_fields": [],
-                    "key_fields": ["source_url"],
-                },
-            },
-        },
-    })
-    with pytest.raises(SitePackageError, match=r"oneof_forms\.grid references unknown codec fields: \['item'\]"):
-        prepare_codec_template(mismatched, apex_hostname="shop.example")
-
-
-def test_oneof_forms_require_exactly_one_direct_top_level_record_oneof():
-    schema = {
-        "oneof_forms": {
-            "a": {
-                "record_type": "a",
-                "required_fields": ["source_url", "value"],
-                "optional_fields": [],
-                "key_fields": ["source_url"],
-            },
-            "b": {
-                "record_type": "b",
-                "required_fields": ["source_url", "value"],
-                "optional_fields": [],
-                "key_fields": ["source_url"],
-            },
-        },
-    }
-
-    def choice(field: str) -> Hole:
-        return Hole(field=field, kind="oneof", arms=[
-            ("a", Template(parts=["<b>", Hole(field="value"), "</b>"])),
-            ("b", Template(parts=["<i>", Hole(field="value"), "</i>"])),
-        ])
-
-    ambiguous = Template(parts=[choice("first"), choice("second")], meta={"record_schema": schema})
-    nested = Template(
-        parts=["<main>", Hole(field="region", kind="scope", body=Template(parts=[choice("page")])), "</main>"],
-        meta={"record_schema": schema},
-    )
-    for template in (ambiguous, nested):
-        with pytest.raises(SitePackageError, match="requires exactly one top-level record oneof"):
-            prepare_codec_template(template, apex_hostname="shop.example")
-
-        template.meta = {
-            "record_schema": schema,
-            "semantic_policy": {"useful_data": ["source_url"]},
-            "extraction_engine": "codec",
-        }
-        with pytest.raises(ValueError, match="requires exactly one top-level record oneof"):
-            TemplateContract.from_template(template)
-
-
-def test_root_oneof_governance_rejects_unsafe_shared_or_malformed_schema():
-    shared = _root_oneof_template(meta={
-        "record_schema": {
-            "record_type": "page",
-            "required_fields": ["source_url", "title"],
-            "optional_fields": [],
-            "key_fields": ["source_url"],
-        },
-    })
-    with pytest.raises(SitePackageError, match=r"required fields are absent from form list: \['title'\]"):
-        prepare_codec_template(shared, apex_hostname="shop.example")
-
-    malformed = _root_oneof_template(meta={"record_schema": {"oneof_forms": ["grid", "list"]}})
-    with pytest.raises(SitePackageError, match="must map form names to schema objects"):
-        prepare_codec_template(malformed, apex_hostname="shop.example")
-
-    identity = _root_oneof_template(meta={
-        "record_identity": {"source_url_field": "source_url", "render_key": "title"},
-    })
-    with pytest.raises(SitePackageError, match=r"record_identity references unknown codec fields: \['title'\]"):
-        prepare_codec_template(identity, apex_hostname="shop.example")
-
-
-@pytest.mark.parametrize(
-    ("field", "message"),
-    [
-        ("form", "reserved discriminator"),
-        ("page", "root oneof container"),
-    ],
-)
-def test_root_oneof_governance_rejects_arm_field_collisions(field, message):
+def test_compile_rejects_oneof_arm_form_field_collision():
     template = Template(parts=[Hole(field="page", kind="oneof", arms=[
-        ("grid", Template(parts=["<h1>", Hole(field=field), "</h1>"])),
+        ("grid", Template(parts=["<h1>", Hole(field="form"), "</h1>"])),
         ("list", Template(parts=["<p>", Hole(field="item"), "</p>"])),
     ])])
 
-    with pytest.raises(SitePackageError, match=message):
-        prepare_codec_template(template, apex_hostname="shop.example")
+    with pytest.raises(ValueError, match="reserved discriminator"):
+        compile_codec_html(to_codec_html(template))
 
 
-def test_root_oneof_record_asserts_must_target_shared_root_fields():
+def test_root_oneof_record_asserts_target_shared_root_fields():
     arm_local = Template(
         parts=[Hole(field="page", kind="oneof", arms=[
             ("grid", Template(parts=["<h1>", Hole(field="left"), "</h1><b>", Hole(field="right"), "</b>"])),
@@ -593,8 +295,8 @@ def test_root_oneof_record_asserts_must_target_shared_root_fields():
         ])],
         meta={"record_asserts": [{"assert": "equal", "fields": ["left", "right"]}]},
     )
-    with pytest.raises(SitePackageError, match="shared root fields"):
-        prepare_codec_template(arm_local, apex_hostname="shop.example")
+    with pytest.raises(ValueError, match="record_asserts reference unknown fields"):
+        compile_codec_html(to_codec_html(arm_local))
 
     shared = Template(
         parts=[
@@ -606,7 +308,7 @@ def test_root_oneof_record_asserts_must_target_shared_root_fields():
         ],
         meta={"record_asserts": [{"assert": "equal", "fields": ["left", "right"]}]},
     )
-    plan = compile_codec_html(to_codec_html(prepare_codec_template(shared, apex_hostname="shop.example")))
+    plan = compile_codec_html(to_codec_html(shared))
     assert assert_extract(plan, "<h1>grid</h1><b>x</b><i>x</i>").status == "ok"
     assert assert_extract(plan, "<p>list</p><b>x</b><i>y</i>").status == "drift"
 
@@ -625,38 +327,14 @@ def test_merged_root_oneof_rejects_arm_local_record_asserts():
         merge_page_codecs([grid, listing], ["grid", "list"])
 
 
-def test_historical_record_keys_select_the_oneof_form_schema():
-    from webarchiver.site_ai.historical_acceptance import _resolve_acceptance_payload, record_key_fields
-
-    meta = {
-        "record_schema": {
-            "oneof_forms": {
-                "grid": {"key_fields": ["sku"]},
-                "list": {"key_fields": ["slug", "locale"]},
-            },
-        },
-    }
-    assert record_key_fields(meta, form="grid") == ["sku"]
-    assert record_key_fields(meta, form="list") == ["slug", "locale"]
-    with pytest.raises(ValueError, match="record form is required"):
-        record_key_fields(meta)
-
-    payload, form = _resolve_acceptance_payload(
-        meta,
-        {"record": {"source_url": "u", "page": {"form": "grid", "sku": "A-1"}}},
-    )
-    assert form == "grid"
-    assert payload["record"] == {"source_url": "u", "form": "grid", "sku": "A-1"}
-
-
 def test_merge_page_codecs_rejects_bad_shapes_and_meta_conflicts():
     codec = to_codec_html(Template(
         parts=["<b>", Hole(field="x"), "</b>"],
-        meta={"failure_policy": {"on_drift": "freeze"}},
+        meta={"fixture_meta": {"variant": "left"}},
     ))
     conflicting = to_codec_html(Template(
         parts=["<i>", Hole(field="y"), "</i>"],
-        meta={"failure_policy": {"on_drift": "warn"}},
+        meta={"fixture_meta": {"variant": "right"}},
     ))
     with pytest.raises(ValueError, match="same length"):
         merge_page_codecs([codec], ["a", "b"])
@@ -664,7 +342,7 @@ def test_merge_page_codecs_rejects_bad_shapes_and_meta_conflicts():
         merge_page_codecs([codec], ["a"])
     with pytest.raises(ValueError, match="unique"):
         merge_page_codecs([codec, codec], ["a", "a"])
-    with pytest.raises(ValueError, match="conflicts on failure_policy"):
+    with pytest.raises(ValueError, match="conflicts on fixture_meta"):
         merge_page_codecs([codec, conflicting], ["a", "b"])
 
 

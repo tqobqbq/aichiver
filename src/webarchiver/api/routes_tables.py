@@ -31,7 +31,7 @@ def _models() -> dict[str, type]:
 
 @router.get("")
 def list_tables(db: Session = Depends(db_session)) -> dict[str, object]:
-    actual = set(sa.inspect(db.get_bind()).get_table_names())
+    actual = set(sa.inspect(db.connection()).get_table_names())
     return {
         "items": [
             {"name": name, "label": name.replace("_", " ").title(), "exists": name in actual}
@@ -42,7 +42,7 @@ def list_tables(db: Session = Depends(db_session)) -> dict[str, object]:
 
 @router.get("/stats")
 def table_stats(db: Session = Depends(db_session)) -> dict[str, object]:
-    inspector = sa.inspect(db.get_bind())
+    inspector = sa.inspect(db.connection())
     actual_tables = set(inspector.get_table_names())
     items: list[dict[str, object]] = []
     for table in sorted(Base.metadata.tables.values(), key=lambda item: item.name):
@@ -64,7 +64,7 @@ def table_stats(db: Session = Depends(db_session)) -> dict[str, object]:
 @router.get("/{table_name}/schema")
 def table_schema(table_name: str, db: Session = Depends(db_session)) -> dict[str, object]:
     model = _model_or_404(table_name)
-    actual = set(sa.inspect(db.get_bind()).get_table_names())
+    actual = set(sa.inspect(db.connection()).get_table_names())
     if table_name not in actual:
         raise HTTPException(status_code=404, detail="table does not exist")
     columns = sa.inspect(model).columns

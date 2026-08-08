@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 from webarchiver.site_ai import tools as tool_surface
 
 
@@ -29,6 +31,71 @@ def tool_executor():
     finally:
         session.close()
         engine.dispose()
+
+
+def _draft_executor(root: Path):
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    context = tool_surface.SiteAiToolContext(
+        db=session,
+        apex_domain_id=1,
+        apex_hostname="example.test",
+        phase="build",
+        package_path=str(root),
+        candidate_knowledge_baseline={},
+    )
+    execute = tool_surface.build_site_ai_tool_executor(context)
+    assert execute is not None
+    return execute, session, engine
+
+
+def test_draft_read_audits_full_tree_before_returning_safe_partial_source(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "import contextvars\n"
+        'scope = contextvars.ContextVar("scope")\n'
+        "def enter(value):\n"
+        "    token = scope.set(value)\n"
+        "    return token\n"
+    )
+    path = tmp_path / "repair.py"
+    path.write_text(source, encoding="utf-8")
+    offset = source.index("    token")
+    execute, session, engine = _draft_executor(tmp_path)
+    try:
+        result = execute(
+            "read_draft_files",
+            {"files": [{"path": "repair.py", "offset": offset}]},
+        )
+    finally:
+        session.close()
+        engine.dispose()
+
+    assert result["status"] == "ok"
+    assert "token = scope.set(value)" in result["items"][0]["content"]
+
+
+def test_draft_read_blocks_partial_source_when_full_tree_contains_credential(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "repair.py").write_text(
+        'token = "visible-value"\nSAFE = 1\n',
+        encoding="utf-8",
+    )
+    execute, session, engine = _draft_executor(tmp_path)
+    try:
+        result = execute(
+            "read_draft_files",
+            {"files": [{"path": "repair.py", "offset": 24}]},
+        )
+    finally:
+        session.close()
+        engine.dispose()
+
+    assert result["status"] == "error"
+    assert result["error"] == "model_visible_leakage_blocked"
 
 
 def test_dispatch_scrubs_unhandled_exception_but_keeps_host_diagnostic(
@@ -55,13 +122,9 @@ def test_dispatch_scrubs_unhandled_exception_but_keeps_host_diagnostic(
     result = tool_executor("query_apex_urls", {})
 
     assert result["status"] == "error"
-    assert result["error"] == "RuntimeError"
-    assert result["category"] == "runtime_error"
-    assert len(result["message"]) <= 300
-    assert "[absolute-path-redacted]" in result["message"]
-    assert "[proxy-endpoint-redacted]" in result["message"]
-    assert "[database-connection-redacted]" in result["message"]
-    assert "[environment-value-redacted]" in result["message"]
+    assert result["error"] == "model_visible_leakage_blocked"
+    assert result["leakage_audit"]["passed"] is False
+    model_payload = json.dumps(result, ensure_ascii=False)
     for secret in (
         "/root/private",
         "alice:p@ss",
@@ -75,7 +138,7 @@ def test_dispatch_scrubs_unhandled_exception_but_keeps_host_diagnostic(
         "envpass",
         "db.internal",
     ):
-        assert secret not in result["message"]
+        assert secret not in model_payload
 
     record = next(
         item
@@ -94,8 +157,8 @@ def test_dispatch_scrubs_unhandled_exception_but_keeps_host_diagnostic(
 
     monkeypatch.setattr(tool_surface, "_query_apex_urls", fail_userinfo)
     userinfo_result = tool_executor("query_apex_urls", {})
-    assert "[userinfo-redacted]" in userinfo_result["message"]
-    assert "alice:p@ss" not in userinfo_result["message"]
+    assert userinfo_result["error"] == "model_visible_leakage_blocked"
+    assert "alice:p@ss" not in json.dumps(userinfo_result)
 
 
 @pytest.mark.parametrize(

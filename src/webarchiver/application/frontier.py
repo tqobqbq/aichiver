@@ -10,51 +10,107 @@ different threads and sessions.
 from __future__ import annotations
 
 import time
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from threading import RLock
-from typing import AbstractSet
+from typing import AbstractSet, Callable, Iterator
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from webarchiver.ai.online_model import update_expected_reward
-from webarchiver.application import frontier_capture_result_evidence
 from webarchiver.application.failure_payloads import exception_error_kind
-from webarchiver.application.frontier_feedback import shaped_training_reward
 from webarchiver.application.platform_failures import (
     exception_graph_contains,
     is_non_durable_platform_failure,
 )
-from webarchiver.application.script_execution import ScriptExecutionService
-from webarchiver.application.script_execution_types import (
-    ScriptExecutionResult,
-    TrialBlockedResult,
-    TrialCapturedResult,
-    TrialExecutionError,
-)
+from webarchiver.application.routed_execution import AdmittedPackageExecution
 from webarchiver.application.sweep_frontier import (
     SweepFrontier,
     SweepItem,
-    SweepOutcome,
     SweepPoll,
 )
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, FastFeedbackTicket
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
-from webarchiver.capture.base import is_html_content_type
-from webarchiver.capture.persistence import (
-    CaptureIdentityMismatchError,
-    CapturePersistenceError,
-)
 from webarchiver.capture.politeness import RateLimitDeferred
-from webarchiver.db.enums import CaptureStatus
-from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, GetUrl
-from webarchiver.scheduler.domain_identity import extract_apex_domain
-from webarchiver.script_runtime.binding import CaptureSettlementReceipt
-from webarchiver.script_runtime.contracts import CaptureDeferred
+from webarchiver.db.models import ApexDomain, FullDomain, GetUrl, SweepCompletion
+from webarchiver.route_packages.execution_context import (
+    ExecutionScope,
+    bind_execution_scope,
+)
+from webarchiver.route_packages.routing import (
+    RouteAdmission,
+    RouteDecision,
+    RouteReason,
+    GlobalExecutionScope,
+    RouteSelectionScope,
+)
+from webarchiver.site_ai.errors import SiteAiPlatformExecutionError
+from webarchiver.storage.shared import persisted_url_identity
 
 
 _FAST_LANE_MISSING_TTL_SECONDS = 30.0
 _FRONTIER_RUNTIME_LOCK = RLock()
+
+
+class _SweepSelectionChanged(RuntimeError):
+    """The selected URL no longer matches its durable scheduling snapshot."""
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedSweepPoll:
+    """One gate-protected sweep observation and, for an item, its admission."""
+
+    poll: SweepPoll | None
+    admission: RouteAdmission[object] | None = None
+    blocked: RouteDecision | None = None
+    reason: RouteReason | None = None
+    _route_scope: ExecutionScope | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    _execution_scope: ExecutionScope | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        item = self.poll is not None and self.poll.kind == "item"
+        if self.blocked is not None:
+            if self.blocked not in {
+                RouteDecision.MAINTENANCE,
+                RouteDecision.INDETERMINATE,
+            } or self.poll is not None or self.admission is not None:
+                raise ValueError("invalid pre-selection route block")
+            return
+        if self.poll is None:
+            raise ValueError("an unblocked routed poll requires a sweep event")
+        if item != (self.admission is not None):
+            raise ValueError("only an item poll has a route admission")
+        if item and (self._route_scope is None or self._execution_scope is None):
+            raise ValueError("an item poll must retain its route and execution scopes")
+
+    @property
+    def item(self) -> SweepItem | None:
+        return self.poll.item if self.poll is not None else None
+
+    @property
+    def execution_scope(self) -> ExecutionScope:
+        scope = self._execution_scope
+        if scope is None:
+            raise RuntimeError("routed sweep poll has no execution scope")
+        return scope
+
+    def assert_active(self) -> None:
+        route_scope = self._route_scope
+        if route_scope is None:
+            raise RuntimeError("routed sweep poll no longer has an active route scope")
+        route_scope.assert_active()
+        admission = self.admission
+        if admission is not None and admission.decision is RouteDecision.RUN:
+            admission.assert_active()
 
 
 def _discard_feedback_ticket(ticket: FastFeedbackTicket) -> None:
@@ -65,51 +121,11 @@ def _discard_feedback_ticket(ticket: FastFeedbackTicket) -> None:
         )
 
 
-def _authoritative_capture_error(
-    db: Session,
-    *,
-    capture_id: int,
-    expected_url_id: int,
-) -> str | None:
-    """Classify a verified GET Capture from database-owned outcome fields."""
-
-    capture = (
-        db.query(GetCapture)
-        .filter(
-            GetCapture.id == capture_id,
-            GetCapture.is_deleted.is_(False),
-        )
-        .one_or_none()
-    )
-    if capture is None or int(capture.url_id) != int(expected_url_id):
-        return "capture_identity_mismatch"
-    if capture.status in {CaptureStatus.CHALLENGED, CaptureStatus.BLOCKED}:
-        return "challenge_blocked"
-    status = getattr(capture.status, "value", capture.status)
-    if capture.status != CaptureStatus.COMPLETED:
-        return f"capture_{str(status or 'unknown').casefold()}"
-    http_status = capture.http_status
-    if (
-        not isinstance(http_status, int)
-        or isinstance(http_status, bool)
-        or not 200 <= http_status < 300
-    ):
-        return f"http_{http_status if isinstance(http_status, int) else 0}"
-    artifact_id = capture.artifact_id
-    if (
-        not isinstance(artifact_id, int)
-        or isinstance(artifact_id, bool)
-        or artifact_id <= 0
-    ):
-        return "capture_artifact_missing"
-    return None
-
-
 class FrontierRunner:
     def __init__(
         self,
         *,
-        script_execution: ScriptExecutionService | None = None,
+        package_execution: AdmittedPackageExecution,
         batch_size: int = 100,
         flush_every: int = 50,
         min_round_interval_seconds: float | None = None,
@@ -118,7 +134,9 @@ class FrontierRunner:
             from webarchiver.settings import get_settings
 
             min_round_interval_seconds = get_settings().sweep_min_round_interval_seconds
-        self.script_execution = script_execution or ScriptExecutionService()
+        if package_execution is None:
+            raise TypeError("package_execution is required")
+        self.package_execution = package_execution
         self.sweep = SweepFrontier(
             batch_size=batch_size,
             flush_every=flush_every,
@@ -133,14 +151,29 @@ class FrontierRunner:
     def runtime_frontier_queue_status(self) -> dict[str, object]:
         return self.sweep.status()
 
+    def execution_scope(self) -> GlobalExecutionScope:
+        return self.package_execution.execution_scope()
+
     def clear_runtime_frontier_queue(self) -> None:
         with _FRONTIER_RUNTIME_LOCK:
             self.sweep.clear()
             self._fast_lane_missing_since.clear()
             FAST_LANE.clear(clear_callback=PENDING_TRAINING_FEATURES.clear)
 
-    def flush(self, db: Session) -> int:
-        return self.sweep.flush(db)
+    def flush(
+        self,
+        db: Session,
+        *,
+        global_scope: GlobalExecutionScope | None = None,
+    ) -> int:
+        """Flush cursor state only while a fresh global shared lease is held."""
+
+        with self.package_execution.admissions.selection_scope(
+            global_scope=global_scope
+        ) as scope:
+            if not scope.can_select:
+                return 0
+            return self.sweep.flush(db, before_commit=scope.assert_active)
 
     def run_next(
         self,
@@ -148,54 +181,138 @@ class FrontierRunner:
         *,
         discover: bool | None = None,
         exclude_url_ids: AbstractSet[int] | None = None,
+        global_scope: GlobalExecutionScope | None = None,
     ) -> dict[str, object] | None:
-        if exclude_url_ids is None:
-            selected = self.select_next(db)
-            if selected is None:
+        with self.route_next(
+            db,
+            exclude_url_ids=exclude_url_ids,
+            global_scope=global_scope,
+        ) as routed:
+            if routed.item is None:
                 return None
-        else:
-            poll = self.poll_next(db, exclude_url_ids=exclude_url_ids)
-            if poll.kind != "item" or poll.item is None:
-                return None
-            selected = poll.item
-        try:
-            if discover is None:
-                return self.run_selected(db, selected)
-            return self.run_selected(db, selected, discover=bool(discover))
-        except BaseException as failure:
-            # run_selected records every URL outcome itself; reaching here
-            # means recording was pre-empted (e.g. the rollback raised).
-            # Requeue the selection non-durably so the barrier cannot jam and
-            # the persisted watermark cannot advance past an unverified
-            # terminal result.
-            self._recover_interrupted_selection(
-                db,
-                selected,
-                attempted_at=datetime.now(UTC),
-                failure=failure,
-            )
-            raise
+            try:
+                return self.run_routed(db, routed, discover=discover)
+            except BaseException as failure:
+                self._recover_interrupted_selection(
+                    db,
+                    routed.item,
+                    failure=failure,
+                )
+                raise
 
-    def select_next(self, db: Session) -> SweepItem | None:
-        """Compatibility wrapper returning only item poll events."""
-
-        poll = self.poll_next(db)
-        return poll.item if poll.kind == "item" else None
-
-    def poll_next(
+    @contextmanager
+    def route_next(
         self,
         db: Session,
         *,
         exclude_url_ids: AbstractSet[int] | None = None,
-    ) -> SweepPoll:
+        global_scope: GlobalExecutionScope | None = None,
+    ) -> Iterator[RoutedSweepPoll]:
+        """Hold global/package shared gates from before selection through use."""
+
+        with self.package_execution.admissions.selection_scope(
+            global_scope=global_scope
+        ) as scope:
+            if not scope.can_select:
+                yield RoutedSweepPoll(
+                    poll=None,
+                    blocked=scope.decision,
+                    reason=scope.reason,
+                )
+                return
+            yield self._route_in_scope(
+                db,
+                scope,
+                execution_scope=global_scope or scope,
+                exclude_url_ids=exclude_url_ids,
+            )
+
+    @contextmanager
+    def route_next_session(
+        self,
+        session_factory: Callable[[], Session],
+        *,
+        exclude_url_ids: AbstractSet[int] | None = None,
+    ) -> Iterator[RoutedSweepPoll]:
+        """Acquire the global gate before creating the selection Session."""
+
+        with self.package_execution.admissions.selection_scope() as scope:
+            if not scope.can_select:
+                yield RoutedSweepPoll(
+                    poll=None,
+                    blocked=scope.decision,
+                    reason=scope.reason,
+                )
+                return
+            with bind_execution_scope(scope):
+                db = session_factory()
+                try:
+                    routed = self._route_in_scope(
+                        db,
+                        scope,
+                        execution_scope=scope,
+                        exclude_url_ids=exclude_url_ids,
+                    )
+                except BaseException as failure:
+                    try:
+                        db.close()
+                    except BaseException as close_failure:
+                        raise BaseExceptionGroup(
+                            "frontier selection and Session cleanup both failed",
+                            [failure, close_failure],
+                        ) from None
+                    raise
+                try:
+                    db.close()
+                except BaseException as failure:
+                    if routed.item is not None:
+                        self._abandon_selection(routed.item)
+                    raise SiteAiPlatformExecutionError(
+                        "frontier selection Session did not close cleanly"
+                    ) from failure
+            yield routed
+
+    def _route_in_scope(
+        self,
+        db: Session,
+        scope: RouteSelectionScope[object],
+        *,
+        execution_scope: ExecutionScope,
+        exclude_url_ids: AbstractSet[int] | None,
+    ) -> RoutedSweepPoll:
         with _FRONTIER_RUNTIME_LOCK:
-            return self._poll_next(db, exclude_url_ids=exclude_url_ids)
+            poll = self._poll_next(
+                db,
+                exclude_url_ids=exclude_url_ids,
+                before_commit=scope.assert_active,
+            )
+        admission = None
+        if poll.kind == "item" and poll.item is not None:
+            try:
+                admission = scope.admit(poll.item.apex_id)
+                db.rollback()
+            except BaseException as failure:
+                self._recover_interrupted_selection(
+                    db,
+                    poll.item,
+                    failure=failure,
+                )
+                raise
+        else:
+            db.rollback()
+        return RoutedSweepPoll(
+            poll=poll,
+            admission=admission,
+            _route_scope=scope,
+            _execution_scope=execution_scope,
+        )
 
     def _poll_next(
         self,
         db: Session,
         *,
         exclude_url_ids: AbstractSet[int] | None = None,
+        before_commit: Callable[[], None],
     ) -> SweepPoll:
         """Poll fast lane first, then return the sweep's explicit event.
 
@@ -208,7 +325,11 @@ class FrontierRunner:
         while True:
             ticket = FAST_LANE.pop_ticket()
             if ticket is None:
-                return self.sweep.poll_next(db, exclude_url_ids=exclude_url_ids)
+                return self.sweep.poll_next(
+                    db,
+                    exclude_url_ids=exclude_url_ids,
+                    before_commit=before_commit,
+                )
             fast_id = ticket.url_id
             if exclude_url_ids is not None and fast_id in exclude_url_ids:
                 _discard_feedback_ticket(ticket)
@@ -220,7 +341,11 @@ class FrontierRunner:
                     item,
                     feedback_attempt_id=ticket.attempt_id,
                 )
-                registered = self.sweep.register_fast_lane(db, item)
+                registered = self.sweep.register_fast_lane(
+                    db,
+                    item,
+                    before_commit=before_commit,
+                )
                 if registered is not None:
                     return registered
                 _discard_feedback_ticket(ticket)
@@ -242,30 +367,117 @@ class FrontierRunner:
                 else:
                     self._fast_lane_missing_since.pop(fast_id, None)
                     _discard_feedback_ticket(ticket)
-                return self.sweep.poll_next(db, exclude_url_ids=exclude_url_ids)
+                return self.sweep.poll_next(
+                    db,
+                    exclude_url_ids=exclude_url_ids,
+                    before_commit=before_commit,
+                )
             else:
                 self._fast_lane_missing_since.pop(fast_id, None)
                 _discard_feedback_ticket(ticket)
 
-    def run_selected(
+    def run_routed(
         self,
         db: Session,
-        selected: SweepItem,
+        routed: RoutedSweepPoll,
         *,
         discover: bool | None = None,
     ) -> dict[str, object]:
-        """Execute one already-selected item and record its outcome."""
+        """Settle one selection while its route scope remains held."""
 
+        selected = routed.item
+        admission = routed.admission
+        if selected is None or admission is None:
+            raise ValueError("routed execution requires an admitted sweep item")
+        if routed.poll is None:
+            raise ValueError("routed execution requires a sweep round")
+        round_number = int(routed.poll.round_number)
         run_now = datetime.now(UTC)
+        if admission.decision is RouteDecision.CANCELLED:
+            try:
+                db.rollback()
+                self._record_cancellation(
+                    db,
+                    selected,
+                    round_number=round_number,
+                    run_now=run_now,
+                    before_commit=routed.assert_active,
+                )
+                return self._payload(
+                    selected,
+                    status="cancelled",
+                    package_id=admission.package_id,
+                    reason=admission.reason.value,
+                )
+            except BaseException as failure:
+                self._recover_interrupted_selection(
+                    db,
+                    selected,
+                    failure=failure,
+                )
+                raise
+        if admission.decision is RouteDecision.INDETERMINATE:
+            try:
+                return self._defer_selected_non_durable(
+                    db,
+                    selected,
+                    status="routing_indeterminate",
+                    error_kind="routing_indeterminate",
+                    reason=admission.reason.value,
+                )
+            except BaseException as failure:
+                self._recover_interrupted_selection(
+                    db,
+                    selected,
+                    failure=failure,
+                )
+                raise
+        if admission.decision is not RouteDecision.RUN:
+            raise SiteAiPlatformExecutionError(
+                f"unsupported route decision: {admission.decision.value}"
+            )
+
         try:
-            execution_kwargs: dict[str, object] = {}
+            changed = self._selection_change(db, selected)
+            if changed is not None:
+                db.rollback()
+                self._record_cancellation(
+                    db,
+                    selected,
+                    round_number=round_number,
+                    run_now=run_now,
+                    before_commit=routed.assert_active,
+                )
+                return self._payload(
+                    selected,
+                    status="cancelled",
+                    package_id=admission.package_id,
+                    reason=changed,
+                )
+            request: dict[str, object] = {
+                "kind": "frontier",
+                "entrypoint": "fetch",
+                "url": selected.url,
+                "url_id": selected.url_id,
+                "apex_domain_id": selected.apex_id,
+                "apex_hostname": selected.apex_hostname,
+            }
             if discover is not None:
-                execution_kwargs["discover"] = bool(discover)
-            result = self.script_execution.execute_url(
-                db,
-                url=selected.url,
-                url_id=selected.url_id,
-                **execution_kwargs,
+                request["discover"] = bool(discover)
+            db.rollback()
+            def settle_success(transaction: object, _value: object) -> None:
+                finished_at = datetime.now(UTC)
+                _broker_settle_success(
+                    transaction,
+                    selected,
+                    round_number=round_number,
+                    finished_at=finished_at,
+                )
+
+            result = self.package_execution.execute_admitted(
+                admission,
+                request,
+                before_commit=settle_success,
             )
         except RateLimitDeferred as exc:
             # The platform transport reserve is authoritative. Treat a
@@ -274,11 +486,7 @@ class FrontierRunner:
             # side effects may nevertheless already exist after an earlier
             # escalation tier.
             db.rollback()
-            self.sweep.defer_selected_to_back(
-                db,
-                selected,
-                SweepOutcome(url_id=selected.url_id, attempted_at=run_now, durable=False),
-            )
+            self.sweep.defer_selected_to_back(selected)
             return self._payload(
                 selected,
                 status="rate_limited",
@@ -288,62 +496,30 @@ class FrontierRunner:
                 rate_limit_cost=exc.decision.cost,
                 sent_count=exc.sent_count,
             )
-        except CaptureDeferred as exc:
-            return self._defer_selected_non_durable(
-                db,
-                selected,
-                run_now,
-                status="capture_deferred",
-                error_kind="capture_deferred",
-                reason=exc.reason,
-                retry_after_seconds=_retry_after_seconds(
-                    exc.not_before,
-                    now=run_now,
-                ),
-            )
-        except CaptureIdentityMismatchError as exc:
-            return self._defer_capture_identity_mismatch(
-                db,
-                selected,
-                run_now,
-                reason=_bounded_failure_reason(exc),
-            )
         except Exception as exc:
+            if exception_graph_contains(exc, _SweepSelectionChanged):
+                db.rollback()
+                self._record_cancellation(
+                    db,
+                    selected,
+                    round_number=round_number,
+                    run_now=run_now,
+                    before_commit=routed.assert_active,
+                )
+                return self._payload(
+                    selected,
+                    status="cancelled",
+                    package_id=admission.package_id,
+                    reason="sweep_selection_changed",
+                )
             if is_non_durable_platform_failure(exc):
-                capture_failure = exception_graph_contains(
-                    exc,
-                    CapturePersistenceError,
-                )
-                error_kind = (
-                    "capture_persistence_failed"
-                    if capture_failure
-                    else "platform_persistence_failed"
-                )
                 return self._defer_selected_non_durable(
                     db,
                     selected,
-                    run_now,
-                    status=error_kind,
-                    error_kind=error_kind,
+                    status="platform_persistence_failed",
+                    error_kind="platform_persistence_failed",
                     reason=_bounded_failure_reason(exc),
                 )
-            if isinstance(exc, TrialExecutionError):
-                db.rollback()
-                payload = self._payload(
-                    selected,
-                    status="trial_failed",
-                    error_kind=exc.error_kind,
-                    reason=exc.reason,
-                    package_id=exc.package_id,
-                    trial_run_id=exc.trial_run_id,
-                )
-                self._record_failure(
-                    db,
-                    selected,
-                    run_now,
-                    error_kind=str(exc.error_kind),
-                )
-                return payload
             db.rollback()
             error_kind = exception_error_kind(exc)
             payload = self._payload(
@@ -352,166 +528,36 @@ class FrontierRunner:
                 error_kind=error_kind,
                 reason=_bounded_failure_reason(exc),
             )
-            self._record_failure(db, selected, run_now, error_kind=error_kind)
+            self._record_failure(
+                db,
+                selected,
+                round_number=round_number,
+                run_now=run_now,
+                error_kind=error_kind,
+                before_commit=routed.assert_active,
+            )
             return payload
         except BaseException as failure:
             self._recover_interrupted_selection(
                 db,
                 selected,
-                attempted_at=run_now,
                 failure=failure,
             )
             raise
 
-        if isinstance(result, TrialBlockedResult):
-            # Quota/pending is not a URL outcome. Keep the URL in this round's
-            # FIFO so neither an ordinary flush nor shutdown can move the
-            # durable completion watermark past an unexecuted public capture.
-            if selected.feedback_attempt_id is not None:
-                PENDING_TRAINING_FEATURES.discard(
-                    selected.url_id,
-                    attempt_id=selected.feedback_attempt_id,
-                )
-            self.sweep.defer_selected_to_back(
-                db,
-                selected,
-                SweepOutcome(url_id=selected.url_id, attempted_at=run_now, durable=False),
-            )
-            return self._payload(
-                selected,
-                status="blocked_trial_quota",
-                error_kind="quota_exhausted",
-                reason=result.reason,
-                package_id=result.package_id,
-                trial_run_id=result.trial_run_id,
-            )
-
-        if isinstance(result, TrialCapturedResult):
-            # Trial governance succeeded, but its capture rows live in
-            # an isolated schema and are not a durable outcome for this public
-            # URL. Keep the public selection pending in FIFO order.
-            if selected.feedback_attempt_id is not None:
-                PENDING_TRAINING_FEATURES.discard(
-                    selected.url_id,
-                    attempt_id=selected.feedback_attempt_id,
-                )
-            self.sweep.defer_selected_to_back(
-                db,
-                selected,
-                SweepOutcome(
-                    url_id=selected.url_id,
-                    attempted_at=run_now,
-                    durable=False,
-                ),
-            )
-            return self._payload(
-                selected,
-                status=result.status,
-                package_id=result.package_id,
-                trial_run_id=result.trial_run_id,
-            )
-
-        if not isinstance(result, ScriptExecutionResult):
-            raise RuntimeError("frontier run_next received an unsupported execution result type")
-
-        capture_id = result.capture_id
-        capture_kind = str(result.capture_kind or "").strip().lower()
-        # The sweep owns GET URL rows.  A numerically equal PostUrl id is not
-        # the same parent identity, and a capture-less result cannot advance a
-        # successful GET watermark.
-        if (
-            not isinstance(capture_id, int)
-            or isinstance(capture_id, bool)
-            or capture_id <= 0
-            or capture_kind != "get"
-        ):
-            return self._defer_capture_identity_mismatch(
-                db,
-                selected,
-                run_now,
-                reason="frontier execution did not return a GET capture for the selected URL",
-            )
-        capture_receipt = result.settlement_receipt
-        if (
-            not isinstance(capture_receipt, CaptureSettlementReceipt)
-            or capture_receipt.capture.key != ("get", capture_id)
-        ):
-            return self._defer_selected_non_durable(
-                db,
-                selected,
-                run_now,
-                status="platform_persistence_failed",
-                error_kind="platform_persistence_failed",
-                reason="frontier execution did not return the matching GET settlement receipt",
-            )
-
-        result_dict = result.result if isinstance(result.result, dict) else {}
-        evidence = frontier_capture_result_evidence.capture_result_evidence(
-            result_dict,
-            trusted_saved_record_count=result.saved_record_count,
-        )
         payload = self._payload(
             selected,
-            status="captured",
-            script_path=result.script_path,
-            script_id=result.script_id,
-            capture_id=result.capture_id,
-            capture_kind=result.capture_kind,
+            status="completed",
+            package_id=admission.package_id,
         )
-        payload.update(evidence)
-
-        authoritative_error = _authoritative_capture_error(
-            db,
-            capture_id=capture_id,
-            expected_url_id=selected.url_id,
-        )
-        if authoritative_error == "capture_identity_mismatch":
-            return self._defer_capture_identity_mismatch(
-                db,
-                selected,
-                run_now,
-                reason="frontier capture does not belong to the selected URL",
-            )
-        if authoritative_error is not None:
-            payload["status"] = (
-                "blocked" if authoritative_error == "challenge_blocked" else "failed"
-            )
-            payload["error_kind"] = authoritative_error
-            payload["reason"] = authoritative_error
-            self._record_failure(
-                db,
-                selected,
-                run_now,
-                error_kind=authoritative_error,
-                capture_id=capture_id,
-                capture_receipt=capture_receipt,
-                write_url_state=False,
-            )
-            return payload
-
-        if _escalation_outcome(evidence) in {"challenge", "blocked"}:
-            payload["status"] = "blocked"
-            payload["error_kind"] = "challenge_blocked"
-            payload["reason"] = "anti_bot_challenge"
-            self._record_failure(
-                db,
-                selected,
-                run_now,
-                error_kind="challenge_blocked",
-                capture_id=capture_id,
-                capture_receipt=capture_receipt,
-                write_url_state=False,
-            )
-            return payload
-
+        # ``None`` is a meaningful, successful router return and must not be
+        # removed by the optional-field filtering in ``_payload``.  JSON and
+        # bytes remain in memory for the immediate caller only.
+        payload["result"] = result.value
         self._record_success(
             db,
             selected,
-            run_now,
-            result_dict=payload,
-            capture_id=capture_id,
-            capture_receipt=capture_receipt,
-            write_url_state=False,
+            before_commit=routed.assert_active,
         )
         return payload
 
@@ -549,8 +595,9 @@ class FrontierRunner:
                 url_id=row.id,
                 url=row.original_url,
                 apex_id=apex.id,
+                apex_hostname=str(apex.apex_hostname),
                 topic_score=row.topic_score,
-                apex_key=extract_apex_domain(row.original_url) or "",
+                last_attempted_at=_as_utc(row.last_attempted_at),
             ),
             False,
         )
@@ -559,80 +606,105 @@ class FrontierRunner:
         self,
         db: Session,
         selected: SweepItem,
-        run_now: datetime,
         *,
-        result_dict: dict[str, object] | None,
-        capture_id: int,
-        capture_receipt: CaptureSettlementReceipt,
-        write_url_state: bool = True,
-    ) -> None:
-        if result_dict is not None:
-            _train_if_pending(
-                selected.url_id,
-                result_dict,
-                attempt_id=selected.feedback_attempt_id,
-            )
-        elif selected.feedback_attempt_id is not None:
-            PENDING_TRAINING_FEATURES.discard(
-                selected.url_id,
-                attempt_id=selected.feedback_attempt_id,
-            )
-        self.sweep.record_outcome(
-            db,
-            SweepOutcome(
-                url_id=selected.url_id,
-                attempted_at=run_now,
-                capture_id=capture_id,
-                write_url_state=write_url_state,
-                capture_receipt=capture_receipt,
-            ),
-        )
-
-    def _record_failure(
-        self,
-        db: Session,
-        selected: SweepItem,
-        run_now: datetime,
-        *,
-        error_kind: str,
-        capture_id: int | None = None,
-        capture_receipt: CaptureSettlementReceipt | None = None,
-        write_url_state: bool = True,
+        before_commit: Callable[[], None],
     ) -> None:
         if selected.feedback_attempt_id is not None:
             PENDING_TRAINING_FEATURES.discard(
                 selected.url_id,
                 attempt_id=selected.feedback_attempt_id,
             )
-        self.sweep.record_outcome(
+        self.sweep.record_completion(
             db,
-            SweepOutcome(
-                url_id=selected.url_id,
-                attempted_at=run_now,
-                error_kind=error_kind,
-                capture_id=capture_id,
-                write_url_state=write_url_state,
-                capture_receipt=capture_receipt,
-            ),
+            selected.url_id,
+            before_commit=before_commit,
         )
 
-    def _defer_capture_identity_mismatch(
+    def _record_cancellation(
         self,
         db: Session,
         selected: SweepItem,
-        run_now: datetime,
         *,
-        reason: str,
-    ) -> dict[str, object]:
-        """Keep a mismatched capture pending without advancing the watermark."""
-
-        return self._defer_selected_non_durable(
+        round_number: int,
+        run_now: datetime,
+        before_commit: Callable[[], None],
+    ) -> None:
+        _persist_platform_completion(
             db,
             selected,
-            run_now,
-            status="invalid_capture_identity",
-            error_kind="capture_identity_mismatch",
-            reason=reason,
+            round_number=round_number,
+            kind="cancelled",
+            finished_at=run_now,
+            before_commit=before_commit,
+        )
+        if selected.feedback_attempt_id is not None:
+            PENDING_TRAINING_FEATURES.discard(
+                selected.url_id,
+                attempt_id=selected.feedback_attempt_id,
+            )
+        self.sweep.record_completion(
+            db,
+            selected.url_id,
+            before_commit=before_commit,
+        )
+
+    @staticmethod
+    def _selection_change(db: Session, selected: SweepItem) -> str | None:
+        row = (
+            db.query(
+                GetUrl.original_url,
+                GetUrl.last_attempted_at,
+                GetUrl.is_deleted,
+                GetUrl.suppression_reason,
+                ApexDomain.status,
+            )
+            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
+            .filter(
+                GetUrl.id == selected.url_id,
+                ApexDomain.id == selected.apex_id,
+            )
+            .populate_existing()
+            .one_or_none()
+        )
+        if row is None:
+            return "selection_missing"
+        if bool(row[2]) or row[3] is not None or str(row[4]) in {"paused", "banned"}:
+            return "selection_ineligible"
+        if persisted_url_identity(selected.url) != persisted_url_identity(str(row[0])):
+            return "selection_identity_changed"
+        if _as_utc(row[1]) != _as_utc(selected.last_attempted_at):
+            return "selection_schedule_changed"
+        return None
+
+    def _record_failure(
+        self,
+        db: Session,
+        selected: SweepItem,
+        *,
+        round_number: int,
+        run_now: datetime,
+        error_kind: str,
+        before_commit: Callable[[], None],
+    ) -> None:
+        _persist_platform_completion(
+            db,
+            selected,
+            round_number=round_number,
+            kind="failed",
+            finished_at=run_now,
+            error_kind=error_kind,
+            before_commit=before_commit,
+        )
+        if selected.feedback_attempt_id is not None:
+            PENDING_TRAINING_FEATURES.discard(
+                selected.url_id,
+                attempt_id=selected.feedback_attempt_id,
+            )
+        self.sweep.record_completion(
+            db,
+            selected.url_id,
+            before_commit=before_commit,
         )
 
     def _recover_interrupted_selection(
@@ -640,7 +712,6 @@ class FrontierRunner:
         db: Session,
         selected: SweepItem,
         *,
-        attempted_at: datetime,
         failure: BaseException,
     ) -> None:
         recovery_failures: list[BaseException] = []
@@ -649,20 +720,7 @@ class FrontierRunner:
         except BaseException as rollback_failure:
             recovery_failures.append(rollback_failure)
         try:
-            if selected.feedback_attempt_id is not None:
-                PENDING_TRAINING_FEATURES.discard(
-                    selected.url_id,
-                    attempt_id=selected.feedback_attempt_id,
-                )
-            self.sweep.defer_selected_to_back(
-                db,
-                selected,
-                SweepOutcome(
-                    url_id=selected.url_id,
-                    attempted_at=attempted_at,
-                    durable=False,
-                ),
-            )
+            self._abandon_selection(selected)
         except BaseException as requeue_failure:
             recovery_failures.append(requeue_failure)
         if recovery_failures:
@@ -671,11 +729,18 @@ class FrontierRunner:
                 [failure, *recovery_failures],
             ) from None
 
+    def _abandon_selection(self, selected: SweepItem) -> None:
+        if selected.feedback_attempt_id is not None:
+            PENDING_TRAINING_FEATURES.discard(
+                selected.url_id,
+                attempt_id=selected.feedback_attempt_id,
+            )
+        self.sweep.defer_selected_to_back(selected)
+
     def _defer_selected_non_durable(
         self,
         db: Session,
         selected: SweepItem,
-        run_now: datetime,
         *,
         status: str,
         error_kind: str,
@@ -690,15 +755,7 @@ class FrontierRunner:
                 selected.url_id,
                 attempt_id=selected.feedback_attempt_id,
             )
-        self.sweep.defer_selected_to_back(
-            db,
-            selected,
-            SweepOutcome(
-                url_id=selected.url_id,
-                attempted_at=run_now,
-                durable=False,
-            ),
-        )
+        self.sweep.defer_selected_to_back(selected)
         return self._payload(
             selected,
             status=status,
@@ -718,89 +775,160 @@ class FrontierRunner:
         return payload
 
 
-def _escalation_outcome(result: dict[str, object]) -> str | None:
-    """Escalation lands nested: scripts copy the orchestrator's metadata to
-    ``result["escalation"] = {"outcome": ...}`` (baseline_script_base)."""
-
-    escalation = result.get("escalation")
-    if not isinstance(escalation, dict):
-        return None
-    outcome = escalation.get("outcome")
-    return str(outcome) if outcome else None
-
-
 def _bounded_failure_reason(exc: BaseException, *, limit: int = 1000) -> str:
     message = str(exc) or type(exc).__name__
     return message[:limit]
 
 
-def _retry_after_seconds(
-    not_before: datetime | None,
+def _persist_platform_completion(
+    db: Session,
+    selected: SweepItem,
     *,
-    now: datetime,
-) -> float | None:
-    if not_before is None:
-        return None
-    normalized_not_before = (
-        not_before.replace(tzinfo=UTC)
-        if not_before.tzinfo is None
-        else not_before.astimezone(UTC)
-    )
-    normalized_now = (
-        now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
-    )
-    return max(0.0, (normalized_not_before - normalized_now).total_seconds())
-
-
-def _train_if_pending(
-    url_id: int,
-    payload: dict[str, object],
-    *,
-    attempt_id: int | None = None,
+    round_number: int,
+    kind: str,
+    finished_at: datetime,
+    error_kind: str | None = None,
+    before_commit: Callable[[], None],
 ) -> None:
-    """The only training entry point: pending hit + HTML page score, else drop.
+    """Atomically persist a platform-settled outcome and its round marker."""
 
-    The gate is hard: the payload must carry `page_topic_score` plus trusted
-    script evidence that the capture is HTML. An explicit HTML content type is
-    sufficient; header-less HTML uses the platform store's boolean evidence.
-    """
-    if attempt_id is None:
+    existing = db.get(SweepCompletion, (round_number, selected.url_id))
+    if existing is not None:
+        if existing.kind != kind:
+            raise _SweepSelectionChanged(
+                "sweep selection already has a different completion kind"
+            )
+        db.rollback()
         return
-    pending = PENDING_TRAINING_FEATURES.pop(url_id, attempt_id=attempt_id)
-    if pending is None:
-        return
-    page_topic_score = payload.get("page_topic_score")
-    if not isinstance(page_topic_score, int) or isinstance(page_topic_score, bool):
-        return
-    content_type = payload.get("content_type")
-    explicitly_html = isinstance(content_type, str) and is_html_content_type(content_type)
-    if payload.get("is_html_capture") is not True and not explicitly_html:
-        return
-    reward, components = shaped_training_reward(
-        page_topic_score=page_topic_score,
-        page_quality=payload.get("page_quality"),
-        relevant_child_count=payload.get("relevant_child_count"),
+
+    if kind == "failed":
+        statement = (
+            update(GetUrl)
+            .where(
+                GetUrl.id == selected.url_id,
+                GetUrl.is_deleted.is_(False),
+                GetUrl.suppression_reason.is_(None),
+                _expected_attempt_predicate(selected.last_attempted_at),
+            )
+            .values(
+                last_attempted_at=finished_at,
+                last_error_kind=error_kind,
+                consecutive_failures=GetUrl.consecutive_failures + 1,
+            )
+        )
+        if db.execute(statement).rowcount != 1:
+            db.rollback()
+            raise _SweepSelectionChanged(
+                "sweep selection changed before failure settlement"
+            )
+    elif kind != "cancelled":
+        db.rollback()
+        raise ValueError(f"unsupported platform completion kind: {kind!r}")
+
+    db.add(
+        SweepCompletion(
+            round_number=round_number,
+            url_id=selected.url_id,
+            kind=kind,
+        )
     )
-    calibration_paired = (
-        pending.served_expected_reward is not None
-        and pending.served_confidence is not None
-    )
-    payload["candidate_learning"] = {
-        "profile": "fast-feedback-training-v2",
-        "trained": True,
-        "page_topic_score": page_topic_score,
-        "reward": reward,
-        "served_expected_reward": pending.served_expected_reward,
-        "served_confidence": pending.served_confidence,
-        "calibration_paired": calibration_paired,
-        **components,
-    }
-    update_expected_reward(
-        pending.x,
-        reward,
-        served_expected_reward=pending.served_expected_reward,
-        served_confidence=pending.served_confidence,
-    )
+    _commit_platform_completion(db, before_commit=before_commit)
 
 
-__all__ = ["FrontierRunner"]
+def _broker_settle_success(
+    transaction: object,
+    selected: SweepItem,
+    *,
+    round_number: int,
+    finished_at: datetime,
+) -> None:
+    """Persist URL success and its marker in the authored broker transaction."""
+
+    execute = getattr(transaction, "platform_execute", None)
+    if not callable(execute):
+        raise SiteAiPlatformExecutionError(
+            "router transaction has no platform settlement lane"
+        )
+    update_cursor = execute(
+        """
+        UPDATE ONLY public.get_urls
+        SET last_attempted_at = %(finished_at)s,
+            last_success_at = %(finished_at)s,
+            last_error_kind = NULL,
+            consecutive_failures = 0
+        WHERE id = %(url_id)s
+          AND is_deleted = false
+          AND suppression_reason IS NULL
+          AND last_attempted_at IS NOT DISTINCT FROM %(expected_last_attempted_at)s
+        """,
+        {
+            "finished_at": finished_at,
+            "url_id": selected.url_id,
+            "expected_last_attempted_at": selected.last_attempted_at,
+        },
+    )
+    try:
+        if getattr(update_cursor, "rowcount", None) != 1:
+            raise _SweepSelectionChanged(
+                "sweep selection changed during package execution"
+            )
+    finally:
+        _close_cursor(update_cursor)
+
+    marker_cursor = execute(
+        """
+        INSERT INTO public.sweep_completions (round_number, url_id, kind)
+        VALUES (%(round_number)s, %(url_id)s, 'success')
+        ON CONFLICT (round_number, url_id) DO NOTHING
+        """,
+        {"round_number": round_number, "url_id": selected.url_id},
+    )
+    try:
+        if getattr(marker_cursor, "rowcount", None) != 1:
+            raise _SweepSelectionChanged(
+                "sweep selection already has a completion marker"
+            )
+    finally:
+        _close_cursor(marker_cursor)
+
+
+def _expected_attempt_predicate(expected: datetime | None):
+    if expected is None:
+        return GetUrl.last_attempted_at.is_(None)
+    return GetUrl.last_attempted_at == expected
+
+
+def _commit_platform_completion(
+    db: Session,
+    *,
+    before_commit: Callable[[], None],
+) -> None:
+    try:
+        before_commit()
+        db.commit()
+    except BaseException as failure:
+        try:
+            db.rollback()
+        except BaseException as rollback_failure:
+            raise BaseExceptionGroup(
+                "sweep completion commit and rollback both failed",
+                [failure, rollback_failure],
+            ) from None
+        raise SiteAiPlatformExecutionError(
+            "sweep completion commit outcome is unavailable"
+        ) from failure
+
+
+def _close_cursor(cursor: object) -> None:
+    close = getattr(cursor, "close", None)
+    if callable(close):
+        close()
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+__all__ = ["FrontierRunner", "RoutedSweepPoll"]

@@ -30,7 +30,7 @@ make productize
 - 该二进制的 `--version` 探测成功且有输出；
 - 当前 schema checker 对 Alembic revision 和受管表结构返回 `ready`；
 - readiness summary 为 `ready`，其中包括数据库连接、非占位
-  `WEBARCHIVER_SECRET_KEY`、受支持的 outer sandbox 配置和治理状态。
+  `WEBARCHIVER_SECRET_KEY`、受支持的 CLI outer sandbox 配置和治理状态。
 
 gate 输出会经过公共 payload 清理，但仍不得把凭据写入配置、命令行或日志。
 `WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER` 当前只支持未设置或 `none`；其他值 fail closed。
@@ -50,8 +50,13 @@ gate 输出会经过公共 payload 清理，但仍不得把凭据写入配置、
 - `.env.local` 仍使用示例 secret；可运行
   `python3 -m webarchiver.main generate-secret-key` 生成值后手动写入 `.env.local`；
 - 所选 CLI 不在 `PATH`，或其 `--version` 返回失败；
-- 存在 active 但未经 review 的脚本，readiness 返回 `needs_review`；
+- 存在 waiting apex、updating package、unfinished recovery job，或 accepted ref/runtime snapshot 不可证明；
 - outer sandbox provider 不是 `none`。
+
+即使本地 gate 通过，也不能据此声称 Linux package execution boundary 已在生产主机证明。delegated cgroup
+v2、bubblewrap、独立 runtime identity、只读 mount、scratch quota、每 invocation 新物理 DB connection
+关闭且 backend 消失，以及 crash recovery 需要各自的真实 integration/readiness 证据；缺少时 Site-AI
+execution 必须 fail closed。
 
 使用 `.env.local`，不要创建 `.env`；后者会被 `pydantic-settings` 自动加载并污染测试契约。
 数据库初始化、schema drift 检查和启动命令不在本文重复，统一见

@@ -3,7 +3,7 @@ from __future__ import annotations
 from webarchiver.application import topic_review
 from webarchiver.application.topic_review import TopicReviewService
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.db.models import GetUrl, TopicPageLabelRecord, TopicTermCandidate
+from webarchiver.db.models import GetUrl, TopicPageLabelRecord
 
 
 def test_mine_content_term_candidates_delegates_to_content_miner(monkeypatch) -> None:

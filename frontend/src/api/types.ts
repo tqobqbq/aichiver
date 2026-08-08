@@ -22,20 +22,14 @@ export interface ReadinessPayload {
     ranking_visible?: boolean;
   };
   governance?: {
-    active_script_count?: number;
-    status_counts?: Record<string, number>;
+    active_package_count?: number;
+    updating_package_count?: number;
+    waiting_apex_count?: number;
+    unfinished_job_count?: number;
   };
 }
 
-export interface OverviewPayload {
-  recent?: {
-    trials?: Array<{
-      script_id?: number | string;
-      success?: boolean;
-      self_validation_passed?: boolean;
-    }>;
-  };
-}
+export interface OverviewPayload { recent?: Record<string, unknown> }
 
 export interface OperatorRuntimeItem {
   primary?: string;
@@ -106,8 +100,7 @@ export interface CaptureExecuteResult {
   next_action?: string;
   capture_kind?: string | null;
   capture_id?: number | null;
-  script_id?: number | null;
-  script_path?: string | null;
+  package_id?: number | null;
   result?: Record<string, unknown>;
 }
 
@@ -119,19 +112,8 @@ export interface FrontierRunResult {
   next_action?: string;
   capture_kind?: string | null;
   capture_id?: number | null;
-  script_id?: number | null;
+  package_id?: number | null;
   result?: Record<string, unknown>;
-}
-
-export interface GeneratedScriptsPayload {
-  files?: string[];
-}
-export interface GeneratedScriptPreview {
-  script_name?: string; script_path?: string; source?: string; sha256?: string;
-  review_summary?: { has_source?: boolean; read_only?: boolean };
-}
-export interface GeneratedScriptDiff {
-  script_name?: string; other_script_name?: string; same_source?: boolean; first_size?: number; second_size?: number; unified_diff?: string;
 }
 
 export interface SearchResultItem {
@@ -171,8 +153,8 @@ export interface ArchiveUrlItem { kind: 'get' | 'post'; id: number; url: string;
 export interface ArchiveUrlsPayload { items?: ArchiveUrlItem[]; has_more?: boolean; next_cursor?: string | null }
 export interface ArchiveCaptureItem {
   kind: 'get' | 'post'; id: number; url_id: number; status: string; http_status?: number | null;
-  final_url?: string | null; started_at?: number | null; finished_at?: number | null; script_id?: number;
-  script_path?: string | null; artifact_available?: boolean; replay_url?: string | null;
+  final_url?: string | null; started_at?: number | null; finished_at?: number | null;
+  artifact_available?: boolean; replay_url?: string | null;
   request_content_type?: string | null; request_body_digest?: string | null; request_body_size?: number | null;
 }
 export interface ArchiveHistoryPayload {
@@ -186,43 +168,27 @@ export interface FrontierItem {
   last_attempted_at?: number | null; last_success_at?: number | null;
 }
 export interface FrontierPagePayload { profile?: string; source?: string; ordering?: string; items?: FrontierItem[]; has_more?: boolean; next_cursor?: number | null }
-export interface DomainItem { id: number; apex_hostname: string; status?: string; crawl_count?: number; success_count?: number; failure_count?: number; route_script_id?: number | null }
+export interface DomainItem {
+  id: number; apex_hostname: string; status?: string; crawl_count?: number; success_count?: number; failure_count?: number;
+  site_ai_package_id: number; pending_site_ai_package_id: number | null; site_ai_package_waiting: boolean;
+}
 export interface DomainsPayload { items?: DomainItem[]; has_more?: boolean; next_cursor?: string | null }
 export interface DomainCaptureItem {
   kind: 'get' | 'post'; id: number; final_url?: string | null; http_status?: number | null;
-  status?: string; script_id?: number | null; script_path?: string | null;
-  occurred_at?: number | null; captured_at?: number | null;
+  status?: string; occurred_at?: number | null; captured_at?: number | null;
 }
 export interface DomainCapturesPayload { domain?: DomainItem; items?: DomainCaptureItem[]; has_more?: boolean; next_cursor?: string | null }
 export interface CrawlPlanItem {
-  id: number; route_script_id?: number | null; entrypoint?: string; interval_seconds?: number; status?: string;
+  id: number; apex_domain_id: number; entrypoint?: string; interval_seconds?: number; status?: string;
   next_run_at?: number | null; last_run_at?: number | null; consecutive_failures?: number; last_error?: string | null;
 }
 export interface CrawlPlansPayload { items?: CrawlPlanItem[]; has_more?: boolean; next_cursor?: number | null }
 export interface ExecutionItem {
-  kind: 'get' | 'post' | 'trial'; id: number; script_id?: number | null; occurred_at?: number | null;
+  kind: 'get' | 'post'; id: number; package_id?: number | null; occurred_at?: number | null;
   final_url?: string | null; status?: string; captured_at?: number | null; capture_kind?: string;
-  capture_id?: number | null; success?: boolean; self_validation_passed?: boolean;
+  capture_id?: number | null;
 }
 export interface ExecutionsPayload { items?: ExecutionItem[]; has_more?: boolean; next_cursor?: string | null }
-
-export interface FileItem { target: string; kind: string; path: string; editable: boolean; llm_editable: boolean; sha256: string; size_bytes: number; legacy_not_agent_knowledge?: boolean }
-export interface FilesPayload { items?: FileItem[]; categories?: Array<{ kind: string; label: string }> }
-export interface FileContent extends FileItem { content: string }
-export interface LlmJob {
-  id: number; kind: string; status: string; instruction?: string | null; submitted_by?: string | null; created_at?: number | null;
-  updated_at?: number | null; started_at?: number | null; finished_at?: number | null; result?: LlmJobResult; error?: string | null;
-}
-export interface LlmJobsPayload { items?: LlmJob[]; has_more?: boolean; next_cursor?: number | null }
-export interface LlmJobResult extends Record<string, unknown> {
-  target?: string;
-  base_digest?: string;
-  candidate_digest?: string;
-  lifecycle?: Record<string, unknown>;
-  diff_summary?: Record<string, unknown>;
-  validation?: Record<string, unknown>;
-  trial?: Record<string, unknown>;
-}
 
 export interface HumanLabelSpec { kind: string; label: string; subjects: string[]; vocabulary: string[] }
 export interface HumanLabelSpecs { items?: HumanLabelSpec[] }
@@ -242,7 +208,7 @@ export interface TableSchemaPayload { table: string; columns?: Array<{ name: str
 
 export interface CaptureDetail {
   id?: number; kind?: 'get' | 'post' | string; final_url?: string | null; http_status?: number | null;
-  captured_at?: number | null; script_id?: number | null; script_path?: string | null;
+  captured_at?: number | null;
   artifact_id?: number | null; response_artifact_id?: number | null; request_body_id?: number | null;
   request_artifact_id?: number | null; request_content_type_code?: number | null; content_type_code?: number | null;
   [key: string]: unknown;
@@ -265,16 +231,56 @@ export interface TopicLabelHistoryPayload extends HumanLabelHistoryPayload {
   subject?: { url_id: number; url?: string; is_deleted?: boolean };
 }
 
-export interface SiteAiPackageFileItem { path: string; size?: number }
-export interface SiteAiPackageFilesPayload { package_id?: number; package_path?: string; items?: SiteAiPackageFileItem[] }
-export interface SiteAiPackageFilePayload { package_id?: number; path?: string; size?: number; truncated?: boolean; content?: string }
+export interface SiteAiFileItem {
+  path: string;
+  size: number;
+  sha256: string;
+  type: 'text' | 'bytes';
+  executable: boolean;
+}
+export interface SiteAiFilesPayload {
+  tree_digest: string;
+  items: SiteAiFileItem[];
+  offset: number;
+  total: number;
+  has_more: boolean;
+  next_offset: number | null;
+}
+export interface SiteAiFilePayload extends SiteAiFileItem {
+  tree_digest: string;
+  content: string;
+  encoding: 'utf-8' | 'base64';
+  offset: number;
+  content_bytes: number;
+  has_more: boolean;
+  next_offset: number | null;
+}
+
+export type SiteAiPackageStatus = 'active' | 'updating';
+export type SiteAiStartOperation = 'select' | 'repair';
+export type SiteAiWorkflowOperation = SiteAiStartOperation | 'create' | 'reuse' | 'change' | 'delete';
+export type SiteAiJobState =
+  | 'generating'
+  | 'validating'
+  | 'awaiting_review'
+  | 'publishing'
+  | 'activated'
+  | 'activation_failed'
+  | 'canceling'
+  | 'aborting'
+  | 'rejecting'
+  | 'fencing'
+  | 'draining';
+export type SiteAiReviewAction = 'modify' | 'reject' | 'accept';
+export type SiteAiJobAction = SiteAiReviewAction | 'cancel';
 
 export interface SiteAiPackageSummary {
   id: number;
-  apex_hostname?: string | null;
-  status?: string;
-  consecutive_successes?: number;
-  production_success_count?: number;
+  status: SiteAiPackageStatus;
+  created_at?: number | null;
+  updated_at?: number | null;
+  current_binding_count: number;
+  pending_binding_count: number;
 }
 
 export interface SiteAiPackagesPayload {
@@ -283,30 +289,49 @@ export interface SiteAiPackagesPayload {
   next_cursor?: string | null;
 }
 
-export interface SiteAiReviewPayload {
-  package?: SiteAiPackageSummary & Record<string, unknown>;
-  trial?: unknown;
-  refusal?: {
-    reason?: string;
-    recommended_action?: string;
-  } | null;
-  script_behavior_summary?: unknown;
-  git?: unknown;
-  change_plan?: unknown;
-  failure_summary?: unknown;
-  records?: unknown;
-  render_preview?: {
-    html?: string;
-  } | null;
-  notes?: Record<string, string>;
-  global_assets?: Record<string, string>;
+export interface SiteAiJobReview {
+  candidate_digest: string;
+  reviewed_epoch: number;
+  matches_candidate: boolean;
+  effective_limits: {
+    validation: Record<string, number>;
+    runtime: Record<string, number>;
+  };
 }
 
-export interface SiteAiGenerateResult {
-  site_package_id?: number;
-  status?: string;
+export interface SiteAiJob {
+  job_id: number;
+  apex_domain_id?: number | null;
+  target_package_id?: number | null;
+  operation: SiteAiWorkflowOperation;
+  state: SiteAiJobState;
+  review_instruction?: string | null;
+  candidate_digest?: string | null;
+  claim_epoch: number;
+  created_at?: number | null;
+  updated_at?: number | null;
+  allowed_actions: SiteAiJobAction[];
+  review?: SiteAiJobReview | null;
 }
 
-export interface SiteAiRewriteResult {
-  site_package_id?: number;
+export interface SiteAiJobsPayload { items?: SiteAiJob[]; has_more?: boolean; next_cursor?: string | null }
+export interface SiteAiDiffPayload {
+  candidate_digest: string;
+  base_digest: string;
+  sha256: string;
+  total_bytes: number;
+  content: string;
+  encoding: 'utf-8';
+  offset: number;
+  content_bytes: number;
+  has_more: boolean;
+  next_offset: number | null;
 }
+export interface SiteAiStartJobRequest {
+  apex_domain_id: number;
+  operation: SiteAiStartOperation;
+  target_package_id?: number | null;
+  instruction?: string;
+}
+
+export interface SiteAiJobReceipt { job_id: number; state: SiteAiJobState }

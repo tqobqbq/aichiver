@@ -58,11 +58,10 @@ def test_repository_structure_matches_current_top_level_ownership() -> None:
         "src/webarchiver/api/app.py",
         "src/webarchiver/application/",
         "src/webarchiver/db/",
-        "src/webarchiver/replay/",
         "src/webarchiver/route_packages/",
-        "src/webarchiver/script_runtime/",
         "src/webarchiver/site_ai/",
-        "src/webarchiver/worker/",
+        "scripts/site_packages/0/",
+        "migrations/",
         "frontend/",
         "src/webarchiver/web/dist",
     ):
@@ -87,14 +86,16 @@ def test_current_state_uses_the_dirty_tree_and_records_real_gaps() -> None:
 
     for fact in (
         "dirty working tree",
-        "0106_unix_json_times",
-        "SiteAiRecordView.record_json",
-        "global_politeness.py",
-        "trial URL 数量配额",
+        "0001_fresh_schema",
+        "current/pending/waiting",
+        "invocation_supervisor.py",
+        "PostgreSQL integration test",
     ):
         assert fact in debt
 
     assert "当前已提交代码" not in debt
+    assert "0106_unix_json_times" not in debt
+    assert "SiteAiRecordView.record_json" not in debt
     assert "content signature" not in debt.lower()
 
 
@@ -121,26 +122,27 @@ def test_route_package_runtime_tree_example_documents_runtime_and_review_shapes(
     route_tree = _read("docs/examples/route-package-tree.md")
 
     for identifier in (
-        "site_packages/",
-        ".webarchiver-site-ai/runs",
-        "manifest.json",
         "router.py",
-        "0.py",
-        "0.codec.html",
-        "webarchiver script-doctor <path>",
+        "lifecycle.py",
+        "refs/packages/42/accepted",
+        "candidate root",
+        "runtime releases",
+        "logical crawl-plan `entrypoint`",
     ):
         assert identifier in route_tree
 
+    assert "不存在 `manifest.json`" in route_tree
 
-def test_template_tree_codec_reference_documents_stable_contract_tokens() -> None:
+
+def test_template_tree_codec_reference_documents_stable_format_tokens() -> None:
     reference = _read("docs/template-tree-codec-contract-reference.md")
 
     for identifier in (
         "codec_version",
         "{{#each field}}",
         "data-wa--assert-depth",
-        "prepare_codec_template()",
-        "Unknown config keys",
+        "compile_codec_html()",
+        "Unknown top-level config keys",
     ):
         assert identifier in reference
 
@@ -149,12 +151,13 @@ def test_script_runtime_capabilities_reference_documents_current_policy() -> Non
     reference = _read("docs/script-runtime-capabilities.md")
 
     for identifier in (
-        "2026-05-16.1",
-        "2026-07-25.1",
-        "`requests_fetch`",
-        "`browser_click`",
-        "`requests_only`",
-        "`browser_first`",
+        "`router.run`",
+        "`lifecycle.prepare/trial`",
+        "`LIMITS`",
+        "`ctx.db`",
+        "`ctx.http`/`ctx.browser`",
+        "raw socket",
+        "trusted-code",
     ):
         assert identifier in reference
 
@@ -163,12 +166,14 @@ def test_worker_isolation_matrix_documents_current_boundary() -> None:
     matrix = _read("docs/worker-isolation-matrix.md")
 
     for boundary in (
-        "not an OS/container sandbox",
-        "`WorkerExecutionService.execute_trial_capture()` runs in a subprocess",
-        "Trial work can run inside isolated trial schemas",
-        "There is no global outbound network sandbox",
-        "`RLIMIT_AS`",
-        "worker-preflight --check-db",
+        "`site_ai/invocation_supervisor.py`",
+        "`db_broker.py`",
+        "`cgroup.kill`",
+        "child无DSN",
+        "每个invocation新建并独占physical connection",
+        "PostgreSQL backend已消失",
+        "不回池",
+        "direct client/raw socket允许",
     ):
         assert boundary in matrix
 

@@ -34,10 +34,11 @@ from webarchiver.ai.cli_runtime import (
     parse_claude_result,
     resolve_claude_binary,
     run_process_tree,
-    site_ai_agent_env,
+    site_ai_cli_env,
 )
 from webarchiver.site_ai.agent_lease import parse_control_envelope_json
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult
+from webarchiver.site_ai.package_asset_lock import AuthoringProcessHandoff
 
 
 class ClaudeAgentTurnError(RuntimeError):
@@ -127,6 +128,7 @@ def claude_agent_turn(
     add_dirs: list[str] | None = None,
     mcp_env: dict[str, str] | None = None,
     timeout: float | None = None,
+    authoring_handoff: AuthoringProcessHandoff | None = None,
 ) -> AgentTurnResult:
     if phase != "build":
         raise ClaudeAgentTurnError("site-ai Claude phase must be exactly 'build'")
@@ -162,7 +164,7 @@ def claude_agent_turn(
     effective_binary = resolve_claude_binary()
     permission_mode = claude_permission_mode(sandbox)
     schema_json = json.dumps(output_schema, ensure_ascii=False, separators=(",", ":"))
-    run_env = site_ai_agent_env()
+    run_env = site_ai_cli_env()
     started = time.monotonic()
     argv = build_claude_argv(
         json_schema=schema_json,
@@ -174,13 +176,15 @@ def claude_agent_turn(
         binary=effective_binary,
     )
     try:
-        proc = run_process_tree(
-            argv,
-            input=prompt,
-            timeout=effective_timeout,
-            env=run_env,
-            cwd=str(cwd),
-        )
+        run_kwargs: dict[str, object] = {
+            "input": prompt,
+            "timeout": effective_timeout,
+            "env": run_env,
+            "cwd": str(cwd),
+        }
+        if authoring_handoff is not None:
+            run_kwargs["authoring_handoff"] = authoring_handoff
+        proc = run_process_tree(argv, **run_kwargs)
     except subprocess.TimeoutExpired as exc:
         metrics = _claude_turn_metrics(
             stdout=exc.output,

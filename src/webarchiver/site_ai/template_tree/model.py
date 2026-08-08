@@ -57,7 +57,7 @@ class Template:
     sample_count: int = 0
     confidence: float = 0.0
     url_patterns: tuple[str, ...] = ()
-    meta: dict = field(default_factory=dict)     # the dissolved extraction contract (record_schema, asserts, ...)
+    meta: dict = field(default_factory=dict)     # algorithm metadata (asserts, derives, defaults, ...)
 
     # --- traversal -------------------------------------------------------
     def holes(self):

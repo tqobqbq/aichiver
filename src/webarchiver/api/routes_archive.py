@@ -8,24 +8,68 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from webarchiver.api.deps import db_session
+from webarchiver.api.deps import db_session, global_execution_scope
+from webarchiver.application.archive_capture import ArchiveCaptureRequest, ArchiveCaptureService
+from webarchiver.capture.proxy_context import use_capture_proxy
 from webarchiver.db.models import (
     Artifact,
     ContentTypeCode,
-    CrawlerScript,
     GetCapture,
     GetUrl,
     PostCapture,
     PostUrl,
     RequestBody,
 )
+from webarchiver.route_packages.routing import GlobalExecutionScope
 from webarchiver.replay.capture_lookup import get_url_rows
-from webarchiver.url_identity import equivalent_persisted_urls, replay_url
+from webarchiver.url_identity import canonical_wire_url, replay_url
 from webarchiver.settings import get_settings
 from webarchiver.time import unix_seconds
 
 
 router = APIRouter(prefix="/api/archive", tags=["archive"])
+archive_capture_service = ArchiveCaptureService()
+
+
+@router.post("/captures", status_code=201)
+def create_archive_capture(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+    execution_scope: GlobalExecutionScope = Depends(global_execution_scope),
+) -> dict[str, object]:
+    url = payload.get("url")
+    method = payload.get("method", "get")
+    body = payload.get("body", "")
+    content_type = payload.get("content_type")
+    proxy_url = payload.get("proxy_url")
+    if not isinstance(url, str) or not url.strip():
+        raise HTTPException(status_code=400, detail="url is required")
+    if not isinstance(method, str):
+        raise HTTPException(status_code=400, detail="method must be get or post")
+    if not isinstance(body, (str, bytes)):
+        raise HTTPException(status_code=400, detail="body must be text or bytes")
+    if content_type is not None and not isinstance(content_type, str):
+        raise HTTPException(status_code=400, detail="content_type must be a string")
+    if proxy_url is not None and not isinstance(proxy_url, str):
+        raise HTTPException(status_code=400, detail="proxy_url must be a string")
+    request = ArchiveCaptureRequest(
+        url=url.strip(),
+        method=method,
+        body=body.encode("utf-8") if isinstance(body, str) else body,
+        content_type=content_type,
+    )
+    try:
+        with use_capture_proxy(proxy_url.strip() if isinstance(proxy_url, str) and proxy_url.strip() else None):
+            result = archive_capture_service.capture(
+                db,
+                request,
+                execution_scope=execution_scope,
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return result.as_dict()
 
 
 @router.get("/urls")
@@ -96,7 +140,10 @@ def url_capture_history(
     get_urls = get_url_rows(db, url)
     post_urls = (
         db.query(PostUrl)
-        .filter(PostUrl.original_url.in_(equivalent_persisted_urls(url)), PostUrl.is_deleted.is_(False))
+        .filter(
+            PostUrl.original_url == canonical_wire_url(url),
+            PostUrl.is_deleted.is_(False),
+        )
         .all()
     )
     if not get_urls and not post_urls:
@@ -133,12 +180,7 @@ def url_capture_history(
             for row in rows
             if _matches(row, http_status, from_second, to_second)
         )
-    script_ids = {int(item["script_id"]) for item in items if item.get("script_id") is not None}
-    script_paths = {
-        row.id: row.script_path for row in db.query(CrawlerScript).filter(CrawlerScript.id.in_(script_ids)).all()
-    } if script_ids else {}
     for item in items:
-        item["script_path"] = script_paths.get(item.get("script_id"))
         second = item.get("finished_at")
         item["replay_url"] = replay_url(get_settings().app_origin, int(second), url) if isinstance(second, int) else None
     items.sort(key=_history_key, reverse=True)
@@ -169,7 +211,6 @@ def _get_item(row: GetCapture) -> dict[str, object]:
         "final_url": row.final_url,
         "started_at": unix_seconds(row.started_at),
         "finished_at": unix_seconds(row.finished_at),
-        "script_id": row.script_id,
         "artifact_id": row.artifact_id,
         "artifact_available": row.artifact_id is not None,
         "content_type_code": row.content_type_code,
@@ -188,7 +229,6 @@ def _post_item(row: PostCapture, bodies: dict, artifacts: dict, content_types: d
         "final_url": row.final_url,
         "started_at": unix_seconds(row.started_at),
         "finished_at": unix_seconds(row.finished_at),
-        "script_id": row.script_id,
         "response_artifact_id": row.response_artifact_id,
         "artifact_available": row.response_artifact_id is not None,
         "request_body_id": row.request_body_id,

@@ -498,7 +498,7 @@ def test_repair_rejects_multiple_codec_candidates() -> None:
     )
 
     def multiple_inducer(samples) -> list[Template]:
-        materialized = list(samples)
+        list(samples)
         template = Template(parts=["<html><body>", Hole(field="body"), "</body></html>"])
         return [template, template]
 

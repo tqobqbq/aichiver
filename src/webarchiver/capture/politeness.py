@@ -27,8 +27,10 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Protocol
 
+from webarchiver.capture.contracts import RateLimitDecision, RateLimitWindowStatus
 from webarchiver.capture.request_cost import validate_request_cost
-from webarchiver.script_runtime.contracts import RateLimitDecision, RateLimitWindowStatus
+from webarchiver.route_packages.execution_context import ExecutionFence
+from webarchiver.route_packages.gates import DataTransactionFence
 from webarchiver.settings import get_settings
 
 
@@ -43,6 +45,9 @@ class Throttle(Protocol):
         windows: Sequence[RateLimitWindow] | None = None,
         *,
         cost: int = 1,
+        execution_scope: ExecutionFence | None = None,
+        parent_data_transaction_fence: DataTransactionFence | None = None,
+        deadline_monotonic: float | None = None,
     ) -> RateLimitDecision:
         ...
 
@@ -52,6 +57,9 @@ class Throttle(Protocol):
         windows: Sequence[RateLimitWindow] | None = None,
         *,
         cost: int = 1,
+        execution_scope: ExecutionFence | None = None,
+        parent_data_transaction_fence: DataTransactionFence | None = None,
+        deadline_monotonic: float | None = None,
     ) -> RateLimitDecision:
         ...
 
@@ -170,9 +178,13 @@ class ApexThrottle:
         windows: Sequence[RateLimitWindow] | None = None,
         *,
         cost: int = 1,
+        execution_scope: ExecutionFence | None = None,
+        parent_data_transaction_fence: DataTransactionFence | None = None,
+        deadline_monotonic: float | None = None,
     ) -> RateLimitDecision:
         """Return eligibility for ``cost`` units without consuming them."""
 
+        del execution_scope, parent_data_transaction_fence, deadline_monotonic
         key = _validate_apex_key(apex_id)
         normalized_cost = validate_request_cost(cost)
         specs = _effective_window_specs(
@@ -196,26 +208,19 @@ class ApexThrottle:
                 cost=normalized_cost,
             )
 
-    def would_admit(
-        self,
-        apex_id: int | str,
-        windows: Sequence[RateLimitWindow] | None = None,
-        *,
-        cost: int = 1,
-    ) -> bool:
-        """Compatibility wrapper used by the crawl coordinator."""
-
-        return self.peek(apex_id, windows, cost=cost).allowed
-
     def reserve(
         self,
         apex_id: int | str,
         windows: Sequence[RateLimitWindow] | None = None,
         *,
         cost: int = 1,
+        execution_scope: ExecutionFence | None = None,
+        parent_data_transaction_fence: DataTransactionFence | None = None,
+        deadline_monotonic: float | None = None,
     ) -> RateLimitDecision:
         """Atomically consume ``cost`` units from every configured window."""
 
+        del execution_scope, parent_data_transaction_fence, deadline_monotonic
         key = _validate_apex_key(apex_id)
         normalized_cost = validate_request_cost(cost)
         specs = _effective_window_specs(

@@ -1,0 +1,295 @@
+"""Production-only composition pieces for the fresh Site-AI workflow."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+from webarchiver.site_ai.db_broker import PlatformResult
+from webarchiver.site_ai.db_broker_transaction import BrokeredTransaction
+from webarchiver.site_ai.workflow_state import (
+    ClaimToken,
+    JobSnapshot,
+    REVIEWABLE_OPERATIONS,
+    STATE_ACTIVATED,
+    STATE_PUBLISHING,
+    STATE_VALIDATING,
+    WorkflowConflict,
+    WorkflowInvariantError,
+    WorkflowNotFound,
+    require_candidate_digest,
+    require_job_snapshot,
+)
+from webarchiver.site_ai.workflow_store import ActivationObservation
+
+
+class ProductionWorkflowConfigurationError(RuntimeError):
+    """The production workflow boundary is missing or internally inconsistent."""
+
+
+class PostgresWorkflowStore:
+    """Workflow fences and activation CAS on the lifecycle transaction.
+
+    This deliberately is not a ``WorkflowStore`` and never opens an ORM
+    Session. Validation fences, candidate hooks, and formal activation therefore
+    share the exact same physical PostgreSQL transaction. ``control_execute``
+    itself admits only the pre-endpoint and fully-settled transaction phases.
+    """
+
+    def __init__(self, transaction: BrokeredTransaction) -> None:
+        if not isinstance(transaction, BrokeredTransaction):
+            raise TypeError("workflow store requires the brokered transaction")
+        self._transaction = transaction
+
+    def assert_validation_fence(
+        self,
+        token: ClaimToken,
+        *,
+        expected_digest: str,
+    ) -> JobSnapshot:
+        digest = require_candidate_digest(expected_digest)
+        observed = self._lock_coordination(token)
+        job = observed.job
+        if (
+            job.state != STATE_VALIDATING
+            or job.operation not in REVIEWABLE_OPERATIONS
+            or job.candidate_digest != digest
+            or job.claim_owner != token.owner
+            or job.claim_epoch != token.epoch
+            or observed.apex_pending_package_id != job.target_package_id
+            or not observed.apex_waiting
+            or observed.apex_deleted
+            or observed.package_status not in {"active", "updating"}
+        ):
+            raise WorkflowConflict("validation fence is stale")
+        return job
+
+    def assert_publication_fence(
+        self,
+        token: ClaimToken,
+        *,
+        expected_digest: str,
+    ) -> ActivationObservation:
+        digest = require_candidate_digest(expected_digest)
+        observed = self._lock_coordination(token)
+        job = observed.job
+        if (
+            job.state != STATE_PUBLISHING
+            or job.operation not in REVIEWABLE_OPERATIONS
+            or job.candidate_digest != digest
+            or job.claim_owner != token.owner
+            or job.claim_epoch != token.epoch
+            or observed.apex_pending_package_id != job.target_package_id
+            or not observed.apex_waiting
+            or observed.apex_deleted
+            or observed.package_status != "updating"
+        ):
+            raise WorkflowConflict("publication fence is stale")
+        return ActivationObservation(
+            job=job,
+            apex_current_package_id=observed.apex_current_package_id,
+            apex_pending_package_id=observed.apex_pending_package_id,
+            apex_waiting=observed.apex_waiting,
+            package_status=observed.package_status,
+        )
+
+    def _lock_coordination(
+        self,
+        token: ClaimToken,
+    ) -> _LockedCoordination:
+        preliminary = _one(
+            self._transaction.control_execute(
+                "SELECT apex_domain_id, target_package_id "
+                "FROM ONLY public.llm_jobs WHERE id = %s",
+                (token.job_id,),
+            ),
+            missing=WorkflowNotFound(
+                f"Site-AI job {token.job_id} does not exist"
+            ),
+        )
+        apex_id = _positive_id(preliminary[0], label="publication apex")
+        package_id = _positive_id(preliminary[1], label="publication package")
+
+        package_row = _one(
+            self._transaction.control_execute(
+                "SELECT status FROM ONLY public.site_ai_packages "
+                "WHERE id = %s FOR UPDATE",
+                (package_id,),
+            ),
+            missing=WorkflowInvariantError("publication package is missing"),
+        )
+        apex_row = _one(
+            self._transaction.control_execute(
+                "SELECT site_ai_package_id, pending_site_ai_package_id, "
+                "site_ai_package_waiting, is_deleted "
+                "FROM ONLY public.apex_domains WHERE id = %s FOR UPDATE",
+                (apex_id,),
+            ),
+            missing=WorkflowInvariantError("publication apex is missing"),
+        )
+        job_row = _one(
+            self._transaction.control_execute(
+                "SELECT id, apex_domain_id, target_package_id, operation, state, "
+                "review_instruction, candidate_digest, claim_owner, claim_epoch, "
+                "claim_expires_at FROM ONLY public.llm_jobs "
+                "WHERE id = %s FOR UPDATE",
+                (token.job_id,),
+            ),
+            missing=WorkflowNotFound(
+                f"Site-AI job {token.job_id} does not exist"
+            ),
+        )
+        job = _job_snapshot(job_row)
+        current = _nonnegative_id(apex_row[0], label="current package")
+        pending = (
+            None
+            if apex_row[1] is None
+            else _positive_id(apex_row[1], label="pending package")
+        )
+        waiting = apex_row[2] is True
+        deleted = apex_row[3] is True
+        package_status = str(package_row[0])
+        if (
+            job.apex_domain_id != apex_id
+            or job.target_package_id != package_id
+        ):
+            raise WorkflowConflict("workflow coordination target changed")
+        return _LockedCoordination(
+            job=job,
+            apex_current_package_id=current,
+            apex_pending_package_id=pending,
+            apex_waiting=waiting,
+            apex_deleted=deleted,
+            package_status=package_status,
+        )
+
+    def activate(
+        self,
+        token: ClaimToken,
+        *,
+        expected_digest: str,
+        expected_current_package_id: int,
+    ) -> JobSnapshot:
+        observed = self.assert_publication_fence(
+            token,
+            expected_digest=expected_digest,
+        )
+        job = observed.job
+        if job.apex_domain_id is None or job.target_package_id is None:
+            raise WorkflowInvariantError("publication target is missing")
+        expected_current = _nonnegative_id(
+            expected_current_package_id,
+            label="expected current package",
+        )
+        if observed.apex_current_package_id != expected_current:
+            raise WorkflowConflict("apex current binding changed")
+
+        _changed_one(
+            self._transaction.control_execute(
+                "UPDATE ONLY public.site_ai_packages SET status = 'active', "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE id = %s AND status = 'updating' RETURNING id",
+                (job.target_package_id,),
+            ),
+            message="publishing package fence changed",
+        )
+        _changed_one(
+            self._transaction.control_execute(
+                "UPDATE ONLY public.apex_domains SET site_ai_package_id = %s, "
+                "pending_site_ai_package_id = NULL, "
+                "site_ai_package_waiting = false, "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE id = %s AND is_deleted = false "
+                "AND site_ai_package_id = %s "
+                "AND pending_site_ai_package_id = %s "
+                "AND site_ai_package_waiting = true RETURNING id",
+                (
+                    job.target_package_id,
+                    job.apex_domain_id,
+                    expected_current,
+                    job.target_package_id,
+                ),
+            ),
+            message="publishing apex fence changed",
+        )
+        _changed_one(
+            self._transaction.control_execute(
+                "UPDATE ONLY public.llm_jobs SET state = 'activated', "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE id = %s AND state = 'publishing' "
+                "AND candidate_digest = %s AND claim_owner = %s "
+                "AND claim_epoch = %s AND apex_domain_id = %s "
+                "AND target_package_id = %s AND operation = %s RETURNING id",
+                (
+                    token.job_id,
+                    expected_digest,
+                    token.owner,
+                    token.epoch,
+                    job.apex_domain_id,
+                    job.target_package_id,
+                    job.operation,
+                ),
+            ),
+            message="publishing job fence changed",
+        )
+        return replace(job, state=STATE_ACTIVATED)
+
+
+@dataclass(frozen=True, slots=True)
+class _LockedCoordination:
+    job: JobSnapshot
+    apex_current_package_id: int
+    apex_pending_package_id: int | None
+    apex_waiting: bool
+    apex_deleted: bool
+    package_status: str
+
+
+def _one(result: PlatformResult, *, missing: BaseException) -> tuple[object, ...]:
+    if len(result.rows) != 1:
+        if not result.rows:
+            raise missing
+        raise WorkflowInvariantError("platform control query returned multiple rows")
+    return result.rows[0]
+
+
+def _changed_one(result: PlatformResult, *, message: str) -> None:
+    if result.rowcount != 1 or len(result.rows) != 1:
+        raise WorkflowConflict(message)
+
+
+def _job_snapshot(row: tuple[object, ...]) -> JobSnapshot:
+    if len(row) != 10:
+        raise WorkflowInvariantError("publication job row shape is invalid")
+    return require_job_snapshot(
+        JobSnapshot(
+            job_id=_positive_id(row[0], label="job id"),
+            apex_domain_id=_positive_id(row[1], label="job apex"),
+            target_package_id=_positive_id(row[2], label="job package"),
+            operation=str(row[3]),
+            state=str(row[4]),
+            review_instruction=None if row[5] is None else str(row[5]),
+            candidate_digest=None if row[6] is None else str(row[6]),
+            claim_owner=None if row[7] is None else str(row[7]),
+            claim_epoch=_nonnegative_id(row[8], label="claim epoch"),
+            claim_expires_at=row[9],  # type: ignore[arg-type]
+        )
+    )
+
+
+def _positive_id(value: object, *, label: str) -> int:
+    parsed = _nonnegative_id(value, label=label)
+    if parsed == 0:
+        raise WorkflowInvariantError(f"{label} must be positive")
+    return parsed
+
+
+def _nonnegative_id(value: object, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise WorkflowInvariantError(f"{label} is invalid")
+    return value
+
+
+__all__ = [
+    "PostgresWorkflowStore",
+    "ProductionWorkflowConfigurationError",
+]

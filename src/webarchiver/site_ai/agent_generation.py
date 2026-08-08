@@ -1,23 +1,21 @@
-"""One-session autonomous site-package generation."""
+"""Autonomous authoring of one already-selected fresh package candidate."""
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import os
 import re
+import shutil
 import sys
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable
-
-from sqlalchemy.orm import Session
+from typing import Any, Literal
 
 from webarchiver.db.models import ApexDomain
-from webarchiver.script_runtime.loader import get_script_root
 from webarchiver.site_ai.agent_claude import claude_agent_turn
 from webarchiver.site_ai.agent_codex import (
     cleanup_site_ai_codex_home,
@@ -25,10 +23,6 @@ from webarchiver.site_ai.agent_codex import (
     prepare_site_ai_codex_runtime,
     scrub_stale_site_ai_codex_homes,
     site_ai_codex_model_policy,
-)
-from webarchiver.site_ai.agent_draft_validation import (
-    DraftValidationError,
-    validate_agent_draft,
 )
 from webarchiver.site_ai.agent_lease import FolderRequest
 from webarchiver.site_ai.agent_prompts import (
@@ -41,27 +35,47 @@ from webarchiver.site_ai.agent_prompts import (
 from webarchiver.site_ai.agent_run import AgentRun
 from webarchiver.site_ai.agent_supervisor import (
     AgentTurn,
+    ResolvedTarget,
     SiteAiAgentSupervisor,
     SupervisorStateError,
     drive_autonomous_session,
 )
-from webarchiver.site_ai.agent_targets import build_db_target_validator
-from webarchiver.site_ai.induction_state import read_induction_state
 from webarchiver.site_ai.model_visibility import (
     audit_model_visible_tree,
     merge_model_visibility_audits,
     model_boundary_forbidden_values,
 )
-from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
-from webarchiver.site_ai.script_generation import register_generated_script
-from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
-from webarchiver.storage.factory import build_artifact_storage
+from webarchiver.site_ai.package_asset_lock import AuthoringProcessHandoff
+from webarchiver.site_ai.path_safety import (
+    PathSafetyError,
+    assert_no_symlinks,
+    require_outside,
+)
 
 
 AUTONOMOUS_SESSION_TIMEOUT_ENV = (
     "WEBARCHIVER_SITE_AI_AUTONOMOUS_SESSION_TIMEOUT_SECONDS"
 )
 _LOGGER = logging.getLogger(__name__)
+
+PackageOperation = Literal["create", "reuse", "repair"]
+CandidateValidator = Callable[[Path], Mapping[str, object]]
+
+_TARGET_SELECTION_RE = re.compile(r"(?:none|create|reuse:([1-9][0-9]{0,18}))\Z")
+TARGET_SELECTION_OUTPUT_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["finish"]},
+        "reason": {
+            "type": "string",
+            "pattern": r"^(?:none|create|reuse:[1-9][0-9]{0,18})$",
+            "maxLength": 32,
+        },
+        "payload_json": {"type": "string", "enum": ["{}"]},
+    },
+    "required": ["action", "reason", "payload_json"],
+    "additionalProperties": False,
+}
 
 
 class AgentGenerationError(RuntimeError):
@@ -73,6 +87,58 @@ class AgentGenerationError(RuntimeError):
     ) -> None:
         self.metrics = dict(metrics) if metrics is not None else None
         super().__init__(message)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTargetSelection:
+    choice: Literal["none", "create", "reuse"]
+    package_id: int | None
+    metrics: dict[str, object]
+
+
+class _WorkflowWorkspaceRun(AgentRun):
+    """Keep AgentRun telemetry while the DB-claimed candidate is the draft."""
+
+    def __init__(
+        self,
+        run_root: str | Path,
+        run_id: str,
+        *,
+        repo_root: str | Path,
+        workspace: Path,
+        folder_key: str,
+    ) -> None:
+        super().__init__(run_root, run_id, repo_root=repo_root)
+        self._workspace = workspace
+        self._folder_key = folder_key
+
+    def _require_folder(self, folder_key: str) -> None:
+        if folder_key != self._folder_key:
+            raise AgentGenerationError("authoring folder differs from the workflow target")
+
+    def draft_root(self, folder_key: str) -> Path:
+        self._require_folder(folder_key)
+        return self._workspace
+
+    def create_draft(
+        self,
+        folder_key: str,
+        *,
+        source_dir: str | Path | None = None,
+    ) -> Path:
+        self._require_folder(folder_key)
+        if source_dir is not None:
+            raise AgentGenerationError(
+                "workflow candidate must be seeded before authoring starts"
+            )
+        if not self._workspace.is_dir() or self._workspace.is_symlink():
+            raise AgentGenerationError("workflow candidate workspace is unavailable")
+        return self._workspace
+
+    def discard_draft(self, folder_key: str) -> bool:
+        # CandidateStore owns deletion after the job's abort CAS settles.
+        self._require_folder(folder_key)
+        return False
 
 
 def resolve_cli_provider_name(provider: str | None = None) -> str:
@@ -111,28 +177,6 @@ def _resolve_agent_turn_for_run(provider: str) -> AgentTurn:
     return partial(turn, model=model, reasoning_effort=effort)
 
 
-def _agent_max_drafts() -> int:
-    try:
-        value = int(os.environ.get("WEBARCHIVER_SITE_AI_AGENT_MAX_DRAFTS", "") or 32)
-    except ValueError:
-        return 32
-    return value if value > 0 else 32
-
-
-def _agent_max_validation_revisions() -> int:
-    try:
-        value = int(
-            os.environ.get(
-                "WEBARCHIVER_SITE_AI_AGENT_MAX_VALIDATION_REVISIONS",
-                "",
-            )
-            or 4
-        )
-    except ValueError:
-        return 4
-    return value if value >= 0 else 4
-
-
 def _autonomous_session_timeout_seconds() -> float | None:
     raw = os.environ.get(AUTONOMOUS_SESSION_TIMEOUT_ENV, "").strip()
     if not raw:
@@ -150,111 +194,171 @@ def _autonomous_session_timeout_seconds() -> float | None:
     return value
 
 
-def _live_explore_context(
-    db: Session,
+def run_agent_target_selection(
     *,
-    apex: ApexDomain,
-) -> dict[str, object] | None:
-    """Return code-owned entry URLs in their frozen order when available."""
+    workspace: str | Path,
+    prompt: str,
+    agent_turn: AgentTurn | None = None,
+    provider: str | None = None,
+) -> AgentTargetSelection:
+    """Ask the CLI model for one strict, bounded package target decision.
 
-    from webarchiver.db.models import FullDomain, GetUrl
+    ``workspace`` is a host-built, read-only catalog containing only verified
+    active package snapshots.  The model cannot create a package row; the
+    workflow runner performs that allocation later under its claim CAS.
+    """
 
-    notes = apex.notes_json if isinstance(apex.notes_json, dict) else {}
-    raw_frozen = notes.get("site_ai_entry_urls")
-    frozen = (
-        list(
-            dict.fromkeys(
-                item.strip()
-                for item in raw_frozen
-                if isinstance(item, str) and item.strip()
-            )
-        )[:10]
-        if isinstance(raw_frozen, list)
-        else []
-    )
-    query = (
-        db.query(GetUrl)
-        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .filter(
-            FullDomain.apex_domain_id == apex.id,
-            GetUrl.is_deleted.is_(False),
+    catalog = Path(workspace).expanduser()
+    if catalog.is_symlink():
+        raise AgentGenerationError("target catalog workspace must not be a symlink")
+    try:
+        catalog = catalog.resolve(strict=True)
+    except OSError as exc:
+        raise AgentGenerationError("target catalog workspace is unavailable") from exc
+    if not catalog.is_dir():
+        raise AgentGenerationError("target catalog workspace is not a directory")
+    try:
+        assert_no_symlinks(catalog, label="target catalog")
+    except (OSError, PathSafetyError) as exc:
+        raise AgentGenerationError("target catalog workspace is unsafe") from exc
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise AgentGenerationError("target selection prompt is required")
+
+    provider_name = resolve_cli_provider_name(provider)
+    isolated_home: Path | None = None
+    model_workspace = catalog
+    try:
+        if agent_turn is None:
+            agent_turn = _resolve_agent_turn_for_run(provider_name)
+            if provider_name == "codex":
+                runtime = prepare_site_ai_codex_runtime()
+                isolated_home = runtime["codex_home"]
+                model_workspace = runtime["workspace"]
+                _copy_target_catalog(catalog, model_workspace)
+                agent_turn = partial(
+                    agent_turn,
+                    codex_home=isolated_home,
+                    anonymous_cli_runtime=True,
+                )
+        result = agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=model_workspace,
+            resume_session=None,
+            prompt=prompt,
+            output_schema=TARGET_SELECTION_OUTPUT_SCHEMA,
+            add_dirs=None,
+            mcp_env={},
+            timeout=_autonomous_session_timeout_seconds(),
         )
-    )
-    if frozen:
-        rows = query.filter(GetUrl.original_url.in_(frozen)).all()
-        rows_by_url = {str(row.original_url): row for row in rows}
-        urls = frozen
-    else:
-        rows = query.order_by(GetUrl.id.asc()).limit(10).all()
-        rows_by_url = {str(row.original_url): row for row in rows}
-        urls = [str(row.original_url) for row in rows]
-    if not urls:
-        return None
-    raw_subject = notes.get("site_ai_subject_term")
-    subject = raw_subject.strip()[:300] if isinstance(raw_subject, str) else ""
-    return {
-        "entry_urls": urls,
-        "passive_capture_count": sum(
-            1
-            for url in urls
-            if (row := rows_by_url.get(url)) is not None
-            and getattr(row, "last_capture_id", None) is not None
-        ),
-        **({"subject_term": subject} if subject else {}),
-    }
-
-
-def _merge_live_explore_context(
-    context: Mapping[str, object] | None,
-    live_context: Mapping[str, object] | None,
-) -> dict[str, object] | None:
-    merged = dict(context or {})
-    merged.pop("subject_term", None)
-    if live_context:
-        merged.update(live_context)
-    return merged or None
-
-
-def _autonomous_folder_request(
-    *,
-    apex: ApexDomain,
-    context: Mapping[str, object] | None = None,
-) -> FolderRequest:
-    rewrite = context.get("rewrite_context") if isinstance(context, Mapping) else None
-    if isinstance(rewrite, Mapping):
-        package_id = rewrite.get("previous_package_id")
+        envelope = result.envelope
+        raw = str(envelope.reason)
+        match = _TARGET_SELECTION_RE.fullmatch(raw)
         if (
-            isinstance(package_id, int)
-            and not isinstance(package_id, bool)
-            and package_id > 0
+            envelope.action != "finish"
+            or envelope.payload_json != "{}"
+            or match is None
         ):
-            return FolderRequest(choice="package", package_id=package_id)
-    slug = re.sub(
-        r"[^a-z0-9]+",
-        "-",
-        str(apex.apex_hostname).casefold(),
-    ).strip("-")
-    return FolderRequest(
-        choice="new",
-        new_folder_name=slug or f"apex-{int(apex.id)}",
-    )
+            raise AgentGenerationError(
+                "target selector returned an invalid bounded decision"
+            )
+        if raw == "none":
+            choice: Literal["none", "create", "reuse"] = "none"
+            package_id = None
+        elif raw == "create":
+            choice = "create"
+            package_id = None
+        else:
+            choice = "reuse"
+            package_id = _positive_package_id(match.group(1))
+        return AgentTargetSelection(
+            choice=choice,
+            package_id=package_id,
+            metrics=dict(result.metrics),
+        )
+    finally:
+        if isolated_home is not None:
+            primary_error = sys.exception()
+            try:
+                cleanup_site_ai_codex_home(isolated_home)
+            except Exception as cleanup_error:
+                if primary_error is None:
+                    raise
+                _LOGGER.error(
+                    "isolated Codex home cleanup failed while preserving the primary target-selection error; error_kind=%s",
+                    type(cleanup_error).__name__,
+                )
+
+
+def _copy_target_catalog(source: Path, destination: Path) -> None:
+    """Materialize one read-only catalog inside an anonymous Codex workspace."""
+
+    if destination.is_symlink() or not destination.is_dir():
+        raise AgentGenerationError("anonymous target catalog workspace is invalid")
+    if any(destination.iterdir()):
+        raise AgentGenerationError("anonymous target catalog workspace is not empty")
+    try:
+        for item in sorted(source.rglob("*"), key=lambda path: path.parts):
+            relative = item.relative_to(source)
+            target = destination.joinpath(*relative.parts)
+            if item.is_symlink():
+                raise AgentGenerationError("target catalog contains a symlink")
+            if item.is_dir():
+                target.mkdir(mode=0o700)
+                continue
+            if not item.is_file():
+                raise AgentGenerationError("target catalog contains a special file")
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copyfile(item, target, follow_symlinks=False)
+            target.chmod(0o400)
+        directories = [
+            destination,
+            *(path for path in destination.rglob("*") if path.is_dir()),
+        ]
+        for directory in sorted(
+            directories,
+            key=lambda path: len(path.parts),
+            reverse=True,
+        ):
+            directory.chmod(0o500)
+    except AgentGenerationError:
+        raise
+    except OSError as exc:
+        raise AgentGenerationError(
+            "anonymous target catalog materialization failed"
+        ) from exc
+
+
+def _positive_package_id(value: object) -> int:
+    if isinstance(value, bool):
+        raise AgentGenerationError("target_package_id must be a positive integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise AgentGenerationError(
+            "target_package_id must be a positive integer"
+        ) from exc
+    if parsed <= 0:
+        raise AgentGenerationError("target_package_id must be a positive integer")
+    return parsed
 
 
 def _autonomous_prompt_and_context(
-    db: Session,
     *,
     apex: ApexDomain,
     base_prompt: str,
     context: Mapping[str, object] | None,
+    target_package_id: int,
+    operation: PackageOperation,
 ) -> tuple[str, dict[str, object]]:
     target_context = {
         str(key): value
         for key, value in dict(context or {}).items()
         if str(key).casefold() in TARGET_CONTEXT_KEYS
     }
-    live_context = _live_explore_context(db, apex=apex)
-    if live_context:
-        target_context.update(live_context)
+    target_context.update(
+        {"target_package_id": target_package_id, "operation": operation}
+    )
     subject = str(target_context.pop("subject_term", "") or "").strip()
     prompt = build_autonomous_prompt(
         apex_hostname=str(apex.apex_hostname),
@@ -266,81 +370,105 @@ def _autonomous_prompt_and_context(
     return prompt, target_context
 
 
-def _draft_path(root: str | Path, child: str | Path) -> Path:
-    try:
-        return resolve_under(root, child, label="agent draft path")
-    except PathSafetyError as exc:
-        raise AgentGenerationError(str(exc)) from exc
-
-
 def _model_visibility_inputs(
-    db: Session,
     *,
     repo_root: str | Path,
     reference_root: Path,
     run: AgentRun,
+    authoring_mcp_env: Mapping[str, str],
+    forbidden_boundary_values: Mapping[str, object] | None,
 ) -> dict[str, object]:
+    """Build the host-only inventory used to reject leaked literals.
+
+    The returned mapping is consumed only by
+    :func:`model_boundary_forbidden_values`.  It must never be added to a
+    prompt, agent environment, event, metric, or exception.
+    """
+
     values: dict[str, object] = {
         "WEBARCHIVER_LLM_CLI_ROOT": str(repo_root),
         "WEBARCHIVER_SITE_AI_AGENT_REFERENCE_ROOT": str(reference_root),
-        "WEBARCHIVER_SITE_AI_RUN_ROOT": str(run.root),
+        "WEBARCHIVER_SITE_AI_AGENT_RUN_ROOT": str(run.root),
+        **{str(name): str(value) for name, value in authoring_mcp_env.items()},
     }
-    try:
-        bind = db.get_bind()
-        url = getattr(bind, "url", None)
-        render = getattr(url, "render_as_string", None)
-        values["WEBARCHIVER_DATABASE_URL"] = (
-            render(hide_password=False) if callable(render) else str(url or "")
-        )
-    except Exception:
-        pass
-    try:
-        from webarchiver.db.models import ProxyEndpoint
-
-        for index, row in enumerate(
-            db.query(ProxyEndpoint.proxy_url)
-            .filter(ProxyEndpoint.is_deleted.is_(False))
-            .all()
-        ):
-            proxy_url = row[0] if isinstance(row, tuple) else getattr(row, "proxy_url", None)
-            if isinstance(proxy_url, str) and proxy_url:
-                values[f"WEBARCHIVER_PROXY_{index}"] = proxy_url
-    except Exception:
-        pass
+    values.update(
+        {
+            str(key): value
+            for key, value in dict(forbidden_boundary_values or {}).items()
+            if isinstance(key, str)
+        }
+    )
     return values
 
 
 def run_agent_generation(
-    db: Session,
     *,
     apex: ApexDomain,
+    target_package_id: int,
+    operation: PackageOperation,
+    workspace: str | Path,
+    validate_candidate: CandidateValidator,
     run_root: str | Path,
     run_id: str,
-    context: dict[str, object] | None = None,
     repo_root: str | Path,
+    authoring_mcp_env: Mapping[str, str],
+    authoring_handoff: AuthoringProcessHandoff,
+    context: dict[str, object] | None = None,
+    forbidden_boundary_values: Mapping[str, object] | None = None,
     agent_reference_root: str | Path | None = None,
-    script_root: str | Path | None = None,
     agent_turn: AgentTurn | None = None,
     build_prompt: str = AUTONOMOUS_BUILD_PROMPT,
-    max_draft_bytes: int | None = 10_485_760,
-    register_script: Callable[[Session, str], Any] = register_generated_script,
-    storage_factory: Callable[[], Any] = build_artifact_storage,
+    max_draft_bytes: int | None = None,
 ) -> dict[str, object]:
-    """Build, validate, and register one review candidate through one agent session."""
+    """Author and validate one workflow-owned package candidate.
+
+    The workflow allocates/freezes the target before this function. The host
+    validator must execute the authoritative static and rollback lifecycle pass;
+    this function never trusts a digest or manifest supplied by the model.
+    """
+
+    package_id = _positive_package_id(target_package_id)
+    if operation not in {"create", "reuse", "repair"}:
+        raise AgentGenerationError(f"unsupported package operation: {operation!r}")
+    if not isinstance(authoring_handoff, AuthoringProcessHandoff):
+        raise AgentGenerationError("authoring process handoff is required")
+    if authoring_handoff.package_id != package_id:
+        raise AgentGenerationError(
+            "authoring process handoff differs from target package"
+        )
+    if not isinstance(authoring_mcp_env, Mapping):
+        raise AgentGenerationError("authoring MCP capability is required")
+    candidate_workspace = Path(workspace).expanduser()
+    if candidate_workspace.is_symlink():
+        raise AgentGenerationError("candidate workspace must not be a symlink")
+    try:
+        candidate_workspace = candidate_workspace.resolve(strict=True)
+    except OSError as exc:
+        raise AgentGenerationError("candidate workspace is unavailable") from exc
+    if not candidate_workspace.is_dir():
+        raise AgentGenerationError("candidate workspace is not a directory")
+    try:
+        require_outside(
+            candidate_workspace,
+            repo_root,
+            label="site-ai candidate workspace",
+        )
+        assert_no_symlinks(candidate_workspace, label="site-ai candidate workspace")
+    except (OSError, PathSafetyError) as exc:
+        raise AgentGenerationError("candidate workspace is unsafe") from exc
 
     provider = resolve_cli_provider_name()
-    live_mode = live_explore_enabled()
-    run = AgentRun(run_root, run_id, repo_root=repo_root).ensure_dirs()
+    folder_key = f"package-{package_id}"
+    run = _WorkflowWorkspaceRun(
+        run_root,
+        run_id,
+        repo_root=repo_root,
+        workspace=candidate_workspace,
+        folder_key=folder_key,
+    ).ensure_dirs()
     if agent_turn is None and provider == "codex":
-        # A SIGKILL can bypass the normal finalizer. Scrub only credential
-        # copies owned by provably inactive prior runs before preparing this
-        # run's isolated home; markers and rollout evidence remain for audit.
         scrub_stale_site_ai_codex_homes(run.root.parent)
-    if live_mode:
-        context = _merge_live_explore_context(
-            context,
-            _live_explore_context(db, apex=apex),
-        )
+
     reference_root = Path(
         agent_reference_root
         if agent_reference_root is not None
@@ -348,48 +476,53 @@ def run_agent_generation(
     ).expanduser().resolve(strict=False)
     if reference_root.exists() and not reference_root.is_dir():
         raise AgentGenerationError("agent reference root is not a directory")
+
     from webarchiver.site_ai.agent_reference import (
         build_agent_reference_tree,
         validate_agent_reference_tree,
     )
 
     visibility_values = _model_visibility_inputs(
-        db,
         repo_root=repo_root,
         reference_root=reference_root,
         run=run,
+        authoring_mcp_env=authoring_mcp_env,
+        forbidden_boundary_values=forbidden_boundary_values,
     )
-    forbidden = model_boundary_forbidden_values(
-        os.environ,
-        visibility_values,
-    )
-    snapshot_forbidden_literals = tuple(
-        literal
-        for values in forbidden.values()
-        for literal in values
+    forbidden = model_boundary_forbidden_values(os.environ, visibility_values)
+    forbidden_literals = tuple(
+        literal for values in forbidden.values() for literal in values
     )
     try:
         if not reference_root.exists() or not any(reference_root.iterdir()):
             build_agent_reference_tree(
                 repo_root,
                 reference_root,
-                forbidden_literals=snapshot_forbidden_literals,
+                forbidden_literals=forbidden_literals,
             )
         validate_agent_reference_tree(
             reference_root,
-            forbidden_literals=snapshot_forbidden_literals,
+            forbidden_literals=forbidden_literals,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         raise AgentGenerationError(
             "agent reference root failed the current public profile validation"
         ) from exc
-    validator = build_db_target_validator(
-        db,
-        apex_domain_id=apex.id,
-        script_root=Path(script_root) if script_root is not None else get_script_root(),
-        locked_keys_provider=run.active_folder_locks,
-        quota=_agent_max_drafts(),
+
+    expected_request = FolderRequest(
+        choice=operation,
+        target_package_id=package_id,
     )
+
+    def validate_target(request: FolderRequest) -> ResolvedTarget:
+        if request != expected_request:
+            raise AgentGenerationError("authoring target changed after workflow freeze")
+        return ResolvedTarget(
+            folder_key=folder_key,
+            source_dir=None,
+            target_package_id=package_id,
+        )
+
     isolated_home: Path | None = None
     model_workspace: Path | None = None
     try:
@@ -400,55 +533,36 @@ def run_agent_generation(
                 isolated_home = runtime["codex_home"]
                 model_workspace = runtime["workspace"]
                 run.append_supervisor_event(
-                    {
-                        "event": "anonymous_codex_runtime",
-                        "session_root": str(runtime["session_root"]),
-                    }
+                    {"event": "anonymous_codex_runtime", "session_root": str(runtime["session_root"])}
                 )
                 agent_turn = partial(
                     agent_turn,
                     codex_home=isolated_home,
                     anonymous_cli_runtime=True,
                 )
-        knowledge_baseline: dict[str, str] | None = None
-        if live_mode:
-            from webarchiver.site_ai.review_assets import candidate_knowledge_snapshot
 
-            knowledge_baseline = candidate_knowledge_snapshot(
-                apex_domain_id=int(apex.id)
-            )
         supervisor = SiteAiAgentSupervisor(
             run=run,
             repo_root=repo_root,
             reference_root=reference_root,
             apex_domain_id=apex.id,
             apex_hostname=apex.apex_hostname,
+            authoring_mcp_env=authoring_mcp_env,
+            authoring_handoff=authoring_handoff,
             agent_turn=agent_turn,
-            validate_target=validator,
+            validate_target=validate_target,
             provider=provider,
             model_workspace=model_workspace,
             max_draft_bytes=max_draft_bytes,
-            candidate_knowledge_baseline=knowledge_baseline,
         )
         allowed_literals: list[object] = [apex.apex_hostname]
-        raw_context = dict(context or {})
         allowed_literals.extend(
             value
-            for value in raw_context.get("entry_urls", ())
+            for value in dict(context or {}).get("entry_urls", ())
             if isinstance(value, str)
         )
-        if isinstance(raw_context.get("subject_term"), str):
-            allowed_literals.append(raw_context["subject_term"])
-        semantic_targets: dict[str, tuple[str, ...]] | None = None
 
-        def validate_finish(lease: Any, envelope: Any) -> dict[str, object]:
-            nonlocal semantic_targets
-            artifacts = envelope.artifacts
-            if artifacts is None:
-                raise DraftValidationError(
-                    ["finish control envelope is missing artifacts"],
-                    {"status": "failed"},
-                )
+        def validate_finish(lease: Any, _envelope: Any) -> dict[str, object]:
             audit = audit_model_visible_tree(
                 lease.draft_root,
                 forbidden_values=forbidden,
@@ -458,41 +572,14 @@ def run_agent_generation(
                 {"event": "model_visible_leakage_audit", "source": "draft", **audit}
             )
             if audit["passed"] is not True:
-                categories = audit.get("category_counts")
-                names = (
-                    ",".join(sorted(str(key) for key in categories))
-                    if isinstance(categories, Mapping)
-                    else "unknown"
+                raise AgentGenerationError(
+                    "model-visible leakage blocked in candidate source"
                 )
-                raise DraftValidationError(
-                    [f"model-visible leakage blocked in draft; categories={names}"],
-                    {"status": "failed", "model_visible_leakage_audit": audit},
-                )
-            try:
-                report = validate_agent_draft(
-                    draft_root=lease.draft_root,
-                    artifacts=artifacts,
-                    apex_hostname=apex.apex_hostname,
-                    db=db,
-                    apex_domain_id=apex.id,
-                    storage_factory=storage_factory,
-                    semantic_review_targets=semantic_targets,
-                    strict_live_contract=True,
-                    induction_state=read_induction_state(
-                        supervisor.induction_state_path
-                    ),
-                )
-            except DraftValidationError as exc:
-                raw_targets = exc.report.get("semantic_review_targets")
-                if semantic_targets is None and isinstance(raw_targets, dict):
-                    parsed = {
-                        str(codec): tuple(str(field) for field in fields)
-                        for codec, fields in raw_targets.items()
-                        if isinstance(fields, list)
-                    }
-                    if any(parsed.values()):
-                        semantic_targets = parsed
-                raise
+            report = dict(validate_candidate(Path(lease.draft_root)))
+            if report.get("status") != "ok":
+                error = AgentGenerationError("candidate validation did not succeed")
+                error.report = report  # type: ignore[attr-defined]
+                raise error
             report["model_visible_leakage_audit"] = audit
             return report
 
@@ -501,27 +588,38 @@ def run_agent_generation(
             if provider == "claude" and build_prompt is AUTONOMOUS_BUILD_PROMPT
             else build_prompt
         )
-        return _run_autonomous_generation(
-            db=db,
+        prompt, target_context = _autonomous_prompt_and_context(
             apex=apex,
-            supervisor=supervisor,
+            base_prompt=effective_prompt,
             context=context,
-            build_prompt=effective_prompt,
-            register_script=register_script,
+            target_package_id=package_id,
+            operation=operation,
+        )
+        run.append_supervisor_event(
+            {
+                "event": "autonomous_build_start",
+                "profile": PROMPT_PROFILE,
+                "operation": operation,
+                "target_package_id": package_id,
+                "context_keys": sorted(target_context),
+            }
+        )
+        outcome = drive_autonomous_session(
+            supervisor,
+            prompt=prompt,
+            target=expected_request,
+            context=target_context,
             validate_finish=validate_finish,
-            max_validation_revisions=_agent_max_validation_revisions(),
             session_timeout_seconds=_autonomous_session_timeout_seconds(),
         )
+        return _complete_agent_generation_result(
+            supervisor=supervisor,
+            outcome=outcome,
+            provider_name=provider,
+            operation=operation,
+        )
     except SupervisorStateError as exc:
-        raise AgentGenerationError(
-            str(exc),
-            metrics=_agent_metrics_from_turns(
-                provider=provider,
-                run=run,
-                turns=(),
-                validation_revisions=0,
-            ),
-        ) from exc
+        raise AgentGenerationError(str(exc)) from exc
     finally:
         if isolated_home is not None:
             primary_error = sys.exception()
@@ -530,190 +628,44 @@ def run_agent_generation(
             except Exception as cleanup_error:
                 if primary_error is None:
                     raise
-                # Preserve the generation failure. Cleanup diagnostics are
-                # deliberately value-free; the next run will retry the scrub.
                 _LOGGER.error(
-                    "isolated Codex home cleanup failed while preserving "
-                    "the primary generation error; error_kind=%s",
+                    "isolated Codex home cleanup failed while preserving the primary generation error; error_kind=%s",
                     type(cleanup_error).__name__,
                 )
 
 
-def _run_autonomous_generation(
-    *,
-    db: Session,
-    apex: ApexDomain,
-    supervisor: SiteAiAgentSupervisor,
-    context: dict[str, object] | None,
-    build_prompt: str,
-    register_script: Callable[[Session, str], Any],
-    validate_finish: Callable[[Any, Any], dict[str, object]],
-    max_validation_revisions: int,
-    session_timeout_seconds: float | None = None,
-) -> dict[str, object]:
-    prompt, target_context = _autonomous_prompt_and_context(
-        db,
-        apex=apex,
-        base_prompt=build_prompt,
-        context=context,
-    )
-    target = _autonomous_folder_request(apex=apex, context=context)
-    supervisor.run.append_supervisor_event(
-        {
-            "event": "autonomous_build_start",
-            "profile": PROMPT_PROFILE,
-            "target_choice": target.choice,
-            "context_keys": sorted(target_context),
-        }
-    )
-    try:
-        outcome = drive_autonomous_session(
-            supervisor,
-            prompt=prompt,
-            target=target,
-            context=target_context,
-            validate_finish=validate_finish,
-            max_validation_revisions=max_validation_revisions,
-            session_timeout_seconds=session_timeout_seconds,
-        )
-    except Exception as exc:
-        lease = supervisor.lease
-        if lease is not None and lease.state is not None and lease.state.value == "active":
-            try:
-                supervisor.fail_validation(str(exc))
-            except Exception:
-                pass
-        raise AgentGenerationError(
-            str(exc),
-            metrics=_agent_metrics(
-                supervisor.provider,
-                supervisor,
-                supervisor.validation_revision_count,
-            ),
-        ) from exc
-    return _complete_agent_generation_result(
-        db=db,
-        supervisor=supervisor,
-        outcome=outcome,
-        provider_name=supervisor.provider,
-        register_script=register_script,
-    )
-
-
 def _complete_agent_generation_result(
     *,
-    db: Session,
     supervisor: SiteAiAgentSupervisor,
     outcome: Any,
     provider_name: str,
-    register_script: Callable[[Session, str], Any],
+    operation: PackageOperation,
 ) -> dict[str, object]:
     lease = outcome.lease
     if outcome.envelope.action == "refuse":
-        recommended_action = (
-            "keep_default_capture"
-            if lease.target_script_id is None
-            else "human_review_required"
-        )
         return {
             "status": "refused",
-            "refusal": {
-                "reason": outcome.envelope.reason,
-                "recommended_action": recommended_action,
-            },
-            "lease": {
-                "folder_key": lease.folder_key,
-                "target_script_id": lease.target_script_id,
-                "draft_root": lease.draft_root,
-                "state": lease.state.value,
-                "draft_discarded": not Path(lease.draft_root).exists(),
-            },
-            "agent": _agent_metrics(
-                provider_name,
-                supervisor,
-                outcome.validation_revisions,
-            ),
+            "target_package_id": lease.target_package_id,
+            "operation": operation,
+            "reason": outcome.envelope.reason,
+            "candidate_discarded": not Path(lease.draft_root).exists(),
+            "agent": _agent_metrics(provider_name, supervisor),
         }
-    artifacts = outcome.envelope.artifacts
-    if artifacts is None:  # pragma: no cover - ControlEnvelope invariant
-        raise AgentGenerationError("agent finish result is missing artifacts")
-    draft = Path(lease.draft_root)
-    scripts = [_draft_path(draft, name) for name in artifacts.scripts]
-    codecs = [_draft_path(draft, name) for name in artifacts.codecs]
-    router_path = _draft_path(draft, artifacts.router)
-    plans_path = _draft_path(draft, "plans.py") if artifacts.plans else None
-    required = [*scripts, *codecs, router_path, *([plans_path] if plans_path else [])]
-    for path in required:
-        if not path.is_file():
-            raise AgentGenerationError(
-                f"agent finished without writing {path.name} to its draft"
-            )
-    primary = register_script(db, str(scripts[0]))
-    target_script_id = (
-        primary.id if lease.target_script_id is None else lease.target_script_id
-    )
-    if isinstance(target_script_id, bool) or int(target_script_id) < 0:
-        raise AgentGenerationError("target_script_id must be non-negative")
     return {
-        "status": "agent_authored",
-        "script_id": primary.id,
-        "target_script_id": int(target_script_id),
-        "script_path": str(scripts[0]),
-        "authored": {
-            "scripts": [str(path) for path in scripts],
-            "codecs": [str(path) for path in codecs],
-            "router": str(router_path),
-            "supersedes": dict(artifacts.supersedes),
-            "active_crawl": artifacts.active_crawl.model_dump(
-                mode="json",
-                exclude_none=True,
-            ),
-            "live_checks": [
-                check.model_dump(mode="json") for check in artifacts.live_checks
-            ],
-            **(
-                {"plans_module": str(plans_path), "plans": dict(artifacts.plans)}
-                if plans_path is not None
-                else {}
-            ),
-        },
-        "lease": {
-            "folder_key": lease.folder_key,
-            "target_script_id": int(target_script_id),
-            "draft_root": lease.draft_root,
-        },
+        "status": "candidate_ready",
+        "target_package_id": lease.target_package_id,
+        "operation": operation,
+        "candidate_dir": lease.draft_root,
         "validation": outcome.validation_report,
-        "agent": _agent_metrics(
-            provider_name,
-            supervisor,
-            outcome.validation_revisions,
-        ),
+        "agent": _agent_metrics(provider_name, supervisor),
     }
 
 
 def _agent_metrics(
     provider: str,
     supervisor: SiteAiAgentSupervisor,
-    validation_revisions: int,
 ) -> dict[str, object]:
-    return _agent_metrics_from_turns(
-        provider=provider,
-        run=supervisor.run,
-        turns=supervisor.turn_metrics,
-        validation_revisions=validation_revisions,
-        autonomous_session_budget=supervisor.autonomous_session_budget,
-    )
-
-
-def _agent_metrics_from_turns(
-    *,
-    provider: str,
-    run: AgentRun,
-    turns: tuple[dict[str, object], ...],
-    validation_revisions: int,
-    autonomous_session_budget: Mapping[str, object] | None = None,
-) -> dict[str, object]:
-    normalized = [dict(turn) for turn in turns]
+    normalized = [dict(turn) for turn in supervisor.turn_metrics]
     usage: Counter[str] = Counter()
     tools: Counter[str] = Counter()
     tool_errors: Counter[str] = Counter()
@@ -738,33 +690,20 @@ def _agent_metrics_from_turns(
     budget_exhausted = any(
         item.get("exhausted") is True for item in stream_budgets
     ) or any(turn.get("budget_exhausted") is True for turn in normalized)
-    build_turns = sum(turn.get("phase") == "build" for turn in normalized)
     return {
-        "profile": "webarchiver-site-ai-agent-metrics-v2",
+        "profile": "webarchiver-site-ai-agent-metrics-v3",
         "prompt_profile": PROMPT_PROFILE,
-        "run_id": run.run_id,
-        "run_root": str(run.root),
+        "run_id": supervisor.run.run_id,
+        "run_root": str(supervisor.run.root),
         "provider": provider,
         "budget_exhausted": budget_exhausted,
         "inconclusive": budget_exhausted,
-        "evaluation_classification": (
-            "inconclusive" if budget_exhausted else "not_applicable"
-        ),
         "model_invoked": any(_turn_shows_model_invocation(turn) for turn in normalized),
         "turn_count": len(normalized),
-        "build_turn_count": build_turns,
-        "autonomous_build": bool(build_turns),
-        "validation_revisions": validation_revisions,
-        "autonomous_session_budget": dict(autonomous_session_budget or {}),
         "prompt_chars": sum(int(turn.get("prompt_chars") or 0) for turn in normalized),
-        "elapsed_seconds": sum(
-            float(turn.get("elapsed_seconds") or 0.0) for turn in normalized
-        ),
-        "event_count": sum(int(turn.get("event_count") or 0) for turn in normalized),
+        "elapsed_seconds": sum(float(turn.get("elapsed_seconds") or 0.0) for turn in normalized),
         "event_type_counts": dict(sorted(events.items())),
-        "tool_call_count": sum(
-            int(turn.get("tool_call_count") or 0) for turn in normalized
-        ),
+        "tool_call_count": sum(int(turn.get("tool_call_count") or 0) for turn in normalized),
         "tool_name_counts": dict(sorted(tools.items())),
         "tool_error_name_counts": dict(sorted(tool_errors.items())),
         "model_visible_leakage_audit": merge_model_visibility_audits(*visibility),
@@ -795,7 +734,12 @@ def _turn_shows_model_invocation(turn: Mapping[str, object]) -> bool:
 __all__ = [
     "AUTONOMOUS_SESSION_TIMEOUT_ENV",
     "AgentGenerationError",
+    "AgentTargetSelection",
+    "CandidateValidator",
+    "PackageOperation",
+    "TARGET_SELECTION_OUTPUT_SCHEMA",
     "resolve_agent_turn",
     "resolve_cli_provider_name",
     "run_agent_generation",
+    "run_agent_target_selection",
 ]

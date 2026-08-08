@@ -4,14 +4,10 @@ from datetime import datetime
 
 from sqlalchemy import BigInteger, Boolean, DateTime, Integer, JSON, func
 from sqlalchemy.dialects.postgresql import JSONB as PostgreSQLJSONB
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
-    pass
-
-
-class TrialAwareSession(Session):
     pass
 
 

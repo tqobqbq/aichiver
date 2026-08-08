@@ -37,16 +37,12 @@ def request_url(
     settings = get_settings()
     client_kwargs: dict[str, object] = {
         "timeout": settings.default_request_timeout_seconds,
+        "trust_env": trust_env,
         # POST redirects are returned to the caller for explicit policy.
         # Automatic 301/302/303/307/308 handling can issue a second write or
         # leak an Idempotency-Key to another origin.
         "follow_redirects": normalized_method == "GET",
     }
-    # The site-AI route tool passes ``False`` for an explicit direct route.
-    # Keep the keyword absent for normal captures so existing client adapters
-    # retain their historical constructor contract.
-    if not trust_env:
-        client_kwargs["trust_env"] = False
     if url_validator is not None:
         # httpx runs request hooks for the initial request and for every
         # automatically followed GET redirect. This keeps the policy check at
@@ -126,21 +122,18 @@ def fetch_url(
     ignore_capture_proxy: bool = False,
     url_validator: Callable[[str], None] | None = None,
 ) -> CaptureResult:
-    """GET-only compatibility wrapper around :func:`request_url`."""
+    """Capture one GET request with the shared httpx policy."""
 
-    kwargs: dict[str, object] = {
-        "method": "get",
-        "cookies": cookies,
-        "proxy": proxy,
-        "user_agent": user_agent,
-    }
-    if not trust_env:
-        kwargs["trust_env"] = False
-    if ignore_capture_proxy:
-        kwargs["ignore_capture_proxy"] = True
-    if url_validator is not None:
-        kwargs["url_validator"] = url_validator
-    return request_url(url, **kwargs)
+    return request_url(
+        url,
+        method="get",
+        cookies=cookies,
+        proxy=proxy,
+        user_agent=user_agent,
+        trust_env=trust_env,
+        ignore_capture_proxy=ignore_capture_proxy,
+        url_validator=url_validator,
+    )
 
 
 def _normalize_post_content_type(

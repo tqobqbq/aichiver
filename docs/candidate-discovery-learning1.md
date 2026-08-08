@@ -23,9 +23,9 @@
 1. 从已抓取 HTML 提取 `a[href]` 和内嵌资源候选；只有 anchor 候选参与主题模型和
    fast feedback，资源候选沿用来源页分数并扣除资源成本。
 2. 对 anchor 的规则分与 FTRL 预测只读取上述证据，再独立执行 URL 硬门。
-3. 同一发现批次按 canonical URL 合并，保留 DOM/评分证据更强的一条。这只是 URL
-   身份去重，不是页面正文去重；不得引入 `content_signature`、SimHash 或 duplicate
-   reward。
+3. 同一发现批次按 `canonical_wire_url` 合并，保留 DOM/评分证据更强的一条。这只是 URL
+   身份去重，不是页面正文去重；持久读写也只使用该 identity，不生成 Unicode/percent legacy
+   等价候选；不得引入 `content_signature`、SimHash 或 duplicate reward。
 4. 通过硬门的候选按分数做确定性或概率准入，随后写入 `get_urls`。`topic_score` 只影响
    发现准入，不改变已入库 URL 的 id-watermark sweep 顺序。
 

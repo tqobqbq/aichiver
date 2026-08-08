@@ -35,7 +35,7 @@ from webarchiver.site_ai.path_safety import (
 )
 
 
-REFERENCE_PROFILE = "webarchiver-site-ai-production-source-snapshot-v22"
+REFERENCE_PROFILE = "webarchiver-site-ai-production-source-snapshot-v25"
 REFERENCE_MANIFEST_VERSION = 1
 REFERENCE_MANIFEST_FILE = "SOURCE_SNAPSHOT.json"
 REFERENCE_README_FILE = "AGENT_REFERENCE.md"
@@ -48,12 +48,11 @@ _REFERENCE_MAX_FILE_BYTES = 1_500_000
 _REFERENCE_MAX_TOTAL_BYTES = 16_000_000
 _REFERENCE_MAX_FILES = 2_000
 
-# These roots contain the production implementation needed to understand the
-# script-generation flow.  Tests, benchmark drivers, local data/configuration,
-# and domain packages are deliberately not source roots.
+# These roots contain the production implementation needed to understand fresh
+# package authoring and execution.  Tests, benchmark drivers, local
+# data/configuration, and authored packages are deliberately not source roots.
 _SOURCE_TREES = (
     "src/webarchiver",
-    "scripts/system",
     "migrations",
     "frontend/src",
 )
@@ -72,20 +71,26 @@ _SOURCE_DIRECT_FILES = frozenset(
         "docs/architecture.md",
         "docs/persistence-principles.md",
         "docs/repository-structure.md",
+        "docs/requirements-and-framework.md",
         "docs/script-authoring.md",
-        "docs/script-runtime-capabilities.md",
-        "docs/script-runtime.md",
         "docs/security.md",
+        "docs/site-ai-package-storage-simplification-plan.md",
     }
 )
 _REQUIRED_SOURCE_FILES = frozenset(
     {
-        "docs/script-runtime-capabilities.md",
-        "docs/script-runtime.md",
-        "scripts/system/site_script_base.py",
-        "src/webarchiver/script_api/__init__.py",
+        "docs/requirements-and-framework.md",
+        "docs/script-authoring.md",
+        "docs/site-ai-package-storage-simplification-plan.md",
         "src/webarchiver/site_ai/agent_prompts.py",
-        "src/webarchiver/site_ai/tools.py",
+        "src/webarchiver/site_ai/db_broker.py",
+        "src/webarchiver/site_ai/generation_guide.py",
+        "src/webarchiver/site_ai/invocation_child.py",
+        "src/webarchiver/site_ai/invocation_supervisor.py",
+        "src/webarchiver/site_ai/lifecycle_contract.py",
+        "src/webarchiver/site_ai/lifecycle_executor.py",
+        "src/webarchiver/site_ai/router_runtime.py",
+        "src/webarchiver/site_ai/tool_catalog.py",
     }
 )
 _SOURCE_TEXT_SUFFIXES = frozenset(
@@ -185,56 +190,116 @@ _PRIVATE_KEY_RE = re.compile(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
 
 # Root listings give the model a compact route into the source without forcing
 # it to enumerate hundreds of files.  Literal search and direct reads remain
-# available for every manifest-listed file.
+# available for every snapshot-indexed file.
 _REFERENCE_ENTRYPOINTS: tuple[dict[str, object], ...] = (
     {
-        "role": "generated_crawler_scaffold",
-        "purpose": "standard codec-backed crawler module and inherited hooks",
-        "path": "scripts/system/site_script_base.py",
-        "symbols": ["SiteScript"],
+        "role": "site_ai_prompt",
+        "purpose": (
+            "fresh autonomous package-authoring prompt and trusted target-context "
+            "assembly"
+        ),
+        "path": "src/webarchiver/site_ai/agent_prompts.py",
+        "symbols": ["AUTONOMOUS_BUILD_PROMPT", "build_autonomous_prompt"],
     },
     {
-        "role": "active_plan_public_api",
-        "purpose": "public imports available to deterministic plans.py code",
-        "path": "src/webarchiver/script_api/__init__.py",
+        "role": "generation_guide",
+        "purpose": (
+            "small topic-based guide for the fixed package, lifecycle, data, and "
+            "validation contracts"
+        ),
+        "path": "src/webarchiver/site_ai/generation_guide.py",
+        "symbols": ["GENERATION_GUIDE_VERSION", "read_generation_guide"],
+    },
+    {
+        "role": "tool_catalog",
+        "purpose": (
+            "authoritative schemas for reference, evidence, draft, validation, and "
+            "finish tools"
+        ),
+        "path": "src/webarchiver/site_ai/tool_catalog.py",
+        "symbols": ["site_ai_tool_definitions"],
+    },
+    {
+        "role": "package_contract",
+        "purpose": (
+            "static fixed-entry validation for router.py:run and "
+            "lifecycle.py:LIMITS/prepare/trial"
+        ),
+        "path": "src/webarchiver/site_ai/lifecycle_contract.py",
+        "symbols": ["ROUTER_PATH", "LIFECYCLE_PATH", "parse_package_contract"],
+    },
+    {
+        "role": "invocation_context",
+        "purpose": (
+            "isolated child-side ctx.db, scratch, fixed-entry loading, and result "
+            "transport"
+        ),
+        "path": "src/webarchiver/site_ai/invocation_child.py",
+        "symbols": ["InvocationContext", "DatabaseClient", "DatabaseResult"],
+    },
+    {
+        "role": "database_broker",
+        "purpose": (
+            "process-external project transaction, SQL policy, RPC, and settlement "
+            "boundary"
+        ),
+        "path": "src/webarchiver/site_ai/db_broker.py",
+        "symbols": ["SqlPolicy", "DatabaseClient", "DatabaseResult"],
+    },
+    {
+        "role": "database_broker_transaction",
+        "purpose": "production process owner for one platform-held transaction",
+        "path": "src/webarchiver/site_ai/db_broker_transaction.py",
+        "symbols": ["BrokeredTransaction", "PsycopgConnectionSpec"],
+    },
+    {
+        "role": "invocation_supervisor",
+        "purpose": (
+            "Linux isolation, resource cleanup, and host-to-child context binding"
+        ),
+        "path": "src/webarchiver/site_ai/invocation_supervisor.py",
+        "symbols": ["LinuxInvocationSupervisor", "BrokerInvocationContextFactory"],
+    },
+    {
+        "role": "lifecycle_execution",
+        "purpose": "rollback validation and accepted prepare transaction orchestration",
+        "path": "src/webarchiver/site_ai/lifecycle_executor.py",
         "symbols": [
-            "FetchResponse",
-            "capture_routed_url",
-            "fetch_http",
-            "fetch_playwright",
-            "plan_progress",
-            "submit_url",
-            "store_artifact",
-            "reserve_rate_limit",
-            "require_rate_limit",
-            "table_ensure",
-            "table_select",
-            "table_insert",
-            "table_update",
+            "InvocationContext",
+            "validate_lifecycle",
+            "execute_accepted_prepare",
         ],
     },
     {
-        "role": "site_ai_tools",
-        "purpose": "host tool dispatch, validation, and draft boundary implementation",
-        "path": "src/webarchiver/site_ai/tools.py",
+        "role": "router_execution",
+        "purpose": (
+            "transactional execution and bounded-result settlement for router.py:run"
+        ),
+        "path": "src/webarchiver/site_ai/router_runtime.py",
+        "symbols": ["RouterExecutor"],
+    },
+    {
+        "role": "authoritative_requirements",
+        "purpose": "highest-authority product and engineering constraints",
+        "path": "docs/requirements-and-framework.md",
         "symbols": [],
     },
     {
-        "role": "site_ai_prompt",
-        "purpose": "generic autonomous generation prompt assembled with target context",
-        "path": "src/webarchiver/site_ai/agent_prompts.py",
+        "role": "fresh_package_design",
+        "purpose": (
+            "detailed fresh-schema package, review, publication, routing, and "
+            "persistence design"
+        ),
+        "path": "docs/site-ai-package-storage-simplification-plan.md",
         "symbols": [],
     },
     {
-        "role": "active_plan_guide",
-        "purpose": "concise runtime capabilities and persistence contract",
-        "path": "docs/script-runtime.md",
-        "symbols": [],
-    },
-    {
-        "role": "runtime_capability_policy",
-        "purpose": "generated-script capability and runtime-mode vocabulary",
-        "path": "docs/script-runtime-capabilities.md",
+        "role": "package_authoring_guide",
+        "purpose": (
+            "concise examples for router.py, lifecycle.py, ctx, explicit persistence, "
+            "and LIMITS"
+        ),
+        "path": "docs/script-authoring.md",
         "symbols": [],
     },
 )
@@ -1190,10 +1255,13 @@ def _reference_workflow(
         "profile": REFERENCE_PROFILE,
         "strategy": "progressive",
         "instruction": (
-            "Use the prompt, generation guide, and tool schemas first. For a concrete unresolved "
-            "implementation question, search a distinctive literal, then read only the smallest "
-            "relevant source range. The complete clean-room production source snapshot is "
-            "read-only; write the isolated draft only through draft-relative MCP tools."
+            "Use the fresh prompt, generation guide, tool schemas, and authoritative "
+            "requirements first. The only fixed package entrypoints are router.py:run "
+            "and lifecycle.py:LIMITS/prepare/trial. For a concrete unresolved "
+            "implementation question, search a distinctive literal, then read only "
+            "the smallest relevant source range. The complete clean-room production "
+            "source snapshot is read-only; write the isolated package only through "
+            "draft-relative MCP tools."
         ),
         "entrypoints": entrypoints,
         "source_snapshot_available": True,
@@ -1206,15 +1274,36 @@ def _reference_readme(source_files: Iterable[_SourceFile]) -> str:
     rows = [
         "# Clean-room production source snapshot\n",
         f"{_PROFILE_MARKER}\n",
-        "This run-scoped tree contains the relevant production implementation and public runtime",
-        "contracts. It is a read-only reference, not the generated package draft.",
-        f"Relative paths and content hashes are recorded in `{REFERENCE_MANIFEST_FILE}`.",
-        "Evaluation harnesses, tests, prior artifacts, generated site packages, local configuration,",
-        "credentials, sessions, and project instruction files are outside this snapshot.\n",
+        (
+            "This run-scoped tree contains the fresh Site-AI production implementation, "
+            "authoring"
+        ),
+        (
+            "contract, and repository import layout. It is a read-only reference, not "
+            "the package draft."
+        ),
+        (
+            "Relative paths and content hashes are recorded in "
+            f"`{REFERENCE_MANIFEST_FILE}`."
+        ),
+        (
+            "That snapshot integrity index is not a package manifest and must not be "
+            "copied into a draft."
+        ),
+        (
+            "Evaluation harnesses, tests, prior artifacts, generated site packages, "
+            "local configuration,"
+        ),
+        (
+            "credentials, sessions, and project instruction files are outside this "
+            "snapshot.\n"
+        ),
         "## Progressive entrypoints\n",
         (
-            "Use prompt/tool schemas first. Search for one distinctive literal only when a concrete "
-            "implementation question remains, then read the smallest relevant range."
+            "Use the fresh prompt, generation guide, tool schemas, and authoritative "
+            "requirements first. Search for one distinctive literal only when a "
+            "concrete implementation question remains, then read the smallest relevant "
+            "range."
         ),
     ]
     for item in _REFERENCE_ENTRYPOINTS:

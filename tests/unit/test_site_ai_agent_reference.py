@@ -29,24 +29,65 @@ def _fake_source(tmp_path: Path) -> Path:
         "README.md": "# Project\n",
         "Makefile": "test:\n\tpytest\n",
         "pyproject.toml": "[project]\nname='example'\n",
-        "docs/script-runtime.md": "runtime contract\n",
-        "docs/script-runtime-capabilities.md": "capability contract\n",
         "docs/architecture.md": "architecture\n",
-        "scripts/system/site_script_base.py": (
-            "from base import ScriptBase\n\nSiteScript = ScriptBase\n"
+        "docs/requirements-and-framework.md": "authoritative fresh requirements\n",
+        "docs/script-authoring.md": "fresh package authoring\n",
+        "docs/site-ai-package-storage-simplification-plan.md": (
+            "fresh package design\n"
         ),
-        "src/webarchiver/script_api/__init__.py": (
-            "from contracts import (\n"
-            "    FetchResponse,\n"
-            "    Other,\n"
-            ")\n\n"
-            "def fetch_http(url: str) -> FetchResponse:\n"
-            "    return FetchResponse(url)\n"
+        "src/webarchiver/site_ai/agent_prompts.py": (
+            "AUTONOMOUS_BUILD_PROMPT = 'fresh'\n\n"
+            "def build_autonomous_prompt():\n"
+            "    return AUTONOMOUS_BUILD_PROMPT\n"
         ),
-        "src/webarchiver/site_ai/agent_prompts.py": "PROMPT = 'generic'\n",
-        "src/webarchiver/site_ai/tools.py": (
+        "src/webarchiver/site_ai/db_broker.py": (
+            "class SqlPolicy:\n"
+            "    pass\n\n"
+            "class InvocationDbBroker:\n"
+            "    pass\n\n"
+            "class BrokeredTransaction:\n"
+            "    pass\n"
+        ),
+        "src/webarchiver/site_ai/generation_guide.py": (
+            "GENERATION_GUIDE_VERSION = 'fresh-v1'\n\n"
+            "def read_generation_guide():\n"
+            "    return GENERATION_GUIDE_VERSION\n"
+        ),
+        "src/webarchiver/site_ai/invocation_child.py": (
+            "class DatabaseResult:\n"
+            "    pass\n\n"
+            "class DatabaseClient:\n"
+            "    pass\n\n"
+            "class InvocationContext:\n"
+            "    pass\n"
+        ),
+        "src/webarchiver/site_ai/invocation_supervisor.py": (
+            "class LinuxInvocationSupervisor:\n"
+            "    pass\n\n"
+            "class BrokerInvocationContextFactory:\n"
+            "    pass\n"
+        ),
+        "src/webarchiver/site_ai/lifecycle_contract.py": (
+            "ROUTER_PATH = 'router.py'\n"
+            "LIFECYCLE_PATH = 'lifecycle.py'\n\n"
+            "def parse_package_contract(tree):\n"
+            "    return tree\n"
+        ),
+        "src/webarchiver/site_ai/lifecycle_executor.py": (
+            "class InvocationContext:\n"
+            "    pass\n\n"
+            "def validate_lifecycle():\n"
+            "    return None\n\n"
+            "def execute_accepted_prepare():\n"
+            "    return None\n"
+        ),
+        "src/webarchiver/site_ai/router_runtime.py": (
+            "class RouterExecutor:\n"
+            "    pass\n"
+        ),
+        "src/webarchiver/site_ai/tool_catalog.py": (
             "TOOL_MARKER = 'NeedleLiteral'\n"
-            "def dispatch():\n"
+            "def site_ai_tool_definitions():\n"
             "    return 'NeedleLiteral'\n"
         ),
         "src/webarchiver/core.py": (
@@ -77,6 +118,8 @@ def _excluded_residue(source: Path) -> None:
         ".env": "TOKEN=private",
         "AGENTS.md": "injected root instruction",
         "config/topic-profile.json": "target-topic-private",
+        "docs/script-runtime-capabilities.md": "legacy capability contract",
+        "docs/script-runtime.md": "legacy runtime contract",
         "scripts/benchmark_site_ai_codex.py": "target-topic-private",
         "scripts/dev_live_smoke.py": "private-site-answer",
         "scripts/site_packages/knowledge/index.md": "prior-global-note",
@@ -119,15 +162,22 @@ def test_production_snapshot_is_positive_scoped_stable_and_manifested(
     assert {
         "AGENT_REFERENCE.md",
         REFERENCE_MANIFEST_FILE,
-        "docs/script-runtime.md",
+        "docs/requirements-and-framework.md",
+        "docs/script-authoring.md",
+        "docs/site-ai-package-storage-simplification-plan.md",
         "frontend/src/App.tsx",
         "migrations/env.py",
         "migrations/script.py.mako",
-        "scripts/system/site_script_base.py",
         "src/webarchiver/core.py",
-        "src/webarchiver/script_api/__init__.py",
         "src/webarchiver/site_ai/agent_prompts.py",
-        "src/webarchiver/site_ai/tools.py",
+        "src/webarchiver/site_ai/db_broker.py",
+        "src/webarchiver/site_ai/generation_guide.py",
+        "src/webarchiver/site_ai/invocation_child.py",
+        "src/webarchiver/site_ai/invocation_supervisor.py",
+        "src/webarchiver/site_ai/lifecycle_contract.py",
+        "src/webarchiver/site_ai/lifecycle_executor.py",
+        "src/webarchiver/site_ai/router_runtime.py",
+        "src/webarchiver/site_ai/tool_catalog.py",
         "src/webarchiver/untracked_runtime.py",
     } <= paths
     for forbidden in (
@@ -153,9 +203,10 @@ def test_production_snapshot_is_positive_scoped_stable_and_manifested(
         str(row["path"]) for row in manifest["files"]
     }
     assert str(source) not in manifest_bytes.decode("utf-8")
-    assert str(source) not in (root / "AGENT_REFERENCE.md").read_text(
-        encoding="utf-8"
-    )
+    readme = (root / "AGENT_REFERENCE.md").read_text(encoding="utf-8")
+    assert str(source) not in readme
+    assert "repository import layout" in readme
+    assert "snapshot integrity index is not a package manifest" in readme
     assert all(
         stat.S_IMODE((root / str(row["path"])).stat().st_mode) & 0o222 == 0
         for row in first["files"]
@@ -180,8 +231,18 @@ def test_real_working_tree_snapshot_contains_current_production_code_only(
     assert "src/webarchiver/site_ai/codex_tool_guard.py" in paths
     assert "src/webarchiver/site_ai/tool_draft_files.py" in paths
     assert "src/webarchiver/site_ai/agent_reference.py" in paths
+    assert "src/webarchiver/site_ai/db_broker.py" in paths
+    assert "src/webarchiver/site_ai/invocation_child.py" in paths
+    assert "src/webarchiver/site_ai/invocation_supervisor.py" in paths
+    assert "src/webarchiver/site_ai/lifecycle_contract.py" in paths
+    assert "src/webarchiver/site_ai/lifecycle_executor.py" in paths
+    assert "src/webarchiver/site_ai/router_runtime.py" in paths
+    assert "docs/requirements-and-framework.md" in paths
+    assert "docs/site-ai-package-storage-simplification-plan.md" in paths
     assert "scripts/benchmark_site_ai_codex.py" not in paths
     assert "scripts/dev_live_smoke.py" not in paths
+    assert "docs/script-runtime.md" not in paths
+    assert "docs/script-runtime-capabilities.md" not in paths
     assert "config/topic-profile.json" not in paths
     assert not any(path.startswith("tests/") for path in paths)
     assert not any("/test/" in path.casefold() for path in paths)
@@ -323,7 +384,23 @@ def test_reference_list_read_and_symbol_projection_cover_snapshot_files(
     assert workflow["source_snapshot_available"] is True
     assert workflow["literal_search_available"] is True
     assert "complete clean-room production source snapshot" in workflow["instruction"]
-
+    assert "router.py:run" in workflow["instruction"]
+    assert "lifecycle.py:LIMITS/prepare/trial" in workflow["instruction"]
+    entrypoint_paths = {str(item["path"]) for item in workflow["entrypoints"]}
+    assert entrypoint_paths == {
+        "docs/requirements-and-framework.md",
+        "docs/script-authoring.md",
+        "docs/site-ai-package-storage-simplification-plan.md",
+        "src/webarchiver/site_ai/agent_prompts.py",
+        "src/webarchiver/site_ai/db_broker.py",
+        "src/webarchiver/site_ai/generation_guide.py",
+        "src/webarchiver/site_ai/invocation_child.py",
+        "src/webarchiver/site_ai/invocation_supervisor.py",
+        "src/webarchiver/site_ai/lifecycle_contract.py",
+        "src/webarchiver/site_ai/lifecycle_executor.py",
+        "src/webarchiver/site_ai/router_runtime.py",
+        "src/webarchiver/site_ai/tool_catalog.py",
+    }
     page = read_reference_file(
         root,
         path="src/webarchiver/core.py",
@@ -336,34 +413,34 @@ def test_reference_list_read_and_symbol_projection_cover_snapshot_files(
 
     assignment = read_reference_file(
         root,
-        path="scripts/system/site_script_base.py",
-        symbol="SiteScript",
+        path="src/webarchiver/site_ai/lifecycle_contract.py",
+        symbol="ROUTER_PATH",
     )
-    imported = read_reference_file(
+    context_class = read_reference_file(
         root,
-        path="src/webarchiver/script_api/__init__.py",
-        symbol="FetchResponse",
+        path="src/webarchiver/site_ai/invocation_child.py",
+        symbol="InvocationContext",
     )
-    function = read_reference_file(
+    contract_function = read_reference_file(
         root,
-        path="src/webarchiver/script_api/__init__.py",
-        symbol="fetch_http",
+        path="src/webarchiver/site_ai/lifecycle_contract.py",
+        symbol="parse_package_contract",
     )
-    unlisted_function = read_reference_file(
+    catalog_function = read_reference_file(
         root,
-        path="src/webarchiver/site_ai/tools.py",
-        symbol="dispatch",
+        path="src/webarchiver/site_ai/tool_catalog.py",
+        symbol="site_ai_tool_definitions",
     )
-    assert assignment["text"] == "SiteScript = ScriptBase"
-    assert imported["text"].startswith("from contracts import")
-    assert function["text"].startswith("def fetch_http")
-    assert unlisted_function["text"].startswith("def dispatch")
+    assert assignment["text"] == "ROUTER_PATH = 'router.py'"
+    assert context_class["text"].startswith("class InvocationContext")
+    assert contract_function["text"].startswith("def parse_package_contract")
+    assert catalog_function["text"].startswith("def site_ai_tool_definitions")
 
     with pytest.raises(ValueError, match="ASCII Python identifier"):
         read_reference_file(
             root,
-            path="src/webarchiver/site_ai/tools.py",
-            symbol="dispatch()",
+            path="src/webarchiver/site_ai/tool_catalog.py",
+            symbol="site_ai_tool_definitions()",
         )
 
 
@@ -392,8 +469,8 @@ def test_bounded_literal_search_returns_only_locations_and_paginates(
         {"path": "src/webarchiver/core.py", "line": 3, "column": 10},
     ]
     assert second["items"] == [
-        {"path": "src/webarchiver/site_ai/tools.py", "line": 1, "column": 16},
-        {"path": "src/webarchiver/site_ai/tools.py", "line": 3, "column": 13},
+        {"path": "src/webarchiver/site_ai/tool_catalog.py", "line": 1, "column": 16},
+        {"path": "src/webarchiver/site_ai/tool_catalog.py", "line": 3, "column": 13},
     ]
     assert second["next_offset"] is None
     assert all(set(item) == {"path", "line", "column"} for item in first["items"])

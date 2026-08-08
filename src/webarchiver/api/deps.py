@@ -2,29 +2,79 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
-from webarchiver.db.session import get_db
+from webarchiver.db.session import SessionLocal
+from webarchiver.route_packages.execution_context import bind_execution_scope
+from webarchiver.route_packages.routing import (
+    GlobalExecutionScope,
+    RouteDecision,
+)
 
 
 DbSession = Session
 
 
-def db_session() -> Iterator[Session]:
-    for session in get_db():
-        _apply_runtime_overrides(session)
-        yield session
+def global_execution_scope(request: Request) -> Iterator[GlobalExecutionScope]:
+    """Acquire the shared project-DB gate before any data Session exists."""
+
+    runtime = getattr(request.app.state, "site_ai_runtime", None)
+    if runtime is None:
+        raise HTTPException(status_code=503, detail="execution boundary unavailable")
+    try:
+        execution = runtime.require_execution()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="execution boundary unavailable",
+        ) from exc
+    try:
+        context = execution.execution_scope()
+        scope = context.__enter__()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="database gate indeterminate",
+        ) from exc
+    try:
+        if not scope.can_execute:
+            detail = (
+                "database maintenance"
+                if scope.decision is RouteDecision.MAINTENANCE
+                else "database gate indeterminate"
+            )
+            raise HTTPException(status_code=503, detail=detail)
+        with bind_execution_scope(scope):
+            request.state.global_execution_scope = scope
+            yield scope
+    finally:
+        context.__exit__(None, None, None)
 
 
-def _apply_runtime_overrides(session: Session) -> None:
-    """Best-effort push of DB setting overrides onto the Settings singleton.
-
-    TTL-cached inside the application layer, so this is at most one small query
-    per cache window. Never lets an overlay problem break an API request.
-    """
-    from webarchiver.application.runtime_settings import apply_runtime_overrides
+def db_session(
+    scope: GlobalExecutionScope = Depends(global_execution_scope),
+) -> Iterator[Session]:
+    """Open and close the request Session wholly inside the global lease."""
 
     try:
-        apply_runtime_overrides(session)
-    except Exception:
-        session.rollback()
+        session = SessionLocal(execution_scope=scope)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="database unavailable") from exc
+    try:
+        yield session
+        try:
+            scope.assert_active()
+        except Exception as exc:
+            quarantine = getattr(scope, "quarantine", None)
+            if callable(quarantine):
+                quarantine(exc)
+            raise HTTPException(
+                status_code=503,
+                detail="database gate became indeterminate",
+            ) from exc
+    finally:
+        session.close()
+
+
+__all__ = ["DbSession", "db_session", "global_execution_scope"]

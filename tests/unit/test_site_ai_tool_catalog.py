@@ -1,334 +1,115 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-
-from jsonschema import Draft202012Validator
-from pydantic import BaseModel
-
-from webarchiver.site_ai.contracts import (
-    FailurePolicy,
-    OneOfRecordSchemaContract,
-    RecordIdentityContract,
-    RecordRelationAssert,
-    RecordSchemaContract,
-    RuntimeEnrichmentContract,
-    RuntimeRecordAsserts,
-    SemanticPolicyContract,
-    VolatileSpec,
+from webarchiver.site_ai.tool_catalog import (
+    BUILD_DIRECT_TOOL_NAMES,
+    autonomous_tool_prompt_hint,
+    site_ai_tool_definitions,
 )
-from webarchiver.site_ai.tool_catalog import site_ai_tool_definitions
 
 
-def _edit_codec_parameters() -> Mapping[str, object]:
-    definition = next(
-        item
-        for item in site_ai_tool_definitions()
-        if item["name"] == "edit_codec_contract"
-    )
-    return definition["parameters"]
+def _definitions() -> dict[str, dict[str, object]]:
+    return {str(item["name"]): item for item in site_ai_tool_definitions()}
 
 
-def _tool_parameters(name: str) -> Mapping[str, object]:
-    definition = next(
-        item for item in site_ai_tool_definitions() if item["name"] == name
-    )
-    return definition["parameters"]
-
-
-def _matches_action_shape(branch: Mapping[str, object], payload: Mapping[str, object]) -> bool:
-    properties = branch["properties"]
-    required = set(branch["required"])
-    action = properties["action"]
-    return (
-        required <= set(payload) <= set(properties)
-        and payload.get("action") in action["enum"]
-    )
-
-
-def _serialized_model_fields(model: type[BaseModel]) -> set[str]:
-    return {
-        str(field.alias or name)
-        for name, field in model.model_fields.items()
+def test_fresh_authoring_surface_has_one_directory_validation_tool() -> None:
+    definitions = _definitions()
+    assert "validate_candidate" in definitions
+    schema = definitions["validate_candidate"]["parameters"]
+    assert schema == {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {},
+        "required": [],
     }
+    for legacy in ("validate_draft", "execute_live_check", "execute_plan_check"):
+        assert legacy not in definitions
+        assert legacy not in BUILD_DIRECT_TOOL_NAMES
 
 
-def test_edit_codec_field_actions_have_exact_action_specific_shapes() -> None:
-    parameters = _edit_codec_parameters()
-    actions = parameters["properties"]["field_actions"]
-    assert actions["minItems"] == 1
-    branches = actions["items"]["oneOf"]
-    by_action = {
-        branch["properties"]["action"]["enum"][0]: branch
-        for branch in branches
-    }
+def test_file_tools_allow_nested_arbitrary_paths_and_keep_cas() -> None:
+    definitions = _definitions()
+    read_item = definitions["read_draft_files"]["parameters"]["properties"]["files"]["items"]
+    patch_item = definitions["patch_draft_files"]["parameters"]["properties"]["files"]["items"]
+    write_item = definitions["write_draft_files"]["parameters"]["properties"]["files"]["items"]
+    delete_item = definitions["delete_draft_files"]["parameters"]["properties"]["files"]["items"]
 
-    assert set(by_action) == {
-        "rename",
-        "opaque",
-        "unopaque",
-        "noextract",
-        "volatile",
-        "derive_identity",
-        "assert_scope",
-        "project_embedded",
-    }
-    expected_extras = {
-        "rename": {"new_field"},
-        "derive_identity": {"source_field"},
-        "assert_scope": {"assert_depth"},
-        "project_embedded": {"mode", "path_prefixes"},
-    }
-    for action, branch in by_action.items():
-        extras = expected_extras.get(action, set())
-        assert branch["additionalProperties"] is False
-        assert set(branch["properties"]) == {"action", "field", *extras}
-        assert set(branch["required"]) == {"action", "field", *extras}
-
-    assert not any(
-        _matches_action_shape(branch, {"action": "rename", "field": "title"})
-        for branch in branches
-    )
-    assert not any(
-        _matches_action_shape(
-            branch,
-            {
-                "action": "derive_identity",
-                "field": "copy",
-                "new_field": "source",
-            },
-        )
-        for branch in branches
-    )
-    assert sum(
-        _matches_action_shape(
-            branch,
-            {
-                "action": "assert_scope",
-                "field": "main/article",
-                "assert_depth": "deep",
-            },
-        )
-        for branch in branches
-    ) == 1
-    assert "Exact hole path" in by_action["rename"]["properties"]["field"][
-        "description"
+    assert "pattern" not in read_item["properties"]["path"]
+    assert "pattern" not in write_item["properties"]["path"]
+    assert patch_item["properties"]["expected_sha256"]["pattern"] == "^[0-9a-f]{64}$"
+    assert patch_item["properties"]["replacements"]["items"]["required"] == [
+        "old",
+        "new",
     ]
-    projection = by_action["project_embedded"]["properties"]
-    assert projection["mode"]["enum"] == ["retain", "ignore"]
-    assert projection["path_prefixes"]["minItems"] == 1
-    assert projection["path_prefixes"]["maxItems"] == 16
-    assert projection["path_prefixes"]["items"]["maxLength"] == 256
+    assert write_item["properties"]["expected_sha256"]["pattern"] == "^(?:absent|[0-9a-f]{64})$"
+    assert delete_item["properties"]["expected_sha256"]["pattern"] == "^[0-9a-f]{64}$"
+    assert "paired-file deletion rules" in definitions["delete_draft_files"]["description"]
 
 
-def test_edit_codec_contract_schema_matches_public_editable_sections() -> None:
-    parameters = _edit_codec_parameters()
-    contract = parameters["properties"]["contract"]
-    properties = contract["properties"]
-
-    assert parameters["required"] == ["codec_path"]
-    assert {
-        tuple(branch["required"])
-        for branch in parameters["anyOf"]
-    } == {
-        ("page_type",),
-        ("url_patterns",),
-        ("contract",),
-        ("field_actions",),
-        ("equal_relations",),
-    }
-    assert parameters["properties"]["equal_relations"]["minItems"] == 1
-    assert parameters["dependentRequired"] == {
-        "equal_relations": ["capture_ids"]
-    }
-    relation_fields = parameters["properties"]["equal_relations"]["items"][
-        "properties"
-    ]
-    assert "executable record scope" in relation_fields["source_field"][
-        "description"
-    ]
-    assert contract["additionalProperties"] is False
-    assert contract["minProperties"] == 1
-    assert set(properties) == {
-        "record_schema",
-        "record_identity",
-        "semantic_policy",
-        "record_asserts",
-        "runtime_enrichment",
-        "runtime_asserts",
-        "failure_policy",
-        "defaults",
-        "volatiles",
-    }
-
-    record_schema, oneof_schema = properties["record_schema"]["oneOf"]
-    assert record_schema["additionalProperties"] is False
-    assert set(record_schema["properties"]) == _serialized_model_fields(
-        RecordSchemaContract
-    )
-    assert set(record_schema["required"]) == {
-        "record_type",
-        "required_fields",
-        "key_fields",
-    }
-    assert oneof_schema["additionalProperties"] is False
-    assert set(oneof_schema["properties"]) == _serialized_model_fields(
-        OneOfRecordSchemaContract
-    )
-    forms = oneof_schema["properties"]["oneof_forms"]
-    assert forms["minProperties"] == 2
-    assert forms["additionalProperties"] == record_schema
-
-    semantic_policy = properties["semantic_policy"]
-    assert semantic_policy["additionalProperties"] is False
-    assert set(semantic_policy["properties"]) == _serialized_model_fields(
-        SemanticPolicyContract
-    )
-    assert "opaque_data" not in semantic_policy["properties"]
-
-    failure_policy = properties["failure_policy"]
-    assert failure_policy["additionalProperties"] is False
-    assert set(failure_policy["properties"]) == _serialized_model_fields(FailurePolicy)
-    assert "bogus" not in failure_policy["properties"]
-
-    exact_models = {
-        "record_identity": RecordIdentityContract,
-        "runtime_enrichment": RuntimeEnrichmentContract,
-        "runtime_asserts": RuntimeRecordAsserts,
-    }
-    for name, model in exact_models.items():
-        assert properties[name]["additionalProperties"] is False
-        assert set(properties[name]["properties"]) == _serialized_model_fields(model)
-    record_assert = properties["record_asserts"]["items"]
-    assert record_assert["additionalProperties"] is False
-    assert set(record_assert["properties"]) == _serialized_model_fields(
-        RecordRelationAssert
-    )
-    volatile_spec = properties["volatiles"]["additionalProperties"]
-    assert volatile_spec["additionalProperties"] is False
-    assert set(volatile_spec["properties"]) == _serialized_model_fields(VolatileSpec)
-    assert properties["defaults"]["additionalProperties"] is True
-
-
-def test_live_check_schema_declares_site_neutral_listing_flow_contract() -> None:
-    validate = _tool_parameters("validate_draft")
-    check = validate["properties"]["artifacts"]["properties"]["live_checks"][
-        "items"
-    ]
-    properties = check["properties"]
-
-    assert check["additionalProperties"] is False
-    assert {"discovery_links", "inline_entity_fields", "pagination"} <= set(
-        properties
-    )
-    discovery = properties["discovery_links"]
-    assert discovery["minItems"] == 1
-    assert discovery["items"]["additionalProperties"] is False
-    assert set(discovery["items"]["properties"]) == {
-        "field",
-        "target_crawler",
-        "target_page_type",
-        "min_urls",
-    }
-    assert discovery["items"]["properties"]["min_urls"]["minimum"] == 1
-
-    variants = properties["pagination"]["oneOf"]
-    assert len(variants) == 3
-    assert all(branch["additionalProperties"] is False for branch in variants)
-    assert {tuple(branch["required"]) for branch in variants} == {
-        ("next_url_field", "target_crawler"),
-        ("collected_count_field", "total_count_field"),
-        ("terminal_field",),
-    }
-
-    listing = {
-        "url": "https://example.com/items",
-        "page_type": "item-listing",
-        "page_role": "listing",
-        "crawler": "0.py",
-        "source_capture_ids": [1],
-        "record_types": ["item-listing"],
-        "required_fields": ["source_url", "entities", "is_terminal"],
-        "inline_entity_fields": ["entities"],
-        "pagination": {"terminal_field": "is_terminal"},
-        "reason": "representative listing",
-    }
-    assert list(Draft202012Validator(check).iter_errors(listing)) == []
-    non_listing_with_flow = {**listing, "page_role": "other"}
-    assert list(Draft202012Validator(check).iter_errors(non_listing_with_flow))
-
-
-def test_validate_draft_schema_requires_strict_active_crawl_assessment() -> None:
-    validate = _tool_parameters("validate_draft")
-    artifacts = validate["properties"]["artifacts"]
-    assessment = artifacts["properties"]["active_crawl"]
-
-    assert "active_crawl" in artifacts["required"]
-    assert len(assessment["oneOf"]) == 2
-    worthwhile, declined = assessment["oneOf"]
-    assert worthwhile["additionalProperties"] is False
-    assert worthwhile["required"] == ["worthwhile", "evidence"]
-    assert worthwhile["properties"]["worthwhile"] == {
-        "type": "boolean",
-        "const": True,
-    }
-    assert declined["additionalProperties"] is False
-    assert declined["required"] == ["worthwhile", "reason"]
-    assert declined["properties"]["worthwhile"] == {
-        "type": "boolean",
-        "const": False,
-    }
-
-    validator = Draft202012Validator(assessment)
-    assert list(
-        validator.iter_errors(
-            {"worthwhile": True, "evidence": "stable freshness boundary"}
-        )
-    ) == []
-    assert list(
-        validator.iter_errors(
-            {"worthwhile": False, "reason": "no repeatable new entities"}
-        )
-    ) == []
-    for invalid in (
-        {"worthwhile": True},
-        {"worthwhile": False},
-        {"worthwhile": 1, "evidence": "coerced boolean"},
-        {"worthwhile": True, "evidence": "ok", "reason": "ambiguous"},
+def test_catalog_has_no_codec_or_plan_governance_identity() -> None:
+    definitions = _definitions()
+    for legacy_tool in (
+        "induce_page_codec",
+        "merge_page_codecs",
+        "validate_codec",
+        "execute_plan_check",
     ):
-        assert list(validator.iter_errors(invalid))
+        assert legacy_tool not in definitions
+    combined = "\n".join(str(item) for item in definitions.values())
+    assert "N.codec.html" not in combined
+    assert "FinishArtifacts" not in combined
+    assert "active_crawl" not in combined
+    assert "live_checks" not in combined
 
 
-def test_execute_live_check_schema_accepts_one_nonempty_batch() -> None:
-    definition = next(
-        item
-        for item in site_ai_tool_definitions()
-        if item["name"] == "execute_live_check"
-    )
-    execute = definition["parameters"]
-
-    assert "must pass" in definition["description"]
-    assert "Decide whether" not in definition["description"]
-    assert execute["additionalProperties"] is False
-    assert execute["required"] == ["checks"]
-    checks = execute["properties"]["checks"]
-    assert checks["type"] == "array"
-    assert checks["minItems"] == 1
-    assert checks["items"]["additionalProperties"] is False
-    assert "without dropping checks" in checks["description"]
+def test_guide_schema_lists_only_real_fresh_topics() -> None:
+    guide = _definitions()["read_generation_guide"]
+    assert guide["parameters"]["properties"]["topic"]["enum"] == [
+        "index",
+        "package",
+        "lifecycle",
+        "data",
+        "content",
+        "recurrence",
+        "evidence",
+        "knowledge",
+        "validate",
+        "finish",
+    ]
 
 
-def test_execute_plan_check_schema_accepts_one_nonempty_mapping() -> None:
-    execute = _tool_parameters("execute_plan_check")
+def test_tool_hint_is_compact_and_mentions_empty_validation_call() -> None:
+    hint = autonomous_tool_prompt_hint("codex")
+    assert "validate_candidate({})" in hint
+    assert "tools.mcp__webarchiver__<name>" in hint
+    assert "ALL_TOOLS" in hint
+    assert "validate_draft" not in hint
 
-    assert execute["additionalProperties"] is False
-    assert execute["required"] == ["plans"]
-    plans = execute["properties"]["plans"]
-    assert plans["type"] == "object"
-    assert plans["minProperties"] == 1
-    assert "without dropping entries" in plans["description"]
-    assert list(Draft202012Validator(execute).iter_errors({"plans": {}}))
-    assert list(
-        Draft202012Validator(execute).iter_errors(
-            {"plans": {"plans.py:incremental": 900}}
-        )
-    ) == []
+    claude = autonomous_tool_prompt_hint("claude")
+    assert "mcp__webarchiver__<name>" in claude
+    assert "inside `exec`" not in claude
+
+    revision = autonomous_tool_prompt_hint("codex", revision=True)
+    assert "draft already contains a candidate" in revision
+    assert 'read_draft_files({"files"' in revision
+    assert "Each path appears once per call" in revision
+    assert "whole call return at most 24000 actual characters" in revision
+    assert "Use patch_draft_files for localized edits" in revision
+    assert "each old fragment must match once" in revision
+    assert "never line fields" in revision
+    assert "next_body_offset as body_offset" in revision
+    assert "Do not repeat apex, route, notes, guide, reference, or live-evidence reads" in revision
+
+
+def test_draft_read_description_forbids_duplicate_paths() -> None:
+    description = str(_definitions()["read_draft_files"]["description"])
+    assert "each path at most once per call" in description
+    assert "total at most 24000 actual characters" in description
+
+
+def test_live_fetch_is_explicit_zero_persistence_authoring_evidence() -> None:
+    description = str(_definitions()["fetch_live_url"]["description"])
+    assert "Explicit authoring-evidence action" in description
+    assert "bounded in-memory observation" in description
+    assert "does not archive" in description
+    assert "not router fetch behavior" in description
+    assert "Cross-origin APIs/media are allowed" in description

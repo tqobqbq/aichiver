@@ -7,8 +7,6 @@ import { CursorLoadMore, JsonBlock, PageSection, QueryState, StatusBadge, format
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '../lib/pagination';
 import { useToast } from '../lib/toast';
 
-type DossierTab = 'detail' | 'manifest' | 'dependencies' | 'debug';
-
 const optionalSecond = (value: string, label: string): number | undefined => {
   const text = value.trim();
   if (!text) return undefined;
@@ -29,7 +27,6 @@ export const ArchivePage = () => {
   const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
   const [selectedCapture, setSelectedCapture] = useState<ArchiveCaptureItem | null>(null);
   const [timestamp, setTimestamp] = useState('');
-  const [dossierTab, setDossierTab] = useState<DossierTab>('detail');
 
   const urls = useInfiniteQuery({
     queryKey: ['archive', 'urls', searchParams],
@@ -47,14 +44,8 @@ export const ArchivePage = () => {
     enabled: selectedUrl !== null,
   });
   const dossier = useQuery({
-    queryKey: ['archive', 'dossier', selectedCapture?.kind, selectedCapture?.id, dossierTab],
-    queryFn: () => {
-      const capture = selectedCapture as ArchiveCaptureItem;
-      if (dossierTab === 'detail') return api.captureDetail(capture.kind, capture.id);
-      if (dossierTab === 'manifest') return api.captureManifest(capture.kind, capture.id);
-      if (dossierTab === 'dependencies') return api.captureDependencies(capture.kind, capture.id);
-      return api.captureDebug(capture.kind, capture.id);
-    },
+    queryKey: ['archive', 'dossier', selectedCapture?.kind, selectedCapture?.id],
+    queryFn: () => api.captureDetail((selectedCapture as ArchiveCaptureItem).kind, (selectedCapture as ArchiveCaptureItem).id),
     enabled: selectedCapture !== null,
   });
 
@@ -185,15 +176,12 @@ export const ArchivePage = () => {
           <PageSection title="Archived Replay" actions={replayHref ? <><button className="icon-button secondary" type="button" onClick={() => void copyReplay()} title="Copy replay URL" aria-label="Copy replay URL"><Copy size={17} /></button><a className="icon-link" href={replayHref} target="_blank" rel="noreferrer" title="Open full replay"><ExternalLink size={17} /></a></> : undefined}>
             <div className="replay-toolbar">
               <label className="field"><span>Target Unix second</span><input type="number" min="0" step="1" value={timestamp} onChange={(event) => setTimestamp(event.target.value)} /></label>
-              <dl><div><dt>Script</dt><dd>{selectedCapture.script_path ?? selectedCapture.script_id ?? 'Unknown'}</dd></div><div><dt>Request</dt><dd>{selectedCapture.kind === 'post' ? `${selectedCapture.request_content_type ?? 'unknown'} · ${formatBytes(selectedCapture.request_body_size)}` : 'GET'}</dd></div></dl>
+              <dl><div><dt>Capture</dt><dd>{selectedCapture.kind.toUpperCase()} #{selectedCapture.id}</dd></div><div><dt>Request</dt><dd>{selectedCapture.kind === 'post' ? `${selectedCapture.request_content_type ?? 'unknown'} · ${formatBytes(selectedCapture.request_body_size)}` : 'GET'}</dd></div></dl>
             </div>
             {replayHref ? <iframe key={replayHref} className="replay-frame" title="Archived page replay" src={replayHref} sandbox="allow-scripts allow-forms allow-same-origin allow-modals allow-popups allow-downloads" /> : <div className="state">POST responses replay only when an archived page issues the matching POST request.</div>}
           </PageSection>
 
-          <PageSection title="Capture Dossier">
-            <div className="tabs" role="tablist">
-              {(['detail', 'manifest', 'dependencies', 'debug'] as DossierTab[]).map((tab) => <button type="button" role="tab" aria-selected={dossierTab === tab} className={dossierTab === tab ? 'active' : ''} key={tab} onClick={() => setDossierTab(tab)}>{tab === 'dependencies' ? 'Dependencies' : tab[0].toUpperCase() + tab.slice(1)}</button>)}
-            </div>
+          <PageSection title="Capture Detail">
             <QueryState loading={dossier.isPending} error={!dossier.data ? dossier.error : null} staleError={dossier.data ? dossier.error : null} refreshing={dossier.isFetching && !dossier.isPending} onRetry={() => void dossier.refetch()}><JsonBlock value={dossier.data ?? {}} /></QueryState>
           </PageSection>
         </div>

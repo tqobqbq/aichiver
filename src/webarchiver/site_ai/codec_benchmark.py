@@ -56,8 +56,6 @@ class _Candidate:
     compile_seconds: float
     codec_fixed_point: bool
     codec_semantic_fixed_point: bool
-    governance_passed: bool
-    governance_error: str | None
     induction_self_consistent: bool
     raw_natural_induction: dict[str, object]
     induction_results: list[AssertResult]
@@ -98,7 +96,6 @@ _MIXED_SELECTION_FAILURE_STATUSES = frozenset({
     "tool_induction_failed",
     "no_compilable_unified_codec",
     "no_direct_form_oneof",
-    "no_compilable_candidates",  # legacy report status
 })
 _ROUND_TRIP_ERROR_TYPE_LIMIT = 5
 _SAME_TEMPLATE_MUTATIONS = {
@@ -535,7 +532,6 @@ def _run_swde_group(
         if candidate.induction_self_consistent
         and candidate.codec_fixed_point
         and candidate.codec_semantic_fixed_point
-        and candidate.governance_passed
     ]
     selections = {
         "default": _selection_payload(default, oracle, strategy="default"),
@@ -552,7 +548,7 @@ def _run_swde_group(
             if conservative_candidates
             else {
                 "abstained": True,
-                "reason": "no_candidate_passed_self_consistency_fixed_point_and_governance",
+                "reason": "no_candidate_passed_self_consistency_and_fixed_point_checks",
                 "candidate_count": len(candidates),
             }
         ),
@@ -591,7 +587,6 @@ def _run_swde_group(
             "candidate_count": len(templates),
             "compilable_candidate_count": len(candidates),
             "candidate_errors": candidate_errors,
-            "governance_passed_count": sum(candidate.governance_passed for candidate in candidates),
             "codec_fixed_point_count": sum(candidate.codec_fixed_point for candidate in candidates),
             "codec_semantic_fixed_point_count": sum(candidate.codec_semantic_fixed_point for candidate in candidates),
             "self_consistent_candidate_count": sum(candidate.induction_self_consistent for candidate in candidates),
@@ -654,7 +649,6 @@ def _build_candidate(
     reparsed = from_codec_html(codec_html)
     codec_fixed_point = to_codec_html(reparsed) == codec_html
     codec_semantic_fixed_point = codec_fixed_point and _hole_signatures(template) == _hole_signatures(reparsed)
-    governance_passed, governance_error = _governance_result(template)
     induction_results, induction_elapsed = _evaluate(plan, induction)
     dev_results, dev_elapsed = _evaluate(plan, dev)
     test_results, test_elapsed = _evaluate(plan, test)
@@ -698,8 +692,6 @@ def _build_candidate(
         compile_seconds=compile_seconds,
         codec_fixed_point=codec_fixed_point,
         codec_semantic_fixed_point=codec_semantic_fixed_point,
-        governance_passed=governance_passed,
-        governance_error=governance_error,
         induction_self_consistent=induction_self_consistent,
         raw_natural_induction=raw_natural_induction,
         induction_results=induction_results,
@@ -865,7 +857,6 @@ def _candidate_audit_payload(candidate: _Candidate) -> dict[str, object]:
         "selection_evidence": _candidate_selection_evidence(candidate),
         "codec_fixed_point": candidate.codec_fixed_point,
         "codec_semantic_fixed_point": candidate.codec_semantic_fixed_point,
-        "governance_passed": candidate.governance_passed,
         "induction_self_consistent": candidate.induction_self_consistent,
         "template": {
             "codec_bytes": text_byte_len(candidate.codec_html),
@@ -923,8 +914,6 @@ def _selection_payload(
         "compile_seconds": candidate.compile_seconds,
         "codec_fixed_point": candidate.codec_fixed_point,
         "codec_semantic_fixed_point": candidate.codec_semantic_fixed_point,
-        "governance_passed": candidate.governance_passed,
-        "governance_error": candidate.governance_error,
         "induction_self_consistent": candidate.induction_self_consistent,
         "raw_induction": candidate.raw_natural_induction,
         "induction": candidate.natural_induction,
@@ -1288,9 +1277,6 @@ def _score_mutations(
             "strict_all_conditions_rate": (
                 strict_passed[kind] / totals[kind] if totals[kind] else None
             ),
-            # Backward-compatible aliases: the old score was the strict conjunction.
-            "passed": strict_passed[kind],
-            "rate": strict_passed[kind] / totals[kind] if totals[kind] else None,
         }
         for kind in sorted(included_kinds)
     }
@@ -1425,16 +1411,6 @@ def _with_volatile_fields(template: Template, fields: set[str]) -> Template:
         if hole.field in fields and hole.kind == "var" and not hole.embedded:
             hole.volatile = True
     return authored
-
-
-def _governance_result(template: Template) -> tuple[bool, str | None]:
-    try:
-        from webarchiver.site_ai.codec_governance import prepare_codec_template
-
-        prepare_codec_template(copy.deepcopy(template), apex_hostname=None)
-        return True, None
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
 
 
 def _run_mixed_selection_tracks(
@@ -1594,14 +1570,6 @@ def _mixed_template_selection(
         )
         wrong_route += int(not strict_match)
         acceptable_wrong_route += int(not acceptable_match)
-    governance_passed, governance_error = _governance_result(plan.template)
-    unified_governance: dict[str, object] = {
-        "status": "ok",
-        "compile_passed": True,
-        "governance_passed": governance_passed,
-        "governance_error": governance_error,
-        "heldout_status_counts": dict(sorted(test_statuses.items())),
-    }
     test_count = len(test)
     declared_form_count = len(form_names)
     structural_decisions = tool_result.get("structural_decisions", [])
@@ -1665,17 +1633,6 @@ def _mixed_template_selection(
             for bucket, counts in negative_counts.items()
         },
         "groups": [group.name for group in chosen],
-        "unified_oneof_governance": unified_governance,
-        "legacy_candidate_fields": {
-            "candidate_count": 1,
-            "compilable_candidate_count": 1,
-            "tool_top_level_exposure_count": 1,
-            "candidate_exposure_rate": 1.0,
-            "tool_requires_explicit_selection": False,
-            "candidate_overlap_count": 0,
-            "candidate_overlap_rate": 0.0,
-            "note": "legacy candidate fields; unified form metrics are authoritative",
-        },
     }
 
 
@@ -2134,9 +2091,6 @@ def _summarize_swde(rows: list[dict[str, Any]]) -> dict[str, object]:
             "drift_items_per_page_mean": statistics.fmean(
                 float(item["test"].get("drift_items_per_page", 0.0)) for item in selected
             ),
-            "induction_ok_rate_mean": statistics.fmean(
-                float(item["induction"]["ok_rate"]) for item in selected
-            ),
             "sample_count_mean": statistics.fmean(template_sample_counts),
             "literal_bytes_mean": statistics.fmean(template_literal_bytes),
             "hole_count_mean": statistics.fmean(template_hole_counts),
@@ -2205,9 +2159,6 @@ def _summarize_swde(rows: list[dict[str, Any]]) -> dict[str, object]:
     summary["codec_semantic_fixed_point_rate"] = (
         sum(int(row["template_generation"]["codec_semantic_fixed_point_count"]) for row in completed)
         / max(1, total_candidates)
-    )
-    summary["governance_pass_rate"] = (
-        sum(int(row["template_generation"]["governance_passed_count"]) for row in completed) / max(1, total_candidates)
     )
     summary["conservative_coverage"] = sum(
         row["selections"]["conservative"].get("abstained") is not True for row in completed
@@ -2635,17 +2586,6 @@ def _find_improvements(report: dict[str, Any]) -> list[dict[str, str]]:
                     f"Structure-only hard-negative false accept rate is {float(hard_false_accept):.1%}.",
                     "Penalize structurally generic candidates and add same-vertical anchor evidence.",
                 ))
-    oneof_governance = mixed.get("unified_oneof_governance") if isinstance(mixed, dict) else None
-    if (
-        isinstance(oneof_governance, dict)
-        and oneof_governance.get("compile_passed") is True
-        and oneof_governance.get("governance_passed") is False
-    ):
-        improvements.append(_improvement(
-            "P0", "root-oneof governance mismatch",
-            f"Unified oneof compiles but governance rejects it: {oneof_governance.get('governance_error')}",
-            "Align prepare_codec_template root-anchor validation and per-form schema handling with Plan oneof support.",
-        ))
     if dragnet.get("status") == "ok":
         evidence = dragnet["evidence"]
         if float(evidence["content_recall_mean"]) < 0.95:

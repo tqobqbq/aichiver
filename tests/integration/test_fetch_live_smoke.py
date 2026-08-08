@@ -14,7 +14,7 @@ from webarchiver.capture.escalation.orchestrator import CaptureOrchestrator
 from webarchiver.capture.escalation.session import ApexSessionStore
 from webarchiver.capture.playwright_capture import capture_with_playwright
 from webarchiver.capture.requests_capture import fetch_url
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 from webarchiver.settings import Settings
 from webarchiver.storage.shared import get_or_create_apex_domain
 

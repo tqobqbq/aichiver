@@ -2,21 +2,34 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
+from pathlib import Path
 
 import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
 from sqlalchemy.engine import Connection, Engine
 
-from webarchiver.db.alembic_version import (
-    ALEMBIC_VERSION_TABLE,
-    ensure_alembic_version_table_width,
-)
 from webarchiver.db.models import Base
+from webarchiver.db.session import commit_outcome_may_be_unknown
+from webarchiver.route_packages.execution_context import (
+    ExecutionFence,
+    ExecutionScopeRequired,
+)
+from webarchiver.route_packages.gates import DataTransactionFence
+from webarchiver.route_packages.postgres_gates import (
+    acquire_sqlalchemy_data_transaction_fence,
+)
 
-FINAL_SCHEMA_REVISION = "0106_unix_json_times"
+ALEMBIC_VERSION_TABLE = "alembic_version"
+FINAL_SCHEMA_REVISION = "0001_fresh_schema"
 
 
-def build_schema_status(bind: Engine | Connection) -> dict[str, object]:
-    connection, close = _connection(bind)
+def build_schema_status(
+    bind: Engine | Connection,
+    *,
+    execution_scope: ExecutionFence | None = None,
+) -> dict[str, object]:
+    connection, close = _connection(bind, execution_scope=execution_scope)
     try:
         inspector = sa.inspect(connection)
         actual_tables = set(inspector.get_table_names())
@@ -196,29 +209,70 @@ def build_schema_status(bind: Engine | Connection) -> dict[str, object]:
         }
     finally:
         if close:
-            connection.close()
+            _close_connection(connection, execution_scope)
 
 
-def reset_schema(bind: Engine | Connection) -> dict[str, object]:
-    connection, close = _connection(bind)
-    transaction = connection.begin()
+def reset_schema(
+    connection: Connection,
+    *,
+    execution_scope: ExecutionFence,
+) -> dict[str, object]:
+    if not isinstance(connection, Connection):
+        raise TypeError("schema reset requires an explicit SQLAlchemy Connection")
+    transaction = None
+    commit_started = False
     try:
+        _assert_active(execution_scope)
+        transaction = connection.begin()
+        _acquire_schema_reset_fence(connection)
         _drop_existing_tables(connection)
-        Base.metadata.create_all(bind=connection)
-        ensure_alembic_version_table_width(connection)
-        connection.execute(sa.text(f"DELETE FROM {ALEMBIC_VERSION_TABLE}"))
-        connection.execute(
-            sa.text(f"INSERT INTO {ALEMBIC_VERSION_TABLE} (version_num) VALUES (:revision)"),
-            {"revision": FINAL_SCHEMA_REVISION},
-        )
+        _upgrade_to_head(connection)
+        _assert_active(execution_scope)
+        commit_started = True
         transaction.commit()
-    except Exception:
-        transaction.rollback()
+    except BaseException as failure:
+        if commit_started and commit_outcome_may_be_unknown(failure):
+            execution_scope.quarantine(failure)
+            raise
+        if transaction is None:
+            raise
+        try:
+            transaction.rollback()
+        except BaseException as rollback_failure:
+            execution_scope.quarantine(rollback_failure)
+            raise BaseExceptionGroup(
+                "schema reset and rollback both failed",
+                [failure, rollback_failure],
+            ) from None
         raise
+    _assert_active(execution_scope)
+    verification = connection.begin()
+    try:
+        _acquire_schema_reset_fence(connection)
+        status = build_schema_status(
+            connection,
+            execution_scope=execution_scope,
+        )
+        _assert_active(execution_scope)
+        return status
     finally:
-        if close:
-            connection.close()
-    return build_schema_status(bind)
+        verification.rollback()
+
+
+def _acquire_schema_reset_fence(connection: Connection) -> None:
+    if connection.dialect.name == "postgresql":
+        acquire_sqlalchemy_data_transaction_fence(
+            connection,
+            DataTransactionFence.validation(),
+        )
+
+
+def _upgrade_to_head(connection: Connection) -> None:
+    project_root = Path(__file__).resolve().parents[3]
+    config = Config(str(project_root / "alembic.ini"))
+    config.set_main_option("script_location", str(project_root / "migrations"))
+    config.attributes["connection"] = connection
+    command.upgrade(config, "head")
 
 
 def _drop_existing_tables(connection: Connection) -> None:
@@ -252,10 +306,39 @@ def _qualified_table(preparer: sa.sql.compiler.IdentifierPreparer, table_name: s
     return f"{preparer.quote_schema(schema_name)}.{table}" if schema_name else table
 
 
-def _connection(bind: Engine | Connection) -> tuple[Connection, bool]:
+def _connection(
+    bind: Engine | Connection,
+    *,
+    execution_scope: ExecutionFence | None,
+) -> tuple[Connection, bool]:
     if isinstance(bind, Engine):
+        if execution_scope is None:
+            raise ExecutionScopeRequired(
+                "opening a schema connection requires an execution fence"
+            )
+        _assert_active(execution_scope)
         return bind.connect(), True
     return bind, False
+
+
+def _assert_active(execution_scope: ExecutionFence) -> None:
+    try:
+        execution_scope.assert_active()
+    except BaseException as failure:
+        execution_scope.quarantine(failure)
+        raise
+
+
+def _close_connection(
+    connection: Connection,
+    execution_scope: ExecutionFence | None,
+) -> None:
+    try:
+        connection.close()
+    except BaseException as failure:
+        if execution_scope is not None:
+            execution_scope.quarantine(failure)
+        raise
 
 
 def _read_alembic_revisions(connection: Connection, inspector: sa.Inspector) -> list[str]:

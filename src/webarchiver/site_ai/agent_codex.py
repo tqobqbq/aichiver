@@ -44,11 +44,12 @@ from webarchiver.ai.cli_runtime import (
     codex_shell_environment_exclusions,
     parse_codex_jsonl_telemetry,
     run_process_tree,
-    site_ai_agent_env,
+    site_ai_cli_env,
 )
 from webarchiver.runtime_safety import sqlalchemy_cext_disabled_env
 from webarchiver.site_ai.agent_lease import parse_control_envelope_json
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult
+from webarchiver.site_ai.package_asset_lock import AuthoringProcessHandoff
 from webarchiver.site_ai.codex_tool_guard import (
     SITE_AI_CODEX_ALLOWED_TOOL_PREFIXES,
     SITE_AI_CODEX_TOOL_GUARD_PROFILE,
@@ -61,7 +62,11 @@ from webarchiver.site_ai.model_visibility import (
     merge_model_visibility_audits,
     model_boundary_forbidden_values,
 )
-from webarchiver.site_ai.mcp_runtime import site_ai_mcp_pythonpath
+from webarchiver.site_ai.mcp_runtime import (
+    BROKER_SOCKET_ENV,
+    BROKER_TOKEN_ENV,
+    site_ai_mcp_pythonpath,
+)
 
 
 class CodexAgentTurnError(RuntimeError):
@@ -122,6 +127,10 @@ SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS_ENV = (
 )
 SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS_ENV = (
     "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS"
+)
+SITE_AI_CODEX_STREAM_PROGRESS_TIMEOUT_SECONDS = 300.0
+SITE_AI_CODEX_STREAM_PROGRESS_TIMEOUT_SECONDS_ENV = (
+    "WEBARCHIVER_SITE_AI_CODEX_STREAM_PROGRESS_TIMEOUT_SECONDS"
 )
 SITE_AI_CODEX_UNIFIED_EXEC = True
 SITE_AI_CODEX_SHELL_SNAPSHOT = False
@@ -372,13 +381,28 @@ def site_ai_codex_stream_budget_status() -> dict[str, object]:
             continue
         limits[name] = value
         sources[name] = source
+    progress_raw = os.environ.get(
+        SITE_AI_CODEX_STREAM_PROGRESS_TIMEOUT_SECONDS_ENV,
+        "",
+    ).strip()
+    progress_source = "environment" if progress_raw else "default"
+    try:
+        progress_timeout = float(
+            progress_raw or SITE_AI_CODEX_STREAM_PROGRESS_TIMEOUT_SECONDS
+        )
+    except ValueError:
+        progress_timeout = 0.0
+    if not math.isfinite(progress_timeout) or progress_timeout <= 0:
+        invalid_fields.append("substantive_progress_timeout_seconds")
     valid = not invalid_fields and len(limits) == len(_STREAM_BUDGET_LIMIT_SPECS)
     return {
         "profile": SITE_AI_CODEX_STREAM_BUDGET_PROFILE,
         "status": "configured" if valid else "not_ready",
         "configured": valid,
         "limits": limits,
+        "substantive_progress_timeout_seconds": progress_timeout,
         "selection_sources": sources,
+        "substantive_progress_timeout_selection_source": progress_source,
         "invalid_fields": sorted(invalid_fields),
     }
 
@@ -398,6 +422,15 @@ class _CodexStreamBudgetExceeded(RuntimeError):
     def __init__(self, limit: str) -> None:
         self.limit = limit
         super().__init__(f"site-ai Codex stream budget exhausted: {limit}")
+
+
+class _CodexStreamProgressTimeout(RuntimeError):
+    def __init__(self, stage: str, timeout_seconds: float) -> None:
+        self.stage = stage
+        self.timeout_seconds = timeout_seconds
+        super().__init__(
+            "site-ai Codex stream made no substantive progress within its bound"
+        )
 
 
 class _CodexStreamBudgetWatchdog:
@@ -428,6 +461,23 @@ class _CodexStreamBudgetWatchdog:
             for key, value in raw_limits.items()
             if isinstance(value, int) and not isinstance(value, bool)
         }
+        raw_progress_timeout = configuration.get(
+            "substantive_progress_timeout_seconds"
+        )
+        if (
+            isinstance(raw_progress_timeout, bool)
+            or not isinstance(raw_progress_timeout, (int, float))
+            or not math.isfinite(float(raw_progress_timeout))
+            or float(raw_progress_timeout) <= 0
+        ):
+            raise CodexAgentTurnError(
+                "site-ai Codex substantive-progress timeout is unavailable"
+            )
+        self._progress_timeout_seconds = float(raw_progress_timeout)
+        self._progress_started_at: float | None = None
+        self._last_substantive_progress_at: float | None = None
+        self._substantive_progress_seen = False
+        self._progress_timeout_stage: str | None = None
         self._attempt_count = 0
         self._observer_attempt_count = 0
         self._current_session_key = "attempt:0"
@@ -448,6 +498,10 @@ class _CodexStreamBudgetWatchdog:
         self._attempt_count += 1
         self._current_raw_session = None
         self._current_session_key = f"attempt:{self._attempt_count}"
+        self._progress_started_at = time.monotonic()
+        self._last_substantive_progress_at = None
+        self._substantive_progress_seen = False
+        self._progress_timeout_stage = None
         if resume_session:
             self.prepare_session(resume_session)
         self._enforce()
@@ -462,6 +516,9 @@ class _CodexStreamBudgetWatchdog:
             return
         if not isinstance(event, dict):
             return
+        if self._is_substantive_progress(event):
+            self._substantive_progress_seen = True
+            self._last_substantive_progress_at = time.monotonic()
         event_type = str(event.get("type") or "")
         if event_type == "thread.started":
             raw_session = event.get("thread_id") or event.get("session_id")
@@ -504,6 +561,44 @@ class _CodexStreamBudgetWatchdog:
             self._completed_tool_items.add(identity)
         self._completed_tool_calls += 1
         self._enforce()
+
+    def poll(self) -> None:
+        """Fail a provider turn that produces no useful model progress."""
+
+        started = self._progress_started_at
+        if started is None or self._progress_timeout_stage is not None:
+            return
+        baseline = self._last_substantive_progress_at or started
+        if time.monotonic() - baseline < self._progress_timeout_seconds:
+            return
+        self._progress_timeout_stage = (
+            "idle_after_progress"
+            if self._substantive_progress_seen
+            else "first_progress"
+        )
+        raise _CodexStreamProgressTimeout(
+            self._progress_timeout_stage,
+            self._progress_timeout_seconds,
+        )
+
+    @staticmethod
+    def _is_substantive_progress(event: dict[str, object]) -> bool:
+        event_type = str(event.get("type") or "")
+        if event_type in {"error", "thread.started", "turn.failed", "turn.started"}:
+            return False
+        item = event.get("item")
+        if event_type.startswith("item.") and isinstance(item, dict):
+            return str(item.get("type") or "unknown") != "error"
+        usage = event.get("usage")
+        if isinstance(usage, dict) and any(
+            isinstance(value, int) and not isinstance(value, bool) and value > 0
+            for value in usage.values()
+        ):
+            return True
+        if event_type == "event_msg":
+            payload = event.get("payload")
+            return isinstance(payload, dict) and payload.get("type") == "token_count"
+        return event_type == "turn.completed"
 
     def prepare_session(self, raw_session: str) -> None:
         self._select_session(raw_session)
@@ -763,17 +858,24 @@ class _CodexStreamBudgetWatchdog:
                 and self._observer_attempt_count == self._attempt_count
             ),
             "limits": dict(self._limits),
+            "substantive_progress_timeout_seconds": self._progress_timeout_seconds,
+            "substantive_progress_seen": self._substantive_progress_seen,
+            "progress_timed_out": self._progress_timeout_stage is not None,
+            "progress_timeout_stage": self._progress_timeout_stage,
             "observed": self._observed(),
             "exhausted": self._exhausted_limit is not None,
             "exhausted_limit": self._exhausted_limit,
             "stop_reason": (
-                "budget_exhausted"
+                "provider_stall"
+                if self._progress_timeout_stage is not None
+                else "budget_exhausted"
                 if self._exhausted_limit is not None
                 else "within_budget"
             ),
             "evaluation_classification": (
                 "inconclusive"
                 if self._exhausted_limit is not None
+                or self._progress_timeout_stage is not None
                 else "not_applicable"
             ),
         }
@@ -1715,6 +1817,18 @@ def _site_ai_codex_tool_guard_flags() -> list[str]:
     ]
 
 
+def _authoring_mcp_env(values: dict[str, str]) -> dict[str, str]:
+    expected = {BROKER_SOCKET_ENV, BROKER_TOKEN_ENV}
+    if set(values) != expected:
+        raise CodexAgentTurnError(
+            "site-AI MCP requires exactly one host broker capability"
+        )
+    normalized = {str(name): str(value).strip() for name, value in values.items()}
+    if any(not value or "\x00" in value for value in normalized.values()):
+        raise CodexAgentTurnError("site-AI MCP capability is malformed")
+    return normalized
+
+
 def codex_agent_turn(
     *,
     phase: str,
@@ -1735,6 +1849,7 @@ def codex_agent_turn(
     deadline_monotonic: float | None = None,
     allow_incomplete_resume: bool = False,
     incomplete_resume_limit: int | None = None,
+    authoring_handoff: AuthoringProcessHandoff | None = None,
 ) -> AgentTurnResult:
     if phase != "build":
         raise CodexAgentTurnError("site-ai Codex phase must be exactly 'build'")
@@ -1823,7 +1938,7 @@ def codex_agent_turn(
     overrides = list(
         config_overrides if config_overrides is not None else codex_config_overrides()
     )
-    _reject_reserved_overrides(overrides)
+    validate_site_ai_codex_config_overrides(overrides)
     rtk_path = (
         None if anonymous_cli_runtime else _resolve_site_ai_codex_rtk_path()
     )
@@ -1846,7 +1961,11 @@ def codex_agent_turn(
         }
     )
     model_audit.update(home_audit)
-    effective_mcp_env = sqlalchemy_cext_disabled_env(mcp_env) if mcp_env else None
+    effective_mcp_env = (
+        sqlalchemy_cext_disabled_env(_authoring_mcp_env(mcp_env))
+        if mcp_env
+        else None
+    )
     if effective_mcp_env is not None:
         # Every MCP entry point, including direct diagnostics, must resolve
         # this checkout from an anonymous CLI cwd. Never trust a relative
@@ -1854,17 +1973,20 @@ def codex_agent_turn(
         effective_mcp_env["PYTHONPATH"] = site_ai_mcp_pythonpath(
             scripts_root=effective_mcp_env.get("WEBARCHIVER_SCRIPTS_ROOT")
         )
-    run_env = site_ai_agent_env()
+    run_env = site_ai_cli_env()
     run_env["CODEX_HOME"] = str(resolved_isolated_home)
+    # Codex discovers user skills from ``~/.agents/skills`` independently of
+    # CODEX_HOME. Point HOME at the anonymous session so host-global skill
+    # locators (and their physical paths) cannot enter the child bootstrap.
+    if anonymous_cli_runtime:
+        run_env["HOME"] = str(resolved_isolated_home.parent)
     # The MCP broker receives an explicit, build-scoped environment below.
     # Keep repository/evaluation control paths out of the agent shell so a
     # normal exploration cannot discover the harness by inspecting ``env``.
     for hidden_name in (
         "WEBARCHIVER_LLM_CLI_ROOT",
         "WEBARCHIVER_SITE_AI_AGENT_REFERENCE_ROOT",
-        "WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL",
-        "WEBARCHIVER_SITE_AI_RUN_ROOT",
-        "WEBARCHIVER_GENERATED_SCRIPTS_DIR",
+        "WEBARCHIVER_SITE_AI_AGENT_RUN_ROOT",
         "WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON",
         SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT_ENV,
         SITE_AI_CODEX_HOME_ENV,
@@ -1884,6 +2006,10 @@ def codex_agent_turn(
         run_env,
         effective_mcp_env,
         isolated_credential_environment,
+        # Keep the source user's skills root out of the model boundary even
+        # though the isolated child HOME above is anonymous. This catches
+        # bootstrap metadata that accidentally names the host ``~/.agents``.
+        {"WEBARCHIVER_SOURCE_USER_AGENTS_PATH": str(Path.home() / ".agents")},
     )
     allowed_model_literals = tuple(
         value
@@ -1941,8 +2067,8 @@ def codex_agent_turn(
                 else timeout_deadline
             )
             if shared_deadline is None:
-                # Preserve the exact configured value for the first legacy
-                # timeout-only attempt; later attempts use the deadline.
+                # Preserve the exact configured value for the first
+                # timeout-only call; later calls use the shared deadline.
                 return effective_timeout
         if adapter_deadline is None:
             return None
@@ -2027,12 +2153,118 @@ def codex_agent_turn(
                 "env": run_env,
                 "cwd": str(cwd),
             }
+            if authoring_handoff is not None:
+                run_kwargs["authoring_handoff"] = authoring_handoff
             stream_watchdog.mark_observer_attached()
             run_kwargs["stdout_line_observer"] = stream_watchdog.observe
             proc = run_process_tree(attempt_argv, **run_kwargs)
             # Catch a final token_count appended after the last stdout item but
             # before the CLI process exits.
             stream_watchdog.refresh()
+        except _CodexStreamProgressTimeout as exc:
+            stream_watchdog.checkpoint()
+            partial_stdout = _subprocess_text(getattr(exc, "output", ""))
+            partial_stderr = _subprocess_text(getattr(exc, "stderr", ""))
+            stall_attempt = {
+                "kind": kind,
+                "returncode": None,
+                "elapsed_seconds": time.perf_counter() - started,
+                **_stderr_telemetry(partial_stderr),
+                **parse_codex_jsonl_telemetry(
+                    partial_stdout,
+                    reference_root=cwd,
+                ),
+                "timeout_seconds": attempt_timeout,
+                "provider_stall": True,
+                "progress_timeout_stage": exc.stage,
+                "progress_timeout_seconds": exc.timeout_seconds,
+                "stream_budget": stream_watchdog.snapshot(),
+            }
+            observed_session_id = _session_id_from_events(partial_stdout)
+            if observed_session_id:
+                if session_id is None:
+                    session_id = observed_session_id
+                elif observed_session_id != session_id:
+                    stall_attempt["session_identity_mismatch"] = True
+            attach_session_usage(
+                stall_attempt,
+                observed_session_id or session_id,
+                force=True,
+            )
+            stall_attempt["model_visible_leakage_audit"] = (
+                merge_model_visibility_audits(
+                    audit_codex_jsonl_model_visible_output(
+                        partial_stdout,
+                        forbidden_values=model_visibility_forbidden,
+                        allowed_literals=allowed_model_literals,
+                    ),
+                    audit_codex_rollout(
+                        run_env.get("CODEX_HOME"),
+                        observed_session_id or session_id,
+                        forbidden_values=model_visibility_forbidden,
+                        allowed_literals=allowed_model_literals,
+                    ),
+                )
+            )
+            attempts.append(stall_attempt)
+            stall_metrics = _codex_turn_metrics(
+                model_audit=model_audit,
+                prompt=prompt,
+                output_schema=provider_output_schema,
+                final="",
+                effective_model=effective_model,
+                effective_reasoning_effort=effective_reasoning_effort,
+                effective_profile=effective_profile,
+                overrides=overrides,
+                effective_mcp_env=effective_mcp_env,
+                sandbox=sandbox,
+                effective_timeout=effective_timeout,
+                same_session_continuation_limit=effective_incomplete_resume_limit,
+                same_session_continuation_stop_reason="provider_stall",
+                protocol_recovery_count=0,
+                invalid_envelope_recovery_count=0,
+                attempts=attempts,
+            )
+            stall_metrics.update(
+                {
+                    "timed_out": True,
+                    "inconclusive": True,
+                    "quality_failure": False,
+                    "provider_stall": True,
+                    "progress_timeout_stage": exc.stage,
+                    "progress_timeout_seconds": exc.timeout_seconds,
+                    "stop_reason": "provider_stall",
+                    "evaluation_classification": "inconclusive",
+                    "stream_budget": stream_watchdog.snapshot(),
+                }
+            )
+            attach_deadline_metrics(stall_metrics)
+            stall_leakage = stall_metrics.get("model_visible_leakage_audit")
+            if (
+                isinstance(stall_leakage, dict)
+                and stall_leakage.get("passed") is not True
+            ):
+                failure = ModelVisibleLeakageError(
+                    "rollout_jsonl",
+                    stall_leakage,
+                )
+                raise CodexAgentTurnError(
+                    str(failure),
+                    metrics=stall_metrics,
+                    timed_out=True,
+                    inconclusive=True,
+                ) from failure
+            stage_text = (
+                "before first substantive model progress"
+                if exc.stage == "first_progress"
+                else "after substantive model progress"
+            )
+            raise CodexAgentTurnError(
+                f"codex agent turn provider stalled {stage_text}",
+                metrics=stall_metrics,
+                timed_out=True,
+                inconclusive=True,
+            ) from exc
         except _CodexStreamBudgetExceeded as exc:
             stream_watchdog.checkpoint()
             partial_stdout = _subprocess_text(getattr(exc, "output", ""))
@@ -2448,7 +2680,7 @@ def codex_agent_turn(
                         "PROTOCOL RECOVERY: the previous response printed a tool invocation as assistant text, so it did "
                         "nothing. Call the real registered custom tool `exec` now and put JavaScript only in that tool "
                         "call; inside it use `tools.*` and wait for returned output. Never print tool syntax, patches, or "
-                        "commands as prose. Access the draft only through MCP draft-file and codec tools; read production "
+                        "commands as prose. Access the draft only through MCP draft-file tools; read production "
                         "interfaces only through MCP reference tools. Use action=continue with payload_json exactly '{}' "
                         "while work remains."
                     )
@@ -2883,7 +3115,9 @@ def _codex_turn_metrics(
     }
 
 
-def _reject_reserved_overrides(overrides: list[str]) -> None:
+def validate_site_ai_codex_config_overrides(overrides: list[str]) -> None:
+    """Reject every run override except the inherited provider service tier."""
+
     allowed = {"service_tier"}
     reserved_exact = {
         "approval_policy",
@@ -2987,19 +3221,42 @@ def _stderr_telemetry(stderr: str) -> dict[str, object]:
         "stderr_category_counts": {
             name: 1 for name, marker in categories if marker in lowered
         },
+        "stderr_diagnostic_codes": _stderr_diagnostic_codes(lowered),
     }
+
+
+def _stderr_diagnostic_codes(lowered_stderr: str) -> list[str]:
+    """Classify startup failures without retaining provider stderr values."""
+
+    signatures = (
+        ("mcp_startup_failure", ("mcp", "failed to start")),
+        ("required_mcp_unavailable", ("required mcp", "failed")),
+        ("mcp_transport_closed", ("mcp", "transport closed")),
+        ("permission_denied", ("permission denied",)),
+        ("operation_not_permitted", ("operation not permitted",)),
+        ("connection_refused", ("connection refused",)),
+        ("endpoint_not_found", ("no such file or directory",)),
+        ("python_import_failure", ("no module named",)),
+    )
+    return [
+        code
+        for code, markers in signatures
+        if all(marker in lowered_stderr for marker in markers)
+    ]
 
 
 def _aggregate_attempts(attempts: list[dict[str, object]]) -> dict[str, object]:
     usage: Counter[str] = Counter()
     event_types: Counter[str] = Counter()
     completed_item_types: Counter[str] = Counter()
+    completed_error_categories: Counter[str] = Counter()
     tools: Counter[str] = Counter()
     tool_errors: Counter[str] = Counter()
     command_shapes: Counter[str] = Counter()
     command_error_kinds: Counter[str] = Counter()
     failure_event_kinds: Counter[str] = Counter()
     stderr_categories: Counter[str] = Counter()
+    stderr_diagnostic_codes: Counter[str] = Counter()
     stderr_present_count = 0
     stderr_line_count = 0
     boundary_reasons: Counter[str] = Counter()
@@ -3055,9 +3312,15 @@ def _aggregate_attempts(attempts: list[dict[str, object]]) -> dict[str, object]:
                 for key, value in raw_usage.items():
                     if key != "total_tokens" and isinstance(value, int):
                         target_usage[key] += value
+        raw_diagnostic_codes = attempt.get("stderr_diagnostic_codes")
+        if isinstance(raw_diagnostic_codes, list):
+            for code in raw_diagnostic_codes:
+                if isinstance(code, str) and code:
+                    stderr_diagnostic_codes[code] += 1
         for field, counter in (
             ("event_type_counts", event_types),
             ("completed_item_type_counts", completed_item_types),
+            ("completed_error_category_counts", completed_error_categories),
             ("tool_name_counts", tools),
             ("tool_error_name_counts", tool_errors),
             ("command_shape_counts", command_shapes),
@@ -3094,6 +3357,9 @@ def _aggregate_attempts(attempts: list[dict[str, object]]) -> dict[str, object]:
         "event_type_counts": dict(sorted(event_types.items())),
         "completed_item_count": sum(completed_item_types.values()),
         "completed_item_type_counts": dict(sorted(completed_item_types.items())),
+        "completed_error_category_counts": dict(
+            sorted(completed_error_categories.items())
+        ),
         "completed_agent_message_item_count": int(completed_item_types["agent_message"]),
         "tool_call_count": tool_call_count,
         "tool_name_counts": dict(sorted(tools.items())),
@@ -3104,6 +3370,9 @@ def _aggregate_attempts(attempts: list[dict[str, object]]) -> dict[str, object]:
         "stderr_present_attempt_count": stderr_present_count,
         "stderr_line_count": min(200, stderr_line_count),
         "stderr_category_counts": dict(sorted(stderr_categories.items())),
+        "stderr_diagnostic_code_counts": dict(
+            sorted(stderr_diagnostic_codes.items())
+        ),
         "filesystem_boundary_violation_count": boundary_violation_count,
         "filesystem_boundary_violation_reasons": dict(
             sorted(boundary_reasons.items())

@@ -70,11 +70,11 @@ def store_credential(
     extra_fields: dict[str, str] | None = None,
     success_markers: list[str] | None = None,
 ) -> ApexCredential:
-    """Upsert the (single, soft-delete-aware) credential row for an apex."""
+    """Upsert the single mutable credential row for an apex."""
 
     row = (
         db.query(ApexCredential)
-        .filter(ApexCredential.apex_domain_id == apex_domain_id, ApexCredential.is_deleted.is_(False))
+        .filter(ApexCredential.apex_domain_id == apex_domain_id)
         .one_or_none()
     )
     if row is None:
@@ -95,7 +95,7 @@ def store_credential(
 def load_credential(db: Session, apex_domain_id: int) -> LoginCredential | None:
     row = (
         db.query(ApexCredential)
-        .filter(ApexCredential.apex_domain_id == apex_domain_id, ApexCredential.is_deleted.is_(False))
+        .filter(ApexCredential.apex_domain_id == apex_domain_id)
         .one_or_none()
     )
     if row is None:
@@ -118,7 +118,6 @@ def build_credential_encryption_status(db: Session, settings: Settings | None = 
     settings = settings or get_settings()
     active_count = (
         db.query(ApexCredential)
-        .filter(ApexCredential.is_deleted.is_(False))
         .count()
     )
     explicit_key = _configured(settings.credential_encryption_key)

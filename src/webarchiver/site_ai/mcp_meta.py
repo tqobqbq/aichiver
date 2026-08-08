@@ -9,6 +9,7 @@ meta-tools. Pure logic; the stdio transport lives in
 from __future__ import annotations
 
 import json
+import logging
 from copy import deepcopy
 from typing import Any
 
@@ -21,13 +22,11 @@ from webarchiver.site_ai.tool_catalog import (
     site_ai_tool_definitions,
 )
 from webarchiver.site_ai.tools import (
-    BUILD_PHASE_GUIDE_TOPICS,
     SiteAiToolContext,
     build_site_ai_tool_executor,
     generation_guide_phase_error,
     phase_blocked_error,
     tool_available_in_phase,
-    write_capture_evidence,
 )
 
 
@@ -62,8 +61,8 @@ META_TOOL_DEFINITIONS: list[dict[str, Any]] = [
 BUILD_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION: dict[str, Any] = {
     "name": BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
     "description": (
-        "Inspect current apex evidence: counts, compact captures, and conservative same-structure "
-        "HTML groups. Induction needs at least two different capture IDs from one group."
+        "Inspect current apex evidence through the same audited tool executor as every other "
+        "model-visible operation: counts and compact capture summaries only."
     ),
     "inputSchema": {
         "type": "object",
@@ -75,100 +74,14 @@ BUILD_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION: dict[str, Any] = {
 _CAPTURE_SUMMARY_LIMIT = 10
 _CAPTURE_URL_CHARS = 300
 _CAPTURE_CONTENT_TYPE_CHARS = 100
-_HTML_EVIDENCE_LIMIT = 10
 
-_BUILD_DIRECT_DESCRIPTIONS = {
-    "list_draft_files": (
-        "List active draft package files with relative names, kinds, sizes, and hashes; host paths are never returned."
-    ),
-    "read_draft_files": (
-        "Read bounded UTF-8 ranges with files:[{path,offset?,max_chars?}] and obtain hashes for guarded replacement."
-    ),
-    "write_draft_files": (
-        "Create generated Python files by omitting expected_sha256; replacements require the exact current compare-and-swap hash."
-    ),
-    "delete_draft_files": (
-        "Delete generated root package files with exact current hashes; delete an existing same-number crawler/codec pair "
-        "together, while orphans, router.py, and plans.py may be deleted alone. Every failure leaves the batch intact."
-    ),
-    "list_fetch_routes": (
-        "List safe routes and the evidence-backed recommended route for a one-URL connectivity probe."
-    ),
-    "fetch_live_url": (
-        "Fetch and persist one URL through a listed route; the result reports its transport. "
-        "Representative success can support route reuse."
-    ),
-    "fetch_capture_summary": "Read compact structured links, API/media hints, metadata, and embedded-state summaries for one capture.",
-    "fetch_artifact_content": (
-        "Requires artifact_id (not capture_id or URL). Project structured JSON/state values by a summary schema path "
-        "when possible; otherwise read one small non-overlapping raw artifact range or bounded literal excerpt only "
-        "when compact evidence is insufficient."
-    ),
-    "read_notes": "Read local assets and the frozen-approved reusable knowledge entrypoint.",
-    "list_knowledge": "List one approved topic directory or this session's changed candidates without loading contents.",
-    "read_knowledge": "Read one approved topic or candidate changed this session with pagination.",
-    "update_notes": "Replace one explicitly categorized current-apex candidate with reusable, de-noised cross-site or site-type principles.",
-    "list_reference_files": (
-        "List compact clean-room production-source entrypoints or targeted file metadata without enumerating the tree."
-    ),
-    "search_reference_files": (
-        "Find one exact literal in the complete clean-room production-source snapshot; returns only relative locations."
-    ),
-    "read_reference_file": (
-        "Read one manifest-listed production-source file with path and optional top-level Python symbol, offset, and "
-        "max_chars."
-    ),
-    "read_generation_guide": (
-        "Read one relevant rule topic on demand; omit topic for the index. "
-        "crawler aliases package, maximal_templates aliases codec, and validation aliases finish."
-    ),
-    "induce_page_codec": (
-        "Create one mechanical codec draft from at least two different capture IDs in one exposed "
-        "same-structure group; prefer recommended capture IDs from different URL instances; mixed groups are rejected. "
-        "Set overwrite=true to replace that same codec when stronger samples for its route/schema arrive; do not allocate "
-        "a new crawler/codec pair for query or fragment variants."
-    ),
-    "merge_page_codecs": (
-        "Atomically merge validated single-form draft codecs for incompatible structures sharing one route shape. Pass "
-        "ordered forms entries with codec_path/form_name, output_path, and output expected_sha256 (absent only to create); "
-        "order is match priority. No codec text is exposed; validate the output on every form."
-    ),
-    "profile_codec_holes": (
-        "Inspect compact per-record-field evidence plus edit_target_summary with real paths, kinds, and action requirements."
-    ),
-    "scan_codec_relations": "Inspect paged or field-focused verified cross-field relations for a draft codec.",
-    "canonicalize_codec": "Atomically normalize one draft codec's syntax before running full validation.",
-    "edit_codec_contract": (
-        "Atomically edit top-level page_type, contract:{record_schema:{...},runtime_enrichment:{fields:[...]}}, "
-        "hole visibility/names, embedded projection with path_prefixes, and exact equal derives; prefer this over "
-        "hand-editing codec config."
-    ),
-    "validate_codec": (
-        "Validate round trip and shared-markup maximality on selected captures. A codec induced in this session must "
-        "include an unused same-structure entity holdout; success certifies only its current codec/evidence digests, so "
-        "later induction, merge, or edit requires validation again. Use returned "
-        "live_contract.record_types/fields verbatim for flat live-check declarations, following "
-        "next_offset with contract_offset when the compact contract is paged."
-    ),
-    "validate_draft": (
-        'Run final package validation as validate_draft({"artifacts": {...}}). Each listing live check nests next-URL '
-        'proof as "pagination":{"next_url_field":"...","target_crawler":"N.py"}; neither pagination field is '
-        "valid at the live-check or tool top level. scripts/codecs are filename-string arrays; "
-        "live_checks is non-empty; active_crawl is a strict true/evidence or false/reason decision consistent with plans; "
-        "plans maps plans.py:function to null, an interval, or a bounded declaration. Repair every issue; the result "
-        "includes the complete live_check_request for conditional real-site execution."
-    ),
-    "execute_live_check": (
-        "Stateless: pass the complete non-empty {checks: [LiveCheck, ...]} request returned by successful validate_draft. "
-        "It must pass when checks cover listing discovery/pagination, runtime-enriched primary content, or expect_media=true, "
-        "and must be repeated after later changes to checked behavior or declarations."
-    ),
-    "execute_plan_check": (
-        "Explicit and rollback-only: when plans are included, pass the complete non-empty plans mapping returned in "
-        "validate_draft.plan_check_request after the latest plan mutation. Failure reports include only allowlisted "
-        "failure_phase and execution_error_kind plus progress counts. Final handoff never executes plans implicitly."
-    ),
+_LOGGER = logging.getLogger(__name__)
+_META_DEFINITIONS_BY_NAME = {
+    str(definition["name"]): definition for definition in META_TOOL_DEFINITIONS
 }
+if len(_META_DEFINITIONS_BY_NAME) != len(META_TOOL_DEFINITIONS):  # pragma: no cover
+    raise RuntimeError("duplicate Site-AI MCP meta-tool definition")
+
 
 
 def _one_line(text: str) -> str:
@@ -277,47 +190,14 @@ def _schema_error_reason(error: JsonSchemaValidationError) -> str:
     return f"violates the declared {validator} constraint"
 
 
-def _oneof_action_errors(
-    error: JsonSchemaValidationError,
-) -> list[JsonSchemaValidationError]:
-    if error.validator != "oneOf" or not error.context:
-        return []
-    instance = error.instance
-    branches = error.schema.get("oneOf")
-    if not isinstance(instance, dict) or not isinstance(branches, list):
-        return []
-
-    action = instance.get("action")
-    matching_branch: int | None = None
-    if isinstance(action, str):
-        for index, branch in enumerate(branches):
-            properties = branch.get("properties", {}) if isinstance(branch, dict) else {}
-            action_schema = properties.get("action", {}) if isinstance(properties, dict) else {}
-            allowed = action_schema.get("enum", ()) if isinstance(action_schema, dict) else ()
-            if action in allowed:
-                matching_branch = index
-                break
-    if matching_branch is not None:
-        return [
-            child
-            for child in error.context
-            if child.schema_path and child.schema_path[0] == matching_branch
-        ]
-
-    missing_action = [
-        child
-        for child in error.context
-        if child.validator == "required"
-        and _missing_required_property(child) == "action"
-    ]
-    return missing_action[:1]
-
-
 def _actionable_schema_errors(
     error: JsonSchemaValidationError,
 ) -> list[JsonSchemaValidationError]:
-    branch_errors = _oneof_action_errors(error)
-    candidates = branch_errors or [error]
+    candidates = (
+        list(error.context)
+        if error.validator in {"oneOf", "anyOf"} and error.context
+        else [error]
+    )
     priority = {
         "required": 0,
         "additionalProperties": 1,
@@ -377,37 +257,6 @@ def _tool_argument_error(
     required = schema.get("required")
     if isinstance(required, list):
         result["required_properties"] = sorted(str(item) for item in required)
-    if name == "validate_draft":
-        result["expected_shape"] = {
-            "artifacts": {
-                "scripts": ["N.py"],
-                "codecs": ["N.codec.html"],
-                "router": "router.py",
-                "active_crawl": {
-                    "worthwhile": False,
-                    "reason": "evidence-backed reason",
-                },
-                "plans": {},
-                "live_checks": [
-                    {
-                        "url": "https://...",
-                        "page_type": "...",
-                        "page_role": "listing",
-                        "crawler": "N.py",
-                        "source_capture_ids": [1],
-                        "record_types": ["..."],
-                        "required_fields": ["next_url", "..."],
-                        "inline_entity_fields": ["..."],
-                        "pagination": {
-                            "next_url_field": "next_url",
-                            "target_crawler": "N.py",
-                        },
-                        "reason": "evidence-backed reason",
-                    }
-                ],
-                "knowledge": {"no_candidate_reason": "concrete reason"},
-            }
-        }
     return result
 
 
@@ -415,19 +264,40 @@ class SiteAiMetaTools:
     """The autonomous MCP tools bound to one :class:`SiteAiToolContext`."""
 
     def __init__(self, context: SiteAiToolContext) -> None:
-        self._defs = {str(d["name"]): d for d in site_ai_tool_definitions()}
-        self._context = context
+        definitions = site_ai_tool_definitions()
+        self._defs = {str(definition["name"]): definition for definition in definitions}
+        if len(self._defs) != len(definitions):
+            raise ValueError("duplicate Site-AI tool definition")
+        missing_direct = set(BUILD_DIRECT_TOOL_NAMES) - set(self._defs)
+        if missing_direct:
+            raise ValueError(
+                "direct Site-AI tools missing from catalog: "
+                + ", ".join(sorted(missing_direct))
+            )
+        reserved = {
+            BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+            *_META_DEFINITIONS_BY_NAME,
+        }
+        collisions = reserved & set(self._defs)
+        if collisions:
+            raise ValueError(
+                "reserved Site-AI MCP names present in tool catalog: "
+                + ", ".join(sorted(collisions))
+            )
         context_phase = getattr(context, "phase", None)
         if str(context_phase).strip().lower() != "build":
             raise ValueError("SiteAiMetaTools requires the autonomous build context")
         self._phase = "build"
         self._execute = build_site_ai_tool_executor(context)
+        self._indirect_names = frozenset(self._defs) - frozenset(
+            BUILD_DIRECT_TOOL_NAMES
+        )
 
     def mcp_tool_definitions(self) -> list[dict[str, Any]]:
         return [
-            BUILD_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION,
+            deepcopy(BUILD_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION),
             *(self._direct_tool_definition(name) for name in BUILD_DIRECT_TOOL_NAMES),
-            *META_TOOL_DEFINITIONS,
+            *(deepcopy(definition) for definition in META_TOOL_DEFINITIONS),
         ]
 
     @property
@@ -437,86 +307,11 @@ class SiteAiMetaTools:
     def _direct_tool_definition(self, name: str) -> dict[str, Any]:
         definition = self._defs[name]
         parameters = deepcopy(definition.get("parameters", {}))
-        properties = parameters.get("properties", {})
-        if name == "read_generation_guide":
-            topic = deepcopy(properties["topic"])
-            topic["enum"] = [
-                topic_name
-                for topic_name in (
-                    "index",
-                    "evidence",
-                    "knowledge",
-                    "codec",
-                    "package",
-                    "plans",
-                    "finish",
-                    "crawler",
-                    "maximal_templates",
-                    "validation",
-                )
-                if topic_name in BUILD_PHASE_GUIDE_TOPICS
-                or topic_name in {"crawler", "maximal_templates", "validation"}
-            ]
-            parameters = {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {"topic": topic},
-                "required": [],
-            }
-        elif name == "induce_page_codec":
-            keys = ["capture_ids", "output_path", "overwrite"]
-            parameters = {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    key: deepcopy(properties[key])
-                    for key in keys
-                },
-                "required": ["capture_ids", "output_path"],
-            }
-        elif name in {"profile_codec_holes", "scan_codec_relations"}:
-            keys = ["codec_path", "capture_ids"]
-            if name == "profile_codec_holes":
-                keys.extend(("fields", "markup_offset"))
-            else:
-                keys.extend(("fields", "relation_offset", "relation_limit"))
-            parameters = {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    key: deepcopy(properties[key])
-                    for key in keys
-                },
-                "required": ["codec_path", "capture_ids"],
-            }
-        elif name == "canonicalize_codec":
-            parameters = {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "codec_path": deepcopy(properties["codec_path"]),
-                },
-                "required": ["codec_path"],
-            }
-        elif name == "validate_codec":
-            keys = [
-                "codec_path",
-                "capture_ids",
-                "contract_offset",
-                "contract_limit",
-            ]
-            parameters = {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    key: deepcopy(properties[key])
-                    for key in keys
-                },
-                "required": ["codec_path", "capture_ids"],
-            }
+        if not isinstance(parameters, dict):
+            raise TypeError(f"invalid tool schema: {name}")
         return {
             "name": name,
-            "description": _BUILD_DIRECT_DESCRIPTIONS[name],
+            "description": str(definition.get("description") or ""),
             "inputSchema": parameters,
         }
 
@@ -527,24 +322,20 @@ class SiteAiMetaTools:
         parameters = definition.get("parameters", {})
         return parameters if isinstance(parameters, dict) else {}
 
-    def inspect_apex_evidence(self) -> dict[str, Any]:
-        if self._execute is None:
-            return {
-                "status": "error",
-                "error": "tools_unavailable",
-                "name": BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-            }
+    def inspect_apex_evidence(self, arguments: object | None = None) -> dict[str, Any]:
+        raw_arguments: object = {} if arguments is None else arguments
+        argument_error = _tool_argument_error(
+            BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+            BUILD_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION["inputSchema"],
+            raw_arguments,
+        )
+        if argument_error is not None:
+            return argument_error
 
-        counts = self._execute("count_apex_evidence", {})
-        captures = self._execute(
-            "query_captures",
-            {"limit": _CAPTURE_SUMMARY_LIMIT, "offset": 0},
-        )
-        items, induction_groups = write_capture_evidence(
-            self._context,
-            limit=_HTML_EVIDENCE_LIMIT,
-        )
-        capture_ids = [int(item["capture_id"]) for item in items]
+        # This aggregate must not query the context directly. Each constituent
+        # call passes through the authoritative executor's exception scrubbing
+        # and model-visibility audit before its values can enter this payload.
+        counts = self._invoke_catalog_tool("count_apex_evidence", {})
         count_payload = _compact_result(
             counts,
             (
@@ -557,6 +348,21 @@ class SiteAiMetaTools:
                 "successful_capture_count",
             ),
         )
+        if counts.get("status") != "ok":
+            return {
+                "status": "error",
+                "count_apex_evidence": count_payload,
+                "query_captures": {
+                    "status": "skipped",
+                    "error": "upstream_evidence_unavailable",
+                    "items": [],
+                },
+                "capture_ids": [],
+            }
+        captures = self._invoke_catalog_tool(
+            "query_captures",
+            {"limit": _CAPTURE_SUMMARY_LIMIT, "offset": 0},
+        )
         capture_payload = _compact_result(
             captures,
             ("status", "error", "message", "limit", "offset"),
@@ -566,52 +372,78 @@ class SiteAiMetaTools:
             raw_items,
             limit=_CAPTURE_SUMMARY_LIMIT,
         )
-        upstream_ok = counts.get("status") == captures.get("status") == "ok"
+        capture_ids = [
+            item["capture_id"]
+            for item in capture_payload["items"]
+            if isinstance(item.get("capture_id"), int)
+            and not isinstance(item.get("capture_id"), bool)
+        ]
+        upstream_ok = (
+            counts.get("status") == "ok" and captures.get("status") == "ok"
+        )
         return {
             "status": "ok" if upstream_ok else "error",
             "count_apex_evidence": count_payload,
             "query_captures": capture_payload,
-            "html_capture_ids": capture_ids,
-            "html_captures": items,
-            "induction_groups": induction_groups,
-            "ready_for_induction": upstream_ok and any(
-                bool(group.get("ready_for_induction"))
-                for group in induction_groups
-            ),
+            "capture_ids": capture_ids,
         }
 
     def list_tools(self) -> dict[str, Any]:
-        hidden = set(BUILD_DIRECT_TOOL_NAMES)
         return {
             "tools": [
                 {"name": definition["name"], "summary": _one_line(definition.get("description", ""))}
                 for name, definition in self._defs.items()
-                if name not in hidden and tool_available_in_phase(name, self._phase)
+                if name in self._indirect_names
+                and tool_available_in_phase(name, self._phase)
             ]
         }
 
     def describe_tool(self, name: str) -> dict[str, Any]:
         definition = self._defs.get(name)
         if definition is None:
-            return {"status": "error", "error": "unknown_tool", "name": name}
+            return {"status": "error", "error": "unknown_tool"}
+        if name not in self._indirect_names:
+            return {
+                "status": "error",
+                "error": "direct_tool_required",
+                "tool": name,
+            }
         if not tool_available_in_phase(name, self._phase):
             return phase_blocked_error(self._phase, name)
         parameters = definition.get("parameters", {})
-        if name in BUILD_DIRECT_TOOL_NAMES:
-            direct = self._direct_tool_definition(name)
-            return {
-                "name": direct["name"],
-                "description": direct.get("description", ""),
-                "parameters": direct.get("inputSchema", {}),
-            }
-        if name == "read_generation_guide":
-            parameters = deepcopy(parameters)
-            parameters["properties"]["topic"]["enum"] = sorted(BUILD_PHASE_GUIDE_TOPICS)
-        return {"name": definition["name"], "description": definition.get("description", ""), "parameters": parameters}
+        return {
+            "name": definition["name"],
+            "description": definition.get("description", ""),
+            "parameters": deepcopy(parameters),
+        }
 
     def call_tool(self, name: str, arguments: object | None) -> dict[str, Any]:
         if name not in self._defs:
-            return {"status": "error", "error": "unknown_tool", "name": name}
+            return {"status": "error", "error": "unknown_tool"}
+        if name not in self._indirect_names:
+            return {
+                "status": "error",
+                "error": "direct_tool_required",
+                "tool": name,
+            }
+        return self._invoke_catalog_tool(name, arguments)
+
+    def call_direct_tool(
+        self,
+        name: str,
+        arguments: object | None,
+    ) -> dict[str, Any]:
+        if name not in BUILD_DIRECT_TOOL_NAMES:
+            return {"status": "error", "error": "unknown_tool"}
+        return self._invoke_catalog_tool(name, arguments)
+
+    def _invoke_catalog_tool(
+        self,
+        name: str,
+        arguments: object | None,
+    ) -> dict[str, Any]:
+        if name not in self._defs:
+            return {"status": "error", "error": "unknown_tool"}
         if not tool_available_in_phase(name, self._phase):
             return phase_blocked_error(self._phase, name)
         raw_arguments: object = {} if arguments is None else arguments
@@ -630,9 +462,29 @@ class SiteAiMetaTools:
             guide_error = generation_guide_phase_error(topic, self._phase)
             if guide_error is not None:
                 return guide_error
+        if name in {"list_fetch_routes", "fetch_live_url"}:
+            from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
+
+            if not live_explore_enabled():
+                return {
+                    "status": "error",
+                    "error": "live_exploration_disabled",
+                    "tool": name,
+                }
         if self._execute is None:
-            return {"status": "error", "error": "tools_unavailable", "name": name}
-        return self._execute(name, args)
+            return {"status": "error", "error": "tools_unavailable"}
+        try:
+            result = self._execute(name, args)
+        except Exception:
+            _LOGGER.error("Site-AI MCP audited executor failed: tool=%s", name)
+            return {"status": "error", "error": "tool_execution_failed"}
+        if not isinstance(result, dict):
+            _LOGGER.error("Site-AI MCP executor returned a non-object: tool=%s", name)
+            return {"status": "error", "error": "invalid_tool_result"}
+        if result.get("error") == "unknown_tool":
+            _LOGGER.error("Site-AI MCP catalog/handler mismatch: tool=%s", name)
+            return {"status": "error", "error": "tool_handler_unavailable"}
+        return result
 
 
 def dispatch_meta_tool(
@@ -642,46 +494,13 @@ def dispatch_meta_tool(
 ) -> dict[str, Any]:
     raw_arguments: object = {} if arguments is None else arguments
     if name == BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME:
-        argument_error = _tool_argument_error(
-            name,
-            BUILD_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION["inputSchema"],
-            raw_arguments,
-        )
-        if argument_error is not None:
-            return argument_error
-        return meta.inspect_apex_evidence()
+        return meta.inspect_apex_evidence(raw_arguments)
     if name in BUILD_DIRECT_TOOL_NAMES:
-        argument_error = _tool_argument_error(
-            name,
-            meta._tool_input_schema(name),
-            raw_arguments,
-        )
-        if argument_error is not None:
-            return argument_error
-        assert isinstance(raw_arguments, dict)
-        args = dict(raw_arguments)
-        if name in {
-            "list_fetch_routes",
-            "fetch_live_url",
-            "execute_live_check",
-            "execute_plan_check",
-        }:
-            from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
+        return meta.call_direct_tool(name, raw_arguments)
 
-            if not live_explore_enabled():
-                return {
-                    "status": "error",
-                    "error": "live_exploration_disabled",
-                    "tool": name,
-                }
-        return meta.call_tool(name, args)
-
-    meta_definition = next(
-        (definition for definition in META_TOOL_DEFINITIONS if definition["name"] == name),
-        None,
-    )
+    meta_definition = _META_DEFINITIONS_BY_NAME.get(name)
     if meta_definition is None:
-        return {"status": "error", "error": "unknown_tool", "name": name}
+        return {"status": "error", "error": "unknown_tool"}
     argument_error = _tool_argument_error(
         name,
         meta_definition["inputSchema"],
@@ -696,9 +515,11 @@ def dispatch_meta_tool(
     if name == "describe_tool":
         return meta.describe_tool(str(args.get("name") or ""))
     if name == "call_tool":
-        nested = args.get("arguments")
-        return meta.call_tool(str(args.get("name") or ""), nested if isinstance(nested, dict) else {})
-    return {"status": "error", "error": "unknown_tool", "name": name}
+        return meta.call_tool(
+            str(args.get("name") or ""),
+            args.get("arguments", {}),
+        )
+    return {"status": "error", "error": "unknown_tool"}
 
 
 def _compact_result(result: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:

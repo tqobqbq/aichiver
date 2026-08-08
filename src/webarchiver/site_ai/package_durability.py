@@ -73,8 +73,6 @@ class _AnchoredDirectory:
 def publish_directory_durably(
     source: Path,
     target: Path,
-    *,
-    manifest_bytes: bytes | None = None,
 ) -> None:
     """Publish one private tree through a single fd-anchored, no-replace path."""
 
@@ -106,14 +104,6 @@ def publish_directory_durably(
                 "site package staging and target must be on the same filesystem"
             )
         _require_missing_entry(target_parent.descriptor, target.name, display=target)
-        if manifest_bytes is not None:
-            _write_new_regular_file(
-                source_fd,
-                "manifest.json",
-                manifest_bytes,
-                display=source / "manifest.json",
-            )
-
         synced_source = _sync_directory_tree_fd(source_fd, source)
         _require_entry_fingerprint(
             source_parent.descriptor,
@@ -295,48 +285,6 @@ def _directory_identity(descriptor: int, *, display: Path) -> _Identity:
     if not stat.S_ISDIR(info.st_mode):
         raise SitePackageError(f"site package path is not a plain directory: {display}")
     return _Identity.from_stat(info)
-
-
-def _write_new_regular_file(
-    directory_fd: int,
-    name: str,
-    data: bytes,
-    *,
-    display: Path,
-) -> None:
-    name = _entry_name(name)
-    if not isinstance(data, bytes):
-        raise TypeError("package file data must be bytes")
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | int(_CLOEXEC)
-        | int(_NOFOLLOW)
-        | _NONBLOCK
-    )
-    try:
-        descriptor = os.open(name, flags, 0o644, dir_fd=directory_fd)
-    except FileExistsError as exc:
-        raise SitePackageError(f"site package file already exists: {display}") from exc
-    except OSError as exc:
-        raise SitePackageError(f"cannot create package file: {display}") from exc
-    try:
-        created = _regular_file_fingerprint(descriptor, display=display)
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            count = os.write(descriptor, view[written:])
-            if count <= 0:
-                raise OSError(errno.EIO, "short package file write")
-            written += count
-        _fsync_file_fd(descriptor, display)
-        final = _regular_file_fingerprint(descriptor, display=display)
-        if final.identity != created.identity or final.size != len(data):
-            raise SitePackageError(f"package file changed while being written: {display}")
-        _require_entry_fingerprint(directory_fd, name, final, display=display)
-    finally:
-        os.close(descriptor)
 
 
 def _sync_directory_tree_fd(root_fd: int, display: Path) -> _Fingerprint:

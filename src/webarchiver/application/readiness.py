@@ -4,27 +4,24 @@ import os
 import shutil
 from collections import Counter
 
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from webarchiver.ai.cli_runtime import build_sandbox_provider_status
 from webarchiver.application.storage_lifecycle import build_artifact_storage_health
-from webarchiver.application.worker_preflight import build_worker_preflight
 from webarchiver.capture.escalation.adapters import solver_statuses
 from webarchiver.capture.escalation.credentials import build_credential_encryption_status
 from webarchiver.capture.escalation.proxy_pool import build_proxy_pool_status
 from webarchiver.db.models import (
-    CrawlerScript,
+    ApexDomain,
     GetCapture,
     GetUrl,
+    LlmJob,
     PostCapture,
-    ScriptTrial,
+    SiteAiPackage,
 )
 from webarchiver.db.schema_status import build_schema_status
-from webarchiver.script_runtime.helpers import meets_trial_gate
 from webarchiver.settings import DEFAULT_SECRET_KEY, Settings, get_settings
 
-_GOVERNANCE_STATUSES = ("trial", "validated", "active")
 _PLACEHOLDER_SECRET_KEYS = {
     DEFAULT_SECRET_KEY,
     "replace-with-at-least-32-random-characters",
@@ -39,13 +36,12 @@ def _is_production_secret_configured(settings: Settings) -> bool:
 def _compute_readiness_summary(
     *,
     checks: dict[str, bool],
-    gray_zone_count: int,
     local_readiness_mode: bool = False,
 ) -> dict[str, object]:
     required_check_names = (
         "scheduler_frontier_available",
-        "governance_trial_surface_available",
-        "governance_active_selection_visible",
+        "site_ai_package_registry_available",
+        "site_ai_routing_state_visible",
         "metadata_search_visible",
         "ai_provider_configured",
         "production_secret_configured",
@@ -57,8 +53,8 @@ def _compute_readiness_summary(
 
     critical_missing_messages = {
         "scheduler_frontier_available": "frontier is unavailable",
-        "governance_trial_surface_available": "trial evidence is not visible",
-        "governance_active_selection_visible": "active script selection is not visible",
+        "site_ai_package_registry_available": "Site-AI package registry is unavailable",
+        "site_ai_routing_state_visible": "Site-AI routing state is unavailable",
         "metadata_search_visible": "metadata search visibility is unavailable",
         "ai_provider_configured": "AI provider configuration is unavailable",
         "production_secret_configured": "production secret key is not configured",
@@ -86,18 +82,10 @@ def _compute_readiness_summary(
             "checks": checks,
         }
 
-    if gray_zone_count > 0:
-        return {
-            "status": "needs_review",
-            "reasons": ["active scripts need stronger trial evidence review"],
-            "checks": checks,
-        }
-
     ready_reasons = [
         "frontier is available",
-        "trial evidence is visible",
-        "active scripts are visible through stable governance state",
-        "route package selection is visible",
+        "Site-AI package coordination is visible",
+        "current and pending package bindings are visible",
         "metadata search is available",
     ]
     if checks["ai_provider_configured"]:
@@ -170,7 +158,6 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     solver_adapters = solver_statuses(settings)
     sandbox_provider = build_sandbox_provider_status()
     storage = _safe_storage_health(db)
-    worker = build_worker_preflight(settings=settings, check_db=False)
     proxy_pool = build_proxy_pool_status(db, settings)
     credential_encryption = build_credential_encryption_status(db, settings)
     operator_surfaces = _operator_surfaces()
@@ -191,67 +178,43 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "available": True,
     }
 
-    script_rows = db.query(CrawlerScript).order_by(CrawlerScript.id.asc()).all()
-    recent_trial_rows = db.query(ScriptTrial).order_by(ScriptTrial.id.desc()).limit(20).all()
-    successful_validated_trial_counts = {
-        script_id: successful_validated_trial_count
-        for script_id, successful_validated_trial_count in (
-            db.query(
-                ScriptTrial.script_id,
-                func.count(ScriptTrial.id),
-            )
-            .filter(
-                ScriptTrial.success.is_(True),
-                ScriptTrial.self_validation_passed.is_(True),
-            )
-            .group_by(ScriptTrial.script_id)
-            .all()
-        )
-    }
-
-    governance_status_counts = {status: 0 for status in _GOVERNANCE_STATUSES}
-    active_script_count = 0
-    ddl_ready_script_count = 0
-    gray_zone_count = 0
-
-    for script in script_rows:
-        status_value = getattr(script.status, "value", script.status)
-        if status_value in governance_status_counts:
-            governance_status_counts[status_value] += 1
-
-        if script.is_active:
-            active_script_count += 1
-
-        if meets_trial_gate(
-            successful_validated_trials=successful_validated_trial_counts.get(script.id, 0),
-            reviewed_at=script.reviewed_at,
-        ):
-            ddl_ready_script_count += 1
-
-        if script.is_active and script.reviewed_at is None:
-            gray_zone_count += 1
-
-    recent_trial_summary = {
-        "total": len(recent_trial_rows),
-        "successful": sum(1 for trial in recent_trial_rows if trial.success),
-        "failed": sum(1 for trial in recent_trial_rows if not trial.success),
-        "validated": sum(1 for trial in recent_trial_rows if trial.self_validation_passed),
-    }
+    active_package_count = (
+        db.query(SiteAiPackage)
+        .filter(SiteAiPackage.status == "active")
+        .count()
+    )
+    updating_package_count = (
+        db.query(SiteAiPackage)
+        .filter(SiteAiPackage.status == "updating")
+        .count()
+    )
+    invalid_package_status_count = (
+        db.query(SiteAiPackage)
+        .filter(SiteAiPackage.status.not_in(("active", "updating")))
+        .count()
+    )
+    waiting_apex_count = db.query(ApexDomain).filter(
+        ApexDomain.is_deleted.is_(False),
+        ApexDomain.site_ai_package_waiting.is_(True),
+    ).count()
+    unfinished_job_count = db.query(LlmJob).count()
+    default_package = db.get(SiteAiPackage, 0)
     governance = {
-        "script_count": len(script_rows),
-        "active_script_count": active_script_count,
-        "status_counts": governance_status_counts,
-        "recent_trial_summary": recent_trial_summary,
-        "ddl_ready_script_count": ddl_ready_script_count,
-        "trial_surface_available": True,
-        "active_selection_visible": True,
-        "gray_zone_count": gray_zone_count,
+        "active_package_count": active_package_count,
+        "updating_package_count": updating_package_count,
+        "invalid_package_status_count": invalid_package_status_count,
+        "waiting_apex_count": waiting_apex_count,
+        "unfinished_job_count": unfinished_job_count,
+        "default_package_active": default_package is not None and default_package.status == "active",
     }
     search = _build_search_readiness(db)
     checks = {
         "scheduler_frontier_available": scheduler["available"],
-        "governance_trial_surface_available": governance["trial_surface_available"],
-        "governance_active_selection_visible": governance["active_selection_visible"],
+        "site_ai_package_registry_available": (
+            governance["default_package_active"]
+            and governance["invalid_package_status_count"] == 0
+        ),
+        "site_ai_routing_state_visible": True,
         "metadata_search_visible": search["metadata_search_visible"],
         "ai_provider_configured": ai_provider["status"] == "configured"
         and bool(ai_provider["api_key_configured"]),
@@ -260,7 +223,6 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "phase2_attachment_points_documented": True,
         "route_inventory_available": True,
         "artifact_health_visible": storage.get("status") != "error",
-        "worker_preflight_visible": True,
         "ai_provider_smoke_available": True,
     }
     if settings.local_readiness_mode:
@@ -272,7 +234,6 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "solver_adapters": solver_adapters,
         "sandbox_provider": sandbox_provider,
         "storage": storage,
-        "worker": worker,
         "proxy_pool": proxy_pool,
         "credential_encryption": credential_encryption,
         "operator_surfaces": operator_surfaces,
@@ -281,17 +242,16 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "search": search,
         "readiness_summary": _compute_readiness_summary(
             checks=checks,
-            gray_zone_count=governance["gray_zone_count"],
             local_readiness_mode=settings.local_readiness_mode,
         ),
     }
 
 
 def _build_db_schema_status(db: Session) -> dict[str, object] | None:
-    get_bind = getattr(db, "get_bind", None)
-    if not callable(get_bind):
+    connection = getattr(db, "connection", None)
+    if not callable(connection):
         return None
-    return build_schema_status(get_bind())
+    return build_schema_status(connection())
 
 
 def _safe_storage_health(db: Session) -> dict[str, object]:

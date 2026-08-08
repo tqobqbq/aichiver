@@ -2794,7 +2794,7 @@ def _hybrid_structural_template(
     anchors, while selected gaps are refined into small locally anchored
     islands. Unrefined content remains a rich hole, so two-page coincidences
     cannot become runtime anchors and the candidate still goes through the
-    normal raw/serialized self-consistency and governance gates.
+    normal raw/serialized self-consistency checks.
     """
     if len(pages) < 2:
         return None

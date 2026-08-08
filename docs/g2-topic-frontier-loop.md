@@ -1,75 +1,100 @@
-# G2 - Pillar 2: Topic Frontier Loop
+# G2：Topic Frontier Loop
 
-最后更新：2026-07-12（GET/POST 分离 + 轮转扫描重构后校订）
+G2把显式提交的GET URL扩展成持续sweep。它只持久化URL身份、准入/结果事实和完成水位，不维护持久
+执行队列、URL state machine或claim lease。
 
-> **相关性契约**：候选主题判断与在线学习只使用静态结构型链接文本、上下文和有限
-> DOM 布局。`head/script/style/noscript/template` 不贡献文本；不判断 CSS、`hidden`、
-> `aria-hidden` 或 computed style，相关 `<a>` 正常参与抽取。URL/host/apex/path/query、
-> same-domain、`title`/`aria-label` 等属性不进入规则分、FTRL 特征或 term mining。
+> 主题相关性只使用静态结构型页面文本和有限DOM结构。`head/script/style/noscript/template`及其后代
+> 不贡献文本；不判断CSS、`hidden`、`aria-hidden`或computed style。URL/host/path/query、document
+> title和ARIA属性值不进入FTRL特征。
 
-## 目的
+## 持久事实
 
-支柱 2 把 topic profile 的 seed URL 扩展成一个可持续的主题 frontier：脚本发现链接，评分器给链接打 topic score（发现时概率准入），frontier runner 按轮转扫描顺序选择下一条 URL 执行。执行反馈只走一条通道：页面级 topic 评分驱动 FTRL 在线模型。
+`get_urls`保存：
 
-## 状态摘要
+- `(full_domain_id, scheme_code, path)`身份；
+- score/topic_score/uncertainty与suppression；
+- seen/attempt/success时间；
+- 最近HTTP/result摘要和consecutive failures。
 
-| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
-|---|---|---|
-| seed → candidate → run-next 形成可持续 frontier | seed URL 对象元数据、轮转扫描调度（SweepFrontier）、进程内队列 + fast lane、`get_urls` 单表事实（无 state 状态机）；`tests/integration/test_frontier_local_crawl_smoke.py` 覆盖本机 small crawl fixture | 真实 third-party target 行为仍需继续验证 |
-| 发现、评分、学习不依赖持久执行队列表 | candidate discovery pipeline（含逐候选 discovery diagnostics 输出）、概率准入、topic link/page scorer、pending training features、FTRL 的 WAFT 权重文件和校准 sidecar 已落地 | scorer activation gate 和分析视图仍可继续产品化 |
-| frontier 是本机循环入口，不承诺分布式 worker | `seed-topic`、`frontier-loop`、`topic-summary`、`run-topic` 已提供；integration smoke 与默认单元测试已分离 | 分布式 worker 不在当前产品边界内 |
+`sweep_state`保存连续完成水位、轮次开始时间和轮次号。`sweep_completions`只保存当前轮次尚未被水位
+消费的`(round_number, url_id, success|failed|cancelled)`证明。FIFO、fast-feedback lane、in-flight
+集合、marker通知buffer和round tail只在进程内。
 
-## 入口
+普通Site-AI routed fetch默认不创建capture、Artifact或record。frontier已有的URL/domain和调度事实不属于
+隐式内容写入；package只有显式调用archive capture或其他持久化接口才保存内容。
 
-```bash
-# 1) 按 topic profile 的 seed_urls[].url 重新归档,可选重置 get_urls 的 frontier 列
-python3 -m webarchiver.main seed-topic --reset
+## Sweep
 
-# 2) 用 FrontierRunner.run_next() 循环展开
-python3 -m webarchiver.main frontier-loop \
-    --max-iterations 25 --progress-every 5
+每轮按`get_urls.id`升序扫描，并以轮次开始时的max ID作为普通lane尾界。`topic_score`只在发现准入时
+使用，不重新排序已准入URL。fast-feedback lane可先于普通FIFO执行，但仍受同一安全、gate和transport
+规则，并计入同一完成屏障。
 
-# 3) 打印 frontier 拓扑 + 主题分数分布
-python3 -m webarchiver.main topic-summary   # 或 make local-topic-summary
-```
+RUN success把package authored effects、URL success摘要和success marker放在同一个invocation
+transaction；普通失败把URL failure摘要和failed marker放在同一个平台transaction；取消只写
+cancelled marker，不写attempt/result。cursor flush先验证durable marker，再在同一个transaction推进
+连续水位并删除已消费marker。进程崩溃从水位和marker恢复；已提交的URL不因内存通知丢失而重复运行。
 
-`seed-topic --reset` 只把 `get_urls` 的 frontier 列复位（score/topic_score/uncertainty 归默认值、suppression_reason 与抓取摘要清空），然后逐个调用 `ArchiveService.capture_url`。URL 身份、domain rows、captures 和 artifact rows 都保留。
+## 路由准入与 Cursor
 
-`frontier-loop` 默认用 `CrawlPool` 线程池爬取（`--workers`，默认取 `WEBARCHIVER_CRAWL_WORKERS`）；当前礼貌层是按 apex id 的进程内多 fixed-window LRU，不再保证同 apex 串行或完成后最小间隔。命令默认常驻且不提供 `--max-seconds`；`--max-iterations` 只是测试/诊断边界。`--workers 0` 退化为单线程循环，每轮调用一次 `archive_service.run_next_frontier(db)`。循环退出时攒批刷库；模型有更新时，`save_model()` 同时写 WAFT 权重和与该 checkpoint 匹配的 `<WAFT 路径>.calibration.json`。
+Scheduler必须先取得global shared execution lease，再选择工作。完整决策如下：
 
-## 当前持久化边界
+| 情况 | 是否运行 package | 是否推进 cursor | 是否写 attempt/result |
+|---|---:|---:|---:|
+| global exclusive gate冲突/维护 | 否，且不取项 | 否 | 否 |
+| 可靠确认apex waiting | 否，直接取消 | 是 | 否 |
+| 可靠确认current package非active或snapshot无效 | 否，直接取消 | 是 | 否 |
+| package generation/delete gate冲突且DB复核为waiting/updating | 否，直接取消 | 是 | 否 |
+| DB读取、取消结算或COMMIT结果不确定 | 否 | 否 | 否 |
+| 正常package执行成功/失败/timeout | 是 | 是 | 写本轮attempt/result |
 
-G2 不维护逐 URL 的持久状态机、执行队列表或 claim 租约。URL 执行事实收敛进 `get_urls`；另有单行 `sweep_state`，只保存完成水位 `cursor`、轮次时间 `sweep_started_at` 和 `round_number`，用于重启后继续 sweep，不表达某条 URL 的运行状态：
+取消不延后、不重新排队、不fallback到package `0`、不运行pending。数据库恢复后，未推进项重试相同
+数据库流程。shared global/package lease必须持有到invocation cleanup与transaction settlement结束。
 
-- 身份三元组（full_domain_id, scheme_code, path）+ `score` / `topic_score` / `uncertainty`（准入时写入的分数）。
-- `suppression_reason`（操作员可写）/ seen 时间戳（first_seen_at/last_seen_at）/ 抓取摘要列（last_attempted_at、last_success_at、last_capture_id、last_http_status、last_error_kind、consecutive_failures）。页面内容不生成或保存去重签名。
-
-调度是轮转扫描（sweep，`application/sweep_frontier.py`）。每轮开始先快照当时最大的 `get_urls.id` 为进程内 `round_tail_id`；普通补批按 `id > scan_id AND id <= round_tail_id` 升序扫描，并要求 `last_attempted_at IS NULL OR last_attempted_at < sweep_started_at`。因此轮中新增行等下一轮，只有 fast lane 可以越过固定尾部立即参与本轮。`topic_score` 只在发现时准入过滤，不参与选取排序。选取队列和 `round_tail_id` 都只存在于当前进程；互斥由进程内锁 + 单爬取进程契约承担，网络前不写 URL 执行事实。
-
-完成回写是纯事实攒批：成功清 `last_error_kind`、写 `last_success_at`；失败即完成——写 `last_attempted_at`（+error kind）并自增 `consecutive_failures`，本轮不重试，下轮自然再试。限速拒绝是例外：实际 routed script 的发送前 reserve 是权威判断，协调器不做全局 policy peek；拒绝项以 non-durable outcome 原子回到普通 FIFO 队尾，不写失败事实。同一 admission cycle 每个 URL 最多派发一次，所有异步 worker 完成归类后只有整圈全拒才等最早 retry。限速 policy 是一组 `(duration_seconds, capacity)` windows；document/未知意图 cost=10，明确 CSS/asset cost=1。拒绝只阻止下一次 ladder attempt；GET 的前一 tier 可能已经发出，回尾后可能重复首个 GET，POST 则不会进入第二次发送。缓冲按条数/时间上限用 executemany 批量刷库（postgres 上 `synchronous_commit=off`），且**与 `sweep_state.cursor` 在同一事务**中推进；该 cursor 是连续完成水位，仅当其之下所有已选取项都已刷库时才前进。并发是单进程线程池 + routed-script per-apex fixed-window reserve。FTRL 使用单一内存模型；默认 checkpoint 是 `data/frontier-visible-dom-v1.waft`，校准数据写入 `data/frontier-visible-dom-v1.waft.calibration.json`。
-
-这与 `docs/persistence-principles.md` 的原则一致：不新增持久队列表；`get_urls` 只记事实，调度协调整体在进程内存。
-
-## 关键路径
+## Package 调用
 
 ```text
-FrontierRunner.run_next(db)
- ├─ select_next(db)
- │   ├─ fast lane first: pop 上一页刚准入的 URL id（重验资格，但可越过本轮固定尾部）
- │   └─ SweepFrontier.next_url: 队列空则按 id 升序补批
- │       (id > scan_id, id <= round_tail_id, last_attempted_at 早于 sweep_started_at, 未 suppress),pop 一条 SweepItem
- ├─ ScriptExecutionService.execute_url(...)   (SweepItem 是纯值,可跨线程/会话)
- │   └─ apex `route_script_id` 对应 package（默认 `site_packages/0`）
- │       ├─ 响应是 HTML: score_topic_page 打页面分 → 抽链 → 概率准入 → 资产按 源页分-10 入队
- │       └─ 响应非 HTML: 只存 bytes artifact + capture 行,不解析不训练
- ├─ record_outcome: 完成事实进攒批缓冲(成功/失败/非 durable 释放)
- │   └─ train_if_pending: pending 命中且 payload 带 page_topic_score 才训练 FTRL
- └─ flush: executemany 批量 UPDATE get_urls + 同事务推进 sweep_state.cursor
+acquire global shared lease
+→ create selection Session
+→ SweepFrontier selects URL
+→ read apex current/waiting
+→ acquire current package shared lease
+→ reread status/binding/snapshot
+→ router.py:run(ctx, bounded request)
+→ close ingress and drain invocation
+→ COMMIT package effects + URL settlement + marker, or ROLLBACK
+→ verify marker and atomically advance cursor + delete consumed markers
 ```
 
-capture 的 durable settlement 直接校验 capture、URL/domain、request body、Artifact 和 content-type 关系；不写 replay 派生投影。回放读取时才按精确 URL 身份查询 GET/POST capture 事实，其中 GET 通过现有 `get_captures.url_id` 取得候选并以 O(k) 选择目标秒最近的一条。
+默认current是package `0`，不是NULL哨兵。路由不使用旧script ID、编号crawler或manifest。pending从不参与
+执行。package可以返回`None`/JSON/bytes；平台不从任意dict猜测capture、discovery或其他持久事实。
 
-## 已知遗留
+## 发现与学习
 
-- 候选发现在 `candidate_discovery` pipeline 内闭环；训练通道见 `docs/candidate-discovery-learning1.md`。
-- `frontier-loop` 是本机循环入口，不是分布式 worker 集群。
+package可显式`submit_url`把发现URL加入GET frontier。平台候选发现构件先以`canonical_wire_url`建立唯一
+identity，再执行安全门、结构型文本/DOM评分、概率准入和fast feedback；不读取Unicode/percent legacy
+候选，也不保存通用source-target graph。
+
+pending feature只有实际返回HTML且具备对应页面评分时才训练FTRL。模型权重和匹配的calibration sidecar
+是文件checkpoint，不建立数据库训练事件流。页面正文不计算或持久化相似度签名。
+
+## 限速
+
+平台`ctx.http`/`ctx.browser` helper按规范apex hostname共用PostgreSQL fixed-window policy：数据库时钟、
+per-apex advisory transaction lock和全窗口原子upsert定义准入；不确定故障在transport前fail closed。
+package只能对helper加严或添加AND window。
+
+package自建client/raw socket不在helper保证内，可以绕过apex限速；这是已接受取舍，只受invocation总资源
+边界。文档和指标不能把helper counter当作所有出站流量。
+
+## 验证重点
+
+- waiting/updating取消推进cursor但不改变attempt/result/限速计数；
+- maintenance和DB indeterminate不推进；
+- pending永不运行；
+- 更新共享package期间没有新旧snapshot混跑；
+-普通fetch前后内容表/object bytes不增长，除非package显式保存；
+- crash重启从完成水位恢复，不越过未结算项。
+- 多worker乱序完成时，水位只越过连续已结算前缀；COMMIT回包丢失后以marker恢复且不重跑。
+
+当前本机CLI名称和参数以`python3 -m webarchiver.main --help`为准；不要从历史命令或测试文件推断
+mounted运行面。

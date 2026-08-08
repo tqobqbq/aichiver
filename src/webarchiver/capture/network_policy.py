@@ -37,8 +37,19 @@ _LOCAL_HOSTNAMES = frozenset(
 )
 
 
+def require_http_url_syntax(url: str) -> None:
+    """Reject ambiguous HTTP(S) URLs and explicit non-public targets.
+
+    This check performs no DNS I/O.  It is suitable before admission into a
+    bounded network worker; the worker must still call
+    :func:`require_public_http_url` immediately before connecting.
+    """
+
+    _parse_http_target(url)
+
+
 def require_public_http_url(url: str) -> None:
-    """Reject HTTP(S) URLs whose host is not wholly public.
+    """Reject HTTP(S) URLs whose resolved host is not wholly public.
 
     Hostnames are resolved before transport and every returned address must be
     globally routable. Requiring *all* answers to be public prevents a mixed
@@ -51,8 +62,33 @@ def require_public_http_url(url: str) -> None:
     non-public destinations at the connection boundary.
     """
 
+    _scheme, ascii_host, port, literal = _parse_http_target(url)
+    if literal is not None:
+        return
+    addresses = _resolve_host_addresses(ascii_host, port)
+    if not addresses:
+        raise NetworkTargetBlocked("dns_resolution_failed")
+    if any(not _is_public_address(address) for address in addresses):
+        raise NetworkTargetBlocked("non_public_target")
+
+
+def _parse_http_target(
+    url: str,
+) -> tuple[str, str, int, IPv4Address | IPv6Address | None]:
+    if (
+        not isinstance(url, str)
+        or not url
+        or any(
+            character == "\\"
+            or character.isspace()
+            or ord(character) < 0x20
+            or 0x7F <= ord(character) <= 0x9F
+            for character in url
+        )
+    ):
+        raise NetworkTargetBlocked("invalid_url")
     try:
-        parts = urlsplit(str(url))
+        parts = urlsplit(url)
         scheme = parts.scheme.casefold()
         host = parts.hostname
         port = parts.port
@@ -71,23 +107,16 @@ def require_public_http_url(url: str) -> None:
         raise NetworkTargetBlocked("non_public_target")
 
     try:
-        literal = ip_address(normalized_host)
+        literal: IPv4Address | IPv6Address | None = ip_address(normalized_host)
     except ValueError:
-        try:
-            ascii_host = normalized_host.encode("idna").decode("ascii")
-        except UnicodeError as exc:
-            raise NetworkTargetBlocked("invalid_url") from exc
-        addresses = _resolve_host_addresses(
-            ascii_host,
-            port or (443 if scheme == "https" else 80),
-        )
-        if not addresses:
-            raise NetworkTargetBlocked("dns_resolution_failed")
-    else:
-        addresses = (literal,)
-
-    if any(not _is_public_address(address) for address in addresses):
+        literal = None
+    if literal is not None and not _is_public_address(literal):
         raise NetworkTargetBlocked("non_public_target")
+    try:
+        ascii_host = normalized_host.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise NetworkTargetBlocked("invalid_url") from exc
+    return scheme, ascii_host, port or (443 if scheme == "https" else 80), literal
 
 
 def _resolve_host_addresses(host: str, port: int) -> tuple[IPv4Address | IPv6Address, ...]:

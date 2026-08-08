@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import pickle
 import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
 
 from webarchiver.application.platform_failures import (
     is_non_durable_platform_failure,
@@ -23,11 +25,12 @@ from webarchiver.capture.global_politeness import (
     _database_decision,
     canonical_apex_hostname,
 )
+from webarchiver.route_packages.gates import DataTransactionFence
 from webarchiver.capture.request_cost import (
     classify_request_kind,
     request_cost_for_url,
 )
-from webarchiver.script_runtime.contracts import RateLimitDecision
+from webarchiver.capture.contracts import RateLimitDecision
 
 
 class _Clock:
@@ -36,6 +39,21 @@ class _Clock:
 
     def __call__(self) -> float:
         return self.value
+
+
+class _ExecutionFence:
+    def __init__(self, *, fail_on_assertion: int | None = None) -> None:
+        self.assertions = 0
+        self.fail_on_assertion = fail_on_assertion
+        self.quarantined_by: BaseException | None = None
+
+    def assert_active(self) -> None:
+        self.assertions += 1
+        if self.assertions == self.fail_on_assertion:
+            raise ConnectionError("execution gate lease was lost")
+
+    def quarantine(self, cause: BaseException | None = None) -> None:
+        self.quarantined_by = cause
 
 
 def test_fixed_windows_are_atomic_and_denial_does_not_reset_expired_state() -> None:
@@ -201,20 +219,184 @@ def test_database_decision_success_upserts_every_effective_window() -> None:
 
 
 def test_postgres_limiter_fails_closed_when_transaction_cannot_start() -> None:
-    class BrokenEngine:
-        dialect = SimpleNamespace(name="postgresql")
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+    engine.dialect.name = "postgresql"
 
-        def begin(self):
-            raise OSError("database unavailable")
+    @sa.event.listens_for(engine, "checkout")
+    def unavailable_connection(*_args) -> None:
+        raise OSError("database unavailable")
 
     throttle = PostgresApexThrottle(
-        engine=BrokenEngine(),  # type: ignore[arg-type]
+        engine=engine,
         windows=((60.0, 10),),
     )
+    fence = _ExecutionFence()
+    try:
+        with pytest.raises(RateLimitUnavailable, match="could not be settled"):
+            throttle.reserve(
+                "example.com",
+                cost=10,
+                execution_scope=fence,
+            )
+        assert fence.assertions == 2
+        assert fence.quarantined_by is None
+        assert throttle.status()["observed_error_count"] == 1
+    finally:
+        engine.dispose()
 
-    with pytest.raises(RateLimitUnavailable, match="could not be settled"):
-        throttle.reserve("example.com", cost=10)
-    assert throttle.status()["observed_error_count"] == 1
+
+def test_postgres_limiter_requires_fence_before_session_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    throttle = PostgresApexThrottle(
+        engine=engine,  # type: ignore[arg-type]
+        windows=((60.0, 10),),
+    )
+    monkeypatch.setattr(
+        "webarchiver.capture.global_politeness.ProjectSession",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("Session must not be constructed without a fence")
+        ),
+    )
+
+    with pytest.raises(RateLimitUnavailable, match="requires an execution fence"):
+        throttle.reserve("example.com")
+
+
+def _boundary_test_throttle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[PostgresApexThrottle, sa.Engine]:
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+
+    @sa.event.listens_for(engine, "connect")
+    def install_postgres_functions(dbapi_connection, _record) -> None:
+        dbapi_connection.create_function("set_config", 3, lambda *_args: "ok")
+        dbapi_connection.create_function("hashtextextended", 2, lambda *_args: 1)
+        dbapi_connection.create_function(
+            "pg_advisory_xact_lock",
+            1,
+            lambda *_args: 1,
+        )
+        dbapi_connection.create_function(
+            "clock_timestamp",
+            0,
+            lambda: "2026-08-04T00:00:00+00:00",
+        )
+
+    engine.dialect.name = "postgresql"
+    monkeypatch.setattr(
+        "webarchiver.db.session.acquire_sqlalchemy_data_transaction_fence",
+        lambda *_args, **_kwargs: None,
+    )
+    throttle = PostgresApexThrottle(engine=engine, windows=((60.0, 10),))
+    monkeypatch.setattr(throttle, "_read_windows", lambda *_args: {})
+    monkeypatch.setattr(
+        "webarchiver.capture.global_politeness._database_decision",
+        lambda *_args, **_kwargs: (
+            RateLimitDecision(
+                apex_id="example.com",
+                allowed=True,
+                reserved=True,
+                retry_after_seconds=0.0,
+            ),
+            [],
+        ),
+    )
+    return throttle, engine
+
+
+def test_postgres_limiter_quarantines_when_precommit_fence_is_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    throttle, engine = _boundary_test_throttle(monkeypatch)
+    fence = _ExecutionFence(fail_on_assertion=2)
+    try:
+        with pytest.raises(RateLimitUnavailable, match="could not be settled"):
+            throttle.reserve("example.com", execution_scope=fence)
+        assert fence.assertions == 2
+        assert isinstance(fence.quarantined_by, ConnectionError)
+    finally:
+        engine.dispose()
+
+
+def test_postgres_limiter_quarantines_unknown_commit_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    throttle, engine = _boundary_test_throttle(monkeypatch)
+    fence = _ExecutionFence()
+
+    @sa.event.listens_for(engine, "commit")
+    def lose_commit_reply(_connection) -> None:
+        raise OSError("commit reply was lost")
+
+    try:
+        with pytest.raises(RateLimitUnavailable, match="could not be settled"):
+            throttle.reserve("example.com", execution_scope=fence)
+        assert fence.assertions >= 2
+        assert isinstance(fence.quarantined_by, OSError)
+    finally:
+        engine.dispose()
+
+
+def test_postgres_limiter_does_not_quarantine_known_commit_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    throttle, engine = _boundary_test_throttle(monkeypatch)
+    fence = _ExecutionFence()
+
+    @sa.event.listens_for(engine, "commit")
+    def reject_commit(_connection) -> None:
+        raise IntegrityError("COMMIT", None, ValueError("known rejection"))
+
+    try:
+        with pytest.raises(RateLimitUnavailable, match="could not be settled"):
+            throttle.reserve("example.com", execution_scope=fence)
+        assert fence.assertions >= 2
+        assert fence.quarantined_by is None
+    finally:
+        engine.dispose()
+
+
+def test_postgres_limiter_borrows_parent_exclusive_data_fence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    throttle, engine = _boundary_test_throttle(monkeypatch)
+    fence = _ExecutionFence()
+    monkeypatch.setattr(
+        "webarchiver.db.session.acquire_sqlalchemy_data_transaction_fence",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("borrowed exclusive fence must not be reacquired")
+        ),
+    )
+    try:
+        decision = throttle.reserve(
+            "example.com",
+            execution_scope=fence,
+            parent_data_transaction_fence=DataTransactionFence.validation(),
+            deadline_monotonic=time.monotonic() + 1.0,
+        )
+        assert decision.allowed is True
+        assert fence.assertions >= 3
+        assert fence.quarantined_by is None
+    finally:
+        engine.dispose()
+
+
+def test_postgres_limiter_rejects_expired_helper_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    throttle, engine = _boundary_test_throttle(monkeypatch)
+    try:
+        with pytest.raises(RateLimitUnavailable, match="deadline exceeded"):
+            throttle.reserve(
+                "example.com",
+                execution_scope=_ExecutionFence(),
+                parent_data_transaction_fence=DataTransactionFence.validation(),
+                deadline_monotonic=time.monotonic() - 1.0,
+            )
+    finally:
+        engine.dispose()
 
 
 def test_disposable_sqlite_evaluation_uses_process_local_limiter(
@@ -265,7 +447,10 @@ def test_postgres_limiter_coordinates_concurrent_instances() -> None:
     def run(index: int) -> None:
         try:
             barrier.wait(timeout=10.0)
-            decision = (first if index % 2 else second).reserve(hostname)
+            decision = (first if index % 2 else second).reserve(
+                hostname,
+                execution_scope=_ExecutionFence(),
+            )
             with result_lock:
                 outcomes.append(decision.allowed)
         except BaseException as exc:
@@ -291,53 +476,6 @@ def test_postgres_limiter_coordinates_concurrent_instances() -> None:
                 )
             )
         engine.dispose()
-
-
-def test_trial_context_reserves_public_global_window_but_blocks_other_public_write() -> None:
-    import os
-
-    database_url = os.getenv("WEBARCHIVER_TEST_POSTGRES_URL", "").strip()
-    if not database_url:
-        pytest.skip("set WEBARCHIVER_TEST_POSTGRES_URL for trial limiter isolation")
-
-    from webarchiver.db.model_site_ai import ApexRateLimitWindow
-    from webarchiver.db.session import bind_trial_schema, reset_trial_schema
-
-    engine = sa.create_engine(database_url, future=True)
-    ApexRateLimitWindow.__table__.create(bind=engine, checkfirst=True)
-    hostname = f"trial-rate-limit-{uuid.uuid4().hex}.example"
-    throttle = PostgresApexThrottle(engine=engine, windows=((60.0, 1),))
-    token = bind_trial_schema(f"trial_pkg_1_run_{uuid.uuid4().hex[:12]}")
-    try:
-        assert throttle.reserve(hostname).allowed is True
-        assert throttle.reserve(hostname).allowed is False
-        with pytest.raises(ValueError, match="cannot write to public schema"):
-            with engine.begin() as connection:
-                connection.execute(
-                    sa.text(
-                        "INSERT INTO public.apex_rate_limit_windows "
-                        "(apex_hostname, duration_ns, window_started_at, "
-                        "window_ends_at, used_cost) VALUES "
-                        "('forbidden.example', 1, clock_timestamp(), "
-                        "clock_timestamp() + interval '1 second', 0)"
-                    )
-                )
-    finally:
-        reset_trial_schema(token)
-        with engine.begin() as connection:
-            row = connection.execute(
-                sa.select(ApexRateLimitWindow.used_cost).where(
-                    ApexRateLimitWindow.apex_hostname == hostname
-                )
-            ).scalar_one_or_none()
-            connection.execute(
-                sa.delete(ApexRateLimitWindow).where(
-                    ApexRateLimitWindow.apex_hostname == hostname
-                )
-            )
-        engine.dispose()
-
-    assert row == 1
 
 
 def test_denied_access_touches_lru_before_next_eviction() -> None:
@@ -546,11 +684,16 @@ def test_frontier_pool_uses_settings_backed_singleton_without_legacy_intervals(
         "get_settings",
         lambda: SimpleNamespace(plan_workers=3),
     )
-    monkeypatch.setattr(workflow_commands, "_active_plan_runner", lambda args: "plan-runner")
+    plan_runner = object()
+    session_factory = object()
 
     workflow_commands._run_frontier_pool(
         SimpleNamespace(max_iterations=7),
-        archive_service=SimpleNamespace(frontier_runner=runner),
+        runtime=SimpleNamespace(
+            archive_service=SimpleNamespace(frontier_runner=runner),
+            plan_runner=plan_runner,
+        ),
+        session_factory=session_factory,
         workers=4,
     )
 
@@ -558,6 +701,8 @@ def test_frontier_pool_uses_settings_backed_singleton_without_legacy_intervals(
     assert isinstance(kwargs, dict)
     assert kwargs["workers"] == 4
     assert kwargs["plan_workers"] == 3
+    assert kwargs["plan_runner"] is plan_runner
+    assert kwargs["session_factory"] is session_factory
     assert "min_interval_seconds" not in kwargs
     assert "jitter_seconds" not in kwargs
     assert observed["crawl"] == {"max_iterations": 7}

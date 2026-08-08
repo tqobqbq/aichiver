@@ -10,13 +10,16 @@ from webarchiver.application.readiness import build_ai_provider_status, build_re
 from webarchiver.cli.output import _redact_secret_values, _sanitize_public_payload
 from webarchiver.db.schema_status import build_schema_status
 from webarchiver.db.session import SessionLocal
+from webarchiver.settings import get_settings
 from webarchiver.site_ai.preflight import build_site_ai_agent_preflight
 
 
 def build_ai_provider_smoke(*, mode: str = "version", runner: Callable[[], object] | None = None) -> dict[str, object]:
     """Smoke-check the local CLI agent (codex/claude) with an explicit probe mode."""
     if mode == "site-ai-agent-preflight":
-        preflight = build_site_ai_agent_preflight()
+        preflight = build_site_ai_agent_preflight(
+            get_settings().site_ai_data_database_url
+        )
         return {
             "status": "ok" if preflight.get("status") == "ready" else "error",
             "stage": "site_ai_agent_preflight",
@@ -149,7 +152,7 @@ def build_productization_gate(
 def _build_schema_status_for_gate() -> dict[str, object]:
     db = SessionLocal()
     try:
-        return build_schema_status(db.get_bind())
+        return build_schema_status(db.connection())
     finally:
         db.close()
 

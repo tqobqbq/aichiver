@@ -72,7 +72,10 @@ def capture_with_playwright(
     route_discovered_urls: list[str] = []
     blocked_network_target = False
     with sync_playwright() as playwright:
-        launch_kwargs: dict[str, object] = {"headless": True}
+        launch_kwargs: dict[str, object] = {
+            "headless": True,
+            "args": ["--disable-dev-shm-usage"],
+        }
         proxy_url = None if ignore_capture_proxy else proxy or current_capture_proxy()
         if proxy_url:
             launch_kwargs["proxy"] = {"server": proxy_url}

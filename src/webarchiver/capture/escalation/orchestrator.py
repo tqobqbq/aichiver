@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.budget import charge_active_fetch
+from webarchiver.capture.contracts import CaptureDeferred, RateLimitDecision
 from webarchiver.capture.escalation.adapters import (
     select_captcha_solver,
     select_cloudflare_solver,
@@ -36,18 +37,14 @@ from webarchiver.capture.escalation.detect import (
 )
 from webarchiver.capture.escalation.login import attempt_login
 from webarchiver.capture.escalation.proxy_pool import ProxyPool
+from webarchiver.capture.escalation.request import CaptureRequest
 from webarchiver.capture.escalation.session import ApexSessionState, ApexSessionStore
-from webarchiver.capture.playwright_capture import capture_with_playwright
 from webarchiver.capture.global_politeness import canonical_apex_hostname
+from webarchiver.capture.playwright_capture import capture_with_playwright
 from webarchiver.capture.politeness import RateLimitDeferred, apex_throttle
 from webarchiver.capture.proxy_context import use_capture_session
-from webarchiver.capture.request_cost import (
-    request_cost_for_kind,
-    request_cost_for_url,
-    validate_request_cost,
-)
-from webarchiver.db.session import current_trial_schema
-from webarchiver.script_runtime.contracts import CaptureDeferred, RateLimitDecision
+from webarchiver.capture.request_cost import request_cost_for_kind
+from webarchiver.route_packages.execution_context import ExecutionFence
 from webarchiver.settings import Settings, get_settings
 from webarchiver.storage.shared import get_or_create_apex_domain
 
@@ -76,7 +73,9 @@ class CaptureOrchestrator:
         self.cloudflare_solver = cloudflare_solver
         self.captcha_solver = captcha_solver
         self.rate_limit_windows = rate_limit_windows
-        self.rate_limit_reserve = rate_limit_reserve or self._platform_rate_limit_reserve
+        self.rate_limit_reserve = (
+            rate_limit_reserve or self._platform_rate_limit_reserve
+        )
 
     def _platform_rate_limit_reserve(
         self,
@@ -84,24 +83,25 @@ class CaptureOrchestrator:
         *,
         url: str,
         cost: int,
+        execution_scope: ExecutionFence | None,
     ) -> RateLimitDecision:
         _ = url
         return apex_throttle().reserve(
             apex_hostname,
             self.rate_limit_windows,
             cost=cost,
+            execution_scope=execution_scope,
         )
 
     def capture(
         self,
-        request,
+        request: CaptureRequest,
         *,
         requests_transport,
         db=None,
-        request_kind: str | None = None,
-        request_cost: int | None = None,
+        execution_scope: ExecutionFence | None = None,
     ) -> CaptureResult:
-        """Run one request spec (or a legacy URL string) through the ladder.
+        """Run one normalized request through the escalation ladder.
 
         Passive capture paths reserve one database-coordinated fixed-window cost
         immediately before each ladder transport attempt. Document intent
@@ -114,36 +114,28 @@ class CaptureOrchestrator:
         fire-once and never advances to a second transport attempt.
         """
 
+        if not isinstance(request, CaptureRequest):
+            raise TypeError("request must be a CaptureRequest")
         charge_active_fetch()
-        url = _capture_request_url(request)
+        url = request.url
         apex_hostname = canonical_apex_hostname(url)
-        admission_cost = _capture_request_cost(
-            request,
-            url=url,
-            request_kind=request_kind,
-            request_cost=request_cost,
+        admission_cost = (
+            request.request_cost
+            if request.request_cost is not None
+            else request_cost_for_kind(request.request_kind)
         )
-        trial_bound = current_trial_schema() is not None
         apex = None
-        if isinstance(db, Session) and not trial_bound:
+        if isinstance(db, Session):
             apex = get_or_create_apex_domain(db, url)
             if apex is not None:
                 db.flush()
 
-        # Trial packages may write only to their cloned capture schema. The
-        # escalation ladder depends on production-only session, proxy, and
-        # credential tables; reading or copying those records would both break
-        # isolation and expose production secrets. Execute exactly one plain
-        # request transport in a trial instead.
-        if (
-            trial_bound
-            or not self.settings.escalation_enabled
-            or not isinstance(db, Session)
-        ):
+        if not self.settings.escalation_enabled or not isinstance(db, Session):
             self._reserve_rate_limit(
                 apex_hostname,
                 url=url,
                 cost=admission_cost,
+                execution_scope=execution_scope,
             )
             return self._single_requests_fetch(request, requests_transport)
         if apex is None:
@@ -151,6 +143,7 @@ class CaptureOrchestrator:
                 apex_hostname,
                 url=url,
                 cost=admission_cost,
+                execution_scope=execution_scope,
             )
             return self._single_requests_fetch(request, requests_transport)
         return self._run(
@@ -159,6 +152,7 @@ class CaptureOrchestrator:
             requests_transport,
             apex,
             request_cost=admission_cost,
+            execution_scope=execution_scope,
         )
 
     # --- ladder -----------------------------------------------------------
@@ -170,10 +164,16 @@ class CaptureOrchestrator:
         url: str,
         cost: int,
         sent_count: int = 0,
+        execution_scope: ExecutionFence | None,
     ) -> None:
-        decision = self.rate_limit_reserve(apex_hostname, url=url, cost=cost)
+        decision = self.rate_limit_reserve(
+            apex_hostname,
+            url=url,
+            cost=cost,
+            execution_scope=execution_scope,
+        )
         # ``True`` remains an explicit injection seam for tests/embedding.
-        # Production script constructors use the platform callback above.
+        # The default production path uses the platform callback above.
         if decision is True:
             return
         if decision is False:
@@ -182,29 +182,36 @@ class CaptureOrchestrator:
                 "RateLimitDecision to deny"
             )
         if not isinstance(decision, RateLimitDecision):
-            raise TypeError(
-                "rate_limit_reserve must return True or RateLimitDecision"
-            )
+            raise TypeError("rate_limit_reserve must return True or RateLimitDecision")
         if not decision.allowed:
             raise RateLimitDeferred(decision, sent_count)
 
     def _run(
         self,
         db,
-        request,
+        request: CaptureRequest,
         requests_transport,
         apex,
         *,
         request_cost: int,
+        execution_scope: ExecutionFence | None,
     ) -> CaptureResult:
-        url = _capture_request_url(request)
+        url = request.url
         apex_id = apex.id
         apex_hostname = canonical_apex_hostname(url)
         store = ApexSessionStore(db)
         state = store.load(apex_id)
         pool = ProxyPool(db, self.settings)
-        cf_solver = self.cloudflare_solver if self.cloudflare_solver is not None else select_cloudflare_solver(self.settings)
-        captcha_solver = self.captcha_solver if self.captcha_solver is not None else select_captcha_solver(self.settings)
+        cf_solver = (
+            self.cloudflare_solver
+            if self.cloudflare_solver is not None
+            else select_cloudflare_solver(self.settings)
+        )
+        captcha_solver = (
+            self.captcha_solver
+            if self.captcha_solver is not None
+            else select_captcha_solver(self.settings)
+        )
         user_agent = state.user_agent or self.settings.default_user_agent
 
         selection_now = datetime.now(UTC)
@@ -227,7 +234,7 @@ class CaptureOrchestrator:
         outcome = "blocked"
         challenge_kind = ""
         result: CaptureResult | None = None
-        replayable = _capture_request_replayable(request)
+        replayable = request.method == "get"
         replay_suppressed = False
         sent_count = 0
 
@@ -237,12 +244,15 @@ class CaptureOrchestrator:
                 url=url,
                 cost=request_cost,
                 sent_count=sent_count,
+                execution_scope=execution_scope,
             )
             # Count attempts at the dispatch boundary: a transport exception
             # can still mean the remote request was sent before the failure.
             sent_count += 1
             try:
-                result = self._fetch(tier, request, requests_transport, state, proxy_url, user_agent)
+                result = self._fetch(
+                    tier, request, requests_transport, state, proxy_url, user_agent
+                )
             except Exception as exc:
                 # A POST has an unknown remote outcome after a transport
                 # exception. Rotating a proxy or tier would risk issuing the
@@ -270,12 +280,15 @@ class CaptureOrchestrator:
             captcha = detect_captcha(result)
             needs = detect_needs_browser(result)
             needs_login = detect_login_required(result).required or (
-                bool(state.flags.get("requires_login")) and state.auth_state != "logged_in"
+                bool(state.flags.get("requires_login"))
+                and state.auth_state != "logged_in"
             )
             if cf.detected:
                 state.flags["behind_cloudflare"] = True
 
-            if self._ok(result) and not (cf.detected or captcha.detected or needs.needs_browser or needs_login):
+            if self._ok(result) and not (
+                cf.detected or captcha.detected or needs.needs_browser or needs_login
+            ):
                 outcome = "success"
                 break
 
@@ -283,10 +296,7 @@ class CaptureOrchestrator:
             # second request. Preserve the first response and block a POST
             # instead of replaying it.
             if not replayable and (
-                needs_login
-                or cf.detected
-                or captcha.detected
-                or needs.needs_browser
+                needs_login or cf.detected or captcha.detected or needs.needs_browser
             ):
                 replay_suppressed = True
                 if needs_login:
@@ -303,13 +313,20 @@ class CaptureOrchestrator:
                 if not login_attempted:
                     login_attempted = True
                     credential = load_credential(db, apex_id)
-                    if credential is not None and self._login(state, credential, proxy_url, user_agent):
+                    if credential is not None and self._login(
+                        state, credential, proxy_url, user_agent
+                    ):
                         continue
                 outcome, challenge_kind = "challenge", "login"
                 break
 
             if cf.detected:
-                if solver_enabled(cf_solver) and self._apply_solver(state, cf_solver.solve(url=url, body=result.html or "", proxy_url=proxy_url)):
+                if solver_enabled(cf_solver) and self._apply_solver(
+                    state,
+                    cf_solver.solve(
+                        url=url, body=result.html or "", proxy_url=proxy_url
+                    ),
+                ):
                     continue
                 if tier == "requests" and cf.interactive:
                     tier = state.tier_floor = "browser"
@@ -319,7 +336,9 @@ class CaptureOrchestrator:
 
             if captcha.detected:
                 state.flags["captcha_provider"] = captcha.kind
-                if solver_enabled(captcha_solver) and self._apply_captcha(state, captcha, captcha_solver, url, proxy_url, user_agent):
+                if solver_enabled(captcha_solver) and self._apply_captcha(
+                    state, captcha, captcha_solver, url, proxy_url, user_agent
+                ):
                     continue
                 outcome, challenge_kind = "challenge", captcha.kind
                 break
@@ -331,7 +350,11 @@ class CaptureOrchestrator:
             outcome = "blocked"
             break
 
-        if proxy_id is not None and result is not None and isinstance(result.metadata, dict):
+        if (
+            proxy_id is not None
+            and result is not None
+            and isinstance(result.metadata, dict)
+        ):
             result.metadata["proxy_endpoint_id"] = proxy_id
 
         # Bookkeeping is best-effort: a failure here must not lose the capture.
@@ -345,7 +368,9 @@ class CaptureOrchestrator:
                 replay_suppressed=replay_suppressed,
             )
             if proxy_id is not None:
-                (pool.report_success if final is None else pool.report_failure)(proxy_id)
+                (pool.report_success if final is None else pool.report_failure)(
+                    proxy_id
+                )
             if not state.is_default() or store.exists(apex_id):
                 store.save(state)
             db.flush()
@@ -356,27 +381,45 @@ class CaptureOrchestrator:
     # --- tiers & helpers --------------------------------------------------
 
     @staticmethod
-    def _single_requests_fetch(request, requests_transport) -> CaptureResult:
+    def _single_requests_fetch(
+        request: CaptureRequest,
+        requests_transport,
+    ) -> CaptureResult:
         try:
             return requests_transport(request)
         except Exception as exc:
-            if not _capture_request_replayable(request):
+            if request.method == "post":
                 raise UnsafePostReplayError(
                     "POST transport failed and will not be retried"
                 ) from exc
             raise
 
-    def _fetch(self, tier: str, request, requests_transport, state: ApexSessionState, proxy_url: str | None, user_agent: str | None) -> CaptureResult:
-        url = _capture_request_url(request)
+    def _fetch(
+        self,
+        tier: str,
+        request: CaptureRequest,
+        requests_transport,
+        state: ApexSessionState,
+        proxy_url: str | None,
+        user_agent: str | None,
+    ) -> CaptureResult:
+        url = request.url
         cookies = state.httpx_cookies() if state.has_cookies() else None
         storage_state = state.cookies if state.has_cookies() else None
-        with use_capture_session(proxy_url=proxy_url, cookies=cookies, storage_state=storage_state, user_agent=user_agent):
+        with use_capture_session(
+            proxy_url=proxy_url,
+            cookies=cookies,
+            storage_state=storage_state,
+            user_agent=user_agent,
+        ):
             if tier == "browser":
-                if _capture_request_method(request) == "post":
-                    capture_request = getattr(self.browser_transport, "capture_request", None)
+                if request.method == "post":
+                    capture_request = getattr(
+                        self.browser_transport, "capture_request", None
+                    )
                     if not callable(capture_request):
                         raise RuntimeError(
-                            "browser transport does not support POST request specs"
+                            "browser transport does not support CaptureRequest POSTs"
                         )
                     return capture_request(request)
                 return self.browser_transport(url)
@@ -399,8 +442,18 @@ class CaptureOrchestrator:
             return True
         return False
 
-    def _apply_captcha(self, state, captcha, solver, url: str, proxy_url: str | None, user_agent: str | None) -> bool:
-        outcome = solver.solve(url=url, kind=captcha.kind, sitekey=captcha.sitekey, proxy_url=proxy_url)
+    def _apply_captcha(
+        self,
+        state,
+        captcha,
+        solver,
+        url: str,
+        proxy_url: str | None,
+        user_agent: str | None,
+    ) -> bool:
+        outcome = solver.solve(
+            url=url, kind=captcha.kind, sitekey=captcha.sitekey, proxy_url=proxy_url
+        )
         if not outcome.solved:
             return False
         if outcome.cookies:
@@ -419,7 +472,13 @@ class CaptureOrchestrator:
             return True
         return False
 
-    def _login(self, state: ApexSessionState, credential: LoginCredential, proxy_url: str | None, user_agent: str | None) -> bool:
+    def _login(
+        self,
+        state: ApexSessionState,
+        credential: LoginCredential,
+        proxy_url: str | None,
+        user_agent: str | None,
+    ) -> bool:
         result = attempt_login(
             credential,
             proxy_url=proxy_url,
@@ -447,7 +506,9 @@ class CaptureOrchestrator:
                 else:
                     state.flags["browser_successes"] = successes
         else:
-            state.flags["consecutive_block"] = state.flags.get("consecutive_block", 0) + 1
+            state.flags["consecutive_block"] = (
+                state.flags.get("consecutive_block", 0) + 1
+            )
 
     def _finalize(
         self,
@@ -482,57 +543,5 @@ class CaptureOrchestrator:
             result.metadata["escalation"] = {
                 "outcome": outcome,
                 "challenge_kind": challenge_kind or None,
-                **(
-                    {"replay_suppressed": True}
-                    if replay_suppressed
-                    else {}
-                ),
+                **({"replay_suppressed": True} if replay_suppressed else {}),
             }
-
-
-def _capture_request_replayable(request: object) -> bool:
-    """Only GET may be re-dispatched; POST is fire-once per invocation."""
-
-    return _capture_request_method(request) == "get"
-
-
-def _capture_request_method(request: object) -> str:
-    if isinstance(request, str):
-        return "get"
-    method = getattr(request, "method", "get")
-    return str(method).strip().lower()
-
-
-def _capture_request_url(request: object) -> str:
-    if isinstance(request, str):
-        return request
-    url = getattr(request, "url", None)
-    if not isinstance(url, str) or not url:
-        raise TypeError("capture request must be a URL string or expose a non-empty url")
-    return url
-
-
-def _capture_request_cost(
-    request: object,
-    *,
-    url: str,
-    request_kind: str | None,
-    request_cost: int | None,
-) -> int:
-    explicit_cost = (
-        request_cost
-        if request_cost is not None
-        else getattr(request, "request_cost", None)
-    )
-    if explicit_cost is not None:
-        return validate_request_cost(explicit_cost)
-    explicit_kind = (
-        request_kind
-        if request_kind is not None
-        else getattr(request, "request_kind", None)
-    )
-    return (
-        request_cost_for_kind(explicit_kind)
-        if explicit_kind is not None
-        else request_cost_for_url(url)
-    )

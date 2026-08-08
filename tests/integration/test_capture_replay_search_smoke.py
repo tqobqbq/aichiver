@@ -5,7 +5,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,11 +16,13 @@ from sqlalchemy.pool import StaticPool
 from webarchiver.api.background_maintenance import BackgroundMaintenanceConfig, BackgroundMaintenanceService
 from webarchiver.api.app import create_app
 from webarchiver.api.deps import db_session
+from webarchiver.application.archive_capture import ArchiveCaptureService
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.candidate_discovery.config import cached_url_filter_policy
 from webarchiver.capture.persistence import capture_is_persisted
+from webarchiver.capture.requests_capture import request_url
 from webarchiver.db.models import Artifact, GetCapture
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 from webarchiver.search.service import search_captures
 from webarchiver.settings import Settings, get_settings
 from webarchiver.storage.factory import build_artifact_storage
@@ -45,7 +47,6 @@ def test_capture_storage_replay_search_local_smoke(tmp_path, monkeypatch) -> Non
         encoding="utf-8",
     )
     settings = Settings(
-        scripts_root=str(Path(__file__).resolve().parents[2] / "scripts"),
         local_artifact_root=str(tmp_path / "artifacts"),
         topic_profile_path=str(topic_profile),
         default_request_timeout_seconds=2,
@@ -53,16 +54,17 @@ def test_capture_storage_replay_search_local_smoke(tmp_path, monkeypatch) -> Non
     )
     monkeypatch.setattr("webarchiver.settings.get_settings", lambda: settings)
     monkeypatch.setattr("webarchiver.storage.factory.get_settings", lambda: settings)
-    monkeypatch.setattr("webarchiver.script_runtime.loader.get_settings", lambda: settings)
     monkeypatch.setattr("webarchiver.capture.requests_capture.get_settings", lambda: settings)
-    monkeypatch.setattr("webarchiver.capture.escalation.orchestrator.get_settings", lambda: settings)
     monkeypatch.setattr("webarchiver.api.app.get_settings", lambda: settings)
     monkeypatch.setattr("webarchiver.api.routes_replay.get_settings", lambda: settings)
-    monkeypatch.setattr("scripts.system.baseline_script_base.get_settings", lambda: settings)
     # The fixture owns this loopback server. Bypass the transport SSRF gate
     # only for the local smoke; production remains fail-closed.
     monkeypatch.setattr(
         "webarchiver.capture.network_policy.require_public_http_url",
+        lambda _url: None,
+    )
+    monkeypatch.setattr(
+        "webarchiver.application.archive_capture.require_public_http_url",
         lambda _url: None,
     )
     get_settings.cache_clear()
@@ -70,18 +72,29 @@ def test_capture_storage_replay_search_local_smoke(tmp_path, monkeypatch) -> Non
 
     db, engine = _db()
     try:
-        _bind_baseline_script_session(monkeypatch, db)
         service = ArchiveService(
-            settings_provider=lambda: settings,
-            create_tables_fn=lambda: None,
-            site_ai_generation=_NoSiteAiGeneration(),
-            site_ai_generation_policy=lambda _payload, _url: False,
+            archive_capture=ArchiveCaptureService(
+                transport=lambda request, _execution_scope: request_url(
+                    request.url,
+                    method=request.method,
+                    request_body=request.body or None,
+                    request_content_type=request.content_type,
+                    url_validator=lambda _url: None,
+                )
+            ),
         )
         service.bootstrap(db)
 
         with _local_site() as site:
             url = f"{site}/article"
-            captured = service.capture_url(db, url)
+            captured = service.capture_url(
+                db,
+                url,
+                execution_scope=SimpleNamespace(
+                    assert_active=lambda: None,
+                    quarantine=lambda _cause=None: None,
+                ),
+            )
             db.commit()
 
             capture_kind = str(captured["capture_kind"])
@@ -124,23 +137,6 @@ def _db() -> tuple[Session, object]:
     )
     Base.metadata.create_all(engine)
     return sessionmaker(bind=engine, future=True, expire_on_commit=False)(), engine
-
-
-class _NoSiteAiGeneration:
-    def maybe_generate_after_capture_result(self, *_args: object, **_kwargs: object) -> dict[str, object]:
-        raise AssertionError("site-ai generation is disabled in this smoke")
-
-
-def _bind_baseline_script_session(monkeypatch, db: Session) -> None:
-    class SharedSession:
-        def __getattr__(self, name: str):
-            return getattr(db, name)
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr("webarchiver.db.session.SessionLocal", lambda *args, **kwargs: SharedSession())
-    monkeypatch.setattr("scripts.system.baseline_script_base.SessionLocal", lambda *args, **kwargs: SharedSession())
 
 
 @contextmanager

@@ -14,7 +14,7 @@ from webarchiver.application.storage_lifecycle import (
     cleanup_orphan_artifacts,
 )
 from webarchiver.db.models import Artifact, ArtifactFile
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 from webarchiver.storage.local_backend import LocalArtifactStorage
 
 

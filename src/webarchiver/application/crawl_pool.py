@@ -1,21 +1,8 @@
-"""Threadpool crawl loop: politeness-gated selection, batched writes.
+"""Resident frontier and crawl-plan scheduler over one worker pool.
 
-Design (docs/2026-07-10-get-post-split-and-sweep-frontier-design.md §6):
-network waits and C-extension work release the GIL, so one process with a
-thread pool gets 2–4 cores of effective parallelism.
-
-Passive politeness lives at the platform-managed capture point
-(``capture/politeness.py``): sweep and nested routed captures cross
-``CaptureOrchestrator.capture``, which atomically reserves PostgreSQL-backed
-global fixed-window quota before each top-level transport attempt. Active
-``fetch_http``/``fetch_playwright`` calls reserve the same quota automatically;
-direct third-party networking is outside the platform guarantee unless the
-script explicitly reserves. Script windows may tighten or add to, but cannot
-disable, the platform floor. The pool does not reserve in advance. A
-worker-side ``RateLimitDeferred`` result atomically returns that URL
-to the process-local FIFO tail. The coordinator gives every queued URL at most
-one attempt per admission cycle and waits only when the entire completed cycle
-was denied. Execution fans out to workers, each opening its own session.
+The coordinator acquires route gates before selecting a URL and keeps that
+scope alive through worker settlement. Non-durable outcomes return to the FIFO
+tail; a complete denied pass is briefly parked to avoid a retry spin.
 """
 
 from __future__ import annotations
@@ -24,21 +11,47 @@ import logging
 import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from datetime import UTC, datetime
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 
 from webarchiver.application.crawl_plans import PlanRunner
-from webarchiver.application.frontier import FrontierRunner
+from webarchiver.application.frontier import FrontierRunner, RoutedSweepPoll
 from webarchiver.application.plan_scheduler import ActivePlanScheduler
-from webarchiver.application.sweep_frontier import SweepItem, SweepOutcome
+from webarchiver.application.sweep_frontier import SweepItem
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
-from webarchiver.capture.politeness import (
-    ApexThrottle,
-    Throttle,
-    apex_throttle,
-)
 from webarchiver.db.session import SessionLocal
+from webarchiver.route_packages.execution_context import bind_execution_scope
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _RoutedTask:
+    routed: RoutedSweepPoll
+    scope: AbstractContextManager[RoutedSweepPoll]
+    _closed: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def item(self) -> SweepItem:
+        item = self.routed.item
+        if item is None:
+            raise RuntimeError("routed crawl task has no sweep item")
+        return item
+
+    def close(self, failure: BaseException | None = None) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if failure is None:
+            self.scope.__exit__(None, None, None)
+        else:
+            self.scope.__exit__(type(failure), failure, failure.__traceback__)
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerResult:
+    payload: dict[str, object]
+    session_close_failure: BaseException | None = None
 
 
 class CrawlPool:
@@ -46,9 +59,9 @@ class CrawlPool:
 
     Sweep items and due active-crawl plan slices share one executor; plans
     get ``plan_workers`` dedicated slots (default 1) so neither side can
-    starve the other.  Plan ids are supplied by an id-ordered scheduler with
-    a bounded ready queue; an idle pool sleeps toward the earliest future
-    ``next_run_at`` instead of treating it as permanent exhaustion.
+    starve the other. Each plan worker enters the global execution gate before
+    asking the shared fixed-tail scheduler for an id; an idle pool sleeps
+    toward the earliest future ``next_run_at``.
     """
 
     def __init__(
@@ -57,13 +70,10 @@ class CrawlPool:
         *,
         workers: int = 4,
         session_factory=SessionLocal,
-        throttle: Throttle | None = None,
         idle_sleep_seconds: float = 0.05,
         plan_runner: PlanRunner | None = None,
         plan_workers: int = 1,
         plan_poll_seconds: float = 1.0,
-        plan_ready_capacity: int | None = None,
-        plan_scan_batch_size: int = 256,
         plan_scheduler: ActivePlanScheduler | None = None,
         sweep_scan_quantum: int | None = None,
     ) -> None:
@@ -85,19 +95,9 @@ class CrawlPool:
         self.plan_workers = plan_workers if plan_runner is not None else 0
         self._plan_poll_seconds = float(plan_poll_seconds)
         if self.plan_workers > 0:
-            capacity = self.plan_workers * 2 if plan_ready_capacity is None else plan_ready_capacity
-            self.plan_scheduler = plan_scheduler or ActivePlanScheduler(
-                ready_capacity=capacity,
-                scan_batch_size=plan_scan_batch_size,
-            )
+            self.plan_scheduler = plan_scheduler or ActivePlanScheduler()
         else:
             self.plan_scheduler = None
-        if throttle is not None:
-            # Compatibility/diagnostic handle only. Authoritative admission is
-            # performed at the platform capture/gateway transport point.
-            self.throttle = throttle
-        else:
-            self.throttle = apex_throttle()
         self._session_factory = session_factory
         self._idle_sleep_seconds = idle_sleep_seconds
         self._sweep_scan_quantum = int(sweep_scan_quantum or max(1, workers * 2))
@@ -129,8 +129,7 @@ class CrawlPool:
         plans_dispatched = 0
         idle_streak = 0
         stop_reason = "stopped"
-        in_flight_plans: set[int] = set()
-        last_plan_poll = float("-inf")
+        next_plan_poll_at = float("-inf")
         admission_cycle_attempted: set[int] = set()
         admission_cycle_results = 0
         admission_cycle_denied = 0
@@ -139,7 +138,6 @@ class CrawlPool:
         # Absolute monotonic deadline. It represents either the sweep's own
         # minimum-round barrier or an all-denied admission-cycle retry.
         sweep_wakeup_at: float | None = None
-        selection_db = self._session_factory()
 
         def total_dispatched() -> int:
             return dispatched + plans_dispatched
@@ -166,6 +164,9 @@ class CrawlPool:
             if payload is None or str(payload.get("status") or "") not in {
                 "rate_limited",
                 "capture_deferred",
+                "routing_indeterminate",
+                "platform_persistence_failed",
+                "worker_error",
             }:
                 return
             admission_cycle_denied += 1
@@ -183,88 +184,140 @@ class CrawlPool:
                 else min(admission_cycle_earliest_retry_at, retry_at)
             )
 
-        def settle(future: Future, item: SweepItem) -> None:
+        def return_unattempted(
+            task: _RoutedTask,
+            failure: BaseException,
+        ) -> None:
+            recovery_failures: list[BaseException] = []
+            try:
+                self._requeue_unattempted(task.item)
+            except BaseException as requeue_failure:
+                recovery_failures.append(requeue_failure)
+            try:
+                task.close(failure)
+            except BaseException as close_failure:
+                recovery_failures.append(close_failure)
+            if recovery_failures:
+                raise BaseExceptionGroup(
+                    "crawl task failed and could not be safely recovered",
+                    [failure, *recovery_failures],
+                ) from None
+
+        def settle(future: Future, task: _RoutedTask) -> None:
             nonlocal completed
+            item = task.item
             completed += 1
             try:
-                payload = future.result()
-            except Exception:  # worker died past run_selected's guards
-                note_admission_result(None)
+                worker_result = future.result()
+            except BaseException as failure:
+                return_unattempted(task, failure)
+                if not isinstance(failure, Exception):
+                    raise
+                note_admission_result({"status": "worker_error"})
                 status_counts["worker_error"] = status_counts.get("worker_error", 0) + 1
                 logger.exception("crawl worker failed for %s", item.url)
-                try:
-                    self._requeue_unattempted(selection_db, item)
-                except Exception:  # settled in memory; only the flush failed
-                    logger.exception("settle flush failed for %s", item.url)
                 return
+            if not isinstance(worker_result, _WorkerResult):
+                failure = RuntimeError("crawl worker returned an invalid result envelope")
+                return_unattempted(task, failure)
+                raise failure
+            close_failure = worker_result.session_close_failure
+            try:
+                task.close()
+            except BaseException as scope_failure:
+                if close_failure is not None:
+                    raise BaseExceptionGroup(
+                        "crawl result settled but worker and route cleanup both failed",
+                        [close_failure, scope_failure],
+                    ) from None
+                raise
+            payload = worker_result.payload
             note_admission_result(payload)
             outcome = str(payload.get("status") or "ran")
             status_counts[outcome] = status_counts.get(outcome, 0) + 1
+            if close_failure is not None:
+                raise close_failure
             if on_result is not None:
                 on_result(payload)
 
-        def settle_plan(future: Future, plan_id: int) -> None:
-            in_flight_plans.discard(plan_id)
+        def settle_plan(future: Future) -> None:
+            nonlocal plans_dispatched
             try:
                 outcome = future.result()
-            except Exception:  # DB settlement failures may still escape PlanRunner
+            except Exception:
                 plan_status_counts["worker_error"] = plan_status_counts.get("worker_error", 0) + 1
-                logger.exception("plan worker failed for plan %s", plan_id)
+                logger.exception("active-plan worker failed")
                 return
+            # Maintenance, an indeterminate route read, or an idle due scan
+            # selects no item and therefore consumes no scheduler iteration.
+            if outcome is None:
+                return
+            plans_dispatched += 1
             plan_status_counts[outcome.status] = plan_status_counts.get(outcome.status, 0) + 1
 
-        def submit_plans(executor: ThreadPoolExecutor, plan_futures: dict[Future, int]) -> None:
-            nonlocal last_plan_poll, plans_dispatched
+        def plan_poll_delay(now_mono: float | None = None) -> float:
+            """Seconds until another plan poll batch may start.
+
+            ``next_run_at`` and the retry queue describe *why* a new database
+            poll is useful; neither may bypass the process-local poll cadence.
+            Using a monotonic start-to-start deadline also prevents completed
+            cancellation rounds whose durable schedule remains due from
+            turning into a tight database loop.
+            """
+
+            if self._plan_poll_seconds == 0:
+                return 0.0
+            current = time.monotonic() if now_mono is None else now_mono
+            return max(0.0, next_plan_poll_at - current)
+
+        def submit_plans(executor: ThreadPoolExecutor, plan_futures: dict[Future, None]) -> None:
+            nonlocal next_plan_poll_at
             scheduler = self.plan_scheduler
             if scheduler is None:
                 return
-
-            def dispatch_ready() -> None:
-                nonlocal plans_dispatched
-                while len(plan_futures) < self.plan_workers:
-                    remaining = remaining_iterations()
-                    if remaining is not None and remaining <= 0:
-                        break
-                    plan_id = scheduler.pop_ready()
-                    if plan_id is None:
-                        break
-                    in_flight_plans.add(plan_id)
-                    plan_futures[executor.submit(self._execute_plan, plan_id)] = plan_id
-                    plans_dispatched += 1
-
-            dispatch_ready()
-            # There is no dispatch capacity while every plan slot is busy.
-            # Do not reopen a strict-ID round on every coordinator tick when
-            # all due IDs are already ready or in flight.
             if len(plan_futures) >= self.plan_workers:
                 return
-            now_mono = time.monotonic()
-            wake_due = scheduler.seconds_until_wakeup() == 0.0
-            unavailable_changed = scheduler.parked_exclude_ids != frozenset(in_flight_plans)
-            if (
-                scheduler.parked
-                and not wake_due
-                and not unavailable_changed
-                and now_mono - last_plan_poll < self._plan_poll_seconds
-            ):
+            available = self.plan_workers - len(plan_futures)
+            remaining = remaining_iterations()
+            if remaining is not None:
+                available = min(available, max(0, remaining - len(plan_futures)))
+            if available <= 0:
                 return
-            last_plan_poll = now_mono
-            scheduler.refill(
-                selection_db,
-                exclude_ids=in_flight_plans,
-            )
-            dispatch_ready()
+            now_mono = time.monotonic()
+            if plan_poll_delay(now_mono) > 0:
+                return
+            next_plan_poll_at = now_mono + self._plan_poll_seconds
+            for _ in range(available):
+                plan_futures[executor.submit(self._execute_plan)] = None
 
-        def submit(executor: ThreadPoolExecutor, futures: dict[Future, SweepItem], item: SweepItem) -> None:
-            futures[executor.submit(self._execute, item)] = item
+        def submit(
+            executor: ThreadPoolExecutor,
+            futures: dict[Future, _RoutedTask],
+            task: _RoutedTask,
+        ) -> None:
+            try:
+                future = executor.submit(self._execute, task.routed)
+            except BaseException as failure:
+                return_unattempted(task, failure)
+                raise
+            futures[future] = task
 
-        def coordinator_wake_delays(plan_futures: dict[Future, int]) -> list[float]:
+        def coordinator_wake_delays(plan_futures: dict[Future, None]) -> list[float]:
             """Relative delays for every source that can make new work runnable."""
 
             delays: list[float] = []
             scheduler = self.plan_scheduler
             if scheduler is not None and len(plan_futures) < self.plan_workers:
-                if scheduler.has_active_plans:
+                cadence_delay = plan_poll_delay()
+                if cadence_delay > 0:
+                    # A due row, a retry, and a future schedule all wait for
+                    # the same poll deadline. Returning that positive delay is
+                    # essential: returning zero here would merely move the
+                    # former DB spin into the coordinator loop.
+                    delays.append(cadence_delay)
+                elif scheduler.retry_count:
+                    delays.append(0.0)
+                elif scheduler.has_active_plans:
                     until_wakeup = scheduler.seconds_until_wakeup()
                     if until_wakeup is not None:
                         plan_delay = until_wakeup
@@ -286,8 +339,8 @@ class CrawlPool:
 
         try:
             with ThreadPoolExecutor(max_workers=self.workers + self.plan_workers) as executor:
-                futures: dict[Future, SweepItem] = {}
-                plan_futures: dict[Future, int] = {}
+                futures: dict[Future, _RoutedTask] = {}
+                plan_futures: dict[Future, None] = {}
                 try:
                     while True:
                         if stop_requested is not None and stop_requested():
@@ -301,6 +354,7 @@ class CrawlPool:
                         submit_plans(executor, plan_futures)
 
                         launched = 0
+                        selection_blocked = False
                         now_mono = time.monotonic()
                         if sweep_wakeup_at is not None:
                             if FAST_LANE.size() > 0:
@@ -321,16 +375,33 @@ class CrawlPool:
                             and sweep_wakeup_at is None
                             and (
                                 remaining_iterations() is None
-                                or launched < int(remaining_iterations() or 0)
+                                or launched + len(plan_futures)
+                                < int(remaining_iterations() or 0)
                             )
                         ):
-                            poll = self.runner.poll_next(
-                                selection_db,
+                            routed_scope = self.runner.route_next_session(
+                                self._session_factory,
                                 exclude_url_ids=admission_cycle_attempted,
                             )
+                            routed = routed_scope.__enter__()
+                            poll = routed.poll
+                            if poll is None:
+                                routed_scope.__exit__(None, None, None)
+                                selection_blocked = True
+                                sweep_wakeup_at = time.monotonic() + max(
+                                    self._idle_sleep_seconds,
+                                    0.001,
+                                )
+                                break
                             if poll.kind == "barrier":
+                                routed_scope.__exit__(None, None, None)
+                                if not futures:
+                                    raise RuntimeError(
+                                        "sweep barrier has no tracked in-flight selection"
+                                    )
                                 break
                             if poll.kind == "queue_cycle":
+                                routed_scope.__exit__(None, None, None)
                                 # A cycle is complete only after every selected
                                 # worker result has been classified.  Async
                                 # workers may have already returned denied items
@@ -364,20 +435,27 @@ class CrawlPool:
                                 admission_cycle_parked = False
                                 continue
                             if poll.kind == "round_wait":
+                                routed_scope.__exit__(None, None, None)
                                 now_mono = time.monotonic()
                                 wake_at = now_mono + max(0.0, float(poll.wait_seconds or 0.0))
                                 sweep_wakeup_at = wake_at if wake_at > now_mono else None
                                 break
                             if poll.kind == "rollover":
+                                routed_scope.__exit__(None, None, None)
                                 reset_admission_cycle()
                                 admission_cycle_parked = False
                                 break
                             if poll.kind != "item" or poll.item is None:
+                                routed_scope.__exit__(None, None, None)
                                 raise RuntimeError(f"unsupported sweep poll event: {poll.kind!r}")
                             item = poll.item
                             scan_budget -= 1
                             admission_cycle_attempted.add(item.url_id)
-                            submit(executor, futures, item)
+                            submit(
+                                executor,
+                                futures,
+                                _RoutedTask(routed=routed, scope=routed_scope),
+                            )
                             launched += 1
 
                         dispatched += launched
@@ -390,7 +468,8 @@ class CrawlPool:
                                 idle_streak = 0
                                 continue
                             if launched == 0 and sweep_wakeup_at is None:
-                                idle_streak += 1
+                                if not selection_blocked:
+                                    idle_streak += 1
                                 scheduler = self.plan_scheduler
                                 bounded_run = max_iterations is not None
                                 if idle_streak >= 3 and bounded_run and not (
@@ -439,23 +518,34 @@ class CrawlPool:
                             if future in futures:
                                 settle(future, futures.pop(future))
                             else:
-                                settle_plan(future, plan_futures.pop(future))
+                                plan_futures.pop(future)
+                                settle_plan(future)
                 finally:
                     # Loop exit — budget, exhaustion, or an unexpected raise:
                     # wait out in-flight work and settle every selection, so
                     # nothing stays wedged against the round barrier.
-                    for future, item in list(futures.items()):
-                        settle(future, item)
+                    cleanup_failures: list[BaseException] = []
+                    for future, task in list(futures.items()):
+                        try:
+                            settle(future, task)
+                        except BaseException as failure:
+                            cleanup_failures.append(failure)
                     futures.clear()
-                    for future, plan_id in list(plan_futures.items()):
-                        settle_plan(future, plan_id)
+                    for future in list(plan_futures):
+                        try:
+                            settle_plan(future)
+                        except BaseException as failure:
+                            cleanup_failures.append(failure)
                     plan_futures.clear()
+                    if cleanup_failures:
+                        raise BaseExceptionGroup(
+                            "crawl pool shutdown could not settle every task",
+                            cleanup_failures,
+                        )
         finally:
-            # Exit safety net (§7): buffered outcomes survive even an abort.
-            try:
-                self.runner.flush(selection_db)
-            finally:
-                selection_db.close()
+            # Marker-backed completions survive when maintenance prevents this
+            # best-effort cursor flush; restart consumes them without rerunning.
+            self._flush_frontier()
         evidence: dict[str, object] = {
             "profile": "crawl-pool-run-v1",
             "stop_reason": stop_reason,
@@ -465,7 +555,6 @@ class CrawlPool:
             "completed": completed,
             "elapsed_seconds": round(time.monotonic() - started, 1),
             "status_counts": dict(sorted(status_counts.items())),
-            "throttle": self.throttle.status(),
         }
         if self.plan_workers > 0:
             evidence["plans_dispatched"] = plans_dispatched
@@ -475,28 +564,56 @@ class CrawlPool:
 
     # -- internals ----------------------------------------------------------
 
-    def _execute(self, item: SweepItem) -> dict[str, object]:
-        db = self._session_factory()
-        try:
-            return self.runner.run_selected(db, item)
-        finally:
-            db.close()
+    def _execute(self, routed: RoutedSweepPoll) -> _WorkerResult:
+        with bind_execution_scope(routed.execution_scope):
+            db = self._session_factory()
+            try:
+                payload = self.runner.run_routed(db, routed)
+            except BaseException as failure:
+                try:
+                    db.close()
+                except BaseException as close_failure:
+                    raise BaseExceptionGroup(
+                        "crawl invocation and worker session cleanup both failed",
+                        [failure, close_failure],
+                    ) from None
+                raise
+            try:
+                db.close()
+            except BaseException as close_failure:
+                return _WorkerResult(payload, close_failure)
+            return _WorkerResult(payload)
 
-    def _execute_plan(self, plan_id: int):
-        db = self._session_factory()
-        try:
-            return self.plan_runner.run_plan_id(db, plan_id, require_due=True)
-        finally:
-            db.close()
+    def _execute_plan(self):
+        with self.runner.execution_scope() as global_scope:
+            if not global_scope.can_execute:
+                return None
+            with bind_execution_scope(global_scope):
+                db = self._session_factory()
+                try:
+                    return self.plan_runner.run_next_due(
+                        db,
+                        scheduler=self.plan_scheduler,
+                        global_scope=global_scope,
+                    )
+                finally:
+                    db.close()
 
-    def _requeue_unattempted(self, db, item: SweepItem) -> None:
+    def _requeue_unattempted(self, item: SweepItem) -> None:
         """Return an unverified worker selection to the ordinary FIFO tail."""
 
-        self.runner.sweep.defer_selected_to_back(
-            db,
-            item,
-            SweepOutcome(url_id=item.url_id, attempted_at=datetime.now(UTC), durable=False),
-        )
+        self.runner.sweep.defer_selected_to_back(item)
+
+    def _flush_frontier(self) -> int:
+        with self.runner.execution_scope() as global_scope:
+            if not global_scope.can_execute:
+                return 0
+            with bind_execution_scope(global_scope):
+                db = self._session_factory()
+                try:
+                    return self.runner.flush(db, global_scope=global_scope)
+                finally:
+                    db.close()
 
 
-__all__ = ["ApexThrottle", "CrawlPool"]
+__all__ = ["CrawlPool"]

@@ -1,239 +1,213 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from webarchiver.api.routes_overview import operator_dashboard, system_overview
 
 
-def test_overview_route_exists() -> None:
-    assert callable(system_overview)
-    assert callable(operator_dashboard)
-
-
 class _QueryStub:
-    def __init__(self, rows=None, count_value: int = 0, recent_rows=None):
-        self.rows = rows or []
-        self.recent_rows = recent_rows if recent_rows is not None else self.rows
-        self.count_value = count_value
-        self._limited = False
+    def __init__(self, model_name: str, rows: list[object]) -> None:
+        self.model_name = model_name
+        self.rows = rows
+        self.conditions: list[object] = []
+        self.limit_value: int | None = None
 
-    def filter(self, *_args, **_kwargs):
+    def filter(self, *conditions: object) -> "_QueryStub":
+        self.conditions.extend(conditions)
         return self
 
-    def order_by(self, *_args, **_kwargs):
+    def order_by(self, *_args: object) -> "_QueryStub":
         return self
 
-    def limit(self, _value: int):
-        self._limited = True
+    def limit(self, value: int) -> "_QueryStub":
+        self.limit_value = value
         return self
 
-    def all(self):
-        return self.recent_rows if self._limited else self.rows
+    def all(self) -> list[object]:
+        rows = [row for row in self.rows if self._matches(row)]
+        return rows if self.limit_value is None else rows[: self.limit_value]
 
-    def count(self):
-        return self.count_value
+    def count(self) -> int:
+        return len(self.all())
 
-
-def _overview_db(*, scripts=(), recent_scripts=None, domains=(), frontier=(), trials=(), counts=None):
-    counts = counts or {}
-
-    def query(model):
-        name = model.__name__
-        if name == "CrawlerScript":
-            return _QueryStub(
-                rows=list(scripts),
-                recent_rows=list(recent_scripts) if recent_scripts is not None else list(scripts),
-                count_value=counts.get("CrawlerScript", len(scripts)),
-            )
-        if name == "ApexDomain":
-            return _QueryStub(rows=list(domains), count_value=counts.get("ApexDomain", len(domains)))
-        if name == "GetUrl":
-            return _QueryStub(rows=list(frontier), count_value=counts.get("GetUrl", len(frontier)))
-        if name == "ScriptTrial":
-            return _QueryStub(rows=list(trials))
-        return _QueryStub(count_value=counts.get(name, 0))
-
-    db = MagicMock()
-    db.query.side_effect = query
-    return db
-
-
-def test_system_overview_reports_frontier_counts_and_recent_items() -> None:
-    script_row = SimpleNamespace(
-        id=5,
-        script_path="/scripts/example.py",
-        status=SimpleNamespace(value="validated"),
-        is_active=True,
-    )
-    domain_row = SimpleNamespace(
-        id=7,
-        apex_hostname="example.com",
-        success_count=2,
-        failure_count=1,
-    )
-    trial_row = SimpleNamespace(
-        id=9,
-        script_id=5,
-        capture_kind="get",
-        success=True,
-        self_validation_passed=True,
-        created_at=None,
-    )
-    frontier_row = SimpleNamespace(
-        id=12,
-        original_url="https://example.com/a",
-        topic_score=80,
-        last_error_kind=None,
-        consecutive_failures=0,
-    )
-    db = _overview_db(
-        scripts=[script_row],
-        domains=[domain_row],
-        frontier=[frontier_row],
-        trials=[trial_row],
-        counts={"CrawlerScript": 3, "ApexDomain": 4, "GetUrl": 12, "GetCapture": 5, "PostCapture": 6},
-    )
-
-    result = system_overview(db=db)
-
-    assert result == {
-        "counts": {
-            "scripts": 3,
-            "apex_domains": 4,
-            "frontier_items": 12,
-            "get_captures": 5,
-            "post_captures": 6,
-        },
-        "recent": {
-            "scripts": [
-                {
-                    "id": 5,
-                    "script_path": "/scripts/example.py",
-                    "status": "validated",
-                    "is_active": True,
-                }
-            ],
-            "domains": [
-                {
-                    "id": 7,
-                    "apex_hostname": "example.com",
-                    "success_count": 2,
-                    "failure_count": 1,
-                }
-            ],
-            "frontier": [
-                {
-                    "id": 12,
-                    "url_id": 12,
-                    "url": "https://example.com/a",
-                    "topic_score": 80,
-                    "last_error_kind": None,
-                    "consecutive_failures": 0,
-                }
-            ],
-            "trials": [
-                {
-                    "id": 9,
-                    "script_id": 5,
-                    "capture_kind": "get",
-                    "success": True,
-                    "self_validation_passed": True,
-                    "created_at": None,
-                }
-            ],
-        },
-        "governance": {
-            "active_script_count": 1,
-            "status_counts": {
-                "trial": 0,
-                "validated": 1,
-                "active": 0,
-            },
-        },
-    }
+    def _matches(self, row: object) -> bool:
+        for condition in self.conditions:
+            text = str(condition)
+            if "is_deleted IS false" in text and getattr(row, "is_deleted", False):
+                return False
+            if "site_ai_package_waiting IS true" in text and not getattr(
+                row, "site_ai_package_waiting", False
+            ):
+                return False
+            if "suppression_reason IS NULL" in text and getattr(
+                row, "suppression_reason", None
+            ) is not None:
+                return False
+            if "suppression_reason IS NOT NULL" in text and getattr(
+                row, "suppression_reason", None
+            ) is None:
+                return False
+            if "last_error_kind IS NOT NULL" in text and getattr(
+                row, "last_error_kind", None
+            ) is None:
+                return False
+            if "apex_domains.site_ai_package_id =" in text:
+                expected = getattr(getattr(condition, "right", None), "value", None)
+                if getattr(row, "site_ai_package_id", None) != expected:
+                    return False
+            if "apex_domains.pending_site_ai_package_id =" in text:
+                expected = getattr(getattr(condition, "right", None), "value", None)
+                if getattr(row, "pending_site_ai_package_id", None) != expected:
+                    return False
+        return True
 
 
-def test_system_overview_limits_recent_scripts_but_summarizes_all_scripts_for_governance() -> None:
-    recent_scripts = [
+class _OverviewDb:
+    def __init__(
+        self,
+        *,
+        packages: list[object],
+        domains: list[object],
+        frontier: list[object],
+        get_captures: int = 0,
+        post_captures: int = 0,
+        jobs: int = 0,
+    ) -> None:
+        self.rows = {
+            "SiteAiPackage": packages,
+            "ApexDomain": domains,
+            "GetUrl": frontier,
+            "GetCapture": [object() for _ in range(get_captures)],
+            "PostCapture": [object() for _ in range(post_captures)],
+            "LlmJob": [object() for _ in range(jobs)],
+        }
+
+    def query(self, model: object) -> _QueryStub:
+        return _QueryStub(getattr(model, "__name__", ""), list(self.rows.get(getattr(model, "__name__", ""), [])))
+
+
+def _fixture_db() -> _OverviewDb:
+    packages = [
+        SimpleNamespace(id=7, status="updating", updated_at=None),
+        SimpleNamespace(id=6, status="active", updated_at=None),
+        SimpleNamespace(id=0, status="active", updated_at=None),
+    ]
+    domains = [
         SimpleNamespace(
-            id=script_id,
-            script_path=f"/scripts/{script_id}.py",
-            status=SimpleNamespace(value="validated" if script_id >= 8 else "active"),
-            is_active=script_id < 8,
-        )
-        for script_id in range(12, 2, -1)
+            id=9,
+            apex_hostname="waiting.example",
+            success_count=1,
+            failure_count=2,
+            site_ai_package_id=6,
+            pending_site_ai_package_id=7,
+            site_ai_package_waiting=True,
+            is_deleted=False,
+        ),
+        SimpleNamespace(
+            id=8,
+            apex_hostname="active.example",
+            success_count=3,
+            failure_count=0,
+            site_ai_package_id=6,
+            pending_site_ai_package_id=None,
+            site_ai_package_waiting=False,
+            is_deleted=False,
+        ),
     ]
-    all_scripts = recent_scripts + [
-        SimpleNamespace(id=2, script_path="/scripts/2.py", status=SimpleNamespace(value="trial"), is_active=False),
-        SimpleNamespace(id=1, script_path="/scripts/1.py", status=SimpleNamespace(value="validated"), is_active=True),
+    frontier = [
+        SimpleNamespace(
+            id=12,
+            original_url="https://active.example/a",
+            topic_score=80,
+            last_error_kind=None,
+            consecutive_failures=0,
+            suppression_reason=None,
+            is_deleted=False,
+        ),
+        SimpleNamespace(
+            id=11,
+            original_url="https://waiting.example/b",
+            topic_score=40,
+            last_error_kind="timeout",
+            consecutive_failures=1,
+            suppression_reason="manual",
+            is_deleted=False,
+        ),
+        SimpleNamespace(
+            id=10,
+            original_url="https://deleted.example/c",
+            topic_score=10,
+            last_error_kind=None,
+            consecutive_failures=0,
+            suppression_reason=None,
+            is_deleted=True,
+        ),
     ]
-    db = _overview_db(
-        scripts=all_scripts,
-        recent_scripts=recent_scripts,
-        counts={"CrawlerScript": len(all_scripts)},
+    return _OverviewDb(
+        packages=packages,
+        domains=domains,
+        frontier=frontier,
+        get_captures=5,
+        post_captures=6,
+        jobs=2,
     )
 
-    result = system_overview(db=db)
 
-    assert result["counts"]["scripts"] == 12
-    assert [row["id"] for row in result["recent"]["scripts"]] == [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]
-    assert len(result["recent"]["scripts"]) == 10
+def test_system_overview_reports_fresh_package_and_routing_state() -> None:
+    result = system_overview(db=_fixture_db())
+
+    assert result["counts"] == {
+        "site_ai_packages": 3,
+        "unfinished_site_ai_jobs": 2,
+        "apex_domains": 2,
+        "frontier_items": 2,
+        "get_captures": 5,
+        "post_captures": 6,
+    }
+    assert result["recent"]["packages"] == [
+        {"id": 7, "status": "updating"},
+        {"id": 6, "status": "active"},
+        {"id": 0, "status": "active"},
+    ]
+    assert result["recent"]["frontier"] == [
+        {
+            "id": 12,
+            "url_id": 12,
+            "url": "https://active.example/a",
+            "topic_score": 80,
+            "last_error_kind": None,
+            "consecutive_failures": 0,
+        }
+    ]
     assert result["governance"] == {
-        "active_script_count": 6,
-        "status_counts": {
-            "trial": 1,
-            "validated": 6,
-            "active": 5,
-        },
+        "active_package_count": 2,
+        "updating_package_count": 1,
+        "waiting_apex_count": 1,
+        "unfinished_job_count": 2,
     }
 
 
-def test_system_overview_includes_script_status_summary() -> None:
-    script_rows = [
-        SimpleNamespace(id=1, script_path="/scripts/a.py", status=SimpleNamespace(value="trial"), is_active=False),
-        SimpleNamespace(id=2, script_path="/scripts/b.py", status=SimpleNamespace(value="validated"), is_active=False),
-        SimpleNamespace(id=3, script_path="/scripts/c.py", status=SimpleNamespace(value="active"), is_active=True),
+def test_system_overview_limits_recent_packages_without_losing_totals() -> None:
+    packages = [
+        SimpleNamespace(id=identifier, status="active", updated_at=None)
+        for identifier in range(15, -1, -1)
     ]
-    db = _overview_db(scripts=script_rows, counts={"CrawlerScript": 3})
-
-    result = system_overview(db=db)
-
-    assert result["governance"] == {
-        "active_script_count": 1,
-        "status_counts": {
-            "trial": 1,
-            "validated": 1,
-            "active": 1,
-        },
-    }
-
-
-def test_operator_dashboard_summarizes_operator_surfaces() -> None:
-    package = SimpleNamespace(
-        id=6,
-        apex_hostname="example.com",
-        status="candidate",
-        consecutive_successes=10,
-        production_success_count=0,
-        reviewed_at=None,
+    result = system_overview(
+        db=_OverviewDb(packages=packages, domains=[], frontier=[])
     )
 
-    def query(model):
-        name = model.__name__
-        if name == "SiteAiPackage":
-            return _QueryStub(rows=[package])
-        if name == "GetUrl":
-            return _QueryStub(count_value=3)
-        return _QueryStub()
+    assert result["counts"]["site_ai_packages"] == 16
+    assert [row["id"] for row in result["recent"]["packages"]] == list(range(15, 5, -1))
+    assert result["governance"]["active_package_count"] == 16
 
-    db = MagicMock()
-    db.query.side_effect = query
+
+def test_operator_dashboard_summarizes_fresh_runtime_and_package_bindings() -> None:
     readiness = {
         "db_schema": {
             "status": "ready",
-            "current_revision": "0100_drop_crawl_plans_due_index",
-            "expected_revision": "0100_drop_crawl_plans_due_index",
+            "current_revision": "0001_fresh_schema",
+            "expected_revision": "0001_fresh_schema",
             "metadata_fingerprint": "abc",
             "reasons": [],
         },
@@ -259,8 +233,12 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
         "solver_adapters": {
             "selected": {"cloudflare": None, "captcha": None},
             "plugins": [
-                {"name": "flaresolverr", "kind": "cloudflare", "configured": False, "enabled": False},
-                {"name": "2captcha", "kind": "captcha", "configured": False, "enabled": False},
+                {
+                    "name": "flaresolverr",
+                    "kind": "cloudflare",
+                    "configured": False,
+                    "enabled": False,
+                }
             ],
         },
         "proxy_pool": {
@@ -276,11 +254,6 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
             "active_credential_count": 0,
             "key_source": None,
         },
-        "worker": {
-            "status": "disabled",
-            "checks": {"trial_db_role_isolation_enabled": False},
-            "reasons": ["trial DB role isolation is disabled"],
-        },
         "storage": {
             "status": "healthy",
             "storage_backend": "LocalArtifactStorage",
@@ -291,16 +264,13 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
         },
     }
 
-    with (
-        patch("webarchiver.api.routes_overview.build_readiness_snapshot", return_value=readiness),
-        patch(
-            "webarchiver.api.routes_overview.service.frontier_runner.runtime_frontier_queue_status",
-            return_value={"queue_size": 1, "round_number": 2},
-        ),
+    with patch(
+        "webarchiver.api.routes_overview.build_readiness_snapshot",
+        return_value=readiness,
     ):
-        result = operator_dashboard(db=db)
+        result = operator_dashboard(db=_fixture_db())
 
-    assert result["schema"]["status"] == "ready"
+    assert result["schema"]["revision"] == "0001_fresh_schema"
     assert result["readiness"]["status"] == "ready"
     assert result["runtime"]["status"] == "ready"
     assert [row["primary"] for row in result["runtime"]["items"]] == [
@@ -309,19 +279,16 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
         "Solver adapters",
         "Proxy pool",
         "Credential encryption",
-        "Worker preflight",
         "Artifact storage",
     ]
-    runtime_items = {row["primary"]: row for row in result["runtime"]["items"]}
-    assert runtime_items["Outer sandbox"]["secondary"] == "none / local_process_cli / outer sandbox off / fail-closed"
-    assert runtime_items["Solver adapters"]["secondary"] == "cloudflare off / captcha off / 0 configured"
-    assert runtime_items["Proxy pool"]["secondary"] == "0 available / 0 enabled / 0 total / proxy_pool_disabled"
-    assert runtime_items["Credential encryption"]["secondary"] == "0 stored / no_credentials_stored"
-    assert runtime_items["Artifact storage"]["secondary"] == (
-        "LocalArtifactStorage / 1 active artifacts / 1 valid packs / "
-        "0 physical orphan packs / 0 missing referenced packs"
-    )
-    assert result["frontier"]["queue"] == {"total": 3, "eligible": 0, "suppressed": 3, "failed": 3}
-    assert result["frontier"]["runtime_queue"] == {"queue_size": 1, "round_number": 2}
-    assert result["site_ai"]["status_counts"] == {"candidate": 1}
-    assert "handoff" not in result
+    assert result["frontier"]["queue"] == {
+        "total": 2,
+        "eligible": 1,
+        "suppressed": 1,
+        "failed": 1,
+    }
+    assert result["frontier"]["runtime_queue"] == {}
+    assert result["site_ai"]["status_counts"] == {"active": 2, "updating": 1}
+    package = next(row for row in result["site_ai"]["packages"] if row["id"] == 6)
+    assert package["current_binding_count"] == 2
+    assert package["pending_binding_count"] == 0

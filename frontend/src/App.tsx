@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useIsFetching, useQueryClient } from '@tanstack/react-query';
 import {
   Archive,
@@ -13,15 +13,15 @@ import {
   Settings,
   Sun,
 } from 'lucide-react';
-import { BrowserRouter, Navigate, NavLink, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { ArchivePage } from './pages/ArchivePage';
 import { CrawlPage } from './pages/CrawlPage';
 import { DataPage } from './pages/DataPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { ReviewPage } from './pages/ReviewPage';
-import { ScriptsPage } from './pages/ScriptsPage';
+import { SiteAiPage } from './pages/SiteAiPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { RenderPreviewProvider } from './lib/renderPreview';
+import { navigate, SpaLink, usePathname } from './lib/navigation';
 import { useTheme } from './lib/theme';
 
 const AUTO_REFRESH_MS = 30_000;
@@ -29,21 +29,20 @@ const NAV_ITEMS = [
   { path: '/overview', label: 'Overview', icon: Gauge, queries: ['readiness', 'operator', 'overview', 'executions', 'frontier-summary'] },
   { path: '/archive', label: 'Archive', icon: Archive, queries: ['archive'] },
   { path: '/crawl', label: 'Crawl', icon: Bot, queries: ['frontier', 'domains', 'executions', 'crawl-plans'] },
-  { path: '/scripts', label: 'Scripts', icon: Braces, queries: ['files', 'llm-jobs', 'site-ai'] },
+  { path: '/site-ai', label: 'Site AI', icon: Braces, queries: ['site-ai', 'domains'] },
   { path: '/data', label: 'Data', icon: Database, queries: ['tables', 'table'] },
   { path: '/review', label: 'Review', icon: CheckSquare, queries: ['review', 'topic-review', 'human-label'] },
   { path: '/settings', label: 'Settings', icon: Settings, queries: ['settings'] },
 ] as const;
 
-const AppShell = () => {
-  const location = useLocation();
+const AppShell = ({ pathname, children }: { pathname: string; children: ReactNode }) => {
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [updatedAt, setUpdatedAt] = useState(() => new Date());
   const current = useMemo(
-    () => NAV_ITEMS.find((item) => location.pathname.startsWith(item.path)) ?? NAV_ITEMS[0],
-    [location.pathname],
+    () => NAV_ITEMS.find((item) => pathname.startsWith(item.path)) ?? NAV_ITEMS[0],
+    [pathname],
   );
   const isFetching = useIsFetching({ predicate: (query) => current.queries.includes(String(query.queryKey[0]) as never) });
 
@@ -68,9 +67,9 @@ const AppShell = () => {
         <div className="brand"><BarChart3 size={19} aria-hidden="true" /><span>WebArchiver</span></div>
         <nav aria-label="Primary navigation">
           {NAV_ITEMS.map(({ path, label, icon: Icon }) => (
-            <NavLink key={path} to={path} className={({ isActive }) => (isActive ? 'active' : '')}>
+            <SpaLink key={path} href={path} className={pathname.startsWith(path) ? 'active' : ''}>
               <Icon size={18} aria-hidden="true" /><span>{label}</span>
-            </NavLink>
+            </SpaLink>
           ))}
         </nav>
       </aside>
@@ -86,28 +85,33 @@ const AppShell = () => {
             </button>
           </div>
         </header>
-        <main className="page"><Outlet /></main>
+        <main className="page">{children}</main>
       </div>
     </div>
   );
 };
 
+const PAGES: Record<string, ReactNode> = {
+  '/overview': <OverviewPage />,
+  '/archive': <ArchivePage />,
+  '/crawl': <CrawlPage />,
+  '/site-ai': <SiteAiPage />,
+  '/data': <DataPage />,
+  '/review': <ReviewPage />,
+  '/settings': <SettingsPage />,
+};
+
+const RoutedApp = () => {
+  const pathname = usePathname();
+  const route = NAV_ITEMS.find((item) => pathname.startsWith(item.path))?.path ?? '/overview';
+  useEffect(() => {
+    if (!(pathname in PAGES)) navigate(route, { replace: true });
+  }, [pathname, route]);
+  return <AppShell pathname={route}>{PAGES[route]}</AppShell>;
+};
+
 export const App = () => (
-  <BrowserRouter>
-    <RenderPreviewProvider>
-      <Routes>
-        <Route element={<AppShell />}>
-          <Route index element={<Navigate to="/overview" replace />} />
-          <Route path="overview" element={<OverviewPage />} />
-          <Route path="archive" element={<ArchivePage />} />
-          <Route path="crawl" element={<CrawlPage />} />
-          <Route path="scripts" element={<ScriptsPage />} />
-          <Route path="data" element={<DataPage />} />
-          <Route path="review" element={<ReviewPage />} />
-          <Route path="settings" element={<SettingsPage />} />
-          <Route path="*" element={<Navigate to="/overview" replace />} />
-        </Route>
-      </Routes>
-    </RenderPreviewProvider>
-  </BrowserRouter>
+  <RenderPreviewProvider>
+    <RoutedApp />
+  </RenderPreviewProvider>
 );

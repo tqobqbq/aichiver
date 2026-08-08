@@ -1,14 +1,13 @@
-"""Compiled codec plan cache keyed by artifact content (§5.1/§5.5).
+"""Compile codec bytes into immutable plans cached by content digest.
 
-The source artifact is immutable after promote, so runtime correctness should not
-depend on path, mtime, or size. This module is the single cache boundary for
-codec execution; richer anchor/JSON/render subplans can be added to ``Plan``
-without changing package routing.
+Paths, mtimes, and file naming never affect execution. Richer anchor, JSON, or
+render subplans can be added to ``Plan`` without changing the file format.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import threading
@@ -31,9 +30,11 @@ from webarchiver.site_ai.template_tree.embedded import (
     ProjectionTarget,
     compile_decoded_projection_targets,
     compile_projection_targets,
+    handler_names,
+    validate_alignment,
 )
 from webarchiver.site_ai.template_tree.lex import tokenize
-from webarchiver.site_ai.template_tree.model import Hole, Template
+from webarchiver.site_ai.template_tree.model import ASSERT_DEPTH_VALUES, Hole, Template
 from webarchiver.site_ai.template_tree.record_addresses import (
     validate_stored_record_addresses,
 )
@@ -42,6 +43,13 @@ _DEFAULT_CAPACITY = 256
 _CACHE: OrderedDict[str, "Plan"] = OrderedDict()
 _LOCK = threading.RLock()
 _MATCH_MODES = {"exact", "normalized", "numeric", "regex"}
+_DERIVE_RULE_KEYS = frozenset({"fn", "match", "on_fail"})
+_DERIVE_POLICIES = frozenset({"hard_fail", "fallback_store", "warn", "re_derive"})
+_VOLATILE_SPEC_KEYS = frozenset(
+    {"type", "charset", "min_len", "max_len", "digits", "range", "value_range"}
+)
+_VOLATILE_TYPES = frozenset({"string", "number"})
+_VOLATILE_CHARSETS = frozenset({"hex", "token", "base64", "digit", "digits"})
 _NUMERIC_TOL_RE = re.compile(r"\Anumeric(?:\s*(?:±|\+/-|\+-)\s*(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))?\Z")
 
 
@@ -321,9 +329,27 @@ def _validate_authoring(template: Template) -> None:
     if _first_literal_anchor(template) is None and _leading_oneof(template) is None:
         raise ValueError("codec template must contain at least one literal anchor")
     for hole in template.walk_holes():
+        _validate_hole_role(hole)
         child = hole.item or hole.body
         if hole.kind == "iter" and child is not None and _leading_literal_anchor(child) is None:
             raise ValueError(f"iterator_unanchored: {hole.field}")
+        if hole.kind == "iter":
+            minimum = (
+                hole.min_count
+                if hole.min_count is not None
+                else hole.count[0]
+                if hole.count is not None
+                else 1
+            )
+            maximum = hole.max_count
+            if minimum < 0:
+                raise ValueError(f"invalid iterator min_count for {hole.field}: {minimum}")
+            if maximum is not None and maximum < 0:
+                raise ValueError(f"invalid iterator max_count for {hole.field}: {maximum}")
+            if maximum is not None and maximum < minimum:
+                raise ValueError(
+                    f"iterator max_count must be >= min_count for {hole.field}"
+                )
         if (
             hole.kind == "iter"
             and hole.separator is not None
@@ -334,13 +360,78 @@ def _validate_authoring(template: Template) -> None:
             raise ValueError(f"optional_unanchored: {hole.field}")
         if hole.kind == "scope" and child is not None and _leading_literal_anchor(child) is None:
             raise ValueError(f"scope_unanchored: {hole.field}")
+        if hole.kind == "scope" and hole.assert_depth not in ASSERT_DEPTH_VALUES:
+            raise ValueError(
+                f"invalid scope assert_depth for {hole.field}: {hole.assert_depth}"
+            )
+        if hole.kind == "scope" and not isinstance(hole.extract, bool):
+            raise ValueError(f"invalid scope extract flag for {hole.field}: {hole.extract}")
         if hole.kind == "oneof":
             if len(hole.arms or ()) < 2:
                 raise ValueError(f"oneof_underpopulated: {hole.field}")
             for name, arm in hole.arms:
                 if _leading_literal_anchor(arm) is None:
                     raise ValueError(f"oneof_arm_unanchored: {hole.field}.{name}")
+                if "form" in stored_record_fields(arm):
+                    raise ValueError(
+                        "oneof arm field collides with reserved discriminator: "
+                        f"{hole.field}.{name}.form"
+                    )
     _validate_record_assert_authoring(template)
+    _validate_default_authoring(template)
+    _validate_embedded_authoring(template)
+
+
+def _validate_hole_role(hole: Hole) -> None:
+    roles = {
+        "default": hole.default,
+        "derive": hole.derive is not None,
+        "embedded": hole.embedded is not None,
+        "opaque": hole.opaque,
+        "volatile": hole.volatile,
+    }
+    active = sorted(name for name, enabled in roles.items() if enabled)
+    if len(active) > 1:
+        raise ValueError(f"hole {hole.field} has conflicting roles: {active}")
+    if active and hole.kind != "var":
+        raise ValueError(
+            f"{active[0]} role is only valid for ordinary holes: {hole.field}"
+        )
+    if hole.embedded is not None and hole.content_kind != "rich_html":
+        raise ValueError(f"embedded hole must carry rich_html: {hole.field}")
+
+
+def _validate_default_authoring(template: Template) -> None:
+    meta = template.meta if isinstance(template.meta, dict) else {}
+    defaults = meta.get("defaults")
+    if defaults is not None:
+        if not isinstance(defaults, dict):
+            raise ValueError("defaults must be an object")
+        default_fields = {
+            hole.field for hole in template.walk_holes() if hole.default
+        }
+        dangling = sorted(set(defaults) - default_fields)
+        if dangling:
+            raise ValueError(f"defaults reference fields without default holes: {dangling}")
+
+
+def _validate_embedded_authoring(template: Template) -> None:
+    known_handlers = handler_names()
+    for hole in _active_holes(template):
+        if hole.embedded is None:
+            if hole.embedded_align is not None:
+                raise ValueError(
+                    f"embedded alignment has no handler for {hole.field}"
+                )
+            continue
+        if hole.embedded not in known_handlers:
+            raise ValueError(
+                f"unknown embedded handler for {hole.field}: {hole.embedded}"
+            )
+        try:
+            validate_alignment(hole.embedded_align)
+        except ValueError as exc:
+            raise ValueError(f"invalid embedded alignment for {hole.field}: {exc}") from exc
 
 
 def _leading_oneof(template: Template) -> Hole | None:
@@ -375,7 +466,7 @@ def _validate_record_assert_authoring(template: Template) -> None:
         return
     if not isinstance(specs, list):
         raise ValueError("record_asserts must be a list")
-    known_fields = {"source_url", *_record_fields(template)}
+    known_fields = {"source_url", *stored_record_fields(template)}
     for spec in specs:
         if not isinstance(spec, dict) or spec.get("assert") != "equal":
             raise ValueError("record_asserts entries must be equal assertions")
@@ -390,12 +481,14 @@ def _validate_record_assert_authoring(template: Template) -> None:
             raise ValueError(f"record_asserts.tol is invalid: {tol}")
 
 
-def _record_fields(template: Template) -> set[str]:
+def stored_record_fields(template: Template) -> set[str]:
+    """Return fields stored in this template's current record frame."""
+
     fields: set[str] = set()
     for hole in template.holes():
         if hole.kind == "scope":
             if hole.body is not None and hole.extract and hole.assert_depth == "deep":
-                fields.update(_record_fields(hole.body))
+                fields.update(stored_record_fields(hole.body))
             continue
         if hole.kind != "scope" and hole.stored and not hole.opaque and not hole.volatile:
             if hole.embedded and isinstance(hole.embedded_align, dict):
@@ -684,10 +777,20 @@ def _compile_json_carriers(template: Template) -> dict[int, JsonCarrierPlan]:
 
 def _compile_volatiles(template: Template) -> dict[str, VolatilePlan]:
     specs = template.meta.get("volatiles") if isinstance(template.meta, dict) else None
-    authored = specs if isinstance(specs, dict) else {}
+    if specs is not None and not isinstance(specs, dict):
+        raise ValueError("volatiles must be an object")
+    authored = specs or {}
+    fields = _volatile_fields(template)
+    dangling = sorted(set(authored) - fields)
+    if dangling:
+        raise ValueError(f"volatiles reference fields without volatile holes: {dangling}")
     out: dict[str, VolatilePlan] = {}
-    for field in sorted(_volatile_fields(template)):
-        spec = dict(authored.get(field) or {"type": "string"})
+    for field in sorted(fields):
+        raw = authored.get(field)
+        if raw is not None and not isinstance(raw, dict):
+            raise ValueError(f"volatile specification for {field} must be an object")
+        spec = dict(raw or {"type": "string"})
+        _validate_volatile_spec(field, spec)
         out[field] = _volatile_plan(field, spec)
     return out
 
@@ -705,11 +808,36 @@ def _volatile_fields(template: Template) -> set[str]:
 
 def _compile_derives(template: Template) -> tuple[dict[str, DerivePlan], dict[int, DerivePlan]]:
     authored = template.meta.get("derives") if isinstance(template.meta, dict) else None
-    rules = authored if isinstance(authored, dict) else {}
+    if authored is not None and not isinstance(authored, dict):
+        raise ValueError("derives must be an object")
+    rules = authored or {}
+    holes = list(_active_derive_holes(template))
+    fields = {hole.field for hole in holes}
+    dangling = sorted(set(rules) - fields)
+    if dangling:
+        raise ValueError(f"derives reference fields without derive holes: {dangling}")
+    for field, rule in rules.items():
+        if not isinstance(rule, dict):
+            raise ValueError(f"derive rule for {field} must be an object")
+        unknown = sorted(set(rule) - _DERIVE_RULE_KEYS)
+        if unknown:
+            raise ValueError(f"derive rule for {field} has unknown key(s): {unknown}")
+        match = str(rule.get("match") or "exact")
+        if not _valid_match_mode(match):
+            raise ValueError(f"derive match mode for {field} is invalid: {match}")
+        policy = str(rule.get("on_fail") or "hard_fail")
+        if policy not in _DERIVE_POLICIES:
+            raise ValueError(f"derive failure policy for {field} is invalid: {policy}")
+    _validate_derive_scopes(template)
+
     by_field: dict[str, DerivePlan] = {}
     by_hole: dict[int, DerivePlan] = {}
-    for hole in _active_derive_holes(template):
+    for hole in holes:
         rule = rules.get(hole.field) if isinstance(rules.get(hole.field), dict) else {}
+        if "fn" in rule and rule["fn"] != hole.derive:
+            raise ValueError(
+                f"derive rule for {hole.field} conflicts with its hole expression"
+            )
         fn = hole.derive
         plan = DerivePlan(
             field=hole.field,
@@ -721,6 +849,41 @@ def _compile_derives(template: Template) -> tuple[dict[str, DerivePlan], dict[in
         by_hole[id(hole)] = plan
         by_field.setdefault(hole.field, plan)
     return by_field, by_hole
+
+
+def _validate_derive_scopes(template: Template) -> None:
+    available: set[str] = set()
+    for hole in template.holes():
+        if hole.derive is not None:
+            missing = sorted(_derive_field_refs(hole.derive) - available)
+            if missing:
+                raise ValueError(
+                    f"derive for {hole.field} references unavailable earlier fields: {missing}"
+                )
+
+        for child in hole.subtemplates():
+            _validate_derive_scopes(child)
+
+        if hole.kind == "scope":
+            if hole.body is not None and hole.extract and hole.assert_depth == "deep":
+                available.update(stored_record_fields(hole.body))
+        elif hole.stored and not hole.opaque and not hole.volatile:
+            if hole.embedded and isinstance(hole.embedded_align, dict):
+                available.update(_embedded_record_fields(hole))
+            else:
+                available.add(hole.field)
+
+
+def _derive_field_refs(spec: object) -> set[str]:
+    if isinstance(spec, list):
+        return {
+            field
+            for item in spec[1:]
+            for field in _derive_field_refs(item)
+        }
+    if isinstance(spec, dict) and set(spec) == {"field"}:
+        return {str(spec["field"])}
+    return set()
 
 
 def _active_derive_holes(template: Template):
@@ -832,6 +995,50 @@ def _volatile_plan(field: str, spec: dict[str, object]) -> VolatilePlan:
     )
 
 
+def _validate_volatile_spec(field: str, spec: dict[str, object]) -> None:
+    unknown = sorted(set(spec) - _VOLATILE_SPEC_KEYS)
+    if unknown:
+        raise ValueError(
+            f"volatile specification for {field} has unknown key(s): {unknown}"
+        )
+    typ = spec.get("type", "string")
+    if typ not in _VOLATILE_TYPES:
+        raise ValueError(f"volatile type for {field} is invalid: {typ}")
+
+    for key in ("min_len", "max_len", "digits"):
+        value = spec.get(key)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise ValueError(f"volatile {key} for {field} must be a non-negative integer")
+    minimum = spec.get("min_len")
+    maximum = spec.get("max_len")
+    if isinstance(minimum, int) and isinstance(maximum, int) and minimum > maximum:
+        raise ValueError(f"volatile min_len for {field} must be <= max_len")
+
+    charset = spec.get("charset")
+    if charset is not None and charset not in _VOLATILE_CHARSETS:
+        raise ValueError(f"volatile charset for {field} is invalid: {charset}")
+    if "range" in spec and "value_range" in spec:
+        raise ValueError(f"volatile range for {field} has two spellings")
+    value_range = spec.get("range", spec.get("value_range"))
+    if value_range is not None:
+        if not isinstance(value_range, list) or len(value_range) != 2:
+            raise ValueError(f"volatile range for {field} must contain [min, max]")
+        low, high = (_number(value) for value in value_range)
+        if low is None or high is None or low > high:
+            raise ValueError(f"volatile range for {field} must be increasing numbers")
+
+    if typ == "string" and (
+        spec.get("digits") is not None or value_range is not None
+    ):
+        raise ValueError(f"string volatile specification for {field} uses number options")
+    if typ == "number" and any(
+        spec.get(key) is not None for key in ("charset", "min_len", "max_len")
+    ):
+        raise ValueError(f"number volatile specification for {field} uses string options")
+
+
 def _volatile_pattern(charset: str) -> Pattern[str] | None:
     if charset == "hex":
         return re.compile(r"[0-9A-Fa-f]+")
@@ -856,9 +1063,10 @@ def _number(value: object) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     try:
-        return float(str(value).strip())
+        number = float(str(value).strip())
     except ValueError:
         return None
+    return number if math.isfinite(number) else None
 
 
 def _literal_html(parts: list) -> str:

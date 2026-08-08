@@ -1,74 +1,116 @@
 # 持久化原则
 
-PostgreSQL 只保存最小身份、关系、调度、治理和安全协调事实，以及脚本显式选择写入的
-结构化/文本记录；Artifact/object storage 只保存脚本显式选择的对象或 archive capture。
-Site-AI 的普通 fetch、codec 输出和渲染结果默认是内存态。不要因为回放、审查或某个 worker
-可能需要证据，就把一次执行的内容或瞬时决定扩张为数据库行、Artifact 或通用投影。
+PostgreSQL 只保存最小身份、关系、调度和当前协调事实，以及 package 明确选择写入的数据。Artifact/object
+storage 只保存 package 明确提交的 bytes 或显式 archive capture。一次普通 Site-AI fetch、解析结果和
+`router.run` 返回默认只存在于当前 invocation 内存。
 
-## 必须持久化的事实
+## 平台必要事实
 
-- 显式登记的 URL 与域名身份：`apex_domains`、`full_domains`、`get_urls` 和 `post_urls`。普通
-  fetch 本身不创建这些行；frontier 提交、apex 治理或显式 archive capture 才建立相应身份。
-- 显式 archive capture 与 payload 引用：只有脚本明确选择持久归档时，才保存
-  `get_captures` / `post_captures`、`request_bodies`、`artifacts` / `artifact_files` 及其直接
-  URL/domain/content-type 关系。回放只覆盖这些显式事实，不保存派生 replay projection。
-- GET frontier 的结果事实和完成水位：评分、抑制、attempt/success 摘要保存在
-  `get_urls`，`sweep_state` 保存 id-watermark；不得改成持久优先队列或 URL 状态机。
-- 主动计划：`crawl_plans` 保存 schedule、status 和 failure/degraded facts。它与 GET sweep
-  分离，当前没有跨 scheduler claim lease。
-- 主题审查：`topic_page_labels`、`topic_term_candidates` 及其紧凑证据。FTRL 权重和
-  digest-bound calibration sidecar 位于 `frontier_model_path`，不是数据库训练事件流。
-- 脚本与 Site-AI 治理：`site_ai_packages` 的最小 package 状态与 trial 成功计数、
-  `apex_domains.site_ai_package_id` 路由关系，以及必要的 apex session、credential 和 proxy facts。
-  `crawler_scripts`、`script_trials`、`site_ai_trial_runs` 和 `site_ai_record_views` 不属于目标 schema。
-- 当前控制台：`runtime_settings` 是已挂载 `/api/settings` 的白名单运行时覆盖，密钥和连接串
-  禁止写入。`llm_jobs` 保存可恢复的受控文件 rewrite 生命周期，由单实例后台 worker 认领，
-  candidate/diff 留在受限 draft 目录；`human_labels` 以 append-only 事实保存四类人工判断。
-  除 Topic Relevance 的既有学习链路外，没有明确消费者的标签不得描述为会改变模型或调度。
+- `apex_domains`、`full_domains`：域名身份及 apex current/pending/waiting；
+- `get_urls`：显式提交的 GET frontier 身份、评分、抑制和最近 attempt/success 摘要；
+- `post_urls`：显式登记或 POST archive capture 所需的 fire-once endpoint 身份；
+- `sweep_state`：GET id-watermark 完成水位；
+- `sweep_completions`：当前轮次中尚未被水位消费的 `success/failed/cancelled` 结算证明；
+- `crawl_plans`：`apex_domain_id + logical entrypoint` 的 schedule/cursor 事实；
+- `site_ai_packages`：稳定 package ID、`updating/active` 和时间；
+- `llm_jobs`：当前未完成 workflow/delete 的最小 state、target、latest instruction、digest和 claim fencing；
+- `runtime_settings`：有类型的非秘密运行默认/override；
+- topic labels/term candidates 和必要的限速/session/proxy/credential 协调事实。
 
-普通 fetch 不得自动创建 domain/URL、capture、request body、Artifact、record 或 package
-provenance。脚本只有调用 `submit_url`、持久 archive-capture API、自定义表 API、
-`store_artifact` 等显式能力时才产生 durable effect；也可以什么都不保存。平台不得以 source
-Artifact、通用 record/index、batch Artifact 或 locator 作为所有 package 的必经层。脚本显式
-写入时，类型、SQL 安全、trial 隔离、事务和引用完整性约束仍然有效。
+`llm_jobs` 不是审计历史。candidate source、diff、trial内容、LLM transcript和逐次错误不进数据库；job
+结算并完成外部清理后删除。
 
-## 保持易失或按事实重建的状态
+package 表不保存 apex、hostname、manifest、文件、Git OID、version、验证次数、failure reason、审核
+history或软删除标记。数据库也不保存逐文件 registry、逐 trial event或统一 record view。
 
-- GET sweep 的 FIFO、在飞集合、完成缓冲、fast-feedback lane、pending feature cache 和概率
-  controller；它们由 `get_urls` 与 `sweep_state` 重建。
-- 候选发现的 source-target edge、anchor/DOM 诊断和概率拒绝；当前不保存通用 link graph。
-- 网络 response reuse、短期资源 body、普通 Site-AI fetch/codec/render 结果、通用执行选择审计和
-  AI agent transcript。执行结果允许在返回后消失；只有脚本或明确治理工作流主动选择的紧凑结果
-  才进入 custom table、显式 archive capture、Artifact 或既有 job 状态。
-- body/content search document；当前搜索是 metadata-only。
-- proxy 选择的短 TTL/LRU 顺序和单次请求协商；durable pool、sticky assignment 和 capture
-  实际 proxy 引用仍保存在现有事实表。
+## 显式 archive capture
 
-平台限速 counter 是明确的共享协调事实，保存在
-`apex_rate_limit_windows`；所有平台 transport 以数据库时钟和 per-apex
-transaction advisory lock 原子结算。内存版 `ApexThrottle` 只保留给测试和显式注入。
+只有明确调用 durable archive-capture API 才写：
 
-## 正确性与精简规则
+- `get_captures` / `post_captures`；
+- `request_bodies`；
+- `artifacts` / `artifact_files`；
+- 对应 URL/domain/content-type 关系。
 
-- 正确性优先于吞吐和表面完整度。默认不写内容；脚本显式选择写入时，不得生成错误的 capture、
-  Artifact 或跨记录引用。
-- 显式 archive capture 的结算直接指纹校验 capture、URL/domain、request body、Artifact 和
-  content-type 关系。GET 回放先用现有 `get_captures.url_id` 取得 k 个已完成候选，再以 O(k)
-  选择目标秒最近的 capture；不为这个可选查询复制一份可漂移的投影。
-- 不做页面正文去重，不添加 `content_signature`、SimHash、duplicate reward 或相似页面唯一
-  索引。Artifact 的 `(size_bytes, content_hash)` 完全字节复用和同批 canonical URL 去重
-  不属于页面正文去重。
-- 平台只持久化最小治理、调度和安全协调事实；站点特化状态是否 durable 由脚本决定，不增加
-  通用占位表、record backend、空 service 或兼容 facade。
-- 不为旧数据模型、旧路由或已删除概念保留兼容表；删除持久概念时同时删除 route、service、
-  tests 和 docs。WARC/WACZ 也不是待启用的持久化目标。
+这些关系在一个 transaction 内结算。公开 `/render/{unix_seconds}/{original_url:path}`、Timemap/Timegate
+和资源 replay 只读取已保存数据；未匹配时本站失败且不回源。平台不为 replay 复制统一 record、locator、
+派生 URL-key projection 或 package provenance。
 
-## 已接受的实现边界
+URL 只以 `canonical_wire_url` 写入和读取。平台不保存或查询 Unicode 旧 representation、percent-decoded
+候选或 `equivalent_persisted_urls`，也不在读取时聚合多个等价 URL row；fresh canonical identity 是唯一真相。
 
-trial 只在 `site_ai_packages` 保存聚合成功计数和紧凑失败状态，不保存逐次 trial/capture 行。
-trial URL 数量配额仍未成为独立需求；`blocked_trial_quota` / `trial_quota_exhausted` 历史名称不能
-证明存在逐 URL 配额门。未来若重新提出配额，必须评审真实计数、并发结算和最小共享事实。
+Artifact 只按 `(size_bytes, content_hash)` 复用完全相同的 bytes。这不是页面正文去重；不增加
+`content_signature`、SimHash、duplicate reward或相似页面唯一索引。
 
-新增表之前必须回答：这是人、回放或恢复路径之后必须读取的 durable fact，还是只帮助当前
-worker 安排下一步？只有前者默认进入 schema；跨进程协调等明确需求是例外，但也只保存能
-保证正确性的最小共享事实。
+## 普通 runtime 默认零写入
+
+以下行为本身没有内容持久化：
+
+| 行为 | 默认 durable effect |
+|---|---|
+| `ctx.http` / `ctx.browser` fetch | 无内容写入；仅 helper 限速/资源协调事实 |
+| package 自建网络 client | 平台不创建内容事实，也不提供 helper policy 保证 |
+| `router.run` 返回 | 无 |
+| 日志/异常 | 仅有界运行诊断，不可装载响应正文绕过本原则 |
+
+只有 package 主动调用才写：
+
+| 调用 | durable effect |
+|---|---|
+| `submit_url` | GET frontier identity/discovery；不保存当前 response |
+| `store_artifact` | 指定 bytes 和 Artifact metadata；不创建 capture/record |
+| archive-capture API | 明确请求的 replayable URL/body/capture/Artifact graph |
+| `ctx.db` | package 明确给出的 transaction 内 SQL |
+
+成功不要求创建 URL、capture、Artifact、record 或 provenance。平台不能因为 response太大、审查方便、
+历史重提取或统一 UI而强制 Artifact indirection或通用 record backend。
+
+## Transaction 与外部效果
+
+Validation 中 `prepare` 和 `trial` 共用一个 PostgreSQL transaction，结束时始终 rollback。普通 runtime
+和正式 prepare只有在返回、边界校验、ingress关闭、进程/RPC清空都成功后才尝试 COMMIT。
+
+Rollback 不能撤销：
+
+- 网络和外部服务请求；
+- 外部数据库/对象存储写入；
+- PostgreSQL sequence 的 `nextval/setval` 或 identity取号；
+- 已经产生但平台不知道结果的外部 effect。
+
+COMMIT 回包不确定不能记成 rollback；相关 workflow/runtime 返回 indeterminate，停止后续 DB-dependent
+流程并在恢复后重读 durable state。重试可能重复已经提交的数据库或外部效果，不提供 exactly-once。
+
+## 易失或可重建状态
+
+- GET sweep 的进程内 queue、in-flight、fast-feedback lane和已提交 marker 通知 buffer；
+- 候选发现的 source-target edge、anchor/DOM诊断和概率拒绝；
+- 普通网络 response、package返回、render中间结果和 agent transcript；
+- candidate workspace；由未完成 job + digest协调，不作为数据库 blob；
+- immutable runtime export；由 accepted ref重建；
+- proxy选择的短 TTL/LRU 和单次网络协商；
+- metadata-only search之外的正文索引。
+
+非零 accepted source 的 durable bare Git不是易失缓存。它与项目数据库必须作为协调备份/恢复单元；
+runtime directory不能替代 ref成为源码真相。
+
+## 删除与数据归属
+
+删除 package只结算治理引用、运行 frame、runtime和Git ref，不自动删除、迁移或归档任何业务表/数据。
+平台不保存“表属于哪个 package”的元数据，因此也不能安全猜测清理范围。业务数据清理由明确 SQL、
+accepted `prepare` 或独立人工操作完成。
+
+## Fresh-schema 规则
+
+项目尚未投入运行，只维护唯一 fresh baseline。不要增加旧表兼容读取、双写、backfill、downgrade、
+shadow index、同义注册表或旧目录迁移工具。删除一个持久概念时应同时删除其 model、route、service、
+test和现行文档消费者，而不是换个名字保留。
+
+新增 durable state 前必须回答：它是 crash/recovery、路由、调度、人工动作或 replay之后必须读取的
+共享事实，还是只帮助当前 worker安排下一步？后者默认保持易失；前者也只保存保证正确性的最小字段。
+
+`sweep_completions` 是这个规则的窄例外：它不是 URL state machine、attempt history或结果表，只含
+`(round_number, url_id, kind)`。RUN success 的 URL 摘要与 marker 跟 package authored effects 在同一
+transaction提交；普通失败的 URL 摘要与 failed marker、waiting/updating 的 cancelled marker分别在
+平台 transaction提交。cursor flush先复核 marker，再在同一transaction推进连续水位并删除已消费
+marker。DB/COMMIT结果不确定时不产生内存完成通知，也不推进水位；若 COMMIT 实际已成功，重启从
+marker恢复而不重复运行 package。

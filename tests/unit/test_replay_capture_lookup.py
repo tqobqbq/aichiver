@@ -6,16 +6,16 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from webarchiver.db.bootstrap import ensure_codebooks
-from webarchiver.db.enums import CaptureStatus, ScriptStatus
+from webarchiver.db.enums import CaptureStatus
 from webarchiver.db.models import (
     Artifact,
     ArtifactFile,
-    CrawlerScript,
     GetCapture,
     PostCapture,
     RequestBody,
+    SiteAiPackage,
 )
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 from webarchiver.replay import capture_lookup
 from webarchiver.request_identity import NormalizedRequestIdentity
 from webarchiver.storage.shared import get_or_create_post_url, get_or_create_url
@@ -27,7 +27,7 @@ def db() -> Session:
     Base.metadata.create_all(engine)
     session = Session(engine)
     ensure_codebooks(session)
-    session.add(CrawlerScript(id=1, script_path="domain/test.py", status=ScriptStatus.ACTIVE, is_active=True))
+    session.add(SiteAiPackage(id=0, status="active"))
     session.commit()
     try:
         yield session
@@ -70,7 +70,6 @@ def _get_capture(
     capture = GetCapture(
         id=capture_id,
         url_id=url_row.id,
-        script_id=1,
         artifact_id=artifact.id,
         status=status,
         http_status=http_status,
@@ -148,7 +147,6 @@ def test_get_lookup_excludes_unsettled_deleted_and_artifactless_rows(db: Session
         GetCapture(
             id=5,
             url_id=completed.url_id,
-            script_id=1,
             artifact_id=None,
             status=CaptureStatus.COMPLETED,
             finished_at=datetime.fromtimestamp(12, tz=UTC),
@@ -194,7 +192,6 @@ def test_post_lookup_requires_exact_content_type_and_verified_body_bytes(db: Ses
         PostCapture(
             id=8,
             url_id=post_url.id,
-            script_id=1,
             request_body_id=request_body.id,
             response_artifact_id=response_artifact.id,
             status=CaptureStatus.COMPLETED,

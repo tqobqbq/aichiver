@@ -4,6 +4,7 @@
 > Site-AI 默认持久化规范。普通 Site-AI fetch、package/record/trial 的现行需求以
 > `docs/requirements-and-framework.md` 和 `docs/site-ai-package-storage-simplification-plan.md` 为准；
 > 本文中固定 source capture/Artifact、`site_ai_record_views` 或按 script 身份的假设均不得用于新实现。
+> 本文的 canonical/legacy 等价 URL 聚合也已废弃；fresh 读写只使用 `canonical_wire_url` 单一身份。
 
 | Status | Value |
 | --- | --- |

@@ -1,11 +1,11 @@
 import importlib
 import random
 
-from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract
 from webarchiver.site_ai.template_tree.induce import induce
 from webarchiver.site_ai.template_tree.model import Hole, Template
+from webarchiver.site_ai.template_tree.plan import compile_codec_html
 from webarchiver.site_ai.template_tree.record_addresses import (
     duplicate_stored_record_addresses,
 )
@@ -174,13 +174,12 @@ def test_identity_collapse_obeys_nested_and_transparent_record_scopes():
     assert item_holes[1].derive == ["identity", {"field": item_holes[0].field}]
     assert all(assert_extract(iterator_template, page).status == "ok" for page in pages)
     assert duplicate_stored_record_addresses(iterator_template) == ()
-    prepare_codec_template(iterator_template, apex_hostname="x.test")
-    rule = iterator_template.meta["derives"][item_holes[1].field]
-    assert rule == {
-        "fn": ["identity", {"field": item_holes[0].field}],
-        "match": "exact",
-        "on_fail": "hard_fail",
-    }
+    iterator_plan = compile_codec_html(to_codec_html(iterator_template), cache=False)
+    rule = iterator_plan.derive_for(item_holes[1].field)
+    assert rule is not None
+    assert rule.fn == ["identity", {"field": item_holes[0].field}]
+    assert rule.match == "exact"
+    assert rule.policy == "hard_fail"
 
     transparent = Template(parts=[
         "<main>",
@@ -196,7 +195,8 @@ def test_identity_collapse_obeys_nested_and_transparent_record_scopes():
     samples = [f"<main><i>v{i}</i><b>v{i}</b></main>" for i in range(3)]
     assert collapse_exact_equal_fields(transparent, samples) == 1
     assert transparent.fields["outer"].derive == ["identity", {"field": "inner"}]
-    prepare_codec_template(transparent, apex_hostname="x.test")
+    transparent_plan = compile_codec_html(to_codec_html(transparent), cache=False)
+    assert transparent_plan.derive_for("outer") is not None
 
     illegal_reverse = Template(parts=[
         "<main><b>",

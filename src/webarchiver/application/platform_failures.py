@@ -12,27 +12,24 @@ from webarchiver.capture.persistence import (
     CapturePersistenceError,
 )
 from webarchiver.db.session import SavepointSettlementError
-from webarchiver.script_runtime.binding import ScriptRecordPersistenceError
-from webarchiver.site_ai.errors import SiteAiPlatformPersistenceError
-from webarchiver.site_ai.governance_locks import SiteAiGovernanceConflict
-from webarchiver.site_ai.records import RecordViewPersistenceError
+from webarchiver.route_packages.postgres_gates import GateBackendError
+from webarchiver.site_ai.errors import (
+    SiteAiPlatformExecutionError,
+    SiteAiPlatformPersistenceError,
+)
 from webarchiver.storage.shared import ArtifactReuseIntegrityError
-from webarchiver.worker.contracts import WorkerExecutionOutcomeUnknown
 
 
 _NON_DURABLE_PLATFORM_FAILURE_TYPES = (
     SQLAlchemyError,
-    OSError,
     ArtifactReuseIntegrityError,
-    RecordViewPersistenceError,
-    ScriptRecordPersistenceError,
     CaptureIdentityMismatchError,
     CapturePersistenceError,
     RateLimitUnavailable,
+    SiteAiPlatformExecutionError,
     SiteAiPlatformPersistenceError,
-    SiteAiGovernanceConflict,
     SavepointSettlementError,
-    WorkerExecutionOutcomeUnknown,
+    GateBackendError,
 )
 
 
@@ -49,19 +46,18 @@ def iter_exception_graph(exc: BaseException) -> Iterator[BaseException]:
         yield current
         if isinstance(current, BaseExceptionGroup):
             pending.extend(reversed(current.exceptions))
-        if current.__context__ is not None:
-            pending.append(current.__context__)
         if current.__cause__ is not None:
             pending.append(current.__cause__)
+        elif not current.__suppress_context__ and current.__context__ is not None:
+            pending.append(current.__context__)
 
 
 def is_non_durable_platform_failure(exc: BaseException) -> bool:
     """Return whether URL settlement is unsafe after ``exc``.
 
-    Typed persistence/consistency failures, SQLAlchemy transaction failures,
-    and operating-system storage failures qualify. Authored assertions,
-    validation errors and script commit violations deliberately remain outside
-    this policy.
+    Typed persistence/consistency failures and SQLAlchemy transaction failures
+    qualify.  A raw ``OSError`` or an early protocol error does not: callers
+    must classify the final transaction/capability outcome explicitly.
     """
 
     return any(

@@ -8,13 +8,14 @@ endpoints, connection material, and host/evaluation paths are findings.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
+import warnings
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
 from uuid import UUID
 
 
@@ -30,6 +31,17 @@ MODEL_VISIBILITY_CATEGORIES = frozenset(
     }
 )
 _MAX_REPORTED_COUNT = 10_000
+MODEL_VISIBLE_SOURCE_TOOL_NAMES = frozenset(
+    {
+        "list_reference_files",
+        "read_draft_files",
+        "read_reference_file",
+        "search_reference_files",
+    }
+)
+_UNIFIED_EXEC_MCP_TOOL_RE = re.compile(
+    r"\btools[.]mcp__webarchiver__([A-Za-z0-9_]+)\s*[(]"
+)
 
 _DATABASE_DSN_RE = re.compile(
     r"""(?ix)
@@ -55,9 +67,15 @@ _URL_USERINFO_RE = re.compile(
 _CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"""(?ix)
     (?:
-        \b(?:authorization|api[_-]?key|password|passwd|secret|token)
+        (?<![.\w])(?:authorization|api[_-]?key|password|passwd|secret|token)
         \s*(?:=|:)\s*(?P<assignment_value>
-            "[^"\r\n]*"|'[^'\r\n]*'|[^\s,;"'}&#]+
+            "[^"\r\n]*"|'[^'\r\n]*'|[^\s\\,;"'}&#]+
+        )
+        |
+        \b[a-z_][a-z0-9_.]*[.]
+        (?:authorization|api[_-]?key|password|passwd|secret|token)
+        \s*=\s*(?P<attribute_value>
+            "[^"\r\n]*"|'[^'\r\n]*'|[^\s\\,;"'}&#]+
         )
         |
         ["'](?:authorization|api[_-]?key|password|passwd|secret|token)["']
@@ -74,6 +92,16 @@ _FIXED_REDACTION_VALUE_RE = re.compile(
     r'"(?:\[redacted\]|<redacted>)"|'
     r"'(?:\[redacted\]|<redacted>)'"
     r")$"
+)
+_NULL_ASSIGNMENT_VALUE_RE = re.compile(
+    r"(?ix)^(?:none|null)(?:\\[nrt])?$"
+)
+_CONTEXTVAR_SET_VALUE_RE = re.compile(
+    r"^(?P<receiver>[A-Za-z_][A-Za-z0-9_]*)[.]set[(]"
+)
+_JS_TEMPLATE_LITERAL_RE = re.compile(
+    r"(?s)(?:^|[;\n])\s*(?:const|let|var)\s+[A-Za-z_$][A-Za-z0-9_$]*"
+    r"\s*=\s*(?:String[.]raw)?`(?P<body>(?:\\.|[^`])*)`"
 )
 _SECRET_TOKEN_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b"
@@ -96,12 +124,18 @@ _PROXY_ENDPOINT_RE = re.compile(
 _PROXY_CONTROL_VALUE_RE = re.compile(
     r"(?i)^(?:0|1|true|false|yes|no|on|off|enabled|disabled)$"
 )
+_NON_CREDENTIAL_TOKEN_CONTROL_NAMES = frozenset(
+    {
+        "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS",
+        "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS",
+    }
+)
 _HOST_PATH_RE = re.compile(
     r"""(?ix)
     (?:
         /(?:root/projects|workspace|workspaces)/[^\s'"<>]+|
-        /root/[.](?:codex|nvm)(?:/[^\s'"<>]+)?|
-        /home/[^/\s'"<>]+/[.](?:codex|nvm)(?:/[^\s'"<>]+)?|
+        /root/[.](?:agents|codex|nvm)(?:/[^\s'"<>]+)?|
+        /home/[^/\s'"<>]+/[.](?:agents|codex|nvm)(?:/[^\s'"<>]+)?|
         [a-z]:\\(?:users|workspace|workspaces)\\[^\s'"<>]+|
         /tmp/[^\s'"<>]*(?:report|run)\.json\b|
         /[^\s'"<>]*(?:evaluation|webarchiver)[.]sqlite3?\b
@@ -182,6 +216,7 @@ def _audit_model_visible_value(
     forbidden_values: Mapping[str, Iterable[object]] | None,
     allowed_literals: Iterable[object],
     trusted_source: bool,
+    additional_proven_contextvars: frozenset[str] = frozenset(),
 ) -> dict[str, object]:
 
     text = _model_visible_text(value)
@@ -240,13 +275,21 @@ def _audit_model_visible_value(
             sum(1 for _match in pattern.finditer(pattern_text)),
         )
     if not trusted_source:
+        proven_contextvars = frozenset(
+            set(additional_proven_contextvars)
+            | set(_proven_contextvar_names(value))
+        )
+        assignment_violations = sum(
+            1
+            for match in _CREDENTIAL_ASSIGNMENT_RE.finditer(pattern_text)
+            if not _credential_assignment_is_model_safe(
+                match,
+                proven_contextvars=proven_contextvars,
+            )
+        )
         counts["credential_or_connection_string"] += min(
             _MAX_REPORTED_COUNT,
-            sum(
-                1
-                for match in _CREDENTIAL_ASSIGNMENT_RE.finditer(pattern_text)
-                if not _credential_assignment_is_fixed_redaction(match)
-            ),
+            assignment_violations,
         )
     return _audit_from_counts(counts, checked_chars=len(text), checked_sources=1)
 
@@ -315,15 +358,38 @@ def audit_codex_rollout(
     """
 
     raw_session_id = str(session_id or "").strip().casefold()
+    if not raw_session_id:
+        # No session means the model process never started, so there is no
+        # conversation boundary to prove or audit.
+        return _audit_from_counts(Counter(), checked_chars=0, checked_sources=0)
     try:
         normalized_session_id = str(UUID(raw_session_id))
     except (ValueError, AttributeError):
         return _audit_from_counts(Counter(), checked_chars=0, checked_sources=0)
-    if raw_session_id != normalized_session_id or codex_home is None:
+    if raw_session_id != normalized_session_id:
         return _audit_from_counts(Counter(), checked_chars=0, checked_sources=0)
-    sessions_root = (Path(codex_home).expanduser() / "sessions").resolve(strict=False)
+    if codex_home is None:
+        return _audit_from_counts(
+            Counter({"scan_unavailable": 1}),
+            checked_chars=0,
+            checked_sources=0,
+        )
+    try:
+        sessions_root = (
+            Path(codex_home).expanduser() / "sessions"
+        ).resolve(strict=False)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return _audit_from_counts(
+            Counter({"scan_unavailable": 1}),
+            checked_chars=0,
+            checked_sources=0,
+        )
     if not sessions_root.is_dir():
-        return _audit_from_counts(Counter(), checked_chars=0, checked_sources=0)
+        return _audit_from_counts(
+            Counter({"scan_unavailable": 1}),
+            checked_chars=0,
+            checked_sources=0,
+        )
     candidates: list[Path] = []
     try:
         for candidate in sessions_root.rglob(f"*-{normalized_session_id}.jsonl"):
@@ -346,32 +412,96 @@ def audit_codex_rollout(
             checked_sources=0,
         )
     if not candidates:
-        return _audit_from_counts(Counter(), checked_chars=0, checked_sources=0)
+        return _audit_from_counts(
+            Counter({"scan_unavailable": 1}),
+            checked_chars=0,
+            checked_sources=0,
+        )
 
     visible_items: list[object] = []
+    trusted_source_items: list[object] = []
+    trusted_source_call_ids: set[str] = set()
+    events: list[object] = []
+    response_item_count = 0
+    counts: Counter[str] = Counter()
     try:
         with candidates[0].open(encoding="utf-8") as stream:
             for line in stream:
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
+                    counts["scan_unavailable"] += 1
                     continue
                 if not isinstance(event, Mapping):
+                    counts["scan_unavailable"] += 1
                     continue
-                if event.get("type") == "response_item":
-                    visible_items.append(
-                        _rollout_model_visible_payload(event.get("payload"))
-                    )
+                events.append(event)
     except (OSError, UnicodeError):
+        counts["scan_unavailable"] += 1
+    result_provenance = _rollout_mcp_result_provenance(events)
+    for event in events:
+        if event.get("type") != "response_item":
+            continue
+        response_item_count += 1
+        payload = _rollout_model_visible_payload(event.get("payload"))
+        if _is_trusted_reference_custom_call(payload):
+            call_id = _payload_call_id(payload)
+            if call_id:
+                trusted_source_call_ids.add(call_id)
+        if _payload_type(payload) == "custom_tool_call_output":
+            strict, trusted, structured = _split_rollout_custom_output(
+                payload,
+                result_provenance=result_provenance,
+            )
+            if structured:
+                visible_items.extend(strict)
+                trusted_source_items.extend(trusted)
+                continue
+        if (
+            _payload_type(payload) == "custom_tool_call_output"
+            and _payload_call_id(payload) in trusted_source_call_ids
+        ):
+            trusted_source_items.append(payload)
+        else:
+            visible_items.append(payload)
+    if response_item_count == 0:
+        counts["scan_unavailable"] += 1
         return _audit_from_counts(
-            Counter({"scan_unavailable": 1}),
+            counts,
             checked_chars=0,
             checked_sources=0,
         )
-    return audit_model_visible_value(
-        visible_items,
-        forbidden_values=forbidden_values,
-        allowed_literals=allowed_literals,
+    audits: list[Mapping[str, object]] = []
+    if visible_items:
+        audits.append(
+            _audit_model_visible_value(
+                visible_items,
+                forbidden_values=forbidden_values,
+                allowed_literals=allowed_literals,
+                trusted_source=False,
+                additional_proven_contextvars=_proven_contextvar_names(
+                    trusted_source_items
+                ),
+            )
+        )
+    if trusted_source_items:
+        audits.append(
+            audit_model_visible_source_value(
+                trusted_source_items,
+                forbidden_values=forbidden_values,
+                allowed_literals=allowed_literals,
+            )
+        )
+    for audit in audits:
+        counts.update(_category_counts(audit))
+    return _audit_from_counts(
+        counts,
+        checked_chars=sum(
+            _non_negative_int(audit.get("checked_chars")) for audit in audits
+        ),
+        checked_sources=sum(
+            _non_negative_int(audit.get("checked_sources")) for audit in audits
+        ),
     )
 
 
@@ -403,6 +533,128 @@ def _rollout_model_visible_payload(value: object) -> object:
     return value
 
 
+def _payload_type(value: object) -> str:
+    return str(value.get("type") or "") if isinstance(value, Mapping) else ""
+
+
+def _payload_call_id(value: object) -> str:
+    return str(value.get("call_id") or "") if isinstance(value, Mapping) else ""
+
+
+def _stable_json_fingerprint(value: object) -> str | None:
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _rollout_mcp_result_provenance(
+    events: Iterable[object],
+) -> dict[str, frozenset[bool]]:
+    """Index exact host-recorded MCP results by their model-visible value.
+
+    Unified ``exec`` batches several MCP calls into one outer output item. The
+    host's ``mcp_tool_call_end`` records are the only trustworthy way to split
+    that batch; custom-tool input alone is model-authored and cannot grant a
+    trusted-source exemption.
+    """
+
+    statuses: dict[str, set[bool]] = {}
+    for event in events:
+        if not isinstance(event, Mapping) or event.get("type") != "event_msg":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping) or payload.get("type") != "mcp_tool_call_end":
+            continue
+        invocation = payload.get("invocation")
+        result = payload.get("result")
+        if not isinstance(invocation, Mapping) or not isinstance(result, Mapping):
+            continue
+        tool = str(invocation.get("tool") or "")
+        if not tool:
+            continue
+        for key in ("Ok", "Err"):
+            if key not in result:
+                continue
+            fingerprint = _stable_json_fingerprint(result[key])
+            if fingerprint is not None:
+                statuses.setdefault(fingerprint, set()).add(
+                    tool in MODEL_VISIBLE_SOURCE_TOOL_NAMES
+                )
+            break
+    return {
+        fingerprint: frozenset(values)
+        for fingerprint, values in statuses.items()
+    }
+
+
+def _split_rollout_custom_output(
+    payload: Mapping[str, object],
+    *,
+    result_provenance: Mapping[str, frozenset[bool]],
+) -> tuple[list[object], list[object], bool]:
+    """Split a composite ``exec`` result into strict/source-audited values.
+
+    The final boolean says whether a structured host result was recognized. If
+    it is false, callers retain the legacy scalar-call handling or audit the
+    whole output strictly.
+    """
+
+    output = payload.get("output")
+    if not isinstance(output, list):
+        return [], [], False
+    nested: list[object] | None = None
+    wrapper_blocks: list[object] = []
+    for block in output:
+        if nested is None and isinstance(block, Mapping):
+            text = block.get("text")
+            if isinstance(text, str):
+                try:
+                    decoded = json.loads(text)
+                except json.JSONDecodeError:
+                    decoded = None
+                if isinstance(decoded, list):
+                    nested = decoded
+                    continue
+        wrapper_blocks.append(block)
+    if nested is None:
+        return [], [], False
+
+    strict: list[object] = []
+    trusted: list[object] = []
+    for item in nested:
+        fingerprint = _stable_json_fingerprint(item)
+        statuses = result_provenance.get(fingerprint or "", frozenset())
+        # Only a unique all-trusted provenance class earns the relaxed source
+        # scan. Unknown or mixed provenance remains strict.
+        if statuses == frozenset({True}):
+            trusted.append(item)
+        else:
+            strict.append(item)
+    if wrapper_blocks:
+        wrapper = dict(payload)
+        wrapper["output"] = wrapper_blocks
+        strict.append(wrapper)
+    return strict, trusted, True
+
+
+def _is_trusted_reference_custom_call(value: object) -> bool:
+    if not isinstance(value, Mapping) or _payload_type(value) != "custom_tool_call":
+        return False
+    if str(value.get("name") or "") != "exec":
+        return False
+    tool_names = set(
+        _UNIFIED_EXEC_MCP_TOOL_RE.findall(str(value.get("input") or ""))
+    )
+    return bool(tool_names) and tool_names <= MODEL_VISIBLE_SOURCE_TOOL_NAMES
+
+
 def audit_codex_jsonl_model_visible_output(
     stdout: object,
     *,
@@ -425,6 +677,7 @@ def audit_codex_jsonl_model_visible_output(
     """
 
     visible_items: list[object] = []
+    trusted_source_items: list[object] = []
     for line in _model_visible_text(stdout).splitlines():
         if not line.strip():
             continue
@@ -466,30 +719,70 @@ def audit_codex_jsonl_model_visible_output(
                 )
             )
             continue
-        visible_items.append(
-            _selected_mapping_values(
-                item,
-                (
-                    "arguments",
-                    "input",
-                    "result",
-                    "output",
-                    "content",
-                    "error",
-                    "message",
-                    "text",
-                    "command",
-                    "cmd",
-                    "aggregated_output",
-                    "stdout",
-                    "stderr",
-                ),
+        selected = _selected_mapping_values(
+            item,
+            (
+                "arguments",
+                "input",
+                "result",
+                "output",
+                "content",
+                "error",
+                "message",
+                "text",
+                "command",
+                "cmd",
+                "aggregated_output",
+                "stdout",
+                "stderr",
+            ),
+        )
+        if item_type == "mcp_tool_call" and _is_trusted_reference_mcp_item(item):
+            trusted_source_items.append(selected)
+        else:
+            visible_items.append(selected)
+    audits = [
+        _audit_model_visible_value(
+            visible_items,
+            forbidden_values=forbidden_values,
+            allowed_literals=allowed_literals,
+            trusted_source=False,
+            additional_proven_contextvars=_proven_contextvar_names(
+                trusted_source_items
+            ),
+        )
+    ]
+    if trusted_source_items:
+        audits.append(
+            audit_model_visible_source_value(
+                trusted_source_items,
+                forbidden_values=forbidden_values,
+                allowed_literals=allowed_literals,
             )
         )
-    return audit_model_visible_value(
-        visible_items,
-        forbidden_values=forbidden_values,
-        allowed_literals=allowed_literals,
+    return merge_model_visibility_audits(*audits)
+
+
+def _is_trusted_reference_mcp_item(item: Mapping[str, object]) -> bool:
+    for key in ("name", "tool"):
+        raw_name = str(item.get(key) or "")
+        if any(
+            raw_name == name or raw_name.endswith(f"__{name}")
+            for name in MODEL_VISIBLE_SOURCE_TOOL_NAMES
+        ):
+            return True
+    dispatcher = str(item.get("tool") or item.get("name") or "")
+    if dispatcher != "call_tool":
+        return False
+    arguments = item.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except json.JSONDecodeError:
+            return False
+    return (
+        isinstance(arguments, Mapping)
+        and str(arguments.get("name") or "") in MODEL_VISIBLE_SOURCE_TOOL_NAMES
     )
 
 
@@ -533,7 +826,19 @@ def model_boundary_forbidden_values(
             value = _literal(raw_value)
             if not name or not value:
                 continue
-            if any(part in name for part in ("PASSWORD", "SECRET", "TOKEN", "API_KEY", "CREDENTIAL")):
+            if (
+                name not in _NON_CREDENTIAL_TOKEN_CONTROL_NAMES
+                and any(
+                    part in name
+                    for part in (
+                        "PASSWORD",
+                        "SECRET",
+                        "TOKEN",
+                        "API_KEY",
+                        "CREDENTIAL",
+                    )
+                )
+            ):
                 grouped["credential_or_connection_string"].add(value)
             if any(part in name for part in ("DATABASE", "DB_URL", "DB_DSN", "CONNECTION_STRING")):
                 grouped["database_or_environment_connection"].add(value)
@@ -581,19 +886,255 @@ def _literal(value: object) -> str:
     return str(value or "").strip()
 
 
-def _credential_assignment_is_fixed_redaction(match: re.Match[str]) -> bool:
-    """Allow only the exact model-safe placeholder, never mixed values."""
+def _credential_assignment_is_model_safe(
+    match: re.Match[str],
+    *,
+    proven_contextvars: frozenset[str] = frozenset(),
+) -> bool:
+    """Allow redactions, nulls, and proven ContextVar reset handles."""
 
     groups = match.groupdict()
     value = next(
         (
             groups[name]
-            for name in ("assignment_value", "json_value", "bearer_value")
+            for name in (
+                "assignment_value",
+                "attribute_value",
+                "json_value",
+                "bearer_value",
+            )
             if groups.get(name) is not None
         ),
         "",
     )
-    return _FIXED_REDACTION_VALUE_RE.fullmatch(value) is not None
+    if (
+        _FIXED_REDACTION_VALUE_RE.fullmatch(value) is not None
+        or _NULL_ASSIGNMENT_VALUE_RE.fullmatch(value) is not None
+    ):
+        return True
+    context_set = _CONTEXTVAR_SET_VALUE_RE.match(value)
+    return bool(
+        context_set
+        and context_set.group("receiver") in proven_contextvars
+    )
+
+
+def _proven_contextvar_names(value: object) -> frozenset[str]:
+    """Prove receivers across full source units visible in one audit value."""
+
+    proven: set[str] = set()
+    rebound: set[str] = set()
+    for text in _iter_text_leaves(value):
+        for source in _python_source_units(text):
+            bindings, other_assignments = _python_contextvar_bindings(source)
+            proven.update(bindings)
+            rebound.update(other_assignments)
+    return frozenset(proven - rebound)
+
+
+def _proven_contextvar_reset_assignment_count(value: object) -> int:
+    """Count reset handles whose receiver is a uniquely bound ContextVar."""
+
+    return sum(
+        _python_contextvar_reset_assignment_count(source)
+        for text in _iter_text_leaves(value)
+        for source in _python_source_units(text)
+    )
+
+
+def _iter_text_leaves(value: object) -> Iterable[str]:
+    yield from _iter_text_leaves_bounded(value, json_depth=0)
+
+
+def _iter_text_leaves_bounded(
+    value: object,
+    *,
+    json_depth: int,
+) -> Iterable[str]:
+    if isinstance(value, bytes):
+        yield from _iter_text_leaves_bounded(
+            value.decode("utf-8", "replace"),
+            json_depth=json_depth,
+        )
+        return
+    if isinstance(value, str):
+        yield value
+        if json_depth >= 2:
+            return
+        candidates = [value.strip()]
+        first = value.find("{")
+        last = value.rfind("}")
+        if first >= 0 and last > first:
+            candidates.append(value[first : last + 1])
+        for candidate in candidates:
+            try:
+                decoded = json.loads(candidate)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            if isinstance(decoded, (Mapping, list, tuple)):
+                yield from _iter_text_leaves_bounded(
+                    decoded,
+                    json_depth=json_depth + 1,
+                )
+                break
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from _iter_text_leaves_bounded(
+                key,
+                json_depth=json_depth,
+            )
+            yield from _iter_text_leaves_bounded(
+                item,
+                json_depth=json_depth,
+            )
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_text_leaves_bounded(
+                item,
+                json_depth=json_depth,
+            )
+
+
+def _python_source_units(text: str) -> Iterable[str]:
+    """Yield complete Python units or a syntactically closed leading prefix."""
+
+    candidates = [text]
+    candidates.extend(
+        match.group("body") for match in _JS_TEMPLATE_LITERAL_RE.finditer(text)
+    )
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        parsed = _parseable_python_prefix(candidate)
+        if parsed is not None:
+            yield parsed
+
+
+def _parseable_python_prefix(source: str) -> str | None:
+    """Recover declarations from a bounded draft chunk ending mid-statement."""
+
+    candidate = source
+    for _attempt in range(32):
+        try:
+            _parse_python(candidate)
+        except SyntaxError as exc:
+            if exc.lineno is None or exc.lineno <= 1:
+                return None
+            lines = candidate.splitlines(keepends=True)
+            end = min(len(lines), exc.lineno - 1)
+            shortened = "".join(lines[:end]).rstrip()
+            if not shortened or len(shortened) >= len(candidate):
+                return None
+            candidate = shortened
+            continue
+        except ValueError:
+            return None
+        return candidate
+    return None
+
+
+def _parse_python(source: str) -> ast.Module:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return ast.parse(source)
+
+
+def _python_contextvar_reset_assignment_count(source: str) -> int:
+    tree = _parse_python(source)
+    contextvars, _rebound = _python_contextvar_bindings(source)
+    count = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        assigned_value = node.value
+        if not (
+            isinstance(assigned_value, ast.Call)
+            and isinstance(assigned_value.func, ast.Attribute)
+            and assigned_value.func.attr == "set"
+            and isinstance(assigned_value.func.value, ast.Name)
+            and assigned_value.func.value.id in contextvars
+        ):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if not any(_credential_assignment_target(target) for target in targets):
+            continue
+        segment = ast.get_source_segment(source, node)
+        if not isinstance(segment, str):
+            continue
+        matches = list(_CREDENTIAL_ASSIGNMENT_RE.finditer(segment))
+        if any(not _credential_assignment_is_model_safe(match) for match in matches):
+            count += 1
+    return count
+
+
+def _python_contextvar_bindings(source: str) -> tuple[set[str], set[str]]:
+    tree = _parse_python(source)
+    module_aliases = {"contextvars"}
+    constructor_aliases = {"ContextVar"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "contextvars":
+                    module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "contextvars":
+            for alias in node.names:
+                if alias.name == "ContextVar":
+                    constructor_aliases.add(alias.asname or alias.name)
+
+    stored_names: Counter[str] = Counter(
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
+    contextvars: set[str] = set()
+    rebound: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        assigned_value = node.value
+        function = (
+            assigned_value.func
+            if isinstance(assigned_value, ast.Call)
+            else None
+        )
+        is_constructor = (
+            isinstance(function, ast.Name)
+            and function.id in constructor_aliases
+        ) or (
+            isinstance(function, ast.Attribute)
+            and function.attr == "ContextVar"
+            and isinstance(function.value, ast.Name)
+            and function.value.id in module_aliases
+        )
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if is_constructor and stored_names[target.id] == 1:
+                contextvars.add(target.id)
+            elif not is_constructor:
+                rebound.add(target.id)
+    return contextvars, rebound
+
+
+def _credential_assignment_target(target: ast.expr) -> bool:
+    name = ""
+    if isinstance(target, ast.Name):
+        name = target.id
+    elif isinstance(target, ast.Attribute):
+        name = target.attr
+    return name.casefold().replace("-", "_") in {
+        "authorization",
+        "api_key",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+    }
 
 
 def _category_counts(audit: Mapping[str, object]) -> Counter[str]:
@@ -651,6 +1192,7 @@ def _safe_source(value: object) -> str:
 __all__ = [
     "MODEL_VISIBILITY_AUDIT_PROFILE",
     "MODEL_VISIBILITY_CATEGORIES",
+    "MODEL_VISIBLE_SOURCE_TOOL_NAMES",
     "ModelVisibleLeakageError",
     "audit_codex_jsonl_model_visible_output",
     "audit_codex_rollout",

@@ -1,17 +1,16 @@
-"""Live-fetch exploration and anonymous network routes for an autonomous build.
+"""Memory-only live-fetch exploration through anonymous network routes.
 
-When an apex has no stored evidence yet (live evaluation / bootstrap), the
-build agent may fetch pages itself. Every
-fetch lands through the real capture channel — ``get_urls`` + ``artifacts`` +
-``get_captures`` with real timestamps — so induction and all downstream
-deterministic gates keep operating on stored captures only. The tool is an
-evidence *producer*; it never bypasses the stored-evidence contract.
+The build agent may inspect HTTP responses while creating or revising a site
+package. Responses are returned as bounded observations and are never written
+to URL, artifact, or capture tables. Durable archival is an explicit,
+independent operation.
 
 Network routes are intentionally opaque to the model. ``list_fetch_routes``
 exposes direct access, automatic pool selection, and stable anonymous endpoint
 handles without returning proxy URLs, hosts, ports, labels, or credentials.
-``fetch_live_url`` resolves the selected handle server-side and records the
-chosen ``proxy_endpoint_id`` on the capture.
+``fetch_live_url`` resolves the selected handle server-side. Proxy health and
+sticky-session state remain durable transport coordination; response content
+does not.
 
 Exploration is available by default and can be disabled explicitly with
 ``WEBARCHIVER_SITE_AI_LIVE_EXPLORE=0``. The tool adds no fetch-count budget or
@@ -31,7 +30,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, text
+from sqlalchemy import func
 
 from webarchiver.capture.global_politeness import (
     RateLimitUnavailable,
@@ -42,19 +41,21 @@ from webarchiver.capture.network_policy import (
     require_public_http_url,
 )
 from webarchiver.capture.politeness import apex_throttle
-from webarchiver.capture.persistence import (
-    CapturePersistenceError,
-    capture_is_persisted,
-    lock_captures,
-)
 from webarchiver.capture.request_cost import request_cost_for_url
-from webarchiver.db.session import ensure_savepoint_parent_transaction
 
 LIVE_EXPLORE_ENV = "WEBARCHIVER_SITE_AI_LIVE_EXPLORE"
 DIRECT_FETCH_ROUTE_ID = "direct"
 AUTO_POOL_FETCH_ROUTE_ID = "pool:auto"
 DEFAULT_FETCH_ROUTE_ID = AUTO_POOL_FETCH_ROUTE_ID
 _BODY_HEAD_CHARS = 1200
+_BODY_CHUNK_MAX_CHARS = 8000
+_BODY_OFFSET_MAX = 10_000_000
+_BODY_QUERY_MAX_CHARS = 200
+_BODY_MATCH_LIMIT_MAX = 10
+_BODY_MATCH_CONTEXT_MAX_CHARS = 1000
+_LIVE_RESPONSE_CACHE_MAX_ITEMS = 8
+_LIVE_RESPONSE_CACHE_MAX_CHARS = 1_000_000
+_LIVE_RESPONSE_HANDLE_ATTEMPTS = 8
 _URL_CHARS = 500
 _OPAQUE_ROUTE_TOKEN_CHARS = 20
 _ROUTE_TOKEN_KEY = secrets.token_bytes(32)
@@ -63,7 +64,6 @@ _VALID_TRANSPORTS = frozenset({"http", "browser"})
 # failure surface. Other HTTP responses still prove that the request reached
 # the target and must not poison a shared proxy's health.
 _ROUTE_BLOCK_STATUSES = frozenset({403, 407, 429})
-_MAX_LIVE_SUPERSEDE_ROWS = 256
 
 
 @dataclass(slots=True)
@@ -76,98 +76,16 @@ class _ResolvedFetchRoute:
     session_state: Any | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedLiveResponse:
+    payload: dict[str, object]
+    body: str
+
+
 def live_explore_enabled(env: dict[str, str] | None = None) -> bool:
     source = os.environ if env is None else env
     value = str(source.get(LIVE_EXPLORE_ENV, "")).strip().casefold()
     return value not in {"0", "false", "no", "off", "disabled"}
-
-
-def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
-    """Exploration re-fetches refresh the URL's view instead of archiving
-    versions: soft-delete this URL's earlier live captures (script_id=0) so
-    induction and historical validation see exactly one DOM per URL."""
-    from webarchiver.db.enums import TriggerType
-    from webarchiver.db.models import GetCapture, GetUrl
-
-    bind = context.db.get_bind()
-    dialect = bind.dialect.name if bind is not None else ""
-    url_query = context.db.query(GetUrl).filter(GetUrl.id == url_id)
-    if dialect == "sqlite":
-        context.db.execute(
-            text("UPDATE get_urls SET id = id WHERE id = :url_id"),
-            {"url_id": url_id},
-        )
-    else:
-        url_query = url_query.with_for_update()
-    url_row = url_query.one_or_none()
-    if url_row is None:
-        raise CapturePersistenceError(
-            "live capture supersession lost its URL identity"
-        )
-
-    capture_ids = tuple(
-        int(capture_id)
-        for (capture_id,) in (
-            context.db.query(GetCapture.id)
-            .filter(
-                GetCapture.url_id == url_id,
-                GetCapture.script_id == 0,
-                GetCapture.trigger_type == TriggerType.MANUAL,
-                GetCapture.is_deleted.is_(False),
-            )
-            .order_by(GetCapture.id.asc())
-            .limit(_MAX_LIVE_SUPERSEDE_ROWS + 1)
-            .all()
-        )
-    )
-    if not capture_ids:
-        return 0
-    if len(capture_ids) > _MAX_LIVE_SUPERSEDE_ROWS:
-        raise CapturePersistenceError(
-            "live capture supersession exceeds its row limit"
-        )
-    captures = lock_captures(
-        context.db,
-        capture_kind="get",
-        capture_ids=capture_ids,
-        max_rows=_MAX_LIVE_SUPERSEDE_ROWS,
-        exclusive=True,
-    )
-    if {int(row.id) for row in captures} != set(capture_ids):
-        raise CapturePersistenceError(
-            "live capture supersession found an incomplete capture set"
-        )
-    for capture_id in capture_ids:
-        if not capture_is_persisted(
-            context.db,
-            capture_kind="get",
-            capture_id=capture_id,
-            expected_url_id=url_id,
-        ):
-            raise CapturePersistenceError(
-                "live capture supersession found an incomplete capture graph"
-            )
-    superseded_at = datetime.now(UTC)
-    updated = (
-        context.db.query(GetCapture)
-        .filter(
-            GetCapture.id.in_(capture_ids),
-            GetCapture.is_deleted.is_(False),
-        )
-        .update(
-            {
-                GetCapture.is_deleted: True,
-                GetCapture.deleted_at: superseded_at,
-                GetCapture.updated_at: superseded_at,
-            },
-            synchronize_session="fetch",
-        )
-    )
-    if updated != len(capture_ids):
-        raise CapturePersistenceError(
-            "live capture supersession changed an unexpected number of rows"
-        )
-    return int(updated)
 
 
 def _title_of(html: str | None) -> str | None:
@@ -184,11 +102,173 @@ def _title_of(html: str | None) -> str | None:
     return html[open_end + 1 : close].strip()[:300] or None
 
 
-def _decoded_body_head(capture_result: Any) -> str:
+def _decoded_body_text(capture_result: Any) -> str:
     text = capture_result.html or capture_result.text_content
     if text is None and capture_result.raw_bytes is not None:
-        text = capture_result.raw_bytes[: _BODY_HEAD_CHARS * 4].decode("utf-8", "replace")
-    return (text or "")[:_BODY_HEAD_CHARS]
+        text = capture_result.raw_bytes.decode("utf-8", "replace")
+    return str(text or "")
+
+
+def _body_chunk(
+    text: str,
+    *,
+    offset: int,
+    chars: int,
+) -> tuple[str, int, int | None]:
+    """Return one bounded, character-aligned in-memory response slice."""
+
+    total = len(text)
+    if offset >= total:
+        return "", total, None
+    chunk = text[offset : offset + chars]
+    next_offset = offset + len(chunk)
+    return chunk, total, next_offset if next_offset < total else None
+
+
+def _body_arguments(
+    arguments: dict[str, object],
+) -> tuple[int, int, str | None, int, int] | dict[str, object]:
+    raw_offset = arguments.get("body_offset", 0)
+    raw_chars = arguments.get("body_chars", _BODY_HEAD_CHARS)
+    raw_query = arguments.get("body_query")
+    raw_match_limit = arguments.get("body_match_limit", 5)
+    raw_context = arguments.get("body_match_context_chars", 300)
+    if (
+        isinstance(raw_offset, bool)
+        or not isinstance(raw_offset, int)
+        or raw_offset < 0
+        or raw_offset > _BODY_OFFSET_MAX
+        or isinstance(raw_chars, bool)
+        or not isinstance(raw_chars, int)
+        or raw_chars < 1
+        or raw_chars > _BODY_CHUNK_MAX_CHARS
+    ):
+        return {"status": "error", "error": "invalid_body_range"}
+    if raw_query is not None and (
+        not isinstance(raw_query, str)
+        or not raw_query
+        or len(raw_query) > _BODY_QUERY_MAX_CHARS
+    ):
+        return {"status": "error", "error": "invalid_body_query"}
+    if (
+        isinstance(raw_match_limit, bool)
+        or not isinstance(raw_match_limit, int)
+        or not 1 <= raw_match_limit <= _BODY_MATCH_LIMIT_MAX
+        or isinstance(raw_context, bool)
+        or not isinstance(raw_context, int)
+        or not 1 <= raw_context <= _BODY_MATCH_CONTEXT_MAX_CHARS
+    ):
+        return {"status": "error", "error": "invalid_body_match_range"}
+    return (
+        int(raw_offset),
+        int(raw_chars),
+        raw_query,
+        int(raw_match_limit),
+        int(raw_context),
+    )
+
+
+def _body_matches(
+    text: str,
+    query: str,
+    *,
+    limit: int,
+    context_chars: int,
+) -> tuple[list[dict[str, object]], bool]:
+    matches: list[dict[str, object]] = []
+    offset = 0
+    truncated = False
+    while True:
+        found = text.find(query, offset)
+        if found < 0:
+            break
+        if len(matches) >= limit:
+            truncated = True
+            break
+        start = max(0, found - context_chars // 2)
+        end = min(len(text), found + len(query) + context_chars // 2)
+        matches.append(
+            {
+                "match_offset": found,
+                "chunk_offset": start,
+                "body_chunk": text[start:end],
+            }
+        )
+        offset = found + max(1, len(query))
+    return matches, truncated
+
+
+def _render_body_observation(
+    payload: dict[str, object],
+    text: str,
+    *,
+    offset: int,
+    chars: int,
+    query: str | None,
+    match_limit: int,
+    match_context_chars: int,
+    include_chunk: bool,
+) -> None:
+    payload["body_total_chars"] = len(text)
+    payload["body_sha256"] = hashlib.sha256(
+        text.encode("utf-8", errors="surrogateescape")
+    ).hexdigest()
+    if include_chunk:
+        chunk, _total, next_offset = _body_chunk(text, offset=offset, chars=chars)
+        payload["body_offset"] = offset
+        payload["body_chars"] = len(chunk)
+        payload["next_body_offset"] = next_offset
+        if chunk:
+            if offset == 0:
+                payload["body_head"] = chunk
+            payload["body_chunk"] = chunk
+    if query is not None:
+        matches, truncated = _body_matches(
+            text,
+            query,
+            limit=match_limit,
+            context_chars=match_context_chars,
+        )
+        payload["body_query"] = query
+        payload["body_matches"] = matches
+        payload["body_matches_truncated"] = truncated
+
+
+def _response_cache(context: Any) -> dict[str, object] | None:
+    cache = getattr(context, "live_response_cache", None)
+    if isinstance(cache, dict):
+        return cache
+    try:
+        setattr(context, "live_response_cache", {})
+    except (AttributeError, TypeError):
+        return None
+    cache = getattr(context, "live_response_cache", None)
+    return cache if isinstance(cache, dict) else None
+
+
+def _cache_response(
+    context: Any,
+    payload: dict[str, object],
+    body: str,
+) -> str | None:
+    if len(body) > _LIVE_RESPONSE_CACHE_MAX_CHARS:
+        return None
+    cache = _response_cache(context)
+    if cache is None:
+        return None
+    handle = None
+    for _attempt in range(_LIVE_RESPONSE_HANDLE_ATTEMPTS):
+        candidate = "live:" + secrets.token_hex(12)
+        if candidate not in cache:
+            handle = candidate
+            break
+    if handle is None:
+        return None
+    while len(cache) >= _LIVE_RESPONSE_CACHE_MAX_ITEMS:
+        cache.pop(next(iter(cache)))
+    payload["response_handle"] = handle
+    cache[handle] = _CachedLiveResponse(dict(payload), body)
+    return handle
 
 
 def _opaque_route_id(proxy_endpoint_id: int, proxy_url: str) -> str:
@@ -432,10 +512,42 @@ def _resolve_fetch_route(context: Any, route_id: str) -> tuple[_ResolvedFetchRou
 
 
 def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, object]:
-    """Fetch one HTTP(S) URL through a selected anonymous network route."""
+    """Fetch or continue one bounded in-memory live response observation."""
     if not live_explore_enabled():
         return {"status": "error", "error": "live_exploration_disabled"}
+    body_arguments = _body_arguments(arguments)
+    if isinstance(body_arguments, dict):
+        return body_arguments
+    body_offset, body_chars, body_query, match_limit, match_context_chars = (
+        body_arguments
+    )
     url = str(arguments.get("url") or "").strip()
+    requested_handle = str(arguments.get("response_handle") or "").strip()
+    if requested_handle:
+        if url:
+            return {"status": "error", "error": "ambiguous_live_response"}
+        cache = _response_cache(context)
+        cached = None if cache is None else cache.get(requested_handle)
+        if not isinstance(cached, _CachedLiveResponse):
+            return {"status": "error", "error": "unknown_response_handle"}
+        payload = dict(cached.payload)
+        _render_body_observation(
+            payload,
+            cached.body,
+            offset=body_offset,
+            chars=body_chars,
+            query=body_query,
+            match_limit=match_limit,
+            match_context_chars=match_context_chars,
+            include_chunk=(
+                body_query is None
+                or "body_offset" in arguments
+                or "body_chars" in arguments
+            ),
+        )
+        return payload
+    if not url:
+        return {"status": "error", "error": "url_or_response_handle_required"}
     transport = str(arguments.get("transport") or "http").strip().lower()
     route_id = str(arguments.get("route_id") or DEFAULT_FETCH_ROUTE_ID).strip()
     try:
@@ -457,6 +569,7 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         rate_limit_decision = apex_throttle().reserve(
             canonical_apex_hostname(url),
             cost=request_cost_for_url(url),
+            execution_scope=getattr(context, "execution_scope", None),
         )
     except RateLimitUnavailable:
         return {
@@ -471,7 +584,6 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
             "cost": rate_limit_decision.cost,
         }
 
-    started_at = datetime.now(UTC)
     try:
         if transport == "browser":
             from webarchiver.capture.playwright_capture import capture_with_playwright
@@ -497,102 +609,39 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         require_public_http_url(capture_result.final_url or url)
     except NetworkTargetBlocked as exc:
         # Redirect targets are screened by an HTTP request hook or browser
-        # routing and checked again before persistence. This does not pin the
-        # transport's DNS answer; the network layer must enforce egress policy.
+        # routing and checked again before returning the observation. This does
+        # not pin the transport's DNS answer; the network layer must enforce
+        # egress policy.
         # Never echo a target or resolved route: either may contain credentials.
         return _network_target_error(exc)
     except Exception as exc:
         capture_result = None
         # Exception messages may contain the resolved proxy URL. Keep route
         # output credential-safe while preserving the actionable error kind.
-        fetch_error = type(exc).__name__
+        fetch_error = type(exc).__name__[:100]
     else:
         fetch_error = None
     finished_at = datetime.now(UTC)
 
-    from webarchiver.db.enums import CaptureStatus, TriggerType
-    from webarchiver.db.codebooks import content_type_codes
-    from webarchiver.db.models import GetCapture
-    from webarchiver.storage.shared import get_or_create_url, store_artifact
+    content_type: str | None = None
+    http_status: int | None = None
+    final_url = url
+    if capture_result is not None:
+        raw_content_type = capture_result.content_type
+        content_type = str(raw_content_type) if raw_content_type else None
+        raw_status = capture_result.status_code
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+            http_status = raw_status
+        final_url = str(capture_result.final_url or url)
 
-    try:
-        # SQLite's driver needs a physical root transaction before any shared
-        # get-or-create helper can open and release its conflict savepoint.
-        ensure_savepoint_parent_transaction(context.db)
-        url_row = get_or_create_url(context.db, url)
-        artifact = None
-        content_type = None
-        http_status = None
-        # A transport exception has no response URL, but the attempted public
-        # request URL is still the authoritative capture URL. Keeping it here
-        # lets failed captures receive the same strict capture identity as
-        # successful responses instead of creating orphan Capture rows.
-        final_url = url
-        if capture_result is not None:
-            content_type = capture_result.content_type
-            http_status = capture_result.status_code
-            final_url = capture_result.final_url or url
-            body = capture_result.raw_bytes
-            if body is None and capture_result.html is not None:
-                body = capture_result.html.encode("utf-8", errors="surrogateescape")
-            if body is None and capture_result.text_content is not None:
-                body = capture_result.text_content.encode("utf-8", errors="surrogateescape")
-            if body is not None:
-                artifact = store_artifact(context.db, body, content_type or "application/octet-stream")
-        succeeded = (
-            capture_result is not None
-            and isinstance(http_status, int)
-            and 200 <= http_status < 300
-            and artifact is not None
-        )
-        # A failed refresh must not discard the last useful exploration
-        # capture. The next successful refresh supersedes all older MANUAL
-        # attempts for this URL, including intervening failures.
-        superseded = (
-            _supersede_previous_live_captures(context, int(url_row.id))
-            if succeeded
-            else 0
-        )
-        capture = GetCapture(
-            url_id=url_row.id,
-            script_id=0,
-            artifact_id=artifact.id if artifact is not None else None,
-            proxy_endpoint_id=route.proxy_endpoint_id,
-            trigger_type=TriggerType.MANUAL,
-            status=CaptureStatus.COMPLETED if succeeded else CaptureStatus.FAILED,
-            http_status=http_status,
-            content_type_code=(
-                content_type_codes.get_or_create(context.db, content_type)
-                if content_type
-                else None
-            ),
-            final_url=final_url,
-            started_at=started_at,
-            finished_at=finished_at,
-        )
-        context.db.add(capture)
-        context.db.flush()
-        from webarchiver.db.models import ApexDomain
+    succeeded = (
+        capture_result is not None
+        and http_status is not None
+        and 200 <= http_status < 300
+    )
 
-        apex_row = (
-            context.db.query(ApexDomain)
-            .populate_existing()
-            .filter(ApexDomain.id == int(context.apex_domain_id))
-            .with_for_update()
-            .one_or_none()
-        )
-        if apex_row is not None:
-            notes = dict(apex_row.notes_json or {})
-            capture_ids = [
-                int(item)
-                for item in notes.get("site_ai_live_capture_ids", [])
-                if isinstance(item, int) and not isinstance(item, bool)
-            ]
-            if int(capture.id) not in capture_ids:
-                capture_ids.append(int(capture.id))
-            notes["site_ai_live_capture_ids"] = capture_ids
-            apex_row.notes_json = notes
-        if route.proxy_endpoint_id is not None:
+    if route.proxy_endpoint_id is not None:
+        try:
             route_response_ok = _route_response_ok(capture_result, http_status)
             reporter = (
                 route.pool.report_success
@@ -601,56 +650,43 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
             )
             reporter(route.proxy_endpoint_id, now=finished_at)
             route.session_store.save(route.session_state)
-        url_row.last_http_status = http_status
-        url_row.last_attempted_at = finished_at
-        if succeeded:
-            url_row.last_capture_id = capture.id
-            url_row.last_success_at = finished_at
-            url_row.last_error_kind = None
-            url_row.consecutive_failures = 0
-        else:
-            url_row.consecutive_failures = int(url_row.consecutive_failures or 0) + 1
-            url_row.last_error_kind = (fetch_error or f"http_{http_status}")[:64]
-        if not capture_is_persisted(
-            context.db,
-            capture_kind="get",
-            capture_id=int(capture.id),
-            expected_url_id=int(url_row.id),
-            expected_url=url,
-        ):
-            raise CapturePersistenceError(
-                f"live fetch capture graph is incomplete: get:{int(capture.id)}"
-            )
-        context.db.commit()
-    except Exception:
-        context.db.rollback()
-        raise
+            context.db.commit()
+        except Exception:
+            context.db.rollback()
+            raise
 
     payload: dict[str, object] = {
         "status": "ok" if succeeded else "fetch_failed",
-        "capture_id": int(capture.id),
-        "url_id": int(url_row.id),
         "transport": transport,
         "route_id": route.route_id,
         "http_status": http_status,
         "content_type": (content_type or "")[:100] or None,
         "final_url": (final_url or "")[:_URL_CHARS] or None,
-        "stored_artifact": artifact is not None,
-        **({"artifact_id": int(artifact.id)} if artifact is not None else {}),
         "fetched_at": finished_at.isoformat(),
-        **({"superseded_previous_captures": superseded} if superseded else {}),
+        "body_bytes": 0,
     }
     if capture_result is not None:
         title = _title_of(capture_result.html)
         if title:
             payload["title"] = title
-        body_head = _decoded_body_head(capture_result)
-        if body_head:
-            payload["body_head"] = body_head
+        raw_body = capture_result.raw_bytes
+        text_body = capture_result.html or capture_result.text_content or ""
         payload["body_bytes"] = (
-            len(capture_result.raw_bytes)
-            if capture_result.raw_bytes is not None
-            else len((capture_result.html or "").encode("utf-8", errors="surrogateescape"))
+            len(raw_body)
+            if raw_body is not None
+            else len(text_body.encode("utf-8", errors="surrogateescape"))
+        )
+        decoded_body = _decoded_body_text(capture_result)
+        _cache_response(context, payload, decoded_body)
+        _render_body_observation(
+            payload,
+            decoded_body,
+            offset=body_offset,
+            chars=body_chars,
+            query=body_query,
+            match_limit=match_limit,
+            match_context_chars=match_context_chars,
+            include_chunk=True,
         )
     if fetch_error:
         payload["error"] = fetch_error

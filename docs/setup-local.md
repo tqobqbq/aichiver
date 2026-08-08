@@ -17,15 +17,64 @@ python3 -m playwright install chromium
 
 ```bash
 pg_isready -h localhost -p 5432
-PGPASSWORD=webarchiver psql -h localhost -U webarchiver -d webarchiver -c "select 1;"
+PGPASSWORD=app-password psql -h localhost -U webarchiver_app -d webarchiver -c "select 1;"
 ```
 
-若用户和数据库尚不存在，可由 PostgreSQL 管理员创建：
+fresh 部署使用一个共同的 `NOLOGIN` owner。应用和 Site-AI data 是不同的 LOGIN
+角色，但都以 `INHERIT` 继承 owner；宿主连接成功后在可信代码中 `SET ROLE`，所以
+迁移、应用和 package 新建的对象始终归同一 owner。backend-control 角色不继承
+owner；它拥有独立的私有控制 schema，并获得观察和终止 Site-AI backend 所需的
+PostgreSQL 能力。app、data 和共同 owner 对该私有 schema 都没有权限。
+
+若角色和数据库尚不存在，由 PostgreSQL 管理员一次性创建（请替换密码）：
 
 ```bash
-sudo -u postgres psql -c "CREATE USER webarchiver WITH PASSWORD 'webarchiver';"
-sudo -u postgres psql -c "CREATE DATABASE webarchiver OWNER webarchiver;"
+sudo -u postgres psql <<'SQL'
+CREATE ROLE webarchiver_owner
+  NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE webarchiver_app LOGIN INHERIT PASSWORD 'app-password'
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE webarchiver_site_ai_data LOGIN INHERIT PASSWORD 'data-password'
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE webarchiver_site_ai_control LOGIN INHERIT PASSWORD 'control-password'
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT webarchiver_owner TO webarchiver_app, webarchiver_site_ai_data;
+GRANT pg_monitor, pg_signal_backend TO webarchiver_site_ai_control;
+CREATE DATABASE webarchiver OWNER webarchiver_owner;
+REVOKE ALL ON DATABASE webarchiver FROM PUBLIC;
+GRANT CONNECT ON DATABASE webarchiver
+  TO webarchiver_app, webarchiver_site_ai_data, webarchiver_site_ai_control;
+SQL
+
+sudo -u postgres psql -d webarchiver <<'SQL'
+ALTER SCHEMA public OWNER TO webarchiver_owner;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE, CREATE ON SCHEMA public TO webarchiver_owner;
+CREATE SCHEMA webarchiver_control
+  AUTHORIZATION webarchiver_site_ai_control;
+REVOKE ALL ON SCHEMA webarchiver_control FROM PUBLIC;
+SET ROLE webarchiver_site_ai_control;
+CREATE TABLE webarchiver_control.execution_gate (
+  id smallint PRIMARY KEY CHECK (id = 1),
+  poisoned boolean NOT NULL,
+  epoch bigint NOT NULL CHECK (epoch > 0)
+);
+REVOKE ALL ON TABLE webarchiver_control.execution_gate FROM PUBLIC;
+INSERT INTO webarchiver_control.execution_gate (id, poisoned, epoch)
+VALUES (1, false, 1);
+RESET ROLE;
+SQL
 ```
+
+上面的 active seed 只允许出现在尚未运行过任何项目进程的 fresh provisioning。
+此后 runtime 只通过持有全局独占门的 poison/recovery CAS 改变闩锁；不要用管理员
+SQL 手工把 `poisoned` 改回 `false`。
+
+不要把 app/data 设为 owner 本身，不要给 data 角色 `pg_*` 预定义角色、扩展函数
+执行权或额外 role membership。启动 preflight 会以真实 data credential 验证
+`session_user`、共同 owner、DDL/DML、rollback 和危险函数面，配置偏离会 fail closed。
+`SET ROLE` 只由迁移、应用和 broker 的可信宿主代码执行；`ctx.db` 拒绝 package 发出的
+`SET ROLE` / `RESET ROLE`，data URL、密码和已认证 connection 也绝不进入 package child。
 
 ## 2. 配置 `.env.local`
 
@@ -34,7 +83,10 @@ sudo -u postgres psql -c "CREATE DATABASE webarchiver OWNER webarchiver;"
 最小配置：
 
 ```ini
-WEBARCHIVER_DATABASE_URL=postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver
+WEBARCHIVER_DATABASE_URL=postgresql+psycopg://webarchiver_app:app-password@localhost:5432/webarchiver
+WEBARCHIVER_DATABASE_OWNER_ROLE=webarchiver_owner
+WEBARCHIVER_SITE_AI_DATA_DATABASE_URL=postgresql+psycopg://webarchiver_site_ai_data:data-password@localhost:5432/webarchiver
+WEBARCHIVER_SITE_AI_BACKEND_CONTROL_DATABASE_URL=postgresql+psycopg://webarchiver_site_ai_control:control-password@localhost:5432/webarchiver
 WEBARCHIVER_LOCAL_READINESS_MODE=true
 WEBARCHIVER_LOCAL_ARTIFACT_ROOT=.artifacts
 WEBARCHIVER_APP_ORIGIN=http://localhost:8000
@@ -74,7 +126,10 @@ make local-migrate
 make local-bootstrap
 ```
 
-`local-migrate` 执行 `alembic upgrade head`；当前 head 是 `0106_unix_json_times`。新库从 squashed `0099_final_schema` 基线继续执行 0100-0106。停在已删除的 0001-0098 历史 revision 的旧库不能直接沿当前链升级：先备份，再重建，或在人工确认 schema 等价后 stamp。不要在未核对 schema 时直接 stamp。
+`local-migrate` 执行 `alembic upgrade head`；当前唯一 revision 和 head 都是
+`0001_fresh_schema`。项目尚未投入运行，因此只支持创建 fresh database；没有旧 revision
+upgrade、backfill、downgrade、stamp 等价或兼容读取路径。开发库结构不匹配时直接丢弃并按当前
+baseline 重建，不要为旧 schema 补迁移。
 
 初始化后检查实际 schema：
 
@@ -82,7 +137,9 @@ make local-bootstrap
 make local-schema-drift-check
 ```
 
-输出应显示 `expected_revision` 为 `0106_unix_json_times` 且 `status` 为 `ready`。Alembic 只处理迁移中声明的变化；revision 已到 head 但仍有 drift 时，需要备份后重建或人工修复。
+输出应显示 `expected_revision` 为 `0001_fresh_schema` 且 `status` 为 `ready`。若 revision 已到
+head 但仍有 drift，应重建尚未投入使用的开发库或修正 fresh metadata/baseline；不要增加旧库兼容
+migration。
 
 ### 重建警告
 
@@ -104,7 +161,7 @@ make frontend-build
 
 `frontend/` 是 React 19 + TypeScript + Vite 源码，构建产物写入 `src/webarchiver/web/dist`。后端启动后会从根路径和 `/assets` 提供该产物；若目录尚未构建，根路径显示提示页，`/api` 和 `/health` 仍可用。
 
-七个控制台页面、参数生效方式、脚本/LLM 审核和离线回放操作见
+七个控制台页面、参数生效方式、Site-AI 审核和离线回放操作见
 `docs/operator-console.md`。
 
 前端开发与测试：
@@ -124,7 +181,10 @@ make local-gate
 
 默认单元测试不访问外网。需要第三方 live target 的 integration smoke 必须显式 opt in，例如设置 `WEBARCHIVER_LIVE_SMOKE=1`；其目标和凭据由 operator 自行选择。
 
-`local-readiness` 区分数据库、存储、CLI provider 和治理状态。active 但未 review 的脚本可能产生 `needs_review`，这不等于 schema 故障。`local-gate` 是产品化检查，可能因尚未满足的 review 或隔离前提而失败。
+`local-readiness` 区分数据库、存储、CLI provider、package/workflow 和执行边界状态。存在 waiting apex、
+updating package、unfinished recovery job 或不可建立的 production invocation boundary 都可能使治理检查
+fail closed；这与 schema drift 是不同问题。`local-gate` 可能因尚未满足的 Git/release、review、cgroup、
+broker 或隔离前提而失败。
 
 ### AI CLI 检查范围
 
@@ -135,7 +195,9 @@ make ai-smoke
 
 `ai-status` 只确认所选 CLI 二进制是否在 `PATH`。`ai-smoke` 默认只运行 CLI 的 `--version`；它不验证 token、quota 或网络。真实 Site-AI 调用还应通过相应 preflight 和首次受治理生成来验证。
 
-Site-AI agent 先在仓库外的 run-scoped draft 目录写入候选文件；验证通过后才由治理流程物化为 review/production package。不要把 agent 描述成直接向生产 package 目录写入。
+Site-AI agent 先在 bare Git 外的 job-scoped candidate 目录写入完整 package；静态检查和 rollback 型
+`prepare + trial` 成功后冻结 digest并等待人工审核。只有人工接受才创建 accepted commit并导出 immutable
+runtime release。不要把 agent 描述成直接写 production package、accepted ref或运行目录。
 
 ## 6. 启动
 
@@ -164,7 +226,7 @@ python3 -m webarchiver.main serve
 | target | 用途 |
 |---|---|
 | `make local-migrate` | 升级到 Alembic head |
-| `make local-bootstrap` | 初始化 codebook 和默认调度配置 |
+| `make local-bootstrap` | 初始化 codebook 和 active package `0` |
 | `make local-schema-drift-check` | 比较 revision、ORM metadata 和实际 schema |
 | `make local-readiness` | 输出数据库、AI、存储和治理 readiness |
 | `make local-run-topic ARGS="..."` | 运行 seed、frontier、Site-AI 集成入口 |

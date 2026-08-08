@@ -3,12 +3,42 @@ from __future__ import annotations
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
+
+import pytest
 
 from webarchiver.cli.background import run_background_maintenance_daemon
 from webarchiver.cli.parser import build_parser
 from webarchiver.main import main
+from webarchiver.route_packages.gates import (
+    ExecutionGateQuarantine,
+    InProcessGateBackend,
+)
+from webarchiver.route_packages.routing import ExecutionGateController
 from webarchiver.settings import Settings
+
+
+class _TestProjectDatabaseRuntime:
+    def __init__(self) -> None:
+        quarantine = ExecutionGateQuarantine()
+        self.execution = ExecutionGateController(
+            InProcessGateBackend(),
+            quarantine=quarantine,
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _project_database_gate(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "webarchiver.main.build_project_database_runtime",
+        _TestProjectDatabaseRuntime,
+    )
 
 
 def test_parser_includes_bootstrap_command() -> None:
@@ -163,42 +193,6 @@ def test_parser_includes_background_maintenance_daemon_command() -> None:
     assert args.respect_enabled_env is False
 
 
-def test_parser_includes_codec_hot_path_profile_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args([
-        "codec-hot-path-profile",
-        "--package-dir",
-        "/tmp/pkg",
-        "--script-path",
-        "/tmp/pkg/0.py",
-        "--html-file",
-        "/tmp/page.html",
-        "--iterations",
-        "3",
-        "--warmup",
-        "2",
-        "--verify-round-trip",
-    ])
-
-    assert args.command == "codec-hot-path-profile"
-    assert args.package_dir == "/tmp/pkg"
-    assert args.script_path == "/tmp/pkg/0.py"
-    assert args.html_file == "/tmp/page.html"
-    assert args.iterations == 3
-    assert args.warmup == 2
-    assert args.verify_round_trip is True
-
-
-def test_parser_includes_script_doctor_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args(["script-doctor", "/tmp/script.py"])
-
-    assert args.command == "script-doctor"
-    assert args.script_path == "/tmp/script.py"
-
-
 def test_parser_includes_storage_audit_command() -> None:
     parser = build_parser()
 
@@ -219,21 +213,29 @@ def test_parser_includes_storage_health_command() -> None:
     assert args.prefix == "get-artifacts/"
 
 
-def test_parser_includes_worker_preflight_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args(["worker-preflight", "--check-db"])
-
-    assert args.command == "worker-preflight"
-    assert args.check_db is True
-
-
 def test_parser_includes_site_ai_agent_preflight_command() -> None:
     parser = build_parser()
 
     args = parser.parse_args(["site-ai-agent-preflight"])
 
     assert args.command == "site-ai-agent-preflight"
+
+
+def test_parser_excludes_legacy_site_ai_commands(capsys) -> None:
+    parser = build_parser()
+
+    for command in (
+        "codec-hot-path-profile",
+        "script-doctor",
+    ):
+        try:
+            parser.parse_args([command])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:  # pragma: no cover - assertion clarity
+            raise AssertionError(f"legacy command {command!r} is still registered")
+
+    assert "invalid choice" in capsys.readouterr().err
 
 
 
@@ -326,6 +328,19 @@ def test_parser_includes_frontier_loop_command() -> None:
     assert not hasattr(resident, "max_seconds")
 
 
+def test_parser_run_topic_has_no_implicit_package_generation() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["run-topic", "--no-seed", "--max-iterations", "3"])
+
+    assert args.command == "run-topic"
+    assert args.no_seed is True
+    assert args.max_iterations == 3
+    assert not hasattr(args, "no_extractor")
+    assert not hasattr(args, "extractor_top_apex")
+    assert not hasattr(args, "extractor_min_captures")
+
+
 def test_parser_includes_plan_run_command() -> None:
     parser = build_parser()
 
@@ -333,25 +348,12 @@ def test_parser_includes_plan_run_command() -> None:
     assert args.command == "plan-run"
     assert args.max_plans == 3
     assert args.plan_id is None
+    assert not hasattr(args, "timeout_seconds")
+    assert not hasattr(args, "no_progress_timeout_seconds")
 
     args = parser.parse_args(["plan-run", "--plan-id", "42"])
     assert args.plan_id == 42
-    assert args.force is False
-
-    args = parser.parse_args(["plan-run", "--plan-id", "42", "--force"])
-    assert args.plan_id == 42
-    assert args.force is True
-
-
-def test_plan_run_force_requires_an_explicit_plan_id() -> None:
-    from webarchiver.cli.workflow_commands import run_plan_run
-
-    try:
-        run_plan_run(SimpleNamespace(plan_id=None, force=True))
-    except ValueError as exc:
-        assert str(exc) == "plan-run --force requires --plan-id"
-    else:  # pragma: no cover - assertion clarity
-        raise AssertionError("--force without --plan-id was silently ignored")
+    assert not hasattr(args, "force")
 
 
 
@@ -367,7 +369,12 @@ def test_plan_run_force_requires_an_explicit_plan_id() -> None:
 def test_main_print_config_redacts_sensitive_values(capsys) -> None:
     settings = Settings(
         database_url="postgresql+psycopg://main:db-secret@localhost/db",
-        trial_database_url="postgresql+psycopg://trial:trial-secret@localhost/db",
+        site_ai_data_database_url=(
+            "postgresql+psycopg://site_ai_data:data-secret@localhost/db"
+        ),
+        site_ai_backend_control_database_url=(
+            "postgresql+psycopg://site_ai_control:control-secret@localhost/db"
+        ),
         secret_key="super-secret-key",
     )
 
@@ -380,11 +387,13 @@ def test_main_print_config_redacts_sensitive_values(capsys) -> None:
     output = capsys.readouterr().out
     payload = json.loads(output)
     assert payload["database_url"] == "[REDACTED]"
-    assert payload["trial_database_url"] == "[REDACTED]"
+    assert payload["site_ai_data_database_url"] == "[REDACTED]"
+    assert payload["site_ai_backend_control_database_url"] == "[REDACTED]"
     assert payload["secret_key"] == "[REDACTED]"
     assert payload["host"] == "0.0.0.0"
     assert "db-secret" not in output
-    assert "trial-secret" not in output
+    assert "data-secret" not in output
+    assert "control-secret" not in output
     assert "super-secret-key" not in output
 
 
@@ -529,9 +538,9 @@ def test_main_route_inventory_writes_markdown(capsys) -> None:
 
 def test_main_schema_drift_check_prints_status_and_closes_session(capsys) -> None:
     db = MagicMock()
-    db.get_bind.return_value = object()
+    db.connection.return_value = object()
     session_factory = MagicMock(return_value=db)
-    payload = {"status": "ready", "expected_revision": "0100_drop_crawl_plans_due_index"}
+    payload = {"status": "ready", "expected_revision": "0001_fresh_schema"}
 
     with patch.object(sys, "argv", ["webarchiver", "schema-drift-check"]), patch(
         "webarchiver.cli.operator_commands.SessionLocal",
@@ -540,7 +549,7 @@ def test_main_schema_drift_check_prints_status_and_closes_session(capsys) -> Non
         main()
 
     session_factory.assert_called_once_with()
-    build_status.assert_called_once_with(db.get_bind.return_value)
+    build_status.assert_called_once_with(db.connection.return_value)
     db.close.assert_called_once_with()
     assert json.loads(capsys.readouterr().out) == payload
 
@@ -560,10 +569,21 @@ def test_main_reset_local_schema_requires_confirmation(capsys) -> None:
 
 def test_main_reset_local_schema_runs_reset_and_optional_bootstrap(capsys) -> None:
     reset_db = MagicMock()
-    reset_db.get_bind.return_value = object()
+    reset_connection = object()
+    reset_db.get_bind.return_value.connect.return_value.__enter__.return_value = (
+        reset_connection
+    )
     bootstrap_db = MagicMock()
     session_factory = MagicMock(side_effect=[reset_db, bootstrap_db])
     schema_payload = {"status": "ready"}
+    database_runtime = MagicMock()
+    database_runtime.__enter__.return_value = database_runtime
+    execution_scope = SimpleNamespace(
+        assert_active=MagicMock(),
+        quarantine=MagicMock(),
+    )
+    archive_service = MagicMock()
+    archive_service.bootstrap.return_value = {"default_package_id": 0}
 
     with patch.object(
         sys,
@@ -572,17 +592,30 @@ def test_main_reset_local_schema_runs_reset_and_optional_bootstrap(capsys) -> No
     ), patch("webarchiver.cli.operator_commands.SessionLocal", session_factory), patch(
         "webarchiver.cli.operator_commands.reset_schema",
         return_value=schema_payload,
-    ) as reset, patch("webarchiver.main.archive_service") as archive_service:
-        archive_service.bootstrap.return_value = {"seed_script_count": 4}
+    ) as reset, patch(
+        "webarchiver.main.build_project_database_runtime",
+        return_value=database_runtime,
+    ), patch(
+        "webarchiver.application.archive_service.ArchiveService",
+        return_value=archive_service,
+    ), patch(
+        "webarchiver.cli.operator_commands.current_execution_scope",
+        return_value=execution_scope,
+    ), patch("webarchiver.api.runtime.SiteAiRuntimeManager") as runtime_manager:
         main()
 
-    reset.assert_called_once_with(reset_db.get_bind.return_value)
+    runtime_manager.assert_not_called()
+    database_runtime.maintenance_scope.assert_called_once_with()
+    reset.assert_called_once_with(
+        reset_connection,
+        execution_scope=execution_scope,
+    )
     archive_service.bootstrap.assert_called_once_with(bootstrap_db)
     reset_db.close.assert_called_once_with()
     bootstrap_db.close.assert_called_once_with()
     assert json.loads(capsys.readouterr().out) == {
         "schema": schema_payload,
-        "bootstrap": {"seed_script_count": 4},
+        "bootstrap": {"default_package_id": 0},
     }
 
 
@@ -914,9 +947,9 @@ def test_build_productization_gate_reports_schema_drift_before_readiness_details
 
     schema = {
         "status": "not_ready",
-        "expected_revision": "0100_drop_crawl_plans_due_index",
-        "current_revision": "0099_add_capture_search_document_search_vector",
-        "missing_columns": {"apex_domains": ["site_ai_generation_attempt_count"]},
+        "expected_revision": "0001_fresh_schema",
+        "current_revision": None,
+        "missing_columns": {"apex_domains": ["current_site_ai_package_id"]},
     }
     readiness = {
         "readiness_summary": {
@@ -1035,18 +1068,33 @@ def test_main_bootstrap_runs_archive_service_and_closes_session(capsys) -> None:
     db = MagicMock()
     session_factory = MagicMock(return_value=db)
     archive_service = MagicMock()
-    archive_service.bootstrap.return_value = {"seed_script_count": 4}
+    archive_service.bootstrap.return_value = {"default_package_id": 0}
+    scope = SimpleNamespace(
+        can_execute=True,
+        assert_active=MagicMock(),
+        quarantine=MagicMock(),
+    )
+    database_runtime = MagicMock()
+    database_runtime.__enter__.return_value = database_runtime
+    database_runtime.execution.execution_scope.return_value.__enter__.return_value = scope
 
     with patch.object(sys, "argv", ["webarchiver", "bootstrap"]), patch(
-        "webarchiver.cli.workflow_commands.SessionLocal",
+        "webarchiver.db.session.SessionLocal",
         session_factory,
-    ), patch("webarchiver.main.archive_service", archive_service):
+    ), patch(
+        "webarchiver.main.build_project_database_runtime",
+        return_value=database_runtime,
+    ), patch(
+        "webarchiver.application.archive_service.ArchiveService",
+        return_value=archive_service,
+    ), patch("webarchiver.api.runtime.SiteAiRuntimeManager") as runtime_manager:
         main()
 
+    runtime_manager.assert_not_called()
     session_factory.assert_called_once_with()
     archive_service.bootstrap.assert_called_once_with(db)
     db.close.assert_called_once_with()
-    assert '"seed_script_count": 4' in capsys.readouterr().out
+    assert '"default_package_id": 0' in capsys.readouterr().out
 
 
 def test_main_storage_audit_prints_report_and_closes_session(capsys) -> None:
@@ -1068,36 +1116,6 @@ def test_main_storage_audit_prints_report_and_closes_session(capsys) -> None:
     assert '"orphan_count": 1' in output
 
 
-def test_main_script_doctor_prints_report(capsys) -> None:
-    report = {"profile": "webarchiver-script-doctor-v1", "status": "valid"}
-
-    with patch.object(sys, "argv", ["webarchiver", "script-doctor", "/tmp/script.py"]), patch(
-        "webarchiver.cli.operator_commands.build_script_doctor_report",
-        return_value=report,
-    ) as doctor:
-        main()
-
-    doctor.assert_called_once_with("/tmp/script.py")
-    assert json.loads(capsys.readouterr().out) == report
-
-
-def test_main_script_doctor_exits_nonzero_when_invalid(capsys) -> None:
-    report = {"profile": "webarchiver-script-doctor-v1", "status": "invalid"}
-
-    with patch.object(sys, "argv", ["webarchiver", "script-doctor", "/tmp/script.py"]), patch(
-        "webarchiver.cli.operator_commands.build_script_doctor_report",
-        return_value=report,
-    ):
-        try:
-            main()
-        except SystemExit as exc:
-            assert exc.code == 1
-        else:
-            raise AssertionError("expected SystemExit")
-
-    assert json.loads(capsys.readouterr().out) == report
-
-
 def test_main_storage_health_prints_report_and_closes_session(capsys) -> None:
     db = MagicMock()
     session_factory = MagicMock(return_value=db)
@@ -1115,55 +1133,37 @@ def test_main_storage_health_prints_report_and_closes_session(capsys) -> None:
     assert json.loads(capsys.readouterr().out) == report
 
 
-def test_main_worker_preflight_prints_report(capsys) -> None:
-    report = {"profile": "webarchiver-worker-preflight-v1", "status": "ready"}
-
-    with patch.object(sys, "argv", ["webarchiver", "worker-preflight", "--check-db"]), patch(
-        "webarchiver.cli.operator_commands.build_worker_preflight",
-        return_value=report,
-    ) as preflight:
-        main()
-
-    preflight.assert_called_once()
-    assert json.loads(capsys.readouterr().out) == report
-
-
-def test_main_worker_preflight_exits_nonzero_when_not_ready(capsys) -> None:
-    report = {"profile": "webarchiver-worker-preflight-v1", "status": "not_ready"}
-
-    with patch.object(sys, "argv", ["webarchiver", "worker-preflight"]), patch(
-        "webarchiver.cli.operator_commands.build_worker_preflight",
-        return_value=report,
-    ):
-        try:
-            main()
-        except SystemExit as exc:
-            assert exc.code == 1
-        else:
-            raise AssertionError("expected SystemExit")
-
-    assert json.loads(capsys.readouterr().out) == report
-
-
 def test_main_site_ai_agent_preflight_prints_report(capsys) -> None:
     report = {"profile": "webarchiver-site-ai-agent-preflight-v1", "status": "ready"}
+    settings = SimpleNamespace(
+        site_ai_data_database_url="postgresql+psycopg://site_ai@localhost/data"
+    )
 
     with patch.object(sys, "argv", ["webarchiver", "site-ai-agent-preflight"]), patch(
         "webarchiver.cli.operator_commands.build_site_ai_agent_preflight",
         return_value=report,
-    ) as preflight:
+    ) as preflight, patch(
+        "webarchiver.cli.operator_commands.get_settings",
+        return_value=settings,
+    ):
         main()
 
-    preflight.assert_called_once_with()
+    preflight.assert_called_once_with(settings.site_ai_data_database_url)
     assert json.loads(capsys.readouterr().out) == report
 
 
 def test_main_site_ai_agent_preflight_exits_nonzero_when_not_ready(capsys) -> None:
     report = {"profile": "webarchiver-site-ai-agent-preflight-v1", "status": "not_ready"}
+    settings = SimpleNamespace(
+        site_ai_data_database_url="postgresql+psycopg://site_ai@localhost/data"
+    )
 
     with patch.object(sys, "argv", ["webarchiver", "site-ai-agent-preflight"]), patch(
         "webarchiver.cli.operator_commands.build_site_ai_agent_preflight",
         return_value=report,
+    ) as preflight, patch(
+        "webarchiver.cli.operator_commands.get_settings",
+        return_value=settings,
     ):
         try:
             main()
@@ -1172,6 +1172,7 @@ def test_main_site_ai_agent_preflight_exits_nonzero_when_not_ready(capsys) -> No
         else:
             raise AssertionError("expected SystemExit")
 
+    preflight.assert_called_once_with(settings.site_ai_data_database_url)
     assert json.loads(capsys.readouterr().out) == report
 
 
@@ -1465,6 +1466,23 @@ def test_main_frontier_loop_runs_single_threaded_iteration_and_closes_session(ca
     session_factory = MagicMock(return_value=db)
     archive_service = MagicMock()
     archive_service.run_next_frontier.return_value = {"status": "captured"}
+    scope = SimpleNamespace(
+        can_execute=True,
+        assert_active=MagicMock(),
+        quarantine=MagicMock(),
+    )
+    execution = MagicMock()
+    execution.execution_scope.return_value.__enter__.return_value = scope
+    runtime = SimpleNamespace(
+        execution=execution,
+        archive_service=archive_service,
+        plan_runner=MagicMock(),
+        frontier_runner=archive_service.frontier_runner,
+    )
+    manager = MagicMock()
+    manager.start = AsyncMock()
+    manager.stop = AsyncMock()
+    manager.require_runtime.return_value = runtime
 
     with patch.object(
         sys,
@@ -1479,19 +1497,101 @@ def test_main_frontier_loop_runs_single_threaded_iteration_and_closes_session(ca
             "--progress-every",
             "99",
         ],
-    ), patch("webarchiver.cli.workflow_commands.SessionLocal", session_factory), patch("webarchiver.main.archive_service", archive_service):
+    ), patch("webarchiver.db.session.SessionLocal", session_factory), patch(
+        "webarchiver.api.runtime.SiteAiRuntimeManager",
+        return_value=manager,
+    ), patch("webarchiver.ai.online_model.save_model"):
         main()
 
+    manager.start.assert_awaited_once_with()
+    manager.stop.assert_awaited_once_with()
     # one session per iteration plus one for the final outcome flush
     assert session_factory.call_count == 2
-    archive_service.run_next_frontier.assert_called_once_with(db)
-    archive_service.frontier_runner.flush.assert_called_once_with(db)
+    archive_service.run_next_frontier.assert_called_once_with(
+        db,
+        global_scope=scope,
+    )
+    archive_service.frontier_runner.flush.assert_called_once_with(
+        db,
+        global_scope=scope,
+    )
     assert db.close.call_count == 2
     assert json.loads(capsys.readouterr().out) == {
         "elapsed_seconds": 0.0,
         "iterations": 1,
         "status_counts": {"captured": 1},
         "stop_reason": "max_iterations",
+    }
+
+
+def test_run_topic_only_orchestrates_seed_and_frontier(capsys) -> None:
+    from webarchiver.cli.workflow_commands import run_topic
+
+    args = SimpleNamespace(
+        max_iterations=3,
+        max_seconds=30.0,
+        no_seed=True,
+        reset=False,
+    )
+    topic = SimpleNamespace(canonical_name="example", seed_urls=[])
+    totals_db = MagicMock()
+    totals_db.execute.return_value.one.return_value = (7, 5, 2)
+    session_factory = MagicMock(return_value=totals_db)
+    frontier_summary = {
+        "stop_reason": "queue_exhausted",
+        "iterations": 3,
+        "elapsed_seconds": 1.0,
+        "status_counts": {"captured": 3},
+    }
+
+    with patch(
+        "webarchiver.cli.workflow_commands._frontier_loop",
+        return_value=frontier_summary,
+    ) as frontier_loop, patch(
+        "webarchiver.cli.workflow_commands._flush_frontier",
+    ) as flush_frontier, patch(
+        "webarchiver.scoring.topic_profile.load_topic_profile",
+        return_value=topic,
+    ), patch("webarchiver.ai.online_model.save_model") as save_model:
+        archive_service = MagicMock()
+        scope = SimpleNamespace(
+            can_execute=True,
+            assert_active=MagicMock(),
+            quarantine=MagicMock(),
+        )
+        execution = MagicMock()
+        execution.execution_scope.return_value.__enter__.return_value = scope
+        runtime = SimpleNamespace(
+            execution=execution,
+            archive_service=archive_service,
+            plan_runner=object(),
+        )
+        run_topic(
+            args,
+            runtime=runtime,
+            session_factory=session_factory,
+        )
+
+    frontier_loop.assert_called_once_with(
+        runtime,
+        session_factory=session_factory,
+        max_seconds=30.0,
+        max_iterations=3,
+        idle_sleep_seconds=1.0,
+        progress_every=10,
+        label="run-topic loop iter",
+    )
+    flush_frontier.assert_called_once_with(
+        runtime,
+        session_factory=session_factory,
+    )
+    save_model.assert_called_once_with()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["phases"] == {"frontier_loop": frontier_summary}
+    assert payload["totals"] == {
+        "urls": 7,
+        "fetched_urls": 5,
+        "get_captures": 2,
     }
 
 
@@ -1558,20 +1658,29 @@ def test_main_background_maintenance_daemon_prints_summary(capsys) -> None:
         "status": "stopped_after_max_run_seconds",
     }
 
+    frontier_runner = object()
+    runtime = SimpleNamespace(frontier_runner=frontier_runner)
+    manager = MagicMock()
+    manager.start = AsyncMock()
+    manager.stop = AsyncMock()
+    manager.require_runtime.return_value = runtime
+
     with patch.object(
         sys,
         "argv",
         ["webarchiver", "background-maintenance-daemon", "--max-run-seconds", "0"],
-    ), patch("webarchiver.cli.operator_commands.run_background_maintenance_daemon", return_value=payload) as daemon:
+    ), patch(
+        "webarchiver.api.runtime.SiteAiRuntimeManager",
+        return_value=manager,
+    ), patch("webarchiver.main.run_background_maintenance") as run_background:
+        run_background.side_effect = lambda *_args, **_kwargs: print(json.dumps(payload))
         main()
 
-    daemon.assert_called_once_with(max_run_seconds=0.0, force_enabled=True)
+    manager.start.assert_awaited_once_with()
+    manager.stop.assert_awaited_once_with()
+    run_background.assert_called_once_with(
+        ANY,
+        ANY,
+        frontier_runner=frontier_runner,
+    )
     assert json.loads(capsys.readouterr().out) == payload
-
-
-
-
-
-
-
-

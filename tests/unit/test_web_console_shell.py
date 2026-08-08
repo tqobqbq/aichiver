@@ -82,18 +82,16 @@ def test_frontend_sources_target_operational_apis() -> None:
     assert "/api/overview/operator" in source
     assert "/api/frontier/summary" in source
     assert "/api/captures" in source
-    assert "/api/captures/execute" in source
+    assert "/api/archive/captures" in source
     assert "/api/frontier/run-next" in source
-    assert "/api/generated-scripts" in source
     assert "/api/search" in source
     assert "/api/tables" in source
     assert "/api/archive/history" in source
     assert "/render/" in source
     assert "/api/settings" in source
-    assert "/api/llm-jobs" in source
     assert "/api/human-labels" in source
-    assert "/api/site-ai/generate" in source
     assert "/api/site-ai/packages" in source
+    assert "/api/site-ai/jobs" in source
 
 
 def test_frontend_sources_cover_console_surfaces() -> None:
@@ -103,7 +101,7 @@ def test_frontend_sources_cover_console_surfaces() -> None:
     assert "Readiness" in source
     assert "AI Provider" in source
     assert "Search Metadata" in source
-    assert "Site Crawlers" in source
+    assert "Site AI Packages" in source
     assert "Schema & Gate" in source
     assert "Runtime & Security" in source
     assert "Frontier Queue" in source
@@ -114,15 +112,18 @@ def test_frontend_sources_cover_console_surfaces() -> None:
     assert "URL Search" in source
     assert "Table Browser" in source
     assert "Archived Replay" in source
-    assert "LLM Jobs" in source
+    assert "Unfinished jobs" in source
     assert "Review Item" in source
-    assert "Site-AI Governance" in source
+    assert "Apex workflow" in source
+    assert "Human review" in source
+    assert "Package registry" in source
     assert "Environment Configuration" in source
     # Readiness payload fields the console must keep consuming.
     assert "metadata_search_visible" in source
     assert "content_search_enabled" in source
-    assert "active_script_count" in source
-    assert "status_counts" in source
+    assert "active_package_count" in source
+    assert "updating_package_count" in source
+    assert "waiting_apex_count" in source
 
 
 def test_frontend_does_not_call_removed_endpoints() -> None:
@@ -131,6 +132,11 @@ def test_frontend_does_not_call_removed_endpoints() -> None:
     # The autonomy storage-check endpoint was removed with the autonomy pillar.
     assert "check-storage" not in source
     assert "autonomy_storage_check" not in source
+    assert "/api/captures/execute" not in source
+    assert "/api/generated-scripts" not in source
+    assert "/api/llm-jobs" not in source
+    assert "/api/site-ai/generate" not in source
+    assert "operation: 'generate'" not in source
 
 
 def test_no_authentication_surface_is_advertised() -> None:

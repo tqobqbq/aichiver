@@ -28,10 +28,10 @@ class Artifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
     )
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    file_id: Mapped[int] = mapped_column(ForeignKey("artifact_files.id"), index=True, nullable=False)
+    file_id: Mapped[int] = mapped_column(ForeignKey("artifact_files.id"), nullable=False)
     offset: Mapped[int] = mapped_column(BigInteger, nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    content_hash: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(32), nullable=False)
 
     @property
     def storage_path(self) -> str:
@@ -58,12 +58,13 @@ class RequestBody(Base):
 
 class GetCapture(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "get_captures"
+    __table_args__ = (
+        Index("ix_get_captures_artifact_id_id", "artifact_id", "id"),
+    )
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     url_id: Mapped[int] = mapped_column(ForeignKey("get_urls.id"), index=True)
-    script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
     artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
-    artifact_processor_script_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     proxy_endpoint_id: Mapped[int | None] = mapped_column(ForeignKey("proxy_endpoints.id"), nullable=True)
     trigger_type: Mapped[TriggerType] = mapped_column(
         Enum(TriggerType, name="trigger_type", values_callable=_enum_values),
@@ -86,14 +87,17 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "post_captures"
     __table_args__ = (
         Index("ix_post_captures_request_body_url", "request_body_id", "url_id"),
+        Index(
+            "ix_post_captures_response_artifact_id_id",
+            "response_artifact_id",
+            "id",
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     url_id: Mapped[int] = mapped_column(ForeignKey("post_urls.id"), index=True)
-    script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
     request_body_id: Mapped[int] = mapped_column(ForeignKey("request_bodies.id"), nullable=False)
     response_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
-    artifact_processor_script_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     proxy_endpoint_id: Mapped[int | None] = mapped_column(ForeignKey("proxy_endpoints.id"), nullable=True)
     trigger_type: Mapped[TriggerType] = mapped_column(
         Enum(TriggerType, name="trigger_type", values_callable=_enum_values),

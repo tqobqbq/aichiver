@@ -1,21 +1,14 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from webarchiver.runtime_safety import (
-    SQLALCHEMY_CEXT_RUNTIME_DISABLED,
-    SQLALCHEMY_CEXT_RUNTIME_ENV,
-)
 from webarchiver.site_ai.agent_lease import (
     ControlEnvelope,
-    FinishArtifacts,
     FolderRequest,
-    KnowledgeDeclaration,
     Lease,
     LeaseState,
     LeaseTransitionError,
@@ -28,34 +21,18 @@ from webarchiver.site_ai.agent_supervisor import (
     ResolvedTarget,
     SiteAiAgentSupervisor,
     SupervisorStateError,
+    drive_autonomous_session,
 )
+from webarchiver.site_ai.mcp_runtime import BROKER_SOCKET_ENV, BROKER_TOKEN_ENV
+from webarchiver.site_ai.package_asset_lock import PackageAssetChildLease
 
 
-_LIVE_CHECK = {
-    "url": "https://example.test/items/1",
-    "page_type": "item",
-    "crawler": "0.py",
-    "source_capture_ids": [1],
-    "record_types": ["item"],
-    "required_fields": ["source_url", "title"],
-    "min_records": 1,
-}
-_NO_ACTIVE_CRAWL = {
-    "worthwhile": False,
-    "reason": "periodic active crawling has no evidence-backed value",
-}
-_ACTIVE_CRAWL = {
-    "worthwhile": True,
-    "evidence": "stable identifiers and a freshness boundary support periodic discovery",
-}
-_ARTIFACTS = FinishArtifacts(
-    scripts=["0.py"],
-    codecs=["0.codec.html"],
-    router="router.py",
-    active_crawl=_NO_ACTIVE_CRAWL,
-    live_checks=[_LIVE_CHECK],
-    knowledge={"no_candidate_reason": "no reusable cross-site lesson"},
-)
+class _TestAuthoringHandoff:
+    def __init__(self, package_id: int) -> None:
+        self.package_id = package_id
+
+    def open(self) -> PackageAssetChildLease:
+        raise AssertionError("provider test doubles must not spawn a real child")
 
 
 def _lease() -> Lease:
@@ -66,6 +43,7 @@ def _lease() -> Lease:
         apex_hostname="example.test",
         folder_key="new",
         draft_root="/draft",
+        target_package_id=7,
     )
 
 
@@ -73,7 +51,7 @@ def _finish() -> ControlEnvelope:
     return ControlEnvelope(
         action="finish",
         reason="validated package",
-        artifacts=_ARTIFACTS,
+        payload_json="{}",
     )
 
 
@@ -86,7 +64,7 @@ def _supervisor(
     reference_root: Path | None = None,
     model_workspace: Path | None = None,
     max_draft_bytes: int | None = 1024,
-    candidate_knowledge_baseline: dict[str, str] | None = None,
+    target_package_id: int = 7,
 ) -> SiteAiAgentSupervisor:
     repo = tmp_path / "repo"
     repo.mkdir(exist_ok=True)
@@ -96,20 +74,26 @@ def _supervisor(
         reference_root=reference_root,
         apex_domain_id=7,
         apex_hostname="example.test",
+        authoring_mcp_env={
+            BROKER_SOCKET_ENV: "/tmp/site-ai-broker.sock",
+            BROKER_TOKEN_ENV: "0" * 64,
+        },
+        authoring_handoff=_TestAuthoringHandoff(target_package_id),
         agent_turn=agent_turn,
         model_workspace=model_workspace,
-        validate_target=lambda _request: ResolvedTarget(
+        validate_target=lambda request: ResolvedTarget(
             folder_key="target",
             source_dir=source_dir,
-            target_script_id=3 if source_dir is not None else None,
+            target_package_id=request.target_package_id,
         ),
         max_draft_bytes=max_draft_bytes,
-        candidate_knowledge_baseline=candidate_knowledge_baseline,
     )
 
 
 def test_lease_follows_only_allowed_transitions() -> None:
     lease = _lease()
+    assert lease.target_package_id == 7
+    assert not hasattr(lease, "target_script_id")
     lease.transition(LeaseState.ACTIVE)
     assert lease.writable is True
     lease.transition(LeaseState.FINISHED)
@@ -125,301 +109,86 @@ def test_lease_rejects_skipping_the_active_build() -> None:
         _lease().transition(LeaseState.APPROVED)
 
 
+@pytest.mark.parametrize("package_id", [0, -1, True])
+def test_lease_rejects_invalid_package_identity(package_id) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        Lease(
+            lease_id="lease",
+            run_id="run",
+            apex_domain_id=1,
+            apex_hostname="example.test",
+            folder_key="target",
+            draft_root="/draft",
+            target_package_id=package_id,
+        )
+
+
 def test_control_envelope_accepts_only_strict_terminal_actions() -> None:
     envelope = _finish()
-    assert envelope.phase == "build"
     assert envelope.action == "finish"
+    assert envelope.payload_json == "{}"
 
     with pytest.raises(ValidationError):
-        ControlEnvelope(action="finish", reason="missing artifacts")
-    with pytest.raises(ValidationError):
         ControlEnvelope(
-            phase="write",
-            action="finish",
-            reason="legacy phase",
-            artifacts=_ARTIFACTS,
+            action="finish", reason="legacy payload", payload_json='{"x":1}'
         )
     with pytest.raises(ValidationError):
         ControlEnvelope.model_validate(
             {
                 "action": "request_folder",
                 "reason": "legacy action",
-                "folder": {"choice": "new", "new_folder_name": "x"},
+                "payload_json": "{}",
             }
         )
-    refusal = ControlEnvelope(action="refuse", reason="  no stable schema  ")
+    refusal = ControlEnvelope(
+        action="refuse",
+        reason="  no stable schema  ",
+        payload_json="{}",
+    )
     assert refusal.reason == "no stable schema"
-    assert refusal.artifacts is None
-    with pytest.raises(ValidationError, match="non-empty reason"):
-        ControlEnvelope(action="refuse", reason="  ")
-    with pytest.raises(ValidationError, match="must not contain artifacts"):
+    for action in ("finish", "refuse"):
+        with pytest.raises(ValidationError, match="non-empty reason"):
+            ControlEnvelope(action=action, reason="  ", payload_json="{}")
+    with pytest.raises(ValidationError):
+        ControlEnvelope(action="finish", reason="missing payload")
+    with pytest.raises(ValidationError):
         ControlEnvelope(
             action="refuse",
             reason="no stable schema",
-            artifacts=_ARTIFACTS,
+            payload_json="{}",
+            artifacts={"legacy": True},
         )
-
-
-def test_finish_artifacts_validate_lineage_plans_and_live_coverage() -> None:
-    artifacts = FinishArtifacts(
-        scripts=["1.py"],
-        codecs=["1.codec.html"],
-        router="router.py",
-        supersedes={"1.py": 0},
-        plans={
-            "plans.py:full": None,
-            "plans.py:incremental": {
-                "interval_seconds": 3600,
-                "max_run_seconds": 30,
-                "no_progress_seconds": 10,
-            },
-        },
-        active_crawl=_ACTIVE_CRAWL,
-        live_checks=[{**_LIVE_CHECK, "crawler": "1.py"}],
-        knowledge={"no_candidate_reason": "site-specific behavior"},
-    )
-    assert artifacts.supersedes == {"1.py": 0}
-    assert artifacts.plans["plans.py:incremental"] == {
-        "interval_seconds": 3600,
-        "max_run_seconds": 30.0,
-        "no_progress_seconds": 10.0,
-    }
-
-    with pytest.raises(ValidationError, match="non-negative"):
-        FinishArtifacts(
-            scripts=["1.py"],
-            codecs=["1.codec.html"],
-            router="router.py",
-            supersedes={"1.py": -1},
-            active_crawl=_NO_ACTIVE_CRAWL,
-            live_checks=[{**_LIVE_CHECK, "crawler": "1.py"}],
-            knowledge={"no_candidate_reason": "site-specific behavior"},
-        )
-    with pytest.raises(ValidationError, match="positive or null"):
-        FinishArtifacts(
-            scripts=["1.py"],
-            codecs=["1.codec.html"],
-            router="router.py",
-            plans={"plans.py:full": 0},
-            active_crawl=_ACTIVE_CRAWL,
-            live_checks=[{**_LIVE_CHECK, "crawler": "1.py"}],
-            knowledge={"no_candidate_reason": "site-specific behavior"},
-        )
-    with pytest.raises(ValidationError, match="unknown crawler"):
-        FinishArtifacts(
-            scripts=["0.py"],
-            codecs=["0.codec.html"],
-            router="router.py",
-            active_crawl=_NO_ACTIVE_CRAWL,
-            live_checks=[{**_LIVE_CHECK, "crawler": "1.py"}],
-            knowledge={"no_candidate_reason": "site-specific behavior"},
-        )
-    with pytest.raises(ValidationError, match="do not cover crawler"):
-        FinishArtifacts(
-            scripts=["0.py", "1.py"],
-            codecs=["0.codec.html", "1.codec.html"],
-            router="router.py",
-            active_crawl=_NO_ACTIVE_CRAWL,
-            live_checks=[_LIVE_CHECK],
-            knowledge={"no_candidate_reason": "site-specific behavior"},
-        )
-
-
-def test_finish_artifacts_require_active_crawl_and_align_it_with_plans() -> None:
-    common = {
-        "scripts": ["0.py"],
-        "codecs": ["0.codec.html"],
-        "router": "router.py",
-        "live_checks": [_LIVE_CHECK],
-        "knowledge": {"no_candidate_reason": "site-specific behavior"},
-    }
-
-    with pytest.raises(ValidationError, match="active_crawl"):
-        FinishArtifacts.model_validate(common)
-    with pytest.raises(ValidationError, match="at least one plan"):
-        FinishArtifacts.model_validate(
-            {**common, "active_crawl": _ACTIVE_CRAWL, "plans": {}}
-        )
-    with pytest.raises(ValidationError, match="positive interval_seconds"):
-        FinishArtifacts.model_validate(
-            {
-                **common,
-                "active_crawl": _ACTIVE_CRAWL,
-                "plans": {"plans.py:full": None},
-            }
-        )
-    with pytest.raises(ValidationError, match="plans to be empty"):
-        FinishArtifacts.model_validate(
-            {
-                **common,
-                "active_crawl": _NO_ACTIVE_CRAWL,
-                "plans": {"plans.py:incremental": 3600},
-            }
-        )
-
-    combined = FinishArtifacts.model_validate(
-        {
-            **common,
-            "active_crawl": _ACTIVE_CRAWL,
-            "plans": {
-                "plans.py:full": None,
-                "plans.py:incremental": 3600,
-            },
-        }
-    )
-    assert combined.active_crawl.worthwhile is True
-    assert combined.plans["plans.py:incremental"] == 3600
-
-
-def _flow_live_checks() -> list[dict[str, object]]:
-    return [
-        {
-            "url": "https://example.test/items",
-            "page_type": "item-listing",
-            "page_role": "listing",
-            "crawler": "0.py",
-            "source_capture_ids": [1],
-            "record_types": ["item-listing"],
-            "required_fields": ["source_url", "detail_urls", "next_url"],
-            "discovery_links": [
-                {
-                    "field": "detail_urls",
-                    "target_crawler": "1.py",
-                    "target_page_type": "item-detail",
-                    "min_urls": 1,
-                }
-            ],
-            "pagination": {
-                "next_url_field": "next_url",
-                "target_crawler": "0.py",
-            },
-        },
-        {
-            "url": "https://example.test/items/1",
-            "page_type": "item-detail",
-            "page_role": "detail",
-            "crawler": "1.py",
-            "source_capture_ids": [2],
-            "record_types": ["item"],
-            "required_fields": ["source_url", "body"],
-            "primary_content_fields": ["body"],
-        },
-    ]
-
-
-def test_finish_artifacts_accepts_declared_listing_to_detail_flow() -> None:
-    artifacts = FinishArtifacts(
-        scripts=["0.py", "1.py"],
-        codecs=["0.codec.html", "1.codec.html"],
-        router="router.py",
-        active_crawl=_NO_ACTIVE_CRAWL,
-        live_checks=_flow_live_checks(),
-        knowledge={"no_candidate_reason": "site-specific behavior"},
-    )
-
-    listing, detail = artifacts.live_checks
-    assert listing.discovery_links is not None
-    assert listing.discovery_links[0].target_crawler == detail.crawler
-    assert listing.discovery_links[0].target_page_type == detail.page_type
-
-
-def test_finish_artifacts_rejects_unknown_discovery_and_next_crawlers() -> None:
-    checks = _flow_live_checks()
-    checks[0]["discovery_links"] = [
-        {
-            "field": "detail_urls",
-            "target_crawler": "1.py",
-            "target_page_type": "unknown-detail",
-        }
-    ]
-    with pytest.raises(ValidationError, match="must match a declared detail"):
-        FinishArtifacts(
-            scripts=["0.py", "1.py"],
-            codecs=["0.codec.html", "1.codec.html"],
-            router="router.py",
-            active_crawl=_NO_ACTIVE_CRAWL,
-            live_checks=checks,
-            knowledge={"no_candidate_reason": "site-specific behavior"},
-        )
-
-    checks = _flow_live_checks()
-    checks[0]["pagination"] = {
-        "next_url_field": "next_url",
-        "target_crawler": "missing.py",
-    }
-    with pytest.raises(ValidationError, match="next_url pagination references unknown"):
-        FinishArtifacts(
-            scripts=["0.py", "1.py"],
-            codecs=["0.codec.html", "1.codec.html"],
-            router="router.py",
-            active_crawl=_NO_ACTIVE_CRAWL,
-            live_checks=checks,
-            knowledge={"no_candidate_reason": "site-specific behavior"},
-        )
-
-
-def test_finish_artifacts_requires_every_detail_check_to_be_discovered() -> None:
-    checks = _flow_live_checks()
-    checks.append(
-        {
-            "url": "https://example.test/articles/1",
-            "page_type": "article-detail",
-            "page_role": "detail",
-            "crawler": "2.py",
-            "source_capture_ids": [3],
-            "record_types": ["article"],
-            "required_fields": ["source_url", "body"],
-            "primary_content_fields": ["body"],
-        }
-    )
-    with pytest.raises(ValidationError, match="not reachable"):
-        FinishArtifacts(
-            scripts=["0.py", "1.py", "2.py"],
-            codecs=["0.codec.html", "1.codec.html", "2.codec.html"],
-            router="router.py",
-            active_crawl=_NO_ACTIVE_CRAWL,
-            live_checks=checks,
-            knowledge={"no_candidate_reason": "site-specific behavior"},
-        )
-
-
-def test_knowledge_declaration_requires_exactly_one_form() -> None:
-    assert KnowledgeDeclaration(updated_topics=["candidate/general.md"]).updated_topics == [
-        "candidate/general.md"
-    ]
-    assert KnowledgeDeclaration(no_candidate_reason="nothing reusable").no_candidate_reason
-    for payload in ({}, {"updated_topics": ["x"], "no_candidate_reason": "also"}):
-        with pytest.raises(ValidationError, match="exclusively"):
-            KnowledgeDeclaration.model_validate(payload)
-    with pytest.raises(ValidationError, match="unique"):
-        KnowledgeDeclaration(updated_topics=["x", "x"])
 
 
 @pytest.mark.parametrize(
     "payload",
     [
-        {"choice": "existing"},
-        {"choice": "new"},
-        {"choice": "package", "package_id": 0},
-        {"choice": "apex", "apex_domain_id": 0},
+        {"choice": "create"},
+        {"choice": "create", "target_package_id": 0},
+        {"choice": "reuse", "target_package_id": -1},
+        {"choice": "repair", "target_package_id": True},
+        {"choice": "repair", "target_package_id": "1"},
+        {"choice": "existing", "target_package_id": 1},
+        {"choice": "reuse", "target_package_id": 1, "script_id": 1},
     ],
 )
-def test_folder_request_rejects_incomplete_target(payload) -> None:
+def test_folder_request_rejects_invalid_package_target(payload) -> None:
     with pytest.raises(ValidationError):
         FolderRequest.model_validate(payload)
 
 
 def test_folder_request_accepts_each_host_owned_target_kind() -> None:
-    assert FolderRequest(choice="existing", script_id=0).script_id == 0
-    assert FolderRequest(choice="new", new_folder_name="example").new_folder_name == "example"
-    assert FolderRequest(choice="package", package_id=7).package_id == 7
-    assert FolderRequest(choice="apex", apex_domain_id=9).apex_domain_id == 9
+    for choice in ("create", "reuse", "repair"):
+        request = FolderRequest(choice=choice, target_package_id=7)
+        assert request.target_package_id == 7
 
 
 def test_control_envelope_schema_is_compact_terminal_wire() -> None:
     schema = control_envelope_schema()
     assert set(schema["properties"]) == {"action", "reason", "payload_json"}
     assert schema["properties"]["action"]["enum"] == ["finish", "refuse"]
+    assert schema["properties"]["reason"]["minLength"] == 1
+    assert schema["properties"]["payload_json"]["enum"] == ["{}"]
     assert schema["required"] == ["action", "reason", "payload_json"]
     assert schema["additionalProperties"] is False
     encoded = json.dumps(schema, separators=(",", ":"))
@@ -428,27 +197,25 @@ def test_control_envelope_schema_is_compact_terminal_wire() -> None:
     assert "anyOf" not in encoded
 
 
-def test_control_envelope_scalar_wire_round_trips_strict_artifacts() -> None:
+def test_control_envelope_wire_round_trips_only_empty_payload() -> None:
     wire = {
         "action": "finish",
         "reason": "validated",
-        "payload_json": json.dumps(_ARTIFACTS.model_dump(mode="json")),
+        "payload_json": "{}",
     }
     assert parse_control_envelope_json(json.dumps(wire)) == ControlEnvelope(
         action="finish",
         reason="validated",
-        artifacts=_ARTIFACTS,
+        payload_json="{}",
     )
 
-    for payload, message in (
-        ({**wire, "phase": "build"}, "must not expose a phase"),
-        ({**wire, "payload_json": '{"action":"finish"}'}, "overrides wire"),
-        (
-            {**wire, "payload_json": json.dumps({"artifacts": _ARTIFACTS.model_dump(mode="json")})},
-            "overrides wire",
-        ),
+    for payload in (
+        {**wire, "phase": "build"},
+        {**wire, "payload_json": "{ }"},
+        {**wire, "payload_json": '{"artifacts":{}}'},
+        {"action": "finish", "reason": "missing payload"},
     ):
-        with pytest.raises((ValueError, ValidationError), match=message):
+        with pytest.raises((ValueError, ValidationError)):
             parse_control_envelope_json(json.dumps(payload))
 
 
@@ -462,10 +229,11 @@ def test_control_envelope_refusal_wire_requires_reason_and_empty_payload() -> No
     assert parse_control_envelope_json(json.dumps(wire)) == ControlEnvelope(
         action="refuse",
         reason="representative pages have incompatible schemas",
+        payload_json="{}",
     )
     with pytest.raises((ValueError, ValidationError), match="non-empty reason"):
         parse_control_envelope_json(json.dumps({**wire, "reason": "  "}))
-    with pytest.raises(ValueError, match="exactly an empty object"):
+    with pytest.raises(ValueError, match="exactly"):
         parse_control_envelope_json(
             json.dumps({**wire, "payload_json": '{"scripts":[]}'})
         )
@@ -496,19 +264,6 @@ def test_create_draft_copies_source_and_discards_it(tmp_path: Path) -> None:
     assert (draft / "0.py").read_text(encoding="utf-8") == "# source\n"
     assert run.discard_draft("target") is True
     assert not draft.exists()
-
-
-def test_folder_lock_is_cross_run_and_owner_checked(tmp_path: Path) -> None:
-    first = AgentRun(tmp_path / "runs", "first").ensure_dirs()
-    second = AgentRun(tmp_path / "runs", "second").ensure_dirs()
-    first.acquire_folder_lock("target", lease_id="owner")
-
-    assert first.active_folder_locks() == frozenset({"target"})
-    with pytest.raises(AgentRunError, match="already locked"):
-        second.acquire_folder_lock("target", lease_id="contender")
-    assert first.release_folder_lock("target", lease_id="wrong") is False
-    assert first.release_folder_lock("target", lease_id="owner") is True
-    second.acquire_folder_lock("target", lease_id="contender")
 
 
 def test_draft_size_limit_is_hard(tmp_path: Path) -> None:
@@ -555,10 +310,10 @@ def test_supervisor_build_is_single_finish_only_turn(tmp_path: Path) -> None:
         )
 
     supervisor = _supervisor(tmp_path, agent_turn)
-    lease = supervisor.grant(
-        FolderRequest(choice="new", new_folder_name="example")
+    supervisor.grant(FolderRequest(choice="create", target_package_id=7))
+    envelope = supervisor.build(
+        prompt="build the package", context={"entry_urls": ["https://example.test/"]}
     )
-    envelope = supervisor.build(prompt="build the package", context={"entry_urls": ["https://example.test/"]})
 
     assert envelope.action == "finish"
     assert supervisor.run.load_session("codex") == "session-1"
@@ -569,8 +324,9 @@ def test_supervisor_build_is_single_finish_only_turn(tmp_path: Path) -> None:
     assert call["resume_session"] is None
     assert call["add_dirs"] is None
     assert call["output_schema"] == control_envelope_schema()
-    assert call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"] == lease.draft_root
-    assert call["mcp_env"][SQLALCHEMY_CEXT_RUNTIME_ENV] == SQLALCHEMY_CEXT_RUNTIME_DISABLED
+    assert call["mcp_env"][BROKER_SOCKET_ENV] == "/tmp/site-ai-broker.sock"
+    assert call["mcp_env"][BROKER_TOKEN_ENV] == "0" * 64
+    assert "WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH" not in call["mcp_env"]
     assert "AUTONOMOUS WORKSPACE" in call["prompt"]
     assert "CODE-SUPPLIED TARGET DATA" not in call["prompt"]
     assert "Apex=" not in call["prompt"]
@@ -578,7 +334,6 @@ def test_supervisor_build_is_single_finish_only_turn(tmp_path: Path) -> None:
 
     assert supervisor.finish().state is LeaseState.FINISHED
     assert supervisor.approve().state is LeaseState.APPROVED
-    assert "target" not in supervisor.run.active_folder_locks()
 
 
 def test_supervisor_keeps_cli_workspace_separate_from_mcp_draft(
@@ -598,9 +353,7 @@ def test_supervisor_keeps_cli_workspace_separate_from_mcp_draft(
         run_id="separate-workspace",
         model_workspace=workspace,
     )
-    lease = supervisor.grant(
-        FolderRequest(choice="new", new_folder_name="example")
-    )
+    lease = supervisor.grant(FolderRequest(choice="create", target_package_id=7))
     supervisor.build(
         prompt="TARGET CONTEXT: one authoritative copy",
         context={"entry_urls": ["https://example.test/"]},
@@ -608,7 +361,9 @@ def test_supervisor_keeps_cli_workspace_separate_from_mcp_draft(
 
     [call] = calls
     assert Path(call["cwd"]) == workspace.resolve()
-    assert call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"] == lease.draft_root
+    assert call["mcp_env"][BROKER_SOCKET_ENV] == "/tmp/site-ai-broker.sock"
+    assert call["mcp_env"][BROKER_TOKEN_ENV] == "0" * 64
+    assert "WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH" not in call["mcp_env"]
     assert Path(call["cwd"]) != Path(lease.draft_root)
     assert list(workspace.iterdir()) == []
     assert str(call["prompt"]).count("TARGET CONTEXT") == 1
@@ -646,7 +401,7 @@ def test_supervisor_records_failed_provider_turns(
         tmp_path,
         lambda **_kwargs: (_ for _ in ()).throw(ProviderError()),
     )
-    supervisor.grant(FolderRequest(choice="new", new_folder_name="example"))
+    supervisor.grant(FolderRequest(choice="create", target_package_id=7))
 
     with pytest.raises(ProviderError):
         supervisor.build(prompt="build")
@@ -659,7 +414,9 @@ def test_supervisor_records_failed_provider_turns(
     assert turn["error_kind"] == "ProviderError"
 
 
-def test_supervisor_resume_uses_persisted_session_and_existing_lease(tmp_path: Path) -> None:
+def test_supervisor_resume_uses_persisted_session_and_existing_lease(
+    tmp_path: Path,
+) -> None:
     first_calls: list[dict[str, object]] = []
 
     def first_turn(**kwargs) -> AgentTurnResult:
@@ -667,7 +424,7 @@ def test_supervisor_resume_uses_persisted_session_and_existing_lease(tmp_path: P
         return AgentTurnResult(envelope=_finish(), session_id="persisted")
 
     first = _supervisor(tmp_path, first_turn, run_id="resume")
-    first.grant(FolderRequest(choice="new", new_folder_name="example"))
+    first.grant(FolderRequest(choice="create", target_package_id=7))
     first.build(prompt="initial")
 
     resumed_calls: list[dict[str, object]] = []
@@ -691,36 +448,55 @@ def test_supervisor_resume_requires_a_persisted_session(tmp_path: Path) -> None:
         tmp_path,
         lambda **_kwargs: AgentTurnResult(envelope=_finish()),
     )
-    supervisor.grant(FolderRequest(choice="new", new_folder_name="example"))
+    supervisor.grant(FolderRequest(choice="create", target_package_id=7))
 
     with pytest.raises(SupervisorStateError, match="persisted agent session"):
         supervisor.build(prompt="resume", resume=True)
 
 
-def test_supervisor_grant_releases_lock_when_draft_creation_fails(tmp_path: Path) -> None:
+def test_supervisor_grant_rejects_a_missing_draft_source(tmp_path: Path) -> None:
     missing = tmp_path / "missing"
     supervisor = _supervisor(
         tmp_path,
         lambda **_kwargs: AgentTurnResult(envelope=_finish()),
         source_dir=missing,
+        target_package_id=3,
     )
 
     with pytest.raises(AgentRunError, match="source is not a directory"):
-        supervisor.grant(FolderRequest(choice="existing", script_id=3))
-    assert supervisor.run.active_folder_locks() == frozenset()
+        supervisor.grant(FolderRequest(choice="reuse", target_package_id=3))
 
 
-def test_supervisor_discard_removes_draft_and_releases_lock(tmp_path: Path) -> None:
+def test_supervisor_grant_removes_a_draft_that_exceeds_its_limit(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "large.bin").write_bytes(b"x" * 11)
+    supervisor = _supervisor(
+        tmp_path,
+        lambda **_kwargs: AgentTurnResult(envelope=_finish()),
+        source_dir=source,
+        max_draft_bytes=10,
+        target_package_id=3,
+    )
+
+    with pytest.raises(AgentRunError, match="exceeds size limit"):
+        supervisor.grant(FolderRequest(choice="reuse", target_package_id=3))
+
+    assert not supervisor.run.draft_root("target").exists()
+
+
+def test_supervisor_discard_removes_draft(tmp_path: Path) -> None:
     supervisor = _supervisor(
         tmp_path,
         lambda **_kwargs: AgentTurnResult(envelope=_finish()),
     )
-    lease = supervisor.grant(FolderRequest(choice="new", new_folder_name="example"))
+    lease = supervisor.grant(FolderRequest(choice="create", target_package_id=7))
     draft = Path(lease.draft_root)
 
     assert supervisor.discard().state is LeaseState.DISCARDED
     assert not draft.exists()
-    assert supervisor.run.active_folder_locks() == frozenset()
 
 
 def test_supervisor_rejects_run_root_inside_repository(tmp_path: Path) -> None:
@@ -734,48 +510,38 @@ def test_supervisor_rejects_run_root_inside_repository(tmp_path: Path) -> None:
             repo_root=repo,
             apex_domain_id=7,
             apex_hostname="example.test",
+            authoring_mcp_env={
+                BROKER_SOCKET_ENV: "/tmp/site-ai-broker.sock",
+                BROKER_TOKEN_ENV: "0" * 64,
+            },
+            authoring_handoff=_TestAuthoringHandoff(3),
             agent_turn=lambda **_kwargs: AgentTurnResult(envelope=_finish()),
-            validate_target=lambda _request: ResolvedTarget("target", None),
+            validate_target=lambda _request: ResolvedTarget("target", None, 3),
         )
 
 
-def test_supervisor_mcp_env_exposes_only_validated_roots_and_baseline(
+def test_supervisor_mcp_env_exposes_only_the_broker_capability(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    reference = tmp_path / "reference"
-    reference.mkdir()
-    broker_root = tmp_path / "broker"
-    broker_root.mkdir()
-    monkeypatch.setenv("WEBARCHIVER_SITE_AI_MCP_PYTHONPATH", str(broker_root))
     monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "sqlite+pysqlite:///test.sqlite3")
     monkeypatch.setenv("WEBARCHIVER_PROXY_POOL_ENABLED", "true")
     monkeypatch.setenv("WEBARCHIVER_PROXY_COOLDOWN_SECONDS", "5.0")
-    monkeypatch.setenv("WEBARCHIVER_SITE_AI_SQLITE_EVALUATION", "1")
-    monkeypatch.setenv(
-        "WEBARCHIVER_SITE_AI_SQLITE_EVALUATION_CUSTOM_TABLES",
-        "1",
-    )
     supervisor = _supervisor(
         tmp_path,
         lambda **_kwargs: AgentTurnResult(envelope=_finish()),
-        reference_root=reference,
-        candidate_knowledge_baseline={"candidate/general.md": "abc"},
     )
-    supervisor.grant(FolderRequest(choice="new", new_folder_name="example"))
+    supervisor.grant(FolderRequest(choice="create", target_package_id=7))
 
     env = supervisor._mcp_env()
 
-    assert env["WEBARCHIVER_SITE_AI_MCP_REFERENCE_ROOT"] == str(reference.resolve())
-    assert json.loads(env["WEBARCHIVER_SITE_AI_MCP_CANDIDATE_KNOWLEDGE_BASELINE"]) == {
-        "candidate/general.md": "abc"
-    }
-    assert os.path.isabs(env["PYTHONPATH"].split(os.pathsep)[0])
-    assert env["WEBARCHIVER_PROXY_POOL_ENABLED"] == "true"
-    assert env["WEBARCHIVER_PROXY_COOLDOWN_SECONDS"] == "5.0"
-    assert env["WEBARCHIVER_SITE_AI_SQLITE_EVALUATION"] == "1"
-    assert env["WEBARCHIVER_SITE_AI_SQLITE_EVALUATION_CUSTOM_TABLES"] == "1"
-    assert env[SQLALCHEMY_CEXT_RUNTIME_ENV] == SQLALCHEMY_CEXT_RUNTIME_DISABLED
+    assert env[BROKER_SOCKET_ENV] == "/tmp/site-ai-broker.sock"
+    assert env[BROKER_TOKEN_ENV] == "0" * 64
+    assert set(env) == {BROKER_SOCKET_ENV, BROKER_TOKEN_ENV}
+    assert "WEBARCHIVER_DATABASE_URL" not in env
+    assert "WEBARCHIVER_PROXY_POOL_ENABLED" not in env
+    assert "WEBARCHIVER_PROXY_COOLDOWN_SECONDS" not in env
+    assert "WEBARCHIVER_SITE_AI_MCP_REFERENCE_ROOT" not in env
 
 
 def test_supervisor_build_rejects_symlink_created_by_agent(tmp_path: Path) -> None:
@@ -787,7 +553,7 @@ def test_supervisor_build_rejects_symlink_created_by_agent(tmp_path: Path) -> No
         return AgentTurnResult(envelope=_finish(), session_id="session")
 
     supervisor = _supervisor(tmp_path, agent_turn)
-    supervisor.grant(FolderRequest(choice="new", new_folder_name="example"))
+    supervisor.grant(FolderRequest(choice="create", target_package_id=7))
 
     with pytest.raises(AgentRunError, match="symlink"):
         supervisor.build(prompt="build")
@@ -800,3 +566,36 @@ def test_supervisor_build_requires_an_active_lease(tmp_path: Path) -> None:
     )
     with pytest.raises(SupervisorStateError, match="active lease"):
         supervisor.build(prompt="build")
+
+
+def test_validation_retries_have_no_host_attempt_cap(tmp_path: Path) -> None:
+    turns = 0
+
+    def agent_turn(**_kwargs) -> AgentTurnResult:
+        nonlocal turns
+        turns += 1
+        action = "refuse" if turns == 6 else "finish"
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                action=action,
+                reason="stop now" if action == "refuse" else "candidate ready",
+                payload_json="{}",
+            ),
+            session_id="persisted",
+        )
+
+    supervisor = _supervisor(tmp_path, agent_turn, target_package_id=3)
+
+    def reject_candidate(_lease, _envelope):
+        raise ValueError("still invalid")
+
+    outcome = drive_autonomous_session(
+        supervisor,
+        prompt="author candidate",
+        target=FolderRequest(choice="create", target_package_id=3),
+        validate_finish=reject_candidate,
+    )
+
+    assert turns == 6
+    assert outcome.decision == "refused"
+    assert not Path(outcome.lease.draft_root).exists()

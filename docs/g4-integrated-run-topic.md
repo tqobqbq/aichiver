@@ -1,8 +1,9 @@
 # G4：`webarchiver run-topic`
 
-`run-topic` 是本机批处理入口，按顺序执行 seed、有限 frontier loop 和可选 Site-AI 生成。它不是 daemon，也不保存逐轮运行日志。
+`run-topic` 是本机批处理组合入口，不是daemon，也不建立逐轮运行历史。它可以组合seed、有限frontier
+loop和Site-AI workflow触发；每个阶段仍必须遵守自己的transaction、gate和持久化边界。
 
-## 前置检查
+## 前置条件
 
 ```bash
 make local-migrate
@@ -10,63 +11,56 @@ make local-bootstrap
 make local-schema-drift-check
 ```
 
-schema check 必须显示 `expected_revision=0106_unix_json_times` 且 `status=ready`。配置来源和重建警告见 `docs/setup-local.md`。
+schema check必须显示`expected_revision=0001_fresh_schema`和`status=ready`。项目只支持fresh database，
+没有旧revision upgrade/stamp路径。
 
-## 使用
-
-```bash
-python3 -m webarchiver.main run-topic \
-  --max-iterations 80 \
-  --max-seconds 1200
-```
-
-等价 Make 入口：
+当前命令参数以：
 
 ```bash
-make local-run-topic ARGS="--max-iterations 80 --max-seconds 1200"
+python3 -m webarchiver.main run-topic --help
 ```
 
-常用开关：
+为准。历史文档中的extractor、script ID、固定trial次数或旧package状态不能作为参数契约。
 
-- `--reset`：seed 前重置 `get_urls` 的评分、抑制和 attempt 摘要；不删除 URL、capture 或 Artifact。
-- `--no-seed`：跳过 topic profile 的 seed capture。
-- `--no-extractor`：跳过最后的 Site-AI generation。
-- `--extractor-top-apex N`：限制 generation 阶段检查的 apex 数。
-- `--extractor-min-captures N`：只让累计成功/失败 capture 数不少于 N 的 apex 进入 generation 候选；默认值见 CLI help。
-- `--max-iterations` / `--max-seconds`：只限制本次 frontier phase。单线程循环中，一次返回的 frontier outcome 和一次实际派发的 active-plan slice 都各计一个 iteration；空轮询不计数。
+## Seed 与 Frontier
 
-## 三个阶段
+Seed负责把明确选择的GET URL提交到frontier。是否同时做显式archive capture必须由当前命令/API明确
+选择；普通router fetch不能因为是seed而自动保存response。
 
-### 1. Seed
+Frontier按`get_urls.id`执行id-watermark sweep：
 
-从 `config/topic-profile.json` 读取 `seed_urls`，逐个调用 `ArchiveService.capture_url()` 并提交。HTML 发现候选通过静态结构型 DOM 文本/结构规则、FTRL 和概率带准入，批量写入 `get_urls`；完整文本边界见 `docs/candidate-discovery-learning1.md`。
+- topic score只参与发现准入，不重新排序已准入URL；
+- fast-feedback lane可以先执行，但属于同一完成屏障；
+-成功/失败attempt与完成水位可靠结算后才推进cursor；
+- waiting/updating取消推进cursor但不记attempt/result；
+- global maintenance、DB读取/结算失败或COMMIT不确定不运行也不推进；
+-达到本次时间/迭代边界时flush已可靠完成的buffer，不越过未结算项。
 
-### 2. Frontier loop
+详细语义见`docs/g2-topic-frontier-loop.md`。
 
-`archive_service.run_next_frontier()` 使用 `SweepFrontier`：
+## Site-AI workflow 触发
 
-- fast-feedback lane 优先；普通项按 `get_urls.id` sweep。
-- `topic_score` 只控制发现准入，不改变 sweep 顺序。
-- 成功/失败事实攒批写回，并与完成水位同事务推进。
-- 达到时间/迭代上限或当前队列耗尽时结束。
-- 结束前 flush frontier；模型有更新时，同时保存 WAFT 权重和 checkpoint 匹配的 `<WAFT 路径>.calibration.json`。
+组合入口只可以为选中的apex创建fresh unfinished job；它不能自动接受或激活代码。LLM随后可决定不创建、
+复用/修改已有非零active package或创建新package。candidate在Git外生成，并严格经历：
 
-本阶段也可以执行到期 active plans。主动 plan 的持久化、gateway 和限速语义见 `docs/script-runtime.md`。
+```text
+static checks
+→ prepare + trial + cleanup + rollback
+→ human review
+→ accept only: accepted commit + formal prepare + atomic activation
+```
 
-### 3. Site-AI generation
-
-除非设置 `--no-extractor`，命令按 `coalesce(success_count, 0) + coalesce(failure_count, 0)` 降序、apex id 升序选择前 N 个未删除 apex，逐个调用 `SiteAiCrawlerGenerationService.maybe_generate_for_apex_id()`。生成结果仍需经过 draft validation、trial 和人工审核；运行 `run-topic` 不等于自动晋升 package。
-
-生成期脚本/codec/router 先写仓库外 draft/review 区；审核晋升后才更新 `apex_domains.route_script_id`。`script_id=0` 是合法默认 package，不是“未生成”哨兵。
+默认current是`apex_domains.site_ai_package_id=0`，不是NULL或“未生成”script哨兵。生成/验证期间current
+不变，pending/waiting表达未完成binding。`run-topic`成功返回只表示workflow已触发或某阶段已完成，不等于
+人工accept、正式prepare或package active。
 
 ## 输出与失败
 
-最终 JSON 包含 topic、总耗时、各 phase 结果和当前 `get_urls`、fetched URL、GET capture、crawler script 计数。它是当次观测输出，不是持久审计表。
+命令输出应保持有界，只报告当次phase摘要、frontier统计和workflow receipt；它不是持久审计表，也不能
+装载网页response、candidate正文、trial transcript或无限错误列表。
 
-- 单个 seed 异常会终止命令。
-- generation 按 apex 捕获异常并在结果中记录有界错误，继续下一个 apex。
-- generation 返回 `refused` 是受支持的结果状态，不等同于抛出异常。
-- frontier 的 durable outcome 只有在 capture/replay/Artifact settlement 通过后才能推进完成水位。
-- Site-AI trial 成功不等于 public durable capture。
-
-本机 seed + frontier smoke 位于 `tests/integration/test_frontier_local_crawl_smoke.py::test_run_topic_local_smoke_runs_seed_and_frontier_loop`。真实 LLM 和第三方站点不属于默认测试。
+- DB不可用时停止依赖DB的阶段，不绕过status检查继续；
+- 单个正常fetch失败是本轮attempt并可推进cursor；
+- Site-AI validation失败保留/结算当前workflow，由LLM决定是否修改继续；
+- LLM决定none不产生package row，与人工reject已创建candidate不同；
+-第三方live target与真实LLM验证必须显式opt in，不属于默认unit test。

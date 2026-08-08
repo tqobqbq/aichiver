@@ -2,8 +2,19 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from webarchiver.application.config_validation import validate_config
 from webarchiver.settings import Settings
+
+
+@pytest.mark.parametrize(
+    "role",
+    ("", "owner; RESET ROLE", "two roles", "9owner", "x" * 64),
+)
+def test_database_owner_role_is_one_safe_postgres_identifier(role: str) -> None:
+    with pytest.raises(ValueError, match="database owner role"):
+        Settings(_env_file=None, database_owner_role=role)
 
 
 def test_validate_config_accepts_single_active_topic_profile(tmp_path) -> None:

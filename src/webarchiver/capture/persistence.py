@@ -562,8 +562,6 @@ def _capture_payload(capture: object, kind: str) -> dict[str, object]:
     fields = [
         "id",
         "url_id",
-        "script_id",
-        "artifact_processor_script_id",
         "proxy_endpoint_id",
         "trigger_type",
         "status",

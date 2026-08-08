@@ -79,17 +79,9 @@ def shaped_training_reward(
     return round(reward, 4), components
 
 
-def page_quality_evidence(readability_signal: object) -> dict[str, object] | None:
-    """Deprecated shim: re-homed to extract.readable_text.page_quality_evidence."""
-    from webarchiver.extract.readable_text import page_quality_evidence as _impl
-
-    return _impl(readability_signal)
-
-
 __all__ = [
     "hub_credit",
     "int_or_default",
-    "page_quality_evidence",
     "quality_factor",
     "shaped_training_reward",
     "training_reward",

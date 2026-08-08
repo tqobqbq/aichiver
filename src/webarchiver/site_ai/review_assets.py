@@ -1,23 +1,12 @@
 from __future__ import annotations
 
-import fcntl
 import hashlib
-import json
-import os
 import re
-import secrets
-import stat
 from pathlib import Path
 from typing import Iterable
 
-from webarchiver.paths import site_packages_root_in
-from webarchiver.script_runtime.loader import get_script_root
+from webarchiver.paths import scripts_root, site_packages_root_in
 
-
-GLOBAL_ASSETS = {
-    "global_prompt": Path("global_prompt.md"),
-    "global_notes": Path("global_notes.md"),
-}
 
 GLOBAL_KNOWLEDGE_DIR = Path("knowledge")
 GLOBAL_KNOWLEDGE_INDEX = GLOBAL_KNOWLEDGE_DIR / "index.md"
@@ -30,18 +19,6 @@ CANDIDATE_KNOWLEDGE_MAX_TOTAL_BYTES_PER_APEX = 32 * 1024
 CANDIDATE_KNOWLEDGE_BASELINE_ENV = (
     "WEBARCHIVER_SITE_AI_MCP_CANDIDATE_KNOWLEDGE_BASELINE"
 )
-REVIEW_HISTORY_MAX_BYTES = 16 * 1024 * 1024
-
-_REVIEW_DIRNAME = "reviews"
-_REVIEW_HISTORY_NAME = "review_history.jsonl"
-_REVIEW_TEMP_PREFIX = ".review_history."
-_REVIEW_TEMP_ATTEMPTS = 32
-_REVIEW_IO_CHUNK_BYTES = 1024 * 1024
-_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
-_DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
-_REGULAR_OPEN_FLAGS = os.O_NOFOLLOW | _CLOEXEC | _NONBLOCK
-
 _CANDIDATE_NOISE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "literal_url",
@@ -100,37 +77,6 @@ class CandidateKnowledgeBudgetError(ValueError):
     """One apex's unreviewed candidate library exceeded a bounded budget."""
 
 
-class ReviewHistoryError(ValueError):
-    """A review history cannot be updated without preserving a valid JSONL file."""
-
-
-class ReviewHistoryBudgetExceeded(ReviewHistoryError):
-    """A review history update exceeded its bounded copy-on-write budget."""
-
-
-PACKAGE_ASSETS = {
-    "local_prompt": Path("prompts") / "local_prompt.md",
-    "local_notes": Path("notes") / "local_notes.md",
-    "route_notes": Path("notes") / "route_notes.md",
-    "known_failures": Path("notes") / "known_failures.md",
-}
-
-
-def read_global_assets() -> dict[str, str]:
-    """Read legacy admin/review assets, never generation-agent knowledge."""
-
-    root = _site_packages_root()
-    return {key: _read_text(root / relative) for key, relative in GLOBAL_ASSETS.items()}
-
-
-def write_global_asset(key: str, content: str) -> str:
-    if key not in GLOBAL_ASSETS:
-        raise ValueError(f"unsupported global asset: {key}")
-    path = _site_packages_root() / GLOBAL_ASSETS[key]
-    _write_text(path, content)
-    return str(path)
-
-
 def list_global_knowledge(
     *,
     scope: str = "approved",
@@ -182,8 +128,8 @@ def list_global_knowledge(
             try:
                 relative = _safe_candidate_relative(virtual_candidate).as_posix()
             except ValueError:
-                # Legacy uncategorized candidates remain host data, but are no
-                # longer valid generation input or current-session output.
+                # Files outside the categorized candidate namespace are not
+                # generation input or current-session output.
                 continue
         if prefix_parts and not _knowledge_matches_prefix(
             relative,
@@ -264,6 +210,48 @@ def write_candidate_knowledge(
     path = _knowledge_path(scoped.as_posix())
     _write_text(path, content)
     return str(path)
+
+
+def promote_candidate_knowledge(
+    candidate_path: str,
+    approved_path: str,
+    reviewed_content: str,
+    *,
+    apex_domain_id: int,
+    expected_candidate_sha256: str,
+    forbidden_terms: Iterable[str] = (),
+) -> str:
+    """Promote one explicitly reviewed candidate topic into approved knowledge."""
+
+    candidate = _safe_candidate_relative(_safe_knowledge_relative(candidate_path))
+    scoped = _scoped_candidate_relative(candidate, apex_domain_id=apex_domain_id)
+    source = _knowledge_path(scoped.as_posix())
+    try:
+        payload = source.read_bytes()
+    except FileNotFoundError as exc:
+        raise ValueError("candidate knowledge topic is unavailable") from exc
+    observed = hashlib.sha256(payload).hexdigest()
+    expected = str(expected_candidate_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected) or observed != expected:
+        raise ValueError("candidate knowledge topic changed during review")
+
+    approved = _safe_knowledge_relative(approved_path)
+    if _is_candidate_relative(approved):
+        raise ValueError("approved knowledge path must not use candidate namespace")
+    content = str(reviewed_content)
+    if len(content.encode("utf-8")) > CANDIDATE_KNOWLEDGE_MAX_TOPIC_BYTES:
+        raise CandidateKnowledgeBudgetError(
+            "approved topic exceeds the reviewed per-topic byte budget"
+        )
+    issues = candidate_knowledge_noise_issues(
+        f"{approved.as_posix()}\n{content}",
+        forbidden_terms=forbidden_terms,
+    )
+    if issues:
+        raise CandidateKnowledgeNoiseError(issues)
+    target = _knowledge_path(approved.as_posix())
+    _write_text(target, content)
+    return str(target)
 
 
 def candidate_knowledge_snapshot(*, apex_domain_id: int) -> dict[str, str]:
@@ -403,370 +391,6 @@ def ensure_global_knowledge(files: Iterable[tuple[str, str]] | None = None) -> N
             _write_text(path, content)
 
 
-def read_package_assets(package_path: str) -> dict[str, str]:
-    root = Path(package_path)
-    return {key: _read_text(root / relative) for key, relative in PACKAGE_ASSETS.items()}
-
-
-def write_package_asset(package_path: str, key: str, content: str) -> str:
-    if key not in PACKAGE_ASSETS:
-        raise ValueError(f"unsupported package asset: {key}")
-    path = Path(package_path) / PACKAGE_ASSETS[key]
-    _write_text(path, content)
-    return str(path)
-
-
-def append_review_event_rows(package_path: str, rows: Iterable[str]) -> None:
-    """Atomically append a bounded, valid JSONL batch across processes."""
-
-    batch = _review_event_batch(rows)
-    if not batch:
-        return
-    package_fd = _open_review_directory(Path(package_path), label="site package")
-    try:
-        reviews_fd = _open_reviews_directory(package_fd)
-        try:
-            _append_review_batch(reviews_fd, batch)
-        finally:
-            os.close(reviews_fd)
-    finally:
-        os.close(package_fd)
-
-
-def _review_event_batch(rows: Iterable[str]) -> bytes:
-    payload = bytearray()
-    for row in rows:
-        if not isinstance(row, str) or not row:
-            raise ReviewHistoryError("review audit rows must be non-empty strings")
-        encoded = row.encode("utf-8")
-        if len(payload) + len(encoded) > REVIEW_HISTORY_MAX_BYTES:
-            raise ReviewHistoryBudgetExceeded(
-                f"review audit batch exceeds {REVIEW_HISTORY_MAX_BYTES} bytes"
-            )
-        _validate_review_jsonl(encoded, label="review audit batch")
-        payload.extend(encoded)
-    return bytes(payload)
-
-
-def _open_review_directory(path: Path, *, label: str, dir_fd: int | None = None) -> int:
-    if dir_fd is None and (not str(path).strip() or not path.name or ".." in path.parts):
-        raise ReviewHistoryError("review audit package path must name a safe directory")
-    try:
-        descriptor = os.open(path, _DIRECTORY_OPEN_FLAGS, dir_fd=dir_fd)
-    except OSError as exc:
-        raise ReviewHistoryError(f"review audit {label} must be a plain directory") from exc
-    try:
-        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
-            raise ReviewHistoryError(f"review audit {label} must be a plain directory")
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-def _open_reviews_directory(package_fd: int) -> int:
-    created = False
-    try:
-        os.mkdir(_REVIEW_DIRNAME, mode=0o755, dir_fd=package_fd)
-        created = True
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        raise ReviewHistoryError("review audit directory cannot be created safely") from exc
-    reviews_fd = _open_review_directory(
-        Path(_REVIEW_DIRNAME),
-        label="reviews directory",
-        dir_fd=package_fd,
-    )
-    if created:
-        try:
-            os.fsync(package_fd)
-        except BaseException:
-            os.close(reviews_fd)
-            raise
-    return reviews_fd
-
-
-def _append_review_batch(reviews_fd: int, batch: bytes) -> None:
-    fcntl.flock(reviews_fd, fcntl.LOCK_EX)
-    history_fd: int | None = None
-    temporary_fd: int | None = None
-    temporary_name: str | None = None
-    temporary_state: os.stat_result | None = None
-    replaced = False
-    try:
-        history_fd, history_state = _open_existing_history(reviews_fd)
-        existing = (
-            _read_bounded_history(history_fd, history_state)
-            if history_fd is not None and history_state is not None
-            else b""
-        )
-        _validate_review_jsonl(existing, label="existing review history")
-        if len(existing) + len(batch) > REVIEW_HISTORY_MAX_BYTES:
-            raise ReviewHistoryBudgetExceeded(
-                f"review history exceeds {REVIEW_HISTORY_MAX_BYTES} bytes"
-            )
-        temporary_fd, temporary_name, temporary_state = _create_review_temp(
-            reviews_fd,
-            mode=(stat.S_IMODE(history_state.st_mode) if history_state else 0o644),
-        )
-        _write_all(temporary_fd, existing)
-        _write_all(temporary_fd, batch)
-        os.fsync(temporary_fd)
-        _require_temp_complete(
-            temporary_fd,
-            temporary_state,
-            size=len(existing) + len(batch),
-        )
-        _require_history_unchanged(
-            reviews_fd,
-            history_fd=history_fd,
-            expected=history_state,
-        )
-        _require_entry_identity(
-            reviews_fd,
-            temporary_name,
-            temporary_state,
-            label="temporary file",
-        )
-        os.replace(
-            temporary_name,
-            _REVIEW_HISTORY_NAME,
-            src_dir_fd=reviews_fd,
-            dst_dir_fd=reviews_fd,
-        )
-        replaced = True
-        os.fsync(reviews_fd)
-    finally:
-        if history_fd is not None:
-            os.close(history_fd)
-        if temporary_fd is not None:
-            os.close(temporary_fd)
-        if temporary_name is not None and temporary_state is not None and not replaced:
-            _unlink_owned_temp(reviews_fd, temporary_name, temporary_state)
-
-
-def _open_regular_at(
-    directory_fd: int,
-    name: str,
-    flags: int,
-    *,
-    mode: int = 0o600,
-    label: str,
-) -> tuple[int, os.stat_result]:
-    try:
-        descriptor = os.open(
-            name,
-            flags | _REGULAR_OPEN_FLAGS,
-            mode,
-            dir_fd=directory_fd,
-        )
-    except OSError as exc:
-        raise ReviewHistoryError(f"review audit {label} must be a plain regular file") from exc
-    try:
-        state = os.fstat(descriptor)
-        if not stat.S_ISREG(state.st_mode):
-            raise ReviewHistoryError(
-                f"review audit {label} must be a plain regular file"
-            )
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor, state
-
-
-def _open_existing_history(
-    reviews_fd: int,
-) -> tuple[int | None, os.stat_result | None]:
-    try:
-        return _open_regular_at(
-            reviews_fd,
-            _REVIEW_HISTORY_NAME,
-            os.O_RDONLY,
-            label="history file",
-        )
-    except ReviewHistoryError as exc:
-        if isinstance(exc.__cause__, FileNotFoundError):
-            return None, None
-        raise
-
-
-def _read_bounded_history(descriptor: int, initial: os.stat_result) -> bytes:
-    if initial.st_size > REVIEW_HISTORY_MAX_BYTES:
-        raise ReviewHistoryBudgetExceeded(
-            f"existing review history exceeds {REVIEW_HISTORY_MAX_BYTES} bytes"
-        )
-    payload = bytearray()
-    while True:
-        chunk = os.read(
-            descriptor,
-            min(
-                _REVIEW_IO_CHUNK_BYTES,
-                REVIEW_HISTORY_MAX_BYTES + 1 - len(payload),
-            ),
-        )
-        if not chunk:
-            break
-        payload.extend(chunk)
-        if len(payload) > REVIEW_HISTORY_MAX_BYTES:
-            raise ReviewHistoryBudgetExceeded(
-                f"existing review history exceeds {REVIEW_HISTORY_MAX_BYTES} bytes"
-            )
-    final = os.fstat(descriptor)
-    if (
-        final.st_size != len(payload)
-        or final.st_size != initial.st_size
-        or final.st_mtime_ns != initial.st_mtime_ns
-        or final.st_ctime_ns != initial.st_ctime_ns
-    ):
-        raise ReviewHistoryError("existing review history changed while it was read")
-    return bytes(payload)
-
-
-def _create_review_temp(
-    reviews_fd: int,
-    *,
-    mode: int,
-) -> tuple[int, str, os.stat_result]:
-    for _ in range(_REVIEW_TEMP_ATTEMPTS):
-        name = f"{_REVIEW_TEMP_PREFIX}{secrets.token_hex(12)}.tmp"
-        try:
-            descriptor, state = _open_regular_at(
-                reviews_fd,
-                name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                mode=mode,
-                label="temporary file",
-            )
-            return descriptor, name, state
-        except ReviewHistoryError as exc:
-            if isinstance(exc.__cause__, FileExistsError):
-                continue
-            raise
-    raise ReviewHistoryError("cannot allocate a unique review history temporary file")
-
-
-def _write_all(descriptor: int, payload: bytes) -> None:
-    view = memoryview(payload)
-    while view:
-        written = os.write(descriptor, view)
-        if written <= 0:
-            raise OSError("review history write made no progress")
-        view = view[written:]
-
-
-def _require_temp_complete(
-    descriptor: int,
-    expected: os.stat_result,
-    *,
-    size: int,
-) -> None:
-    current = os.fstat(descriptor)
-    if (
-        not stat.S_ISREG(current.st_mode)
-        or current.st_dev != expected.st_dev
-        or current.st_ino != expected.st_ino
-        or current.st_size != size
-    ):
-        raise ReviewHistoryError("review history temporary file is incomplete")
-
-
-def _unlink_owned_temp(
-    reviews_fd: int,
-    name: str,
-    expected: os.stat_result,
-) -> None:
-    try:
-        current = os.stat(name, dir_fd=reviews_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if (
-        stat.S_ISREG(current.st_mode)
-        and current.st_dev == expected.st_dev
-        and current.st_ino == expected.st_ino
-    ):
-        os.unlink(name, dir_fd=reviews_fd)
-
-
-def _require_history_unchanged(
-    reviews_fd: int,
-    *,
-    history_fd: int | None,
-    expected: os.stat_result | None,
-) -> None:
-    if history_fd is None or expected is None:
-        try:
-            os.stat(
-                _REVIEW_HISTORY_NAME,
-                dir_fd=reviews_fd,
-                follow_symlinks=False,
-            )
-        except FileNotFoundError:
-            return
-        raise ReviewHistoryError("review history appeared during atomic update")
-    current = os.fstat(history_fd)
-    if (
-        current.st_dev != expected.st_dev
-        or current.st_ino != expected.st_ino
-        or current.st_size != expected.st_size
-        or current.st_mtime_ns != expected.st_mtime_ns
-        or current.st_ctime_ns != expected.st_ctime_ns
-    ):
-        raise ReviewHistoryError("existing review history changed during atomic update")
-    _require_entry_identity(
-        reviews_fd,
-        _REVIEW_HISTORY_NAME,
-        expected,
-        label="history file",
-    )
-
-
-def _require_entry_identity(
-    directory_fd: int,
-    name: str,
-    expected: os.stat_result,
-    *,
-    label: str,
-) -> None:
-    try:
-        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-    except OSError as exc:
-        raise ReviewHistoryError(f"review audit {label} changed during update") from exc
-    if (
-        not stat.S_ISREG(current.st_mode)
-        or current.st_dev != expected.st_dev
-        or current.st_ino != expected.st_ino
-    ):
-        raise ReviewHistoryError(f"review audit {label} changed during update")
-
-
-def _validate_review_jsonl(payload: bytes, *, label: str) -> None:
-    if not payload:
-        return
-    if not payload.endswith(b"\n"):
-        raise ReviewHistoryError(f"{label} must end with a newline")
-    start = 0
-    while start < len(payload):
-        end = payload.find(b"\n", start)
-        raw_line = payload[start:end]
-        if not raw_line:
-            raise ReviewHistoryError(f"{label} contains an empty row")
-        try:
-            row = json.loads(
-                raw_line.decode("utf-8"),
-                parse_constant=_reject_review_json_constant,
-            )
-        except (UnicodeError, ValueError, RecursionError) as exc:
-            raise ReviewHistoryError(f"{label} contains invalid JSON") from exc
-        if not isinstance(row, dict):
-            raise ReviewHistoryError(f"{label} rows must be JSON objects")
-        start = end + 1
-
-
-def _reject_review_json_constant(value: str) -> None:
-    raise ValueError(f"non-finite JSON constant is not allowed: {value}")
-
-
 def _read_text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
@@ -775,7 +399,7 @@ def _read_text(path: Path) -> str:
 
 
 def _site_packages_root() -> Path:
-    return site_packages_root_in(get_script_root())
+    return site_packages_root_in(scripts_root())
 
 
 def _knowledge_path(relative_path: str) -> Path:

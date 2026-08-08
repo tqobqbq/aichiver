@@ -99,6 +99,7 @@ dataset benchmark 含 `tracemalloc`，总墙钟不能当作 inducer scaling。sc
 - induction 页 `ok`、zero drift、masked round-trip、codec text/semantic fixed point、governance；
 - production 恰好一个 unified codec，forms 只表达有重复证据的互斥 DOM 形态；
 - heldout status/repair signal、字段 micro-F1、record exact、mapped/overcapture 诊断；
+- gold 中未映射值的比率字段只有 `gold_unmapped_value_rate`；不接受或输出旧 `extra_value_rate` alias；
 - mutation 的 applicability、status、record preservation 与 round-trip 分开报告；不可适用不能记为成功或失败；
 - mixed routing 的 coverage、wrong-route、candidate overlap 和 cross-label ambiguity 分开；
 - Dragnet content recall、noise leakage、volatile F1、complete-without-noise 和 byte-exact round-trip；

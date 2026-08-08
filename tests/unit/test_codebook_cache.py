@@ -12,7 +12,6 @@ from webarchiver.db.codebooks import (
     scheme_codes,
 )
 from webarchiver.db.models import Base, SchemeCode
-from webarchiver.db.session import bind_trial_schema, reset_trial_schema
 
 
 @pytest.fixture
@@ -112,27 +111,6 @@ def test_reverse_lookup_publishes_after_commit(db: Session) -> None:
     db.commit()
     assert scheme_codes.name_for(db, code_id) == "https"
     assert scheme_codes.name_for(db, 10_000) is None
-
-
-def test_trial_schema_gets_its_own_bucket(db: Session) -> None:
-    public_id = scheme_codes.get_or_create(db, "https")
-    db.commit()
-
-    token = bind_trial_schema("trial_abc")
-    original_query = db.query
-    db.query = _forbid_query  # type: ignore[method-assign]
-    try:
-        # Different bucket: the public entry must not satisfy this lookup.
-        with pytest.raises(AssertionError, match="trial bucket"):
-            scheme_codes.get_or_create(db, "https")
-    finally:
-        db.query = original_query  # type: ignore[method-assign]
-        reset_trial_schema(token)
-    assert scheme_codes.get_or_create(db, "https") == public_id
-
-
-def _forbid_query(*_args):
-    raise AssertionError("trial bucket must not see public cache")
 
 
 def test_clear_and_info_shapes() -> None:

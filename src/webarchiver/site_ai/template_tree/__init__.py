@@ -1,8 +1,8 @@
-"""G3 template-wrapper engine — token-diff HTML wrapper induction.
+"""Token-diff HTML template induction, extraction, and rendering.
 
 Multi-page token diff → one *template with holes* (real HTML, byte-faithful
-FIXED). The same artifact renders forward, extracts backward, and is the drift
-contract + record schema. See docs/g3-template-wrapper-render-extraction-design.md.
+FIXED). The same artifact renders forward, extracts backward, and reports drift.
+See ``docs/template-tree-codec-contract-reference.md``.
 """
 
 from webarchiver.site_ai.template_tree.extract import (

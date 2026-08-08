@@ -7,8 +7,8 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from webarchiver.paths import (
-    DEFAULT_GENERATED_SCRIPTS_DIR,
     DEFAULT_LOCAL_ARTIFACT_ROOT,
+    DEFAULT_PROJECT_ROOT,
     DEFAULT_SCRIPTS_ROOT,
 )
 from webarchiver.request_identity import (
@@ -38,23 +38,21 @@ class Settings(BaseSettings):
     replay_origin: str = "http://replay.localhost:8000"
 
     database_url: str = "postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver"
-    trial_database_url: str | None = None
-    enable_trial_db_role_isolation: bool = False
-    trial_db_role_name: str | None = None
+    database_owner_role: str = "webarchiver_owner"
 
     secret_key: str = Field(default=DEFAULT_SECRET_KEY, min_length=8)
     access_token_ttl_seconds: int = 60 * 60 * 12
 
     scripts_root: str = str(DEFAULT_SCRIPTS_ROOT)
-    generated_scripts_dir: str = str(DEFAULT_GENERATED_SCRIPTS_DIR)
     local_artifact_root: str = str(DEFAULT_LOCAL_ARTIFACT_ROOT)
     local_artifact_packfile_max_bytes: int = Field(default=10 * 1024 * 1024 * 1024, gt=0)
     # Stable zero-config fallback for tests/local use. A deployment generates
     # and pins its own value before the first multipart POST capture.
     multipart_boundary: str = DEFAULT_MULTIPART_BOUNDARY
     topic_profile_path: str = "config/topic-profile.json"
+    public_suffix_list_path: str | None = None
+    tldextract_offline: bool = False
 
-    default_workspace_name: str = "default"
     max_link_candidates_per_page: int = 500
     frontier_model_path: str = "data/frontier-visible-dom-v1.waft"
     frontier_model_save_every_updates: int = Field(default=200, gt=0)
@@ -69,48 +67,76 @@ class Settings(BaseSettings):
     )
     crawl_apex_rate_limit_lock_timeout_seconds: float = Field(default=5.0, gt=0)
     sweep_min_round_interval_seconds: float = Field(default=60.0, ge=0)
-    # Active crawl plans: per-invocation slice budgets and failure handling.
-    plan_max_fetches: int = Field(default=200, gt=0)
-    plan_max_seconds: float = Field(default=300.0, gt=0)
+    # Active crawl plans: failure handling and dedicated scheduler capacity.
     plan_failure_retry_seconds: float = Field(default=3600.0, gt=0)
     plan_degraded_after: int = Field(default=5, gt=0)
     plan_workers: int = Field(default=1, ge=0)
-    # A plan slice runs in a killable subprocess on production scheduler
-    # paths.  The bounds are platform policy; per-run/manifest overrides are
-    # accepted only inside them.
-    plan_process_isolation: bool = True
-    plan_process_timeout_seconds: float = Field(default=900.0, gt=0)
-    plan_process_timeout_min_seconds: float = Field(default=1.0, gt=0)
-    plan_process_timeout_max_seconds: float = Field(default=86400.0, gt=0)
-    plan_process_startup_timeout_seconds: float = Field(
-        default=30.0,
-        gt=0,
-        le=300.0,
-    )
-    plan_process_no_progress_timeout_seconds: float | None = Field(default=120.0, gt=0)
-    plan_process_no_progress_min_seconds: float = Field(default=1.0, gt=0)
-    plan_process_no_progress_max_seconds: float = Field(default=86400.0, gt=0)
-    plan_process_terminate_grace_seconds: float = Field(default=2.0, ge=0)
-    # 10^5–10^6 registered packages live on disk; only the hot working set of
-    # loaded script modules may stay in memory.
-    script_module_cache_entries: int = Field(default=4096, gt=0)
     default_request_timeout_seconds: float = 20.0
     default_playwright_timeout_seconds: float = 30.0
-    script_url_buffer_max_rows: int = Field(default=256, gt=0)
-    script_url_buffer_max_bytes: int = Field(default=1024 * 1024, gt=0)
-    script_url_transaction_max_rows: int = Field(default=4096, gt=0)
-    script_url_transaction_max_bytes: int = Field(default=16 * 1024 * 1024, gt=0)
-    script_url_buffer_max_delay_ms: int = Field(default=100, gt=0)
-    script_url_read_cache_entries: int = Field(default=2048, gt=0)
-    script_url_read_cache_max_bytes: int = Field(default=1024 * 1024, gt=0)
-    script_url_read_cache_ttl_seconds: float = Field(default=1.0, gt=0)
-    script_capture_transaction_max_rows: int = Field(default=4096, gt=0)
-    script_artifact_trace_max_rows: int = Field(default=16_384, gt=0)
-    worker_max_processes: int = Field(default=2, gt=0)
-    worker_capture_timeout_seconds: float = Field(default=30.0, gt=0)
-    worker_apply_schema_timeout_seconds: float = Field(default=30.0, gt=0)
-    worker_terminate_grace_seconds: float = Field(default=2.0, ge=0)
-    worker_memory_limit_mb: int = Field(default=2048, gt=0)
+
+    # Site-AI invocation defaults. Packages may override these values through
+    # lifecycle.py LIMITS; deliberately none has a platform maximum.
+    site_ai_validation_wall_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    site_ai_validation_memory_bytes: int = Field(default=1024**3, gt=0)
+    site_ai_validation_pids: int = Field(default=64, gt=0)
+    site_ai_validation_scratch_bytes: int = Field(default=1024**3, gt=0)
+    site_ai_validation_result_bytes: int = Field(default=8 * 1024**2, gt=0)
+    site_ai_validation_log_bytes: int = Field(default=8 * 1024**2, gt=0)
+    site_ai_validation_rpc_bytes: int = Field(default=64 * 1024**2, gt=0)
+    site_ai_runtime_wall_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    site_ai_runtime_memory_bytes: int = Field(default=512 * 1024**2, gt=0)
+    site_ai_runtime_pids: int = Field(default=32, gt=0)
+    site_ai_runtime_scratch_bytes: int = Field(default=512 * 1024**2, gt=0)
+    site_ai_runtime_result_bytes: int = Field(default=1024**2, gt=0)
+    site_ai_runtime_log_bytes: int = Field(default=4 * 1024**2, gt=0)
+    site_ai_runtime_rpc_bytes: int = Field(default=32 * 1024**2, gt=0)
+
+    # Production Site-AI execution/workflow composition.  Failure to establish
+    # these boundaries leaves package work and project DB API entry in explicit
+    # maintenance; production never falls back to host-process imports.
+    site_ai_delegated_cgroup_root: str = "/sys/fs/cgroup/webarchiver"
+    site_ai_package_store_root: str = str(
+        DEFAULT_PROJECT_ROOT.parent / ".webarchiver-site-ai" / "package-store"
+    )
+    site_ai_agent_run_root: str = str(
+        DEFAULT_PROJECT_ROOT.parent / ".webarchiver-site-ai" / "agent-runs"
+    )
+    site_ai_invocation_state_root: str = str(
+        DEFAULT_PROJECT_ROOT.parent / ".webarchiver-site-ai" / "invocations"
+    )
+    site_ai_runtime_uid: int = Field(default=65534, ge=0)
+    site_ai_runtime_gid: int = Field(default=65534, ge=0)
+    site_ai_bubblewrap_path: str = "/usr/bin/bwrap"
+    site_ai_privilege_launcher_path: str = "/usr/bin/setpriv"
+    site_ai_worker_owner: str = Field(default="site-ai-workflow", min_length=1, max_length=80)
+    # Secrets remain environment-only Settings and are intentionally absent
+    # from runtime_settings/front-end editing. Production composition requires
+    # two distinct roles on the application database: restricted package data
+    # and privileged backend control.
+    site_ai_data_database_url: str | None = None
+    site_ai_backend_control_database_url: str | None = None
+    site_ai_invocation_cleanup_seconds: float = Field(default=10.0, gt=0)
+    site_ai_workflow_reconcile_interval_seconds: float = Field(default=1.0, gt=0)
+    site_ai_workflow_claim_ttl_seconds: float = Field(default=300.0, gt=0)
+    site_ai_workflow_gate_timeout_seconds: float = Field(default=30.0, gt=0)
+    site_ai_target_catalog_max_packages: int = Field(default=256, gt=0)
+    site_ai_target_catalog_max_files: int = Field(default=32_768, gt=0)
+    site_ai_target_catalog_max_source_bytes: int = Field(
+        default=512 * 1024**2,
+        gt=0,
+    )
+    site_ai_target_catalog_max_index_bytes: int = Field(
+        default=2 * 1024**2,
+        gt=0,
+    )
 
     # --- Fetch-escalation / anti-bot pipeline (g5) ---------------------------
     # The pipeline runs by default; each capability stays inert until its inputs
@@ -155,12 +181,6 @@ class Settings(BaseSettings):
             raise ValueError("app_origin and replay_origin must be different origins")
         return self
 
-    @model_validator(mode="after")
-    def _validate_trial_db_role_isolation(self) -> "Settings":
-        if self.enable_trial_db_role_isolation and not (self.trial_database_url or "").strip():
-            raise ValueError("trial_database_url is required when enable_trial_db_role_isolation is true")
-        return self
-
     @field_validator("multipart_boundary")
     @classmethod
     def _validate_multipart_boundary(cls, value: str) -> str:
@@ -169,30 +189,29 @@ class Settings(BaseSettings):
             raise ValueError("multipart_boundary must contain at least 32 characters")
         return normalized
 
-    @model_validator(mode="after")
-    def _validate_plan_process_limits(self) -> "Settings":
-        if self.plan_process_timeout_max_seconds < self.plan_process_timeout_min_seconds:
-            raise ValueError("plan_process_timeout_max_seconds must be >= min")
-        if not self.plan_process_timeout_min_seconds <= self.plan_process_timeout_seconds <= self.plan_process_timeout_max_seconds:
-            raise ValueError("plan_process_timeout_seconds must be within configured bounds")
-        if self.plan_process_no_progress_max_seconds < self.plan_process_no_progress_min_seconds:
-            raise ValueError("plan_process_no_progress_max_seconds must be >= min")
-        if self.plan_process_no_progress_timeout_seconds is not None:
-            if not self.plan_process_no_progress_min_seconds <= self.plan_process_no_progress_timeout_seconds <= self.plan_process_no_progress_max_seconds:
-                raise ValueError("plan_process_no_progress_timeout_seconds must be within configured bounds")
-        return self
+    @field_validator("database_owner_role")
+    @classmethod
+    def _validate_database_owner_role(cls, value: str) -> str:
+        from webarchiver.db.roles import validate_database_role_name
 
-    @model_validator(mode="after")
-    def _validate_script_url_write_limits(self) -> "Settings":
-        if self.script_url_transaction_max_rows < self.script_url_buffer_max_rows:
-            raise ValueError(
-                "script_url_transaction_max_rows must cover one complete URL batch"
-            )
-        if self.script_url_transaction_max_bytes < self.script_url_buffer_max_bytes:
-            raise ValueError(
-                "script_url_transaction_max_bytes must cover one complete URL batch"
-            )
-        return self
+        return validate_database_role_name(value)
+
+    @field_validator(
+        "site_ai_delegated_cgroup_root",
+        "site_ai_package_store_root",
+        "site_ai_agent_run_root",
+        "site_ai_invocation_state_root",
+        "site_ai_bubblewrap_path",
+        "site_ai_privilege_launcher_path",
+    )
+    @classmethod
+    def _validate_site_ai_absolute_path(cls, value: str) -> str:
+        from pathlib import Path
+
+        path = Path(str(value).strip()).expanduser()
+        if not path.is_absolute():
+            raise ValueError("Site-AI production paths must be absolute")
+        return str(path)
 
 
 @lru_cache(maxsize=1)

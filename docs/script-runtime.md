@@ -1,191 +1,179 @@
-# Script Runtime
+# Site-AI Package Runtime
 
-Routed crawlers subclass `scripts.system.script_base.ScriptBase`. The base has
-three independent public operations and an optional dispatcher:
+Site-AI 不再运行 `ScriptBase` 子类、编号 crawler 或 `route_url` dispatcher。一个 package 只有三个
+固定同步入口；所有站点特化逻辑由 package 自己在这些入口后组织。
 
-```python
-receive_url(url, ...)   # admission decision
-capture_url(script_id, url, ...)
-render_url(url, ...)    # HTML or byte-faithful resource response
-run(action, url, ...)   # optional, fully overridable dispatcher
-```
-
-Each operation is a complete default implementation. Scripts may override the
-whole operation or only a narrow hook such as `request_transport`,
-`capture_providers`, `decide_capture`, `render_html`, or `render_raw`.
-
-HTML link discovery is source-page work and has its own layered hooks:
+## 固定入口
 
 ```python
-extract_url_candidates(context)              # HTML -> structured candidates
-evaluate_url_candidate(candidate, context)   # one candidate + page/DOM evidence
-discover_urls(ctx, url, capture_result, ...)  # orchestration + batch admission
+# router.py
+def run(ctx, request):
+    ...
+
+# lifecycle.py
+LIMITS = {
+    "validation": {...},
+    "runtime": {...},
+}
+
+def prepare(ctx) -> None:
+    ...
+
+def trial(ctx) -> None:
+    ...
 ```
 
-`HtmlDiscoveryContext` exposes the source URL, raw HTML, a lazily parsed
-`document`, source-page topic score, topic profile, and URL policy. Each
-`UrlCandidate` carries the local evidence: raw attribute value, DOM-extracted
-anchor text, surrounding text, bounded DOM context, and source selector. `title`,
-`aria-*`, host, path, and query text are not topic evidence. A site
-script normally overrides `evaluate_url_candidate`, calls `super()`, then
-rejects or adjusts the returned candidate. It can override
-`extract_url_candidates` when the site has nonstandard link markup.
+- 参数名、数量和同步签名固定；协程函数不接受。
+- 静态检查只 parse/compile/检查 AST 和 tree，不 import candidate。
+- `trial` 可以为空，也不要求调用 `router.run`、联网或断言。
+- 除 `router.py`、`lifecycle.py` 外，文件名、目录和内部 API 完全由 package 决定。
+- 不存在 manifest、编号 crawler、codec 配对、append-only 文件或逐文件审核状态。
 
-Page text uses a static structural rule: `head/script/style/noscript/template`
-and their descendants contribute no text. The extractor deliberately does not
-evaluate CSS, `hidden`, `aria-hidden`, or computed style; an `<a>` carrying those
-attributes behaves like any other anchor. This is the complete product contract,
-not an approximation to a future rendered-visibility filter.
+`crawl_plans.entrypoint` 和请求 action 都只是 `request` 中的逻辑数据。平台不根据它们选择 Python 文件
+或函数；`router.run` 自己分派。
 
-This source-side evaluation is deliberately separate from `receive_url`.
-`receive_url` belongs to the target routed script and answers whether an
-externally submitted URL is owned/accepted by that route; it has no source
-HTML context. Page-global canonical dedup (after evaluation, retaining the
-strongest HTML occurrence), probabilistic bands, quotas, domain gates,
-persistence, and fast-feedback selection remain in `discover_urls`, because
-those decisions require the complete candidate set rather than one link at a
-time.
+## `request` 与返回值
 
-## Script API
+平台把已验证的 apex、URL、HTTP method、logical entrypoint 和调用来源等有限信息放入 JSON object
+`request`。package 不应从目录名或全局变量推断 apex identity。
 
-Scripts initiate routed work through ordinary functions:
+`router.run` 可以返回：
+
+- `None`；
+- 有效 JSON value；
+- `bytes`。
+
+返回值在 `result_bytes` 内完成序列化校验后才可提交 transaction。平台不自动把它保存为 capture、
+Artifact、record、job payload 或 provenance。日志和异常也受各自 effective limits，不能作为内容存储
+旁路。
+
+## `ctx`
+
+package 只能得到平台为当前 invocation 暴露的窄接口；不能得到 SQLAlchemy `Session`、engine、DSN、
+宿主 path 或可继承数据库 fd。
+
+核心能力是：
 
 ```python
-from webarchiver.script_api import (
-    FetchResponse,
-    capture_routed_url,
-    fetch_http,
-    fetch_playwright,
-    lookup_url,
-    network_gateway,
-    plan_progress,
-    require_rate_limit,
-    reserve_rate_limit,
-    render_routed_url,
-    store_artifact,
-    submit_url,
-)
+ctx.db.execute(sql, params)
+ctx.db.scalar(sql, params)
+ctx.db.scalars(sql, params)
+
+ctx.http.get(url, ...)
+ctx.http.post(url, ...)
+ctx.browser.fetch(url, ...)
+
+ctx.submit_url(url)
+ctx.store_artifact(data, content_type=None)
+ctx.archive_capture(url, method="GET", body=None, content_type=None, headers=None)
+ctx.scratch
 ```
 
-These functions use the runtime bound to the current script execution. They do
-not expose a database session or application object. `submit_url` resolves the
-target apex, loads `site_packages/<route_script_id>/router.py`, calls the target
-script's `receive_url`, and buffers an accepted URL for persistence. Scripts
-must not import another numbered crawler directly.
+具体 helper 只有在 platform context factory 已接入并通过同一 invocation ingress/settlement 边界时才算
+可用；生产 readiness 必须验证这一点。无法证明 helper 已封闭和未结算 RPC 已清空时，事务不能提交。
 
-`network_gateway()` is an optional platform-managed network client.
-`fetch_http` performs one plain HTTP GET or POST, while
-`fetch_playwright` explicitly renders one GET in Playwright. Both return the
-same `FetchResponse`: `body` is always `bytes`, while
-`status_code`, `content_type`, and normalized `cookies` expose the common response
-metadata without publishing the full header map. They use an active plan's
-slice budget and are sent only after the PostgreSQL-coordinated global per-apex
-limiter admits them. A rate-limit policy is a group of AND-ed
-`(duration_seconds, capacity)` windows. Pass `rate_limit_windows=...` directly
-to a fetch helper to tighten an existing duration or add another window
-atomically; the platform default remains a mandatory floor. Do not manually
-reserve before a gateway fetch, because that would charge the request twice.
-`reserve_rate_limit(url, windows=..., cost=...)` is the explicit tool for a
-direct third-party network client.
-When `cost` is omitted, the active API uses the same pre-send URL classification
-as passive capture: document/HTML or unknown intent costs 10, while a known
-non-document costs 1. An explicit positive integer overrides that classification.
-A cost larger than any selected window capacity is invalid and raises
-`ValueError`, because waiting cannot make such a request admissible. The helpers
-and limiter do not create apex, URL, capture, artifact, or escalation-learning
-rows.
-Use `require_rate_limit(decision)` immediately after a reservation when the
-request is required: a denied decision raises the platform's deferred-plan
-signal so prior durable progress is committed and the next slice is scheduled;
-do not turn denial into an empty successful result.
-The HTTP transport does not auto-escalate to a browser; the Playwright
-transport fails if Playwright is unavailable instead of silently becoming an
-HTTP fetch. `store_artifact` is a separate explicit persistence choice.
-Passive routed capture is the one exception: the platform settles exactly one
-source-response Capture Artifact and its provenance. It does not create a
-derived useful-payload or batch Artifact. Site-AI code may keep complete
-`record_json`, JSON/JSONB/TEXT custom-table content (including raw HTML), or call
-`store_artifact` for additional objects; the runtime does not impose a semantic
-payload restriction or mandatory indirection among those choices.
-For rendered HTML, Playwright's `page.content()` is encoded as UTF-8 and the
-returned `content_type` is normalized to the same `charset=utf-8`; non-HTML
-responses retain their original response bytes and content type.
-Scripts are not prohibited from using another network library; those requests
-do not receive gateway budget accounting or a platform rate-limit guarantee.
-They consume the shared policy only when the script explicitly reserves first.
+### 数据库
 
-Passive routed captures use `ScriptBase.rate_limit_windows`. `None` or `()`
-keeps the operations default. An explicit tuple may lower the capacity at an
-existing duration or add another AND-ed duration; it cannot loosen or disable
-the platform floor.
+`ctx.db` 的 SQL 可以读写、创建、修改或删除任意项目表，不按 package 来源隔离。所有语句绑定到平台
+代持的当前 transaction。接口没有 commit/rollback/savepoint/connection 方法；broker 也拒绝：
 
-Production active-plan entry points run each slice in a killable subprocess.
-The supervisor enforces a wall-clock timeout and an optional no-progress
-timeout. Gateway start/completion, successful table/artifact writes, and
-explicit `plan_progress()` calls refresh progress; process liveness alone does
-not. Plan children, trial workers, API workers, and passive crawl workers
-coordinate by canonical apex hostname through the same PostgreSQL table and
-database clock. Lock/database/commit uncertainty fails closed before transport.
+- transaction 和 session control；
+- role、database、tablespace、cluster 和 `ALTER SYSTEM` 管理；
+- server file/program 与其他越出 transaction 边界的命令；
+- PostgreSQL 不能在 transaction 内运行的操作。
 
-The three URL choices are intentionally distinct:
+参数和结果经有界 RPC 传输。spawned broker process 为每个 invocation 新建并独占一条 physical data
+connection；settlement 后无论成功或失败都关闭，并确认对应 PostgreSQL backend 已消失，不归还连接池。
 
-- `fetch_http` / `fetch_playwright`: retrieve now, with no `get_urls` row;
-- `capture_routed_url`: run the target crawler's routed capture path; the
-  default `ScriptBase` implementation creates the capture's URL identity, but
-  an overriding script may intentionally store nothing;
-- `submit_url`: add the URL to the passive frontier for later processing.
+### 网络
 
-Nested routing is synchronous and returns a typed result. The runtime detects
-route cycles and enforces a maximum depth. Nested captures use a database
-savepoint, so a child failure does not roll back the parent capture.
+`ctx.http` 和 `ctx.browser` 是平台 helper。它们的 fetch 本身默认只返回内存 response，不建立 URL、
+capture 或 Artifact。helper 会使用平台 transport 安全检查和 apex rate limit。
 
-Apex-to-package routing reads the committed `ApexDomain.route_script_id` on
-every routing decision; it has no TTL cache. Package publication closes a
-shared routing gate before replacing files, so external requests wait instead
-of observing an uncommitted mix of `manifest.json`, `router.py`, and crawler
-registrations. The publishing database Session may read its own version. After
-commit/rollback the gate reopens and the next decision loads the selected
-router immediately. Loaded old crawler frames are not interrupted. Module
-cache identity includes device, inode, mtime, ctime, and size, so an atomic
-same-size router replacement is visible while old frames retain their module.
+package 也可以自建 requests/httpx client、raw socket 或子进程，并可在 `prepare`、`trial`、`run` 中联网。
+这些请求不会自动消费 helper 的 per-request/apex policy；平台只能用 invocation 总 wall/memory/PID 等
+边界约束。若 package 需要共享平台限速，应主动使用平台 helper。
 
-## URL Operation Pool
+### 显式 durable effects
 
-Accepted URLs enter an execution-scoped operation pool. The pool:
+- `submit_url`：写一个 GET frontier identity/discovery fact，不保存当前 response；
+- `store_artifact`：保存传入 bytes，不创建 capture 或 record；
+- `archive_capture`：明确进入 replayable GET/POST archive graph；
+- `ctx.db`：执行明确 SQL。
 
-- merges duplicate URL writes;
-- provides read-your-writes behavior;
-- caches URL reads by TTL, entry count, and byte size;
-- flushes by pending row count, byte size, elapsed time, or capture completion;
-- performs batched conflict-safe inserts and coalesced updates;
-- restores its pending state when a nested capture rolls back.
+普通 fetch 和 `router.run` 返回都不夹带这些副作用。
 
-Merge behavior is explicit: `first_seen_at` keeps the earliest value,
-`last_seen_at` keeps the latest value, scores keep their maximum, and
-uncertainty keeps the latest value. Capture/artifact rows, routing governance,
-credentials, and challenge state bypass this pool and remain strongly
-transactional.
+## Validation
 
-Configuration uses the `WEBARCHIVER_SCRIPT_URL_*` settings declared in
-`webarchiver.settings.Settings`.
+每个候选 digest 只由平台执行一遍：
 
-## Capture Reuse
+```text
+exclusive global execution gate
+→ revalidate job/digest/claim
+→ BEGIN
+→ import fixed candidate snapshot
+→ prepare(ctx)
+→ trial(ctx)
+→ close ctx/helper/broker ingress
+→ terminate and drain the whole invocation
+→ prove no pending RPC/process
+→ ROLLBACK
+```
 
-`ScriptBase.decide_capture` reads the URL state before a GET. Successful HTML
-and asset captures use separate freshness windows; recent failures use bounded
-exponential backoff. A script can override `decide_capture`,
-`capture_ttl_seconds`, or `failure_backoff_seconds`, and callers can force a
-network request with `force=True`.
+`prepare` 和 `trial` 共享 transaction 与 scratch，因此 trial 能看见 prepare 的事务内变化。成功也始终
+rollback。网络、外部数据库、对象存储和 PostgreSQL sequence 效果不随 rollback 撤销，hook 必须按
+可能重试设计。
 
-When the runtime supplies a `capture_record_writer` (the SiteAI execution
-path), GET capture reuse is disabled for that execution. The script performs a
-fresh capture and sends its current record view through the writer; an older
-capture may not stand in for the record/capture pair being atomically
-validated and persisted.
+数据库不可达时不运行 hook。人工审核发生在 rollback 和 gate release 之后，不占用数据库 transaction。
 
-## Rendering
+## 正式激活
 
-`render_url` can return HTML or exact resource bytes. Raw images, scripts,
-stylesheets, fonts, and other assets preserve their original bytes and content
-type by default. HTML is also byte-faithful unless a subclass overrides
-`render_html`; `render_raw` can replace non-HTML behavior.
+人工接受冻结的 digest 后，publisher 先建立 accepted Git/source 和 immutable release；Git/ref/export 失败
+时不进入数据库阶段。正式数据库阶段只调用 `prepare`，不再调用 `trial`：
+
+```text
+exclusive global + package gates
+→ BEGIN
+→ prepare(ctx)
+→ close ingress and drain invocation
+→ package/binding/job CAS
+→ COMMIT
+```
+
+COMMIT 前失败会 rollback并保留 updating/pending/waiting recovery state。COMMIT 回包不确定时不得随后
+声称 rollback；reconciler 必须重读 durable state判定。
+
+## 正常 `router.run`
+
+route admission 先取得 global shared lease，再可靠读取 apex current/waiting 与 package status/snapshot，
+然后取得 package shared lease并重读。只有 active、非 waiting、snapshot 有效才运行。
+
+每次 invocation 有独立 transaction、scratch、effective runtime limits 和 immutable snapshot。正常返回、
+结果校验、ingress 关闭、进程/RPC 清空都成功后才 COMMIT；此前任何异常/超时/越界都 rollback。COMMIT
+不确定返回 indeterminate，停止后续 DB-dependent 结算。
+
+Scheduler 的 waiting/updating 取消推进本轮 cursor，但不记录 attempt/result；global maintenance 或数据库
+状态不确定不取项、不运行、不推进。同步 API/render 取消只返回取消结果，没有可推进的 scheduler cursor。
+
+## Effective limits
+
+validation/runtime 各有可由前端修改的全局默认；package `LIMITS` 可以逐项覆盖。最终值必须有限、为正，
+未知 key fail closed；没有隐藏全局硬上限。
+
+当前契约键为：
+
+- `wall_seconds`
+- `memory_bytes`
+- `pids`
+- `scratch_bytes`
+- `result_bytes`
+- `log_bytes`
+- `rpc_bytes`
+
+frame 准入时冻结 effective limits，运行中设置变化不影响已有 frame。
+
+## Production boundary 说明
+
+目标 Linux supervisor 需要 delegated cgroup v2、bubblewrap、与平台不同的 UID/GID、只读 package mount、
+独立 scratch 和干净 environment/fd。无法建立或验证任一边界时必须 fail closed。本文不把存在相关代码
+等同于部署环境已经具备 production isolation；以 readiness 和真实 integration test 结果为准。

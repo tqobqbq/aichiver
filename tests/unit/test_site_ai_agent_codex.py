@@ -36,7 +36,7 @@ from webarchiver.site_ai.agent_codex import (
     site_ai_codex_model_policy,
 )
 from webarchiver.site_ai.agent_lease import control_envelope_schema
-from webarchiver.site_ai.induction_state import INDUCTION_STATE_ENV
+from webarchiver.site_ai.mcp_runtime import BROKER_SOCKET_ENV, BROKER_TOKEN_ENV
 from webarchiver.site_ai.tool_catalog import BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME
 
 
@@ -680,11 +680,13 @@ def _fake_run_factory(captured: dict, envelope: dict, session_event: str = '{"se
         env,
         cwd=None,
         stdout_line_observer=None,
+        authoring_handoff=None,
     ):
         captured.setdefault("argvs", []).append(argv)
         captured.setdefault("envs", []).append(env)
         captured.setdefault("cwds", []).append(cwd)
         captured.setdefault("timeouts", []).append(timeout)
+        captured.setdefault("authoring_handoffs", []).append(authoring_handoff)
         schema = Path(argv[argv.index("--output-schema") + 1])
         captured.setdefault("schemas", []).append(
             json.loads(schema.read_text(encoding="utf-8"))
@@ -700,32 +702,7 @@ def _valid_build_finish_envelope(reason: str = "done") -> dict[str, object]:
     return {
         "action": "finish",
         "reason": reason,
-        "payload_json": json.dumps(
-            {
-                "scripts": ["0.py"],
-                "codecs": ["0.codec.html"],
-                "router": "router.py",
-                "active_crawl": {
-                    "worthwhile": False,
-                    "reason": "fixture has no periodic discovery evidence",
-                },
-                "live_checks": [
-                    {
-                        "url": "https://example.test/",
-                        "page_type": "page",
-                        "page_role": "other",
-                        "crawler": "0.py",
-                        "source_capture_ids": [1],
-                        "record_types": ["page"],
-                        "required_fields": ["source_url", "title"],
-                        "min_records": 1,
-                    }
-                ],
-                "knowledge": {
-                    "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
-                },
-            }
-        ),
+        "payload_json": "{}",
     }
 
 
@@ -749,7 +726,7 @@ def test_codex_agent_turn_starts_a_fresh_build(monkeypatch, tmp_path) -> None:
     )
 
     assert result.envelope.action == "finish"
-    assert result.envelope.phase == "build"
+    assert result.envelope.payload_json == "{}"
     assert result.session_id == "sess-7"
     argv = captured["argvs"][0]
     assert argv[:2] == ["codex", "exec"]
@@ -847,6 +824,31 @@ def test_codex_agent_turn_starts_a_fresh_build(monkeypatch, tmp_path) -> None:
     }
 
 
+def test_codex_agent_turn_forwards_authoring_handoff_to_every_cli_attempt(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    captured: dict = {}
+    handoff = object()
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        _fake_run_factory(captured, _valid_build_finish_envelope()),
+    )
+
+    codex_agent_turn(
+        phase="build",
+        sandbox="workspace-write",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="author",
+        output_schema=control_envelope_schema(),
+        authoring_handoff=handoff,  # type: ignore[arg-type]
+    )
+
+    assert captured["authoring_handoffs"] == [handoff]
+
+
 def test_codex_agent_turn_keeps_prompt_and_schema_metrics_on_invalid_envelope(
     monkeypatch,
     tmp_path,
@@ -861,27 +863,7 @@ def test_codex_agent_turn_keeps_prompt_and_schema_metrics_on_invalid_envelope(
                 "phase": "build",
                 "action": "finish",
                 "reason": "done",
-                "payload_json": json.dumps(
-                    {
-                        "scripts": ["0.py"],
-                        "codecs": ["0.codec.html"],
-                        "router": "router.py",
-                        "active_crawl": {
-                            "worthwhile": False,
-                            "reason": "fixture has no periodic discovery evidence",
-                        },
-                        "live_checks": [{
-                            "url": "https://example.test/", "page_type": "page",
-                            "crawler": "0.py", "source_capture_ids": [1],
-                            "record_types": ["page"], "required_fields": ["source_url", "title"],
-                            "min_records": 1,
-                        }],
-                        "knowledge": {
-                            "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
-                        },
-                        "summary": "wrongly nested",
-                    }
-                ),
+                "payload_json": "{}",
             },
         ),
     )
@@ -1115,32 +1097,7 @@ def test_codex_agent_turn_can_continue_same_session_after_tool_progress_without_
                     {
                         "action": "finish",
                         "reason": "completed after continuation",
-                        "payload_json": json.dumps(
-                            {
-                                "scripts": ["0.py"],
-                                "codecs": ["0.codec.html"],
-                                "router": "router.py",
-                                "active_crawl": {
-                                    "worthwhile": False,
-                                    "reason": "fixture has no periodic discovery evidence",
-                                },
-                                "live_checks": [
-                                    {
-                                        "url": "https://example.test/",
-                                        "page_type": "page",
-                                        "page_role": "other",
-                                        "crawler": "0.py",
-                                        "source_capture_ids": [1],
-                                        "record_types": ["page"],
-                                        "required_fields": ["source_url", "title"],
-                                        "min_records": 1,
-                                    }
-                                ],
-                                "knowledge": {
-                                    "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
-                                },
-                            }
-                        ),
+                        "payload_json": "{}",
                     }
                 ),
                 encoding="utf-8",
@@ -1349,7 +1306,7 @@ def test_codex_agent_turn_consumes_provider_continue_and_resumes_same_session(
             stdout = "\n".join(
                 [
                     '{"type":"thread.started","thread_id":"sess-9"}',
-                    '{"type":"item.completed","item":{"id":"tool-1","type":"mcp_tool_call","name":"validate_draft","status":"completed"}}',
+                    '{"type":"item.completed","item":{"id":"tool-1","type":"mcp_tool_call","name":"validate_candidate","status":"completed"}}',
                 ]
             )
         else:
@@ -1558,7 +1515,7 @@ def test_codex_agent_turn_provider_continue_honors_continuation_limit(
             returncode=0,
             stdout=(
                 '{"type":"thread.started","thread_id":"sess-9"}\n'
-                f'{{"type":"item.completed","item":{{"id":"tool-{len(captured)}","type":"mcp_tool_call","name":"validate_draft","status":"completed"}}}}\n'
+                f'{{"type":"item.completed","item":{{"id":"tool-{len(captured)}","type":"mcp_tool_call","name":"validate_candidate","status":"completed"}}}}\n'
             ),
             stderr="",
         )
@@ -1657,32 +1614,7 @@ def test_codex_agent_turn_continues_after_tool_progress_with_an_agent_message(
                     {
                         "action": "finish",
                         "reason": "completed after continuation",
-                        "payload_json": json.dumps(
-                            {
-                                "scripts": ["0.py"],
-                                "codecs": ["0.codec.html"],
-                                "router": "router.py",
-                                "active_crawl": {
-                                    "worthwhile": False,
-                                    "reason": "fixture has no periodic discovery evidence",
-                                },
-                                "live_checks": [
-                                    {
-                                        "url": "https://example.test/",
-                                        "page_type": "page",
-                                        "page_role": "other",
-                                        "crawler": "0.py",
-                                        "source_capture_ids": [1],
-                                        "record_types": ["page"],
-                                        "required_fields": ["source_url", "title"],
-                                        "min_records": 1,
-                                    }
-                                ],
-                                "knowledge": {
-                                    "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
-                                },
-                            }
-                        ),
+                        "payload_json": "{}",
                     }
                 ),
                 encoding="utf-8",
@@ -1930,7 +1862,7 @@ def test_codex_agent_turn_stops_after_repeated_invalid_nonempty_envelope(
                             "item": {
                                 "id": f"tool-{len(captured)}",
                                 "type": "mcp_tool_call",
-                                "name": "validate_draft",
+                                "name": "validate_candidate",
                                 "status": "completed",
                             },
                         }
@@ -2182,32 +2114,7 @@ def test_codex_agent_turn_defaults_to_unbounded_progress_continuation(
                     {
                         "action": "finish",
                         "reason": "completed after extended continuation",
-                        "payload_json": json.dumps(
-                            {
-                                "scripts": ["0.py"],
-                                "codecs": ["0.codec.html"],
-                                "router": "router.py",
-                                "active_crawl": {
-                                    "worthwhile": False,
-                                    "reason": "fixture has no periodic discovery evidence",
-                                },
-                                "live_checks": [
-                                    {
-                                        "url": "https://example.test/",
-                                        "page_type": "page",
-                                        "page_role": "other",
-                                        "crawler": "0.py",
-                                        "source_capture_ids": [1],
-                                        "record_types": ["page"],
-                                        "required_fields": ["source_url", "title"],
-                                        "min_records": 1,
-                                    }
-                                ],
-                                "knowledge": {
-                                    "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
-                                },
-                            }
-                        ),
+                        "payload_json": "{}",
                     }
                 ),
                 encoding="utf-8",
@@ -2351,6 +2258,52 @@ def test_codex_agent_turn_fails_closed_on_unknown_local_config(
     assert raised.value.metrics["attempts"][0]["event_count"] == 0
 
 
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    (
+        (
+            "required MCP server webarchiver failed to start: Permission denied",
+            ["mcp_startup_failure", "required_mcp_unavailable", "permission_denied"],
+        ),
+        (
+            "MCP transport closed: connect failed: Operation not permitted",
+            ["mcp_transport_closed", "operation_not_permitted"],
+        ),
+        (
+            "ModuleNotFoundError: No module named 'webarchiver'",
+            ["python_import_failure"],
+        ),
+    ),
+)
+def test_stderr_telemetry_keeps_only_bounded_diagnostic_codes(
+    stderr,
+    expected,
+) -> None:
+    telemetry = agent_codex._stderr_telemetry(stderr)
+
+    assert telemetry["stderr_diagnostic_codes"] == expected
+    assert stderr not in json.dumps(telemetry)
+
+
+def test_attempt_aggregation_counts_value_free_stderr_diagnostics() -> None:
+    metrics = agent_codex._aggregate_attempts(
+        [
+            {"stderr_diagnostic_codes": ["required_mcp_unavailable"]},
+            {
+                "stderr_diagnostic_codes": [
+                    "required_mcp_unavailable",
+                    "python_import_failure",
+                ]
+            },
+        ]
+    )
+
+    assert metrics["stderr_diagnostic_code_counts"] == {
+        "python_import_failure": 1,
+        "required_mcp_unavailable": 2,
+    }
+
+
 def test_codex_agent_turn_does_not_accept_failed_attempt_envelope(
     monkeypatch,
     tmp_path,
@@ -2485,20 +2438,27 @@ def test_codex_agent_turn_does_not_retry_after_boundary_violation(
     assert raised.value.metrics["same_session_continuation_count"] == 0
 
 
-def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None:
+def test_codex_agent_turn_forwards_only_explicit_mcp_capability_env(
+    monkeypatch,
+    tmp_path,
+) -> None:
     captured: dict = {}
-    induction_state_path = str(
-        tmp_path.parent / f".{tmp_path.name}-private-induction-state.json"
-    )
     monkeypatch.setenv("PYTHONPATH", "/private/repo:/private/reference")
     monkeypatch.setenv("OPENAI_API_KEY", "provider-secret")
     monkeypatch.setenv("HOME", "/private/home")
     monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "postgresql://owner:secret@db/webarchiver")
-    monkeypatch.setenv("WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL", "postgresql://site_ai_agent:pw@db/webarchiver")
+    monkeypatch.setenv(
+        "WEBARCHIVER_SITE_AI_DATA_DATABASE_URL",
+        "postgresql://inherited_data:secret@db/webarchiver",
+    )
+    monkeypatch.setenv(
+        "WEBARCHIVER_SITE_AI_BACKEND_CONTROL_DATABASE_URL",
+        "postgresql://control:secret@db/webarchiver",
+    )
     monkeypatch.setattr(
         agent_codex,
         "run_process_tree",
-        _fake_run_factory(captured, _valid_build_finish_envelope("site needs no crawler")),
+        _fake_run_factory(captured, _valid_build_finish_envelope("package complete")),
     )
 
     codex_agent_turn(
@@ -2510,9 +2470,8 @@ def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None
         output_schema=control_envelope_schema(),
         config_overrides=['service_tier="fast"'],
         mcp_env={
-            "WEBARCHIVER_SITE_AI_MCP_APEX_ID": "7",
-            "WEBARCHIVER_DATABASE_URL": "postgresql://site_ai_agent:pw@db/webarchiver",
-            INDUCTION_STATE_ENV: induction_state_path,
+            BROKER_SOCKET_ENV: "/tmp/site-ai-broker.sock",
+            BROKER_TOKEN_ENV: "a" * 64,
         },
     )
 
@@ -2535,27 +2494,29 @@ def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None
     assert "PYTHONPATH" in excluded_names
     assert "OPENAI_API_KEY" in excluded_names
     assert "HOME" in excluded_names
-    assert "WEBARCHIVER_SITE_AI_MCP_APEX_ID" in excluded_names
-    assert INDUCTION_STATE_ENV in excluded_names
-    assert "WEBARCHIVER_DATABASE_URL" in excluded_names
+    assert BROKER_SOCKET_ENV in excluded_names
+    assert BROKER_TOKEN_ENV in excluded_names
     assert SQLALCHEMY_CEXT_RUNTIME_ENV in excluded_names
     assert SQLALCHEMY_CEXT_RUNTIME_ENV in " ".join(argv)
     assert "mcp_servers.webarchiver.default_tools_approval_mode=approve" in argv
     assert "mcp_servers.webarchiver.required=true" in argv
-    assert "WEBARCHIVER_SITE_AI_MCP_APEX_ID" in captured["envs"][0]
+    assert BROKER_SOCKET_ENV in captured["envs"][0]
+    assert BROKER_TOKEN_ENV in captured["envs"][0]
     assert (
         captured["envs"][0][SQLALCHEMY_CEXT_RUNTIME_ENV]
         == SQLALCHEMY_CEXT_RUNTIME_DISABLED
     )
-    assert "postgresql://site_ai_agent:pw@db/webarchiver" not in " ".join(argv)
-    assert captured["envs"][0]["WEBARCHIVER_DATABASE_URL"] == "postgresql://site_ai_agent:pw@db/webarchiver"
+    assert "WEBARCHIVER_DATABASE_URL" not in captured["envs"][0]
+    assert "WEBARCHIVER_SITE_AI_DATA_DATABASE_URL" not in captured["envs"][0]
+    assert (
+        "WEBARCHIVER_SITE_AI_BACKEND_CONTROL_DATABASE_URL"
+        not in captured["envs"][0]
+    )
     broker_pythonpath = captured["envs"][0]["PYTHONPATH"]
     assert all(Path(item).is_absolute() for item in broker_pythonpath.split(os.pathsep))
     assert broker_pythonpath not in " ".join(argv)
     assert captured["envs"][0]["OPENAI_API_KEY"] == "provider-secret"
     assert "provider-secret" not in " ".join(argv)
-    assert induction_state_path not in " ".join(argv)
-    assert captured["envs"][0][INDUCTION_STATE_ENV] == induction_state_path
 
 
 def test_codex_agent_turn_rejects_additional_workspace_roots(monkeypatch, tmp_path) -> None:
@@ -3003,6 +2964,28 @@ def _streaming_run(
     return run
 
 
+def _write_safe_rollout(codex_home: Path, session_id: str) -> Path:
+    rollout_dir = codex_home / "sessions" / "2026" / "07" / "25"
+    rollout_dir.mkdir(parents=True)
+    rollout = rollout_dir / f"rollout-2026-07-25T12-00-00-{session_id}.jsonl"
+    rollout.write_text(
+        json.dumps(
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "working"}],
+                },
+            },
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return rollout
+
+
 def test_codex_agent_turn_stream_watchdog_stops_at_completed_tool_limit(
     monkeypatch,
     tmp_path,
@@ -3010,6 +2993,7 @@ def test_codex_agent_turn_stream_watchdog_stops_at_completed_tool_limit(
     session_id = "019f865b-b3f6-7ea3-ac75-69d4df55ef57"
     codex_home = tmp_path.parent / f".{tmp_path.name}-stream-tool-home"
     codex_home.mkdir()
+    _write_safe_rollout(codex_home, session_id)
     monkeypatch.setenv(
         agent_codex.SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS_ENV,
         "2",
@@ -3056,6 +3040,35 @@ def test_codex_agent_turn_stream_watchdog_stops_at_completed_tool_limit(
     assert metrics["tool_call_count"] == 2
 
 
+def test_stream_watchdog_stops_when_provider_makes_no_substantive_progress(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setenv(
+        agent_codex.SITE_AI_CODEX_STREAM_PROGRESS_TIMEOUT_SECONDS_ENV,
+        "1",
+    )
+    configuration = agent_codex.site_ai_codex_stream_budget_status()
+    assert configuration["configured"] is True
+    assert configuration["substantive_progress_timeout_seconds"] == 1.0
+    watchdog = agent_codex._CodexStreamBudgetWatchdog(
+        configuration,
+        codex_home=tmp_path,
+    )
+    clock = iter((100.0, 102.0))
+    monkeypatch.setattr(agent_codex.time, "monotonic", lambda: next(clock))
+
+    watchdog.begin_attempt(None)
+    with pytest.raises(agent_codex._CodexStreamProgressTimeout) as raised:
+        watchdog.poll()
+
+    assert raised.value.stage == "first_progress"
+    snapshot = watchdog.snapshot()
+    assert snapshot["progress_timed_out"] is True
+    assert snapshot["progress_timeout_stage"] == "first_progress"
+    assert snapshot["stop_reason"] == "provider_stall"
+
+
 def test_stream_budget_does_not_treat_cli_file_change_path_as_model_visible(
     monkeypatch,
     tmp_path,
@@ -3063,6 +3076,7 @@ def test_stream_budget_does_not_treat_cli_file_change_path_as_model_visible(
     session_id = "019f865b-b3f6-7ea3-ac75-69d4df55ef57"
     codex_home = tmp_path.parent / f".{tmp_path.name}-stream-file-home"
     codex_home.mkdir()
+    _write_safe_rollout(codex_home, session_id)
     private_root = tmp_path.parent / "private-artifacts"
     monkeypatch.setenv("WEBARCHIVER_LOCAL_ARTIFACT_ROOT", str(private_root))
     monkeypatch.setenv(
@@ -3078,7 +3092,7 @@ def test_stream_budget_does_not_treat_cli_file_change_path_as_model_visible(
                 "type": "file_change",
                 "changes": [
                     {
-                        "path": str(private_root / "plans.py"),
+                        "path": str(private_root / "secrets.json"),
                         "kind": "update",
                     }
                 ],
@@ -3135,9 +3149,7 @@ def test_codex_agent_turn_stream_watchdog_tails_isolated_rollout_token_count(
 ) -> None:
     session_id = "019f865b-b3f6-7ea3-ac75-69d4df55ef57"
     codex_home = tmp_path.parent / f".{tmp_path.name}-{limit_name}-home"
-    rollout_dir = codex_home / "sessions" / "2026" / "07" / "25"
-    rollout_dir.mkdir(parents=True)
-    rollout = rollout_dir / f"rollout-2026-07-25T12-00-00-{session_id}.jsonl"
+    rollout = _write_safe_rollout(codex_home, session_id)
 
     def token_event(input_tokens, cached_input_tokens, output_tokens):
         return {
@@ -3155,10 +3167,10 @@ def test_codex_agent_turn_stream_watchdog_tails_isolated_rollout_token_count(
             },
         }
 
-    rollout.write_text(
+    with rollout.open("a", encoding="utf-8") as stream:
+        stream.write(
         json.dumps(token_event(20, 15, 5), separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
+        )
     monkeypatch.setenv(limit_env, str(limit_value))
     if limit_name == "cumulative_total_tokens":
         monkeypatch.setenv(
@@ -3218,6 +3230,7 @@ def test_codex_stream_tool_budget_persists_across_host_validation_resume(
     session_id = "019f865b-b3f6-7ea3-ac75-69d4df55ef57"
     codex_home = tmp_path.parent / f".{tmp_path.name}-stream-resume-home"
     codex_home.mkdir()
+    _write_safe_rollout(codex_home, session_id)
     monkeypatch.setenv(
         agent_codex.SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS_ENV,
         "2",
@@ -3225,31 +3238,7 @@ def test_codex_stream_tool_budget_persists_across_host_validation_resume(
     envelope = {
         "action": "finish",
         "reason": "one",
-        "payload_json": json.dumps(
-            {
-                "scripts": ["0.py"],
-                "codecs": ["0.codec.html"],
-                "router": "router.py",
-                "active_crawl": {
-                    "worthwhile": False,
-                    "reason": "fixture has no periodic discovery evidence",
-                },
-                "live_checks": [
-                    {
-                        "url": "https://example.test/item",
-                        "page_type": "detail",
-                        "page_role": "detail",
-                        "crawler": "0.py",
-                        "source_capture_ids": [1],
-                        "record_types": ["item"],
-                        "required_fields": ["source_url", "body"],
-                        "primary_content_fields": ["body"],
-                        "reason": "representative detail content",
-                    }
-                ],
-                "knowledge": {"no_candidate_reason": "no reusable lesson"},
-            }
-        ),
+        "payload_json": "{}",
     }
     first_events = [
         {"type": "thread.started", "thread_id": session_id},
@@ -3311,7 +3300,7 @@ def test_codex_agent_turn_records_usage_without_tool_payloads(monkeypatch, tmp_p
     stdout = "\n".join([
         '{"type":"thread.started","thread_id":"sess-8"}',
         '{"type":"item.started","item":{"id":"x","type":"mcp_tool_call","tool":"call_tool"}}',
-        '{"type":"item.completed","item":{"id":"x","type":"mcp_tool_call","tool":"call_tool","arguments":{"name":"induce_page_codec","arguments":{"codec_html":"secret"}}}}',
+        '{"type":"item.completed","item":{"id":"x","type":"mcp_tool_call","tool":"call_tool","arguments":{"name":"read_generation_guide","arguments":{"topic":"secret"}}}}',
         '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":20,"reasoning_output_tokens":5}}',
     ])
     monkeypatch.setattr(
@@ -3345,7 +3334,7 @@ def test_codex_agent_turn_records_usage_without_tool_payloads(monkeypatch, tmp_p
     assert result.metrics["completed_item_type_counts"] == {"mcp_tool_call": 1}
     assert result.metrics["completed_agent_message_item_count"] == 0
     assert result.metrics["tool_call_count"] == 1
-    assert result.metrics["tool_name_counts"] == {"induce_page_codec": 1}
+    assert result.metrics["tool_name_counts"] == {"read_generation_guide": 1}
     assert len(result.metrics["prompt_sha256"]) == 64
     assert len(result.metrics["launch_config_fingerprint_sha256"]) == 64
     assert "model_response_count" not in result.metrics
@@ -3442,7 +3431,7 @@ def test_codex_agent_turn_parses_stringified_meta_tool_arguments(monkeypatch, tm
     stdout = "\n".join([
         '{"type":"thread.started","thread_id":"sess-9"}',
         '{"type":"item.completed","item":{"id":"x","type":"mcp_tool_call","tool":"call_tool",'
-        '"arguments":"{\\"name\\":\\"validate_codec\\",\\"arguments\\":{\\"codec_path\\":\\"0.codec.html\\"}}"}}',
+        '"arguments":"{\\"name\\":\\"read_generation_guide\\",\\"arguments\\":{\\"topic\\":\\"index\\"}}"}}',
         '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}',
     ])
     monkeypatch.setattr(
@@ -3464,7 +3453,7 @@ def test_codex_agent_turn_parses_stringified_meta_tool_arguments(monkeypatch, tm
         output_schema=control_envelope_schema(),
     )
 
-    assert result.metrics["tool_name_counts"] == {"validate_codec": 1}
+    assert result.metrics["tool_name_counts"] == {"read_generation_guide": 1}
 
 
 def test_codex_agent_turn_records_direct_build_evidence_tool(monkeypatch, tmp_path) -> None:

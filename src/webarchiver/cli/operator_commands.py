@@ -1,20 +1,17 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from webarchiver.ai.response_cache import ai_response_cache_clear_profile, ai_response_cache_maintenance_profile
 from webarchiver.api.app import app
 from webarchiver.api.route_inventory import build_route_inventory, write_route_inventory_markdown
 from webarchiver.application.config_validation import validate_config
 from webarchiver.application.readiness import build_ai_provider_status, build_readiness_snapshot
-from webarchiver.application.script_doctor import build_script_doctor_report
 from webarchiver.application.storage_lifecycle import (
     audit_artifact_storage,
     build_artifact_storage_health,
     cleanup_orphan_artifacts,
 )
-from webarchiver.application.worker_preflight import build_worker_preflight
 from webarchiver.cli.background import run_background_maintenance_daemon
 from webarchiver.cli.gate import build_ai_provider_smoke, build_productization_gate, generate_secret_key
 from webarchiver.cli.output import (
@@ -24,8 +21,9 @@ from webarchiver.cli.output import (
 from webarchiver.db.schema_status import build_schema_status, reset_schema
 from webarchiver.db.session import SessionLocal
 from webarchiver.request_identity import generate_multipart_boundary
+from webarchiver.route_packages.execution_context import current_execution_scope
+from webarchiver.settings import get_settings
 from webarchiver.site_ai.preflight import build_site_ai_agent_preflight
-from webarchiver.site_ai.template_tree.hot_path_profile import codec_hot_path_profile
 
 
 def run_print_config(settings: object) -> None:
@@ -98,13 +96,13 @@ def run_productization_gate() -> None:
 def run_schema_drift_check() -> None:
     db = SessionLocal()
     try:
-        result = build_schema_status(db.get_bind())
+        result = build_schema_status(db.connection())
     finally:
         db.close()
     print(json.dumps(result, indent=2, sort_keys=True))
 
 
-def run_reset_local_schema(args: object, *, archive_service: object) -> None:
+def require_reset_local_schema_confirmation(args: object) -> None:
     if not getattr(args, "i_understand_data_loss"):
         print(
             json.dumps(
@@ -118,9 +116,17 @@ def run_reset_local_schema(args: object, *, archive_service: object) -> None:
             )
         )
         raise SystemExit(2)
+
+
+def run_reset_local_schema(args: object, *, archive_service: object) -> None:
     db = SessionLocal()
     try:
-        schema_result = reset_schema(db.get_bind())
+        bind = db.get_bind()
+        with bind.connect() as connection:
+            schema_result = reset_schema(
+                connection,
+                execution_scope=current_execution_scope(),
+            )
     finally:
         db.close()
     result: dict[str, object] = {"schema": schema_result}
@@ -170,13 +176,6 @@ def run_readiness_snapshot() -> None:
         raise SystemExit(exit_code)
 
 
-def run_script_doctor(args: object) -> None:
-    result = build_script_doctor_report(getattr(args, "script_path"))
-    print(json.dumps(result, indent=2, sort_keys=True))
-    if result.get("status") != "valid":
-        raise SystemExit(1)
-
-
 def run_storage_audit(args: object) -> None:
     db = SessionLocal()
     try:
@@ -202,41 +201,32 @@ def run_storage_health(args: object) -> None:
     print(json.dumps(result, indent=2, sort_keys=True))
 
 
-def run_worker_preflight(args: object, settings: object) -> None:
-    result = build_worker_preflight(settings=settings, check_db=getattr(args, "check_db"))
-    print(json.dumps(result, indent=2, sort_keys=True))
-    if result.get("status") == "not_ready":
-        raise SystemExit(1)
-
-
 def run_site_ai_agent_preflight() -> None:
-    result = build_site_ai_agent_preflight()
+    result = build_site_ai_agent_preflight(
+        get_settings().site_ai_data_database_url
+    )
     print(json.dumps(result, indent=2, sort_keys=True))
     if result.get("status") != "ready":
         raise SystemExit(1)
 
 
-def run_background_maintenance(args: object, parser: object) -> None:
+def run_background_maintenance(
+    args: object,
+    parser: object,
+    *,
+    frontier_runner: object,
+) -> None:
+    from webarchiver.api.background_maintenance import (
+        build_default_background_maintenance_service,
+    )
+
     try:
         result = run_background_maintenance_daemon(
             max_run_seconds=getattr(args, "max_run_seconds"),
             force_enabled=not getattr(args, "respect_enabled_env"),
-        )
-    except ValueError as exc:
-        parser.error(str(exc))
-    print(json.dumps(result, indent=2, sort_keys=True))
-
-
-def run_codec_hot_path_profile(args: object, parser: object) -> None:
-    try:
-        html = Path(getattr(args, "html_file")).read_text(encoding="utf-8")
-        result = codec_hot_path_profile(
-            package_dir=getattr(args, "package_dir"),
-            script_path=getattr(args, "script_path"),
-            html=html,
-            iterations=getattr(args, "iterations"),
-            warmup=getattr(args, "warmup"),
-            verify_round_trip=getattr(args, "verify_round_trip"),
+            service=build_default_background_maintenance_service(
+                frontier_runner=frontier_runner,
+            ),
         )
     except ValueError as exc:
         parser.error(str(exc))

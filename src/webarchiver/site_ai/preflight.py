@@ -7,12 +7,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 
 from webarchiver.ai.cli_runtime import (
-    AGENT_DATABASE_URL_ENV,
     codex_mcp_config_flags,
     codex_shell_environment_exclusions,
     resolve_claude_binary,
@@ -31,26 +29,30 @@ from webarchiver.site_ai.agent_codex import (
     site_ai_codex_anonymous_runtime_root,
 )
 from webarchiver.site_ai.agent_claude import claude_workspace_write_status
-from webarchiver.site_ai.agent_generation import _agent_max_drafts, resolve_cli_provider_name
+from webarchiver.site_ai.agent_generation import resolve_cli_provider_name
 from webarchiver.site_ai.agent_run_config import agent_repo_root, agent_run_root
 from webarchiver.site_ai.mcp_stdio_probe import probe_mcp_stdio
 
 
-def build_site_ai_agent_preflight(*, runner=subprocess.run) -> dict[str, object]:
+def build_site_ai_agent_preflight(
+    data_database_url: str | None,
+    *,
+    runner=subprocess.run,
+) -> dict[str, object]:
     provider = _provider_status(runner=runner)
     mcp = _mcp_status()
-    agent_db = _agent_db_status()
+    data_database = _data_database_status(data_database_url)
     paths = _path_status()
     git = _git_status(paths["repo_root"], runner=runner)
-    quota = _quota_status(paths["run_root"])
     instruction_ancestry = _instruction_ancestry_status()
     checks = {
         "cli_provider_ready": provider["status"] == "ready",
         "mcp_server_available": mcp["status"] == "ready",
-        "low_privilege_db_url_configured": agent_db["status"] == "ready",
+        "site_ai_data_database_url_configured": (
+            data_database["status"] == "ready"
+        ),
         "draft_root_outside_repo": paths["draft_root_outside_repo"],
         "git_snapshot_available": git["status"] == "ready",
-        "draft_quota_available": quota["status"] == "ready",
         "instruction_ancestry_clean": instruction_ancestry["status"] == "ready",
     }
     reasons = _missing_reasons(checks)
@@ -61,10 +63,9 @@ def build_site_ai_agent_preflight(*, runner=subprocess.run) -> dict[str, object]
         "reasons": reasons or ["site-ai agent generation preflight is ready"],
         "provider": provider,
         "mcp": mcp,
-        "agent_db": agent_db,
+        "data_database": data_database,
         "paths": paths,
         "git": git,
-        "quota": quota,
         "instruction_ancestry": instruction_ancestry,
     }
 
@@ -255,7 +256,8 @@ def _codex_permission_profile_status(
         "HTTP_PROXY",
         "OPENAI_API_KEY",
         "WEBARCHIVER_DATABASE_URL",
-        "WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL",
+        "WEBARCHIVER_SITE_AI_DATA_DATABASE_URL",
+        "WEBARCHIVER_SITE_AI_BACKEND_CONTROL_DATABASE_URL",
         "WEBARCHIVER_SITE_AI_ISOLATION_CANARY",
     )
     canary_env = dict(os.environ)
@@ -477,10 +479,6 @@ def _mcp_status() -> dict[str, object]:
         }
     try:
         from webarchiver.site_ai.mcp_meta import SiteAiMetaTools
-        from webarchiver.site_ai.mcp_server import (
-            LEGACY_MCP_PHASE_ENV,
-            validate_mcp_environment,
-        )
         from webarchiver.site_ai.tool_catalog import (
             BUILD_DIRECT_PATH_TOOL_NAMES,
         )
@@ -509,10 +507,6 @@ def _mcp_status() -> dict[str, object]:
             "missing_context_phase_rejected": _mcp_phase_rejected(
                 SiteAiMetaTools,
                 SimpleNamespace(),
-            ),
-            "legacy_phase_env_rejected": _legacy_mcp_phase_env_rejected(
-                validate_mcp_environment,
-                LEGACY_MCP_PHASE_ENV,
             ),
         }
         stdio = probe_mcp_stdio()
@@ -548,124 +542,81 @@ def _mcp_phase_rejected(factory: type, context: object) -> bool:
     return False
 
 
-def _legacy_mcp_phase_env_rejected(
-    validator: Callable[[Mapping[str, str]], None],
-    env_name: str,
-) -> bool:
-    try:
-        validator({env_name: "build"})
-    except (TypeError, ValueError):
-        return True
-    return False
-
-
 def _build_direct_schemas_ready(
     definitions: dict[str, dict[str, object]],
 ) -> bool:
-    expected = {
-        "read_generation_guide": ({"topic"}, set()),
-        "induce_page_codec": (
-            {"capture_ids", "output_path", "overwrite"},
-            {"capture_ids", "output_path"},
-        ),
-        "delete_draft_files": ({"files"}, {"files"}),
-        "profile_codec_holes": (
-            {"codec_path", "capture_ids", "fields", "markup_offset"},
-            {"codec_path", "capture_ids"},
-        ),
-        "scan_codec_relations": (
-            {
-                "codec_path",
-                "capture_ids",
-                "fields",
-                "relation_offset",
-                "relation_limit",
-            },
-            {"codec_path", "capture_ids"},
-        ),
-        "canonicalize_codec": ({"codec_path"}, {"codec_path"}),
-        "validate_codec": (
-            {"codec_path", "capture_ids", "contract_offset", "contract_limit"},
-            {"codec_path", "capture_ids"},
-        ),
-        "validate_draft": ({"artifacts"}, {"artifacts"}),
-        "list_reference_files": (
-            {"prefix", "limit", "offset"},
-            set(),
-        ),
-        "search_reference_files": (
-            {"query", "prefix", "limit", "offset"},
-            {"query"},
-        ),
-        "read_reference_file": (
-            {"path", "symbol", "offset", "max_chars"},
-            {"path"},
-        ),
+    from webarchiver.site_ai.tool_catalog import (
+        BUILD_DIRECT_TOOL_NAMES,
+        site_ai_tool_definitions,
+    )
+
+    canonical = {
+        str(definition["name"]): definition.get("parameters", {})
+        for definition in site_ai_tool_definitions()
+        if str(definition["name"]) in BUILD_DIRECT_TOOL_NAMES
     }
-    for name, (properties, required) in expected.items():
+    if set(canonical) != set(BUILD_DIRECT_TOOL_NAMES):
+        return False
+
+    for name, expected_schema in canonical.items():
         definition = definitions.get(name)
         schema = definition.get("inputSchema") if isinstance(definition, dict) else None
-        if not isinstance(schema, dict) or schema.get("additionalProperties") is not False:
+        if schema != expected_schema or not isinstance(schema, dict):
             return False
-        raw_properties = schema.get("properties")
-        if not isinstance(raw_properties, dict) or set(raw_properties) != properties:
+        properties = schema.get("properties")
+        required = schema.get("required")
+        if (
+            schema.get("type") != "object"
+            or schema.get("additionalProperties") is not False
+            or not isinstance(properties, dict)
+            or not isinstance(required, list)
+            or not set(required).issubset(properties)
+        ):
             return False
-        if set(schema.get("required") or ()) != required:
-            return False
-    guide_schema = definitions["read_generation_guide"]["inputSchema"]
-    topic = guide_schema["properties"]["topic"]
-    if not isinstance(topic, dict) or set(topic.get("enum") or ()) != {
-        "index",
-        "evidence",
-        "knowledge",
-        "codec",
-        "package",
-        "plans",
-        "finish",
-        "crawler",
-        "maximal_templates",
-        "validation",
+
+    candidate_schema = canonical.get("validate_candidate")
+    if candidate_schema != {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {},
+        "required": [],
     }:
         return False
-    overwrite = definitions["induce_page_codec"]["inputSchema"]["properties"][
-        "overwrite"
-    ]
-    if not isinstance(overwrite, dict) or overwrite.get("type") != "boolean":
-        return False
-    delete_files = definitions["delete_draft_files"]["inputSchema"]["properties"][
-        "files"
-    ]
-    delete_items = delete_files.get("items") if isinstance(delete_files, dict) else None
-    delete_properties = (
-        delete_items.get("properties") if isinstance(delete_items, dict) else None
+
+    guide_schema = canonical.get("read_generation_guide")
+    guide_properties = (
+        guide_schema.get("properties")
+        if isinstance(guide_schema, dict)
+        else None
     )
-    if (
-        not isinstance(delete_items, dict)
-        or not isinstance(delete_properties, dict)
-        or delete_items.get("additionalProperties") is not False
-        or set(delete_items.get("required") or ())
-        != {"path", "expected_sha256"}
-        or set(delete_properties) != {"path", "expected_sha256"}
-    ):
-        return False
-    artifacts = definitions["validate_draft"]["inputSchema"]["properties"][
-        "artifacts"
-    ]
-    return isinstance(artifacts, dict) and set(artifacts.get("required") or ()) == {
-        "scripts",
-        "codecs",
-        "router",
-        "active_crawl",
-        "live_checks",
+    guide_topic = (
+        guide_properties.get("topic")
+        if isinstance(guide_properties, dict)
+        else None
+    )
+    if not isinstance(guide_topic, dict) or set(guide_topic.get("enum") or ()) != {
+        "index",
+        "package",
+        "lifecycle",
+        "data",
+        "content",
+        "recurrence",
+        "evidence",
         "knowledge",
-    }
+        "validate",
+        "finish",
+    }:
+        return False
+
+    return True
 
 
-def _agent_db_status() -> dict[str, object]:
-    configured = bool(os.environ.get(AGENT_DATABASE_URL_ENV, "").strip())
+def _data_database_status(database_url: str | None) -> dict[str, object]:
+    configured = bool(str(database_url or "").strip())
     return {
         "status": "ready" if configured else "not_ready",
-        "env": AGENT_DATABASE_URL_ENV,
+        "setting": "site_ai_data_database_url",
+        "env": "WEBARCHIVER_SITE_AI_DATA_DATABASE_URL",
         "configured": configured,
     }
 
@@ -699,18 +650,6 @@ def _git_status(repo_root: object, *, runner) -> dict[str, object]:
     }
 
 
-def _quota_status(run_root: object) -> dict[str, object]:
-    max_drafts = _agent_max_drafts()
-    locks_root = Path(str(run_root)) / ".locks"
-    active_locks = sum(1 for item in locks_root.iterdir() if item.is_dir()) if locks_root.is_dir() else 0
-    return {
-        "status": "ready" if active_locks < max_drafts else "not_ready",
-        "max_drafts": max_drafts,
-        "active_locks": active_locks,
-        "available": max(0, max_drafts - active_locks),
-    }
-
-
 def _instruction_ancestry_status() -> dict[str, object]:
     """Check the future anonymous cwd's existing ancestors for Codex docs."""
 
@@ -739,10 +678,11 @@ def _missing_reasons(checks: dict[str, bool]) -> list[str]:
     messages = {
         "cli_provider_ready": "CLI agent provider is unavailable",
         "mcp_server_available": "site-ai MCP stdio surface is unavailable",
-        "low_privilege_db_url_configured": f"{AGENT_DATABASE_URL_ENV} is not configured",
+        "site_ai_data_database_url_configured": (
+            "WEBARCHIVER_SITE_AI_DATA_DATABASE_URL is not configured"
+        ),
         "draft_root_outside_repo": "site-ai draft/run root must be outside the repository",
         "git_snapshot_available": "git snapshot is unavailable",
-        "draft_quota_available": "site-ai draft quota is exhausted",
         "instruction_ancestry_clean": "anonymous Codex workspace would inherit project instructions",
     }
     return [message for key, message in messages.items() if not checks[key]]

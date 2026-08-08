@@ -10,7 +10,6 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, GetUrl
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
-from webarchiver.site_ai.review_assets import read_package_assets
 from webarchiver.site_ai.tool_queries_support import _bounded_int, _required_int
 
 
@@ -686,8 +685,8 @@ def _fetch_capture_summary(context: Any, arguments: dict[str, object]) -> dict[s
     return summary
 
 
-def _read_notes(context: Any) -> dict[str, object]:
-    """Return current local assets plus the approved knowledge entrypoint."""
+def _read_notes(_context: Any) -> dict[str, object]:
+    """Return the approved knowledge entrypoint."""
 
     from webarchiver.site_ai.review_assets import (
         ensure_global_knowledge,
@@ -695,13 +694,10 @@ def _read_notes(context: Any) -> dict[str, object]:
     )
 
     ensure_global_knowledge()
-    local_assets = read_package_assets(context.package_path) if context.package_path else {}
-    payload: dict[str, object] = {
+    return {
         "status": "ok",
         "knowledge_index": read_global_knowledge("index.md"),
-        "local_assets": local_assets,
     }
-    return payload
 
 
 def _list_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, object]:

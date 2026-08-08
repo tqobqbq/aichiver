@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import hashlib
 import importlib
 import json
@@ -15,7 +14,6 @@ from typing import Any
 from webarchiver.site_ai.codec_benchmark import _hole_signatures, _template_literal_bytes
 from webarchiver.site_ai.codec_benchmark_datasets import BenchmarkPage, load_swde_groups
 from webarchiver.site_ai.codec_benchmark_metrics import learn_field_mapping, score_field_mapping
-from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract
 from webarchiver.site_ai.template_tree.induce import induce
@@ -41,7 +39,7 @@ def run_codec_induction_benchmark(
     """Compare legacy and production induction on identical SWDE prefixes.
 
     Only the inducer call is timed.  Codec compilation, assertions, field
-    scoring, governance and round-trip checks deliberately remain outside the
+    scoring and round-trip checks deliberately remain outside the
     interval so semantic validation cannot distort the scaling comparison.
     """
 
@@ -233,7 +231,6 @@ def _run_implementation(
     candidates_pass = len(valid) == len(candidates) and all(
         bool(candidate["fixed_point"])
         and bool(candidate["semantic_fixed_point"])
-        and bool(candidate["governance_passed"])
         for candidate in valid
     )
     unified_single_codec = len(valid) == 1 and routing["strict_page_coverage_count"] == count
@@ -360,7 +357,6 @@ def _evaluate_candidate(
         reparsed = from_codec_html(codec)
         fixed_point = to_codec_html(reparsed) == codec
         semantic_fixed_point = fixed_point and _hole_signatures(template) == _hole_signatures(reparsed)
-        prepare_codec_template(copy.deepcopy(template), apex_hostname=None)
     except Exception as exc:
         return {
             "candidate_index": index,
@@ -402,7 +398,6 @@ def _evaluate_candidate(
         "codec_bytes": text_byte_len(codec),
         "fixed_point": fixed_point,
         "semantic_fixed_point": semantic_fixed_point,
-        "governance_passed": True,
         "status_counts": dict(sorted(statuses.items())),
         "generated_page_ok_count": statuses["ok"],
         "round_trip_checked": round_trip_checked,
@@ -467,7 +462,6 @@ def _candidate_stability_payload(candidate: Mapping[str, Any]) -> dict[str, Any]
         "codec_bytes",
         "fixed_point",
         "semantic_fixed_point",
-        "governance_passed",
         "status_counts",
         "generated_page_ok_count",
         "round_trip_checked",
@@ -540,7 +534,6 @@ _QUALITY_DELTA_KEYS = (
     "field_cross_field_duplicate_value_rate",
     "field_cross_field_duplicate_page_rate",
     "field_overcapture_candidate_count",
-    "field_extra_value_rate",
     "field_tp",
     "field_fp",
     "field_fn",
@@ -575,7 +568,6 @@ def _quality_metrics(run: Mapping[str, Any]) -> dict[str, Any]:
         "field_cross_field_duplicate_value_rate": fields.get("cross_field_duplicate_value_rate"),
         "field_cross_field_duplicate_page_rate": fields.get("cross_field_duplicate_page_rate"),
         "field_overcapture_candidate_count": fields.get("overcapture_candidate_count"),
-        "field_extra_value_rate": fields.get("extra_value_rate"),
         "field_tp": fields.get("tp"),
         "field_fp": fields.get("fp"),
         "field_fn": fields.get("fn"),

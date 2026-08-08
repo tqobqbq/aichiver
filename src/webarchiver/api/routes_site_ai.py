@@ -1,265 +1,459 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
-from fastapi.responses import HTMLResponse, Response
+import logging
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from webarchiver.api.deps import db_session
-from webarchiver.api.failures import raise_http_failure
-from webarchiver.api.keyset import CursorError, cursor_http_error, cursor_int, decode_cursor, encode_cursor
-from webarchiver.api.runtime import archive_service, site_ai_review_service
-from webarchiver.script_runtime.loader import ScriptNotFoundError
-from webarchiver.site_ai.package_runtime import SitePackageRuntimeError
-
-router = APIRouter(prefix="/api/site-ai", tags=["site-ai"])
-service = archive_service
-review_service = site_ai_review_service
-
-
-@router.get("/packages")
-def list_site_ai_packages(
-    status: str | None = Query(default=None, max_length=32),
-    cursor: str | None = None,
-    limit: int = Query(default=50, ge=1, le=200),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    normalized_status = _optional_text(status)
-    filters = {"status": normalized_status}
-    try:
-        key = decode_cursor(cursor, "site-ai-packages", filters=filters) if cursor else None
-        before_id = cursor_int(key, "package_id", minimum=1) if key is not None else None
-    except CursorError as exc:
-        raise cursor_http_error(exc) from exc
-    result = review_service.list_packages(db, status=normalized_status, before_id=before_id, limit=limit)
-    next_id = result.get("next_cursor")
-    return {
-        **result,
-        "next_cursor": (
-            encode_cursor("site-ai-packages", {"package_id": next_id}, filters=filters)
-            if isinstance(next_id, int)
-            else None
-        ),
-    }
+from webarchiver.api.deps import db_session, global_execution_scope
+from webarchiver.api.keyset import (
+    CursorError,
+    cursor_http_error,
+    cursor_int,
+    decode_cursor,
+    encode_cursor,
+)
+from webarchiver.site_ai.candidate_store import CandidateStoreError
+from webarchiver.route_packages.routing import GlobalExecutionScope
+from webarchiver.site_ai.console_service import (
+    DEFAULT_CONTENT_PAGE_BYTES,
+    MAX_CONTENT_PAGE_BYTES,
+    MAX_FILE_LIST_PAGE,
+    SiteAiConsoleService,
+)
+from webarchiver.site_ai.package_releases import PackageReleaseError
+from webarchiver.site_ai.package_repository import PackageRepositoryError
+from webarchiver.site_ai.package_tree import PackageTreeError
+from webarchiver.site_ai.workflow_state import (
+    MAX_REVIEW_INSTRUCTION_BYTES,
+    WorkflowConflict,
+    WorkflowInvariantError,
+    WorkflowNotFound,
+)
 
 
-@router.post("/generate")
-def request_site_ai_generation(
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.request_generation(
-            db,
-            apex_domain_id=_optional_int(payload.get("apex_domain_id")) if isinstance(payload, dict) else None,
-            apex_hostname=_optional_text(payload.get("apex_hostname")) if isinstance(payload, dict) else None,
+_LOG = logging.getLogger(__name__)
+PackageStatus = Literal["active", "updating"]
+StartOperation = Literal["select", "repair"]
+ReviewAction = Literal["modify", "reject", "accept"]
+ReplacementApexId = Annotated[int, Field(gt=0)]
+ReplacementPackageId = Annotated[int, Field(strict=True, ge=0)]
+RequestPositiveId = Annotated[int, Field(strict=True, gt=0)]
+PackageId = Annotated[int, Path(ge=0)]
+JobId = Annotated[int, Path(gt=0)]
+
+
+def _validate_instruction_bytes(value: str) -> str:
+    if len(value.encode("utf-8")) > MAX_REVIEW_INSTRUCTION_BYTES:
+        raise ValueError(
+            f"instruction exceeds the {MAX_REVIEW_INSTRUCTION_BYTES}-byte limit"
         )
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-    except ValueError as exc:
-        _raise_validation("invalid_site_ai_generation_request", exc)
+    return value
 
 
-@router.get("/packages/{package_id}")
-def site_ai_package_review(
-    package_id: int,
-    url: str | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
+Instruction = Annotated[
+    str,
+    Field(max_length=MAX_REVIEW_INSTRUCTION_BYTES),
+    AfterValidator(_validate_instruction_bytes),
+]
+
+
+def _disable_http_caching(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+router = APIRouter(
+    prefix="/api/site-ai",
+    tags=["site-ai"],
+    dependencies=[Depends(_disable_http_caching)],
+)
+
+
+def _console_service(request: Request) -> SiteAiConsoleService:
     try:
-        return review_service.package_review(db, package_id=package_id, url=_optional_text(url))
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
+        return request.app.state.site_ai_runtime.require_console_service()
+    except Exception as exc:
+        _LOG.warning("Site-AI console service is unavailable", exc_info=True)
+        raise HTTPException(
+            status_code=503,
+            detail="Site-AI workflow unavailable",
+        ) from exc
 
 
-@router.get("/packages/{package_id}/files")
-def list_site_ai_package_files(package_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
-    try:
-        return review_service.list_package_files(db, package_id=package_id)
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-
-
-@router.get("/packages/{package_id}/files/{relative_path:path}")
-def read_site_ai_package_file(
-    package_id: int,
-    relative_path: str,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.read_package_file(db, package_id=package_id, relative_path=relative_path)
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_file_not_found", exc)
-
-
-@router.post("/packages/{package_id}/approve")
-def approve_site_ai_package(
-    package_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.approve_package(db, package_id=package_id, review_note=_review_note(payload))
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-    except ValueError as exc:
-        _raise_conflict("site_ai_package_not_approvable", exc)
-
-
-@router.post("/packages/{package_id}/reject")
-def reject_site_ai_package(
-    package_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.reject_package(db, package_id=package_id, review_note=_review_note(payload))
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-    except ValueError as exc:
-        _raise_conflict("site_ai_package_not_rejectable", exc)
-
-
-@router.post("/packages/{package_id}/instructions")
-def record_site_ai_instruction(
-    package_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.record_instruction(
-            db,
-            package_id=package_id,
-            instruction=_required_instruction(payload),
-            reviewer=_optional_text(payload.get("reviewer")),
-        )
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-    except ValueError as exc:
-        _raise_validation("invalid_site_ai_instruction", exc)
-
-
-@router.post("/packages/{package_id}/rewrite")
-def rewrite_site_ai_package(
-    package_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.rewrite_package(
-            db,
-            package_id=package_id,
-            instruction=_optional_text(payload.get("instruction")) if isinstance(payload, dict) else None,
-        )
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-    except ValueError as exc:
-        _raise_conflict("site_ai_package_not_rewritable", exc)
-
-
-@router.post("/packages/{package_id}/production-review")
-def record_site_ai_production_review(
-    package_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.record_production_review(
-            db,
-            package_id=package_id,
-            decision=_required_decision(payload),
-            reviewer=_optional_text(payload.get("reviewer")),
-            note=_optional_text(payload.get("note")),
-        )
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-    except ValueError as exc:
-        _raise_validation("invalid_site_ai_production_review", exc)
-
-
-@router.get("/render")
-def render_site_ai_url(url: str, db: Session = Depends(db_session)) -> dict[str, object]:
-    normalized_url = _required_url(url)
-    try:
-        return service.render_site_ai_url(db, url=normalized_url)
-    except ScriptNotFoundError as exc:
-        _raise_not_found("site_ai_route_not_found", exc)
-    except SitePackageRuntimeError as exc:
-        _raise_conflict("site_ai_render_failed", exc, next_action="review_package")
-
-
-@router.get("/render/html", response_class=HTMLResponse)
-def render_site_ai_url_html(url: str, db: Session = Depends(db_session)) -> str:
-    return str(render_site_ai_url(url, db=db)["html"])
-
-
-@router.get("/render/resource")
-def render_routed_resource(url: str, db: Session = Depends(db_session)) -> Response:
-    normalized_url = _required_url(url)
-    try:
-        result = service.render_routed_resource(db, url=normalized_url)
-    except ScriptNotFoundError as exc:
-        _raise_not_found("site_ai_route_not_found", exc)
-    return Response(
-        content=result.body,
-        status_code=result.status_code,
-        media_type=result.content_type,
-        headers=dict(result.headers),
+def _snapshot_error(kind: str) -> HTTPException:
+    _LOG.warning("Site-AI %s snapshot is unavailable", kind, exc_info=True)
+    return HTTPException(
+        status_code=409,
+        detail=f"Site-AI {kind} snapshot is unavailable or inconsistent",
     )
 
 
-def _required_url(value: object) -> str:
-    if not isinstance(value, str):
-        _raise_validation("url_required")
-    text = value.strip()
-    if not text:
-        _raise_validation("url_required")
-    return text
+class _StrictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
-def _optional_text(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    return text or None
+class StartJobRequest(_StrictRequest):
+    apex_domain_id: RequestPositiveId
+    operation: StartOperation
+    target_package_id: RequestPositiveId | None = None
+    instruction: Instruction | None = None
 
 
-def _optional_int(value: object) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value)
-    return None
+class ReviewRequest(_StrictRequest):
+    action: ReviewAction
+    expected_review_epoch: int = Field(strict=True, gt=0)
+    expected_candidate_digest: str | None = Field(
+        default=None,
+        min_length=64,
+        max_length=64,
+        pattern="^[0-9a-f]{64}$",
+    )
+    instruction: Instruction | None = None
 
 
-def _review_note(payload: dict[str, object] | None) -> str | None:
-    if not isinstance(payload, dict):
-        return None
-    return _optional_text(payload.get("review_note"))
+class DeletePackageRequest(_StrictRequest):
+    replacements: dict[ReplacementApexId, ReplacementPackageId] = Field(
+        default_factory=dict
+    )
 
 
-def _required_instruction(payload: dict[str, object]) -> str:
-    text = _optional_text(payload.get("instruction")) if isinstance(payload, dict) else None
-    if text is None:
-        raise ValueError("instruction is required")
-    return text
+@router.get("/packages")
+def list_packages(
+    status: PackageStatus | None = None,
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    filters = {"status": status}
+    try:
+        key = decode_cursor(cursor, "site-ai-packages", filters=filters) if cursor else None
+        before_id = cursor_int(key, "package_id", minimum=0) if key is not None else None
+    except CursorError as exc:
+        raise cursor_http_error(exc) from exc
+    try:
+        page = service.list_packages(
+            db,
+            status=status,
+            before_id=before_id,
+            limit=limit,
+        )
+    except WorkflowInvariantError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    payload = page.payload()
+    payload["next_cursor"] = (
+        encode_cursor(
+            "site-ai-packages",
+            {"package_id": page.next_id},
+            filters=filters,
+        )
+        if page.next_id is not None
+        else None
+    )
+    return payload
 
 
-def _required_decision(payload: dict[str, object]) -> str:
-    text = _optional_text(payload.get("decision")) if isinstance(payload, dict) else None
-    if text is None:
-        raise ValueError("decision is required")
-    return text
+@router.get("/packages/{package_id}")
+def get_package(
+    package_id: PackageId,
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.package(db, package_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except WorkflowInvariantError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-def _raise_not_found(reason: str, exc: Exception | None = None) -> None:
-    raise_http_failure(404, error_kind="not_found", reason=reason, next_action="fix_request", exc=exc)
+@router.get("/packages/{package_id}/files")
+def list_package_files(
+    package_id: PackageId,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=MAX_FILE_LIST_PAGE),
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.package_files(
+            db,
+            package_id=package_id,
+            offset=offset,
+            limit=limit,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (PackageReleaseError, PackageRepositoryError, PackageTreeError) as exc:
+        raise _snapshot_error("package") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _raise_validation(reason: str, exc: Exception | None = None) -> None:
-    raise_http_failure(400, error_kind="validation_error", reason=reason, next_action="fix_request", exc=exc)
+@router.get("/packages/{package_id}/files/{relative_path:path}")
+def get_package_file(
+    package_id: PackageId,
+    relative_path: str,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(
+        default=DEFAULT_CONTENT_PAGE_BYTES,
+        ge=4,
+        le=MAX_CONTENT_PAGE_BYTES,
+    ),
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.package_file(
+            db,
+            package_id=package_id,
+            relative_path=relative_path,
+            offset=offset,
+            limit=limit,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (PackageReleaseError, PackageRepositoryError, PackageTreeError) as exc:
+        raise _snapshot_error("package") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _raise_conflict(reason: str, exc: Exception | None = None, *, next_action: str = "review_package") -> None:
-    raise_http_failure(409, error_kind="conflict", reason=reason, next_action=next_action, exc=exc)
+@router.get("/jobs")
+def list_jobs(
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        key = decode_cursor(cursor, "site-ai-jobs") if cursor else None
+        before_id = cursor_int(key, "job_id", minimum=1) if key is not None else None
+    except CursorError as exc:
+        raise cursor_http_error(exc) from exc
+    try:
+        page = service.list_jobs(db, before_id=before_id, limit=limit)
+    except CandidateStoreError as exc:
+        raise _snapshot_error("candidate") from exc
+    except WorkflowInvariantError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    payload = page.payload()
+    payload["next_cursor"] = (
+        encode_cursor("site-ai-jobs", {"job_id": page.next_id})
+        if page.next_id is not None
+        else None
+    )
+    return payload
+
+
+@router.post("/jobs", status_code=202)
+def start_job(
+    request: StartJobRequest,
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.start_job(
+            db,
+            apex_domain_id=request.apex_domain_id,
+            operation=request.operation,
+            target_package_id=request.target_package_id,
+            instruction=request.instruction,
+        )
+    except WorkflowNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (WorkflowConflict, WorkflowInvariantError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PackageRepositoryError as exc:
+        raise _snapshot_error("package publication base") from exc
+
+
+@router.get("/jobs/{job_id}")
+def get_job(
+    job_id: JobId,
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.job(db, job_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except CandidateStoreError as exc:
+        raise _snapshot_error("candidate") from exc
+    except WorkflowInvariantError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/review", status_code=202)
+def review_job(
+    job_id: JobId,
+    request: ReviewRequest,
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.review_job(
+            job_id=job_id,
+            action=request.action,
+            expected_digest=request.expected_candidate_digest,
+            expected_review_epoch=request.expected_review_epoch,
+            instruction=request.instruction,
+        )
+    except WorkflowNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (WorkflowConflict, WorkflowInvariantError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CandidateStoreError as exc:
+        raise _snapshot_error("candidate") from exc
+    except (PackageReleaseError, PackageRepositoryError) as exc:
+        raise _snapshot_error("package") from exc
+
+
+@router.post("/jobs/{job_id}/cancel", status_code=202)
+def cancel_job(
+    job_id: JobId,
+    _scope: GlobalExecutionScope = Depends(global_execution_scope),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.cancel_job(job_id=job_id)
+    except WorkflowNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (WorkflowConflict, WorkflowInvariantError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CandidateStoreError as exc:
+        raise _snapshot_error("candidate") from exc
+
+
+@router.get("/jobs/{job_id}/candidate/diff")
+def candidate_diff(
+    job_id: JobId,
+    candidate_digest: str = Query(
+        ...,
+        min_length=64,
+        max_length=64,
+        pattern="^[0-9a-f]{64}$",
+    ),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(
+        default=DEFAULT_CONTENT_PAGE_BYTES,
+        ge=4,
+        le=MAX_CONTENT_PAGE_BYTES,
+    ),
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.candidate_diff(
+            db,
+            job_id=job_id,
+            expected_digest=candidate_digest,
+            offset=offset,
+            limit=limit,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (
+        CandidateStoreError,
+        PackageReleaseError,
+        PackageRepositoryError,
+        PackageTreeError,
+    ) as exc:
+        raise _snapshot_error("candidate diff") from exc
+    except (WorkflowConflict, WorkflowInvariantError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/jobs/{job_id}/candidate/files")
+def list_candidate_files(
+    job_id: JobId,
+    candidate_digest: str = Query(
+        ...,
+        min_length=64,
+        max_length=64,
+        pattern="^[0-9a-f]{64}$",
+    ),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=MAX_FILE_LIST_PAGE),
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.candidate_files(
+            db,
+            job_id=job_id,
+            expected_digest=candidate_digest,
+            offset=offset,
+            limit=limit,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (CandidateStoreError, PackageTreeError) as exc:
+        raise _snapshot_error("candidate") from exc
+    except (WorkflowConflict, WorkflowInvariantError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/jobs/{job_id}/candidate/files/{relative_path:path}")
+def get_candidate_file(
+    job_id: JobId,
+    relative_path: str,
+    candidate_digest: str = Query(
+        ...,
+        min_length=64,
+        max_length=64,
+        pattern="^[0-9a-f]{64}$",
+    ),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(
+        default=DEFAULT_CONTENT_PAGE_BYTES,
+        ge=4,
+        le=MAX_CONTENT_PAGE_BYTES,
+    ),
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.candidate_file(
+            db,
+            job_id=job_id,
+            relative_path=relative_path,
+            expected_digest=candidate_digest,
+            offset=offset,
+            limit=limit,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (CandidateStoreError, PackageTreeError) as exc:
+        raise _snapshot_error("candidate") from exc
+    except (WorkflowConflict, WorkflowInvariantError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/packages/{package_id}/delete", status_code=202)
+def delete_package(
+    package_id: PackageId,
+    request: DeletePackageRequest,
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(_console_service),
+) -> dict[str, object]:
+    try:
+        return service.start_delete(
+            db,
+            package_id=package_id,
+            replacements=request.replacements,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (WorkflowConflict, WorkflowInvariantError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+__all__ = ["router"]

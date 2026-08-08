@@ -1,7 +1,12 @@
-# Template Tree Codec Contract Reference
+# Template Tree Codec Format Reference
 
-`codec.html` is the single serialized artifact for a `Template`: fixed HTML bytes plus
-annotated holes, followed by an inert JSON contract block:
+This document describes an optional template-tree algorithm and file format. It is not
+the Site-AI package file contract: a package may use zero, one, or many codecs under any
+name, and codecs have no database identity or required relationship to Python files.
+
+Within this optional format, `codec.html` is one serialized representation for a
+`Template`: fixed HTML bytes plus annotated holes, followed by an inert JSON
+configuration block:
 
 ```html
 <script type="application/webarchiver+codec">
@@ -27,7 +32,7 @@ annotated holes, followed by an inert JSON contract block:
 | `{{#if field}}...{{/if}}` | Optional block |
 | `{{#oneof field}}{{#form name}}...{{/form}}...{{/oneof}}` | Mutually-exclusive sub-form variants for one hole; drift is reported per sub-form and the record carries `{"form": name, ...}` |
 | `{{@volatile:field}}` | Per-page volatile value |
-| `{{@default:field}}` | Render from contract defaults, not extracted |
+| `{{@default:field}}` | Render from `meta.defaults`, not extracted |
 | `{{@opaque:field}}` | Assert boundary only, ignore subtree |
 
 Scope controls are stored on HTML attributes:
@@ -38,15 +43,18 @@ Scope controls are stored on HTML attributes:
 - `data-wa--min-count` / `data-wa--max-count`: iterator runtime bounds
 - `data-wa--json`: authored JSON carrier
 
-## Contract Block
+## Configuration Block
 
 Supported top-level keys:
 
-- `codec_version`, `page_type`, `sample_count`, `confidence`, `url_patterns`, `holes`
-- `contract_version`, `apex_hostname`, `record_schema`, `record_identity`
-- `semantic_policy`, `record_asserts`, `runtime_enrichment`, `runtime_asserts`, `failure_policy`
-- `derives`, `volatiles`, `defaults`, `schema_migration`, `extraction_engine`, `structural_decisions`
-- `meta`, `change_plan`, `owned_attr_prefixes`
+- `codec_version`, `page_type`, `sample_count`, `confidence`, `url_patterns`
+- `meta`: template metadata
+- `holes`: per-hole metadata indexed by structural path
+
+The compiler consumes `meta.record_asserts`, `meta.derives`, `meta.volatiles`, and
+`meta.defaults`. Induction and merge helpers also use `meta.record_schema` and
+`meta.structural_decisions`; `meta.owned_attr_prefixes` disambiguates site-owned
+`data-wa--*` attributes. Other metadata keys are inert and round-trip unchanged.
 
 Supported per-hole metadata keys:
 
@@ -56,50 +64,50 @@ Supported per-hole metadata keys:
 - `embedded`
 - `embedded_align`
 
-Unknown config keys and unknown hole metadata keys are rejected.
+Unknown top-level config keys and unknown hole metadata keys are rejected.
 
-## Governance Checks
+## Compilation Checks
 
-`prepare_codec_template()` derives contract meta and validates:
+`compile_codec_html()` parses the artifact, validates its authoring constraints,
+and compiles the immutable extraction/render plan. It rejects:
 
-- record schema fields reference known stored or derived codec fields
-- record identity fields reference known fields
-- record asserts reference known fields
-- derives use the supported closed vocabulary and only depend on stored fields
-- volatiles/defaults reference matching volatile/default holes
-- embedded JSON carriers include structural alignment metadata
-- root anchors, scopes, optionals, and iterators are structurally valid
+- duplicate stored record addresses
+- missing root or child anchors, invalid iterator bounds, and invalid scope controls
+- under-populated or unanchored `oneof` branches and `form` field collisions
+- malformed equality assertions or assertions that reference unknown stored fields
+- derive, volatile, and default metadata that does not match the corresponding holes
+- derive expressions that reference unavailable earlier fields
+- invalid derive operations, volatile specifications, handlers, or embedded alignments
 
-## Binding Invariants
+## Algorithm Invariants
 
-These owner decisions are normative even after the design logs that introduced
-them are removed:
+These invariants apply only when package code chooses this codec implementation:
 
-- Every numbered crawler `N.py` is paired with `N.codec.html`; both files are
-  governed package content and must be recorded in Git.
-- Numbered codec bindings are append-only. A new page form gets a new number;
-  it must not silently change the meaning of an existing number.
 - Drift is fail-closed. Runtime code does not use an LLM to reinterpret a page
   that failed its codec. The offline reviewer must receive the complete available
   evidence efficiently. Full record/custom-table content, retained raw HTML, and
   explicit Artifact references are all valid authored representations; no batch
   Artifact, mandatory sidecar, or uniform indirection layer is required.
-- Multi-form pages use one deterministic `oneof` contract. Form selection,
+- Multi-form pages use one deterministic `oneof`. Form selection,
   stored relations, derive operations, and rendering must produce the same
   result for the same evidence.
 - Induction and derive helpers may validate or execute an authored relation;
   they do not propose which fields are valuable.
 - If two source fields are required to be equal, both values remain stored and
-  the contract asserts equality. One side must not be discarded as an
+  codec metadata asserts equality. One side must not be discarded as an
   optimization.
 - Whitespace inside `<pre>` is data and must be preserved through codec
   serialization, extraction, and rendering.
-- Contract changes may be intentionally incompatible; do not retain obsolete
+- Format changes may be intentionally incompatible; do not retain obsolete
   compatibility branches that weaken validation or make bindings ambiguous.
+
+Package updates may freely replace, rename, split, merge, or delete codec files. Accepted
+Git history and candidate digest provide source review; the codec format does not impose an
+append-only filename or binding policy.
 
 ## Boundary
 
-`codec.html` is not a free-form template language. It is a governed route-package
-artifact for Site-AI crawlers. Site-specific behavior belongs in numbered Python
-crawler scripts; `codec.html` carries only the render/extract contract, hole
-metadata, and fixed page structure needed for replay and drift checks.
+`codec.html` is not a free-form template language. When used, it carries a deterministic
+render/extract plan, hole metadata, and fixed page structure. Site-specific behavior
+remains ordinary package code behind `router.py:run`; the platform neither discovers nor
+binds codec files. The format contains no package or apex identity.

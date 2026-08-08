@@ -192,7 +192,7 @@ def test_field_mapping_is_learned_on_dev_and_scored_on_holdout() -> None:
     assert score["mapping_strategy"] == "per-field-exact-coverage-many-to-one-v1"
     assert score["mapping_evidence_score_type"] == "normalized-exact-value-coverage-required-1.0"
     assert score["mapped_field_count"] == 2
-    assert score["gold_unmapped_value_rate"] == score["extra_value_rate"] == 1 / 3
+    assert score["gold_unmapped_value_rate"] == 1 / 3
     assert score["duplicate_of_mapped_value_rate"] == 0.0
     assert score["novel_unmapped_value_rate"] == 1 / 3
     assert score["cross_field_duplicate_value_rate"] == 0.0
@@ -445,7 +445,7 @@ def test_natural_metrics_empty_residual_summary_uses_zero_rates() -> None:
     }
 
 
-def test_all_status_round_trip_includes_drift_without_changing_ok_compatibility() -> None:
+def test_all_status_round_trip_includes_drift_without_changing_ok_metrics() -> None:
     template = Template(parts=["<h1>", Hole(field="title"), "</h1>"])
     plan = codec_benchmark.compile_codec_html(to_codec_html(template), cache=False)
     ok_page = BenchmarkPage("synthetic", "round-trip/example", "ok", "<h1>A</h1>")
@@ -957,7 +957,8 @@ def test_mutation_scoring_only_uses_clean_baselines_and_separates_fidelity_metri
     assert attribute["round_trip_rate"] == 0.0
     assert attribute["status_record_preservation_rate"] == 1.0
     assert attribute["strict_all_conditions_rate"] == 0.0
-    assert attribute["rate"] == attribute["strict_all_conditions_rate"]
+    assert "rate" not in attribute
+    assert "passed" not in attribute
 
     required = scores["required_value_empty_should_incomplete"]
     assert required["expected_status_rate"] == 1.0
@@ -1140,8 +1141,6 @@ def test_mixed_selection_compiles_one_codec_and_reports_form_negative_metrics(mo
             extracted={"page": {"form": "camera" if "camera/" in html else "book"}},
         ),
     )
-    monkeypatch.setattr(codec_benchmark, "_governance_result", lambda _template: (True, None))
-
     report = codec_benchmark._mixed_template_selection(groups, induction_count=2)
 
     assert compile_calls == ["unified"]
@@ -1160,8 +1159,7 @@ def test_mixed_selection_compiles_one_codec_and_reports_form_negative_metrics(mo
     assert report["negative_routing"]["same_vertical"]["acceptable_false_accept_rate"] == 0.0
     assert report["negative_routing"]["cross_vertical"]["checked"] > 0
     assert report["form_labels"][0]["acceptable_groups"] == ["camera/a", "camera/b"]
-    assert report["legacy_candidate_fields"]["candidate_count"] == 1
-    assert "legacy candidate fields" in report["legacy_candidate_fields"]["note"]
+    assert "legacy_candidate_fields" not in report
 
 
 def test_mixed_selection_rejects_a_non_unified_tool_result(monkeypatch) -> None:
@@ -1253,8 +1251,6 @@ def test_mixed_selection_distinguishes_form_label_ambiguity_from_wrong_routing(
         )
 
     monkeypatch.setattr(codec_benchmark, "assert_extract", assert_form)
-    monkeypatch.setattr(codec_benchmark, "_governance_result", lambda _template: (True, None))
-
     report = codec_benchmark._mixed_template_selection(groups, induction_count=2)
 
     assert report["form_ambiguity_rate"] == expected_ambiguity_rate
@@ -1410,7 +1406,6 @@ def test_dataset_benchmark_runs_without_real_llm(tmp_path: Path, monkeypatch) ->
         }
         mutation = next(iter(track["mutations"].values()))
         assert set(mutation) >= {
-            "rate",
             "status_counts",
             "status_ok_rate",
             "detection_rate",
@@ -1418,6 +1413,8 @@ def test_dataset_benchmark_runs_without_real_llm(tmp_path: Path, monkeypatch) ->
             "round_trip_rate",
             "strict_all_conditions_rate",
         }
+        assert "rate" not in mutation
+        assert "passed" not in mutation
     assert set(swde["summary"]["mutation_tracks"]) == {"induction", "test"}
     assert set(swde["summary"]["mutation_tracks"]["induction"]) >= {
         "baseline",
@@ -1576,10 +1573,6 @@ def test_codec_benchmark_modules_cannot_import_llm_clients() -> None:
         root / "src/webarchiver/site_ai/codec_benchmark_metrics.py",
         root / "scripts/benchmark_codec_datasets.py",
         *sorted((root / "src/webarchiver/site_ai/template_tree").glob("*.py")),
-        root / "src/webarchiver/site_ai/codec_governance.py",
-        root / "src/webarchiver/site_ai/codec_governance_meta.py",
-        root / "src/webarchiver/site_ai/codec_governance_validation.py",
-        root / "src/webarchiver/site_ai/contracts.py",
     ]
     forbidden_modules = (
         "openai",

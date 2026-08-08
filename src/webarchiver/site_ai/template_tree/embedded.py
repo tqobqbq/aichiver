@@ -64,6 +64,174 @@ HANDLERS: list[Handler] = [
     Handler("generic-json", lambda t: t.name == "script" and not _attr(t, "src"), _assigned_json),
 ]
 
+_ALIGNMENT_KEYS = frozenset(
+    {
+        "constant",
+        "data_paths",
+        "decode",
+        "ignored_paths",
+        "path_fields",
+        "string_parts",
+        "volatile_paths",
+    }
+)
+
+
+def handler_names() -> frozenset[str]:
+    return frozenset(handler.name for handler in HANDLERS)
+
+
+def validate_alignment(align: object) -> None:
+    """Validate one authored JSON projection before it reaches extraction."""
+
+    if not isinstance(align, dict) or not align:
+        raise ValueError("embedded alignment must be a non-empty object")
+    unknown = sorted(set(align) - _ALIGNMENT_KEYS)
+    if unknown:
+        raise ValueError(f"embedded alignment has unknown key(s): {unknown}")
+
+    constants = _alignment_mapping(align, "constant", values="any")
+    data_paths = set(_alignment_paths(align, "data_paths"))
+    decode_paths = set(_alignment_paths(align, "decode"))
+    ignored_paths = set(_alignment_paths(align, "ignored_paths"))
+    path_fields = _alignment_mapping(align, "path_fields")
+    volatile_paths = _alignment_mapping(align, "volatile_paths")
+    string_parts = _alignment_mapping(align, "string_parts", values="object")
+
+    projected = set(path_fields) | set(string_parts)
+    unprojected = sorted(projected - data_paths)
+    if unprojected:
+        raise ValueError(
+            "embedded alignment field projections reference paths absent from "
+            f"data_paths: {unprojected}"
+        )
+    duplicate_projection = sorted(set(path_fields) & set(string_parts))
+    if duplicate_projection:
+        raise ValueError(
+            "embedded alignment paths cannot use both path_fields and string_parts: "
+            f"{duplicate_projection}"
+        )
+
+    constant_paths = set(constants)
+    volatile_path_set = set(volatile_paths)
+    conflicting = sorted(
+        (constant_paths & data_paths)
+        | (constant_paths & volatile_path_set)
+        | (data_paths & volatile_path_set)
+    )
+    if conflicting:
+        raise ValueError(
+            f"embedded alignment paths have conflicting roles: {conflicting}"
+        )
+    active_paths = constant_paths | data_paths | volatile_path_set | decode_paths
+    ignored_active = sorted(ignored_paths & active_paths)
+    if ignored_active:
+        raise ValueError(
+            f"embedded alignment ignored paths are still active: {ignored_active}"
+        )
+
+    for path, spec in string_parts.items():
+        _validate_string_parts(path, spec)
+    for path in active_paths:
+        _validate_alignment_path(path, decode_paths)
+
+
+def _alignment_paths(align: dict, key: str) -> tuple[str, ...]:
+    value = align.get(key, [])
+    if not isinstance(value, list):
+        raise ValueError(f"embedded alignment {key} must be a list of strings")
+    if any(not isinstance(path, str) or not path.strip() for path in value):
+        raise ValueError(
+            f"embedded alignment {key} must be a list of non-empty strings"
+        )
+    if len(value) != len(set(value)):
+        raise ValueError(f"embedded alignment {key} contains duplicate paths")
+    return tuple(value)
+
+
+def _alignment_mapping(
+    align: dict,
+    key: str,
+    *,
+    values: str = "string",
+) -> dict[str, object]:
+    value = align.get(key, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"embedded alignment {key} must be an object")
+    for path, target in value.items():
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError(
+                f"embedded alignment {key} keys must be non-empty strings"
+            )
+        if values == "string" and (
+            not isinstance(target, str) or not target.strip()
+        ):
+            raise ValueError(
+                f"embedded alignment {key} values must be non-empty strings"
+            )
+        if values == "object" and not isinstance(target, dict):
+            raise ValueError(f"embedded alignment {key} values must be objects")
+    return value
+
+
+def _validate_string_parts(path: str, spec: object) -> None:
+    if not isinstance(spec, dict) or set(spec) != {"chunks"}:
+        raise ValueError(
+            f"embedded alignment string_parts for {path} must contain only chunks"
+        )
+    chunks = spec.get("chunks")
+    if not isinstance(chunks, list) or not chunks:
+        raise ValueError(
+            f"embedded alignment string_parts for {path} must contain chunks"
+        )
+    field_indexes: list[int] = []
+    for index, chunk in enumerate(chunks):
+        if not isinstance(chunk, dict) or len(chunk) != 1:
+            raise ValueError(
+                f"embedded alignment string_parts for {path} chunks must contain "
+                "exactly lit or field"
+            )
+        if "lit" in chunk and isinstance(chunk["lit"], str):
+            continue
+        if (
+            "field" in chunk
+            and isinstance(chunk["field"], str)
+            and chunk["field"].strip()
+        ):
+            field_indexes.append(index)
+            continue
+        raise ValueError(
+            f"embedded alignment string_parts for {path} chunks must contain "
+            "a string lit or non-empty field"
+        )
+    if not field_indexes:
+        raise ValueError(
+            f"embedded alignment string_parts for {path} must extract a field"
+        )
+    for left, right in zip(field_indexes, field_indexes[1:]):
+        if not any(
+            isinstance(chunks[index].get("lit"), str) and chunks[index]["lit"]
+            for index in range(left + 1, right)
+        ):
+            raise ValueError(
+                f"embedded alignment string_parts for {path} fields need a literal separator"
+            )
+
+
+def _validate_alignment_path(path: str, decode_paths: set[str]) -> None:
+    pieces = path.split("~")
+    if len(pieces) > 3 or any(not piece for piece in pieces):
+        raise ValueError(f"embedded alignment decode depth is invalid: {path}")
+    for index, piece in enumerate(pieces):
+        try:
+            _parse_path(piece)
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f"embedded alignment path is invalid: {path}") from exc
+        if index and "~".join(pieces[:index]) not in decode_paths:
+            raise ValueError(
+                f"embedded alignment decoded path lacks its decode parent: {path}"
+            )
+
 
 def match(tok: Tok) -> Handler | None:
     return next((h for h in HANDLERS if h.detect(tok)), None)

@@ -56,10 +56,8 @@ export const OperatorDashboard = () => {
   const packageRows = failed
     ? []
     : (siteAi.packages ?? []).map((row) => ({
-        primary: `${row.apex_hostname ?? 'apex'} #${row.id}`,
-        secondary: `${row.status ?? 'unknown'} / trial ${row.consecutive_successes ?? 0} / prod ${
-          row.production_success_count ?? 0
-        }`,
+        primary: `package #${row.id}`,
+        secondary: `${row.status} / ${row.current_binding_count} current / ${row.pending_binding_count} pending`,
       }));
 
   return (

@@ -32,39 +32,6 @@ def canonical_wire_url(value: str) -> str:
     return urlunsplit((parts.scheme.lower(), netloc, path, query, ""))
 
 
-def equivalent_persisted_urls(value: str) -> tuple[str, ...]:
-    """Return the bounded canonical/legacy representations accepted on reads."""
-
-    canonical = canonical_wire_url(value)
-    parts = urlsplit(canonical)
-    hosts = [parts.hostname or ""]
-    unicode_host = _unicode_host(hosts[0])
-    if unicode_host != hosts[0]:
-        hosts.append(unicode_host)
-    path_values = [parts.path or "/"]
-    legacy_path = _decode_non_ascii_percent_octets(path_values[0])
-    if legacy_path != path_values[0]:
-        path_values.append(legacy_path)
-    query_values = [parts.query]
-    legacy_query = _decode_non_ascii_percent_octets(parts.query)
-    if legacy_query != parts.query:
-        query_values.append(legacy_query)
-
-    candidates: list[str] = []
-    for host in hosts:
-        netloc = f"[{host}]" if ":" in host else host
-        if parts.port is not None:
-            default_port = 80 if parts.scheme == "http" else 443
-            if parts.port != default_port:
-                netloc = f"{netloc}:{parts.port}"
-        for path in path_values:
-            for query in query_values:
-                candidate = urlunsplit((parts.scheme, netloc, path, query, ""))
-                if candidate not in candidates:
-                    candidates.append(candidate)
-    return tuple(candidates)
-
-
 def replay_url(origin: str, timestamp: int, original_url: str) -> str:
     if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
         raise ValueError("timestamp must be a non-negative Unix-seconds integer")
@@ -152,15 +119,6 @@ def _canonical_host(host: str) -> str:
         raise ValueError("original URL contains an invalid IDNA hostname") from exc
 
 
-def _unicode_host(host: str) -> str:
-    if ":" in host:
-        return host.lower()
-    try:
-        return ".".join(idna.decode(label).lower() if label else "" for label in host.split("."))
-    except idna.IDNAError:
-        return host
-
-
 def _wire_component(value: str) -> str:
     return quote(value, safe="/?:@-._~!$&'()*+,;=%[]")
 
@@ -192,39 +150,6 @@ def _normalize_special_url_path(path: str) -> str:
     return normalized if normalized.startswith("/") else f"/{normalized}"
 
 
-def _decode_non_ascii_percent_octets(value: str) -> str:
-    output: list[str] = []
-    index = 0
-    while index < len(value):
-        if value[index] != "%" or index + 2 >= len(value):
-            output.append(value[index])
-            index += 1
-            continue
-        octets = bytearray()
-        cursor = index
-        while cursor + 2 < len(value) and value[cursor] == "%":
-            try:
-                octet = int(value[cursor + 1 : cursor + 3], 16)
-            except ValueError:
-                break
-            if octet < 0x80:
-                break
-            octets.append(octet)
-            cursor += 3
-        if not octets:
-            output.append(value[index : index + 3])
-            index += 3
-            continue
-        try:
-            decoded = bytes(octets).decode("utf-8")
-        except UnicodeDecodeError:
-            output.append(value[index:cursor])
-        else:
-            output.append(decoded if all(ord(character) >= 128 for character in decoded) else value[index:cursor])
-        index = cursor
-    return "".join(output)
-
-
 def _validate_percent_escapes(value: str) -> None:
     index = value.find("%")
     while index >= 0:
@@ -236,7 +161,6 @@ def _validate_percent_escapes(value: str) -> None:
 __all__ = [
     "canonical_wire_url",
     "embedded_original_url",
-    "equivalent_persisted_urls",
     "parse_unix_second",
     "replay_url",
 ]

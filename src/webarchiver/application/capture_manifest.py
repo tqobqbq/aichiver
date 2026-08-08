@@ -65,8 +65,6 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
         request_body=request_body,
     )
     response_content_type = _lookup_content_type_name(db, capture_payload.get("content_type_code"))
-    if response_content_type is None:
-        response_content_type = _legacy_response_header_content_type(capture)
     if response_content_type is not None:
         capture_payload["content_type"] = response_content_type
     request_content_type = _lookup_content_type_name(db, capture_payload.get("request_content_type_code"))
@@ -235,7 +233,6 @@ def _capture_manifest(
         "url_id": capture.url_id,
         "original_url": url.original_url if url else None,
         "final_url": capture.final_url,
-        "script_id": capture.script_id,
         "trigger_type": _public_value(capture.trigger_type),
         "status": _public_value(capture.status),
         "http_status": capture.http_status,
@@ -250,16 +247,6 @@ def _capture_manifest(
         if request_body is not None:
             payload["request_content_type_code"] = request_body.request_content_type_code
     return payload
-
-
-def _legacy_response_header_content_type(capture: object) -> str | None:
-    headers = getattr(capture, "response_headers_json", None)
-    if not isinstance(headers, dict):
-        return None
-    for key, value in headers.items():
-        if isinstance(key, str) and key.lower() == "content-type":
-            return normalize_content_type_header(value)
-    return None
 
 
 def _missing_artifact_roles(artifacts: list[dict[str, object] | None]) -> list[str]:

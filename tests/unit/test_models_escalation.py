@@ -10,7 +10,7 @@ from webarchiver.db.models import (
     ApexSession,
     ProxyEndpoint,
 )
-from webarchiver.db.session import Base
+from webarchiver.db.models import Base
 
 
 def _memory_session():

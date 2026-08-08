@@ -67,11 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("readiness-snapshot", help="Print readiness snapshot from the configured database")
     subparsers.add_parser(
         "bootstrap",
-        help="Create tables, seed codebooks, and register baseline scripts",
-    )
-    subparsers.add_parser(
-        "provision-site-ai-role",
-        help="Apply the idempotent site_ai_agent low-privilege DB grants (read-all + temp tables)",
+        help="Seed required codebooks and the default package after Alembic upgrade",
     )
     archive_url_parser = subparsers.add_parser(
         "archive-url",
@@ -163,26 +159,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Run at most this many due plan slices (default 1)",
     )
-    plan_run_parser.add_argument(
-        "--force",
-        action="store_true",
-        help=(
-            "With --plan-id, run a paused, degraded, or completed plan once for diagnosis; "
-            "does not resume or change its schedule"
-        ),
-    )
-    plan_run_parser.add_argument(
-        "--timeout-seconds",
-        type=float,
-        default=None,
-        help="Override the plan subprocess wall-clock timeout (within platform bounds)",
-    )
-    plan_run_parser.add_argument(
-        "--no-progress-timeout-seconds",
-        type=float,
-        default=None,
-        help="Override the cooperative no-progress timeout (within platform bounds)",
-    )
     subparsers.add_parser(
         "topic-summary",
         help="Print frontier topology and topic score distribution for the active topic profile",
@@ -205,7 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_topic_parser = subparsers.add_parser(
         "run-topic",
-        help="Integrated entrypoint: seed-topic + frontier-loop + auto generate-extractor for top apex domains",
+        help="Run topic seeding followed by a bounded frontier loop",
     )
     run_topic_parser.add_argument(
         "--max-seconds",
@@ -229,23 +205,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip the seed-topic phase (assume urls already seeded)",
     )
-    run_topic_parser.add_argument(
-        "--no-extractor",
-        action="store_true",
-        help="Skip the AI extractor generation phase after the frontier loop",
-    )
-    run_topic_parser.add_argument(
-        "--extractor-top-apex",
-        type=int,
-        default=2,
-        help="How many top apex domains (by capture count) should get an auto-generated extractor (default 2)",
-    )
-    run_topic_parser.add_argument(
-        "--extractor-min-captures",
-        type=int,
-        default=2,
-        help="Minimum captures required for an apex to qualify for auto extractor generation (default 2)",
-    )
     background_maintenance_parser = subparsers.add_parser(
         "background-maintenance-daemon",
         help="Run the background maintenance loops outside the API server",
@@ -261,21 +220,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not force-enable maintenance when WEBARCHIVER_BACKGROUND_MAINTENANCE_ENABLED is unset",
     )
-    codec_profile_parser = subparsers.add_parser(
-        "codec-hot-path-profile",
-        help="Profile routed codec assert_extract wall-clock behavior for a supplied HTML file",
-    )
-    codec_profile_parser.add_argument("--package-dir", required=True)
-    codec_profile_parser.add_argument("--script-path", required=True)
-    codec_profile_parser.add_argument("--html-file", required=True)
-    codec_profile_parser.add_argument("--iterations", type=int, default=5)
-    codec_profile_parser.add_argument("--warmup", type=int, default=1)
-    codec_profile_parser.add_argument("--verify-round-trip", action="store_true")
-    script_doctor_parser = subparsers.add_parser(
-        "script-doctor",
-        help="Validate imports, hooks, metadata, and capability declarations for a script",
-    )
-    script_doctor_parser.add_argument("script_path")
     storage_audit_parser = subparsers.add_parser(
         "storage-audit",
         help="Audit artifact storage references and optionally delete orphaned objects",
@@ -288,11 +232,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print a bounded artifact storage health snapshot",
     )
     storage_health_parser.add_argument("--prefix", default=None)
-    worker_preflight_parser = subparsers.add_parser(
-        "worker-preflight",
-        help="Check worker isolation configuration and optionally probe trial DB schema permissions",
-    )
-    worker_preflight_parser.add_argument("--check-db", action="store_true")
     subparsers.add_parser(
         "site-ai-agent-preflight",
         help="Check CLI-agent, MCP, draft-root, git, and quota prerequisites for site-AI generation",

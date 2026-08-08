@@ -14,7 +14,7 @@ import math
 import random
 import re
 from statistics import mean
-from typing import Iterable, Sequence
+from typing import Sequence
 
 from webarchiver.candidate_discovery.config import cached_url_filter_policy
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters

@@ -52,11 +52,17 @@ POST request spec 必须在 transport 之间保持 method、body、Content-Type 
 - browser tier 只有显式支持完整 POST `ScriptRequestSpec` 时才能发送；URL-only browser transport 必须 fail closed。
 - POST 不进入 frontier；以后是否再次执行由站点脚本的新业务调用决定。
 
-## Trial 与限速
+## Site-AI Validation 与限速
 
-trial capture 使用单次 requests transport，禁用 production session、proxy、login、browser 和 solver，避免把正式 secret 或状态复制到 trial schema。
+`prepare`、`trial` 和 `router.run` 都允许联网；validation不使用隔离trial schema，也不禁止browser、proxy、
+login、solver、自建client、raw socket或子进程。平台不得把“validation最终rollback”描述成网络效果可撤销。
 
-被动 production capture 和 trial 在每个顶层 transport attempt 前按规范 apex hostname 执行 PostgreSQL 全局 reserve。一次 GET ladder 的前一 tier 可能已发送后，后续 tier 才被限速；结果必须如实报告已发生请求。Site-AI `fetch_live_url` 仍是 LLM 自主选择的探索工具，但它真正 transport 前也消费同一额度。
+通过`ctx.http`、`ctx.browser`或其他平台transport的请求，在每个顶层attempt前按规范apex hostname执行
+PostgreSQL全局reserve。一次GET ladder的前一tier可能已经发送，后续tier才被限速；结果必须如实报告
+已发生请求。package直接网络和LLM CLI自身网络不在helper限速保证内，只受其各自进程资源边界。
+
+普通Site-AI fetch默认不创建capture或Artifact；只有package显式选择archive capture才进入持久replay
+settlement。session/proxy state本身也不等于内容已归档。
 
 ## 明确限制
 

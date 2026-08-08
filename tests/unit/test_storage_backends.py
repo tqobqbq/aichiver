@@ -9,12 +9,11 @@ from unittest.mock import MagicMock
 import pytest
 import xxhash
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 import webarchiver.storage.local_backend as local_backend
 import webarchiver.storage.shared as shared_storage
 from webarchiver.db.models import Artifact, ArtifactFile
-from webarchiver.db.model_base import TrialAwareSession
 from webarchiver.storage.local_backend import LocalArtifactStorage, packfile_storage_key, parse_packfile_storage_key
 
 
@@ -404,12 +403,15 @@ def test_local_artifact_storage_nested_rollback_keeps_parent_dirty_pack_pending(
     assert len(synced_packfiles) == 1
 
 
-def test_local_artifact_storage_session_events_apply_to_trial_aware_sessions(
+def test_local_artifact_storage_session_events_apply_to_session_subclasses(
     tmp_path,
     monkeypatch,
 ) -> None:
+    class CustomSession(Session):
+        pass
+
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
-    factory = _session_factory(session_class=TrialAwareSession)
+    factory = _session_factory(session_class=CustomSession)
     synced_packfiles: list[Path] = []
     monkeypatch.setattr(
         local_backend,
@@ -419,7 +421,7 @@ def test_local_artifact_storage_session_events_apply_to_trial_aware_sessions(
     monkeypatch.setattr(local_backend, "_fsync_directory", lambda _path: None)
 
     with factory() as db:
-        storage.put_bytes(b"trial", db=db)
+        storage.put_bytes(b"subclass", db=db)
         db.commit()
 
     assert len(synced_packfiles) == 1

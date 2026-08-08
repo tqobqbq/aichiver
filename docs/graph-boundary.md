@@ -7,10 +7,10 @@
 
 - 候选发现写入 `get_urls` 的 URL 身份与准入分，不保存 source-target edge；诊断属于
   `src/webarchiver/candidate_discovery/` 和 `src/webarchiver/application/frontier*.py`。
-- 主动计划的调度拓扑属于脚本与 `crawl_plans`，不依赖发现边。
-- template / codec 关系属于 `src/webarchiver/site_ai/template_tree/`。
-- route package 生命周期属于 `src/webarchiver/route_packages/lifecycle.py` 和对应 Site-AI
-  治理模块。
+- 主动计划的调度拓扑属于 apex-owned `crawl_plans` 和 package `router.run` 的逻辑 request，不依赖发现边。
+- template / codec 关系只属于可选的 `src/webarchiver/site_ai/template_tree/` 算法，不是平台 package binding。
+- package workflow、审核与发布属于 `src/webarchiver/site_ai/{workflow_*,review_workflow,package_*}.py`；
+  `src/webarchiver/route_packages/` 只负责通用运行 gate 和准入。
 
 同批 canonical URL 去重只是身份处理，Artifact 的相同字节复用只是 payload identity；两者都
 不能被解释为持久 link graph 或页面正文去重。

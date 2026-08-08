@@ -5,7 +5,7 @@ import json
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import HumanLabelKind
-from webarchiver.db.models import GetCapture, GetUrl, HumanLabel, PostCapture, SiteAiRecordView
+from webarchiver.db.models import GetCapture, GetUrl, HumanLabel, PostCapture
 from webarchiver.time import unix_seconds
 
 
@@ -24,11 +24,6 @@ LABEL_SPECS: dict[str, dict[str, object]] = {
         "label": "Link Importance",
         "subjects": ("get_url",),
         "vocabulary": ("important", "normal", "unimportant"),
-    },
-    HumanLabelKind.EXTRACTION_QUALITY.value: {
-        "label": "Extraction Quality",
-        "subjects": ("site_ai_record_view",),
-        "vocabulary": ("good", "partial", "bad"),
     },
 }
 
@@ -183,7 +178,6 @@ class HumanLabelService:
                 "url": row.final_url,
                 "http_status": row.http_status,
                 "status": row.status.value,
-                "script_id": row.script_id,
                 "finished_at": unix_seconds(row.finished_at),
                 "artifact_available": (
                     row.artifact_id is not None
@@ -191,16 +185,7 @@ class HumanLabelService:
                     else row.response_artifact_id is not None
                 ),
             }
-        record_preview = json.dumps(row.record_json, ensure_ascii=False, default=str)
-        return {
-            "id": row.id,
-            "url": row.source_url,
-            "record_type": row.record_type,
-            "record_key": row.record_key,
-            "stage": row.stage,
-            "script_id": row.script_id,
-            "record_preview": record_preview[:4000],
-        }
+        raise HumanLabelError("unknown human-label subject kind")
 
 
 def _subject_model(subject_kind: str):
@@ -208,6 +193,5 @@ def _subject_model(subject_kind: str):
         "get_url": GetUrl,
         "get_capture": GetCapture,
         "post_capture": PostCapture,
-        "site_ai_record_view": SiteAiRecordView,
     }[subject_kind]
 human_label_service = HumanLabelService()

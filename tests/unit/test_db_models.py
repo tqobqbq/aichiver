@@ -1,8 +1,16 @@
-import importlib
+import os
 from pathlib import Path
+import subprocess
+import sys
 
+import pytest
+import sqlalchemy as sa
+from alembic import command
+from alembic.autogenerate import compare_metadata
 from alembic.config import Config
+from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from sqlalchemy import CheckConstraint, Enum, UniqueConstraint
 
 from webarchiver.db.models import Base
 
@@ -16,7 +24,6 @@ EXPECTED_TABLES = {
     "artifacts",
     "content_type_codes",
     "crawl_plans",
-    "crawler_scripts",
     "full_domains",
     "get_captures",
     "get_urls",
@@ -28,253 +35,332 @@ EXPECTED_TABLES = {
     "request_bodies",
     "runtime_settings",
     "scheme_codes",
-    "script_trials",
     "site_ai_packages",
-    "site_ai_record_views",
-    "site_ai_trial_runs",
+    "sweep_completions",
     "sweep_state",
     "topic_page_labels",
     "topic_term_candidates",
 }
 
-
-def test_final_schema_is_tight_and_has_no_deleted_tables() -> None:
-    table_names = set(Base.metadata.tables)
-
-    assert table_names == EXPECTED_TABLES
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+MIGRATION_PATH = PROJECT_ROOT / "migrations" / "versions" / "0001_fresh_schema.py"
 
 
-def test_codebooks_stay_persisted_without_a_replay_projection() -> None:
-    for table_name in ("scheme_codes", "content_type_codes"):
-        table = Base.metadata.tables[table_name]
-        assert {"id", "name", "created_at"}.issubset(table.c.keys())
-        assert any(index.name == f"ix_{table_name}_name" for index in table.indexes)
+def _alembic_config(*, connection: sa.Connection | None = None) -> Config:
+    config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    config.set_main_option(
+        "script_location",
+        str(PROJECT_ROOT / "migrations"),
+    )
+    if connection is not None:
+        config.attributes["connection"] = connection
+    return config
 
-    assert "replay_urlkey_capture_index" not in Base.metadata.tables
 
-
-def test_direct_frontier_state_tables_have_current_columns_only() -> None:
-    assert set(Base.metadata.tables["apex_domains"].c.keys()) == {
-        "id",
-        "apex_hostname",
-        "status",
-        "notes_json",
-        "seen_http",
-        "seen_https",
-        "crawl_count",
-        "success_count",
-        "failure_count",
-        "site_ai_generation_attempt_count",
-        "route_script_id",
-        "created_at",
-        "updated_at",
-        "is_deleted",
-        "deleted_at",
+def _foreign_keys(table_name: str) -> dict[str, tuple[str, str | None]]:
+    table = Base.metadata.tables[table_name]
+    return {
+        foreign_key.parent.name: (foreign_key.target_fullname, foreign_key.ondelete)
+        for foreign_key in table.foreign_keys
     }
 
 
-def test_global_apex_rate_limit_table_has_atomic_window_identity() -> None:
-    table = Base.metadata.tables["apex_rate_limit_windows"]
-
-    assert set(table.c.keys()) == {
-        "apex_hostname",
-        "duration_ns",
-        "window_started_at",
-        "window_ends_at",
-        "used_cost",
-    }
-    assert {column.name for column in table.primary_key.columns} == {
-        "apex_hostname",
-        "duration_ns",
-    }
-    assert {constraint.name for constraint in table.constraints} >= {
-        "ck_apex_rate_limit_duration_positive",
-        "ck_apex_rate_limit_used_cost_nonnegative",
-        "ck_apex_rate_limit_window_order",
+def _index_columns(table_name: str) -> set[tuple[str, ...]]:
+    return {
+        tuple(column.name for column in index.columns)
+        for index in Base.metadata.tables[table_name].indexes
     }
 
 
-def test_get_urls_table_carries_the_whole_sweep_frontier_state() -> None:
-    table = Base.metadata.tables["get_urls"]
+def _unique_columns(table_name: str) -> set[tuple[str, ...]]:
+    return {
+        tuple(column.name for column in constraint.columns)
+        for constraint in Base.metadata.tables[table_name].constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
 
+
+def test_fresh_schema_contains_no_legacy_package_tables() -> None:
+    assert set(Base.metadata.tables) == EXPECTED_TABLES
     assert {
-        "id",
-        "full_domain_id",
-        "scheme_code",
-        "path",
-        "original_url",
-        "score",
-        "topic_score",
-        "uncertainty",
-        "suppression_reason",
-        "first_seen_at",
-        "last_seen_at",
-        "last_attempted_at",
-        "last_success_at",
-        "last_capture_id",
-        "last_http_status",
-        "last_error_kind",
-        "consecutive_failures",
-    }.issubset(table.c.keys())
-    assert "content_signature" not in table.c
-    assert "state" not in table.c
-    assert "method_code" not in table.c
-    assert "request_body_id" not in table.c
-    assert any(index.name == "ix_get_urls_sweep" for index in table.indexes)
+        "crawler_scripts",
+        "script_trials",
+        "site_ai_trial_runs",
+        "site_ai_record_views",
+    }.isdisjoint(Base.metadata.tables)
 
 
-def test_crawl_plans_has_no_due_time_index() -> None:
+def test_package_and_apex_models_are_the_minimal_routing_state() -> None:
+    package = Base.metadata.tables["site_ai_packages"]
+    assert set(package.c.keys()) == {"id", "status", "created_at", "updated_at"}
+    assert package.c.status.nullable is False
+    assert str(package.c.status.server_default.arg) == "'updating'"
+    assert not [
+        constraint
+        for constraint in package.constraints
+        if isinstance(constraint, CheckConstraint)
+    ]
+    assert not package.indexes
+
+    apex = Base.metadata.tables["apex_domains"]
+    assert {
+        "site_ai_package_id",
+        "pending_site_ai_package_id",
+        "site_ai_package_waiting",
+    }.issubset(apex.c.keys())
+    assert {"route_script_id", "site_ai_generation_attempt_count"}.isdisjoint(
+        apex.c.keys()
+    )
+    assert apex.c.site_ai_package_id.nullable is False
+    assert str(apex.c.site_ai_package_id.server_default.arg) == "0"
+    assert apex.c.pending_site_ai_package_id.nullable is True
+    assert apex.c.site_ai_package_waiting.nullable is False
+    assert str(apex.c.site_ai_package_waiting.server_default.arg).lower() == "false"
+    assert _foreign_keys("apex_domains") == {
+        "site_ai_package_id": ("site_ai_packages.id", "RESTRICT"),
+        "pending_site_ai_package_id": ("site_ai_packages.id", "RESTRICT"),
+    }
+    indexed_columns = _index_columns("apex_domains")
+    assert ("site_ai_package_id",) in indexed_columns
+    assert ("pending_site_ai_package_id",) in indexed_columns
+    assert ("apex_hostname",) not in indexed_columns
+
+
+def test_crawl_plan_identity_belongs_to_apex() -> None:
     table = Base.metadata.tables["crawl_plans"]
-
-    assert "ix_crawl_plans_due" not in {index.name for index in table.indexes}
+    assert "apex_domain_id" in table.c
+    assert "route_script_id" not in table.c
+    assert _foreign_keys("crawl_plans") == {
+        "apex_domain_id": ("apex_domains.id", "RESTRICT")
+    }
+    unique_columns = _unique_columns("crawl_plans")
+    assert unique_columns == {("apex_domain_id", "entrypoint")}
     assert ("status", "next_run_at") not in {
         tuple(column.name for column in index.columns) for index in table.indexes
     }
 
 
-def test_get_url_scores_have_database_range_constraints() -> None:
-    constraints = {
-        constraint.name: str(constraint.sqltext)
-        for constraint in Base.metadata.tables["get_urls"].constraints
-        if constraint.name and hasattr(constraint, "sqltext")
+def test_archive_captures_do_not_store_script_provenance() -> None:
+    for table_name in ("get_captures", "post_captures"):
+        columns = Base.metadata.tables[table_name].c
+        assert "script_id" not in columns
+        assert "artifact_processor_script_id" not in columns
+        assert "package_id" not in columns
+
+
+def test_fresh_schema_keeps_only_query_backed_archive_indexes() -> None:
+    assert _index_columns("artifacts") == {("file_id", "offset")}
+    assert _index_columns("get_urls") == set()
+    assert _index_columns("post_urls") == set()
+    assert _index_columns("get_captures") == {
+        ("url_id",),
+        ("artifact_id", "id"),
     }
-
-    assert constraints == {
-        "ck_get_urls_score_range": "score BETWEEN 0 AND 100",
-        "ck_get_urls_topic_score_range": "topic_score BETWEEN 0 AND 100",
-        "ck_get_urls_uncertainty_range": "uncertainty BETWEEN 0 AND 100",
+    assert _index_columns("post_captures") == {
+        ("url_id",),
+        ("request_body_id", "url_id"),
+        ("response_artifact_id", "id"),
     }
+    assert ("subdomain",) not in _index_columns("full_domains")
+    assert _index_columns("topic_term_candidates") == set()
 
 
-def test_site_ai_final_g3_tables_exist() -> None:
-    assert set(Base.metadata.tables["site_ai_packages"].c.keys()) == {
-        "id",
-        "apex_domain_id",
-        "script_id",
-        "apex_hostname",
-        "package_path",
-        "package_version",
-        "status",
-        "staging_run_id",
-        "consecutive_successes",
-        "rewrite_failures",
-        "manifest_json",
-        "contract_json",
-        "change_plan_json",
-        "failure_summary_json",
-        "candidate_git_ref",
-        "approved_git_commit",
-        "production_success_count",
-        "review_checkpoint_json",
-        "reviewed_at",
-        "approved_at",
-        "review_note",
-        "created_at",
-        "updated_at",
-    }
-    assert set(Base.metadata.tables["site_ai_trial_runs"].c.keys()) == {
-        "id",
-        "site_package_id",
-        "apex_domain_id",
-        "script_id",
-        "staging_run_id",
-        "status",
-        "executed_url_count",
-        "successful_url_count",
-        "failed_url_count",
-        "consecutive_successes",
-        "rewrite_attempt",
-        "acceptance_status",
-        "acceptance_reason",
-        "review_note",
-        "promoted_at",
-        "rejected_at",
-        "created_at",
-        "updated_at",
-    }
-    assert set(Base.metadata.tables["site_ai_record_views"].c.keys()) == {
-        "id",
-        "apex_domain_id",
-        "site_package_id",
-        "script_id",
-        "source_url",
-        "record_key",
-        "record_type",
-        "stage",
-        "staging_run_id",
-        "record_json",
-        "artifact_refs_json",
-        "created_at",
-        "updated_at",
-        "is_deleted",
-        "deleted_at",
-    }
-
-
-def test_alembic_revision_graph_has_squashed_base_and_current_head() -> None:
-    root = Path(__file__).resolve().parents[2]
-    versions_dir = root / "migrations" / "versions"
-    migration_files = sorted(path.name for path in versions_dir.glob("*.py") if path.name != "__init__.py")
-    config = Config(str(root / "alembic.ini"))
-    config.set_main_option("path_separator", "os")
-    script = ScriptDirectory.from_config(config)
-
-    assert migration_files == [
-        "0099_final_schema.py",
-        "0100_drop_crawl_plans_due_index.py",
-        "0101_site_ai_record_type_identity.py",
-        "0102_drop_get_url_content_signature.py",
-        "0103_console_tables.py",
-        "0104_global_apex_rate_limits.py",
-        "0105_remove_replay_index_normalize_multipart.py",
-        "0106_unix_json_times.py",
+def test_get_url_scores_are_business_invariants_not_database_checks() -> None:
+    table = Base.metadata.tables["get_urls"]
+    assert not [
+        constraint
+        for constraint in table.constraints
+        if isinstance(constraint, CheckConstraint)
     ]
-    assert script.get_heads() == ["0106_unix_json_times"]
-    assert script.get_revision("0099_final_schema").down_revision is None
-    assert (
-        script.get_revision("0100_drop_crawl_plans_due_index").down_revision
-        == "0099_final_schema"
-    )
-    assert (
-        script.get_revision("0101_site_ai_record_identity").down_revision
-        == "0100_drop_crawl_plans_due_index"
-    )
-    assert (
-        script.get_revision("0102_drop_url_content_signature").down_revision
-        == "0101_site_ai_record_identity"
-    )
-    assert (
-        script.get_revision("0103_console_tables").down_revision
-        == "0102_drop_url_content_signature"
-    )
-    assert (
-        script.get_revision("0104_global_apex_rate_limits").down_revision
-        == "0103_console_tables"
-    )
-    assert (
-        script.get_revision("0105_direct_capture_replay").down_revision
-        == "0104_global_apex_rate_limits"
-    )
-    assert (
-        script.get_revision("0106_unix_json_times").down_revision
-        == "0105_direct_capture_replay"
-    )
 
 
-def test_due_index_drop_migration_is_idempotent(monkeypatch) -> None:
-    migration = importlib.import_module(
-        "migrations.versions.0100_drop_crawl_plans_due_index"
-    )
-    calls: list[tuple[str, str | None, bool]] = []
+def test_credentials_are_one_mutable_hard_deleted_row_per_apex() -> None:
+    table = Base.metadata.tables["apex_credentials"]
+    assert {"deleted_at", "is_deleted"}.isdisjoint(table.c.keys())
+    assert _unique_columns("apex_credentials") == {("apex_domain_id",)}
+    assert _index_columns("apex_credentials") == set()
 
-    monkeypatch.setattr(
-        migration.op,
-        "drop_index",
-        lambda name, *, table_name=None, if_exists=False: calls.append(
-            (name, table_name, if_exists)
+    session = Base.metadata.tables["apex_sessions"]
+    assert _unique_columns("apex_sessions") == {("apex_domain_id",)}
+    assert not session.indexes
+
+
+def test_sweep_completions_are_minimal_durable_markers() -> None:
+    table = Base.metadata.tables["sweep_completions"]
+
+    assert set(table.c.keys()) == {"round_number", "url_id", "kind"}
+    assert {column.name for column in table.primary_key.columns} == {
+        "round_number",
+        "url_id",
+    }
+    assert all(column.nullable is False for column in table.c)
+    assert not table.foreign_keys
+    assert not table.indexes
+    assert not [
+        constraint
+        for constraint in table.constraints
+        if isinstance(constraint, CheckConstraint)
+    ]
+
+
+def test_llm_jobs_store_only_current_workflow_coordination() -> None:
+    table = Base.metadata.tables["llm_jobs"]
+    assert set(table.c.keys()) == {
+        "id",
+        "apex_domain_id",
+        "target_package_id",
+        "operation",
+        "state",
+        "review_instruction",
+        "candidate_digest",
+        "claim_owner",
+        "claim_epoch",
+        "claim_expires_at",
+        "created_at",
+        "updated_at",
+    }
+    assert not isinstance(table.c.operation.type, Enum)
+    assert not isinstance(table.c.state.type, Enum)
+    assert table.c.claim_epoch.nullable is False
+    assert str(table.c.claim_epoch.server_default.arg) == "0"
+    assert _foreign_keys("llm_jobs") == {
+        "apex_domain_id": ("apex_domains.id", "RESTRICT"),
+        "target_package_id": ("site_ai_packages.id", "RESTRICT"),
+    }
+
+
+def test_codebooks_and_global_apex_rate_limits_remain_core_schema() -> None:
+    for table_name in ("scheme_codes", "content_type_codes"):
+        table = Base.metadata.tables[table_name]
+        assert {"id", "name", "created_at"}.issubset(table.c.keys())
+        assert any(index.name == f"ix_{table_name}_name" for index in table.indexes)
+
+    rate_limits = Base.metadata.tables["apex_rate_limit_windows"]
+    assert {column.name for column in rate_limits.primary_key.columns} == {
+        "apex_hostname",
+        "duration_ns",
+    }
+    assert not rate_limits.indexes
+
+
+def test_alembic_has_one_fresh_baseline() -> None:
+    versions_dir = PROJECT_ROOT / "migrations" / "versions"
+    files = sorted(
+        path.name for path in versions_dir.glob("*.py") if path.name != "__init__.py"
+    )
+    config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    config.set_main_option("path_separator", "os")
+    scripts = ScriptDirectory.from_config(config)
+
+    assert files == ["0001_fresh_schema.py"]
+    assert scripts.get_heads() == ["0001_fresh_schema"]
+    assert scripts.get_revision("0001_fresh_schema").down_revision is None
+
+
+def test_alembic_baseline_is_a_frozen_explicit_snapshot() -> None:
+    source = MIGRATION_PATH.read_text(encoding="utf-8")
+
+    assert source.count("op.create_table(") == len(EXPECTED_TABLES)
+    assert "op.create_index(" in source
+    assert "Base.metadata" not in source
+    assert "create_all" not in source
+    assert "checkfirst" not in source
+    assert "def downgrade" not in source
+
+
+@pytest.mark.parametrize(
+    ("database_url", "dialect_fragments"),
+    [
+        pytest.param(
+            "sqlite+pysqlite:///:memory:",
+            ("PRIMARY KEY AUTOINCREMENT", "DEFAULT CURRENT_TIMESTAMP"),
+            id="sqlite",
         ),
+        pytest.param(
+            "postgresql+psycopg://user:password@localhost/database",
+            (
+                "evidence_json JSONB",
+                "CREATE TYPE trigger_type AS ENUM",
+                "CREATE TYPE capture_status AS ENUM",
+            ),
+            id="postgresql",
+        ),
+    ],
+)
+def test_alembic_fresh_baseline_compiles_offline_without_pythonpath(
+    database_url: str,
+    dialect_fragments: tuple[str, ...],
+) -> None:
+    environment = os.environ.copy()
+    environment.pop("PYTHONPATH", None)
+    environment["WEBARCHIVER_DATABASE_URL"] = database_url
+
+    completed = subprocess.run(
+        (
+            sys.executable,
+            "-I",
+            "-m",
+            "alembic",
+            "-c",
+            "alembic.ini",
+            "upgrade",
+            "head",
+            "--sql",
+        ),
+        cwd=PROJECT_ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
 
-    migration.upgrade()
+    assert completed.returncode == 0, completed.stderr
+    assert "CREATE TABLE site_ai_packages" in completed.stdout
+    assert "pending_site_ai_package_id" in completed.stdout
+    assert "CREATE INDEX ix_get_captures_artifact_id_id" in completed.stdout
+    assert "CREATE INDEX ix_post_captures_response_artifact_id_id" in completed.stdout
+    assert all(fragment in completed.stdout for fragment in dialect_fragments)
+    assert completed.stdout.count("CREATE TYPE trigger_type AS ENUM") == (
+        1 if database_url.startswith("postgresql") else 0
+    )
+    assert completed.stdout.count("CREATE TYPE capture_status AS ENUM") == (
+        1 if database_url.startswith("postgresql") else 0
+    )
+    assert "crawler_scripts" not in completed.stdout
+    assert "route_script_id" not in completed.stdout
+    assert "ix_get_urls_sweep" not in completed.stdout
 
-    assert calls == [("ix_crawl_plans_due", "crawl_plans", True)]
+
+def test_fresh_baseline_has_no_sqlite_orm_drift() -> None:
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+    try:
+        with engine.connect() as connection:
+            command.upgrade(_alembic_config(connection=connection), "head")
+            context = MigrationContext.configure(
+                connection,
+                opts={"compare_type": True, "compare_server_default": True},
+            )
+
+            assert compare_metadata(context, Base.metadata) == []
+    finally:
+        engine.dispose()
+
+
+def test_fresh_baseline_rejects_a_partially_created_database() -> None:
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text("CREATE TABLE site_ai_packages (id INTEGER PRIMARY KEY)")
+            )
+
+        with engine.connect() as connection:
+            with pytest.raises(sa.exc.OperationalError, match="site_ai_packages"):
+                command.upgrade(_alembic_config(connection=connection), "head")
+
+            inspector = sa.inspect(connection)
+            assert not inspector.has_table("alembic_version")
+            assert "get_urls" not in inspector.get_table_names()
+    finally:
+        engine.dispose()

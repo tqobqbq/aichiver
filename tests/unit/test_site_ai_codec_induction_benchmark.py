@@ -120,7 +120,6 @@ def test_induction_scaling_compares_changed_contracts_under_independent_hard_gat
                 assert implementation["maximal"]["sample_count"] == row["induction_count"]
             assert implementation["maximal"]["fixed_point"] is True
             assert implementation["maximal"]["semantic_fixed_point"] is True
-            assert implementation["maximal"]["governance_passed"] is True
             assert implementation["strict_page_coverage_count"] == row["induction_count"]
             assert implementation["strict_page_coverage_rate"] == 1.0
             assert all("_records" not in candidate for candidate in implementation["candidates"])

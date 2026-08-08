@@ -1,67 +1,96 @@
 # 当前明确决策登记
 
-本文只登记已经明确确认、仍然有效的产品与架构决定。它不是历史执行日志，也不通过“取代注”保留旧设计。实现状态以 `docs/architecture.md` 和 `docs/current-state-and-architecture-debt.md` 为准；冲突解释顺序仍是 requirements > architecture (as-built) > persistence > repository。
+本文只摘要已经确认且仍有效的决定。完整产品约束以 `requirements-and-framework.md` 为准，详细 Site-AI
+流程以 `site-ai-package-storage-simplification-plan.md` 为准；实现状态见 `architecture.md` 与
+`current-state-and-architecture-debt.md`。
 
-状态含义：
+## Fresh 项目原则
 
-- **约束**：后续实现和文档不得违反。
-- **已落地**：当前 dirty working tree 已实现。
-- **未落地**：决定继续有效，但代码尚未满足。
-- **已推迟**：不是当前实现目标；未来重启时作为新需求评审。
+- 项目尚未投入运行；只建立 fresh schema和新代码，不做 upgrade、backfill、downgrade、兼容读取、
+  双写或旧目录迁移。
+- 正确性优先于吞吐、兼容性和表面完整度。
+- package能力最大，平台主线最小；站点特化抓取、持久化、发现和渲染属于 package。
+- 不做页面正文去重；Artifact的 exact-byte复用不属于正文去重。
+- URL读写只有`canonical_wire_url`一种身份；不保留Unicode/percent旧表示或等价候选兼容读取。
+- 不提供 WARC/WACZ，不添加 GitHub Actions。
 
-## 2026-07-25 硬约束
+## Package 与 Apex
 
-- **约束**：当前 dirty working tree 是事实基线；审计和文档更新不得只看 `HEAD`，也不得覆盖用户已有修改。
-- **约束**：数据正确性优先于吞吐量、兼容性和表面完整度。
-- **约束**：脚本能力最大，平台主线最小；站点特化逻辑属于脚本，平台只保留通用治理与必要事实。
-- **约束**：跨边界返回最小、可验证的结果，不扩张通用 payload 或兼容返回面。
-- **约束**：不做页面正文去重，不增加 `content_signature`、SimHash 或 duplicate reward；artifact 字节复用仍使用 `(size, hash)`，两者不是同一概念。
-- **约束**：证据不足时允许整组数据不落库，但禁止生成错误的 capture、artifact 或跨记录引用。
-- **约束 / 已落地**：GET frontier 保持 id-watermark sweep；按 `get_urls.id` 扫描并以完成水位恢复，不改成持久优先队列。
+- `site_ai_packages` 是唯一 package注册表，一包一行，可被多个 apex复用。
+- package ID稳定，同一 ID原地更新；如果只改变共享 package的一部分 apex，创建新 package并只切换
+  这些 apex。
+- package状态只有 `updating/active`。modify/reject/accept是人工动作，不是状态。
+- apex保存 current/pending/waiting；current默认 `0` 且 NOT NULL。候选接受前不改变 current。
+- package `0`属于主项目 Git和默认路由，不进入 Site-AI修改、复用、repair或删除流程。
+- 已分配非零 ID永不复用。
 
-## 产品和部署边界
+## 文件与 Git
 
-- **约束**：本机 Python + PostgreSQL 是推荐运行形态；Docker / Compose 不是运行前提。
-- **约束**：不提供 WARC / WACZ 导出，也不把它们保留为待启用功能。
-- **约束**：不添加 GitHub Actions；测试和发布门通过本机命令执行。
-- **约束**：不兼容旧数据模型、旧路由流或旧 Python facade；需要时可以删除过往数据并重新迁移。
-- **约束 / 未落地**：Site-AI fetch 默认零内容持久化。平台不得隐式创建 domain/URL、capture、request body、Artifact、record 或内容到 package 的 provenance；只有脚本显式调用对应写入 API 才产生 durable effect。
-- **约束 / 未落地**：`site_ai_record_views` 彻底删除且不增加统一 record/index/locator 替代表。脚本可以自建表、显式保存 archive capture/Artifact，或什么都不保存；平台不规定内容表示和保留周期。
-- **已推迟**：trial URL 数量配额不是当前实现要求。历史 `blocked_trial_quota` / `trial_quota_exhausted` 名称不表示真实计数门；未来重启需重新评审。
+- 固定入口只有 `router.py:run` 和 `lifecycle.py:prepare/trial/LIMITS`；三个函数使用固定同步签名。
+- 其他文件任意命名和组织；没有 manifest、编号文件、codec绑定、一一对应或追加不修改规则。
+- `0/`跟随主项目 Git；所有非零 package共用一个独立 bare Git，每包有独立 accepted ref和线性历史。
+- 只有人工 accept commit；modify、reject和生成中间稿不 commit。整个 tree完全相同才省略空 commit，
+  lifecycle真实变化也 commit。
+- 数据库不保存 Git OID/version；accepted ref是源码真相，runtime是可重建只读 export。
 
-## Frontier 与主题学习
+## 生成、验证与审核
 
-- **已落地**：GET 与 POST 分表；`get_urls` 承载 sweep 事实，`post_urls` 只登记 fire-once 端点。
-- **约束 / 已落地**：sweep 按发现顺序扫描，`topic_score` 只参与发现准入，不改变 sweep 排序。
-- **约束 / 已落地**：G2 主题相关性只使用结构型页面文本和有限 DOM 结构；`head/script/style/noscript/template` 及其后代不贡献页面文本。
-- **约束 / 已落地**：解析器不检查 CSS、`hidden`、`aria-hidden` 或 computed style，带这些属性的 `<a>` 与其他 `<a>` 行为相同。URL、host、path、query、document title 和 aria 属性值不进入特征。
-- **约束 / 已落地**：平台 transport 按规范 apex hostname 共用 PostgreSQL fixed-window 全局额度；数据库时钟、per-apex advisory transaction lock 和原子全窗口 reserve 是权威判断，故障不确定时 fail closed。运维默认是不可放宽的底线，脚本只能加严或加窗口。
+- LLM可以决定 none、复用、修改、创建或修复；复用已有 package仍可改任意代码并走完整流程。
+- 平台不规定 LLM尝试次数。candidate变化后完整重验。
+- validation严格一次 `prepare → trial → cleanup → rollback`；两个 hook共享 transaction/scratch。
+- 空 trial合法，不要求联网、调用 router或断言。
+- 人工审核期间不持有 transaction或 global execution gate。
+- 人工动作只有 modify、reject、accept；accept后正式只运行 prepare，不重跑 trial。
+- durable review proof绑定 digest与`reviewed_epoch`；API/UI把job `claim_epoch`作为review epoch回传，三个动作
+  都以expected epoch做CAS，`activation_failed` modify也不例外，同digest不能跨审核轮形成ABA。
+- prepare必须按可能重入设计；网络、外部服务和 PostgreSQL sequence效果不可 rollback，不提供 exactly-once。
 
-## 脚本、存储与 Site-AI
+## 数据库、网络与信任模型
 
-- **约束 / 未落地**：`site_ai_packages` 是唯一 package 注册表，一包一行且可被多个 apex 复用；`apex_domains.site_ai_package_id` 指向包。删除 `crawler_scripts`，不增加 package/file/script 同义表，package 不反向保存 apex 身份。
-- **约束 / 未落地**：package ID 决定固定目录，平台不保存逐文件 `script_path`、审核状态或 trial；包内所有文件只接受一次 package 级审核。
-- **约束 / 未落地**：`site_ai_packages` 不保存 `package_kind`、`predecessor_package_id`、`content_sha256`、版本链、apex 生产计数和五个现有 JSON 大字段，只保留最小生命周期状态、聚合 trial 成功计数、紧凑状态原因和必要时间。
-- **约束 / 未落地**：删除 `script_trials` 与 `site_ai_trial_runs`。trial 成功只原子增加 package 计数；可归因于包的失败设置状态和原因；每次 trial 不永久保存 capture、Artifact、record 或事件行。
-- **约束 / 未落地**：LLM 可以用严格 `action=refuse` 拒绝生成；拒绝是 job 结果，不得创建没有可执行代码的 `site_ai_packages` 行。
-- **约束 / 已落地**：LLM live exploration 只是自主调用的 MCP 工具，不是 generation 主线步骤；direct/proxy pool 与 HTTP/browser 都可选择，工具不另设次数预算或本地 pacing，实际发送仍消费全局 apex 额度。
-- **约束**：Site-AI 不使用站点级 `mission`；主题词作为结构化代码数据传入，所有站点共用通用 prompt，代理地址不向模型暴露。
-- **约束**：Luna、xhigh、Pixiv、具体代理配置和评测归档层级只属于当次评测参数，不是持续产品约束。
+- 三个入口都可通过 `ctx.db`读写、建改删任意项目表；不区分公共/当前/其他 package表。
+- package没有项目 DSN，不能自行 transaction control或另建项目连接；broker拒绝 session/role/cluster/
+  server-file等平台边界外命令。
+- fresh PostgreSQL由共同`NOLOGIN` owner持有对象；app/data login继承owner且仅可信宿主`SET ROLE`，
+  package child既无凭据也不能通过`ctx.db`切换role。
+- 三个入口都可联网、自建客户端、使用 raw socket和子进程；prepare联网也允许。
+- helper policy只约束 helper；直接网络可绕过 apex限流和单请求限制，只受 invocation总资源边界。
+- 候选在人工审核前的 validation就能读表和联网，因此 candidate/package是 trusted code，人工审核不是
+  数据隔离或防外传边界。
 
-## 主动计划
+## Limits 与执行
 
-- **约束**：被动入口（URL -> apex 当前 package）与主动入口（scheduler -> apex plan -> 当前 package）并存；同一 package 可服务多个 apex，计划和运行失败仍按 apex 隔离。
-- **约束 / 未落地**：持久化控制反转到脚本和显式平台原语。主动 gateway 已具备零副作用 fetch，但普通 Site-AI routed fetch 尚未满足整体目标；平台不得保留固定的 fetch/save/discover 主线，也不解析任意返回 dict 来猜测持久事实。
-- **约束**：普通 Site-AI fetch 正常返回且内存验证通过即可成功；只有脚本显式选择 durable archive capture 时才要求 runtime typed persistence proof。
-- **约束 / 已落地**：主动 gateway fetch 不自动创建 `get_urls`、capture 或 Artifact；该零副作用语义必须扩展为普通 Site-AI fetch 的默认行为，脚本可以显式 `submit_url`、保存 archive capture/Artifact 或写自定义表。
-- **约束 / 已落地**：平台 `fetch_http` / `fetch_playwright` 自动限速；脚本可把更严窗口直接传给 fetch。直接使用其他网络库不会获得平台预算或限速保证，只有脚本显式 `reserve_rate_limit` 才会消费共享额度。
-- **约束 / 已落地**：`crawl_plans` 保存调度事实；scheduler 按 plan id 轮转到有界 ready pool，以切片预算和自动续跑控制执行。
-- **约束**：站点逻辑断言使用普通 Python 代码；平台不新增通用逻辑断言 DSL，断言失败本身也不自动冻结 apex。
-- **约束**：容量设计面向约 10^5 到 10^6 个域名计划，但当前端到端吞吐尚未证明，不能把规模目标写成已验证能力。
-- **约束 / 已落地**：不恢复 `crawl_plans(status, next_run_at)` due-time 索引；接受最早闹钟查询的读放大，也不承诺 plan 调度延迟 SLA。
+- validation/runtime各有可由前端修改的全局默认；package `LIMITS`可逐项覆盖。
+- 不设置全局硬上限；effective值必须有效、有限且为正，未知 key fail closed。
+- invocation必须在 hook返回后关闭 ctx/helper/broker ingress，清空整个进程树和未结算 RPC，然后才可
+  rollback或COMMIT。
+- runtime snapshot只读，scratch独立有界，package不得看见bare Git、candidate、其他 package source或
+  宿主凭据。
+- production隔离是否可用必须由部署环境和真实测试证明；边界无法建立时fail closed，不降级执行。
+
+## 路由、Cursor 与 DB 故障
+
+- scheduler先取得 global shared execution lease，再选择工作；global exclusive gate冲突属于维护，
+  不取项、不推进 cursor。
+- waiting或current package非active时取消请求，不延后、不fallback、不运行pending。scheduler取消推进
+  cursor但不写attempt/result；同步请求只返回取消。
+- DB路由读取、取消结算或COMMIT不确定时不运行、不推进；数据库恢复后重试数据库流程。
+- package更新先关新 frame并排空旧 frame；shared package不允许新旧 snapshot混跑。
+
+## 持久化与回放
+
+- 普通 Site-AI fetch、response和返回默认零内容持久化。
+- 只有显式 `submit_url`、archive capture、`store_artifact`或`ctx.db` SQL产生 durable effect。
+- 不存在统一 record backend、逐 trial历史、逐文件 registry或强制 package provenance。
+- 公开 replay只覆盖显式 archive capture，APP/REPLAY origin分离，未命中不回源。
+
+## 删除
+
+- 删除非零 package先建立 durable fence，结算所有 current/pending引用，为current引用选择active replacement，
+  排空 frame后原子重绑并删行。
+- 删除不自动处理业务表；ref/runtime cleanup可在 DB COMMIT后重试。
+- package `0`不能通过 Site-AI lifecycle/API删除或修改。
 
 ## 维护规则
 
-- 新的明确决定应先写入 `docs/requirements-and-framework.md`，必要时在此登记摘要。
-- 已失效决定直接从本文删除；原因和过程由 Git 历史或研究索引保存，不在现行正文中叠加取代注。
-- 代码尚未满足的决定必须标记为实现债务，不能按当前实现把需求改成“已完成”。
+新决定先写入最高权威需求，必要时在本文摘要。失效决定直接删除，不在现行正文保留“取代注”。尚未
+证明的生产能力必须放入实现债务，不能因存在接口或测试 double就标成已落地。

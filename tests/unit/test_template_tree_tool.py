@@ -1,8 +1,5 @@
-from types import SimpleNamespace
-
 import pytest
 
-from webarchiver.site_ai import tools as tool_surface
 from webarchiver.site_ai.template_tree import tool as codec_tools
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
@@ -123,7 +120,7 @@ def test_induce_page_codec_fails_closed_if_induction_returns_multiple_templates(
     result = induce_page_codec(_samples())
 
     assert result == {
-        "status": "induction_contract_violation",
+        "status": "multiple_templates",
         "reason": "expected_one_unified_template",
         "template_count": 2,
         "sample_count": len(_samples()),
@@ -176,69 +173,6 @@ def test_render_codec_preview_renders_with_supplied_or_sample_record():
     sample = render_codec_preview(codec)
     assert sample["status"] == "ok"
     assert sample["html"].strip()
-
-
-def test_codec_tools_are_registered_without_old_template_aliases():
-    definitions = tool_surface.site_ai_tool_definitions()
-    names = {t["name"] for t in definitions}
-    assert "induce_page_codec" in names
-    assert "assert_codec" in names
-    assert "render_codec_preview" in names
-    assert "induce_page_template" not in names
-    assert "assert_page_against_template" not in names
-    induce_desc = next(t["description"] for t in definitions if t["name"] == "induce_page_codec")
-    assert "same-number N.codec.html" in induce_desc
-    assert "one unified" in induce_desc
-    assert "Value differences never create forms" in induce_desc
-    assert "package codec" not in induce_desc
-    induce_schema = next(t["parameters"] for t in definitions if t["name"] == "induce_page_codec")
-    assert "page_type" not in induce_schema["properties"]
-    assert induce_schema["properties"]["output_path"]["pattern"] == "\\.codec\\.html$"
-    assert induce_schema["properties"]["overwrite"]["default"] is False
-
-
-def test_executor_dispatches_codec_tools(monkeypatch, tmp_path):
-    from webarchiver.site_ai import tool_codec
-
-    samples = [
-        {**sample, "capture_id": index + 1}
-        for index, sample in enumerate(_samples(2))
-    ]
-    monkeypatch.setattr(tool_codec, "_apex_html_samples", lambda _context, _limit: samples)
-    monkeypatch.setattr(
-        tool_codec,
-        "_capture_html",
-        lambda _context, _capture_id: _article(
-            "Fresh New Title",
-            "Zed",
-            "Another body paragraph plenty long.",
-            ["a", "b", "c"],
-        ),
-    )
-    execute = tool_surface.build_site_ai_tool_executor(
-        SimpleNamespace(
-            phase="build",
-            package_path=str(tmp_path),
-            apex_hostname="x.com",
-        )
-    )
-
-    induced = execute(
-        "induce_page_codec",
-        {"limit": 2, "output_path": "0.codec.html"},
-    )
-    assert induced["status"] == "ok"
-    assert induced["unified"] is True
-    assert "codec_html" not in induced
-    codec_html = (tmp_path / "0.codec.html").read_text(encoding="utf-8")
-    checked = execute("assert_codec", {"capture_id": 1, "codec_html": codec_html})
-    assert checked["status"] == "ok"
-    preview = execute(
-        "render_codec_preview",
-        {"codec_html": codec_html, "record": {"h1": "Preview"}},
-    )
-    assert preview["status"] == "ok" and "Preview" in preview["html"]
-    assert execute("induce_page_template", {})["error"] == "unknown_tool"
 
 
 def _relation_page(i):
@@ -481,19 +415,6 @@ def test_relation_scan_uses_unaffected_fields_from_drift_records():
     assert scan["skipped_sample_count"] == 0
     assert scan["status_counts"] == {"drift": 1, "ok": 2}
     assert {"field": "slug", "fn": ["lower", {"field": "title"}], "fields": ["title"], "verified_on": 3} in scan["derive_candidates"]
-
-
-def test_merge_and_relation_tools_are_reachable_through_the_executor():
-    context = tool_surface.SiteAiToolContext(
-        db=SimpleNamespace(), apex_domain_id=1, apex_hostname="x.com", phase="build"
-    )
-    execute = tool_surface.build_site_ai_tool_executor(context)
-    result = execute("merge_page_codecs", {"codecs": ["x"], "form_names": ["a"]})
-    assert result["status"] == "error"
-    assert result["category"] == "validation_error"
-    assert "unsupported arguments" in result["message"]
-    names = {tool["name"] for tool in tool_surface.site_ai_tool_definitions()}
-    assert {"merge_page_codecs", "profile_codec_holes", "scan_codec_relations"} <= names
 
 
 def test_merge_page_codecs_rejects_arm_local_record_asserts_but_accepts_empty_lists():

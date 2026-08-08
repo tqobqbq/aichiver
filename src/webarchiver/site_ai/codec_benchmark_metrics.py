@@ -293,9 +293,6 @@ def score_field_mapping(
             field: _unmapped_field_summary(field, counts, mapping, predicted_value_count)
             for field, counts in sorted(unmapped_field_counts.items())
         },
-        # Historical reports used this ambiguous name. Keep it as an exact alias while
-        # new reports expose whether an unmapped value is duplicate or genuinely novel.
-        "extra_value_rate": gold_unmapped_value_rate,
         "tp": tp,
         "fp": fp,
         "fn": fn,

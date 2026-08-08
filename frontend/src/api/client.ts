@@ -4,38 +4,36 @@ import type {
   CapturesPayload,
   FrontierRunResult,
   FrontierSummaryPayload,
-  GeneratedScriptsPayload,
-  GeneratedScriptDiff,
-  GeneratedScriptPreview,
   OperatorPayload,
   OverviewPayload,
   ReadinessPayload,
   SearchPayload,
-  SiteAiGenerateResult,
+  SiteAiDiffPayload,
+  SiteAiFilePayload,
+  SiteAiFilesPayload,
+  SiteAiJob,
+  SiteAiJobReceipt,
+  SiteAiJobsPayload,
+  SiteAiPackageSummary,
   SiteAiPackagesPayload,
-  SiteAiReviewPayload,
-  SiteAiRewriteResult,
+  SiteAiPackageStatus,
+  SiteAiReviewAction,
+  SiteAiStartJobRequest,
   TableRowsPayload,
   ArchiveHistoryPayload,
   ArchiveUrlsPayload,
   DomainsPayload,
   DomainCapturesPayload,
   ExecutionsPayload,
-  FileContent,
-  FilesPayload,
   FrontierPagePayload,
   CrawlPlansPayload,
   HumanLabelQueue,
   HumanLabelSpecs,
   HumanLabelHistoryPayload,
-  LlmJob,
-  LlmJobsPayload,
   SettingsPayload,
   TableSchemaPayload,
   TableStatsPayload,
   TablesPayload,
-  SiteAiPackageFilesPayload,
-  SiteAiPackageFilePayload,
   TopicLabelHistoryPayload,
   TopicReviewQueuePayload,
 } from './types';
@@ -92,6 +90,7 @@ export const request = async <T>(url: string, init?: RequestInit): Promise<T> =>
 };
 
 const getJson = <T>(url: string): Promise<T> => request<T>(url);
+const getNoStoreJson = <T>(url: string): Promise<T> => request<T>(url, { cache: 'no-store' });
 
 const postJson = <T>(url: string, payload: unknown = {}): Promise<T> =>
   request<T>(url, { method: 'POST', body: JSON.stringify(payload) });
@@ -119,9 +118,6 @@ export const api = {
   operator: () => getJson<OperatorPayload>('/api/overview/operator'),
   frontierSummary: () => getJson<FrontierSummaryPayload>('/api/frontier/summary'),
   captures: () => getJson<CapturesPayload>('/api/captures'),
-  generatedScripts: () => getJson<GeneratedScriptsPayload>('/api/generated-scripts'),
-  generatedScriptPreview: (name: string) => getJson<GeneratedScriptPreview>(`/api/generated-scripts/${encodeURIComponent(name)}/preview`),
-  generatedScriptDiff: (name: string, other: string) => getJson<GeneratedScriptDiff>(`/api/generated-scripts/${encodeURIComponent(name)}/diff/${encodeURIComponent(other)}`),
   search: (query: string) => getJson<SearchPayload>(`/api/search?q=${encodeURIComponent(query)}`),
   tables: () => getJson<TablesPayload>('/api/tables'),
   tableRows: (name: string, options: { limit?: number; cursor?: string | null; sortBy?: string; sortDir?: string; filterColumn?: string; filterOp?: string; filterValue?: string } = {}) =>
@@ -142,15 +138,13 @@ export const api = {
   archiveHistory: (options: Record<string, string | number | null | undefined>) =>
     getJson<ArchiveHistoryPayload>(`/api/archive/history${queryString(options)}`),
   captureDetail: (kind: string, id: number) => getJson<CaptureDetail>(`/api/captures/${kind}/${id}`),
-  captureManifest: (kind: string, id: number) => getJson<Record<string, unknown>>(`/api/captures/${kind}/${id}/manifest`),
-  captureDependencies: (kind: string, id: number) => getJson<Record<string, unknown>>(`/api/captures/${kind}/${id}/dependency-index`),
-  captureDebug: (kind: string, id: number) => getJson<Record<string, unknown>>(`/api/captures/${kind}/${id}/debug-package`),
 
   captureExecute: (url: string, proxyUrl: string | null, request?: { method: 'get' | 'post'; body?: string; contentType?: string }) =>
-    postJson<CaptureExecuteResult>('/api/captures/execute', {
+    postJson<CaptureExecuteResult>('/api/archive/captures', {
       url,
+      method: request?.method ?? 'get',
       proxy_url: proxyUrl,
-      ...(request?.method === 'post' ? { request_method: 'post', request_body: request.body ?? '', request_content_type: request.contentType ?? 'application/json' } : {}),
+      ...(request?.method === 'post' ? { body: request.body ?? '', content_type: request.contentType ?? 'application/json' } : {}),
     }),
   frontierRunNext: (proxyUrl: string | null) =>
     postJson<FrontierRunResult>('/api/frontier/run-next', { proxy_url: proxyUrl }),
@@ -169,19 +163,6 @@ export const api = {
   crawlPlans: (afterId?: number | null, limit = 50) => getJson<CrawlPlansPayload>(`/api/crawl-plans${queryString({ after_id: afterId, limit })}`),
   crawlPlanStatus: (id: number, status: 'active' | 'paused') => postJson(`/api/crawl-plans/${id}/status`, { status }),
 
-  files: () => getJson<FilesPayload>('/api/files'),
-  fileContent: (target: string) => getJson<FileContent>(`/api/files/content${queryString({ target })}`),
-  fileSave: (target: string, content: string, baseDigest: string) =>
-    putJson<FileContent>('/api/files/content', { target, content, base_digest: baseDigest }),
-  fileDiff: (target: string, candidate: string) => postJson<Record<string, unknown>>('/api/files/diff', { target, candidate }),
-  llmJobs: (beforeId?: number | null) => getJson<LlmJobsPayload>(`/api/llm-jobs${queryString({ before_id: beforeId })}`),
-  llmJobArtifact: (id: number, name: 'diff' | 'candidate') => getJson<{ content: string }>(`/api/llm-jobs/${id}/artifacts/${name}`),
-  llmSubmit: (target: string, instruction: string) => postJson<LlmJob>('/api/llm-jobs', { target, instruction, submitted_by: 'operator' }),
-  llmApply: (id: number) => postJson<LlmJob>(`/api/llm-jobs/${id}/apply`),
-  llmReject: (id: number, note = '') => postJson<LlmJob>(`/api/llm-jobs/${id}/reject`, { note }),
-  llmRetry: (id: number) => postJson<LlmJob>(`/api/llm-jobs/${id}/retry`),
-  llmCancel: (id: number) => postJson<LlmJob>(`/api/llm-jobs/${id}/cancel`),
-
   humanLabelSpecs: () => getJson<HumanLabelSpecs>('/api/human-labels/specs'),
   humanLabelQueue: (kind: string, subjectKind: string, afterId?: number | null) =>
     getJson<HumanLabelQueue>(`/api/human-labels/queue${queryString({ kind, subject_kind: subjectKind, after_id: afterId })}`),
@@ -199,21 +180,32 @@ export const api = {
   settingSave: (key: string, value: unknown) => putJson(`/api/settings/${encodeURIComponent(key)}`, { value, updated_by: 'operator' }),
   settingReset: (key: string) => deleteJson(`/api/settings/${encodeURIComponent(key)}`),
 
-  siteAiPackages: (cursor?: string | null, status?: string | null, limit = 50) =>
-    getJson<SiteAiPackagesPayload>(`/api/site-ai/packages${queryString({ cursor, status, limit })}`),
-  siteAiReview: (packageId: number) => getJson<SiteAiReviewPayload>(`/api/site-ai/packages/${packageId}`),
-  siteAiPackageFiles: (packageId: number) => getJson<SiteAiPackageFilesPayload>(`/api/site-ai/packages/${packageId}/files`),
-  siteAiPackageFile: (packageId: number, path: string) => getJson<SiteAiPackageFilePayload>(`/api/site-ai/packages/${packageId}/files/${path.split('/').map(encodeURIComponent).join('/')}`),
-  siteAiGenerate: (apexHostname: string) =>
-    postJson<SiteAiGenerateResult>('/api/site-ai/generate', { apex_hostname: apexHostname }),
-  siteAiInstruction: (packageId: number, instruction: string) =>
-    postJson(`/api/site-ai/packages/${packageId}/instructions`, { instruction, reviewer: 'operator' }),
-  siteAiRewrite: (packageId: number, instruction: string) =>
-    postJson<SiteAiRewriteResult>(`/api/site-ai/packages/${packageId}/rewrite`, { instruction }),
-  siteAiApprove: (packageId: number, reviewNote: string) =>
-    postJson(`/api/site-ai/packages/${packageId}/approve`, { review_note: reviewNote }),
-  siteAiReject: (packageId: number, reviewNote: string) =>
-    postJson(`/api/site-ai/packages/${packageId}/reject`, { review_note: reviewNote }),
-  siteAiProductionReview: (packageId: number, decision: 'continue' | 'freeze_and_rewrite', note: string) =>
-    postJson(`/api/site-ai/packages/${packageId}/production-review`, { decision, note, reviewer: 'operator' }),
+  siteAiPackages: (cursor?: string | null, status?: SiteAiPackageStatus | null, limit = 50) =>
+    getNoStoreJson<SiteAiPackagesPayload>(`/api/site-ai/packages${queryString({ cursor, status, limit })}`),
+  siteAiPackage: (packageId: number) => getNoStoreJson<SiteAiPackageSummary>(`/api/site-ai/packages/${packageId}`),
+  siteAiPackageFiles: (packageId: number, offset = 0, limit = 100) =>
+    getNoStoreJson<SiteAiFilesPayload>(`/api/site-ai/packages/${packageId}/files${queryString({ offset, limit })}`),
+  siteAiPackageFile: (packageId: number, path: string, offset = 0, limit = 65_536) =>
+    getNoStoreJson<SiteAiFilePayload>(`/api/site-ai/packages/${packageId}/files/${path.split('/').map(encodeURIComponent).join('/')}${queryString({ offset, limit })}`),
+  siteAiJobs: (cursor?: string | null, limit = 50) =>
+    getNoStoreJson<SiteAiJobsPayload>(`/api/site-ai/jobs${queryString({ cursor, limit })}`),
+  siteAiJob: (jobId: number) => getNoStoreJson<SiteAiJob>(`/api/site-ai/jobs/${jobId}`),
+  siteAiStartJob: (payload: SiteAiStartJobRequest) =>
+    postJson<SiteAiJobReceipt>('/api/site-ai/jobs', payload),
+  siteAiJobDiff: (jobId: number, candidateDigest: string, offset = 0, limit = 65_536) =>
+    getNoStoreJson<SiteAiDiffPayload>(`/api/site-ai/jobs/${jobId}/candidate/diff${queryString({ candidate_digest: candidateDigest, offset, limit })}`),
+  siteAiCandidateFiles: (jobId: number, candidateDigest: string, offset = 0, limit = 100) =>
+    getNoStoreJson<SiteAiFilesPayload>(`/api/site-ai/jobs/${jobId}/candidate/files${queryString({ candidate_digest: candidateDigest, offset, limit })}`),
+  siteAiCandidateFile: (jobId: number, candidateDigest: string, path: string, offset = 0, limit = 65_536) =>
+    getNoStoreJson<SiteAiFilePayload>(`/api/site-ai/jobs/${jobId}/candidate/files/${path.split('/').map(encodeURIComponent).join('/')}${queryString({ candidate_digest: candidateDigest, offset, limit })}`),
+  siteAiReviewJob: (jobId: number, action: SiteAiReviewAction, expectedDigest: string | null, expectedReviewEpoch: number, instruction?: string) =>
+    postJson<SiteAiJobReceipt>(`/api/site-ai/jobs/${jobId}/review`, {
+      action,
+      expected_candidate_digest: expectedDigest,
+      expected_review_epoch: expectedReviewEpoch,
+      ...(instruction ? { instruction } : {}),
+    }),
+  siteAiCancelJob: (jobId: number) => postJson<SiteAiJobReceipt>(`/api/site-ai/jobs/${jobId}/cancel`),
+  siteAiDeletePackage: (packageId: number, replacements: Record<string, number> = {}) =>
+    postJson<SiteAiJobReceipt>(`/api/site-ai/packages/${packageId}/delete`, { replacements }),
 };

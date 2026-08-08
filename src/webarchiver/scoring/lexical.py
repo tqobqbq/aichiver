@@ -309,11 +309,11 @@ def lexical_tokens(
     min_no_space_n: int = 2,
     max_no_space_n: int = 2,
 ) -> list[str]:
-    """Compatibility token stream used by readable-text signatures.
+    """Compact token stream used by readable-text density evidence.
 
-    The default remains the historical full-run plus bigram stream.  Callers
-    that need a wider feature range should use :func:`grapheme_ngrams`
-    directly, which makes the budget explicit.
+    The default emits each full run plus bigrams. Callers that need a wider
+    feature range should use :func:`grapheme_ngrams` directly so the budget is
+    explicit.
     """
 
     if min_no_space_n < 1 or max_no_space_n < min_no_space_n:

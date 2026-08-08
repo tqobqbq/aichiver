@@ -1,60 +1,111 @@
 # 当前状态与架构债务
 
-本文回答“当前工作树实际实现了什么、与明确需求还差什么”。审计基线是本地 dirty working tree，包括 staged、unstaged 和 untracked 文件，不是仅看 `HEAD` 的“已提交代码”。
+本文回答“当前 dirty working tree 已实现什么，还必须证明或清理什么”。基线包括 staged、unstaged和
+untracked文件，不只看 `HEAD`。产品目标以 `requirements-and-framework.md` 和
+`site-ai-package-storage-simplification-plan.md` 为准。
 
-本文不保存已删除文件的 tombstone 清单，也不为旧兼容层提供恢复路线。产品需求以 `docs/requirements-and-framework.md` 为准，当前 as-built 架构以 `docs/architecture.md` 为准。
+## 已建立的 fresh 核心
 
-## 当前实现快照
+### Schema 与模型
 
-| 领域 | dirty working tree 事实 |
-|---|---|
-| 运行形态 | Python 3.11+、FastAPI、SQLAlchemy、Alembic、PostgreSQL；本机直装是推荐路径，Docker / Compose 不是前提 |
-| 数据库 | 当前 Alembic head 为 `0106_unix_json_times`；`get_urls` / `post_urls`、capture、artifact、route package、Site-AI、全局 apex 限速与控制台表是当前模型 |
-| API | 只有 `src/webarchiver/api/app.py` 实际 include/mount 的路由属于公开运行面；文件存在本身不代表 API 已上线 |
-| 编排 | 新编排代码位于 `src/webarchiver/application/` 或具体领域模块；`src/webarchiver/api/runtime*.py` 负责 HTTP 共享组装 |
-| 路由 | apex 的 `route_script_id` 选择数值 route package；`script_id=0` 是合法默认包，`scripts/site_packages/0/0.py` 与 `router.py` 已由仓库跟踪 |
-| Frontier | `get_urls` 按 id-watermark sweep 扫描，`sweep_state` 保存完成水位；队列、在飞互斥、fast lane 和批量完成缓冲在单爬取进程内存中 |
-| POST | `post_urls` 是端点注册表；POST 由脚本显式 fire-once 发起，请求体记录在 capture 侧，不进入 GET sweep |
-| 主题学习 | FTRL 只使用静态 DOM 结构中的页面文本和有限结构；排除 `head/script/style/noscript/template` 文本，明确不判断 CSS、`hidden` 或 ARIA 可见性；权重保存为单个 WAFT 文件；`topic_score` 只控制发现准入，不重排 sweep |
-| 限速 | `capture/global_politeness.py` 以规范 apex hostname、PostgreSQL 数据库时钟和 advisory transaction lock 原子协调所有平台 transport；trial、主动 gateway 和 LLM live-fetch 工具共用额度，故障不确定时 fail closed |
-| Site-AI | CLI agent 生成编号脚本、codec 和 router，也可用严格 `action=refuse` 显式拒绝；被动 capture 保存一个 source-response Artifact/provenance，额外 record/custom-table/Artifact 存储由生成代码选择；候选产物先写仓库外 review package，通过验证和人工 approve 后才晋升正式 package |
-| 控制台 | `frontend/` 是 React + TypeScript + Vite 源码；构建输出到 `src/webarchiver/web/dist/`，FastAPI 按需挂载 `/` 与 `/assets` |
-| 运行入口 | CLI 为 `webarchiver.main:main`；常用本机入口由 Makefile 的 `local-*` 和 `frontend-*` target 提供 |
+- `migrations/versions/0001_fresh_schema.py` 是唯一 baseline/head；不存在旧 revision upgrade链。
+- `site_ai_packages` 只保留 ID、`updating/active`状态和时间；bootstrap seed active package `0`。
+- apex current默认 `0`、NOT NULL，并有 pending/waiting；current/pending都有 RESTRICT FK和索引。
+- crawl plan身份改为 apex+logical entrypoint。
+- unfinished `llm_jobs` 使用 fresh operation/state、claim owner/expiry和单调 claim epoch。
+- 逐文件 registry、逐 trial event和统一 record-view表已退出 fresh metadata。
 
-## 已收敛且不得回流的边界
+### Package source 与 workflow
 
-- 路由不恢复旧 `script_routes`、顶层 router map 或 `/api/router`。当前仍由 `route_script_id`/
-  `script_id=0` 选择；目标迁移为 `apex_domains.site_ai_package_id` 直接选择现有 package 表。
-- `application/` 是默认编排边界；不恢复根级 orchestration facade、旧 import alias 或旧数据模型兼容层。
-- GET 调度没有持久 `state` 状态机或 claim lease；`get_urls` 保存结果事实，`sweep_state.cursor` 保存连续完成水位。
-- 页面正文不计算或持久化去重签名；不重新引入 `content_signature`、SimHash 或 duplicate reward。artifact 的 `(size, hash)` 字节复用不属于页面正文去重。
-- 不提供 WARC / WACZ，不恢复相关导出路由或完整性产品面。
-- route package 可以晋升、冻结和重写，但当前没有“恢复上一稳定版本”的通用 rollback 操作。
-- 旧数据不属于兼容目标；必要时允许删除并按当前迁移重建。
-- G2 文本边界是确定性的静态 DOM 结构规则：`head/script/style/noscript/template` 及其后代不贡献页面文本；不读取 `hidden`、`aria-hidden`、CSS 或 computed style，带这些属性的 `<a>` 按普通 `<a>` 处理。
-- Site-AI 内容存储已由 owner 定义为完全由脚本显式选择；目标中不存在平台统一 record backend，也不存在自动 source capture/Artifact/provenance。当前被动执行仍固定保存 source Artifact/capture 并把审批绑定到 `SiteAiRecordView.record_json`，这是明确架构债务，不得描述成最终边界。
-- trial URL 数量配额已明确推迟，不属于当前现实差距。历史 quota 名称不证明有真实计数门；未来重启时重新评审。
-- 平台默认限速 policy 是不可放宽的底线；脚本可以加严或添加 AND window。直接第三方网络仍不在平台保证范围内，除非脚本主动调用 reserve 工具。
-- LLM live exploration 是可选 MCP 工具，不是 generation 主线的自动步骤。LLM 可自行选择是否通过 direct、proxy pool、HTTP 或 browser 抓取任意公开 HTTP(S) 页面、API 或媒体；工具不设置次数预算或本地 pacing 层，但每次实际发送仍消费全局 apex 额度。
-- `action=refuse` 是严格终态：拒绝不得携带 payload/Artifact，也不得创建脚本或假 package。当前
-  rewrite refusal 仍修改 predecessor/package 状态并写 review 目录；移除该 package lineage 行为属于本次迁移。
+- package tree/digest、非零共享 bare Git、每包 accepted CAS ref、线性历史和无空 commit已实现。
+- immutable release具备 complete marker、只读 export、原子 pointer和fsync恢复构件。
+- candidate按 job+digest隔离并可sealed；审核读取的diff/files来自固定 candidate。
+- durable reviewed proof以`reviewed_epoch`绑定产生它的job `claim_epoch`；API/UI回传epoch，modify/reject/accept
+  使用state+digest+epoch CAS，activation_failed modify使用state+epoch CAS，阻止同digest跨审核轮ABA。
+- current/pending/waiting workflow、none/create/reuse/change/repair、claim fencing、modify/reject/accept CAS和
+  cancel epoch fencing已有独立实现。
+- delete workflow已有target fence、冲突结算、replacement和drain/finalize saga构件，HTTP入口已接入；
+  runner、reconciler和delete coordinator已经由production runtime统一组合。
 
-## 最新确认但尚未实现的差距
+### Lifecycle、路由与零持久化
 
-owner 已确认 package-only、默认零内容持久化目标，代码仍未迁移：
+- 静态 package检查不import candidate，固定同步签名并解析validation/runtime LIMITS。
+- validation编排严格一次prepare→trial，共用transaction/scratch并始终rollback；没有 code-supplied entry URL 时空 trial 合法，
+  有入口时冻结验证要求至少一次真实 helper 请求，解析/持久化语义仍由候选断言和人工审核负责。
+- 正式接受编排只执行prepare，cleanup发生在activation CAS/COMMIT之前，并区分COMMIT不确定。
+- 路由gate已有RUN/CANCELLED/MAINTENANCE/INDETERMINATE、global-before-selection、current双读、package
+  shared lease和cursor settlement语义。
+- `ProductionSiteAiRuntime` 已组合execution、validation、activation、workflow/reconciler、delete、frontier、
+  plan、archive和console边界；ProjectSession/fence在COMMIT前复核并把lease持有到settlement。
+- production broker每invocation新建一条spawned-process-owned physical PostgreSQL connection，结算后关闭并
+  验证backend消失，不把data connection归还连接池。
+- 普通router fetch与返回默认不写内容；`archive_capture.py`提供显式archive graph写入。
+- fresh Site-AI API和前端工作区已提供package/job、current/pending/waiting、candidate diff/files和review动作。
 
-- `crawler_scripts` 仍是文件级注册表；capture、worker、API、DDL、plan 和 Site-AI 治理仍依赖 `script_id`。目标是由 `site_ai_packages` 一包一行承载，多个 apex 通过 `apex_domains.site_ai_package_id` 复用同一包，不增加替代注册表。
-- `SiteAiPackage` 仍反向持有 `apex_domain_id/apex_hostname/script_id/package_path`、五个 JSON 及版本/审查字段。目标表只保留最小 package 状态、聚合 trial 成功计数、状态原因和必要时间。
-- `script_trials` 仍逐 capture 写事件，`site_ai_trial_runs` 又保存包级聚合。目标删除两表并只在 package 行原子计数。
-- `standard_capture` 仍固定创建 URL、Artifact 和 GET/POST capture，Site-AI 执行仍要求 record writer 和 source provenance。目标普通 fetch 默认只在内存中处理，所有内容写入均由脚本显式选择。
-- `site_ai_record_views` 仍被 execution、审批、历史验收、production review、render 和 human label 读取。目标彻底删除且不建统一替代表。
-- 当前拒绝生成会创建 `status=refused` 的假 package 行；目标只让真实可执行 package 进入 `site_ai_packages`。
-- 当前 package 与治理锁假设一包只属于一个 apex；目标必须拆开 package 全局状态与 apex 运行状态，单个 apex 故障不得冻结共享包。
+这些结论表示代码和聚焦测试存在，不等于真实PostgreSQL、目标Linux主机和多进程crash条件已经完成验证。
 
-详细依赖顺序、破坏性迁移和完成门见 `docs/site-ai-package-storage-simplification-plan.md`。在该方案完成前，`docs/architecture.md` 继续如实描述现有实现，不得提前改写成已落地。
+## 必须完成或证明的工作
 
-## 运维解释边界
+### Production execution boundary
 
-- `WEBARCHIVER_LOCAL_READINESS_MODE=true` 是本机开发例外，不能据此断言正式 release gate 已满足 production secret 要求。
-- `make frontend-test` 当前独立于 Python `make test`；发布前应分别运行与本次改动相关的后端和前端验证。
-- schema、mounted route 和构建产物都应从当前 working tree 验证，不从历史文档或已删除文件名反推。
+`invocation_supervisor.py`、`invocation_child.py` 和 `db_broker.py` 已实现 Linux/cgroup/bubblewrap/RPC边界，
+child hello也会验证关键隔离事实；但交付前仍必须用目标环境端到端证明：
+
+- delegated cgroup v2 memory/PID、`cgroup.kill`和`populated=0`；
+- 独立UID/GID、mount/PID namespace、只读snapshot、quota scratch和干净environment/fd；
+- child没有项目DSN，无法绕过broker；
+- broker语句边界、有界流/backpressure、late RPC fencing和每invocation独占session；
+- rollback/COMMIT之后physical connection总是关闭且对应backend确实消失；
+- result/log/RPC/scratch/browser/helper全部使用冻结的effective limits；
+- package打印、double-fork、timeout、OOM和helper hang均不会留下进程/RPC或提前commit。
+
+在这些条件没有被目标主机证明前，readiness必须fail closed；不能使用host-process或普通process-group
+fallback并把它称为等价隔离。
+
+### 生产组合与跨进程验证
+
+生产runtime已经统一组合API、GET frontier、crawl plan、render、workflow runner、reconciler、delete coordinator
+和orphan cleanup所需边界。剩余工作是证明组合在真实部署形态下没有旁路，而不是再建立一套平行接线：
+
+- 用真实PostgreSQL和多worker验证所有直接执行入口都经过同一routing gate，global/package shared lease持续到
+  invocation cleanup和transaction settlement；
+- 故障注入验证scheduler始终区分maintenance（不取项/不推进）、waiting/updating cancellation（推进cursor但
+  不计attempt）和DB/COMMIT indeterminate（不推进）；
+- 对startup overlay、poisoned quarantine、workflow/reconciler/delete长期循环和进程重启进行集成验证；
+- 最终扫描确认运行路径只加载immutable release，没有直接从可写 `scripts/site_packages/<id>`执行的旁路。
+
+### Crash recovery 与 PostgreSQL integration test
+
+需要在commit、accepted ref CAS、export、complete marker、pointer swap、正式prepare、DB COMMIT、job cleanup
+和delete每个边界注入crash。可接受终态只有旧current+可恢复updating，或新current+active完整snapshot。
+
+`tests/integration/test_site_ai_process_broker_postgres.py` 已覆盖prepare/trial DDL/DML互见与rollback、package
+write和control CAS同事务commit、stale CAS rollback、COMMIT ack loss、partial frame、worker crash及backend
+absence。它需要显式设置 `WEBARCHIVER_TEST_POSTGRES_URL`；未配置导致的skip不是证据，而且test-only
+no-cgroup controller不能证明真实cgroup/bubblewrap。交付仍须在真实PostgreSQL和目标Linux executor上运行。
+
+### 历史语义防回归扫描
+
+旧 governance、record、trial、materialization、promotion、loader、worker和API实现已经不属于fresh主线，
+不再把“可能仍存在一套旧模块”列为已知架构事实。交付前仍须以源码、mounted route、前端和测试的负向
+扫描证明没有恢复下列语义；命中历史文档或明确的negative assertion不等于运行时依赖：
+
+- package多状态或固定trial成功次数；
+- manifest/编号crawler/codec配对；
+- 候选隔离数据库schema/独立受限角色/候选record promotion；
+- child-owned DB connection/commit；
+- 自动source capture、统一record或强制package provenance；
+- 旧generated-script/script-trial/review-dashboard HTTP面。
+
+纯template-tree/codec算法和benchmark可以保留，但必须明确是可选库/历史测量，不是package契约。
+
+### 最终验证
+
+- Python collect-only和全量unit/integration测试；
+- fresh PostgreSQL bootstrap/schema drift；
+- frontend test/build/audit；
+- Git/release crash injection和routing cursor故障矩阵；
+- `git diff --check`；
+- 对现行源码/文档执行legacy术语和旧mounted route扫描。
+
+任何一项未完成都应诚实报告，不以文档措辞将其升级为production-ready能力。

@@ -26,7 +26,12 @@ describe('StatusGrid', () => {
           readiness_summary: { status: 'ready', reasons: ['all checks passed'] },
           ai_provider: { status: 'configured', provider_name: 'codex', transport: 'cli' },
           search: { capture_count: 12, metadata_search_visible: true, content_search_enabled: false, ranking_visible: true },
-          governance: { active_script_count: 3, status_counts: { trial: 1, validated: 2 } },
+          governance: {
+            active_package_count: 3,
+            updating_package_count: 2,
+            waiting_apex_count: 1,
+            unfinished_job_count: 4,
+          },
         });
       }
       if (url === '/api/frontier/summary') {
@@ -51,7 +56,7 @@ describe('StatusGrid', () => {
     expect(screen.getByText('12 captures')).toBeInTheDocument();
     expect(screen.getByText('metadata only / ranked search visible')).toBeInTheDocument();
     expect(screen.getByText('3 active')).toBeInTheDocument();
-    expect(screen.getByText('2 validated / 1 trial')).toBeInTheDocument();
+    expect(screen.getByText('2 updating / 1 waiting apex / 4 unfinished jobs')).toBeInTheDocument();
     expect(screen.getByText('4 ready')).toBeInTheDocument();
     expect(screen.getByText('7 total / 1 failed / 2 suppressed / sweep round 5')).toBeInTheDocument();
   });

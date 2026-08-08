@@ -1,36 +1,57 @@
-"""Active crawl plans: registration, due-selection, slice budgets, settlement."""
-
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from webarchiver.application.crawl_plans import (
     PlanEntrypointError,
+    PlanRoutingUnavailable,
     PlanRunner,
-    due_plans,
-    parse_entrypoint,
+    PlanSettlementIndeterminate,
+    normalize_entrypoint,
     pause_plans,
-    pause_undeclared_plans,
     register_plan,
 )
-from webarchiver.capture.budget import BudgetExhausted, charge_active_fetch, slice_budget
-from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import CrawlerScript, CrawlPlan, GetUrl
-from webarchiver.db.session import Base
+from webarchiver.application.plan_scheduler import ActivePlanScheduler
+from webarchiver.db.models import ApexDomain, Base, CrawlPlan, SiteAiPackage
+from webarchiver.route_packages.gates import (
+    GLOBAL_EXECUTION_GATE,
+    ExecutionGateQuarantine,
+    InProcessGateBackend,
+)
+from webarchiver.route_packages.routing import (
+    RouteAdmissionController,
+    RouteDecision,
+    RouteState,
+)
+from webarchiver.site_ai.db_broker import CommitOutcomeUnknown
+from webarchiver.site_ai.package_execution import RuntimeSnapshotResolutionUnknown
+from webarchiver.site_ai.router_runtime import RouterExecutionResult
 
 
 @pytest.fixture()
-def db():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+def db() -> Iterable[Session]:
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
     Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, future=True, expire_on_commit=False)
-    session = factory()
+    session = Session(engine)
+    session.add_all(
+        [
+            SiteAiPackage(id=0, status="active"),
+            SiteAiPackage(id=7, status="active"),
+            SiteAiPackage(id=8, status="updating"),
+        ]
+    )
+    session.commit()
     try:
         yield session
     finally:
@@ -38,859 +59,530 @@ def db():
         engine.dispose()
 
 
-class _FixedRng:
-    def __init__(self, value: float = 0.5) -> None:
-        self.value = value
-
-    def random(self) -> float:
-        return self.value
-
-
-# --- slice budget --------------------------------------------------------------
-
-
-def test_slice_budget_charges_fetches_then_raises() -> None:
-    with slice_budget(max_fetches=2):
-        charge_active_fetch()
-        charge_active_fetch()
-        with pytest.raises(BudgetExhausted):
-            charge_active_fetch()
+def _apex(db: Session, *, package_id: int = 7) -> ApexDomain:
+    row = ApexDomain(
+        apex_hostname=f"site-{db.query(ApexDomain).count()}.example",
+        site_ai_package_id=package_id,
+    )
+    db.add(row)
+    db.commit()
+    return row
 
 
-def test_slice_budget_time_limit_uses_injected_clock() -> None:
-    clock = SimpleNamespace(now=100.0)
-    with slice_budget(max_seconds=10.0, clock=lambda: clock.now):
-        charge_active_fetch()
-        clock.now += 11.0
-        with pytest.raises(BudgetExhausted):
-            charge_active_fetch()
+def _plan(
+    db: Session,
+    apex: ApexDomain,
+    *,
+    entrypoint: str = "nightly.refresh",
+    interval_seconds: int | None = None,
+    now: datetime | None = None,
+) -> CrawlPlan:
+    row = register_plan(
+        db,
+        apex_domain_id=int(apex.id),
+        entrypoint=entrypoint,
+        interval_seconds=interval_seconds,
+        now=now or datetime.now(UTC) - timedelta(seconds=1),
+        rng=SimpleNamespace(random=lambda: 0.0),
+    )
+    db.commit()
+    return row
 
 
-def test_charge_active_fetch_is_noop_without_budget() -> None:
-    charge_active_fetch()  # sweep workers / passive dispatch: nothing to charge
+def _state(
+    apex_id: int,
+    *,
+    current: int = 7,
+    pending: int | None = None,
+    waiting: bool = False,
+    status: str = "active",
+    revision: str | None = "snapshot-a",
+) -> RouteState[object]:
+    return RouteState(
+        apex_id=apex_id,
+        current_package_id=current,
+        pending_package_id=pending,
+        waiting=waiting,
+        package_status=status,
+        runtime_revision=revision,
+        runtime_snapshot=(object() if revision is not None else None),
+    )
 
 
-def test_slice_budget_resets_on_exit() -> None:
-    with slice_budget(max_fetches=1):
-        charge_active_fetch()
-    charge_active_fetch()  # outside: unmetered again
+class _Reader:
+    def __init__(self, values: Iterable[RouteState[object] | BaseException]) -> None:
+        self._values = iter(values)
+        self.calls = 0
+
+    def read(self, apex_id: int) -> RouteState[object]:
+        self.calls += 1
+        value = next(self._values)
+        if isinstance(value, BaseException):
+            raise value
+        assert value.apex_id == apex_id
+        return value
 
 
-# --- entrypoint parsing ----------------------------------------------------------
+class _Execution:
+    def __init__(self, db: Session | None = None, failure: Exception | None = None) -> None:
+        self.db = db
+        self.calls: list[tuple[int, dict[str, object]]] = []
+        self.admitted = []
+        self.failure = failure
+        self.admissions = None
+
+    def execute_admitted(self, admission, request, *, before_commit=None):
+        package_id = int(admission.package_id)
+        self.admitted.append(admission)
+        self.calls.append((package_id, dict(request)))
+        if self.failure is not None:
+            raise self.failure
+        if before_commit is not None:
+            if self.db is None:
+                raise RuntimeError("test router has no transaction")
+            before_commit(_FakeTransaction(self.db), None)
+        if self.db is not None:
+            self.db.commit()
+        return RouterExecutionResult(package_id=package_id, value=None)
 
 
-def test_parse_entrypoint_accepts_module_and_function() -> None:
-    assert parse_entrypoint("plans.py:incremental") == ("plans.py", "incremental")
+class _FakeTransaction:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def platform_execute(self, statement, parameters):
+        assert "UPDATE ONLY public.crawl_plans" in str(statement)
+        row = self.db.get(CrawlPlan, int(parameters["plan_id"]))
+        matches = row is not None and (
+            row.apex_domain_id == parameters["apex_domain_id"]
+            and row.entrypoint == parameters["entrypoint"]
+            and row.status == parameters["expected_status"]
+            and _utc(row.next_run_at) == _utc(parameters["expected_next_run_at"])
+            and row.interval_seconds == parameters["interval_seconds"]
+            and row.consecutive_failures == parameters["consecutive_failures"]
+        )
+        if matches:
+            row.status = parameters["new_status"]
+            row.next_run_at = parameters["new_next_run_at"]
+            row.last_run_at = parameters["last_run_at"]
+            row.consecutive_failures = 0
+            row.last_error = None
+            self.db.flush()
+        return SimpleNamespace(rowcount=1 if matches else 0, close=lambda: None)
+
+
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _runner(
+    reader: _Reader,
+    execution: _Execution,
+    *,
+    backend: InProcessGateBackend | None = None,
+    scheduler: ActivePlanScheduler | None = None,
+    plan_budget=None,
+) -> PlanRunner:
+    execution.admissions = RouteAdmissionController(
+        backend=backend or InProcessGateBackend(),
+        reader=reader,
+        quarantine=ExecutionGateQuarantine(),
+    )
+    return PlanRunner(
+        package_execution=execution,
+        scheduler=scheduler,
+        settings_provider=lambda: SimpleNamespace(
+            plan_degraded_after=2,
+            plan_failure_retry_seconds=60,
+        ),
+        plan_budget=plan_budget,
+    )
+
+
+def test_entrypoint_is_a_bounded_logical_name_not_a_file_function() -> None:
+    assert normalize_entrypoint("nightly.refresh") == "nightly.refresh"
+    assert normalize_entrypoint("feed.py:still-just-data") == "feed.py:still-just-data"
+    for value in ("", " padded", "line\nbreak", "x" * 201, None):
+        with pytest.raises(PlanEntrypointError):
+            normalize_entrypoint(value)
+
+
+def test_registration_identity_is_apex_plus_entrypoint(db: Session) -> None:
+    first_apex = _apex(db)
+    second_apex = _apex(db)
+    first = _plan(db, first_apex, entrypoint="refresh")
+    same = register_plan(
+        db,
+        apex_domain_id=first_apex.id,
+        entrypoint="refresh",
+    )
+    second = _plan(db, second_apex, entrypoint="refresh")
+
+    assert same.id == first.id
+    assert second.id != first.id
+    assert pause_plans(db, apex_domain_id=first_apex.id) == 1
+    assert db.get(CrawlPlan, first.id).status == "paused"
+    assert db.get(CrawlPlan, second.id).status == "active"
+
+
+def test_global_maintenance_happens_before_plan_selection(db: Session) -> None:
+    apex = _apex(db)
+    plan = _plan(db, apex)
+    backend = InProcessGateBackend()
+    exclusive = backend.acquire_exclusive(GLOBAL_EXECUTION_GATE, timeout=0)
+    assert exclusive is not None
+    reader = _Reader([])
+    scheduler = ActivePlanScheduler()
+    runner = _runner(reader, _Execution(), backend=backend, scheduler=scheduler)
+    try:
+        assert runner.run_next_due(db) is None
+    finally:
+        exclusive.release()
+
+    assert reader.calls == 0
+    assert scheduler.status()["scan_id"] == 0
+    assert db.get(CrawlPlan, plan.id).last_run_at is None
 
 
 @pytest.mark.parametrize(
-    "bad",
-    ["", "plans.py", "incremental", "../evil.py:run", "plans.py:", "a/b.py:run", "plans.py:1st"],
+    "route_state",
+    [
+        {"waiting": True, "status": "active", "revision": None},
+        {"waiting": False, "status": "updating", "revision": None},
+        {"waiting": False, "status": "active", "revision": None},
+    ],
+    ids=("waiting", "updating", "snapshot-unavailable"),
 )
-def test_parse_entrypoint_rejects_malformed(bad: str) -> None:
-    with pytest.raises(PlanEntrypointError):
-        parse_entrypoint(bad)
-
-
-# --- registration ----------------------------------------------------------------
-
-
-def test_register_plan_periodic_gets_jittered_start(db) -> None:
-    now = datetime(2026, 7, 14, tzinfo=UTC)
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:incremental",
-        interval_seconds=86400,
-        now=now,
-        rng=_FixedRng(0.5),
-    )
-    assert plan.status == "active"
-    assert plan.next_run_at == now + timedelta(seconds=43200)
-
-
-def test_register_plan_one_shot_is_due_immediately(db) -> None:
-    now = datetime(2026, 7, 14, tzinfo=UTC)
-    plan = register_plan(db, route_script_id=7, entrypoint="plans.py:full", now=now)
-    assert plan.interval_seconds is None
-    assert plan.next_run_at == now
-
-
-def test_register_plan_is_idempotent_for_unchanged_active_plan(db) -> None:
-    now = datetime(2026, 7, 14, tzinfo=UTC)
-    first = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:incremental", interval_seconds=3600, now=now
-    )
-    scheduled = first.next_run_at
-    again = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:incremental",
-        interval_seconds=3600,
-        now=now + timedelta(hours=5),
-    )
-    assert again.id == first.id
-    assert again.next_run_at == scheduled  # schedule untouched
-
-
-def test_register_plan_rearms_paused_or_changed_plan(db) -> None:
-    now = datetime(2026, 7, 14, tzinfo=UTC)
-    plan = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:incremental", interval_seconds=3600, now=now
-    )
-    plan.status = "degraded"
-    plan.consecutive_failures = 9
-    plan.last_error = "boom"
-    db.flush()
-    rearmed = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:incremental",
-        interval_seconds=7200,
-        now=now,
-        rng=_FixedRng(0.0),
-    )
-    assert rearmed.id == plan.id
-    assert rearmed.status == "active"
-    assert rearmed.interval_seconds == 7200
-    assert rearmed.consecutive_failures == 0
-    assert rearmed.last_error is None
-
-
-def test_pause_plans_preserves_degraded_repair_signal(db) -> None:
-    now = datetime(2026, 7, 14, tzinfo=UTC)
-    register_plan(db, route_script_id=7, entrypoint="plans.py:full", now=now)
-    degraded = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:incremental", interval_seconds=60, now=now
-    )
-    degraded.status = "degraded"
-    done = register_plan(db, route_script_id=7, entrypoint="plans.py:sweep", now=now)
-    done.status = "done"
-    db.flush()
-
-    assert pause_plans(db, route_script_id=7) == 1
-    statuses = {p.entrypoint: p.status for p in db.query(CrawlPlan).all()}
-    assert statuses == {
-        "plans.py:full": "paused",
-        "plans.py:incremental": "degraded",
-        "plans.py:sweep": "done",
-    }
-
-
-def test_pause_undeclared_plans_reconciles_new_manifest(db) -> None:
-    now = datetime(2026, 7, 14, tzinfo=UTC)
-    keep = register_plan(db, route_script_id=7, entrypoint="plans.py:keep", now=now)
-    removed = register_plan(db, route_script_id=7, entrypoint="plans.py:removed", now=now)
-    removed_degraded = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:removed_degraded",
-        interval_seconds=60,
-        now=now,
-    )
-    removed_degraded.status = "degraded"
-    db.flush()
-
-    assert pause_undeclared_plans(
-        db,
-        route_script_id=7,
-        declared_entrypoints={"plans.py:keep"},
-    ) == 2
-    assert keep.status == "active"
-    assert removed.status == "paused"
-    assert removed_degraded.status == "paused"
-
-
-def test_due_plans_selects_only_due_active_rows_in_id_order(db) -> None:
-    now = datetime(2026, 7, 14, tzinfo=UTC)
-    late = register_plan(db, route_script_id=1, entrypoint="plans.py:a", now=now - timedelta(hours=1))
-    early = register_plan(db, route_script_id=2, entrypoint="plans.py:a", now=now - timedelta(hours=2))
-    register_plan(
-        db, route_script_id=3, entrypoint="plans.py:a", interval_seconds=3600, now=now, rng=_FixedRng(0.9)
-    )  # future
-    paused = register_plan(db, route_script_id=4, entrypoint="plans.py:a", now=now - timedelta(hours=3))
-    paused.status = "paused"
-    db.flush()
-
-    due = due_plans(db, now=now, limit=10)
-    assert [p.id for p in due] == [late.id, early.id]
-    assert [p.id for p in due_plans(db, now=now, limit=10, exclude_ids={late.id})] == [early.id]
-
-
-def test_due_plans_scans_past_future_low_ids_before_applying_result_limit(db) -> None:
-    now = datetime(2026, 7, 14, tzinfo=UTC)
-    future = register_plan(
-        db,
-        route_script_id=1,
-        entrypoint="plans.py:future",
-        interval_seconds=3600,
-        now=now,
-        rng=_FixedRng(0.9),
-    )
-    due = register_plan(
-        db,
-        route_script_id=2,
-        entrypoint="plans.py:due",
-        now=now - timedelta(seconds=1),
-    )
-
-    assert future.id < due.id
-    assert [row.id for row in due_plans(db, now=now, limit=1)] == [due.id]
-
-
-def test_due_plans_binds_python_due_cutoff_in_sql(db) -> None:
-    due_cutoff = datetime(2001, 2, 3, 4, 5, 6, tzinfo=UTC)
-    due = register_plan(
-        db,
-        route_script_id=1,
-        entrypoint="plans.py:due_cutoff",
-        now=due_cutoff - timedelta(seconds=1),
-    )
-    db.flush()
-    statements: list[tuple[str, object]] = []
-
-    def capture_sql(_conn, _cursor, statement, parameters, _context, _executemany) -> None:
-        statements.append((statement, parameters))
-
-    bind = db.get_bind()
-    event.listen(bind, "before_cursor_execute", capture_sql)
-    try:
-        selected = due_plans(db, now=due_cutoff, limit=1)
-    finally:
-        event.remove(bind, "before_cursor_execute", capture_sql)
-
-    assert [row.id for row in selected] == [due.id]
-    scans = [
-        (statement, parameters)
-        for statement, parameters in statements
-        if "ORDER BY crawl_plans.id ASC" in statement
-        and "crawl_plans.next_run_at <=" in statement
-    ]
-    assert len(scans) == 1
-    statement, parameters = scans[0]
-    assert "CURRENT_TIMESTAMP" not in statement.upper()
-    assert "2001-02-03 04:05:06" in repr(parameters)
-
-
-# --- PlanRunner ------------------------------------------------------------------
-
-
-def _plan_package(tmp_path: Path, db, body: str) -> tuple[int, Path]:
-    package_dir = tmp_path / "site_packages" / "7"
-    package_dir.mkdir(parents=True)
-    plan_path = package_dir / "plans.py"
-    plan_path.write_text(body, encoding="utf-8")
-    script = CrawlerScript(
-        script_path=str(plan_path),
-        status=ScriptStatus.ACTIVE,
-        is_active=True,
-    )
-    db.add(script)
-    db.flush()
-    return int(script.id), package_dir
-
-
-def _runner(tmp_path: Path, package_dir: Path, **settings_overrides) -> PlanRunner:
-    settings = SimpleNamespace(
-        **{
-            "plan_max_fetches": 100,
-            "plan_max_seconds": 300.0,
-            "plan_failure_retry_seconds": 3600.0,
-            "plan_degraded_after": 3,
-            **settings_overrides,
-        }
-    )
-    return PlanRunner(
-        settings_provider=lambda: settings,
-        package_dir_for=lambda script_id: package_dir,
-        script_root_provider=lambda: tmp_path,
-        rng=_FixedRng(0.0),
-    )
-
-
-def test_plan_runner_completes_one_shot_plan(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "RAN = []\n\ndef full(ctx):\n    RAN.append(ctx.script_id)\n",
-    )
-    now = datetime.now(UTC) - timedelta(seconds=1)
-    plan = register_plan(db, route_script_id=7, entrypoint="plans.py:full", now=now)
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir).run_next_due(db)
-
-    assert outcome is not None and outcome.status == "completed"
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "done"
-    assert refreshed.last_run_at is not None
-    assert refreshed.consecutive_failures == 0
-
-
-def test_plan_runner_require_due_skips_a_rearmed_future_plan(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "def full(ctx):\n"
-        "    pass\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:full",
-        now=datetime.now(UTC) - timedelta(seconds=1),
-    )
-    plan.next_run_at = datetime.now(UTC) + timedelta(hours=1)
-    db.commit()
-
-    runner = _runner(tmp_path, package_dir)
-    outcome = runner.run_plan_id(db, plan.id, require_due=True)
-
-    assert outcome.status == "cancelled"
-    assert "no longer due" in (outcome.error or "")
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "active"
-    assert refreshed.last_run_at is None
-
-    # Explicit plan-id execution is an operator action, not a scheduler poll;
-    # it intentionally ignores next_run_at unless the caller opts into the
-    # due requirement.
-    manual = runner.run_plan_id(db, plan.id)
-    assert manual.status == "completed"
-    assert db.get(CrawlPlan, plan.id).status == "done"
-
-
-def test_plan_runner_treats_publication_selection_timeout_as_cancellation(
-    tmp_path,
-    db,
-    monkeypatch,
+def test_waiting_or_updating_cancels_without_attempt_and_advances_round_cursor(
+    db: Session,
+    route_state: dict[str, object],
 ) -> None:
-    from contextlib import contextmanager
+    apex = _apex(db)
+    plan = _plan(db, apex)
+    state = _state(apex.id, **route_state)
+    router = _Execution(db)
+    scheduler = ActivePlanScheduler()
+    runner = _runner(_Reader([state]), router, scheduler=scheduler)
 
-    from webarchiver.application import plan_process
+    outcome = runner.run_next_due(db)
 
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "def full(ctx):\n    raise AssertionError('must not run')\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:full",
-        interval_seconds=None,
-        now=datetime.now(UTC),
-    )
-    db.commit()
+    assert outcome is not None and outcome.status == "cancelled"
+    assert router.calls == []
+    row = db.get(CrawlPlan, plan.id)
+    assert row.status == "active"
+    assert row.last_run_at is None
+    assert row.consecutive_failures == 0
+    assert scheduler.status()["completion_cursor"] == plan.id
 
-    @contextmanager
-    def blocked_selection(*_args, **_kwargs):
-        raise plan_process.PackagePublicationTimeout("publication still active")
-        yield  # pragma: no cover
-
-    monkeypatch.setattr(plan_process, "package_route_read_guard", blocked_selection)
-
-    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
-
-    assert outcome.status == "cancelled"
-    assert "publication still active" in (outcome.error or "")
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "active"
-    assert refreshed.consecutive_failures == 0
-    assert refreshed.last_run_at is None
+    # The same plan is not selected again in the same fixed-tail round.
+    assert runner.run_next_due(db) is None
+    assert scheduler.status()["last_completed_cursor"] == plan.id
 
 
-def test_plan_runner_discards_settlement_after_plan_is_paused(tmp_path, db) -> None:
-    """A freeze/pause that wins before settlement must beat an old frame.
+def test_lost_global_lease_makes_cancellation_indeterminate(
+    db: Session,
+) -> None:
+    apex = _apex(db)
+    plan = _plan(db, apex)
+    scheduler = ActivePlanScheduler()
+    execution = _Execution(db)
+    runner = _runner(_Reader([]), execution, scheduler=scheduler)
 
-    The script frame has already run here, but the simulated governance update
-    changes the row before PlanRunner's compare-and-swap.  The old one-shot
-    frame must not turn the paused row into ``done``.
-    """
+    class LostCancellationScope:
+        can_select = True
 
-    _script_id, package_dir = _plan_package(tmp_path, db, "def full(ctx):\n    pass\n")
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:full",
-        now=datetime.now(UTC) - timedelta(seconds=1),
-    )
-    original_next_run_at = plan.next_run_at
-    db.commit()
+        def __enter__(self):
+            return self
 
-    class _PauseBeforeSettlementRunner(PlanRunner):
-        def _settle(self, db, snapshot, *, continued, budget, commit=True):
-            db.query(CrawlPlan).filter(CrawlPlan.id == snapshot.plan_id).update(
-                {"status": "paused"}, synchronize_session=False
-            )
-            # A real package freeze commits from its own transaction.  Commit
-            # here as well so the CAS sees a durable governance change rather
-            # than rolling the simulated pause back with the old frame.
-            db.commit()
-            return super()._settle(
-                db,
-                snapshot,
-                continued=continued,
-                budget=budget,
-                commit=commit,
+        def __exit__(self, exc_type, exc, traceback):
+            return None
+
+        def admit(self, apex_id):
+            assert apex_id == apex.id
+            return SimpleNamespace(
+                decision=RouteDecision.CANCELLED,
+                package_id=7,
+                reason=SimpleNamespace(value="waiting"),
             )
 
-    base = _runner(tmp_path, package_dir)
-    runner = _PauseBeforeSettlementRunner(
-        settings_provider=base._settings,
-        load_script_module_fn=base._load_script_module,
-        package_dir_for=base._package_dir_for,
-        script_root_provider=base._script_root,
-        rng=base._rng,
-    )
+        @staticmethod
+        def assert_active() -> None:
+            raise OSError("global gate control connection was lost")
 
-    outcome = runner.run_plan_id(db, plan.id)
+    class LostCancellationController:
+        @staticmethod
+        def selection_scope(*, global_scope=None):
+            assert global_scope is None
+            return LostCancellationScope()
 
-    assert outcome.status == "cancelled"
-    assert "changed" in (outcome.error or "")
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "paused"
-    assert refreshed.next_run_at.replace(tzinfo=None) == original_next_run_at.replace(tzinfo=None)
-    assert refreshed.last_run_at is None
+    execution.admissions = LostCancellationController()
 
+    with pytest.raises(
+        PlanRoutingUnavailable,
+        match="lost its global execution authorization",
+    ):
+        runner.run_next_due(db)
 
-def test_plan_runner_discards_failure_after_plan_is_paused(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "def incremental(ctx):\n    raise RuntimeError('old package failed')\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:incremental",
-        interval_seconds=60,
-        now=datetime.now(UTC) - timedelta(hours=1),
-        rng=_FixedRng(0.0),
-    )
-    db.commit()
-
-    class _PauseBeforeFailureSettlementRunner(PlanRunner):
-        def _settle_failure(self, db, snapshot, exc, settings, *, budget=None):
-            db.query(CrawlPlan).filter(CrawlPlan.id == snapshot.plan_id).update(
-                {"status": "paused"}, synchronize_session=False
-            )
-            db.commit()
-            return super()._settle_failure(
-                db,
-                snapshot,
-                exc,
-                settings,
-                budget=budget,
-            )
-
-    base = _runner(tmp_path, package_dir)
-    runner = _PauseBeforeFailureSettlementRunner(
-        settings_provider=base._settings,
-        load_script_module_fn=base._load_script_module,
-        package_dir_for=base._package_dir_for,
-        script_root_provider=base._script_root,
-        rng=base._rng,
-    )
-
-    outcome = runner.run_plan_id(db, plan.id)
-
-    assert outcome.status == "cancelled"
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "paused"
-    assert refreshed.consecutive_failures == 0
-    assert refreshed.last_error is None
-
-
-def test_plan_runner_rejects_async_entrypoint(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "async def full(ctx):\n    return None\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:full",
-        now=datetime.now(UTC) - timedelta(seconds=1),
-    )
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
-
-    assert outcome.status == "failed"
-    assert "synchronous" in (outcome.error or "")
-
-
-def test_plan_runner_rolls_back_interrupted_authored_entrypoint(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "from sqlalchemy import text\n"
-        "def full(ctx):\n"
-        "    ctx.db.execute(text(\"UPDATE crawl_plans SET status = 'paused'\"))\n"
-        "    raise KeyboardInterrupt('plan interrupted')\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:full",
-        now=datetime.now(UTC) - timedelta(seconds=1),
-    )
-    db.commit()
-
-    with pytest.raises(KeyboardInterrupt, match="plan interrupted"):
-        _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
-
-    assert db.in_transaction() is False
     db.expire_all()
-    assert db.get(CrawlPlan, plan.id).status == "active"
+    row = db.get(CrawlPlan, plan.id)
+    assert row.last_run_at is None
+    assert row.consecutive_failures == 0
+    assert scheduler.status()["completion_cursor"] == 0
+    assert scheduler.status()["retry_count"] == 1
 
 
-def test_plan_runner_reschedules_periodic_plan(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(tmp_path, db, "def incremental(ctx):\n    pass\n")
-    now = datetime.now(UTC) - timedelta(seconds=1)
-    plan = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:incremental", interval_seconds=3600,
-        now=now - timedelta(hours=2), rng=_FixedRng(0.0),
-    )
-    db.commit()
+def test_runnable_plan_uses_current_package_and_logical_request(db: Session) -> None:
+    apex = _apex(db)
+    plan = _plan(db, apex, entrypoint="catalog.incremental")
+    state = _state(apex.id, current=7)
+    router = _Execution(db)
+    runner = _runner(_Reader([state, state]), router)
 
-    outcome = _runner(tmp_path, package_dir).run_next_due(db)
+    outcome = runner.run_next_due(db)
 
-    assert outcome.status == "rescheduled"
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "active"
-    # ~1h ahead of the run stamp (interval + up to 10% jitter; rng fixed at 0).
-    assert refreshed.next_run_at - refreshed.last_run_at == timedelta(seconds=3600)
-
-
-def test_plan_runner_budget_exhausted_continues_next_tick(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "from webarchiver.capture.budget import charge_active_fetch\n"
-        "def incremental(ctx):\n"
-        "    for _ in range(50):\n"
-        "        charge_active_fetch()\n",
-    )
-    now = datetime.now(UTC) - timedelta(seconds=1)
-    plan = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:incremental", interval_seconds=86400,
-        now=now - timedelta(days=2), rng=_FixedRng(0.0),
-    )
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir, plan_max_fetches=5).run_next_due(db)
-
-    assert outcome.status == "continued"
-    assert outcome.fetches == 5
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "active"
-    assert refreshed.consecutive_failures == 0
-    # Due again immediately: the next tick picks the continuation up.
-    assert due_plans(db, limit=1)[0].id == plan.id
-
-
-def test_budget_continuation_preserves_failure_streak_and_fetch_count(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "from webarchiver.capture.budget import charge_active_fetch\n"
-        "def incremental(ctx):\n"
-        "    for _ in range(10):\n"
-        "        charge_active_fetch()\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:incremental",
-        interval_seconds=86400,
-        now=datetime.now(UTC) - timedelta(days=2),
-        rng=_FixedRng(0.0),
-    )
-    plan.consecutive_failures = 2
-    plan.last_error = "previous failure"
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir, plan_max_fetches=3).run_plan_id(db, plan.id)
-
-    assert outcome.status == "continued"
-    assert outcome.fetches == 3
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.consecutive_failures == 2
-    assert refreshed.last_error == "previous failure"
-
-
-def test_plan_runner_rate_limit_defers_without_counting_a_failure(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "from webarchiver.capture.politeness import RateLimitDeferred\n"
-        "from webarchiver.script_runtime.contracts import RateLimitDecision\n"
-        "def incremental(ctx):\n"
-        "    raise RateLimitDeferred(RateLimitDecision(7, False, False, 4.5), 1)\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:incremental",
-        interval_seconds=86400,
-        now=datetime.now(UTC) - timedelta(days=2),
-        rng=_FixedRng(0.0),
-    )
-    plan.consecutive_failures = 2
-    plan.last_error = "previous failure"
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
-
-    assert outcome.status == "rate_limited"
-    assert "1 started transport attempt" in (outcome.error or "")
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "active"
-    assert refreshed.consecutive_failures == 2
-    assert refreshed.last_error == "previous failure"
-    assert (refreshed.next_run_at - refreshed.last_run_at).total_seconds() == pytest.approx(4.5)
-    assert due_plans(db, limit=1) == []
-
-
-def test_plan_runner_failure_counts_toward_degraded(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "def incremental(ctx):\n    raise RuntimeError('page order violated')\n",
-    )
-    start = datetime.now(UTC) - timedelta(days=30)
-    plan = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:incremental", interval_seconds=1,
-        now=start, rng=_FixedRng(0.0),
-    )
-    db.commit()
-    runner = _runner(tmp_path, package_dir)
-
-    for expected_failures in (1, 2):
-        outcome = runner.run_plan_id(db, plan.id)
-        assert outcome.status == "failed"
-        refreshed = db.get(CrawlPlan, plan.id)
-        assert refreshed.consecutive_failures == expected_failures
-        assert "page order violated" in refreshed.last_error
-        assert refreshed.status == "active"
-
-    outcome = runner.run_plan_id(db, plan.id)
-    assert outcome.status == "degraded"
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "degraded"
-    assert refreshed.consecutive_failures == 3
-
-
-def test_plan_runner_success_resets_failure_streak(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(tmp_path, db, "def incremental(ctx):\n    pass\n")
-    plan = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:incremental", interval_seconds=60,
-        now=datetime.now(UTC) - timedelta(hours=1), rng=_FixedRng(0.0),
-    )
-    plan.consecutive_failures = 2
-    plan.last_error = "old"
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
-
-    assert outcome.status == "rescheduled"
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.consecutive_failures == 0
-    assert refreshed.last_error is None
-
-
-def test_plan_runner_rejects_paused_plan_without_force(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(tmp_path, db, "def incremental(ctx):\n    pass\n")
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:incremental",
-        interval_seconds=60,
-        now=datetime.now(UTC),
-    )
-    plan.status = "paused"
-    db.commit()
-
-    runner = _runner(tmp_path, package_dir)
-    with pytest.raises(ValueError, match="force=True"):
-        runner.run_plan_id(db, plan.id)
-
-    original_next_run_at = plan.next_run_at
-    outcome = runner.run_plan_id(db, plan.id, force=True)
-    assert outcome.status == "diagnostic_succeeded"
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "paused"
-    assert refreshed.next_run_at.replace(tzinfo=None) == original_next_run_at.replace(tzinfo=None)
-
-
-def test_plan_runner_force_failure_preserves_degraded_plan_state(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "def incremental(ctx):\n    raise RuntimeError('diagnostic failure')\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:incremental",
-        interval_seconds=60,
-        now=datetime.now(UTC),
-        rng=_FixedRng(0.0),
-    )
-    plan.status = "degraded"
-    plan.consecutive_failures = 7
-    plan.last_error = "production failure evidence"
-    original_next_run_at = plan.next_run_at
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id, force=True)
-
-    assert outcome.status == "diagnostic_failed"
-    assert "diagnostic failure" in (outcome.error or "")
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "degraded"
-    assert refreshed.consecutive_failures == 7
-    assert refreshed.last_error == "production failure evidence"
-    assert refreshed.next_run_at.replace(tzinfo=None) == original_next_run_at.replace(tzinfo=None)
-
-
-def test_plan_runner_force_budget_exhaustion_preserves_paused_schedule(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "from webarchiver.capture.budget import charge_active_fetch\n"
-        "def incremental(ctx):\n"
-        "    charge_active_fetch()\n"
-        "    charge_active_fetch()\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:incremental",
-        interval_seconds=60,
-        now=datetime.now(UTC),
-        rng=_FixedRng(0.0),
-    )
-    plan.status = "paused"
-    original_next_run_at = plan.next_run_at
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir, plan_max_fetches=1).run_plan_id(
-        db,
-        plan.id,
-        force=True,
-    )
-
-    assert outcome.status == "diagnostic_budget_exhausted"
-    assert outcome.fetches == 1
-    refreshed = db.get(CrawlPlan, plan.id)
-    assert refreshed.status == "paused"
-    assert refreshed.next_run_at.replace(tzinfo=None) == original_next_run_at.replace(tzinfo=None)
-
-
-def test_plan_runner_unregistered_script_fails_closed(tmp_path, db) -> None:
-    package_dir = tmp_path / "site_packages" / "7"
-    package_dir.mkdir(parents=True)
-    (package_dir / "plans.py").write_text("def full(ctx):\n    pass\n", encoding="utf-8")
-    plan = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:full",
-        now=datetime.now(UTC) - timedelta(seconds=1),
-    )
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
-
-    assert outcome.status == "failed"
-    assert "not registered" in outcome.error
-
-
-def test_plan_runner_missing_function_fails_closed(tmp_path, db) -> None:
-    _script_id, package_dir = _plan_package(tmp_path, db, "def other(ctx):\n    pass\n")
-    plan = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:full",
-        now=datetime.now(UTC) - timedelta(seconds=1),
-    )
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
-
-    assert outcome.status == "failed"
-    assert "entrypoint function not found" in outcome.error
-
-
-def test_plan_runner_binds_runtime_for_script_api(tmp_path, db) -> None:
-    """Plan functions reach the platform through the same bound runtime as N.py."""
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "from webarchiver.script_runtime.binding import current_runtime\n"
-        "SEEN = {}\n"
-        "def full(ctx):\n"
-        "    SEEN['script_id'] = current_runtime().script_id\n"
-        "    SEEN['ctx_script_id'] = ctx.script_id\n",
-    )
-    plan = register_plan(
-        db, route_script_id=7, entrypoint="plans.py:full",
-        now=datetime.now(UTC) - timedelta(seconds=1),
-    )
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
-
+    assert outcome is not None
     assert outcome.status == "completed"
-    from webarchiver.script_runtime.loader import load_script_module
-
-    module = load_script_module(str(package_dir / "plans.py"))
-    assert module.SEEN["script_id"] == _script_id
-    assert module.SEEN["ctx_script_id"] == _script_id
-
-
-def test_plan_runner_gateway_fetch_does_not_enter_url_frontier(tmp_path, db, monkeypatch) -> None:
-    from ipaddress import ip_address
-
-    from webarchiver.capture.base import CaptureResult
-    from webarchiver.script_runtime import gateway as gateway_module
-
-    monkeypatch.setattr(
-        "webarchiver.capture.network_policy._resolve_host_addresses",
-        lambda _host, _port: (ip_address("93.184.216.34"),),
-    )
-    monkeypatch.setattr(
-        gateway_module,
-        "request_url",
-        lambda url, **kwargs: CaptureResult(
-            request_url=url,
-            final_url=url,
-            status_code=200,
-            content_type="text/plain; charset=utf-8",
-            raw_bytes=b"active payload",
-        ),
-    )
-    _script_id, package_dir = _plan_package(
-        tmp_path,
-        db,
-        "from webarchiver.script_api import fetch_http\n"
-        "SEEN = []\n"
-        "def full(ctx):\n"
-        "    SEEN.append(fetch_http('https://example.com/active').body)\n",
-    )
-    plan = register_plan(
-        db,
-        route_script_id=7,
-        entrypoint="plans.py:full",
-        now=datetime.now(UTC) - timedelta(seconds=1),
-    )
-    db.commit()
-
-    outcome = _runner(tmp_path, package_dir).run_next_due(db)
-
-    assert outcome is not None and outcome.status == "completed"
+    assert outcome.package_id == 7
+    assert router.calls == [
+        (
+            7,
+            {
+                "kind": "plan",
+                "entrypoint": "catalog.incremental",
+                "plan_id": plan.id,
+                "apex_domain_id": apex.id,
+                "apex_hostname": apex.apex_hostname,
+                "budget": {"max_fetches": 200, "max_seconds": 300.0},
+            },
+        )
+    ]
+    assert router.admitted[0].state is state
     assert db.get(CrawlPlan, plan.id).status == "done"
-    assert db.query(GetUrl).count() == 0
-    from webarchiver.script_runtime.loader import load_script_module
 
-    module = load_script_module(str(package_dir / "plans.py"))
-    assert module.SEEN == [b"active payload"]
+
+@pytest.mark.parametrize(
+    "budget",
+    (
+        {},
+        {"max_fetches": 0, "max_seconds": 1.0},
+        {"max_fetches": True, "max_seconds": 1.0},
+        {"max_fetches": 1, "max_seconds": 0},
+        {"max_fetches": 1, "max_seconds": float("nan")},
+        {"max_fetches": 10001, "max_seconds": 1.0},
+        {"max_fetches": 1, "max_seconds": 86401.0},
+        {"max_fetches": 1, "max_seconds": 1.0, "extra": 1},
+    ),
+)
+def test_plan_budget_is_bounded_and_exact(budget) -> None:
+    with pytest.raises(ValueError, match="plan_budget"):
+        _runner(_Reader([]), _Execution(), plan_budget=budget)
+
+
+def test_plan_budget_is_host_owned_and_copied_per_request(db: Session) -> None:
+    apex = _apex(db)
+    plan = _plan(db, apex, entrypoint="catalog.incremental")
+    state = _state(apex.id, current=7)
+    source = {"max_fetches": 3, "max_seconds": 4}
+    router = _Execution(db)
+    runner = _runner(_Reader([state, state]), router, plan_budget=source)
+    source["max_fetches"] = 9999
+
+    outcome = runner.run_next_due(db)
+
+    assert outcome is not None
+    assert router.calls[0][1]["budget"] == {
+        "max_fetches": 3,
+        "max_seconds": 4.0,
+    }
+    # The request contains a fresh nested mapping, not the constructor input.
+    assert router.calls[0][1]["budget"] is not source
+
+
+def test_indeterminate_route_retries_same_selection_without_advancing(db: Session) -> None:
+    apex = _apex(db)
+    plan = _plan(db, apex)
+    state = _state(apex.id)
+    reader = _Reader(
+        [
+            RuntimeSnapshotResolutionUnknown(
+                "runtime snapshot read outcome is unknown"
+            ),
+            state,
+            state,
+        ]
+    )
+    router = _Execution(db)
+    scheduler = ActivePlanScheduler()
+    runner = _runner(reader, router, scheduler=scheduler)
+
+    assert runner.run_next_due(db) is None
+    assert scheduler.status()["completion_cursor"] == 0
+    assert scheduler.status()["retry_count"] == 1
+    assert db.get(CrawlPlan, plan.id).last_run_at is None
+
+    outcome = runner.run_next_due(db)
+    assert outcome is not None and outcome.status == "completed"
+    assert scheduler.status()["completion_cursor"] == plan.id
+    assert len(router.calls) == 1
+
+
+def test_commit_outcome_unknown_retries_selection_without_advancing(db: Session) -> None:
+    apex = _apex(db)
+    plan = _plan(db, apex)
+    state = _state(apex.id)
+
+    class UnknownCommit(_Execution):
+        def execute_admitted(self, admission, request, *, before_commit=None):
+            assert before_commit is not None
+            before_commit(_FakeTransaction(self.db), None)
+            self.db.rollback()
+            raise CommitOutcomeUnknown("commit acknowledgement was lost")
+
+    router = UnknownCommit(db)
+    scheduler = ActivePlanScheduler()
+    runner = _runner(
+        _Reader([state, state]),
+        router,
+        scheduler=scheduler,
+    )
+
+    with pytest.raises(PlanSettlementIndeterminate):
+        runner.run_next_due(db)
+
+    assert scheduler.status()["completion_cursor"] == 0
+    assert scheduler.status()["retry_count"] == 1
+    assert db.get(CrawlPlan, plan.id).status == "active"
+    assert db.get(CrawlPlan, plan.id).last_run_at is None
+
+
+def test_schedule_cas_conflict_rolls_back_authored_effects_and_completes_selection(
+    db: Session,
+) -> None:
+    apex = _apex(db)
+    plan = _plan(db, apex)
+    original_next_run_at = _utc(plan.next_run_at)
+    state = _state(apex.id)
+
+    class ConflictingExecution(_Execution):
+        def execute_admitted(self, admission, request, *, before_commit=None):
+            self.admitted.append(admission)
+            package = self.db.get(SiteAiPackage, int(admission.package_id))
+            selected = self.db.get(CrawlPlan, int(request["plan_id"]))
+            package.status = "updating"
+            selected.next_run_at = original_next_run_at + timedelta(days=1)
+            self.db.flush()
+            try:
+                assert before_commit is not None
+                before_commit(_FakeTransaction(self.db), None)
+            except BaseException:
+                self.db.rollback()
+                raise
+            raise AssertionError("schedule conflict unexpectedly committed")
+
+    scheduler = ActivePlanScheduler()
+    runner = _runner(
+        _Reader([state, state]),
+        ConflictingExecution(db),
+        scheduler=scheduler,
+    )
+
+    outcome = runner.run_next_due(db)
+
+    assert outcome is not None
+    assert outcome.status == "cancelled"
+    assert outcome.error == "plan_changed_during_run"
+    db.expire_all()
+    assert db.get(SiteAiPackage, 7).status == "active"
+    assert _utc(db.get(CrawlPlan, plan.id).next_run_at) == original_next_run_at
+    assert scheduler.status()["completion_cursor"] == plan.id
+
+
+def test_package_failure_settles_plan_failure(
+    db: Session,
+) -> None:
+    apex = _apex(db)
+    plan = _plan(db, apex)
+    state = _state(apex.id)
+
+    class FailingExecution(_Execution):
+        def execute_admitted(self, admission, request, *, before_commit=None):
+            raise ValueError("package failed")
+
+    runner = _runner(_Reader([state, state]), FailingExecution())
+    outcome = runner.run_next_due(db)
+
+    assert outcome is not None and outcome.status == "failed"
+    db.expire_all()
+    row = db.get(CrawlPlan, plan.id)
+    assert row.status == "active"
+    assert row.consecutive_failures == 1
+    assert row.last_error == "ValueError: package failed"
+
+
+def test_package_lease_loss_prevents_failure_settlement_and_cursor_advance(
+    db: Session,
+) -> None:
+    apex = _apex(db)
+    plan = _plan(db, apex)
+    state = _state(apex.id)
+    scheduler = ActivePlanScheduler()
+
+    class LeaseLosingExecution(_Execution):
+        def execute_admitted(self, admission, request, *, before_commit=None):
+            lease = admission._package_lease
+            assert lease is not None
+            lease.release()
+            raise ValueError("package failed after its gate connection was lost")
+
+    runner = _runner(
+        _Reader([state, state]),
+        LeaseLosingExecution(),
+        scheduler=scheduler,
+    )
+
+    with pytest.raises(
+        PlanSettlementIndeterminate,
+        match="package authorization was lost",
+    ):
+        runner.run_next_due(db)
+
+    db.expire_all()
+    row = db.get(CrawlPlan, plan.id)
+    assert row.status == "active"
+    assert row.last_run_at is None
+    assert row.consecutive_failures == 0
+    assert row.last_error is None
+    assert scheduler.status()["completion_cursor"] == 0
+    assert scheduler.status()["retry_count"] == 1
+
+
+def test_scheduler_advances_only_a_contiguous_completed_prefix(db: Session) -> None:
+    apex = _apex(db)
+    first = _plan(db, apex, entrypoint="first")
+    second = _plan(db, apex, entrypoint="second")
+    scheduler = ActivePlanScheduler()
+    selected_first = scheduler.select(db)
+    selected_second = scheduler.select(db)
+    assert selected_first is not None and selected_first.plan_id == first.id
+    assert selected_second is not None and selected_second.plan_id == second.id
+
+    scheduler.complete(selected_second)
+    assert scheduler.status()["completion_cursor"] == 0
+    scheduler.complete(selected_first)
+    assert scheduler.status()["completion_cursor"] == second.id
+
+
+def test_fixed_round_tail_defers_new_plan_to_the_next_round(db: Session) -> None:
+    apex = _apex(db)
+    first = _plan(db, apex, entrypoint="first")
+    scheduler = ActivePlanScheduler()
+    selected = scheduler.select(db)
+    assert selected is not None and selected.plan_id == first.id
+
+    second = _plan(db, apex, entrypoint="second")
+    db.get(CrawlPlan, first.id).status = "done"
+    db.commit()
+    scheduler.complete(selected)
+    assert scheduler.select(db) is None
+    next_round = scheduler.select(db)
+    assert next_round is not None and next_round.plan_id == second.id

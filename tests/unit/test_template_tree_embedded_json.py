@@ -779,7 +779,7 @@ def test_data_wa_json_volatile_path_asserts_shape_without_record_or_delta():
     codec = (
         '<script type="application/webarchiver+codec">\n'
         '{"codec_version":1,"page_type":"product","sample_count":1,'
-        '"volatiles":{"build_id":{"type":"string","charset":"hex","min_len":4}},'
+        '"meta":{"volatiles":{"build_id":{"type":"string","charset":"hex","min_len":4}}},'
         '"holes":{}}\n'
         '</script>\n'
         '<script type="application/json" data-wa--json>'
@@ -804,7 +804,7 @@ def test_data_wa_json_volatile_path_shape_mismatch_is_drift():
     codec = (
         '<script type="application/webarchiver+codec">\n'
         '{"codec_version":1,"page_type":"product","sample_count":1,'
-        '"volatiles":{"build_id":{"type":"string","charset":"hex","min_len":4}},'
+        '"meta":{"volatiles":{"build_id":{"type":"string","charset":"hex","min_len":4}}},'
         '"holes":{}}\n'
         '</script>\n'
         '<script type="application/json" data-wa--json>'

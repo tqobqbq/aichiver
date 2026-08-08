@@ -18,6 +18,7 @@ import pytest
 from webarchiver.scheduler.domain_identity import extract_apex_domain, extract_domain_parts
 import webarchiver.scheduler.url_identity as url_identity
 from webarchiver.scheduler.url_identity import apex_components, public_suffix_identity_profile, registered_domain
+from webarchiver.settings import Settings
 
 
 @pytest.mark.parametrize(
@@ -157,8 +158,12 @@ def test_public_suffix_identity_profile_exposes_private_suffix_contract_without_
 def test_public_suffix_identity_uses_configured_local_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     snapshot = tmp_path / "public_suffix_list.dat"
     snapshot.write_text("// test snapshot\nfoo\nbar.foo\n", encoding="utf-8")
-    monkeypatch.setenv("WEBARCHIVER_PUBLIC_SUFFIX_LIST_PATH", str(snapshot))
-    monkeypatch.setenv("WEBARCHIVER_TLDEXTRACT_OFFLINE", "true")
+    settings = Settings(
+        _env_file=None,
+        public_suffix_list_path=str(snapshot),
+        tldextract_offline=True,
+    )
+    monkeypatch.setattr(url_identity, "get_settings", lambda: settings)
     monkeypatch.setattr(url_identity, "_PSL_EXTRACTOR", None)
 
     try:

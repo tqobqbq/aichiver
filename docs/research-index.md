@@ -6,9 +6,9 @@
 
 - 候选发现与静态结构型页面文本学习：`docs/candidate-discovery-learning1.md`
 - GET sweep 运行语义：`docs/g2-topic-frontier-loop.md`
-- codec 格式与绑定：`docs/template-tree-codec-contract-reference.md`
+- 可选 template-tree codec 算法：`docs/template-tree-codec-contract-reference.md`
 - 脚本与主动计划：`docs/script-authoring.md`、`docs/script-runtime.md`
-- Site-AI、trial 与晋升：`docs/architecture.md`、`docs/security.md`、`docs/rollout.md`
+- Site-AI validation、审核与发布：`docs/architecture.md`、`docs/security.md`、`docs/rollout.md`
 - Site-AI package-only 与零强制持久化目标：`docs/site-ai-package-storage-simplification-plan.md`
 - 真正未实现或待决定事项：`docs/open-questions.md`
 
@@ -35,10 +35,10 @@
 ## Site-AI 与 Codec 研究结论
 
 - Site-AI 只使用通用 prompt；主题是结构化输入，不使用站点 `mission`，代理地址不向模型暴露。
-- LLM 可以显式拒绝生成；当前 wire action 尚未完成，列为实现债务。
-- Site-AI 普通 fetch 默认只在内存中处理，不自动创建 URL/capture/Artifact/record/provenance；脚本可以显式写 custom table、保存 archive capture/Artifact，或什么都不保存。统一 `site_ai_record_views` 属于待删除实现债务。
-- crawler、codec、router 和 plan 只是 package 内部文件，不形成逐文件数据库身份、append-only
-  registry 或版本 lineage；是否使用编号和 Git 属于 package/开发流程，不是平台持久化要求。
+- LLM 可以决定不创建 package；这不产生 package row，并与人工拒绝一个已创建 candidate 区分。
+- Site-AI 普通 fetch 默认只在内存中处理，不自动创建 URL/capture/Artifact/record/provenance；package 可以显式写表、保存 archive capture/Artifact，或什么都不保存。目标 schema 已删除统一 record view，不能用 locator/index 替代。
+- crawler、codec、parser 和 template 只是 package 内部实现，不形成逐文件数据库身份、append-only
+  registry 或版本 lineage；编号和配对不是平台要求。完整非零 package仍由accepted-only bare Git管理。
 - codec 对漂移零容忍；离线审查应获得完整可用证据，但不强制用 batch Artifact 或统一 indirection 搬运记录。
 - 多形态使用统一 one-of，关系执行必须确定；induce/derive 代码不提出价值判断。
 
@@ -51,4 +51,4 @@
 - `docs/g2-webkb-benchmark.md`
 - `docs/codec-dataset-benchmark.md`
 
-`docs/2026-07-28-site-ai-real-generation-current-log.md` 是长期保留的现行真实评测日志，不是产品约束；其中模型、effort、站点、代理和归档层级仅属于对应轮次。更早的逐轮正文只从 Git 历史检索。
+`docs/2026-07-28-site-ai-real-generation-current-log.md` 是保留的历史真实评测日志，不是产品约束；其中模型、effort、站点、代理和归档层级仅属于对应轮次。更早的逐轮正文只从 Git 历史检索。

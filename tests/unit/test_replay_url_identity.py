@@ -3,7 +3,6 @@ import pytest
 from webarchiver.url_identity import (
     canonical_wire_url,
     embedded_original_url,
-    equivalent_persisted_urls,
     parse_unix_second,
     replay_url,
 )
@@ -40,16 +39,6 @@ def test_canonical_wire_url_matches_browser_dot_segment_normalization(
     expected_path: str,
 ) -> None:
     assert canonical_wire_url(f"https://example.com{source}") == f"https://example.com{expected_path}"
-
-
-def test_equivalent_reads_are_bounded_and_never_decode_reserved_ascii() -> None:
-    candidates = equivalent_persisted_urls(
-        "https://xn--bcher-kva.example/%C3%BCber?next=%2Fkeep&name=%C3%A4"
-    )
-
-    assert "https://bücher.example/über?next=%2Fkeep&name=ä" in candidates
-    assert all("next=/keep" not in candidate for candidate in candidates)
-    assert len(candidates) <= 8
 
 
 def test_embedded_original_url_uses_raw_path_and_original_query_once() -> None:

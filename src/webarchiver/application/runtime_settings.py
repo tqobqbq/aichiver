@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from math import isfinite
 from threading import Lock
 from typing import Any
 
@@ -24,6 +25,7 @@ class SettingSpec:
     minimum: float | None = None
     maximum: float | None = None
     restart_targets: tuple[str, ...] = ()
+    exclusive_minimum: bool = False
 
     def validate(self, value: object) -> Any:
         if self.value_type is bool:
@@ -36,11 +38,19 @@ class SettingSpec:
         elif self.value_type is float:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"{self.key} must be a number")
-            value = float(value)
+            try:
+                value = float(value)
+            except OverflowError as exc:
+                raise ValueError(f"{self.key} must be finite") from exc
+            if not isfinite(value):
+                raise ValueError(f"{self.key} must be finite")
         else:  # pragma: no cover - specs only use bool/int/float
             raise ValueError(f"{self.key} has an unsupported type")
-        if self.minimum is not None and value < self.minimum:
-            raise ValueError(f"{self.key} must be >= {self.minimum}")
+        if self.minimum is not None:
+            if self.exclusive_minimum and value <= self.minimum:
+                raise ValueError(f"{self.key} must be > {self.minimum}")
+            if not self.exclusive_minimum and value < self.minimum:
+                raise ValueError(f"{self.key} must be >= {self.minimum}")
         if self.maximum is not None and value > self.maximum:
             raise ValueError(f"{self.key} must be <= {self.maximum}")
         return value
@@ -53,10 +63,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     for spec in (
         SettingSpec("crawl_workers", int, "Concurrent crawl workers per sweep round", "Concurrency", "restart-required", 1, 64, ("crawl pool",)),
         SettingSpec("plan_workers", int, "Concurrent crawl-plan workers", "Concurrency", "restart-required", 0, 32, ("plan pool",)),
-        SettingSpec("worker_max_processes", int, "Capture worker subprocess pool size", "Concurrency", "restart-required", 1, 32, ("worker executor",)),
         SettingSpec("sweep_min_round_interval_seconds", float, "Minimum delay between sweep rounds", "Scheduling", "restart-required", 0, 86400, ("sweep runner",)),
-        SettingSpec("plan_max_fetches", int, "Fetch budget per crawl-plan slice", "Scheduling", "next-run", 1, 10_000),
-        SettingSpec("plan_max_seconds", float, "Wall-clock budget per crawl-plan slice", "Scheduling", "next-run", 1, 86400),
         SettingSpec("default_request_timeout_seconds", float, "HTTP fetch timeout", "Fetching", "next-run", 1, 600),
         SettingSpec("default_playwright_timeout_seconds", float, "Browser fetch timeout", "Fetching", "next-run", 1, 600),
         SettingSpec("max_link_candidates_per_page", int, "Maximum discovered links admitted from one page", "Frontier", "next-run", 1, 10_000),
@@ -65,14 +72,44 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec("escalation_max_tiers", int, "Maximum escalation tier", "Escalation", "next-run", 1, 8),
         SettingSpec("proxy_pool_enabled", bool, "Route escalated fetches through the proxy pool", "Escalation", "next-run"),
         SettingSpec("proxy_cooldown_seconds", float, "Cooldown after a proxy failure", "Escalation", "next-run", 0, 86400),
-        SettingSpec("worker_capture_timeout_seconds", float, "Per-capture worker timeout", "Workers", "next-run", 1, 3600),
+        SettingSpec(
+            "site_ai_validation_wall_seconds",
+            float,
+            "Validation invocation wall time",
+            "Site AI limits",
+            "next-run",
+            minimum=0,
+            exclusive_minimum=True,
+        ),
+        SettingSpec("site_ai_validation_memory_bytes", int, "Validation process-tree memory", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_validation_pids", int, "Validation process-tree PID count", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_validation_scratch_bytes", int, "Validation scratch capacity", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_validation_result_bytes", int, "Validation result capacity", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_validation_log_bytes", int, "Validation log capacity", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_validation_rpc_bytes", int, "Validation broker/helper transfer budget", "Site AI limits", "next-run", 1),
+        SettingSpec(
+            "site_ai_runtime_wall_seconds",
+            float,
+            "Runtime invocation wall time",
+            "Site AI limits",
+            "next-run",
+            minimum=0,
+            exclusive_minimum=True,
+        ),
+        SettingSpec("site_ai_runtime_memory_bytes", int, "Runtime process-tree memory", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_runtime_pids", int, "Runtime process-tree PID count", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_runtime_scratch_bytes", int, "Runtime scratch capacity", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_runtime_result_bytes", int, "Runtime result capacity", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_runtime_log_bytes", int, "Runtime log capacity", "Site AI limits", "next-run", 1),
+        SettingSpec("site_ai_runtime_rpc_bytes", int, "Runtime broker/helper transfer budget", "Site AI limits", "next-run", 1),
     )
 }
 
 # Shown in the console for context, never editable, secrets masked.
 SENSITIVE_KEYS: tuple[str, ...] = (
     "database_url",
-    "trial_database_url",
+    "site_ai_data_database_url",
+    "site_ai_backend_control_database_url",
     "secret_key",
     "credential_encryption_key",
     "flaresolverr_endpoint",
@@ -84,12 +121,9 @@ READ_ONLY_KEYS: tuple[str, ...] = (
     "host",
     "port",
     "scripts_root",
-    "generated_scripts_dir",
     "local_artifact_root",
     "local_artifact_packfile_max_bytes",
     "multipart_boundary",
-    "plan_process_isolation",
-    "worker_memory_limit_mb",
 )
 
 _CACHE_TTL_SECONDS = 5.0

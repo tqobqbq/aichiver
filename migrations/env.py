@@ -4,9 +4,13 @@ from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
+from sqlalchemy.engine import make_url
 
-from webarchiver.db.alembic_version import ensure_alembic_version_table_width
 from webarchiver.db.models import Base
+from webarchiver.db.roles import (
+    quoted_database_role,
+    set_sqlalchemy_owner_role,
+)
 from webarchiver.db.session import ensure_sqlite_physical_transaction
 from webarchiver.settings import get_settings
 
@@ -29,10 +33,19 @@ def run_migrations_offline() -> None:
     )
 
     with context.begin_transaction():
+        if make_url(settings.database_url).get_backend_name() == "postgresql":
+            context.execute(
+                f"SET ROLE {quoted_database_role(settings.database_owner_role)}"
+            )
         context.run_migrations()
 
 
 def run_migrations_online() -> None:
+    supplied_connection = config.attributes.get("connection")
+    if supplied_connection is not None:
+        _run_migrations(supplied_connection)
+        return
+
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
@@ -40,14 +53,17 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
-        ensure_alembic_version_table_width(connection)
-        if connection.in_transaction():
-            connection.commit()
-        context.configure(connection=connection, target_metadata=target_metadata)
+        _run_migrations(connection)
 
-        with context.begin_transaction():
-            ensure_sqlite_physical_transaction(connection)
-            context.run_migrations()
+
+def _run_migrations(connection) -> None:
+    context.configure(connection=connection, target_metadata=target_metadata)
+    with context.begin_transaction():
+        # SET ROLE executes SQL, so it must be inside the transaction Alembic
+        # owns; otherwise SQLAlchemy can leave the migration in an outer tx.
+        set_sqlalchemy_owner_role(connection, settings.database_owner_role)
+        ensure_sqlite_physical_transaction(connection)
+        context.run_migrations()
 
 
 if context.is_offline_mode():

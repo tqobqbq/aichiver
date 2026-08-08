@@ -52,6 +52,7 @@ def test_request_url_posts_body_content_type_and_preserves_shared_http_context(m
 
     assert captured["client_kwargs"] == {
         "timeout": 17,
+        "trust_env": True,
         "follow_redirects": False,
         "proxy": "http://proxy.test:8080",
         "cookies": ambient_cookies,
@@ -278,8 +279,11 @@ def test_fetch_url_is_a_thin_get_wrapper(monkeypatch) -> None:
             {
                 "method": "get",
                 "cookies": cookies,
-                "proxy": "http://proxy",
-                "user_agent": "Agent",
-            },
+                    "proxy": "http://proxy",
+                    "user_agent": "Agent",
+                    "trust_env": True,
+                    "ignore_capture_proxy": False,
+                    "url_validator": None,
+                },
         )
     ]

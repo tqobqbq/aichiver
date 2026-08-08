@@ -13,10 +13,13 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from webarchiver.runtime_safety import sqlalchemy_cext_disabled_env
+from webarchiver.site_ai.authoring_tool_broker import AuthoringToolBroker
 from webarchiver.site_ai.mcp_runtime import site_ai_mcp_pythonpath
 
 _PROFILE = "webarchiver-site-ai-mcp-stdio-probe-v1"
@@ -44,7 +47,12 @@ def _requests() -> str:
         )
         + "\n"
         + json.dumps(
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {"_meta": {"progressToken": 1}},
+            },
             separators=(",", ":"),
         )
         + "\n"
@@ -86,33 +94,42 @@ def probe_mcp_stdio(
     """Probe the only MCP surface without invoking an LLM."""
 
     base_env = sqlalchemy_cext_disabled_env(env or os.environ)
-    base_env.setdefault("WEBARCHIVER_DATABASE_URL", "sqlite:///:memory:")
     base_env["PYTHONPATH"] = site_ai_mcp_pythonpath(
         scripts_root=base_env.get("WEBARCHIVER_SCRIPTS_ROOT")
     )
-    # The MCP context initializes artifact storage even for tools/list. Keep that
-    # implementation detail outside the caller's workspace so preflight is read-only.
     with tempfile.TemporaryDirectory(prefix="webarchiver-mcp-stdio-") as probe_root:
-        probe_env = dict(base_env)
-        probe_env.update(
-            {
-                "WEBARCHIVER_LOCAL_ARTIFACT_ROOT": probe_root,
-                "WEBARCHIVER_SITE_AI_MCP_APEX_ID": "1",
-                "WEBARCHIVER_SITE_AI_MCP_APEX_HOSTNAME": "stdio-probe.invalid",
-            }
+        root = Path(probe_root)
+        package = root / "candidate"
+        reference = root / "reference"
+        package.mkdir()
+        reference.mkdir()
+
+        @contextmanager
+        def no_database_scope():
+            raise RuntimeError("the stdio surface probe must not open a DB scope")
+            yield  # pragma: no cover
+
+        broker = AuthoringToolBroker(
+            session_scope=no_database_scope,
+            apex_domain_id=1,
+            apex_hostname="stdio-probe.invalid",
+            package_path=package,
+            reference_root=reference,
         )
-        probe_env.pop("WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH", None)
+        probe_env = dict(base_env)
         expected = _expected_tool_names()
         try:
-            completed = runner(
-                [sys.executable, "-m", "webarchiver.site_ai.mcp_server"],
-                input=_requests(),
-                text=True,
-                capture_output=True,
-                timeout=timeout_seconds,
-                env=probe_env,
-                cwd=probe_root,
-            )
+            with broker.serve() as capability:
+                probe_env.update(capability.environment())
+                completed = runner(
+                    [sys.executable, "-m", "webarchiver.site_ai.mcp_server"],
+                    input=_requests(),
+                    text=True,
+                    capture_output=True,
+                    timeout=timeout_seconds,
+                    env=probe_env,
+                    cwd=probe_root,
+                )
             actual = _parse_tools(str(getattr(completed, "stdout", "") or ""))
             returncode = int(getattr(completed, "returncode", 0))
             passed = returncode == 0 and actual == expected

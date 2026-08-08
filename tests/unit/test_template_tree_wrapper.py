@@ -33,7 +33,7 @@ def test_render_is_the_inverse_of_extract_byte_faithful_fixed():
     assert render(t, extract(t, page)) == page  # full round-trip on a same-template page
 
 
-def test_codec_html_shape_exposes_holes_and_contract_source():
+def test_codec_html_shape_exposes_holes_and_source():
     t = induce(_samples())[0]
     codec = to_codec_html(t)
     assert codec.startswith('<script type="application/webarchiver+codec">')

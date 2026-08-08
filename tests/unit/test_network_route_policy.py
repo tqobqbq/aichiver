@@ -86,6 +86,21 @@ def test_public_url_boundary_rejects_userinfo_even_for_public_target() -> None:
     assert "secret" not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://8.8.8.8/\r\nX-Injected: yes",
+        "http://8.8.8.8/a b",
+        "http://8.8.8.8\\@127.0.0.1/",
+        "http://8.8.8.8/\x7f",
+        "http://8.8.8.8/\x85",
+    ],
+)
+def test_public_url_boundary_rejects_ambiguous_characters(url: str) -> None:
+    with pytest.raises(NetworkTargetBlocked, match="invalid_url"):
+        require_public_http_url(url)
+
+
 def test_public_url_boundary_rejects_mixed_private_dns_answers(monkeypatch) -> None:
     monkeypatch.setattr(
         "webarchiver.capture.network_policy.socket.getaddrinfo",

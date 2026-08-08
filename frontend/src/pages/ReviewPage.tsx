@@ -12,7 +12,6 @@ const QUEUES = [
   { kind: 'capture_quality', label: 'Capture Quality' },
   { kind: 'search_relevance', label: 'Search Relevance' },
   { kind: 'link_importance', label: 'Link Importance' },
-  { kind: 'extraction_quality', label: 'Extraction Quality' },
 ] as const;
 
 type ReviewItem = Record<string, unknown>;

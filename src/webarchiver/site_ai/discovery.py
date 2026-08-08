@@ -1,10 +1,8 @@
-"""URL discovery + receive routing for a site package (§11, main-line 2/3).
+"""Pure URL discovery, classification, and scope filtering.
 
-``discover_urls`` is the N.py *发现 url 函数*: pull outlinks + asset URLs from a
-fetched page (via the byte-faithful tokenizer), resolve, dedup. ``receive`` is the
-*接收 url 函数*: a deterministic accept/route decision (scope + single owner). The
-content-type fork (``classify``) sends HTML through the full flow and assets to a
-fetch-and-store path. The frontier (main-line 2) consumes these; storage is main-line 1.
+``discover_urls`` extracts links with the byte-faithful tokenizer, resolves them,
+and removes duplicates. ``receive`` makes a deterministic scope decision, while
+``classify`` distinguishes HTML from asset URLs.
 """
 
 from __future__ import annotations

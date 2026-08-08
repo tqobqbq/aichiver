@@ -1,11 +1,10 @@
 """Apex admission gate with a short-TTL resolution cache (design §7).
 
 Apex resolution (hostname -> (id, status)) is the hottest repeated read on the
-discovery path: every extracted link consults it. Entries are plain values,
-bucketed by trial schema (trial staging clones ``apex_domains`` with different
-ids) and expire after ``_TTL_SECONDS``, so an operator pause/ban propagates
-within one TTL. The cache is only an operational admission gate; it never enters
-link features, training-sample retention, model updates, or term mining. The
+discovery path: every extracted link consults it. Entries are plain values and
+expire after ``_TTL_SECONDS``, so an operator pause/ban propagates within one
+TTL. The cache is only an operational admission gate; it never enters link
+features, training-sample retention, model updates, or term mining. The
 crawl-time freeze gate does not rely on this cache: sweep refill and fast-lane
 revalidation re-read apex status directly.
 """
@@ -16,12 +15,11 @@ import time
 from threading import RLock
 from typing import Any
 
-from webarchiver.db.session import current_trial_schema
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 
 _TTL_SECONDS = 60.0
 _MAX_ENTRIES = 100_000
-_CACHE: dict[tuple[str, str], tuple[float, int, str]] = {}
+_CACHE: dict[str, tuple[float, int, str]] = {}
 _LOCK = RLock()
 _now = time.monotonic
 
@@ -61,11 +59,9 @@ def clear_apex_resolution_cache() -> None:
 
 
 def _resolve(ctx: Any, url: str, apex: str) -> tuple[int, str] | None:
-    bucket = current_trial_schema() or "public"
-    key = (bucket, apex)
     now = _now()
     with _LOCK:
-        cached = _CACHE.get(key)
+        cached = _CACHE.get(apex)
     if cached is not None and cached[0] > now:
         return cached[1], cached[2]
     if not hasattr(ctx, "get_or_create_apex_domain"):
@@ -81,5 +77,5 @@ def _resolve(ctx: Any, url: str, apex: str) -> tuple[int, str] | None:
     with _LOCK:
         if len(_CACHE) >= _MAX_ENTRIES:
             _CACHE.clear()
-        _CACHE[key] = (now + _TTL_SECONDS, row_id, status)
+        _CACHE[apex] = (now + _TTL_SECONDS, row_id, status)
     return row_id, status

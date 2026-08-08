@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from webarchiver.application.frontier_feedback import (
     hub_credit,
-    page_quality_evidence,
     quality_factor,
     shaped_training_reward,
     training_reward,
 )
+from webarchiver.extract.readable_text import page_quality_evidence
 
 
 def test_training_reward_bands_unchanged() -> None:

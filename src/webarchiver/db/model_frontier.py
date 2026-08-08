@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
-    CheckConstraint,
     DateTime,
     Enum,
     ForeignKey,
@@ -32,20 +31,10 @@ class GetUrl(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "get_urls"
     __table_args__ = (
         UniqueConstraint("full_domain_id", "scheme_code", "path", name="uq_get_urls_identity"),
-        CheckConstraint("score BETWEEN 0 AND 100", name="ck_get_urls_score_range"),
-        CheckConstraint(
-            "topic_score BETWEEN 0 AND 100",
-            name="ck_get_urls_topic_score_range",
-        ),
-        CheckConstraint(
-            "uncertainty BETWEEN 0 AND 100",
-            name="ck_get_urls_uncertainty_range",
-        ),
-        Index("ix_get_urls_sweep", "id", "last_attempted_at"),
     )
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    full_domain_id: Mapped[int] = mapped_column(ForeignKey("full_domains.id"), index=True)
+    full_domain_id: Mapped[int] = mapped_column(ForeignKey("full_domains.id"))
     scheme_code: Mapped[int] = mapped_column(ForeignKey("scheme_codes.id"))
     path: Mapped[str] = mapped_column(Text)
     original_url: Mapped[str] = mapped_column(Text)
@@ -80,7 +69,7 @@ class PostUrl(TimestampMixin, SoftDeleteMixin, Base):
     )
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    full_domain_id: Mapped[int] = mapped_column(ForeignKey("full_domains.id"), index=True)
+    full_domain_id: Mapped[int] = mapped_column(ForeignKey("full_domains.id"))
     scheme_code: Mapped[int] = mapped_column(ForeignKey("scheme_codes.id"))
     path: Mapped[str] = mapped_column(Text)
     request_content_type_code: Mapped[int] = mapped_column(ForeignKey("content_type_codes.id"))
@@ -100,8 +89,18 @@ class SweepState(Base):
     round_number: Mapped[int] = mapped_column(BigIntPk, default=1, nullable=False)
 
 
+class SweepCompletion(Base):
+    """Short-lived proof that one selected URL settled in one sweep round."""
+
+    __tablename__ = "sweep_completions"
+
+    round_number: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
+    url_id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+
+
 class CrawlPlan(Base):
-    """One registered active-crawl entrypoint of a site package.
+    """One logical active-crawl entrypoint owned by an apex.
 
     The scheduler treats ``next_run_at`` as a not-before eligibility bound,
     not a start deadline or latency SLA. The current scheduler queries due ids
@@ -109,21 +108,24 @@ class CrawlPlan(Base):
     deliberately no ``(status, next_run_at)`` index: dispatch order remains the
     fixed-tail id round, at the accepted cost that sparse-due scans and the
     earliest-wakeup query may inspect many active rows.
-    It runs ``entrypoint`` ("plans.py:incremental") under a slice budget. The
-    platform knows only exception semantics: a normal
-    return reschedules (or completes
-    a one-shot), ``BudgetExhausted`` continues next tick, any other exception
-    counts toward ``degraded`` — the repair signal. Plan failures never freeze
-    the apex; the plan's own cursor lives in its package's custom tables.
+    It passes ``entrypoint`` to the apex's current package under a slice budget.
+    The platform knows only exception semantics: a normal return reschedules
+    (or completes a one-shot), ``BudgetExhausted`` continues next tick, any
+    other exception counts toward ``degraded`` — the repair signal. Plan
+    failures never freeze the apex; the plan's own cursor lives in its
+    package's custom tables.
     """
 
     __tablename__ = "crawl_plans"
     __table_args__ = (
-        UniqueConstraint("route_script_id", "entrypoint", name="uq_crawl_plans_entry"),
+        UniqueConstraint("apex_domain_id", "entrypoint", name="uq_crawl_plans_entry"),
     )
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    route_script_id: Mapped[int] = mapped_column(BigIntPk, nullable=False)
+    apex_domain_id: Mapped[int] = mapped_column(
+        ForeignKey("apex_domains.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
     entrypoint: Mapped[str] = mapped_column(String(200), nullable=False)
     interval_seconds: Mapped[int | None] = mapped_column(BigIntPk, nullable=True)  # NULL = one-shot
     status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active|paused|degraded|done
@@ -157,7 +159,7 @@ class FullDomain(TimestampMixin, SoftDeleteMixin, Base):
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), index=True)
-    subdomain: Mapped[str | None] = mapped_column(String(255), index=True, nullable=True)
+    subdomain: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class TopicPageLabelRecord(CreatedOnlyMixin, Base):
@@ -176,7 +178,7 @@ class TopicTermCandidate(CreatedOnlyMixin, Base):
     __tablename__ = "topic_term_candidates"
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    term: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    term: Mapped[str] = mapped_column(String(255), nullable=False)
     evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     status: Mapped[TopicTermStatus] = mapped_column(
         Enum(TopicTermStatus, name="topic_term_status", values_callable=_enum_values),

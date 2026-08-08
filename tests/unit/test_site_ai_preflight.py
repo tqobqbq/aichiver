@@ -62,7 +62,7 @@ def test_preflight_rejects_a_widened_build_validation_schema() -> None:
     assert _build_direct_schemas_ready(definitions) is True
 
     widened = deepcopy(definitions)
-    widened["validate_draft"]["inputSchema"]["properties"]["draft_root"] = {
+    widened["validate_candidate"]["inputSchema"]["properties"]["draft_root"] = {
         "type": "string"
     }
 
@@ -76,11 +76,11 @@ def test_preflight_rejects_a_widened_build_validation_schema() -> None:
     optional_query["search_reference_files"]["inputSchema"]["required"] = []
     assert _build_direct_schemas_ready(optional_query) is False
 
-    missing_overwrite = deepcopy(definitions)
-    del missing_overwrite["induce_page_codec"]["inputSchema"]["properties"][
-        "overwrite"
-    ]
-    assert _build_direct_schemas_ready(missing_overwrite) is False
+    stale_guide = deepcopy(definitions)
+    stale_guide["read_generation_guide"]["inputSchema"]["properties"]["topic"][
+        "enum"
+    ].append("plans")
+    assert _build_direct_schemas_ready(stale_guide) is False
 
     unguarded_delete = deepcopy(definitions)
     unguarded_delete["delete_draft_files"]["inputSchema"]["properties"]["files"][
@@ -222,12 +222,10 @@ def test_site_ai_agent_preflight_ready(monkeypatch, tmp_path) -> None:
     repo = tmp_path / "repo"
     run_root = tmp_path / ".webarchiver-site-ai" / "runs"
     repo.mkdir()
-    monkeypatch.setenv("WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL", "postgresql://site_ai_agent:secret@db/webarchiver")
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_PROVIDER", "codex")
     monkeypatch.setattr("webarchiver.site_ai.preflight.shutil.which", lambda binary: f"/usr/bin/{binary}")
     monkeypatch.setattr("webarchiver.site_ai.preflight.agent_repo_root", lambda: str(repo))
     monkeypatch.setattr("webarchiver.site_ai.preflight.agent_run_root", lambda: str(run_root))
-    monkeypatch.setattr("webarchiver.site_ai.preflight._agent_max_drafts", lambda: 4)
     monkeypatch.setattr(
         "webarchiver.site_ai.preflight._codex_permission_profile_status",
         lambda _binary, runner: {
@@ -242,7 +240,10 @@ def test_site_ai_agent_preflight_ready(monkeypatch, tmp_path) -> None:
             return SimpleNamespace(returncode=0, stdout=str(repo), stderr="")
         return SimpleNamespace(returncode=0, stdout="a" * 40, stderr="")
 
-    result = build_site_ai_agent_preflight(runner=runner)
+    result = build_site_ai_agent_preflight(
+        "postgresql://site_ai_data:secret@db/webarchiver",
+        runner=runner,
+    )
 
     assert result["status"] == "ready"
     assert result["checks"]["cli_provider_ready"] is True
@@ -252,12 +253,11 @@ def test_site_ai_agent_preflight_ready(monkeypatch, tmp_path) -> None:
         "build_direct_schemas": True,
         "unknown_context_phase_rejected": True,
         "missing_context_phase_rejected": True,
-        "legacy_phase_env_rejected": True,
         "stdio_initialize_and_tools_list": True,
     }
-    assert result["checks"]["low_privilege_db_url_configured"] is True
+    assert result["checks"]["site_ai_data_database_url_configured"] is True
     assert result["checks"]["draft_root_outside_repo"] is True
-    assert result["quota"]["available"] == 4
+    assert "quota" not in result
     assert "secret" not in str(result)
 
 
@@ -265,7 +265,6 @@ def test_site_ai_agent_preflight_reports_missing_low_privilege_db(monkeypatch, t
     repo = tmp_path / "repo"
     run_root = tmp_path / ".webarchiver-site-ai" / "runs"
     repo.mkdir()
-    monkeypatch.delenv("WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL", raising=False)
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_PROVIDER", "codex")
     monkeypatch.setattr("webarchiver.site_ai.preflight.shutil.which", lambda _binary: "/usr/bin/codex")
     monkeypatch.setattr("webarchiver.site_ai.preflight.agent_repo_root", lambda: str(repo))
@@ -284,11 +283,11 @@ def test_site_ai_agent_preflight_reports_missing_low_privilege_db(monkeypatch, t
             return SimpleNamespace(returncode=0, stdout=str(repo), stderr="")
         return SimpleNamespace(returncode=0, stdout="b" * 40, stderr="")
 
-    result = build_site_ai_agent_preflight(runner=runner)
+    result = build_site_ai_agent_preflight(None, runner=runner)
 
     assert result["status"] == "not_ready"
-    assert result["checks"]["low_privilege_db_url_configured"] is False
-    assert "WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL is not configured" in result["reasons"]
+    assert result["checks"]["site_ai_data_database_url_configured"] is False
+    assert "WEBARCHIVER_SITE_AI_DATA_DATABASE_URL is not configured" in result["reasons"]
 
 
 def test_codex_provider_is_not_ready_when_permission_profile_fails(monkeypatch) -> None:
