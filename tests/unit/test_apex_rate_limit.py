@@ -31,6 +31,7 @@ from webarchiver.capture.request_cost import (
     request_cost_for_url,
 )
 from webarchiver.capture.contracts import RateLimitDecision
+from webarchiver.integer_limits import SIGNED_INT32_MAX
 
 
 class _Clock:
@@ -136,6 +137,43 @@ def test_cost_is_checked_and_consumed_atomically_across_all_windows() -> None:
     assert throttle._states[3].windows == before_denial
 
 
+def test_capacity_and_cost_are_bounded_by_signed_int32_storage() -> None:
+    throttle = ApexThrottle(windows=((30.0, SIGNED_INT32_MAX),))
+
+    accepted = throttle.reserve("example.com", cost=SIGNED_INT32_MAX)
+
+    assert accepted.allowed and accepted.reserved
+    assert accepted.windows[0].count == SIGNED_INT32_MAX
+    assert accepted.windows[0].remaining == 0
+    with pytest.raises(
+        ValueError,
+        match=r"request cost must be an integer in 1\.\.2147483647",
+    ):
+        throttle.reserve("example.net", cost=SIGNED_INT32_MAX + 1)
+    with pytest.raises(
+        ValueError,
+        match=r"rate-limit capacity must be an integer in 1\.\.2147483647",
+    ):
+        ApexThrottle(windows=((30.0, SIGNED_INT32_MAX + 1),))
+
+
+@pytest.mark.parametrize("duration", [10_000_000_000.0, 1e308])
+def test_rate_limit_duration_must_fit_signed_int64_nanoseconds(
+    duration: float,
+) -> None:
+    with pytest.raises(
+        ValueError,
+        match="rate-limit duration exceeds signed int64 nanoseconds",
+    ):
+        ApexThrottle(windows=((duration, 1),))
+
+
+def test_rate_limit_duration_accepts_large_signed_int64_value() -> None:
+    throttle = ApexThrottle(windows=((9_000_000_000.0, 1),))
+
+    assert throttle.default_windows[0].duration_ns == 9_000_000_000_000_000_000
+
+
 def test_same_duration_with_different_capacities_shares_the_counter() -> None:
     throttle = ApexThrottle(windows=())
 
@@ -218,9 +256,49 @@ def test_database_decision_success_upserts_every_effective_window() -> None:
     }
 
 
-def test_postgres_limiter_fails_closed_when_transaction_cannot_start() -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
-    engine.dialect.name = "postgresql"
+def test_database_decision_never_writes_used_cost_above_signed_int32() -> None:
+    now = datetime(2026, 8, 9, tzinfo=UTC)
+    duration_ns = 60_000_000_000
+    specs = _normalize_windows(((60.0, SIGNED_INT32_MAX),))
+    active_window = (
+        now - timedelta(seconds=1),
+        now + timedelta(seconds=59),
+        SIGNED_INT32_MAX - 1,
+    )
+
+    accepted, updates = _database_decision(
+        "example.com",
+        specs,
+        {duration_ns: active_window},
+        now=now,
+        cost=1,
+        consume=True,
+    )
+    denied, denied_updates = _database_decision(
+        "example.com",
+        specs,
+        {
+            duration_ns: (
+                active_window[0],
+                active_window[1],
+                SIGNED_INT32_MAX,
+            )
+        },
+        now=now,
+        cost=1,
+        consume=True,
+    )
+
+    assert accepted.allowed is True
+    assert updates[0]["used_cost"] == SIGNED_INT32_MAX
+    assert denied.allowed is False
+    assert denied_updates == []
+
+
+def test_postgres_limiter_fails_closed_when_transaction_cannot_start(
+    postgres_database_engine: sa.Engine,
+) -> None:
+    engine = postgres_database_engine
 
     @sa.event.listens_for(engine, "checkout")
     def unavailable_connection(*_args) -> None:
@@ -242,7 +320,7 @@ def test_postgres_limiter_fails_closed_when_transaction_cannot_start() -> None:
         assert fence.quarantined_by is None
         assert throttle.status()["observed_error_count"] == 1
     finally:
-        engine.dispose()
+        sa.event.remove(engine, "checkout", unavailable_connection)
 
 
 def test_postgres_limiter_requires_fence_before_session_construction(
@@ -266,25 +344,8 @@ def test_postgres_limiter_requires_fence_before_session_construction(
 
 def _boundary_test_throttle(
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[PostgresApexThrottle, sa.Engine]:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
-
-    @sa.event.listens_for(engine, "connect")
-    def install_postgres_functions(dbapi_connection, _record) -> None:
-        dbapi_connection.create_function("set_config", 3, lambda *_args: "ok")
-        dbapi_connection.create_function("hashtextextended", 2, lambda *_args: 1)
-        dbapi_connection.create_function(
-            "pg_advisory_xact_lock",
-            1,
-            lambda *_args: 1,
-        )
-        dbapi_connection.create_function(
-            "clock_timestamp",
-            0,
-            lambda: "2026-08-04T00:00:00+00:00",
-        )
-
-    engine.dialect.name = "postgresql"
+    engine: sa.Engine,
+) -> PostgresApexThrottle:
     monkeypatch.setattr(
         "webarchiver.db.session.acquire_sqlalchemy_data_transaction_fence",
         lambda *_args, **_kwargs: None,
@@ -303,65 +364,62 @@ def _boundary_test_throttle(
             [],
         ),
     )
-    return throttle, engine
+    return throttle
 
 
 def test_postgres_limiter_quarantines_when_precommit_fence_is_lost(
     monkeypatch: pytest.MonkeyPatch,
+    postgres_database_engine: sa.Engine,
 ) -> None:
-    throttle, engine = _boundary_test_throttle(monkeypatch)
+    throttle = _boundary_test_throttle(monkeypatch, postgres_database_engine)
     fence = _ExecutionFence(fail_on_assertion=2)
-    try:
-        with pytest.raises(RateLimitUnavailable, match="could not be settled"):
-            throttle.reserve("example.com", execution_scope=fence)
-        assert fence.assertions == 2
-        assert isinstance(fence.quarantined_by, ConnectionError)
-    finally:
-        engine.dispose()
+    with pytest.raises(RateLimitUnavailable, match="could not be settled"):
+        throttle.reserve("example.com", execution_scope=fence)
+    assert fence.assertions == 2
+    assert isinstance(fence.quarantined_by, ConnectionError)
 
 
 def test_postgres_limiter_quarantines_unknown_commit_outcome(
     monkeypatch: pytest.MonkeyPatch,
+    postgres_database_engine: sa.Engine,
 ) -> None:
-    throttle, engine = _boundary_test_throttle(monkeypatch)
+    engine = postgres_database_engine
+    throttle = _boundary_test_throttle(monkeypatch, engine)
     fence = _ExecutionFence()
 
     @sa.event.listens_for(engine, "commit")
     def lose_commit_reply(_connection) -> None:
         raise OSError("commit reply was lost")
 
-    try:
-        with pytest.raises(RateLimitUnavailable, match="could not be settled"):
-            throttle.reserve("example.com", execution_scope=fence)
-        assert fence.assertions >= 2
-        assert isinstance(fence.quarantined_by, OSError)
-    finally:
-        engine.dispose()
+    with pytest.raises(RateLimitUnavailable, match="could not be settled"):
+        throttle.reserve("example.com", execution_scope=fence)
+    assert fence.assertions >= 2
+    assert isinstance(fence.quarantined_by, OSError)
 
 
 def test_postgres_limiter_does_not_quarantine_known_commit_rejection(
     monkeypatch: pytest.MonkeyPatch,
+    postgres_database_engine: sa.Engine,
 ) -> None:
-    throttle, engine = _boundary_test_throttle(monkeypatch)
+    engine = postgres_database_engine
+    throttle = _boundary_test_throttle(monkeypatch, engine)
     fence = _ExecutionFence()
 
     @sa.event.listens_for(engine, "commit")
     def reject_commit(_connection) -> None:
         raise IntegrityError("COMMIT", None, ValueError("known rejection"))
 
-    try:
-        with pytest.raises(RateLimitUnavailable, match="could not be settled"):
-            throttle.reserve("example.com", execution_scope=fence)
-        assert fence.assertions >= 2
-        assert fence.quarantined_by is None
-    finally:
-        engine.dispose()
+    with pytest.raises(RateLimitUnavailable, match="could not be settled"):
+        throttle.reserve("example.com", execution_scope=fence)
+    assert fence.assertions >= 2
+    assert fence.quarantined_by is None
 
 
 def test_postgres_limiter_borrows_parent_exclusive_data_fence(
     monkeypatch: pytest.MonkeyPatch,
+    postgres_database_engine: sa.Engine,
 ) -> None:
-    throttle, engine = _boundary_test_throttle(monkeypatch)
+    throttle = _boundary_test_throttle(monkeypatch, postgres_database_engine)
     fence = _ExecutionFence()
     monkeypatch.setattr(
         "webarchiver.db.session.acquire_sqlalchemy_data_transaction_fence",
@@ -369,54 +427,43 @@ def test_postgres_limiter_borrows_parent_exclusive_data_fence(
             AssertionError("borrowed exclusive fence must not be reacquired")
         ),
     )
-    try:
-        decision = throttle.reserve(
-            "example.com",
-            execution_scope=fence,
-            parent_data_transaction_fence=DataTransactionFence.validation(),
-            deadline_monotonic=time.monotonic() + 1.0,
-        )
-        assert decision.allowed is True
-        assert fence.assertions >= 3
-        assert fence.quarantined_by is None
-    finally:
-        engine.dispose()
+    decision = throttle.reserve(
+        "example.com",
+        execution_scope=fence,
+        parent_data_transaction_fence=DataTransactionFence.validation(),
+        deadline_monotonic=time.monotonic() + 1.0,
+    )
+    assert decision.allowed is True
+    assert fence.assertions >= 3
+    assert fence.quarantined_by is None
 
 
 def test_postgres_limiter_rejects_expired_helper_deadline(
     monkeypatch: pytest.MonkeyPatch,
+    postgres_database_engine: sa.Engine,
 ) -> None:
-    throttle, engine = _boundary_test_throttle(monkeypatch)
-    try:
-        with pytest.raises(RateLimitUnavailable, match="deadline exceeded"):
-            throttle.reserve(
-                "example.com",
-                execution_scope=_ExecutionFence(),
-                parent_data_transaction_fence=DataTransactionFence.validation(),
-                deadline_monotonic=time.monotonic() - 1.0,
-            )
-    finally:
-        engine.dispose()
+    throttle = _boundary_test_throttle(monkeypatch, postgres_database_engine)
+    with pytest.raises(RateLimitUnavailable, match="deadline exceeded"):
+        throttle.reserve(
+            "example.com",
+            execution_scope=_ExecutionFence(),
+            parent_data_transaction_fence=DataTransactionFence.validation(),
+            deadline_monotonic=time.monotonic() - 1.0,
+        )
 
 
-def test_disposable_sqlite_evaluation_uses_process_local_limiter(
-    monkeypatch,
-) -> None:
+def test_default_apex_throttle_uses_postgres_backend(monkeypatch) -> None:
     from webarchiver.capture import politeness
     from webarchiver.db import session as db_session
 
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
     politeness.reset_apex_throttle()
-    monkeypatch.setenv(politeness.SQLITE_RATE_LIMIT_EVALUATION_ENV, "1")
-    monkeypatch.setattr(
-        db_session,
-        "engine",
-        SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
-    )
+    monkeypatch.setattr(db_session, "engine", engine)
 
     throttle = politeness.apex_throttle()
 
-    assert isinstance(throttle, ApexThrottle)
-    assert throttle.reserve("example.com").allowed is True
+    assert isinstance(throttle, PostgresApexThrottle)
+    assert throttle.engine is engine
 
 
 def test_rate_limit_unavailable_is_a_non_durable_platform_failure() -> None:
@@ -425,17 +472,12 @@ def test_rate_limit_unavailable_is_a_non_durable_platform_failure() -> None:
     )
 
 
-def test_postgres_limiter_coordinates_concurrent_instances() -> None:
-    import os
-
-    database_url = os.getenv("WEBARCHIVER_TEST_POSTGRES_URL", "").strip()
-    if not database_url:
-        pytest.skip("set WEBARCHIVER_TEST_POSTGRES_URL for global limiter concurrency")
-
+def test_postgres_limiter_coordinates_concurrent_instances(
+    postgres_database_engine: sa.Engine,
+) -> None:
     from webarchiver.db.model_site_ai import ApexRateLimitWindow
 
-    engine = sa.create_engine(database_url, future=True)
-    ApexRateLimitWindow.__table__.create(bind=engine, checkfirst=True)
+    engine = postgres_database_engine
     hostname = f"rate-limit-{uuid.uuid4().hex}.example"
     first = PostgresApexThrottle(engine=engine, windows=((60.0, 10),))
     second = PostgresApexThrottle(engine=engine, windows=((60.0, 10),))
@@ -475,7 +517,6 @@ def test_postgres_limiter_coordinates_concurrent_instances() -> None:
                     ApexRateLimitWindow.apex_hostname == hostname
                 )
             )
-        engine.dispose()
 
 
 def test_denied_access_touches_lru_before_next_eviction() -> None:

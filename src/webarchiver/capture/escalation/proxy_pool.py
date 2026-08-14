@@ -27,10 +27,15 @@ from typing import Literal
 from sqlalchemy.orm import Session
 
 from webarchiver.capture.escalation.session import ApexSessionState
+from webarchiver.db.enums import ProxyHealth
 from webarchiver.db.models import ProxyEndpoint
 from webarchiver.settings import Settings, get_settings
 
-_HEALTH_RANK = {"healthy": 0, "unknown": 1, "degraded": 2}
+_HEALTH_RANK = {
+    ProxyHealth.HEALTHY: 0,
+    ProxyHealth.UNKNOWN: 1,
+    ProxyHealth.DEGRADED: 2,
+}
 _EPOCH = datetime.min.replace(tzinfo=UTC)
 
 _TTL_SECONDS = 30.0
@@ -47,7 +52,7 @@ class ProxyCandidate:
     id: int
     proxy_url: str
     weight: int
-    health: str
+    health: ProxyHealth
     cooldown_until: datetime | None
     last_used_at: datetime | None
 
@@ -144,10 +149,15 @@ class ProxyPool:
         if row is None:
             return
         row.success_count += 1
-        row.health = "healthy"
+        row.health = ProxyHealth.HEALTHY
         row.cooldown_until = None
         row.last_used_at = _as_utc(now or datetime.now(UTC))
-        _update_cached(row.id, health="healthy", cooldown_until=None, last_used_at=row.last_used_at)
+        _update_cached(
+            row.id,
+            health=ProxyHealth.HEALTHY,
+            cooldown_until=None,
+            last_used_at=row.last_used_at,
+        )
 
     def report_failure(self, proxy_id: int | None, *, now: datetime | None = None) -> None:
         row = self._row(proxy_id)
@@ -157,9 +167,13 @@ class ProxyPool:
         assert now is not None
         row.failure_count += 1
         row.last_failed_at = now
-        row.health = "degraded"
+        row.health = ProxyHealth.DEGRADED
         row.cooldown_until = now + timedelta(seconds=self.settings.proxy_cooldown_seconds)
-        _update_cached(row.id, health="degraded", cooldown_until=row.cooldown_until)
+        _update_cached(
+            row.id,
+            health=ProxyHealth.DEGRADED,
+            cooldown_until=row.cooldown_until,
+        )
 
     # --- internals --------------------------------------------------------
 
@@ -176,7 +190,7 @@ class ProxyPool:
         return [
             candidate
             for candidate in candidates
-            if candidate.health != "dead"
+            if candidate.health is not ProxyHealth.DEAD
             and (candidate.cooldown_until is None or candidate.cooldown_until <= now)
         ]
 
@@ -205,7 +219,7 @@ class ProxyPool:
             .filter(
                 ProxyEndpoint.enabled.is_(True),
                 ProxyEndpoint.is_deleted.is_(False),
-                ProxyEndpoint.health != "dead",
+                ProxyEndpoint.health != ProxyHealth.DEAD,
             )
             .all()
         )
@@ -215,10 +229,6 @@ class ProxyPool:
                 proxy_url=row.proxy_url,
                 weight=row.weight,
                 health=row.health,
-                # SQLite round-trips timezone-aware columns as naive values.
-                # Normalize at the cache boundary so concurrent route calls
-                # never compare persisted naive timestamps with UTC clock
-                # values or process-local cooldown state.
                 cooldown_until=_as_utc(row.cooldown_until),
                 last_used_at=_as_utc(row.last_used_at),
             )
@@ -289,11 +299,11 @@ def build_proxy_pool_status(db: Session, settings: Settings | None = None, *, no
     base = db.query(ProxyEndpoint).filter(ProxyEndpoint.is_deleted.is_(False))
     total_count = base.count()
     enabled_count = base.filter(ProxyEndpoint.enabled.is_(True)).count()
-    dead_count = base.filter(ProxyEndpoint.health == "dead").count()
+    dead_count = base.filter(ProxyEndpoint.health == ProxyHealth.DEAD).count()
     cooldown_count = base.filter(ProxyEndpoint.cooldown_until > now).count()
     available_count = base.filter(
         ProxyEndpoint.enabled.is_(True),
-        ProxyEndpoint.health != "dead",
+        ProxyEndpoint.health != ProxyHealth.DEAD,
         (ProxyEndpoint.cooldown_until.is_(None)) | (ProxyEndpoint.cooldown_until <= now),
     ).count()
     if not settings.proxy_pool_enabled:

@@ -26,7 +26,10 @@ from webarchiver.url_identity import (
     parse_unix_second,
     replay_url,
 )
-from webarchiver.request_identity import normalize_request_identity
+from webarchiver.request_identity import (
+    normalize_http_body_identity,
+    render_http_content_type,
+)
 from webarchiver.settings import get_settings
 
 
@@ -181,7 +184,7 @@ async def render_archive(
         if not content_type:
             raise HTTPException(status_code=415, detail="archived POST replay requires Content-Type")
         try:
-            identity = normalize_request_identity(
+            identity = normalize_http_body_identity(
                 content_type,
                 await request.body(),
                 fixed_boundary=settings.multipart_boundary,
@@ -205,6 +208,7 @@ async def render_archive(
         app_origin=settings.app_origin,
         replay_origin=settings.replay_origin,
         original_url=archived_url,
+        multipart_boundary=settings.multipart_boundary,
         fetch_destination=request.headers.get("sec-fetch-dest", ""),
         lookup_ms=lookup_ms,
     )
@@ -219,11 +223,12 @@ def _payload_response(
     app_origin: str,
     replay_origin: str,
     original_url: str,
+    multipart_boundary: str,
     fetch_destination: str,
     lookup_ms: float,
 ) -> Response:
     _ = db
-    base_url = selection.capture.final_url or selection.original_url or original_url
+    base_url = selection.capture.final_url_override or selection.original_url or original_url
     decision = decide_replay_rewrite(content_type, decoded_text=payload[:4096].decode("utf-8", errors="ignore"))
     if decision.mode == "html":
         payload = rewrite_replay_html(
@@ -241,7 +246,7 @@ def _payload_response(
             replay_origin=replay_origin,
         ).encode("utf-8")
         content_type = "text/css; charset=utf-8"
-    elif _is_javascript(content_type):
+    elif not decision.boundary_framed and _is_javascript(content_type):
         source = _decode_text(payload, content_type)
         rewritten = rewrite_replay_javascript(
             source,
@@ -258,6 +263,11 @@ def _payload_response(
         if rewritten != source:
             payload = rewritten.encode("utf-8")
             content_type = "text/javascript; charset=utf-8"
+    if content_type is not None:
+        content_type = render_http_content_type(
+            content_type,
+            fixed_boundary=multipart_boundary,
+        )
     headers = _payload_headers(
         memento_headers_for_capture(selection.capture, original_url=original_url),
         app_origin=app_origin,

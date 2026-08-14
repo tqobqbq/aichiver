@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import inspect, text
 
+from webarchiver.artifact_identity import ARTIFACT_HASH_BYTES
 from webarchiver.db.models import (
     ApexDomain,
     Artifact,
@@ -17,7 +18,6 @@ from webarchiver.db.models import (
     GetUrl,
     PostCapture,
     PostUrl,
-    RequestBody,
 )
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.tool_queries_apex import _query_apex_urls, _query_artifacts, _query_captures
@@ -485,7 +485,7 @@ def _project_artifact_json(
         "mode": "json_projection",
         "artifact_id": artifact.id,
         "storage_path": artifact.storage_path,
-        "content_hash": artifact.content_hash,
+        "content_hash": _content_hash_hex(artifact.content_hash),
         "size_bytes": len(raw),
         "text_chars": len(decoded),
         "content_type": content_type,
@@ -625,7 +625,7 @@ def _fetch_artifact_content(context: Any, arguments: dict[str, object]) -> dict[
         "mode": "range",
         "artifact_id": artifact_id,
         "storage_path": artifact.storage_path,
-        "content_hash": artifact.content_hash,
+        "content_hash": _content_hash_hex(artifact.content_hash),
         "size_bytes": len(raw),
         "offset": offset,
         "returned_bytes": len(chunk),
@@ -644,12 +644,10 @@ def _artifact_belongs_to_context(context: Any, artifact_id: int) -> bool:
     not an authorization boundary.  Only response artifacts reachable through
     a current-apex GET/POST capture are visible.  Live exploration may record
     a cross-origin GET capture in the host-issued ``site_ai_live_capture_ids``
-    note; those IDs are accepted only with the additional live-capture
-    provenance (manual trigger), never as an arbitrary artifact allow-list.
-    RequestBody artifacts intentionally have no accepted path.
+    note; those IDs are accepted only with the additional host-issued capture
+    identity, never as an arbitrary artifact allow-list. POST request artifacts
+    intentionally have no accepted path.
     """
-
-    from webarchiver.db.enums import TriggerType
 
     apex_id = int(getattr(context, "apex_domain_id", 0) or 0)
     if apex_id <= 0:
@@ -687,8 +685,9 @@ def _artifact_belongs_to_context(context: Any, artifact_id: int) -> bool:
 
     # Cross-origin live exploration is the one intentional exception to the
     # URL->apex join above.  The host records the capture ID after creating the
-    # row; require that exact host-issued ID plus the immutable live-capture
-    # shape so a random note value cannot authorize an artifact.
+    # row; require that exact host-issued ID plus the immutable capture/artifact
+    # relation so a random note value cannot authorize an artifact. Every
+    # capture row is a completed manual archive in the fresh schema.
     apex = (
         context.db.query(ApexDomain)
         .filter(ApexDomain.id == apex_id, ApexDomain.is_deleted.is_(False))
@@ -709,7 +708,6 @@ def _artifact_belongs_to_context(context: Any, artifact_id: int) -> bool:
         .filter(
             GetCapture.id.in_(sorted(live_ids)),
             GetCapture.artifact_id == artifact_id,
-            GetCapture.trigger_type == TriggerType.MANUAL,
             GetCapture.is_deleted.is_(False),
         )
         .first()
@@ -765,7 +763,7 @@ def _search_artifact_content(
         "mode": "search",
         "artifact_id": artifact.id,
         "storage_path": artifact.storage_path,
-        "content_hash": artifact.content_hash,
+        "content_hash": _content_hash_hex(artifact.content_hash),
         "size_bytes": len(raw),
         "text_chars": len(decoded),
         "content_type": content_type,
@@ -800,10 +798,21 @@ def _infer_artifact_content_type(context: Any, artifact_id: int) -> str | None:
         return str(post_response[0])
     post_request = (
         context.db.query(ContentTypeCode.name)
-        .join(RequestBody, RequestBody.request_content_type_code == ContentTypeCode.id)
-        .join(PostCapture, PostCapture.request_body_id == RequestBody.id)
-        .filter(RequestBody.artifact_id == artifact_id)
+        .join(PostUrl, PostUrl.request_content_type_code == ContentTypeCode.id)
+        .join(PostCapture, PostCapture.url_id == PostUrl.id)
+        .filter(PostCapture.request_artifact_id == artifact_id)
         .order_by(PostCapture.id.desc())
         .first()
     )
     return str(post_request[0]) if post_request is not None and post_request[0] else None
+
+
+def _content_hash_hex(value: object) -> str:
+    if (
+        isinstance(value, (bytes, bytearray, memoryview))
+        and len(value) == ARTIFACT_HASH_BYTES
+    ):
+        return bytes(value).hex()
+    raise TypeError(
+        f"Artifact content_hash must be {ARTIFACT_HASH_BYTES}-byte binary data"
+    )

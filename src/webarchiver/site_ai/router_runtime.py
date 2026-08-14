@@ -15,11 +15,24 @@ import json
 from typing import Protocol
 
 from webarchiver.route_packages.execution_context import ExecutionFence
+from webarchiver.site_ai.db_broker import PlatformResult, SqlParameters
 from webarchiver.site_ai.lifecycle_contract import ResolvedPackageContract
 from webarchiver.site_ai.lifecycle_executor import InvocationContext
+from webarchiver.site_ai.helper_rpc import (
+    PlanInvocationBudget,
+    PlanInvocationBudgetExhausted,
+)
 
 
 class RouterTransaction(Protocol):
+    def control_execute(
+        self,
+        statement: str,
+        parameters: SqlParameters = None,
+        *,
+        max_rows: int = 1,
+    ) -> PlatformResult: ...
+
     def commit(self) -> None: ...
 
     def rollback(self) -> None: ...
@@ -44,6 +57,7 @@ class RouterSupervisor(Protocol):
         contract: ResolvedPackageContract,
         limits: Mapping[str, object],
         authorization: ExecutionFence,
+        plan_budget: PlanInvocationBudget | None = None,
     ) -> RouterInvocation: ...
 
 
@@ -59,6 +73,7 @@ RouterSettlement = Callable[[RouterTransaction, object], None]
 class RouterExecutionResult:
     package_id: int
     value: object
+    plan_budget_exhausted: bool = False
 
 
 class RouterExecutor:
@@ -84,6 +99,8 @@ class RouterExecutor:
         authorization: ExecutionFence,
         apex_domain_id: int | None = None,
         before_commit: RouterSettlement | None = None,
+        on_plan_budget_exhausted: RouterSettlement | None = None,
+        plan_budget: PlanInvocationBudget | None = None,
     ) -> RouterExecutionResult:
         if (
             isinstance(package_id, bool)
@@ -95,12 +112,19 @@ class RouterExecutor:
             raise TypeError("router execution requires a resolved package contract")
         if not isinstance(request, Mapping):
             raise TypeError("router request must be a mapping")
+        if plan_budget is not None and type(plan_budget) is not PlanInvocationBudget:
+            raise TypeError("router plan budget must be host-created")
+        if plan_budget is not None and on_plan_budget_exhausted is None:
+            raise ValueError("router plan budget requires a continuation settlement")
+        if plan_budget is None and on_plan_budget_exhausted is not None:
+            raise ValueError("router continuation settlement requires a plan budget")
         authorization.assert_active()
 
         limits = contract.effective_limits.runtime
         failures: list[BaseException] = []
         value: object = None
         returned = False
+        budget_terminal = False
         try:
             with self._transaction_scope(limits, package_id) as transaction:
                 invocation: RouterInvocation | None = None
@@ -110,6 +134,7 @@ class RouterExecutor:
                         contract=contract,
                         limits=limits,
                         authorization=authorization,
+                        plan_budget=plan_budget,
                     )
                     context_kwargs: dict[str, object] = {
                         "transaction": transaction,
@@ -147,16 +172,28 @@ class RouterExecutor:
                         _capture(failures, invocation.terminate_and_wait)
                         _capture(failures, invocation.assert_settled)
 
-                if not failures and returned:
+                if plan_budget is not None:
+                    budget_terminal = plan_budget.exhausted
+                if budget_terminal:
+                    failures = [
+                        failure
+                        for failure in failures
+                        if not _only_plan_budget_exhaustion(failure)
+                    ]
+
+                if not failures and (returned or budget_terminal):
                     _capture(failures, authorization.assert_active)
-                if not failures and before_commit is not None:
+                settlement = (
+                    on_plan_budget_exhausted if budget_terminal else before_commit
+                )
+                if not failures and settlement is not None:
                     try:
-                        before_commit(transaction, value)
+                        settlement(transaction, value)
                     except BaseException as exc:
                         failures.append(exc)
-                if not failures and returned:
+                if not failures and (returned or budget_terminal):
                     _capture(failures, authorization.assert_active)
-                if failures or not returned:
+                if failures or (not returned and not budget_terminal):
                     _capture(failures, transaction.rollback)
                 else:
                     # A COMMIT exception may be indeterminate.  Never call
@@ -170,9 +207,13 @@ class RouterExecutor:
         except BaseException as exc:
             failures.append(exc)
         _raise_failures(failures)
-        if not returned:
+        if not returned and not budget_terminal:
             raise RuntimeError("router invocation completed without a result")
-        return RouterExecutionResult(package_id=package_id, value=value)
+        return RouterExecutionResult(
+            package_id=package_id,
+            value=value,
+            plan_budget_exhausted=budget_terminal,
+        )
 
 
 def _bind_request_identity(
@@ -267,6 +308,16 @@ def _capture(failures: list[BaseException], operation: Callable[[], object]) -> 
         operation()
     except BaseException as exc:
         failures.append(exc)
+
+
+def _only_plan_budget_exhaustion(failure: BaseException) -> bool:
+    """Accept only host-typed exhaustion leaves, never a mixed cleanup failure."""
+
+    if isinstance(failure, BaseExceptionGroup):
+        return bool(failure.exceptions) and all(
+            _only_plan_budget_exhaustion(item) for item in failure.exceptions
+        )
+    return type(failure) is PlanInvocationBudgetExhausted
 
 
 def _raise_failures(failures: list[BaseException]) -> None:

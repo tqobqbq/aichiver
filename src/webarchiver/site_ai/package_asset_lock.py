@@ -21,7 +21,7 @@ class PackageAssetLockError(RuntimeError):
 
 @runtime_checkable
 class AuthoringProcessHandoff(Protocol):
-    """Narrow capability for one fresh asset-lock handoff per CLI process."""
+    """Narrow capability for one host guardian handoff per CLI process."""
 
     @property
     def package_id(self) -> int: ...
@@ -33,10 +33,10 @@ class AuthoringProcessHandoff(Protocol):
 class PackageAssetLease:
     """A proved package lock held by the current process and thread.
 
-    ``child_handoff`` is the only supported way to keep the lock alive in an
-    authoring subprocess after its owner is killed.  The duplicated descriptor
-    remains close-on-exec unless a caller deliberately includes
-    ``handoff.pass_fds`` in that one subprocess launch.
+    ``child_handoff`` is the only supported way to keep the lock alive after
+    its owner is killed. The authoring CLI launcher gives the duplicate to a
+    host guardian, which must not forward it to the model-visible subprocess.
+    The descriptor otherwise remains close-on-exec.
     """
 
     package_id: int

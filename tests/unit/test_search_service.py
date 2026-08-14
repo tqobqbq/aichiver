@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from webarchiver.db.models import GetCapture, GetUrl, PostCapture
+from webarchiver.db.models import GetCapture, GetUrl, PostCapture, PostUrl
 from webarchiver.search.query import SearchFilters
 from webarchiver.search.service import search_captures, summarize_search_facets
 
@@ -13,6 +13,9 @@ class _FakeQuery:
         self._rows = rows
 
     def filter(self, *args: object) -> "_FakeQuery":
+        return self
+
+    def join(self, *args: object) -> "_FakeQuery":
         return self
 
     def order_by(self, *args: object) -> "_FakeQuery":
@@ -26,11 +29,11 @@ class _FakeQuery:
 
 
 class _FakeDb:
-    def __init__(self, rows_by_model: dict[type, list[object]]) -> None:
-        self._rows_by_model = rows_by_model
+    def __init__(self, rows_by_query: dict[tuple[type, ...], list[object]]) -> None:
+        self._rows_by_query = rows_by_query
 
-    def query(self, model: type) -> _FakeQuery:
-        return _FakeQuery(self._rows_by_model.get(model, []))
+    def query(self, *models: type) -> _FakeQuery:
+        return _FakeQuery(self._rows_by_query.get(models, []))
 
 
 def test_search_captures_uses_capture_and_url_metadata() -> None:
@@ -38,12 +41,22 @@ def test_search_captures_uses_capture_and_url_metadata() -> None:
     get_capture = SimpleNamespace(
         id=11,
         url_id=7,
-        final_url="https://example.com/thread/1",
+        final_url_override="https://example.com/thread/1",
         finished_at=captured_at,
         http_status=200,
-        status=SimpleNamespace(value="completed"),
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], GetUrl: []})
+    get_url = SimpleNamespace(
+        id=7,
+        original_url="https://example.com/source/1",
+        last_http_status=None,
+        last_error_kind=None,
+    )
+    db = _FakeDb(
+        {
+            (GetCapture, GetUrl): [(get_capture, get_url)],
+            (PostCapture, PostUrl): [],
+        }
+    )
 
     result = search_captures(db, "thread")
 
@@ -54,7 +67,7 @@ def test_search_captures_uses_capture_and_url_metadata() -> None:
             "captured_at": int(captured_at.timestamp()),
             "final_url": "https://example.com/thread/1",
             "http_status": 200,
-            "original_url": None,
+            "original_url": "https://example.com/source/1",
             "last_http_status": None,
             "last_error_kind": None,
             "matched_fields": ["final_url"],
@@ -81,24 +94,57 @@ def test_search_captures_does_not_search_response_body() -> None:
         id=13,
         url_id=9,
         artifact_id=31,
-        final_url="https://example.com/thread/3",
+        final_url_override="https://example.com/thread/3",
         finished_at=None,
         http_status=200,
-        status=SimpleNamespace(value="completed"),
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], GetUrl: []})
+    get_url = SimpleNamespace(
+        id=9,
+        original_url="https://example.com/source/3",
+        last_http_status=None,
+        last_error_kind=None,
+    )
+    db = _FakeDb(
+        {
+            (GetCapture, GetUrl): [(get_capture, get_url)],
+            (PostCapture, PostUrl): [],
+        }
+    )
 
     assert search_captures(db, "needle phrase") == []
+
+
+def test_search_captures_does_not_match_synthetic_completion_status() -> None:
+    capture = SimpleNamespace(
+        id=14,
+        url_id=10,
+        final_url_override=None,
+        finished_at=None,
+        http_status=200,
+    )
+    url = SimpleNamespace(
+        id=10,
+        original_url="https://example.com/archive",
+        last_http_status=None,
+        last_error_kind=None,
+    )
+    db = _FakeDb(
+        {
+            (GetCapture, GetUrl): [(capture, url)],
+            (PostCapture, PostUrl): [],
+        }
+    )
+
+    assert search_captures(db, "completed") == []
 
 
 def test_search_captures_can_match_url_execution_error_state() -> None:
     get_capture = SimpleNamespace(
         id=12,
         url_id=8,
-        final_url=None,
+        final_url_override=None,
         finished_at=None,
         http_status=None,
-        status=SimpleNamespace(value="failed"),
     )
     url = SimpleNamespace(
         id=8,
@@ -106,12 +152,21 @@ def test_search_captures_can_match_url_execution_error_state() -> None:
         last_http_status=503,
         last_error_kind="TimeoutError",
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], GetUrl: [url]})
+    db = _FakeDb(
+        {
+            (GetCapture, GetUrl): [(get_capture, url)],
+            (PostCapture, PostUrl): [],
+        }
+    )
 
     result = search_captures(db, "timeout")
 
-    assert result[0]["matched_fields"] == ["original_url", "last_error_kind"]
-    assert result[0]["rank"] == 170
+    assert result[0]["matched_fields"] == [
+        "final_url",
+        "original_url",
+        "last_error_kind",
+    ]
+    assert result[0]["rank"] == 270
     assert result[0]["snippet"] == "https://example.com/timeout"
 
 
@@ -119,20 +174,33 @@ def test_search_captures_filters_metadata_results() -> None:
     get_capture = SimpleNamespace(
         id=12,
         url_id=8,
-        final_url="https://example.com/a",
+        final_url_override="https://example.com/a",
         finished_at=None,
         http_status=200,
-        status=SimpleNamespace(value="completed"),
     )
     post_capture = SimpleNamespace(
         id=13,
         url_id=9,
-        final_url="https://example.com/a-post",
+        final_url_override="https://example.com/a-post",
         finished_at=None,
         http_status=201,
-        status=SimpleNamespace(value="completed"),
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [post_capture], GetUrl: []})
+    get_url = SimpleNamespace(
+        id=8,
+        original_url="https://example.com/a",
+        last_http_status=None,
+        last_error_kind=None,
+    )
+    post_url = SimpleNamespace(
+        id=9,
+        original_url="https://example.com/a-post",
+    )
+    db = _FakeDb(
+        {
+            (GetCapture, GetUrl): [(get_capture, get_url)],
+            (PostCapture, PostUrl): [(post_capture, post_url)],
+        }
+    )
 
     result = search_captures(db, "example", filters=SearchFilters(capture_kind="post"))
 

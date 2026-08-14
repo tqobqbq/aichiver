@@ -11,14 +11,14 @@ G2把显式提交的GET URL扩展成持续sweep。它只持久化URL身份、准
 
 `get_urls`保存：
 
-- `(full_domain_id, scheme_code, path)`身份；
+- `(full_domain_id, is_https, path_digest)`身份及用于碰撞复核/回放的原始`path`；
 - score/topic_score/uncertainty与suppression；
-- seen/attempt/success时间；
+- 最近attempt/success时间；
 - 最近HTTP/result摘要和consecutive failures。
 
 `sweep_state`保存连续完成水位、轮次开始时间和轮次号。`sweep_completions`只保存当前轮次尚未被水位
-消费的`(round_number, url_id, success|failed|cancelled)`证明。FIFO、fast-feedback lane、in-flight
-集合、marker通知buffer和round tail只在进程内。
+消费的`url_id`证明，不重复保存round或outcome；rollover与清空遗留marker在同一transaction提交。
+FIFO、fast-feedback lane、in-flight集合、marker通知buffer和round tail只在进程内。
 
 普通Site-AI routed fetch默认不创建capture、Artifact或record。frontier已有的URL/domain和调度事实不属于
 隐式内容写入；package只有显式调用archive capture或其他持久化接口才保存内容。
@@ -29,10 +29,11 @@ G2把显式提交的GET URL扩展成持续sweep。它只持久化URL身份、准
 使用，不重新排序已准入URL。fast-feedback lane可先于普通FIFO执行，但仍受同一安全、gate和transport
 规则，并计入同一完成屏障。
 
-RUN success把package authored effects、URL success摘要和success marker放在同一个invocation
-transaction；普通失败把URL failure摘要和failed marker放在同一个平台transaction；取消只写
-cancelled marker，不写attempt/result。cursor flush先验证durable marker，再在同一个transaction推进
-连续水位并删除已消费marker。进程崩溃从水位和marker恢复；已提交的URL不因内存通知丢失而重复运行。
+RUN success把package authored effects、URL success摘要和该URL的completion marker放在同一个
+invocation transaction；普通失败把URL failure摘要和相同结构的marker放在同一个平台transaction；
+取消只写该URL的marker，不写attempt/result。outcome由URL结算事实或其缺省表达，不在marker中重复保存。
+cursor flush先验证durable marker，再在同一个transaction推进连续水位并删除已消费marker。进程崩溃从
+水位和marker恢复；已提交的URL不因内存通知丢失而重复运行。
 
 ## 路由准入与 Cursor
 
@@ -83,8 +84,8 @@ pending feature只有实际返回HTML且具备对应页面评分时才训练FTRL
 per-apex advisory transaction lock和全窗口原子upsert定义准入；不确定故障在transport前fail closed。
 package只能对helper加严或添加AND window。
 
-package自建client/raw socket不在helper保证内，可以绕过apex限速；这是已接受取舍，只受invocation总资源
-边界。文档和指标不能把helper counter当作所有出站流量。
+实际联网由宿主helper执行并统一经过URL/apex policy；package无egress的网络边界与`direct` route语义见
+`docs/script-runtime.md`。
 
 ## 验证重点
 
@@ -92,7 +93,7 @@ package自建client/raw socket不在helper保证内，可以绕过apex限速；�
 - maintenance和DB indeterminate不推进；
 - pending永不运行；
 - 更新共享package期间没有新旧snapshot混跑；
--普通fetch前后内容表/object bytes不增长，除非package显式保存；
+- 普通fetch前后内容表/object bytes不增长，除非package显式保存；
 - crash重启从完成水位恢复，不越过未结算项。
 - 多worker乱序完成时，水位只越过连续已结算前缀；COMMIT回包丢失后以marker恢复且不重跑。
 

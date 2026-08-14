@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from threading import Event
+import time
 
 import pytest
 
@@ -36,6 +37,33 @@ def _layout(tmp_path: Path) -> PackageLayout:
         default_package_root=default,
         project_root=project,
     )
+
+
+def _real_authoring_cgroup_root() -> Path:
+    """Return this test process' exact writable cgroup-v2 subtree."""
+
+    try:
+        unified = next(
+            line.split(":", 2)[2]
+            for line in Path("/proc/self/cgroup").read_text(
+                encoding="ascii"
+            ).splitlines()
+            if line.startswith("0::")
+        )
+        root = (Path("/sys/fs/cgroup") / unified.lstrip("/")).resolve(strict=True)
+    except (OSError, StopIteration):
+        pytest.skip("a delegated cgroup-v2 subtree is unavailable")
+    required = ("cgroup.controllers", "cgroup.events", "cgroup.kill", "cgroup.procs")
+    if (
+        root == Path("/sys/fs/cgroup")
+        or root.is_symlink()
+        or not os.access(root, os.W_OK)
+        or any(not (root / name).exists() for name in required)
+        or not os.access(root / "cgroup.procs", os.W_OK)
+        or not os.access(root / "cgroup.kill", os.W_OK)
+    ):
+        pytest.skip("a writable explicit cgroup-v2 subtree is unavailable")
+    return root
 
 
 def _hold_lock_through_child(
@@ -93,7 +121,10 @@ def _hold_lock_through_runtime_child(
 
     def announce(line: str) -> None:
         if line.strip():
-            connection.send(int(line.strip()))  # type: ignore[attr-defined]
+            child_pid, guardian_pid, fd_check = line.strip().split(":", 2)
+            connection.send(  # type: ignore[attr-defined]
+                (int(child_pid), int(guardian_pid), fd_check == "clean")
+            )
 
     with package_asset_lock(layout, package_id) as lease:
         run_process_tree(
@@ -102,10 +133,19 @@ def _hold_lock_through_runtime_child(
                 "-u",
                 "-c",
                 (
-                    "import os,pathlib,sys,time; root=pathlib.Path(sys.argv[1]); "
+                    "import fcntl,os,pathlib,stat,sys,time; root=pathlib.Path(sys.argv[1]); "
                     "root.mkdir(parents=True, exist_ok=True); "
                     "(root/'writer').write_text('ready'); "
-                    "print(os.getpid(), flush=True); counter=0; "
+                    "found=[]; "
+                    "\nfor name in os.listdir('/proc/self/fd'):"
+                    "\n try:"
+                    "\n  fd=int(name); mode=os.fstat(fd).st_mode; "
+                    "access=fcntl.fcntl(fd,fcntl.F_GETFL)&os.O_ACCMODE"
+                    "\n  if fd>2 and stat.S_ISREG(mode) and access in "
+                    "(os.O_WRONLY,os.O_RDWR): found.append(fd)"
+                    "\n except (OSError,ValueError): pass"
+                    "\nprint(f'{os.getpid()}:{os.getppid()}:' + "
+                    "('dirty' if found else 'clean'), flush=True); counter=0; "
                     "\nwhile True: counter+=1; "
                     "(root/'writer').write_text(str(counter)); time.sleep(0.01)"
                 ),
@@ -116,6 +156,7 @@ def _hold_lock_through_runtime_child(
             env=os.environ,
             stdout_line_observer=announce,
             authoring_handoff=lease.authoring_handoff(),
+            authoring_cgroup_root=_real_authoring_cgroup_root(),
         )
 
 
@@ -274,6 +315,7 @@ def test_runtime_orphan_writer_cannot_recreate_after_locked_delete(
         ),
     )
     child_pid: int | None = None
+    guardian_pid: int | None = None
     deleted = Event()
 
     def delete_assets() -> None:
@@ -285,7 +327,12 @@ def test_runtime_orphan_writer_cannot_recreate_after_locked_delete(
         holder.start()
         sender.close()
         assert receiver.poll(5)
-        child_pid = int(receiver.recv())
+        child_pid, guardian_pid, child_fd_clean = receiver.recv()
+        assert child_fd_clean is True
+        assert guardian_pid > 1
+        assert guardian_pid != holder.pid
+        assert Path(f"/proc/{child_pid}/stat").is_file()
+        assert Path(f"/proc/{guardian_pid}/stat").is_file()
         os.kill(holder.pid, signal.SIGKILL)
         holder.join(timeout=5)
         assert not holder.is_alive()
@@ -298,7 +345,12 @@ def test_runtime_orphan_writer_cannot_recreate_after_locked_delete(
             assert deleted.wait(timeout=5)
             contender.result(timeout=5)
         assert not asset_root.exists()
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{guardian_pid}").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not Path(f"/proc/{guardian_pid}").exists()
         child_pid = None
+        guardian_pid = None
     finally:
         receiver.close()
         if holder.is_alive():

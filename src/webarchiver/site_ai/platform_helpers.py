@@ -29,11 +29,14 @@ from webarchiver.route_packages.gates import DataTransactionFence
 from webarchiver.site_ai.db_broker import _encode_value
 from webarchiver.site_ai.db_broker_transaction import BrokeredTransaction
 from webarchiver.site_ai.helper_rpc import (
+    HelperBackendEffect,
     HelperBackendProof,
     HelperCallError,
     TransactionHelperBackend,
+    _HELPER_BACKEND_EFFECT_ISSUER,
 )
 from webarchiver.site_ai.http_cookies import decode_cookie_jar, encode_cookie_jar
+from webarchiver.url_identity import canonical_wire_url
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +83,8 @@ class ArchiveRequest:
 class TransactionHelperStore(Protocol):
     """Durable effects on the invocation's already-open root transaction."""
 
+    def ensure_crawl_plan(self, entrypoint: str, interval_seconds: int) -> int: ...
+
     def submit_url(self, url: str) -> int: ...
 
     def store_artifact(self, data: bytes, content_type: str | None) -> int: ...
@@ -92,7 +97,7 @@ class TransactionHelperStore(Protocol):
 
 
 TransactionHelperStoreFactory = Callable[
-    [BrokeredTransaction, Mapping[str, object]],
+    [BrokeredTransaction, Mapping[str, object], int],
     TransactionHelperStore,
 ]
 
@@ -162,6 +167,7 @@ class ProductionHelperBackend(TransactionHelperBackend):
         throttle: Throttle,
         authorization: ExecutionFence,
         parent_data_transaction_fence: DataTransactionFence | None = None,
+        apex_domain_id: int | None = None,
     ) -> None:
         for label, value in (
             ("store", store),
@@ -185,11 +191,19 @@ class ProductionHelperBackend(TransactionHelperBackend):
                 "parent_data_transaction_fence must be a DataTransactionFence"
             )
         self.parent_data_transaction_fence = parent_data_transaction_fence
+        if apex_domain_id is not None and (
+            isinstance(apex_domain_id, bool)
+            or not isinstance(apex_domain_id, int)
+            or apex_domain_id <= 0
+        ):
+            raise TypeError("production helper apex identifier is invalid")
+        self.apex_domain_id = apex_domain_id
         self._backend_id = (
             f"helper-{uuid4().hex}:{http.backend_id}:{browser.backend_id}"
         )
         self._lock = Lock()
         self._sealed = False
+        self._pending_host_effect: HelperBackendEffect | None = None
 
     @property
     def backend_id(self) -> str:
@@ -217,6 +231,8 @@ class ProductionHelperBackend(TransactionHelperBackend):
         with self._lock:
             if self._sealed:
                 raise HelperCallError("helper_closed", "helper ingress is closed")
+            if self._pending_host_effect is not None:
+                raise RuntimeError("production helper effect was not consumed")
         if (
             isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
@@ -234,19 +250,23 @@ class ProductionHelperBackend(TransactionHelperBackend):
         if method == "http.get":
             request = _http_request(parameters, method="GET")
             request_timeout = _requested_timeout(parameters, timeout)
-            value: object = self._fetch_http(
+            response = self._fetch_http(
                 request,
                 timeout=request_timeout,
                 max_response_bytes=max_response_bytes,
-            ).as_wire()
+            )
+            value: object = response.as_wire()
+            host_effect = _network_host_effect(method, request, response)
         elif method == "http.post":
             request = _http_request(parameters, method="POST")
             request_timeout = _requested_timeout(parameters, timeout)
-            value = self._fetch_http(
+            response = self._fetch_http(
                 request,
                 timeout=request_timeout,
                 max_response_bytes=max_response_bytes,
-            ).as_wire()
+            )
+            value = response.as_wire()
+            host_effect = _network_host_effect(method, request, response)
         elif method == "browser.fetch":
             _exact_keys(parameters, {"url", "timeout"})
             url = _public_url(parameters.get("url"))
@@ -264,16 +284,46 @@ class ProductionHelperBackend(TransactionHelperBackend):
                 url_validator=require_http_url_syntax,
             )
             self.authorization.assert_active()
-            value = _checked_fetch_result(
+            response = _checked_fetch_result(
                 result,
                 max_response_bytes=max_response_bytes,
-            ).as_wire()
+            )
+            value = response.as_wire()
+            host_effect = _network_host_effect(
+                method,
+                FetchRequest(url, "GET", b"", None, {}),
+                response,
+            )
         elif method == "submit_url":
             _exact_keys(parameters, {"url"})
             url = _public_url(parameters.get("url"))
             self.authorization.assert_active()
             value = _positive_id(self.store.submit_url(url))
             self.authorization.assert_active()
+            host_effect = HelperBackendEffect(
+                method=method,
+                requested_url=url,
+                submitted_url_id=value,
+                apex_domain_id=self.apex_domain_id,
+                issuer=_HELPER_BACKEND_EFFECT_ISSUER,
+            )
+        elif method == "ensure_crawl_plan":
+            _exact_keys(parameters, {"entrypoint", "interval_seconds"})
+            entrypoint = _plan_entrypoint(parameters.get("entrypoint"))
+            interval_seconds = _plan_interval(parameters.get("interval_seconds"))
+            self.authorization.assert_active()
+            value = _positive_id(
+                self.store.ensure_crawl_plan(entrypoint, interval_seconds)
+            )
+            self.authorization.assert_active()
+            host_effect = HelperBackendEffect(
+                method=method,
+                plan_id=value,
+                entrypoint=entrypoint,
+                interval_seconds=interval_seconds,
+                apex_domain_id=self.apex_domain_id,
+                issuer=_HELPER_BACKEND_EFFECT_ISSUER,
+            )
         elif method == "store_artifact":
             _exact_keys(parameters, {"data", "content_type"})
             data = parameters.get("data")
@@ -290,6 +340,14 @@ class ProductionHelperBackend(TransactionHelperBackend):
             self.authorization.assert_active()
             value = _positive_id(self.store.store_artifact(data, content_type))
             self.authorization.assert_active()
+            host_effect = HelperBackendEffect(
+                method=method,
+                content_type=content_type,
+                response_body=data,
+                artifact_id=value,
+                apex_domain_id=self.apex_domain_id,
+                issuer=_HELPER_BACKEND_EFFECT_ISSUER,
+            )
         elif method == "archive_capture":
             request = _archive_request(parameters)
             request_timeout = _requested_timeout(parameters, timeout)
@@ -312,15 +370,39 @@ class ProductionHelperBackend(TransactionHelperBackend):
                 )
             )
             self.authorization.assert_active()
+            host_effect = _archive_host_effect(
+                method,
+                request,
+                response,
+                value,
+                apex_domain_id=self.apex_domain_id,
+            )
         else:  # the RPC broker also enforces this allowlist
             raise HelperCallError("unknown_method", "unknown helper method")
 
         _require_wire_bound(
             value,
             max_response_bytes=max_response_bytes,
-            durable=method in {"submit_url", "store_artifact", "archive_capture"},
+            durable=method
+            in {
+                "ensure_crawl_plan",
+                "submit_url",
+                "store_artifact",
+                "archive_capture",
+            },
         )
+        with self._lock:
+            if self._pending_host_effect is not None:
+                raise RuntimeError("production helper effect was not consumed")
+            self._pending_host_effect = host_effect
         return value
+
+    def take_host_effect(self) -> HelperBackendEffect | None:
+        """Transfer one exact successful effect into the host RPC ledger."""
+
+        with self._lock:
+            effect, self._pending_host_effect = self._pending_host_effect, None
+        return effect
 
     def close_ingress(self) -> None:
         with self._lock:
@@ -444,9 +526,7 @@ class ProductionHelperBackend(TransactionHelperBackend):
                 canonical_apex_hostname(url),
                 cost=request_cost_for_url(url),
                 execution_scope=self.authorization,
-                parent_data_transaction_fence=(
-                    self.parent_data_transaction_fence
-                ),
+                parent_data_transaction_fence=(self.parent_data_transaction_fence),
                 deadline_monotonic=deadline,
             )
         except Exception as exc:
@@ -492,6 +572,7 @@ class ProductionHelperFactory:
         transaction: BrokeredTransaction,
         limits: Mapping[str, object],
         authorization: ExecutionFence,
+        apex_domain_id: int,
     ) -> TransactionHelperBackend:
         if not isinstance(transaction, BrokeredTransaction):
             raise TypeError("production helper requires BrokeredTransaction")
@@ -500,10 +581,16 @@ class ProductionHelperFactory:
         ):
             raise TypeError("production helper requires an ExecutionFence")
         authorization.assert_active()
+        if (
+            isinstance(apex_domain_id, bool)
+            or not isinstance(apex_domain_id, int)
+            or apex_domain_id <= 0
+        ):
+            raise TypeError("production helper requires a positive apex identifier")
         http: HttpTransport | None = None
         browser: BrowserTransport | None = None
         try:
-            store = self.store_factory(transaction, limits)
+            store = self.store_factory(transaction, limits, apex_domain_id)
             resources = transaction.resource_group
             http = self.http_factory(
                 limits,
@@ -520,9 +607,8 @@ class ProductionHelperFactory:
                 browser=browser,
                 throttle=self.throttle_factory(),
                 authorization=authorization,
-                parent_data_transaction_fence=(
-                    transaction.data_transaction_fence
-                ),
+                parent_data_transaction_fence=(transaction.data_transaction_fence),
+                apex_domain_id=apex_domain_id,
             )
         except BaseException as exc:
             failures: list[BaseException] = [exc]
@@ -546,6 +632,117 @@ class ProductionHelperFactory:
             failures.extend(cleanup_failures)
             _raise_failures("production helper construction failed", failures)
             raise AssertionError("unreachable")
+
+
+def _network_host_effect(
+    method: str,
+    request: FetchRequest,
+    response: FetchResult,
+) -> HelperBackendEffect:
+    """Freeze one successful in-memory fetch before its wire value is returned."""
+
+    if method not in {"http.get", "http.post", "browser.fetch"}:
+        raise TypeError("network helper effect method is invalid")
+    if not isinstance(request, FetchRequest) or not isinstance(response, FetchResult):
+        raise TypeError("network helper effect is invalid")
+    requested_url = canonical_wire_url(request.url)
+    final_url = canonical_wire_url(response.final_url)
+    headers = tuple((name, value) for name, value in request.headers.items())
+    return HelperBackendEffect(
+        method=method,
+        requested_url=requested_url,
+        final_url=final_url,
+        request_headers=headers,
+        status_code=response.status_code,
+        content_type=response.content_type,
+        response_body=response.body,
+        issuer=_HELPER_BACKEND_EFFECT_ISSUER,
+    )
+
+
+def _archive_host_effect(
+    method: str,
+    request: ArchiveRequest,
+    response: FetchResult,
+    persisted: Mapping[str, object],
+    *,
+    apex_domain_id: int | None,
+) -> HelperBackendEffect:
+    """Bind exact fetch bytes and request headers to exact durable capture IDs."""
+
+    if method != "archive_capture":
+        raise TypeError("archive helper effect method is invalid")
+    if not isinstance(request, ArchiveRequest) or not isinstance(response, FetchResult):
+        raise TypeError("archive helper effect is invalid")
+    if not isinstance(persisted, Mapping):
+        raise TypeError("archive helper persistence evidence is invalid")
+    kind = request.method.casefold()
+    expected = {
+        "capture_kind",
+        "capture_id",
+        "url_id",
+        "artifact_id",
+        "http_status",
+        "content_type",
+        "final_url",
+        "finished_at",
+    }
+    if kind == "post":
+        expected.update({"request_artifact_id", "response_artifact_id"})
+    if kind not in {"get", "post"} or set(persisted) != expected:
+        raise TypeError("archive helper persistence evidence is invalid")
+
+    capture_kind = persisted.get("capture_kind")
+    capture_id = _positive_id(persisted.get("capture_id"))
+    url_id = _positive_id(persisted.get("url_id"))
+    artifact_id = _positive_id(persisted.get("artifact_id"))
+    request_artifact_id = (
+        _positive_id(persisted.get("request_artifact_id"))
+        if kind == "post"
+        else None
+    )
+    response_artifact_id = (
+        _positive_id(persisted.get("response_artifact_id"))
+        if kind == "post"
+        else None
+    )
+    finished_at = persisted.get("finished_at")
+    if (
+        capture_kind != kind
+        or persisted.get("http_status") != response.status_code
+        or not isinstance(finished_at, datetime)
+        or finished_at.tzinfo is None
+        or canonical_wire_url(persisted.get("final_url"))
+        != canonical_wire_url(response.final_url)
+        or (kind == "post" and response_artifact_id != artifact_id)
+    ):
+        raise TypeError("archive helper persistence evidence is invalid")
+    persisted_content_type = persisted.get("content_type")
+    if persisted_content_type is not None and not isinstance(
+        persisted_content_type, str
+    ):
+        raise TypeError("archive helper persistence evidence is invalid")
+
+    return HelperBackendEffect(
+        method=method,
+        requested_url=canonical_wire_url(request.url),
+        final_url=canonical_wire_url(response.final_url),
+        request_headers=tuple(
+            (name, value) for name, value in request.headers.items()
+        ),
+        status_code=response.status_code,
+        content_type=response.content_type,
+        response_body=response.body,
+        artifact_id=artifact_id,
+        capture_kind=kind,
+        capture_id=capture_id,
+        url_id=url_id,
+        request_artifact_id=request_artifact_id,
+        response_artifact_id=response_artifact_id,
+        apex_domain_id=apex_domain_id,
+        persisted_finished_at=finished_at,
+        issuer=_HELPER_BACKEND_EFFECT_ISSUER,
+    )
 
 
 def _http_request(parameters: Mapping[str, object], *, method: str) -> FetchRequest:
@@ -657,6 +854,32 @@ def _requested_timeout(parameters: Mapping[str, object], remaining: float) -> fl
             "invalid_arguments", "timeout must be finite and positive"
         )
     return min(float(value), float(remaining))
+
+
+def _plan_entrypoint(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or len(value) > 200
+        or not value.isprintable()
+    ):
+        raise HelperCallError(
+            "invalid_arguments", "plan entrypoint must be bounded canonical text"
+        )
+    return value
+
+
+def _plan_interval(value: object) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= 2_147_483_647
+    ):
+        raise HelperCallError(
+            "invalid_arguments", "plan interval must be a positive INTEGER"
+        )
+    return value
 
 
 def _public_url(value: object) -> str:

@@ -12,7 +12,7 @@ from webarchiver.api.keyset import (
     datetime_cursor_value,
     encode_cursor,
 )
-from webarchiver.db.models import GetCapture, GetUrl, PostCapture
+from webarchiver.db.models import GetCapture, GetUrl, PostCapture, PostUrl
 from webarchiver.time import unix_seconds
 
 router = APIRouter(prefix="/api/executions", tags=["executions"])
@@ -35,15 +35,15 @@ def recent_executions(
 
     candidates: list[tuple[tuple[int, int, int], str, dict[str, object]]] = []
     sources = (
-        ("get", GetCapture, _EXECUTION_KIND_GET),
-        ("post", PostCapture, _EXECUTION_KIND_POST),
+        ("get", GetCapture, GetUrl, _EXECUTION_KIND_GET),
+        ("post", PostCapture, PostUrl, _EXECUTION_KIND_POST),
     )
-    for source, model, kind in sources:
-        rows = _execution_rows(db, model, positions.get(source), limit)
+    for source, model, url_model, kind in sources:
+        rows = _execution_rows(db, model, url_model, positions.get(source), limit)
         if source not in positions:
-            positions[source] = int(rows[0].id) if rows else 0
-        for row in rows:
-            item = _capture_item(row, kind=source)
+            positions[source] = int(rows[0][0].id) if rows else 0
+        for row, url in rows:
+            item = _capture_item(row, url=url, kind=source)
             candidates.append((_execution_key(row, kind), source, item))
     candidates.sort(key=lambda candidate: candidate[0], reverse=True)
     page = candidates[:limit]
@@ -68,26 +68,27 @@ _EXECUTION_KIND_GET = 2
 _EXECUTION_SOURCES = ("get", "post")
 
 
-def _execution_rows(db: Session, model, max_id: int | None, limit: int) -> list[object]:
-    query = db.query(model)
-    if hasattr(model, "is_deleted"):
-        query = query.filter(model.is_deleted.is_(False))
+def _execution_rows(db: Session, model, url_model, max_id: int | None, limit: int) -> list[tuple[object, object]]:
+    query = (
+        db.query(model, url_model)
+        .join(url_model, url_model.id == model.url_id)
+        .filter(model.is_deleted.is_(False), url_model.is_deleted.is_(False))
+    )
     if max_id is not None:
         query = query.filter(model.id <= max_id)
     return query.order_by(model.id.desc()).limit(limit + 1).all()
 
 
 def _execution_key(row: object, kind: int) -> tuple[int, int, int]:
-    return datetime_cursor_value(row.created_at), kind, int(row.id)
+    return datetime_cursor_value(row.finished_at), kind, int(row.id)
 
 
-def _capture_item(row: object, *, kind: str) -> dict[str, object]:
+def _capture_item(row: object, *, url: object, kind: str) -> dict[str, object]:
     return {
         "kind": kind,
         "id": row.id,
-        "final_url": row.final_url,
-        "status": row.status.value,
-        "occurred_at": unix_seconds(row.created_at),
+        "final_url": row.final_url_override or url.original_url,
+        "occurred_at": unix_seconds(row.finished_at),
         "captured_at": unix_seconds(row.finished_at),
     }
 
@@ -122,15 +123,23 @@ def frontier_trace(db: Session = Depends(db_session)) -> dict[str, list]:
 def execution_trace(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     if capture_kind == "get":
         capture = db.query(GetCapture).filter(GetCapture.id == capture_id).one_or_none()
+        url_model = GetUrl
     elif capture_kind == "post":
         capture = db.query(PostCapture).filter(PostCapture.id == capture_id).one_or_none()
+        url_model = PostUrl
     else:
         capture = None
+        url_model = None
+    url = db.get(url_model, capture.url_id) if capture is not None and url_model is not None else None
     return {
         "capture": {
             "id": capture.id if capture else None,
             "kind": capture_kind,
-            "final_url": capture.final_url if capture else None,
+            "final_url": (
+                capture.final_url_override or url.original_url
+                if capture is not None and url is not None
+                else None
+            ),
             "http_status": capture.http_status if capture else None,
         },
         "frontier_children": [],

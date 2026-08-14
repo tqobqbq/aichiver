@@ -20,6 +20,11 @@ from sqlalchemy.orm import Session
 from webarchiver.db.models import ApexSession
 
 _COOKIE_ATTRS = ("secure", "expires", "httpOnly", "sameSite")
+_AUTH_STATE_TO_RESULT: dict[str, bool | None] = {
+    "unknown": None,
+    "logged_in": True,
+    "login_failed": False,
+}
 
 
 def empty_storage_state() -> dict:
@@ -157,8 +162,8 @@ class ApexSessionStore:
             apex_domain_id=apex_domain_id,
             cookies=dict(row.cookies_json) if isinstance(row.cookies_json, dict) else empty_storage_state(),
             sticky_proxy_id=row.sticky_proxy_id,
-            auth_state=row.auth_state,
-            tier_floor=row.tier_floor,
+            auth_state=_auth_state(row.login_succeeded),
+            tier_floor="browser" if row.browser_floor else "requests",
             flags=dict(row.flags_json) if isinstance(row.flags_json, dict) else {},
             user_agent=row.user_agent,
         )
@@ -172,11 +177,16 @@ class ApexSessionStore:
             row.cookies_updated_at = datetime.now(UTC)
         row.cookies_json = state.cookies or None
         row.sticky_proxy_id = state.sticky_proxy_id
-        row.auth_state = state.auth_state
-        row.tier_floor = state.tier_floor
+        try:
+            row.login_succeeded = _AUTH_STATE_TO_RESULT[state.auth_state]
+        except KeyError as exc:
+            raise ValueError(f"invalid apex authentication state: {state.auth_state!r}") from exc
+        if state.tier_floor not in {"requests", "browser"}:
+            raise ValueError(f"invalid escalation tier floor: {state.tier_floor!r}")
+        row.browser_floor = state.tier_floor == "browser"
         row.flags_json = state.flags or None
         row.user_agent = state.user_agent
-        if state.auth_state == "logged_in":
+        if row.login_succeeded is True:
             row.last_login_at = datetime.now(UTC)
         self.db.flush()
         return row
@@ -187,3 +197,11 @@ class ApexSessionStore:
             .filter(ApexSession.apex_domain_id == apex_domain_id)
             .one_or_none()
         )
+
+
+def _auth_state(login_succeeded: bool | None) -> str:
+    if login_succeeded is True:
+        return "logged_in"
+    if login_succeeded is False:
+        return "login_failed"
+    return "unknown"

@@ -1,6 +1,6 @@
 # Site-AI Package 与存储简化：现行设计与实现说明
 
-状态：owner 已确认语义；fresh 主线已经落到当前 dirty working tree。代码边界和聚焦测试已经存在，真实 PostgreSQL、目标 Linux 主机、crash matrix 和全量回归仍是交付验证门。
+状态：owner 已确认语义；fresh 主线已经落到当前 dirty working tree。代码边界和聚焦测试已经存在，真实 PostgreSQL、目标 Linux 主机、crash matrix 和全量回归仍是交付验证门。本文早期允许 package 共享宿主 network namespace、直接联网或使用 raw socket 出站的设计已被取代；现行边界是无 egress package namespace + 宿主 helper 联网。
 
 本文同时记录 Site-AI package、验证、人工审核、Git 发布、运行路由和默认零持久化的现行详细设计及 as-built 边界。产品约束以 `docs/requirements-and-framework.md` 为最高权威；当前高层组合见 `docs/architecture.md`，尚待证明的交付项见 `docs/current-state-and-architecture-debt.md`。历史设计、研究日志和旧 rollout 文档没有规范效力。
 
@@ -17,7 +17,7 @@
 - LLM 自己编写 `prepare` 和 `trial`，平台不规定 trial 次数；动态验证成功后仍必须人工接受。
 - 验证中的数据库效果统一 rollback，接受时只正式运行 `prepare`。
 - 非零 package 共用一个 bare Git，每个 package 有独立线性 accepted 历史；只在人工接受后 commit。
-- package 可通过 `ctx.db` 操作任意项目表，也可任意联网和启动子进程；平台只守住事务、发布一致性、文件来源和进程资源边界。
+- package 可通过 `ctx.db` 操作任意项目表、通过平台 helper 请求公网目标并启动子进程；package 及其子进程在无宿主/公网 egress 的独立 network namespace 中，平台守住事务、发布一致性、文件来源、helper-only egress 和进程资源边界。
 - 普通抓取仍默认零内容持久化，统一 record backend 和逐 trial 历史彻底删除。
 
 ## 2. 不可破坏的系统语义
@@ -49,7 +49,7 @@ site_ai_package_waiting     是否正在生成、验证、审核、发布或删�
 fresh bootstrap 必须先创建：
 
 ```text
-site_ai_packages(id=0, status='active')
+site_ai_packages(id=0, is_active=true)
 ```
 
 对应代码为：
@@ -81,13 +81,13 @@ scripts/site_packages/0/
 
 ```text
 site_ai_packages
-  id          BIGINT PRIMARY KEY
-  status      VARCHAR NOT NULL DEFAULT 'updating'
+  id          INTEGER PRIMARY KEY
+  is_active   BOOLEAN NOT NULL DEFAULT false
   created_at  TIMESTAMPTZ NOT NULL
   updated_at  TIMESTAMPTZ NOT NULL
 ```
 
-业务层只产生两个 status：
+wire/API只暴露两个由`is_active`派生的生命周期值：
 
 - `updating`：新 package 尚未接受、已有 package 正在修改、正在发布，或 active 代码已被确认存在 package 级错误。
 - `active`：当前 accepted ref、运行快照和必要数据库准备均已成功发布，可以接收新执行。
@@ -100,7 +100,8 @@ site_ai_packages
 - predecessor、version、content hash、Git ref 或 commit ID；
 - production 运行计数、软删除和回滚指针。
 
-status 使用普通字符串，不建 enum、CHECK 或 trigger。业务代码写入未知状态是错误，路由读取到任何非 `active` 值都 fail closed。
+数据库不保存这两个字符串，也不为它们建立enum、codebook、CHECK或trigger；`false`表示`updating`，
+`true`表示`active`。业务边界负责wire值映射，路由只在`is_active=true`时准入。
 
 所有已分配的非零 package ID 全局永不复用，无论对应行后来因拒绝还是显式删除而消失。普通 ID allocator 从 1 单调前进，bootstrap `0` 不参与普通分配。
 
@@ -110,11 +111,11 @@ status 使用普通字符串，不建 enum、CHECK 或 trigger。业务代码写
 
 ```text
 site_ai_package_id
-  BIGINT NOT NULL DEFAULT 0
+  INTEGER NOT NULL DEFAULT 0
   REFERENCES site_ai_packages(id) ON DELETE RESTRICT
 
 pending_site_ai_package_id
-  BIGINT NULL
+  INTEGER NULL
   REFERENCES site_ai_packages(id) ON DELETE RESTRICT
 
 site_ai_package_waiting
@@ -123,7 +124,8 @@ site_ai_package_waiting
 
 两个 package ID 都建立普通索引。waiting 不单独建索引，除非最终查询计划证明有真实热查询需要。
 
-数据库不强制 `waiting/pending/status` 的组合关系。原因是 waiting=true 且 pending=NULL 在 LLM 尚未选定 package 时合法；其他流程一致性由 apex 行锁和旧值 CAS 保证。
+数据库不强制`waiting/pending/is_active`的组合关系。原因是waiting=true且pending=NULL在LLM尚未选定
+package时合法；其他流程一致性由apex行锁和旧值CAS保证。
 
 ### 3.3 `crawl_plans`
 
@@ -131,13 +133,15 @@ plan 的身份属于 apex，不属于 package 文件：
 
 ```text
 crawl_plans
-  apex_domain_id  BIGINT NOT NULL REFERENCES apex_domains(id)
+  apex_domain_id  INTEGER NOT NULL REFERENCES apex_domains(id)
   entrypoint      VARCHAR NOT NULL
   ...plan schedule/cursor fields...
 
 UNIQUE (apex_domain_id, entrypoint)
 ```
 
+- 上述身份列是 PostgreSQL 有符号 32 位整数；当前 schema 的完整整数宽度矩阵见
+  `docs/persistence-principles.md`。
 - `entrypoint` 是传给 `router.run` 的逻辑名称，不是 `文件.py:函数名`。
 - package 原地更新或 apex 换 binding 都不自动清空 plan cursor。若新代码需要改变业务数据或 cursor 语义，由 accepted `prepare` 在同一正式事务中处理。
 - 删除 `route_script_id`，也不增加 bound package version。
@@ -158,11 +162,12 @@ review_instruction      nullable，有界，覆盖旧意见而非追加历史
 candidate_digest        nullable，仅在完整验证成功后存在
 claim_owner             nullable
 claim_expires_at        nullable
-claim_epoch             BIGINT NOT NULL DEFAULT 0；单调 fencing epoch，审核态时也是 review epoch
+claim_epoch             INTEGER NOT NULL DEFAULT 0；单调 fencing epoch，审核态时也是 review epoch
 必要时间字段
 ```
 
-- apex 和 target package 只保留必要外键；operation/state 不建 enum 或 CHECK。
+- apex 和 target package 只保留必要外键；operation/state 以 coded `SMALLINT`
+  持久化，不使用 PostgreSQL native enum，也不增加 CHECK。
 - `fencing/draining` 只用于 `operation=delete`；这些是可恢复 job 协调态，不是额外 package status，package 仍严格只有 `updating/active`。
 - 候选源码、diff、trial 内容、网络响应、LLM transcript 和逐次错误不写入数据库。
 - claim 查询只在实际查询计划需要时建立一个最小索引，不预建状态组合索引集合。
@@ -180,7 +185,7 @@ claim_epoch             BIGINT NOT NULL DEFAULT 0；单调 fencing epoch，审�
 
 明确不增加：
 
-- status enum/CHECK、ID 正负 CHECK、JSON schema CHECK；
+- package lifecycle enum/CHECK、ID 正负 CHECK、JSON schema CHECK；
 - waiting/pending 工作流 CHECK；
 - 自动修正状态的 trigger；
 - package hash/version/审核/trial 计数；
@@ -288,7 +293,7 @@ candidate digest 使用稳定的相对路径、文件类型/执行位和文件 b
 - Git ref 是 accepted 源码真相；`scripts/site_packages/<id>/` 或实际 runtime 路径只是可重建导出。
 - 每次发布先导出到新的 immutable release，核对 digest，fsync 文件和父目录，再原子切换 package 的 runtime pointer。
 - 每个 complete release 含只读 manifest，至少记录 package ID、commit OID、tree/candidate digest 和 complete marker；pointer 永不指向未 complete release。多执行节点必须从同一 durable bare Git materialize并验证同一 ref，不能把某节点本地 pointer 冒充全局完成。
-- accepted snapshot 以只读方式挂载。运行进程使用独立 UID、mount/PID namespace 和清洁 environment/fd，看不到 bare Git、candidate、其他 package 源码、主项目 `.git` 或宿主凭据；这些文件边界不得被解释成禁止任意网络客户端或 raw socket。
+- accepted snapshot 以只读方式挂载。运行进程使用独立 UID、network/mount/PID namespace 和清洁 environment/fd，看不到 bare Git、candidate、其他 package 源码、主项目 `.git` 或宿主凭据。network namespace 没有宿主/公网 egress；child 除 stdio 外无继承 fd，只能经只读挂载目录中的 pathname Unix socket 新连宿主 RPC。普通 INET socket 无 route，raw socket 因零 capability 不可用，子进程继承同一边界。
 - 每次 invocation 只有独立且由 tmpfs/quota 限制的 scratch 可写；validation 的 `prepare` 与 `trial` 共用同一个 scratch，正式 `prepare` 和每次 `router.run` 各使用新的 scratch。
 - `ctx.browser` 运行时，package 与 browser 共用这一 invocation scratch 总额度，不是各自拿到一份完整上限。平台冻结 package leaf，从该 mount namespace 的 `/proc/<pid>/root/scratch` 计量已用量，再以剩余额度创建 browser bubblewrap 的独立 tmpfs。package 保持冻结直到 browser worker 排空，解冻成功后才返回调用结果。
 - invocation 结束时分别对 worker leaf 使用 cgroup v2 `cgroup.kill` 并等待其 `populated=0`；DB transaction 终结且 DB broker leaf 退出后，还必须证明 invocation 父 cgroup `populated=0`，再删除 scratch 和资源树。package 不能把宿主本地文件当作持久状态。
@@ -315,21 +320,27 @@ candidate digest 使用稳定的相对路径、文件类型/执行位和文件 b
 `prepare`、`trial` 和 `router.run` 都允许：
 
 - 使用 `ctx.http` / `ctx.browser`；
-- 自建 requests/httpx 或其他网络客户端；
-- 使用 raw socket；
+- 使用 `ctx.archive_capture` 抓取并显式保存；
 - 启动子进程；
-- 在 `prepare` 中联网。
+- 在 `prepare` 中通过平台 helper 联网。
 
-不要求网络必须经过平台 helper。结果是：
+package child 及其后代位于无宿主/公网 egress 的独立 network namespace。普通 INET socket 即使创建也
+无法连接宿主 localhost 或公网，raw socket 因 capability set 清零而不可用，subprocess 继承同一边界。
+helper、DB broker 和控制 RPC 通过只读挂载目录中的 pathname Unix socket 新连接，不是继承 fd。无法建立
+或验证这些事实时 invocation fail closed。
 
-- 平台 helper 的单请求 timeout、响应大小和 apex fixed-window policy 只约束 helper 自身；
-- 直接网络可以绕过这些限制，只能可靠受到 cgroup 总时间、总内存及其他 OS 资源边界约束；
-- 进程退出后不得遗留后台子进程；cgroup/PID namespace 必须能捕获 double-fork，而不能只 kill 直接 child。平台不额外禁止 raw socket，也不把它偷换成“只能普通 TCP/UDP socket”。
+所有公网连接必须经过平台 helper。结果是：
+
+- 单请求 timeout、响应大小、URL policy 和 apex fixed-window policy 位于宿主 helper 边界；
+- 宿主 transport 可配置 `direct`、`pool:auto` 或 opaque route；`direct` 只表示 helper worker 直连，runtime child 不获得 proxy 坐标或逐调用 route 选择接口；
+- scheduler plan 的宿主预算在 dispatch `ctx.http.get/post`、`ctx.browser.fetch` 或 `ctx.archive_capture` 前预扣一次 `max_fetches`，失败也消费；exhaustion latch 不能被 package 捕获后清除；
+- `max_seconds` 由宿主 monotonic deadline 强制并收紧 child/helper 工作时间，不依赖候选自报；
+- 进程退出后不得遗留后台子进程；cgroup/PID namespace 必须能捕获 double-fork，而不能只 kill 直接 child。
 
 ### 6.3 数据库
 
 - 三个入口都可读取、插入、更新、删除、建表、改表或删表，目标可以是任何项目表；不区分公共表、当前 package 表或其他 package 表。
-- 对项目 PostgreSQL 的所有操作只通过 `ctx.db`。package 不得到 DSN、密码、可继承连接 fd、原生 connection/cursor，也不能自行 commit、rollback 或创建第二个项目数据库连接；外部数据库仍可作为普通网络服务访问，但不属于项目 transaction。
+- 对项目 PostgreSQL 的所有操作只通过 `ctx.db`。package 不得到 DSN、密码、可继承连接 fd、原生 connection/cursor，也不能自行 commit、rollback 或创建第二个项目数据库连接。package 没有任意 TCP egress，因此也不能用外部数据库协议绕过 broker；通过获准 HTTP(S) helper 产生的外部服务效果不属于项目 transaction。
 - `ctx.db` 使用进程外 broker/RPC，把针对任意项目表的 DML 和可事务化 DDL 绑定到平台持有的当前 transaction，同时不把数据库凭据交给 package。运行网络也不得直接暴露免密 DB socket。
 - fresh PostgreSQL 使用一个共同的 `NOLOGIN` owner role 持有项目 schema 和对象；平台 app login 与 broker data login 都是该 owner 的 `INHERIT` member。受信任宿主连接在 migration、bootstrap 和 package SQL 前显式 `SET ROLE` 到共同 owner，使平台和 package 新建对象始终具有同一 owner；login 凭据和已认证 connection 只存在于宿主 broker/platform 进程，绝不进入 package child。
 - “任意项目表”不等于任意 transaction/session/role/cluster/server-file 命令。broker 拒绝 `BEGIN/COMMIT/ROLLBACK/SAVEPOINT`、role/cluster 管理、`ALTER SYSTEM`、server file/program 等破坏平台边界的语句；执行角色不是 superuser，也没有 role-admin、server-file/program 或 backend-signal 等集群权限。
@@ -344,7 +355,7 @@ candidate digest 使用稳定的相对路径、文件类型/执行位和文件 b
 
 “验证始终 rollback”只保证同一 PostgreSQL transaction 内可事务化的数据变化：
 
-- 网络请求、对象存储、外部数据库和外部服务效果不可 rollback；
+- 已由平台 helper 发出的网络请求、对象存储和外部服务效果不可 rollback；
 - PostgreSQL sequence 的 `nextval/setval` 不随 transaction rollback 撤销，identity 取号也不会回收；
 - 事务外系统的日志或服务端行为也不可 rollback；
 - 验证、正式 `prepare` 和故障重试都可能重复外部效果，不提供 exactly-once。
@@ -380,7 +391,7 @@ candidate digest 使用稳定的相对路径、文件类型/执行位和文件 b
 
 **创建新 package**
 
-- 分配永不复用的新 ID，插入 `status=updating` 行，pending 指向它。
+- 分配永不复用的新 ID，插入`is_active=false`行，pending指向它。
 - candidate 在 Git 外生成。
 - 人工拒绝后硬删除行和目录；sequence 的空洞保留，不尝试复用 ID。
 
@@ -511,7 +522,8 @@ candidate digest 使用稳定的相对路径、文件类型/执行位和文件 b
 
 ### 9.3 接受发布协议
 
-Git、文件系统和 PostgreSQL 不能组成真正的单一原子事务。实现必须使用 `package.status=updating` 作为 crash-durable 执行围栏，并按可恢复 saga 发布，不能把一次 rename 宣称为跨系统原子。
+Git、文件系统和PostgreSQL不能组成真正的单一原子事务。实现必须使用`package.is_active=false`作为
+crash-durable执行围栏，并按可恢复saga发布，不能把一次rename宣称为跨系统原子。
 
 发布顺序：
 
@@ -523,7 +535,8 @@ Git、文件系统和 PostgreSQL 不能组成真正的单一原子事务。实�
 6. 用 expected-old CAS 将 `refs/packages/<id>/accepted` 指向 accepted commit；只有 CAS winner 才能继续。确保 accepted ref durable 后，在 package 仍 updating 时把 runtime pointer 原子切到带 complete marker 的新 release。无代码变化时 publishing ref 可指向现有 accepted ref，且跳过空 commit/ref/runtime 替换，但后续步骤不省略。
 7. `BEGIN`，从新 snapshot 调用正式 `prepare(ctx)`，不调用 `trial`。
 8. `prepare` 正常返回后，先关闭本次 invocation 的 ctx/helper/broker ingress，终止并等待 package/helper worker leaf 达到 `populated=0`，确认没有未结算 RPC、后台子进程或越界返回。任一清理或确认失败都按 `prepare` 失败处理并 rollback；DB broker leaf 保留到步骤 10 的事务终结。
-9. 只有步骤 8 明确成功后，平台才以旧值 CAS 写入：target status=`active`、apex current=pending、pending=NULL、waiting=false，并把 job 标记为 `activated`；任一 affected-row 不是 1 都抛错。
+9. 只有步骤8明确成功后，平台才以旧值CAS写入：target `is_active=true`、apex current=pending、
+   pending=NULL、waiting=false，并把job标记为`activated`；任一affected-row不是1都抛错。
 10. `COMMIT` 后关闭 physical data connection、证明 backend/DB broker leaf 已消失，再证明 invocation 父 cgroup `populated=0` 并释放 package/global gate。然后删除 candidate、publishing ref、无 frame 引用的旧 runtime，最后删除已完成 job。
 
 步骤 7～10 共用一个 transaction，其中正式 `prepare` 的可事务化数据库变化和步骤 9 的状态 CAS 原子提交。步骤 1～6 依赖的恢复 journal 只由现有 `llm_jobs` 当前状态、job-scoped base/candidate refs 和 runtime complete marker 组成，不新增历史表；它们与 updating 围栏和恢复器共同达到 fail closed。全局 DB 维护窗口只覆盖步骤 5～10，不覆盖 digest、Git commit 或 release 导出。
@@ -559,12 +572,14 @@ Git、文件系统和 PostgreSQL 不能组成真正的单一原子事务。实�
 
 ```text
 apex.site_ai_package_waiting = false
-AND current package.status = 'active'
+AND current package.is_active = true
 AND current accepted Git/runtime snapshot 可验证
 AND 当前没有覆盖它的 package generation/delete 独占 gate
 ```
 
-持有 global shared execution lease 后，准入采用非阻塞双检：初读状态，尝试取得 package shared generation lease，再复查 current、waiting、status 和 snapshot；复查成功才是 frame 开始的线性化点。package gate 冲突时先重读数据库，只有可靠确认 waiting 或 current package 非 active 才进入取消结算；原因无法确认时不推进 cursor。
+持有global shared execution lease后，准入采用非阻塞双检：初读状态，尝试取得package shared generation
+lease，再复查current、waiting、`is_active`和snapshot；复查成功才是frame开始的线性化点。package gate
+冲突时先重读数据库，只有可靠确认waiting或current package非active才进入取消结算；原因无法确认时不推进cursor。
 
 ### 10.2 waiting/updating 时直接取消
 
@@ -582,7 +597,7 @@ global execution gate 冲突不适用本节：它发生在选择项之前，按�
 
 ### 10.3 DB 故障是另一种语义
 
-如果无法可靠读取 binding/status、登记取消或提交 cursor：
+如果无法可靠读取binding/`is_active`、登记取消或提交cursor：
 
 - 不运行 current，也不猜测默认 `0`；
 - 不臆测性推进 cursor；
@@ -590,11 +605,12 @@ global execution gate 冲突不适用本节：它发生在选择项之前，按�
 
 因此“waiting/updating 取消并推进”不适用于数据库本身不可用。
 
-GET sweep 使用唯一的短生命周期协调表 `sweep_completions(round_number, url_id, kind)`，其中 kind 只有
-`success / failed / cancelled`。它不是 attempt history或URL state machine。可靠取消只提交 cancelled
-marker，不修改 `get_urls` 的 attempt/success/failure字段；RUN success 把 package authored effects、URL
-success摘要和success marker放在同一个 invocation transaction；普通package失败回滚 authored
-transaction后，由平台把URL failure摘要和failed marker放在同一个平台transaction。
+GET sweep 使用唯一的短生命周期协调表 `sweep_completions`，每行只有 `url_id`；当前轮次号只存于
+singleton `sweep_state`，成功/失败/取消由 URL 结算事实或其缺省表达，marker 不重复保存 round 或
+outcome。它不是 attempt history或URL state machine。可靠取消只提交该URL的marker，不修改 `get_urls`
+的 attempt/success/failure字段；RUN success 把 package authored effects、URL success摘要和marker放在
+同一个 invocation transaction；普通package失败回滚 authored transaction后，由平台把URL failure摘要
+和marker放在同一个平台transaction。
 
 进程内只缓存“marker已提交”的通知。cursor flush必须重新验证marker存在，只越过连续完成前缀，并在
 同一个transaction写`sweep_state.cursor`和删除已消费marker。任一 COMMIT/gate/DB结果不确定时不把通知
@@ -664,7 +680,8 @@ transaction后，由平台把URL failure摘要和failed marker放在同一个平
 
 ### 12.2 显式 archive capture
 
-保留 `get_captures`、`post_captures`、`request_bodies` 和 `artifacts` 只服务显式归档路径。进入该路径时继续保证：
+显式archive capture使用`get_captures`、`post_captures`和`artifacts`；POST请求bytes由
+`post_captures.request_artifact_id`直接引用Artifact，不建立request-body中间表。进入该路径时继续保证：
 
 - URL/request body/capture/Artifact 关系原子；
 - exact bytes 和 Content-Type 校验；
@@ -707,7 +724,7 @@ fresh 主线已经实现，不再维护分阶段的未来实施顺序。当前 d
 
 上述是代码和聚焦测试层面的 as-built 事实，不是 production-ready 声明。交付前仍需取得并记录以下证据：
 
-1. 在目标 Linux 主机实测 delegated cgroup v2、bubblewrap、独立 UID/GID、只读 mount、PID namespace、scratch quota、raw socket、double-fork 与 cleanup；
+1. 在目标 Linux 主机实测 delegated cgroup v2、bubblewrap、独立 UID/GID、只读 mount、network/PID namespace、scratch quota、helper-only egress、普通 INET socket 无 route、零 capability/raw socket 不可用、子进程无法绕过、double-fork 与 cleanup；
 2. 使用真实 PostgreSQL 运行 opt-in broker integration，并验证 DDL/DML rollback、CAS commit、COMMIT 结果不确定、worker crash、物理连接关闭和 backend 消失；
 3. 对 accepted ref、export、complete marker、pointer swap、正式 `prepare`、DB COMMIT、job cleanup 和 delete 边界执行 crash/SIGKILL/multi-process recovery matrix；
 4. 在目标 cgroup v2 上实测父层 aggregate memory/PID、四类 leaf 清理和 browser scratch 冻结/剩余额度协议，并完成 Python 全量测试、frontend test/build/audit、schema drift、route inventory 和 legacy 负向扫描。
@@ -718,9 +735,9 @@ fresh 主线已经实现，不再维护分阶段的未来实施顺序。当前 d
 
 ### 14.1 Schema 与默认路由
 
-- fresh bootstrap 只产生目标 schema并预置 `id=0, active`；
+- fresh bootstrap只产生目标schema并预置`id=0, is_active=true`；
 - apex current 默认 0 且 NOT NULL，current/pending FK 与索引存在；
-- package status 默认 updating，数据库没有 status CHECK/enum/trigger；
+- package `is_active`默认false，数据库没有字符串status列或生命周期CHECK/enum/trigger；
 - plan 唯一身份是 apex + logical entrypoint；
 - 四张删除表和 package/capture 旧字段完全不存在；
 - 不存在 upgrade、backfill 或 downgrade 测试。
@@ -786,7 +803,7 @@ fresh 主线已经实现，不再维护分阶段的未来实施顺序。当前 d
 - None/JSON/bytes 不自动写内容表或对象存储；
 - validation/runtime 分别继承全局默认并应用 package override；
 - 非有限、非正数或未知 limit fail closed，没有隐藏全局硬上限；
-- raw socket/自建客户端可运行，并验证它不被错误声称受 helper per-request/apex 限流保护。
+- package 和子进程的普通 INET socket 无法连接宿主或公网，raw socket 因零 capability 不可用；只有宿主 helper worker 联网，`direct` route 不改变该事实。
 
 ### 14.7 发布恢复与删除
 
@@ -836,9 +853,10 @@ make local-gate
 | validation 可长时间暂停同 DB 的项目入口 | 使用 effective validation limit 和可取消 gate；无全局硬上限意味着错误配置仍可能造成很长维护窗口，这是已接受取舍 |
 | candidate DDL 即使应用暂停也可能锁住外部 DB client | 接受 PostgreSQL 正常锁语义；人工审核期间不持锁 |
 | candidate/package 可操作任意项目表 | candidate 在人工审核前的 validation 已获得该能力；生成器和候选从此时起即属于 trusted-code threat model，不存在 package 间数据隔离 |
-| 任意表读取 + 任意网络允许数据外传 | 不声称存在防泄漏网络沙箱；不暴露宿主/DB凭据只能降低额外风险，不能阻止 package 发送它有权读取的数据 |
-| 无 status CHECK/工作流 trigger | 平台流程以锁/CAS保证自身写入；任意 SQL 破坏控制行时只能 fail closed并人工修复 |
-| 直接网络绕过 apex 限流和单请求边界 | 接受；只可靠执行 cgroup 总资源限制 |
+| 任意表读取 + 公网 helper 仍允许数据外传 | network namespace 阻止直连绕过，但不能阻止 package 把它有权读取的数据放入通过平台策略的 helper URL/header/body；仍按 trusted code 审核 |
+| 无 package lifecycle CHECK/工作流 trigger | 平台流程以锁/CAS保证自身写入；任意 SQL 破坏控制行时只能 fail closed并人工修复 |
+| package 尝试直接网络绕过 helper policy | 无 egress network namespace 阻断；边界无法验证时 fail closed，不降级为共享宿主网络 |
+| plan 代码捕获预算异常并继续 | host-only exhaustion latch 阻止普通成功；`max_fetches` 在 dispatch 前预扣，`max_seconds` 由宿主 deadline 强制 |
 | 网络/对象存储/sequence 效果不能 rollback | 接受；prepare 需可重入，外部 exactly-once 不提供 |
 | package 可设置极高但有限的 limits | 前端展示 effective limits并允许 operator 取消；按决定不设全局硬上限 |
 | Git/FS/DB 无跨系统 ACID | 使用 updating 围栏、publishing job、immutable snapshot、CAS 和启动恢复器；不执行半发布代码 |
@@ -851,7 +869,7 @@ make local-gate
 | package 删除不清业务数据 | 避免猜测表归属；数据清理由显式 accepted prepare 或独立人工操作负责 |
 | runtime 不允许依赖宿主可写文件 | 使用 DB、对象存储或外部服务显式持久化；本地 scratch 只用于一次 invocation |
 
-这里最重要的安全事实是：允许任意项目表读写、任意联网和子进程后，未审核 candidate 在 rollback 型 validation 中就已经能读取和外传项目数据或制造外部效果。生成器、candidate 和 accepted package 都必须被视为受信任代码；人工审核只决定是否发布，不是安全隔离边界。cgroup、只读 snapshot 和凭据隔离只保证资源与发布来源，不能提供数据访问隔离或防外传承诺。
+这里最重要的安全事实是：即使 package 不能直接出站，未审核 candidate 在 rollback 型 validation 中仍能读取任意项目表，并把数据放入获准的公网 helper 请求或制造外部效果。生成器、candidate 和 accepted package 都必须被视为受信任代码；人工审核只决定是否发布，不是数据隔离边界。network namespace、cgroup、只读 snapshot 和凭据隔离缩小绕过面，但不能提供 package 间数据访问隔离或完整防外传承诺。
 
 ## 16. 持续不变量与交付门
 
@@ -865,7 +883,7 @@ make local-gate
 6. 修改、拒绝、接受、新建、复用、已知错误修复和 lifecycle-only 分支均按本文结算；
 7. accepted-only Git、digest、immutable runtime、updating 围栏和 crash recovery 不会执行半发布代码；
 8. waiting/updating 取消推进平台 cursor但不伪造 attempt/result，DB 故障则不推进；
-9. authoring MCP 无 DSN 且每工具调用使用 fresh gated DB scope；ctx.db transaction、任意项目表能力、任意网络/子进程和 effective limits 与文档一致；
+9. authoring MCP 无 DSN 且每工具调用使用 fresh gated DB scope；ctx.db transaction、任意项目表能力、helper-only egress、子进程和 effective limits 与文档一致；
 10. 单一 invocation 父 cgroup 汇总 package/DB/HTTP/browser memory/PID，leaf 只承担单类 worker 结算，browser scratch 严格使用冻结后的剩余额度；
 11. 普通抓取默认零内容持久化，显式 archive capture 仍可严格离线回放；
 12. 删除 package 不遗留可路由代码，也不误删业务数据；

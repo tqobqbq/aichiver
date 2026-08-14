@@ -34,8 +34,7 @@ from webarchiver.site_ai.path_safety import (
     resolve_under,
 )
 
-
-REFERENCE_PROFILE = "webarchiver-site-ai-production-source-snapshot-v25"
+REFERENCE_PROFILE = "webarchiver-site-ai-production-source-snapshot-v55"
 REFERENCE_MANIFEST_VERSION = 1
 REFERENCE_MANIFEST_FILE = "SOURCE_SNAPSHOT.json"
 REFERENCE_README_FILE = "AGENT_REFERENCE.md"
@@ -77,6 +76,61 @@ _SOURCE_DIRECT_FILES = frozenset(
         "docs/site-ai-package-storage-simplification-plan.md",
     }
 )
+_SOURCE_EXCLUDED_FILES = frozenset(
+    {
+        # Host-only review/evaluation implementations are not package authoring
+        # interfaces and can reveal acceptance or generation-control internals.
+        # authoring_tool_contract.py remains because the pinned MCP runtime
+        # imports it before serving any model tool request.
+        "src/webarchiver/site_ai/acceptance_source_set.py",
+        "src/webarchiver/site_ai/acceptance_source_snapshot.py",
+        "src/webarchiver/site_ai/admitted_run_receipt.py",
+        "src/webarchiver/site_ai/authoring_audit_contract.py",
+        "src/webarchiver/site_ai/candidate_review_isolation.py",
+        "src/webarchiver/site_ai/disposable_acceptance.py",
+        "src/webarchiver/site_ai/failed_draft_review.py",
+        "src/webarchiver/site_ai/host_validation_qualification.py",
+        "src/webarchiver/site_ai/knowledge_review.py",
+        "src/webarchiver/site_ai/production_acceptance_oracle.py",
+        "src/webarchiver/site_ai/production_disposable_acceptance.py",
+        "src/webarchiver/site_ai/production_disposable_fixture.py",
+        "src/webarchiver/site_ai/production_disposable_guardian.py",
+        "src/webarchiver/site_ai/production_trial_readback.py",
+        "src/webarchiver/site_ai/production_trial_evidence.py",
+        "src/webarchiver/site_ai/refused_draft_review.py",
+        "src/webarchiver/site_ai/report_bound_knowledge_inspection.py",
+        "src/webarchiver/site_ai/report_bound_validation_feedback.py",
+        "src/webarchiver/site_ai/resolver_boundary.py",
+        "src/webarchiver/site_ai/safe_report_projection.py",
+    }
+)
+# These host-control modules remain in the signed source tree because the
+# anonymous MCP subprocess imports from that same pinned tree.  They are not
+# candidate interfaces, so the model-facing reference tools must treat them as
+# absent.  The Codex workspace has no filesystem route to this runtime tree.
+_MODEL_HIDDEN_SOURCE_FILES = frozenset(
+    {
+        # These files must remain in the signed runtime snapshot because the
+        # authoring MCP imports them.  Their effective prompt/schema/reference
+        # text is already injected, however, and exposing their source would
+        # duplicate input and reveal the model-visibility implementation.
+        "src/webarchiver/site_ai/agent_reference.py",
+        "src/webarchiver/ai/authoring_lock_guard.py",
+        "src/webarchiver/site_ai/agent_codex.py",
+        "src/webarchiver/site_ai/agent_generation.py",
+        "src/webarchiver/site_ai/agent_prompts.py",
+        "src/webarchiver/site_ai/agent_supervisor.py",
+        "src/webarchiver/site_ai/agent_workflow_adapter.py",
+        "src/webarchiver/site_ai/authoring_tool_broker.py",
+        "src/webarchiver/site_ai/authoring_tool_contract.py",
+        "src/webarchiver/site_ai/candidate_visibility.py",
+        "src/webarchiver/site_ai/generation_guide.py",
+        "src/webarchiver/site_ai/model_visibility.py",
+        "src/webarchiver/site_ai/preflight.py",
+        "src/webarchiver/site_ai/semantic_validation.py",
+        "src/webarchiver/site_ai/tool_catalog.py",
+    }
+)
 _REQUIRED_SOURCE_FILES = frozenset(
     {
         "docs/requirements-and-framework.md",
@@ -91,6 +145,7 @@ _REQUIRED_SOURCE_FILES = frozenset(
         "src/webarchiver/site_ai/lifecycle_executor.py",
         "src/webarchiver/site_ai/router_runtime.py",
         "src/webarchiver/site_ai/tool_catalog.py",
+        "src/webarchiver/site_ai/trial_evidence_manifest.py",
     }
 )
 _SOURCE_TEXT_SUFFIXES = frozenset(
@@ -193,33 +248,6 @@ _PRIVATE_KEY_RE = re.compile(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
 # available for every snapshot-indexed file.
 _REFERENCE_ENTRYPOINTS: tuple[dict[str, object], ...] = (
     {
-        "role": "site_ai_prompt",
-        "purpose": (
-            "fresh autonomous package-authoring prompt and trusted target-context "
-            "assembly"
-        ),
-        "path": "src/webarchiver/site_ai/agent_prompts.py",
-        "symbols": ["AUTONOMOUS_BUILD_PROMPT", "build_autonomous_prompt"],
-    },
-    {
-        "role": "generation_guide",
-        "purpose": (
-            "small topic-based guide for the fixed package, lifecycle, data, and "
-            "validation contracts"
-        ),
-        "path": "src/webarchiver/site_ai/generation_guide.py",
-        "symbols": ["GENERATION_GUIDE_VERSION", "read_generation_guide"],
-    },
-    {
-        "role": "tool_catalog",
-        "purpose": (
-            "authoritative schemas for reference, evidence, draft, validation, and "
-            "finish tools"
-        ),
-        "path": "src/webarchiver/site_ai/tool_catalog.py",
-        "symbols": ["site_ai_tool_definitions"],
-    },
-    {
         "role": "package_contract",
         "purpose": (
             "static fixed-entry validation for router.py:run and "
@@ -277,30 +305,6 @@ _REFERENCE_ENTRYPOINTS: tuple[dict[str, object], ...] = (
         ),
         "path": "src/webarchiver/site_ai/router_runtime.py",
         "symbols": ["RouterExecutor"],
-    },
-    {
-        "role": "authoritative_requirements",
-        "purpose": "highest-authority product and engineering constraints",
-        "path": "docs/requirements-and-framework.md",
-        "symbols": [],
-    },
-    {
-        "role": "fresh_package_design",
-        "purpose": (
-            "detailed fresh-schema package, review, publication, routing, and "
-            "persistence design"
-        ),
-        "path": "docs/site-ai-package-storage-simplification-plan.md",
-        "symbols": [],
-    },
-    {
-        "role": "package_authoring_guide",
-        "purpose": (
-            "concise examples for router.py, lifecycle.py, ctx, explicit persistence, "
-            "and LIMITS"
-        ),
-        "path": "docs/script-authoring.md",
-        "symbols": [],
     },
 )
 _PROFILE_MARKER = f"Profile: `{REFERENCE_PROFILE}`."
@@ -432,6 +436,7 @@ def validate_agent_reference_tree(
 def list_reference_files(
     reference_root: str | Path,
     *,
+    expected_sha256: str | None = None,
     prefix: str = "",
     limit: int = 100,
     offset: int = 0,
@@ -439,9 +444,15 @@ def list_reference_files(
     """List manifest-verified relative files with bounded pagination."""
 
     root = _validated_reference_root(reference_root)
-    snapshot = _load_and_validate_snapshot(root)
+    snapshot = _load_and_validate_snapshot(
+        root,
+        expected_sha256=expected_sha256,
+    )
     relative = _reference_relative_path(prefix, allow_empty=True, label="prefix")
-    permitted = _snapshot_paths_below(_snapshot_paths(snapshot), relative)
+    permitted = _snapshot_paths_below(
+        _model_visible_snapshot_paths(snapshot),
+        relative,
+    )
     if not permitted:
         raise FileNotFoundError(
             f"reference prefix does not exist: {relative.as_posix()}"
@@ -476,9 +487,7 @@ def list_reference_files(
         "total": len(files),
         "items": page,
         "next_offset": (
-            next_offset
-            if relative.parts and next_offset < len(files)
-            else None
+            next_offset if relative.parts and next_offset < len(files) else None
         ),
         **(
             {"reference_workflow": _reference_workflow(root, snapshot)}
@@ -491,6 +500,7 @@ def list_reference_files(
 def read_reference_file(
     reference_root: str | Path,
     *,
+    expected_sha256: str | None = None,
     path: str,
     symbol: str | None = None,
     offset: int = 0,
@@ -499,13 +509,21 @@ def read_reference_file(
     """Read one manifest-verified UTF-8 file page or top-level symbol."""
 
     root = _validated_reference_root(reference_root)
-    snapshot = _load_and_validate_snapshot(root)
+    snapshot = _load_and_validate_snapshot(
+        root,
+        expected_sha256=expected_sha256,
+    )
+    metadata = _snapshot_metadata(snapshot)
     relative = _reference_relative_path(path, allow_empty=False, label="path")
-    if relative.as_posix() not in _snapshot_paths(snapshot):
+    if relative.as_posix() not in _model_visible_snapshot_paths(snapshot):
         raise FileNotFoundError(
             f"reference file is outside the source snapshot: {relative.as_posix()}"
         )
-    content = _read_reference_text(root, relative)
+    content = _read_reference_text(
+        root,
+        relative,
+        fingerprint=metadata[relative.as_posix()],
+    )
     projection: dict[str, object] = {}
     if symbol is not None:
         content, projection = _reference_symbol_projection(
@@ -544,6 +562,7 @@ def read_reference_file(
 def search_reference_files(
     reference_root: str | Path,
     *,
+    expected_sha256: str | None = None,
     query: str,
     prefix: str = "",
     limit: int = 50,
@@ -569,21 +588,38 @@ def search_reference_files(
         maximum=_REFERENCE_SEARCH_MAX_MATCHES,
     )
     root = _validated_reference_root(reference_root)
-    snapshot = _load_and_validate_snapshot(root)
+    snapshot = _load_and_validate_snapshot(
+        root,
+        expected_sha256=expected_sha256,
+    )
     relative = _reference_relative_path(prefix, allow_empty=True, label="prefix")
-    paths = _snapshot_paths_below(_snapshot_paths(snapshot), relative)
+    paths = _snapshot_paths_below(
+        _model_visible_snapshot_paths(snapshot),
+        relative,
+    )
     if not paths:
         raise FileNotFoundError(
             f"reference prefix does not exist: {relative.as_posix()}"
         )
 
     matches: list[dict[str, object]] = []
+    metadata = _snapshot_metadata(snapshot)
     matched_files: set[str] = set()
     scanned_chars = 0
     truncated = False
     for relative_path in paths:
-        content = _read_reference_text(root, Path(relative_path))
+        content = _read_reference_text(
+            root,
+            Path(relative_path),
+            fingerprint=metadata[relative_path],
+        )
         scanned_chars += len(content)
+        symbol_ranges = (
+            _reference_search_symbol_ranges(content, path=relative_path)
+            if needle in content
+            else ()
+        )
+        symbol_starts = [item[0] for item in symbol_ranges]
         line_starts = [0]
         line_starts.extend(
             index + 1 for index, character in enumerate(content) if character == "\n"
@@ -594,13 +630,20 @@ def search_reference_files(
             if index < 0:
                 break
             line_index = bisect_right(line_starts, index) - 1
-            matches.append(
-                {
-                    "path": relative_path,
-                    "line": line_index + 1,
-                    "column": index - line_starts[line_index] + 1,
-                }
+            match = {
+                "path": relative_path,
+                "line": line_index + 1,
+                "column": index - line_starts[line_index] + 1,
+            }
+            symbol = _reference_search_symbol_at(
+                symbol_ranges,
+                symbol_starts=symbol_starts,
+                start=index,
+                end=index + len(needle),
             )
+            if symbol is not None:
+                match["symbol"] = symbol
+            matches.append(match)
             matched_files.add(relative_path)
             start = index + max(1, len(needle))
             if len(matches) >= _REFERENCE_SEARCH_MAX_MATCHES:
@@ -700,7 +743,9 @@ def _walk_source_tree(source: Path, directory: Path) -> list[str]:
         try:
             info = entry.stat(follow_symlinks=False)
         except OSError as exc:
-            raise RuntimeError("production source entry could not be inspected") from exc
+            raise RuntimeError(
+                "production source entry could not be inspected"
+            ) from exc
         if stat.S_ISLNK(info.st_mode):
             raise PathSafetyError("production source profile contains a symlink")
         if stat.S_ISDIR(info.st_mode):
@@ -729,6 +774,8 @@ def _source_relative_allowed(relative: Path) -> bool:
 
 
 def _source_path_excluded(relative: Path) -> bool:
+    if relative.as_posix() in _SOURCE_EXCLUDED_FILES:
+        return True
     lowered_parts = tuple(part.casefold() for part in relative.parts)
     name = lowered_parts[-1] if lowered_parts else ""
     if any(part in _EXCLUDED_COMPONENTS for part in lowered_parts):
@@ -823,13 +870,13 @@ def _forbidden_literal(value: object) -> bytes:
 
 def _normalized_forbidden_literals(values: Iterable[object]) -> tuple[bytes, ...]:
     return tuple(
-        literal
-        for item in values
-        if len(literal := _forbidden_literal(item)) >= 4
+        literal for item in values if len(literal := _forbidden_literal(item)) >= 4
     )
 
 
-def _source_pass_signature(files: Iterable[_SourceFile]) -> tuple[tuple[object, ...], ...]:
+def _source_pass_signature(
+    files: Iterable[_SourceFile],
+) -> tuple[tuple[object, ...], ...]:
     return tuple((item.path, item.size, item.sha256) for item in files)
 
 
@@ -893,7 +940,9 @@ def _load_and_validate_snapshot(
     forbidden_literals: tuple[bytes, ...] = (),
 ) -> dict[str, object]:
     assert_no_symlinks(root, label="agent reference tree")
-    manifest_path = _reference_target(root, Path(REFERENCE_MANIFEST_FILE), label="manifest")
+    manifest_path = _reference_target(
+        root, Path(REFERENCE_MANIFEST_FILE), label="manifest"
+    )
     try:
         manifest_bytes = manifest_path.read_bytes()
     except OSError as exc:
@@ -939,12 +988,18 @@ def _load_and_validate_snapshot(
         digest = raw_row.get("sha256")
         if not isinstance(path, str):
             raise ValueError("agent reference tree manifest path is invalid")
-        relative = _reference_relative_path(path, allow_empty=False, label="manifest path")
+        relative = _reference_relative_path(
+            path, allow_empty=False, label="manifest path"
+        )
         normalized = relative.as_posix()
         if normalized in seen or normalized == REFERENCE_MANIFEST_FILE:
             raise ValueError("agent reference tree manifest path is invalid")
-        if normalized != REFERENCE_README_FILE and not _source_relative_allowed(relative):
-            raise ValueError("agent reference tree manifest path is outside its source profile")
+        if normalized != REFERENCE_README_FILE and not _source_relative_allowed(
+            relative
+        ):
+            raise ValueError(
+                "agent reference tree manifest path is outside its source profile"
+            )
         if (
             not isinstance(size, int)
             or isinstance(size, bool)
@@ -1050,6 +1105,15 @@ def _snapshot_paths(snapshot: Mapping[str, object]) -> set[str]:
     } | {REFERENCE_MANIFEST_FILE}
 
 
+def _model_visible_snapshot_paths(snapshot: Mapping[str, object]) -> set[str]:
+    """Project the signed runtime tree onto the model-readable reference."""
+
+    return _snapshot_paths(snapshot) - {
+        REFERENCE_MANIFEST_FILE,
+        *_MODEL_HIDDEN_SOURCE_FILES,
+    }
+
+
 def _snapshot_metadata(snapshot: Mapping[str, object]) -> dict[str, dict[str, object]]:
     metadata = {
         str(row["path"]): {
@@ -1079,20 +1143,61 @@ def _snapshot_paths_below(paths: Iterable[str], prefix: Path) -> list[str]:
     )
 
 
-def _read_reference_text(root: Path, relative: Path) -> str:
+def _read_reference_text(
+    root: Path,
+    relative: Path,
+    *,
+    fingerprint: Mapping[str, object],
+) -> str:
     target = _reference_target(root, relative, label="path")
-    if not target.is_file():
+    expected_size = fingerprint.get("bytes")
+    expected_sha256 = fingerprint.get("sha256")
+    if (
+        not isinstance(expected_size, int)
+        or isinstance(expected_size, bool)
+        or expected_size < 0
+        or not isinstance(expected_sha256, str)
+        or _SHA256_RE.fullmatch(expected_sha256) is None
+    ):
+        raise ValueError("reference file fingerprint is invalid")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(target, flags)
+    except FileNotFoundError as exc:
         raise FileNotFoundError(
             f"reference file does not exist: {relative.as_posix()}"
-        )
-    try:
-        return target.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("reference file is not UTF-8 text") from exc
+        ) from exc
     except OSError as exc:
         raise RuntimeError(
-            f"reference file could not be read: {relative.as_posix()}"
+            f"reference file could not be opened: {relative.as_posix()}"
         ) from exc
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise PathSafetyError("reference path is not a plain file")
+        payload = bytearray()
+        remaining = expected_size + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(65_536, remaining))
+            if not chunk:
+                break
+            payload.extend(chunk)
+            remaining -= len(chunk)
+        after = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    if (
+        (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+        or len(payload) != expected_size
+        or after.st_size != expected_size
+        or hashlib.sha256(payload).hexdigest() != expected_sha256
+    ):
+        raise ValueError("reference file changed after snapshot validation")
+    try:
+        return bytes(payload).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("reference file is not UTF-8 text") from exc
 
 
 def _reference_symbol_projection(
@@ -1144,7 +1249,9 @@ def _reference_symbol_projection(
     end = line_starts[end_line - 1] + end_column
     try:
         projected = source[start:end].decode("utf-8")
-    except UnicodeDecodeError as exc:  # pragma: no cover - AST positions are UTF-8 bytes
+    except (
+        UnicodeDecodeError
+    ) as exc:  # pragma: no cover - AST positions are UTF-8 bytes
         raise ValueError("reference symbol source boundaries are invalid") from exc
     return projected, {
         "symbol": requested,
@@ -1169,6 +1276,81 @@ def _top_level_bound_names(node: ast.stmt) -> tuple[str, ...]:
     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
         return (node.target.id,)
     return ()
+
+
+def _reference_search_symbol_ranges(
+    content: str,
+    *,
+    path: str,
+) -> tuple[tuple[int, int, str], ...]:
+    """Return directly readable, uniquely named top-level Python ranges."""
+
+    if not path.endswith(".py"):
+        return ()
+    try:
+        module = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return ()
+
+    names_by_node: list[tuple[ast.stmt, tuple[str, ...]]] = []
+    name_counts: dict[str, int] = {}
+    for node in module.body:
+        names = _top_level_bound_names(node)
+        names_by_node.append((node, names))
+        for name in names:
+            name_counts[name] = name_counts.get(name, 0) + 1
+
+    lines = content.splitlines(keepends=True)
+    line_starts = [0]
+    for line in lines:
+        line_starts.append(line_starts[-1] + len(line))
+
+    def character_offset(line_number: int, byte_column: int) -> int:
+        if line_number < 1 or line_number > len(lines) or byte_column < 0:
+            raise ValueError("reference AST source boundary is invalid")
+        line = lines[line_number - 1]
+        encoded = line.encode("utf-8")
+        if byte_column > len(encoded):
+            raise ValueError("reference AST source boundary is invalid")
+        return line_starts[line_number - 1] + len(encoded[:byte_column].decode("utf-8"))
+
+    ranges: list[tuple[int, int, str]] = []
+    for node, names in names_by_node:
+        readable_names = [name for name in names if name_counts.get(name) == 1]
+        if not readable_names:
+            continue
+        start_line = int(node.lineno)
+        start_column = int(node.col_offset)
+        decorators = getattr(node, "decorator_list", ())
+        if decorators:
+            start_line = min(int(decorator.lineno) for decorator in decorators)
+            start_column = 0
+        end_line = int(node.end_lineno or node.lineno)
+        end_column = int(node.end_col_offset or node.col_offset)
+        try:
+            start = character_offset(start_line, start_column)
+            end = character_offset(end_line, end_column)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if start < end:
+            ranges.append((start, end, readable_names[0]))
+    return tuple(sorted(ranges))
+
+
+def _reference_search_symbol_at(
+    ranges: tuple[tuple[int, int, str], ...],
+    *,
+    symbol_starts: list[int],
+    start: int,
+    end: int,
+) -> str | None:
+    if not ranges:
+        return None
+    index = bisect_right(symbol_starts, start) - 1
+    if index < 0:
+        return None
+    range_start, range_end, symbol = ranges[index]
+    return symbol if range_start <= start and end <= range_end else None
 
 
 def _validated_reference_root(reference_root: str | Path) -> Path:
@@ -1245,7 +1427,7 @@ def _reference_workflow(
     root: Path,
     snapshot: Mapping[str, object],
 ) -> dict[str, object]:
-    paths = _snapshot_paths(snapshot)
+    paths = _model_visible_snapshot_paths(snapshot)
     entrypoints = [
         dict(item)
         for item in _REFERENCE_ENTRYPOINTS
@@ -1255,13 +1437,11 @@ def _reference_workflow(
         "profile": REFERENCE_PROFILE,
         "strategy": "progressive",
         "instruction": (
-            "Use the fresh prompt, generation guide, tool schemas, and authoritative "
-            "requirements first. The only fixed package entrypoints are router.py:run "
-            "and lifecycle.py:LIMITS/prepare/trial. For a concrete unresolved "
-            "implementation question, search a distinctive literal, then read only "
-            "the smallest relevant source range. The complete clean-room production "
-            "source snapshot is read-only; write the isolated package only through "
-            "draft-relative MCP tools."
+            "The current prompt and tool schemas are already injected, and the generation guide is available by topic; do not reread their "
+            "source here. Broad requirements and design plans are last-resort references, not entrypoints. The only fixed package interfaces are "
+            "router.py:run and lifecycle.py:LIMITS/prepare/trial. For a concrete unresolved implementation gap, search one exact symbol or distinctive "
+            "literal, then read only the returned top-level Python symbol; use a bounded range only when no symbol exists. The complete clean-room "
+            "production source snapshot is read-only; write the isolated package only through draft-relative MCP tools."
         ),
         "entrypoints": entrypoints,
         "source_snapshot_available": True,
@@ -1300,10 +1480,9 @@ def _reference_readme(source_files: Iterable[_SourceFile]) -> str:
         ),
         "## Progressive entrypoints\n",
         (
-            "Use the fresh prompt, generation guide, tool schemas, and authoritative "
-            "requirements first. Search for one distinctive literal only when a "
-            "concrete implementation question remains, then read the smallest relevant "
-            "range."
+            "The current prompt and tool schemas are already injected, and the generation guide is available by topic; do not reread their source. "
+            "Broad requirements and design plans are not entrypoints. When a concrete implementation gap remains, search one exact symbol or "
+            "distinctive literal and read only the returned top-level Python symbol; use a bounded range only when no symbol exists."
         ),
     ]
     for item in _REFERENCE_ENTRYPOINTS:
@@ -1311,9 +1490,7 @@ def _reference_readme(source_files: Iterable[_SourceFile]) -> str:
             continue
         symbols = ", ".join(f"`{symbol}`" for symbol in item["symbols"])
         suffix = f"; suggested symbols: {symbols}" if symbols else ""
-        rows.append(
-            f"- `{item['path']}` ({item['role']}): {item['purpose']}{suffix}"
-        )
+        rows.append(f"- `{item['path']}` ({item['role']}): {item['purpose']}{suffix}")
     return "\n".join(rows) + "\n"
 
 

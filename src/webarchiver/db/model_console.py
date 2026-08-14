@@ -5,26 +5,32 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
-    BigInteger,
     DateTime,
-    Enum,
     ForeignKey,
     Index,
     String,
     Text,
-    UniqueConstraint,
+    func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from webarchiver.db.enums import HumanLabelKind
-from webarchiver.db.model_base import Base, BigIntPk, CreatedOnlyMixin, JSONB, TimestampMixin
+from webarchiver.db.enums import (
+    HumanJudgment,
+    HumanSubjectKind,
+    LlmOperation,
+    LlmState,
+)
+from webarchiver.db.model_base import (
+    Base,
+    JSONB,
+    SignedInt16Enum,
+    SignedInt32,
+    SignedInt64,
+)
 
 
-def _enum_values(enum_cls: type) -> list[str]:
-    return [member.value for member in enum_cls]  # type: ignore[attr-defined]
-
-
-class RuntimeSetting(TimestampMixin, Base):
+class RuntimeSetting(Base):
     """DB overlay for whitelisted runtime parameters.
 
     The whitelist and value validation live in the application layer; only
@@ -33,68 +39,109 @@ class RuntimeSetting(TimestampMixin, Base):
     """
 
     __tablename__ = "runtime_settings"
-    __table_args__ = (
-        UniqueConstraint("key", name="uq_runtime_settings_key"),
-    )
 
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    key: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    key: Mapped[str] = mapped_column(String(120), primary_key=True)
     value_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
     updated_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
-class LlmJob(TimestampMixin, Base):
+class LlmJob(Base):
     """The bounded coordination state of one unfinished package workflow."""
 
     __tablename__ = "llm_jobs"
-    __table_args__ = {"sqlite_autoincrement": True}
+    __table_args__ = (
+        Index(
+            "ix_llm_jobs_target_package_id",
+            "target_package_id",
+            postgresql_where=text("target_package_id IS NOT NULL"),
+        ),
+    )
 
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
     apex_domain_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+        SignedInt32,
         ForeignKey("apex_domains.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
     )
     target_package_id: Mapped[int | None] = mapped_column(
-        BigInteger,
+        SignedInt32,
         ForeignKey("site_ai_packages.id", ondelete="RESTRICT"),
         nullable=True,
-        index=True,
     )
-    operation: Mapped[str] = mapped_column(String(24), nullable=False)
-    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    claim_epoch: Mapped[int] = mapped_column(
+        SignedInt32,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    operation: Mapped[LlmOperation] = mapped_column(
+        SignedInt16Enum(LlmOperation),
+        nullable=False,
+    )
+    state: Mapped[LlmState] = mapped_column(
+        SignedInt16Enum(LlmState),
+        nullable=False,
+    )
     review_instruction: Mapped[str | None] = mapped_column(Text, nullable=True)
     candidate_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
     claim_owner: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    claim_epoch: Mapped[int] = mapped_column(
-        BigInteger,
-        default=0,
-        server_default="0",
-        nullable=False,
-    )
-    claim_expires_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-    )
 
 
-class HumanLabel(CreatedOnlyMixin, Base):
+class HumanLabel(Base):
     """Append-only human judgment over one of the supported subject tables."""
 
     __tablename__ = "human_labels"
-    __table_args__ = (
-        Index("ix_human_labels_kind_subject", "kind", "subject_kind", "subject_id"),
-    )
-
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    kind: Mapped[HumanLabelKind] = mapped_column(
-        Enum(HumanLabelKind, name="human_label_kind", values_callable=_enum_values),
+    subject_id: Mapped[int] = mapped_column(SignedInt64, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
         nullable=False,
     )
-    subject_kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    subject_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    label: Mapped[str] = mapped_column(String(32), nullable=False)
+    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    subject_kind: Mapped[HumanSubjectKind] = mapped_column(
+        SignedInt16Enum(HumanSubjectKind),
+        nullable=False,
+    )
+    judgment: Mapped[HumanJudgment] = mapped_column(
+        SignedInt16Enum(HumanJudgment),
+        nullable=False,
+    )
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
     evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+Index(
+    "ix_human_labels_subject_judgment_history",
+    HumanLabel.subject_kind,
+    HumanLabel.judgment,
+    HumanLabel.subject_id,
+    HumanLabel.id.desc(),
+)

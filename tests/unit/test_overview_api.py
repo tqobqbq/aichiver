@@ -89,9 +89,9 @@ class _OverviewDb:
 
 def _fixture_db() -> _OverviewDb:
     packages = [
-        SimpleNamespace(id=7, status="updating", updated_at=None),
-        SimpleNamespace(id=6, status="active", updated_at=None),
-        SimpleNamespace(id=0, status="active", updated_at=None),
+        SimpleNamespace(id=7, is_active=False, updated_at=None),
+        SimpleNamespace(id=6, is_active=True, updated_at=None),
+        SimpleNamespace(id=0, is_active=True, updated_at=None),
     ]
     domains = [
         SimpleNamespace(
@@ -190,7 +190,7 @@ def test_system_overview_reports_fresh_package_and_routing_state() -> None:
 
 def test_system_overview_limits_recent_packages_without_losing_totals() -> None:
     packages = [
-        SimpleNamespace(id=identifier, status="active", updated_at=None)
+        SimpleNamespace(id=identifier, is_active=True, updated_at=None)
         for identifier in range(15, -1, -1)
     ]
     result = system_overview(
@@ -257,10 +257,10 @@ def test_operator_dashboard_summarizes_fresh_runtime_and_package_bindings() -> N
         "storage": {
             "status": "healthy",
             "storage_backend": "LocalArtifactStorage",
-            "active_artifact_count": 1,
+            "artifact_file_row_count": 1,
             "valid_physical_pack_count": 1,
             "physical_orphan_pack_paths_count": 0,
-            "missing_reference_file_ids_count": 0,
+            "missing_pack_file_ids_count": 0,
         },
     }
 

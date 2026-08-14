@@ -4,12 +4,13 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import ForeignKeyConstraint, Text, UniqueConstraint, create_engine, event
+from sqlalchemy import Engine, ForeignKeyConstraint, Text, UniqueConstraint
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import webarchiver.db.models as models
 import webarchiver.storage.shared as shared_storage
+from webarchiver.artifact_identity import pack_artifact_content_key
 from webarchiver.http_content_type import normalize_content_type_header
 from webarchiver.site_ai.tool_queries_sql import _infer_artifact_content_type
 
@@ -42,17 +43,19 @@ def _hide_first_query_result(monkeypatch, db: Session, model: type) -> None:
 
 class _PackStorage:
     def __init__(self) -> None:
-        self.writes: list[tuple[bytes, str | None]] = []
+        self.writes: list[bytes] = []
+        self.reads: list[str] = []
         self.payloads: dict[str, bytes] = {}
 
-    def put_bytes(self, data: bytes, *, db, content_hash: str, content_type: str | None):
-        _ = db, content_hash
-        self.writes.append((data, content_type))
+    def put_bytes(self, data: bytes, *, db):
+        _ = db
+        self.writes.append(data)
         offset = len(self.writes) * 100
         self.payloads[f"artifact-pack://1/{offset}/{len(data)}"] = data
         return SimpleNamespace(file_id=1, offset=offset)
 
     def get_bytes(self, key: str) -> bytes:
+        self.reads.append(key)
         try:
             return self.payloads[key]
         except KeyError as exc:
@@ -60,71 +63,52 @@ class _PackStorage:
 
 
 @pytest.fixture
-def request_identity_db(monkeypatch):
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-
-    @event.listens_for(engine, "connect")
-    def enable_foreign_keys(connection, _record) -> None:
-        connection.execute("PRAGMA foreign_keys=ON")
-
-    models.Base.metadata.create_all(engine)
+def request_identity_db(monkeypatch, postgres_database_engine: Engine):
     storage = _PackStorage()
     monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: storage)
-    with Session(engine) as db:
-        db.add_all(
-            [
-                models.ArtifactFile(id=1, written_bytes=0),
-                models.SiteAiPackage(id=0, status="active"),
-            ]
-        )
+    with Session(postgres_database_engine) as db:
+        db.add(models.SiteAiPackage(id=0, is_active=True))
+        db.flush()
+        db.add(models.ArtifactFile(id=1, written_bytes=0))
         db.commit()
         yield db, storage
-    engine.dispose()
 
 
-def test_request_body_and_url_identity_schema_is_canonical_and_cross_dialect() -> None:
+def test_request_artifact_and_url_identity_schema_is_canonical_on_postgresql() -> None:
     content_type_table = models.Base.metadata.tables["content_type_codes"]
     assert isinstance(content_type_table.c.name.type, Text)
-
-    request_body_table = models.Base.metadata.tables.get("request_bodies")
-    assert request_body_table is not None
-    assert set(request_body_table.c.keys()) == {
-        "id",
-        "artifact_id",
-        "request_content_type_code",
-    }
-    assert request_body_table.c.artifact_id.nullable is False
-    assert request_body_table.c.request_content_type_code.nullable is False
-    assert {str(foreign_key.target_fullname) for foreign_key in request_body_table.foreign_keys} == {
-        "artifacts.id",
-        "content_type_codes.id",
-    }
-    unique_column_sets = {
-        tuple(column.name for column in constraint.columns)
-        for constraint in request_body_table.constraints
-        if isinstance(constraint, UniqueConstraint)
-    }
-    assert ("artifact_id", "request_content_type_code") in unique_column_sets
+    assert set(content_type_table.c.keys()) == {"id", "name"}
+    assert "request_bodies" not in models.Base.metadata.tables
 
     full_domain_table = models.Base.metadata.tables["full_domains"]
-    full_domain_unique_indexes = [index for index in full_domain_table.indexes if index.unique]
-    assert {tuple(column.name for column in index.columns) for index in full_domain_unique_indexes} == {
-        ("apex_domain_id",),
-        ("apex_domain_id", "subdomain"),
+    full_domain_unique_constraints = {
+        tuple(column.name for column in constraint.columns)
+        for constraint in full_domain_table.constraints
+        if isinstance(constraint, UniqueConstraint)
     }
-    for index in full_domain_unique_indexes:
-        assert index.dialect_options["postgresql"]["where"] is not None
-        assert index.dialect_options["sqlite"]["where"] is not None
+    assert full_domain_unique_constraints == {("apex_domain_id", "subdomain")}
+    constraint = next(
+        constraint
+        for constraint in full_domain_table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    )
+    assert constraint.dialect_options["postgresql"]["nulls_not_distinct"] is True
 
     assert "urls" not in models.Base.metadata.tables
     assert "request_method_codes" not in models.Base.metadata.tables
 
     get_url_table = models.Base.metadata.tables["get_urls"]
-    for retired_column in ("method_code", "request_body_id", "request_retry_safe", "idempotency_key", "state"):
+    for retired_column in (
+        "method_code",
+        "request_body_id",
+        "request_retry_safe",
+        "idempotency_key",
+        "scheme_code",
+        "state",
+    ):
         assert retired_column not in get_url_table.c
     assert {str(foreign_key.target_fullname) for foreign_key in get_url_table.foreign_keys} == {
         "full_domains.id",
-        "scheme_codes.id",
     }
     get_url_unique_constraints = {
         constraint.name: tuple(column.name for column in constraint.columns)
@@ -132,7 +116,7 @@ def test_request_body_and_url_identity_schema_is_canonical_and_cross_dialect() -
         if isinstance(constraint, UniqueConstraint)
     }
     assert get_url_unique_constraints == {
-        "uq_get_urls_identity": ("full_domain_id", "scheme_code", "path"),
+        "uq_get_urls_identity": ("full_domain_id", "is_https", "path_digest"),
     }
     assert not [index for index in get_url_table.indexes if index.unique]
 
@@ -140,19 +124,16 @@ def test_request_body_and_url_identity_schema_is_canonical_and_cross_dialect() -
     assert set(post_url_table.c.keys()) == {
         "id",
         "full_domain_id",
-        "scheme_code",
+        "is_https",
+        "is_deleted",
+        "path_digest",
         "path",
         "request_content_type_code",
         "original_url",
-        "created_at",
-        "updated_at",
-        "deleted_at",
-        "is_deleted",
     }
     assert post_url_table.c.request_content_type_code.nullable is False
     assert {str(foreign_key.target_fullname) for foreign_key in post_url_table.foreign_keys} == {
         "full_domains.id",
-        "scheme_codes.id",
         "content_type_codes.id",
     }
     post_url_unique_constraints = {
@@ -161,25 +142,32 @@ def test_request_body_and_url_identity_schema_is_canonical_and_cross_dialect() -
         if isinstance(constraint, UniqueConstraint)
     }
     assert post_url_unique_constraints == {
-        "uq_post_urls_identity": ("full_domain_id", "scheme_code", "path", "request_content_type_code"),
+        "uq_post_urls_identity": (
+            "full_domain_id",
+            "is_https",
+            "path_digest",
+            "request_content_type_code",
+        ),
     }
 
     post_capture_table = models.Base.metadata.tables["post_captures"]
-    assert post_capture_table.c.request_body_id.nullable is False
-    assert "request_artifact_id" not in post_capture_table.c
+    assert post_capture_table.c.request_artifact_id.nullable is False
+    assert "request_body_id" not in post_capture_table.c
     assert "request_content_type_code" not in post_capture_table.c
     assert {str(foreign_key.target_fullname) for foreign_key in post_capture_table.c.url_id.foreign_keys} == {
         "post_urls.id"
     }
     assert {
-        str(foreign_key.target_fullname) for foreign_key in post_capture_table.c.request_body_id.foreign_keys
-    } == {"request_bodies.id"}
+        str(foreign_key.target_fullname)
+        for foreign_key in post_capture_table.c.request_artifact_id.foreign_keys
+    } == {"artifacts.id"}
     assert any(
-        tuple(column.name for column in index.columns) == ("request_body_id", "url_id")
+        tuple(column.name for column in index.columns)
+        == ("request_artifact_id", "url_id")
         for index in post_capture_table.indexes
     )
-    # The request body is endpoint-independent now: no composite FK ties
-    # (url_id, request_body_id) back to the url row.
+    # Request bytes are endpoint-independent artifacts: no composite FK ties
+    # (url_id, request_artifact_id) back to the URL row.
     assert all(
         len(constraint.columns) == 1
         for constraint in post_capture_table.constraints
@@ -187,30 +175,40 @@ def test_request_body_and_url_identity_schema_is_canonical_and_cross_dialect() -
     )
 
 
-def test_get_or_create_request_body_reuses_only_matching_bytes_and_content_type(request_identity_db) -> None:
+def test_request_artifacts_are_content_addressed_independently_of_post_content_type(
+    request_identity_db,
+) -> None:
     db, storage = request_identity_db
-    helper = getattr(shared_storage, "get_or_create_request_body")
+    payload = b'{"page": 1}'
 
-    json_body = helper(db, b'{"page": 1}', "Application/JSON")
-    same_json_body = helper(db, b'{"page": 1}', " application/json ")
-    text_body = helper(db, b'{"page": 1}', "text/plain")
-    other_json_body = helper(db, b'{"page": 2}', "application/json")
-    empty_json_body = helper(db, b"", "application/json")
+    first = shared_storage.store_artifact(db, payload, "application/json")
+    same = shared_storage.store_artifact(db, payload, "text/plain")
+    other = shared_storage.store_artifact(db, b'{"page": 2}', "application/json")
+    empty = shared_storage.store_artifact(db, b"", "application/json")
+    json_url = shared_storage.get_or_create_post_url(
+        db,
+        "https://example.com/items",
+        request_content_type="Application/JSON",
+    )
+    text_url = shared_storage.get_or_create_post_url(
+        db,
+        "https://example.com/items",
+        request_content_type="text/plain",
+    )
 
-    assert same_json_body.id == json_body.id
-    assert text_body.id != json_body.id
-    assert text_body.artifact_id == json_body.artifact_id
-    assert other_json_body.artifact_id != json_body.artifact_id
-    assert empty_json_body.artifact_id is not None
-    assert db.get(models.Artifact, empty_json_body.artifact_id).size_bytes == 0
+    assert same.id == first.id
+    assert other.id != first.id
+    assert empty.size_bytes == 0
+    assert json_url.id != text_url.id
     assert storage.writes == [
-        (b'{"page": 1}', "application/json"),
-        (b'{"page": 2}', "application/json"),
-        (b"", "application/json"),
+        payload,
+        b'{"page": 2}',
+        b"",
     ]
+    assert storage.reads == []
 
 
-def test_store_artifact_revives_soft_deleted_content_without_rewriting_packfile(
+def test_store_artifact_revives_soft_deleted_content_without_accessing_storage(
     request_identity_db,
 ) -> None:
     db, storage = request_identity_db
@@ -220,7 +218,6 @@ def test_store_artifact_revives_soft_deleted_content_without_rewriting_packfile(
     db.flush()
     original_location = (artifact.file_id, artifact.offset, artifact.size_bytes, artifact.content_hash)
     artifact.is_deleted = True
-    artifact.deleted_at = datetime.now(UTC)
     db.flush()
 
     revived = shared_storage.store_artifact(db, payload, "application/octet-stream")
@@ -228,13 +225,13 @@ def test_store_artifact_revives_soft_deleted_content_without_rewriting_packfile(
 
     assert revived.id == artifact.id
     assert revived.is_deleted is False
-    assert revived.deleted_at is None
     assert (revived.file_id, revived.offset, revived.size_bytes, revived.content_hash) == original_location
-    assert storage.writes == [(payload, "application/octet-stream")]
+    assert storage.writes == [payload]
+    assert storage.reads == []
 
 
 @pytest.mark.parametrize("damage", ["missing", "corrupt"])
-def test_store_artifact_rejects_soft_deleted_missing_or_corrupt_packfile_slice(
+def test_store_artifact_revives_content_key_hit_without_reading_packfile_slice(
     request_identity_db,
     damage,
 ) -> None:
@@ -245,26 +242,26 @@ def test_store_artifact_rejects_soft_deleted_missing_or_corrupt_packfile_slice(
     db.flush()
     original_location = artifact.storage_path
     artifact.is_deleted = True
-    artifact.deleted_at = datetime.now(UTC)
     if damage == "missing":
         storage.payloads.pop(original_location)
     else:
         storage.payloads[original_location] = b"corrupt"
     db.flush()
 
-    with pytest.raises(
-        shared_storage.ArtifactReuseIntegrityError,
-        match="unavailable|do not match",
-    ):
-        shared_storage.store_artifact(db, payload, "application/octet-stream")
+    revived = shared_storage.store_artifact(
+        db,
+        payload,
+        "application/octet-stream",
+    )
 
-    assert artifact.is_deleted is True
-    assert artifact.deleted_at is not None
-    assert artifact.storage_path == original_location
-    assert storage.writes == [(payload, "application/octet-stream")]
+    assert revived.id == artifact.id
+    assert revived.is_deleted is False
+    assert revived.storage_path == original_location
+    assert storage.writes == [payload]
+    assert storage.reads == []
 
 
-def test_request_content_type_rejects_unpersistable_values_before_artifact_write(
+def test_post_content_type_rejects_unpersistable_values_without_writing_artifacts(
     request_identity_db,
 ) -> None:
     db, storage = request_identity_db
@@ -276,7 +273,11 @@ def test_request_content_type_rejects_unpersistable_values_before_artifact_write
     )
     for value in invalid_values:
         with pytest.raises(ValueError, match="Content-Type"):
-            shared_storage.get_or_create_request_body(db, b"payload", value)
+            shared_storage.get_or_create_post_url(
+                db,
+                "https://example.com/items",
+                request_content_type=value,
+            )
 
     assert storage.writes == []
     assert db.query(models.Artifact).count() == 0
@@ -295,13 +296,7 @@ def test_get_or_create_helpers_recover_from_concurrent_unique_conflicts(
     with monkeypatch.context() as scoped:
         _hide_first_query_result(scoped, db, models.Artifact)
         assert shared_storage.store_artifact(db, payload, "application/json").id == artifact.id
-
-    request_body = shared_storage.get_or_create_request_body(db, payload, "application/json")
-    db.commit()
-    with monkeypatch.context() as scoped:
-        _hide_first_query_result(scoped, db, models.RequestBody)
-        recovered_body = shared_storage.get_or_create_request_body(db, payload, "application/json")
-    assert recovered_body.id == request_body.id
+    assert _storage.reads == []
 
     get_url = shared_storage.get_or_create_url(db, "https://example.com/items")
     db.commit()
@@ -356,49 +351,39 @@ def test_root_and_subdomain_full_domain_identity_is_unique_and_race_safe(
     db.rollback()
 
 
-def test_multipart_request_identity_replaces_random_boundary(request_identity_db) -> None:
+@pytest.mark.parametrize(
+    "media_type",
+    ("multipart/form-data", "application/x-boundary-stream"),
+)
+def test_post_url_identity_records_only_boundary_presence(
+    request_identity_db,
+    media_type: str,
+) -> None:
     db, storage = request_identity_db
 
-    first = shared_storage.get_or_create_request_body(
-        db,
-        b"--AaB03X--",
-        "Multipart/Form-Data; Boundary=AaB03X",
-    )
-    equivalent = shared_storage.get_or_create_request_body(
-        db,
-        b"--AaB03X--",
-        'multipart/form-data; boundary="AaB03X"',
-    )
-    random_boundary_equivalent = shared_storage.get_or_create_request_body(
-        db,
-        b"--OtherBoundary--",
-        "multipart/form-data; boundary=OtherBoundary",
-    )
-    different_parameter = shared_storage.get_or_create_request_body(
-        db,
-        b"--AaB03x--",
-        "multipart/form-data; boundary=AaB03x",
-    )
     first_url = shared_storage.get_or_create_post_url(
         db,
         "https://example.com/upload",
-        request_content_type="multipart/form-data; boundary=AaB03X",
+        request_content_type=f"{media_type}; boundary=AaB03X",
     )
     random_boundary_url = shared_storage.get_or_create_post_url(
         db,
         "https://example.com/upload",
-        request_content_type="multipart/form-data; boundary=OtherBoundary",
+        request_content_type=f"{media_type}; boundary=OtherBoundary",
+    )
+    already_normalized_url = shared_storage.get_or_create_post_url(
+        db,
+        "https://example.com/upload",
+        request_content_type=f"{media_type}; boundary",
     )
 
-    first_code = db.get(models.ContentTypeCode, first.request_content_type_code)
-    assert equivalent.id == first.id
-    assert random_boundary_equivalent.id == first.id
-    assert different_parameter.id == first.id
-    assert random_boundary_url.id == first_url.id
-    assert first_url.request_content_type_code == first.request_content_type_code
-    assert first_code.name == "multipart/form-data"
-    fixed = shared_storage.get_settings().multipart_boundary.encode("ascii")
-    assert storage.writes == [(b"--" + fixed + b"--", "multipart/form-data")]
+    assert random_boundary_url.id == already_normalized_url.id == first_url.id
+    first_code = db.get(models.ContentTypeCode, first_url.request_content_type_code)
+    assert first_code.name == f"{media_type}; boundary"
+    assert "AaB03X" not in first_code.name
+    assert "OtherBoundary" not in first_code.name
+    assert shared_storage.get_settings().multipart_boundary not in first_code.name
+    assert storage.writes == []
 
 
 def test_response_content_type_codebook_accepts_normalized_values_longer_than_request_limit(
@@ -438,7 +423,8 @@ def test_get_and_post_url_identity_is_unique_at_the_database_level(request_ident
     db.add(
         models.GetUrl(
             full_domain_id=get_url.full_domain_id,
-            scheme_code=get_url.scheme_code,
+            is_https=get_url.is_https,
+            path_digest=get_url.path_digest,
             path=get_url.path,
             original_url=get_url.original_url,
         )
@@ -450,7 +436,8 @@ def test_get_and_post_url_identity_is_unique_at_the_database_level(request_ident
     db.add(
         models.PostUrl(
             full_domain_id=post_url.full_domain_id,
-            scheme_code=post_url.scheme_code,
+            is_https=post_url.is_https,
+            path_digest=post_url.path_digest,
             path=post_url.path,
             request_content_type_code=post_url.request_content_type_code,
             original_url=post_url.original_url,
@@ -479,27 +466,41 @@ def test_new_url_rows_use_the_shared_browser_wire_identity(request_identity_db) 
     assert post_url.original_url == canonical_url
 
 
-def test_request_artifact_content_type_is_inferred_through_request_body(request_identity_db) -> None:
+def test_request_artifact_content_type_is_inferred_through_post_capture(request_identity_db) -> None:
     db, _storage = request_identity_db
-    request_body = shared_storage.get_or_create_request_body(db, b'{"page": 1}', "application/json")
+    request_artifact = shared_storage.store_artifact(
+        db,
+        b'{"page": 1}',
+        "application/json",
+    )
+    response_artifact = shared_storage.store_artifact(db, b"ok", "text/plain")
     post_url = shared_storage.get_or_create_post_url(
         db,
         "https://example.com/items",
         request_content_type="application/json",
     )
+    response_content_type_code = shared_storage.content_type_codes.get_or_create(
+        db,
+        "text/plain",
+    )
+    now = datetime.now(UTC)
     db.add(
         models.PostCapture(
             url_id=post_url.id,
-            request_body_id=request_body.id,
-            response_artifact_id=None,
-            content_type_code=None,
-            final_url="https://example.com/items",
+            request_artifact_id=request_artifact.id,
+            response_artifact_id=response_artifact.id,
+            started_at=now,
+            finished_at=now,
+            content_type_code=response_content_type_code,
             is_deleted=False,
         )
     )
     db.flush()
 
-    assert _infer_artifact_content_type(SimpleNamespace(db=db), request_body.artifact_id) == "application/json"
+    assert (
+        _infer_artifact_content_type(SimpleNamespace(db=db), request_artifact.id)
+        == "application/json"
+    )
 
 
 def test_url_identity_distinguishes_non_default_ports_and_post_content_types(request_identity_db) -> None:
@@ -592,10 +593,8 @@ def test_get_or_create_url_revives_soft_deleted_identity_chain(request_identity_
     apex_domain = db.get(models.ApexDomain, full_domain.apex_domain_id)
     db.flush()
     original_ids = (apex_domain.id, full_domain.id, url_row.id)
-    deleted_at = datetime.now(UTC)
     for row in (url_row, full_domain, apex_domain):
         row.is_deleted = True
-        row.deleted_at = deleted_at
     db.commit()
 
     revived = shared_storage.get_or_create_url(db, target)
@@ -606,7 +605,6 @@ def test_get_or_create_url_revives_soft_deleted_identity_chain(request_identity_
     assert (revived_apex_domain.id, revived_full_domain.id, revived.id) == original_ids
     for row in (revived, revived_full_domain, revived_apex_domain):
         assert row.is_deleted is False
-        assert row.deleted_at is None
     assert shared_storage.find_get_url_by_identity(db, target).id == revived.id
 
 
@@ -632,7 +630,6 @@ def test_find_get_url_by_identity_keeps_non_default_ports_separate(request_ident
 def test_find_get_url_by_identity_is_read_only_and_rejects_userinfo(request_identity_db) -> None:
     db, _storage = request_identity_db
     models_to_count = (
-        models.SchemeCode,
         models.ApexDomain,
         models.FullDomain,
         models.GetUrl,
@@ -686,7 +683,6 @@ def test_url_ingress_rejects_unsupported_transport_and_malformed_urls(request_id
     with pytest.raises(ValueError, match="content type must not be empty"):
         shared_storage.get_or_create_post_url(db, "https://example.com/archive", request_content_type="")
 
-    assert db.query(models.SchemeCode).count() == 0
     assert db.query(models.ApexDomain).count() == 0
     assert db.query(models.FullDomain).count() == 0
     assert db.query(models.GetUrl).count() == 0
@@ -696,35 +692,29 @@ def test_url_ingress_rejects_unsupported_transport_and_malformed_urls(request_id
     assert isinstance(discovered, models.GetUrl)
     assert discovered.original_url == "https://example.com:8443/archive"
     assert discovered.path == "@port=8443:/archive"
-    assert discovered.first_seen_at is not None
-    assert discovered.last_seen_at is not None
+    assert discovered.is_https is True
+    assert discovered.path_digest == shared_storage.path_digest(discovered.path)
 
 
-class _DialectDb:
-    def __init__(self, dialect_name: str) -> None:
-        self._bind = SimpleNamespace(dialect=SimpleNamespace(name=dialect_name))
+class _RecordingDb:
+    def __init__(self) -> None:
         self.executed: list[tuple[str, dict[str, object]]] = []
-
-    def get_bind(self):
-        return self._bind
 
     def execute(self, statement, params=None):
         self.executed.append((str(statement), dict(params or {})))
 
 
 def test_artifact_content_lock_uses_transaction_advisory_lock_on_postgres() -> None:
-    db = _DialectDb("postgresql")
+    db = _RecordingDb()
 
-    shared_storage._lock_artifact_content_hash(db, "ffffffffffffffff0000000000000000")
+    shared_storage._lock_artifact_content_key(
+        db,
+        pack_artifact_content_key(
+            size_bytes=123,
+            content_hash=bytes.fromhex("ffffffffffffffff0000000000000000"),
+        ),
+    )
 
     assert db.executed == [
         ("SELECT pg_advisory_xact_lock(:lock_key)", {"lock_key": -1}),
     ]
-
-
-def test_artifact_content_lock_is_a_noop_on_sqlite() -> None:
-    db = _DialectDb("sqlite")
-
-    shared_storage._lock_artifact_content_hash(db, "ffffffffffffffff0000000000000000")
-
-    assert db.executed == []

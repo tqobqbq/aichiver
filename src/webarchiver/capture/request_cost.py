@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Literal
 from urllib.parse import urlparse
 
+from webarchiver.integer_limits import validate_positive_signed_int32
 
 RequestKind = Literal["document", "other"]
 
@@ -91,9 +92,7 @@ def request_cost_for_url(url: str) -> int:
 
 
 def validate_request_cost(cost: object) -> int:
-    if isinstance(cost, bool) or not isinstance(cost, int) or cost < 1:
-        raise ValueError("request cost must be an integer >= 1")
-    return cost
+    return validate_positive_signed_int32(cost, label="request cost")
 
 
 __all__ = [

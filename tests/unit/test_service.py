@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.application.archive_capture import ArchiveCaptureRequest
 from webarchiver.application.archive_service import ArchiveService
+from webarchiver.capture.base import CaptureResult
 from webarchiver.storage.factory import build_artifact_storage
 
 
@@ -51,6 +52,25 @@ def test_archive_capture_fails_before_transport_when_execution_fence_is_lost() -
 
     execution_scope.quarantine.assert_called_once_with(failure)
     transport.assert_not_called()
+
+
+def test_archive_capture_revalidates_mutated_http_status_before_persistence() -> None:
+    from webarchiver.application.archive_capture import ArchiveCaptureService
+
+    response = CaptureResult(
+        request_url="https://example.com",
+        final_url="https://example.com",
+        status_code=200,
+    )
+    response.status_code = 32_768
+    service = ArchiveCaptureService(transport=lambda *_args: response)
+
+    with pytest.raises(ValueError, match="HTTP status"):
+        service.capture(
+            MagicMock(spec=Session),
+            ArchiveCaptureRequest(url="https://example.com"),
+            execution_scope=_execution_fence(),
+        )
 
 
 def test_capture_url_archives_get_and_commits() -> None:

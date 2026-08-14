@@ -32,6 +32,91 @@ class PackageTreeChanged(PackageTreeError):
     """The candidate changed while a snapshot was being captured."""
 
 
+class PackageTreeLimitExceeded(PackageTreeError):
+    """A candidate exceeded the host-owned capture budget."""
+
+    def __init__(self) -> None:
+        super().__init__("package tree exceeds capture limits")
+
+
+@dataclass(frozen=True, slots=True)
+class PackageTreeCaptureLimits:
+    max_files: int = 4096
+    max_entries: int = 8192
+    max_file_bytes: int = 2 * 1024 * 1024
+    max_total_bytes: int = 16 * 1024 * 1024
+    max_depth: int = 128
+    max_total_path_bytes: int = 8 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_files",
+            "max_entries",
+            "max_file_bytes",
+            "max_total_bytes",
+            "max_depth",
+            "max_total_path_bytes",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+
+
+SITE_AI_CANDIDATE_TREE_LIMITS = PackageTreeCaptureLimits()
+
+
+@dataclass(slots=True)
+class _CaptureBudget:
+    limits: PackageTreeCaptureLimits
+    entries: int = 0
+    files: int = 0
+    total_bytes: int = 0
+    total_path_bytes: int = 0
+
+    def charge_entry(self, relative: str, *, depth: int) -> None:
+        path_bytes = len(_path_bytes(relative))
+        if (
+            depth > self.limits.max_depth
+            or self.entries >= self.limits.max_entries
+            or path_bytes > self.limits.max_total_path_bytes - self.total_path_bytes
+        ):
+            raise PackageTreeLimitExceeded()
+        self.entries += 1
+        self.total_path_bytes += path_bytes
+
+    def require_directory_recursion(self, *, depth: int) -> None:
+        if depth >= self.limits.max_depth:
+            raise PackageTreeLimitExceeded()
+
+    def charge_file(self, size: int) -> None:
+        if (
+            self.files >= self.limits.max_files
+            or size > self.limits.max_file_bytes
+            or size > self.limits.max_total_bytes - self.total_bytes
+        ):
+            raise PackageTreeLimitExceeded()
+        self.files += 1
+
+    def require_opened_size(self, size: int) -> None:
+        if (
+            size > self.limits.max_file_bytes
+            or size > self.limits.max_total_bytes - self.total_bytes
+        ):
+            raise PackageTreeLimitExceeded()
+
+    @property
+    def read_limit(self) -> int:
+        return min(
+            self.limits.max_file_bytes,
+            self.limits.max_total_bytes - self.total_bytes,
+        )
+
+    def commit_payload(self, size: int) -> None:
+        if size > self.limits.max_total_bytes - self.total_bytes:
+            raise PackageTreeLimitExceeded()
+        self.total_bytes += size
+
+
 @dataclass(frozen=True, slots=True)
 class PackageTreeEntry:
     path: str
@@ -77,7 +162,14 @@ class PackageTree:
         object.__setattr__(self, "digest", _tree_digest(ordered))
 
     @classmethod
-    def capture(cls, root: str | Path) -> PackageTree:
+    def capture(
+        cls,
+        root: str | Path,
+        *,
+        limits: PackageTreeCaptureLimits | None = SITE_AI_CANDIDATE_TREE_LIMITS,
+    ) -> PackageTree:
+        if limits is not None and not isinstance(limits, PackageTreeCaptureLimits):
+            raise TypeError("limits must be PackageTreeCaptureLimits or None")
         path = _absolute(root)
         try:
             root_metadata = path.lstat()
@@ -94,7 +186,15 @@ class PackageTree:
         try:
             _require_same_identity(root_metadata, os.fstat(descriptor), display=path)
             entries: list[PackageTreeEntry] = []
-            _capture_directory(descriptor, path, "", entries, allow_empty=True)
+            _capture_directory(
+                descriptor,
+                path,
+                "",
+                entries,
+                None if limits is None else _CaptureBudget(limits),
+                depth=0,
+                allow_empty=True,
+            )
             captured = cls(tuple(entries))
             try:
                 visible_root = path.lstat()
@@ -152,11 +252,19 @@ def _capture_directory(
     display: Path,
     prefix: str,
     entries: list[PackageTreeEntry],
+    budget: _CaptureBudget | None,
     *,
+    depth: int,
     allow_empty: bool,
 ) -> None:
     before = _fingerprint(os.fstat(descriptor))
-    names = _directory_names(descriptor, display)
+    names = _capture_directory_names(
+        descriptor,
+        display,
+        prefix=prefix,
+        depth=depth + 1,
+        budget=budget,
+    )
     if not names and not allow_empty:
         raise PackageTreeError(f"package tree contains an empty directory: {display}")
 
@@ -171,6 +279,8 @@ def _capture_directory(
         entry_display = display / name
         if stat.S_ISDIR(metadata.st_mode):
             _validate_entry_name(name, is_directory=True)
+            if budget is not None:
+                budget.require_directory_recursion(depth=depth + 1)
             child = _open_directory(name, dir_fd=descriptor)
             try:
                 _require_same_identity(metadata, os.fstat(child), display=entry_display)
@@ -179,6 +289,8 @@ def _capture_directory(
                     entry_display,
                     relative,
                     entries,
+                    budget,
+                    depth=depth + 1,
                     allow_empty=False,
                 )
             finally:
@@ -190,6 +302,8 @@ def _capture_directory(
                 f"package tree accepts only regular files and directories: {entry_display}"
             )
         _validate_entry_name(name, is_directory=False)
+        if budget is not None:
+            budget.charge_file(metadata.st_size)
         entries.append(
             PackageTreeEntry(
                 path=relative,
@@ -203,13 +317,18 @@ def _capture_directory(
                     name,
                     metadata,
                     display=entry_display,
+                    budget=budget,
                 ),
             )
         )
 
     if _fingerprint(os.fstat(descriptor)) != before:
         raise PackageTreeChanged(f"package directory changed while scanning: {display}")
-    if _directory_names(descriptor, display) != names:
+    if _directory_names(
+        descriptor,
+        display,
+        maximum=None if budget is None else len(names),
+    ) != names:
         raise PackageTreeChanged(
             f"package directory entries changed while scanning: {display}"
         )
@@ -221,6 +340,7 @@ def _read_stable_file(
     expected: os.stat_result,
     *,
     display: Path,
+    budget: _CaptureBudget | None,
 ) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     flags |= getattr(os, "O_NONBLOCK", 0)
@@ -235,24 +355,74 @@ def _read_stable_file(
         _require_same_identity(expected, opened, display=display)
         if not stat.S_ISREG(opened.st_mode):
             raise PackageTreeError(f"package entry is not a regular file: {display}")
+        if budget is not None:
+            budget.require_opened_size(opened.st_size)
         chunks: list[bytes] = []
+        observed = 0
         while True:
-            chunk = os.read(descriptor, _READ_CHUNK_BYTES)
+            read_size = _READ_CHUNK_BYTES
+            if budget is not None:
+                remaining = budget.read_limit + 1 - observed
+                if remaining <= 0:
+                    raise PackageTreeLimitExceeded()
+                read_size = min(read_size, remaining)
+            chunk = os.read(descriptor, read_size)
             if not chunk:
                 break
             chunks.append(chunk)
+            observed += len(chunk)
+            if budget is not None and observed > budget.read_limit:
+                raise PackageTreeLimitExceeded()
         if _fingerprint(os.fstat(descriptor)) != _fingerprint(opened):
             raise PackageTreeChanged(f"package file changed while reading: {display}")
         _require_path_identity(parent_fd, name, expected, display=display)
-        return b"".join(chunks)
+        payload = b"".join(chunks)
+        if budget is not None:
+            budget.commit_payload(len(payload))
+        return payload
     finally:
         os.close(descriptor)
 
 
-def _directory_names(descriptor: int, display: Path) -> tuple[str, ...]:
+def _capture_directory_names(
+    descriptor: int,
+    display: Path,
+    *,
+    prefix: str,
+    depth: int,
+    budget: _CaptureBudget | None,
+) -> tuple[str, ...]:
+    if budget is None:
+        return _directory_names(descriptor, display, maximum=None)
+    names: list[str] = []
     try:
         with os.scandir(descriptor) as iterator:
-            names = [entry.name for entry in iterator]
+            for entry in iterator:
+                name = entry.name
+                _validate_entry_name(name, is_directory=False)
+                relative = f"{prefix}/{name}" if prefix else name
+                budget.charge_entry(relative, depth=depth)
+                names.append(name)
+    except OSError as exc:
+        raise PackageTreeChanged(
+            f"package directory cannot be scanned: {display}"
+        ) from exc
+    return tuple(sorted(names, key=_path_bytes))
+
+
+def _directory_names(
+    descriptor: int,
+    display: Path,
+    *,
+    maximum: int | None,
+) -> tuple[str, ...]:
+    try:
+        with os.scandir(descriptor) as iterator:
+            names: list[str] = []
+            for entry in iterator:
+                if maximum is not None and len(names) >= maximum:
+                    raise PackageTreeLimitExceeded()
+                names.append(entry.name)
     except OSError as exc:
         raise PackageTreeChanged(
             f"package directory cannot be scanned: {display}"
@@ -367,10 +537,13 @@ def _absolute(path: str | Path) -> Path:
 __all__ = [
     "EXECUTABLE_FILE_MODE",
     "PackageTree",
+    "PackageTreeCaptureLimits",
     "PackageTreeChanged",
     "PackageTreeEntry",
     "PackageTreeError",
+    "PackageTreeLimitExceeded",
     "REGULAR_FILE_MODE",
+    "SITE_AI_CANDIDATE_TREE_LIMITS",
     "candidate_digest",
     "normalize_tree_path",
 ]

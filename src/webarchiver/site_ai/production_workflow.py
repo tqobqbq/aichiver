@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from webarchiver.db.enums import LlmOperation, LlmState
 from webarchiver.site_ai.db_broker import PlatformResult
 from webarchiver.site_ai.db_broker_transaction import BrokeredTransaction
 from webarchiver.site_ai.workflow_state import (
     ClaimToken,
     JobSnapshot,
+    PACKAGE_ACTIVE,
+    PACKAGE_UPDATING,
     REVIEWABLE_OPERATIONS,
     STATE_ACTIVATED,
     STATE_PUBLISHING,
@@ -58,7 +61,7 @@ class PostgresWorkflowStore:
             or observed.apex_pending_package_id != job.target_package_id
             or not observed.apex_waiting
             or observed.apex_deleted
-            or observed.package_status not in {"active", "updating"}
+            or observed.package_status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}
         ):
             raise WorkflowConflict("validation fence is stale")
         return job
@@ -81,7 +84,7 @@ class PostgresWorkflowStore:
             or observed.apex_pending_package_id != job.target_package_id
             or not observed.apex_waiting
             or observed.apex_deleted
-            or observed.package_status != "updating"
+            or observed.package_status != PACKAGE_UPDATING
         ):
             raise WorkflowConflict("publication fence is stale")
         return ActivationObservation(
@@ -111,7 +114,7 @@ class PostgresWorkflowStore:
 
         package_row = _one(
             self._transaction.control_execute(
-                "SELECT status FROM ONLY public.site_ai_packages "
+                "SELECT is_active FROM ONLY public.site_ai_packages "
                 "WHERE id = %s FOR UPDATE",
                 (package_id,),
             ),
@@ -147,7 +150,12 @@ class PostgresWorkflowStore:
         )
         waiting = apex_row[2] is True
         deleted = apex_row[3] is True
-        package_status = str(package_row[0])
+        if package_row[0] is True:
+            package_status = PACKAGE_ACTIVE
+        elif package_row[0] is False:
+            package_status = PACKAGE_UPDATING
+        else:
+            raise WorkflowInvariantError("publication package active flag is invalid")
         if (
             job.apex_domain_id != apex_id
             or job.target_package_id != package_id
@@ -185,9 +193,9 @@ class PostgresWorkflowStore:
 
         _changed_one(
             self._transaction.control_execute(
-                "UPDATE ONLY public.site_ai_packages SET status = 'active', "
+                "UPDATE ONLY public.site_ai_packages SET is_active = true, "
                 "updated_at = CURRENT_TIMESTAMP "
-                "WHERE id = %s AND status = 'updating' RETURNING id",
+                "WHERE id = %s AND is_active = false RETURNING id",
                 (job.target_package_id,),
             ),
             message="publishing package fence changed",
@@ -213,20 +221,22 @@ class PostgresWorkflowStore:
         )
         _changed_one(
             self._transaction.control_execute(
-                "UPDATE ONLY public.llm_jobs SET state = 'activated', "
+                "UPDATE ONLY public.llm_jobs SET state = %s, "
                 "updated_at = CURRENT_TIMESTAMP "
-                "WHERE id = %s AND state = 'publishing' "
+                "WHERE id = %s AND state = %s "
                 "AND candidate_digest = %s AND claim_owner = %s "
                 "AND claim_epoch = %s AND apex_domain_id = %s "
                 "AND target_package_id = %s AND operation = %s RETURNING id",
                 (
+                    STATE_ACTIVATED.code,
                     token.job_id,
+                    STATE_PUBLISHING.code,
                     expected_digest,
                     token.owner,
                     token.epoch,
                     job.apex_domain_id,
                     job.target_package_id,
-                    job.operation,
+                    job.operation.code,
                 ),
             ),
             message="publishing job fence changed",
@@ -260,13 +270,20 @@ def _changed_one(result: PlatformResult, *, message: str) -> None:
 def _job_snapshot(row: tuple[object, ...]) -> JobSnapshot:
     if len(row) != 10:
         raise WorkflowInvariantError("publication job row shape is invalid")
+    try:
+        operation = LlmOperation.from_code(row[3])
+        state = LlmState.from_code(row[4])
+    except ValueError as exc:
+        raise WorkflowInvariantError(
+            "publication job operation/state code is invalid"
+        ) from exc
     return require_job_snapshot(
         JobSnapshot(
             job_id=_positive_id(row[0], label="job id"),
             apex_domain_id=_positive_id(row[1], label="job apex"),
             target_package_id=_positive_id(row[2], label="job package"),
-            operation=str(row[3]),
-            state=str(row[4]),
+            operation=operation,
+            state=state,
             review_instruction=None if row[5] is None else str(row[5]),
             candidate_digest=None if row[6] is None else str(row[6]),
             claim_owner=None if row[7] is None else str(row[7]),

@@ -18,6 +18,7 @@ from webarchiver.site_ai.package_tree import (
     PackageTree,
     PackageTreeChanged,
     PackageTreeEntry,
+    SITE_AI_CANDIDATE_TREE_LIMITS,
 )
 from webarchiver.site_ai.limits import LifecycleLimits, normalize_limit_config
 from webarchiver.site_ai.workflow_state import require_candidate_digest
@@ -161,7 +162,10 @@ class CandidateStore:
         work = self.workspace_path(scope)
         try:
             _require_plain_descendant(self.root, work)
-            return PackageTree.capture(work)
+            return PackageTree.capture(
+                work,
+                limits=SITE_AI_CANDIDATE_TREE_LIMITS,
+            )
         except (OSError, ValueError) as exc:
             raise CandidateStoreError(
                 f"candidate workspace is invalid: {scope}"
@@ -232,15 +236,27 @@ class CandidateStore:
 
     def tree(self, seal: CandidateSeal) -> PackageTree:
         verified = self.verify(seal)
-        tree = PackageTree.capture(self.snapshot_path(verified))
+        tree = PackageTree.capture(
+            self.snapshot_path(verified),
+            limits=SITE_AI_CANDIDATE_TREE_LIMITS,
+        )
         tree.require_digest(verified.digest)
         return tree
 
     def find(self, job_id: int, digest: str) -> CandidateSeal:
         """Resolve and verify a sealed digest without trusting caller metadata."""
 
-        root = self._snapshot_root(job_id, digest)
+        expected_job_id = _positive_int(job_id, label="job_id")
+        expected_digest = require_candidate_digest(digest)
+        root = self._snapshot_root(expected_job_id, expected_digest)
         manifest = _read_manifest(root / _MANIFEST_NAME)
+        if (
+            manifest.get("job_id") != expected_job_id
+            or manifest.get("digest") != expected_digest
+        ):
+            raise CandidateStoreError(
+                "sealed candidate manifest identity mismatch"
+            )
         seal = CandidateSeal(
             job_id=int(manifest["job_id"]),
             digest=str(manifest["digest"]),
@@ -558,7 +574,10 @@ class CandidateStore:
         if isinstance(source, PackageTree):
             return source
         try:
-            return PackageTree.capture(source)
+            return PackageTree.capture(
+                source,
+                limits=SITE_AI_CANDIDATE_TREE_LIMITS,
+            )
         except (OSError, ValueError) as exc:
             raise CandidateStoreError("candidate source tree is invalid") from exc
 
@@ -584,7 +603,10 @@ class CandidateStore:
         ):
             raise CandidateStoreError("candidate seal creator epoch changed")
         try:
-            tree = PackageTree.capture(snapshot_root / _TREE_NAME)
+            tree = PackageTree.capture(
+                snapshot_root / _TREE_NAME,
+                limits=SITE_AI_CANDIDATE_TREE_LIMITS,
+            )
             tree.require_digest(expected.digest)
         except (OSError, ValueError, PackageTreeChanged) as exc:
             raise CandidateStoreError("sealed candidate bytes changed") from exc

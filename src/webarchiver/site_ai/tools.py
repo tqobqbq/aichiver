@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -18,6 +17,7 @@ from webarchiver.site_ai.generation_guide import (
 from webarchiver.site_ai.induction_groups import induction_capture_groups
 from webarchiver.site_ai.lifecycle_contract import ResolvedPackageContract
 from webarchiver.site_ai.lifecycle_executor import ValidationResult
+from webarchiver.site_ai.live_fetch_provenance import LiveFetchProvenance
 from webarchiver.site_ai.limits import LifecycleLimits
 from webarchiver.site_ai.model_visibility import (
     MODEL_VISIBILITY_AUDIT_PROFILE,
@@ -27,13 +27,28 @@ from webarchiver.site_ai.model_visibility import (
     audit_model_visible_value,
     merge_model_visibility_audits,
     model_boundary_forbidden_values,
+    redact_model_visible_credential_assignment_values,
 )
+from webarchiver.site_ai.review_assets import ApprovedKnowledgeSnapshot
 from webarchiver.site_ai.tool_catalog import (
     BUILD_DIRECT_TOOL_NAMES,
     BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
     site_ai_tool_definitions,
 )
+from webarchiver.site_ai.tool_codec import (
+    induce_page_codec,
+    merge_page_codecs,
+    profile_page_codec,
+    render_page_codec_preview,
+    scan_page_codec_relations,
+    validate_page_codec,
+)
 from webarchiver.site_ai.tool_draft_files import (
+    DRAFT_FILE_PATCH_MAX_MATCH_COUNT,
+    DRAFT_FILE_PATCH_MAX_REPLACEMENTS,
+    DRAFT_PATCH_CARDINALITY_RECOVERY,
+    DRAFT_PATCH_CONFLICT_REASON_CODES,
+    DraftFileConflictError,
     delete_draft_files,
     list_draft_files,
     patch_draft_files,
@@ -58,8 +73,9 @@ from webarchiver.site_ai.tool_queries_sql import (
     _query_system_table,
 )
 
-
-_SITE_AI_TOOL_NAMES = frozenset(str(item["name"]) for item in site_ai_tool_definitions())
+_SITE_AI_TOOL_NAMES = frozenset(
+    str(item["name"]) for item in site_ai_tool_definitions()
+)
 BUILD_PHASE_TOOL_NAMES = (
     _SITE_AI_TOOL_NAMES
     | frozenset(BUILD_DIRECT_TOOL_NAMES)
@@ -72,6 +88,7 @@ BUILD_PHASE_GUIDE_TOPICS = frozenset(
         "lifecycle",
         "data",
         "content",
+        "codec",
         "recurrence",
         "evidence",
         "knowledge",
@@ -82,7 +99,6 @@ BUILD_PHASE_GUIDE_TOPICS = frozenset(
 SITE_AI_TOOL_PHASES = frozenset({"build"})
 
 
-_LOGGER = logging.getLogger(__name__)
 _MODEL_ERROR_MESSAGE_MAX_CHARS = 300
 _MODEL_ERROR_CONTEXT_KEYS = frozenset(
     {
@@ -105,8 +121,8 @@ _MODEL_ERROR_CONTEXT_KEYS = frozenset(
 _MODEL_ERROR_STATUSES = frozenset(
     {"error", "failed", "failure", "invalid", "validation_failed"}
 )
-_ENV_CONNECTION_RE = re.compile(
-    r"""(?ix)
+_MODEL_VISIBLE_LIVE_BODY_REDACTION = "[live-body-context-redacted]"
+_ENV_CONNECTION_RE = re.compile(r"""(?ix)
     \b
     (?P<name>
         (?:[A-Z][A-Z0-9_]*_)?
@@ -118,48 +134,36 @@ _ENV_CONNECTION_RE = re.compile(
     )
     \s*=\s*
     (?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s]+)
-    """
-)
-_DATABASE_DSN_RE = re.compile(
-    r"""(?ix)
+    """)
+_DATABASE_DSN_RE = re.compile(r"""(?ix)
     \b(?:
         cockroachdb|mariadb|mongodb(?:\+srv)?|mssql|mysql|oracle|
         postgres(?:ql)?|redis|rediss|sqlite
     )
     (?:\+[a-z0-9_.-]+)?://[^\s'"<>]+
-    """
-)
-_URL_USERINFO_RE = re.compile(
-    r"(?i)\b(?P<scheme>[a-z][a-z0-9+.-]*://)[^/\s]+@"
-)
+    """)
+_URL_USERINFO_RE = re.compile(r"(?i)\b(?P<scheme>[a-z][a-z0-9+.-]*://)[^/\s]+@")
 _URL_QUERY_SECRET_RE = re.compile(
     r"(?i)(?P<label>[?&](?:access_token|api_key|key|password|passwd|secret|signature|token)=)[^&#\s]+"
 )
-_NAMED_SECRET_RE = re.compile(
-    r"""(?ix)
+_NAMED_SECRET_RE = re.compile(r"""(?ix)
     \b(?P<label>authorization|api[_-]?key|password|passwd|secret|token)
     \s*(?:=|:)\s*
     (?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)
-    """
-)
-_CONNECTION_VALUE_RE = re.compile(
-    r"""(?ix)
+    """)
+_CONNECTION_VALUE_RE = re.compile(r"""(?ix)
     \b(?P<label>
         data\s+source|database|dbname|host|hostname|initial\s+catalog|password|
         passwd|port|pwd|server|uid|user(?:\s+id|name)?
     )
     \s*=\s*
     (?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)
-    """
-)
-_PROXY_URL_RE = re.compile(
-    r"""(?ix)
+    """)
+_PROXY_URL_RE = re.compile(r"""(?ix)
     (?P<label>\bproxy\b(?:\s+(?:endpoint|host|server|url))?\s*(?:=|:|at|is|via)?\s*)
     (?:https?|socks4a?|socks5h?)://[^\s'"<>]+
-    """
-)
-_PROXY_ENDPOINT_RE = re.compile(
-    r"""(?ix)
+    """)
+_PROXY_ENDPOINT_RE = re.compile(r"""(?ix)
     (?P<label>\bproxy\b(?:\s+(?:endpoint|host|server))?\s*(?:=|:|at|is|via)?\s*)
     (?:
         (?:
@@ -169,35 +173,26 @@ _PROXY_ENDPOINT_RE = re.compile(
         |
         [a-z0-9-]+:\d{1,5}
     )
-    """
-)
-_SERVER_AT_RE = re.compile(
-    r"""(?ix)
+    """)
+_SERVER_AT_RE = re.compile(r"""(?ix)
     (?P<label>\b(?:host|proxy|server)\s+(?:at|is)\s*)
     (?:"[^"]+"|'[^']+'|\[[0-9a-f:.]+\]|[a-z0-9.-]+)
-    """
-)
-_NETWORK_ENDPOINT_RE = re.compile(
-    r"""(?ix)
+    """)
+_NETWORK_ENDPOINT_RE = re.compile(r"""(?ix)
     (?<![\w.])
     (?:
         \[[0-9a-f:.]+\]|localhost|(?:\d{1,3}\.){3}\d{1,3}|
         [a-z0-9-]+(?:\.[a-z0-9-]+)+
     ):\d{1,5}\b
-    """
-)
+    """)
 _IP_ADDRESS_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
-_LABELED_PORT_RE = re.compile(
-    r"(?i)\b(?P<label>port\s*(?:=|:|is)?\s*)\d{1,5}\b"
-)
+_LABELED_PORT_RE = re.compile(r"(?i)\b(?P<label>port\s*(?:=|:|is)?\s*)\d{1,5}\b")
 _HTTP_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>]+")
 _FILE_URL_RE = re.compile(r"""(?i)\bfile:(?://)?/[^\s'"<>]+""")
 _QUOTED_ABSOLUTE_PATH_RE = re.compile(
     r"(?P<quote>['\"])(?:/(?!/)[^'\"\r\n]+|[a-zA-Z]:\\[^'\"\r\n]+|\\\\[^'\"\r\n]+)(?P=quote)"
 )
-_WINDOWS_ABSOLUTE_PATH_RE = re.compile(
-    r"(?i)(?<![\w])(?:[a-z]:\\|\\\\)[^\s'\"<>|]+"
-)
+_WINDOWS_ABSOLUTE_PATH_RE = re.compile(r"(?i)(?<![\w])(?:[a-z]:\\|\\\\)[^\s'\"<>|]+")
 _UNIX_ABSOLUTE_PATH_RE = re.compile(
     r"(?<![:/a-zA-Z0-9_.-])/(?!/)(?:[a-zA-Z0-9._~+@%=-]+/)*[a-zA-Z0-9._~+@%=-]+"
 )
@@ -216,6 +211,7 @@ class SiteAiToolContext:
     archive_service: Any | None = None
     package_path: str | None = None
     reference_root: str | None = None
+    reference_sha256: str | None = None
     script_table_names: tuple[str, ...] = ()
     review_events: list[dict[str, object]] = field(default_factory=list)
     # Per-session raw artifact ranges already disclosed to the model.  This is
@@ -225,9 +221,16 @@ class SiteAiToolContext:
     # Opaque-handle live observations exist only for this authoring broker
     # lifetime. They are never persisted or exposed as physical paths.
     live_response_cache: dict[str, object] = field(default_factory=dict)
+    # Exact URL admissions shared by all fresh DB contexts in one authoring
+    # capability.  Model arguments and request headers never mutate this state.
+    live_fetch_provenance: LiveFetchProvenance | None = None
     # Host-captured virtual candidate path -> SHA-256 at session start. Knowledge
     # tools expose only topics whose current digest differs from this baseline.
+    candidate_knowledge_scope_id: str | None = None
     candidate_knowledge_baseline: dict[str, str] | None = None
+    # Sealed approved file-set and bytes captured once at round start. Fresh DB
+    # contexts in one broker lifetime must all reuse this exact object.
+    approved_knowledge_snapshot: ApprovedKnowledgeSnapshot | None = None
     phase: str | None = None
     global_limits: LifecycleLimits | Mapping[str, object] | None = None
     candidate_validator: CandidateValidator | None = None
@@ -353,7 +356,9 @@ def _write_capture_samples(
     )
     live_ids = {
         int(item)
-        for item in ((apex.notes_json or {}).get("site_ai_live_capture_ids", []) if apex else [])
+        for item in (
+            (apex.notes_json or {}).get("site_ai_live_capture_ids", []) if apex else []
+        )
         if isinstance(item, int) and not isinstance(item, bool)
     }
     live_samples: list[dict[str, object]] = []
@@ -423,7 +428,9 @@ def generation_guide_phase_error(topic: str, phase: object) -> dict[str, object]
     )
 
 
-def phase_blocked_error(phase: object, tool: str, *, topic: str | None = None) -> dict[str, object]:
+def phase_blocked_error(
+    phase: object, tool: str, *, topic: str | None = None
+) -> dict[str, object]:
     payload: dict[str, object] = {
         "status": "error",
         "error": "phase_blocked",
@@ -442,10 +449,11 @@ def _scrub_model_error_message(
 ) -> str:
     """Return one bounded diagnostic without host paths or connection material.
 
-    This is strictly the model-facing boundary.  The original exception stays
-    intact for ``logger.exception`` and host diagnostics.  Redaction precedes
-    truncation so a credential or DSN crossing the output boundary cannot leak
-    as a partial value.
+    This is strictly the model-facing boundary.  Callers keep the original
+    exception local; it must not be sent to an ordinary process logger because
+    that logger is not a bound host audit sink.  Redaction precedes truncation
+    so a credential or DSN crossing the output boundary cannot leak as a
+    partial value.
     """
 
     message = str(value or "")
@@ -554,10 +562,7 @@ def _scrub_model_error_payload(
                 or status in _MODEL_ERROR_STATUSES
                 or status.startswith("invalid_")
                 or status.endswith("_failed")
-                or (
-                    "error" in value
-                    and value.get("error") not in (None, "", False)
-                )
+                or ("error" in value and value.get("error") not in (None, "", False))
             )
             return {
                 key: scrub(
@@ -584,8 +589,73 @@ def _scrub_model_error_payload(
     return scrubbed
 
 
+def _scrub_live_fetch_model_body_payload(
+    payload: dict[str, object],
+    *,
+    forbidden_values: Mapping[str, Iterable[object]] | None,
+    allowed_literals: Iterable[object] = (),
+) -> dict[str, object]:
+    """Copy and sanitize only live-response body leaves crossing to the model.
+
+    Raw response caches, hashes, source offsets, URLs, and non-fetch tool
+    results stay untouched.  Credential-like assignment values receive a
+    minimal fixed redaction.  Any body leaf that still fails the complete
+    model-visibility audit is suppressed fail-closed; the enclosing fetch
+    result remains useful without relaxing the final whole-payload gate.
+    """
+
+    scrubbed = dict(payload)
+    assignment_values = 0
+    suppressed_leaves = 0
+
+    def scrub_body_leaf(value: str) -> str:
+        nonlocal assignment_values, suppressed_leaves
+        redacted, count, ambiguous_assignment = (
+            redact_model_visible_credential_assignment_values(value)
+        )
+        assignment_values += count
+        if ambiguous_assignment:
+            suppressed_leaves += 1
+            return _MODEL_VISIBLE_LIVE_BODY_REDACTION
+        audit = audit_model_visible_value(
+            redacted,
+            forbidden_values=forbidden_values,
+            allowed_literals=allowed_literals,
+        )
+        if audit["passed"] is True:
+            return redacted
+        suppressed_leaves += 1
+        return _MODEL_VISIBLE_LIVE_BODY_REDACTION
+
+    for key in ("body_head", "body_chunk"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            scrubbed[key] = scrub_body_leaf(value)
+
+    raw_match_chunks = payload.get("body_match_chunks")
+    if isinstance(raw_match_chunks, list):
+        match_chunks: list[object] = []
+        for item in raw_match_chunks:
+            if not isinstance(item, dict):
+                match_chunks.append(item)
+                continue
+            copied = dict(item)
+            body_chunk = item.get("body_chunk")
+            if isinstance(body_chunk, str):
+                copied["body_chunk"] = scrub_body_leaf(body_chunk)
+            match_chunks.append(copied)
+        scrubbed["body_match_chunks"] = match_chunks
+
+    if assignment_values or suppressed_leaves:
+        scrubbed["body_model_redaction"] = {
+            "assignment_values": assignment_values,
+            "suppressed_leaves": suppressed_leaves,
+        }
+    return scrubbed
+
+
 def _model_safe_exception_payload(exc: Exception) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "status": "error",
         # Preserve the established deterministic error discriminator while
         # adding a stable, low-cardinality category for recovery decisions.
@@ -593,6 +663,25 @@ def _model_safe_exception_payload(exc: Exception) -> dict[str, object]:
         "category": exception_error_kind(exc),
         "message": _scrub_model_error_message(exc),
     }
+    if isinstance(exc, DraftFileConflictError):
+        reason_code = exc.reason_code
+        path = exc.path
+        if reason_code in DRAFT_PATCH_CONFLICT_REASON_CODES and path is not None:
+            payload["reason_code"] = reason_code
+            payload["path"] = path
+            if reason_code == "replacement_cardinality_mismatch":
+                replacement_index = exc.replacement_index
+                match_count = exc.match_count
+                if (
+                    type(replacement_index) is int
+                    and 0 <= replacement_index < DRAFT_FILE_PATCH_MAX_REPLACEMENTS
+                    and type(match_count) is int
+                    and 0 <= match_count <= DRAFT_FILE_PATCH_MAX_MATCH_COUNT
+                ):
+                    payload["replacement_index"] = replacement_index
+                    payload["match_count"] = match_count
+                    payload["recovery"] = DRAFT_PATCH_CARDINALITY_RECOVERY
+    return payload
 
 
 def _invoke_site_ai_tool(
@@ -612,6 +701,18 @@ def _invoke_site_ai_tool(
         return write_draft_files(context, arguments)
     if name == "delete_draft_files":
         return delete_draft_files(context, arguments)
+    if name == "induce_page_codec":
+        return induce_page_codec(context, arguments)
+    if name == "validate_page_codec":
+        return validate_page_codec(context, arguments)
+    if name == "profile_page_codec":
+        return profile_page_codec(context, arguments)
+    if name == "scan_page_codec_relations":
+        return scan_page_codec_relations(context, arguments)
+    if name == "render_page_codec_preview":
+        return render_page_codec_preview(context, arguments)
+    if name == "merge_page_codecs":
+        return merge_page_codecs(context, arguments)
     if name == "query_apex_urls":
         return _query_apex_urls(context, arguments)
     if name == "count_apex_evidence":
@@ -653,9 +754,7 @@ def _tool_model_visibility_forbidden_values(
     context: SiteAiToolContext,
 ) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...], bool]:
     boundary_values: dict[str, object] = {
-        "WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH": getattr(
-            context, "package_path", None
-        ),
+        "WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH": getattr(context, "package_path", None),
         "WEBARCHIVER_SITE_AI_MCP_REFERENCE_ROOT": getattr(
             context, "reference_root", None
         ),
@@ -691,9 +790,7 @@ def _tool_model_visibility_forbidden_values(
             proxy_scan_ready = False
     for index, row in enumerate(rows):
         proxy_url = (
-            row[0]
-            if isinstance(row, tuple)
-            else getattr(row, "proxy_url", None)
+            row[0] if isinstance(row, tuple) else getattr(row, "proxy_url", None)
         )
         if not isinstance(proxy_url, str) or not proxy_url.strip():
             continue
@@ -748,10 +845,14 @@ def _contextual_proxy_fragment_audit(
             for raw_key, child in item.items():
                 key = str(raw_key).strip().casefold().replace("-", "_")
                 child_context = proxy_context or "proxy" in key or "endpoint" in key
-                if child_context and isinstance(
-                    child,
-                    (str, int, float),
-                ) and not isinstance(child, bool):
+                if (
+                    child_context
+                    and isinstance(
+                        child,
+                        (str, int, float),
+                    )
+                    and not isinstance(child, bool)
+                ):
                     text = str(child).strip()
                     count += sum(1 for fragment in fragments if fragment in text)
                 walk(child, proxy_context=child_context)
@@ -772,18 +873,32 @@ def _contextual_proxy_fragment_audit(
     }
 
 
-def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecutor | None:
+def build_site_ai_tool_executor(
+    context: SiteAiToolContext | None,
+) -> ToolExecutor | None:
     if context is None:
         return None
     if (
         getattr(context, "candidate_knowledge_baseline", None) is None
+        and getattr(context, "candidate_knowledge_scope_id", None) is not None
         and hasattr(context, "apex_domain_id")
     ):
         from webarchiver.site_ai.review_assets import candidate_knowledge_snapshot
 
         context.candidate_knowledge_baseline = candidate_knowledge_snapshot(
-            apex_domain_id=int(context.apex_domain_id)
+            apex_domain_id=int(context.apex_domain_id),
+            candidate_scope_id=str(context.candidate_knowledge_scope_id),
         )
+    if getattr(context, "approved_knowledge_snapshot", None) is None and hasattr(
+        context, "apex_domain_id"
+    ):
+        from webarchiver.site_ai.review_assets import (
+            capture_approved_knowledge_snapshot,
+            ensure_global_knowledge,
+        )
+
+        ensure_global_knowledge()
+        context.approved_knowledge_snapshot = capture_approved_knowledge_snapshot()
     phase = getattr(context, "phase", None)
     (
         model_visibility_forbidden,
@@ -801,28 +916,42 @@ def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecut
             raw_payload = {"status": "error", "error": "unknown_tool", "tool": name}
         elif not tool_available_in_phase(name, phase):
             raw_payload = phase_blocked_error(phase, name)
-        elif name == "read_generation_guide" and (
-            guide_error := generation_guide_phase_error(
-                canonical_generation_guide_topic(
-                    str(arguments.get("topic") or "index")
-                ),
-                phase,
+        elif (
+            name == "read_generation_guide"
+            and (
+                guide_error := generation_guide_phase_error(
+                    canonical_generation_guide_topic(
+                        str(arguments.get("topic") or "index")
+                    ),
+                    phase,
+                )
             )
-        ) is not None:
+            is not None
+        ):
             raw_payload = guide_error
         else:
             try:
                 raw_payload = _invoke_site_ai_tool(context, name, arguments)
             except Exception as exc:
-                _LOGGER.exception(
-                    "site-AI MCP tool execution failed: tool=%s phase=%s",
-                    name,
-                    _normalize_phase(phase),
-                )
+                # This executes in the benchmark host process.  A normal
+                # process logger is not an audit sink: without an installed
+                # handler, logging.lastResort writes the exception and its
+                # traceback to the inherited stderr shared with the benchmark
+                # terminal (and potentially the CLI).  Keep the exception
+                # local, return the scrubbed model payload below, and let the
+                # broker's sealed low-cardinality outcome audit record the
+                # failure.  Detailed diagnostics may be retained only by a
+                # future explicitly bound host audit sink.
                 raw_payload = _model_safe_exception_payload(exc)
 
         try:
             payload = _scrub_model_error_payload(raw_payload)
+            if name == "fetch_live_url":
+                payload = _scrub_live_fetch_model_body_payload(
+                    payload,
+                    forbidden_values=model_visibility_forbidden,
+                    allowed_literals=(context.apex_hostname,),
+                )
             prerequisite_audits = []
             if name == "read_draft_files":
                 prerequisite_audits.append(
@@ -850,21 +979,14 @@ def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecut
                 ),
             )
         except Exception:
-            _LOGGER.exception(
-                "site-AI MCP model-visible audit failed: tool=%s phase=%s",
-                name,
-                _normalize_phase(phase),
-            )
+            # Fail closed without sending an untrusted audit exception through
+            # logging.lastResort.  The fixed response is sufficient for the
+            # broker's value-free outcome audit.
             return {
                 "status": "error",
                 "error": "model_visibility_audit_unavailable",
             }
         if leakage_audit["passed"] is not True:
-            _LOGGER.error(
-                "site-AI MCP model-visible leakage blocked: tool=%s categories=%s",
-                name,
-                sorted(leakage_audit["category_counts"]),
-            )
             return {
                 "status": "error",
                 "error": "model_visible_leakage_blocked",
@@ -895,6 +1017,7 @@ def _list_reference_files(
 
     return list_reference_files(
         root,
+        expected_sha256=context.reference_sha256,
         prefix=str(arguments.get("prefix") or ""),
         limit=arguments.get("limit", 100),
         offset=arguments.get("offset", 0),
@@ -916,11 +1039,10 @@ def _read_reference_file(
 
     return read_reference_file(
         root,
+        expected_sha256=context.reference_sha256,
         path=str(arguments.get("path") or ""),
         symbol=(
-            str(arguments["symbol"])
-            if arguments.get("symbol") is not None
-            else None
+            str(arguments["symbol"]) if arguments.get("symbol") is not None else None
         ),
         offset=arguments.get("offset", 0),
         max_chars=arguments.get("max_chars", 12_000),
@@ -942,6 +1064,7 @@ def _search_reference_files(
 
     return search_reference_files(
         root,
+        expected_sha256=context.reference_sha256,
         query=str(arguments.get("query") or ""),
         prefix=str(arguments.get("prefix") or ""),
         limit=arguments.get("limit", 50),
@@ -960,7 +1083,10 @@ def _validate_candidate(
     """Validate the exact active candidate through the host-owned executor."""
 
     from webarchiver.site_ai.lifecycle_contract import validate_package_contract
-    from webarchiver.site_ai.package_tree import PackageTree
+    from webarchiver.site_ai.package_tree import (
+        PackageTree,
+        SITE_AI_CANDIDATE_TREE_LIMITS,
+    )
 
     if arguments:
         return _candidate_validation_error(
@@ -988,7 +1114,7 @@ def _validate_candidate(
         )
 
     try:
-        tree = PackageTree.capture(root)
+        tree = PackageTree.capture(root, limits=SITE_AI_CANDIDATE_TREE_LIMITS)
     except Exception as exc:
         return _candidate_validation_error(
             "validation_failed",
@@ -1028,10 +1154,6 @@ def _validate_candidate(
         try:
             proof = validator(contract)
         except Exception as exc:
-            _LOGGER.exception(
-                "site-AI candidate validation failed: digest=%s",
-                digest,
-            )
             return _candidate_validation_error(
                 "validation_failed",
                 digest=digest,
@@ -1048,7 +1170,10 @@ def _validate_candidate(
         validation_scope = "static_and_dynamic"
 
     try:
-        PackageTree.capture(root).require_digest(digest)
+        PackageTree.capture(
+            root,
+            limits=SITE_AI_CANDIDATE_TREE_LIMITS,
+        ).require_digest(digest)
     except Exception as exc:
         return _candidate_validation_error(
             "validation_failed",

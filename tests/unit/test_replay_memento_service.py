@@ -81,10 +81,14 @@ def test_timegate_returns_none_without_get_capture() -> None:
         assert timegate_memento(SimpleNamespace(), "https://example.com/missing", target_second=10) is None
 
 
-def test_naive_sqlite_capture_time_is_serialized_as_utc() -> None:
+def test_naive_capture_time_is_serialized_as_utc() -> None:
     descriptor = memento_descriptor_for_capture(
-        SimpleNamespace(final_url="https://example.com/", finished_at=datetime(1970, 1, 1, 0, 0, 1)),
+        SimpleNamespace(
+            final_url_override=None,
+            finished_at=datetime(1970, 1, 1, 0, 0, 1),
+        ),
         capture_kind="get",
+        original_url="https://example.com/",
     )
 
     assert descriptor["timestamp"] == 1

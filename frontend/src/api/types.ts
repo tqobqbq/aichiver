@@ -152,9 +152,9 @@ export interface TableRowsPayload {
 export interface ArchiveUrlItem { kind: 'get' | 'post'; id: number; url: string; request_content_type_code?: number }
 export interface ArchiveUrlsPayload { items?: ArchiveUrlItem[]; has_more?: boolean; next_cursor?: string | null }
 export interface ArchiveCaptureItem {
-  kind: 'get' | 'post'; id: number; url_id: number; status: string; http_status?: number | null;
+  kind: 'get' | 'post'; id: number; url_id: number; http_status?: number | null;
   final_url?: string | null; started_at?: number | null; finished_at?: number | null;
-  artifact_available?: boolean; replay_url?: string | null;
+  replay_url?: string | null;
   request_content_type?: string | null; request_body_digest?: string | null; request_body_size?: number | null;
 }
 export interface ArchiveHistoryPayload {
@@ -175,7 +175,7 @@ export interface DomainItem {
 export interface DomainsPayload { items?: DomainItem[]; has_more?: boolean; next_cursor?: string | null }
 export interface DomainCaptureItem {
   kind: 'get' | 'post'; id: number; final_url?: string | null; http_status?: number | null;
-  status?: string; occurred_at?: number | null; captured_at?: number | null;
+  occurred_at?: number | null; captured_at?: number | null;
 }
 export interface DomainCapturesPayload { domain?: DomainItem; items?: DomainCaptureItem[]; has_more?: boolean; next_cursor?: string | null }
 export interface CrawlPlanItem {
@@ -185,7 +185,7 @@ export interface CrawlPlanItem {
 export interface CrawlPlansPayload { items?: CrawlPlanItem[]; has_more?: boolean; next_cursor?: number | null }
 export interface ExecutionItem {
   kind: 'get' | 'post'; id: number; package_id?: number | null; occurred_at?: number | null;
-  final_url?: string | null; status?: string; captured_at?: number | null; capture_kind?: string;
+  final_url?: string | null; captured_at?: number | null; capture_kind?: string;
   capture_id?: number | null;
 }
 export interface ExecutionsPayload { items?: ExecutionItem[]; has_more?: boolean; next_cursor?: string | null }

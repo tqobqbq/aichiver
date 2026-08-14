@@ -44,7 +44,10 @@ from webarchiver.site_ai.errors import SiteAiPlatformExecutionError
 from webarchiver.site_ai.helper_rpc import HelperLimitExceeded, HelperSettlementError
 from webarchiver.site_ai.invocation_supervisor import InvocationFailed
 from webarchiver.site_ai.lifecycle_contract import LifecycleContractError
-from webarchiver.site_ai.lifecycle_executor import ValidationTargetEvidenceMissing
+from webarchiver.site_ai.lifecycle_executor import (
+    ValidationPlanEvidenceMissing,
+    ValidationTargetEvidenceMissing,
+)
 from webarchiver.site_ai.limits import LifecycleLimits
 from webarchiver.site_ai.package_execution import ProductionPackageExecution
 from webarchiver.site_ai.package_layout import PackageLayout
@@ -54,6 +57,7 @@ from webarchiver.site_ai.production_workflow import (
     PostgresWorkflowStore,
     ProductionWorkflowConfigurationError,
 )
+from webarchiver.site_ai.review_assets import ApprovedKnowledgeSnapshot
 from webarchiver.site_ai.workflow_runner import (
     ActivationRuntime,
     ValidationRuntime,
@@ -86,9 +90,7 @@ def _validation_target_urls(
             .all()
         )
     return tuple(
-        value.strip()
-        for (value,) in rows
-        if isinstance(value, str) and value.strip()
+        value.strip() for (value,) in rows if isinstance(value, str) and value.strip()
     )
 
 
@@ -160,12 +162,17 @@ def compose_production_site_ai_runtime(
     candidates: CandidateStore,
     global_limits: LimitsProvider,
     agent_run_root: str | Path,
+    authoring_cgroup_root: str | Path,
+    authoring_cleanup_seconds: float,
     owner: str,
     claim_ttl: timedelta,
     gate_timeout: float | None,
     reconcile_interval: float,
     catalog_limits: TargetCatalogLimits,
     repo_root: str | Path = DEFAULT_PROJECT_ROOT,
+    agent_reference_root: str | Path | None = None,
+    agent_reference_sha256: str | None = None,
+    approved_knowledge_snapshot: ApprovedKnowledgeSnapshot | None = None,
 ) -> ProductionSiteAiRuntime:
     """Compose workflow, routing, plan execution, and API services once."""
 
@@ -197,8 +204,12 @@ def compose_production_site_ai_runtime(
         global_limits=workflow_limits,
         selection_root=layout.state_root / "target-selection",
         run_root=agent_run_root,
+        authoring_cgroup_root=authoring_cgroup_root,
         repo_root=repo_root,
         catalog_limits=catalog_limits,
+        agent_reference_root=agent_reference_root,
+        agent_reference_sha256=agent_reference_sha256,
+        approved_knowledge_snapshot=approved_knowledge_snapshot,
     )
     validation = ValidationRuntime(
         global_limits=workflow_limits,
@@ -244,6 +255,9 @@ def compose_production_site_ai_runtime(
             repository=repository,
             releases=releases,
             candidates=candidates,
+            authoring_cgroup_root=authoring_cgroup_root,
+            authoring_cleanup_seconds=authoring_cleanup_seconds,
+            authoring_cleanup_failed=execution.quarantine.poison,
         ),
     )
     reconciler = WorkflowReconciler(
@@ -281,7 +295,12 @@ def compose_production_site_ai_runtime(
     )
 
 
-def build_production_site_ai_runtime() -> ProductionSiteAiRuntime:
+def build_production_site_ai_runtime(
+    *,
+    agent_reference_root: str | Path | None = None,
+    agent_reference_sha256: str | None = None,
+    approved_knowledge_snapshot: ApprovedKnowledgeSnapshot | None = None,
+) -> ProductionSiteAiRuntime:
     """Build the production boundary from active environment settings.
 
     The concrete connection/helper layer is imported lazily so API module
@@ -293,6 +312,9 @@ def build_production_site_ai_runtime() -> ProductionSiteAiRuntime:
     )
 
     dependencies = build_production_runtime_dependencies()
+    dependencies["agent_reference_root"] = agent_reference_root
+    dependencies["agent_reference_sha256"] = agent_reference_sha256
+    dependencies["approved_knowledge_snapshot"] = approved_knowledge_snapshot
     return compose_production_site_ai_runtime(**dependencies)
 
 
@@ -356,6 +378,7 @@ def _validation_failure_policy(error: BaseException) -> str:
         error,
         (
             LifecycleContractError,
+            ValidationPlanEvidenceMissing,
             ValidationTargetEvidenceMissing,
             InvocationFailed,
             SqlPolicyError,
@@ -402,11 +425,12 @@ def _contains_transient_invocation_failure(error: BaseException) -> bool:
         if id(current) in seen:
             continue
         seen.add(id(current))
-        if isinstance(current, InvocationFailed) and any(
-            marker in str(current)
-            for marker in _TRANSIENT_INVOCATION_FAILURE_MARKERS
-        ):
-            return True
+        if isinstance(current, InvocationFailed):
+            message = str(current)
+            if any(
+                marker in message for marker in _TRANSIENT_INVOCATION_FAILURE_MARKERS
+            ):
+                return True
         if isinstance(current, BaseExceptionGroup):
             pending.extend(current.exceptions)
         if current.__cause__ is not None:

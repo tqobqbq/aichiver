@@ -8,11 +8,14 @@ and swap. No filename carries a crawler, codec, plan, or review identity.
 
 from __future__ import annotations
 
+import ast
 import errno
 import hashlib
 import os
+import re
 import secrets
 import stat
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -28,25 +31,93 @@ DRAFT_FILE_READ_DEFAULT_CHARS = 16_000
 DRAFT_FILE_READ_MAX_CHARS = 24_000
 DRAFT_FILE_READ_MAX_ITEMS = 8
 DRAFT_FILE_READ_MAX_TOTAL_CHARS = 24_000
+DRAFT_FILE_READ_DEFAULT_CONTEXT_LINES = 20
+DRAFT_FILE_READ_MAX_CONTEXT_LINES = 200
 DRAFT_FILE_MAX_BYTES = 2 * 1024 * 1024
+DRAFT_FILE_SYMBOL_MAX_BYTES = 256 * 1024
+DRAFT_FILE_SYMBOL_MAX_AST_NODES = 50_000
 DRAFT_FILE_WRITE_MAX_ITEMS = 8
 DRAFT_FILE_WRITE_MAX_BYTES = 128 * 1024
 DRAFT_FILE_WRITE_MAX_TOTAL_BYTES = 512 * 1024
 DRAFT_FILE_PATCH_MAX_REPLACEMENTS = 32
 DRAFT_FILE_PATCH_MAX_TOTAL_CHARS = 256 * 1024
+# Every preceding replacement applies once, so evolving text cannot exceed the
+# initial byte ceiling plus all request text.
+DRAFT_FILE_PATCH_MAX_MATCH_COUNT = (
+    DRAFT_FILE_MAX_BYTES + DRAFT_FILE_PATCH_MAX_TOTAL_CHARS
+)
 DRAFT_FILE_DELETE_MAX_ITEMS = 8
 DRAFT_FILE_PATH_MAX_CHARS = 240
 ABSENT_SHA256 = "absent"
+DRAFT_PATCH_CARDINALITY_RECOVERY = (
+    "Read the reported path with read_draft_files line or Python-symbol context, "
+    "then correct and expand old until it matches exactly once; use the returned "
+    "digest and do not retry the unchanged call."
+)
+DRAFT_PATCH_CONFLICT_REASON_CODES = frozenset(
+    {
+        "digest_mismatch",
+        "replacement_cardinality_mismatch",
+    }
+)
 
 _FORBIDDEN_PARTS = frozenset({".git", "__pycache__"})
 _FORBIDDEN_SUFFIXES = (".pyc", ".pyo")
 _SHA256_CHARS = frozenset("0123456789abcdef")
+_LINE_ENDINGS = (
+    "\r\n",
+    "\n",
+    "\r",
+    "\v",
+    "\f",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+)
 
 
 class DraftFileConflictError(RuntimeError):
-    """A candidate changed after the caller observed its digest."""
+    """A draft CAS or exact-replacement precondition failed."""
 
     failure_kind = "conflict"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str | None = None,
+        path: str | None = None,
+        replacement_index: int | None = None,
+        match_count: int | None = None,
+    ) -> None:
+        if reason_code is not None:
+            if reason_code not in DRAFT_PATCH_CONFLICT_REASON_CODES:
+                raise ValueError("unsupported draft patch conflict reason")
+            path = _canonical_relative_path(path)
+        elif path is not None:
+            raise ValueError("draft conflict path requires a reason code")
+        if reason_code == "replacement_cardinality_mismatch":
+            if (
+                type(replacement_index) is not int
+                or not 0 <= replacement_index < DRAFT_FILE_PATCH_MAX_REPLACEMENTS
+                or type(match_count) is not int
+                or not 0 <= match_count <= DRAFT_FILE_PATCH_MAX_MATCH_COUNT
+            ):
+                raise ValueError(
+                    "replacement cardinality conflict requires bounded integer details"
+                )
+        elif replacement_index is not None or match_count is not None:
+            raise ValueError(
+                "replacement details require a cardinality conflict reason"
+            )
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.path = path
+        self.replacement_index = replacement_index
+        self.match_count = match_count
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +131,16 @@ class _WriteRequest:
 class _DeleteRequest:
     path: str
     expected_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadRequest:
+    path: str
+    offset: int | None
+    line: int | None
+    symbol: str | None
+    context_lines: int
+    max_chars: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +207,7 @@ def list_draft_files(context: Any, arguments: dict[str, object]) -> dict[str, ob
 
 
 def read_draft_files(context: Any, arguments: dict[str, object]) -> dict[str, object]:
-    """Read bounded UTF-8 ranges from arbitrary regular candidate files."""
+    """Read bounded UTF-8 ranges or line/symbol-centered candidate excerpts."""
 
     requests = arguments.get("files")
     if not isinstance(requests, list) or not requests:
@@ -134,34 +215,110 @@ def read_draft_files(context: Any, arguments: dict[str, object]) -> dict[str, ob
     if len(requests) > DRAFT_FILE_READ_MAX_ITEMS:
         raise ValueError(f"files exceeds the {DRAFT_FILE_READ_MAX_ITEMS}-item read limit")
 
-    normalized: list[tuple[str, int, int]] = []
+    pending: list[_ReadRequest] = []
     seen: set[str] = set()
     for item in requests:
         if not isinstance(item, dict):
             raise ValueError("each files item must be an object")
-        if not {"path"} <= set(item) <= {"path", "offset", "max_chars"}:
+        if not {"path"} <= set(item) <= {
+            "path",
+            "offset",
+            "max_chars",
+            "line",
+            "symbol",
+            "context_lines",
+        }:
             raise ValueError("read files item contains unsupported properties")
         path = _canonical_relative_path(item.get("path"))
         if path in seen:
             raise ValueError(f"duplicate draft path: {path}")
         seen.add(path)
-        offset = _bounded_integer(item.get("offset"), default=0, minimum=0)
-        max_chars = _bounded_integer(
-            item.get("max_chars"),
-            default=DRAFT_FILE_READ_DEFAULT_CHARS,
-            minimum=1,
-            maximum=DRAFT_FILE_READ_MAX_CHARS,
+        has_line = "line" in item
+        has_symbol = "symbol" in item
+        has_offset = "offset" in item
+        if sum((has_offset, has_line, has_symbol)) > 1:
+            raise ValueError("offset, line, and symbol are mutually exclusive")
+        if "context_lines" in item and not (has_line or has_symbol):
+            raise ValueError("context_lines requires line or symbol")
+        line = (
+            _item_integer(item, "line", default=1, minimum=1)
+            if has_line
+            else None
         )
-        normalized.append((path, offset, max_chars))
+        symbol = _draft_python_symbol(item.get("symbol")) if has_symbol else None
+        context_lines = (
+            _item_integer(
+                item,
+                "context_lines",
+                default=DRAFT_FILE_READ_DEFAULT_CONTEXT_LINES,
+                minimum=1,
+                maximum=DRAFT_FILE_READ_MAX_CONTEXT_LINES,
+            )
+            if has_line or has_symbol
+            else DRAFT_FILE_READ_DEFAULT_CONTEXT_LINES
+        )
+        offset = (
+            None
+            if has_line or has_symbol
+            else _item_integer(item, "offset", default=0, minimum=0)
+        )
+        max_chars = (
+            _item_integer(
+                item,
+                "max_chars",
+                default=DRAFT_FILE_READ_DEFAULT_CHARS,
+                minimum=1,
+                maximum=DRAFT_FILE_READ_MAX_CHARS,
+            )
+            if "max_chars" in item
+            else None
+        )
+        pending.append(
+            _ReadRequest(
+                path=path,
+                offset=offset,
+                line=line,
+                symbol=symbol,
+                context_lines=context_lines,
+                max_chars=max_chars,
+            )
+        )
+
+    normalized = _allocate_read_limits(pending)
 
     root_fd = _open_draft_root(context)
     try:
         items: list[dict[str, object]] = []
         returned_chars = 0
-        for path, offset, max_chars in normalized:
-            payload = _read_regular_file(root_fd, path)
-            content = _decode_utf8(payload, path)
-            end = min(len(content), offset + max_chars)
+        for request in normalized:
+            assert request.max_chars is not None
+            payload = _read_regular_file(root_fd, request.path)
+            if request.symbol is not None:
+                _require_python_symbol_source(request.path, payload)
+            content = _decode_utf8(payload, request.path)
+            line_spans = _logical_line_spans(content)
+            target_line = request.line
+            if request.symbol is not None:
+                target_line = _python_symbol_line(
+                    content,
+                    path=request.path,
+                    symbol=request.symbol,
+                )
+            if target_line is None:
+                assert request.offset is not None
+                offset = request.offset
+                end = min(len(content), offset + request.max_chars)
+            else:
+                if target_line > len(line_spans):
+                    raise ValueError(
+                        f"line is outside the draft file range: {request.path}"
+                    )
+                offset, end = _line_centered_range(
+                    line_spans,
+                    line=target_line,
+                    context_lines=request.context_lines,
+                    max_chars=request.max_chars,
+                )
             truncated = end < len(content)
             chunk = content[offset:end] if offset < len(content) else ""
             returned_chars += len(chunk)
@@ -171,12 +328,17 @@ def read_draft_files(context: Any, arguments: dict[str, object]) -> dict[str, ob
                 )
             items.append(
                 {
-                    "path": path,
-                    "type": _draft_file_kind(path),
+                    "path": request.path,
+                    "type": _draft_file_kind(request.path),
                     "bytes": len(payload),
                     "chars": len(content),
                     "sha256": _sha256(payload),
                     "offset": offset,
+                    "start_line": _line_at_offset(line_spans, offset),
+                    "end_line": _line_at_offset(
+                        line_spans,
+                        end - 1 if chunk else offset,
+                    ),
                     "content": chunk,
                     "truncated": truncated,
                     "next_offset": end if truncated else None,
@@ -187,10 +349,175 @@ def read_draft_files(context: Any, arguments: dict[str, object]) -> dict[str, ob
         os.close(root_fd)
 
 
-def write_draft_files(context: Any, arguments: dict[str, object]) -> dict[str, object]:
+def _allocate_read_limits(
+    requests: list[_ReadRequest],
+) -> list[_ReadRequest]:
+    """Charge explicit ranges first, then fairly bound omitted ranges."""
+
+    explicit_chars = sum(
+        max_chars
+        for request in requests
+        if (max_chars := request.max_chars) is not None
+    )
+    default_count = sum(request.max_chars is None for request in requests)
+    remaining = DRAFT_FILE_READ_MAX_TOTAL_CHARS - explicit_chars
+    if remaining < 0 or (default_count and remaining < default_count):
+        raise ValueError("draft content exceeds the aggregate character limit")
+
+    default_chars = 0
+    default_remainder = 0
+    if default_count:
+        default_chars, default_remainder = divmod(remaining, default_count)
+
+    allocated: list[_ReadRequest] = []
+    default_index = 0
+    for request in requests:
+        max_chars = request.max_chars
+        if max_chars is None:
+            max_chars = min(
+                DRAFT_FILE_READ_DEFAULT_CHARS,
+                default_chars + (default_index < default_remainder),
+            )
+            default_index += 1
+        allocated.append(
+            _ReadRequest(
+                path=request.path,
+                offset=request.offset,
+                line=request.line,
+                symbol=request.symbol,
+                context_lines=request.context_lines,
+                max_chars=max_chars,
+            )
+        )
+    return allocated
+
+
+def _draft_python_symbol(value: object) -> str:
+    if (
+        type(value) is not str
+        or len(value) > 128
+        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value) is None
+    ):
+        raise ValueError("symbol must be an ASCII Python identifier")
+    return value
+
+
+def _require_python_symbol_source(path: str, payload: bytes) -> None:
+    """Reject expensive symbol analysis before decoding or parsing source."""
+
+    if not path.endswith(".py"):
+        raise ValueError("symbol-centered reads require a Python file")
+    if len(payload) > DRAFT_FILE_SYMBOL_MAX_BYTES:
+        raise ValueError(
+            "draft Python file exceeds the symbol-analysis byte limit"
+        )
+
+
+def _python_symbol_line(content: str, *, path: str, symbol: str) -> int:
+    """Locate one uniquely named Python definition without exposing source."""
+
+    if not path.endswith(".py"):
+        raise ValueError("symbol-centered reads require a Python file")
+    module: ast.Module | None = None
+    try:
+        module = ast.parse(content)
+    except SyntaxError:
+        # Raise only after the parser exception has left the active exception
+        # context. SyntaxError.text may contain candidate source and must not
+        # remain reachable through __context__ or __cause__.
+        pass
+    if module is None:
+        raise ValueError("draft Python file could not be parsed")
+    matches: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
+    for node_count, node in enumerate(ast.walk(module), start=1):
+        if node_count > DRAFT_FILE_SYMBOL_MAX_AST_NODES:
+            raise ValueError(
+                "draft Python file exceeds the symbol-analysis node limit"
+            )
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node.name == symbol
+        ):
+            matches.append(node)
+    if not matches:
+        raise FileNotFoundError("draft symbol does not exist in the file")
+    if len(matches) != 1:
+        raise ValueError("draft symbol is ambiguous in the file")
+    return int(matches[0].lineno)
+
+
+def _logical_line_spans(content: str) -> tuple[tuple[int, int], ...]:
+    """Return logical line character spans, preserving universal newlines."""
+
+    segments = content.splitlines(keepends=True)
+    if not segments:
+        return ((0, 0),)
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    for segment in segments:
+        end = offset + len(segment)
+        spans.append((offset, end))
+        offset = end
+    if segments[-1].endswith(_LINE_ENDINGS):
+        spans.append((offset, offset))
+    return tuple(spans)
+
+
+def _line_centered_range(
+    line_spans: tuple[tuple[int, int], ...],
+    *,
+    line: int,
+    context_lines: int,
+    max_chars: int,
+) -> tuple[int, int]:
+    """Select a bounded window that keeps the requested line in the result."""
+
+    target_index = line - 1
+    first_index = max(0, target_index - context_lines)
+    last_index = min(len(line_spans) - 1, target_index + context_lines)
+    window_start = line_spans[first_index][0]
+    window_end = line_spans[last_index][1]
+    if window_end - window_start <= max_chars:
+        return window_start, window_end
+
+    target_start, target_end = line_spans[target_index]
+    target_chars = target_end - target_start
+    if target_chars >= max_chars:
+        return target_start, target_start + max_chars
+
+    surrounding_chars = max_chars - target_chars
+    start = max(window_start, target_start - surrounding_chars // 2)
+    end = min(window_end, target_end + surrounding_chars - (target_start - start))
+    if end - start < max_chars:
+        start = max(window_start, end - max_chars)
+    return start, end
+
+
+def _line_at_offset(
+    line_spans: tuple[tuple[int, int], ...],
+    offset: int,
+) -> int:
+    """Map an arbitrary character offset to a stable 1-based logical line."""
+
+    starts = tuple(start for start, _end in line_spans)
+    bounded = min(max(offset, 0), line_spans[-1][1])
+    return max(1, bisect_right(starts, bounded))
+
+
+def write_draft_files(
+    context: Any,
+    arguments: dict[str, object],
+    *,
+    max_file_bytes: int = DRAFT_FILE_WRITE_MAX_BYTES,
+    max_total_bytes: int = DRAFT_FILE_WRITE_MAX_TOTAL_BYTES,
+) -> dict[str, object]:
     """Create or replace complete UTF-8 files with per-file atomic writes."""
 
-    requests = _write_requests(arguments.get("files"))
+    requests = _write_requests(
+        arguments.get("files"),
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+    )
     root_fd = _open_draft_root(context)
     staged: list[_StagedWrite] = []
     try:
@@ -278,15 +605,20 @@ def patch_draft_files(context: Any, arguments: dict[str, object]) -> dict[str, o
             payload = _read_regular_file(root_fd, request.path)
             if _sha256(payload) != request.expected_sha256:
                 raise DraftFileConflictError(
-                    f"draft file changed; reread before patching: {request.path}"
+                    "draft file changed; reread before patching",
+                    reason_code="digest_mismatch",
+                    path=request.path,
                 )
             content = _decode_utf8(payload, request.path)
-            for replacement in request.replacements:
+            for replacement_index, replacement in enumerate(request.replacements):
                 matches = content.count(replacement.old)
                 if matches != 1:
                     raise DraftFileConflictError(
-                        "draft replacement is no longer unique; "
-                        f"reread before patching: {request.path}"
+                        "draft replacement must match exactly once; read context before patching",
+                        reason_code="replacement_cardinality_mismatch",
+                        path=request.path,
+                        replacement_index=replacement_index,
+                        match_count=matches,
                     )
                 content = content.replace(
                     replacement.old,
@@ -345,7 +677,54 @@ def delete_draft_files(context: Any, arguments: dict[str, object]) -> dict[str, 
         os.close(root_fd)
 
 
-def _write_requests(value: object) -> list[_WriteRequest]:
+def read_complete_draft_file(
+    context: Any,
+    path: object,
+    *,
+    expected_sha256: object | None = None,
+) -> dict[str, object]:
+    """Read one complete UTF-8 draft file for another host-side tool."""
+
+    normalized = _canonical_relative_path(path)
+    if expected_sha256 is not None and (
+        not isinstance(expected_sha256, str) or not _is_sha256(expected_sha256)
+    ):
+        raise ValueError("expected_sha256 must be an exact lowercase SHA-256 digest")
+    root_fd = _open_draft_root(context)
+    try:
+        payload = _read_regular_file(root_fd, normalized)
+    finally:
+        os.close(root_fd)
+    digest = _sha256(payload)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise DraftFileConflictError(
+            f"draft file changed; reread before using: {normalized}"
+        )
+    return {
+        "path": normalized,
+        "bytes": len(payload),
+        "sha256": digest,
+        "content": _decode_utf8(payload, normalized),
+    }
+
+
+def _write_requests(
+    value: object,
+    *,
+    max_file_bytes: int = DRAFT_FILE_WRITE_MAX_BYTES,
+    max_total_bytes: int = DRAFT_FILE_WRITE_MAX_TOTAL_BYTES,
+) -> list[_WriteRequest]:
+    if (
+        isinstance(max_file_bytes, bool)
+        or not isinstance(max_file_bytes, int)
+        or max_file_bytes < 1
+        or max_file_bytes > DRAFT_FILE_MAX_BYTES
+        or isinstance(max_total_bytes, bool)
+        or not isinstance(max_total_bytes, int)
+        or max_total_bytes < max_file_bytes
+        or max_total_bytes > DRAFT_FILE_LIST_MAX_TOTAL_BYTES
+    ):
+        raise ValueError("draft write limits are invalid")
     if not isinstance(value, list) or not value:
         raise ValueError("files must be a non-empty list")
     if len(value) > DRAFT_FILE_WRITE_MAX_ITEMS:
@@ -372,12 +751,12 @@ def _write_requests(value: object) -> list[_WriteRequest]:
         if not isinstance(content, str):
             raise ValueError("content must be a UTF-8 string")
         payload = content.encode("utf-8")
-        if len(payload) > DRAFT_FILE_WRITE_MAX_BYTES:
+        if len(payload) > max_file_bytes:
             raise ValueError(
-                f"draft file exceeds the {DRAFT_FILE_WRITE_MAX_BYTES}-byte write limit: {path}"
+                f"draft file exceeds the {max_file_bytes}-byte write limit: {path}"
             )
         total_bytes += len(payload)
-        if total_bytes > DRAFT_FILE_WRITE_MAX_TOTAL_BYTES:
+        if total_bytes > max_total_bytes:
             raise ValueError("draft write batch exceeds the aggregate byte limit")
         expected = item.get("expected_sha256", ABSENT_SHA256)
         if not isinstance(expected, str) or not (
@@ -428,7 +807,7 @@ def _patch_requests(value: object) -> list[_PatchRequest]:
                 "replacements exceeds the per-file patch limit"
             )
         replacements: list[_TextReplacement] = []
-        for raw_replacement in raw_replacements:
+        for replacement_index, raw_replacement in enumerate(raw_replacements):
             if not isinstance(raw_replacement, dict) or set(raw_replacement) != {
                 "old",
                 "new",
@@ -443,7 +822,10 @@ def _patch_requests(value: object) -> list[_PatchRequest]:
             if not isinstance(new, str):
                 raise ValueError("replacement new must be text")
             if old == new:
-                raise ValueError("replacement must change the text")
+                raise ValueError(
+                    f"replacement[{replacement_index}] old and new must differ; "
+                    "change new or remove that replacement"
+                )
             total_chars += len(old) + len(new)
             if total_chars > DRAFT_FILE_PATCH_MAX_TOTAL_CHARS:
                 raise ValueError("draft patch exceeds the aggregate character limit")
@@ -754,6 +1136,29 @@ def _bounded_integer(
     return value
 
 
+def _item_integer(
+    item: dict[str, object],
+    name: str,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int | None = None,
+) -> int:
+    """Parse an item integer without treating an explicit null as omitted."""
+
+    if name not in item:
+        return default
+    value = item[name]
+    if value is None:
+        raise ValueError(f"{name} has the wrong type")
+    return _bounded_integer(
+        value,
+        default=default,
+        minimum=minimum,
+        maximum=maximum,
+    )
+
+
 __all__ = [
     "ABSENT_SHA256",
     "DRAFT_FILE_DELETE_MAX_ITEMS",
@@ -762,16 +1167,24 @@ __all__ = [
     "DRAFT_FILE_MAX_BYTES",
     "DRAFT_FILE_PATH_MAX_CHARS",
     "DRAFT_FILE_PATCH_MAX_REPLACEMENTS",
+    "DRAFT_FILE_PATCH_MAX_MATCH_COUNT",
     "DRAFT_FILE_PATCH_MAX_TOTAL_CHARS",
+    "DRAFT_PATCH_CARDINALITY_RECOVERY",
+    "DRAFT_PATCH_CONFLICT_REASON_CODES",
+    "DRAFT_FILE_READ_DEFAULT_CONTEXT_LINES",
     "DRAFT_FILE_READ_DEFAULT_CHARS",
+    "DRAFT_FILE_READ_MAX_CONTEXT_LINES",
     "DRAFT_FILE_READ_MAX_CHARS",
     "DRAFT_FILE_READ_MAX_ITEMS",
+    "DRAFT_FILE_SYMBOL_MAX_AST_NODES",
+    "DRAFT_FILE_SYMBOL_MAX_BYTES",
     "DRAFT_FILE_WRITE_MAX_BYTES",
     "DRAFT_FILE_WRITE_MAX_ITEMS",
     "DraftFileConflictError",
     "delete_draft_files",
     "list_draft_files",
     "patch_draft_files",
+    "read_complete_draft_file",
     "read_draft_files",
     "write_draft_files",
 ]

@@ -1,8 +1,9 @@
 # 安全、权限与信任边界
 
-本文描述 fresh Site-AI 的真实信任模型和 fail-closed 条件。允许 candidate/package 读取任意项目表、
-任意联网和启动子进程后，它们必须被视为 trusted code；人工审核是发布门，不是保密、租户隔离或
-防外传边界。
+本文描述 fresh Site-AI 的真实信任模型和 fail-closed 条件。candidate/package 可以读取任意项目表、
+通过平台 helper 向公网请求并启动子进程，因此必须被视为 trusted code；人工审核是发布门，不是保密、
+租户隔离或防外传边界。运行时的网络 namespace 会阻止直接出站，但不会阻止代码把已读数据放进获准的
+helper 请求。
 
 ## 部署与秘密
 
@@ -29,9 +30,9 @@
 动态 validation 发生在人工审核之前，并允许 `prepare`/`trial`：
 
 - 通过 `ctx.db` 读写、建改删任意项目表；
-- 使用平台 helper 或自建 client 联网；
-- 使用 raw socket 和子进程；
-- 调用外部数据库、对象存储或服务。
+- 通过 `ctx.http`、`ctx.browser` 或 `ctx.archive_capture` 请求公网 HTTP(S) 目标；
+- 启动子进程；子进程继承同一 network namespace，不能通过自建 client 或 socket 直接出站；
+- 通过上述 helper 调用外部 HTTP(S) 服务。
 
 PostgreSQL transaction rollback 只能撤销当前 transaction 内可事务化的数据库变化。它不能撤销外部
 请求、对象存储、外部数据库效果或 PostgreSQL sequence 取号。因此“validation 始终 rollback”不等于
@@ -98,26 +99,31 @@ trusted package 可以破坏治理行；系统对此只能 fail closed，不能�
 - 没有未结算 helper/broker RPC 后才允许 rollback 或 COMMIT。
 
 这些代码级检查不证明目标机器已经端到端满足条件。delegated cgroup、bubblewrap、独立 identity、
-mount/PID namespace 或 quota scratch 任一在目标主机不可验证时必须拒绝运行，不得回退到宿主进程、
+network/mount/PID namespace 或 quota scratch 任一在目标主机不可验证时必须拒绝运行，不得回退到宿主进程、
 普通 process group 或 child-owned DB transaction。
 
-这些边界限制资源和发布来源，不构成 hostile-code sandbox。尤其不能阻止 package 把它有权读取的数据
-通过任意网络发送出去。
+这些边界限制资源、发布来源和直接网络可达性，不构成完整 hostile-code sandbox。package 仍能把它有权
+读取的数据放进获准的 helper URL、header 或 POST body，发送到通过平台策略的公网目标。
 
 ## URL 与网络
 
 平台 helper 在发送前拒绝畸形 URL、内嵌凭据、控制字符和本地/内网地址，并按规范 apex hostname 使用
 PostgreSQL fixed-window policy；数据库/lock/commit 不确定时 fail closed。POST helper 不自动重试。
 
-这些保证只适用于平台 helper。package 被明确允许自建网络 client、raw socket 和子进程，可能绕过
-URL policy、per-request response limit和 apex rate limit，只可靠受到 invocation 总资源边界约束。文档、
-readiness 和 UI 不得把 helper policy 描述成全局 outbound firewall。
+每个 package invocation 在独立且无宿主/公网 egress 的 network namespace 中运行。child 除 stdio 外不
+继承 fd；它经只读挂载目录中的 pathname Unix socket 新连接 `ctx.db`、helper 和控制 RPC。普通 INET socket
+即使创建也没有到宿主 loopback 或公网的 route，raw socket 因 capability set 清零而不可用；子进程继承
+同一边界。无法创建并验证这些事实时必须 fail closed。
 
-当前 Linux executor 为保留任意直连和 raw socket，显式共享宿主 network namespace，并在 package
-identity 中保留 `CAP_NET_RAW`。因此 trusted package 理论上可以访问宿主 localhost 服务，并通过
-`AF_PACKET` 观察或注入宿主网络流量；这不是网络隔离边界。若未来改为运行不可信 package，必须使用
-每 invocation 独立 network namespace 加 veth/NAT 或 pasta/slirp 等受控 egress，并只在该 namespace
-内授予 raw capability；简单 `unshare-net` 会同时切断用户已要求保留的任意联网能力。
+候选的出站能力只有 `ctx.http`、`ctx.browser` 和 `ctx.archive_capture`；实际 DNS、HTTP、browser 和 proxy
+连接由宿主 helper worker 执行。宿主 transport 可配置 `direct`、`pool:auto` 或不暴露坐标的 opaque route；
+这里的 `direct` 指宿主 helper 直连，不是 package child 直连。当前 runtime child 不按单次调用选择 route，
+也看不到 proxy 坐标或凭据。
+
+对 scheduler plan，宿主在 dispatch `ctx.http.get/post`、`ctx.browser.fetch` 或 `ctx.archive_capture` 前预扣一次
+`max_fetches`，随后请求失败也不退还；候选捕获预算异常不能清除宿主 exhaustion latch 或把执行伪装成普通
+成功。宿主 monotonic deadline 同时强制 `max_seconds` 并收紧 child/helper deadline。URL/apex policy、预算
+计数和 deadline 都位于 package 无法替换的宿主边界。
 
 ## Validation、激活与 transaction settlement
 

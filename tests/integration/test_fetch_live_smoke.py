@@ -6,15 +6,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import Engine
 from sqlalchemy.orm import sessionmaker
 
+from webarchiver.capture.escalation import CaptureRequest
 from webarchiver.capture.escalation.credentials import store_credential
 from webarchiver.capture.escalation.orchestrator import CaptureOrchestrator
 from webarchiver.capture.escalation.session import ApexSessionStore
 from webarchiver.capture.playwright_capture import capture_with_playwright
 from webarchiver.capture.requests_capture import fetch_url
-from webarchiver.db.models import Base
+from webarchiver.db.bootstrap import bootstrap_database
 from webarchiver.settings import Settings
 from webarchiver.storage.shared import get_or_create_apex_domain
 
@@ -42,16 +43,18 @@ def local_site() -> str:
 
 
 @pytest.fixture
-def db():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    Session = sessionmaker(bind=engine, future=True)
+def db(postgres_database_engine: Engine):
+    Session = sessionmaker(bind=postgres_database_engine, future=True)
     session = Session()
+    bootstrap_database(session)
     try:
         yield session
     finally:
         session.close()
-        engine.dispose()
+
+
+def _fetch_request(request: CaptureRequest | str):
+    return fetch_url(request.url if isinstance(request, CaptureRequest) else request)
 
 
 def test_requests_capture_fetches_local_static_site(local_site: str) -> None:
@@ -82,10 +85,14 @@ def test_playwright_capture_renders_local_static_site(monkeypatch, local_site: s
 def test_escalation_smoke_tags_simulated_cloudflare(db, local_site: str) -> None:
     orchestrator = CaptureOrchestrator(
         settings=Settings(default_request_timeout_seconds=2, default_playwright_timeout_seconds=2),
-        browser_transport=fetch_url,
+        browser_transport=_fetch_request,
     )
 
-    result = orchestrator.capture(f"{local_site}/cloudflare", requests_transport=fetch_url, db=db)
+    result = orchestrator.capture(
+        CaptureRequest(f"{local_site}/cloudflare"),
+        requests_transport=_fetch_request,
+        db=db,
+    )
 
     assert result.metadata["escalation"] == {"outcome": "challenge", "challenge_kind": "cloudflare"}
 
@@ -93,10 +100,14 @@ def test_escalation_smoke_tags_simulated_cloudflare(db, local_site: str) -> None
 def test_escalation_smoke_tags_simulated_captcha(db, local_site: str) -> None:
     orchestrator = CaptureOrchestrator(
         settings=Settings(default_request_timeout_seconds=2, default_playwright_timeout_seconds=2),
-        browser_transport=fetch_url,
+        browser_transport=_fetch_request,
     )
 
-    result = orchestrator.capture(f"{local_site}/captcha", requests_transport=fetch_url, db=db)
+    result = orchestrator.capture(
+        CaptureRequest(f"{local_site}/captcha"),
+        requests_transport=_fetch_request,
+        db=db,
+    )
 
     assert result.metadata["escalation"] == {"outcome": "challenge", "challenge_kind": "recaptcha"}
 
@@ -115,7 +126,11 @@ def test_escalation_smoke_logs_in_to_local_form(db, local_site: str) -> None:
     )
     orchestrator = CaptureOrchestrator(settings=Settings(default_request_timeout_seconds=2))
 
-    result = orchestrator.capture(private_url, requests_transport=fetch_url, db=db)
+    result = orchestrator.capture(
+        CaptureRequest(private_url),
+        requests_transport=_fetch_request,
+        db=db,
+    )
 
     assert result.status_code == 200
     assert "private content" in (result.html or "")

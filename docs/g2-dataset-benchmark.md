@@ -10,7 +10,7 @@
 | Dragnet corrected corpus | readable text、正文保留、boilerplate 泄漏、编码诊断和确定性 reward algebra probes | topic gold、负例质量、真实 frontier utility |
 | CMU WebKB ILP | 跨校页面/链接排序、术语 proxy、固定预算 frontier replay | 完整网页出链、真实成本/延迟、fast lane、pending、持久 FTRL |
 
-asset 分流、capture 状态、canonical upsert、sweep crash/watermark、并发礼貌、在线 FTRL 持久化和人工 review workflow 仍应由单元/集成测试及项目自有 replay 验证，不能标成公共数据集已覆盖。
+asset 分流、capture 结算与 replay 完整性、canonical upsert、sweep crash/watermark、并发礼貌、在线 FTRL 持久化和人工 review workflow 仍应由单元/集成测试及项目自有 replay 验证，不能标成公共数据集已覆盖。
 
 ## 复现
 

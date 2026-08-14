@@ -16,8 +16,6 @@ const hydrateCapture = async (result: CaptureExecuteResult | FrontierRunResult):
   return result;
 };
 
-const executionStatus = (item: ExecutionItem): string => item.status ?? 'unknown';
-
 const executionTraceTarget = (item: ExecutionItem): { kind: string; id: number } | null => {
   return { kind: item.kind, id: item.id };
 };
@@ -177,8 +175,7 @@ export const CrawlPage = () => {
           <QueryState loading={executions.isPending} error={!recent.length ? executions.error : null} staleError={recent.length && !executions.isFetchNextPageError ? executions.error : null} empty={!recent.length} emptyLabel="No recent executions" refreshing={executions.isFetching && !executions.isPending && !executions.isFetchingNextPage} onRetry={() => void executions.refetch()}>
             <div className="data-list dense">{recent.map((row) => {
               const target = executionTraceTarget(row);
-              const status = executionStatus(row);
-              return <button className="data-row button-row-item" type="button" disabled={!target} key={`${row.kind}-${row.id}`} onClick={() => target && setTraceTarget(target)}><div><strong>{row.final_url ?? 'Unknown URL'}</strong><small>{formatUnix(row.occurred_at)} · {row.kind.toUpperCase()} #{row.id} · package {row.package_id ?? 'n/a'}</small></div><StatusBadge tone={toneFor(status)}>{status}</StatusBadge></button>;
+              return <button className="data-row button-row-item" type="button" disabled={!target} key={`${row.kind}-${row.id}`} onClick={() => target && setTraceTarget(target)}><div><strong>{row.final_url ?? 'Unknown URL'}</strong><small>{formatUnix(row.occurred_at)} · {row.kind.toUpperCase()} #{row.id} · package {row.package_id ?? 'n/a'}</small></div></button>;
             })}</div>
             <CursorLoadMore hasMore={executions.hasNextPage} loading={executions.isFetchingNextPage} error={cursorLoadError(executions)} onLoad={() => void executions.fetchNextPage()} onRetry={() => void executions.fetchNextPage()} label="Older executions" />
           </QueryState>

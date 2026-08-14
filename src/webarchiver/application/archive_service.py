@@ -93,7 +93,7 @@ class ArchiveService:
             if kind == "get"
             else capture.response_artifact_id
         )
-        artifact = db.get(Artifact, artifact_id) if artifact_id is not None else None
+        artifact = db.get(Artifact, artifact_id)
         if artifact is None or artifact.is_deleted:
             raise LookupError(f"archive Artifact not found: {kind}:{capture_id}")
         return build_artifact_storage().get_bytes(artifact.storage_path).decode(

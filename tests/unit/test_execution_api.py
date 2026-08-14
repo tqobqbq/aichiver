@@ -4,11 +4,29 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from webarchiver.api.routes_executions import frontier_trace, recent_executions
+from webarchiver.api.routes_executions import _capture_item, frontier_trace, recent_executions
 
 
 def test_recent_executions_route_exists() -> None:
     assert callable(recent_executions)
+
+
+def test_recent_capture_item_omits_unpersisted_completion_status() -> None:
+    finished_at = datetime(2026, 8, 9, 12, tzinfo=UTC)
+    capture = SimpleNamespace(
+        id=8,
+        final_url_override=None,
+        finished_at=finished_at,
+    )
+    url = SimpleNamespace(original_url="https://example.com/root")
+
+    assert _capture_item(capture, url=url, kind="get") == {
+        "kind": "get",
+        "id": 8,
+        "final_url": "https://example.com/root",
+        "occurred_at": int(finished_at.timestamp()),
+        "captured_at": int(finished_at.timestamp()),
+    }
 
 
 def test_frontier_trace_returns_recent_failed_attempts() -> None:

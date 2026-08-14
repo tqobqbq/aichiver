@@ -33,6 +33,7 @@ from webarchiver.site_ai.rpc_budget import RpcLimitExceeded
 SqlParameters = Mapping[str, object] | Sequence[object] | None
 _FRAME_HEADER = struct.Struct("!Q")
 _VALUE_ENVELOPE = "$wa"
+_SQL_ARGUMENT_UNSET = object()
 _ALLOWED_DROP_TYPES = {
     ObjectType.OBJECT_INDEX,
     ObjectType.OBJECT_MATVIEW,
@@ -93,6 +94,13 @@ _FORBIDDEN_FUNCTIONS = {
     "pg_write_binary_file",
     "set_config",
 }
+SQL_POLICY_REASON_CODES = frozenset(
+    {
+        "positional_parameter_count_mismatch",
+        "statement_policy_rejected",
+    }
+)
+_DEFAULT_SQL_POLICY_REASON_CODE = "statement_policy_rejected"
 
 
 class DatabaseBrokerError(RuntimeError):
@@ -101,6 +109,17 @@ class DatabaseBrokerError(RuntimeError):
 
 class SqlPolicyError(DatabaseBrokerError, ValueError):
     """A statement is outside the package table-data capability."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = _DEFAULT_SQL_POLICY_REASON_CODE,
+    ) -> None:
+        if type(reason_code) is not str or reason_code not in SQL_POLICY_REASON_CODES:
+            raise ValueError("SQL policy reason code is not allowlisted")
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 class BrokerLimitExceeded(DatabaseBrokerError, RpcLimitExceeded):
@@ -229,9 +248,7 @@ class BrokerSettlementProof:
     @property
     def committable(self) -> bool:
         return bool(
-            self.settled
-            and not self.had_inflight_at_seal
-            and not self.commit_forbidden
+            self.settled and not self.had_inflight_at_seal and not self.commit_forbidden
         )
 
 
@@ -402,14 +419,17 @@ class DatabaseClient:
 
     def execute(
         self,
-        statement: str,
+        sql: object = _SQL_ARGUMENT_UNSET,
         parameters: SqlParameters = None,
+        *,
+        statement: object = _SQL_ARGUMENT_UNSET,
     ) -> DatabaseResult:
+        sql = _resolve_sql_argument(sql, statement)
         _send_frame(
             self.__socket,
             {
                 "op": "execute",
-                "sql": statement,
+                "sql": sql,
                 "params": _encode_value(parameters),
             },
             self.__budget,
@@ -445,15 +465,47 @@ class DatabaseClient:
             rowcount = None
         return DatabaseResult(tuple(raw_columns), tuple(rows), rowcount)
 
-    def scalar(self, statement: str, parameters: SqlParameters = None) -> object | None:
-        return self.execute(statement, parameters).scalar()
+    def scalar(
+        self,
+        sql: object = _SQL_ARGUMENT_UNSET,
+        parameters: SqlParameters = None,
+        *,
+        statement: object = _SQL_ARGUMENT_UNSET,
+    ) -> object | None:
+        return self.execute(
+            sql=sql,
+            parameters=parameters,
+            statement=statement,
+        ).scalar()
 
-    def scalars(self, statement: str, parameters: SqlParameters = None) -> list[object]:
-        return self.execute(statement, parameters).scalars()
+    def scalars(
+        self,
+        sql: object = _SQL_ARGUMENT_UNSET,
+        parameters: SqlParameters = None,
+        *,
+        statement: object = _SQL_ARGUMENT_UNSET,
+    ) -> list[object]:
+        return self.execute(
+            sql=sql,
+            parameters=parameters,
+            statement=statement,
+        ).scalars()
 
     def close(self) -> None:
         channel, self.__socket = self.__socket, None  # type: ignore[assignment]
         _close_socket(channel)
+
+
+def _resolve_sql_argument(sql: object, statement: object) -> object:
+    """Prefer the public ``sql=`` name while retaining the legacy alias."""
+
+    if sql is _SQL_ARGUMENT_UNSET:
+        if statement is _SQL_ARGUMENT_UNSET:
+            raise TypeError("ctx.db SQL is required")
+        return statement
+    if statement is not _SQL_ARGUMENT_UNSET:
+        raise TypeError("ctx.db SQL was provided more than once")
+    return sql
 
 
 def _verify_data_role(connection: object, *, owner_role: str) -> None:
@@ -643,7 +695,10 @@ def _replace_driver_placeholders(statement: str, parameters: SqlParameters) -> s
         ):
             raise SqlPolicyError("ctx.db positional placeholders require a sequence")
         if len(parameters) != positional:
-            raise SqlPolicyError("ctx.db positional parameter count does not match SQL")
+            raise SqlPolicyError(
+                "ctx.db positional parameter count does not match SQL",
+                reason_code="positional_parameter_count_mismatch",
+            )
     elif named:
         if not isinstance(parameters, Mapping) or set(parameters) != named:
             raise SqlPolicyError("ctx.db named parameters do not match SQL")
@@ -820,6 +875,7 @@ __all__ = [
     "ExecutionBoundaryUnknown",
     "PlatformResult",
     "RollbackOutcomeUnknown",
+    "SQL_POLICY_REASON_CODES",
     "SqlParameters",
     "SqlPolicy",
     "SqlPolicyError",

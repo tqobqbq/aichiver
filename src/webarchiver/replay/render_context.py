@@ -11,6 +11,7 @@ class RenderContext:
     artifact_id: int | None
     artifact_storage_path: str | None
     artifact_content_type: str | None
+    boundary_framed: bool
     decoded_html_or_text: str | None
     decode_ok: bool
     decode_error_summary: str | None

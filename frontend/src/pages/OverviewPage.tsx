@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
-import { QueryState, PageSection, StatusBadge, formatUnix, toneFor } from '../components/Console';
+import { QueryState, PageSection, StatusBadge, formatUnix } from '../components/Console';
 import { OperatorDashboard } from '../panels/OperatorDashboard';
 import { StatusGrid } from '../panels/StatusGrid';
 import { SpaLink } from '../lib/navigation';
@@ -18,7 +18,7 @@ export const OverviewPage = () => {
             {captures.map((row) => (
               <div className="data-row" key={`${row.kind}-${row.id}`}>
                 <div><strong>{String(row.final_url ?? 'Unknown URL')}</strong><small>Package {String(row.package_id ?? 'n/a')} · {formatUnix(row.captured_at)}</small></div>
-                <StatusBadge tone={toneFor(row.status)}>{String(row.status ?? 'unknown')}</StatusBadge>
+                <StatusBadge tone="info">{row.kind.toUpperCase()}</StatusBadge>
               </div>
             ))}
           </div>

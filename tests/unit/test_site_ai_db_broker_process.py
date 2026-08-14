@@ -21,10 +21,13 @@ from webarchiver.site_ai.db_broker import (
     BrokerEndpoint,
     BrokerLimitExceeded,
     BrokerSettlementProof,
+    BrokerSettlementError,
     CommittedBoundaryUnknown,
     CommitOutcomeUnknown,
     DatabaseBrokerError,
     DatabaseClient,
+    DatabaseResult,
+    PlatformResult,
     RollbackOutcomeUnknown,
     SqlPolicy,
     SqlPolicyError,
@@ -55,30 +58,163 @@ from webarchiver.site_ai.db_broker_process import (
 
 
 def test_public_database_error_contains_only_value_free_diagnostics() -> None:
+    class Diagnostic:
+        statement_position = "37"
+        message_detail = "DETAIL_SENTINEL"
+        context = "CONTEXT_SENTINEL"
+        schema_name = "SCHEMA_SENTINEL"
+        table_name = "TABLE_SENTINEL"
+        column_name = "COLUMN_SENTINEL"
+
     class UndefinedColumn(Exception):
         sqlstate = "42703"
+        diag = Diagnostic()
 
     payload = _public_package_error(
-        UndefinedColumn("SELECT secret_value FROM private_table")
+        UndefinedColumn("SELECT secret_value FROM private_table"),
+        call_index=7,
     )
 
     assert payload == {
         "ok": False,
         "error": "database_error",
-        "message": "database operation failed; error_kind=UndefinedColumn; sqlstate=42703",
+        "message": "database operation failed",
+        "database": {
+            "origin": "ctx.db.execute",
+            "error_kind": "UndefinedColumn",
+            "sqlstate": "42703",
+            "call_index": 7,
+            "server_statement_position": 37,
+        },
     }
-    assert "secret_value" not in str(payload)
-    assert "private_table" not in str(payload)
+    encoded = str(payload)
+    for secret in (
+        "secret_value",
+        "private_table",
+        "DETAIL_SENTINEL",
+        "CONTEXT_SENTINEL",
+        "SCHEMA_SENTINEL",
+        "TABLE_SENTINEL",
+        "COLUMN_SENTINEL",
+    ):
+        assert secret not in encoded
 
 
 def test_public_database_error_normalizes_untrusted_diagnostic_shape() -> None:
     class Weird(Exception):
         sqlstate = "not-a-sqlstate"
 
-    payload = _public_package_error(Weird("ignored"))
-    assert payload["message"] == (
-        "database operation failed; error_kind=Weird; sqlstate=unknown"
+    payload = _public_package_error(Weird("ignored"), call_index=1)
+    assert payload["message"] == "database operation failed"
+    assert payload["database"] == {
+        "origin": "ctx.db.execute",
+        "error_kind": "DatabaseError",
+        "sqlstate": "unknown",
+        "call_index": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "position",
+    (None, "", "0", "-1", "1.5", "１２", True, 0, 2_147_483_648),
+)
+def test_public_database_error_omits_unsafe_statement_position(
+    position: object,
+) -> None:
+    class Diagnostic:
+        statement_position = position
+
+    class SyntaxError(Exception):
+        sqlstate = "42601"
+        diag = Diagnostic()
+
+    payload = _public_package_error(SyntaxError("SQL_SENTINEL"), call_index=3)
+
+    assert payload["message"] == "database operation failed"
+    assert payload["database"] == {
+        "origin": "ctx.db.execute",
+        "error_kind": "SyntaxError",
+        "sqlstate": "42601",
+        "call_index": 3,
+    }
+    assert "SQL_SENTINEL" not in str(payload)
+
+
+def test_package_database_error_call_index_is_code_owned_and_monotonic() -> None:
+    class SyntaxFailure(Exception):
+        sqlstate = "42601"
+
+    worker = object.__new__(_Worker)
+    worker.client = object()
+    worker.package_authenticated = True
+    worker.sealed = False
+    worker.package_request_seen = False
+    worker.package_call_index = 0
+    worker.active_requests = 0
+    worker.commit_forbidden = False
+    responses: list[dict[str, object]] = []
+    worker._execute_package_message = lambda _message: (_ for _ in ()).throw(
+        SyntaxFailure("SQL_SENTINEL")
     )
+    worker._send_package = responses.append
+    worker._urgent_pending = lambda: False
+
+    worker._handle_package({"op": "execute", "sql": "SQL_SENTINEL", "params": None})
+    worker._handle_package({"op": "execute", "sql": "SQL_SENTINEL", "params": None})
+
+    assert [response["database"]["call_index"] for response in responses] == [
+        1,
+        2,
+    ]
+    assert worker.active_requests == 0
+    assert worker.commit_forbidden is True
+    assert "SQL_SENTINEL" not in str(responses)
+
+
+def test_public_sql_policy_error_exposes_allowlisted_positional_reason_only() -> None:
+    secret = "must-not-cross"
+    try:
+        SqlPolicy().validate(
+            f"SELECT %s, %s /* {secret} */",
+            ["private-value"],
+        )
+    except SqlPolicyError as exc:
+        payload = _public_package_error(exc, call_index=1)
+    else:
+        raise AssertionError("policy unexpectedly accepted mismatched parameters")
+
+    assert payload == {
+        "ok": False,
+        "error": "sql_rejected",
+        "message": "database statement is not permitted",
+        "reason_code": "positional_parameter_count_mismatch",
+    }
+    assert secret not in str(payload)
+    assert "private-value" not in str(payload)
+
+
+def test_public_sql_policy_error_uses_safe_default_without_detail() -> None:
+    secret = "SELECT secret_value FROM private_table"
+
+    payload = _public_package_error(SqlPolicyError(secret), call_index=1)
+
+    assert payload == {
+        "ok": False,
+        "error": "sql_rejected",
+        "message": "database statement is not permitted",
+        "reason_code": "statement_policy_rejected",
+    }
+    assert secret not in str(payload)
+
+
+def test_public_sql_policy_error_rechecks_reason_code_at_wire_boundary() -> None:
+    failure = SqlPolicyError("safe host detail")
+    failure.reason_code = "secret-derived-reason"
+
+    payload = _public_package_error(failure, call_index=1)
+
+    assert payload["reason_code"] == "statement_policy_rejected"
+    assert "secret-derived-reason" not in str(payload)
 
 
 def test_connection_spec_is_immutable_and_never_reveals_credentials() -> None:
@@ -178,6 +314,59 @@ def test_production_transaction_exposes_only_phase_specific_sql_lanes() -> None:
     assert not hasattr(transaction, "broker")
     assert not hasattr(transaction, "platform_execute")
     assert not hasattr(transaction, "connection")
+
+
+def test_production_control_lane_accepts_only_clean_settled_phase() -> None:
+    controller = object.__new__(CgroupBrokerProcessResourceController)
+    transaction = BrokeredTransaction(
+        PsycopgConnectionSpec(
+            "postgresql:///project",
+            owner_role="webarchiver_owner",
+        ),
+        data_transaction_fence=DataTransactionFence.project(),
+        backend_control_connect=lambda: object(),
+        resource_controller=controller,
+        memory_bytes=1,
+        pids=1,
+        wall_seconds=1.0,
+        cleanup_seconds=1.0,
+        rpc_bytes=1,
+    )
+    transaction._state = TransactionState.OPEN
+    transaction._phase = BrokerPhase.RUNNING
+
+    with pytest.raises(BrokerSettlementError, match="control SQL requires"):
+        transaction.control_execute("UPDATE public.example SET value = 1")
+
+    transaction._phase = BrokerPhase.SETTLED
+    transaction._settlement_proof = BrokerSettlementProof(
+        broker_id=transaction.broker_id,
+        db_backend_pid=123,
+        ingress_sealed=True,
+        rpc_thread_stopped=True,
+        active_requests=0,
+        had_inflight_at_seal=False,
+        commit_forbidden=False,
+    )
+    observed: list[tuple[str, str]] = []
+
+    def authored_request(operation: str, *, deadline: float, **values: object):
+        assert deadline > 0
+        observed.append((operation, str(values["phase"])))
+        return {
+            "kind": "control_result",
+            "columns": [],
+            "rows": [],
+            "rowcount": 1,
+        }
+
+    transaction._authored_request = authored_request  # type: ignore[method-assign]
+
+    result = transaction.control_execute("UPDATE public.example SET value = 1")
+
+    assert type(result) is PlatformResult
+    assert result.rowcount == 1
+    assert observed == [("control_execute", "settled")]
 
 
 def test_typed_wire_round_trips_authored_envelopes_without_collision() -> None:
@@ -469,6 +658,79 @@ def test_database_client_rejects_malformed_detached_results(
         client.close()
         server.join(1.0)
     assert not server.is_alive()
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    (
+        ("execute", DatabaseResult(("value",), ((7,),), 1)),
+        ("scalar", 7),
+        ("scalars", [7]),
+    ),
+)
+@pytest.mark.parametrize("sql_keyword", ("sql", "statement"))
+def test_database_client_accepts_disclosed_sql_keyword_and_legacy_alias(
+    tmp_path: Path,
+    method: str,
+    expected: object,
+    sql_keyword: str,
+) -> None:
+    path = tmp_path / "db-keyword.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(os.fspath(path))
+    listener.listen(1)
+    endpoint = BrokerEndpoint("broker", path, "token")
+    observed: list[object] = []
+
+    def serve() -> None:
+        channel, _address = listener.accept()
+        budget = _RpcBudget(100_000)
+        try:
+            assert _recv_frame(channel, budget) == {"op": "hello", "token": "token"}
+            _send_frame(channel, {"ok": True, "broker_id": "broker"}, budget)
+            observed.append(_recv_frame(channel, budget))
+            _send_frame(
+                channel,
+                {"ok": True, "kind": "start", "columns": ["value"], "rowcount": 1},
+                budget,
+            )
+            _send_frame(
+                channel,
+                {"ok": True, "kind": "rows", "rows": _encode_value([(7,)])},
+                budget,
+            )
+            _send_frame(channel, {"ok": True, "kind": "end"}, budget)
+        finally:
+            channel.close()
+            listener.close()
+
+    server = Thread(target=serve)
+    server.start()
+    client = DatabaseClient(endpoint, rpc_bytes=100_000)
+    try:
+        result = getattr(client, method)(
+            **{sql_keyword: "SELECT %(value)s", "parameters": {"value": 7}}
+        )
+        assert result == expected
+    finally:
+        client.close()
+        server.join(1.0)
+    assert observed == [
+        {
+            "op": "execute",
+            "sql": "SELECT %(value)s",
+            "params": _encode_value({"value": 7}),
+        }
+    ]
+
+
+def test_database_client_rejects_missing_or_duplicate_sql_argument() -> None:
+    client = object.__new__(DatabaseClient)
+
+    with pytest.raises(TypeError, match="required"):
+        client.execute()
+    with pytest.raises(TypeError, match="more than once"):
+        client.execute("SELECT 1", statement="SELECT 2")
 
 
 class _StartupControlCursor:

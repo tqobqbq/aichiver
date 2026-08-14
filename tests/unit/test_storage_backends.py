@@ -1,28 +1,66 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
-from threading import Barrier, BrokenBarrierError
 from unittest.mock import MagicMock
 
 import pytest
-import xxhash
-from sqlalchemy import create_engine, select
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+import webarchiver.artifact_identity as artifact_identity
 import webarchiver.storage.local_backend as local_backend
 import webarchiver.storage.shared as shared_storage
 from webarchiver.db.models import Artifact, ArtifactFile
-from webarchiver.storage.local_backend import LocalArtifactStorage, packfile_storage_key, parse_packfile_storage_key
+from webarchiver.integer_limits import SIGNED_INT64_MAX
+from webarchiver.storage.local_backend import (
+    LocalArtifactStorage,
+    packfile_storage_key,
+    parse_packfile_storage_key,
+)
 
 
-def _session_factory(*, session_class=None):
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    ArtifactFile.__table__.create(engine)
-    Artifact.__table__.create(engine)
-    kwargs = {"class_": session_class} if session_class is not None else {}
-    return sessionmaker(bind=engine, future=True, **kwargs)
+@pytest.fixture
+def _session_factory(postgres_database_engine: Engine):
+    def build(*, session_class=None):
+        kwargs = {"class_": session_class} if session_class is not None else {}
+        return sessionmaker(bind=postgres_database_engine, future=True, **kwargs)
+
+    return build
+
+
+@pytest.mark.parametrize("packfile_max_bytes", [0, True, SIGNED_INT64_MAX + 1])
+def test_local_artifact_storage_rejects_unpersistable_packfile_capacity(
+    tmp_path: Path,
+    packfile_max_bytes: object,
+) -> None:
+    root = tmp_path / "must-not-be-created"
+
+    with pytest.raises(ValueError, match="packfile_max_bytes"):
+        LocalArtifactStorage(
+            str(root),
+            packfile_max_bytes=packfile_max_bytes,  # type: ignore[arg-type]
+        )
+
+    assert root.exists() is False
+
+
+def test_allocated_write_rejects_signed_int64_overflow_before_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = LocalArtifactStorage(str(tmp_path / "storage"))
+    open_packfile = MagicMock()
+    monkeypatch.setattr(storage, "_open_packfile", open_packfile)
+
+    with pytest.raises(ValueError, match="artifact byte range end exceeds"):
+        storage.write_allocated_bytes(
+            b"x",
+            file_id=1,
+            offset=SIGNED_INT64_MAX,
+        )
+
+    open_packfile.assert_not_called()
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -60,6 +98,7 @@ def test_local_artifact_storage_rejects_symlink_packfile_directory(
 def test_local_artifact_storage_rejects_canonical_packfile_symlink(
     tmp_path,
     broken,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path / "storage"))
     pack_root = storage.root / "packfiles"
@@ -81,6 +120,7 @@ def test_local_artifact_storage_rejects_canonical_packfile_symlink(
 
 def test_local_artifact_storage_rejects_fifo_packfile_without_blocking(
     tmp_path,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path / "storage"))
     pack_root = storage.root / "packfiles"
@@ -94,13 +134,16 @@ def test_local_artifact_storage_rejects_fifo_packfile_without_blocking(
         db.rollback()
 
 
-def test_local_artifact_storage_appends_and_reads_packfile_bytes(tmp_path) -> None:
+def test_local_artifact_storage_appends_and_reads_packfile_bytes(
+    tmp_path,
+    _session_factory,
+) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
 
     with factory() as db:
-        first = storage.put_bytes(b"alpha", db=db, content_hash="a" * 32)
-        second = storage.put_bytes(b"beta", db=db, content_hash="b" * 32)
+        first = storage.put_bytes(b"alpha", db=db)
+        second = storage.put_bytes(b"beta", db=db)
         db.commit()
 
     assert first.storage_key == "artifact-pack://1/0/5"
@@ -109,7 +152,10 @@ def test_local_artifact_storage_appends_and_reads_packfile_bytes(tmp_path) -> No
     assert storage.get_bytes(second.storage_key) == b"beta"
 
 
-def test_local_artifact_storage_reads_only_the_requested_artifact_prefix(tmp_path) -> None:
+def test_local_artifact_storage_reads_only_the_requested_artifact_prefix(
+    tmp_path,
+    _session_factory,
+) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
 
@@ -127,39 +173,10 @@ def test_local_artifact_storage_reads_only_the_requested_artifact_prefix(tmp_pat
         storage.get_bytes_prefix(first.storage_key, -1)
 
 
-def test_local_artifact_storage_matches_bytes_across_chunks_and_fails_on_tail_damage(
+def test_local_artifact_storage_refuses_missing_nonempty_packfile(
     tmp_path,
+    _session_factory,
 ) -> None:
-    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=4 * 1024 * 1024)
-    factory = _session_factory()
-    payload = b"a" * (local_backend._ARTIFACT_COMPARE_CHUNK_BYTES + 17)
-
-    with factory() as db:
-        stored = storage.put_bytes(payload, db=db)
-        db.commit()
-
-    assert storage.matches_bytes(stored.storage_key, payload) is True
-    assert storage.matches_content_identity(
-        stored.storage_key,
-        size_bytes=len(payload),
-        content_hash=xxhash.xxh3_128_hexdigest(payload),
-    ) is True
-    packfile = Path(storage.list_keys()[0])
-    with packfile.open("r+b") as handle:
-        handle.seek(int(stored.offset) + len(payload) - 1)
-        handle.write(b"b")
-    assert storage.matches_bytes(stored.storage_key, payload) is False
-    assert storage.matches_content_identity(
-        stored.storage_key,
-        size_bytes=len(payload),
-        content_hash=xxhash.xxh3_128_hexdigest(payload),
-    ) is False
-    with packfile.open("r+b") as handle:
-        handle.truncate(int(stored.offset) + len(payload) - 1)
-    assert storage.matches_bytes(stored.storage_key, payload) is False
-
-
-def test_local_artifact_storage_refuses_missing_nonempty_packfile(tmp_path) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
 
@@ -178,7 +195,10 @@ def test_local_artifact_storage_refuses_missing_nonempty_packfile(tmp_path) -> N
         assert storage.list_keys() == []
 
 
-def test_local_artifact_storage_refuses_append_after_physical_truncation(tmp_path) -> None:
+def test_local_artifact_storage_refuses_append_after_physical_truncation(
+    tmp_path,
+    _session_factory,
+) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
 
@@ -203,6 +223,7 @@ def test_local_artifact_storage_refuses_append_after_physical_truncation(tmp_pat
 def test_local_artifact_storage_fsyncs_each_dirty_pack_once_per_commit_across_instances(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     root = tmp_path / "storage"
     first_storage = LocalArtifactStorage(str(root), packfile_max_bytes=1024)
@@ -257,9 +278,10 @@ def test_local_artifact_storage_durably_creates_storage_root_chain(
     ]
 
 
-def test_local_artifact_storage_syncs_parent_when_adopting_rollback_orphan(
+def test_local_artifact_storage_uses_new_sequence_id_after_rollback_orphan(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -282,16 +304,20 @@ def test_local_artifact_storage_syncs_parent_when_adopting_rollback_orphan(
         adopted = storage.put_bytes(b"committed", db=db)
         db.commit()
 
-    packfile = Path(storage.list_keys()[0]).resolve()
-    assert rolled_back.file_id == adopted.file_id == 1
-    assert synced_packfiles == [packfile]
-    assert synced_directories == [packfile.parent, tmp_path.resolve()]
+    packfiles = [Path(key).resolve() for key in storage.list_keys()]
+    orphan, committed = packfiles
+    assert rolled_back.file_id == 1
+    assert adopted.file_id == 2
+    assert synced_packfiles == [committed]
+    assert synced_directories == [committed.parent, tmp_path.resolve()]
+    assert orphan.read_bytes() == b"rollback orphan"
     assert storage.get_bytes(adopted.storage_key) == b"committed"
 
 
 def test_local_artifact_storage_syncs_parent_when_existing_empty_row_adopts_orphan(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -320,7 +346,10 @@ def test_local_artifact_storage_syncs_parent_when_existing_empty_row_adopts_orph
     assert storage.get_bytes(adopted.storage_key) == b"committed"
 
 
-def test_local_artifact_storage_range_delete_is_fail_closed(tmp_path) -> None:
+def test_local_artifact_storage_range_delete_is_fail_closed(
+    tmp_path,
+    _session_factory,
+) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
     with factory() as db:
@@ -336,6 +365,7 @@ def test_local_artifact_storage_range_delete_is_fail_closed(tmp_path) -> None:
 def test_local_artifact_storage_waits_for_root_commit_before_syncing_savepoint(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -360,6 +390,7 @@ def test_local_artifact_storage_waits_for_root_commit_before_syncing_savepoint(
 def test_local_artifact_storage_session_commit_syncs_with_active_savepoint(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -382,6 +413,7 @@ def test_local_artifact_storage_session_commit_syncs_with_active_savepoint(
 def test_local_artifact_storage_nested_rollback_keeps_parent_dirty_pack_pending(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -406,6 +438,7 @@ def test_local_artifact_storage_nested_rollback_keeps_parent_dirty_pack_pending(
 def test_local_artifact_storage_session_events_apply_to_session_subclasses(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     class CustomSession(Session):
         pass
@@ -430,6 +463,7 @@ def test_local_artifact_storage_session_events_apply_to_session_subclasses(
 def test_local_artifact_storage_rollback_leaves_unsynced_physical_orphan_and_clears_pending_state(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -459,7 +493,11 @@ def test_local_artifact_storage_rollback_leaves_unsynced_physical_orphan_and_cle
     assert synced_directories == []
 
 
-def test_local_artifact_storage_no_write_commit_does_not_sync(tmp_path, monkeypatch) -> None:
+def test_local_artifact_storage_no_write_commit_does_not_sync(
+    tmp_path,
+    monkeypatch,
+    _session_factory,
+) -> None:
     LocalArtifactStorage(str(tmp_path))
     factory = _session_factory()
     synced: list[Path] = []
@@ -485,6 +523,7 @@ def test_local_artifact_storage_sync_failure_prevents_commit_and_leaves_no_datab
     tmp_path,
     monkeypatch,
     failure_target,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -513,6 +552,7 @@ def test_local_artifact_storage_sync_failure_prevents_commit_and_leaves_no_datab
 def test_local_artifact_storage_truncation_before_commit_blocks_database_metadata(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -538,6 +578,7 @@ def test_local_artifact_storage_truncation_before_commit_blocks_database_metadat
 def test_local_artifact_storage_inode_replacement_before_commit_blocks_metadata(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -567,6 +608,7 @@ def test_local_artifact_storage_inode_replacement_before_commit_blocks_metadata(
 def test_local_artifact_storage_rejects_a_short_write_before_staging_metadata(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -578,9 +620,10 @@ def test_local_artifact_storage_rejects_a_short_write_before_staging_metadata(
         assert db.query(ArtifactFile).count() == 0
 
 
-def test_content_addressed_artifact_reuse_keeps_one_size_hash_row_and_one_pack_write(
+def test_content_addressed_artifact_reuse_keeps_one_content_key_row_and_one_pack_write(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
@@ -596,9 +639,9 @@ def test_content_addressed_artifact_reuse_keeps_one_size_hash_row_and_one_pack_w
     with factory() as db:
         first = shared_storage.store_artifact(db, b"same payload", "text/plain")
         monkeypatch.setattr(
-            storage,
-            "get_bytes",
-            lambda _key: pytest.fail("local exact reuse should use chunked comparison"),
+            shared_storage,
+            "build_artifact_storage",
+            lambda: pytest.fail("content-key hit must not access artifact storage"),
         )
         second = shared_storage.store_artifact(db, b"same payload", "application/octet-stream")
         db.commit()
@@ -612,15 +655,56 @@ def test_content_addressed_artifact_reuse_keeps_one_size_hash_row_and_one_pack_w
     assert len(synced_packfiles) == 1
 
 
-@pytest.mark.parametrize("damage", ["missing", "truncated", "same_length_wrong"])
-def test_active_artifact_reuse_fails_closed_when_pack_range_is_untrusted(
+def test_empty_artifact_can_share_its_start_offset_with_following_payload(
     tmp_path,
     monkeypatch,
-    damage,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
     monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: storage)
+    payload = b"bytes after the empty artifact"
+
+    with factory() as db:
+        empty = shared_storage.store_artifact(
+            db,
+            b"",
+            "application/octet-stream",
+        )
+        nonempty = shared_storage.store_artifact(
+            db,
+            payload,
+            "application/octet-stream",
+        )
+        db.commit()
+
+        assert empty.id != nonempty.id
+        assert empty.file_id == nonempty.file_id
+        assert (empty.offset, empty.size_bytes) == (0, 0)
+        assert (nonempty.offset, nonempty.size_bytes) == (0, len(payload))
+        assert db.query(Artifact).count() == 2
+        assert db.query(ArtifactFile).one().written_bytes == len(payload)
+
+    assert Path(storage.list_keys()[0]).read_bytes() == payload
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated", "same_length_wrong"])
+def test_active_content_key_hit_reuses_identity_without_reading_packfile(
+    tmp_path,
+    monkeypatch,
+    damage,
+    _session_factory,
+) -> None:
+    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
+    factory = _session_factory()
+    storage_build_count = 0
+
+    def build_storage():
+        nonlocal storage_build_count
+        storage_build_count += 1
+        return storage
+
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", build_storage)
     payload = b"trusted payload"
 
     with factory() as db:
@@ -635,7 +719,7 @@ def test_active_artifact_reuse_fails_closed_when_pack_range_is_untrusted(
             int(artifact.file_id),
             int(artifact.offset),
             int(artifact.size_bytes),
-            str(artifact.content_hash),
+            artifact.content_hash,
         )
         packfile = Path(storage.list_keys()[0])
         if damage == "missing":
@@ -645,16 +729,15 @@ def test_active_artifact_reuse_fails_closed_when_pack_range_is_untrusted(
         else:
             packfile.write_bytes(b"x" * len(payload))
 
-        with pytest.raises(shared_storage.ArtifactReuseIntegrityError):
-            shared_storage.store_artifact(
-                db,
-                payload,
-                "application/octet-stream",
-            )
-        db.rollback()
+        reused = shared_storage.store_artifact(
+            db,
+            payload,
+            "application/octet-stream",
+        )
 
         persisted = db.get(Artifact, artifact_id)
         assert persisted is not None
+        assert reused.id == artifact_id
         assert (
             persisted.file_id,
             persisted.offset,
@@ -662,19 +745,28 @@ def test_active_artifact_reuse_fails_closed_when_pack_range_is_untrusted(
             persisted.content_hash,
         ) == original_location
         assert db.query(Artifact).count() == 1
+        assert storage_build_count == 1
 
 
-def test_active_artifact_reuse_rejects_exact_size_hash_collision(
+def test_active_content_key_collision_is_treated_as_the_same_identity(
     tmp_path,
     monkeypatch,
+    _session_factory,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
     factory = _session_factory()
-    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: storage)
+    storage_build_count = 0
+
+    def build_storage():
+        nonlocal storage_build_count
+        storage_build_count += 1
+        return storage
+
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", build_storage)
     monkeypatch.setattr(
-        shared_storage.xxhash,
-        "xxh3_128_hexdigest",
-        lambda _data: "f" * 32,
+        artifact_identity.xxhash,
+        "xxh3_128_digest",
+        lambda _data: b"\xff" * 16,
     )
 
     with factory() as db:
@@ -683,21 +775,21 @@ def test_active_artifact_reuse_rejects_exact_size_hash_collision(
         artifact_id = int(artifact.id)
         original_location = artifact.storage_path
 
-        with pytest.raises(
-            shared_storage.ArtifactReuseIntegrityError,
-            match="do not match",
-        ):
-            shared_storage.store_artifact(db, b"bravo", "text/plain")
-        db.rollback()
+        reused = shared_storage.store_artifact(db, b"bravo", "text/plain")
 
         persisted = db.get(Artifact, artifact_id)
         assert persisted is not None
+        assert reused.id == artifact_id
         assert persisted.storage_path == original_location
         assert storage.get_bytes(original_location) == b"alpha"
         assert db.query(Artifact).count() == 1
+        assert storage_build_count == 1
 
 
-def test_local_artifact_storage_creates_new_packfile_when_append_would_exceed_limit(tmp_path) -> None:
+def test_local_artifact_storage_creates_new_packfile_when_append_would_exceed_limit(
+    tmp_path,
+    _session_factory,
+) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=8)
     factory = _session_factory()
 
@@ -709,11 +801,33 @@ def test_local_artifact_storage_creates_new_packfile_when_append_would_exceed_li
 
     assert first.storage_key == "artifact-pack://1/0/5"
     assert second.storage_key == "artifact-pack://2/0/4"
-    assert third.storage_key == "artifact-pack://1/5/1"
+    assert third.storage_key == "artifact-pack://2/4/1"
     assert storage.get_bytes(second.storage_key) == b"6789"
 
 
-def test_local_artifact_storage_allows_single_payload_to_exceed_packfile_limit(tmp_path) -> None:
+def test_local_artifact_storage_does_not_scan_older_space_when_latest_pack_is_full(
+    tmp_path,
+    _session_factory,
+) -> None:
+    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=8)
+    factory = _session_factory()
+
+    with factory() as db:
+        older_with_space = storage.put_bytes(b"old", db=db)
+        latest_full = storage.put_bytes(b"12345678", db=db)
+        newest = storage.put_bytes(b"x", db=db)
+        db.commit()
+
+    assert older_with_space.storage_key == "artifact-pack://1/0/3"
+    assert latest_full.storage_key == "artifact-pack://2/0/8"
+    assert newest.storage_key == "artifact-pack://3/0/1"
+    assert storage.get_bytes(older_with_space.storage_key) == b"old"
+
+
+def test_local_artifact_storage_allows_single_payload_to_exceed_packfile_limit(
+    tmp_path,
+    _session_factory,
+) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=4)
     factory = _session_factory()
 
@@ -727,7 +841,10 @@ def test_local_artifact_storage_allows_single_payload_to_exceed_packfile_limit(t
     assert storage.get_bytes(stored.storage_key) == b"larger"
 
 
-def test_local_artifact_storage_lists_packfiles_with_cursor(tmp_path) -> None:
+def test_local_artifact_storage_lists_packfiles_with_cursor(
+    tmp_path,
+    _session_factory,
+) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1)
     factory = _session_factory()
 
@@ -756,73 +873,17 @@ def test_packfile_storage_key_parser_round_trips() -> None:
     assert parsed.size_bytes == 56
 
 
-def test_local_artifact_storage_serializes_sqlite_offset_allocation_across_sessions(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    database_path = tmp_path / "artifacts.sqlite"
-    engine = create_engine(
-        f"sqlite+pysqlite:///{database_path}",
-        future=True,
-        connect_args={"timeout": 5},
-    )
-    ArtifactFile.__table__.create(engine)
-    factory = sessionmaker(bind=engine, future=True)
-    storage = LocalArtifactStorage(str(tmp_path / "storage"), packfile_max_bytes=1024)
-
-    with factory() as db:
-        db.add(ArtifactFile(written_bytes=0))
-        db.commit()
-
-    writers_ready = Barrier(2)
-    claims_ready = Barrier(2)
-    original_claim = storage._claim_writable_file
-
-    def delayed_claim(db, *, size_bytes: int):
-        row = original_claim(db, size_bytes=size_bytes)
-        try:
-            claims_ready.wait(timeout=0.5)
-        except BrokenBarrierError:
-            pass
-        return row
-
-    monkeypatch.setattr(storage, "_claim_writable_file", delayed_claim)
-
-    def write(payload: bytes) -> str:
-        writers_ready.wait()
-        with factory() as db:
-            stored = storage.put_bytes(payload, db=db)
-            db.commit()
-            return stored.storage_key
-
-    payloads = (b"alpha", b"beta")
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        keys = tuple(executor.map(write, payloads))
-
-    assert len(set(keys)) == 2
-    assert sorted(storage.get_bytes(key) for key in keys) == sorted(payloads)
-    with factory() as db:
-        assert db.execute(select(ArtifactFile.written_bytes)).scalar_one() == sum(map(len, payloads))
-    engine.dispose()
-
-
-def test_local_artifact_storage_does_not_replace_postgresql_row_locking(tmp_path: Path) -> None:
-    storage = LocalArtifactStorage(str(tmp_path))
-    db = MagicMock()
-    db.get_bind.return_value.dialect.name = "postgresql"
-
-    storage._lock_sqlite_packfile_allocator(db)
-
-    db.execute.assert_not_called()
-
-
 def test_local_artifact_storage_backend_capability_profile_describes_packfiles(tmp_path) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=99)
 
     profile = storage.backend_capability_profile()
 
     assert profile["backend"] == "local-packfile"
-    assert profile["content_addressed_put"]["hash_algorithm"] == "xxh3-128"
+    assert profile["content_addressed_put"] == {
+        "hash_algorithm": "xxh3-128-trunc88",
+        "unique_key": ["content_key"],
+        "payload_digest_returned": False,
+    }
     assert profile["packfile"] == {
         "max_bytes": 99,
         "single_writer_per_file": True,

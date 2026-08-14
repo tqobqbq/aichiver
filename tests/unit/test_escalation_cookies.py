@@ -3,8 +3,9 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import httpx
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+import pytest
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
 
 from webarchiver.capture.escalation.session import (
     ApexSessionState,
@@ -13,14 +14,17 @@ from webarchiver.capture.escalation.session import (
     storage_state_to_httpx,
 )
 from webarchiver.capture.requests_capture import fetch_url
-from webarchiver.db.models import ApexSession
-from webarchiver.db.models import Base
+from webarchiver.db.models import ApexDomain, ApexSession, SiteAiPackage
 
 
-def _memory_session():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    return sessionmaker(bind=engine, future=True)(), engine
+@pytest.fixture()
+def db(postgres_database_engine: Engine):
+    with Session(postgres_database_engine) as session:
+        session.add(SiteAiPackage(id=0, is_active=True))
+        session.flush()
+        session.add(ApexDomain(id=42, apex_hostname="cookies.example"))
+        session.commit()
+        yield session
 
 
 def test_storage_state_to_httpx_and_back() -> None:
@@ -71,32 +75,28 @@ def test_session_state_merge_helpers() -> None:
     assert {c["name"] for c in state.cookies["cookies"]} == {"sid", "k"}
 
 
-def test_session_store_round_trip_and_timestamp() -> None:
-    db, engine = _memory_session()
-    try:
-        store = ApexSessionStore(db)
-        state = store.load(42)
-        assert state.tier_floor == "requests"
-        state.tier_floor = "browser"
-        state.auth_state = "logged_in"
-        state.flags = {"behind_cloudflare": True}
-        state.merge_cookie_list([{"name": "sid", "value": "a", "domain": "x.com", "path": "/"}])
-        store.save(state)
-        db.commit()
+def test_session_store_round_trip_and_timestamp(db: Session) -> None:
+    store = ApexSessionStore(db)
+    state = store.load(42)
+    assert state.tier_floor == "requests"
+    state.tier_floor = "browser"
+    state.auth_state = "logged_in"
+    state.flags = {"behind_cloudflare": True}
+    state.merge_cookie_list([{"name": "sid", "value": "a", "domain": "x.com", "path": "/"}])
+    store.save(state)
+    db.commit()
 
-        row = db.query(ApexSession).one()
-        assert row.tier_floor == "browser"
-        assert row.cookies_updated_at is not None
-        assert row.last_login_at is not None
+    row = db.query(ApexSession).one()
+    assert row.browser_floor is True
+    assert row.login_succeeded is True
+    assert row.cookies_updated_at is not None
+    assert row.last_login_at is not None
 
-        reloaded = ApexSessionStore(db).load(42)
-        assert reloaded.tier_floor == "browser"
-        assert reloaded.auth_state == "logged_in"
-        assert reloaded.flags == {"behind_cloudflare": True}
-        assert reloaded.has_cookies()
-    finally:
-        db.close()
-        engine.dispose()
+    reloaded = ApexSessionStore(db).load(42)
+    assert reloaded.tier_floor == "browser"
+    assert reloaded.auth_state == "logged_in"
+    assert reloaded.flags == {"behind_cloudflare": True}
+    assert reloaded.has_cookies()
 
 
 def test_fetch_url_passes_cookies_and_returns_set_cookies() -> None:

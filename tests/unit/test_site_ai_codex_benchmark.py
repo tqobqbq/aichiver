@@ -87,6 +87,7 @@ def test_prompt_fingerprint_is_the_strict_fresh_authoring_wire() -> None:
     assert fingerprint["control_actions"] == ["finish", "refuse"]
     assert fingerprint["payload_json"] == "{}"
     assert fingerprint["generation_guide_topics"] == [
+        "codec",
         "content",
         "data",
         "evidence",

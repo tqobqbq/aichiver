@@ -180,19 +180,15 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
 
     active_package_count = (
         db.query(SiteAiPackage)
-        .filter(SiteAiPackage.status == "active")
+        .filter(SiteAiPackage.is_active.is_(True))
         .count()
     )
     updating_package_count = (
         db.query(SiteAiPackage)
-        .filter(SiteAiPackage.status == "updating")
+        .filter(SiteAiPackage.is_active.is_(False))
         .count()
     )
-    invalid_package_status_count = (
-        db.query(SiteAiPackage)
-        .filter(SiteAiPackage.status.not_in(("active", "updating")))
-        .count()
-    )
+    invalid_package_status_count = 0
     waiting_apex_count = db.query(ApexDomain).filter(
         ApexDomain.is_deleted.is_(False),
         ApexDomain.site_ai_package_waiting.is_(True),
@@ -205,7 +201,9 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "invalid_package_status_count": invalid_package_status_count,
         "waiting_apex_count": waiting_apex_count,
         "unfinished_job_count": unfinished_job_count,
-        "default_package_active": default_package is not None and default_package.status == "active",
+        "default_package_active": (
+            default_package is not None and bool(default_package.is_active)
+        ),
     }
     search = _build_search_readiness(db)
     checks = {

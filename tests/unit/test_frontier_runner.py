@@ -4,23 +4,22 @@ from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
 
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.sweep_frontier import SweepFrontier
+from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
 from webarchiver.db.models import (
     ApexDomain,
-    Base,
     FullDomain,
     GetUrl,
-    SchemeCode,
     SiteAiPackage,
     SweepCompletion,
     SweepState,
 )
 from webarchiver.db.session import ProjectSession
+from webarchiver.integer_limits import SIGNED_INT16_MAX
 from webarchiver.route_packages.execution_context import current_execution_scope
 from webarchiver.route_packages.gates import (
     GLOBAL_EXECUTION_GATE,
@@ -33,26 +32,19 @@ from webarchiver.route_packages.routing import (
     RouteState,
 )
 from webarchiver.site_ai.errors import SiteAiPlatformExecutionError
+from webarchiver.site_ai.db_broker import PlatformResult
+from webarchiver.site_ai.db_broker_transaction import BrokeredTransaction
 from webarchiver.site_ai.package_execution import RuntimeSnapshotResolutionUnknown
 from webarchiver.site_ai.router_runtime import RouterExecutionResult
+from webarchiver.storage.shared import path_digest
 
 
 @pytest.fixture()
-def db() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    Base.metadata.create_all(engine)
-    session = Session(engine)
-    session.add(SiteAiPackage(id=0, status="active"))
-    session.commit()
-    try:
+def db(postgres_database_engine: Engine) -> Iterator[Session]:
+    with Session(postgres_database_engine) as session:
+        session.add(SiteAiPackage(id=0, is_active=True))
+        session.commit()
         yield session
-    finally:
-        session.close()
-        engine.dispose()
 
 
 def _add_graph(db: Session, *, count: int = 1) -> tuple[ApexDomain, list[GetUrl]]:
@@ -60,8 +52,7 @@ def _add_graph(db: Session, *, count: int = 1) -> tuple[ApexDomain, list[GetUrl]
         apex_hostname="frontier.example",
         site_ai_package_id=0,
     )
-    scheme = SchemeCode(name="https")
-    db.add_all((apex, scheme))
+    db.add(apex)
     db.flush()
     domain = FullDomain(apex_domain_id=apex.id, subdomain=None)
     db.add(domain)
@@ -69,7 +60,8 @@ def _add_graph(db: Session, *, count: int = 1) -> tuple[ApexDomain, list[GetUrl]
     urls = [
         GetUrl(
             full_domain_id=domain.id,
-            scheme_code=scheme.id,
+            is_https=True,
+            path_digest=path_digest(f"/{index}"),
             path=f"/{index}",
             original_url=f"https://frontier.example/{index}",
             topic_score=50,
@@ -81,6 +73,24 @@ def _add_graph(db: Session, *, count: int = 1) -> tuple[ApexDomain, list[GetUrl]
     return apex, urls
 
 
+def _tombstone_parent(
+    db: Session,
+    *,
+    apex: ApexDomain,
+    url: GetUrl,
+    parent_kind: str,
+) -> None:
+    if parent_kind == "apex":
+        apex.is_deleted = True
+    elif parent_kind == "full_domain":
+        domain = db.get(FullDomain, url.full_domain_id)
+        assert domain is not None
+        domain.is_deleted = True
+    else:  # pragma: no cover - test parametrization is closed below.
+        raise AssertionError(f"unknown parent kind: {parent_kind}")
+    db.commit()
+
+
 def _state(
     apex_id: int,
     *,
@@ -88,11 +98,7 @@ def _state(
     package_status: str = "active",
     snapshot_available: bool = True,
 ) -> RouteState[object]:
-    runnable = (
-        not waiting
-        and package_status == "active"
-        and snapshot_available
-    )
+    runnable = not waiting and package_status == "active" and snapshot_available
     return RouteState(
         apex_id=apex_id,
         current_package_id=0,
@@ -128,7 +134,8 @@ class _Transaction:
         self.db = db
         self.marker_conflict = marker_conflict
 
-    def platform_execute(self, statement, parameters):
+    def control_execute(self, statement, parameters, *, max_rows=1):
+        assert max_rows == 1
         sql = str(statement)
         if "UPDATE ONLY public.get_urls" in sql:
             row = self.db.get(GetUrl, int(parameters["url_id"]))
@@ -136,8 +143,7 @@ class _Transaction:
                 row is not None
                 and not row.is_deleted
                 and row.suppression_reason is None
-                and row.last_attempted_at
-                == parameters["expected_last_attempted_at"]
+                and row.last_attempted_at == parameters["expected_last_attempted_at"]
             )
             if matches:
                 row.last_attempted_at = parameters["finished_at"]
@@ -145,29 +151,22 @@ class _Transaction:
                 row.last_error_kind = None
                 row.consecutive_failures = 0
                 self.db.flush()
-            return SimpleNamespace(
-                rowcount=1 if matches else 0,
-                close=lambda: None,
-            )
+            return PlatformResult(rowcount=1 if matches else 0)
         if "INSERT INTO public.sweep_completions" in sql:
             if self.marker_conflict:
-                return SimpleNamespace(rowcount=0, close=lambda: None)
-            key = (int(parameters["round_number"]), int(parameters["url_id"]))
-            marker = self.db.get(SweepCompletion, key)
+                return PlatformResult(rowcount=0)
+            url_id = int(parameters["url_id"])
+            marker = self.db.get(SweepCompletion, url_id)
             if marker is None:
-                self.db.add(
-                    SweepCompletion(
-                        round_number=key[0],
-                        url_id=key[1],
-                        kind="success",
-                    )
-                )
+                self.db.add(SweepCompletion(url_id=url_id))
                 self.db.flush()
-            return SimpleNamespace(
-                rowcount=1 if marker is None else 0,
-                close=lambda: None,
-            )
+            return PlatformResult(rowcount=1 if marker is None else 0)
         raise AssertionError(f"unexpected platform SQL: {sql}")
+
+
+def test_frontier_settlement_lane_matches_production_broker_contract() -> None:
+    assert callable(getattr(BrokeredTransaction, "control_execute", None))
+    assert not hasattr(BrokeredTransaction, "platform_execute")
 
 
 class _Execution:
@@ -239,6 +238,66 @@ def _runner(
         min_round_interval_seconds=999.0,
     )
     return runner, execution, reader
+
+
+@pytest.mark.parametrize("parent_kind", ("full_domain", "apex"))
+def test_ordinary_refill_skips_urls_with_soft_deleted_parent(
+    db: Session,
+    parent_kind: str,
+) -> None:
+    apex, (url,) = _add_graph(db)
+    _tombstone_parent(db, apex=apex, url=url, parent_kind=parent_kind)
+    sweep = SweepFrontier(min_round_interval_seconds=999.0)
+
+    poll = sweep.poll_next(db, before_commit=lambda: None)
+
+    assert poll.item is None
+    assert sweep.status()["queue_size"] == 0
+    assert sweep.status()["selected_count"] == 0
+
+
+@pytest.mark.parametrize("parent_kind", ("full_domain", "apex"))
+def test_fast_lane_discards_urls_with_soft_deleted_parent(
+    db: Session,
+    parent_kind: str,
+) -> None:
+    apex, (url,) = _add_graph(db)
+    url_id = int(url.id)
+    _tombstone_parent(db, apex=apex, url=url, parent_kind=parent_kind)
+    runner, execution, reader = _runner(db, _state(apex.id))
+    FAST_LANE.clear()
+    assert FAST_LANE.push(url_id)
+
+    try:
+        result = runner.run_next(db)
+    finally:
+        FAST_LANE.clear()
+
+    assert result is None
+    assert reader.calls == 0
+    assert execution.calls == []
+    assert runner.sweep.status()["selected_count"] == 0
+
+
+@pytest.mark.parametrize("parent_kind", ("full_domain", "apex"))
+def test_execution_revalidation_cancels_soft_deleted_parent(
+    db: Session,
+    parent_kind: str,
+) -> None:
+    apex, (url,) = _add_graph(db)
+    runner, execution, _reader = _runner(db, _state(apex.id))
+
+    with runner.route_next(db) as routed:
+        assert routed.item is not None and routed.item.url_id == url.id
+        _tombstone_parent(db, apex=apex, url=url, parent_kind=parent_kind)
+        result = runner.run_routed(db, routed)
+
+    assert result["status"] == "cancelled"
+    assert result["reason"] == "selection_ineligible"
+    assert execution.calls == []
+    db.refresh(url)
+    assert url.last_attempted_at is None
+    assert db.get(SweepCompletion, url.id) is not None
 
 
 def test_global_maintenance_prevents_even_the_sweep_read(db: Session) -> None:
@@ -329,13 +388,13 @@ def test_route_cancellation_records_only_a_marker_then_advances_cursor(
     assert url.last_http_status is None
     assert url.last_capture_id is None
     assert url.consecutive_failures == 0
-    marker = db.get(SweepCompletion, (1, url.id))
-    assert marker is not None and marker.kind == "cancelled"
+    marker = db.get(SweepCompletion, url.id)
+    assert marker is not None
     assert db.get(SweepState, 1).cursor == 0
 
     assert runner.flush(db) == 1
     assert db.get(SweepState, 1).cursor == url.id
-    assert db.get(SweepCompletion, (1, url.id)) is None
+    assert db.get(SweepCompletion, url.id) is None
 
 
 def test_indeterminate_route_requeues_without_marker_or_cursor(db: Session) -> None:
@@ -352,7 +411,7 @@ def test_indeterminate_route_requeues_without_marker_or_cursor(db: Session) -> N
 
     assert result is not None and result["status"] == "routing_indeterminate"
     assert execution.calls == []
-    assert db.get(SweepCompletion, (1, url.id)) is None
+    assert db.get(SweepCompletion, url.id) is None
     assert db.get(SweepState, 1).cursor == 0
     db.refresh(url)
     assert url.last_attempted_at is None
@@ -360,7 +419,9 @@ def test_indeterminate_route_requeues_without_marker_or_cursor(db: Session) -> N
     assert runner.sweep.status()["selected_count"] == 0
 
 
-def test_run_commits_authored_effect_url_success_and_marker_together(db: Session) -> None:
+def test_run_commits_authored_effect_url_success_and_marker_together(
+    db: Session,
+) -> None:
     apex, (url,) = _add_graph(db)
     runner, execution, _reader = _runner(db, _state(apex.id))
 
@@ -374,13 +435,13 @@ def test_run_commits_authored_effect_url_success_and_marker_together(db: Session
     assert apex.notes_json == {"authored": True}
     assert url.last_attempted_at is not None
     assert url.last_success_at == url.last_attempted_at
-    marker = db.get(SweepCompletion, (1, url.id))
-    assert marker is not None and marker.kind == "success"
+    marker = db.get(SweepCompletion, url.id)
+    assert marker is not None
     assert db.get(SweepState, 1).cursor == 0
 
     assert runner.flush(db) == 1
     assert db.get(SweepState, 1).cursor == url.id
-    assert db.get(SweepCompletion, (1, url.id)) is None
+    assert db.get(SweepCompletion, url.id) is None
 
 
 def test_package_failure_and_failed_marker_commit_atomically(db: Session) -> None:
@@ -399,13 +460,15 @@ def test_package_failure_and_failed_marker_commit_atomically(db: Session) -> Non
     assert url.last_success_at is None
     assert url.last_error_kind == "validation_error"
     assert url.consecutive_failures == 1
-    marker = db.get(SweepCompletion, (1, url.id))
-    assert marker is not None and marker.kind == "failed"
+    marker = db.get(SweepCompletion, url.id)
+    assert marker is not None
     assert runner.flush(db) == 1
     assert db.get(SweepState, 1).cursor == url.id
 
 
-def test_marker_cas_failure_rolls_back_authored_effect_and_advances(db: Session) -> None:
+def test_marker_cas_failure_rolls_back_authored_effect_and_advances(
+    db: Session,
+) -> None:
     apex, (url,) = _add_graph(db)
     runner, _execution, _reader = _runner(
         db,
@@ -420,8 +483,8 @@ def test_marker_cas_failure_rolls_back_authored_effect_and_advances(db: Session)
     db.expire_all()
     assert db.get(ApexDomain, apex.id).notes_json is None
     assert db.get(GetUrl, url.id).last_attempted_at is None
-    marker = db.get(SweepCompletion, (1, url.id))
-    assert marker is not None and marker.kind == "cancelled"
+    marker = db.get(SweepCompletion, url.id)
+    assert marker is not None
     assert db.get(SweepState, 1).cursor == 0
     assert runner.flush(db) == 1
     assert db.get(SweepState, 1).cursor == url.id
@@ -440,12 +503,29 @@ def test_committed_unknown_is_recovered_from_marker_without_rerun(db: Session) -
     assert first is not None and first["status"] == "platform_persistence_failed"
     assert len(execution.calls) == 1
     assert db.get(SweepState, 1).cursor == 0
-    assert db.get(SweepCompletion, (1, url.id)) is not None
+    assert db.get(SweepCompletion, url.id) is not None
 
     assert runner.run_next(db) is None
     assert len(execution.calls) == 1
     assert db.get(SweepState, 1).cursor == url.id
-    assert db.get(SweepCompletion, (1, url.id)) is None
+    assert db.get(SweepCompletion, url.id) is None
+
+
+def test_package_failure_count_saturates_at_signed_int16(db: Session) -> None:
+    apex, (url,) = _add_graph(db)
+    url.consecutive_failures = SIGNED_INT16_MAX
+    db.commit()
+    runner, _execution, _reader = _runner(
+        db,
+        _state(apex.id),
+        behavior="package_failure",
+    )
+
+    result = runner.run_next(db)
+
+    assert result is not None and result["status"] == "failed"
+    db.refresh(url)
+    assert url.consecutive_failures == SIGNED_INT16_MAX
 
 
 def test_restart_recovers_committed_marker_for_row_no_longer_due(db: Session) -> None:
@@ -467,7 +547,7 @@ def test_restart_recovers_committed_marker_for_row_no_longer_due(db: Session) ->
 
     assert restarted_execution.calls == []
     assert db.get(SweepState, 1).cursor == url.id
-    assert db.get(SweepCompletion, (1, url.id)) is None
+    assert db.get(SweepCompletion, url.id) is None
 
 
 def test_watermark_waits_for_an_out_of_order_completion_prefix(db: Session) -> None:
@@ -481,17 +561,17 @@ def test_watermark_waits_for_an_out_of_order_completion_prefix(db: Session) -> N
     assert first is not None and second is not None
     db.add_all(
         [
-            SweepCompletion(round_number=1, url_id=first.url_id, kind="success"),
-            SweepCompletion(round_number=1, url_id=second.url_id, kind="success"),
+            SweepCompletion(url_id=first.url_id),
+            SweepCompletion(url_id=second.url_id),
         ]
     )
     db.commit()
 
     sweep.record_completion(db, second.url_id, before_commit=lambda: None)
     assert db.get(SweepState, 1).cursor == 0
-    assert db.get(SweepCompletion, (1, second.url_id)) is not None
+    assert db.get(SweepCompletion, second.url_id) is not None
 
     sweep.record_completion(db, first.url_id, before_commit=lambda: None)
     assert db.get(SweepState, 1).cursor == urls[-1].id
-    assert db.get(SweepCompletion, (1, first.url_id)) is None
-    assert db.get(SweepCompletion, (1, second.url_id)) is None
+    assert db.get(SweepCompletion, first.url_id) is None
+    assert db.get(SweepCompletion, second.url_id) is None

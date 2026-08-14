@@ -22,13 +22,18 @@ from webarchiver.site_ai.candidate_store import CandidateStore
 from webarchiver.site_ai.db_broker import SqlPolicyError
 from webarchiver.site_ai.invocation_supervisor import (
     InvocationFailed,
+    InvocationStartupUnavailable,
     IsolationUnavailable,
 )
-from webarchiver.site_ai.lifecycle_executor import ValidationTargetEvidenceMissing
+from webarchiver.site_ai.lifecycle_executor import (
+    ValidationPlanEvidenceMissing,
+    ValidationTargetEvidenceMissing,
+)
 from webarchiver.site_ai.limits import LifecycleLimits
 from webarchiver.site_ai.package_layout import PackageLayout
 from webarchiver.site_ai.package_releases import PackageReleaseStore
 from webarchiver.site_ai.package_repository import PackageRepository
+from webarchiver.site_ai.review_assets import ApprovedKnowledgeSnapshot
 from webarchiver.site_ai.runtime_composition import (
     ProductionPackageDrainer,
     _prepare_failure_policy,
@@ -76,8 +81,8 @@ def test_composition_reuses_one_execution_spine(
     supervisor = SimpleNamespace()
     context_factory = lambda **_kwargs: None
     validation_transaction_scope = lambda _limits: nullcontext(SimpleNamespace())
-    activation_transaction_scope = (
-        lambda _limits, _package_id: nullcontext(SimpleNamespace())
+    activation_transaction_scope = lambda _limits, _package_id: nullcontext(
+        SimpleNamespace()
     )
     execution = SimpleNamespace(
         releases=releases,
@@ -110,6 +115,10 @@ def test_composition_reuses_one_execution_spine(
             "rpc_bytes": 1,
         },
     )
+    reference = tmp_path / "agent-reference"
+    reference.mkdir()
+    reference_sha256 = "f" * 64
+    approved_snapshot = ApprovedKnowledgeSnapshot.empty()
 
     observed_limit_scopes: list[object] = []
 
@@ -128,12 +137,17 @@ def test_composition_reuses_one_execution_spine(
         candidates=candidates,
         global_limits=global_limits,
         agent_run_root=tmp_path / "agent-runs",
+        authoring_cgroup_root=tmp_path / "cgroup",
+        authoring_cleanup_seconds=1.0,
         owner="worker-1",
         claim_ttl=timedelta(minutes=5),
         gate_timeout=1.0,
         reconcile_interval=1.0,
         catalog_limits=TargetCatalogLimits(),
         repo_root=project,
+        agent_reference_root=reference,
+        agent_reference_sha256=reference_sha256,
+        approved_knowledge_snapshot=approved_snapshot,
     )
 
     assert runtime.execution is execution
@@ -163,6 +177,9 @@ def test_composition_reuses_one_execution_spine(
     assert runtime.delete_coordinator.assets.candidates is candidates
     assert runtime.reconciler.deletion_reconciler is runtime.delete_coordinator
     assert runtime.runner.generator._global_limits is runtime.validation.global_limits
+    assert runtime.runner.generator._agent_reference_root == reference
+    assert runtime.runner.generator._agent_reference_sha256 == reference_sha256
+    assert runtime.runner.generator.approved_knowledge_snapshot is approved_snapshot
 
     assert runtime.validation.global_limits() is limits
     first_scope = observed_limit_scopes[-1]
@@ -252,7 +269,16 @@ def test_platform_failure_wins_over_authored_failure_in_mixed_group(policy) -> N
 
 
 def test_missing_target_evidence_is_an_authored_revision() -> None:
-    assert _validation_failure_policy(ValidationTargetEvidenceMissing("missing")) == "revise"
+    assert (
+        _validation_failure_policy(ValidationTargetEvidenceMissing("missing"))
+        == "revise"
+    )
+
+
+def test_missing_plan_evidence_is_an_authored_revision() -> None:
+    assert (
+        _validation_failure_policy(ValidationPlanEvidenceMissing("missing")) == "revise"
+    )
 
 
 @pytest.mark.parametrize(
@@ -267,6 +293,14 @@ def test_transient_http_invocation_failure_retries_without_model(
     message: str,
 ) -> None:
     assert _validation_failure_policy(InvocationFailed(message)) == "retry"
+
+
+def test_pre_handshake_startup_failure_retries_without_model() -> None:
+    failure = InvocationStartupUnavailable(
+        "package child exited before control handshake; child_exit=exit_nonzero"
+    )
+
+    assert _validation_failure_policy(failure) == "retry"
 
 
 @pytest.mark.parametrize(

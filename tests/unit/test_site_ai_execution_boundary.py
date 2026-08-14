@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+import signal
+import socket
+import struct
 from threading import Lock
 from types import SimpleNamespace
 from typing import Iterator
@@ -27,6 +30,7 @@ from webarchiver.route_packages.postgres_gates import (
 )
 from webarchiver.route_packages.routing import (
     ExecutionGateController,
+    RouteAdmission,
     RouteAdmissionController,
     RouteDecision,
     RouteReason,
@@ -51,12 +55,18 @@ from webarchiver.site_ai.lifecycle_contract import (
     ResolvedPackageContract,
 )
 from webarchiver.site_ai.lifecycle_executor import InvocationContext
-from webarchiver.site_ai.helper_rpc import HelperSettlementError
+from webarchiver.site_ai.helper_rpc import (
+    HelperSettlementError,
+    PlanInvocationBudget,
+    PlanInvocationBudgetExhausted,
+)
 from webarchiver.site_ai import invocation_child
 from webarchiver.site_ai import invocation_supervisor as linux_boundary
 from webarchiver.site_ai.invocation_supervisor import (
     InvocationDeadlineExceeded,
+    InvocationFailed,
     InvocationLimits,
+    InvocationStartupUnavailable,
     LinuxInvocation,
     LinuxInvocationSupervisor,
     LinuxIsolationConfig,
@@ -185,6 +195,65 @@ def test_package_shell_gate_closes_its_capability_before_exec() -> None:
         match="descriptor is invalid",
     ):
         linux_boundary._shell_gate_command(10)
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    (
+        (125 << 8, "gate_rejected"),
+        (0, "exit_zero"),
+        (37 << 8, "exit_nonzero"),
+        (signal.SIGTERM, "signaled"),
+        (signal.SIGKILL, "sigkill"),
+        (None, "status_unavailable"),
+    ),
+)
+def test_handshake_exit_status_is_reduced_to_safe_finite_category(
+    status: int | None,
+    expected: str,
+) -> None:
+    assert linux_boundary._handshake_exit_category(status) == expected
+
+
+def test_pre_handshake_exit_omits_raw_wait_status_and_poll_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Listener:
+        def settimeout(self, _timeout: float) -> None:
+            pass
+
+        def accept(self) -> object:
+            raise TimeoutError("expected 50ms control poll")
+
+    class Output:
+        diagnostic_categories = ("runtime_error",)
+
+        def join(self, _deadline: float) -> None:
+            pass
+
+    raw_status = 37 << 8
+    monkeypatch.setattr(
+        linux_boundary.os,
+        "waitpid",
+        lambda _pid, _options: (321, raw_status),
+    )
+    invocation = object.__new__(LinuxInvocation)
+    invocation._pid = 321
+    invocation._child_reaped = False
+    invocation._output = Output()
+    invocation._remaining = lambda: 1.0
+
+    with pytest.raises(InvocationStartupUnavailable) as captured:
+        invocation._accept_child_control(Listener())  # type: ignore[arg-type]
+
+    assert str(captured.value) == (
+        "package child exited before control handshake; "
+        "child_exit=exit_nonzero; stderr_categories=runtime_error"
+    )
+    assert str(raw_status) not in str(captured.value)
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+    assert captured.value.__suppress_context__ is False
 
 
 @pytest.mark.parametrize(
@@ -687,7 +756,9 @@ def test_route_state_reader_resolves_only_stable_routable_current(
                 )
             if model is SiteAiPackage:
                 assert identity == 0
-                return SimpleNamespace(status=status)
+                return SimpleNamespace(
+                    is_active={"active": True, "updating": False}[status]
+                )
             raise AssertionError(f"unexpected route-state model: {model!r}")
 
     class Resolver:
@@ -733,7 +804,7 @@ def test_route_state_reader_cancels_unavailable_snapshot_but_propagates_unknown(
                     site_ai_package_waiting=False,
                 )
             if model is SiteAiPackage:
-                return SimpleNamespace(status="active")
+                return SimpleNamespace(is_active=True)
             raise AssertionError(f"unexpected route-state model: {model!r}")
 
     def unavailable(_package_id: int):
@@ -869,11 +940,15 @@ def test_production_execution_proves_and_pins_admission(tmp_path: Path) -> None:
             authorization,
             apex_domain_id,
             before_commit=None,
+            on_plan_budget_exhausted=None,
+            plan_budget=None,
         ):
             self.calls += 1
             self.authorizations.append(authorization)
             assert apex_domain_id == 19
             assert before_commit is not None
+            assert on_plan_budget_exhausted is None
+            assert plan_budget is None
             before_commit(object(), {"ok": True})
             return RouterExecutionResult(package_id, {"ok": True})
 
@@ -948,6 +1023,161 @@ def test_production_execution_proves_and_pins_admission(tmp_path: Path) -> None:
             )
         assert poisoned_admission.quarantined
     assert router.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("budget_terminal", "expected"),
+    ((False, ["normal"]), (True, ["budget"])),
+)
+def test_production_execution_keeps_normal_and_budget_settlements_mutually_exclusive(
+    tmp_path: Path,
+    budget_terminal: bool,
+    expected: list[str],
+) -> None:
+    contract = _resolved_contract()
+    snapshot = ExecutableRuntimeSnapshot(
+        runtime=RuntimeSnapshot(7, tmp_path, contract.digest, None, None),
+        contract=contract,
+        revision=f"{contract.digest}:limits",
+    )
+
+    class Lease:
+        mode = GateMode.SHARED
+        released = False
+        held = True
+        fencing_token = None
+        fence = None
+        backend_pid = None
+
+        def __init__(self, key):
+            self.key = key
+
+        def assert_held(self):
+            if not self.held:
+                raise RuntimeError("lease lost")
+
+        def release(self):
+            self.released = True
+
+    class Backend:
+        def try_acquire_shared(self, key):
+            return Lease(key)
+
+    class Reader:
+        def read(self, apex_id):
+            return RouteState(
+                apex_id=apex_id,
+                current_package_id=7,
+                pending_package_id=None,
+                waiting=False,
+                package_status="active",
+                runtime_revision=snapshot.revision,
+                runtime_snapshot=snapshot,
+            )
+
+    class Router:
+        def execute(self, **kwargs):
+            callback = (
+                kwargs["on_plan_budget_exhausted"]
+                if budget_terminal
+                else kwargs["before_commit"]
+            )
+            callback(object(), None)
+            return RouterExecutionResult(
+                package_id=7,
+                value=None,
+                plan_budget_exhausted=budget_terminal,
+            )
+
+    backend = Backend()
+    quarantine = ExecutionGateQuarantine()
+    admissions = RouteAdmissionController(
+        backend=backend,
+        reader=Reader(),
+        quarantine=quarantine,
+    )
+    execution = ProductionPackageExecution(
+        gate_backend=backend,  # type: ignore[arg-type]
+        quarantine=quarantine,
+        releases=object(),  # type: ignore[arg-type]
+        execution=ExecutionGateController(backend, quarantine=quarantine),
+        admissions=admissions,
+        runtime_resolver=lambda _package_id: snapshot,  # type: ignore[arg-type]
+        supervisor=object(),  # type: ignore[arg-type]
+        router=Router(),  # type: ignore[arg-type]
+        runtime_transaction_scope=object(),  # type: ignore[arg-type]
+        validation_transaction_scope=object(),  # type: ignore[arg-type]
+        activation_transaction_scope=object(),  # type: ignore[arg-type]
+        context_factory=object(),  # type: ignore[arg-type]
+    )
+    budget = PlanInvocationBudget(max_fetches=1, max_seconds=5.0)
+    events: list[str] = []
+
+    with admissions.selection_scope() as selection:
+        execution.execute_admitted(
+            selection.admit(19),
+            {"kind": "plan", "budget": budget.as_dict()},
+            before_commit=lambda *_args: events.append("normal"),
+            on_plan_budget_exhausted=lambda *_args: events.append("budget"),
+            plan_budget=budget,
+        )
+
+    assert events == expected
+
+
+@pytest.mark.parametrize(
+    ("payload", "plan_budget", "message"),
+    (
+        (
+            {"kind": "plan", "budget": {"max_fetches": 1, "max_seconds": 5.0}},
+            None,
+            "host-owned invocation budget",
+        ),
+        (
+            {"kind": "plan", "budget": {"max_fetches": 2, "max_seconds": 5.0}},
+            PlanInvocationBudget(max_fetches=1, max_seconds=5.0),
+            "differs from its host authority",
+        ),
+        (
+            {"kind": "capture", "budget": {"max_fetches": 1, "max_seconds": 5.0}},
+            PlanInvocationBudget(max_fetches=1, max_seconds=5.0),
+            "host-owned invocation budget",
+        ),
+    ),
+)
+def test_production_execution_rejects_unpaired_or_spoofed_plan_budget(
+    payload: dict[str, object],
+    plan_budget: PlanInvocationBudget | None,
+    message: str,
+) -> None:
+    execution = object.__new__(ProductionPackageExecution)
+    admission = RouteAdmission(
+        decision=RouteDecision.RUN,
+        reason=RouteReason.READY,
+        package_id=7,
+        state=RouteState(
+            apex_id=19,
+            current_package_id=7,
+            pending_package_id=None,
+            waiting=False,
+            package_status="active",
+            runtime_revision="snapshot-a",
+            runtime_snapshot=object(),
+        ),
+        _package_lease=object(),  # type: ignore[arg-type]
+        _assert_selection_active=lambda: None,
+        _quarantine_leases=object(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises((TypeError, ValueError), match=message):
+        execution.execute_admitted(
+            admission,
+            payload,
+            on_plan_budget_exhausted=(
+                None if plan_budget is None else lambda *_args: None
+            ),
+            plan_budget=plan_budget,
+        )
 
 
 @pytest.mark.parametrize(
@@ -1338,6 +1568,224 @@ def test_router_settlement_cas_failure_rolls_back_before_commit(tmp_path: Path) 
     assert events == ["rollback"]
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_router_commits_clean_plan_budget_terminal_and_uses_only_continuation(
+    grouped: bool,
+) -> None:
+    events: list[str] = []
+    budget = PlanInvocationBudget(max_fetches=1, max_seconds=5.0)
+
+    class Transaction:
+        def commit(self) -> None:
+            events.append("commit")
+
+        def rollback(self) -> None:
+            events.append("rollback")
+
+    @contextmanager
+    def transaction_scope(_limits, _package_id):
+        yield Transaction()
+
+    class Invocation:
+        def load(self):
+            return None
+
+        def invoke_router(self, _request):
+            budget.precharge_network_attempt()
+            with pytest.raises(PlanInvocationBudgetExhausted):
+                budget.precharge_network_attempt()
+            failure = PlanInvocationBudgetExhausted("exhausted")
+            if grouped:
+                raise ExceptionGroup(
+                    "budget",
+                    [
+                        failure,
+                        ExceptionGroup(
+                            "nested budget",
+                            [PlanInvocationBudgetExhausted("exhausted")],
+                        ),
+                    ],
+                )
+            raise failure
+
+        def close_ingress(self):
+            pass
+
+        def terminate_and_wait(self):
+            pass
+
+        def assert_settled(self):
+            raise PlanInvocationBudgetExhausted("exhausted")
+
+    executor = RouterExecutor(
+        transaction_scope=transaction_scope,
+        context_factory=lambda **_kwargs: InvocationContext(object(), lambda: None),
+        supervisor=SimpleNamespace(start=lambda **_kwargs: Invocation()),
+    )
+    result = executor.execute(
+        package_id=1,
+        contract=_resolved_contract(),
+        request={},
+        authorization=SimpleNamespace(assert_active=lambda: None),
+        before_commit=lambda *_args: events.append("normal"),
+        on_plan_budget_exhausted=lambda *_args: events.append("continuation"),
+        plan_budget=budget,
+    )
+
+    assert result.plan_budget_exhausted is True
+    assert events == ["continuation", "commit"]
+
+
+def test_router_rolls_back_mixed_plan_budget_and_cleanup_failure() -> None:
+    events: list[str] = []
+    budget = PlanInvocationBudget(max_fetches=1, max_seconds=5.0)
+
+    class Transaction:
+        def commit(self) -> None:
+            events.append("commit")
+
+        def rollback(self) -> None:
+            events.append("rollback")
+
+    @contextmanager
+    def transaction_scope(_limits, _package_id):
+        yield Transaction()
+
+    class Invocation:
+        def load(self):
+            return None
+
+        def invoke_router(self, _request):
+            budget.precharge_network_attempt()
+            with pytest.raises(PlanInvocationBudgetExhausted):
+                budget.precharge_network_attempt()
+            raise ExceptionGroup(
+                "mixed",
+                [
+                    PlanInvocationBudgetExhausted("exhausted"),
+                    ExceptionGroup("cleanup", [OSError("cleanup failed")]),
+                ],
+            )
+
+        def close_ingress(self):
+            pass
+
+        def terminate_and_wait(self):
+            pass
+
+        def assert_settled(self):
+            raise PlanInvocationBudgetExhausted("exhausted")
+
+    executor = RouterExecutor(
+        transaction_scope=transaction_scope,
+        context_factory=lambda **_kwargs: InvocationContext(object(), lambda: None),
+        supervisor=SimpleNamespace(start=lambda **_kwargs: Invocation()),
+    )
+
+    with pytest.raises(ExceptionGroup) as raised:
+        executor.execute(
+            package_id=1,
+            contract=_resolved_contract(),
+            request={},
+            authorization=SimpleNamespace(assert_active=lambda: None),
+            on_plan_budget_exhausted=lambda *_args: events.append("continuation"),
+            plan_budget=budget,
+        )
+    assert raised.value.subgroup(PlanInvocationBudgetExhausted) is not None
+    cleanup = raised.value.subgroup(OSError)
+    assert cleanup is not None
+    assert "cleanup failed" in repr(cleanup)
+    assert events == ["rollback"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    (
+        InvocationDeadlineExceeded("timed out"),
+        {"ok": True, "value": None},
+        {"ok": False, "error": "candidate_error"},
+    ),
+)
+def test_linux_command_uses_host_elapsed_budget_terminal(response: object) -> None:
+    now = [10.0]
+    budget = PlanInvocationBudget(
+        max_fetches=1,
+        max_seconds=2.0,
+        clock=lambda: now[0],
+    )
+    invocation = object.__new__(LinuxInvocation)
+    invocation._authorization = SimpleNamespace(assert_active=lambda: None)
+    invocation._control = SimpleNamespace(settimeout=lambda _timeout: None)
+    invocation._sealed = False
+    invocation._plan_budget = budget
+    invocation._output = None
+    invocation._remaining = lambda: 1.0
+    invocation._send = lambda *_args: None
+
+    def receive(_control):
+        now[0] = 12.0
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+    invocation._receive_result = receive
+
+    with pytest.raises(PlanInvocationBudgetExhausted) as raised:
+        invocation._command({"op": "run"}, stage="run")
+    assert type(raised.value) is PlanInvocationBudgetExhausted
+    assert budget.exhausted_reason == "max_seconds"
+
+
+@pytest.mark.parametrize(
+    "response",
+    (
+        InvocationDeadlineExceeded("timed out"),
+        {"ok": True, "value": None},
+        {"ok": False, "error": "candidate_error"},
+    ),
+)
+def test_linux_command_uses_latched_fetch_budget_terminal(response: object) -> None:
+    budget = PlanInvocationBudget(max_fetches=1, max_seconds=5.0)
+    budget.precharge_network_attempt()
+    with pytest.raises(PlanInvocationBudgetExhausted):
+        budget.precharge_network_attempt()
+    invocation = object.__new__(LinuxInvocation)
+    invocation._authorization = SimpleNamespace(assert_active=lambda: None)
+    invocation._control = SimpleNamespace(settimeout=lambda _timeout: None)
+    invocation._sealed = False
+    invocation._plan_budget = budget
+    invocation._output = None
+    invocation._remaining = lambda: 1.0
+    invocation._send = lambda *_args: None
+    invocation._receive_result = lambda _control: response
+
+    with pytest.raises(PlanInvocationBudgetExhausted) as raised:
+        invocation._command({"op": "run"}, stage="run")
+    assert type(raised.value) is PlanInvocationBudgetExhausted
+    assert budget.exhausted_reason == "max_fetches"
+
+
+def test_linux_command_preserves_runtime_timeout_before_plan_deadline() -> None:
+    budget = PlanInvocationBudget(max_fetches=1, max_seconds=5.0)
+    invocation = object.__new__(LinuxInvocation)
+    invocation._authorization = SimpleNamespace(assert_active=lambda: None)
+    invocation._control = SimpleNamespace(settimeout=lambda _timeout: None)
+    invocation._sealed = False
+    invocation._plan_budget = budget
+    invocation._output = None
+    invocation._remaining = lambda: 1.0
+    invocation._send = lambda *_args: None
+    invocation._receive_result = lambda _control: (_ for _ in ()).throw(
+        InvocationDeadlineExceeded("runtime deadline")
+    )
+
+    with pytest.raises(InvocationFailed) as raised:
+        invocation._command({"op": "run"}, stage="run")
+    assert type(raised.value) is InvocationFailed
+    assert not isinstance(raised.value, PlanInvocationBudgetExhausted)
+    assert budget.exhausted is False
+
+
 def test_production_supervisor_start_accepts_and_rechecks_lifecycle_source(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1411,13 +1859,21 @@ def test_sandbox_argv_uses_host_identity_privilege_drop(tmp_path: Path) -> None:
     assert "--unshare-all" not in argv
     assert "--unshare-user" not in argv
     assert "--disable-userns" not in argv
-    assert {"--unshare-ipc", "--unshare-pid", "--unshare-uts"} <= set(argv)
+    assert {
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--unshare-net",
+    } <= set(argv)
+    assert "--share-net" not in argv
     assert "/privilege-launcher" in argv
     assert "--reuid" in argv
     assert "--regid" in argv
-    assert "--bounding-set=-all,+net_raw" in argv
-    assert "--inh-caps=-all,+net_raw" in argv
-    assert "--ambient-caps=-all,+net_raw" in argv
+    assert "CAP_NET_RAW" not in argv
+    assert "--require-net-raw" not in argv
+    assert "--bounding-set=-all" in argv
+    assert "--inh-caps=-all" in argv
+    assert "--ambient-caps=-all" in argv
     assert "--no-new-privs" in argv
     assert argv[argv.index("--setenv", argv.index("PWD") - 1) + 1] == "PWD"
     usr_bind = argv.index("/usr", argv.index("--ro-bind"))
@@ -1437,6 +1893,158 @@ def test_sandbox_argv_uses_host_identity_privilege_drop(tmp_path: Path) -> None:
     )
     child_mask = argv.index("--masked-path")
     assert argv[child_mask + 1] == str(mask_path)
+
+
+def test_child_hello_requires_kernel_proved_netns_and_zero_capabilities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invocation = object.__new__(LinuxInvocation)
+    invocation._supervisor = SimpleNamespace(
+        config=SimpleNamespace(
+            runtime_uid=65534,
+            runtime_gid=65534,
+            mask_paths=(),
+        )
+    )
+    invocation._control_token = "token"
+    peer_boundary = {
+        "pid": 321,
+        "uid": 65534,
+        "gid": 65534,
+        "network_namespace": {"device": 4, "inode": 200},
+        "capabilities": {
+            "CapInh": 0,
+            "CapPrm": 0,
+            "CapEff": 0,
+            "CapBnd": 0,
+            "CapAmb": 0,
+        },
+    }
+    monkeypatch.setattr(
+        linux_boundary,
+        "_trusted_child_boundary",
+        lambda control: peer_boundary,
+    )
+    monkeypatch.setattr(
+        linux_boundary,
+        "_network_namespace_identity",
+        lambda _path: {"device": 4, "inode": 100},
+    )
+    boundary = {
+        "uid": 65534,
+        "gid": 65534,
+        "host_identity": True,
+        "system_masks": [],
+        "pid_namespace": True,
+        "package_read_only": True,
+        "scratch_bounded": True,
+        "clean_environment": True,
+        "clean_fds": True,
+        "no_new_privileges": True,
+        "network_namespace": {"device": 4, "inode": 200},
+        "capabilities": dict(peer_boundary["capabilities"]),
+    }
+    control = object()
+    hello = {"op": "hello", "token": "token", "boundary": boundary}
+
+    assert invocation._valid_child_hello(hello, control) is True  # type: ignore[arg-type]
+
+    for field, value in (
+        ("uid", 1),
+        ("gid", 1),
+        ("network_namespace", {"device": 4, "inode": 100}),
+        (
+            "capabilities",
+            {**peer_boundary["capabilities"], "CapEff": 1},
+        ),
+    ):
+        monkeypatch.setattr(
+            linux_boundary,
+            "_trusted_child_boundary",
+            lambda control, field=field, value=value: {
+                **peer_boundary,
+                field: value,
+            },
+        )
+        assert invocation._valid_child_hello(hello, control) is False  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        linux_boundary,
+        "_trusted_child_boundary",
+        lambda control: peer_boundary,
+    )
+    assert (
+        invocation._valid_child_hello(
+            {
+                **hello,
+                "boundary": {
+                    **boundary,
+                    "network_namespace": {"device": 4, "inode": 201},
+                },
+            },
+            control,  # type: ignore[arg-type]
+        )
+        is False
+    )
+
+
+def test_trusted_child_boundary_reads_peercred_netns_and_all_capability_sets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    status = tmp_path / "status"
+    status.write_text(
+        "CapInh:\t0000000000000000\n"
+        "CapPrm:\t0000000000000000\n"
+        "CapEff:\t0000000000000000\n"
+        "CapBnd:\t0000000000000000\n"
+        "CapAmb:\t0000000000000000\n",
+        encoding="ascii",
+    )
+
+    class Control:
+        def getsockopt(self, level: int, option: int, size: int) -> bytes:
+            assert (level, option, size) == (
+                socket.SOL_SOCKET,
+                socket.SO_PEERCRED,
+                struct.calcsize("3i"),
+            )
+            return struct.pack("3i", 321, 65534, 65534)
+
+    monkeypatch.setattr(
+        linux_boundary,
+        "_network_namespace_identity",
+        lambda path: (
+            {"device": 4, "inode": 200}
+            if path == Path("/proc/321/ns/net")
+            else pytest.fail(f"unexpected path: {path}")
+        ),
+    )
+    original_capability_state = linux_boundary._capability_state
+    monkeypatch.setattr(
+        linux_boundary,
+        "_capability_state",
+        lambda path: (
+            original_capability_state(status)
+            if path == Path("/proc/321/status")
+            else pytest.fail(f"unexpected path: {path}")
+        ),
+    )
+
+    assert linux_boundary._trusted_child_boundary(Control()) == {  # type: ignore[arg-type]
+        "pid": 321,
+        "uid": 65534,
+        "gid": 65534,
+        "network_namespace": {"device": 4, "inode": 200},
+        "capabilities": {
+            "CapInh": 0,
+            "CapPrm": 0,
+            "CapEff": 0,
+            "CapBnd": 0,
+            "CapAmb": 0,
+        },
+    }
 
 
 def test_cleanup_uses_fresh_deadline_and_can_retry_after_partial_failure(
@@ -1486,6 +2094,7 @@ def test_cleanup_uses_fresh_deadline_and_can_retry_after_partial_failure(
                 broker_id="helper-broker",
                 backend_id="helper-backend",
                 committable=True,
+                clean_budget_terminal=False,
             )
 
         def close(self) -> None:
@@ -1570,6 +2179,7 @@ def test_settled_noncommittable_invocation_fails_without_quarantine(
                 broker_id="helper-broker",
                 backend_id="helper-backend",
                 committable=helper_committable,
+                clean_budget_terminal=False,
             )
 
         def close(self) -> None:
@@ -1642,6 +2252,7 @@ def test_settled_invocation_records_host_cleanup_debt_without_quarantine(
                 broker_id="helper-broker",
                 backend_id="helper-backend",
                 committable=True,
+                clean_budget_terminal=False,
             )
 
         def close(self) -> None:

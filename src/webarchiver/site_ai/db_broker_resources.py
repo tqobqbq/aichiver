@@ -85,6 +85,57 @@ class CgroupBrokerProcessResourceController:
                     pass
             raise
 
+    def create_unbounded(
+        self,
+        broker_id: str,
+    ) -> CgroupBrokerProcessResourceLease:
+        """Create a membership-only leaf without another resource ceiling."""
+
+        self.group._require_unbounded()
+        return self._create_leaf(broker_id)
+
+    def open_unbounded(
+        self,
+        broker_id: str,
+    ) -> CgroupBrokerProcessResourceLease:
+        """Open and verify a previously created membership-only leaf."""
+
+        self.group._require_unbounded()
+        _cgroup_identity(broker_id, "broker_id")
+        path = self.root / f"{self.prefix}{broker_id}"
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            raise BrokerResourceError("worker cgroup is unavailable") from exc
+        if resolved != path or path.is_symlink() or not path.is_dir():
+            raise BrokerResourceError("worker cgroup is not an anchored directory")
+        for name in ("cgroup.kill", "cgroup.events", "cgroup.procs"):
+            if not (path / name).exists():
+                raise BrokerResourceError(f"worker cgroup lacks {name}")
+        return CgroupBrokerProcessResourceLease(path)
+
+    def _create_leaf(
+        self,
+        broker_id: str,
+    ) -> CgroupBrokerProcessResourceLease:
+        _cgroup_identity(broker_id, "broker_id")
+        path = self.root / f"{self.prefix}{broker_id}"
+        created = False
+        try:
+            path.mkdir(mode=0o700)
+            created = True
+            for name in ("cgroup.kill", "cgroup.events", "cgroup.procs"):
+                if not (path / name).exists():
+                    raise BrokerResourceError(f"worker cgroup lacks {name}")
+            return CgroupBrokerProcessResourceLease(path)
+        except BaseException:
+            if created:
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+            raise
+
 
 class CgroupInvocationResourceRoot:
     """Create invocation parents whose limits aggregate every worker leaf."""
@@ -165,6 +216,89 @@ class CgroupInvocationResourceRoot:
                 _remove_empty_cgroup_tree(path, best_effort=True)
             raise
 
+    def create_unbounded(self, invocation_id: str) -> CgroupInvocationResourceGroup:
+        """Create an aggregate used only to contain and settle a process tree.
+
+        ``max`` inherits the delegated root's operator limits.  This is used by
+        authoring turns, whose only user-selected budget is their wall clock;
+        the cgroup adds a killable membership boundary without silently adding
+        a tighter memory or process-count budget.
+        """
+
+        _cgroup_identity(invocation_id, "invocation_id")
+        path = self.root / f"invocation-{invocation_id}"
+        created = False
+        try:
+            path.mkdir(mode=0o700)
+            created = True
+            _write(path / "memory.max", "max")
+            if (path / "memory.swap.max").exists():
+                _write(path / "memory.swap.max", "max")
+            if (path / "memory.oom.group").exists():
+                _write(path / "memory.oom.group", "1")
+            _write(path / "pids.max", "max")
+            for name in (
+                "cgroup.controllers",
+                "cgroup.subtree_control",
+                "cgroup.kill",
+                "cgroup.events",
+            ):
+                if not (path / name).exists():
+                    raise BrokerResourceError(f"invocation cgroup lacks {name}")
+            _write(path / "cgroup.subtree_control", "+memory +pids")
+            if not {"memory", "pids"}.issubset(
+                _words(path / "cgroup.subtree_control")
+            ):
+                raise BrokerResourceError(
+                    "invocation cgroup could not delegate memory and pids"
+                )
+            if _read(path / "memory.max") != "max":
+                raise BrokerResourceError(
+                    "unbounded invocation cgroup memory setting differs"
+                )
+            if _read(path / "pids.max") != "max":
+                raise BrokerResourceError(
+                    "unbounded invocation cgroup pids setting differs"
+                )
+            return CgroupInvocationResourceGroup(
+                path,
+                memory_bytes=None,
+                pids=None,
+            )
+        except BaseException:
+            if created:
+                _remove_empty_cgroup_tree(path, best_effort=True)
+            raise
+
+    def open_unbounded(self, invocation_id: str) -> CgroupInvocationResourceGroup:
+        """Open an existing membership-only aggregate by its managed identity."""
+
+        _cgroup_identity(invocation_id, "invocation_id")
+        path = self.root / f"invocation-{invocation_id}"
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            raise BrokerResourceError("invocation cgroup is unavailable") from exc
+        if resolved != path or path.is_symlink() or not path.is_dir():
+            raise BrokerResourceError("invocation cgroup is not an anchored directory")
+        for name in (
+            "cgroup.controllers",
+            "cgroup.subtree_control",
+            "cgroup.kill",
+            "cgroup.events",
+        ):
+            if not (path / name).exists():
+                raise BrokerResourceError(f"invocation cgroup lacks {name}")
+        if _read(path / "memory.max") != "max" or _read(path / "pids.max") != "max":
+            raise BrokerResourceError("membership-only invocation limits differ")
+        if not {"memory", "pids"}.issubset(_words(path / "cgroup.subtree_control")):
+            raise BrokerResourceError("invocation cgroup delegation differs")
+        return CgroupInvocationResourceGroup(
+            path,
+            memory_bytes=None,
+            pids=None,
+        )
+
 
 class CgroupInvocationResourceGroup:
     """One aggregate parent and its independently settled worker leaves."""
@@ -173,10 +307,22 @@ class CgroupInvocationResourceGroup:
 
     _CHILD_PREFIXES = frozenset({"package-", "db-", "http-", "browser-"})
 
-    def __init__(self, path: Path, *, memory_bytes: int, pids: int) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        memory_bytes: int | None,
+        pids: int | None,
+    ) -> None:
         self._path = path
-        self._memory_bytes = _positive_int(memory_bytes, "memory_bytes")
-        self._pids = _positive_int(pids, "pids")
+        if (memory_bytes is None) != (pids is None):
+            raise ValueError("invocation limits must both be bounded or unbounded")
+        self._memory_bytes = (
+            None
+            if memory_bytes is None
+            else _positive_int(memory_bytes, "memory_bytes")
+        )
+        self._pids = None if pids is None else _positive_int(pids, "pids")
         self._closed = False
 
     @property
@@ -184,11 +330,11 @@ class CgroupInvocationResourceGroup:
         return self._path
 
     @property
-    def memory_bytes(self) -> int:
+    def memory_bytes(self) -> int | None:
         return self._memory_bytes
 
     @property
-    def pids(self) -> int:
+    def pids(self) -> int | None:
         return self._pids
 
     def controller(self, prefix: str) -> CgroupBrokerProcessResourceController:
@@ -210,6 +356,13 @@ class CgroupInvocationResourceGroup:
         if memory_bytes != self.memory_bytes or pids != self.pids:
             raise BrokerResourceError(
                 "worker limits must match the invocation aggregate"
+            )
+
+    def _require_unbounded(self) -> None:
+        self._assert_open()
+        if self.memory_bytes is not None or self.pids is not None:
+            raise BrokerResourceError(
+                "membership-only worker requires an unbounded invocation"
             )
 
     @property
@@ -576,6 +729,12 @@ def _has_tmpfs_scratch(mountinfo: str) -> bool:
 def _positive_int(value: object, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{label} must be a positive integer")
+    return value
+
+
+def _cgroup_identity(value: object, label: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{32}", value) is None:
+        raise ValueError(f"{label} must be lowercase 128-bit hex")
     return value
 
 

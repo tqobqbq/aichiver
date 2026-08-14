@@ -40,7 +40,11 @@ from webarchiver.site_ai.invocation_supervisor import (
     LinuxInvocationSupervisor,
     LinuxIsolationConfig,
 )
-from webarchiver.site_ai.helper_rpc import TransactionHelperFactory
+from webarchiver.site_ai.workflow_state import PACKAGE_ACTIVE, PACKAGE_UPDATING
+from webarchiver.site_ai.helper_rpc import (
+    PlanInvocationBudget,
+    TransactionHelperFactory,
+)
 from webarchiver.site_ai.lifecycle_contract import (
     LifecycleContractError,
     ResolvedPackageContract,
@@ -199,11 +203,16 @@ class SqlAlchemyRouteStateReader:
             package = db.get(SiteAiPackage, package_id)
             if package is None:
                 raise LookupError(f"route package does not exist: {package_id}")
-            status = str(package.status)
+            if package.is_active is True:
+                status = PACKAGE_ACTIVE
+            elif package.is_active is False:
+                status = PACKAGE_UPDATING
+            else:
+                raise RuntimeError("route package has an invalid active flag")
 
         snapshot: ExecutableRuntimeSnapshot | None = None
         revision: str | None = None
-        if not waiting and pending_package_id is None and status == "active":
+        if not waiting and pending_package_id is None and status == PACKAGE_ACTIVE:
             try:
                 snapshot = self._runtime_resolver(package_id)
             except RuntimeSnapshotUnavailable:
@@ -253,11 +262,14 @@ class ProductionPackageExecution:
         request: Mapping[str, object],
         *,
         before_commit: RouterSettlement | None = None,
+        on_plan_budget_exhausted: RouterSettlement | None = None,
+        plan_budget: PlanInvocationBudget | None = None,
     ) -> RouterExecutionResult:
         if not isinstance(admission, RouteAdmission):
             raise TypeError("router execution requires a route admission")
         if not admission.should_run or admission.state is None:
             raise ValueError("router execution requires a runnable admission")
+        _validate_plan_budget_disclosure(request, plan_budget)
         try:
             with admission.execution_frame():
                 snapshot = admission.state.runtime_snapshot
@@ -274,6 +286,15 @@ class ProductionPackageExecution:
                         before_commit(transaction, value)
                     admission.assert_active()
 
+                def guarded_budget_settlement(
+                    transaction: object,
+                    value: object,
+                ) -> None:
+                    admission.assert_active()
+                    if on_plan_budget_exhausted is not None:
+                        on_plan_budget_exhausted(transaction, value)
+                    admission.assert_active()
+
                 return self.router.execute(
                     package_id=snapshot.package_id,
                     contract=snapshot.contract,
@@ -281,6 +302,12 @@ class ProductionPackageExecution:
                     authorization=admission,
                     apex_domain_id=admission.state.apex_id,
                     before_commit=guarded_settlement,
+                    on_plan_budget_exhausted=(
+                        None
+                        if on_plan_budget_exhausted is None
+                        else guarded_budget_settlement
+                    ),
+                    plan_budget=plan_budget,
                 )
         except BaseException as failure:
             if self.quarantine.poisoned or _exception_contains(
@@ -295,6 +322,24 @@ class ProductionPackageExecution:
                         f"{quarantine_failure!r}"
                     )
             raise
+
+
+def _validate_plan_budget_disclosure(
+    request: Mapping[str, object],
+    plan_budget: PlanInvocationBudget | None,
+) -> None:
+    """Pair a plan request with its separate, host-created budget authority."""
+
+    is_plan = request.get("kind") == "plan"
+    if is_plan != (plan_budget is not None):
+        raise ValueError("plan requests require a host-owned invocation budget")
+    if plan_budget is None:
+        return
+    if type(plan_budget) is not PlanInvocationBudget:
+        raise TypeError("plan budget authority must be host-created")
+    disclosure = request.get("budget")
+    if not isinstance(disclosure, Mapping) or dict(disclosure) != plan_budget.as_dict():
+        raise ValueError("plan request budget differs from its host authority")
 
 
 def _exception_contains(

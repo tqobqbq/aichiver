@@ -23,6 +23,21 @@ class NetworkTargetBlocked(ValueError):
     """A requested network target could not be proved to be public."""
 
 
+@dataclass(frozen=True, slots=True)
+class PublicHttpTarget:
+    """One canonical host/port and the exact public addresses it resolved to.
+
+    The address set is an input to the direct connection boundary.  It is not
+    a transferable approval for a hostname: callers must obtain a fresh value
+    for every new TCP connection (including every followed redirect).
+    """
+
+    scheme: str
+    ascii_host: str
+    port: int
+    addresses: tuple[IPv4Address | IPv6Address, ...]
+
+
 _ANALYTICS_HOST_PARTS = (
     "google-analytics.com",
     "googletagmanager.com",
@@ -48,7 +63,7 @@ def require_http_url_syntax(url: str) -> None:
     _parse_http_target(url)
 
 
-def require_public_http_url(url: str) -> None:
+def resolve_public_http_target(url: str) -> PublicHttpTarget:
     """Reject HTTP(S) URLs whose resolved host is not wholly public.
 
     Hostnames are resolved before transport and every returned address must be
@@ -56,20 +71,39 @@ def require_public_http_url(url: str) -> None:
     public/private DNS response from becoming a route into an internal network.
     Callers that follow redirects must invoke this for every outgoing request.
 
-    This is application-layer screening, not DNS/IP pinning: the transport (or
-    a selected proxy) may resolve the hostname again. Deployments that must
-    resist adversarial DNS rebinding still need an egress policy that denies
-    non-public destinations at the connection boundary.
+    This function alone is application-layer screening.  A direct transport
+    closes the DNS-rebinding gap only when it connects to one of the returned
+    numeric addresses and preserves ``ascii_host`` separately for HTTP Host,
+    SNI, and certificate validation.  An HTTP or SOCKS proxy that receives the
+    hostname can still resolve it independently and needs its own boundary.
     """
 
-    _scheme, ascii_host, port, literal = _parse_http_target(url)
+    scheme, ascii_host, port, literal = _parse_http_target(url)
     if literal is not None:
-        return
-    addresses = _resolve_host_addresses(ascii_host, port)
+        addresses = (literal,)
+    else:
+        addresses = _resolve_host_addresses(ascii_host, port)
     if not addresses:
         raise NetworkTargetBlocked("dns_resolution_failed")
     if any(not _is_public_address(address) for address in addresses):
         raise NetworkTargetBlocked("non_public_target")
+    return PublicHttpTarget(
+        scheme=scheme,
+        ascii_host=ascii_host,
+        port=port,
+        addresses=tuple(
+            sorted(
+                addresses,
+                key=lambda address: (address.version, address.packed),
+            )
+        ),
+    )
+
+
+def require_public_http_url(url: str) -> None:
+    """Reject a URL unless one fresh public-target observation succeeds."""
+
+    resolve_public_http_target(url)
 
 
 def _parse_http_target(
@@ -176,3 +210,15 @@ def _is_private_host(host: str) -> bool:
     except ValueError:
         return False
     return not _is_public_address(parsed)
+
+
+__all__ = [
+    "NetworkRouteAction",
+    "NetworkRouteDecision",
+    "NetworkTargetBlocked",
+    "PublicHttpTarget",
+    "decide_network_route",
+    "require_http_url_syntax",
+    "require_public_http_url",
+    "resolve_public_http_target",
+]

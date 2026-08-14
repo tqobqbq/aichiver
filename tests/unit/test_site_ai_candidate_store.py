@@ -63,6 +63,31 @@ def test_snapshot_builds_nested_tree_before_sealing_directories(
     assert stat.S_IMODE(store.snapshot_path(seal).stat().st_mode) == 0o555
 
 
+def test_find_rejects_manifest_redirect_to_another_job_and_digest(
+    tmp_path: Path,
+) -> None:
+    store = CandidateStore(tmp_path / "candidates")
+
+    def freeze(job_id: int, package_id: int, payload: bytes):
+        scope = CandidateScope(job_id=job_id, claim_epoch=1)
+        store.fence_claim(scope, package_id=package_id, retain_reviewed=False)
+        work = store.create_workspace(scope, package_id=package_id)
+        (work / "router.py").write_bytes(payload)
+        return store.freeze(scope)
+
+    requested = freeze(21, 31, b"def run(ctx, request):\n    return 1\n")
+    redirected = freeze(22, 32, b"def run(ctx, request):\n    return 2\n")
+    requested_root = store.snapshot_path(requested).parent
+    redirected_manifest = store.snapshot_path(redirected).parent / "seal.json"
+    requested_manifest = requested_root / "seal.json"
+    requested_root.chmod(0o700)
+    requested_manifest.chmod(0o600)
+    requested_manifest.write_bytes(redirected_manifest.read_bytes())
+
+    with pytest.raises(CandidateStoreError, match="manifest identity mismatch"):
+        store.find(requested.job_id, requested.digest)
+
+
 def test_one_claim_epoch_cannot_rewrite_frozen_review_limits(
     tmp_path: Path,
 ) -> None:

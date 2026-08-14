@@ -7,14 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.orm import Session
 
 import webarchiver.api.routes_site_ai as routes
 from webarchiver.api.app import create_app
 from webarchiver.api.deps import db_session, global_execution_scope
-from webarchiver.db.models import ApexDomain, Base, LlmJob, SiteAiPackage
+from webarchiver.db.models import ApexDomain, LlmJob, SiteAiPackage
 from webarchiver.site_ai.candidate_store import CandidateScope
 from webarchiver.site_ai.console_service import SiteAiConsoleService
 from webarchiver.site_ai.limits import LifecycleLimits
@@ -90,16 +88,8 @@ class _Commands:
 
 
 @pytest.fixture()
-def api(tmp_path: Path):
-    engine = create_engine(
-        "sqlite+pysqlite:///:memory:",
-        future=True,
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, expire_on_commit=False)
-    db: Session = factory()
+def api(tmp_path: Path, postgres_session: Session):
+    db = postgres_session
     default = tmp_path / "default-package"
     default.mkdir()
     (default / "router.py").write_text("def run(ctx, request):\n    return None\n")
@@ -118,11 +108,13 @@ def api(tmp_path: Path):
     )
     db.add_all(
         [
-            SiteAiPackage(id=0, status="active"),
-            SiteAiPackage(id=1, status="active"),
-            ApexDomain(id=1, apex_hostname="example.com"),
+            SiteAiPackage(id=0, is_active=True),
+            SiteAiPackage(id=1, is_active=True),
         ]
     )
+    db.flush()
+    db.add(ApexDomain(id=1, apex_hostname="example.com"))
+    db.flush()
     db.commit()
     app = create_app()
     app.dependency_overrides[routes._console_service] = lambda: console
@@ -133,8 +125,6 @@ def api(tmp_path: Path):
         yield client, db, console
     finally:
         client.close()
-        db.close()
-        engine.dispose()
 
 
 def test_package_list_uses_stable_keyset_and_includes_default(api) -> None:
@@ -745,7 +735,7 @@ def test_delete_endpoint_durably_fences_and_returns_async_receipt(api) -> None:
     package = db.get(SiteAiPackage, 1)
     job = db.get(LlmJob, receipt["job_id"])
     db.refresh(apex)
-    assert package.status == "updating"
+    assert package.is_active is False
     assert job.operation == "delete"
     assert job.review_instruction == '{"1":0}'
     assert apex.site_ai_package_id == 1
@@ -755,7 +745,7 @@ def test_delete_endpoint_durably_fences_and_returns_async_receipt(api) -> None:
 
 def test_delete_endpoint_is_idempotent_and_can_refine_fencing_intent(api) -> None:
     client, db, _console = api
-    db.add(SiteAiPackage(id=2, status="active"))
+    db.add(SiteAiPackage(id=2, is_active=True))
     db.get(ApexDomain, 1).site_ai_package_id = 1
     db.commit()
 
@@ -794,8 +784,8 @@ def test_delete_endpoint_rejects_default_missing_and_invalid_targets(api) -> Non
     assert immutable.status_code == 409
     assert missing.status_code == 404
     assert self_replacement.status_code == 409
-    assert db.get(SiteAiPackage, 0).status == "active"
-    assert db.get(SiteAiPackage, 1).status == "active"
+    assert db.get(SiteAiPackage, 0).is_active is True
+    assert db.get(SiteAiPackage, 1).is_active is True
     assert db.query(LlmJob).count() == 0
 
 
@@ -817,7 +807,7 @@ def test_delete_replacement_map_is_strictly_typed(api, replacements) -> None:
 
     assert response.status_code == 422
     assert db.query(LlmJob).count() == 0
-    assert db.get(SiteAiPackage, 1).status == "active"
+    assert db.get(SiteAiPackage, 1).is_active is True
 
 
 def test_snapshot_failures_do_not_expose_internal_paths(api, monkeypatch) -> None:

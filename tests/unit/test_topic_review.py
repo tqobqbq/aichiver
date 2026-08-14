@@ -4,6 +4,7 @@ from webarchiver.application import topic_review
 from webarchiver.application.topic_review import TopicReviewService
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 from webarchiver.db.models import GetUrl, TopicPageLabelRecord
+from webarchiver.storage.shared import path_digest
 
 
 def test_mine_content_term_candidates_delegates_to_content_miner(monkeypatch) -> None:
@@ -88,8 +89,9 @@ def _url(
     return GetUrl(
         id=url_id,
         original_url=original_url,
-        scheme_code=2,
+        is_https=True,
         full_domain_id=1,
+        path_digest=path_digest(path),
         path=path,
         is_deleted=False,
         score=score,

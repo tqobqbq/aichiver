@@ -4,23 +4,23 @@ import json
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.enums import HumanLabelKind
-from webarchiver.db.models import GetCapture, GetUrl, HumanLabel, PostCapture
+from webarchiver.db.enums import HumanJudgment, HumanSubjectKind
+from webarchiver.db.models import GetCapture, GetUrl, HumanLabel, PostCapture, PostUrl
 from webarchiver.time import unix_seconds
 
 
 LABEL_SPECS: dict[str, dict[str, object]] = {
-    HumanLabelKind.CAPTURE_QUALITY.value: {
+    "capture_quality": {
         "label": "Capture Quality",
         "subjects": ("get_capture", "post_capture"),
         "vocabulary": ("good", "partial", "bad"),
     },
-    HumanLabelKind.SEARCH_RELEVANCE.value: {
+    "search_relevance": {
         "label": "Search Relevance",
         "subjects": ("get_capture", "post_capture"),
         "vocabulary": ("relevant", "partly_relevant", "irrelevant"),
     },
-    HumanLabelKind.LINK_IMPORTANCE.value: {
+    "link_importance": {
         "label": "Link Importance",
         "subjects": ("get_url",),
         "vocabulary": ("important", "normal", "unimportant"),
@@ -51,10 +51,12 @@ class HumanLabelService:
         limit: int,
     ) -> dict[str, object]:
         spec = self._spec(kind, subject_kind)
-        model = _subject_model(subject_kind)
+        subject_code = HumanSubjectKind(subject_kind)
+        judgments = HumanJudgment.for_kind(kind)
+        model = _subject_model(subject_code.value)
         labeled = db.query(HumanLabel.subject_id).filter(
-            HumanLabel.kind == HumanLabelKind(kind),
-            HumanLabel.subject_kind == subject_kind,
+            HumanLabel.judgment.in_(judgments),
+            HumanLabel.subject_kind == subject_code,
         )
         query = db.query(model).filter(~model.id.in_(labeled))
         if hasattr(model, "is_deleted"):
@@ -67,7 +69,7 @@ class HumanLabelService:
             "kind": kind,
             "subject_kind": subject_kind,
             "vocabulary": list(spec["vocabulary"]),
-            "items": [self._subject(subject_kind, row) for row in page],
+            "items": [self._subject(db, subject_kind, row) for row in page],
             "has_more": len(rows) > limit,
             "next_cursor": page[-1].id if len(rows) > limit and page else None,
         }
@@ -94,11 +96,20 @@ class HumanLabelService:
             encoded = json.dumps(evidence, ensure_ascii=False, allow_nan=False).encode("utf-8")
             if len(encoded) > 64_000:
                 raise HumanLabelError("evidence exceeds 64000 bytes")
+        judgment = next(
+            (
+                candidate
+                for candidate in HumanJudgment.for_kind(kind)
+                if candidate.label_wire == label
+            ),
+            None,
+        )
+        if judgment is None:
+            raise HumanLabelError("invalid human-label judgment")
         row = HumanLabel(
-            kind=HumanLabelKind(kind),
-            subject_kind=subject_kind,
+            judgment=judgment,
+            subject_kind=HumanSubjectKind(subject_kind),
             subject_id=subject_id,
-            label=label,
             note=(note or "")[:4000] or None,
             reviewer=(reviewer or "operator")[:120],
             evidence_json=evidence,
@@ -122,8 +133,8 @@ class HumanLabelService:
         if db.get(_subject_model(subject_kind), subject_id) is None:
             raise LookupError("label subject not found")
         query = db.query(HumanLabel).filter(
-            HumanLabel.kind == HumanLabelKind(kind),
-            HumanLabel.subject_kind == subject_kind,
+            HumanLabel.judgment.in_(HumanJudgment.for_kind(kind)),
+            HumanLabel.subject_kind == HumanSubjectKind(subject_kind),
             HumanLabel.subject_id == subject_id,
         )
         latest_row = query.order_by(HumanLabel.id.desc()).first()
@@ -151,10 +162,10 @@ class HumanLabelService:
     def _label(row: HumanLabel) -> dict[str, object]:
         return {
             "id": row.id,
-            "kind": row.kind.value,
-            "subject_kind": row.subject_kind,
+            "kind": row.judgment.kind_wire,
+            "subject_kind": row.subject_kind.value,
             "subject_id": row.subject_id,
-            "label": row.label,
+            "label": row.judgment.label_wire,
             "note": row.note,
             "reviewer": row.reviewer,
             "evidence": row.evidence_json,
@@ -162,7 +173,11 @@ class HumanLabelService:
         }
 
     @staticmethod
-    def _subject(subject_kind: str, row: object) -> dict[str, object]:
+    def _subject(
+        db: Session,
+        subject_kind: str,
+        row: object,
+    ) -> dict[str, object]:
         if subject_kind == "get_url":
             return {
                 "id": row.id,
@@ -173,17 +188,13 @@ class HumanLabelService:
                 "last_http_status": row.last_http_status,
             }
         if subject_kind in {"get_capture", "post_capture"}:
+            url_model = GetUrl if subject_kind == "get_capture" else PostUrl
+            url = db.get(url_model, row.url_id)
             return {
                 "id": row.id,
-                "url": row.final_url,
+                "url": row.final_url_override or (url.original_url if url is not None else None),
                 "http_status": row.http_status,
-                "status": row.status.value,
                 "finished_at": unix_seconds(row.finished_at),
-                "artifact_available": (
-                    row.artifact_id is not None
-                    if subject_kind == "get_capture"
-                    else row.response_artifact_id is not None
-                ),
             }
         raise HumanLabelError("unknown human-label subject kind")
 

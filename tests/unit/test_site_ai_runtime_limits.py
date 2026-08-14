@@ -3,10 +3,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from webarchiver.db.models import Base, RuntimeSetting
-from webarchiver.db.session import build_session_factory
+from webarchiver.db.models import RuntimeSetting
+from webarchiver.db.session import ProjectSession
 from webarchiver.route_packages.execution_context import (
     ExecutionScopeRequired,
     bind_execution_scope,
@@ -45,24 +46,23 @@ def test_provider_schema_contains_exactly_fourteen_site_ai_keys() -> None:
 
 
 @pytest.fixture()
-def limits_database() -> SimpleNamespace:
-    engine, gated_factory = build_session_factory(
-        "sqlite+pysqlite:///:memory:",
-        require_execution_gate=True,
-    )
-    Base.metadata.create_all(engine)
-    writer_factory = sessionmaker(
-        bind=engine,
+def limits_database(
+    postgres_database_engine: Engine,
+    postgres_session_factory: sessionmaker[Session],
+) -> SimpleNamespace:
+    gated_factory = sessionmaker(
+        bind=postgres_database_engine,
+        class_=ProjectSession,
         autoflush=False,
         expire_on_commit=False,
+        future=True,
     )
-    yield SimpleNamespace(
-        engine=engine,
+    return SimpleNamespace(
+        engine=postgres_database_engine,
         gated_factory=gated_factory,
-        writer_factory=writer_factory,
+        writer_factory=postgres_session_factory,
         baseline=global_lifecycle_limits(Settings(_env_file=None)),
     )
-    engine.dispose()
 
 
 def _write_setting(
@@ -77,6 +77,7 @@ def _write_setting(
             db.add(RuntimeSetting(key=key, value_json=payload))
         else:
             row.value_json = payload
+        db.flush()
         db.commit()
 
 
@@ -137,6 +138,7 @@ def test_two_providers_observe_every_committed_update_without_a_cache(
             db.query(RuntimeSetting).filter(
                 RuntimeSetting.key == "site_ai_runtime_memory_bytes"
             ).delete()
+            db.flush()
             db.commit()
         restored = second_provider()
 

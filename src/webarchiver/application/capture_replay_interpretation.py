@@ -5,8 +5,11 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GetCapture
-from webarchiver.http_content_type import content_type_media_type
+from webarchiver.db.models import GetCapture, GetUrl
+from webarchiver.http_content_type import (
+    content_type_media_type,
+    normalize_persisted_content_type_identity,
+)
 from webarchiver.replay.dependency_index import build_dependency_index
 from webarchiver.storage.factory import build_artifact_storage
 from webarchiver.storage.shared import persisted_url_identity
@@ -74,7 +77,12 @@ def resolve_artifact_content_type(*, artifact: dict[str, object], capture: dict[
 
 
 def normalize_content_type_name(value: object) -> str | None:
-    return content_type_media_type(value)
+    try:
+        return normalize_persisted_content_type_identity(value)
+    except ValueError:
+        # Keep best-effort support for non-codebook metadata while ensuring
+        # trusted persisted boundary markers reach the dependency decision.
+        return content_type_media_type(value)
 
 
 def _dependency_qa(db: Session, dependency_indexes: list[dict[str, object]]) -> dict[str, object]:
@@ -147,8 +155,17 @@ def _missing_dependencies_by_source(missing_dependencies: list[dict[str, object]
 
 def _archived_final_urls(db: Session) -> set[tuple[str, str, str]]:
     identities: set[tuple[str, str, str]] = set()
-    for row in db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).all():
-        identity = _http_url_identity(getattr(row, "final_url", None))
+    rows = (
+        db.query(GetCapture.final_url_override, GetUrl.original_url)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .filter(
+            GetCapture.is_deleted.is_(False),
+            GetUrl.is_deleted.is_(False),
+        )
+        .all()
+    )
+    for final_url_override, original_url in rows:
+        identity = _http_url_identity(final_url_override or original_url)
         if identity is not None:
             identities.add(identity)
     return identities

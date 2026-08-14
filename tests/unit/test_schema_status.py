@@ -8,6 +8,7 @@ from webarchiver.db.schema_status import (
     reset_schema,
 )
 from webarchiver.route_packages.execution_context import ExecutionScopeRequired
+from webarchiver.settings import get_settings
 
 
 class _ExecutionFence:
@@ -27,11 +28,20 @@ class _ExecutionFence:
 
 def _reset(engine: sa.Engine, fence: _ExecutionFence) -> dict[str, object]:
     with engine.connect() as connection:
-        return reset_schema(connection, execution_scope=fence)
+        settings = get_settings()
+        previous_owner_role = settings.database_owner_role
+        settings.database_owner_role = str(
+            connection.scalar(sa.text("SELECT current_user"))
+        )
+        connection.rollback()
+        try:
+            return reset_schema(connection, execution_scope=fence)
+        finally:
+            settings.database_owner_role = previous_owner_role
 
 
-def test_reset_schema_recreates_the_fresh_baseline() -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+def test_reset_schema_recreates_the_fresh_baseline(postgres_engine: sa.Engine) -> None:
+    engine = postgres_engine
     with engine.begin() as connection:
         connection.execute(sa.text("CREATE TABLE obsolete_table (id INTEGER PRIMARY KEY)"))
 
@@ -52,11 +62,10 @@ def test_reset_schema_recreates_the_fresh_baseline() -> None:
     assert "sweep_completions" in sa.inspect(engine).get_table_names()
     assert fence.assertions >= 3
     assert fence.quarantined_by is None
-    engine.dispose()
 
 
-def test_fresh_bootstrap_matches_schema_fingerprint() -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+def test_fresh_bootstrap_matches_schema_fingerprint(postgres_engine: sa.Engine) -> None:
+    engine = postgres_engine
     fence = _ExecutionFence()
     _reset(engine, fence)
     with sa.orm.Session(engine) as db:
@@ -67,11 +76,10 @@ def test_fresh_bootstrap_matches_schema_fingerprint() -> None:
     assert status["status"] == "ready"
     assert status["structure_ready"] is True
     assert status["fingerprint"]
-    engine.dispose()
 
 
-def test_schema_status_reports_missing_fresh_columns() -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+def test_schema_status_reports_missing_fresh_columns(postgres_engine: sa.Engine) -> None:
+    engine = postgres_engine
     with engine.begin() as connection:
         connection.execute(
             sa.text("CREATE TABLE alembic_version (version_num VARCHAR(255) PRIMARY KEY)")
@@ -90,12 +98,13 @@ def test_schema_status_reports_missing_fresh_columns() -> None:
     )
 
     assert status["status"] == "not_ready"
-    assert "status" in status["missing_columns"]["site_ai_packages"]
-    engine.dispose()
+    assert "is_active" in status["missing_columns"]["site_ai_packages"]
 
 
-def test_package_owned_extra_tables_do_not_make_core_schema_unready() -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+def test_package_owned_extra_tables_do_not_make_core_schema_unready(
+    postgres_engine: sa.Engine,
+) -> None:
+    engine = postgres_engine
     fence = _ExecutionFence()
     _reset(engine, fence)
     with engine.begin() as connection:
@@ -105,11 +114,12 @@ def test_package_owned_extra_tables_do_not_make_core_schema_unready() -> None:
 
     assert status["status"] == "ready"
     assert status["extra_tables"] == ["package_data"]
-    engine.dispose()
 
 
-def test_schema_engine_access_requires_execution_fence_before_checkout() -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+def test_schema_engine_access_requires_execution_fence_before_checkout(
+    postgres_engine: sa.Engine,
+) -> None:
+    engine = postgres_engine
     checkouts = 0
 
     @sa.event.listens_for(engine, "checkout")
@@ -117,28 +127,26 @@ def test_schema_engine_access_requires_execution_fence_before_checkout() -> None
         nonlocal checkouts
         checkouts += 1
 
-    try:
-        with pytest.raises(ExecutionScopeRequired, match="execution fence"):
-            build_schema_status(engine)
-        assert checkouts == 0
-    finally:
-        engine.dispose()
+    with pytest.raises(ExecutionScopeRequired, match="execution fence"):
+        build_schema_status(engine)
+    assert checkouts == 0
 
 
-def test_reset_schema_rechecks_and_quarantines_lost_precommit_fence() -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+def test_reset_schema_rechecks_and_quarantines_lost_precommit_fence(
+    postgres_engine: sa.Engine,
+) -> None:
+    engine = postgres_engine
     fence = _ExecutionFence(fail_on_assertion=2)
-    try:
-        with pytest.raises(ConnectionError, match="execution fence was lost"):
-            _reset(engine, fence)
-        assert fence.assertions == 2
-        assert isinstance(fence.quarantined_by, ConnectionError)
-    finally:
-        engine.dispose()
+    with pytest.raises(ConnectionError, match="execution fence was lost"):
+        _reset(engine, fence)
+    assert fence.assertions == 2
+    assert isinstance(fence.quarantined_by, ConnectionError)
 
 
-def test_reset_schema_quarantines_unknown_commit_outcome() -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:", future=True)
+def test_reset_schema_quarantines_unknown_commit_outcome(
+    postgres_engine: sa.Engine,
+) -> None:
+    engine = postgres_engine
     fence = _ExecutionFence()
     failure = OSError("schema COMMIT reply was lost")
 
@@ -146,10 +154,7 @@ def test_reset_schema_quarantines_unknown_commit_outcome() -> None:
     def lose_commit_reply(_connection) -> None:
         raise failure
 
-    try:
-        with pytest.raises(OSError, match="COMMIT reply was lost"):
-            _reset(engine, fence)
-        assert fence.assertions == 2
-        assert fence.quarantined_by is failure
-    finally:
-        engine.dispose()
+    with pytest.raises(OSError, match="COMMIT reply was lost"):
+        _reset(engine, fence)
+    assert fence.assertions == 2
+    assert fence.quarantined_by is failure

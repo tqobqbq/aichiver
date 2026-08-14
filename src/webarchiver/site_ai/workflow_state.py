@@ -1,27 +1,29 @@
 """Pure Site-AI workflow vocabulary and invariants.
 
-The database deliberately stores ordinary strings.  This module is the single
-business-layer authority for the strings the platform itself writes.
+Wire values remain strings while PostgreSQL stores the stable small-integer
+codes declared by :class:`LlmOperation` and :class:`LlmState`.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import re
 from typing import Final
+
+from webarchiver.db.enums import LlmOperation, LlmState
 
 
 PACKAGE_UPDATING: Final = "updating"
 PACKAGE_ACTIVE: Final = "active"
 PACKAGE_STATES: Final = frozenset({PACKAGE_UPDATING, PACKAGE_ACTIVE})
 
-OP_SELECT: Final = "select"
-OP_CREATE: Final = "create"
-OP_REUSE: Final = "reuse"
-OP_CHANGE: Final = "change"
-OP_REPAIR: Final = "repair"
-OP_DELETE: Final = "delete"
+OP_SELECT: Final = LlmOperation.SELECT
+OP_CREATE: Final = LlmOperation.CREATE
+OP_REUSE: Final = LlmOperation.REUSE
+OP_CHANGE: Final = LlmOperation.CHANGE
+OP_REPAIR: Final = LlmOperation.REPAIR
+OP_DELETE: Final = LlmOperation.DELETE
 OPERATIONS: Final = frozenset(
     {OP_SELECT, OP_CREATE, OP_REUSE, OP_CHANGE, OP_REPAIR, OP_DELETE}
 )
@@ -30,17 +32,17 @@ REVIEWABLE_OPERATIONS: Final = frozenset(
     {OP_CREATE, OP_REUSE, OP_CHANGE, OP_REPAIR}
 )
 
-STATE_GENERATING: Final = "generating"
-STATE_VALIDATING: Final = "validating"
-STATE_AWAITING_REVIEW: Final = "awaiting_review"
-STATE_PUBLISHING: Final = "publishing"
-STATE_ACTIVATED: Final = "activated"
-STATE_ACTIVATION_FAILED: Final = "activation_failed"
-STATE_CANCELING: Final = "canceling"
-STATE_ABORTING: Final = "aborting"
-STATE_REJECTING: Final = "rejecting"
-STATE_FENCING: Final = "fencing"
-STATE_DRAINING: Final = "draining"
+STATE_GENERATING: Final = LlmState.GENERATING
+STATE_VALIDATING: Final = LlmState.VALIDATING
+STATE_AWAITING_REVIEW: Final = LlmState.AWAITING_REVIEW
+STATE_PUBLISHING: Final = LlmState.PUBLISHING
+STATE_ACTIVATED: Final = LlmState.ACTIVATED
+STATE_ACTIVATION_FAILED: Final = LlmState.ACTIVATION_FAILED
+STATE_CANCELING: Final = LlmState.CANCELING
+STATE_ABORTING: Final = LlmState.ABORTING
+STATE_REJECTING: Final = LlmState.REJECTING
+STATE_FENCING: Final = LlmState.FENCING
+STATE_DRAINING: Final = LlmState.DRAINING
 JOB_STATES: Final = frozenset(
     {
         STATE_GENERATING,
@@ -162,8 +164,8 @@ class JobSnapshot:
     job_id: int
     apex_domain_id: int | None
     target_package_id: int | None
-    operation: str
-    state: str
+    operation: LlmOperation
+    state: LlmState
     review_instruction: str | None
     candidate_digest: str | None
     claim_owner: str | None
@@ -210,8 +212,8 @@ def job_snapshot(row: object) -> JobSnapshot:
     """Copy the common duck-typed ORM surface into an immutable value."""
 
     operation, state = require_operation_state(
-        str(getattr(row, "operation")),
-        str(getattr(row, "state")),
+        getattr(row, "operation"),
+        getattr(row, "state"),
     )
     snapshot = JobSnapshot(
         job_id=_positive_int(getattr(row, "id"), label="job id"),
@@ -246,7 +248,9 @@ def require_job_snapshot(snapshot: JobSnapshot) -> JobSnapshot:
     if snapshot.target_package_id is not None:
         _positive_int(snapshot.target_package_id, label="target package id")
     _nonnegative_int(snapshot.claim_epoch, label="claim epoch")
-    require_operation_state(snapshot.operation, snapshot.state)
+    operation, state = require_operation_state(snapshot.operation, snapshot.state)
+    if snapshot.operation is not operation or snapshot.state is not state:
+        snapshot = replace(snapshot, operation=operation, state=state)
     if snapshot.operation == OP_SELECT:
         if snapshot.apex_domain_id is None or snapshot.target_package_id is not None:
             raise WorkflowInvariantError(
@@ -317,8 +321,8 @@ def require_job_snapshot(snapshot: JobSnapshot) -> JobSnapshot:
 
 
 def allowed_review_actions(
-    operation: str,
-    state: str,
+    operation: str | LlmOperation,
+    state: str | LlmState,
     candidate_digest: str | None,
 ) -> frozenset[str]:
     """Return server-authoritative human actions for the current state."""
@@ -381,19 +385,26 @@ def require_package_id(package_id: int, *, allow_default: bool = False) -> int:
     return package_id
 
 
-def require_job_state(state: str) -> str:
-    if state not in JOB_STATES:
-        raise WorkflowInvariantError(f"unknown job state: {state!r}")
-    return state
+def require_job_state(state: object) -> LlmState:
+    try:
+        return state if isinstance(state, LlmState) else LlmState(state)
+    except (TypeError, ValueError) as exc:
+        raise WorkflowInvariantError(f"unknown job state: {state!r}") from exc
 
 
-def require_operation(operation: str) -> str:
-    if operation not in OPERATIONS:
-        raise WorkflowInvariantError(f"unknown workflow operation: {operation!r}")
-    return operation
+def require_operation(operation: object) -> LlmOperation:
+    try:
+        return operation if isinstance(operation, LlmOperation) else LlmOperation(operation)
+    except (TypeError, ValueError) as exc:
+        raise WorkflowInvariantError(
+            f"unknown workflow operation: {operation!r}"
+        ) from exc
 
 
-def require_operation_state(operation: str, state: str) -> tuple[str, str]:
+def require_operation_state(
+    operation: object,
+    state: object,
+) -> tuple[LlmOperation, LlmState]:
     operation = require_operation(operation)
     state = require_job_state(state)
     if state not in _OPERATION_STATES[operation]:
@@ -429,6 +440,8 @@ __all__ = [
     "EXISTING_CHANGE_OPERATIONS",
     "JOB_STATES",
     "JobSnapshot",
+    "LlmOperation",
+    "LlmState",
     "MAX_REVIEW_INSTRUCTION_BYTES",
     "OPERATIONS",
     "OP_CHANGE",

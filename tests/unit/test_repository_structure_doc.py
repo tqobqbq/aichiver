@@ -173,7 +173,8 @@ def test_worker_isolation_matrix_documents_current_boundary() -> None:
         "每个invocation新建并独占physical connection",
         "PostgreSQL backend已消失",
         "不回池",
-        "direct client/raw socket允许",
+        "raw socket因五组capability全零不可用",
+        "`direct`只表示宿主helper直连",
     ):
         assert boundary in matrix
 

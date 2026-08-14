@@ -20,6 +20,7 @@ from typing import Literal
 
 from sqlalchemy.orm import Session
 
+from webarchiver.db.enums import CrawlPlanStatus
 from webarchiver.db.models import CrawlPlan
 from webarchiver.time import unix_seconds
 
@@ -33,7 +34,7 @@ class PlanSelection:
     apex_domain_id: int
     entrypoint: str
     interval_seconds: int | None
-    status: str
+    status: CrawlPlanStatus
     next_run_at: datetime
     consecutive_failures: int
 
@@ -99,7 +100,7 @@ class ActivePlanScheduler:
                 if tail is None:
                     raw_tail = (
                         db.query(CrawlPlan.id)
-                        .filter(CrawlPlan.status == "active")
+                        .filter(CrawlPlan.status == CrawlPlanStatus.ACTIVE)
                         .order_by(CrawlPlan.id.desc())
                         .limit(1)
                         .scalar()
@@ -115,7 +116,7 @@ class ActivePlanScheduler:
                     CrawlPlan.next_run_at,
                     CrawlPlan.consecutive_failures,
                 ).filter(
-                    CrawlPlan.status == "active",
+                    CrawlPlan.status == CrawlPlanStatus.ACTIVE,
                     CrawlPlan.id > self._scan_id,
                     CrawlPlan.id <= tail,
                     CrawlPlan.next_run_at <= cutoff,
@@ -129,7 +130,7 @@ class ActivePlanScheduler:
                 if row is None:
                     eligible_query = db.query(
                         CrawlPlan.id, CrawlPlan.next_run_at
-                    ).filter(CrawlPlan.status == "active")
+                    ).filter(CrawlPlan.status == CrawlPlanStatus.ACTIVE)
                     if unavailable:
                         eligible_query = eligible_query.filter(
                             CrawlPlan.id.notin_(sorted(unavailable))
@@ -145,7 +146,7 @@ class ActivePlanScheduler:
                     if not has_active and unavailable:
                         has_active = (
                             db.query(CrawlPlan.id)
-                            .filter(CrawlPlan.status == "active")
+                            .filter(CrawlPlan.status == CrawlPlanStatus.ACTIVE)
                             .limit(1)
                             .first()
                             is not None
@@ -174,7 +175,7 @@ class ActivePlanScheduler:
                     apex_domain_id=int(row[1]),
                     entrypoint=str(row[2]),
                     interval_seconds=(int(row[3]) if row[3] is not None else None),
-                    status=str(row[4]),
+                    status=row[4],
                     next_run_at=_as_utc(row[5]),
                     consecutive_failures=int(row[6] or 0),
                 )

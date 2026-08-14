@@ -3,22 +3,25 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.escalation import CaptureRequest
 from webarchiver.capture.escalation.orchestrator import CaptureOrchestrator
 from webarchiver.capture.escalation.session import ApexSessionStore
-from webarchiver.db.models import Base
+from webarchiver.db.bootstrap import ensure_default_site_ai_package
 from webarchiver.settings import Settings
 from webarchiver.storage.shared import get_or_create_apex_domain
 
 
-def _db():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    return sessionmaker(bind=engine, future=True)(), engine
+@pytest.fixture()
+def _db(postgres_session: Session):
+    """Return the isolated PostgreSQL session after seeding its FK root."""
+
+    ensure_default_site_ai_package(postgres_session)
+    postgres_session.flush()
+    engine = postgres_session.get_bind()
+    return lambda: (postgres_session, engine)
 
 
 def _result(
@@ -69,7 +72,7 @@ def test_passthrough_when_db_is_not_a_session() -> None:
     assert out.html == "raw"
 
 
-def test_passive_rate_limit_cost_uses_pre_send_kind_not_actual_response() -> None:
+def test_passive_rate_limit_cost_uses_pre_send_kind_not_actual_response(_db) -> None:
     from webarchiver.capture.contracts import RateLimitDecision
 
     db, engine = _db()
@@ -117,7 +120,7 @@ def test_passive_rate_limit_cost_uses_pre_send_kind_not_actual_response() -> Non
         engine.dispose()
 
 
-def test_request_kind_and_explicit_cost_override_url_classification() -> None:
+def test_request_kind_and_explicit_cost_override_url_classification(_db) -> None:
     from webarchiver.capture.contracts import RateLimitDecision
 
     db, engine = _db()
@@ -157,7 +160,7 @@ def test_request_kind_and_explicit_cost_override_url_classification() -> None:
         engine.dispose()
 
 
-def test_post_request_is_preserved_through_requests_tier() -> None:
+def test_post_request_is_preserved_through_requests_tier(_db) -> None:
     db, engine = _db()
     try:
         request = CaptureRequest(
@@ -182,7 +185,7 @@ def test_post_request_is_preserved_through_requests_tier() -> None:
         engine.dispose()
 
 
-def test_post_request_is_preserved_through_browser_tier() -> None:
+def test_post_request_is_preserved_through_browser_tier(_db) -> None:
     """tier_floor=browser dispatches a POST exactly once, via capture_request."""
     db, engine = _db()
     try:
@@ -229,7 +232,7 @@ def test_post_request_is_preserved_through_browser_tier() -> None:
         engine.dispose()
 
 
-def test_unsafe_post_never_replays_when_requests_result_needs_browser() -> None:
+def test_unsafe_post_never_replays_when_requests_result_needs_browser(_db) -> None:
     db, engine = _db()
     try:
         request = CaptureRequest(
@@ -262,7 +265,7 @@ def test_unsafe_post_never_replays_when_requests_result_needs_browser() -> None:
         engine.dispose()
 
 
-def test_browser_tier_post_fails_closed_without_capture_request_support() -> None:
+def test_browser_tier_post_fails_closed_without_capture_request_support(_db) -> None:
     from webarchiver.capture.escalation.orchestrator import UnsafePostReplayError
 
     db, engine = _db()
@@ -303,7 +306,7 @@ def test_browser_tier_post_fails_closed_without_capture_request_support() -> Non
         engine.dispose()
 
 
-def test_tier_floor_browser_executes_unsafe_post_only_once() -> None:
+def test_tier_floor_browser_executes_unsafe_post_only_once(_db) -> None:
     db, engine = _db()
     try:
         apex_id = _apex_id(db)
@@ -339,7 +342,7 @@ def test_tier_floor_browser_executes_unsafe_post_only_once() -> None:
         engine.dispose()
 
 
-def test_clean_requests_capture_is_returned_and_learns_nothing_bad() -> None:
+def test_clean_requests_capture_is_returned_and_learns_nothing_bad(_db) -> None:
     db, engine = _db()
     try:
         _apex_id(db)
@@ -362,7 +365,7 @@ def test_clean_requests_capture_is_returned_and_learns_nothing_bad() -> None:
         engine.dispose()
 
 
-def test_empty_shell_escalates_to_browser_and_pins_tier_floor() -> None:
+def test_empty_shell_escalates_to_browser_and_pins_tier_floor(_db) -> None:
     db, engine = _db()
     try:
         browser_calls = []
@@ -385,7 +388,7 @@ def test_empty_shell_escalates_to_browser_and_pins_tier_floor() -> None:
         engine.dispose()
 
 
-def test_unsolvable_cloudflare_tags_challenge() -> None:
+def test_unsolvable_cloudflare_tags_challenge(_db) -> None:
     db, engine = _db()
     try:
         cf = _result(
@@ -406,7 +409,7 @@ def test_unsolvable_cloudflare_tags_challenge() -> None:
         engine.dispose()
 
 
-def test_recaptcha_without_solver_tags_challenge() -> None:
+def test_recaptcha_without_solver_tags_challenge(_db) -> None:
     db, engine = _db()
     try:
         page = _result(
@@ -427,7 +430,7 @@ def test_recaptcha_without_solver_tags_challenge() -> None:
         engine.dispose()
 
 
-def test_cookies_from_requests_persist_to_apex_session() -> None:
+def test_cookies_from_requests_persist_to_apex_session(_db) -> None:
     db, engine = _db()
     try:
         result = _result()
@@ -448,7 +451,7 @@ def test_cookies_from_requests_persist_to_apex_session() -> None:
         engine.dispose()
 
 
-def test_proxy_failure_cools_down_and_fails_over() -> None:
+def test_proxy_failure_cools_down_and_fails_over(_db) -> None:
     from webarchiver.db.models import ProxyEndpoint
 
     db, engine = _db()
@@ -484,7 +487,7 @@ def test_proxy_failure_cools_down_and_fails_over() -> None:
         engine.dispose()
 
 
-def test_temporarily_exhausted_proxy_pool_defers_without_direct_fetch() -> None:
+def test_temporarily_exhausted_proxy_pool_defers_without_direct_fetch(_db) -> None:
     from webarchiver.capture.escalation.proxy_pool import clear_proxy_endpoint_cache
     from webarchiver.db.models import ProxyEndpoint
     from webarchiver.capture.contracts import CaptureDeferred
@@ -524,7 +527,7 @@ def test_temporarily_exhausted_proxy_pool_defers_without_direct_fetch() -> None:
         engine.dispose()
 
 
-def test_enabled_pool_without_configured_endpoints_may_fetch_directly() -> None:
+def test_enabled_pool_without_configured_endpoints_may_fetch_directly(_db) -> None:
     db, engine = _db()
     calls: list[object] = []
     try:
@@ -544,7 +547,7 @@ def test_enabled_pool_without_configured_endpoints_may_fetch_directly() -> None:
         engine.dispose()
 
 
-def test_unsafe_post_proxy_failure_is_not_rotated_or_replayed() -> None:
+def test_unsafe_post_proxy_failure_is_not_rotated_or_replayed(_db) -> None:
     from webarchiver.capture.escalation.orchestrator import UnsafePostReplayError
     from webarchiver.db.models import ProxyEndpoint
 
@@ -576,7 +579,7 @@ def test_unsafe_post_proxy_failure_is_not_rotated_or_replayed() -> None:
         engine.dispose()
 
 
-def test_transport_error_without_proxy_reraises_no_unproxied_fallback() -> None:
+def test_transport_error_without_proxy_reraises_no_unproxied_fallback(_db) -> None:
     db, engine = _db()
     try:
         _apex_id(db)
@@ -602,7 +605,7 @@ def test_transport_error_without_proxy_reraises_no_unproxied_fallback() -> None:
         engine.dispose()
 
 
-def test_sticky_requires_login_triggers_proactive_login(monkeypatch) -> None:
+def test_sticky_requires_login_triggers_proactive_login(monkeypatch, _db) -> None:
     from webarchiver.capture.escalation import credentials
     from webarchiver.capture.escalation.login import LoginResult
 
@@ -644,7 +647,7 @@ def test_sticky_requires_login_triggers_proactive_login(monkeypatch) -> None:
         engine.dispose()
 
 
-def test_captcha_token_is_applied_via_browser(monkeypatch) -> None:
+def test_captcha_token_is_applied_via_browser(monkeypatch, _db) -> None:
     from webarchiver.capture.escalation.adapters import SolveOutcome
 
     db, engine = _db()
@@ -697,9 +700,9 @@ def test_captcha_token_is_applied_via_browser(monkeypatch) -> None:
         engine.dispose()
 
 
-def test_orchestrator_uses_injected_captcha_solver_without_registry_monkeypatch() -> (
-    None
-):
+def test_orchestrator_uses_injected_captcha_solver_without_registry_monkeypatch(
+    _db,
+) -> None:
     from webarchiver.capture.escalation.adapters import SolveOutcome
 
     db, engine = _db()
@@ -748,7 +751,7 @@ def test_orchestrator_uses_injected_captcha_solver_without_registry_monkeypatch(
         engine.dispose()
 
 
-def test_proxied_capture_tags_proxy_endpoint_id_in_metadata() -> None:
+def test_proxied_capture_tags_proxy_endpoint_id_in_metadata(_db) -> None:
     from webarchiver.db.models import ProxyEndpoint
 
     db, engine = _db()
@@ -772,7 +775,7 @@ def test_proxied_capture_tags_proxy_endpoint_id_in_metadata() -> None:
         engine.dispose()
 
 
-def test_unproxied_capture_has_no_proxy_endpoint_id_in_metadata() -> None:
+def test_unproxied_capture_has_no_proxy_endpoint_id_in_metadata(_db) -> None:
     db, engine = _db()
     try:
         _apex_id(db)
@@ -818,7 +821,7 @@ def test_capture_charges_the_active_slice_budget_before_any_send() -> None:
     assert calls == [request]
 
 
-def test_passive_capture_rate_limit_denial_happens_before_transport() -> None:
+def test_passive_capture_rate_limit_denial_happens_before_transport(_db) -> None:
     from webarchiver.capture.politeness import ApexThrottle, RateLimitDeferred
 
     db, engine = _db()
@@ -853,7 +856,7 @@ def test_passive_capture_rate_limit_denial_happens_before_transport() -> None:
         engine.dispose()
 
 
-def test_injected_rate_limit_seam_receives_canonical_apex_and_may_return_true() -> None:
+def test_injected_rate_limit_seam_receives_canonical_apex_and_may_return_true(_db) -> None:
     db, engine = _db()
     observed: list[tuple[str, str, int]] = []
     calls: list[str] = []
@@ -886,7 +889,7 @@ def test_injected_rate_limit_seam_receives_canonical_apex_and_may_return_true() 
         engine.dispose()
 
 
-def test_later_escalation_rate_limit_reports_an_earlier_started_get() -> None:
+def test_later_escalation_rate_limit_reports_an_earlier_started_get(_db) -> None:
     import pytest
 
     from webarchiver.capture.politeness import ApexThrottle, RateLimitDeferred

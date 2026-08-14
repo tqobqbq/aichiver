@@ -76,7 +76,7 @@ def _apex_html_samples(
         samples.append(
             {
                 "capture_id": int(capture.id),
-                "url": capture.final_url or url.original_url,
+                "url": capture.final_url_override or url.original_url,
                 "html": html,
             }
         )

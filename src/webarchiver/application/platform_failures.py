@@ -17,12 +17,10 @@ from webarchiver.site_ai.errors import (
     SiteAiPlatformExecutionError,
     SiteAiPlatformPersistenceError,
 )
-from webarchiver.storage.shared import ArtifactReuseIntegrityError
 
 
 _NON_DURABLE_PLATFORM_FAILURE_TYPES = (
     SQLAlchemyError,
-    ArtifactReuseIntegrityError,
     CaptureIdentityMismatchError,
     CapturePersistenceError,
     RateLimitUnavailable,

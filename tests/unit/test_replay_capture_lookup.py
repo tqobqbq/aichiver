@@ -1,39 +1,34 @@
 from datetime import UTC, datetime
 
 import pytest
-import xxhash
-from sqlalchemy import create_engine
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
-from webarchiver.db.bootstrap import ensure_codebooks
-from webarchiver.db.enums import CaptureStatus
+from webarchiver.artifact_identity import artifact_content_key
 from webarchiver.db.models import (
     Artifact,
     ArtifactFile,
+    ContentTypeCode,
     GetCapture,
     PostCapture,
-    RequestBody,
     SiteAiPackage,
 )
-from webarchiver.db.models import Base
 from webarchiver.replay import capture_lookup
 from webarchiver.request_identity import NormalizedRequestIdentity
 from webarchiver.storage.shared import get_or_create_post_url, get_or_create_url
 
 
 @pytest.fixture
-def db() -> Session:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    session = Session(engine)
-    ensure_codebooks(session)
-    session.add(SiteAiPackage(id=0, status="active"))
-    session.commit()
-    try:
+def db(postgres_database_engine: Engine) -> Session:
+    with Session(postgres_database_engine) as session:
+        session.add_all(
+            [
+                SiteAiPackage(id=0, is_active=True),
+                ContentTypeCode(name="application/octet-stream"),
+            ]
+        )
+        session.commit()
         yield session
-    finally:
-        session.close()
-        engine.dispose()
 
 
 def _artifact(db: Session, payload: bytes, *, offset: int) -> Artifact:
@@ -45,8 +40,7 @@ def _artifact(db: Session, payload: bytes, *, offset: int) -> Artifact:
     row = Artifact(
         file_id=1,
         offset=offset,
-        size_bytes=len(payload),
-        content_hash=xxhash.xxh3_128_hexdigest(payload),
+        content_key=artifact_content_key(payload),
         is_deleted=False,
     )
     db.add(row)
@@ -61,20 +55,20 @@ def _get_capture(
     capture_id: int,
     timestamp: int,
     payload: bytes,
-    status: CaptureStatus = CaptureStatus.COMPLETED,
     http_status: int = 200,
     is_deleted: bool = False,
 ) -> GetCapture:
     url_row = get_or_create_url(db, url)
     artifact = _artifact(db, payload, offset=capture_id * 100)
+    finished_at = datetime.fromtimestamp(timestamp, tz=UTC)
     capture = GetCapture(
         id=capture_id,
         url_id=url_row.id,
         artifact_id=artifact.id,
-        status=status,
+        content_type_code=1,
         http_status=http_status,
-        final_url=url,
-        finished_at=datetime.fromtimestamp(timestamp, tz=UTC),
+        started_at=finished_at,
+        finished_at=finished_at,
         is_deleted=is_deleted,
     )
     db.add(capture)
@@ -117,20 +111,37 @@ def test_nearest_get_handles_targets_outside_history_and_http_error_responses(db
     assert capture_lookup.nearest_get_capture(db, "https://example.com/page", 100).capture.http_status == 503
 
 
-def test_get_lookup_excludes_unsettled_deleted_and_artifactless_rows(db: Session) -> None:
-    completed = _get_capture(db, "https://example.com/page", capture_id=1, timestamp=10, payload=b"ok")
-    pending = _get_capture(
+def test_response_content_type_preserves_persisted_boundary_marker(db: Session) -> None:
+    content_type = ContentTypeCode(name="text/html; charset=utf-8; boundary")
+    db.add(content_type)
+    db.flush()
+    capture = _get_capture(
         db,
-        "https://example.com/page",
-        capture_id=2,
-        timestamp=11,
-        payload=b"pending",
-        status=CaptureStatus.PENDING,
+        "https://example.com/framed",
+        capture_id=1,
+        timestamp=100,
+        payload=b"framed",
     )
+    capture.content_type_code = content_type.id
+    db.commit()
+    selection = capture_lookup.nearest_get_capture(
+        db,
+        "https://example.com/framed",
+        100,
+    )
+
+    assert selection is not None
+    assert capture_lookup.response_content_type(db, selection) == (
+        "text/html; charset=utf-8; boundary"
+    )
+
+
+def test_get_lookup_excludes_deleted_capture_and_artifact_rows(db: Session) -> None:
+    _get_capture(db, "https://example.com/page", capture_id=1, timestamp=10, payload=b"ok")
     deleted = _get_capture(
         db,
         "https://example.com/page",
-        capture_id=3,
+        capture_id=2,
         timestamp=12,
         payload=b"deleted",
         is_deleted=True,
@@ -138,27 +149,16 @@ def test_get_lookup_excludes_unsettled_deleted_and_artifactless_rows(db: Session
     artifact_deleted = _get_capture(
         db,
         "https://example.com/page",
-        capture_id=4,
+        capture_id=3,
         timestamp=13,
         payload=b"artifact-deleted",
     )
     db.get(Artifact, artifact_deleted.artifact_id).is_deleted = True
-    db.add(
-        GetCapture(
-            id=5,
-            url_id=completed.url_id,
-            artifact_id=None,
-            status=CaptureStatus.COMPLETED,
-            finished_at=datetime.fromtimestamp(12, tz=UTC),
-            is_deleted=False,
-        )
-    )
     db.commit()
 
     records = capture_lookup.get_capture_records(db, "https://example.com/page")
 
     assert [item.capture.id for item in records] == [1]
-    assert pending.status == CaptureStatus.PENDING
     assert deleted.is_deleted is True
 
 
@@ -182,22 +182,17 @@ def test_post_lookup_requires_exact_content_type_and_verified_body_bytes(db: Ses
         "https://example.com/search",
         request_content_type="application/json",
     )
-    request_body = RequestBody(
-        artifact_id=request_artifact.id,
-        request_content_type_code=post_url.request_content_type_code,
-    )
-    db.add(request_body)
-    db.flush()
+    captured_at = datetime.fromtimestamp(100, tz=UTC)
     db.add(
         PostCapture(
             id=8,
             url_id=post_url.id,
-            request_body_id=request_body.id,
+            request_artifact_id=request_artifact.id,
             response_artifact_id=response_artifact.id,
-            status=CaptureStatus.COMPLETED,
+            content_type_code=1,
             http_status=201,
-            final_url=post_url.original_url,
-            finished_at=datetime.fromtimestamp(100, tz=UTC),
+            started_at=captured_at,
+            finished_at=captured_at,
             is_deleted=False,
         )
     )
@@ -241,28 +236,31 @@ def test_post_lookup_requires_exact_content_type_and_verified_body_bytes(db: Ses
     assert wrong_type is None
 
 
-def test_request_hash_collision_is_rejected_by_byte_comparison(db: Session, monkeypatch) -> None:
+def test_request_content_key_hit_is_reused_without_byte_comparison(db: Session, monkeypatch) -> None:
     persisted = b"original"
     requested = b"collisio"
     artifact = _artifact(db, persisted, offset=100)
     monkeypatch.setattr(
         capture_lookup,
         "build_artifact_storage",
-        lambda: type("Storage", (), {"get_bytes": lambda _self, _key: persisted})(),
+        lambda: pytest.fail("content-key lookup must not read the packfile"),
     )
-    monkeypatch.setattr(capture_lookup.xxhash, "xxh3_128_hexdigest", lambda _body: artifact.content_hash)
+    monkeypatch.setattr(
+        capture_lookup,
+        "artifact_content_key",
+        lambda _body: artifact.content_key,
+    )
 
-    assert capture_lookup._exact_request_artifact(db, requested) is None
+    assert capture_lookup._exact_request_artifact(db, requested) == artifact
 
 
-def test_corrupt_request_artifact_is_a_local_storage_error(db: Session, monkeypatch) -> None:
+def test_exact_request_artifact_does_not_revalidate_persisted_bytes(db: Session, monkeypatch) -> None:
     body = b"expected"
-    _artifact(db, body, offset=100)
+    artifact = _artifact(db, body, offset=100)
     monkeypatch.setattr(
         capture_lookup,
         "build_artifact_storage",
-        lambda: type("Storage", (), {"get_bytes": lambda _self, _key: b"corrupt!"})(),
+        lambda: pytest.fail("content-key lookup must not read the packfile"),
     )
 
-    with pytest.raises(capture_lookup.ReplayStorageError, match="request body is corrupt"):
-        capture_lookup._exact_request_artifact(db, body)
+    assert capture_lookup._exact_request_artifact(db, body) == artifact

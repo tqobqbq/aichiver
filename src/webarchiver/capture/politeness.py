@@ -19,7 +19,6 @@ and denial metrics is the only mutation.
 from __future__ import annotations
 
 import math
-import os
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -29,6 +28,11 @@ from typing import Protocol
 
 from webarchiver.capture.contracts import RateLimitDecision, RateLimitWindowStatus
 from webarchiver.capture.request_cost import validate_request_cost
+from webarchiver.integer_limits import (
+    SIGNED_INT64_MAX,
+    validate_positive_signed_int32,
+    validate_positive_signed_int64,
+)
 from webarchiver.route_packages.execution_context import ExecutionFence
 from webarchiver.route_packages.gates import DataTransactionFence
 from webarchiver.settings import get_settings
@@ -65,8 +69,6 @@ class Throttle(Protocol):
 
     def status(self) -> dict[str, object]:
         ...
-SQLITE_RATE_LIMIT_EVALUATION_ENV = "WEBARCHIVER_SITE_AI_SQLITE_EVALUATION"
-
 # Conservative platform defaults. Fixed windows intentionally allow bursts;
 # operators may replace this tuple through Settings.
 DEFAULT_RATE_LIMIT_WINDOWS: RateLimitWindows = (
@@ -391,33 +393,17 @@ def apex_throttle() -> Throttle:
                 "crawl_apex_rate_limit_windows",
                 DEFAULT_RATE_LIMIT_WINDOWS,
             )
-            sqlite_evaluation = os.environ.get(
-                SQLITE_RATE_LIMIT_EVALUATION_ENV,
-                "",
-            ).strip().casefold() in {"1", "true", "yes", "on"}
-            if sqlite_evaluation:
-                _THROTTLE = ApexThrottle(
-                    windows=windows,
-                    max_entries=int(
-                        getattr(
-                            settings,
-                            "crawl_apex_rate_limit_lru_entries",
-                            DEFAULT_RATE_LIMIT_LRU_ENTRIES,
-                        )
-                    ),
-                )
-            else:
-                _THROTTLE = PostgresApexThrottle(
-                    engine=engine,
-                    windows=windows,
-                    lock_timeout_seconds=float(
-                        getattr(
-                            settings,
-                            "crawl_apex_rate_limit_lock_timeout_seconds",
-                            5.0,
-                        )
-                    ),
-                )
+            _THROTTLE = PostgresApexThrottle(
+                engine=engine,
+                windows=windows,
+                lock_timeout_seconds=float(
+                    getattr(
+                        settings,
+                        "crawl_apex_rate_limit_lock_timeout_seconds",
+                        5.0,
+                    )
+                ),
+            )
         return _THROTTLE
 
 
@@ -469,15 +455,27 @@ def _normalize_windows(
         duration_float = float(duration)
         if not math.isfinite(duration_float) or duration_float <= 0:
             raise ValueError("rate-limit duration must be finite and > 0")
-        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
-            raise ValueError("rate-limit capacity must be an integer >= 1")
+        if duration_float > SIGNED_INT64_MAX / 1_000_000_000:
+            raise ValueError("rate-limit duration exceeds signed int64 nanoseconds")
+        normalized_capacity = validate_positive_signed_int32(
+            capacity,
+            label="rate-limit capacity",
+        )
         duration_ns = round(duration_float * 1_000_000_000)
         if duration_ns < 1:
             raise ValueError("rate-limit duration is below monotonic clock precision")
+        if duration_ns > SIGNED_INT64_MAX:
+            raise ValueError("rate-limit duration exceeds signed int64 nanoseconds")
+        duration_ns = validate_positive_signed_int64(
+            duration_ns,
+            label="rate-limit duration in nanoseconds",
+        )
         if duration_ns in seen_durations:
             raise ValueError("rate-limit window durations must be unique")
         seen_durations.add(duration_ns)
-        normalized.append(_WindowSpec(duration_ns=duration_ns, limit=capacity))
+        normalized.append(
+            _WindowSpec(duration_ns=duration_ns, limit=normalized_capacity)
+        )
     normalized.sort(key=lambda spec: spec.duration_ns)
     return tuple(normalized)
 
@@ -560,5 +558,4 @@ __all__ = [
     "apex_throttle",
     "configure_apex_throttle",
     "reset_apex_throttle",
-    "SQLITE_RATE_LIMIT_EVALUATION_ENV",
 ]

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from webarchiver.artifact_identity import ARTIFACT_HASH_BYTES
 from webarchiver.db.models import Artifact, GetCapture, PostCapture
 from webarchiver.time import unix_seconds
 
@@ -111,9 +113,8 @@ def _capture_revisit_reference_match_rows(
     limit: int,
     require_earlier_than: object | None = None,
 ) -> list[tuple[str, object, object]]:
-    content_hash = str(getattr(artifact, "content_hash", "") or "").lower()
-    size_bytes = int(getattr(artifact, "size_bytes", 0) or 0)
-    if not content_hash or size_bytes < 0:
+    content_key = getattr(artifact, "content_key", None)
+    if not isinstance(content_key, UUID):
         return []
     current_time = _datetime_or_none(require_earlier_than)
     if require_earlier_than is not None and current_time is None:
@@ -123,8 +124,7 @@ def _capture_revisit_reference_match_rows(
         db.query(GetCapture, Artifact)
         .join(Artifact, Artifact.id == GetCapture.artifact_id)
         .filter(
-            Artifact.content_hash == content_hash,
-            Artifact.size_bytes == size_bytes,
+            Artifact.content_key == content_key,
             Artifact.is_deleted.is_(False),
             GetCapture.is_deleted.is_(False),
         )
@@ -136,8 +136,7 @@ def _capture_revisit_reference_match_rows(
         db.query(PostCapture, Artifact)
         .join(Artifact, Artifact.id == PostCapture.response_artifact_id)
         .filter(
-            Artifact.content_hash == content_hash,
-            Artifact.size_bytes == size_bytes,
+            Artifact.content_key == content_key,
             Artifact.is_deleted.is_(False),
             PostCapture.is_deleted.is_(False),
         )
@@ -220,11 +219,13 @@ def _artifact_id_for_revisit_capture(capture_kind: str, capture: object) -> int 
 def _artifact_payload_digest(artifact: object | None) -> str | None:
     if artifact is None:
         return None
-    content_hash = str(getattr(artifact, "content_hash", "") or "").strip().lower()
-    if len(content_hash) not in {32, 64} or any(char not in "0123456789abcdef" for char in content_hash):
+    content_hash = getattr(artifact, "content_hash", None)
+    if (
+        not isinstance(content_hash, (bytes, bytearray, memoryview))
+        or len(content_hash) != ARTIFACT_HASH_BYTES
+    ):
         return None
-    algorithm = "xxh3-128" if len(content_hash) == 32 else "sha256"
-    return f"{algorithm}:{content_hash}"
+    return f"xxh3-128-trunc88:{bytes(content_hash).hex()}"
 
 
 def _capture_revisit_limitations() -> list[str]:

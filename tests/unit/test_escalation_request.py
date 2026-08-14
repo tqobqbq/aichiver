@@ -4,6 +4,7 @@ import pytest
 
 from webarchiver.capture import escalation
 from webarchiver.capture.escalation import CaptureRequest
+from webarchiver.integer_limits import SIGNED_INT32_MAX
 
 
 def test_capture_request_normalizes_get_defaults() -> None:
@@ -46,6 +47,7 @@ def test_capture_request_does_not_invent_a_post_content_type() -> None:
         ({"request_content_type": "application/json"}, "GET request"),
         ({"extra": {"proxy": "http://proxy"}}, "platform-managed"),
         ({"request_cost": 0}, "request cost"),
+        ({"request_cost": SIGNED_INT32_MAX + 1}, "request cost"),
     ],
 )
 def test_capture_request_rejects_invalid_or_unsafe_inputs(
@@ -54,6 +56,15 @@ def test_capture_request_rejects_invalid_or_unsafe_inputs(
 ) -> None:
     with pytest.raises((TypeError, ValueError), match=message):
         CaptureRequest("https://example.com/", **kwargs)
+
+
+def test_capture_request_accepts_largest_signed_int32_cost() -> None:
+    request = CaptureRequest(
+        "https://example.com/",
+        request_cost=SIGNED_INT32_MAX,
+    )
+
+    assert request.request_cost == SIGNED_INT32_MAX
 
 
 def test_escalation_exports_no_legacy_script_request_alias() -> None:

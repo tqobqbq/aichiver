@@ -8,6 +8,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+from webarchiver.artifact_identity import ARTIFACT_HASH_BYTES
 from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, GetUrl
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.tool_queries_support import _bounded_int, _required_int
@@ -571,10 +572,10 @@ def _query_captures(context: Any, arguments: dict[str, object]) -> dict[str, obj
         "items": [
             {
                 "capture_id": capture.id,
-                "url": capture.final_url or url.original_url,
+                "url": capture.final_url_override or url.original_url,
                 "http_status": capture.http_status,
                 "content_type": content_type,
-                "has_artifact": capture.artifact_id is not None,
+                "has_artifact": True,
                 "started_at": (
                     capture.started_at.isoformat()
                     if capture.started_at is not None
@@ -617,11 +618,11 @@ def _query_artifacts(context: Any, arguments: dict[str, object]) -> dict[str, ob
             {
                 "capture_kind": "get",
                 "capture_id": capture.id,
-                "url": capture.final_url or url.original_url,
+                "url": capture.final_url_override or url.original_url,
                 "artifact_id": artifact.id,
                 "storage_path": artifact.storage_path,
                 "size_bytes": artifact.size_bytes,
-                "content_hash": artifact.content_hash,
+                "content_hash": _content_hash_hex(artifact.content_hash),
             }
             for capture, url, artifact in rows
         ],
@@ -650,7 +651,7 @@ def _fetch_capture_summary(context: Any, arguments: dict[str, object]) -> dict[s
     summary: dict[str, object] = {
         "status": "ok",
         "capture_id": capture.id,
-        "url": capture.final_url or url.original_url,
+        "url": capture.final_url_override or url.original_url,
         "http_status": capture.http_status,
         "content_type": content_type,
         "started_at": (
@@ -662,7 +663,7 @@ def _fetch_capture_summary(context: Any, arguments: dict[str, object]) -> dict[s
             else None
         ),
     }
-    if capture.artifact_id is None or context.storage is None:
+    if context.storage is None:
         summary["artifact_summary"] = {"available": False}
         return summary
     artifact = context.db.query(Artifact).filter(Artifact.id == capture.artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
@@ -679,24 +680,25 @@ def _fetch_capture_summary(context: Any, arguments: dict[str, object]) -> dict[s
         "preview": " ".join(text.split())[:400],
         "structure": _capture_structure_summary(
             text,
-            base_url=str(capture.final_url or url.original_url),
+            base_url=str(capture.final_url_override or url.original_url),
         ),
     }
     return summary
 
 
-def _read_notes(_context: Any) -> dict[str, object]:
+def _read_notes(context: Any) -> dict[str, object]:
     """Return the approved knowledge entrypoint."""
 
-    from webarchiver.site_ai.review_assets import (
-        ensure_global_knowledge,
-        read_global_knowledge,
-    )
+    from webarchiver.site_ai.review_assets import read_global_knowledge
 
-    ensure_global_knowledge()
     return {
         "status": "ok",
-        "knowledge_index": read_global_knowledge("index.md"),
+        "knowledge_index": read_global_knowledge(
+            "index.md",
+            approved_snapshot=getattr(
+                context, "approved_knowledge_snapshot", None
+            ),
+        ),
     }
 
 
@@ -720,11 +722,20 @@ def _list_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, obj
         rows = list_global_knowledge(
             scope=scope,
             candidate_apex_domain_id=int(context.apex_domain_id),
+            candidate_scope_id=getattr(
+                context, "candidate_knowledge_scope_id", None
+            ),
             prefix=prefix,
+            approved_snapshot=getattr(
+                context, "approved_knowledge_snapshot", None
+            ),
         )
         visible_candidates = (
             current_session_candidate_paths(
                 apex_domain_id=int(context.apex_domain_id),
+                candidate_scope_id=getattr(
+                    context, "candidate_knowledge_scope_id", None
+                ),
                 baseline=getattr(context, "candidate_knowledge_baseline", None),
             )
             if scope in {"candidate", "all"}
@@ -767,6 +778,9 @@ def _read_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, obj
             and normalized_path
             not in current_session_candidate_paths(
                 apex_domain_id=int(context.apex_domain_id),
+                candidate_scope_id=getattr(
+                    context, "candidate_knowledge_scope_id", None
+                ),
                 baseline=getattr(context, "candidate_knowledge_baseline", None),
             )
         ):
@@ -782,6 +796,12 @@ def _read_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, obj
             offset=offset,
             max_chars=max_chars,
             candidate_apex_domain_id=int(context.apex_domain_id),
+            candidate_scope_id=getattr(
+                context, "candidate_knowledge_scope_id", None
+            ),
+            approved_snapshot=getattr(
+                context, "approved_knowledge_snapshot", None
+            ),
         )
     except (TypeError, ValueError) as exc:
         return {
@@ -815,6 +835,9 @@ def _update_notes(context: Any, arguments: dict[str, object]) -> dict[str, objec
             relative,
             content,
             apex_domain_id=int(context.apex_domain_id),
+            candidate_scope_id=getattr(
+                context, "candidate_knowledge_scope_id", None
+            ),
             forbidden_terms=_candidate_knowledge_forbidden_terms(context),
         )
     except CandidateKnowledgeNoiseError as exc:
@@ -897,3 +920,14 @@ def _candidate_knowledge_forbidden_terms(context: Any) -> tuple[str, ...]:
             # must not turn candidate storage into an unrelated DB dependency.
             pass
     return tuple(sorted(terms))
+
+
+def _content_hash_hex(value: object) -> str:
+    if (
+        isinstance(value, (bytes, bytearray, memoryview))
+        and len(value) == ARTIFACT_HASH_BYTES
+    ):
+        return bytes(value).hex()
+    raise TypeError(
+        f"Artifact content_hash must be {ARTIFACT_HASH_BYTES}-byte binary data"
+    )

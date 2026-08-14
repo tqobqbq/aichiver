@@ -65,8 +65,9 @@ review-dashboard 或旧 package governance API。
 
 - `gates.py`：global/package shared/exclusive lease 协议和测试 backend；
 - `postgres_gates.py`：跨进程 PostgreSQL gate backend；
-- `state_reader.py`：current/waiting/package status/snapshot 的可靠读取；
-- `routing.py`：RUN、CANCELLED、MAINTENANCE、INDETERMINATE 准入结果。
+- `execution_context.py`：execution fence/scope 绑定，证明项目 Session 创建仍持有 execution gate；
+- `routing.py`：RUN、CANCELLED、MAINTENANCE、INDETERMINATE 准入结果，以及 current/waiting/package
+  status/snapshot 可靠读取协议（`RouteStateReader`）。
 
 这里不得恢复 manifest、候选隔离数据库、编号 crawler 路由或旧多状态 lifecycle。残留旧模块属于删除债务，
 不是 fresh 扩展点。
@@ -88,26 +89,22 @@ Site-AI 的 fresh 所有权按职责拆分：
 template-tree/codec 可以保留为 package 作者或 benchmark 可选的纯算法库，但不参与平台固定 package
 身份、文件配对、审核状态或发布门。
 
-仍以逐文件/逐trial/统一record或旧promotion为中心的模块若留在工作树，只表示重构尚未清完；新代码
-不得引用，也不得通过兼容壳让它们重新进入运行面。
-
-## `src/webarchiver/worker/` 与旧 `script_runtime/`
-
-旧 worker/capture runtime 以 numbered script、child-owned DB session、trial schema 和自动 capture 为核心，
-不是 fresh Site-AI 执行边界。fresh package 执行必须经过 `site_ai` 的 supervisor、broker 和固定入口，
-不能给 child DSN，也不能在清理完整 invocation 之前 commit。
-
-仍由非 Site-AI 路径使用的通用抓取/解析构件可继续存在；任何复用都必须证明不会把旧 script identity、
-record persistence 或 trial gate带回 package 路径。
+旧 worker/script-runtime 模块（numbered script、逐 trial 状态、child-owned DB session、trial schema、
+自动 capture、统一 record）已从工作树清除；fresh package 执行只经过 `site_ai` 的 supervisor、broker
+和固定入口，新代码不得引用旧语义，也不得通过兼容壳让它们重新进入运行面。
 
 ## 其他平台构件
 
 - `capture/`：HTTP/Playwright helper、反爬升级和 helper-only apex 限速；
 - `parsing/`、`candidate_discovery/`、`scoring/`：HTML 解析、候选准入和主题学习；
+- `extract/`：readable-text 提取；
+- `scheduler/`：URL/domain 身份规范化构件；
 - `storage/`：显式 Artifact bytes；
 - `replay/`：只从显式 archive capture 离线回放；
 - `search/`：metadata-only 搜索；
-- `ai/`：跨领域 LLM/ML 构件，不拥有 package 生命周期。
+- `ai/`：跨领域 LLM/ML 构件（CLI runtime、在线模型、校准），不拥有 package 生命周期；
+- `cli/`：本机 operator/workflow 命令组装；
+- `g2_benchmarks/`：`scripts/benchmark_g2_*` 调用的离线基准实现。
 
 ## 前端
 

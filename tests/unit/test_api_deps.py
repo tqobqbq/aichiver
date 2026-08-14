@@ -72,7 +72,7 @@ def test_request_session_lifetime_is_nested_inside_the_global_gate(
     events: list[str] = []
     scope = _Scope(events)
     engine, factory = build_session_factory(
-        "sqlite+pysqlite:///:memory:",
+        "postgresql+psycopg://session-test:secret@db.invalid/archive",
         require_execution_gate=True,
     )
 

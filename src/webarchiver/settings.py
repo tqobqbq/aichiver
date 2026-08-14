@@ -5,7 +5,10 @@ from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
+from webarchiver.integer_limits import SIGNED_INT16_MAX, SIGNED_INT64_MAX
 from webarchiver.paths import (
     DEFAULT_LOCAL_ARTIFACT_ROOT,
     DEFAULT_PROJECT_ROOT,
@@ -20,6 +23,20 @@ from webarchiver.request_identity import (
 DEFAULT_SECRET_KEY = "change-me-in-production"
 
 
+def parse_postgresql_database_url(value: str) -> URL:
+    """Parse one PostgreSQL URL without exposing rejected credentials."""
+
+    try:
+        url = make_url(value)
+    except (ArgumentError, TypeError):
+        raise ValueError(
+            "database URL must be a valid PostgreSQL SQLAlchemy URL"
+        ) from None
+    if url.get_backend_name() != "postgresql":
+        raise ValueError("database URL must use the PostgreSQL backend")
+    return url
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="WEBARCHIVER_",
@@ -27,6 +44,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     app_name: str = "WebArchiver"
@@ -45,9 +63,13 @@ class Settings(BaseSettings):
 
     scripts_root: str = str(DEFAULT_SCRIPTS_ROOT)
     local_artifact_root: str = str(DEFAULT_LOCAL_ARTIFACT_ROOT)
-    local_artifact_packfile_max_bytes: int = Field(default=10 * 1024 * 1024 * 1024, gt=0)
+    local_artifact_packfile_max_bytes: int = Field(
+        default=10 * 1024 * 1024 * 1024,
+        gt=0,
+        le=SIGNED_INT64_MAX,
+    )
     # Stable zero-config fallback for tests/local use. A deployment generates
-    # and pins its own value before the first multipart POST capture.
+    # and pins its own value before its first boundary-bearing capture.
     multipart_boundary: str = DEFAULT_MULTIPART_BOUNDARY
     topic_profile_path: str = "config/topic-profile.json"
     public_suffix_list_path: str | None = None
@@ -69,7 +91,7 @@ class Settings(BaseSettings):
     sweep_min_round_interval_seconds: float = Field(default=60.0, ge=0)
     # Active crawl plans: failure handling and dedicated scheduler capacity.
     plan_failure_retry_seconds: float = Field(default=3600.0, gt=0)
-    plan_degraded_after: int = Field(default=5, gt=0)
+    plan_degraded_after: int = Field(default=5, gt=0, le=SIGNED_INT16_MAX)
     plan_workers: int = Field(default=1, ge=0)
     default_request_timeout_seconds: float = 20.0
     default_playwright_timeout_seconds: float = 30.0
@@ -195,6 +217,17 @@ class Settings(BaseSettings):
         from webarchiver.db.roles import validate_database_role_name
 
         return validate_database_role_name(value)
+
+    @field_validator(
+        "database_url",
+        "site_ai_data_database_url",
+        "site_ai_backend_control_database_url",
+    )
+    @classmethod
+    def _validate_postgresql_database_url(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_postgresql_database_url(value)
+        return value
 
     @field_validator(
         "site_ai_delegated_cgroup_root",

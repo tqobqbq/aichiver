@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.db.enums import CrawlPlanStatus
 from webarchiver.db.models import CrawlPlan
 from webarchiver.time import unix_seconds
 
@@ -39,9 +40,12 @@ def update_crawl_plan_status(
     if row is None:
         raise HTTPException(status_code=404, detail="crawl plan not found")
     requested = str(payload.get("status") or "").strip().lower()
-    if requested not in {"active", "paused"}:
+    if requested not in {
+        CrawlPlanStatus.ACTIVE.value,
+        CrawlPlanStatus.PAUSED.value,
+    }:
         raise HTTPException(status_code=400, detail="status must be active or paused")
-    row.status = requested
+    row.status = CrawlPlanStatus(requested)
     db.commit()
     return _serialize(row)
 
@@ -52,7 +56,7 @@ def _serialize(row: CrawlPlan) -> dict[str, object]:
         "apex_domain_id": row.apex_domain_id,
         "entrypoint": row.entrypoint,
         "interval_seconds": row.interval_seconds,
-        "status": row.status,
+        "status": str(row.status),
         "next_run_at": unix_seconds(row.next_run_at),
         "last_run_at": unix_seconds(row.last_run_at),
         "consecutive_failures": row.consecutive_failures,

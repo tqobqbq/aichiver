@@ -25,7 +25,7 @@
 | `/crawl` | Crawl | 手工 GET/POST、frontier retry/suppress、domain、crawl plan 和 execution trace |
 | `/site-ai` | Site AI | apex current/pending/waiting、unfinished jobs、candidate diff/files、人工审核和 accepted package files |
 | `/data` | Data | 表规模、列定义、存储估算和受控的服务端分页浏览 |
-| `/review` | Review | Topic Relevance 及四类 append-only 人工标签、历史与纠错 |
+| `/review` | Review | Topic Relevance 及三类 append-only 人工标签、历史与纠错 |
 | `/settings` | Settings | 白名单运行参数的 default、override、active、pending 和 reset |
 
 每页有独立 loading、empty、error、stale 和 retry 状态。顶栏 Auto refresh 只刷新当前页面的数据；手动
@@ -42,7 +42,7 @@ GET 分享地址为：
 {APP_ORIGIN}/render/{unix_second}/{canonical_wire_url}
 ```
 
-目标秒不必精确命中。后端在该 URL 的已完成 GET capture 中选择绝对时间距离最近者；等距选较早者，
+目标秒不必精确命中。后端在该 URL 的已持久化 GET capture 中选择绝对时间距离最近者；等距选较早者，
 同秒选较小 capture ID。Timemap 和 Timegate 只含 GET。
 
 搜索、timeline 和 replay 都只使用同一 `canonical_wire_url` identity；UI 不发送 Unicode/percent legacy
@@ -50,7 +50,9 @@ GET 分享地址为：
 
 POST 没有可单独打开的分享页面。归档 JavaScript、fetch、XHR 或 form 发出 POST 时，REPLAY origin 按
 规范 URL、Content-Type 和规范化后的完整 request bytes 查找历史 POST capture；不匹配就返回本站错误。
-multipart boundary 在捕获与回放两侧统一规范化。
+boundary 规范化算法以 `docs/persistence-principles.md` 为准；对 operator 可见的结果是：Archive/Data 中
+持久 Content-Type 末尾的裸 `; boundary` marker 是内部持久身份，不应作为原始 HTTP header 手工发送；
+无 marker 的正文保持原样，回放也只在 marker 存在时恢复项目固定 boundary。
 
 HTML、CSS、module URL 和常见动态浏览器请求会被改写到 REPLAY origin，CSP 对遗漏面 fail closed。未抓取
 资源显示本地缺失或失败，绝不会回源。外层 wrapper 与 payload origin 不同是该保证的一部分，不要把
@@ -134,7 +136,9 @@ Site-AI 的 validation/runtime 全局 defaults也从 Settings 编辑。两组都
 - `sweep_min_round_interval_seconds`：sweep runner。
 
 连接串、密钥、artifact 路径、multipart boundary、host/port 和隔离配置只读且按需遮蔽，必须通过环境配置
-并重启。multipart boundary 是持久请求身份的一部分，不能在已有数据上随意更换。
+并重启。固定 boundary 不写入 Content-Type codebook；codebook 只记录末尾裸 marker。但固定值存在于规范化
+Artifact bytes，改变它仍会改变所有带 boundary 参数的持久请求和响应 Artifact 身份，不能在已有数据上
+随意更换。
 
 ## 验证与排障
 

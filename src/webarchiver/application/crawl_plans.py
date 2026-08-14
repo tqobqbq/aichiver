@@ -34,14 +34,21 @@ from webarchiver.application.platform_failures import (
 )
 from webarchiver.application.routed_execution import AdmittedPackageExecution
 from webarchiver.capture.politeness import RateLimitDeferred
+from webarchiver.db.enums import CrawlPlanStatus
 from webarchiver.db.models import ApexDomain, CrawlPlan
+from webarchiver.integer_limits import (
+    saturating_increment_nonnegative_signed_int16,
+    validate_positive_signed_int16,
+    validate_positive_signed_int32,
+)
 from webarchiver.route_packages.routing import (
     GlobalExecutionScope,
     RouteAdmission,
     RouteDecision,
 )
 from webarchiver.settings import get_settings
-
+from webarchiver.site_ai.db_broker import PlatformResult
+from webarchiver.site_ai.helper_rpc import PlanInvocationBudget
 
 ENTRYPOINT_MAX_CHARACTERS = 200
 
@@ -80,7 +87,7 @@ class PlanSnapshot:
     apex_domain_id: int
     entrypoint: str
     interval_seconds: int | None
-    status: str
+    status: CrawlPlanStatus
     next_run_at: datetime
     consecutive_failures: int
 
@@ -107,7 +114,7 @@ class PlanSnapshot:
                 if plan.interval_seconds is not None
                 else None
             ),
-            status=str(plan.status),
+            status=plan.status,
             next_run_at=_as_utc(plan.next_run_at),
             consecutive_failures=int(plan.consecutive_failures or 0),
         )
@@ -162,13 +169,17 @@ def register_plan(
         )
         .one_or_none()
     )
-    if row is not None and row.status == "active" and row.interval_seconds == interval:
+    if (
+        row is not None
+        and row.status is CrawlPlanStatus.ACTIVE
+        and row.interval_seconds == interval
+    ):
         return row
     if row is None:
         row = CrawlPlan(apex_domain_id=apex_id, entrypoint=logical_name)
         db.add(row)
     row.interval_seconds = interval
-    row.status = "active"
+    row.status = CrawlPlanStatus.ACTIVE
     row.consecutive_failures = 0
     row.last_error = None
     row.next_run_at = (
@@ -188,12 +199,12 @@ def pause_plans(db: Session, *, apex_domain_id: int) -> int:
         db.query(CrawlPlan)
         .filter(
             CrawlPlan.apex_domain_id == apex_id,
-            CrawlPlan.status == "active",
+            CrawlPlan.status == CrawlPlanStatus.ACTIVE,
         )
         .all()
     )
     for row in rows:
-        row.status = "paused"
+        row.status = CrawlPlanStatus.PAUSED
     db.flush()
     return len(rows)
 
@@ -209,9 +220,13 @@ def due_plans(
 
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         return []
-    query = db.query(CrawlPlan).populate_existing().filter(
-        CrawlPlan.status == "active",
-        CrawlPlan.next_run_at <= _as_utc(now or datetime.now(UTC)),
+    query = (
+        db.query(CrawlPlan)
+        .populate_existing()
+        .filter(
+            CrawlPlan.status == CrawlPlanStatus.ACTIVE,
+            CrawlPlan.next_run_at <= _as_utc(now or datetime.now(UTC)),
+        )
     )
     excluded = {int(plan_id) for plan_id in exclude_ids}
     if excluded:
@@ -355,6 +370,9 @@ class PlanRunner:
         require_due: bool,
         now: datetime,
     ) -> PlanOutcome:
+        # Start the host-owned elapsed budget at the plan router boundary,
+        # before the identity/schedule recheck or any package setup work.
+        plan_budget = PlanInvocationBudget.from_mapping(self._plan_budget)
         package_id = int(admission.package_id)
         current = _current_plan_with_apex(db, snapshot.plan_id)
         if current is None:
@@ -373,7 +391,7 @@ class PlanRunner:
                 reason="plan_changed",
             )
         if require_due and (
-            plan.status != "active" or _as_utc(plan.next_run_at) > now
+            plan.status is not CrawlPlanStatus.ACTIVE or _as_utc(plan.next_run_at) > now
         ):
             _rollback_reliably(db, "no-longer-due crawl plan")
             return _cancelled_outcome(
@@ -381,7 +399,7 @@ class PlanRunner:
                 package_id=package_id,
                 reason="plan_no_longer_due",
             )
-        if plan.status != "active":
+        if plan.status is not CrawlPlanStatus.ACTIVE:
             _rollback_reliably(db, "inactive crawl plan")
             raise ValueError(f"crawl plan {plan.id} is not active")
 
@@ -393,7 +411,7 @@ class PlanRunner:
             "apex_hostname": str(apex_hostname),
             # Copy on every dispatch so candidate code and callers cannot
             # mutate the host-owned budget across invocations.
-            "budget": dict(self._plan_budget),
+            "budget": plan_budget.as_dict(),
         }
         # The isolated RouterExecutor owns the authored root transaction.
         # Close this scheduling read before starting it; the package/global
@@ -410,11 +428,20 @@ class PlanRunner:
             if status != success_status:
                 raise AssertionError("crawl-plan success status is inconsistent")
 
+        def continue_in_router_transaction(
+            transaction: object,
+            _value: object,
+        ) -> None:
+            if not _broker_continue_compare_and_swap(transaction, snapshot):
+                raise _PlanScheduleChanged("crawl plan changed during router execution")
+
         try:
-            self._package_execution.execute_admitted(
+            result = self._package_execution.execute_admitted(
                 admission,
                 request,
                 before_commit=settle_in_router_transaction,
+                on_plan_budget_exhausted=continue_in_router_transaction,
+                plan_budget=plan_budget,
             )
         except RateLimitDeferred as deferred:
             _rollback_reliably(db, "rate-limited crawl plan")
@@ -461,7 +488,9 @@ class PlanRunner:
             return _outcome(
                 snapshot,
                 package_id=package_id,
-                status=success_status,
+                status=(
+                    "continued" if result.plan_budget_exhausted else success_status
+                ),
             )
 
     def _success_values(
@@ -475,7 +504,7 @@ class PlanRunner:
             "last_error": None,
         }
         if snapshot.interval_seconds is None:
-            values["status"] = "done"
+            values["status"] = CrawlPlanStatus.DONE
             status = "completed"
         else:
             interval = float(snapshot.interval_seconds)
@@ -531,8 +560,14 @@ class PlanRunner:
     ) -> PlanOutcome:
         settings = self._settings()
         finished_at = datetime.now(UTC)
-        failure_count = snapshot.consecutive_failures + 1
-        degraded_after = max(1, int(getattr(settings, "plan_degraded_after", 5)))
+        failure_count = saturating_increment_nonnegative_signed_int16(
+            snapshot.consecutive_failures,
+            label="crawl plan consecutive_failures",
+        )
+        degraded_after = validate_positive_signed_int16(
+            getattr(settings, "plan_degraded_after", 5),
+            label="plan_degraded_after",
+        )
         retry_seconds = float(
             snapshot.interval_seconds
             or getattr(settings, "plan_failure_retry_seconds", 3600.0)
@@ -546,7 +581,7 @@ class PlanRunner:
         }
         status = "failed"
         if failure_count >= degraded_after:
-            values["status"] = "degraded"
+            values["status"] = CrawlPlanStatus.DEGRADED
             status = "degraded"
         _assert_admission_before_settlement(db, admission)
         if not _compare_and_swap(db, snapshot, values):
@@ -564,6 +599,7 @@ class PlanRunner:
             status=status,
             error=error,
         )
+
 
 def _read_plan_snapshot(db: Session, plan_id: int) -> PlanSnapshot | None:
     try:
@@ -609,11 +645,9 @@ def _same_schedule(plan: CrawlPlan, snapshot: PlanSnapshot) -> bool:
         int(plan.id) == snapshot.plan_id
         and int(plan.apex_domain_id) == snapshot.apex_domain_id
         and str(plan.entrypoint) == snapshot.entrypoint
-        and str(plan.status) == snapshot.status
+        and plan.status is snapshot.status
         and _as_utc(plan.next_run_at) == snapshot.next_run_at
-        and (
-            int(plan.interval_seconds) if plan.interval_seconds is not None else None
-        )
+        and (int(plan.interval_seconds) if plan.interval_seconds is not None else None)
         == snapshot.interval_seconds
     )
 
@@ -625,10 +659,10 @@ def _broker_compare_and_swap(
 ) -> bool:
     """Settle success through the router's trusted control lane."""
 
-    execute = getattr(transaction, "platform_execute", None)
+    execute = getattr(transaction, "control_execute", None)
     if not callable(execute):
         raise RuntimeError("router transaction has no platform settlement lane")
-    cursor = execute(
+    result = execute(
         """
         UPDATE ONLY public.crawl_plans
         SET status = %(new_status)s,
@@ -645,24 +679,62 @@ def _broker_compare_and_swap(
           AND consecutive_failures = %(consecutive_failures)s
         """,
         {
-            "new_status": values.get("status", snapshot.status),
+            "new_status": _crawl_plan_status_code(
+                values.get("status", snapshot.status)
+            ),
             "new_next_run_at": values.get("next_run_at", snapshot.next_run_at),
             "last_run_at": values["last_run_at"],
             "plan_id": snapshot.plan_id,
             "apex_domain_id": snapshot.apex_domain_id,
             "entrypoint": snapshot.entrypoint,
-            "expected_status": snapshot.status,
+            "expected_status": _crawl_plan_status_code(snapshot.status),
             "expected_next_run_at": snapshot.next_run_at,
             "interval_seconds": snapshot.interval_seconds,
             "consecutive_failures": snapshot.consecutive_failures,
         },
     )
-    try:
-        return getattr(cursor, "rowcount", None) == 1
-    finally:
-        close = getattr(cursor, "close", None)
-        if callable(close):
-            close()
+    if type(result) is not PlatformResult:
+        raise RuntimeError("router transaction returned an invalid settlement result")
+    return result.rowcount == 1
+
+
+def _broker_continue_compare_and_swap(
+    transaction: object,
+    snapshot: PlanSnapshot,
+) -> bool:
+    """Atomically retain candidate checkpoints and make the plan due next tick."""
+
+    execute = getattr(transaction, "control_execute", None)
+    if not callable(execute):
+        raise RuntimeError("router transaction has no platform settlement lane")
+    result = execute(
+        """
+        UPDATE ONLY public.crawl_plans
+        SET last_run_at = %(last_run_at)s,
+            next_run_at = %(next_run_at)s
+        WHERE id = %(plan_id)s
+          AND apex_domain_id = %(apex_domain_id)s
+          AND entrypoint = %(entrypoint)s
+          AND status = %(expected_status)s
+          AND next_run_at = %(expected_next_run_at)s
+          AND interval_seconds IS NOT DISTINCT FROM %(interval_seconds)s
+          AND consecutive_failures = %(consecutive_failures)s
+        """,
+        {
+            "last_run_at": datetime.now(UTC),
+            "next_run_at": datetime.now(UTC),
+            "plan_id": snapshot.plan_id,
+            "apex_domain_id": snapshot.apex_domain_id,
+            "entrypoint": snapshot.entrypoint,
+            "expected_status": _crawl_plan_status_code(snapshot.status),
+            "expected_next_run_at": snapshot.next_run_at,
+            "interval_seconds": snapshot.interval_seconds,
+            "consecutive_failures": snapshot.consecutive_failures,
+        },
+    )
+    if type(result) is not PlatformResult:
+        raise RuntimeError("router transaction returned an invalid settlement result")
+    return result.rowcount == 1
 
 
 def _compare_and_swap(
@@ -684,6 +756,12 @@ def _compare_and_swap(
         .values(**dict(values))
     )
     return result.rowcount == 1
+
+
+def _crawl_plan_status_code(value: CrawlPlanStatus) -> int:
+    """Return the persisted SMALLINT code for trusted broker SQL."""
+
+    return value.code
 
 
 def _commit_reliably(db: Session) -> None:
@@ -817,9 +895,7 @@ def _normalize_plan_budget(value: Mapping[str, object]) -> Mapping[str, int | fl
 def _interval(value: int | None) -> int | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError("interval_seconds must be a positive integer or None")
-    return value
+    return validate_positive_signed_int32(value, label="interval_seconds")
 
 
 def _positive_identifier(value: object, *, label: str) -> int:

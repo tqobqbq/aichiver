@@ -6,7 +6,7 @@ from typing import Callable
 
 from sqlalchemy.orm import Session
 
-from webarchiver.capture.base import CaptureResult
+from webarchiver.capture.base import CaptureResult, validate_http_status
 from webarchiver.capture.global_politeness import canonical_apex_hostname
 from webarchiver.capture.network_policy import require_public_http_url
 from webarchiver.capture.politeness import RateLimitDeferred, apex_throttle
@@ -14,16 +14,20 @@ from webarchiver.capture.persistence import CapturePersistenceError, capture_is_
 from webarchiver.capture.request_cost import request_cost_for_url
 from webarchiver.capture.requests_capture import request_url
 from webarchiver.db.codebooks import content_type_codes
-from webarchiver.db.enums import CaptureStatus, TriggerType
 from webarchiver.db.models import GetCapture, PostCapture
 from webarchiver.db.session import fail_closed_savepoint
+from webarchiver.request_identity import (
+    normalize_http_body_identity,
+    normalize_request_identity,
+)
 from webarchiver.route_packages.execution_context import ExecutionFence
+from webarchiver.settings import get_settings
 from webarchiver.storage.shared import (
     get_or_create_post_url,
-    get_or_create_request_body,
     get_or_create_url,
     store_artifact,
 )
+from webarchiver.url_identity import canonical_wire_url
 
 
 _DEFAULT_POST_CONTENT_TYPE = "application/octet-stream"
@@ -63,7 +67,7 @@ class ArchiveCaptureResult:
     capture_id: int
     url_id: int
     artifact_id: int
-    request_body_id: int | None
+    request_artifact_id: int | None
     http_status: int | None
     content_type: str
     final_url: str
@@ -80,8 +84,8 @@ class ArchiveCaptureResult:
             "final_url": self.final_url,
             "finished_at": self.finished_at,
         }
-        if self.request_body_id is not None:
-            payload["request_body_id"] = self.request_body_id
+        if self.request_artifact_id is not None:
+            payload["request_artifact_id"] = self.request_artifact_id
             payload["response_artifact_id"] = self.artifact_id
         return payload
 
@@ -121,32 +125,43 @@ class ArchiveCaptureService:
         response = self._transport(request, execution_scope)
         if not isinstance(response, CaptureResult):
             raise TypeError("archive transport must return CaptureResult")
+        http_status = validate_http_status(response.status_code)
         final_url = str(response.final_url or response.request_url or request.url)
         require_public_http_url(final_url)
-        response_bytes = _response_bytes(response)
-        response_content_type = (
+        final_url = canonical_wire_url(final_url)
+        multipart_boundary = get_settings().multipart_boundary
+        response_identity = normalize_http_body_identity(
             str(response.content_type or "").strip()
-            or _DEFAULT_RESPONSE_CONTENT_TYPE
+            or _DEFAULT_RESPONSE_CONTENT_TYPE,
+            _response_bytes(response),
+            fixed_boundary=multipart_boundary,
         )
+        response_bytes = response_identity.body
+        response_content_type = response_identity.content_type
         finished_at = datetime.now(UTC)
 
         with fail_closed_savepoint(db):
             if request.method == "post":
                 assert request.content_type is not None
+                request_identity = normalize_request_identity(
+                    request.content_type,
+                    request.body,
+                    fixed_boundary=multipart_boundary,
+                )
                 url_row = get_or_create_post_url(
                     db,
                     request.url,
-                    request_content_type=request.content_type,
+                    request_content_type=request_identity.content_type,
                 )
-                request_body = get_or_create_request_body(
+                request_artifact = store_artifact(
                     db,
-                    request.body,
-                    request.content_type,
+                    request_identity.body,
+                    request_identity.content_type,
                 )
-                request_body_id = int(request_body.id)
+                request_artifact_id = int(request_artifact.id)
             else:
                 url_row = get_or_create_url(db, request.url)
-                request_body_id = None
+                request_artifact_id = None
 
             response_artifact = store_artifact(
                 db,
@@ -156,20 +171,22 @@ class ArchiveCaptureService:
             common: dict[str, object] = {
                 "url_id": int(url_row.id),
                 "proxy_endpoint_id": _proxy_endpoint_id(response),
-                "trigger_type": TriggerType.MANUAL,
-                "status": CaptureStatus.COMPLETED,
-                "http_status": response.status_code,
+                "http_status": http_status,
                 "content_type_code": content_type_codes.get_or_create(
                     db,
                     response_content_type,
                 ),
-                "final_url": final_url,
+                "final_url_override": (
+                    final_url
+                    if final_url != str(url_row.original_url)
+                    else None
+                ),
                 "started_at": started_at,
                 "finished_at": finished_at,
             }
             if request.method == "post":
                 capture = PostCapture(
-                    request_body_id=request_body_id,
+                    request_artifact_id=request_artifact_id,
                     response_artifact_id=int(response_artifact.id),
                     **common,
                 )
@@ -195,8 +212,8 @@ class ArchiveCaptureService:
             capture_id=int(capture.id),
             url_id=int(url_row.id),
             artifact_id=int(response_artifact.id),
-            request_body_id=request_body_id,
-            http_status=response.status_code,
+            request_artifact_id=request_artifact_id,
+            http_status=http_status,
             content_type=response_content_type,
             final_url=final_url,
             finished_at=finished_at,

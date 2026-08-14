@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,7 +28,6 @@ from webarchiver.site_ai.tool_catalog import (
     site_ai_tool_definitions,
 )
 from webarchiver.site_ai.tools import SiteAiToolContext
-
 
 LEGACY_TOOL_NAMES = {
     "execute_live_check",
@@ -127,6 +127,13 @@ def test_progressive_meta_tools_expose_only_indirect_catalog_entries() -> None:
     assert {str(item["name"]) for item in listing["tools"]} == expected
     assert all(set(item) == {"name", "summary"} for item in listing["tools"])
     assert meta.describe_tool("query_apex_urls")["name"] == "query_apex_urls"
+    for optional_tool in (
+        "fetch_capture_summary",
+        "fetch_artifact_content",
+        "list_reference_files",
+    ):
+        assert optional_tool in expected
+        assert meta.describe_tool(optional_tool)["name"] == optional_tool
     assert meta.describe_tool("validate_candidate") == {
         "status": "error",
         "error": "direct_tool_required",
@@ -184,9 +191,10 @@ def test_every_advertised_generation_guide_topic_is_available_during_build() -> 
     )
     topics = guide["parameters"]["properties"]["topic"]["enum"]
     for topic in topics:
-        assert meta.call_direct_tool(
-            "read_generation_guide", {"topic": topic}
-        ) == {"status": "ok", "topic": topic}
+        assert meta.call_direct_tool("read_generation_guide", {"topic": topic}) == {
+            "status": "ok",
+            "topic": topic,
+        }
 
     assert calls == topics
 
@@ -258,6 +266,135 @@ def test_direct_schema_errors_are_bounded_and_do_not_echo_values(
     assert all(secret not in rendered for secret in secrets)
 
 
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected_example"),
+    (
+        (
+            "read_draft_files",
+            {"paths": ["private-name.py"]},
+            '{"files":[{"path":"module.py"}]}',
+        ),
+        (
+            "read_draft_files",
+            {"files": ["private-name.py"]},
+            '{"files":[{"path":"module.py"}]}',
+        ),
+        (
+            "patch_draft_files",
+            {
+                "files": [
+                    {
+                        "path": "private-name.py",
+                        "expected_sha256": "0" * 64,
+                        "edits": [{"before": "private-old", "after": "private-new"}],
+                    }
+                ]
+            },
+            "SHA256_FROM_READ_DRAFT_FILES",
+        ),
+    ),
+)
+def test_draft_shape_errors_return_one_fixed_recovery_path(
+    name: str,
+    arguments: dict[str, object],
+    expected_example: str,
+) -> None:
+    payload = dispatch_meta_tool(_meta(), name, arguments)
+    rendered = json.dumps(payload, ensure_ascii=False)
+
+    assert payload["error"] == "invalid_tool_arguments"
+    assert expected_example in str(payload["minimal_argument_example"])
+    assert "allowed/required properties" in str(payload["recovery"])
+    assert "without another tool" in str(payload["recovery"])
+    assert "read_generation_guide" not in str(payload["recovery"])
+    assert "one corrected call" in str(payload["recovery"])
+    assert "parameter-shape matrix" in str(payload["recovery"])
+    for secret in ("private-name.py", "private-old", "private-new"):
+        assert secret not in rendered
+
+
+def test_draft_read_duplicate_paths_fail_before_execution_with_fixed_shape() -> None:
+    payload = dispatch_meta_tool(
+        _meta(),
+        "read_draft_files",
+        {
+            "files": [
+                {"path": "same-private.py", "offset": 0},
+                {"path": "same-private.py", "offset": 10},
+            ]
+        },
+    )
+    rendered = json.dumps(payload, ensure_ascii=False)
+
+    assert payload["error"] == "invalid_tool_arguments"
+    assert "each path at most once" in str(payload["message"])
+    assert payload["minimal_argument_example"] == '{"files":[{"path":"module.py"}]}'
+    assert "parameter-shape matrix" in str(payload["recovery"])
+    assert "same-private.py" not in rendered
+
+
+def test_patch_noop_fails_before_execution_without_echoing_values() -> None:
+    private_path = "private-noop.py"
+    private_text = "private source fragment"
+    meta = _meta()
+    called = False
+
+    def execute(_name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal called
+        called = True
+        return {"status": "ok"}
+
+    meta._execute = execute
+    payload = dispatch_meta_tool(
+        meta,
+        "patch_draft_files",
+        {
+            "files": [
+                {
+                    "path": private_path,
+                    "expected_sha256": "0" * 64,
+                    "replacements": [{"old": private_text, "new": private_text}],
+                }
+            ]
+        },
+    )
+    rendered = json.dumps(payload, ensure_ascii=False)
+
+    assert called is False
+    assert payload["error"] == "invalid_tool_arguments"
+    assert "$.files[0].replacements[0]" in str(payload["message"])
+    assert payload["recovery"] == (
+        "Remove this no-op replacement; do not retry it unchanged."
+    )
+    assert private_path not in rendered
+    assert private_text not in rendered
+
+
+def test_draft_symbol_schema_rejects_mixed_mode_without_echoing_values() -> None:
+    private_path = "private-symbol-file.py"
+    private_symbol = "private_symbol()"
+    payload = dispatch_meta_tool(
+        _meta(),
+        "read_draft_files",
+        {
+            "files": [
+                {
+                    "path": private_path,
+                    "symbol": private_symbol,
+                    "offset": 0,
+                }
+            ]
+        },
+    )
+    rendered = json.dumps(payload, ensure_ascii=False)
+
+    assert payload["error"] == "invalid_tool_arguments"
+    assert payload["category"] == "validation_error"
+    assert payload["minimal_argument_example"] == ('{"files":[{"path":"module.py"}]}')
+    assert private_path not in rendered
+    assert private_symbol not in rendered
+
+
 def test_meta_schema_errors_do_not_echo_nested_values() -> None:
     payload = dispatch_meta_tool(
         _meta(),
@@ -273,6 +410,68 @@ def test_meta_schema_errors_do_not_echo_nested_values() -> None:
     assert payload["error"] == "invalid_tool_arguments"
     assert "secret-limit" not in rendered
     assert "secret-meta-value" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_detail"),
+    (
+        ({"body_match_limit": 11}, "$.body_match_limit must be at most 10"),
+        (
+            {"body_match_context_chars": 1001},
+            "$.body_match_context_chars must be at most 1000",
+        ),
+        (
+            {"body_query": "x" * 201},
+            "$.body_query must contain at most 200 character(s)",
+        ),
+        (
+            {"body_queries": ["x" * 201]},
+            "$.body_queries[0] must contain at most 200 character(s)",
+        ),
+    ),
+)
+def test_live_fetch_schema_errors_state_exact_bounds_without_echoing_values(
+    arguments: dict[str, object],
+    expected_detail: str,
+) -> None:
+    payload = dispatch_meta_tool(
+        _meta(),
+        "fetch_live_url",
+        {"response_handle": "live:" + ("a" * 24), **arguments},
+    )
+
+    assert payload["error"] == "invalid_tool_arguments"
+    assert expected_detail in str(payload["message"])
+    assert "x" * 201 not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    ("request_headers", "expected_detail"),
+    (
+        (
+            {f"X-{index}": "value" for index in range(9)},
+            "$.request_headers must contain at most 8 properties",
+        ),
+        (
+            {"X-Test": "x" * 1025},
+            "$.request_headers.* must contain at most 1024 character(s)",
+        ),
+    ),
+)
+def test_live_fetch_request_header_schema_errors_do_not_echo_values(
+    request_headers: dict[str, str],
+    expected_detail: str,
+) -> None:
+    payload = dispatch_meta_tool(
+        _meta(),
+        "fetch_live_url",
+        {"url": "https://example.test", "request_headers": request_headers},
+    )
+
+    rendered = json.dumps(payload)
+    assert payload["error"] == "invalid_tool_arguments"
+    assert expected_detail in str(payload["message"])
+    assert "x" * 1025 not in rendered
 
 
 def test_bootstrap_uses_only_the_audited_executor_and_compacts_results() -> None:
@@ -332,8 +531,7 @@ def test_bootstrap_stops_after_upstream_evidence_failure() -> None:
     meta = _meta()
     calls: list[str] = []
     meta._execute = lambda name, arguments: (
-        calls.append(name)
-        or {"status": "error", "error": "database_unavailable"}
+        calls.append(name) or {"status": "error", "error": "database_unavailable"}
     )
 
     payload = dispatch_meta_tool(meta, BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME, {})
@@ -603,7 +801,11 @@ def test_handle_request_rejects_invalid_params_without_echo(envelope: object) ->
     assert "secret-param-value" not in rendered
 
 
-def test_unknown_method_and_dispatch_exception_do_not_echo_values(monkeypatch) -> None:
+def test_unknown_method_and_dispatch_exception_do_not_echo_values(
+    monkeypatch,
+    caplog,
+    capsys,
+) -> None:
     unknown = handle_request(
         _meta(),
         {
@@ -619,6 +821,7 @@ def test_unknown_method_and_dispatch_exception_do_not_echo_values(monkeypatch) -
         raise RuntimeError("secret-dispatch-value")
 
     monkeypatch.setattr(mcp_server, "dispatch_meta_tool", explode)
+    caplog.set_level(logging.ERROR)
     failed = handle_request(
         _meta(),
         _tool_request("list_tools", {"secret": "secret-argument-value"}),
@@ -627,6 +830,10 @@ def test_unknown_method_and_dispatch_exception_do_not_echo_values(monkeypatch) -
     assert failed["error"]["code"] == -32603
     assert "secret-dispatch-value" not in rendered
     assert "secret-argument-value" not in rendered
+    assert caplog.records == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
 
 
 def test_non_ok_tool_status_is_an_mcp_error(monkeypatch) -> None:
@@ -641,7 +848,69 @@ def test_non_ok_tool_status_is_an_mcp_error(monkeypatch) -> None:
     assert response["result"]["isError"] is True
 
 
-def test_only_initialized_notification_is_accepted_without_dispatch(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "arguments",
+    (
+        {},
+        {
+            "url": "https://example.test",
+            "response_handle": "live:opaque",
+        },
+        {
+            "url": "https://example.test",
+            "body_query": "one",
+            "body_queries": ["two"],
+        },
+    ),
+)
+def test_live_fetch_schema_rejects_ambiguous_request_shapes_before_dispatch(
+    arguments: dict[str, object],
+) -> None:
+    response = handle_request(_meta(), _tool_request("fetch_live_url", arguments))
+
+    assert response["result"]["isError"] is True
+    payload = json.loads(response["result"]["content"][0]["text"])
+    assert payload["status"] == "error"
+    assert payload["error"] == "invalid_tool_arguments"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "conflicting_properties"),
+    (
+        (
+            {
+                "url": "https://example.test",
+                "response_handle": "live:opaque",
+            },
+            ("'response_handle'", "'url'"),
+        ),
+        (
+            {
+                "url": "https://example.test",
+                "body_query": "one",
+                "body_queries": ["two"],
+            },
+            ("'body_queries'", "'body_query'"),
+        ),
+    ),
+)
+def test_live_fetch_schema_names_mutually_exclusive_properties(
+    arguments: dict[str, object],
+    conflicting_properties: tuple[str, str],
+) -> None:
+    response = handle_request(_meta(), _tool_request("fetch_live_url", arguments))
+
+    payload = json.loads(response["result"]["content"][0]["text"])
+    assert payload["status"] == "error"
+    assert payload["error"] == "invalid_tool_arguments"
+    assert "must not combine" in payload["message"]
+    assert all(name in payload["message"] for name in conflicting_properties)
+    assert "not constraint" not in payload["message"]
+
+
+def test_only_initialized_notification_is_accepted_without_dispatch(
+    monkeypatch,
+) -> None:
     calls: list[object] = []
     monkeypatch.setattr(
         mcp_server,
@@ -649,10 +918,13 @@ def test_only_initialized_notification_is_accepted_without_dispatch(monkeypatch)
         lambda *args: calls.append(args) or {"status": "ok"},
     )
 
-    assert handle_request(
-        _meta(),
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-    ) is None
+    assert (
+        handle_request(
+            _meta(),
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        is None
+    )
     notification = _tool_request("list_tools", {})
     notification.pop("id")
     assert handle_request(_meta(), notification) is None
@@ -727,7 +999,10 @@ def test_cli_configuration_registers_only_a_stdio_mcp_process() -> None:
     )
     joined = " ".join(flags)
     assert "mcp_servers.webarchiver.command=python" in joined
-    assert 'mcp_servers.webarchiver.args=["-m", "webarchiver.site_ai.mcp_server"]' in joined
+    assert (
+        'mcp_servers.webarchiver.args=["-m", "webarchiver.site_ai.mcp_server"]'
+        in joined
+    )
     assert "mcp_servers.webarchiver.required=true" in joined
     assert "http" not in joined
     assert "socket" not in joined

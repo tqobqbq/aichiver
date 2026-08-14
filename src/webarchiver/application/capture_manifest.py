@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
+from webarchiver.artifact_identity import ARTIFACT_HASH_BYTES
 from webarchiver.application.capture_replay_interpretation import build_capture_replay_interpretation
-from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, GetUrl, PostCapture, PostUrl, RequestBody
-from webarchiver.http_content_type import normalize_content_type_header
+from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, GetUrl, PostCapture, PostUrl
+from webarchiver.http_content_type import normalize_persisted_content_type_identity
 from webarchiver.replay.memento import memento_descriptor_for_capture
 from webarchiver.settings import get_settings
 from webarchiver.time import unix_seconds
@@ -21,7 +22,6 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
         if capture is None:
             return None
         url = _url_row(db, GetUrl, capture.url_id)
-        request_body = None
         artifacts = [
             _artifact_manifest(
                 db,
@@ -36,14 +36,13 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
         if capture is None:
             return None
         url = _url_row(db, PostUrl, capture.url_id)
-        request_body = _request_body_row(db, capture.request_body_id)
         artifacts = [
             _artifact_manifest(
                 db,
                 role="request",
                 table="artifacts",
                 model=Artifact,
-                artifact_id=request_body.artifact_id if request_body is not None else None,
+                artifact_id=capture.request_artifact_id,
             ),
             _artifact_manifest(
                 db,
@@ -62,7 +61,6 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
         capture,
         capture_kind=capture_kind,
         url=url,
-        request_body=request_body,
     )
     response_content_type = _lookup_content_type_name(db, capture_payload.get("content_type_code"))
     if response_content_type is not None:
@@ -161,10 +159,6 @@ def _url_row(db: Session, model: type, url_id: int) -> object | None:
     return db.query(model).filter(model.id == url_id, model.is_deleted.is_(False)).one_or_none()
 
 
-def _request_body_row(db: Session, request_body_id: int) -> object | None:
-    return db.query(RequestBody).filter(RequestBody.id == request_body_id).one_or_none()
-
-
 def _topic_relevance_metadata(url: object | None) -> dict[str, object] | None:
     if url is None or not hasattr(url, "topic_score"):
         return None
@@ -192,7 +186,7 @@ def _artifact_manifest(
         "table": table,
         "id": artifact.id,
         "storage_path": artifact.storage_path,
-        "content_hash": artifact.content_hash,
+        "content_hash": _content_hash_hex(artifact.content_hash),
         "size_bytes": artifact.size_bytes,
     }
 
@@ -217,7 +211,7 @@ def _lookup_content_type_name(db: Session, code_id: object) -> str | None:
         return None
     if row is None:
         return None
-    return normalize_content_type_header(getattr(row, "name", None))
+    return normalize_persisted_content_type_identity(getattr(row, "name", None))
 
 
 def _capture_manifest(
@@ -225,27 +219,23 @@ def _capture_manifest(
     *,
     capture_kind: str,
     url: object | None,
-    request_body: object | None,
 ) -> dict[str, object]:
+    original_url = url.original_url if url else None
     payload = {
         "id": capture.id,
         "kind": capture_kind,
         "url_id": capture.url_id,
-        "original_url": url.original_url if url else None,
-        "final_url": capture.final_url,
-        "trigger_type": _public_value(capture.trigger_type),
-        "status": _public_value(capture.status),
+        "original_url": original_url,
+        "final_url": capture.final_url_override or original_url,
         "http_status": capture.http_status,
         "content_type_code": capture.content_type_code,
         "started_at": unix_seconds(capture.started_at),
         "finished_at": unix_seconds(capture.finished_at),
-        # RequestBody records POST identity only; no transport/session provenance is persisted yet.
-        "used_session_reuse": False,
     }
     if capture_kind == "post":
-        payload["request_body_id"] = capture.request_body_id
-        if request_body is not None:
-            payload["request_content_type_code"] = request_body.request_content_type_code
+        payload["request_artifact_id"] = capture.request_artifact_id
+        if url is not None:
+            payload["request_content_type_code"] = url.request_content_type_code
     return payload
 
 
@@ -272,7 +262,6 @@ def _replay_qa(
             if capture_kind == "get"
             else isinstance(capture.get("finished_at"), int)
         ),
-        "capture_completed": capture["status"] == "completed",
     }
     failures = []
     if not checks["response_artifact_present"]:
@@ -285,8 +274,6 @@ def _replay_qa(
         failures.append("artifact_sizes_missing")
     if not checks["replay_entrypoint_available"]:
         failures.append("replay_entrypoint_missing")
-    if not checks["capture_completed"]:
-        failures.append("capture_not_completed")
     return {
         "qa_version": REPLAY_QA_VERSION,
         "status": "passed" if not failures else "failed",
@@ -307,5 +294,12 @@ def _artifacts_have_sizes(artifacts: list[dict[str, object]]) -> bool:
     )
 
 
-def _public_value(value: object) -> object:
-    return getattr(value, "value", value)
+def _content_hash_hex(value: object) -> str:
+    if (
+        isinstance(value, (bytes, bytearray, memoryview))
+        and len(value) == ARTIFACT_HASH_BYTES
+    ):
+        return bytes(value).hex()
+    raise TypeError(
+        f"Artifact content_hash must be {ARTIFACT_HASH_BYTES}-byte binary data"
+    )

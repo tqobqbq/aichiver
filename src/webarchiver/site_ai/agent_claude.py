@@ -129,9 +129,14 @@ def claude_agent_turn(
     mcp_env: dict[str, str] | None = None,
     timeout: float | None = None,
     authoring_handoff: AuthoringProcessHandoff | None = None,
+    authoring_cgroup_root: str | Path | None = None,
 ) -> AgentTurnResult:
     if phase != "build":
         raise ClaudeAgentTurnError("site-ai Claude phase must be exactly 'build'")
+    if (authoring_handoff is None) != (authoring_cgroup_root is None):
+        raise ClaudeAgentTurnError(
+            "authoring handoff and host-only cgroup root must be supplied together"
+        )
     _reject_phase_field(output_schema)
     if sandbox == "workspace-write":
         status = claude_workspace_write_status()
@@ -184,6 +189,7 @@ def claude_agent_turn(
         }
         if authoring_handoff is not None:
             run_kwargs["authoring_handoff"] = authoring_handoff
+            run_kwargs["authoring_cgroup_root"] = authoring_cgroup_root
         proc = run_process_tree(argv, **run_kwargs)
     except subprocess.TimeoutExpired as exc:
         metrics = _claude_turn_metrics(

@@ -12,13 +12,11 @@ thin stdin/stdout loop.
 from __future__ import annotations
 
 import json
-import logging
 import os
 import sys
 from typing import Any, Callable
 
 from webarchiver.runtime_safety import disable_sqlalchemy_cext_runtime
-
 
 # Keep this entry point safe even when invoked outside the Codex launcher.  This
 # must run before mcp_meta -> tools imports SQLAlchemy.
@@ -34,7 +32,6 @@ MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_LIST_CURSOR_BYTES = 4096
 MAX_REQUEST_META_BYTES = 64 * 1024
 
-_LOGGER = logging.getLogger(__name__)
 _JSONRPC_ERROR_MESSAGES = {
     -32700: "parse error",
     -32600: "invalid request",
@@ -96,15 +93,12 @@ def _valid_tools_list_params(params: dict[str, Any]) -> bool:
         return False
     cursor = params.get("cursor")
     return (
-        (
-            cursor is None
-            or (
-                isinstance(cursor, str)
-                and len(cursor.encode("utf-8")) <= MAX_LIST_CURSOR_BYTES
-            )
+        cursor is None
+        or (
+            isinstance(cursor, str)
+            and len(cursor.encode("utf-8")) <= MAX_LIST_CURSOR_BYTES
         )
-        and _valid_request_metadata(params)
-    )
+    ) and _valid_request_metadata(params)
 
 
 def handle_request(meta: SiteAiMetaTools, request: object) -> dict[str, Any] | None:
@@ -179,7 +173,9 @@ def handle_request(meta: SiteAiMetaTools, request: object) -> dict[str, Any] | N
         else:
             return _jsonrpc_error(-32601, request_id=request_id)
     except Exception:
-        _LOGGER.error("Site-AI MCP request dispatch failed: method=%s", method)
+        # Never let transport/dispatch diagnostics fall through Python's
+        # logging.lastResort to the inherited stdio boundary.  JSON-RPC keeps
+        # the public response fixed; host auditing is owned by the broker.
         return _jsonrpc_error(-32603, request_id=request_id)
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
@@ -279,7 +275,6 @@ def _serve_requests(
             try:
                 response = dispatch(request)
             except Exception:  # pragma: no cover - handle_request is fail-closed
-                _LOGGER.error("Site-AI MCP request handler failed")
                 response = _jsonrpc_error(-32603)
         if response is None:
             continue
@@ -290,7 +285,6 @@ def _serve_requests(
                 separators=(",", ":"),
             )
         except Exception:
-            _LOGGER.error("Site-AI MCP response serialization failed")
             encoded = json.dumps(_jsonrpc_error(-32603), separators=(",", ":"))
         writer(encoded)
 

@@ -3,22 +3,17 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from threading import Event, local
 
 import pytest
-from sqlalchemy import create_engine, event, select
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy import event, select
 
-from webarchiver.db.models import ApexDomain, Base, LlmJob, SiteAiPackage
+from webarchiver.db.models import ApexDomain, LlmJob, SiteAiPackage
 from webarchiver.site_ai.delete_workflow import PackageDeleteStore
 from webarchiver.site_ai.workflow_state import (
     OP_DELETE,
     OP_REUSE,
     OP_SELECT,
-    PACKAGE_ACTIVE,
-    PACKAGE_UPDATING,
     STATE_ABORTING,
     STATE_ACTIVATION_FAILED,
     STATE_DRAINING,
@@ -50,31 +45,14 @@ class _Database:
 
     def observe_statement(self, statement: str) -> None:
         attempted = getattr(self._thread, "write_attempt", None)
-        if attempted is not None and statement.strip().upper() == "BEGIN IMMEDIATE":
+        if attempted is not None and "FOR UPDATE" in statement.upper():
             attempted.set()
 
 
 @pytest.fixture
-def database(tmp_path: Path):
-    engine = create_engine(
-        f"sqlite+pysqlite:///{tmp_path / 'delete-fence-races.sqlite3'}",
-        connect_args={"check_same_thread": False, "timeout": 5.0},
-        poolclass=NullPool,
-        future=True,
-    )
-
-    @event.listens_for(engine, "connect")
-    def _configure_sqlite(connection, _record) -> None:
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA busy_timeout=5000")
-
-    Base.metadata.create_all(engine)
-    sessions = sessionmaker(
-        bind=engine,
-        autoflush=False,
-        expire_on_commit=False,
-        future=True,
-    )
+def database(postgres_database_engine, postgres_session_factory):
+    engine = postgres_database_engine
+    sessions = postgres_session_factory
     database = _Database(sessions)
 
     @event.listens_for(engine, "before_cursor_execute")
@@ -89,16 +67,15 @@ def database(tmp_path: Path):
         database.observe_statement(statement)
 
     with sessions.begin() as db:
-        db.add(SiteAiPackage(id=0, status=PACKAGE_ACTIVE))
+        db.add(SiteAiPackage(id=0, is_active=True))
     yield database
-    engine.dispose()
 
 
 def _seed(database: _Database, *, include_b: bool = False) -> int:
     with database.sessions.begin() as db:
-        db.add(SiteAiPackage(id=PACKAGE_A, status=PACKAGE_ACTIVE))
+        db.add(SiteAiPackage(id=PACKAGE_A, is_active=True))
         if include_b:
-            db.add(SiteAiPackage(id=PACKAGE_B, status=PACKAGE_ACTIVE))
+            db.add(SiteAiPackage(id=PACKAGE_B, is_active=True))
         db.flush()
         apex = ApexDomain(
             apex_hostname="race.example",
@@ -111,7 +88,7 @@ def _seed(database: _Database, *, include_b: bool = False) -> int:
 
 def _coordination_state(db) -> tuple[tuple[tuple[object, ...], ...], ...]:
     packages = tuple(
-        (int(row.id), row.status)
+        (int(row.id), row.is_active)
         for row in db.scalars(select(SiteAiPackage).order_by(SiteAiPackage.id))
     )
     apexes = tuple(
@@ -193,7 +170,7 @@ def test_committed_null_target_workflow_wins_race_with_delete_fence(database) ->
     assert opened.target_package_id is None
     assert _committed_state(database) == expected
     with database.sessions() as db:
-        assert db.get(SiteAiPackage, PACKAGE_A).status == PACKAGE_ACTIVE
+        assert db.get(SiteAiPackage, PACKAGE_A).is_active is True
         apex = db.get(ApexDomain, apex_id)
         assert apex.site_ai_package_id == PACKAGE_A
         assert apex.pending_site_ai_package_id is None
@@ -238,7 +215,7 @@ def test_committed_delete_fence_wins_race_with_null_target_workflow(database) ->
     assert fence.job.state == STATE_FENCING
     assert _committed_state(database) == expected
     with database.sessions() as db:
-        assert db.get(SiteAiPackage, PACKAGE_A).status == PACKAGE_UPDATING
+        assert db.get(SiteAiPackage, PACKAGE_A).is_active is False
         apex = db.get(ApexDomain, apex_id)
         assert apex.site_ai_package_id == PACKAGE_A
         assert apex.pending_site_ai_package_id is None

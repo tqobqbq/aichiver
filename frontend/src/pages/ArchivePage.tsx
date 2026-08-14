@@ -3,7 +3,7 @@ import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { Copy, ExternalLink, FileClock, Search } from 'lucide-react';
 import { api, replayRenderHref } from '../api/client';
 import type { ArchiveCaptureItem, ArchiveUrlItem } from '../api/types';
-import { CursorLoadMore, JsonBlock, PageSection, QueryState, StatusBadge, formatBytes, formatUnix, toneFor } from '../components/Console';
+import { CursorLoadMore, JsonBlock, PageSection, QueryState, formatBytes, formatUnix } from '../components/Console';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '../lib/pagination';
 import { useToast } from '../lib/toast';
 
@@ -161,7 +161,7 @@ export const ArchivePage = () => {
                   <button type="button" key={`${capture.kind}-${capture.id}`} className={selectedCapture?.kind === capture.kind && selectedCapture.id === capture.id ? 'selected' : ''} onClick={() => setSelectedCapture(capture)}>
                     <span className="timeline-dot" />
                     <span className="timeline-main"><strong>{formatUnix(capture.finished_at)}</strong><small>{capture.final_url ?? selectedUrl}</small>{capture.kind === 'post' ? <small>{capture.request_content_type ?? 'Unknown Content-Type'} · {capture.request_body_digest ?? 'No request digest'}</small> : null}</span>
-                    <span className="timeline-meta"><StatusBadge tone={toneFor(capture.status)}>{capture.status}</StatusBadge><span>{capture.kind.toUpperCase()} #{capture.id}</span><span>HTTP {capture.http_status ?? 'n/a'}</span><span>{capture.artifact_available ? 'Artifact ready' : 'Artifact missing'}</span></span>
+                    <span className="timeline-meta"><span>{capture.kind.toUpperCase()} #{capture.id}</span><span>HTTP {capture.http_status ?? 'n/a'}</span></span>
                   </button>
                 ))}
               </div>

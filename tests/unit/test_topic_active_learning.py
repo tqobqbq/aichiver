@@ -3,6 +3,7 @@ from __future__ import annotations
 from webarchiver.application.topic_active_learning import select_candidates, topic_score_bucket
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import GetUrl, TopicPageLabelRecord
+from webarchiver.storage.shared import path_digest
 
 
 def test_select_candidates_filters_labeled_urls_and_keeps_payload_compact() -> None:
@@ -42,9 +43,10 @@ def _url(url_id: int, original_url: str, *, topic_score: int, uncertainty: int, 
     return GetUrl(
         id=url_id,
         original_url=original_url,
-        scheme_code=2,
+        is_https=True,
         full_domain_id=1,
         path="/",
+        path_digest=path_digest("/"),
         is_deleted=False,
         score=score,
         topic_score=topic_score,

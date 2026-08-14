@@ -139,8 +139,13 @@ response = ctx.http.get("https://example.test/")
 rendered = ctx.browser.fetch("https://example.test/app")
 ```
 
-package 也可使用自建网络库、raw socket 或子进程；它们不受 helper 的 per-request/apex 限流保证，只受
-invocation 总资源边界。`prepare` 也允许联网。
+package 和它启动的子进程都位于无宿主/公网 egress 的独立 network namespace。自建网络库使用的普通
+INET socket 没有 route，raw socket 因零 capability 不可用；`prepare`、`trial` 和 `router.run` 需要出站时
+只能调用 `ctx.http`、`ctx.browser` 或 `ctx.archive_capture`，实际连接由宿主 helper 执行。
+
+宿主 transport 可配置 `direct`、`pool:auto` 或 opaque route；`direct` 表示宿主 helper 直连，不是 package
+直连。当前 runtime API 不提供逐调用 route 选择，也不会暴露代理坐标。authoring 阶段 live-fetch 工具的
+opaque route 选择属于生成工具边界，不能复制成 package 内的 proxy 配置。
 
 只有明确调用才产生 durable effect：
 
@@ -153,6 +158,12 @@ ctx.db.execute("INSERT INTO my_table ...", params)
 
 普通 fetch 不自动创建 domain/URL、capture、request body、Artifact、record 或 package provenance。
 package 可以保存完整 response、少量字段或什么都不保存。
+
+计划请求中的 `request["budget"]` 是宿主预算的只读视图；package 必须把它视为 immutable ceiling，复制或
+修改本地 mapping 也不能改变宿主计数。宿主在 dispatch 每个
+`ctx.http.get/post`、`ctx.browser.fetch` 或 `ctx.archive_capture` 前预扣一个 `max_fetches` attempt，失败也
+消费；捕获预算异常不能形成普通成功。`max_seconds` 是宿主 monotonic deadline，不只是作者代码里的计时器。
+实现增量 checkpoint 和公平调度时，应把这两项视为不可突破的 ceiling。
 
 公开回放只适用于 `archive_capture` 明确保存的对象。package 自建业务表不会自动获得平台通用 replay、
 按 URL 查询、历史重提取或统一 review。

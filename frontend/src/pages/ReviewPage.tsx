@@ -17,6 +17,15 @@ const QUEUES = [
 type ReviewItem = Record<string, unknown>;
 const itemId = (item: ReviewItem, topic: boolean): number => Number(topic ? item.url_id : item.id);
 const itemTitle = (item: ReviewItem, subjectKind: string): string => String(item.url ?? item.source_url ?? `${subjectKind} #${item.id ?? item.url_id}`);
+const itemContext = (item: ReviewItem | undefined): string => {
+  if (!item) return '';
+  const description = item.review_reason ?? item.record_type;
+  if (description !== undefined && description !== null) return String(description);
+  const details: string[] = [];
+  if ('http_status' in item) details.push(`HTTP ${item.http_status ?? 'n/a'}`);
+  if ('finished_at' in item) details.push(formatUnix(item.finished_at));
+  return details.join(' · ');
+};
 
 export const ReviewPage = () => {
   const queryClient = useQueryClient();
@@ -139,7 +148,7 @@ export const ReviewPage = () => {
       <div className="review-layout">
         <PageSection title="Review Item" actions={<><StatusBadge tone="info">{queueItems.length} loaded</StatusBadge>{queueItems.length > 1 ? <select aria-label="Review item" value={String(itemId(current, isTopic))} onChange={(event) => setSelectedSubject(Number(event.target.value))}>{queueItems.map((item) => <option key={itemId(item, isTopic)} value={itemId(item, isTopic)}>#{itemId(item, isTopic)} · {itemTitle(item, effectiveSubjectKind).slice(0, 72)}</option>)}</select> : null}</>}>
           <QueryState loading={queueLoading} error={!queueItems.length ? queueError : null} staleError={queueItems.length ? queueError : null} empty={!current} emptyLabel="This review queue is complete" refreshing={queueRefreshing} onRetry={() => void (isTopic ? topicQueue.refetch() : genericQueue.refetch())}>
-            <div className="review-subject"><CheckSquare size={22} /><div><strong>{current ? itemTitle(current, effectiveSubjectKind) : ''}</strong><small>{String(current?.review_reason ?? current?.record_type ?? current?.status ?? '')}</small></div></div>
+            <div className="review-subject"><CheckSquare size={22} /><div><strong>{current ? itemTitle(current, effectiveSubjectKind) : ''}</strong><small>{itemContext(current)}</small></div></div>
             <dl className="evidence-grid">{evidenceRows.map(([key, value]) => <div key={key}><dt>{key.replaceAll('_', ' ')}</dt><dd>{typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')}</dd></div>)}</dl>
             {!isTopic ? <label className="field"><span>Review note</span><textarea rows={3} value={note} onChange={(event) => setNote(event.target.value)} /></label> : null}
             <div className="label-actions">{vocabulary.map((value) => <button type="button" disabled={label.isPending || !current} key={value} onClick={() => current && label.mutate({ value, item: current })}>{value.replaceAll('_', ' ')}</button>)}</div>

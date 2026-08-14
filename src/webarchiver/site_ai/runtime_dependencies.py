@@ -25,7 +25,8 @@ from webarchiver.application.runtime_settings import (
     apply_runtime_overrides,
     clear_overlay_cache,
 )
-from webarchiver.db.model_site_ai import ProxyEndpoint
+from webarchiver.db.model_site_ai import ApexDomain, ProxyEndpoint
+from webarchiver.db.enums import ProxyHealth
 from webarchiver.db.session import SessionLocal, engine
 from webarchiver.db.postgres_target import canonical_postgres_target
 from webarchiver.paths import DEFAULT_PROJECT_ROOT
@@ -42,9 +43,18 @@ from webarchiver.route_packages.postgres_gates import (
 from webarchiver.route_packages.routing import ExecutionGateController
 from webarchiver.settings import Settings, get_settings
 from webarchiver.site_ai.agent_workflow_adapter import TargetCatalogLimits
+from webarchiver.site_ai.authoring_process_resources import (
+    AuthoringProcessResourceError,
+    authoring_cgroup_package_id,
+    is_runtime_invocation_cgroup_name,
+    settle_all_authoring_cgroups,
+)
 from webarchiver.site_ai.candidate_store import CandidateStore
 from webarchiver.site_ai.db_broker_transaction import PsycopgConnectionSpec
-from webarchiver.site_ai.invocation_supervisor import LinuxIsolationConfig
+from webarchiver.site_ai.invocation_supervisor import (
+    InvocationStartupUnavailable,
+    LinuxIsolationConfig,
+)
 from webarchiver.site_ai.lifecycle_executor import validate_lifecycle
 from webarchiver.site_ai.http_worker import CgroupHttpTransportFactory
 from webarchiver.site_ai.limits import (
@@ -66,7 +76,6 @@ from webarchiver.site_ai.transaction_helper_store import (
     build_transaction_helper_store,
 )
 
-
 SessionFactory = Callable[..., Session]
 PhysicalConnectionFactory = Callable[[], object]
 
@@ -83,9 +92,7 @@ class ProductionRuntimeQuarantined(ProductionRuntimeDependencyError):
     """Startup lost proof of cleanup and must retain its poisoned boundary."""
 
     def __init__(self, quarantine: ExecutionGateQuarantine) -> None:
-        super().__init__(
-            "Site-AI startup cleanup is uncertain; restart is required"
-        )
+        super().__init__("Site-AI startup cleanup is uncertain; restart is required")
         self.quarantine = quarantine
 
 
@@ -219,7 +226,12 @@ def _build_guarded_dependencies(
         isolation=isolation,
         helper_factory=helper_factory,
     )
-    _preflight_execution_boundary(execution, limits)
+    preflight_apex_id = _preflight_apex_domain_id(
+        gate_backend=gate_backend,
+        quarantine=quarantine,
+        session_factory=SessionLocal,
+    )
+    _preflight_execution_boundary(execution, limits, preflight_apex_id)
 
     return {
         "execution": execution,
@@ -230,14 +242,15 @@ def _build_guarded_dependencies(
         "candidates": candidates,
         "global_limits": limits,
         "agent_run_root": Path(settings.site_ai_agent_run_root),
+        # Host-only containment authority.  It is passed as an object argument
+        # through production composition and never enters model environment,
+        # prompt, report, or argv values other than the trusted guardian.
+        "authoring_cgroup_root": Path(settings.site_ai_delegated_cgroup_root),
+        "authoring_cleanup_seconds": isolation.cleanup_seconds,
         "owner": settings.site_ai_worker_owner,
-        "claim_ttl": timedelta(
-            seconds=settings.site_ai_workflow_claim_ttl_seconds
-        ),
+        "claim_ttl": timedelta(seconds=settings.site_ai_workflow_claim_ttl_seconds),
         "gate_timeout": settings.site_ai_workflow_gate_timeout_seconds,
-        "reconcile_interval": (
-            settings.site_ai_workflow_reconcile_interval_seconds
-        ),
+        "reconcile_interval": (settings.site_ai_workflow_reconcile_interval_seconds),
         "catalog_limits": TargetCatalogLimits(
             max_packages=settings.site_ai_target_catalog_max_packages,
             max_files=settings.site_ai_target_catalog_max_files,
@@ -260,7 +273,7 @@ def _runtime_http_proxy_url(settings: Settings) -> str | None:
             .where(
                 ProxyEndpoint.enabled.is_(True),
                 ProxyEndpoint.is_deleted.is_(False),
-                ProxyEndpoint.health != "dead",
+                ProxyEndpoint.health != ProxyHealth.DEAD,
                 or_(
                     ProxyEndpoint.cooldown_until.is_(None),
                     ProxyEndpoint.cooldown_until <= now,
@@ -337,9 +350,6 @@ def _recover_startup_boundary(
 
 
 _MANAGED_STATE_NAME = re.compile(r"[0-9a-f]{32}").fullmatch
-_MANAGED_CGROUP_NAME = re.compile(
-    r"invocation-[0-9a-f]{32}"
-).fullmatch
 _MANAGED_CGROUP_CHILD = re.compile(
     r"(?:package|db|http|browser)-[0-9a-f]{32}"
 ).fullmatch
@@ -362,7 +372,11 @@ def _recover_startup_resources(
         )
     states: list[Path] = []
     for path in state_root.iterdir():
-        if path.is_symlink() or not path.is_dir() or _MANAGED_STATE_NAME(path.name) is None:
+        if (
+            path.is_symlink()
+            or not path.is_dir()
+            or _MANAGED_STATE_NAME(path.name) is None
+        ):
             raise ProductionRuntimeDependencyError(
                 "invocation state root contains an unknown durable identity"
             )
@@ -383,13 +397,42 @@ def _recover_startup_resources(
         )
     cgroups: list[Path] = []
     for path in cgroup_root.iterdir():
+        try:
+            metadata = path.lstat()
+        except OSError as exc:
+            raise ProductionRuntimeDependencyError(
+                "execution cgroup root contains an unreadable entry"
+            ) from exc
+        if path.is_symlink():
+            raise ProductionRuntimeDependencyError(
+                "execution cgroup root contains an unknown durable identity"
+            )
         if not path.is_dir():
+            # The cgroup root's own controller pseudo-files are expected.  A
+            # non-control regular entry is never a managed identity.
+            if re.fullmatch(
+                r"(?:cgroup|cpu|cpuset|io|memory|pids|hugetlb|rdma|misc)"
+                r"(?:\.[A-Za-z0-9_.-]+)+",
+                path.name,
+            ) is None:
+                raise ProductionRuntimeDependencyError(
+                    "execution cgroup root contains an unknown durable identity"
+                )
             continue
-        if path.is_symlink() or _MANAGED_CGROUP_NAME(path.name) is None:
+        if authoring_cgroup_package_id(path.name) is not None:
+            continue
+        if not is_runtime_invocation_cgroup_name(path.name):
             raise ProductionRuntimeDependencyError(
                 "execution cgroup root contains an unknown durable identity"
             )
         cgroups.append(path)
+
+    try:
+        settle_all_authoring_cgroups(cgroup_root, deadline=deadline)
+    except AuthoringProcessResourceError as exc:
+        raise ProductionRuntimeDependencyError(
+            "startup could not settle authoring cgroups"
+        ) from exc
     for cgroup in cgroups:
         children = tuple(path for path in cgroup.iterdir() if path.is_dir())
         for child in children:
@@ -495,9 +538,7 @@ def _terminate_data_backends(
 def _cgroup_populated(path: Path) -> bool:
     try:
         values: dict[str, str] = {}
-        for line in (path / "cgroup.events").read_text(
-            encoding="ascii"
-        ).splitlines():
+        for line in (path / "cgroup.events").read_text(encoding="ascii").splitlines():
             parts = line.split()
             if len(parts) != 2 or parts[0] in values:
                 raise ValueError("malformed cgroup event")
@@ -541,9 +582,7 @@ def _remove_recovered_state_root(root: Path, *, expected_parent: Path) -> None:
 def _remaining_milliseconds(deadline: float) -> int:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ProductionRuntimeDependencyError(
-            "startup recovery exceeded its deadline"
-        )
+        raise ProductionRuntimeDependencyError("startup recovery exceeded its deadline")
     return max(1, min(2_147_483_647, math.ceil(remaining * 1000)))
 
 
@@ -586,11 +625,20 @@ def _apply_startup_overlay(
 def _preflight_execution_boundary(
     execution: ProductionPackageExecution,
     limits: Callable[[], LifecycleLimits],
+    apex_domain_id: int | None,
 ) -> None:
     """Prove the real data role, broker, cgroup, rollback, and cleanup lane."""
 
     if not callable(limits):
         raise TypeError("runtime lifecycle limits provider must be callable")
+    if apex_domain_id is not None and (
+        isinstance(apex_domain_id, bool)
+        or not isinstance(apex_domain_id, int)
+        or apex_domain_id <= 0
+    ):
+        raise ProductionRuntimeDependencyError(
+            "Site-AI execution boundary preflight requires an active apex"
+        )
     try:
         snapshot = None
         with execution.execution_scope() as scope:
@@ -614,16 +662,35 @@ def _preflight_execution_boundary(
             raise ProductionRuntimeDependencyError(
                 "default package snapshot is unavailable during preflight"
             )
-        validate_lifecycle(
-            snapshot.contract,
-            source=snapshot.runtime.source,
-            gate_backend=execution.gate_backend,
-            quarantine=execution.quarantine,
-            fence_check=lambda _transaction, _lease, _contract: None,
-            transaction_scope=execution.validation_transaction_scope,
-            context_factory=execution.context_factory,
-            supervisor=execution.supervisor,
-        )
+        # A fresh database intentionally contains only package zero.  Its
+        # transaction/snapshot canary above must remain usable so the normal
+        # archive path can create the first apex.  The helper lifecycle is
+        # apex-bound and is exercised only with an existing authenticated row;
+        # never synthesize an identifier or loosen the production helper.
+        if apex_domain_id is None:
+            return
+        for attempt in range(2):
+            try:
+                validate_lifecycle(
+                    snapshot.contract,
+                    source=snapshot.runtime.source,
+                    apex_domain_id=apex_domain_id,
+                    gate_backend=execution.gate_backend,
+                    quarantine=execution.quarantine,
+                    fence_check=lambda _transaction, _lease, _contract: None,
+                    transaction_scope=execution.validation_transaction_scope,
+                    context_factory=execution.context_factory,
+                    supervisor=execution.supervisor,
+                )
+                break
+            except InvocationStartupUnavailable as exc:
+                if (
+                    attempt == 0
+                    and type(exc) is InvocationStartupUnavailable
+                    and execution.quarantine.poisoned is False
+                ):
+                    continue
+                raise
     except ProductionRuntimeDependencyError:
         raise
     except LimitConfigurationError as exc:
@@ -632,6 +699,48 @@ def _preflight_execution_boundary(
         raise ProductionRuntimeDependencyError(
             "Site-AI execution boundary preflight failed"
         ) from None
+
+
+def _preflight_apex_domain_id(
+    *,
+    gate_backend: PostgresAdvisoryGateBackend,
+    quarantine: ExecutionGateQuarantine,
+    session_factory: SessionFactory,
+) -> int | None:
+    """Choose one real active apex while holding the production DB gate."""
+
+    execution = ExecutionGateController(
+        gate_backend,
+        quarantine=quarantine,
+    )
+    try:
+        with execution.execution_scope() as scope:
+            if not scope.can_execute:
+                raise ProductionRuntimeDependencyError(
+                    "project database execution is unavailable during preflight"
+                )
+            with bind_execution_scope(scope):
+                with session_factory(execution_scope=scope) as db:
+                    value = db.execute(
+                        select(ApexDomain.id)
+                        .where(ApexDomain.is_deleted.is_(False))
+                        .order_by(ApexDomain.id)
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    scope.assert_active()
+    except ProductionRuntimeDependencyError:
+        raise
+    except BaseException:
+        raise ProductionRuntimeDependencyError(
+            "Site-AI preflight apex could not be read from PostgreSQL"
+        ) from None
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ProductionRuntimeDependencyError(
+            "Site-AI preflight apex identity is invalid"
+        )
+    return value
 
 
 def _isolation(settings: Settings) -> LinuxIsolationConfig:
@@ -696,8 +805,7 @@ def _require_same_database_target(
     """
 
     targets = tuple(
-        _database_target(value)
-        for value in (application_url, control_url, data_url)
+        _database_target(value) for value in (application_url, control_url, data_url)
     )
     if len(set(targets)) != 1:
         raise ProductionRuntimeDependencyError(

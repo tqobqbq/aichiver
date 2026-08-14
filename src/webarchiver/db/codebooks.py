@@ -7,6 +7,7 @@ unsettled transaction may still vanish on rollback.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from threading import RLock
 
@@ -14,20 +15,35 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from webarchiver.db.concurrency import add_or_get_on_conflict
-from webarchiver.db.models import ContentTypeCode, SchemeCode
-from webarchiver.http_content_type import normalize_content_type_header
+from webarchiver.db.models import ContentTypeCode
+from webarchiver.http_content_type import normalize_persisted_content_type_identity
 
 _PENDING_INFO_KEY = "webarchiver_pending_codebook_cache"
+CONTENT_TYPE_CODEBOOK_CACHE_MAX_ENTRIES = 4_096
 _LOCK = RLock()
 _REGISTRY: list[BidirectionalCodebook] = []
 
 
 class BidirectionalCodebook:
-    def __init__(self, model, *, normalize: Callable[[object], str | None] | None = None) -> None:
+    def __init__(
+        self,
+        model,
+        *,
+        normalize: Callable[[object], str | None] | None = None,
+        max_entries: int = CONTENT_TYPE_CODEBOOK_CACHE_MAX_ENTRIES,
+    ) -> None:
+        if (
+            isinstance(max_entries, bool)
+            or not isinstance(max_entries, int)
+            or max_entries < 1
+        ):
+            raise ValueError("codebook cache max_entries must be a positive integer")
         self.model = model
         self._normalize = normalize or _normalize_token
         self._ids_by_name: dict[str, int] = {}
         self._names_by_id: dict[int, str] = {}
+        self._recency: OrderedDict[int, None] = OrderedDict()
+        self._max_entries = max_entries
         _REGISTRY.append(self)
 
     def get_or_create(self, db: Session, name: str) -> int:
@@ -36,6 +52,8 @@ class BidirectionalCodebook:
             raise ValueError("codebook name must not be empty")
         with _LOCK:
             cached = self._ids_by_name.get(normalized_name)
+            if cached is not None:
+                self._touch(cached)
         if cached is not None:
             return cached
         pending = _pending_value(db, self, "name", normalized_name)
@@ -54,6 +72,8 @@ class BidirectionalCodebook:
     def name_for(self, db: Session, code_id: int) -> str | None:
         with _LOCK:
             cached = self._names_by_id.get(code_id)
+            if cached is not None:
+                self._touch(code_id)
         if cached is not None:
             return cached
         pending = _pending_value(db, self, "id", code_id)
@@ -66,8 +86,24 @@ class BidirectionalCodebook:
         return row.name
 
     def _publish(self, name: str, code_id: int) -> None:
+        previous_id = self._ids_by_name.get(name)
+        if previous_id is not None and previous_id != code_id:
+            self._names_by_id.pop(previous_id, None)
+            self._recency.pop(previous_id, None)
+        previous_name = self._names_by_id.get(code_id)
+        if previous_name is not None and previous_name != name:
+            self._ids_by_name.pop(previous_name, None)
         self._ids_by_name[name] = code_id
         self._names_by_id[code_id] = name
+        self._touch(code_id)
+        while len(self._recency) > self._max_entries:
+            evicted_id, _ = self._recency.popitem(last=False)
+            evicted_name = self._names_by_id.pop(evicted_id)
+            self._ids_by_name.pop(evicted_name, None)
+
+    def _touch(self, code_id: int) -> None:
+        self._recency[code_id] = None
+        self._recency.move_to_end(code_id)
 
     def _cached_entries(self) -> int:
         return len(self._ids_by_name)
@@ -75,6 +111,7 @@ class BidirectionalCodebook:
     def _clear(self) -> None:
         self._ids_by_name.clear()
         self._names_by_id.clear()
+        self._recency.clear()
 
 
 def _stage_publish(
@@ -129,8 +166,12 @@ def _discard_unsettled_codebook_entries(session: Session, transaction: object) -
 def codebook_cache_info() -> dict[str, object]:
     with _LOCK:
         return {
-            "profile": "webarchiver-codebook-cache-v1",
+            "profile": "webarchiver-codebook-cache-v2",
             "scope": "single_process_memory",
+            "max_entries": {
+                codebook.model.__tablename__: codebook._max_entries
+                for codebook in _REGISTRY
+            },
             "cached_entries": {
                 codebook.model.__tablename__: codebook._cached_entries() for codebook in _REGISTRY
             },
@@ -148,8 +189,8 @@ def _normalize_token(value: object) -> str | None:
     return normalized or None
 
 
-scheme_codes = BidirectionalCodebook(SchemeCode)
 content_type_codes = BidirectionalCodebook(
     ContentTypeCode,
-    normalize=normalize_content_type_header,
+    normalize=normalize_persisted_content_type_identity,
+    max_entries=CONTENT_TYPE_CODEBOOK_CACHE_MAX_ENTRIES,
 )

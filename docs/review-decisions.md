@@ -52,9 +52,11 @@
   server-file等平台边界外命令。
 - fresh PostgreSQL由共同`NOLOGIN` owner持有对象；app/data login继承owner且仅可信宿主`SET ROLE`，
   package child既无凭据也不能通过`ctx.db`切换role。
-- 三个入口都可联网、自建客户端、使用 raw socket和子进程；prepare联网也允许。
-- helper policy只约束 helper；直接网络可绕过 apex限流和单请求限制，只受 invocation总资源边界。
-- 候选在人工审核前的 validation就能读表和联网，因此 candidate/package是 trusted code，人工审核不是
+- 三个入口只通过`ctx.http`、`ctx.browser`或`ctx.archive_capture`联网；package及其子进程处于无egress
+  network namespace，普通INET socket无route，raw socket因零capability不可用。
+- 实际联网由宿主helper执行；transport可配置`direct`、`pool:auto`或opaque route。`direct`不是package直连，
+  runtime child不获得代理坐标或逐调用route选择接口。
+- 候选在人工审核前的 validation就能读表并发出获准的helper请求，因此 candidate/package是 trusted code，人工审核不是
   数据隔离或防外传边界。
 
 ## Limits 与执行
@@ -63,6 +65,8 @@
 - 不设置全局硬上限；effective值必须有效、有限且为正，未知 key fail closed。
 - invocation必须在 hook返回后关闭 ctx/helper/broker ingress，清空整个进程树和未结算 RPC，然后才可
   rollback或COMMIT。
+- scheduler plan的四种network/archive helper在dispatch前由宿主预扣`max_fetches`；`max_seconds`由宿主
+  monotonic deadline强制。候选吞掉耗尽异常也不能形成普通成功。
 - runtime snapshot只读，scratch独立有界，package不得看见bare Git、candidate、其他 package source或
   宿主凭据。
 - production隔离是否可用必须由部署环境和真实测试证明；边界无法建立时fail closed，不降级执行。

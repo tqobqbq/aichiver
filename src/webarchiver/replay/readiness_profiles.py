@@ -16,12 +16,19 @@ def replay_readiness_profile(
     replay_interpretation = (
         package.get("replay_interpretation") if isinstance(package.get("replay_interpretation"), dict) else {}
     )
+    manifest = package.get("manifest") if isinstance(package.get("manifest"), dict) else {}
+    manifest_capture = manifest.get("capture") if isinstance(manifest.get("capture"), dict) else {}
+    resolved_url = optional_str_value(manifest_capture.get("final_url"))
+    original_url = optional_str_value(manifest_capture.get("original_url"))
     return {
         "profile": "replayweb-pywb-inspired-uri-m-replay-readiness-profile-v1",
         "source": "capture_debug_package_and_memento_headers",
         "capture": {"kind": capture_kind, "id": capture_id},
-        "original_url_hash_prefix": optional_url_hash_prefix(getattr(capture, "final_url", None)),
-        "memento": memento_readiness_summary(capture),
+        "original_url_hash_prefix": optional_url_hash_prefix(resolved_url),
+        "memento": memento_readiness_summary(
+            capture,
+            original_url=original_url or resolved_url,
+        ),
         "replay_ready": bool(package.get("replay_ready")),
         "replay_qa": {
             "status": optional_str_value(replay_qa.get("status")),
@@ -42,8 +49,8 @@ def replay_readiness_profile(
     }
 
 
-def memento_readiness_summary(capture: object) -> dict[str, object]:
-    headers = memento_headers_for_capture(capture)
+def memento_readiness_summary(capture: object, *, original_url: str | None = None) -> dict[str, object]:
+    headers = memento_headers_for_capture(capture, original_url=original_url)
     link_header = headers.get("Link", "")
     return {
         "status": "uri_m_headers_ready" if headers else "uri_m_headers_not_available",

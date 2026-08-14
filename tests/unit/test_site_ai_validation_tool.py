@@ -152,6 +152,34 @@ def test_validate_candidate_stops_after_static_failure(tmp_path: Path) -> None:
     assert called is False
 
 
+def test_validate_candidate_reports_missing_module_as_repairable_static_issue(
+    tmp_path: Path,
+) -> None:
+    called = False
+
+    def validate(_contract):
+        nonlocal called
+        called = True
+        raise AssertionError("dynamic validator must stay closed")
+
+    root = _candidate(tmp_path / "candidate")
+    lifecycle = root / "lifecycle.py"
+    lifecycle.write_text(
+        "from .missing_support import VALUE\n"
+        + lifecycle.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    result = _validate_candidate(_context(root, validator=validate), {})
+
+    assert result["status"] == "error"
+    assert result["error"] == "validation_failed"
+    assert result["issues"][0]["stage"] == "static"
+    assert result["issues"][0]["kind"] == "MissingCandidateModule"
+    assert ".missing_support" in result["issues"][0]["message"]
+    assert called is False
+
+
 @pytest.mark.parametrize("proof_kind", ["object", "digest", "limits"])
 def test_validate_candidate_rejects_invalid_dynamic_proof(
     tmp_path: Path,

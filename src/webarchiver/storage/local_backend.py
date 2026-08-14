@@ -7,16 +7,18 @@ import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import xxhash
-from sqlalchemy import event, select, text
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ArtifactFile
+from webarchiver.integer_limits import (
+    checked_nonnegative_signed_int64_sum,
+    validate_positive_signed_int64,
+)
 from webarchiver.storage.artifacts import StoredArtifact
 
 
 DEFAULT_ARTIFACT_PACKFILE_MAX_BYTES = 10 * 1024 * 1024 * 1024
-_ARTIFACT_COMPARE_CHUNK_BYTES = 1024 * 1024
 _PACK_KEY_RE = re.compile(r"^artifact-pack://(?P<file_id>\d+)/(?P<offset>\d+)/(?P<size>\d+)$")
 _PENDING_PACK_SYNCS_INFO_KEY = "webarchiver.local_artifact_pending_pack_syncs"
 _DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -348,6 +350,10 @@ def _discard_pending_packfiles_after_root_transaction(session: Session, transact
 
 class LocalArtifactStorage:
     def __init__(self, root: str, *, packfile_max_bytes: int = DEFAULT_ARTIFACT_PACKFILE_MAX_BYTES) -> None:
+        self.packfile_max_bytes = validate_positive_signed_int64(
+            packfile_max_bytes,
+            label="packfile_max_bytes",
+        )
         self.root = _absolute_path(root)
         opened_root = _open_directory(self.root, create=True)
         self._root_identity = opened_root.identity
@@ -367,25 +373,25 @@ class LocalArtifactStorage:
         finally:
             _close_directory(pack_root)
             _close_directory(opened_root)
-        self.packfile_max_bytes = int(packfile_max_bytes)
 
     def put_bytes(
         self,
         data: bytes,
         *,
         db: Session,
-        content_hash: str | None = None,
-        content_type: str | None = None,
     ) -> StoredArtifact:
-        _ = content_type
         if not isinstance(data, bytes):
             raise TypeError("data must be bytes")
-        self._lock_sqlite_packfile_allocator(db)
         file_row, file_row_created = self._claim_writable_file(
             db,
             size_bytes=len(data),
         )
         offset = int(file_row.written_bytes or 0)
+        required_end = checked_nonnegative_signed_int64_sum(
+            offset,
+            len(data),
+            label="artifact byte range end",
+        )
         try:
             opened = self._open_packfile(
                 int(file_row.id),
@@ -404,7 +410,6 @@ class LocalArtifactStorage:
                     "artifact packfile is shorter than its committed written_bytes"
                 )
             _pwrite_all(opened.descriptor, data, offset=offset)
-            required_end = offset + len(data)
             if os.fstat(opened.descriptor).st_size < required_end:
                 raise OSError(
                     "artifact packfile write was incomplete: "
@@ -430,13 +435,11 @@ class LocalArtifactStorage:
         # directory entry was ever durable.  When this transaction allocated
         # the ArtifactFile row, treat an existing path as an adopted orphan and
         # sync its parent just like a newly created pack.
-        file_row.written_bytes = offset + len(data)
+        file_row.written_bytes = required_end
         storage_key = packfile_storage_key(file_id=int(file_row.id), offset=offset, size_bytes=len(data))
         return StoredArtifact(
             storage_key=storage_key,
             version_id=None,
-            size_bytes=len(data),
-            content_hash=content_hash,
             file_id=int(file_row.id),
             offset=offset,
         )
@@ -463,6 +466,11 @@ class LocalArtifactStorage:
             raise ValueError("file_id must be a positive integer")
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
+        required_end = checked_nonnegative_signed_int64_sum(
+            offset,
+            len(data),
+            label="artifact byte range end",
+        )
 
         try:
             opened = self._open_packfile(
@@ -484,7 +492,6 @@ class LocalArtifactStorage:
                     "artifact packfile is shorter than its committed written_bytes"
                 )
             _pwrite_all(opened.descriptor, data, offset=offset)
-            required_end = offset + len(data)
             if os.fstat(opened.descriptor).st_size < required_end:
                 raise OSError(
                     "artifact packfile write was incomplete: "
@@ -562,82 +569,6 @@ class LocalArtifactStorage:
             raise FileNotFoundError(key)
         return data
 
-    def matches_bytes(self, key: str, expected: bytes) -> bool:
-        """Compare one pack range exactly without copying the whole payload."""
-
-        if not isinstance(expected, bytes):
-            raise TypeError("expected artifact data must be bytes")
-        location = parse_packfile_storage_key(key)
-        if len(expected) != location.size_bytes:
-            return False
-        opened = self._open_packfile(location.file_id, writable=False)
-        expected_view = memoryview(expected)
-        compared = 0
-        try:
-            while compared < location.size_bytes:
-                requested = min(
-                    _ARTIFACT_COMPARE_CHUNK_BYTES,
-                    location.size_bytes - compared,
-                )
-                chunk = os.pread(
-                    opened.descriptor,
-                    requested,
-                    location.offset + compared,
-                )
-                if len(chunk) != requested:
-                    return False
-                if memoryview(chunk) != expected_view[compared : compared + requested]:
-                    return False
-                compared += requested
-            return True
-        finally:
-            os.close(opened.descriptor)
-
-    def matches_content_identity(
-        self,
-        key: str,
-        *,
-        size_bytes: int,
-        content_hash: str,
-    ) -> bool:
-        """Stream one complete range and verify its persisted size/hash identity."""
-
-        if (
-            isinstance(size_bytes, bool)
-            or not isinstance(size_bytes, int)
-            or size_bytes < 0
-        ):
-            raise ValueError("size_bytes must be a non-negative integer")
-        normalized_hash = str(content_hash).strip().casefold()
-        if len(normalized_hash) != 32 or any(
-            character not in "0123456789abcdef" for character in normalized_hash
-        ):
-            raise ValueError("content_hash must be an XXH3-128 digest")
-        location = parse_packfile_storage_key(key)
-        if location.size_bytes != size_bytes:
-            return False
-        opened = self._open_packfile(location.file_id, writable=False)
-        digest = xxhash.xxh3_128()
-        compared = 0
-        try:
-            while compared < size_bytes:
-                requested = min(
-                    _ARTIFACT_COMPARE_CHUNK_BYTES,
-                    size_bytes - compared,
-                )
-                chunk = os.pread(
-                    opened.descriptor,
-                    requested,
-                    location.offset + compared,
-                )
-                if len(chunk) != requested:
-                    return False
-                digest.update(chunk)
-                compared += requested
-            return digest.hexdigest() == normalized_hash
-        finally:
-            os.close(opened.descriptor)
-
     def list_keys(self, prefix: str | None = None) -> list[str]:
         _ = prefix
         return [entry.path for entry in self.list_packfile_entries()]
@@ -706,9 +637,9 @@ class LocalArtifactStorage:
             "object_store_profile": None,
             "s3_compatible": False,
             "content_addressed_put": {
-                "hash_algorithm": "xxh3-128",
-                "unique_key": ["size_bytes", "content_hash"],
-                "payload_digest_returned": True,
+                "hash_algorithm": "xxh3-128-trunc88",
+                "unique_key": ["content_key"],
+                "payload_digest_returned": False,
             },
             "packfile": {
                 "max_bytes": self.packfile_max_bytes,
@@ -833,27 +764,6 @@ class LocalArtifactStorage:
             _close_directory(pack_root)
             _close_directory(root)
 
-    @staticmethod
-    def _lock_sqlite_packfile_allocator(db: Session) -> None:
-        """Serialize SQLite offset allocation before reading packfile metadata.
-
-        SQLite ignores ``SELECT ... FOR UPDATE``. A harmless UPDATE acquires its
-        database-wide writer lock before the offset query, and the caller's
-        transaction keeps that lock through commit or rollback. The payload is
-        fsynced before the metadata can commit, while rollback can leave only an
-        unreferenced tail that the next locked writer safely overwrites.
-        """
-        bind = db.get_bind()
-        if bind.dialect.name != "sqlite":
-            return
-        db.execute(
-            text(
-                "UPDATE artifact_files "
-                "SET written_bytes = written_bytes "
-                "WHERE 0"
-            )
-        )
-
     def _claim_writable_file(
         self,
         db: Session,
@@ -864,15 +774,17 @@ class LocalArtifactStorage:
         row = (
             db.execute(
                 select(ArtifactFile)
-                .where(ArtifactFile.written_bytes <= remaining_limit)
-                .order_by(ArtifactFile.id.asc())
+                .order_by(ArtifactFile.id.desc())
                 .with_for_update(skip_locked=True)
                 .limit(1)
             ).scalar_one_or_none()
             if remaining_limit >= 0
             else None
         )
-        if row is not None:
+        if (
+            row is not None
+            and 0 <= int(row.written_bytes or 0) <= remaining_limit
+        ):
             return row, False
         row = ArtifactFile(written_bytes=0)
         db.add(row)

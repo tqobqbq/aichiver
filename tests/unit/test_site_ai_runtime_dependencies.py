@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +15,12 @@ from webarchiver.route_packages.gates import (
 )
 from webarchiver.settings import Settings
 from webarchiver.site_ai import runtime_dependencies as dependencies
+from webarchiver.site_ai.invocation_supervisor import (
+    InvocationFailed,
+    InvocationStartupUnavailable,
+    IsolationUnavailable,
+)
+from webarchiver.site_ai.package_tree import PackageTree, PackageTreeError
 from webarchiver.site_ai.runtime_limits import RuntimeLimitSettingError
 
 
@@ -174,6 +182,9 @@ def test_overlay_failure_precedes_every_setting_bound_constructor(
 ) -> None:
     settings = Settings(
         _env_file=None,
+        database_url=(
+            "postgresql+psycopg://webarchiver:webarchiver@localhost/webarchiver"
+        ),
         site_ai_data_database_url=(
             "postgresql://site_ai_data:data@localhost/webarchiver"
         ),
@@ -216,6 +227,9 @@ def test_builder_exports_a_poisoned_startup_boundary_without_error_values(
 ) -> None:
     settings = Settings(
         _env_file=None,
+        database_url=(
+            "postgresql+psycopg://webarchiver:webarchiver@localhost/webarchiver"
+        ),
         site_ai_data_database_url=(
             "postgresql://site_ai_data:data@localhost/webarchiver"
         ),
@@ -291,12 +305,9 @@ def test_execution_preflight_uses_the_real_transaction_boundary(
         context_factory=object(),
         supervisor=object(),
         runtime_transaction_scope=lambda limits, package_id: (
-            package_id == 0
-            and events.append("runtime-package:0")
-            or None
-        ) or (
-            events.append(("limits", limits)) or Transaction()
-        ),
+            package_id == 0 and events.append("runtime-package:0") or None
+        )
+        or (events.append(("limits", limits)) or Transaction()),
         runtime_resolver=lambda package_id: (
             current_execution_scope().assert_active()
             or events.append(f"resolve:{package_id}")
@@ -317,6 +328,7 @@ def test_execution_preflight_uses_the_real_transaction_boundary(
         assert resolved is contract
         assert kwargs == {
             "source": source,
+            "apex_domain_id": 23,
             "gate_backend": execution.gate_backend,
             "quarantine": execution.quarantine,
             "fence_check": kwargs["fence_check"],
@@ -329,7 +341,7 @@ def test_execution_preflight_uses_the_real_transaction_boundary(
 
     monkeypatch.setattr(dependencies, "validate_lifecycle", validate)
 
-    dependencies._preflight_execution_boundary(execution, limits)
+    dependencies._preflight_execution_boundary(execution, limits, 23)
 
     assert events == [
         "global-enter",
@@ -346,6 +358,454 @@ def test_execution_preflight_uses_the_real_transaction_boundary(
         "assert",
         "global-exit",
         "lifecycle",
+    ]
+
+
+def test_execution_preflight_without_an_apex_proves_only_the_unbound_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    execution = _stub_preflight_execution(tmp_path)
+    monkeypatch.setattr(
+        dependencies,
+        "validate_lifecycle",
+        lambda *_args, **_kwargs: pytest.fail(
+            "an apex-free database cannot enter the production helper lifecycle"
+        ),
+    )
+
+    dependencies._preflight_execution_boundary(
+        execution,
+        lambda: SimpleNamespace(runtime={"wall_seconds": 1.0}),
+        None,
+    )
+
+    assert execution.preflight_events == [
+        "execution-enter",
+        "runtime-transaction",
+        "runtime-resolver",
+        "execution-exit",
+    ]
+
+
+@pytest.mark.parametrize("apex_domain_id", (False, 0, -1, 1.0, "1"))
+def test_execution_preflight_rejects_a_fabricated_apex_before_side_effects(
+    tmp_path: Path,
+    apex_domain_id: object,
+) -> None:
+    execution = _stub_preflight_execution(tmp_path)
+
+    with pytest.raises(
+        dependencies.ProductionRuntimeDependencyError,
+        match=r"requires an active apex$",
+    ):
+        dependencies._preflight_execution_boundary(
+            execution,
+            lambda: SimpleNamespace(runtime={"wall_seconds": 1.0}),
+            apex_domain_id,  # type: ignore[arg-type]
+        )
+
+    assert execution.preflight_events == []
+
+
+def _stub_preflight_execution(
+    tmp_path: Path,
+    *,
+    quarantine: ExecutionGateQuarantine | None = None,
+) -> SimpleNamespace:
+    events: list[str] = []
+
+    class Scope:
+        can_execute = True
+
+        def __enter__(self):
+            events.append("execution-enter")
+            return self
+
+        def __exit__(self, *_args):
+            events.append("execution-exit")
+            return None
+
+        def assert_active(self):
+            return None
+
+    snapshot = SimpleNamespace(
+        contract=object(),
+        runtime=SimpleNamespace(source=tmp_path / "package-zero"),
+    )
+
+    def transaction_scope(_limits, _package_id):
+        events.append("runtime-transaction")
+        return nullcontext()
+
+    def resolve(_package_id):
+        events.append("runtime-resolver")
+        return snapshot
+
+    return SimpleNamespace(
+        preflight_events=events,
+        execution_scope=lambda: Scope(),
+        gate_backend=object(),
+        quarantine=(
+            quarantine if quarantine is not None else ExecutionGateQuarantine()
+        ),
+        validation_transaction_scope=object(),
+        context_factory=object(),
+        supervisor=object(),
+        runtime_transaction_scope=transaction_scope,
+        runtime_resolver=resolve,
+    )
+
+
+@pytest.mark.parametrize(
+    ("selected", "expected"),
+    ((19, 19), (None, None)),
+)
+def test_preflight_apex_selection_is_gate_bound_and_allows_an_empty_database(
+    selected: int | None,
+    expected: int | None,
+) -> None:
+    backend = InProcessGateBackend()
+    quarantine = ExecutionGateQuarantine()
+    events: list[str] = []
+
+    class Result:
+        def scalar_one_or_none(self):
+            events.append("scalar")
+            return selected
+
+    class Db:
+        def __init__(self, *, execution_scope):
+            execution_scope.assert_active()
+            events.append("session-created")
+
+        def __enter__(self):
+            events.append("session-enter")
+            return self
+
+        def execute(self, statement):
+            current_execution_scope().assert_active()
+            rendered = str(statement.compile(compile_kwargs={"literal_binds": True}))
+            assert "WHERE apex_domains.is_deleted IS false" in rendered
+            assert "ORDER BY apex_domains.id" in rendered
+            assert "LIMIT 1" in rendered
+            events.append("query")
+            return Result()
+
+        def __exit__(self, *_args):
+            events.append("session-exit")
+
+    assert (
+        dependencies._preflight_apex_domain_id(
+            gate_backend=backend,  # type: ignore[arg-type]
+            quarantine=quarantine,
+            session_factory=Db,
+        )
+        == expected
+    )
+    assert events == [
+        "session-created",
+        "session-enter",
+        "query",
+        "scalar",
+        "session-exit",
+    ]
+    assert quarantine.poisoned is False
+
+
+def test_execution_preflight_retries_one_clean_startup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    execution = _stub_preflight_execution(tmp_path)
+    calls: list[tuple[object, dict[str, object]]] = []
+    limit_calls = 0
+
+    def validate(contract, **kwargs):
+        calls.append((contract, kwargs))
+        if len(calls) == 1:
+            raise InvocationStartupUnavailable("transient startup failure")
+
+    monkeypatch.setattr(dependencies, "validate_lifecycle", validate)
+
+    def limits():
+        nonlocal limit_calls
+        limit_calls += 1
+        return SimpleNamespace(runtime={"wall_seconds": 1.0})
+
+    dependencies._preflight_execution_boundary(
+        execution,
+        limits,
+        23,
+    )
+
+    assert len(calls) == 2
+    assert limit_calls == 1
+    assert execution.preflight_events == [
+        "execution-enter",
+        "runtime-transaction",
+        "runtime-resolver",
+        "execution-exit",
+    ]
+    assert calls[0][0] is calls[1][0]
+    assert calls[0][1]["source"] == calls[1][1]["source"]
+    assert calls[0][1]["gate_backend"] is calls[1][1]["gate_backend"]
+    assert calls[0][1]["quarantine"] is calls[1][1]["quarantine"]
+    assert execution.quarantine.poisoned is False
+
+
+def test_execution_preflight_stops_after_two_startup_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    execution = _stub_preflight_execution(tmp_path)
+    calls = 0
+    secret = "launcher-secret"
+
+    def validate(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise InvocationStartupUnavailable(secret)
+
+    monkeypatch.setattr(dependencies, "validate_lifecycle", validate)
+
+    with pytest.raises(
+        dependencies.ProductionRuntimeDependencyError,
+        match=r"^Site-AI execution boundary preflight failed$",
+    ) as raised:
+        dependencies._preflight_execution_boundary(
+            execution,
+            lambda: SimpleNamespace(runtime={"wall_seconds": 1.0}),
+            23,
+        )
+
+    assert calls == 2
+    assert raised.value.__cause__ is None
+    assert secret not in repr(raised.value)
+
+
+def test_execution_preflight_does_not_retry_a_poisoned_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    quarantine = ExecutionGateQuarantine()
+    execution = _stub_preflight_execution(tmp_path, quarantine=quarantine)
+    calls = 0
+
+    def validate(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        quarantine.poison(RuntimeError("cleanup was not proved"))
+        raise InvocationStartupUnavailable("startup failed")
+
+    monkeypatch.setattr(dependencies, "validate_lifecycle", validate)
+
+    with pytest.raises(
+        dependencies.ProductionRuntimeDependencyError,
+        match=r"^Site-AI execution boundary preflight failed$",
+    ):
+        dependencies._preflight_execution_boundary(
+            execution,
+            lambda: SimpleNamespace(runtime={"wall_seconds": 1.0}),
+            23,
+        )
+
+    assert calls == 1
+    assert quarantine.poisoned is True
+
+
+@pytest.mark.parametrize(
+    "failure_factory",
+    [
+        pytest.param(
+            lambda: ExceptionGroup(
+                "startup and cleanup failed",
+                [
+                    InvocationStartupUnavailable("startup failed"),
+                    RuntimeError("cleanup failed"),
+                ],
+            ),
+            id="grouped-cleanup-failure",
+        ),
+        pytest.param(
+            lambda: IsolationUnavailable("isolation unavailable"),
+            id="isolation-unavailable",
+        ),
+        pytest.param(
+            lambda: InvocationFailed("package failed"),
+            id="invocation-failed",
+        ),
+    ],
+)
+def test_execution_preflight_does_not_retry_other_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_factory: Callable[[], BaseException],
+) -> None:
+    execution = _stub_preflight_execution(tmp_path)
+    calls = 0
+
+    def validate(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise failure_factory()
+
+    monkeypatch.setattr(dependencies, "validate_lifecycle", validate)
+
+    with pytest.raises(
+        dependencies.ProductionRuntimeDependencyError,
+        match=r"^Site-AI execution boundary preflight failed$",
+    ):
+        dependencies._preflight_execution_boundary(
+            execution,
+            lambda: SimpleNamespace(runtime={"wall_seconds": 1.0}),
+            23,
+        )
+
+    assert calls == 1
+
+
+def test_execution_preflight_does_not_retry_a_startup_failure_subclass(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class SpecializedStartupFailure(InvocationStartupUnavailable):
+        pass
+
+    execution = _stub_preflight_execution(tmp_path)
+    calls = 0
+
+    def validate(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise SpecializedStartupFailure("specialized startup failure")
+
+    monkeypatch.setattr(dependencies, "validate_lifecycle", validate)
+
+    with pytest.raises(dependencies.ProductionRuntimeDependencyError):
+        dependencies._preflight_execution_boundary(
+            execution,
+            lambda: SimpleNamespace(runtime={"wall_seconds": 1.0}),
+            23,
+        )
+
+    assert calls == 1
+
+
+def test_execution_preflight_does_not_retry_the_second_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    execution = _stub_preflight_execution(tmp_path)
+    failures = iter(
+        (
+            InvocationStartupUnavailable("transient startup failure"),
+            IsolationUnavailable("isolation unavailable"),
+        )
+    )
+    calls = 0
+
+    def validate(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise next(failures)
+
+    monkeypatch.setattr(dependencies, "validate_lifecycle", validate)
+
+    with pytest.raises(
+        dependencies.ProductionRuntimeDependencyError,
+        match=r"^Site-AI execution boundary preflight failed$",
+    ):
+        dependencies._preflight_execution_boundary(
+            execution,
+            lambda: SimpleNamespace(runtime={"wall_seconds": 1.0}),
+            23,
+        )
+
+    assert calls == 2
+
+
+def test_execution_preflight_rejects_package_zero_python_cache_without_deleting_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    source = tmp_path / "package-zero"
+    cache = source / "__pycache__"
+    cache.mkdir(parents=True)
+    marker = cache / "router.cpython-313.pyc"
+    marker.write_bytes(b"generated")
+
+    class Scope:
+        can_execute = True
+
+        def __enter__(self):
+            events.append("global-enter")
+            return self
+
+        def __exit__(self, *_args):
+            events.append("global-exit")
+
+        def assert_active(self):
+            assert current_execution_scope() is self
+            events.append("assert")
+
+        def quarantine(self, _cause=None):
+            events.append("quarantine")
+
+    class Transaction:
+        def __enter__(self):
+            events.append("transaction-enter")
+            return self
+
+        def __exit__(self, *_args):
+            events.append("transaction-rollback-and-close")
+
+    def resolve(package_id: int):
+        assert package_id == 0
+        current_execution_scope().assert_active()
+        events.append("resolve:0")
+        return PackageTree.capture(source)
+
+    execution = SimpleNamespace(
+        execution_scope=lambda: Scope(),
+        runtime_transaction_scope=lambda _limits, package_id: (
+            package_id == 0 and events.append("runtime-package:0") or None
+        )
+        or Transaction(),
+        runtime_resolver=resolve,
+    )
+    monkeypatch.setattr(
+        dependencies,
+        "validate_lifecycle",
+        lambda *_args, **_kwargs: events.append("lifecycle"),
+    )
+
+    with pytest.raises(
+        dependencies.ProductionRuntimeDependencyError,
+        match=r"^Site-AI execution boundary preflight failed$",
+    ) as raised:
+        dependencies._preflight_execution_boundary(
+            execution,
+            lambda: SimpleNamespace(runtime={"wall_seconds": 1.0}),
+            23,
+        )
+
+    nested = raised.value.__context__
+    assert isinstance(nested, PackageTreeError)
+    assert str(nested) == ("generated cache directory is not accepted: __pycache__")
+    assert raised.value.__cause__ is None
+    assert marker.read_bytes() == b"generated"
+    assert events == [
+        "global-enter",
+        "assert",
+        "runtime-package:0",
+        "transaction-enter",
+        "assert",
+        "transaction-rollback-and-close",
+        "assert",
+        "resolve:0",
+        "global-exit",
     ]
 
 
@@ -387,6 +847,7 @@ def test_execution_preflight_reports_the_invalid_runtime_setting_key() -> None:
                     f"runtime setting {key} must be a positive integer"
                 )
             ),
+            23,
         )
 
     assert raised.value.__cause__ is None
@@ -398,6 +859,9 @@ def test_builder_reuses_one_gate_quarantine_and_store_graph(
 ) -> None:
     settings = Settings(
         _env_file=None,
+        database_url=(
+            "postgresql+psycopg://webarchiver:webarchiver@localhost/webarchiver"
+        ),
         site_ai_package_store_root=str(tmp_path / "store"),
         site_ai_agent_run_root=str(tmp_path / "agents"),
         site_ai_invocation_state_root=str(tmp_path / "invocations"),
@@ -432,6 +896,15 @@ def test_builder_reuses_one_gate_quarantine_and_store_graph(
     captured: dict[str, object] = {}
 
     monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        dependencies,
+        "_runtime_http_proxy_url",
+        lambda current: (
+            None
+            if current is settings
+            else pytest.fail("proxy lookup must use the constructed settings")
+        ),
+    )
     monkeypatch.setattr(
         dependencies,
         "_recover_startup_boundary",
@@ -497,7 +970,15 @@ def test_builder_reuses_one_gate_quarantine_and_store_graph(
     monkeypatch.setattr(
         dependencies,
         "_preflight_execution_boundary",
-        lambda built, limits: events.append("preflight"),
+        lambda built, limits, apex_domain_id: (
+            captured.update(preflight_apex_domain_id=apex_domain_id)
+            or events.append("preflight")
+        ),
+    )
+    monkeypatch.setattr(
+        dependencies,
+        "_preflight_apex_domain_id",
+        lambda **kwargs: (captured.update(preflight_apex_query=kwargs) or 19),
     )
 
     result = dependencies.build_production_runtime_dependencies()
@@ -515,6 +996,12 @@ def test_builder_reuses_one_gate_quarantine_and_store_graph(
     assert result["repository"] is repository
     assert result["releases"] is releases
     assert result["candidates"] is candidates
+    assert captured["preflight_apex_domain_id"] == 19
+    assert captured["preflight_apex_query"] == {
+        "gate_backend": captured["gate_backend"],
+        "quarantine": captured["quarantine"],
+        "session_factory": dependencies.SessionLocal,
+    }
     assert "authoring_database_url" not in result
     assert events == [
         "overlay",
@@ -528,11 +1015,17 @@ def test_builder_reuses_one_gate_quarantine_and_store_graph(
 
 def test_startup_resource_recovery_accepts_only_managed_durable_ids(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state_root = tmp_path / "state"
     cgroup_root = tmp_path / "cgroup"
     state_root.mkdir()
     cgroup_root.mkdir()
+    monkeypatch.setattr(
+        dependencies,
+        "settle_all_authoring_cgroups",
+        lambda _root, *, deadline: 0,
+    )
     managed = state_root / ("a" * 32)
     managed.mkdir()
 
@@ -576,6 +1069,88 @@ def test_startup_resource_recovery_accepts_only_managed_durable_ids(
         dependencies._recover_startup_resources(
             isolation,
             control_connect=Connection,
+            data_role="site_ai_data",
+            deadline=dependencies.time.monotonic() + 1,
+        )
+
+
+def test_startup_resource_recovery_settles_authoring_before_runtime_groups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state"
+    cgroup_root = tmp_path / "cgroup"
+    state_root.mkdir()
+    cgroup_root.mkdir()
+    authoring = cgroup_root / f"authoring-p7-{'a' * 32}"
+    authoring.mkdir()
+    observed: list[tuple[Path, float]] = []
+
+    class Cursor:
+        def execute(self, _statement, _parameters):
+            return None
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            return None
+
+    class Connection:
+        autocommit = False
+
+        def cursor(self):
+            return Cursor()
+
+        def close(self):
+            return None
+
+    def settle(root: Path, *, deadline: float) -> int:
+        observed.append((root, deadline))
+        authoring.rmdir()
+        return 1
+
+    monkeypatch.setattr(dependencies, "settle_all_authoring_cgroups", settle)
+    isolation = SimpleNamespace(
+        invocation_state_root=state_root,
+        delegated_cgroup_root=cgroup_root,
+    )
+
+    assert dependencies._recover_startup_resources(
+        isolation,
+        control_connect=Connection,
+        data_role="site_ai_data",
+        deadline=dependencies.time.monotonic() + 1,
+    ) == ()
+    assert observed and observed[0][0] == cgroup_root
+
+
+@pytest.mark.parametrize("entry_kind", ("dangling", "regular"))
+def test_startup_resource_recovery_rejects_unknown_cgroup_entries(
+    tmp_path: Path,
+    entry_kind: str,
+) -> None:
+    state_root = tmp_path / "state"
+    cgroup_root = tmp_path / "cgroup"
+    state_root.mkdir()
+    cgroup_root.mkdir()
+    entry = cgroup_root / "unknown-entry"
+    if entry_kind == "dangling":
+        entry.symlink_to(cgroup_root / "absent", target_is_directory=True)
+    else:
+        entry.write_text("not a cgroup control", encoding="utf-8")
+    isolation = SimpleNamespace(
+        invocation_state_root=state_root,
+        delegated_cgroup_root=cgroup_root,
+    )
+
+    with pytest.raises(
+        dependencies.ProductionRuntimeDependencyError,
+        match="unknown durable identity",
+    ):
+        dependencies._recover_startup_resources(
+            isolation,
+            control_connect=lambda: None,
             data_role="site_ai_data",
             deadline=dependencies.time.monotonic() + 1,
         )

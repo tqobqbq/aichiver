@@ -5,7 +5,52 @@ import json
 import pytest
 
 from webarchiver.application.config_validation import validate_config
+from webarchiver.integer_limits import SIGNED_INT16_MAX, SIGNED_INT64_MAX
 from webarchiver.settings import Settings
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    (
+        "database_url",
+        "site_ai_data_database_url",
+        "site_ai_backend_control_database_url",
+    ),
+)
+def test_database_urls_reject_non_postgresql_backends_without_leaking_dsn(
+    field_name: str,
+) -> None:
+    secret_user = "url-validation-secret-user"
+    secret_password = "url-validation-secret-password"
+    rejected_url = (
+        f"mysql+pymysql://{secret_user}:{secret_password}@localhost/archive"
+    )
+
+    with pytest.raises(ValueError, match="must use the PostgreSQL backend") as raised:
+        Settings(_env_file=None, **{field_name: rejected_url})
+
+    rendered_error = str(raised.value)
+    assert secret_user not in rendered_error
+    assert secret_password not in rendered_error
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    (
+        "database_url",
+        "site_ai_data_database_url",
+        "site_ai_backend_control_database_url",
+    ),
+)
+def test_database_urls_reject_malformed_values_without_leaking_input(
+    field_name: str,
+) -> None:
+    secret_marker = "malformed-url-secret-marker"
+
+    with pytest.raises(ValueError, match="valid PostgreSQL SQLAlchemy URL") as raised:
+        Settings(_env_file=None, **{field_name: secret_marker})
+
+    assert secret_marker not in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -15,6 +60,24 @@ from webarchiver.settings import Settings
 def test_database_owner_role_is_one_safe_postgres_identifier(role: str) -> None:
     with pytest.raises(ValueError, match="database owner role"):
         Settings(_env_file=None, database_owner_role=role)
+
+
+def test_persisted_integer_configuration_matches_database_widths() -> None:
+    settings = Settings(
+        _env_file=None,
+        local_artifact_packfile_max_bytes=SIGNED_INT64_MAX,
+        plan_degraded_after=SIGNED_INT16_MAX,
+    )
+
+    assert settings.local_artifact_packfile_max_bytes == SIGNED_INT64_MAX
+    assert settings.plan_degraded_after == SIGNED_INT16_MAX
+    with pytest.raises(ValueError, match="local_artifact_packfile_max_bytes"):
+        Settings(
+            _env_file=None,
+            local_artifact_packfile_max_bytes=SIGNED_INT64_MAX + 1,
+        )
+    with pytest.raises(ValueError, match="plan_degraded_after"):
+        Settings(_env_file=None, plan_degraded_after=SIGNED_INT16_MAX + 1)
 
 
 def test_validate_config_accepts_single_active_topic_profile(tmp_path) -> None:

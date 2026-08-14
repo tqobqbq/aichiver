@@ -41,8 +41,8 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
         .all()
     )
     governance = {
-        "active_package_count": sum(1 for row in packages if row.status == "active"),
-        "updating_package_count": sum(1 for row in packages if row.status == "updating"),
+        "active_package_count": sum(1 for row in packages if row.is_active),
+        "updating_package_count": sum(1 for row in packages if not row.is_active),
         "waiting_apex_count": db.query(ApexDomain).filter(ApexDomain.site_ai_package_waiting.is_(True)).count(),
         "unfinished_job_count": db.query(LlmJob).count(),
     }
@@ -59,7 +59,7 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
             "packages": [
                 {
                     "id": row.id,
-                    "status": row.status,
+                    "status": _site_ai_package_status(row),
                 }
                 for row in recent_packages
             ],
@@ -218,10 +218,10 @@ def _storage_runtime_item(storage: dict[str, object]) -> dict[str, str]:
             storage.get("status"),
             _join_detail(
                 storage.get("storage_backend"),
-                f"{storage.get('active_artifact_count', 0)} active artifacts",
+                f"{storage.get('artifact_file_row_count', 0)} pack metadata rows",
                 f"{storage.get('valid_physical_pack_count', 0)} valid packs",
                 f"{storage.get('physical_orphan_pack_paths_count', 0)} physical orphan packs",
-                f"{storage.get('missing_reference_file_ids_count', 0)} missing referenced packs",
+                f"{storage.get('missing_pack_file_ids_count', 0)} missing packs",
             ),
         )
     return _runtime_item(
@@ -278,14 +278,15 @@ def _site_ai_operator_summary(db: Session) -> dict[str, object]:
     rows = db.query(SiteAiPackage).order_by(SiteAiPackage.id.desc()).limit(12).all()
     status_counts: dict[str, int] = {}
     for row in rows:
-        status_counts[row.status] = status_counts.get(row.status, 0) + 1
+        status = _site_ai_package_status(row)
+        status_counts[status] = status_counts.get(status, 0) + 1
     return {
         "total": len(rows),
         "status_counts": dict(sorted(status_counts.items())),
         "packages": [
             {
                 "id": row.id,
-                "status": row.status,
+                "status": _site_ai_package_status(row),
                 "current_binding_count": db.query(ApexDomain).filter(ApexDomain.site_ai_package_id == row.id).count(),
                 "pending_binding_count": db.query(ApexDomain).filter(ApexDomain.pending_site_ai_package_id == row.id).count(),
                 "updated_at": unix_seconds(row.updated_at),
@@ -293,3 +294,7 @@ def _site_ai_operator_summary(db: Session) -> dict[str, object]:
             for row in rows[:8]
         ],
     }
+
+
+def _site_ai_package_status(row: SiteAiPackage) -> str:
+    return "active" if row.is_active else "updating"

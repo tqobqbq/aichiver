@@ -11,7 +11,7 @@
 | Schema | `0001_fresh_schema` 是唯一 baseline；旧 script/trial/record-view 表不在 metadata 中；bootstrap 创建 active package `0` | 真实 PostgreSQL fresh bootstrap 与 drift gate 的最终全量回归 |
 | Package source | 非零 package 共用独立 bare Git；每包使用 `refs/packages/<id>/accepted`；candidate 在 Git 外按 job+digest 固定；release 是可校验、可重建的只读导出 | 多节点备份/恢复和每个发布 crash 边界的集成验证 |
 | Workflow | current/pending/waiting、`updating/active`、job claim epoch、modify/reject/accept、delete/recovery CAS 已有 fresh 实现；runner、reconciler 和 delete coordinator 已进入生产组合 | 应用 lifespan 长期运行、COMMIT 不确定、SIGKILL 和多进程恢复矩阵 |
-| Validation/runtime | 固定 `router.py:run` 与 `lifecycle.py:prepare/trial/LIMITS`；validation 严格一次 `prepare → trial → rollback`；正式接受只运行 `prepare`；每 invocation 新物理 DB connection 并关闭 | Linux cgroup v2、bubblewrap、scratch quota、helper/broker 总资源边界在目标部署环境中的验证 |
+| Validation/runtime | 固定 `router.py:run` 与 `lifecycle.py:prepare/trial/LIMITS`；validation 严格一次 `prepare → trial → rollback`；正式接受只运行 `prepare`；每 invocation 新物理 DB connection 并关闭；package child 使用无 egress network namespace，联网只经宿主 helper | Linux cgroup v2、bubblewrap、network namespace、scratch quota、helper/broker 总资源边界在目标部署环境中的验证 |
 | Routing | global/package gate、current 双读、waiting/updating 取消、maintenance/indeterminate 与 cursor 语义已接入生产 runtime；ProjectSession/fence 持有 lease 到 settlement | 真实 PostgreSQL、多进程和长期运行下覆盖所有入口的故障注入证明 |
 | 内容持久化 | 普通 routed fetch 默认不写 capture、Artifact、record 或 provenance；archive capture 是显式写入口 | 全运行面零隐式持久化回归和真实对象存储故障注入 |
 
@@ -47,9 +47,10 @@ package 为 active 且 immutable snapshot 有效，再取得并持续持有 pack
 使 scheduler 请求直接取消并推进 cursor，但不写 attempt/result；维护 gate 或数据库结果不确定时不取项、
 不运行也不推进。
 
-GET sweep 用短生命周期 `sweep_completions(round_number, url_id, kind)` 弥合 invocation COMMIT 与进程内
-cursor buffer：RUN success 将 authored effects、URL摘要和marker同事务提交，waiting/updating只提交
-cancelled marker。后续 cursor transaction复核marker、只推进连续完成前缀，并原子删除已消费marker；
+GET sweep 用短生命周期的单列 marker 表 `sweep_completions(url_id)` 弥合 invocation COMMIT 与进程内
+cursor buffer：当前轮次号只存于 singleton `sweep_state`，成功/失败/取消由 URL 结算事实表达，marker 不
+重复保存 round 或 outcome。RUN success 将 authored effects、URL摘要和marker同事务提交，waiting/updating
+只提交marker。后续 cursor transaction复核marker、只推进连续完成前缀，并原子删除已消费marker；
 重启因此不会重复执行已经实际提交但回包丢失的URL。
 
 `crawl_plans` 以 `(apex_domain_id, entrypoint)` 唯一。`entrypoint` 只是传给 `router.run` 的逻辑字符串，
@@ -156,6 +157,7 @@ data connection 回池路径。未来若引入复用，完整 session reset 与 
 child hello 时自检关键隔离事实：
 
 - package 进程只得到只读 snapshot、独立 scratch、RPC endpoint 和无项目凭据的 `ctx.db` client；
+- package 进程位于无宿主/公网 egress 的独立 network namespace；只读挂载目录中的 pathname Unix RPC socket 可用，普通 INET socket 无 route，raw socket 因零 capability 不可用，子进程继承同一边界；
 - 平台持有 PostgreSQL transaction；package 不能自行 commit/rollback或另建项目 DB connection；
 - broker 允许任意项目表的事务内 DDL/DML，但拒绝 transaction/session/role/cluster/server-file 管理；
 - cgroup v2 约束总 memory/PID，monotonic deadline 约束总时间，result/log/RPC/scratch 使用 effective limits；
@@ -163,12 +165,18 @@ child hello 时自检关键隔离事实：
 - broker process 新建并独占 physical DB connection，结算后总是关闭并证明 backend 已退出。
 
 上述代码实现和 hello 自检仍不是目标部署主机的端到端证据。当前文档不声称所有部署主机已具备
-delegated cgroup、bubblewrap、独立 UID/GID、mount/PID namespace 或 quota scratch；缺一项时 Site-AI
+delegated cgroup、bubblewrap、独立 UID/GID、network/mount/PID namespace 或 quota scratch；缺一项时 Site-AI
 执行应不可用，而不是降低隔离级别。
 
-允许 package 使用自建网络客户端、raw socket 和子进程，也允许三个入口联网。平台 helper 的 per-request
-和 apex 限速只约束 helper；直接网络只能由 invocation 总资源边界约束。任意项目表读取加任意出站网络
-意味着 candidate 与 package 是 trusted code；人工审核是发布门，不是防外传安全边界。
+三个入口只能通过 `ctx.http`、`ctx.browser` 或 `ctx.archive_capture` 出站，实际连接由宿主 helper worker
+执行。宿主 transport 可配置 `direct`、`pool:auto` 或 opaque route；runtime child 不按调用选择 route，也看不到
+proxy 坐标。`direct` 表示宿主 helper 直连，不表示 package namespace 有 egress。任意项目表读取加获准的
+helper 请求仍意味着 candidate 与 package 是 trusted code；人工审核是发布门，不是防外传安全边界。
+
+PlanRunner 为 scheduler invocation 创建 host-only budget。四种联网/归档 helper 在 dispatch 前预扣
+`max_fetches`，包括随后失败的 attempt；耗尽状态不能被候选捕获后清除。`max_seconds` 使用宿主 monotonic
+deadline，并收紧 package/helper 工作时间。边界清理成功的单纯预算耗尽按 plan continuation 结算，不能记作
+普通成功或 package failure。
 
 ## 持久化与回放
 
@@ -186,7 +194,7 @@ fetch 没有历史查询、统一 review、重提取或通用 replay 承诺。
 ## 目录与规范入口
 
 - HTTP 组合：`src/webarchiver/api/app.py`、`api/runtime.py`、`api/routes_site_ai.py`
-- 路由 gate：`src/webarchiver/route_packages/{gates,postgres_gates,routing,state_reader}.py`
+- 路由 gate：`src/webarchiver/route_packages/{gates,postgres_gates,routing,execution_context}.py`
 - lifecycle/runtime：`src/webarchiver/site_ai/{lifecycle_contract,lifecycle_executor,router_runtime}.py`
 - execution boundary：`src/webarchiver/site_ai/{invocation_supervisor,invocation_child,db_broker}.py`
 - source/release：`src/webarchiver/site_ai/{package_tree,package_repository,package_releases}.py`

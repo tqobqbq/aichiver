@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 import hashlib
 import hmac
@@ -21,7 +22,7 @@ from pathlib import Path
 import secrets
 import socket
 import struct
-from threading import Condition, Thread
+from threading import Condition, Lock, Thread, current_thread
 import time
 import re
 from typing import Protocol
@@ -42,17 +43,17 @@ _HEADER = struct.Struct("!Q")
 _PROTOCOL_VERSION = 1
 _LOGGER = logging.getLogger(__name__)
 _DIAGNOSTIC_TRACE_LIMIT = 64
+_HOST_EFFECT_LEDGER_CALL_LIMIT = 4096
 _DIAGNOSTIC_ROUTE_RE = re.compile(
     r"^(?:direct|pool:auto|pool:[0-9a-f]{8,64}|browser:direct)$"
 )
-_DIAGNOSTIC_MIME_RE = re.compile(
-    r"^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$"
-)
+_DIAGNOSTIC_MIME_RE = re.compile(r"^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$")
 HELPER_METHODS = frozenset(
     {
         "http.get",
         "http.post",
         "browser.fetch",
+        "ensure_crawl_plan",
         "submit_url",
         "store_artifact",
         "archive_capture",
@@ -61,6 +62,533 @@ HELPER_METHODS = frozenset(
 _NETWORK_HELPER_METHODS = frozenset(
     {"http.get", "http.post", "browser.fetch", "archive_capture"}
 )
+_HELPER_BACKEND_EFFECT_ISSUER = object()
+_HELPER_EFFECT_LEDGER_ISSUER = object()
+
+
+class PlanInvocationBudgetExhausted(RuntimeError):
+    """A host-owned plan slice reached its fetch or elapsed-time ceiling."""
+
+
+class PlanInvocationBudget:
+    """One host-only, monotonic plan budget shared by an invocation and broker."""
+
+    __slots__ = (
+        "max_fetches",
+        "max_seconds",
+        "_clock",
+        "_deadline",
+        "_exhausted_reason",
+        "_fetches",
+        "_lock",
+    )
+
+    def __init__(
+        self,
+        *,
+        max_fetches: int,
+        max_seconds: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if (
+            isinstance(max_fetches, bool)
+            or not isinstance(max_fetches, int)
+            or max_fetches <= 0
+        ):
+            raise ValueError("plan max_fetches must be a positive integer")
+        if (
+            isinstance(max_seconds, bool)
+            or not isinstance(max_seconds, (int, float))
+            or not math.isfinite(float(max_seconds))
+            or max_seconds <= 0
+        ):
+            raise ValueError("plan max_seconds must be finite and positive")
+        if not callable(clock):
+            raise TypeError("plan budget clock must be callable")
+        started_at = float(clock())
+        if not math.isfinite(started_at):
+            raise ValueError("plan budget clock must be finite")
+        self.max_fetches = max_fetches
+        self.max_seconds = float(max_seconds)
+        self._clock = clock
+        self._deadline = started_at + self.max_seconds
+        self._fetches = 0
+        self._exhausted_reason: str | None = None
+        self._lock = Lock()
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, object]) -> "PlanInvocationBudget":
+        if not isinstance(value, Mapping) or set(value) != {
+            "max_fetches",
+            "max_seconds",
+        }:
+            raise ValueError("plan budget must contain max_fetches and max_seconds")
+        return cls(
+            max_fetches=value["max_fetches"],  # type: ignore[arg-type]
+            max_seconds=value["max_seconds"],  # type: ignore[arg-type]
+        )
+
+    @property
+    def deadline(self) -> float:
+        return self._deadline
+
+    @property
+    def fetches(self) -> int:
+        with self._lock:
+            return self._fetches
+
+    @property
+    def exhausted(self) -> bool:
+        with self._lock:
+            return self._exhausted_reason is not None
+
+    @property
+    def exhausted_reason(self) -> str | None:
+        with self._lock:
+            return self._exhausted_reason
+
+    def as_dict(self) -> dict[str, int | float]:
+        return {
+            "max_fetches": self.max_fetches,
+            "max_seconds": self.max_seconds,
+        }
+
+    def check_elapsed(self) -> None:
+        """Latch elapsed exhaustion before any further helper-side effect."""
+
+        with self._lock:
+            self._raise_if_exhausted_locked()
+            if float(self._clock()) >= self._deadline:
+                self._exhausted_reason = "max_seconds"
+                self._raise_if_exhausted_locked()
+
+    def precharge_network_attempt(self) -> None:
+        """Charge one candidate-started helper attempt before backend entry."""
+
+        with self._lock:
+            self._raise_if_exhausted_locked()
+            if float(self._clock()) >= self._deadline:
+                self._exhausted_reason = "max_seconds"
+                self._raise_if_exhausted_locked()
+            if self._fetches >= self.max_fetches:
+                self._exhausted_reason = "max_fetches"
+                self._raise_if_exhausted_locked()
+            self._fetches += 1
+
+    def latch_elapsed_if_due(self) -> bool:
+        """Convert an expired host deadline into the stable plan terminal."""
+
+        with self._lock:
+            if (
+                self._exhausted_reason is None
+                and float(self._clock()) >= self._deadline
+            ):
+                self._exhausted_reason = "max_seconds"
+            return self._exhausted_reason == "max_seconds"
+
+    def _raise_if_exhausted_locked(self) -> None:
+        if self._exhausted_reason is not None:
+            raise PlanInvocationBudgetExhausted(
+                f"plan invocation budget exhausted: {self._exhausted_reason}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class HelperPhaseEvidence:
+    """Value-free host evidence for one diagnostic observation phase."""
+
+    attempted_network_calls: int
+    successful_network_calls: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.attempted_network_calls) is not int
+            or type(self.successful_network_calls) is not int
+            or self.attempted_network_calls < 0
+            or self.successful_network_calls < 0
+            or self.successful_network_calls > self.attempted_network_calls
+        ):
+            raise ValueError("helper phase evidence is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class HelperBackendEffect:
+    """Exact effect payload produced inside the trusted helper backend."""
+
+    method: str
+    requested_url: str | None = None
+    final_url: str | None = None
+    request_headers: tuple[tuple[str, str], ...] = ()
+    status_code: int | None = None
+    content_type: str | None = None
+    response_body: bytes | None = None
+    artifact_id: int | None = None
+    capture_kind: str | None = None
+    capture_id: int | None = None
+    url_id: int | None = None
+    request_artifact_id: int | None = None
+    response_artifact_id: int | None = None
+    plan_id: int | None = None
+    entrypoint: str | None = None
+    interval_seconds: int | None = None
+    apex_domain_id: int | None = None
+    submitted_url_id: int | None = None
+    persisted_finished_at: datetime | None = None
+    issuer: object = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.issuer is not _HELPER_BACKEND_EFFECT_ISSUER
+            or self.method not in HELPER_METHODS
+        ):
+            raise ValueError("helper backend effect is unavailable")
+        _validate_helper_backend_effect(self)
+
+    @property
+    def body_bytes(self) -> int | None:
+        return None if self.response_body is None else len(self.response_body)
+
+    @property
+    def body_sha256(self) -> str | None:
+        return (
+            None
+            if self.response_body is None
+            else hashlib.sha256(self.response_body).hexdigest()
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HelperEffectRecord:
+    """One monotonic host-only helper attempt and its exact trusted effect."""
+
+    call_index: int
+    phase: str
+    method: str
+    started_at: datetime
+    finished_at: datetime
+    result: str
+    requested_url: str | None
+    effect: HelperBackendEffect | None
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.call_index) is not int
+            or not 1 <= self.call_index <= _HOST_EFFECT_LEDGER_CALL_LIMIT
+            or not _bounded_effect_token(self.phase, maximum=64)
+            or self.method not in HELPER_METHODS
+            or type(self.started_at) is not datetime
+            or type(self.finished_at) is not datetime
+            or self.started_at.tzinfo is None
+            or self.finished_at.tzinfo is None
+            or self.finished_at < self.started_at
+            or not _bounded_effect_token(self.result, maximum=64)
+            or (
+                self.requested_url is not None
+                and not _valid_effect_url(self.requested_url)
+            )
+            or (self.result != "ok" and self.effect is not None)
+            or (
+                self.effect is not None
+                and self.effect.method != self.method
+            )
+            or (
+                self.method in _NETWORK_HELPER_METHODS
+                and self.result == "ok"
+                and self.effect is not None
+                and (
+                    self.requested_url is None
+                    or self.effect.requested_url is None
+                    or canonical_wire_url(self.requested_url)
+                    != canonical_wire_url(self.effect.requested_url)
+                )
+            )
+        ):
+            raise ValueError("helper effect record is unavailable")
+
+
+@dataclass(frozen=True, slots=True)
+class HelperEffectLedgerEvidence:
+    """Complete bounded ledger frozen only after helper settlement."""
+
+    broker: "InvocationHelperBroker"
+    broker_id: str
+    backend_id: str
+    records: tuple[HelperEffectRecord, ...]
+    total_body_bytes: int
+    owner_pid: int
+    owner_thread: Thread
+    issuer: object
+
+    def __post_init__(self) -> None:
+        if (
+            self.issuer is not _HELPER_EFFECT_LEDGER_ISSUER
+            or type(self.broker) is not InvocationHelperBroker
+            or self.broker.broker_id != self.broker_id
+            or self.broker.backend.backend_id != self.backend_id
+            or self.owner_pid != os.getpid()
+            or self.owner_thread is not current_thread()
+            or self.broker.settlement_proof is None
+            or not self.broker.settlement_proof.committable
+            or type(self.records) is not tuple
+            or len(self.records) > _HOST_EFFECT_LEDGER_CALL_LIMIT
+            or tuple(record.call_index for record in self.records)
+            != tuple(range(1, len(self.records) + 1))
+            or any(type(record) is not HelperEffectRecord for record in self.records)
+            or type(self.total_body_bytes) is not int
+            or self.total_body_bytes < 0
+            or self.total_body_bytes
+            != sum(
+                0
+                if record.effect is None or record.effect.response_body is None
+                else len(record.effect.response_body)
+                for record in self.records
+            )
+        ):
+            raise ValueError("helper effect ledger evidence is unavailable")
+
+
+def _validate_helper_backend_effect(effect: HelperBackendEffect) -> None:
+    """Reject malformed trusted-backend evidence before it enters a ledger."""
+
+    if (
+        not _valid_optional_effect_url(effect.requested_url)
+        or not _valid_optional_effect_url(effect.final_url)
+        or not _valid_effect_headers(effect.request_headers)
+        or not _valid_optional_http_status(effect.status_code)
+        or not _valid_optional_effect_text(effect.content_type, maximum=1024)
+        or (effect.response_body is not None and type(effect.response_body) is not bytes)
+        or not _valid_optional_positive_id(effect.artifact_id)
+        or (
+            effect.capture_kind is not None
+            and effect.capture_kind not in {"get", "post"}
+        )
+        or not _valid_optional_positive_id(effect.capture_id)
+        or not _valid_optional_positive_id(effect.url_id)
+        or not _valid_optional_positive_id(effect.request_artifact_id)
+        or not _valid_optional_positive_id(effect.response_artifact_id)
+        or not _valid_optional_positive_id(effect.plan_id)
+        or not _valid_optional_effect_text(effect.entrypoint, maximum=200)
+        or (
+            effect.interval_seconds is not None
+            and (
+                type(effect.interval_seconds) is not int
+                or not 1 <= effect.interval_seconds <= 2_147_483_647
+            )
+        )
+        or (
+            effect.apex_domain_id is not None
+            and (
+                type(effect.apex_domain_id) is not int
+                or not 1 <= effect.apex_domain_id <= 2_147_483_647
+            )
+        )
+        or not _valid_optional_positive_id(effect.submitted_url_id)
+        or (
+            effect.persisted_finished_at is not None
+            and (
+                type(effect.persisted_finished_at) is not datetime
+                or effect.persisted_finished_at.tzinfo is None
+            )
+        )
+    ):
+        raise ValueError("helper backend effect is unavailable")
+
+    network_only_absent = (
+        effect.artifact_id,
+        effect.capture_kind,
+        effect.capture_id,
+        effect.url_id,
+        effect.request_artifact_id,
+        effect.response_artifact_id,
+        effect.plan_id,
+        effect.entrypoint,
+        effect.interval_seconds,
+        effect.apex_domain_id,
+        effect.submitted_url_id,
+        effect.persisted_finished_at,
+    )
+    if effect.method in {"http.get", "http.post", "browser.fetch"}:
+        valid = bool(
+            effect.requested_url is not None
+            and effect.final_url is not None
+            and effect.response_body is not None
+            and all(value is None for value in network_only_absent)
+        )
+    elif effect.method == "submit_url":
+        valid = bool(
+            effect.requested_url is not None
+            and effect.submitted_url_id is not None
+            and effect.final_url is None
+            and effect.request_headers == ()
+            and effect.status_code is None
+            and effect.content_type is None
+            and effect.response_body is None
+            and all(
+                value is None
+                for value in (
+                    effect.artifact_id,
+                    effect.capture_kind,
+                    effect.capture_id,
+                    effect.url_id,
+                    effect.request_artifact_id,
+                    effect.response_artifact_id,
+                    effect.plan_id,
+                    effect.entrypoint,
+                    effect.interval_seconds,
+                    effect.persisted_finished_at,
+                )
+            )
+        )
+    elif effect.method == "ensure_crawl_plan":
+        valid = bool(
+            effect.plan_id is not None
+            and effect.entrypoint is not None
+            and effect.interval_seconds is not None
+            and effect.requested_url is None
+            and effect.final_url is None
+            and effect.request_headers == ()
+            and effect.status_code is None
+            and effect.content_type is None
+            and effect.response_body is None
+            and all(
+                value is None
+                for value in (
+                    effect.artifact_id,
+                    effect.capture_kind,
+                    effect.capture_id,
+                    effect.url_id,
+                    effect.request_artifact_id,
+                    effect.response_artifact_id,
+                    effect.submitted_url_id,
+                    effect.persisted_finished_at,
+                )
+            )
+        )
+    elif effect.method == "store_artifact":
+        valid = bool(
+            effect.response_body is not None
+            and effect.artifact_id is not None
+            and effect.requested_url is None
+            and effect.final_url is None
+            and effect.request_headers == ()
+            and effect.status_code is None
+            and all(
+                value is None
+                for value in (
+                    effect.capture_kind,
+                    effect.capture_id,
+                    effect.url_id,
+                    effect.request_artifact_id,
+                    effect.response_artifact_id,
+                    effect.plan_id,
+                    effect.entrypoint,
+                    effect.interval_seconds,
+                    effect.submitted_url_id,
+                    effect.persisted_finished_at,
+                )
+            )
+        )
+    else:
+        valid = bool(
+            effect.method == "archive_capture"
+            and effect.requested_url is not None
+            and effect.final_url is not None
+            and effect.response_body is not None
+            and effect.artifact_id is not None
+            and effect.capture_kind in {"get", "post"}
+            and effect.capture_id is not None
+            and effect.url_id is not None
+            and effect.persisted_finished_at is not None
+            and effect.plan_id is None
+            and effect.entrypoint is None
+            and effect.interval_seconds is None
+            and effect.submitted_url_id is None
+            and (
+                (
+                    effect.capture_kind == "get"
+                    and effect.request_artifact_id is None
+                    and effect.response_artifact_id is None
+                )
+                or (
+                    effect.capture_kind == "post"
+                    and effect.request_artifact_id is not None
+                    and effect.response_artifact_id == effect.artifact_id
+                )
+            )
+        )
+    if not valid:
+        raise ValueError("helper backend effect is unavailable")
+
+
+def _valid_optional_positive_id(value: object) -> bool:
+    return value is None or (
+        type(value) is int and 1 <= value <= 9_223_372_036_854_775_807
+    )
+
+
+def _valid_optional_http_status(value: object) -> bool:
+    return value is None or (type(value) is int and 100 <= value <= 599)
+
+
+def _valid_optional_effect_text(value: object, *, maximum: int) -> bool:
+    return value is None or (
+        type(value) is str
+        and 0 < len(value) <= maximum
+        and value == value.strip()
+        and value.isprintable()
+    )
+
+
+def _bounded_effect_token(value: object, *, maximum: int) -> bool:
+    return bool(
+        type(value) is str
+        and 0 < len(value) <= maximum
+        and all(character.isalnum() or character in "._-" for character in value)
+    )
+
+
+def _valid_effect_url(value: object) -> bool:
+    if type(value) is not str or not value or len(value.encode("utf-8")) > 16_384:
+        return False
+    try:
+        canonical_wire_url(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _valid_optional_effect_url(value: object) -> bool:
+    return value is None or _valid_effect_url(value)
+
+
+def _valid_effect_headers(value: object) -> bool:
+    if type(value) is not tuple or len(value) > 128:
+        return False
+    seen: set[str] = set()
+    for item in value:
+        if type(item) is not tuple or len(item) != 2:
+            return False
+        name, content = item
+        if (
+            type(name) is not str
+            or type(content) is not str
+            or not name
+            or len(name) > 256
+            or len(content) > 8_192
+            or not name.isascii()
+            or any(
+                not (character.isalnum() or character in "!#$%&'*+-.^_`|~")
+                for character in name
+            )
+            or any(
+                ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F
+                for character in content
+            )
+            or name.casefold() in seen
+        ):
+            return False
+        seen.add(name.casefold())
+    return True
 
 
 class HelperRpcError(RuntimeError):
@@ -111,6 +639,24 @@ class HelperEndpoint:
 
 
 @dataclass(frozen=True, slots=True)
+class HelperCommandSliceEvidence:
+    """Exact host-only result of one armed qualification command slice."""
+
+    phase: str
+    attempted_network_calls: int
+    successful_network_calls: int
+    network_urls: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class _HostCommandSlice:
+    phase: str
+    deadline: float
+    max_network_attempts: int
+    network_attempts: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class HelperBackendProof:
     backend_id: str
     settled: bool
@@ -133,6 +679,7 @@ class HelperSettlementProof:
     active_requests: int
     had_inflight_at_seal: bool
     call_failed: bool
+    plan_budget_exhausted: bool = False
 
     @property
     def settled(self) -> bool:
@@ -145,7 +692,19 @@ class HelperSettlementProof:
     @property
     def committable(self) -> bool:
         return bool(
-            self.settled and not self.had_inflight_at_seal and not self.call_failed
+            self.settled
+            and not self.had_inflight_at_seal
+            and not self.call_failed
+            and not self.plan_budget_exhausted
+        )
+
+    @property
+    def clean_budget_terminal(self) -> bool:
+        return bool(
+            self.settled
+            and not self.had_inflight_at_seal
+            and not self.call_failed
+            and self.plan_budget_exhausted
         )
 
 
@@ -220,7 +779,7 @@ class TransactionHelperBackend(Protocol):
 
 
 TransactionHelperFactory = Callable[
-    [BrokeredTransaction, Mapping[str, object], ExecutionFence],
+    [BrokeredTransaction, Mapping[str, object], ExecutionFence, int],
     TransactionHelperBackend,
 ]
 
@@ -235,6 +794,8 @@ class InvocationHelperBroker:
         deadline: float,
         budget: InvocationRpcBudget,
         apex_hostname: str | None = None,
+        plan_budget: PlanInvocationBudget | None = None,
+        on_plan_budget_exhausted: Callable[[], object] | None = None,
     ) -> None:
         if (
             isinstance(deadline, bool)
@@ -244,6 +805,16 @@ class InvocationHelperBroker:
             raise ValueError("helper deadline must be finite")
         if not isinstance(budget, InvocationRpcBudget):
             raise TypeError("helper broker requires an invocation RPC budget")
+        if plan_budget is not None and type(plan_budget) is not PlanInvocationBudget:
+            raise TypeError("helper broker plan budget must be host-created")
+        if (plan_budget is None) != (on_plan_budget_exhausted is None):
+            raise ValueError(
+                "helper broker plan budget requires one terminal fence"
+            )
+        if on_plan_budget_exhausted is not None and not callable(
+            on_plan_budget_exhausted
+        ):
+            raise TypeError("plan budget terminal fence must be callable")
         backend_id = getattr(backend, "backend_id", None)
         if not isinstance(backend_id, str) or not backend_id:
             raise TypeError("helper backend requires a stable identity")
@@ -251,9 +822,14 @@ class InvocationHelperBroker:
             if not callable(getattr(backend, name, None)):
                 raise TypeError(f"helper backend lacks {name}()")
         self.broker_id = uuid4().hex
+        self._owner_pid = os.getpid()
+        self._owner_thread = current_thread()
         self.backend = backend
         self.deadline = float(deadline)
         self.budget = budget
+        self.plan_budget = plan_budget
+        self._on_plan_budget_exhausted = on_plan_budget_exhausted
+        self._plan_budget_terminal_fenced = False
         self._condition = Condition()
         self._state = HelperBrokerState.OPEN
         self._ingress_sealed = False
@@ -273,6 +849,13 @@ class InvocationHelperBroker:
         self._diagnostic_digest_key = secrets.token_bytes(32)
         self._diagnostic_trace: list[HelperCallDiagnostic] = []
         self._diagnostic_trace_dropped = 0
+        self._phase_evidence: dict[str, list[int]] = {}
+        self._host_command_slice: _HostCommandSlice | None = None
+        self._effect_records: list[HelperEffectRecord] = []
+        self._effect_total_body_bytes = 0
+        self._effect_incomplete = False
+        self._effect_overflow = False
+        self._effect_frozen = False
 
     @property
     def state(self) -> HelperBrokerState:
@@ -291,7 +874,8 @@ class InvocationHelperBroker:
         with self._condition:
             phase = self._diagnostic_phase
             return tuple(
-                url for observed_phase, url in self._network_urls
+                url
+                for observed_phase, url in self._network_urls
                 if observed_phase == phase
             )
 
@@ -341,6 +925,137 @@ class InvocationHelperBroker:
             raise ValueError("helper diagnostic phase contains invalid characters")
         with self._condition:
             self._diagnostic_phase = phase
+            self._phase_evidence[phase] = [0, 0]
+
+    def phase_evidence(self, phase: str) -> HelperPhaseEvidence:
+        """Return exact network-attempt evidence for a host-created phase."""
+
+        if not isinstance(phase, str) or not phase or len(phase) > 64:
+            raise ValueError("helper diagnostic phase must be bounded text")
+        if not all(character.isalnum() or character in "._-" for character in phase):
+            raise ValueError("helper diagnostic phase contains invalid characters")
+        with self._condition:
+            counts = self._phase_evidence.get(phase)
+            if counts is None:
+                raise LookupError("helper diagnostic phase is unavailable")
+            attempted, successful = counts
+        return HelperPhaseEvidence(attempted, successful)
+
+    def begin_host_command_slice(
+        self,
+        *,
+        phase: str,
+        deadline: float,
+        max_network_attempts: int,
+    ) -> None:
+        """Arm a candidate-inaccessible deadline and network-attempt latch."""
+
+        if (
+            self._owner_pid != os.getpid()
+            or self._owner_thread is not current_thread()
+            or not isinstance(phase, str)
+            or not phase
+            or isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(float(deadline))
+            or isinstance(max_network_attempts, bool)
+            or not isinstance(max_network_attempts, int)
+            or max_network_attempts <= 0
+        ):
+            raise ValueError("helper command slice is invalid")
+        effective_deadline = min(self.deadline, float(deadline))
+        with self._condition:
+            if (
+                self._state is not HelperBrokerState.OPEN
+                or self._ingress_sealed
+                or self._host_command_slice is not None
+                or self._diagnostic_phase != phase
+                or effective_deadline <= time.monotonic()
+            ):
+                raise HelperClosed("helper command slice is unavailable")
+            self._host_command_slice = _HostCommandSlice(
+                phase=phase,
+                deadline=effective_deadline,
+                max_network_attempts=max_network_attempts,
+            )
+
+    def finish_host_command_slice(
+        self,
+        *,
+        phase: str,
+    ) -> HelperCommandSliceEvidence:
+        """Atomically close one slice and return only its exact helper facts."""
+
+        if (
+            self._owner_pid != os.getpid()
+            or self._owner_thread is not current_thread()
+        ):
+            raise HelperClosed("helper command slice is unavailable")
+        with self._condition:
+            active, self._host_command_slice = self._host_command_slice, None
+            if active is None or active.phase != phase:
+                raise HelperClosed("helper command slice is unavailable")
+            counts = self._phase_evidence.get(phase)
+            urls = tuple(
+                url
+                for observed_phase, url in self._network_urls
+                if observed_phase == phase
+            )
+            expired = time.monotonic() >= active.deadline
+        if expired:
+            raise HelperCallError(
+                "command_slice_expired",
+                "platform helper command expired",
+            )
+        if counts is None:
+            raise HelperCallError(
+                "command_slice_unavailable",
+                "platform helper command is unavailable",
+            )
+        return HelperCommandSliceEvidence(
+            phase=phase,
+            attempted_network_calls=counts[0],
+            successful_network_calls=counts[1],
+            network_urls=urls,
+        )
+
+    def freeze_host_effect_ledger(self) -> HelperEffectLedgerEvidence:
+        """Freeze the complete private ledger after exact helper settlement."""
+
+        if (
+            self._owner_pid != os.getpid()
+            or self._owner_thread is not current_thread()
+        ):
+            raise HelperSettlementError(
+                "helper effect ledger cannot be frozen"
+            )
+        with self._condition:
+            proof = self._proof
+            if (
+                self._effect_frozen
+                or proof is None
+                or not proof.committable
+                or self._active_requests != 0
+                or self._effect_incomplete
+                or self._effect_overflow
+                or len(self._effect_records) != self._last_call_id
+            ):
+                raise HelperSettlementError(
+                    "helper effect ledger cannot be frozen"
+                )
+            self._effect_frozen = True
+            records = tuple(self._effect_records)
+            total_body_bytes = self._effect_total_body_bytes
+        return HelperEffectLedgerEvidence(
+            broker=self,
+            broker_id=self.broker_id,
+            backend_id=self.backend.backend_id,
+            records=records,
+            total_body_bytes=total_body_bytes,
+            owner_pid=os.getpid(),
+            owner_thread=current_thread(),
+            issuer=_HELPER_EFFECT_LEDGER_ISSUER,
+        )
 
     def listen(self, directory: str | Path) -> HelperEndpoint:
         root = Path(os.path.abspath(os.fspath(Path(directory).expanduser())))
@@ -381,6 +1096,7 @@ class InvocationHelperBroker:
             if self._state is HelperBrokerState.OPEN:
                 self._state = HelperBrokerState.SEALED
             self._had_inflight_at_seal = self._active_requests != 0
+            self._host_command_slice = None
             listener, self._listener = self._listener, None
             client = self._client
             active = self._active_requests != 0
@@ -463,6 +1179,9 @@ class InvocationHelperBroker:
                 active_requests=self._active_requests,
                 had_inflight_at_seal=self._had_inflight_at_seal,
                 call_failed=self._call_failed,
+                plan_budget_exhausted=bool(
+                    self.plan_budget is not None and self.plan_budget.exhausted
+                ),
             )
             self._proof = proof
             self._state = HelperBrokerState.PROVED
@@ -581,13 +1300,34 @@ class InvocationHelperBroker:
         ):
             raise HelperRpcError("helper parameters must be an object")
         self._last_call_id = call_id
-        network_url = parameters.get("url") if method in _NETWORK_HELPER_METHODS else None
+        network_url = (
+            parameters.get("url") if method in _NETWORK_HELPER_METHODS else None
+        )
         started = time.monotonic()
+        started_at = datetime.now(UTC)
         with self._condition:
             diagnostic_phase = self._diagnostic_phase
         backend_timeout: float | None = None
         try:
-            backend_timeout = _remaining(self.deadline)
+            slice_deadline, slice_charged = self._admit_host_command_call(
+                phase=diagnostic_phase,
+                network=method in _NETWORK_HELPER_METHODS,
+            )
+            if self.plan_budget is not None:
+                if method in _NETWORK_HELPER_METHODS:
+                    self.plan_budget.precharge_network_attempt()
+                else:
+                    self.plan_budget.check_elapsed()
+            if method in _NETWORK_HELPER_METHODS and not slice_charged:
+                with self._condition:
+                    counts = self._phase_evidence.setdefault(
+                        diagnostic_phase, [0, 0]
+                    )
+                    counts[0] += 1
+            effective_deadline = self.deadline
+            if slice_deadline is not None:
+                effective_deadline = min(effective_deadline, slice_deadline)
+            backend_timeout = _remaining(effective_deadline)
             value = self.backend.invoke(
                 method,
                 parameters,
@@ -597,10 +1337,20 @@ class InvocationHelperBroker:
                     self.budget.remaining,
                 ),
             )
+            self._record_host_effect(
+                call_id=call_id,
+                phase=diagnostic_phase,
+                method=method,
+                parameters=parameters,
+                started_at=started_at,
+                result="ok",
+                successful=True,
+            )
             if _successful_network_result(network_url, value):
                 # This remains in the host broker only. It is used by the
                 # frozen validation gate and is never serialized to the model.
                 with self._condition:
+                    self._phase_evidence[diagnostic_phase][1] += 1
                     if len(self._network_urls) < 64:
                         self._network_urls.append(
                             (diagnostic_phase, network_url[:4096])
@@ -620,7 +1370,75 @@ class InvocationHelperBroker:
                 "id": call_id,
                 "value": _encode_value(value),
             }
+        except PlanInvocationBudgetExhausted as exc:
+            try:
+                self._fence_plan_budget_terminal()
+            except BaseException as fence_error:
+                self._record_host_effect(
+                    call_id=call_id,
+                    phase=diagnostic_phase,
+                    method=method,
+                    parameters=parameters,
+                    started_at=started_at,
+                    result="platform_helper_failed",
+                    successful=False,
+                )
+                self._record_diagnostic(
+                    phase=diagnostic_phase,
+                    call_id=call_id,
+                    method=method,
+                    parameters=parameters,
+                    backend_timeout=backend_timeout,
+                    started=started,
+                    result="platform_helper_failed",
+                    error=fence_error,
+                )
+                _LOGGER.error(
+                    "Site-AI plan budget terminal fence failed; error_kind=%s",
+                    type(fence_error).__name__,
+                )
+                self._poison()
+                return {
+                    "ok": False,
+                    "id": call_id,
+                    "error": "platform_helper_failed",
+                    "message": "platform helper failed",
+                }
+            self._record_host_effect(
+                call_id=call_id,
+                phase=diagnostic_phase,
+                method=method,
+                parameters=parameters,
+                started_at=started_at,
+                result="plan_budget_exhausted",
+                successful=False,
+            )
+            self._record_diagnostic(
+                phase=diagnostic_phase,
+                call_id=call_id,
+                method=method,
+                parameters=parameters,
+                backend_timeout=backend_timeout,
+                started=started,
+                result="plan_budget_exhausted",
+                error=exc,
+            )
+            return {
+                "ok": False,
+                "id": call_id,
+                "error": "plan_budget_exhausted",
+                "message": "plan invocation budget is exhausted",
+            }
         except HelperCallError as exc:
+            self._record_host_effect(
+                call_id=call_id,
+                phase=diagnostic_phase,
+                method=method,
+                parameters=parameters,
+                started_at=started_at,
+                result=exc.code,
+                successful=False,
+            )
             self._record_diagnostic(
                 phase=diagnostic_phase,
                 call_id=call_id,
@@ -638,6 +1456,15 @@ class InvocationHelperBroker:
                 "message": exc.public_message,
             }
         except BaseException as exc:
+            self._record_host_effect(
+                call_id=call_id,
+                phase=diagnostic_phase,
+                method=method,
+                parameters=parameters,
+                started_at=started_at,
+                result="platform_helper_failed",
+                successful=False,
+            )
             self._record_diagnostic(
                 phase=diagnostic_phase,
                 call_id=call_id,
@@ -660,6 +1487,124 @@ class InvocationHelperBroker:
                 "error": "platform_helper_failed",
                 "message": "platform helper failed",
             }
+
+    def _record_host_effect(
+        self,
+        *,
+        call_id: int,
+        phase: str,
+        method: str,
+        parameters: Mapping[str, object],
+        started_at: datetime,
+        result: str,
+        successful: bool,
+    ) -> None:
+        effect: HelperBackendEffect | None = None
+        incomplete = False
+        if successful:
+            take = getattr(self.backend, "take_host_effect", None)
+            if not callable(take):
+                incomplete = True
+            else:
+                try:
+                    candidate = take()
+                except BaseException:
+                    candidate = None
+                if (
+                    type(candidate) is not HelperBackendEffect
+                    or candidate.method != method
+                ):
+                    incomplete = True
+                else:
+                    effect = candidate
+        else:
+            clear = getattr(self.backend, "take_host_effect", None)
+            if callable(clear):
+                try:
+                    clear()
+                except BaseException:
+                    incomplete = True
+        requested_url: str | None = None
+        if method in _NETWORK_HELPER_METHODS:
+            try:
+                requested_url = canonical_wire_url(parameters.get("url"))
+            except (TypeError, ValueError):
+                incomplete = True
+        finished_at = datetime.now(UTC)
+        body_bytes = (
+            0
+            if effect is None or effect.response_body is None
+            else len(effect.response_body)
+        )
+        record = HelperEffectRecord(
+            call_index=call_id,
+            phase=phase,
+            method=method,
+            started_at=started_at,
+            finished_at=finished_at,
+            result=result,
+            requested_url=requested_url,
+            effect=effect,
+        )
+        with self._condition:
+            if (
+                len(self._effect_records) >= _HOST_EFFECT_LEDGER_CALL_LIMIT
+                or self._effect_total_body_bytes + body_bytes > self.budget.limit
+            ):
+                self._effect_overflow = True
+                return
+            if call_id != len(self._effect_records) + 1:
+                self._effect_incomplete = True
+                return
+            self._effect_records.append(record)
+            self._effect_total_body_bytes += body_bytes
+            self._effect_incomplete = self._effect_incomplete or incomplete
+
+    def _admit_host_command_call(
+        self,
+        *,
+        phase: str,
+        network: bool,
+    ) -> tuple[float | None, bool]:
+        """Check the active host slice and precharge before backend entry."""
+
+        with self._condition:
+            active = self._host_command_slice
+            if active is None:
+                return None, False
+            if active.phase != phase:
+                raise HelperCallError(
+                    "command_slice_unavailable",
+                    "platform helper command is unavailable",
+                )
+            if time.monotonic() >= active.deadline:
+                raise HelperCallError(
+                    "command_slice_expired",
+                    "platform helper command expired",
+                )
+            if not network:
+                return active.deadline, False
+            counts = self._phase_evidence.setdefault(phase, [0, 0])
+            counts[0] += 1
+            active.network_attempts += 1
+            if active.network_attempts > active.max_network_attempts:
+                raise HelperCallError(
+                    "command_slice_attempt_limit",
+                    "platform helper command attempt limit was exceeded",
+                )
+            return active.deadline, True
+
+    def _fence_plan_budget_terminal(self) -> None:
+        """Seal candidate DB ingress before it can observe budget exhaustion."""
+
+        with self._condition:
+            if self._plan_budget_terminal_fenced:
+                return
+            self._plan_budget_terminal_fenced = True
+        callback = self._on_plan_budget_exhausted
+        if callback is None:
+            raise RuntimeError("plan budget terminal fence is unavailable")
+        callback()
 
     def _record_diagnostic(
         self,
@@ -745,9 +1690,7 @@ def _successful_network_result(url: object, value: object) -> bool:
         return False
     status = value.get("status_code", value.get("http_status"))
     return (
-        isinstance(status, int)
-        and not isinstance(status, bool)
-        and 200 <= status < 300
+        isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300
     )
 
 
@@ -758,8 +1701,7 @@ def _diagnostic_apex_hostname(value: object) -> str | None:
         raise ValueError("helper diagnostic apex hostname must be text or None")
     hostname = value.strip().rstrip(".").casefold()
     if len(hostname) > 253 or any(
-        not label or len(label) > 63
-        for label in hostname.split(".")
+        not label or len(label) > 63 for label in hostname.split(".")
     ):
         raise ValueError("helper diagnostic apex hostname is invalid")
     return hostname
@@ -842,7 +1784,9 @@ def _effective_diagnostic_timeout(
 ) -> float | None:
     if backend is None or not math.isfinite(backend) or backend <= 0:
         return None
-    return round(min(float(backend), requested) if requested is not None else float(backend), 6)
+    return round(
+        min(float(backend), requested) if requested is not None else float(backend), 6
+    )
 
 
 def _diagnostic_route_id(backend: object, method: str) -> str | None:
@@ -987,16 +1931,20 @@ __all__ = [
     "HelperBackendProof",
     "HelperBackendTerminationUnknown",
     "HelperCallDiagnostic",
+    "HelperCommandSliceEvidence",
     "HelperBrokerState",
     "HelperCallError",
     "HelperClosed",
     "HelperEndpoint",
     "HelperLimitExceeded",
+    "HelperPhaseEvidence",
     "HelperRpcError",
     "HelperSettlementError",
     "HelperSettlementProof",
     "InvocationHelperBroker",
     "InvocationRpcBudget",
+    "PlanInvocationBudget",
+    "PlanInvocationBudgetExhausted",
     "TransactionHelperBackend",
     "TransactionHelperFactory",
 ]

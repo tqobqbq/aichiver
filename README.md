@@ -18,7 +18,8 @@ README 只提供入口和导航，不是需求或架构的独立权威来源。
 ## 当前实现摘要
 
 - 当前事实基线是本地 dirty working tree，包括未提交和未跟踪的实现；不能只从 `HEAD` 推断现状。
-- 本机 Python 3.11+ 与 PostgreSQL 是推荐运行方式；Docker / Compose 不是运行前提。
+- 项目数据库只支持 PostgreSQL，不维护 SQLite 方言兼容；本机 Python 3.11+ 是当前运行方式，Docker /
+  Compose 不是运行前提。
 - 对外 HTTP 面以 `src/webarchiver/api/app.py` 实际挂载的 router 为准。
 - Alembic唯一baseline/head是`0001_fresh_schema`；项目不提供旧库upgrade、backfill或兼容路径。
 - `get_urls` 是 GET frontier 事实表；`post_urls` 是 fire-once POST 端点注册表。

@@ -18,8 +18,9 @@ import json
 import math
 import errno
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import socket
+import stat
 import struct
 import sys
 from threading import Lock
@@ -28,6 +29,78 @@ from uuid import UUID
 
 _HEADER = struct.Struct("!Q")
 _VALUE_ENVELOPE = "$wa"
+_PACKAGE_ROOT = Path("/package")
+_CAPABILITY_KEYS = (
+    "CapInh",
+    "CapPrm",
+    "CapEff",
+    "CapBnd",
+    "CapAmb",
+)
+_LOCATION_PATH_BYTES = 1024
+_LOCATION_FUNCTION_BYTES = 256
+_LOCATION_FUNCTION_NAMES = frozenset(
+    {
+        "<module>",
+        "<lambda>",
+        "<listcomp>",
+        "<dictcomp>",
+        "<setcomp>",
+        "<genexpr>",
+    }
+)
+_DATABASE_ERROR_CODES = frozenset({"database_error", "sql_rejected"})
+_DATABASE_ERROR_MESSAGES = {
+    "database_error": "database operation failed",
+    "sql_rejected": "database statement is not permitted",
+}
+_PLAN_BUDGET_HELPER_ERROR = "plan_budget_exhausted"
+_PLAN_BUDGET_CONTROL_ERROR = "PlanBudgetExhausted"
+_PLAN_BUDGET_MESSAGE = "plan invocation budget is exhausted"
+_SQL_ARGUMENT_UNSET = object()
+_DATABASE_ERROR_ORIGIN = "ctx.db.execute"
+_DATABASE_DIAGNOSTIC_INTEGER_MAX = 2_147_483_647
+_DATABASE_ERROR_KINDS = frozenset(
+    {
+        "CardinalityViolation",
+        "CheckViolation",
+        "DataError",
+        "DatabaseError",
+        "DatatypeMismatch",
+        "DeadlockDetected",
+        "DependentObjectsStillExist",
+        "DuplicateColumn",
+        "DuplicateObject",
+        "DuplicateTable",
+        "ForeignKeyViolation",
+        "InsufficientPrivilege",
+        "IntegrityError",
+        "InterfaceError",
+        "InternalError",
+        "InvalidColumnReference",
+        "InvalidDatetimeFormat",
+        "InvalidForeignKey",
+        "InvalidTextRepresentation",
+        "NotNullViolation",
+        "NotSupportedError",
+        "NumericValueOutOfRange",
+        "ObjectInUse",
+        "OperationalError",
+        "ProgrammingError",
+        "QueryCanceled",
+        "SerializationFailure",
+        "StringDataRightTruncation",
+        "SyntaxError",
+        "TooManyConnections",
+        "UndefinedColumn",
+        "UndefinedObject",
+        "UndefinedTable",
+        "UniqueViolation",
+    }
+)
+_SQL_POLICY_REASON_CODES = frozenset(
+    {"positional_parameter_count_mismatch", "statement_policy_rejected"}
+)
 
 
 class _RpcBudget:
@@ -47,6 +120,137 @@ class _RpcBudget:
             if size < 0 or self.used + size > self.limit:
                 raise RuntimeError("invocation exceeded its rpc_bytes limit")
             self.used += size
+
+
+def _valid_database_error_kind(value):
+    return bool(type(value) is str and value in _DATABASE_ERROR_KINDS)
+
+
+def _valid_database_sqlstate(value):
+    return bool(
+        type(value) is str
+        and (
+            value == "unknown"
+            or (
+                len(value) == 5
+                and value.isascii()
+                and value.isalnum()
+                and value.upper() == value
+            )
+        )
+    )
+
+
+def _valid_database_diagnostic_integer(value):
+    return bool(type(value) is int and 1 <= value <= _DATABASE_DIAGNOSTIC_INTEGER_MAX)
+
+
+@dataclass(frozen=True, slots=True)
+class DatabaseErrorContext:
+    """Fixed-schema, value-free locator for one ctx.db failure."""
+
+    origin: str
+    error_kind: str
+    sqlstate: str
+    call_index: int
+    server_statement_position: int | None = None
+
+    def __post_init__(self):
+        if (
+            self.origin != _DATABASE_ERROR_ORIGIN
+            or not _valid_database_error_kind(self.error_kind)
+            or not _valid_database_sqlstate(self.sqlstate)
+            or not _valid_database_diagnostic_integer(self.call_index)
+            or (
+                self.server_statement_position is not None
+                and not _valid_database_diagnostic_integer(
+                    self.server_statement_position
+                )
+            )
+        ):
+            raise ValueError("database error context is invalid")
+
+
+def _parse_database_error_context(value):
+    if type(value) is not dict:
+        return None
+    required = {"origin", "error_kind", "sqlstate", "call_index"}
+    if set(value) not in (required, required | {"server_statement_position"}):
+        return None
+    try:
+        return DatabaseErrorContext(
+            origin=value["origin"],
+            error_kind=value["error_kind"],
+            sqlstate=value["sqlstate"],
+            call_index=value["call_index"],
+            server_statement_position=value.get("server_statement_position"),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _database_error_context_wire(value):
+    if not isinstance(value, DatabaseErrorContext):
+        return None
+    try:
+        verified = DatabaseErrorContext(
+            origin=value.origin,
+            error_kind=value.error_kind,
+            sqlstate=value.sqlstate,
+            call_index=value.call_index,
+            server_statement_position=value.server_statement_position,
+        )
+    except (AttributeError, TypeError, ValueError):
+        return None
+    payload = {
+        "origin": verified.origin,
+        "error_kind": verified.error_kind,
+        "sqlstate": verified.sqlstate,
+        "call_index": verified.call_index,
+    }
+    if verified.server_statement_position is not None:
+        payload["server_statement_position"] = verified.server_statement_position
+    return payload
+
+
+class DatabaseRpcError(RuntimeError):
+    """A value-safe database broker failure returned to authored code."""
+
+    __slots__ = ("database_context", "error_code", "reason_code")
+
+    def __init__(
+        self,
+        message,
+        *,
+        error_code=None,
+        reason_code=None,
+        database_context=None,
+    ):
+        if type(error_code) is not str or error_code not in _DATABASE_ERROR_CODES:
+            error_code = None
+        if (
+            error_code != "sql_rejected"
+            or type(reason_code) is not str
+            or reason_code not in _SQL_POLICY_REASON_CODES
+        ):
+            reason_code = None
+        if error_code != "database_error" or not isinstance(
+            database_context, DatabaseErrorContext
+        ):
+            database_context = None
+        super().__init__(_DATABASE_ERROR_MESSAGES.get(error_code, "ctx.db failed"))
+        self.error_code = error_code
+        self.reason_code = reason_code
+        self.database_context = database_context
+
+
+class _PlanBudgetExhausted(RuntimeError):
+    """Private marker for the trusted helper budget terminal."""
+
+    __slots__ = ()
+
+    def __init__(self):
+        super().__init__(f"{_PLAN_BUDGET_HELPER_ERROR}: {_PLAN_BUDGET_MESSAGE}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,12 +290,19 @@ class DatabaseClient:
         if not isinstance(hello, dict) or hello.get("ok") is not True:
             raise RuntimeError("ctx.db broker handshake failed")
 
-    def execute(self, statement, parameters=None):
+    def execute(
+        self,
+        sql=_SQL_ARGUMENT_UNSET,
+        parameters=None,
+        *,
+        statement=_SQL_ARGUMENT_UNSET,
+    ):
+        sql = _resolve_sql_argument(sql, statement)
         with self.__lock:
             self._send(
                 {
                     "op": "execute",
-                    "sql": statement,
+                    "sql": sql,
                     "params": _encode_value(parameters),
                 }
             )
@@ -126,11 +337,31 @@ class DatabaseClient:
                 rowcount = None
             return DatabaseResult(tuple(columns), tuple(rows), rowcount)
 
-    def scalar(self, statement, parameters=None):
-        return self.execute(statement, parameters).scalar()
+    def scalar(
+        self,
+        sql=_SQL_ARGUMENT_UNSET,
+        parameters=None,
+        *,
+        statement=_SQL_ARGUMENT_UNSET,
+    ):
+        return self.execute(
+            sql=sql,
+            parameters=parameters,
+            statement=statement,
+        ).scalar()
 
-    def scalars(self, statement, parameters=None):
-        return self.execute(statement, parameters).scalars()
+    def scalars(
+        self,
+        sql=_SQL_ARGUMENT_UNSET,
+        parameters=None,
+        *,
+        statement=_SQL_ARGUMENT_UNSET,
+    ):
+        return self.execute(
+            sql=sql,
+            parameters=parameters,
+            statement=statement,
+        ).scalars()
 
     def close(self):
         with self.__lock:
@@ -152,7 +383,41 @@ class DatabaseClient:
     def _raise_error(frame):
         if isinstance(frame, dict) and frame.get("ok") is False:
             message = frame.get("message")
-            raise RuntimeError(message if isinstance(message, str) else "ctx.db failed")
+            error_code = frame.get("error")
+            if error_code not in _DATABASE_ERROR_CODES:
+                raise RuntimeError(
+                    message if isinstance(message, str) else "ctx.db failed"
+                )
+            reason_code = frame.get("reason_code")
+            if (
+                error_code != "sql_rejected"
+                or type(reason_code) is not str
+                or reason_code not in _SQL_POLICY_REASON_CODES
+            ):
+                reason_code = None
+            database_context = (
+                _parse_database_error_context(frame.get("database"))
+                if error_code == "database_error"
+                else None
+            )
+            raise DatabaseRpcError(
+                _DATABASE_ERROR_MESSAGES.get(error_code, "ctx.db failed"),
+                error_code=error_code,
+                reason_code=reason_code,
+                database_context=database_context,
+            )
+
+
+def _resolve_sql_argument(sql, statement):
+    """Prefer the public ``sql=`` name while retaining the legacy alias."""
+
+    if sql is _SQL_ARGUMENT_UNSET:
+        if statement is _SQL_ARGUMENT_UNSET:
+            raise TypeError("ctx.db SQL is required")
+        return statement
+    if statement is not _SQL_ARGUMENT_UNSET:
+        raise TypeError("ctx.db SQL was provided more than once")
+    return sql
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +509,12 @@ class HelperClient:
                 or not message
             ):
                 self._protocol_error("ctx helper returned an invalid error response")
+            if error == _PLAN_BUDGET_HELPER_ERROR:
+                if message != _PLAN_BUDGET_MESSAGE:
+                    self._protocol_error(
+                        "ctx helper returned an invalid plan budget response"
+                    )
+                raise _PlanBudgetExhausted()
             raise RuntimeError(f"{error}: {message}")
 
     def close(self):
@@ -374,6 +645,34 @@ class InvocationContext:
         value = self.__helper.call("submit_url", {"url": url})
         return _positive_identifier(value, "submit_url")
 
+    def ensure_crawl_plan(self, entrypoint, interval_seconds):
+        if (
+            not isinstance(entrypoint, str)
+            or not entrypoint
+            or entrypoint != entrypoint.strip()
+            or len(entrypoint) > 200
+            or not entrypoint.isprintable()
+        ):
+            raise ValueError(
+                "ensure_crawl_plan entrypoint must be bounded canonical text"
+            )
+        if (
+            isinstance(interval_seconds, bool)
+            or not isinstance(interval_seconds, int)
+            or not 1 <= interval_seconds <= 2_147_483_647
+        ):
+            raise ValueError(
+                "ensure_crawl_plan interval_seconds must be a positive INTEGER"
+            )
+        value = self.__helper.call(
+            "ensure_crawl_plan",
+            {
+                "entrypoint": entrypoint,
+                "interval_seconds": interval_seconds,
+            },
+        )
+        return _positive_identifier(value, "ensure_crawl_plan")
+
     def store_artifact(self, data, content_type=None):
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError("store_artifact data must be bytes")
@@ -424,8 +723,7 @@ def _headers(value):
     if value is None:
         return {}
     if not isinstance(value, dict) or not all(
-        isinstance(key, str) and isinstance(item, str)
-        for key, item in value.items()
+        isinstance(key, str) and isinstance(item, str) for key, item in value.items()
     ):
         raise TypeError("headers must be a string mapping")
     return dict(value)
@@ -469,13 +767,17 @@ def _apex_identity(
         or not apex_hostname
         or apex_hostname != apex_hostname.strip()
         or len(apex_hostname) > 255
-        or any(ord(character) < 32 or ord(character) == 127 for character in apex_hostname)
+        or any(
+            ord(character) < 32 or ord(character) == 127 for character in apex_hostname
+        )
     ):
         raise RuntimeError("invocation apex identity is invalid")
     return int(apex_domain_id), apex_hostname
 
 
-def _parse_configuration(value: object) -> tuple[str, str, str, str, int | None, str | None]:
+def _parse_configuration(
+    value: object,
+) -> tuple[str, str, str, str, int | None, str | None]:
     """Parse the exact parent capability payload before opening any endpoint."""
 
     if (
@@ -543,11 +845,12 @@ def _fetch_response(value):
     if not isinstance(final_url, str):
         raise RuntimeError("fetch helper returned an invalid final URL")
     if not isinstance(headers, dict) or not all(
-        isinstance(key, str) and isinstance(item, str)
-        for key, item in headers.items()
+        isinstance(key, str) and isinstance(item, str) for key, item in headers.items()
     ):
         raise RuntimeError("fetch helper returned invalid headers")
-    if not isinstance(cookies, list) or not all(isinstance(item, dict) for item in cookies):
+    if not isinstance(cookies, list) or not all(
+        isinstance(item, dict) for item in cookies
+    ):
         raise RuntimeError("fetch helper returned invalid cookies")
     return HelperResponse(
         body=body,
@@ -633,7 +936,6 @@ def main() -> int:
     parser.add_argument("--runtime-uid", required=True, type=int)
     parser.add_argument("--runtime-gid", required=True, type=int)
     parser.add_argument("--masked-path", action="append", default=[])
-    parser.add_argument("--require-net-raw", action="store_true")
     args = parser.parse_args()
     if args.result_bytes <= 0 or args.rpc_bytes <= 0:
         raise SystemExit("invocation byte limits must be positive")
@@ -708,18 +1010,226 @@ def main() -> int:
                     raise ValueError("unknown invocation command")
                 send_result({"ok": True, "value": _encode_value(value)})
             except BaseException as exc:
-                send_result(
-                    {
-                        "ok": False,
-                        "error": type(exc).__name__,
-                        "message": str(exc),
-                    }
-                )
+                send_result(_failure_response(exc))
     finally:
         helper.close()
         db.close()
         control.close()
     return 0
+
+
+def _failure_response(exc, *, package_root=_PACKAGE_ROOT):
+    if type(exc) is _PlanBudgetExhausted:
+        # This marker can originate only from the private helper client path.
+        # Do not attach candidate frames or exception-controlled text.  The
+        # parent still classifies the terminal only from its host-owned budget.
+        return {
+            "ok": False,
+            "error": _PLAN_BUDGET_CONTROL_ERROR,
+            "message": _PLAN_BUDGET_MESSAGE,
+        }
+    response = {
+        "ok": False,
+        # The fixed label stays for host classification.  This invocation's own
+        # exception chain (type and message) crosses separately so repair
+        # feedback can name the real symptom; the host re-validates the shape
+        # and scrubs infrastructure coordinates before anything reaches the
+        # model.  Frames are validated again by the host; fixed database
+        # diagnostics cross verbatim.
+        "error": "PackageError",
+        "message": "candidate execution failed",
+    }
+    if isinstance(exc, DatabaseRpcError):
+        response["error"] = "DatabaseRpcError"
+        response["message"] = "ctx.db failed"
+        error_code = exc.error_code
+        reason_code = exc.reason_code
+        if type(error_code) is str and error_code in _DATABASE_ERROR_CODES:
+            response["message"] = _DATABASE_ERROR_MESSAGES[error_code]
+            response["error_code"] = error_code
+            if (
+                error_code == "sql_rejected"
+                and type(reason_code) is str
+                and reason_code in _SQL_POLICY_REASON_CODES
+            ):
+                response["reason_code"] = reason_code
+            if error_code == "database_error":
+                database_context = _database_error_context_wire(exc.database_context)
+                if database_context is not None:
+                    response["database"] = database_context
+    frames = _failure_frames(exc, package_root=package_root)
+    if frames:
+        response["frames"] = frames
+    if not isinstance(exc, DatabaseRpcError):
+        # ``ctx.db`` failures keep only the fixed database vocabulary above; a
+        # generic exception chain would risk re-carrying an underlying driver
+        # error.  Every other candidate failure attaches its own bounded chain.
+        chain = _exception_chain_wire(exc)
+        if chain:
+            response["exception_chain"] = chain
+    return response
+
+
+_EXCEPTION_CHAIN_LIMIT = 3
+_EXCEPTION_TYPE_CHARS = 64
+_EXCEPTION_MESSAGE_CHARS = 600
+
+
+def _exception_chain_wire(exc):
+    """Return this invocation's own bounded exception chain for repair feedback."""
+
+    try:
+        entries = []
+        seen = set()
+        current = exc
+        while current is not None and len(entries) < _EXCEPTION_CHAIN_LIMIT:
+            identity = id(current)
+            if identity in seen:
+                break
+            seen.add(identity)
+            name = type(current).__name__
+            if (
+                not isinstance(name, str)
+                or not name
+                or not name.isidentifier()
+                or len(name) > _EXCEPTION_TYPE_CHARS
+            ):
+                break
+            entry = {"type": name}
+            try:
+                message = str(current)
+            except BaseException:
+                message = ""
+            cleaned = _printable_exception_message(message)
+            if cleaned:
+                entry["message"] = cleaned
+            entries.append(entry)
+            follower = current.__cause__
+            if follower is None and not current.__suppress_context__:
+                follower = current.__context__
+            current = follower
+        return entries
+    except BaseException:
+        # Error reporting must never replace the authored failure.
+        return []
+
+
+def _printable_exception_message(value):
+    if not isinstance(value, str):
+        return None
+    normalized = " ".join(value.split())
+    cleaned = "".join(
+        character for character in normalized if character.isprintable()
+    )
+    if not cleaned:
+        return None
+    return cleaned[:_EXCEPTION_MESSAGE_CHARS]
+
+
+def _failure_frames(exc, *, package_root=_PACKAGE_ROOT):
+    """Return up to three nearest candidate frames ending at the symptom."""
+
+    try:
+        candidates = []
+        seen = set()
+        current = exc.__traceback__
+        while current is not None:
+            frame = current.tb_frame
+            relative = _package_python_path(
+                frame.f_code.co_filename,
+                package_root=package_root,
+            )
+            line = current.tb_lineno
+            function = frame.f_code.co_name
+            if (
+                relative is not None
+                and type(line) is int
+                and 1 <= line <= 2_147_483_647
+                and _safe_function_name(function)
+            ):
+                key = (relative, line, function)
+                if key not in seen:
+                    candidates.append(
+                        {
+                            "path": relative,
+                            "line": line,
+                            "function": function,
+                        }
+                    )
+                    seen.add(key)
+            current = current.tb_next
+        if not candidates:
+            return []
+        selected = candidates[-3:]
+        roles = ("upstream", "caller", "symptom")[-len(selected) :]
+        return [
+            dict(frame, role=role) for role, frame in zip(roles, selected, strict=True)
+        ]
+    except BaseException:
+        # Error reporting must never replace the authored failure, and an
+        # unprovable frame must never cross the child boundary.
+        return []
+
+
+def _package_python_path(filename, *, package_root):
+    if not isinstance(filename, str) or not filename:
+        return None
+    root = os.fspath(package_root)
+    prefix = root.rstrip("/") + "/"
+    if not filename.startswith(prefix):
+        return None
+    relative = filename[len(prefix) :]
+    if (
+        not relative
+        or "\\" in relative
+        or not _bounded_printable_utf8(relative, _LOCATION_PATH_BYTES)
+    ):
+        return None
+    path = PurePosixPath(relative)
+    if (
+        path.is_absolute()
+        or path.as_posix() != relative
+        or any(part in {"", ".", ".."} for part in path.parts)
+        or path.suffix != ".py"
+    ):
+        return None
+    if not _plain_package_python_file(Path(root), path):
+        return None
+    return relative
+
+
+def _plain_package_python_file(root, path):
+    try:
+        metadata = os.lstat(root)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            return False
+        current = root
+        for part in path.parts[:-1]:
+            current = current / part
+            metadata = os.lstat(current)
+            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+                return False
+        metadata = os.lstat(current / path.parts[-1])
+        return not stat.S_ISLNK(metadata.st_mode) and stat.S_ISREG(metadata.st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_function_name(value):
+    return (
+        isinstance(value, str)
+        and _bounded_printable_utf8(value, _LOCATION_FUNCTION_BYTES)
+        and (value.isidentifier() or value in _LOCATION_FUNCTION_NAMES)
+    )
+
+
+def _bounded_printable_utf8(value, limit):
+    if not value or not all(character.isprintable() for character in value):
+        return False
+    try:
+        return len(value.encode("utf-8")) <= limit
+    except UnicodeEncodeError:
+        return False
 
 
 def _encode_value(value):
@@ -903,36 +1413,26 @@ def _verify_boundary(args):
     status = {}
     for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
         key, separator, raw = line.partition(":")
-        if separator and key in {
-            "CapInh",
-            "CapPrm",
-            "CapEff",
-            "CapBnd",
-            "CapAmb",
-            "NoNewPrivs",
-        }:
+        if separator and key in {*_CAPABILITY_KEYS, "NoNewPrivs"}:
             status[key] = raw.strip()
-    if set(status) != {
-        "CapInh",
-        "CapPrm",
-        "CapEff",
-        "CapBnd",
-        "CapAmb",
-        "NoNewPrivs",
-    }:
+    if set(status) != {*_CAPABILITY_KEYS, "NoNewPrivs"}:
         raise RuntimeError("sandbox capability state is unavailable")
-    net_raw_bit = 1 << 13
-    expected_caps = net_raw_bit if args.require_net_raw else 0
-    if any(
-        int(status[key], 16) != expected_caps
-        for key in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
-    ):
+    try:
+        capabilities = {key: int(status[key], 16) for key in _CAPABILITY_KEYS}
+    except ValueError as exc:
+        raise RuntimeError("sandbox capability state is invalid") from exc
+    if any(capabilities.values()):
         raise RuntimeError("sandbox capability sets differ from the exact allowlist")
     if status["NoNewPrivs"] != "1":
         raise RuntimeError("sandbox does not enforce no_new_privs")
-    if args.require_net_raw:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
-        probe.close()
+
+    network_namespace = os.stat("/proc/self/ns/net")
+    if (
+        not stat.S_ISREG(network_namespace.st_mode)
+        or network_namespace.st_dev <= 0
+        or network_namespace.st_ino <= 0
+    ):
+        raise RuntimeError("sandbox network namespace identity is invalid")
 
     return {
         "uid": os.geteuid(),
@@ -945,7 +1445,11 @@ def _verify_boundary(args):
         "clean_environment": True,
         "clean_fds": True,
         "no_new_privileges": True,
-        "net_raw": bool(args.require_net_raw),
+        "network_namespace": {
+            "device": network_namespace.st_dev,
+            "inode": network_namespace.st_ino,
+        },
+        "capabilities": capabilities,
     }
 
 

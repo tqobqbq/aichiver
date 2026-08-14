@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import Engine
 from sqlalchemy.orm import sessionmaker
 
+from webarchiver.artifact_identity import artifact_content_key
 from webarchiver.application.topic_term_mining import (
     LexiconSnapshot,
     _lexicon_snapshot,
@@ -17,13 +20,16 @@ from webarchiver.application.topic_term_mining import (
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 from webarchiver.db.models import (
     ApexDomain,
+    Artifact,
+    ArtifactFile,
+    ContentTypeCode,
     FullDomain,
     GetCapture,
     GetUrl,
+    SiteAiPackage,
     TopicPageLabelRecord,
     TopicTermCandidate,
 )
-from webarchiver.db.models import Base
 from webarchiver.scoring.term_mining import (
     MinedTerm,
     MiningReport,
@@ -32,16 +38,38 @@ from webarchiver.scoring.term_mining import (
     TermMiningParameters,
 )
 from webarchiver.scoring.topic_profile import TopicProfile
+from webarchiver.storage.shared import path_digest
 
 
 @pytest.fixture()
-def db():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    session = sessionmaker(bind=engine, future=True, expire_on_commit=False)()
-    yield session
-    session.close()
-    engine.dispose()
+def db(postgres_database_engine: Engine):
+    session = sessionmaker(
+        bind=postgres_database_engine,
+        future=True,
+        expire_on_commit=False,
+    )()
+    session.add_all(
+        [
+            SiteAiPackage(id=0, is_active=True),
+            ArtifactFile(id=1, written_bytes=0),
+            ContentTypeCode(id=1, name="text/html"),
+        ]
+    )
+    session.flush()
+    session.add(
+        Artifact(
+            id=1,
+            file_id=1,
+            offset=0,
+            content_key=artifact_content_key(b""),
+            is_deleted=False,
+        )
+    )
+    session.commit()
+    try:
+        yield session
+    finally:
+        session.close()
 
 
 def _seed_url(db, *, host: str, path: str, topic_score: int, capture_id: int) -> GetUrl:
@@ -57,17 +85,28 @@ def _seed_url(db, *, host: str, path: str, topic_score: int, capture_id: int) ->
         full_domain = FullDomain(apex_domain_id=apex.id, subdomain=None)
         db.add(full_domain)
         db.flush()
-    capture = GetCapture(id=capture_id, url_id=0, artifact_id=None, http_status=200)
-    db.add(capture)
     row = GetUrl(
         full_domain_id=full_domain.id,
-        scheme_code=1,
+        is_https=True,
+        path_digest=path_digest(path),
         path=path,
         original_url=f"https://{host}{path}",
         topic_score=topic_score,
-        last_capture_id=capture_id,
     )
     db.add(row)
+    db.flush()
+    captured_at = datetime.now(UTC)
+    capture = GetCapture(
+        id=capture_id,
+        url_id=row.id,
+        artifact_id=1,
+        content_type_code=1,
+        http_status=200,
+        started_at=captured_at,
+        finished_at=captured_at,
+    )
+    db.add(capture)
+    row.last_capture_id = capture_id
     db.commit()
     return row
 

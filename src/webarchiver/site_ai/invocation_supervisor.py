@@ -13,14 +13,15 @@ import json
 import logging
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import struct
 import sys
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread
 import time
 from typing import Any
 from uuid import uuid4
@@ -30,6 +31,7 @@ from webarchiver.site_ai.db_broker import (
     BrokerEndpoint,
     BrokerSettlementError,
     ExecutionBoundaryUnknown,
+    SQL_POLICY_REASON_CODES,
     TransactionNotCommittable,
     _decode_value,
     _encode_value,
@@ -42,9 +44,12 @@ from webarchiver.site_ai.db_broker_resources import (
 from webarchiver.site_ai.errors import SiteAiPlatformExecutionError
 from webarchiver.site_ai.helper_rpc import (
     HelperEndpoint,
+    HelperPhaseEvidence,
     HelperSettlementError,
     InvocationHelperBroker,
     InvocationRpcBudget,
+    PlanInvocationBudget,
+    PlanInvocationBudgetExhausted,
     TransactionHelperFactory,
 )
 from webarchiver.site_ai.lifecycle_contract import ResolvedPackageContract
@@ -52,6 +57,14 @@ from webarchiver.site_ai.lifecycle_executor import InvocationContext
 from webarchiver.site_ai.package_tree import PackageTree
 
 _HEADER = struct.Struct("!Q")
+_PEER_CREDENTIALS = struct.Struct("3i")
+_CAPABILITY_KEYS = (
+    "CapInh",
+    "CapPrm",
+    "CapEff",
+    "CapBnd",
+    "CapAmb",
+)
 _REQUIRED_LIMIT_KEYS = frozenset(
     {
         "wall_seconds",
@@ -65,6 +78,73 @@ _REQUIRED_LIMIT_KEYS = frozenset(
 )
 _MOUNTED_SYSTEM_ROOT = Path("/usr")
 _LOGGER = logging.getLogger(__name__)
+_LOCATION_PATH_BYTES = 1024
+_LOCATION_FUNCTION_BYTES = 256
+_LOCATION_FUNCTION_NAMES = frozenset(
+    {
+        "<module>",
+        "<lambda>",
+        "<listcomp>",
+        "<dictcomp>",
+        "<setcomp>",
+        "<genexpr>",
+    }
+)
+_FAILURE_FRAME_ROLES = frozenset({"upstream", "caller", "symptom"})
+_FAILURE_FRAME_ROLE_SEQUENCES = frozenset(
+    {
+        (),
+        ("symptom",),
+        ("caller", "symptom"),
+        ("upstream", "caller", "symptom"),
+    }
+)
+_INVOCATION_STAGES = frozenset({"prepare", "trial", "run"})
+_DATABASE_ERROR_CODES = frozenset({"database_error", "sql_rejected"})
+_DATABASE_ERROR_MESSAGES = {
+    "database_error": "database operation failed",
+    "sql_rejected": "database statement is not permitted",
+}
+_DATABASE_ERROR_ORIGIN = "ctx.db.execute"
+_DATABASE_DIAGNOSTIC_INTEGER_MAX = 2_147_483_647
+_DATABASE_ERROR_KINDS = frozenset(
+    {
+        "CardinalityViolation",
+        "CheckViolation",
+        "DataError",
+        "DatabaseError",
+        "DatatypeMismatch",
+        "DeadlockDetected",
+        "DependentObjectsStillExist",
+        "DuplicateColumn",
+        "DuplicateObject",
+        "DuplicateTable",
+        "ForeignKeyViolation",
+        "InsufficientPrivilege",
+        "IntegrityError",
+        "InterfaceError",
+        "InternalError",
+        "InvalidColumnReference",
+        "InvalidDatetimeFormat",
+        "InvalidForeignKey",
+        "InvalidTextRepresentation",
+        "NotNullViolation",
+        "NotSupportedError",
+        "NumericValueOutOfRange",
+        "ObjectInUse",
+        "OperationalError",
+        "ProgrammingError",
+        "QueryCanceled",
+        "SerializationFailure",
+        "StringDataRightTruncation",
+        "SyntaxError",
+        "TooManyConnections",
+        "UndefinedColumn",
+        "UndefinedObject",
+        "UndefinedTable",
+        "UniqueViolation",
+    }
+)
 _PLATFORM_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_MASK_PATHS = (
     (_PLATFORM_PACKAGE_ROOT,)
@@ -72,18 +152,241 @@ _DEFAULT_MASK_PATHS = (
     and _PLATFORM_PACKAGE_ROOT.is_relative_to(_MOUNTED_SYSTEM_ROOT)
     else ()
 )
+_INVOCATION_FEEDBACK_SEAL = object()
 
 
 class IsolationUnavailable(SiteAiPlatformExecutionError):
     """The configured host cannot establish the promised Linux boundary."""
 
 
+class InvocationStartupUnavailable(SiteAiPlatformExecutionError):
+    """The isolated child failed before it could receive candidate source."""
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationFailureFrame:
+    """One bounded candidate-relative traceback hint."""
+
+    role: str
+    path: str
+    line: int
+    function: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.role) is not str
+            or self.role not in _FAILURE_FRAME_ROLES
+            or _canonical_location_path(self.path) is None
+            or type(self.line) is not int
+            or not 1 <= self.line <= 2_147_483_647
+            or not _safe_location_function(self.function)
+        ):
+            raise ValueError("invocation failure frame is invalid")
+
+
+_CANDIDATE_ERROR_LIMIT = 3
+_CANDIDATE_ERROR_TYPE_CHARS = 64
+_CANDIDATE_ERROR_MESSAGE_CHARS = 600
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationCandidateError:
+    """One bounded entry from this invocation's own exception chain.
+
+    The text is the candidate run's single-round symptom, allowed to cross to
+    repair feedback after the feedback builder scrubs infrastructure
+    coordinates; it never carries prior-round or host-secret material because
+    the sandboxed child cannot observe any.
+    """
+
+    type: str
+    message: str = ""
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.type) is not str
+            or not self.type.isidentifier()
+            or len(self.type) > _CANDIDATE_ERROR_TYPE_CHARS
+            or type(self.message) is not str
+            or len(self.message) > _CANDIDATE_ERROR_MESSAGE_CHARS
+            or any(
+                not character.isprintable() for character in self.message
+            )
+        ):
+            raise ValueError("invocation candidate error is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationDatabaseErrorContext:
+    """One fixed-schema, value-free ctx.db failure locator."""
+
+    origin: str
+    error_kind: str
+    sqlstate: str
+    call_index: int
+    server_statement_position: int | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.origin != _DATABASE_ERROR_ORIGIN
+            or not _safe_database_error_kind(self.error_kind)
+            or not _safe_database_sqlstate(self.sqlstate)
+            or not _safe_database_diagnostic_integer(self.call_index)
+            or (
+                self.server_statement_position is not None
+                and not _safe_database_diagnostic_integer(
+                    self.server_statement_position
+                )
+            )
+        ):
+            raise ValueError("invocation database error context is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationFeedbackProjection:
+    """Supervisor-sealed model feedback containing only the host phase."""
+
+    stage: str | None
+    _seal: object
+
+    def __post_init__(self) -> None:
+        if (
+            self.stage is not None
+            and (type(self.stage) is not str or self.stage not in _INVOCATION_STAGES)
+        ) or self._seal is not _INVOCATION_FEEDBACK_SEAL:
+            raise ValueError("invocation feedback projection is invalid")
+
+
 class InvocationFailed(RuntimeError):
     """Package import, execution, output, or cleanup failed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        frames: tuple[InvocationFailureFrame, ...] = (),
+        candidate_errors: tuple[InvocationCandidateError, ...] = (),
+        stage: str | None = None,
+        error_code: str | None = None,
+        reason_code: str | None = None,
+        database_context: InvocationDatabaseErrorContext | None = None,
+        _feedback_projection: InvocationFeedbackProjection | None = None,
+        _feedback_seal: object | None = None,
+    ) -> None:
+        if type(frames) is not tuple or not all(
+            isinstance(frame, InvocationFailureFrame) for frame in frames
+        ):
+            raise TypeError("invocation failure frames are invalid")
+        if (
+            type(candidate_errors) is not tuple
+            or len(candidate_errors) > _CANDIDATE_ERROR_LIMIT
+            or not all(
+                isinstance(entry, InvocationCandidateError)
+                for entry in candidate_errors
+            )
+        ):
+            raise TypeError("invocation candidate errors are invalid")
+        roles = tuple(frame.role for frame in frames)
+        if roles not in _FAILURE_FRAME_ROLE_SEQUENCES:
+            raise ValueError("invocation failure frame order is invalid")
+        identities = tuple((frame.path, frame.line, frame.function) for frame in frames)
+        if len(identities) != len(set(identities)):
+            raise ValueError("invocation failure frames contain a duplicate")
+        if stage is not None and (
+            type(stage) is not str or stage not in _INVOCATION_STAGES
+        ):
+            raise ValueError("invocation failure stage is invalid")
+        if error_code is not None and (
+            type(error_code) is not str or error_code not in _DATABASE_ERROR_CODES
+        ):
+            raise ValueError("invocation failure error code is invalid")
+        if reason_code is not None and (
+            type(reason_code) is not str
+            or reason_code not in SQL_POLICY_REASON_CODES
+            or error_code != "sql_rejected"
+        ):
+            raise ValueError("invocation failure reason code is invalid")
+        if database_context is not None and (
+            not isinstance(database_context, InvocationDatabaseErrorContext)
+            or error_code != "database_error"
+        ):
+            raise ValueError("invocation failure database context is invalid")
+        if _feedback_projection is not None and not isinstance(
+            _feedback_projection,
+            InvocationFeedbackProjection,
+        ):
+            raise TypeError("invocation feedback projection is invalid")
+        if (
+            _feedback_projection is not None
+            and _feedback_seal is not _INVOCATION_FEEDBACK_SEAL
+        ):
+            raise ValueError("invocation feedback projection is not supervisor sealed")
+        if error_code is not None:
+            message = f"DatabaseRpcError: {_DATABASE_ERROR_MESSAGES[error_code]}"
+        super().__init__(message)
+        self.frames = frames
+        self.candidate_errors = candidate_errors
+        self.stage = stage
+        self.error_code = error_code
+        self.reason_code = reason_code
+        self.database_context = database_context
+        self.__feedback_projection = _feedback_projection
+
+    def _model_feedback_projection(self) -> InvocationFeedbackProjection | None:
+        """Return only the immutable projection sealed by the supervisor."""
+
+        return self.__feedback_projection
+
+
+def invocation_feedback_projection(
+    error: BaseException,
+) -> InvocationFeedbackProjection | None:
+    """Read the base-class private seal without invoking subclass hooks."""
+
+    if not isinstance(error, InvocationFailed):
+        return None
+    try:
+        projection = object.__getattribute__(
+            error,
+            "_InvocationFailed__feedback_projection",
+        )
+    except (AttributeError, TypeError):
+        return None
+    return (
+        projection
+        if type(projection) is InvocationFeedbackProjection
+        and projection._seal is _INVOCATION_FEEDBACK_SEAL
+        else None
+    )
 
 
 class InvocationDeadlineExceeded(InvocationFailed):
     """The single monotonic invocation deadline expired."""
+
+
+def _with_feedback_stage(
+    projection: InvocationFeedbackProjection | None,
+    stage: str | None,
+) -> InvocationFeedbackProjection | None:
+    if stage is None or (projection is not None and projection.stage == stage):
+        return projection
+    if projection is not None and projection.stage is not None:
+        return projection
+    return InvocationFeedbackProjection(
+        stage=stage,
+        _seal=_INVOCATION_FEEDBACK_SEAL,
+    )
+
+
+def _host_feedback_projection(stage: str | None) -> InvocationFeedbackProjection | None:
+    """Seal only a stage supplied by the host command dispatcher."""
+
+    if stage is None:
+        return None
+    return InvocationFeedbackProjection(
+        stage=stage,
+        _seal=_INVOCATION_FEEDBACK_SEAL,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +451,6 @@ class LinuxIsolationConfig:
     bubblewrap: Path = Path("/usr/bin/bwrap")
     privilege_launcher: Path = Path("/usr/bin/setpriv")
     python: Path = Path(sys.executable)
-    require_cap_net_raw: bool = True
     cleanup_seconds: float = 10.0
     mask_paths: tuple[Path, ...] = _DEFAULT_MASK_PATHS
 
@@ -184,6 +486,7 @@ class InvocationSettlementProof:
     db_backend_pid: int
     helper_broker_id: str
     helper_backend_id: str
+    plan_budget_exhausted: bool = False
     cleanup_debt: tuple[str, ...] = ()
 
 
@@ -285,6 +588,7 @@ class LinuxInvocationSupervisor:
         limits: Mapping[str, object],
         authorization: ExecutionFence,
         source: Path | None = None,
+        plan_budget: PlanInvocationBudget | None = None,
     ) -> LinuxInvocation:
         if not isinstance(contract, ResolvedPackageContract):
             raise TypeError("resolved package contract is required")
@@ -292,6 +596,8 @@ class LinuxInvocationSupervisor:
             getattr(authorization, "quarantine", None)
         ):
             raise TypeError("invocation requires an ExecutionFence")
+        if plan_budget is not None and type(plan_budget) is not PlanInvocationBudget:
+            raise TypeError("invocation plan budget must be host-created")
         authorization.assert_active()
         if source is not None:
             PackageTree.capture(source).require_digest(contract.digest)
@@ -302,6 +608,7 @@ class LinuxInvocationSupervisor:
             contract=contract,
             limits=parsed_limits,
             authorization=authorization,
+            plan_budget=plan_budget,
         )
 
 
@@ -315,14 +622,23 @@ class LinuxInvocation:
         contract: ResolvedPackageContract,
         limits: InvocationLimits,
         authorization: ExecutionFence,
+        plan_budget: PlanInvocationBudget | None = None,
     ) -> None:
         self._supervisor = supervisor
+        self._owner_pid = os.getpid()
+        self._owner_thread = current_thread()
         self._contract = contract
         self._limits = limits
         self._authorization = authorization
+        self._plan_budget = plan_budget
         authorization.assert_active()
         self._id = uuid4().hex
-        self._deadline = time.monotonic() + limits.wall_seconds
+        runtime_deadline = time.monotonic() + limits.wall_seconds
+        self._deadline = (
+            runtime_deadline
+            if plan_budget is None
+            else min(runtime_deadline, plan_budget.deadline)
+        )
         self._root = supervisor.state_root / self._id
         self._cleanup_debt: list[str] = []
         self._listener: socket.socket | None = None
@@ -370,6 +686,7 @@ class LinuxInvocation:
         self._result_used = 0
         self._apex_domain_id: int | None = None
         self._apex_hostname: str | None = None
+        self._host_command_deadline: float | None = None
 
     def bind_transaction(
         self,
@@ -397,12 +714,17 @@ class LinuxInvocation:
                 transaction,
                 self._limits.as_dict(),
                 self._authorization,
+                apex_domain_id,
             )
             helper = InvocationHelperBroker(
                 helper_backend,
                 deadline=self._deadline,
                 budget=transaction.rpc_budget,
                 apex_hostname=apex_hostname,
+                plan_budget=self._plan_budget,
+                on_plan_budget_exhausted=(
+                    None if self._plan_budget is None else transaction.seal
+                ),
             )
             self._helper = helper
             helper_endpoint = helper.listen(self._ipc / "helper")
@@ -418,7 +740,7 @@ class LinuxInvocation:
             control = self._accept_child_control(listener)
             control.settimeout(self._remaining())
             hello = self._receive_rpc(control)
-            if not self._valid_child_hello(hello):
+            if not self._valid_child_hello(hello, control):
                 raise InvocationFailed("child control capability is invalid")
             self._control = control
             self._authorization.assert_active()
@@ -450,13 +772,17 @@ class LinuxInvocation:
     def invoke(self, loaded: object, hook: str, ctx: object) -> object:
         if loaded is not self or hook not in {"prepare", "trial"}:
             raise TypeError("invalid lifecycle invocation")
-        return self._command({"op": "invoke", "entry": hook, "request": None})
+        return self._command(
+            {"op": "invoke", "entry": hook, "request": None},
+            stage=hook,
+        )
 
     def invoke_router(self, request: Mapping[str, object]) -> object:
         if not isinstance(request, Mapping):
             raise TypeError("router request must be a mapping")
         return self._command(
-            {"op": "invoke", "entry": "run", "request": _encode_value(dict(request))}
+            {"op": "invoke", "entry": "run", "request": _encode_value(dict(request))},
+            stage="run",
         )
 
     @property
@@ -482,6 +808,20 @@ class LinuxInvocation:
         helper = self._helper
         if helper is not None:
             helper.set_diagnostic_phase(phase)
+
+    def phase_evidence(self, phase: str) -> HelperPhaseEvidence:
+        """Expose only value-free helper counters to host validation."""
+
+        helper = self._helper
+        if helper is None:
+            raise InvocationFailed("helper phase evidence is unavailable")
+        return helper.phase_evidence(phase)
+
+    @property
+    def requires_plan_route_evidence(self) -> bool:
+        """Production invocations always require helper-owned route proof."""
+
+        return True
 
     def close_ingress(self) -> None:
         with self._lock:
@@ -635,11 +975,18 @@ class LinuxInvocation:
             assert helper_proof is not None and broker_proof is not None
             invocation_failures: list[BaseException] = []
             if not helper_proof.committable:
-                invocation_failures.append(
-                    HelperSettlementError(
-                        "helper work completed without a committable boundary"
+                if helper_proof.clean_budget_terminal:
+                    invocation_failures.append(
+                        PlanInvocationBudgetExhausted(
+                            "plan invocation budget is exhausted"
+                        )
                     )
-                )
+                else:
+                    invocation_failures.append(
+                        HelperSettlementError(
+                            "helper work completed without a committable boundary"
+                        )
+                    )
             if not broker_proof.committable:
                 invocation_failures.append(
                     TransactionNotCommittable(
@@ -663,6 +1010,7 @@ class LinuxInvocation:
                 db_backend_pid=broker_proof.db_backend_pid,
                 helper_broker_id=helper_proof.broker_id,
                 helper_backend_id=helper_proof.backend_id,
+                plan_budget_exhausted=helper_proof.clean_budget_terminal,
                 cleanup_debt=self.cleanup_debt,
             )
             if invocation_failures:
@@ -773,7 +1121,7 @@ class LinuxInvocation:
             "--unshare-pid",
             "--unshare-uts",
             "--unshare-cgroup-try",
-            "--share-net",
+            "--unshare-net",
             "--die-with-parent",
             "--new-session",
             "--clearenv",
@@ -866,8 +1214,6 @@ class LinuxInvocation:
                 "CAP_SETPCAP",
             )
         )
-        if config.require_cap_net_raw:
-            arguments.extend(("--cap-add", "CAP_NET_RAW"))
         # Bind only the small files needed for DNS/TLS; no project, home,
         # credentials, database socket, candidate store, or Git directory.
         for source, destination in (
@@ -894,21 +1240,9 @@ class LinuxInvocation:
                 "--regid",
                 str(config.runtime_gid),
                 "--clear-groups",
-                (
-                    "--bounding-set=-all,+net_raw"
-                    if config.require_cap_net_raw
-                    else "--bounding-set=-all"
-                ),
-                (
-                    "--inh-caps=-all,+net_raw"
-                    if config.require_cap_net_raw
-                    else "--inh-caps=-all"
-                ),
-                (
-                    "--ambient-caps=-all,+net_raw"
-                    if config.require_cap_net_raw
-                    else "--ambient-caps=-all"
-                ),
+                "--bounding-set=-all",
+                "--inh-caps=-all",
+                "--ambient-caps=-all",
                 "--no-new-privs",
                 os.fspath(config.python),
                 "-I",
@@ -931,8 +1265,6 @@ class LinuxInvocation:
         )
         for path in config.mask_paths:
             arguments.extend(("--masked-path", os.fspath(path)))
-        if config.require_cap_net_raw:
-            arguments.append("--require-net-raw")
         return tuple(arguments)
 
     def _accept_child_control(self, listener: socket.socket) -> socket.socket:
@@ -944,38 +1276,38 @@ class LinuxInvocation:
             except TimeoutError:
                 pid = self._pid
                 if pid is None:
-                    raise InvocationFailed(
+                    failure = InvocationStartupUnavailable(
                         "package child disappeared before control handshake"
                     )
-                try:
-                    observed, _status = os.waitpid(pid, os.WNOHANG)
-                except ChildProcessError:
-                    observed = pid
-                except InterruptedError:
-                    continue
-                if observed != pid:
-                    continue
-                self._pid = None
-                self._child_reaped = True
-                output = self._output
-                if output is not None:
+                else:
                     try:
-                        output.join(time.monotonic() + 0.2)
-                    except InvocationDeadlineExceeded:
-                        pass
-                categories = (
-                    () if output is None else output.diagnostic_categories
-                )
-                suffix = (
-                    ""
-                    if not categories
-                    else "; stderr_categories=" + ",".join(categories)
-                )
-                raise InvocationFailed(
-                    "package child exited before control handshake" + suffix
-                )
+                        observed, status = os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        observed, status = pid, None
+                    except InterruptedError:
+                        continue
+                    if observed != pid:
+                        continue
+                    self._pid = None
+                    self._child_reaped = True
+                    output = self._output
+                    if output is not None:
+                        try:
+                            output.join(time.monotonic() + 0.2)
+                        except InvocationDeadlineExceeded:
+                            pass
+                    categories = () if output is None else output.diagnostic_categories
+                    suffix = "; child_exit=" + _handshake_exit_category(status)
+                    if categories:
+                        suffix += "; stderr_categories=" + ",".join(categories)
+                    failure = InvocationStartupUnavailable(
+                        "package child exited before control handshake" + suffix
+                    )
+            # Raise outside the polling ``except`` suite so its expected
+            # TimeoutError cannot become a misleading diagnostic context.
+            raise failure
 
-    def _valid_child_hello(self, value: object) -> bool:
+    def _valid_child_hello(self, value: object, control: socket.socket) -> bool:
         if (
             not isinstance(value, dict)
             or set(value) != {"op", "token", "boundary"}
@@ -983,6 +1315,23 @@ class LinuxInvocation:
         ):
             return False
         if value.get("token") != self._control_token:
+            return False
+        boundary = value.get("boundary")
+        if not _valid_child_boundary_claim(boundary):
+            return False
+        try:
+            peer = _trusted_child_boundary(control)
+            host_network_namespace = _network_namespace_identity(
+                Path("/proc/self/ns/net")
+            )
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if (
+            peer["uid"] != self._supervisor.config.runtime_uid
+            or peer["gid"] != self._supervisor.config.runtime_gid
+            or peer["network_namespace"] == host_network_namespace
+            or any(peer["capabilities"].values())
+        ):
             return False
         expected = {
             "uid": self._supervisor.config.runtime_uid,
@@ -997,11 +1346,16 @@ class LinuxInvocation:
             "clean_environment": True,
             "clean_fds": True,
             "no_new_privileges": True,
-            "net_raw": self._supervisor.config.require_cap_net_raw,
+            "network_namespace": peer["network_namespace"],
+            "capabilities": peer["capabilities"],
         }
-        return value.get("boundary") == expected
+        return boundary == expected
 
-    def _command(self, message: object) -> object:
+    def _command(self, message: object, *, stage: str | None = None) -> object:
+        if stage is not None and (
+            type(stage) is not str or stage not in _INVOCATION_STAGES
+        ):
+            raise ValueError("invocation stage is invalid")
         self._authorization.assert_active()
         control = self._control
         if control is None or self._sealed:
@@ -1011,6 +1365,15 @@ class LinuxInvocation:
         try:
             response = self._receive_result(control)
         except InvocationFailed as exc:
+            budget = getattr(self, "_plan_budget", None)
+            if (
+                isinstance(exc, InvocationDeadlineExceeded)
+                and budget is not None
+                and (budget.exhausted or budget.latch_elapsed_if_due())
+            ):
+                raise PlanInvocationBudgetExhausted(
+                    "plan invocation budget is exhausted"
+                ) from exc
             output = self._output
             if output is not None:
                 try:
@@ -1020,20 +1383,79 @@ class LinuxInvocation:
                 categories = output.diagnostic_categories
             else:
                 categories = ()
-            if categories:
+            inherited_stage = exc.stage if exc.stage is not None else stage
+            if categories or inherited_stage is not None:
+                suffix = (
+                    ""
+                    if not categories
+                    else f"; stderr_categories={','.join(categories)}"
+                )
                 raise InvocationFailed(
-                    f"{exc}; stderr_categories={','.join(categories)}"
+                    f"{exc}{suffix}",
+                    frames=exc.frames,
+                    candidate_errors=getattr(exc, "candidate_errors", ()),
+                    stage=inherited_stage,
+                    error_code=exc.error_code,
+                    reason_code=exc.reason_code,
+                    database_context=exc.database_context,
+                    _feedback_projection=(
+                        _with_feedback_stage(
+                            exc._model_feedback_projection(),
+                            inherited_stage,
+                        )
+                    ),
+                    _feedback_seal=_INVOCATION_FEEDBACK_SEAL,
                 ) from exc
             raise
+        budget = getattr(self, "_plan_budget", None)
+        if budget is not None and (budget.exhausted or budget.latch_elapsed_if_due()):
+            # The child response is candidate-controlled.  Once the separate
+            # host authority has latched, neither a success nor a fabricated
+            # candidate failure can choose the terminal classification.
+            raise PlanInvocationBudgetExhausted("plan invocation budget is exhausted")
         self._authorization.assert_active()
         if not isinstance(response, dict) or response.get("ok") is not True:
-            error = response.get("error") if isinstance(response, dict) else None
-            message_text = (
-                response.get("message") if isinstance(response, dict) else None
+            error_code, reason_code = _parse_failure_codes(response)
+            database_context = _parse_failure_database_context(
+                response,
+                error_code=error_code,
             )
-            label = error if isinstance(error, str) else "PackageError"
-            detail = message_text if isinstance(message_text, str) else "package failed"
-            raise InvocationFailed(f"{label}: {detail}")
+            if error_code is not None:
+                label = "DatabaseRpcError"
+                detail = _DATABASE_ERROR_MESSAGES[error_code]
+            else:
+                # The fixed label/detail stays host-owned for classification.
+                # The invocation's own bounded exception chain is validated
+                # below and carried separately for repair feedback; the
+                # feedback builder scrubs infrastructure coordinates before
+                # any of it becomes model-visible.
+                label = "PackageError"
+                detail = "candidate execution failed"
+            frames = _parse_failure_frames(
+                response.get("frames") if isinstance(response, dict) else None,
+                package_root=self._package,
+                package_tree=self._contract.tree,
+            )
+            candidate_errors = (
+                _parse_candidate_exception_chain(
+                    response.get("exception_chain")
+                    if isinstance(response, dict)
+                    else None
+                )
+                if error_code is None
+                else ()
+            )
+            raise InvocationFailed(
+                f"{label}: {detail}",
+                frames=frames,
+                candidate_errors=candidate_errors,
+                stage=stage,
+                error_code=error_code,
+                reason_code=reason_code,
+                database_context=database_context,
+                _feedback_projection=_host_feedback_projection(stage),
+                _feedback_seal=_INVOCATION_FEEDBACK_SEAL,
+            )
         return _decode_value(response.get("value"))
 
     def _send(self, channel: socket.socket, message: object) -> None:
@@ -1080,8 +1502,19 @@ class LinuxInvocation:
         return budget
 
     def _remaining(self) -> float:
-        remaining = self._deadline - time.monotonic()
+        effective_deadline = self._deadline
+        host_command_deadline = self._host_command_deadline
+        if host_command_deadline is not None:
+            effective_deadline = min(effective_deadline, host_command_deadline)
+        remaining = effective_deadline - time.monotonic()
         if remaining <= 0:
+            budget = getattr(self, "_plan_budget", None)
+            if budget is not None and (
+                budget.exhausted or budget.latch_elapsed_if_due()
+            ):
+                raise PlanInvocationBudgetExhausted(
+                    "plan invocation max_seconds is exhausted"
+                )
             raise InvocationDeadlineExceeded("package invocation deadline expired")
         return remaining
 
@@ -1162,7 +1595,9 @@ def _validate_apex_identity(
         or not apex_hostname
         or apex_hostname != apex_hostname.strip()
         or len(apex_hostname) > 255
-        or any(ord(character) < 32 or ord(character) == 127 for character in apex_hostname)
+        or any(
+            ord(character) < 32 or ord(character) == 127 for character in apex_hostname
+        )
     ):
         raise ValueError("apex_hostname must be a bounded non-empty hostname")
     return apex_id, apex_hostname
@@ -1172,6 +1607,215 @@ def _validate_apex_domain_id(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError("apex_domain_id must be a positive integer")
     return value
+
+
+def _parse_failure_codes(value: object) -> tuple[str | None, str | None]:
+    """Accept only fixed value-free database diagnostic categories."""
+
+    if type(value) is not dict:
+        return None, None
+    error_code = value.get("error_code")
+    if type(error_code) is not str or error_code not in _DATABASE_ERROR_CODES:
+        return None, None
+    reason_code = value.get("reason_code")
+    if (
+        error_code != "sql_rejected"
+        or type(reason_code) is not str
+        or reason_code not in SQL_POLICY_REASON_CODES
+    ):
+        reason_code = None
+    return error_code, reason_code
+
+
+def _safe_database_error_kind(value: object) -> bool:
+    return bool(type(value) is str and value in _DATABASE_ERROR_KINDS)
+
+
+def _safe_database_sqlstate(value: object) -> bool:
+    return bool(
+        type(value) is str
+        and (
+            value == "unknown"
+            or (
+                len(value) == 5
+                and value.isascii()
+                and value.isalnum()
+                and value.upper() == value
+            )
+        )
+    )
+
+
+def _safe_database_diagnostic_integer(value: object) -> bool:
+    return bool(type(value) is int and 1 <= value <= _DATABASE_DIAGNOSTIC_INTEGER_MAX)
+
+
+def _parse_failure_database_context(
+    value: object,
+    *,
+    error_code: str | None,
+) -> InvocationDatabaseErrorContext | None:
+    """Accept only the broker's fixed database locator from an untrusted child."""
+
+    if type(value) is not dict or error_code != "database_error":
+        return None
+    raw = value.get("database")
+    if type(raw) is not dict:
+        return None
+    required = {"origin", "error_kind", "sqlstate", "call_index"}
+    if set(raw) not in (required, required | {"server_statement_position"}):
+        return None
+    try:
+        return InvocationDatabaseErrorContext(
+            origin=raw["origin"],
+            error_kind=raw["error_kind"],
+            sqlstate=raw["sqlstate"],
+            call_index=raw["call_index"],
+            server_statement_position=raw.get("server_statement_position"),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_failure_frames(
+    value: object,
+    *,
+    package_root: Path,
+    package_tree: PackageTree,
+) -> tuple[InvocationFailureFrame, ...]:
+    """Validate the untrusted child frames against the frozen package tree."""
+
+    try:
+        if type(value) is not list or not 1 <= len(value) <= 3:
+            return ()
+        frames: list[InvocationFailureFrame] = []
+        for raw in value:
+            if type(raw) is not dict or set(raw) != {
+                "role",
+                "path",
+                "line",
+                "function",
+            }:
+                return ()
+            relative = _supervisor_package_python_path(
+                raw["path"],
+                package_root=package_root,
+                package_tree=package_tree,
+            )
+            line = raw["line"]
+            function = raw["function"]
+            role = raw["role"]
+            if (
+                relative is None
+                or type(line) is not int
+                or not 1 <= line <= 2_147_483_647
+                or not _safe_location_function(function)
+                or role not in _FAILURE_FRAME_ROLES
+            ):
+                return ()
+            frames.append(InvocationFailureFrame(role, relative, line, function))
+        result = tuple(frames)
+        roles = tuple(frame.role for frame in result)
+        if roles not in _FAILURE_FRAME_ROLE_SEQUENCES - {()}:
+            return ()
+        identities = {(frame.path, frame.line, frame.function) for frame in result}
+        return result if len(identities) == len(result) else ()
+    except (OSError, TypeError, ValueError, UnicodeError):
+        return ()
+
+
+def _parse_candidate_exception_chain(
+    value: object,
+) -> tuple[InvocationCandidateError, ...]:
+    """Validate the untrusted child exception chain into bounded entries."""
+
+    try:
+        if type(value) is not list or not 1 <= len(value) <= _CANDIDATE_ERROR_LIMIT:
+            return ()
+        entries: list[InvocationCandidateError] = []
+        for raw in value:
+            if type(raw) is not dict or not {"type"} <= set(raw) <= {
+                "type",
+                "message",
+            }:
+                return ()
+            entries.append(
+                InvocationCandidateError(
+                    raw["type"],
+                    raw.get("message", ""),
+                )
+            )
+        return tuple(entries)
+    except (TypeError, ValueError):
+        return ()
+
+
+def _supervisor_package_python_path(
+    value: object,
+    *,
+    package_root: Path,
+    package_tree: PackageTree,
+) -> str | None:
+    relative = _canonical_location_path(value)
+    if relative is None or package_tree.get(relative) is None:
+        return None
+    path = PurePosixPath(relative)
+    root = Path(package_root)
+    if not root.is_absolute():
+        return None
+    if not _plain_package_python_file(root, path):
+        return None
+    return relative
+
+
+def _canonical_location_path(value: object) -> str | None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or "\\" in value
+        or not _bounded_printable_utf8(value, _LOCATION_PATH_BYTES)
+    ):
+        return None
+    path = PurePosixPath(value)
+    if (
+        path.is_absolute()
+        or path.as_posix() != value
+        or any(part in {"", ".", ".."} for part in path.parts)
+        or path.suffix != ".py"
+    ):
+        return None
+    return value
+
+
+def _plain_package_python_file(root: Path, path: PurePosixPath) -> bool:
+    metadata = os.lstat(root)
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        return False
+    current = root
+    for part in path.parts[:-1]:
+        current = current / part
+        metadata = os.lstat(current)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            return False
+    metadata = os.lstat(current / path.parts[-1])
+    return not stat.S_ISLNK(metadata.st_mode) and stat.S_ISREG(metadata.st_mode)
+
+
+def _safe_location_function(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and _bounded_printable_utf8(value, _LOCATION_FUNCTION_BYTES)
+        and (value.isidentifier() or value in _LOCATION_FUNCTION_NAMES)
+    )
+
+
+def _bounded_printable_utf8(value: str, limit: int) -> bool:
+    if not value or not all(character.isprintable() for character in value):
+        return False
+    try:
+        return len(value.encode("utf-8")) <= limit
+    except UnicodeEncodeError:
+        return False
 
 
 def _resolve_apex_identity(
@@ -1359,8 +2003,118 @@ def _shell_gate_command(descriptor: int) -> str:
     return (
         f"IFS= read -r _site_ai_gate <&{descriptor} || exit 125; "
         '[ "$_site_ai_gate" = go ] || exit 125; '
-        f"exec {descriptor}<&-; exec \"$@\""
+        f'exec {descriptor}<&-; exec "$@"'
     )
+
+
+def _handshake_exit_category(status: int | None) -> str:
+    """Reduce waitpid status to a bounded, non-sensitive startup category."""
+
+    if status is None:
+        return "status_unavailable"
+    if os.WIFEXITED(status):
+        code = os.WEXITSTATUS(status)
+        if code == 125:
+            return "gate_rejected"
+        return "exit_zero" if code == 0 else "exit_nonzero"
+    if os.WIFSIGNALED(status):
+        return "sigkill" if os.WTERMSIG(status) == signal.SIGKILL else "signaled"
+    return "status_unavailable"
+
+
+def _trusted_child_boundary(control: socket.socket) -> dict[str, object]:
+    """Read kernel-owned identity and boundary state for the connected peer."""
+
+    credentials = control.getsockopt(
+        socket.SOL_SOCKET,
+        socket.SO_PEERCRED,
+        _PEER_CREDENTIALS.size,
+    )
+    if len(credentials) != _PEER_CREDENTIALS.size:
+        raise RuntimeError("package child peer credentials are unavailable")
+    pid, uid, gid = _PEER_CREDENTIALS.unpack(credentials)
+    if pid <= 0 or uid < 0 or gid < 0:
+        raise RuntimeError("package child peer credentials are invalid")
+    process_root = Path("/proc") / str(pid)
+    return {
+        "pid": pid,
+        "uid": uid,
+        "gid": gid,
+        "network_namespace": _network_namespace_identity(process_root / "ns/net"),
+        "capabilities": _capability_state(process_root / "status"),
+    }
+
+
+def _valid_child_boundary_claim(value: object) -> bool:
+    if type(value) is not dict or set(value) != {
+        "uid",
+        "gid",
+        "host_identity",
+        "system_masks",
+        "pid_namespace",
+        "package_read_only",
+        "scratch_bounded",
+        "clean_environment",
+        "clean_fds",
+        "no_new_privileges",
+        "network_namespace",
+        "capabilities",
+    }:
+        return False
+    if type(value.get("uid")) is not int or type(value.get("gid")) is not int:
+        return False
+    for field in (
+        "host_identity",
+        "pid_namespace",
+        "package_read_only",
+        "scratch_bounded",
+        "clean_environment",
+        "clean_fds",
+        "no_new_privileges",
+    ):
+        if value.get(field) is not True:
+            return False
+    masks = value.get("system_masks")
+    if type(masks) is not list or not all(type(item) is str for item in masks):
+        return False
+    namespace = value.get("network_namespace")
+    if type(namespace) is not dict or set(namespace) != {"device", "inode"}:
+        return False
+    if any(
+        type(namespace.get(field)) is not int or namespace[field] <= 0
+        for field in ("device", "inode")
+    ):
+        return False
+    capabilities = value.get("capabilities")
+    return bool(
+        type(capabilities) is dict
+        and set(capabilities) == set(_CAPABILITY_KEYS)
+        and all(type(capabilities[key]) is int for key in _CAPABILITY_KEYS)
+    )
+
+
+def _network_namespace_identity(path: Path) -> dict[str, int]:
+    status = path.stat()
+    if not stat.S_ISREG(status.st_mode) or status.st_dev <= 0 or status.st_ino <= 0:
+        raise RuntimeError("package network namespace identity is invalid")
+    return {"device": status.st_dev, "inode": status.st_ino}
+
+
+def _capability_state(path: Path) -> dict[str, int]:
+    observed: dict[str, int] = {}
+    for line in path.read_text(encoding="ascii").splitlines():
+        key, separator, raw = line.partition(":")
+        if not separator or key not in _CAPABILITY_KEYS:
+            continue
+        value = raw.strip()
+        if not value or any(
+            character not in "0123456789abcdefABCDEF" for character in value
+        ):
+            raise RuntimeError("package capability state is invalid")
+        observed[key] = int(value, 16)
+    if set(observed) != set(_CAPABILITY_KEYS):
+        raise RuntimeError("package capability state is unavailable")
+    return observed
 
 
 def _output_diagnostic_categories(chunk: bytes) -> set[str]:
@@ -1430,12 +2184,17 @@ def _remove_invocation_root(root: Path, *, expected_parent: Path) -> None:
 
 __all__ = [
     "BrokerInvocationContextFactory",
+    "InvocationDatabaseErrorContext",
     "InvocationDeadlineExceeded",
+    "InvocationFailureFrame",
     "InvocationFailed",
+    "InvocationFeedbackProjection",
     "InvocationLimits",
     "InvocationSettlementProof",
+    "InvocationStartupUnavailable",
     "IsolationUnavailable",
     "LinuxInvocation",
     "LinuxInvocationSupervisor",
     "LinuxIsolationConfig",
+    "invocation_feedback_projection",
 ]

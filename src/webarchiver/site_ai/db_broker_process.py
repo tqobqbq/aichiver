@@ -33,6 +33,7 @@ from webarchiver.site_ai.db_broker import (
     BrokerClosed,
     BrokerLimitExceeded,
     DatabaseBrokerError,
+    SQL_POLICY_REASON_CODES,
     SqlPolicy,
     SqlPolicyError,
     _FRAME_HEADER,
@@ -49,6 +50,115 @@ from webarchiver.site_ai.db_broker import (
 _PR_SET_PDEATHSIG = 1
 _BUDGET_AMOUNT = struct.Struct("!Q")
 _LOGGER = logging.getLogger(__name__)
+_DATABASE_ERROR_ORIGIN = "ctx.db.execute"
+_DATABASE_DIAGNOSTIC_INTEGER_MAX = 2_147_483_647
+_DATABASE_ERROR_KINDS = frozenset(
+    {
+        "CardinalityViolation",
+        "CheckViolation",
+        "DataError",
+        "DatabaseError",
+        "DatatypeMismatch",
+        "DeadlockDetected",
+        "DependentObjectsStillExist",
+        "DuplicateColumn",
+        "DuplicateObject",
+        "DuplicateTable",
+        "ForeignKeyViolation",
+        "InsufficientPrivilege",
+        "IntegrityError",
+        "InterfaceError",
+        "InternalError",
+        "InvalidColumnReference",
+        "InvalidDatetimeFormat",
+        "InvalidForeignKey",
+        "InvalidTextRepresentation",
+        "NotNullViolation",
+        "NotSupportedError",
+        "NumericValueOutOfRange",
+        "ObjectInUse",
+        "OperationalError",
+        "ProgrammingError",
+        "QueryCanceled",
+        "SerializationFailure",
+        "StringDataRightTruncation",
+        "SyntaxError",
+        "TooManyConnections",
+        "UndefinedColumn",
+        "UndefinedObject",
+        "UndefinedTable",
+        "UniqueViolation",
+    }
+)
+
+
+def _safe_database_error_kind(exc: BaseException) -> str:
+    error_kind = type(exc).__name__
+    if error_kind not in _DATABASE_ERROR_KINDS:
+        return "DatabaseError"
+    return error_kind
+
+
+def _safe_database_sqlstate(exc: BaseException) -> str:
+    try:
+        sqlstate = getattr(exc, "sqlstate", None)
+    except BaseException:
+        return "unknown"
+    if (
+        not isinstance(sqlstate, str)
+        or len(sqlstate) != 5
+        or not sqlstate.isascii()
+        or not sqlstate.isalnum()
+        or sqlstate.upper() != sqlstate
+    ):
+        return "unknown"
+    return sqlstate
+
+
+def _bounded_database_diagnostic_integer(value: object) -> int | None:
+    if type(value) is not int or not 1 <= value <= _DATABASE_DIAGNOSTIC_INTEGER_MAX:
+        return None
+    return value
+
+
+def _safe_server_statement_position(exc: BaseException) -> int | None:
+    """Extract only PostgreSQL's value-free 1-based query position."""
+
+    try:
+        diagnostic = getattr(exc, "diag", None)
+        value = getattr(diagnostic, "statement_position", None)
+    except BaseException:
+        return None
+    if type(value) is str:
+        if not value.isascii() or not value.isdecimal():
+            return None
+        try:
+            value = int(value, 10)
+        except ValueError:
+            return None
+    return _bounded_database_diagnostic_integer(value)
+
+
+def _safe_database_error_context(
+    exc: BaseException,
+    *,
+    call_index: int,
+) -> dict[str, object]:
+    """Return a fixed-schema diagnostic without SQL, parameters, or names."""
+
+    bounded_call_index = _bounded_database_diagnostic_integer(call_index)
+    if bounded_call_index is None:
+        raise DatabaseBrokerError("ctx.db call index is invalid")
+    context: dict[str, object] = {
+        "origin": _DATABASE_ERROR_ORIGIN,
+        "error_kind": _safe_database_error_kind(exc),
+        "sqlstate": _safe_database_sqlstate(exc),
+        "call_index": bounded_call_index,
+    }
+    statement_position = _safe_server_statement_position(exc)
+    if statement_position is not None:
+        context["server_statement_position"] = statement_position
+    return context
 
 
 def _safe_database_error_message(
@@ -58,16 +168,8 @@ def _safe_database_error_message(
 ) -> str:
     """Return a value-free database diagnostic suitable for package feedback."""
 
-    error_kind = type(exc).__name__
-    if not error_kind.isidentifier() or len(error_kind) > 64:
-        error_kind = "DatabaseError"
-    sqlstate = getattr(exc, "sqlstate", None)
-    if (
-        not isinstance(sqlstate, str)
-        or len(sqlstate) != 5
-        or not sqlstate.isalnum()
-    ):
-        sqlstate = "unknown"
+    error_kind = _safe_database_error_kind(exc)
+    sqlstate = _safe_database_sqlstate(exc)
     return f"{prefix}; error_kind={error_kind}; sqlstate={sqlstate}"
 
 
@@ -192,6 +294,7 @@ class _Worker:
         self.package_authenticated = False
         self.endpoint_opened = False
         self.package_request_seen = False
+        self.package_call_index = 0
         self.helper_request_seen = False
         self.active_requests = 0
         self.sealed = False
@@ -504,9 +607,11 @@ class _Worker:
             _LOGGER.error(
                 "Site-AI trusted database operation failed; operation=%s "
                 "error_kind=%s sqlstate=%s",
-                "helper_execute"
-                if message.get("op") == "helper_execute"
-                else "control_execute",
+                (
+                    "helper_execute"
+                    if message.get("op") == "helper_execute"
+                    else "control_execute"
+                ),
                 type(exc).__name__,
                 sqlstate,
             )
@@ -546,6 +651,8 @@ class _Worker:
         if self.sealed:
             raise BrokerClosed("ctx.db ingress is sealed")
         self.package_request_seen = True
+        self.package_call_index += 1
+        call_index = self.package_call_index
         self.active_requests += 1
         try:
             self._execute_package_message(message)
@@ -554,7 +661,7 @@ class _Worker:
         except BaseException as exc:
             self.commit_forbidden = True
             try:
-                self._send_package(_public_package_error(exc))
+                self._send_package(_public_package_error(exc, call_index=call_index))
             except _UrgentControlPending:
                 self._mark_inflight_at_seal()
             except BaseException:
@@ -866,10 +973,23 @@ def _rowcount(value: object) -> int | None:
     return value
 
 
-def _public_package_error(exc: BaseException) -> dict[str, object]:
+def _public_package_error(
+    exc: BaseException,
+    *,
+    call_index: int,
+) -> dict[str, object]:
+    reason_code: str | None = None
+    database_context: dict[str, object] | None = None
     if isinstance(exc, SqlPolicyError):
         code = "sql_rejected"
         message = "database statement is not permitted"
+        candidate_reason = getattr(exc, "reason_code", None)
+        reason_code = (
+            candidate_reason
+            if type(candidate_reason) is str
+            and candidate_reason in SQL_POLICY_REASON_CODES
+            else "statement_policy_rejected"
+        )
     elif isinstance(exc, BrokerLimitExceeded):
         code = "limit_exceeded"
         message = "database RPC limit exceeded"
@@ -878,11 +998,18 @@ def _public_package_error(exc: BaseException) -> dict[str, object]:
         message = "database ingress is closed"
     else:
         code = "database_error"
-        message = _safe_database_error_message(
-            exc,
-            prefix="database operation failed",
-        )
-    return {"ok": False, "error": code, "message": message}
+        message = "database operation failed"
+        database_context = _safe_database_error_context(exc, call_index=call_index)
+    response: dict[str, object] = {
+        "ok": False,
+        "error": code,
+        "message": message,
+    }
+    if reason_code is not None:
+        response["reason_code"] = reason_code
+    if database_context is not None:
+        response["database"] = database_context
+    return response
 
 
 def _text(value: object, label: str) -> str:

@@ -5,9 +5,8 @@ from webarchiver.db.model_captures import (
     ArtifactFile,
     GetCapture,
     PostCapture,
-    RequestBody,
 )
-from webarchiver.db.model_codes import ContentTypeCode, SchemeCode
+from webarchiver.db.model_codes import ContentTypeCode
 from webarchiver.db.model_console import HumanLabel, LlmJob, RuntimeSetting
 from webarchiver.db.model_frontier import (
     CrawlPlan,
@@ -46,9 +45,7 @@ __all__ = [
     "PostCapture",
     "PostUrl",
     "ProxyEndpoint",
-    "RequestBody",
     "RuntimeSetting",
-    "SchemeCode",
     "SiteAiPackage",
     "SweepCompletion",
     "SweepState",

@@ -75,7 +75,7 @@ def _route_search_plan(*, query: str, filters: SearchFilters, topic: str | None)
         "query": {
             "text": query,
             "mode": "metadata_terms",
-            "searched_fields": ["url", "final_url", "http_status", "status", "error_kind", "capture_kind"],
+            "searched_fields": ["url", "final_url", "http_status", "error_kind", "capture_kind"],
         },
         "limitations": ["content_body_search_disabled", "no_persisted_search_document_index"],
         "filters": {

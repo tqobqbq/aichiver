@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -19,7 +19,7 @@ from webarchiver.route_packages.postgres_gates import (
     acquire_sqlalchemy_data_transaction_fence,
 )
 from webarchiver.db.roles import set_dbapi_owner_role
-from webarchiver.settings import get_settings
+from webarchiver.settings import get_settings, parse_postgresql_database_url
 
 
 _ABORTED_ROOT_TRANSACTION_INFO_KEY = "webarchiver_aborted_root_transaction"
@@ -133,31 +133,6 @@ def bind_data_transaction_fence(fence: DataTransactionFence):
         _CURRENT_DATA_TRANSACTION_FENCE.reset(token)
 
 
-def ensure_sqlite_physical_transaction(connection: Any) -> None:
-    """Start the physical SQLite transaction hidden by legacy driver mode."""
-
-    if connection.dialect.name != "sqlite":
-        return
-    driver_connection = getattr(connection.connection, "driver_connection", None)
-    if not bool(getattr(driver_connection, "in_transaction", False)):
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
-
-
-def ensure_savepoint_parent_transaction(db: Session) -> None:
-    """Give SQLite SAVEPOINTs a physical parent transaction.
-
-    Python's legacy sqlite transaction mode does not BEGIN for reads. A first
-    SAVEPOINT would therefore become the physical top-level transaction and
-    RELEASE would commit it behind SQLAlchemy's logical outer transaction.
-    PostgreSQL and other dialects need no intervention.
-    """
-
-    bind = db.get_bind()
-    if bind is None or bind.dialect.name != "sqlite":
-        return
-    ensure_sqlite_physical_transaction(db.connection())
-
-
 def release_savepoint(db: Session, savepoint: Any) -> None:
     """Release a savepoint or fail closed by rolling back its root."""
 
@@ -212,7 +187,6 @@ def rollback_savepoint(db: Session, savepoint: Any) -> None:
 def fail_closed_savepoint(db: Session):
     """Keep body failures local while making settlement failures root-fatal."""
 
-    ensure_savepoint_parent_transaction(db)
     savepoint = db.begin_nested()
     try:
         yield
@@ -227,7 +201,6 @@ def fail_closed_savepoint(db: Session):
 def rollback_only_savepoint(db: Session):
     """Run untrusted reads locally and discard every write they attempt."""
 
-    ensure_savepoint_parent_transaction(db)
     savepoint = db.begin_nested()
     try:
         yield
@@ -275,7 +248,9 @@ def _acquire_project_data_transaction_fence(
         _quarantine_session(session, failure)
         raise
     if connection.dialect.name != "postgresql":
-        return
+        failure = RuntimeError("project Session requires a PostgreSQL connection")
+        _quarantine_session(session, failure)
+        raise failure
     fence = session.info.get(_DATA_TRANSACTION_FENCE_INFO_KEY)
     if not isinstance(fence, DataTransactionFence):
         failure = RuntimeError("project Session lost its data transaction fence")
@@ -298,35 +273,22 @@ def _clear_aborted_root_transaction(session: Session) -> None:
     session.info.pop(_ABORTED_ROOT_TRANSACTION_INFO_KEY, None)
 
 
-def _enable_sqlite_foreign_keys(dbapi_connection: Any, _connection_record: Any) -> None:
-    """Enable SQLite FK enforcement for every pooled DB-API connection."""
-
-    cursor = dbapi_connection.cursor()
-    try:
-        cursor.execute("PRAGMA foreign_keys=ON")
-    finally:
-        cursor.close()
-
-
 def build_session_factory(
     database_url: str,
     *,
     require_execution_gate: bool = False,
     owner_role: str | None = None,
 ) -> tuple[Engine, sessionmaker[Session]]:
-    backend = make_url(database_url).get_backend_name()
+    explicit_url = parse_postgresql_database_url(database_url)
     explicit_engine = create_engine(
-        database_url,
+        explicit_url,
         future=True,
-        **(
-            {"connect_args": {"target_session_attrs": "read-write"}}
-            if backend == "postgresql"
-            else {}
-        ),
+        connect_args={"target_session_attrs": "read-write"},
     )
-    if explicit_engine.dialect.name == "sqlite":
-        event.listen(explicit_engine, "connect", _enable_sqlite_foreign_keys)
-    elif explicit_engine.dialect.name == "postgresql" and owner_role is not None:
+    if explicit_engine.dialect.name != "postgresql":
+        explicit_engine.dispose()
+        raise RuntimeError("database engine must use the PostgreSQL dialect")
+    if owner_role is not None:
         event.listen(
             explicit_engine,
             "connect",

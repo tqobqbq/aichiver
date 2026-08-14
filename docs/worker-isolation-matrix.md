@@ -15,8 +15,9 @@ Fresh Site-AI不使用旧trial worker、trial schema或child-owned DB connection
 | Time | 一个monotonic deadline覆盖import、hook、RPC、helper和cleanup | timeout也能清空进程/RPC并在COMMIT前rollback；无隐藏第二套deadline |
 | Memory/PIDs | effective `memory_bytes` / `pids`写入cgroup | readback一致，OOM/PID耗尽fail closed且不留下child |
 | Output/RPC | effective `result_bytes`、`log_bytes`、`rpc_bytes` | stdout/stderr/result/SQL params/rows全部有界，overflow在COMMIT前失败 |
-| Network | helper有URL/apex policy；direct client/raw socket允许 | 不把helper policy宣传为outbound firewall；direct network只受总资源边界 |
-| Human review | validation后人工accept才发布 | 审核期间无transaction/gate；同时明确candidate已能读表和联网，不是保密边界 |
+| Network | package及子进程进入无egress独立network namespace；经只读挂载目录中的pathname Unix socket新连宿主helper/DB broker；实际公网连接由helper worker使用`direct`/`pool:auto`/opaque route | child除stdio外无继承fd；普通INET socket无法到达宿主loopback或公网，raw socket因五组capability全零不可用，subprocess继承同一边界；`direct`只表示宿主helper直连 |
+| Plan budget | host-only budget在四种network/archive helper dispatch前预扣`max_fetches`，`max_seconds`收紧monotonic deadline | 失败attempt也计数；候选catch不能清exhaustion latch；仅可证明的正常耗尽按continued结算 |
+| Human review | validation后人工accept才发布 | 审核期间无transaction/gate；同时明确candidate已能读表并向获准公网helper发送数据，不是保密边界 |
 
 旧process-group+`RLIMIT_AS`、trial DB URL/search path和受限trial role不满足fresh契约，也不能作为Linux
 boundary不可用时的fallback。真实PostgreSQL、delegated cgroup、bubblewrap、独立UID/GID和crash injection

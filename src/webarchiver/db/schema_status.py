@@ -31,6 +31,7 @@ def build_schema_status(
 ) -> dict[str, object]:
     connection, close = _connection(bind, execution_scope=execution_scope)
     try:
+        _require_postgresql_connection(connection)
         inspector = sa.inspect(connection)
         actual_tables = set(inspector.get_table_names())
         expected_tables = set(Base.metadata.tables)
@@ -219,6 +220,7 @@ def reset_schema(
 ) -> dict[str, object]:
     if not isinstance(connection, Connection):
         raise TypeError("schema reset requires an explicit SQLAlchemy Connection")
+    _require_postgresql_connection(connection)
     transaction = None
     commit_started = False
     try:
@@ -260,11 +262,10 @@ def reset_schema(
 
 
 def _acquire_schema_reset_fence(connection: Connection) -> None:
-    if connection.dialect.name == "postgresql":
-        acquire_sqlalchemy_data_transaction_fence(
-            connection,
-            DataTransactionFence.validation(),
-        )
+    acquire_sqlalchemy_data_transaction_fence(
+        connection,
+        DataTransactionFence.validation(),
+    )
 
 
 def _upgrade_to_head(connection: Connection) -> None:
@@ -277,28 +278,19 @@ def _upgrade_to_head(connection: Connection) -> None:
 
 def _drop_existing_tables(connection: Connection) -> None:
     inspector = sa.inspect(connection)
-    table_names = sorted(name for name in inspector.get_table_names() if not name.startswith("sqlite_"))
+    table_names = sorted(inspector.get_table_names())
     if not table_names:
         return
     preparer = connection.dialect.identifier_preparer
-    if connection.dialect.name == "postgresql":
-        schema_name = connection.execute(sa.text("SELECT current_schema()")).scalar()
-        for table_name in table_names:
-            qualified = _qualified_table(preparer, table_name, schema_name=schema_name)
-            connection.execute(sa.text(f"DROP TABLE IF EXISTS {qualified} CASCADE"))
-        return
-    if connection.dialect.name == "sqlite":
-        connection.execute(sa.text("PRAGMA foreign_keys=OFF"))
-        try:
-            for table_name in table_names:
-                connection.execute(sa.text(f"DROP TABLE IF EXISTS {preparer.quote(table_name)}"))
-        finally:
-            connection.execute(sa.text("PRAGMA foreign_keys=ON"))
-        return
-    metadata = sa.MetaData()
+    schema_name = connection.execute(sa.text("SELECT current_schema()")).scalar()
     for table_name in table_names:
-        sa.Table(table_name, metadata)
-    metadata.drop_all(bind=connection)
+        qualified = _qualified_table(preparer, table_name, schema_name=schema_name)
+        connection.execute(sa.text(f"DROP TABLE IF EXISTS {qualified} CASCADE"))
+
+
+def _require_postgresql_connection(connection: Connection) -> None:
+    if connection.dialect.name != "postgresql":
+        raise RuntimeError("schema inspection and reset require PostgreSQL")
 
 
 def _qualified_table(preparer: sa.sql.compiler.IdentifierPreparer, table_name: str, *, schema_name: str | None) -> str:
@@ -532,13 +524,10 @@ def _metadata_index_fingerprint(index: sa.Index) -> str:
     columns = ", ".join(
         str(column.name or "<expression>") for column in index.columns
     )
-    predicates = []
-    for dialect in ("postgresql", "sqlite"):
-        options = index.dialect_options.get(dialect)
-        predicate = options.get("where") if options is not None else None
-        if normalized := _normalize_predicate(predicate):
-            predicates.append(f"{dialect}={normalized}")
-    suffix = f" WHERE {'; '.join(predicates)}" if predicates else ""
+    options = index.dialect_options.get("postgresql")
+    predicate = options.get("where") if options is not None else None
+    normalized = _normalize_predicate(predicate)
+    suffix = f" WHERE {normalized}" if normalized else ""
     kind = "UNIQUE INDEX" if index.unique else "INDEX"
     return f"{index.name or '<unnamed>'} {kind} ({columns}){suffix}"
 

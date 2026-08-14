@@ -23,9 +23,8 @@ class _Query:
 
 
 class _Db:
-    def __init__(self, *, invalid_package_status_count: int = 0) -> None:
+    def __init__(self) -> None:
         self.package_query_count = 0
-        self.invalid_package_status_count = invalid_package_status_count
 
     def query(self, model: object) -> _Query:
         name = getattr(model, "__name__", "")
@@ -43,7 +42,6 @@ class _Db:
                 count_value={
                     1: 2,
                     2: 1,
-                    3: self.invalid_package_status_count,
                 }[self.package_query_count]
             )
         if name == "ApexDomain":
@@ -55,7 +53,7 @@ class _Db:
     def get(self, model: object, identifier: int) -> object | None:
         assert getattr(model, "__name__", "") == "SiteAiPackage"
         assert identifier == 0
-        return SimpleNamespace(id=0, status="active")
+        return SimpleNamespace(id=0, is_active=True)
 
 
 def test_readiness_snapshot_reports_fresh_routing_and_frontier_state() -> None:

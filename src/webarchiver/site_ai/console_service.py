@@ -33,7 +33,9 @@ from webarchiver.site_ai.workflow_state import (
     OP_CREATE,
     OP_REPAIR,
     OP_SELECT,
+    PACKAGE_ACTIVE,
     PACKAGE_STATES,
+    PACKAGE_UPDATING,
     STATE_AWAITING_REVIEW,
     STATE_GENERATING,
     STATE_VALIDATING,
@@ -139,7 +141,9 @@ class SiteAiConsoleService:
             raise WorkflowInvariantError(f"unknown package state: {status!r}")
         query = db.query(SiteAiPackage)
         if status is not None:
-            query = query.filter(SiteAiPackage.status == status)
+            query = query.filter(
+                SiteAiPackage.is_active.is_(status == PACKAGE_ACTIVE)
+            )
         if before_id is not None:
             query = query.filter(SiteAiPackage.id < before_id)
         rows = query.order_by(SiteAiPackage.id.desc()).limit(limit + 1).all()
@@ -422,7 +426,7 @@ class SiteAiConsoleService:
         )
         base = (
             PackageTree.from_entries(())
-            if str(row.operation) == OP_CREATE or row.target_package_id is None
+            if row.operation == OP_CREATE or row.target_package_id is None
             else self._package_tree(int(row.target_package_id))
         )
         raw = _tree_diff(base, candidate).encode("utf-8")
@@ -595,9 +599,12 @@ def _package_payload(
     current_count: int,
     pending_count: int,
 ) -> dict[str, object]:
-    status = str(row.status)
-    if status not in PACKAGE_STATES:
-        raise WorkflowInvariantError(f"unknown package state: {status!r}")
+    if row.is_active is True:
+        status = PACKAGE_ACTIVE
+    elif row.is_active is False:
+        status = PACKAGE_UPDATING
+    else:
+        raise WorkflowInvariantError("package has an invalid active flag")
     return {
         "id": int(row.id),
         "status": status,

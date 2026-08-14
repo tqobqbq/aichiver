@@ -41,22 +41,13 @@ def _build_fail_closed_local_packfile_cleanup(
 ) -> dict[str, object]:
     """Report local pack cleanup candidates without deleting whole packfiles.
 
-    A physical pack is never treated as a deletable object merely because its
-    filesystem path differs from an ``artifact-pack://`` range key. Only packs
-    with no live Artifact range are candidates, and the backend remains
-    unsupported/fail-closed even when that candidate set is empty.
+    Only canonical physical packs without an ``artifact_files`` metadata row
+    are reported as candidates. The backend remains unsupported/fail-closed,
+    so this operation never deletes a packfile.
     """
 
     inventory = inspect_local_packfile_storage(db, storage=storage)
-    physical_orphans_without_live_references = inventory[
-        "unreferenced_physical_orphan_pack_paths"
-    ]
-    candidate_paths = sorted(
-        {
-            *inventory["reclaimable_pack_paths"],
-            *physical_orphans_without_live_references,
-        }
-    )
+    candidate_paths = sorted(inventory["physical_orphan_pack_paths"])
     blocked_paths = apply_limit(candidate_paths, limit)
     result = {
         "mode": "delete",

@@ -4,10 +4,10 @@ from datetime import UTC, datetime, timedelta
 import os
 
 import pytest
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
-from webarchiver.db.models import ApexDomain, Base, LlmJob, SiteAiPackage
+from webarchiver.db.models import ApexDomain, LlmJob, SiteAiPackage
 from webarchiver.site_ai.candidate_store import (
     CandidateScope,
     CandidateStore,
@@ -25,8 +25,6 @@ from webarchiver.site_ai.workflow_state import (
     OP_REPAIR,
     OP_REUSE,
     OP_SELECT,
-    PACKAGE_ACTIVE,
-    PACKAGE_UPDATING,
     STATE_ABORTING,
     STATE_ACTIVATED,
     STATE_ACTIVATION_FAILED,
@@ -51,25 +49,16 @@ NOW = datetime(2026, 8, 4, tzinfo=UTC)
 
 
 @pytest.fixture
-def db():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-
-    @event.listens_for(engine, "connect")
-    def _enable_foreign_keys(connection, _record) -> None:
-        connection.execute("PRAGMA foreign_keys=ON")
-
-    Base.metadata.create_all(engine)
-    maker = sessionmaker(bind=engine, expire_on_commit=False, future=True)
-    with maker() as session:
-        session.add(SiteAiPackage(id=0, status=PACKAGE_ACTIVE))
-        session.commit()
-        yield session
-    engine.dispose()
+def db(postgres_session: Session):
+    postgres_session.add(SiteAiPackage(id=0, is_active=True))
+    postgres_session.flush()
+    postgres_session.commit()
+    yield postgres_session
 
 
 def _add_apex(db, *, current: int = 0, hostname: str = "example.com") -> ApexDomain:
     if current and db.get(SiteAiPackage, current) is None:
-        db.add(SiteAiPackage(id=current, status=PACKAGE_ACTIVE))
+        db.add(SiteAiPackage(id=current, is_active=True))
         db.flush()
     apex = ApexDomain(
         apex_hostname=hostname,
@@ -78,6 +67,7 @@ def _add_apex(db, *, current: int = 0, hostname: str = "example.com") -> ApexDom
         site_ai_package_waiting=False,
     )
     db.add(apex)
+    db.flush()
     db.commit()
     return apex
 
@@ -118,7 +108,7 @@ def _existing_review_job(
     if target is None:
         target = current
     if db.get(SiteAiPackage, target) is None:
-        db.add(SiteAiPackage(id=target, status=PACKAGE_ACTIVE))
+        db.add(SiteAiPackage(id=target, is_active=True))
         db.commit()
     store = WorkflowStore(db)
     opened = store.begin_apex_workflow(apex.id)
@@ -268,7 +258,7 @@ def test_accept_wins_review_cas_without_switching_current_binding(db) -> None:
 
     assert accepted.after.state == STATE_PUBLISHING
     package = db.get(SiteAiPackage, reviewed.target_package_id)
-    assert package.status == PACKAGE_UPDATING
+    assert package.is_active is False
     apex = db.get(ApexDomain, apex_id)
     assert apex.site_ai_package_id == 0
     assert apex.pending_site_ai_package_id == reviewed.target_package_id
@@ -341,7 +331,7 @@ def test_existing_package_rejection_restores_active_in_place(
     store.settle_rejection(cleanup.token)
     db.commit()
 
-    assert db.get(SiteAiPackage, target).status == PACKAGE_ACTIVE
+    assert db.get(SiteAiPackage, target).is_active is True
     apex = db.get(ApexDomain, apex_id)
     assert apex.site_ai_package_id == 1
     assert apex.pending_site_ai_package_id is None
@@ -353,7 +343,7 @@ def test_existing_package_rejection_restores_active_in_place(
 def test_repair_rejection_keeps_known_broken_package_updating(db) -> None:
     store, apex_id, reviewed = _repair_review_job(db)
     assert reviewed.operation == OP_REPAIR
-    assert db.get(SiteAiPackage, 1).status == PACKAGE_UPDATING
+    assert db.get(SiteAiPackage, 1).is_active is False
 
     ReviewWorkflow(store).reject(
         reviewed.job_id,
@@ -365,7 +355,7 @@ def test_repair_rejection_keeps_known_broken_package_updating(db) -> None:
     store.settle_rejection(cleanup.token)
     db.commit()
 
-    assert db.get(SiteAiPackage, 1).status == PACKAGE_UPDATING
+    assert db.get(SiteAiPackage, 1).is_active is False
     apex = db.get(ApexDomain, apex_id)
     assert apex.site_ai_package_id == 1
     assert apex.pending_site_ai_package_id is None
@@ -399,7 +389,7 @@ def test_advanced_existing_ref_rejection_enters_modify_only_recovery(db) -> None
     assert after.state == STATE_ACTIVATION_FAILED
     assert after.candidate_digest is None
     assert after.allowed_review_actions == frozenset({ACTION_MODIFY})
-    assert db.get(SiteAiPackage, 1).status == PACKAGE_UPDATING
+    assert db.get(SiteAiPackage, 1).is_active is False
     apex = db.get(ApexDomain, apex_id)
     assert apex.pending_site_ai_package_id == 1
     assert apex.site_ai_package_waiting is True
@@ -449,7 +439,7 @@ def test_activation_is_only_binding_switch_and_settled_job_is_deleted(db) -> Non
     assert apex.site_ai_package_id == 2
     assert apex.pending_site_ai_package_id is None
     assert apex.site_ai_package_waiting is False
-    assert db.get(SiteAiPackage, 2).status == PACKAGE_ACTIVE
+    assert db.get(SiteAiPackage, 2).is_active is True
 
     store.finish_activation(publishing.token)
     db.commit()
@@ -560,24 +550,35 @@ def test_persisted_unknown_operation_or_state_fails_closed(db) -> None:
     corrupt_operation = LlmJob(
         apex_domain_id=apex.id,
         target_package_id=None,
-        operation="corrupt",
+        operation=OP_SELECT,
         state=STATE_GENERATING,
         claim_epoch=0,
     )
     corrupt_state = LlmJob(
-        apex_domain_id=None,
+        apex_domain_id=apex.id,
         target_package_id=None,
         operation=OP_SELECT,
-        state="corrupt",
+        state=STATE_GENERATING,
         claim_epoch=0,
     )
     db.add_all((corrupt_operation, corrupt_state))
+    db.flush()
+    corrupt_operation_id = int(corrupt_operation.id)
+    corrupt_state_id = int(corrupt_state.id)
+    db.execute(
+        text("UPDATE llm_jobs SET operation = 32767 WHERE id = :job_id"),
+        {"job_id": corrupt_operation_id},
+    )
+    db.execute(
+        text("UPDATE llm_jobs SET state = 32767 WHERE id = :job_id"),
+        {"job_id": corrupt_state_id},
+    )
     db.commit()
 
-    with pytest.raises(WorkflowInvariantError, match="unknown workflow operation"):
-        WorkflowStore(db).get_job(corrupt_operation.id)
-    with pytest.raises(WorkflowInvariantError, match="unknown job state"):
-        WorkflowStore(db).get_job(corrupt_state.id)
+    with pytest.raises(ValueError, match="unknown stored LlmOperation code"):
+        WorkflowStore(db).get_job(corrupt_operation_id)
+    with pytest.raises(ValueError, match="unknown stored LlmState code"):
+        WorkflowStore(db).get_job(corrupt_state_id)
 
 
 @pytest.mark.parametrize(
@@ -643,7 +644,7 @@ def test_store_rejects_noncanonical_operation_identity_shape(
 ) -> None:
     apex = _add_apex(db, current=1)
     if changes.get("target_package_id") == -1:
-        db.add(SiteAiPackage(id=-1, status=PACKAGE_ACTIVE))
+        db.add(SiteAiPackage(id=-1, is_active=True))
         db.commit()
     state = STATE_FENCING if operation == OP_DELETE else STATE_GENERATING
     job_id = _persist_job(

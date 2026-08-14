@@ -8,10 +8,9 @@ from pathlib import Path
 from threading import Event
 
 import pytest
-from sqlalchemy import create_engine, event, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text
 
-from webarchiver.db.models import ApexDomain, Base, LlmJob, SiteAiPackage
+from webarchiver.db.models import ApexDomain, LlmJob, SiteAiPackage
 from webarchiver.route_packages.gates import ExecutionGateQuarantine, GateKey
 from webarchiver.site_ai.candidate_store import CandidateScope, CandidateStore
 from webarchiver.site_ai.delete_workflow import (
@@ -37,8 +36,6 @@ from webarchiver.site_ai.package_tree import (
 from webarchiver.site_ai.workflow_state import (
     OP_DELETE,
     OP_REPAIR,
-    PACKAGE_ACTIVE,
-    PACKAGE_UPDATING,
     STATE_ACTIVATION_FAILED,
     STATE_ABORTING,
     STATE_CANCELING,
@@ -54,54 +51,24 @@ NOW = datetime(2026, 8, 4, tzinfo=UTC)
 
 
 @pytest.fixture
-def database():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-
-    @event.listens_for(engine, "connect")
-    def _foreign_keys(connection, _record) -> None:
-        connection.execute("PRAGMA foreign_keys=ON")
-
-    Base.metadata.create_all(engine)
-    maker = sessionmaker(
-        bind=engine,
-        autoflush=False,
-        expire_on_commit=False,
-        future=True,
-    )
+def database(postgres_session_factory):
+    maker = postgres_session_factory
     with maker.begin() as db:
-        db.add(SiteAiPackage(id=0, status=PACKAGE_ACTIVE))
+        db.add(SiteAiPackage(id=0, is_active=True))
     yield maker
-    engine.dispose()
 
 
 @pytest.fixture
-def concurrent_database(tmp_path: Path):
-    engine = create_engine(
-        f"sqlite+pysqlite:///{tmp_path / 'delete-concurrency.sqlite3'}",
-        connect_args={"check_same_thread": False},
-        future=True,
-    )
-
-    @event.listens_for(engine, "connect")
-    def _foreign_keys(connection, _record) -> None:
-        connection.execute("PRAGMA foreign_keys=ON")
-
-    Base.metadata.create_all(engine)
-    maker = sessionmaker(
-        bind=engine,
-        autoflush=False,
-        expire_on_commit=False,
-        future=True,
-    )
+def concurrent_database(postgres_session_factory):
+    maker = postgres_session_factory
     with maker.begin() as db:
-        db.add(SiteAiPackage(id=0, status=PACKAGE_ACTIVE))
+        db.add(SiteAiPackage(id=0, is_active=True))
     yield maker
-    engine.dispose()
 
 
-def _package(maker, package_id: int, *, status: str = PACKAGE_ACTIVE) -> None:
+def _package(maker, package_id: int, *, is_active: bool = True) -> None:
     with maker.begin() as db:
-        db.add(SiteAiPackage(id=package_id, status=status))
+        db.add(SiteAiPackage(id=package_id, is_active=is_active))
 
 
 def _apex(
@@ -150,8 +117,13 @@ def _database_state(maker) -> tuple[tuple[tuple[object, ...], ...], ...]:
     with maker() as db:
         return tuple(
             tuple(
-                tuple(getattr(row, column.key) for column in model.__table__.columns)
-                for row in db.query(model).order_by(model.id)
+                tuple(row)
+                for row in db.execute(
+                    text(
+                        f'SELECT {", ".join(f"\"{column.name}\"" for column in model.__table__.columns)} '
+                        f'FROM "{model.__tablename__}" ORDER BY id'
+                    )
+                ).all()
             )
             for model in (SiteAiPackage, ApexDomain, LlmJob)
         )
@@ -163,7 +135,7 @@ def test_package_zero_cannot_enter_delete_workflow(database) -> None:
             PackageDeleteStore(db).fence(0)
 
     with database() as db:
-        assert db.get(SiteAiPackage, 0).status == PACKAGE_ACTIVE
+        assert db.get(SiteAiPackage, 0).is_active is True
         assert db.query(LlmJob).count() == 0
 
 
@@ -186,7 +158,7 @@ def test_delete_fence_persists_canonical_bounded_replacement_intent(database) ->
         with pytest.raises(WorkflowInvariantError, match="byte limit"):
             PackageDeleteStore(db).fence(2, oversized)
     with database() as db:
-        assert db.get(SiteAiPackage, 2).status == PACKAGE_ACTIVE
+        assert db.get(SiteAiPackage, 2).is_active is True
         assert db.query(LlmJob).filter(LlmJob.target_package_id == 2).count() == 0
 
 
@@ -229,39 +201,51 @@ def test_delete_fence_rejects_non_database_integer_intent(
             PackageDeleteStore(db).fence(1, replacements)
 
     with database() as db:
-        assert db.get(SiteAiPackage, 1).status == PACKAGE_ACTIVE
+        assert db.get(SiteAiPackage, 1).is_active is True
         assert db.query(LlmJob).count() == 0
 
 
 @pytest.mark.parametrize(
-    ("operation", "state"),
+    ("operation", "state", "corrupt_column", "expected_error"),
     (
-        ("unknown-operation", STATE_GENERATING),
-        (OP_DELETE, "unknown-delete-state"),
-        (OP_DELETE, STATE_GENERATING),
-        (OP_REPAIR, STATE_FENCING),
+        (OP_DELETE, STATE_FENCING, "operation", ValueError),
+        (OP_DELETE, STATE_FENCING, "state", ValueError),
+        (OP_DELETE, STATE_GENERATING, None, WorkflowInvariantError),
+        (OP_REPAIR, STATE_FENCING, None, WorkflowInvariantError),
     ),
 )
 def test_malformed_target_writer_cannot_partially_fence_package(
     database,
     operation: str,
     state: str,
+    corrupt_column: str | None,
+    expected_error: type[Exception],
 ) -> None:
     _package(database, 1)
     with database.begin() as db:
-        db.add(
-            LlmJob(
-                apex_domain_id=None,
-                target_package_id=1,
-                operation=operation,
-                state=state,
-                claim_epoch=7,
-            )
+        row = LlmJob(
+            apex_domain_id=None,
+            target_package_id=1,
+            operation=operation,
+            state=state,
+            claim_epoch=7,
         )
+        db.add(row)
+        db.flush()
+        if corrupt_column == "operation":
+            db.execute(
+                text("UPDATE llm_jobs SET operation = 32767 WHERE id = :job_id"),
+                {"job_id": int(row.id)},
+            )
+        elif corrupt_column == "state":
+            db.execute(
+                text("UPDATE llm_jobs SET state = 32767 WHERE id = :job_id"),
+                {"job_id": int(row.id)},
+            )
 
     before = _database_state(database)
     with database.begin() as db:
-        with pytest.raises(WorkflowInvariantError):
+        with pytest.raises(expected_error):
             PackageDeleteStore(db).fence(1)
     assert _database_state(database) == before
 
@@ -285,7 +269,7 @@ def test_fence_takes_over_writer_in_place_and_invalidates_old_claim(database) ->
     assert fence.job.claim_owner is None
 
     with database.begin() as db:
-        assert db.get(SiteAiPackage, 1).status == PACKAGE_UPDATING
+        assert db.get(SiteAiPackage, 1).is_active is False
         with pytest.raises(WorkflowConflict):
             WorkflowStore(db).mark_validating(lease.token, "a" * 64)
 
@@ -372,7 +356,7 @@ def test_default_replacement_is_durable_then_finalized_atomically(database) -> N
 def test_explicit_replacement_must_be_a_different_active_package(database) -> None:
     _package(database, 1)
     _package(database, 2)
-    _package(database, 3, status=PACKAGE_UPDATING)
+    _package(database, 3, is_active=False)
     apex_id = _apex(database, "mapped.example", current=1)
     with database.begin() as db:
         with pytest.raises(WorkflowInvariantError, match="cannot be the target"):
@@ -410,7 +394,7 @@ def test_replacement_with_existing_writer_cannot_enter_fencing(database) -> None
             PackageDeleteStore(db).fence(1, {victim: 2})
 
     with database() as db:
-        assert db.get(SiteAiPackage, 1).status == PACKAGE_ACTIVE
+        assert db.get(SiteAiPackage, 1).is_active is True
         assert db.query(LlmJob).filter(LlmJob.operation == OP_DELETE).count() == 0
         apex = db.get(ApexDomain, victim)
         assert apex.pending_site_ai_package_id is None
@@ -502,8 +486,8 @@ def test_explicit_delete_intents_cannot_reserve_each_other(database) -> None:
 
     with database() as db:
         assert db.get(LlmJob, first.ticket.job_id).state == STATE_FENCING
-        assert db.get(SiteAiPackage, 1).status == PACKAGE_UPDATING
-        assert db.get(SiteAiPackage, 2).status == PACKAGE_ACTIVE
+        assert db.get(SiteAiPackage, 1).is_active is False
+        assert db.get(SiteAiPackage, 2).is_active is True
         assert db.query(LlmJob).filter(LlmJob.operation == OP_DELETE).count() == 1
 
 
@@ -588,7 +572,7 @@ def test_cross_target_activation_failure_has_an_explicit_delete_path(
     """Delete the pending writer first, then the package it had replaced."""
 
     _package(database, 1)
-    _package(database, 2, status=PACKAGE_UPDATING)
+    _package(database, 2, is_active=False)
     apex_id = _apex(
         database,
         "activation-failed.example",
@@ -947,24 +931,28 @@ def test_new_reference_after_draining_rolls_back_final_delete(database) -> None:
 
 
 def test_delete_never_touches_business_tables_and_ids_are_not_reused(database) -> None:
-    _package(database, 1)
-    _apex(database, "data.example", current=1)
+    with database.begin() as db:
+        package = SiteAiPackage(is_active=True)
+        db.add(package)
+        db.flush()
+        package_id = int(package.id)
+    _apex(database, "data.example", current=package_id)
     with database.begin() as db:
         db.execute(text("CREATE TABLE package_business_data (value TEXT NOT NULL)"))
         db.execute(text("INSERT INTO package_business_data (value) VALUES ('keep me')"))
 
     events: list[object] = []
-    _coordinator(database, events).delete(1)
+    _coordinator(database, events).delete(package_id)
 
     with database.begin() as db:
         assert (
             db.execute(text("SELECT value FROM package_business_data")).scalar_one()
             == "keep me"
         )
-        replacement = SiteAiPackage(status=PACKAGE_UPDATING)
+        replacement = SiteAiPackage(is_active=False)
         db.add(replacement)
         db.flush()
-        assert replacement.id > 1
+        assert replacement.id > package_id
 
 
 @dataclass(frozen=True)

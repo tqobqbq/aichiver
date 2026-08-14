@@ -368,7 +368,7 @@ def _runtime_profile(db: Session) -> TopicProfile:
     profile = load_topic_profile(get_settings())
     approved = (
         db.query(TopicTermCandidate)
-        .filter(TopicTermCandidate.status == TopicTermStatus.APPROVED)
+        .filter(TopicTermCandidate.is_approved.is_(True))
         .all()
     )
     return with_approved_terms(profile, (row.term for row in approved))
@@ -623,7 +623,7 @@ def _upsert_candidates(
         if row is None:
             if term is None:
                 continue
-            row = TopicTermCandidate(term=term.term, status=TopicTermStatus.PENDING)
+            row = TopicTermCandidate(term=term.term, is_approved=None)
             db.add(row)
             existing[key] = row
             created += 1

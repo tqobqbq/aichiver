@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 import socket
 import struct
@@ -18,6 +19,7 @@ from webarchiver.site_ai.helper_rpc import (
     HelperCallError,
     InvocationHelperBroker,
     InvocationRpcBudget,
+    PlanInvocationBudget,
     _successful_network_result,
 )
 from webarchiver.site_ai.package_execution import build_production_package_execution
@@ -146,11 +148,17 @@ def _connected_helper(
     backend: _Backend,
     *,
     rpc_bytes: int = 100_000,
+    plan_budget: PlanInvocationBudget | None = None,
+    on_plan_budget_exhausted=None,
 ) -> tuple[InvocationHelperBroker, invocation_child.HelperClient]:
+    if plan_budget is not None and on_plan_budget_exhausted is None:
+        on_plan_budget_exhausted = lambda: None
     broker = InvocationHelperBroker(
         backend,
         deadline=time.monotonic() + 5.0,
         budget=InvocationRpcBudget(rpc_bytes),
+        plan_budget=plan_budget,
+        on_plan_budget_exhausted=on_plan_budget_exhausted,
     )
     endpoint = broker.listen(tmp_path / "helper")
     client = invocation_child.HelperClient(
@@ -159,6 +167,169 @@ def _connected_helper(
         invocation_child._RpcBudget(rpc_bytes),
     )
     return broker, client
+
+
+@pytest.mark.parametrize(
+    ("method", "parameters"),
+    (
+        ("http.get", {"url": "https://example.test/get"}),
+        (
+            "http.post",
+            {"url": "https://example.test/post", "body": b"request"},
+        ),
+        ("browser.fetch", {"url": "https://example.test/browser"}),
+        (
+            "archive_capture",
+            {
+                "url": "https://example.test/archive",
+                "method": "GET",
+                "body": None,
+                "content_type": None,
+                "headers": None,
+                "timeout": None,
+            },
+        ),
+    ),
+)
+def test_plan_budget_allows_nth_network_attempt_and_rejects_n_plus_one(
+    tmp_path: Path,
+    method: str,
+    parameters: dict[str, object],
+) -> None:
+    backend = _Backend()
+    budget = PlanInvocationBudget(max_fetches=1, max_seconds=5.0)
+    broker, helper = _connected_helper(tmp_path, backend, plan_budget=budget)
+
+    helper.call(method, parameters)
+    with pytest.raises(RuntimeError, match="plan_budget_exhausted"):
+        helper.call(method, parameters)
+
+    assert budget.fetches == 1
+    assert budget.exhausted_reason == "max_fetches"
+    assert [call[0] for call in backend.calls] == [method]
+    helper.close()
+    proof = broker.prove_settled(timeout=1.0)
+    assert proof.committable is False
+    assert proof.clean_budget_terminal is True
+
+
+def test_plan_budget_charges_failed_network_attempt_but_not_nonnetwork_helper(
+    tmp_path: Path,
+) -> None:
+    class FailingBackend(_Backend):
+        def invoke(self, method, parameters, *, timeout, max_response_bytes):
+            if method == "http.get":
+                self.calls.append(
+                    (method, dict(parameters), timeout, max_response_bytes)
+                )
+                raise HelperCallError("http_failed", "HTTP helper failed")
+            return super().invoke(
+                method,
+                parameters,
+                timeout=timeout,
+                max_response_bytes=max_response_bytes,
+            )
+
+    backend = FailingBackend()
+    budget = PlanInvocationBudget(max_fetches=1, max_seconds=5.0)
+    broker, helper = _connected_helper(tmp_path, backend, plan_budget=budget)
+
+    assert helper.call("submit_url", {"url": "https://example.test/item"}) == 101
+    with pytest.raises(RuntimeError, match="http_failed"):
+        helper.call("http.get", {"url": "https://example.test/failed"})
+    with pytest.raises(RuntimeError, match="plan_budget_exhausted"):
+        helper.call("http.get", {"url": "https://example.test/not-started"})
+
+    assert budget.fetches == 1
+    assert [call[0] for call in backend.calls] == ["submit_url", "http.get"]
+    helper.close()
+    assert broker.prove_settled(timeout=1.0).clean_budget_terminal is True
+
+
+def test_plan_elapsed_budget_rejects_before_backend_side_effect(
+    tmp_path: Path,
+) -> None:
+    now = [10.0]
+    budget = PlanInvocationBudget(
+        max_fetches=10,
+        max_seconds=2.0,
+        clock=lambda: now[0],
+    )
+    backend = _Backend()
+    broker, helper = _connected_helper(tmp_path, backend, plan_budget=budget)
+    now[0] = 12.0
+
+    with pytest.raises(RuntimeError, match="plan_budget_exhausted"):
+        helper.call("submit_url", {"url": "https://example.test/not-started"})
+
+    assert backend.calls == []
+    assert budget.exhausted_reason == "max_seconds"
+    helper.close()
+    assert broker.prove_settled(timeout=1.0).clean_budget_terminal is True
+
+
+def test_plan_budget_terminal_fences_db_before_candidate_observes_error(
+    tmp_path: Path,
+) -> None:
+    class CandidateDbIngress:
+        open = True
+        writes: list[str] = []
+
+        def seal(self) -> None:
+            self.open = False
+
+        def write(self, value: str) -> None:
+            if not self.open:
+                raise RuntimeError("ctx.db ingress is sealed")
+            self.writes.append(value)
+
+    ingress = CandidateDbIngress()
+    backend = _Backend()
+    budget = PlanInvocationBudget(max_fetches=1, max_seconds=5.0)
+    broker, helper = _connected_helper(
+        tmp_path,
+        backend,
+        plan_budget=budget,
+        on_plan_budget_exhausted=ingress.seal,
+    )
+
+    helper.call("http.get", {"url": "https://example.test/first"})
+    ingress.write("before-terminal")
+    with pytest.raises(RuntimeError, match="plan_budget_exhausted"):
+        helper.call("http.get", {"url": "https://example.test/rejected"})
+
+    assert ingress.open is False
+    with pytest.raises(RuntimeError, match="ingress is sealed"):
+        ingress.write("after-terminal")
+    assert ingress.writes == ["before-terminal"]
+    assert [call[0] for call in backend.calls] == ["http.get"]
+    helper.close()
+    assert broker.prove_settled(timeout=1.0).clean_budget_terminal is True
+
+
+def test_plan_budget_terminal_fence_failure_is_not_committable(
+    tmp_path: Path,
+) -> None:
+    def fail_closed() -> None:
+        raise RuntimeError("DB ingress seal failed")
+
+    backend = _Backend()
+    budget = PlanInvocationBudget(max_fetches=1, max_seconds=5.0)
+    broker, helper = _connected_helper(
+        tmp_path,
+        backend,
+        plan_budget=budget,
+        on_plan_budget_exhausted=fail_closed,
+    )
+
+    helper.call("http.get", {"url": "https://example.test/first"})
+    with pytest.raises(RuntimeError, match="platform_helper_failed"):
+        helper.call("http.get", {"url": "https://example.test/rejected"})
+
+    helper.close()
+    proof = broker.prove_settled(timeout=1.0)
+    assert proof.clean_budget_terminal is False
+    assert proof.committable is False
 
 
 def test_child_context_exposes_all_helpers_over_one_strict_rpc_endpoint(
@@ -213,9 +384,7 @@ def test_child_context_exposes_all_helpers_over_one_strict_rpc_endpoint(
     ]
     assert backend.calls[1][1]["body"] == b"payload"
     assert backend.calls[4][1]["data"] == b"exact bytes"
-    assert backend.calls[5][1]["headers"] == {
-        "Referer": "https://example.test/"
-    }
+    assert backend.calls[5][1]["headers"] == {"Referer": "https://example.test/"}
     assert backend.calls[5][1]["timeout"] == 0.75
     assert all(call[2] > 0 and call[3] > 0 for call in backend.calls)
 
@@ -235,6 +404,77 @@ def test_target_observer_accepts_only_successful_http_statuses() -> None:
     assert not _successful_network_result("https://example.test/", {"status_code": 300})
     assert not _successful_network_result("https://example.test/", {"status_code": 404})
     assert _successful_network_result("https://example.test/", {"http_status": 200})
+
+
+def test_host_command_slice_rejects_second_network_attempt_before_backend(
+    tmp_path: Path,
+) -> None:
+    backend = _Backend()
+    broker, helper = _connected_helper(tmp_path, backend)
+    phase = "registered_plan_probe_initial_1"
+    broker.set_diagnostic_phase(phase)
+    broker.begin_host_command_slice(
+        phase=phase,
+        deadline=time.monotonic() + 1.0,
+        max_network_attempts=1,
+    )
+
+    helper.call("http.get", {"url": "https://example.test/one"})
+    with pytest.raises(RuntimeError, match="command_slice_attempt_limit"):
+        helper.call("http.get", {"url": "https://example.test/two"})
+
+    evidence = broker.finish_host_command_slice(phase=phase)
+    assert evidence.attempted_network_calls == 2
+    assert evidence.successful_network_calls == 1
+    assert evidence.network_urls == ("https://example.test/one",)
+    assert [call[1]["url"] for call in backend.calls] == [
+        "https://example.test/one"
+    ]
+    helper.close()
+    assert broker.prove_settled(timeout=1.0).committable is True
+
+
+def test_host_command_slice_bounds_backend_timeout_and_finish_deadline(
+    tmp_path: Path,
+) -> None:
+    backend = _Backend()
+    broker, helper = _connected_helper(tmp_path, backend)
+    phase = "registered_plan_probe_initial_1"
+    broker.set_diagnostic_phase(phase)
+    deadline = time.monotonic() + 0.5
+    broker.begin_host_command_slice(
+        phase=phase,
+        deadline=deadline,
+        max_network_attempts=1,
+    )
+
+    helper.call("http.get", {"url": "https://example.test/one"})
+
+    evidence = broker.finish_host_command_slice(phase=phase)
+    assert evidence.attempted_network_calls == 1
+    assert 0 < backend.calls[0][2] <= 0.5
+    helper.close()
+    assert broker.prove_settled(timeout=1.0).committable is True
+
+
+def test_host_command_slice_rejects_expired_finish(tmp_path: Path) -> None:
+    backend = _Backend()
+    broker, helper = _connected_helper(tmp_path, backend)
+    phase = "registered_plan_probe_initial_1"
+    broker.set_diagnostic_phase(phase)
+    broker.begin_host_command_slice(
+        phase=phase,
+        deadline=time.monotonic() + 0.02,
+        max_network_attempts=1,
+    )
+    helper.call("http.get", {"url": "https://example.test/one"})
+    time.sleep(0.03)
+
+    with pytest.raises(HelperCallError, match="expired"):
+        broker.finish_host_command_slice(phase=phase)
+
+    helper.close()
+    assert broker.prove_settled(timeout=1.0).committable is True
 
 
 def test_helper_diagnostic_trace_is_bounded_hashed_and_host_only(
@@ -396,6 +636,97 @@ def test_helper_diagnostic_phase_is_bound_when_call_starts(tmp_path: Path) -> No
     assert broker.prove_settled(timeout=1.0).committable is True
 
 
+def test_helper_phase_evidence_is_exact_and_independent_of_trace_capacity(
+    tmp_path: Path,
+) -> None:
+    backend = _Backend()
+    broker, helper = _connected_helper(tmp_path, backend, rpc_bytes=300_000)
+
+    for index in range(70):
+        assert (
+            helper.call(
+                "submit_url",
+                {"url": f"https://example.test/fill/{index}"},
+            )
+            == 101
+        )
+    broker.set_diagnostic_phase("registered_plan_probe_initial_1")
+    helper.call(
+        "http.get",
+        {"url": "https://example.test/listing", "timeout": 1.0},
+    )
+    broker.set_diagnostic_phase("registered_plan_probe_recurrence_1")
+    helper.call(
+        "archive_capture",
+        {
+            "url": "https://example.test/media",
+            "method": "GET",
+            "body": None,
+            "content_type": None,
+            "headers": None,
+            "timeout": 1.0,
+        },
+    )
+
+    assert (
+        broker.phase_evidence("registered_plan_probe_initial_1").attempted_network_calls
+        == 1
+    )
+    assert (
+        broker.phase_evidence(
+            "registered_plan_probe_initial_1"
+        ).successful_network_calls
+        == 1
+    )
+    assert (
+        broker.phase_evidence(
+            "registered_plan_probe_recurrence_1"
+        ).attempted_network_calls
+        == 1
+    )
+    assert (
+        broker.phase_evidence(
+            "registered_plan_probe_recurrence_1"
+        ).successful_network_calls
+        == 1
+    )
+    assert len(broker.diagnostic_trace) == 64
+    assert broker.diagnostic_trace[-1]["method"] == "trace.overflow"
+
+    helper.close()
+    assert broker.prove_settled(timeout=1.0).committable is True
+
+
+def test_helper_phase_evidence_counts_failed_network_attempt_without_success(
+    tmp_path: Path,
+) -> None:
+    class FailingBackend(_Backend):
+        def invoke(self, method, parameters, *, timeout, max_response_bytes):
+            if method == "http.get":
+                raise HelperCallError("http_failed", "HTTP helper failed")
+            return super().invoke(
+                method,
+                parameters,
+                timeout=timeout,
+                max_response_bytes=max_response_bytes,
+            )
+
+    broker, helper = _connected_helper(tmp_path, FailingBackend())
+    broker.set_diagnostic_phase("registered_plan_probe_initial_1")
+    with pytest.raises(RuntimeError, match="http_failed"):
+        helper.call(
+            "http.get",
+            {"url": "https://example.test/listing", "timeout": 1.0},
+        )
+
+    evidence = broker.phase_evidence("registered_plan_probe_initial_1")
+    assert evidence.attempted_network_calls == 1
+    assert evidence.successful_network_calls == 0
+
+    helper.close()
+    assert broker.prove_settled(timeout=1.0).committable is True
+
+
 def test_helper_diagnostic_trace_reserves_one_bounded_overflow_row(
     tmp_path: Path,
 ) -> None:
@@ -403,10 +734,13 @@ def test_helper_diagnostic_trace_reserves_one_bounded_overflow_row(
     broker, helper = _connected_helper(tmp_path, backend, rpc_bytes=200_000)
 
     for index in range(70):
-        assert helper.call(
-            "submit_url",
-            {"url": f"https://example.test/{index}"},
-        ) == 101
+        assert (
+            helper.call(
+                "submit_url",
+                {"url": f"https://example.test/{index}"},
+            )
+            == 101
+        )
 
     trace = broker.diagnostic_trace
     assert len(trace) == 64
@@ -672,7 +1006,16 @@ def test_platform_helper_enforces_one_call_one_effect(monkeypatch) -> None:
 
         def archive_capture(self, request, response):
             effects.append(("archive_capture", (request, response)))
-            return {"capture_kind": request.method.lower(), "capture_id": 13}
+            return {
+                "capture_kind": request.method.lower(),
+                "capture_id": 13,
+                "url_id": 14,
+                "artifact_id": 15,
+                "http_status": response.status_code,
+                "content_type": response.content_type,
+                "final_url": response.final_url,
+                "finished_at": datetime.now(UTC),
+            }
 
     class Browser:
         backend_id = "browser-1"
@@ -753,6 +1096,7 @@ def test_platform_helper_enforces_one_call_one_effect(monkeypatch) -> None:
         browser=Browser(),
         throttle=Throttle(),
         authorization=_Fence(),
+        apex_domain_id=7,
     )
     http = {
         "url": "https://example.test/",
@@ -763,10 +1107,22 @@ def test_platform_helper_enforces_one_call_one_effect(monkeypatch) -> None:
         "timeout": None,
     }
 
-    assert backend.invoke(
-        "http.get", http, timeout=1.0, max_response_bytes=10_000
-    )["body"] == b"http"
+    assert (
+        backend.invoke("http.get", http, timeout=1.0, max_response_bytes=10_000)["body"]
+        == b"http"
+    )
     assert effects == [("http", "GET")]
+    with pytest.raises(RuntimeError, match="effect was not consumed"):
+        backend.invoke(
+            "browser.fetch",
+            {"url": "https://example.test/", "timeout": None},
+            timeout=1.0,
+            max_response_bytes=10_000,
+        )
+    http_effect = backend.take_host_effect()
+    assert http_effect is not None
+    assert http_effect.method == "http.get"
+    assert http_effect.response_body == b"http"
 
     effects.clear()
     backend.invoke(
@@ -775,25 +1131,37 @@ def test_platform_helper_enforces_one_call_one_effect(monkeypatch) -> None:
         timeout=1.0,
         max_response_bytes=10_000,
     )
-    assert effects == [("reserve", "example.test"), ("browser", "https://example.test/")]
+    assert effects == [
+        ("reserve", "example.test"),
+        ("browser", "https://example.test/"),
+    ]
+    assert backend.take_host_effect().method == "browser.fetch"
 
     effects.clear()
-    assert backend.invoke(
-        "submit_url",
-        {"url": "https://example.test/discovered"},
-        timeout=1.0,
-        max_response_bytes=10_000,
-    ) == 11
+    assert (
+        backend.invoke(
+            "submit_url",
+            {"url": "https://example.test/discovered"},
+            timeout=1.0,
+            max_response_bytes=10_000,
+        )
+        == 11
+    )
     assert effects == [("submit_url", "https://example.test/discovered")]
+    assert backend.take_host_effect().submitted_url_id == 11
 
     effects.clear()
-    assert backend.invoke(
-        "store_artifact",
-        {"data": b"exact", "content_type": "text/plain"},
-        timeout=1.0,
-        max_response_bytes=10_000,
-    ) == 12
+    assert (
+        backend.invoke(
+            "store_artifact",
+            {"data": b"exact", "content_type": "text/plain"},
+            timeout=1.0,
+            max_response_bytes=10_000,
+        )
+        == 12
+    )
     assert effects == [("store_artifact", (b"exact", "text/plain"))]
+    assert backend.take_host_effect().response_body == b"exact"
 
     effects.clear()
     archive = backend.invoke(
@@ -809,11 +1177,20 @@ def test_platform_helper_enforces_one_call_one_effect(monkeypatch) -> None:
         timeout=1.0,
         max_response_bytes=10_000,
     )
-    assert archive == {"capture_kind": "get", "capture_id": 13}
+    assert archive["capture_kind"] == "get"
+    assert archive["capture_id"] == 13
+    assert archive["artifact_id"] == 15
     assert [effect[0] for effect in effects] == ["http", "archive_capture"]
     request = effects[1][1][0]
     assert request.headers == {"Referer": "https://example.test/"}
     assert request_timeouts[-1] == 0.25
+    archive_effect = backend.take_host_effect()
+    assert archive_effect.capture_id == 13
+    assert archive_effect.artifact_id == 15
+    assert archive_effect.response_body == b"http"
+    assert archive_effect.request_headers == (
+        ("Referer", "https://example.test/"),
+    )
 
 
 def test_platform_http_follows_each_hop_with_one_fence_and_rate_limit(

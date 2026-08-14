@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Iterable
+from uuid import UUID
 
-from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
+from webarchiver.artifact_identity import ARTIFACT_HASH_BYTES
 from webarchiver.db.models import (
     ApexDomain,
     Artifact,
@@ -21,16 +22,13 @@ from webarchiver.db.models import (
     GetUrl,
     PostCapture,
     PostUrl,
-    RequestBody,
-    SchemeCode,
 )
-from webarchiver.storage.shared import persisted_url_identity
+from webarchiver.storage.shared import path_digest, persisted_url_identity
 
 
 DEFAULT_CAPTURE_VERIFY_BATCH_SIZE = 500
 DEFAULT_CAPTURE_LOCK_MAX_ROWS = 500
 _CAPTURE_MODELS = {"get": GetCapture, "post": PostCapture}
-_CAPTURE_TABLES = {"get": "get_captures", "post": "post_captures"}
 
 
 class CapturePersistenceError(RuntimeError):
@@ -234,23 +232,13 @@ def lock_captures(
 
     db.flush()
     model = _CAPTURE_MODELS[kind]
-    dialect = _dialect_name(db)
     query = (
         db.query(model)
         .filter(model.id.in_(ids), model.is_deleted.is_(False))
         .order_by(model.id.asc())
         .populate_existing()
+        .with_for_update(read=not exclusive)
     )
-    if dialect == "sqlite":
-        db.execute(
-            text(
-                f"UPDATE {_CAPTURE_TABLES[kind]} SET id = id "
-                "WHERE is_deleted = 0 AND id IN :capture_ids"
-            ).bindparams(bindparam("capture_ids", expanding=True)),
-            {"capture_ids": ids},
-        )
-    else:
-        query = query.with_for_update(read=not exclusive)
     return list(query.all())
 
 
@@ -299,27 +287,6 @@ def _capture_fingerprints(
         active_only=True,
         lock=lock_for_settlement,
     )
-    schemes = _rows_by_id(
-        db,
-        SchemeCode,
-        _references(urls.values(), "scheme_code"),
-        active_only=False,
-        lock=lock_for_settlement,
-    )
-
-    requests = _rows_by_id(
-        db,
-        RequestBody,
-        {
-            request_id
-            for key, capture in captures.items()
-            if key[0] == "post"
-            and (request_id := _positive_int(getattr(capture, "request_body_id", None)))
-            is not None
-        },
-        active_only=False,
-        lock=lock_for_settlement,
-    )
     response_artifact_ids = {
         artifact_id
         for key, capture in captures.items()
@@ -334,10 +301,21 @@ def _capture_fingerprints(
         )
         is not None
     }
+    request_artifact_ids = {
+        artifact_id
+        for key, capture in captures.items()
+        if key[0] == "post"
+        and (
+            artifact_id := _positive_int(
+                getattr(capture, "request_artifact_id", None)
+            )
+        )
+        is not None
+    }
     artifacts = _rows_by_id(
         db,
         Artifact,
-        response_artifact_ids | _references(requests.values(), "artifact_id"),
+        response_artifact_ids | request_artifact_ids,
         active_only=True,
         lock=lock_for_settlement,
     )
@@ -345,8 +323,7 @@ def _capture_fingerprints(
         db,
         ContentTypeCode,
         _references(captures.values(), "content_type_code")
-        | _references(post_urls.values(), "request_content_type_code")
-        | _references(requests.values(), "request_content_type_code"),
+        | _references(post_urls.values(), "request_content_type_code"),
         active_only=False,
         lock=lock_for_settlement,
     )
@@ -357,8 +334,7 @@ def _capture_fingerprints(
         url = urls.get((key[0], _positive_int(getattr(capture, "url_id", None)))) if capture else None
         full_domain = full_domains.get(_positive_int(getattr(url, "full_domain_id", None))) if url else None
         apex = apex_domains.get(_positive_int(getattr(full_domain, "apex_domain_id", None))) if full_domain else None
-        scheme = schemes.get(_positive_int(getattr(url, "scheme_code", None))) if url else None
-        if not _capture_core_is_complete(capture, url, full_domain, apex, scheme):
+        if not _capture_core_is_complete(capture, url, full_domain, apex):
             continue
 
         response_id = _positive_int(
@@ -367,42 +343,37 @@ def _capture_fingerprints(
         response_artifact = artifacts.get(response_id)
         response_type_id = _positive_int(getattr(capture, "content_type_code", None))
         response_type = content_types.get(response_type_id)
-        if not _optional_reference_is_complete(
-            getattr(capture, "artifact_id" if key[0] == "get" else "response_artifact_id", None),
-            response_artifact,
-        ) or not _optional_reference_is_complete(
-            getattr(capture, "content_type_code", None), response_type
-        ) or (response_artifact is not None and not _artifact_is_complete(response_artifact)) or (
-            response_type is not None and not _content_type_is_complete(response_type)
+        if (
+            response_id is None
+            or response_artifact is None
+            or response_type_id is None
+            or response_type is None
+            or not _artifact_is_complete(response_artifact)
+            or not _content_type_is_complete(response_type)
         ):
-            continue
-        if _enum_value(getattr(capture, "status", None)) == "completed" and response_artifact is None:
             continue
 
         request_payload = None
         if key[0] == "post":
-            request = requests.get(_positive_int(getattr(capture, "request_body_id", None)))
-            request_artifact = artifacts.get(
-                _positive_int(getattr(request, "artifact_id", None)) if request else None
+            request_artifact_id = _positive_int(
+                getattr(capture, "request_artifact_id", None)
             )
-            request_type = content_types.get(
-                _positive_int(getattr(request, "request_content_type_code", None)) if request else None
+            request_artifact = artifacts.get(request_artifact_id)
+            request_type_id = _positive_int(
+                getattr(url, "request_content_type_code", None)
             )
-            post_url_type = content_types.get(
-                _positive_int(getattr(url, "request_content_type_code", None))
-            )
+            request_type = content_types.get(request_type_id)
             if (
-                request is None
+                request_artifact_id is None
                 or request_artifact is None
+                or request_type_id is None
                 or request_type is None
-                or post_url_type is None
-                or request.request_content_type_code != url.request_content_type_code
                 or not _artifact_is_complete(request_artifact)
                 or not _content_type_is_complete(request_type)
             ):
                 continue
             request_payload = {
-                "body": _row(request, ("id", "artifact_id", "request_content_type_code")),
+                "artifact_id": request_artifact_id,
                 "artifact": _artifact(request_artifact),
                 "content_type": _row(request_type, ("id", "name")),
             }
@@ -410,7 +381,7 @@ def _capture_fingerprints(
         payload = {
             "capture_kind": key[0],
             "capture": _capture_payload(capture, key[0]),
-            "url": _url_payload(url, full_domain, apex, scheme, content_types),
+            "url": _url_payload(url, full_domain, apex, content_types),
             "response_artifact": _artifact(response_artifact),
             "response_content_type": _row(response_type, ("id", "name")) if response_type else None,
             "request": request_payload,
@@ -466,7 +437,7 @@ def _rows_by_id(
     if active_only:
         query = query.filter(model.is_deleted.is_(False))
     query = query.populate_existing()
-    if lock and _dialect_name(db) != "sqlite":
+    if lock:
         query = query.with_for_update()
     return {int(row.id): row for row in query.all()}
 
@@ -476,37 +447,41 @@ def _capture_core_is_complete(
     url: object | None,
     full_domain: object | None,
     apex: object | None,
-    scheme: object | None,
 ) -> bool:
-    if any(row is None for row in (capture, url, full_domain, apex, scheme)):
+    if any(row is None for row in (capture, url, full_domain, apex)):
         return False
+    started_at = _datetime(getattr(capture, "started_at", None))
     finished_at = _datetime(getattr(capture, "finished_at", None))
-    final_url = getattr(capture, "final_url", None)
-    if finished_at is None or not isinstance(final_url, str) or not final_url:
+    if started_at is None or finished_at is None or finished_at < started_at:
         return False
     original_url = getattr(url, "original_url", None)
+    final_url_override = getattr(capture, "final_url_override", None)
     try:
         actual = persisted_url_identity(original_url)
-        persisted_url_identity(final_url)
+        if final_url_override is not None:
+            if not isinstance(final_url_override, str) or not final_url_override:
+                return False
+            if persisted_url_identity(final_url_override) == actual:
+                return False
     except (TypeError, ValueError):
         return False
     subdomain = getattr(full_domain, "subdomain", None)
     apex_hostname = getattr(apex, "apex_hostname", None)
     hostname = f"{subdomain}.{apex_hostname}" if subdomain else apex_hostname
+    path = getattr(url, "path", None)
+    if not isinstance(path, str) or getattr(url, "path_digest", None) != path_digest(path):
+        return False
     return actual == (
-        str(getattr(scheme, "name", "")).casefold(),
+        "https" if getattr(url, "is_https", None) is True else "http",
         str(hostname).casefold(),
-        getattr(url, "path", None),
-    )
-
-
-def _optional_reference_is_complete(reference: object, row: object | None) -> bool:
-    if reference is None:
-        return row is None
-    return _positive_int(reference) is not None and row is not None
+        path,
+    ) and isinstance(getattr(url, "is_https", None), bool)
 
 
 def _artifact_is_complete(row: object) -> bool:
+    content_key = getattr(row, "content_key", None)
+    if not isinstance(content_key, UUID):
+        return False
     content_hash = getattr(row, "content_hash", None)
     offset = getattr(row, "offset", None)
     size_bytes = getattr(row, "size_bytes", None)
@@ -519,9 +494,8 @@ def _artifact_is_complete(row: object) -> bool:
         and isinstance(size_bytes, int)
         and not isinstance(size_bytes, bool)
         and size_bytes >= 0
-        and isinstance(content_hash, str)
-        and len(content_hash) == 32
-        and not set(content_hash).difference("0123456789abcdef")
+        and isinstance(content_hash, (bytes, bytearray, memoryview))
+        and len(content_hash) == ARTIFACT_HASH_BYTES
     )
 
 
@@ -563,21 +537,16 @@ def _capture_payload(capture: object, kind: str) -> dict[str, object]:
         "id",
         "url_id",
         "proxy_endpoint_id",
-        "trigger_type",
-        "status",
         "http_status",
         "content_type_code",
-        "final_url",
+        "final_url_override",
         "started_at",
         "finished_at",
-        "created_at",
-        "updated_at",
         "is_deleted",
-        "deleted_at",
         "response_artifact_id" if kind == "post" else "artifact_id",
     ]
     if kind == "post":
-        fields.append("request_body_id")
+        fields.append("request_artifact_id")
     return _row(capture, fields)
 
 
@@ -585,17 +554,16 @@ def _url_payload(
     url: object,
     full_domain: object,
     apex: object,
-    scheme: object,
     post_url_types: dict[int, object],
 ) -> dict[str, object]:
     fields = [
         "id",
         "full_domain_id",
-        "scheme_code",
+        "is_https",
+        "path_digest",
         "path",
         "original_url",
         "is_deleted",
-        "deleted_at",
     ]
     content_type = None
     if isinstance(url, PostUrl):
@@ -607,13 +575,13 @@ def _url_payload(
         "identity": _row(url, fields),
         "full_domain": _row(
             full_domain,
-            ("id", "apex_domain_id", "subdomain", "is_deleted", "deleted_at"),
+            ("id", "apex_domain_id", "subdomain", "is_deleted"),
         ),
         "apex_domain": _row(
             apex,
-            ("id", "apex_hostname", "is_deleted", "deleted_at"),
+            ("id", "apex_hostname", "is_deleted"),
         ),
-        "scheme": _row(scheme, ("id", "name")),
+        "scheme": "https" if url.is_https else "http",
         "request_content_type": _row(content_type, ("id", "name")) if content_type else None,
     }
 
@@ -630,7 +598,6 @@ def _artifact(row: object | None) -> dict[str, object] | None:
                 "content_hash",
                 "created_at",
                 "is_deleted",
-                "deleted_at",
             ),
         )
         if row is not None
@@ -648,6 +615,8 @@ def _canonical(value: object) -> object:
         return normalized.isoformat() if normalized else None
     if isinstance(value, Enum):
         return value.value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
     return value
 
 
@@ -691,15 +660,6 @@ def _required_positive_int(value: object, name: str) -> int:
 
 def _positive_batch_size(value: object) -> int:
     return _required_positive_int(value, "batch_size")
-
-
-def _dialect_name(db: Session) -> str:
-    bind = db.get_bind()
-    return bind.dialect.name if bind is not None else ""
-
-
-def _enum_value(value: object) -> object:
-    return value.value if isinstance(value, Enum) else value
 
 
 __all__ = [

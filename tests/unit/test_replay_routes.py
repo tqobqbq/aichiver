@@ -3,14 +3,18 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-import xxhash
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from webarchiver.artifact_identity import artifact_content_hash, artifact_content_key
 from webarchiver.api.app import create_app
 from webarchiver.api.deps import db_session
 from webarchiver.api.routes_replay import render_router, router
 from webarchiver.replay.capture_lookup import ReplaySelection, ReplayStorageError
+from webarchiver.request_identity import (
+    DEFAULT_MULTIPART_BOUNDARY,
+    render_http_content_type,
+)
 
 
 def _client(*, replay_origin: bool = False) -> TestClient:
@@ -28,9 +32,10 @@ def _client(*, replay_origin: bool = False) -> TestClient:
 
 def _selection(*, kind: str = "get", capture_second: int = 100, status: int = 200) -> ReplaySelection:
     payload = b"stored"
+    content_key = artifact_content_key(payload)
     capture = SimpleNamespace(
         id=7,
-        final_url="https://example.com/page",
+        final_url_override=None,
         finished_at=datetime.fromtimestamp(capture_second, tz=UTC),
         http_status=status,
         content_type_code=None,
@@ -38,7 +43,8 @@ def _selection(*, kind: str = "get", capture_second: int = 100, status: int = 20
     artifact = SimpleNamespace(
         id=9,
         size_bytes=len(payload),
-        content_hash=xxhash.xxh3_128_hexdigest(payload),
+        content_hash=artifact_content_hash(content_key),
+        content_key=content_key,
         storage_path="artifact-pack://1/0/6",
     )
     return ReplaySelection(
@@ -120,6 +126,95 @@ def test_child_resource_uses_selected_parent_capture_second() -> None:
     assert "http://replay.localhost:8000/render/91/https://example.com/image.png" in response.text
 
 
+@pytest.mark.parametrize(
+    ("persisted_content_type", "fetch_destination", "stored"),
+    [
+        (
+            "multipart/x-mixed-replace",
+            "image",
+            b"--" + DEFAULT_MULTIPART_BOUNDARY.encode("ascii")
+            + b"\r\nContent-Type: image/jpeg\r\n\r\npartial",
+        ),
+        (
+            "text/html; charset=utf-8",
+            "iframe",
+            b'<html><img src="/must-remain-byte-exact"></html>',
+        ),
+        (
+            "text/css; charset=utf-8",
+            "style",
+            b'body{background:url("/must-remain-byte-exact")}',
+        ),
+        (
+            "application/javascript",
+            "worker",
+            b'fetch("/must-remain-byte-exact")',
+        ),
+    ],
+)
+def test_marker_forces_byte_exact_replay_and_restores_fixed_boundary(
+    persisted_content_type: str,
+    fetch_destination: str,
+    stored: bytes,
+) -> None:
+    selection = _selection()
+    with (
+        patch(
+            "webarchiver.api.routes_replay.capture_lookup.nearest_get_capture",
+            return_value=selection,
+        ),
+        patch(
+            "webarchiver.api.routes_replay.capture_lookup.read_selection_bytes",
+            return_value=stored,
+        ),
+        patch(
+            "webarchiver.api.routes_replay.capture_lookup.response_content_type",
+            return_value=f"{persisted_content_type}; boundary",
+        ),
+    ):
+        response = _client(replay_origin=True).get(
+            "/render/100/https://example.com/live",
+            headers={
+                "Sec-Fetch-Dest": fetch_destination,
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.content == stored
+    assert response.headers["content-type"] == render_http_content_type(
+        f"{persisted_content_type}; boundary",
+        fixed_boundary=DEFAULT_MULTIPART_BOUNDARY,
+    )
+
+
+def test_boundaryless_multipart_replay_does_not_invent_boundary() -> None:
+    selection = _selection()
+    stored = b"opaque multipart bytes without declared framing"
+    with (
+        patch(
+            "webarchiver.api.routes_replay.capture_lookup.nearest_get_capture",
+            return_value=selection,
+        ),
+        patch(
+            "webarchiver.api.routes_replay.capture_lookup.read_selection_bytes",
+            return_value=stored,
+        ),
+        patch(
+            "webarchiver.api.routes_replay.capture_lookup.response_content_type",
+            return_value="multipart/x-mixed-replace",
+        ),
+    ):
+        response = _client(replay_origin=True).get(
+            "/render/100/https://example.com/live",
+            headers={"Sec-Fetch-Dest": "image", "Sec-Fetch-Site": "same-origin"},
+        )
+
+    assert response.status_code == 200
+    assert response.content == stored
+    assert response.headers["content-type"] == "multipart/x-mixed-replace"
+
+
 def test_post_replay_normalizes_identity_and_never_uses_get_lookup() -> None:
     selection = _selection(kind="post", capture_second=99)
     with (
@@ -145,6 +240,48 @@ def test_post_replay_normalizes_identity_and_never_uses_get_lookup() -> None:
     assert identity.content_type == "application/json"
     assert identity.body == b'{"query":"x"}'
     assert post_lookup.call_args.args[3] == 100
+
+
+def test_post_replay_uses_boundaryless_fixed_multipart_identity() -> None:
+    selection = _selection(kind="post", capture_second=99)
+    source_boundary = "BrowserBoundary123"
+    body = (
+        b"--BrowserBoundary123\r\n"
+        b'Content-Disposition: form-data; name="value"\r\n'
+        b"\r\narchived\r\n"
+        b"--BrowserBoundary123--\r\n"
+    )
+    with (
+        patch(
+            "webarchiver.api.routes_replay.capture_lookup.nearest_post_capture",
+            return_value=selection,
+        ) as post_lookup,
+        patch(
+            "webarchiver.api.routes_replay.capture_lookup.read_selection_bytes",
+            return_value=b"ok",
+        ),
+        patch(
+            "webarchiver.api.routes_replay.capture_lookup.response_content_type",
+            return_value="text/plain",
+        ),
+    ):
+        response = _client(replay_origin=True).post(
+            "/render/100/https://example.com/form",
+            content=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={source_boundary}",
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+
+    assert response.status_code == 200
+    identity = post_lookup.call_args.args[2]
+    assert identity.content_type == "multipart/form-data; boundary"
+    assert b"--BrowserBoundary123" not in identity.body
+    assert identity.body.count(
+        b"--" + DEFAULT_MULTIPART_BOUNDARY.encode("ascii")
+    ) == 2
 
 
 def test_unmatched_get_and_post_fail_locally() -> None:

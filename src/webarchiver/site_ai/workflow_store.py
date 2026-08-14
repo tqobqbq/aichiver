@@ -14,7 +14,7 @@ from typing import Any, Iterable
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
-from webarchiver.db.session import ensure_savepoint_parent_transaction
+from webarchiver.integer_limits import SIGNED_INT32_MAX
 from webarchiver.site_ai.delete_intent import decode_replacement_intent
 from webarchiver.site_ai.workflow_state import (
     CLAIMABLE_JOB_STATES,
@@ -30,7 +30,6 @@ from webarchiver.site_ai.workflow_state import (
     OP_REUSE,
     OP_SELECT,
     PACKAGE_ACTIVE,
-    PACKAGE_STATES,
     PACKAGE_UPDATING,
     REVIEWABLE_OPERATIONS,
     STATE_ABORTING,
@@ -209,7 +208,6 @@ class WorkflowStore:
     ) -> JobSnapshot:
         """Fence one apex while its LLM decides none/create/reuse/change."""
 
-        self._prepare_write()
         apex = self._lock_apex(apex_domain_id)
         self._require_apex_available(apex)
         self._require_no_apex_job(apex_domain_id)
@@ -242,7 +240,6 @@ class WorkflowStore:
         """Start fail-closed repair of a reproducibly broken live package."""
 
         package_id = require_package_id(package_id)
-        self._prepare_write()
         package = self._lock_package(package_id)
         apex = self._lock_apex(apex_domain_id)
         self._require_apex_available(apex)
@@ -250,14 +247,14 @@ class WorkflowStore:
             raise WorkflowInvariantError(
                 "repair target is not the apex current package"
             )
-        if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+        if package.is_active not in {True, False}:
             raise WorkflowInvariantError("repair target has an unknown status")
         self._require_no_apex_job(apex_domain_id)
         self._require_no_package_writer(package_id)
         self._require_not_delete_fenced(package_id)
         self._require_not_delete_replacement(package_id)
 
-        package.status = PACKAGE_UPDATING
+        package.is_active = False
         apex.pending_site_ai_package_id = package_id
         apex.site_ai_package_waiting = True
         row = self.models.job(
@@ -278,7 +275,6 @@ class WorkflowStore:
     def create_target(self, token: ClaimToken) -> JobSnapshot:
         """Allocate a never-reused package row after the LLM chooses create."""
 
-        self._prepare_write()
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None:
             raise WorkflowInvariantError("create workflow has no apex")
@@ -292,7 +288,7 @@ class WorkflowStore:
         # pending target so an old selection claim cannot reopen that apex.
         self._require_not_delete_fenced(int(apex.site_ai_package_id))
 
-        package = self.models.package(status=PACKAGE_UPDATING)
+        package = self.models.package(is_active=False)
         self.db.add(package)
         self.db.flush()
         package_id = require_package_id(int(package.id))
@@ -310,7 +306,6 @@ class WorkflowStore:
         """Freeze an active nonzero target as reuse or in-place change."""
 
         package_id = require_package_id(package_id)
-        self._prepare_write()
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None:
             raise WorkflowInvariantError("package selection workflow has no apex")
@@ -321,7 +316,7 @@ class WorkflowStore:
         self._require_unselected(row)
         self._require_pending_open(apex)
         self._require_not_delete_fenced(int(apex.site_ai_package_id))
-        if package.status != PACKAGE_ACTIVE:
+        if package.is_active is not True:
             raise WorkflowConflict("only an active package can be selected")
         self._require_no_package_writer(package_id, excluding_job_id=token.job_id)
         self._require_not_delete_fenced(package_id, excluding_job_id=token.job_id)
@@ -341,15 +336,20 @@ class WorkflowStore:
         preliminary = self.get_job(token.job_id)
         if preliminary.target_package_id is None:
             raise WorkflowInvariantError("workflow target is not selected")
-        self._prepare_write()
         package = self._lock_package(preliminary.target_package_id)
         row = self._lock_job(token.job_id)
-        self._require_claimed_row(row, token, state=STATE_GENERATING)
+        if (
+            int(row.id) != token.job_id
+            or row.claim_owner != token.owner
+            or int(row.claim_epoch) != token.epoch
+            or row.state not in {STATE_GENERATING, STATE_VALIDATING}
+        ):
+            raise WorkflowConflict("job claim or state is stale")
         if row.operation == OP_SELECT:
             raise WorkflowInvariantError("workflow target is not frozen")
-        if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+        if package.is_active not in {True, False}:
             raise WorkflowInvariantError("package has an unknown status")
-        package.status = PACKAGE_UPDATING
+        package.is_active = False
         self.db.flush()
         return job_snapshot(row)
 
@@ -379,7 +379,6 @@ class WorkflowStore:
         # Validate the complete persisted shape before the CAS can normalize a
         # malformed owner/expiry pair into an apparently valid claim.
         self.get_job(job_id)
-        self._prepare_write()
         job = self.models.job
         result = self.db.execute(
             update(job)
@@ -387,6 +386,7 @@ class WorkflowStore:
                 job.id == job_id,
                 job.state.in_(state_values),
                 job.claim_epoch >= 0,
+                job.claim_epoch < SIGNED_INT32_MAX,
                 or_(
                     job.claim_owner.is_(None),
                     job.claim_expires_at.is_(None),
@@ -413,7 +413,6 @@ class WorkflowStore:
         if not isinstance(expires_at, datetime):
             raise ValueError("claim expiry must be a datetime")
         self.get_job(token.job_id)
-        self._prepare_write()
         return self._cas_claimed(
             token,
             expected_states=None,
@@ -423,7 +422,6 @@ class WorkflowStore:
 
     def release_claim(self, token: ClaimToken) -> JobSnapshot:
         self.get_job(token.job_id)
-        self._prepare_write()
         return self._cas_claimed(
             token,
             expected_states=None,
@@ -436,7 +434,6 @@ class WorkflowStore:
         current = self.get_job(token.job_id)
         if current.target_package_id is None or current.operation == OP_SELECT:
             raise WorkflowInvariantError("validation requires a frozen target")
-        self._prepare_write()
         return self._cas_claimed(
             token,
             expected_states=(STATE_GENERATING,),
@@ -451,33 +448,35 @@ class WorkflowStore:
             message="job cannot enter validation",
         )
 
-    def mark_validation_failed(
+    def replace_validating_candidate(
         self,
         token: ClaimToken,
         *,
         expected_digest: str,
+        replacement_digest: str,
     ) -> JobSnapshot:
-        digest = require_candidate_digest(expected_digest)
+        """Atomically advance one validated revision without dropping its fence."""
+
+        expected = require_candidate_digest(expected_digest)
+        replacement = require_candidate_digest(replacement_digest)
         current = self.get_job(token.job_id)
-        self._prepare_write()
         return self._cas_claimed(
             token,
             expected_states=(STATE_VALIDATING,),
-            expected_digest=digest,
+            expected_digest=expected,
             expected_operation=current.operation,
             expected_target=current.target_package_id,
             expected_apex=current.apex_domain_id,
             values={
-                "state": STATE_GENERATING,
-                "candidate_digest": None,
+                "state": STATE_VALIDATING,
+                "candidate_digest": replacement,
             },
-            message="validation result is stale",
+            message="validation revision is stale",
         )
 
     def mark_awaiting_review(self, token: ClaimToken, digest: str) -> JobSnapshot:
         digest = require_candidate_digest(digest)
         current = self.get_job(token.job_id)
-        self._prepare_write()
         return self._cas_claimed(
             token,
             expected_states=(STATE_VALIDATING,),
@@ -506,7 +505,6 @@ class WorkflowStore:
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None or preliminary.target_package_id is None:
             raise WorkflowInvariantError("review validation target is missing")
-        self._prepare_write()
         package = self._lock_package(preliminary.target_package_id)
         apex = self._lock_apex(preliminary.apex_domain_id)
         row = self._lock_job(token.job_id)
@@ -520,7 +518,7 @@ class WorkflowStore:
         ):
             raise WorkflowConflict("review candidate changed before revalidation")
         self._require_pending_target(apex, preliminary.target_package_id)
-        if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+        if package.is_active not in {True, False}:
             raise WorkflowConflict("review package has an unknown status")
         row.state = STATE_VALIDATING
         self.db.flush()
@@ -532,9 +530,8 @@ class WorkflowStore:
         current = self.get_job(token.job_id)
         if current.target_package_id is None:
             raise WorkflowInvariantError("publishing workflow target is missing")
-        self._prepare_write()
         package = self._lock_package(current.target_package_id)
-        if package.status != PACKAGE_UPDATING:
+        if package.is_active is not False:
             raise WorkflowConflict("publishing package is not fenced")
         return self._cas_claimed(
             token,
@@ -556,7 +553,6 @@ class WorkflowStore:
         current = self.get_job(token.job_id)
         if current.operation != OP_SELECT or current.target_package_id is not None:
             raise WorkflowInvariantError("job has already frozen a package target")
-        self._prepare_write()
         return self._cas_claimed(
             token,
             expected_states=(STATE_GENERATING,),
@@ -576,7 +572,6 @@ class WorkflowStore:
         current = self.get_job(token.job_id)
         if current.operation == OP_SELECT or current.target_package_id is None:
             raise WorkflowInvariantError("abort requires a frozen package target")
-        self._prepare_write()
         return self._cas_claimed(
             token,
             expected_states=(STATE_GENERATING, STATE_VALIDATING),
@@ -605,7 +600,6 @@ class WorkflowStore:
         next_state = (
             STATE_CANCELING if current.target_package_id is None else STATE_ABORTING
         )
-        self._prepare_write()
         job = self.models.job
         digest_condition = (
             job.candidate_digest.is_(None)
@@ -631,7 +625,7 @@ class WorkflowStore:
                 "state": next_state,
                 "candidate_digest": None,
                 "claim_owner": None,
-                "claim_epoch": current.claim_epoch + 1,
+                "claim_epoch": _next_claim_epoch(current.claim_epoch),
                 "claim_expires_at": None,
             },
             message="job changed before cancellation",
@@ -659,7 +653,6 @@ class WorkflowStore:
         current = self.get_job(job_id)
         if current.operation not in REVIEWABLE_OPERATIONS:
             raise WorkflowInvariantError("job is not reviewable")
-        self._prepare_write()
         return self._cas_unclaimed_job(
             job_id,
             expected_state=STATE_AWAITING_REVIEW,
@@ -695,7 +688,6 @@ class WorkflowStore:
             raise WorkflowInvariantError(
                 "activation_failed is only valid for an existing package"
             )
-        self._prepare_write()
         return self._cas_unclaimed_job(
             job_id,
             expected_state=STATE_ACTIVATION_FAILED,
@@ -722,7 +714,6 @@ class WorkflowStore:
         current = self.get_job(job_id)
         if current.operation not in REVIEWABLE_OPERATIONS:
             raise WorkflowInvariantError("job is not reviewable")
-        self._prepare_write()
         return self._cas_unclaimed_job(
             job_id,
             expected_state=STATE_AWAITING_REVIEW,
@@ -751,9 +742,8 @@ class WorkflowStore:
         preliminary = self.get_job(job_id)
         if preliminary.target_package_id is None:
             raise WorkflowInvariantError("review target is missing")
-        self._prepare_write()
         package = self._lock_package(preliminary.target_package_id)
-        if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+        if package.is_active not in {True, False}:
             raise WorkflowInvariantError("package has an unknown status")
         row = self._lock_job(job_id)
         if (
@@ -766,7 +756,7 @@ class WorkflowStore:
             or int(row.target_package_id) != preliminary.target_package_id
         ):
             raise WorkflowConflict("review changed before fail-closed fencing")
-        package.status = PACKAGE_UPDATING
+        package.is_active = False
         self.db.flush()
         return job_snapshot(row)
 
@@ -796,7 +786,6 @@ class WorkflowStore:
             int(optimistic_current),
             allow_default=True,
         )
-        self._prepare_write()
         packages = {
             package_id: self._lock_package(package_id)
             for package_id in sorted(
@@ -813,11 +802,11 @@ class WorkflowStore:
                 raise WorkflowInvariantError(
                     "created review target must differ from its source"
                 )
-            if packages[current_package_id].status != PACKAGE_ACTIVE:
+            if packages[current_package_id].is_active is not True:
                 raise WorkflowConflict(
                     "create review source is not active"
                 )
-            if package.status != PACKAGE_UPDATING:
+            if package.is_active is not False:
                 raise WorkflowConflict(
                     "created review target is not updating"
                 )
@@ -826,11 +815,11 @@ class WorkflowStore:
                 raise WorkflowInvariantError(
                     "reused review target must differ from its source"
                 )
-            if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+            if package.is_active not in {True, False}:
                 raise WorkflowInvariantError(
                     "reused review target has an unknown status"
                 )
-            if packages[current_package_id].status != PACKAGE_ACTIVE:
+            if packages[current_package_id].is_active is not True:
                 raise WorkflowConflict(
                     "cross-package review source is not active"
                 )
@@ -843,7 +832,7 @@ class WorkflowStore:
                 raise WorkflowInvariantError(
                     "in-place review target differs from its source"
                 )
-            if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+            if package.is_active not in {True, False}:
                 raise WorkflowInvariantError("package has an unknown status")
         else:
             raise WorkflowInvariantError("review operation shape is invalid")
@@ -857,7 +846,7 @@ class WorkflowStore:
             values={"state": STATE_PUBLISHING},
             message="review candidate changed or was already decided",
         )
-        package.status = PACKAGE_UPDATING
+        package.is_active = False
         self.db.flush()
         return result
 
@@ -908,13 +897,12 @@ class WorkflowStore:
         current = self.get_job(token.job_id)
         if current.target_package_id is None:
             raise WorkflowInvariantError("cleanup target is missing")
-        self._prepare_write()
         package = self._lock_package(current.target_package_id)
         row = self._lock_job(token.job_id)
         self._require_claimed_row(row, token, state=expected_state)
-        if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+        if package.is_active not in {True, False}:
             raise WorkflowInvariantError("package has an unknown status")
-        package.status = PACKAGE_UPDATING
+        package.is_active = False
         self.db.flush()
         return job_snapshot(row)
 
@@ -935,7 +923,6 @@ class WorkflowStore:
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None or preliminary.target_package_id is None:
             raise WorkflowInvariantError("publishing job has no apex or target")
-        self._prepare_write()
         package = self._lock_package(preliminary.target_package_id)
         apex = self._lock_apex(preliminary.apex_domain_id)
         row = self._lock_job(token.job_id)
@@ -950,10 +937,10 @@ class WorkflowStore:
         self._require_pending_target(apex, preliminary.target_package_id)
         if int(apex.site_ai_package_id) != expected_current_package_id:
             raise WorkflowConflict("apex current binding changed")
-        if package.status != PACKAGE_UPDATING:
+        if package.is_active is not False:
             raise WorkflowConflict("publishing package is not fenced")
 
-        package.status = PACKAGE_ACTIVE
+        package.is_active = True
         apex.site_ai_package_id = preliminary.target_package_id
         apex.pending_site_ai_package_id = None
         apex.site_ai_package_waiting = False
@@ -967,12 +954,11 @@ class WorkflowStore:
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None or preliminary.target_package_id is None:
             raise WorkflowInvariantError("activated job has no apex or target")
-        self._prepare_write()
         package = self._lock_package(preliminary.target_package_id)
         apex = self._lock_apex(preliminary.apex_domain_id)
         row = self._lock_job(token.job_id)
         self._require_claimed_row(row, token, state=STATE_ACTIVATED)
-        if package.status != PACKAGE_ACTIVE:
+        if package.is_active is not True:
             raise WorkflowConflict("activated package is not active")
         if (
             int(apex.site_ai_package_id) != preliminary.target_package_id
@@ -1005,7 +991,6 @@ class WorkflowStore:
             or job_id <= 0
         ):
             raise WorkflowInvariantError("job id must be a positive integer")
-        self._prepare_write()
         package = self.db.execute(
             select(self.models.package)
             .where(self.models.package.id == package_id)
@@ -1014,7 +999,7 @@ class WorkflowStore:
         ).scalar_one_or_none()
         if package is None:
             return False
-        if str(package.status) not in PACKAGE_STATES:
+        if package.is_active not in {True, False}:
             raise WorkflowInvariantError("package has an unknown status")
         if job_id is None:
             return False
@@ -1073,7 +1058,7 @@ class WorkflowStore:
         return tuple(
             PackageCoordination(
                 package_id=int(package.id),
-                status=str(package.status),
+                status=_package_status(package),
                 writer_job_ids=tuple(writers.get(int(package.id), ())),
             )
             for package in packages
@@ -1087,7 +1072,6 @@ class WorkflowStore:
         """Freeze one package's DB ownership while external assets are checked."""
 
         package_id = require_package_id(package_id)
-        self._prepare_write()
         package = (
             self.db.execute(
                 select(self.models.package)
@@ -1113,7 +1097,7 @@ class WorkflowStore:
         snapshots = tuple(job_snapshot(row) for row in jobs)
         return PackageCoordination(
             package_id=package_id,
-            status=str(package.status),
+            status=_package_status(package),
             writer_job_ids=tuple(snapshot.job_id for snapshot in snapshots),
         )
 
@@ -1151,7 +1135,7 @@ class WorkflowStore:
                 else int(apex.pending_site_ai_package_id)
             ),
             apex_waiting=bool(apex.site_ai_package_waiting),
-            package_status=str(package.status),
+            package_status=_package_status(package),
         )
 
     def observe_binding(
@@ -1176,7 +1160,7 @@ class WorkflowStore:
                 else int(apex.pending_site_ai_package_id)
             ),
             apex_waiting=bool(apex.site_ai_package_waiting),
-            package_status=None if package is None else str(package.status),
+            package_status=None if package is None else _package_status(package),
         )
 
     def assert_validation_fence(
@@ -1189,7 +1173,6 @@ class WorkflowStore:
         preliminary = self.get_job(token.job_id)
         if preliminary.target_package_id is None or preliminary.apex_domain_id is None:
             raise WorkflowInvariantError("validation target is missing")
-        self._prepare_write()
         # Package first matches the package-delete fence and every settlement
         # path; apex then job gives one global order and avoids ABBA.
         package = self._lock_package(preliminary.target_package_id)
@@ -1207,7 +1190,7 @@ class WorkflowStore:
             raise WorkflowConflict("validation target changed")
         snapshot = job_snapshot(row)
         self._require_pending_target(apex, preliminary.target_package_id)
-        if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+        if package.is_active not in {True, False}:
             raise WorkflowConflict("validation package has an unknown status")
         return snapshot
 
@@ -1219,7 +1202,6 @@ class WorkflowStore:
             raise WorkflowInvariantError("generation target is missing")
         if preliminary.operation not in REVIEWABLE_OPERATIONS:
             raise WorkflowInvariantError("job is not authoring a package")
-        self._prepare_write()
         package = self._lock_package(preliminary.target_package_id)
         apex = self._lock_apex(preliminary.apex_domain_id)
         row = self._lock_job(token.job_id)
@@ -1234,7 +1216,7 @@ class WorkflowStore:
         ):
             raise WorkflowConflict("generation fence is stale")
         self._require_pending_target(apex, preliminary.target_package_id)
-        if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+        if package.is_active not in {True, False}:
             raise WorkflowConflict("generation package has an unknown status")
         return snapshot
 
@@ -1250,7 +1232,6 @@ class WorkflowStore:
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None or preliminary.target_package_id is None:
             raise WorkflowInvariantError("package asset target is missing")
-        self._prepare_write()
         package = self._lock_package(preliminary.target_package_id)
         apex = self._lock_apex(preliminary.apex_domain_id)
         row = self._lock_job(token.job_id)
@@ -1274,12 +1255,12 @@ class WorkflowStore:
                 int(apex.site_ai_package_id) != preliminary.target_package_id
                 or apex.pending_site_ai_package_id is not None
                 or bool(apex.site_ai_package_waiting)
-                or package.status != PACKAGE_ACTIVE
+                or package.is_active is not True
             ):
                 raise WorkflowConflict("activated package ownership changed")
         else:
             self._require_pending_target(apex, preliminary.target_package_id)
-            if package.status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}:
+            if package.is_active not in {True, False}:
                 raise WorkflowConflict("package asset owner has an unknown status")
         return snapshot
 
@@ -1293,7 +1274,6 @@ class WorkflowStore:
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None or preliminary.target_package_id is None:
             raise WorkflowInvariantError("publication target is missing")
-        self._prepare_write()
         package = self._lock_package(preliminary.target_package_id)
         apex = self._lock_apex(preliminary.apex_domain_id)
         row = self._lock_job(token.job_id)
@@ -1307,7 +1287,7 @@ class WorkflowStore:
                 else int(apex.pending_site_ai_package_id)
             ),
             apex_waiting=bool(apex.site_ai_package_waiting),
-            package_status=str(package.status),
+            package_status=_package_status(package),
         )
         if (
             job.state != STATE_PUBLISHING
@@ -1324,9 +1304,6 @@ class WorkflowStore:
         return observed
 
     # -- Private locking, CAS, and invariants ------------------------------------
-
-    def _prepare_write(self) -> None:
-        ensure_savepoint_parent_transaction(self.db)
 
     def _lock_apex(self, apex_domain_id: int) -> Any:
         return self._lock_one(
@@ -1473,7 +1450,6 @@ class WorkflowStore:
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None:
             raise WorkflowInvariantError("workflow settlement has no apex")
-        self._prepare_write()
         package = (
             self._lock_package(preliminary.target_package_id)
             if preliminary.target_package_id is not None
@@ -1483,17 +1459,14 @@ class WorkflowStore:
         row = self._lock_job(token.job_id)
         self._require_claimed_row(row, token, state=expected_state)
         snapshot = job_snapshot(row)
-        if package is not None and package.status not in {
-            PACKAGE_ACTIVE,
-            PACKAGE_UPDATING,
-        }:
+        if package is not None and package.is_active not in {True, False}:
             raise WorkflowInvariantError("package has an unknown status")
         if bool(apex.site_ai_package_waiting) is not True:
             raise WorkflowConflict("apex waiting fence was already changed")
         if apex.pending_site_ai_package_id != preliminary.target_package_id:
             raise WorkflowConflict("apex pending target changed")
 
-        operation = str(row.operation)
+        operation = row.operation
         if operation == OP_SELECT:
             if package is not None:
                 raise WorkflowInvariantError(
@@ -1505,11 +1478,11 @@ class WorkflowStore:
         elif operation in EXISTING_CHANGE_OPERATIONS:
             if package is None:
                 raise WorkflowInvariantError("existing package is missing")
-            package.status = PACKAGE_ACTIVE
+            package.is_active = True
         elif operation == OP_REPAIR:
             if package is None:
                 raise WorkflowInvariantError("repair package is missing")
-            package.status = PACKAGE_UPDATING
+            package.is_active = False
         else:
             raise WorkflowInvariantError(f"cannot settle operation {operation!r}")
 
@@ -1531,11 +1504,10 @@ class WorkflowStore:
         expected_state: str,
     ) -> JobSnapshot:
         current = self.get_job(token.job_id)
-        self._prepare_write()
         if current.target_package_id is None:
             raise WorkflowInvariantError("workflow target is missing")
         package = self._lock_package(current.target_package_id)
-        if package.status != PACKAGE_UPDATING:
+        if package.is_active is not False:
             raise WorkflowConflict("activation recovery package is not fenced")
         return self._cas_claimed(
             token,
@@ -1665,6 +1637,25 @@ def _normalize_owner(owner: str) -> str:
     if not value or len(value) > 120:
         raise ValueError("claim owner must contain 1 to 120 characters")
     return value
+
+
+def _next_claim_epoch(value: object) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value < SIGNED_INT32_MAX
+    ):
+        raise WorkflowInvariantError("claim epoch is exhausted or invalid")
+    return value + 1
+
+
+def _package_status(package: object) -> str:
+    is_active = getattr(package, "is_active", None)
+    if is_active is True:
+        return PACKAGE_ACTIVE
+    if is_active is False:
+        return PACKAGE_UPDATING
+    raise WorkflowInvariantError("package has an invalid active flag")
 
 
 def _optional_instruction(instruction: str | None) -> str | None:

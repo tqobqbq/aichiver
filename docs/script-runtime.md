@@ -90,9 +90,14 @@ connection；settlement 后无论成功或失败都关闭，并确认对应 Post
 `ctx.http` 和 `ctx.browser` 是平台 helper。它们的 fetch 本身默认只返回内存 response，不建立 URL、
 capture 或 Artifact。helper 会使用平台 transport 安全检查和 apex rate limit。
 
-package 也可以自建 requests/httpx client、raw socket 或子进程，并可在 `prepare`、`trial`、`run` 中联网。
-这些请求不会自动消费 helper 的 per-request/apex policy；平台只能用 invocation 总 wall/memory/PID 等
-边界约束。若 package 需要共享平台限速，应主动使用平台 helper。
+package 及其子进程位于无宿主/公网 egress 的独立 network namespace。普通 INET socket 即使创建也没有
+到宿主 localhost 或公网的 route，raw socket 因 capability set 清零而不可用；subprocess 继承同一边界。
+出站只能经 `ctx.http`、`ctx.browser` 或 `ctx.archive_capture`，实际 DNS、HTTP、browser 和 proxy 连接由
+宿主 helper worker 执行。
+
+宿主 transport 可配置 `direct`、`pool:auto` 或不暴露坐标的 opaque route。这里的 `direct` 表示 helper
+worker 直接连接目标，不表示 package child 直连；当前 runtime API 不支持 package 按单次调用选择 route，
+也不向它提供 proxy 坐标或凭据。无法验证 network namespace 和 helper-only egress 时 invocation fail closed。
 
 ### 显式 durable effects
 
@@ -152,6 +157,11 @@ route admission 先取得 global shared lease，再可靠读取 apex current/wai
 结果校验、ingress 关闭、进程/RPC 清空都成功后才 COMMIT；此前任何异常/超时/越界都 rollback。COMMIT
 不确定返回 indeterminate，停止后续 DB-dependent 结算。
 
+Scheduler plan 还携带宿主拥有的 `budget.max_fetches/max_seconds`。宿主在 dispatch 每个
+`ctx.http.get/post`、`ctx.browser.fetch` 或 `ctx.archive_capture` 前预扣一次 attempt，随后失败也消费额度；
+候选捕获预算异常不能清除 exhaustion latch 或形成普通成功。`max_seconds` 从宿主 monotonic clock 起算并
+收紧 invocation/helper deadline。仅预算正常耗尽且 cleanup/transaction 可证明时按 plan continuation 结算。
+
 Scheduler 的 waiting/updating 取消推进本轮 cursor，但不记录 attempt/result；global maintenance 或数据库
 状态不确定不取项、不运行、不推进。同步 API/render 取消只返回取消结果，没有可推进的 scheduler cursor。
 
@@ -174,6 +184,6 @@ frame 准入时冻结 effective limits，运行中设置变化不影响已有 fr
 
 ## Production boundary 说明
 
-目标 Linux supervisor 需要 delegated cgroup v2、bubblewrap、与平台不同的 UID/GID、只读 package mount、
-独立 scratch 和干净 environment/fd。无法建立或验证任一边界时必须 fail closed。本文不把存在相关代码
+目标 Linux supervisor 需要 delegated cgroup v2、bubblewrap、与平台不同的 UID/GID、无 egress network
+namespace、只读 package mount、独立 scratch 和干净 environment/fd。无法建立或验证任一边界时必须 fail closed。本文不把存在相关代码
 等同于部署环境已经具备 production isolation；以 readiness 和真实 integration test 结果为准。

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import heapq
 import re
 import stat
 from dataclasses import dataclass
@@ -34,139 +33,6 @@ class _BoundedCollector:
         self.count += 1
         if len(self.values) < self.limit:
             self.values.append(value)
-
-
-@dataclass(slots=True)
-class _PackRangeAccumulator:
-    file_id: int
-    written_bytes: int | None
-    detail_limit: int
-    live_artifact_count: int = 0
-    logical_referenced_bytes: int = 0
-    union_bytes: int = 0
-    union_range_count: int = 0
-    union_ranges: list[dict[str, int]] | None = None
-    _union_start: int | None = None
-    _union_end: int | None = None
-    allocated_union_bytes: int = 0
-    allocated_last_end: int = 0
-    _allocated_start: int | None = None
-    _allocated_end: int | None = None
-    _active_heap: list[tuple[int, int, int]] | None = None
-    _next_active_sequence: int = 0
-
-    def __post_init__(self) -> None:
-        self.union_ranges = []
-        self._active_heap = []
-
-    def add(
-        self,
-        *,
-        offset: int,
-        end: int,
-        artifact_id: int,
-        size_bytes: int,
-        overlap_pairs: _BoundedCollector,
-    ) -> None:
-        self.live_artifact_count += 1
-        self.logical_referenced_bytes += size_bytes
-        if size_bytes <= 0:
-            return
-
-        self._add_union_interval(offset, end)
-        if self.written_bytes is not None and offset < self.written_bytes:
-            clipped_end = min(end, self.written_bytes)
-            if clipped_end > offset:
-                self._add_allocated_interval(offset, clipped_end)
-
-        active_heap = self._active_heap
-        assert active_heap is not None
-        while active_heap and active_heap[0][0] <= offset:
-            heapq.heappop(active_heap)
-        active_count = len(active_heap)
-        overlap_pairs.count += active_count
-        remaining_samples = overlap_pairs.limit - len(overlap_pairs.values)
-        if remaining_samples > 0:
-            for _active_end, _sequence, left_artifact_id in sorted(
-                active_heap,
-                key=lambda item: item[1],
-            ):
-                overlap_pairs.values.append(
-                    {
-                        "file_id": self.file_id,
-                        "left_artifact_id": left_artifact_id,
-                        "right_artifact_id": artifact_id,
-                    }
-                )
-                remaining_samples -= 1
-                if remaining_samples == 0:
-                    break
-        sequence = self._next_active_sequence
-        self._next_active_sequence += 1
-        heapq.heappush(active_heap, (end, sequence, artifact_id))
-
-    def finish(self) -> dict[str, object]:
-        self._finish_union_interval()
-        self._finish_allocated_interval()
-        return {
-            "file_id": self.file_id,
-            "live_artifact_count": self.live_artifact_count,
-            "logical_referenced_bytes": self.logical_referenced_bytes,
-            "live_range_union_bytes": self.union_bytes,
-            "allocated_live_range_union_bytes": self.allocated_union_bytes,
-            "allocated_last_referenced_end": self.allocated_last_end,
-            "union_range_count": self.union_range_count,
-            "union_ranges": list(self.union_ranges or ()),
-        }
-
-    def _add_union_interval(self, offset: int, end: int) -> None:
-        if self._union_start is None:
-            self._union_start, self._union_end = offset, end
-            return
-        assert self._union_end is not None
-        if offset > self._union_end:
-            self._finish_union_interval()
-            self._union_start, self._union_end = offset, end
-            return
-        self._union_end = max(self._union_end, end)
-
-    def _finish_union_interval(self) -> None:
-        if self._union_start is None or self._union_end is None:
-            return
-        size_bytes = self._union_end - self._union_start
-        self.union_bytes += size_bytes
-        self.union_range_count += 1
-        union_ranges = self.union_ranges
-        assert union_ranges is not None
-        if len(union_ranges) < self.detail_limit:
-            union_ranges.append(
-                {
-                    "offset": self._union_start,
-                    "end": self._union_end,
-                    "size_bytes": size_bytes,
-                }
-            )
-        self._union_start = None
-        self._union_end = None
-
-    def _add_allocated_interval(self, offset: int, end: int) -> None:
-        if self._allocated_start is None:
-            self._allocated_start, self._allocated_end = offset, end
-            return
-        assert self._allocated_end is not None
-        if offset > self._allocated_end:
-            self._finish_allocated_interval()
-            self._allocated_start, self._allocated_end = offset, end
-            return
-        self._allocated_end = max(self._allocated_end, end)
-
-    def _finish_allocated_interval(self) -> None:
-        if self._allocated_start is None or self._allocated_end is None:
-            return
-        self.allocated_union_bytes += self._allocated_end - self._allocated_start
-        self.allocated_last_end = self._allocated_end
-        self._allocated_start = None
-        self._allocated_end = None
 
 
 class ArtifactStorage(Protocol):
@@ -367,12 +233,16 @@ def inspect_local_packfile_storage(
     storage: ArtifactStorage,
     detail_limit: int | None = None,
 ) -> dict[str, object]:
-    """Join pack metadata, canonical physical files, and live byte ranges.
+    """Compare pack metadata with canonical physical files.
 
     Counts deliberately use one of three explicit units: unique ``file_id``
     values, unique listed filesystem paths, or bytes.  A pack is physically
     valid only when its name is the exact 20-digit name used by
     :class:`LocalArtifactStorage` and it is at the backend's canonical path.
+
+    This inspection intentionally never queries ``artifacts``.  Routine
+    health checks are bounded by the number of packfiles, not by the number of
+    archived payloads.
     """
 
     if not is_local_packfile_storage(storage):
@@ -477,103 +347,7 @@ def inspect_local_packfile_storage(
 
     artifact_file_ids = set(artifact_files)
     physical_file_ids = set(physical_by_file_id)
-    live_pack_file_ids: set[int] = set()
-    invalid_range_artifact_ids = _BoundedCollector.create(effective_detail_limit)
-    invalid_range_row_count = 0
-    missing_artifact_file_row_artifact_ids = _BoundedCollector.create(
-        effective_detail_limit
-    )
-    range_beyond_eof_artifact_ids = _BoundedCollector.create(
-        effective_detail_limit
-    )
-    range_beyond_written_bytes_artifact_ids = _BoundedCollector.create(
-        effective_detail_limit
-    )
-    overlap_pairs = _BoundedCollector.create(effective_detail_limit)
-    active_artifact_count = 0
-    logical_referenced_bytes = 0
-    live_range_union_bytes = 0
-    range_summaries: dict[int, dict[str, object]] = {}
-    live_range_unions: list[dict[str, object]] = []
-    current_ranges: _PackRangeAccumulator | None = None
-    active_artifact_query = (
-        db.query(
-            Artifact.id,
-            Artifact.file_id,
-            Artifact.offset,
-            Artifact.size_bytes,
-        )
-        .filter(Artifact.is_deleted.is_(False))
-        .order_by(
-            Artifact.file_id.asc(),
-            Artifact.offset.asc(),
-            Artifact.size_bytes.asc(),
-            Artifact.id.asc(),
-        )
-        .yield_per(_INVENTORY_YIELD_PER)
-    )
-    for row in active_artifact_query:
-        active_artifact_count += 1
-        artifact_id = _positive_int_or_none(getattr(row, "id", None))
-        file_id = _positive_int_or_none(getattr(row, "file_id", None))
-        offset = _nonnegative_int_or_none(getattr(row, "offset", None))
-        size_bytes = _nonnegative_int_or_none(getattr(row, "size_bytes", None))
-        if file_id is not None:
-            live_pack_file_ids.add(file_id)
-        if artifact_id is None or file_id is None or offset is None or size_bytes is None:
-            invalid_range_row_count += 1
-            if artifact_id is not None:
-                invalid_range_artifact_ids.add(artifact_id)
-            continue
-        logical_referenced_bytes += size_bytes
-        end = offset + size_bytes
-        if current_ranges is not None and current_ranges.file_id != file_id:
-            summary = current_ranges.finish()
-            range_summaries[current_ranges.file_id] = summary
-            live_range_union_bytes += int(summary["live_range_union_bytes"])
-            if len(live_range_unions) < effective_detail_limit:
-                live_range_unions.append(_live_range_union_detail(summary))
-            current_ranges = None
-        if current_ranges is None:
-            current_ranges = _PackRangeAccumulator(
-                file_id=file_id,
-                written_bytes=artifact_files.get(file_id),
-                detail_limit=(
-                    effective_detail_limit
-                    if len(range_summaries) < effective_detail_limit
-                    else 0
-                ),
-            )
-        current_ranges.add(
-            offset=offset,
-            end=end,
-            artifact_id=artifact_id,
-            size_bytes=size_bytes,
-            overlap_pairs=overlap_pairs,
-        )
-
-        if file_id not in artifact_files:
-            missing_artifact_file_row_artifact_ids.add(artifact_id)
-        else:
-            written_bytes = artifact_files[file_id]
-            if written_bytes is not None and end > written_bytes:
-                range_beyond_written_bytes_artifact_ids.add(artifact_id)
-        physical = physical_by_file_id.get(file_id)
-        if physical is not None and end > physical[1]:
-            range_beyond_eof_artifact_ids.add(artifact_id)
-    if current_ranges is not None:
-        summary = current_ranges.finish()
-        range_summaries[current_ranges.file_id] = summary
-        live_range_union_bytes += int(summary["live_range_union_bytes"])
-        if len(live_range_unions) < effective_detail_limit:
-            live_range_unions.append(_live_range_union_detail(summary))
-
     missing_pack_file_ids = sorted(artifact_file_ids - physical_file_ids)
-    missing_live_pack_file_ids = sorted(live_pack_file_ids - physical_file_ids)
-    missing_live_metadata_file_ids = sorted(live_pack_file_ids - artifact_file_ids)
-    missing_reference_file_ids = sorted(
-        live_pack_file_ids - (artifact_file_ids & physical_file_ids)
-    )
     physical_orphan_file_ids = sorted(physical_file_ids - artifact_file_ids)
     physical_orphan_pack_paths = sorted(
         physical_by_file_id[file_id][0] for file_id in physical_orphan_file_ids
@@ -581,23 +355,6 @@ def inspect_local_packfile_storage(
     physical_orphan_bytes = sum(
         physical_by_file_id[file_id][1] for file_id in physical_orphan_file_ids
     )
-    unreferenced_physical_orphan_file_ids = sorted(
-        (physical_file_ids - artifact_file_ids) - live_pack_file_ids
-    )
-    unreferenced_physical_orphan_pack_paths = sorted(
-        physical_by_file_id[file_id][0]
-        for file_id in unreferenced_physical_orphan_file_ids
-    )
-    reclaimable_pack_file_ids = sorted(
-        (artifact_file_ids & physical_file_ids) - live_pack_file_ids
-    )
-    reclaimable_pack_paths = sorted(
-        physical_by_file_id[file_id][0] for file_id in reclaimable_pack_file_ids
-    )
-    reclaimable_pack_bytes = sum(
-        physical_by_file_id[file_id][1] for file_id in reclaimable_pack_file_ids
-    )
-    metadata_only_file_ids = sorted(artifact_file_ids - physical_file_ids)
     truncated_pack_file_ids = sorted(
         file_id
         for file_id, written_bytes in artifact_files.items()
@@ -606,33 +363,17 @@ def inspect_local_packfile_storage(
         and physical_by_file_id[file_id][1] < written_bytes
     )
 
-    hole_bytes = 0
-    unused_written_bytes = 0
-    unreferenced_tail_bytes = 0
-    pack_usage: list[dict[str, object]] = []
+    file_size_comparisons: list[dict[str, object]] = []
     physical_tail_bytes = 0
     physical_tail_file_ids: list[int] = []
     metadata_written_bytes = 0
-    pack_usage_count = 0
+    file_size_comparison_count = 0
     for file_id in sorted(artifact_file_ids):
         written_bytes = artifact_files[file_id]
         if written_bytes is None:
             continue
-        pack_usage_count += 1
+        file_size_comparison_count += 1
         metadata_written_bytes += written_bytes
-        summary = range_summaries.get(file_id, {})
-        allocated_union_bytes = int(
-            summary.get("allocated_live_range_union_bytes", 0)
-        )
-        last_referenced_end = int(
-            summary.get("allocated_last_referenced_end", 0)
-        )
-        file_hole_bytes = last_referenced_end - allocated_union_bytes
-        file_tail_bytes = written_bytes - last_referenced_end
-        file_unused_bytes = written_bytes - allocated_union_bytes
-        hole_bytes += file_hole_bytes
-        unreferenced_tail_bytes += file_tail_bytes
-        unused_written_bytes += file_unused_bytes
         physical = physical_by_file_id.get(file_id)
         physical_size_bytes = physical[1] if physical is not None else None
         file_physical_tail_bytes = (
@@ -643,24 +384,11 @@ def inspect_local_packfile_storage(
         if file_physical_tail_bytes:
             physical_tail_file_ids.append(file_id)
             physical_tail_bytes += file_physical_tail_bytes
-        if len(pack_usage) < effective_detail_limit:
-            pack_usage.append(
+        if len(file_size_comparisons) < effective_detail_limit:
+            file_size_comparisons.append(
                 {
                     "file_id": file_id,
-                    "live_artifact_count": int(
-                        summary.get("live_artifact_count", 0)
-                    ),
-                    "logical_referenced_bytes": int(
-                        summary.get("logical_referenced_bytes", 0)
-                    ),
-                    "live_range_union_bytes": int(
-                        summary.get("live_range_union_bytes", 0)
-                    ),
                     "written_bytes": written_bytes,
-                    "allocated_live_range_union_bytes": allocated_union_bytes,
-                    "hole_bytes": file_hole_bytes,
-                    "unreferenced_tail_bytes": file_tail_bytes,
-                    "unused_written_bytes": file_unused_bytes,
                     "physical_size_bytes": physical_size_bytes,
                     "physical_tail_bytes": file_physical_tail_bytes,
                 }
@@ -674,15 +402,6 @@ def inspect_local_packfile_storage(
             "physical_orphan_pack": bool(physical_orphan_pack_paths),
             "missing_pack": bool(missing_pack_file_ids),
             "truncated_pack": bool(truncated_pack_file_ids),
-            "range_beyond_eof": range_beyond_eof_artifact_ids.count > 0,
-            "range_beyond_written_bytes": (
-                range_beyond_written_bytes_artifact_ids.count > 0
-            ),
-            "overlapping_live_range": overlap_pairs.count > 0,
-            "invalid_live_range": invalid_range_row_count > 0,
-            "live_artifact_missing_metadata": (
-                missing_artifact_file_row_artifact_ids.count > 0
-            ),
             "invalid_written_bytes": invalid_written_bytes.count > 0,
             "invalid_artifact_file_row": invalid_artifact_file_row_count > 0,
             "invalid_pack_path": bool(invalid_pack_paths),
@@ -699,35 +418,13 @@ def inspect_local_packfile_storage(
         ),
         "integrity_issue_categories_count": len(issue_categories),
         "integrity_issue_categories": issue_categories,
-        "artifact_file_ids": sorted(artifact_file_ids),
-        "artifact_file_ids_count": len(artifact_file_ids),
         "artifact_file_row_count": artifact_file_row_count,
-        "active_artifact_count": active_artifact_count,
-        "live_pack_file_ids": sorted(live_pack_file_ids),
-        "live_pack_file_ids_count": len(live_pack_file_ids),
-        "missing_reference_file_ids": missing_reference_file_ids,
-        "missing_reference_file_ids_count": len(missing_reference_file_ids),
-        "missing_live_pack_file_ids": missing_live_pack_file_ids,
-        "missing_live_pack_file_ids_count": len(missing_live_pack_file_ids),
-        "missing_live_metadata_file_ids": missing_live_metadata_file_ids,
-        "missing_live_metadata_file_ids_count": len(
-            missing_live_metadata_file_ids
-        ),
-        "logical_referenced_bytes": logical_referenced_bytes,
-        "live_range_union_bytes": live_range_union_bytes,
-        "overlap_bytes": logical_referenced_bytes - live_range_union_bytes,
-        "live_range_unions": live_range_unions,
-        "live_range_unions_count": len(range_summaries),
         "metadata_written_bytes": metadata_written_bytes,
-        "usage_metric_scope": "artifact_file_written_bytes",
-        "hole_bytes": hole_bytes,
-        "unreferenced_tail_bytes": unreferenced_tail_bytes,
-        "unused_written_bytes": unused_written_bytes,
         "physical_tail_bytes": physical_tail_bytes,
         "physical_tail_file_ids": physical_tail_file_ids,
         "physical_tail_file_ids_count": len(physical_tail_file_ids),
-        "pack_usage": pack_usage,
-        "pack_usage_count": pack_usage_count,
+        "file_size_comparisons": file_size_comparisons,
+        "file_size_comparisons_count": file_size_comparison_count,
         "listed_entry_count": len(listed_entries),
         "listed_unique_path_count": len(unique_entries),
         "listed_pack_count": listed_file_count,
@@ -739,37 +436,10 @@ def inspect_local_packfile_storage(
         "physical_orphan_pack_paths": physical_orphan_pack_paths,
         "physical_orphan_pack_paths_count": len(physical_orphan_pack_paths),
         "physical_orphan_bytes": physical_orphan_bytes,
-        "unreferenced_physical_orphan_file_ids": unreferenced_physical_orphan_file_ids,
-        "unreferenced_physical_orphan_file_ids_count": len(
-            unreferenced_physical_orphan_file_ids
-        ),
-        "unreferenced_physical_orphan_pack_paths": unreferenced_physical_orphan_pack_paths,
-        "unreferenced_physical_orphan_pack_paths_count": len(
-            unreferenced_physical_orphan_pack_paths
-        ),
-        "reclaimable_pack_file_ids": reclaimable_pack_file_ids,
-        "reclaimable_pack_file_ids_count": len(reclaimable_pack_file_ids),
-        "reclaimable_pack_paths": reclaimable_pack_paths,
-        "reclaimable_pack_paths_count": len(reclaimable_pack_paths),
-        "reclaimable_pack_bytes": reclaimable_pack_bytes,
-        "metadata_only_file_ids": metadata_only_file_ids,
-        "metadata_only_file_ids_count": len(metadata_only_file_ids),
         "missing_pack_file_ids": missing_pack_file_ids,
         "missing_pack_file_ids_count": len(missing_pack_file_ids),
         "truncated_pack_file_ids": truncated_pack_file_ids,
         "truncated_pack_file_ids_count": len(truncated_pack_file_ids),
-        "range_beyond_eof_artifact_ids": sorted(
-            range_beyond_eof_artifact_ids.values
-        ),
-        "range_beyond_eof_artifact_ids_count": range_beyond_eof_artifact_ids.count,
-        "range_beyond_written_bytes_artifact_ids": sorted(
-            range_beyond_written_bytes_artifact_ids.values
-        ),
-        "range_beyond_written_bytes_artifact_ids_count": (
-            range_beyond_written_bytes_artifact_ids.count
-        ),
-        "overlap_pairs": overlap_pairs.values,
-        "overlap_pairs_count": overlap_pairs.count,
         "invalid_pack_paths": sorted(invalid_pack_paths),
         "invalid_pack_paths_count": len(invalid_pack_paths),
         "invalid_pack_file_paths": sorted(invalid_pack_file_paths),
@@ -787,15 +457,6 @@ def inspect_local_packfile_storage(
         "duplicate_listing_paths": sorted(duplicate_listing_paths),
         "duplicate_listing_paths_count": len(duplicate_listing_paths),
         "duplicate_listing_entry_count": duplicate_listing_entry_count,
-        "invalid_range_artifact_ids": sorted(invalid_range_artifact_ids.values),
-        "invalid_range_artifact_ids_count": invalid_range_artifact_ids.count,
-        "invalid_range_row_count": invalid_range_row_count,
-        "missing_artifact_file_row_artifact_ids": sorted(
-            missing_artifact_file_row_artifact_ids.values
-        ),
-        "missing_artifact_file_row_artifact_ids_count": (
-            missing_artifact_file_row_artifact_ids.count
-        ),
         "invalid_written_bytes_file_ids": sorted(invalid_written_bytes.values),
         "invalid_written_bytes_file_ids_count": invalid_written_bytes.count,
         "invalid_artifact_file_row_count": invalid_artifact_file_row_count,
@@ -812,7 +473,6 @@ def local_packfile_integrity_report(
         "detail_limit": limit,
         "integrity_status": inventory["integrity_status"],
         "artifact_file_row_count": inventory["artifact_file_row_count"],
-        "active_artifact_count": inventory["active_artifact_count"],
         "listed_entry_count": inventory["listed_entry_count"],
         "listed_unique_path_count": inventory["listed_unique_path_count"],
         "listed_pack_count": inventory["listed_pack_count"],
@@ -820,54 +480,25 @@ def local_packfile_integrity_report(
         "valid_physical_pack_count": inventory["valid_physical_pack_count"],
         "valid_physical_pack_bytes": inventory["valid_physical_pack_bytes"],
         "physical_orphan_bytes": inventory["physical_orphan_bytes"],
-        "reclaimable_pack_bytes": inventory["reclaimable_pack_bytes"],
-        "logical_referenced_bytes": inventory["logical_referenced_bytes"],
-        "live_range_union_bytes": inventory["live_range_union_bytes"],
-        "overlap_bytes": inventory["overlap_bytes"],
         "metadata_written_bytes": inventory["metadata_written_bytes"],
-        "usage_metric_scope": inventory["usage_metric_scope"],
-        "hole_bytes": inventory["hole_bytes"],
-        "unreferenced_tail_bytes": inventory["unreferenced_tail_bytes"],
-        "unused_written_bytes": inventory["unused_written_bytes"],
         "physical_tail_bytes": inventory["physical_tail_bytes"],
         "invalid_pack_bytes": inventory["invalid_pack_bytes"],
         "duplicate_pack_bytes": inventory["duplicate_pack_bytes"],
         "duplicate_listing_entry_count": inventory[
             "duplicate_listing_entry_count"
         ],
-        "invalid_range_row_count": inventory["invalid_range_row_count"],
         "invalid_artifact_file_row_count": inventory[
             "invalid_artifact_file_row_count"
         ],
     }
     diagnostics = (
         ("integrity_issue_categories", "integrity_issue_categories_count"),
-        ("live_pack_file_ids", "live_pack_file_ids_count"),
-        ("missing_reference_file_ids", "missing_reference_file_ids_count"),
-        ("missing_live_pack_file_ids", "missing_live_pack_file_ids_count"),
-        (
-            "missing_live_metadata_file_ids",
-            "missing_live_metadata_file_ids_count",
-        ),
         ("physical_orphan_file_ids", "physical_orphan_file_ids_count"),
         ("physical_orphan_pack_paths", "physical_orphan_pack_paths_count"),
-        ("reclaimable_pack_file_ids", "reclaimable_pack_file_ids_count"),
-        ("reclaimable_pack_paths", "reclaimable_pack_paths_count"),
-        ("metadata_only_file_ids", "metadata_only_file_ids_count"),
-        ("live_range_unions", "live_range_unions_count"),
         ("physical_tail_file_ids", "physical_tail_file_ids_count"),
-        ("pack_usage", "pack_usage_count"),
+        ("file_size_comparisons", "file_size_comparisons_count"),
         ("missing_pack_file_ids", "missing_pack_file_ids_count"),
         ("truncated_pack_file_ids", "truncated_pack_file_ids_count"),
-        (
-            "range_beyond_eof_artifact_ids",
-            "range_beyond_eof_artifact_ids_count",
-        ),
-        (
-            "range_beyond_written_bytes_artifact_ids",
-            "range_beyond_written_bytes_artifact_ids_count",
-        ),
-        ("overlap_pairs", "overlap_pairs_count"),
         ("invalid_pack_paths", "invalid_pack_paths_count"),
         ("invalid_pack_file_paths", "invalid_pack_file_paths_count"),
         ("unreadable_pack_paths", "unreadable_pack_paths_count"),
@@ -875,11 +506,6 @@ def local_packfile_integrity_report(
         ("nonregular_pack_paths", "nonregular_pack_paths_count"),
         ("duplicate_pack_paths", "duplicate_pack_paths_count"),
         ("duplicate_listing_paths", "duplicate_listing_paths_count"),
-        ("invalid_range_artifact_ids", "invalid_range_artifact_ids_count"),
-        (
-            "missing_artifact_file_row_artifact_ids",
-            "missing_artifact_file_row_artifact_ids_count",
-        ),
         (
             "invalid_written_bytes_file_ids",
             "invalid_written_bytes_file_ids_count",
@@ -963,44 +589,6 @@ def _add_bounded_diagnostic(
     values = list(raw_values) if isinstance(raw_values, (list, tuple)) else []
     total = int(inventory.get(count_key, len(values)))
     sample = values[:limit]
-    if key == "live_range_unions":
-        bounded_unions: list[dict[str, object]] = []
-        for item in sample:
-            if not isinstance(item, dict):
-                continue
-            bounded = dict(item)
-            ranges = list(item.get("ranges") or ())
-            range_count = int(item.get("range_count", len(ranges)))
-            bounded["ranges"] = ranges[:limit]
-            bounded["range_count"] = range_count
-            bounded["ranges_truncated"] = len(bounded["ranges"]) < range_count
-            bounded_unions.append(bounded)
-        sample = bounded_unions
     report[key] = sample
     report[f"{key}_count"] = total
     report[f"{key}_truncated"] = len(sample) < total
-
-
-def _live_range_union_detail(summary: dict[str, object]) -> dict[str, object]:
-    ranges = list(summary.get("union_ranges") or ())
-    range_count = int(summary.get("union_range_count", len(ranges)))
-    return {
-        "file_id": summary["file_id"],
-        "ranges": ranges,
-        "range_count": range_count,
-        "ranges_truncated": len(ranges) < range_count,
-        "union_bytes": summary["live_range_union_bytes"],
-    }
-
-
-def _merge_byte_ranges(ranges) -> list[tuple[int, int]]:
-    merged: list[tuple[int, int]] = []
-    for offset, end in sorted(ranges):
-        if end <= offset:
-            continue
-        if not merged or offset > merged[-1][1]:
-            merged.append((offset, end))
-            continue
-        previous_offset, previous_end = merged[-1]
-        merged[-1] = (previous_offset, max(previous_end, end))
-    return merged

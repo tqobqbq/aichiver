@@ -11,6 +11,7 @@ from webarchiver.route_packages.routing import (
     RouteAdmissionController,
 )
 from webarchiver.site_ai.router_runtime import RouterExecutionResult
+from webarchiver.site_ai.helper_rpc import PlanInvocationBudget
 
 
 class AdmittedPackageExecution(Protocol):
@@ -26,6 +27,8 @@ class AdmittedPackageExecution(Protocol):
         request: Mapping[str, object],
         *,
         before_commit: Callable[[object, object], None] | None = None,
+        on_plan_budget_exhausted: Callable[[object, object], None] | None = None,
+        plan_budget: PlanInvocationBudget | None = None,
     ) -> RouterExecutionResult: ...
 
 

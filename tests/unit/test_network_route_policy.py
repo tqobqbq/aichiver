@@ -114,6 +114,87 @@ def test_public_url_boundary_rejects_mixed_private_dns_answers(monkeypatch) -> N
         require_public_http_url("https://rebind.example/path")
 
 
+def test_public_url_boundary_rejects_public_a_with_non_public_aaaa(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy.socket.getaddrinfo",
+        lambda _host, port, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (
+                socket.AF_INET6,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("2001::34af:950", port, 0, 0),
+            ),
+        ],
+    )
+
+    with pytest.raises(NetworkTargetBlocked, match="non_public_target"):
+        require_public_http_url("https://mixed-family.example/path")
+
+
+def test_public_url_boundary_rejects_public_aaaa_with_private_a(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy.socket.getaddrinfo",
+        lambda _host, port, **_kwargs: [
+            (
+                socket.AF_INET6,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("2606:4700::6810:85e5", port, 0, 0),
+            ),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.7", port)),
+        ],
+    )
+
+    with pytest.raises(NetworkTargetBlocked, match="non_public_target"):
+        require_public_http_url("https://mixed-family.example/path")
+
+
+def test_public_url_boundary_accepts_ipv4_mapped_public_dns_answer(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy.socket.getaddrinfo",
+        lambda _host, port, **_kwargs: [
+            (
+                socket.AF_INET6,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("::ffff:8.8.8.8", port, 0, 0),
+            ),
+        ],
+    )
+
+    require_public_http_url("https://mapped-public.example/path")
+
+
+def test_public_url_boundary_rejects_ipv4_mapped_private_dns_answer(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy.socket.getaddrinfo",
+        lambda _host, port, **_kwargs: [
+            (
+                socket.AF_INET6,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("::ffff:192.168.1.7", port, 0, 0),
+            ),
+        ],
+    )
+
+    with pytest.raises(NetworkTargetBlocked, match="non_public_target"):
+        require_public_http_url("https://mapped-private.example/path")
+
+
 def test_public_url_boundary_fails_closed_when_dns_cannot_resolve(monkeypatch) -> None:
     def fail_dns(*_args, **_kwargs):
         raise socket.gaierror("resolver details must not escape")

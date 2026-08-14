@@ -1,10 +1,9 @@
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import Integer, event, text
-from sqlalchemy.exc import DBAPIError, IntegrityError
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy import event
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 
 from webarchiver.db.session import (
     ProjectSession,
@@ -21,6 +20,11 @@ from webarchiver.route_packages.execution_context import (
     bind_execution_scope,
 )
 from webarchiver.route_packages.gates import DataTransactionFence
+
+
+_POSTGRESQL_URL = (
+    "postgresql+psycopg://session-test-user:session-test-password@db.invalid/archive"
+)
 
 
 class _ExecutionScope:
@@ -41,10 +45,11 @@ class _ExecutionScope:
 
 
 def test_build_session_factory_uses_explicit_database_url() -> None:
-    engine, factory = build_session_factory("sqlite+pysqlite:///:memory:")
+    engine, factory = build_session_factory(_POSTGRESQL_URL)
     db = factory()
     try:
-        assert str(engine.url) == "sqlite+pysqlite:///:memory:"
+        assert engine.url.render_as_string(hide_password=False) == _POSTGRESQL_URL
+        assert engine.dialect.name == "postgresql"
         assert db.get_bind() is engine
         assert isinstance(db, Session)
         assert db.autoflush is False
@@ -52,6 +57,33 @@ def test_build_session_factory_uses_explicit_database_url() -> None:
     finally:
         db.close()
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "database_url",
+    (
+        "sqlite+pysqlite:///:memory:",
+        "mysql+pymysql://session-secret-user:session-secret-password@localhost/db",
+    ),
+)
+def test_build_session_factory_rejects_non_postgresql_backends_without_leaking_dsn(
+    database_url: str,
+) -> None:
+    with pytest.raises(ValueError, match="must use the PostgreSQL backend") as raised:
+        build_session_factory(database_url)
+
+    rendered_error = str(raised.value)
+    assert database_url not in rendered_error
+    assert "session-secret-password" not in rendered_error
+
+
+def test_build_session_factory_rejects_malformed_url_without_leaking_input() -> None:
+    secret_marker = "malformed-session-url-secret"
+
+    with pytest.raises(ValueError, match="valid PostgreSQL SQLAlchemy URL") as raised:
+        build_session_factory(f"not a database URL {secret_marker}")
+
+    assert secret_marker not in str(raised.value)
 
 
 def test_postgres_connections_set_the_configured_common_owner_role() -> None:
@@ -110,7 +142,7 @@ def test_owner_role_connect_hook_restores_autocommit_when_set_role_fails() -> No
 
 def test_project_session_cannot_exist_without_an_execution_scope() -> None:
     engine, factory = build_session_factory(
-        "sqlite+pysqlite:///:memory:",
+        _POSTGRESQL_URL,
         require_execution_gate=True,
     )
     checkouts = 0
@@ -130,7 +162,7 @@ def test_project_session_cannot_exist_without_an_execution_scope() -> None:
 
 def test_lost_gate_prevents_session_and_connection_construction() -> None:
     engine, factory = build_session_factory(
-        "sqlite+pysqlite:///:memory:",
+        _POSTGRESQL_URL,
         require_execution_gate=True,
     )
     scope = _ExecutionScope(fail_after=0)
@@ -152,7 +184,7 @@ def test_lost_gate_prevents_session_and_connection_construction() -> None:
 
 def test_project_session_checks_gate_before_construction_and_commit() -> None:
     engine, factory = build_session_factory(
-        "sqlite+pysqlite:///:memory:",
+        _POSTGRESQL_URL,
         require_execution_gate=True,
     )
     scope = _ExecutionScope()
@@ -161,10 +193,8 @@ def test_project_session_checks_gate_before_construction_and_commit() -> None:
             with factory() as db:
                 assert isinstance(db, ProjectSession)
                 assert scope.assertions == 1
-                db.execute(text("SELECT 1"))
-                assert scope.assertions == 2
                 db.commit()
-                assert scope.assertions == 3
+                assert scope.assertions == 2
     finally:
         engine.dispose()
 
@@ -229,9 +259,29 @@ def test_project_session_quarantines_failed_data_fence_acquisition() -> None:
     assert scope.quarantined_by is failure
 
 
+def test_project_session_rejects_non_postgresql_connections() -> None:
+    scope = _ExecutionScope()
+    db = ProjectSession(execution_scope=scope)
+
+    class Connection:
+        dialect = SimpleNamespace(name="mysql")
+
+    try:
+        with pytest.raises(RuntimeError, match="requires a PostgreSQL connection"):
+            _acquire_project_data_transaction_fence(
+                db,
+                SimpleNamespace(nested=False),
+                Connection(),
+            )
+    finally:
+        db.close()
+
+    assert isinstance(scope.quarantined_by, RuntimeError)
+
+
 def test_project_session_quarantines_a_lost_precommit_lease() -> None:
     engine, factory = build_session_factory(
-        "sqlite+pysqlite:///:memory:",
+        _POSTGRESQL_URL,
         require_execution_gate=True,
     )
     scope = _ExecutionScope(fail_after=1)
@@ -246,28 +296,29 @@ def test_project_session_quarantines_a_lost_precommit_lease() -> None:
         engine.dispose()
 
 
-def test_rejected_constraint_commit_can_rollback_without_quarantine() -> None:
-    class ModelBase(DeclarativeBase):
-        pass
-
-    class UniqueValue(ModelBase):
-        __tablename__ = "unique_values"
-
-        value: Mapped[int] = mapped_column(Integer, primary_key=True)
-
+def test_rejected_statement_commit_can_rollback_without_quarantine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     engine, factory = build_session_factory(
-        "sqlite+pysqlite:///:memory:",
+        _POSTGRESQL_URL,
         require_execution_gate=True,
     )
-    ModelBase.metadata.create_all(engine)
     scope = _ExecutionScope()
+    failure = DBAPIError(
+        "INSERT",
+        None,
+        ValueError("unique constraint rejected the statement"),
+        connection_invalidated=False,
+    )
+
+    def fail_commit(_session: Session) -> None:
+        raise failure
+
+    monkeypatch.setattr(Session, "commit", fail_commit)
     try:
         with bind_execution_scope(scope):
             with factory() as db:
-                db.add(UniqueValue(value=1))
-                db.commit()
-                db.add(UniqueValue(value=1))
-                with pytest.raises(IntegrityError):
+                with pytest.raises(DBAPIError):
                     db.commit()
                 assert scope.quarantined_by is None
                 assert scope.can_execute is True
@@ -280,7 +331,7 @@ def test_invalidated_commit_connection_quarantines_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, factory = build_session_factory(
-        "sqlite+pysqlite:///:memory:",
+        _POSTGRESQL_URL,
         require_execution_gate=True,
     )
     scope = _ExecutionScope()
@@ -310,7 +361,7 @@ def test_unknown_rollback_quarantines_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, factory = build_session_factory(
-        "sqlite+pysqlite:///:memory:",
+        _POSTGRESQL_URL,
         require_execution_gate=True,
     )
     scope = _ExecutionScope()
@@ -332,67 +383,40 @@ def test_unknown_rollback_quarantines_boundary(
         engine.dispose()
 
 
-def test_build_session_factory_enables_sqlite_foreign_keys_on_every_connection(
-    tmp_path: Path,
-) -> None:
-    database = tmp_path / "foreign-keys.sqlite"
-    engine, _factory = build_session_factory(f"sqlite+pysqlite:///{database}")
-    first = engine.connect()
-    second = engine.connect()
-    try:
-        assert first.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
-        assert second.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
-    finally:
-        second.close()
-        first.close()
-        engine.dispose()
+def test_fail_closed_savepoint_releases_successful_body() -> None:
+    events: list[str] = []
+
+    class Savepoint:
+        def commit(self) -> None:
+            events.append("released")
+
+    class Database:
+        def begin_nested(self) -> Savepoint:
+            events.append("opened")
+            return Savepoint()
+
+    with fail_closed_savepoint(Database()):  # type: ignore[arg-type]
+        events.append("body")
+
+    assert events == ["opened", "body", "released"]
 
 
-def test_released_savepoint_remains_owned_by_root_transaction(tmp_path: Path) -> None:
-    database = tmp_path / "savepoint.sqlite"
-    engine, factory = build_session_factory(f"sqlite+pysqlite:///{database}")
-    try:
-        with engine.begin() as connection:
-            connection.execute(text("CREATE TABLE values_seen (value INTEGER NOT NULL)"))
+def test_rollback_only_savepoint_discards_successful_body() -> None:
+    events: list[str] = []
 
-        with factory() as db:
-            with fail_closed_savepoint(db):
-                db.execute(text("INSERT INTO values_seen (value) VALUES (1)"))
-            count = db.execute(text("SELECT count(*) FROM values_seen")).scalar_one()
-            assert count == 1
-            db.rollback()
+    class Savepoint:
+        def rollback(self) -> None:
+            events.append("rolled back")
 
-        with engine.connect() as connection:
-            count = connection.execute(
-                text("SELECT count(*) FROM values_seen")
-            ).scalar_one()
-            assert count == 0
-    finally:
-        engine.dispose()
+    class Database:
+        def begin_nested(self) -> Savepoint:
+            events.append("opened")
+            return Savepoint()
 
+    with rollback_only_savepoint(Database()):  # type: ignore[arg-type]
+        events.append("body")
 
-def test_rollback_only_savepoint_discards_writes_and_keeps_root_usable(
-    tmp_path: Path,
-) -> None:
-    database = tmp_path / "rollback-only.sqlite"
-    engine, factory = build_session_factory(f"sqlite+pysqlite:///{database}")
-    try:
-        with engine.begin() as connection:
-            connection.execute(text("CREATE TABLE values_seen (value INTEGER NOT NULL)"))
-
-        with factory() as db:
-            with rollback_only_savepoint(db):
-                db.execute(text("INSERT INTO values_seen (value) VALUES (1)"))
-            db.execute(text("INSERT INTO values_seen (value) VALUES (2)"))
-            db.commit()
-
-        with engine.connect() as connection:
-            value = connection.execute(
-                text("SELECT value FROM values_seen")
-            ).scalar_one()
-            assert value == 2
-    finally:
-        engine.dispose()
+    assert events == ["opened", "body", "rolled back"]
 
 
 def test_uncertain_savepoint_release_aborts_the_root_until_explicit_rollback() -> None:
@@ -400,7 +424,7 @@ def test_uncertain_savepoint_release_aborts_the_root_until_explicit_rollback() -
         def commit(self) -> None:
             raise OSError("release outcome unknown")
 
-    engine, factory = build_session_factory("sqlite+pysqlite:///:memory:")
+    engine, factory = build_session_factory(_POSTGRESQL_URL)
     try:
         with factory() as db:
             with pytest.raises(

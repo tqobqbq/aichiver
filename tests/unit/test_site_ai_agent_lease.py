@@ -79,6 +79,7 @@ def _supervisor(
             BROKER_TOKEN_ENV: "0" * 64,
         },
         authoring_handoff=_TestAuthoringHandoff(target_package_id),
+        authoring_cgroup_root=tmp_path / "authoring-cgroup",
         agent_turn=agent_turn,
         model_workspace=model_workspace,
         validate_target=lambda request: ResolvedTarget(
@@ -515,6 +516,7 @@ def test_supervisor_rejects_run_root_inside_repository(tmp_path: Path) -> None:
                 BROKER_TOKEN_ENV: "0" * 64,
             },
             authoring_handoff=_TestAuthoringHandoff(3),
+            authoring_cgroup_root=tmp_path / "authoring-cgroup",
             agent_turn=lambda **_kwargs: AgentTurnResult(envelope=_finish()),
             validate_target=lambda _request: ResolvedTarget("target", None, 3),
         )
@@ -570,10 +572,12 @@ def test_supervisor_build_requires_an_active_lease(tmp_path: Path) -> None:
 
 def test_validation_retries_have_no_host_attempt_cap(tmp_path: Path) -> None:
     turns = 0
+    prompts: list[str] = []
 
-    def agent_turn(**_kwargs) -> AgentTurnResult:
+    def agent_turn(**kwargs) -> AgentTurnResult:
         nonlocal turns
         turns += 1
+        prompts.append(str(kwargs["prompt"]))
         action = "refuse" if turns == 6 else "finish"
         return AgentTurnResult(
             envelope=ControlEnvelope(
@@ -599,3 +603,26 @@ def test_validation_retries_have_no_host_attempt_cap(tmp_path: Path) -> None:
     assert turns == 6
     assert outcome.decision == "refused"
     assert not Path(outcome.lease.draft_root).exists()
+    retry = prompts[1]
+    assert "Frame read:" in retry
+    assert '"line":40,"context_lines":20' in retry
+    assert "Direct controlling Python definition:" in retry
+    assert '"symbol":"target_function","context_lines":40' in retry
+    assert "Use the host-owned stage to choose the initial area" in retry
+    assert "smallest justified patch_draft_files CAS" in retry
+    assert "then validate_candidate({})" in retry
+    assert "Do not reopen apex/routes, notes/knowledge, guides/reference" in retry
+    assert (
+        "current code cannot prove a required parse/type/cardinality/identity shape"
+        in retry
+    )
+    assert "Trace candidate-owned state and provenance locally" in retry
+    assert "early-return past" in retry
+    for removed_attempt_cap in (
+        "Read each distinct implicated frame path once",
+        "one extra same-path centered reread",
+        "immediately with no intervening tool",
+        "up to three",
+        "once only",
+    ):
+        assert removed_attempt_cap not in retry

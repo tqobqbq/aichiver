@@ -2,18 +2,27 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
+
+from webarchiver.site_ai.authoring_process_resources import (
+    AuthoringProcessResourceError,
+    AuthoringProcessResources,
+    cleanup_deadline as _authoring_cleanup_deadline,
+)
 
 
 class _ChildProcessLease(Protocol):
@@ -26,7 +35,39 @@ class _ChildProcessLease(Protocol):
 class AuthoringProcessHandoff(Protocol):
     """Structural capability for keeping a caller-owned lock in one child."""
 
+    @property
+    def package_id(self) -> int: ...
+
     def open(self) -> AbstractContextManager[_ChildProcessLease]: ...
+
+
+class _AuthoringResourceFactory(Protocol):
+    def __call__(
+        self,
+        delegated_root: str | Path,
+        *,
+        package_id: int,
+    ) -> AuthoringProcessResources: ...
+
+
+_AuthoringLifecycleObserver = Callable[[str, AuthoringProcessResources], None]
+
+
+@dataclass(slots=True)
+class _ManagedProcessTree:
+    proc: subprocess.Popen[str]
+    resources: AuthoringProcessResources | None = None
+    owner_write_fd: int | None = None
+    lifecycle_observer: _AuthoringLifecycleObserver | None = None
+    cleaned: bool = False
+
+
+# If kernel settlement cannot be proved during a failed launch, keeping this
+# pipe open leaves a living guardian holding the duplicate package flock.  The
+# durable package-bound cgroup identity independently blocks delete/recovery if
+# the guardian has already died.  An operator restart is then the recovery
+# boundary; silently closing these descriptors would violate fail-closed.
+_UNCERTAIN_AUTHORING_OWNER_FDS: list[int] = []
 
 
 CODEX_CONFIG_OVERRIDES_ENV = "WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON"
@@ -121,6 +162,91 @@ _CODEX_SHELL_VISIBLE_ENV_NAMES = frozenset(
     }
 )
 
+# Environment inherited by the Codex transport itself.  This is deliberately
+# narrower than the shell-visible set above: the child gets only ordinary
+# process bootstrap values plus documented Codex/TLS and proxy routing knobs.
+# Provider-defined credential names are resolved from the selected provider by
+# ``site_ai.agent_codex`` and passed through ``extra_env_names`` below.
+_SITE_AI_CODEX_CORE_ENV_NAMES = frozenset(
+    {
+        "COLORTERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "NO_COLOR",
+        "TERM",
+        "TZ",
+    }
+)
+_SITE_AI_CODEX_TRANSPORT_ENV_NAMES = frozenset(
+    {
+        "ALL_PROXY",
+        "CODEX_CA_CERTIFICATE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "all_proxy",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+
+# Selected-provider environment references are credentials.  They must never
+# reuse a name that Codex exposes to model shell commands, injects into local
+# stdio MCP children, or consumes as process/transport configuration.  A
+# collision would turn a provider secret into an ambient runtime value even
+# though the ordinary provider-name allowlist is otherwise exact.
+_SITE_AI_CODEX_MCP_IMPLICIT_ENV_NAMES = frozenset(
+    {
+        "HOME",
+        "LOGNAME",
+        "PATH",
+        "SHELL",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "TMPDIR",
+        "TZ",
+        "__CF_USER_TEXT_ENCODING",
+    }
+)
+_SITE_AI_CODEX_CA_ENV_NAMES = frozenset(
+    {
+        "BUNDLE_SSL_CA_CERT",
+        "CARGO_HTTP_CAINFO",
+        "CODEX_CA_CERTIFICATE",
+        "CODEX_CA_CERTIFICATES",
+        "CURL_CA_BUNDLE",
+        "GIT_SSL_CAINFO",
+        "NODE_EXTRA_CA_CERTS",
+        "NPM_CONFIG_CAFILE",
+        "REQUESTS_CA_BUNDLE",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "npm_config_cafile",
+    }
+)
+_SITE_AI_CODEX_PROVIDER_RESERVED_ENV_NAMES = frozenset(
+    {
+        "CODEX_HOME",
+        "HOME",
+        "PATH",
+        *_CODEX_SHELL_VISIBLE_ENV_NAMES,
+        *_SITE_AI_CODEX_CORE_ENV_NAMES,
+        *_SITE_AI_CODEX_TRANSPORT_ENV_NAMES,
+        *_SITE_AI_CODEX_MCP_IMPLICIT_ENV_NAMES,
+        *_SITE_AI_CODEX_CA_ENV_NAMES,
+    }
+)
+_SITE_AI_CODEX_PROVIDER_RESERVED_ENV_NAMES_CASEFOLDED = frozenset(
+    name.casefold() for name in _SITE_AI_CODEX_PROVIDER_RESERVED_ENV_NAMES
+)
+
 
 class CliRuntimeConfigError(ValueError):
     pass
@@ -140,16 +266,22 @@ def resolve_sandbox_provider(raw: str | None = None) -> str:
     provider raises rather than silently running unsandboxed; an unknown value also
     raises.
     """
-    value = (raw if raw is not None else os.environ.get(SANDBOX_PROVIDER_ENV, "")).strip().lower() or "none"
+    value = (
+        raw if raw is not None else os.environ.get(SANDBOX_PROVIDER_ENV, "")
+    ).strip().lower() or "none"
     if value in _SUPPORTED_SANDBOX_PROVIDERS:
         return value
     if value in _KNOWN_SANDBOX_PROVIDERS:
-        raise CliRuntimeConfigError(f"{SANDBOX_PROVIDER_ENV}={value!r} is not enabled in v1 (design §13.7); use 'none'")
+        raise CliRuntimeConfigError(
+            f"{SANDBOX_PROVIDER_ENV}={value!r} is not enabled in v1 (design §13.7); use 'none'"
+        )
     raise CliRuntimeConfigError(f"unknown {SANDBOX_PROVIDER_ENV}: {value!r}")
 
 
 def build_sandbox_provider_status(raw: str | None = None) -> dict[str, object]:
-    value = (raw if raw is not None else os.environ.get(SANDBOX_PROVIDER_ENV, "")).strip().lower() or "none"
+    value = (
+        raw if raw is not None else os.environ.get(SANDBOX_PROVIDER_ENV, "")
+    ).strip().lower() or "none"
     try:
         resolved = resolve_sandbox_provider(value)
     except CliRuntimeConfigError as exc:
@@ -189,26 +321,39 @@ def wrap_with_sandbox(argv: list[str], *, provider: str | None = None) -> list[s
 
 
 def codex_config_overrides(raw: str | None = None) -> list[str]:
-    text = (raw if raw is not None else os.environ.get(CODEX_CONFIG_OVERRIDES_ENV, "")).strip()
+    text = (
+        raw if raw is not None else os.environ.get(CODEX_CONFIG_OVERRIDES_ENV, "")
+    ).strip()
     if not text:
         return []
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise CliRuntimeConfigError(f"{CODEX_CONFIG_OVERRIDES_ENV} must be valid JSON") from exc
+        raise CliRuntimeConfigError(
+            f"{CODEX_CONFIG_OVERRIDES_ENV} must be valid JSON"
+        ) from exc
     if isinstance(payload, Mapping):
-        return [f"{key}={_codex_config_value(value)}" for key, value in sorted(payload.items())]
+        return [
+            f"{key}={_codex_config_value(value)}"
+            for key, value in sorted(payload.items())
+        ]
     if isinstance(payload, list):
         values: list[str] = []
         for item in payload:
             if not isinstance(item, str) or "=" not in item or not item.strip():
-                raise CliRuntimeConfigError(f"{CODEX_CONFIG_OVERRIDES_ENV} list items must be key=value strings")
+                raise CliRuntimeConfigError(
+                    f"{CODEX_CONFIG_OVERRIDES_ENV} list items must be key=value strings"
+                )
             values.append(item.strip())
         return values
-    raise CliRuntimeConfigError(f"{CODEX_CONFIG_OVERRIDES_ENV} must be a JSON object or string list")
+    raise CliRuntimeConfigError(
+        f"{CODEX_CONFIG_OVERRIDES_ENV} must be a JSON object or string list"
+    )
 
 
-def append_codex_config_flags(argv: list[str], overrides: list[str] | None = None) -> list[str]:
+def append_codex_config_flags(
+    argv: list[str], overrides: list[str] | None = None
+) -> list[str]:
     for item in overrides if overrides is not None else codex_config_overrides():
         argv += ["-c", item]
     return argv
@@ -223,18 +368,37 @@ def run_process_tree(
     cwd: str | None = None,
     stdout_line_observer: Callable[[str], None] | None = None,
     authoring_handoff: AuthoringProcessHandoff | None = None,
+    authoring_cgroup_root: str | Path | None = None,
+    authoring_lifecycle_observer: _AuthoringLifecycleObserver | None = None,
+    _authoring_resource_factory: _AuthoringResourceFactory = (
+        AuthoringProcessResources.create
+    ),
 ) -> subprocess.CompletedProcess[str]:
-    argv = wrap_with_sandbox(argv)  # honor + fail-closed validate the outer-sandbox config
-    proc = _spawn_process_tree(
+    if (authoring_handoff is None) != (authoring_cgroup_root is None):
+        raise CliRuntimeConfigError(
+            "authoring handoff and host-only cgroup root must be supplied together"
+        )
+    if authoring_lifecycle_observer is not None and authoring_handoff is None:
+        raise CliRuntimeConfigError(
+            "authoring lifecycle observation requires an authoring handoff"
+        )
+    argv = wrap_with_sandbox(
+        argv
+    )  # honor + fail-closed validate the outer-sandbox config
+    managed = _spawn_process_tree(
         argv,
         authoring_handoff=authoring_handoff,
+        authoring_cgroup_root=authoring_cgroup_root,
         env=dict(env),
         cwd=cwd,
+        authoring_resource_factory=_authoring_resource_factory,
+        authoring_lifecycle_observer=authoring_lifecycle_observer,
     )
+    proc = managed.proc
     try:
-        if stdout_line_observer is not None:
+        if stdout_line_observer is not None or managed.resources is not None:
             return _communicate_with_stdout_observer(
-                proc,
+                managed,
                 argv=argv,
                 input=input,
                 timeout=timeout,
@@ -257,16 +421,19 @@ def run_process_tree(
             ) from exc
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     finally:
-        _terminate_and_reap_process_tree(proc)
+        _terminate_and_reap_process_tree(managed)
 
 
 def _spawn_process_tree(
     argv: list[str],
     *,
     authoring_handoff: AuthoringProcessHandoff | None,
+    authoring_cgroup_root: str | Path | None,
     env: Mapping[str, str],
     cwd: str | None,
-) -> subprocess.Popen[str]:
+    authoring_resource_factory: _AuthoringResourceFactory,
+    authoring_lifecycle_observer: _AuthoringLifecycleObserver | None,
+) -> _ManagedProcessTree:
     kwargs: dict[str, Any] = {
         "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
@@ -278,23 +445,275 @@ def _spawn_process_tree(
         "close_fds": True,
     }
     if authoring_handoff is None:
-        return subprocess.Popen(argv, **kwargs)
-    with authoring_handoff.open() as child_lease:
-        child_lease.validate()
-        return subprocess.Popen(
-            argv,
-            **kwargs,
-            pass_fds=child_lease.pass_fds,
+        return _ManagedProcessTree(subprocess.Popen(argv, **kwargs))
+
+    if authoring_cgroup_root is None:
+        raise CliRuntimeConfigError("host-only authoring cgroup root is required")
+    resources = authoring_resource_factory(
+        authoring_cgroup_root,
+        package_id=authoring_handoff.package_id,
+    )
+    guard_read: int | None = None
+    guard_write: int | None = None
+    model_read: int | None = None
+    model_write: int | None = None
+    owner_read: int | None = None
+    owner_write: int | None = None
+    status_read: int | None = None
+    status_write: int | None = None
+    proc: subprocess.Popen[str] | None = None
+    try:
+        _emit_authoring_lifecycle(
+            authoring_lifecycle_observer,
+            "resources_created",
+            resources,
+        )
+        guard_read, guard_write = os.pipe2(os.O_CLOEXEC)
+        model_read, model_write = os.pipe2(os.O_CLOEXEC)
+        owner_read, owner_write = os.pipe2(os.O_CLOEXEC)
+        status_read, status_write = os.pipe2(os.O_CLOEXEC)
+        with authoring_handoff.open() as child_lease:
+            child_lease.validate()
+            lock_fds = tuple(child_lease.pass_fds)
+            if len(lock_fds) != 1 or lock_fds[0] <= 2:
+                raise CliRuntimeConfigError(
+                    "authoring process handoff must contain exactly one descriptor"
+                )
+            proc = subprocess.Popen(
+                authoring_lock_guard_argv(
+                    argv,
+                    lock_fd=lock_fds[0],
+                    guard_gate_fd=guard_read,
+                    model_gate_fd=model_read,
+                    owner_fd=owner_read,
+                    status_fd=status_write,
+                    cgroup_root=resources.delegated_root,
+                    cgroup_invocation=resources.invocation_id,
+                    cgroup_worker=resources.worker_id,
+                ),
+                **kwargs,
+                # Only the guardian receives these host capabilities.  The
+                # gated model closes them all before exec.
+                pass_fds=(
+                    *lock_fds,
+                    guard_read,
+                    model_read,
+                    owner_read,
+                    status_write,
+                ),
+            )
+        for descriptor_name in (
+            "guard_read",
+            "model_read",
+            "owner_read",
+            "status_write",
+        ):
+            descriptor = locals()[descriptor_name]
+            if descriptor is not None:
+                os.close(descriptor)
+            if descriptor_name == "guard_read":
+                guard_read = None
+            elif descriptor_name == "model_read":
+                model_read = None
+            elif descriptor_name == "owner_read":
+                owner_read = None
+            else:
+                status_write = None
+        resources.attach(proc.pid)
+        _release_authoring_gate(guard_write, label="guardian")
+        os.close(guard_write)
+        guard_write = None
+        model_pid = _read_guardian_model_pid(
+            status_read,
+            guardian=proc,
+            deadline=_authoring_cleanup_deadline(),
+        )
+        os.close(status_read)
+        status_read = None
+        resources.attach_model(model_pid)
+        _release_authoring_gate(model_write, label="model")
+        os.close(model_write)
+        model_write = None
+        return _ManagedProcessTree(
+            proc,
+            resources,
+            owner_write_fd=owner_write,
+            lifecycle_observer=authoring_lifecycle_observer,
+        )
+    except BaseException as primary:
+        for descriptor in (
+            guard_read,
+            guard_write,
+            model_read,
+            model_write,
+            owner_read,
+            status_read,
+            status_write,
+        ):
+            if descriptor is not None:
+                with suppress(OSError):
+                    os.close(descriptor)
+        cleanup: BaseException | None = None
+        try:
+            # Even a partially launched model is settled through its sibling
+            # leaf before the lock-holding guardian may be reaped.  Aggregate
+            # cgroup.kill is deliberately last because it also kills guardian.
+            resources.settle_model(deadline=_authoring_cleanup_deadline())
+            _emit_authoring_lifecycle(
+                authoring_lifecycle_observer,
+                "model_empty",
+                resources,
+            )
+            if proc is not None:
+                _reap_guardian_after_settlement(proc)
+            _emit_authoring_lifecycle(
+                authoring_lifecycle_observer,
+                "guardian_reaped_lock_released",
+                resources,
+            )
+            resources.settle(deadline=_authoring_cleanup_deadline())
+            _emit_authoring_lifecycle(
+                authoring_lifecycle_observer,
+                "aggregate_cleanup",
+                resources,
+            )
+        except BaseException as exc:
+            cleanup = exc
+        if cleanup is None and owner_write is not None:
+            with suppress(OSError):
+                os.close(owner_write)
+        elif owner_write is not None:
+            _UNCERTAIN_AUTHORING_OWNER_FDS.append(owner_write)
+        if cleanup is not None:
+            raise ExceptionGroup(
+                "authoring launch and cgroup cleanup both failed",
+                [primary, cleanup],
+            )
+        raise
+
+
+def _release_authoring_gate(descriptor: int, *, label: str) -> None:
+    try:
+        written = os.write(descriptor, b"G")
+    except OSError as exc:
+        raise AuthoringProcessResourceError(
+            f"authoring {label} launch gate failed"
+        ) from exc
+    if written != 1:
+        raise AuthoringProcessResourceError(
+            f"authoring {label} launch gate short write"
         )
 
 
+def _read_guardian_model_pid(
+    descriptor: int,
+    *,
+    guardian: subprocess.Popen[str],
+    deadline: float,
+) -> int:
+    payload = bytearray()
+    while b"\n" not in payload:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AuthoringProcessResourceError(
+                "authoring guardian model readiness timed out"
+            )
+        try:
+            readable, _, _ = select.select((descriptor,), (), (), remaining)
+        except InterruptedError:
+            continue
+        if not readable:
+            continue
+        chunk = os.read(descriptor, 64 - len(payload))
+        if not chunk:
+            raise AuthoringProcessResourceError(
+                "authoring guardian ended before model readiness"
+            )
+        payload.extend(chunk)
+        if len(payload) >= 64 and b"\n" not in payload:
+            raise AuthoringProcessResourceError(
+                "authoring guardian model readiness is malformed"
+            )
+    line, remainder = bytes(payload).split(b"\n", 1)
+    if (
+        remainder
+        or not line
+        or any(byte < ord("0") or byte > ord("9") for byte in line)
+        or line.startswith(b"0")
+    ):
+        raise AuthoringProcessResourceError(
+            "authoring guardian model readiness is malformed"
+        )
+    pid = int(line)
+    if pid <= 0 or guardian.poll() is not None:
+        raise AuthoringProcessResourceError(
+            "authoring guardian model readiness is stale"
+        )
+    return pid
+
+
+def authoring_lock_guard_argv(
+    argv: list[str],
+    *,
+    lock_fd: int,
+    guard_gate_fd: int,
+    model_gate_fd: int,
+    owner_fd: int,
+    status_fd: int,
+    cgroup_root: str | Path,
+    cgroup_invocation: str,
+    cgroup_worker: str,
+) -> list[str]:
+    """Wrap one command so only its host-side guardian inherits ``lock_fd``."""
+
+    if (
+        isinstance(lock_fd, bool)
+        or not isinstance(lock_fd, int)
+        or lock_fd <= 2
+        or any(
+            isinstance(fd, bool) or not isinstance(fd, int) or fd <= 2
+            for fd in (guard_gate_fd, model_gate_fd, owner_fd, status_fd)
+        )
+        or len({lock_fd, guard_gate_fd, model_gate_fd, owner_fd, status_fd}) != 5
+        or not argv
+        or any(not isinstance(item, str) or not item or "\x00" in item for item in argv)
+    ):
+        raise CliRuntimeConfigError("authoring lock guard arguments are invalid")
+    guard = Path(__file__).with_name("authoring_lock_guard.py").resolve(strict=True)
+    if guard.is_symlink() or not guard.is_file():
+        raise CliRuntimeConfigError("authoring lock guard is unavailable")
+    return [
+        sys.executable,
+        "-B",
+        os.fspath(guard),
+        "--lock-fd",
+        str(lock_fd),
+        "--guard-gate-fd",
+        str(guard_gate_fd),
+        "--model-gate-fd",
+        str(model_gate_fd),
+        "--owner-fd",
+        str(owner_fd),
+        "--status-fd",
+        str(status_fd),
+        "--cgroup-root",
+        os.fspath(cgroup_root),
+        "--cgroup-invocation",
+        str(cgroup_invocation),
+        "--cgroup-worker",
+        str(cgroup_worker),
+        "--",
+        *argv,
+    ]
+
+
 def _communicate_with_stdout_observer(
-    proc: subprocess.Popen[str],
+    managed: _ManagedProcessTree,
     *,
     argv: list[str],
     input: str,
     timeout: float | None,
-    observer: Callable[[str], None],
+    observer: Callable[[str], None] | None,
 ) -> subprocess.CompletedProcess[str]:
     """Drain a JSONL process while allowing a bounded host watchdog.
 
@@ -305,6 +724,7 @@ def _communicate_with_stdout_observer(
     attached for category-only telemetry and is never printed here.
     """
 
+    proc = managed.proc
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
     observer_errors: list[BaseException] = []
@@ -316,13 +736,12 @@ def _communicate_with_stdout_observer(
         try:
             for line in stream:
                 stdout_chunks.append(line)
-                if observer_errors:
+                if observer is None or observer_errors:
                     continue
                 try:
                     observer(line)
                 except BaseException as exc:  # propagated on the owner thread
                     observer_errors.append(exc)
-                    _kill_process_group(proc.pid, signal.SIGTERM)
         finally:
             stream.close()
 
@@ -346,42 +765,40 @@ def _communicate_with_stdout_observer(
                 proc.stdin.write(input)
                 proc.stdin.close()
         deadline = time.monotonic() + timeout if timeout is not None else None
+        timed_out = False
         while proc.poll() is None and not observer_errors:
-            try:
-                _poll_stdout_observer(observer)
-            except BaseException as exc:
-                observer_errors.append(exc)
-                _kill_process_group(proc.pid, signal.SIGTERM)
-                break
+            if observer is not None:
+                try:
+                    _poll_stdout_observer(observer)
+                except BaseException as exc:
+                    observer_errors.append(exc)
+                    break
             remaining = deadline - time.monotonic() if deadline is not None else None
             if remaining is not None and remaining <= 0:
-                _kill_process_group(proc.pid, signal.SIGTERM)
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    _kill_process_group(proc.pid, signal.SIGKILL)
-                    proc.wait()
-                stdout_thread.join(timeout=2.0)
-                stderr_thread.join(timeout=2.0)
-                raise subprocess.TimeoutExpired(
-                    argv,
-                    timeout,
-                    output="".join(stdout_chunks),
-                    stderr="".join(stderr_chunks),
-                )
+                timed_out = True
+                break
             try:
                 proc.wait(timeout=min(0.1, remaining) if remaining is not None else 0.1)
             except subprocess.TimeoutExpired:
                 continue
-        if observer_errors and proc.poll() is None:
-            _kill_process_group(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc.pid, signal.SIGKILL)
-                proc.wait()
+        # Settle the kernel membership boundary before joining pipe readers or
+        # constructing output.  A setsid/double-fork descendant may otherwise
+        # retain stdout/stderr indefinitely after the direct child exits.
+        if managed.resources is not None or timed_out or observer_errors:
+            _terminate_and_reap_process_tree(managed)
         stdout_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
+        if stdout_thread.is_alive() or stderr_thread.is_alive():
+            raise AuthoringProcessResourceError(
+                "authoring output pipes remained open after settlement"
+            )
+        if timed_out:
+            raise subprocess.TimeoutExpired(
+                argv,
+                timeout,
+                output="".join(stdout_chunks),
+                stderr="".join(stderr_chunks),
+            )
         if observer_errors:
             error = observer_errors[0]
             setattr(error, "output", "".join(stdout_chunks))
@@ -394,7 +811,7 @@ def _communicate_with_stdout_observer(
             "".join(stderr_chunks),
         )
     finally:
-        _terminate_and_reap_process_tree(proc)
+        _terminate_and_reap_process_tree(managed)
         stdout_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
 
@@ -438,7 +855,9 @@ def resolve_claude_binary(raw: str | None = None) -> str:
     (the ``claudeok`` alias target) via ``WEBARCHIVER_CLAUDE_BIN`` so subprocess
     launches honor the same binary path without relying on shell aliases.
     """
-    value = (raw if raw is not None else os.environ.get("WEBARCHIVER_CLAUDE_BIN", "")).strip()
+    value = (
+        raw if raw is not None else os.environ.get("WEBARCHIVER_CLAUDE_BIN", "")
+    ).strip()
     return value or "claude"
 
 
@@ -461,7 +880,9 @@ def build_claude_argv(
     """
     schema = str(json_schema).strip()
     if not schema:
-        raise CliRuntimeConfigError("claude --json-schema requires a non-empty schema document")
+        raise CliRuntimeConfigError(
+            "claude --json-schema requires a non-empty schema document"
+        )
     if schema.startswith("/") or schema.startswith("@"):
         # Paths look like absolute files or @file shorthands; Claude parses the
         # value as JSON and rejects them. Force callers to pass content.
@@ -469,10 +890,14 @@ def build_claude_argv(
             "claude --json-schema must be inline JSON, not a filesystem path"
         )
     argv = [
-        resolve_claude_binary(binary), "-p",
-        "--output-format", "json",
-        "--json-schema", schema,
-        "--permission-mode", permission_mode,
+        resolve_claude_binary(binary),
+        "-p",
+        "--output-format",
+        "json",
+        "--json-schema",
+        schema,
+        "--permission-mode",
+        permission_mode,
     ]
     for directory in add_dirs or []:
         argv += ["--add-dir", directory]
@@ -500,8 +925,10 @@ def codex_mcp_config_flags(
 ) -> list[str]:
     """Register a stdio MCP server without putting environment values in argv."""
     flags = [
-        "-c", f"mcp_servers.{name}.command={_codex_config_value(command)}",
-        "-c", f"mcp_servers.{name}.args={_codex_config_value(list(args))}",
+        "-c",
+        f"mcp_servers.{name}.command={_codex_config_value(command)}",
+        "-c",
+        f"mcp_servers.{name}.args={_codex_config_value(list(args))}",
     ]
     if env_vars:
         names = sorted({str(item).strip() for item in env_vars if str(item).strip()})
@@ -571,7 +998,11 @@ def _cumulative_token_usage(event: Mapping[str, object]) -> dict[str, int] | Non
 
 def _token_usage_with_total(usage: Mapping[str, int]) -> dict[str, int]:
     return {
-        **{key: int(usage[key]) for key in sorted(usage) if key in _CODEX_TOKEN_USAGE_KEYS},
+        **{
+            key: int(usage[key])
+            for key in sorted(usage)
+            if key in _CODEX_TOKEN_USAGE_KEYS
+        },
         "total_tokens": int(
             usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
         ),
@@ -635,6 +1066,16 @@ def codex_session_token_usage(
     return _token_usage_with_total(latest) if latest is not None else None
 
 
+def _codex_item_type_is_tool(item_type: str) -> bool:
+    """Match every Codex JSONL item that represents a completed tool call."""
+
+    return "tool" in item_type or item_type in {
+        "command_execution",
+        "file_change",
+        "web_search",
+    }
+
+
 def parse_codex_jsonl_telemetry(
     stdout: str,
     *,
@@ -681,7 +1122,11 @@ def parse_codex_jsonl_telemetry(
                 "reasoning_output_tokens",
             ):
                 value = raw_usage.get(key)
-                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                if (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and value >= 0
+                ):
                     usage[key] += value
         parsed_total_usage = _cumulative_token_usage(event)
         if parsed_total_usage is not None:
@@ -703,7 +1148,7 @@ def parse_codex_jsonl_telemetry(
             completed_error_categories[_failure_text_category(item)] += 1
         if item_type == "agent_message" and _looks_like_simulated_tool_call(item):
             simulated_tool_call_message_count += 1
-        if "tool" not in item_type and item_type not in {"command_execution", "file_change"}:
+        if not _codex_item_type_is_tool(item_type):
             continue
         if item_type == "command_execution" and reference_root is not None:
             for reason in _command_boundary_reasons(item, reference_root):
@@ -721,7 +1166,9 @@ def parse_codex_jsonl_telemetry(
                 parsed_arguments = json.loads(arguments)
             except json.JSONDecodeError:
                 parsed_arguments = None
-            arguments = parsed_arguments if isinstance(parsed_arguments, Mapping) else arguments
+            arguments = (
+                parsed_arguments if isinstance(parsed_arguments, Mapping) else arguments
+            )
         if str(tool_name) == "call_tool" and isinstance(arguments, Mapping):
             nested = arguments.get("name")
             if isinstance(nested, str) and nested.strip():
@@ -739,7 +1186,9 @@ def parse_codex_jsonl_telemetry(
         "completed_error_category_counts": dict(
             sorted(completed_error_categories.items())
         ),
-        "completed_agent_message_item_count": int(completed_item_types["agent_message"]),
+        "completed_agent_message_item_count": int(
+            completed_item_types["agent_message"]
+        ),
         "simulated_tool_call_message_count": simulated_tool_call_message_count,
         "tool_call_count": sum(tool_names.values()),
         "tool_name_counts": dict(sorted(tool_names.items())),
@@ -750,6 +1199,11 @@ def parse_codex_jsonl_telemetry(
         "filesystem_boundary_violation_count": sum(boundary_reasons.values()),
         "filesystem_boundary_violation_reasons": dict(sorted(boundary_reasons.items())),
         "usage": _token_usage_with_total(effective_usage),
+        "usage_scope": (
+            "session_cumulative"
+            if cumulative_usage is not None
+            else "stream_incremental"
+        ),
     }
 
 
@@ -905,10 +1359,15 @@ def _unwrapped_command_tokens(tokens: list[str]) -> list[str]:
         if not effective:
             return []
         command = Path(effective[0]).name.casefold()
-        if command in {"bash", "sh"} and len(effective) >= 3 and effective[1] in {
-            "-c",
-            "-lc",
-        }:
+        if (
+            command in {"bash", "sh"}
+            and len(effective) >= 3
+            and effective[1]
+            in {
+                "-c",
+                "-lc",
+            }
+        ):
             try:
                 effective = shlex.split(effective[2])
             except ValueError:
@@ -969,7 +1428,10 @@ def _failure_text_category(value: object) -> str:
     text = " ".join(strings)
     categories = (
         ("rate_limit", ("rate limit", "rate_limit", "too many requests", "429")),
-        ("authentication", ("unauthorized", "authentication", "credential", "401", "403")),
+        (
+            "authentication",
+            ("unauthorized", "authentication", "credential", "401", "403"),
+        ),
         ("permission", ("permission", "denied", "sandbox", "not allowed")),
         ("network", ("network", "connection", "dns", "socket", "tls", "proxy")),
         ("timeout", ("timeout", "timed out", "deadline")),
@@ -992,10 +1454,7 @@ def _is_required_codex_instructions_read(text: str, tokens: list[str]) -> bool:
     """Allow only a simple, read-only access to Codex's injected RTK instructions."""
     if not tokens:
         return False
-    if (
-        len(tokens) == 3
-        and (tokens[0], tokens[1]) in _CODEX_READONLY_SHELL_WRAPPERS
-    ):
+    if len(tokens) == 3 and (tokens[0], tokens[1]) in _CODEX_READONLY_SHELL_WRAPPERS:
         try:
             inner_tokens = shlex.split(tokens[2])
         except ValueError:
@@ -1064,9 +1523,7 @@ def _is_required_codex_instructions_read(text: str, tokens: list[str]) -> bool:
         for arg in args:
             if arg in {_CODEX_REQUIRED_INSTRUCTIONS_PATH, "--"}:
                 continue
-            if arg.isdigit() or (
-                arg.startswith("+") and arg[1:].isdigit()
-            ):
+            if arg.isdigit() or (arg.startswith("+") and arg[1:].isdigit()):
                 continue
             if (
                 not arg.startswith("-")
@@ -1077,11 +1534,16 @@ def _is_required_codex_instructions_read(text: str, tokens: list[str]) -> bool:
             ):
                 return False
         return True
-    if command != "sed" or len(args) != 3 or args[0] not in {
-        "-n",
-        "--quiet",
-        "--silent",
-    }:
+    if (
+        command != "sed"
+        or len(args) != 3
+        or args[0]
+        not in {
+            "-n",
+            "--quiet",
+            "--silent",
+        }
+    ):
         return False
     script, path = args[1:]
     if path != _CODEX_REQUIRED_INSTRUCTIONS_PATH or not script.endswith("p"):
@@ -1160,14 +1622,145 @@ def site_ai_cli_env(
     return env
 
 
+def site_ai_codex_allowlisted_env(
+    *,
+    home: str,
+    codex_home: str,
+    base_env: Mapping[str, str] | None = None,
+    extra_env_names: tuple[str, ...] | list[str] | set[str] = (),
+    explicit_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build the complete environment for an isolated Codex subprocess.
+
+    ``extra_env_names`` contains only names referenced by the selected model
+    provider. ``explicit_env`` is for a caller-validated, build-scoped MCP
+    capability. No other host variable is inherited.
+    """
+
+    source = os.environ if base_env is None else base_env
+    provider_names = {str(name).strip() for name in extra_env_names}
+    explicit_names = {str(name).strip() for name in (explicit_env or {})}
+    if any(
+        name.casefold() in _SITE_AI_CODEX_PROVIDER_RESERVED_ENV_NAMES_CASEFOLDED
+        for name in provider_names
+    ):
+        # Do not include the collided name in diagnostics: provider reference
+        # names may themselves reveal private deployment configuration.
+        raise CliRuntimeConfigError(
+            "site-ai Codex provider environment reference is reserved"
+        )
+    if {name.casefold() for name in provider_names} & {
+        name.casefold() for name in explicit_names
+    }:
+        # Capability environment names and provider references are separate
+        # trust domains.  Never let a provider reinterpret (or exfiltrate) an
+        # MCP socket, token, runtime flag, or import path as authentication.
+        # Names may describe private deployment details, so keep this error
+        # deliberately value- and name-free.
+        raise CliRuntimeConfigError(
+            "site-ai Codex provider environment reference conflicts with "
+            "an explicit capability"
+        )
+    selected_names = {
+        *_SITE_AI_CODEX_CORE_ENV_NAMES,
+        *_SITE_AI_CODEX_TRANSPORT_ENV_NAMES,
+        *provider_names,
+    }
+    if any(not name or "\x00" in name or "=" in name for name in selected_names):
+        raise CliRuntimeConfigError(
+            "site-ai Codex environment allowlist contains an invalid name"
+        )
+    env = {
+        name: str(source[name])
+        for name in sorted(selected_names)
+        if name in source and isinstance(source[name], str)
+    }
+    env["PATH"] = str(source.get("PATH") or os.defpath)
+    env["HOME"] = str(home)
+    env["CODEX_HOME"] = str(codex_home)
+    if explicit_env:
+        for raw_name, raw_value in explicit_env.items():
+            name = str(raw_name).strip()
+            value = str(raw_value)
+            if not name or "\x00" in name or "=" in name or "\x00" in value:
+                raise CliRuntimeConfigError(
+                    "site-ai Codex explicit environment is malformed"
+                )
+            env[name] = value
+    return env
+
+
 def _kill_process_group(pid: int, sig: int) -> None:
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(pid, sig)
 
 
-def _terminate_and_reap_process_tree(proc: subprocess.Popen[str]) -> None:
-    """Leave no live direct child or inherited authoring-lock descriptor."""
+def _reap_guardian_after_settlement(proc: subprocess.Popen[str]) -> None:
+    """Reap the guardian only after its model cgroup is proved empty."""
 
+    if proc.poll() is None:
+        _kill_process_group(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+
+def _emit_authoring_lifecycle(
+    observer: _AuthoringLifecycleObserver | None,
+    event: str,
+    resources: AuthoringProcessResources,
+) -> None:
+    """Send host-only evidence without adding data to child argv/env/output."""
+
+    if observer is None:
+        return
+    try:
+        observer(event, resources)
+    except BaseException:
+        # Evidence collection must never interrupt model/guardian settlement.
+        # A failed observer simply omits its event, causing its host canary to
+        # fail closed after cleanup has completed.
+        return
+
+
+def _terminate_and_reap_process_tree(managed: _ManagedProcessTree) -> None:
+    """Settle every descendant before the guardian can release its lock."""
+
+    if managed.cleaned:
+        return
+    proc = managed.proc
+    if managed.resources is not None:
+        # Do not TERM/KILL the guardian first: it is the fail-closed lock
+        # keeper.  ``cgroup.kill`` and populated=0 are the proof that even a
+        # setsid/double-fork descendant cannot write after the lock is released.
+        managed.resources.settle_model(deadline=_authoring_cleanup_deadline())
+        _emit_authoring_lifecycle(
+            managed.lifecycle_observer,
+            "model_empty",
+            managed.resources,
+        )
+        _reap_guardian_after_settlement(proc)
+        _emit_authoring_lifecycle(
+            managed.lifecycle_observer,
+            "guardian_reaped_lock_released",
+            managed.resources,
+        )
+        # Aggregate settlement is cleanup, not the model safety proof.  It is
+        # permitted only after guardian exit has released the package flock.
+        managed.resources.settle(deadline=_authoring_cleanup_deadline())
+        _emit_authoring_lifecycle(
+            managed.lifecycle_observer,
+            "aggregate_cleanup",
+            managed.resources,
+        )
+        if managed.owner_write_fd is not None:
+            with suppress(OSError):
+                os.close(managed.owner_write_fd)
+            managed.owner_write_fd = None
+        managed.cleaned = True
+        return
     _kill_process_group(proc.pid, signal.SIGTERM)
     if proc.poll() is None:
         try:
@@ -1175,9 +1768,8 @@ def _terminate_and_reap_process_tree(proc: subprocess.Popen[str]) -> None:
         except subprocess.TimeoutExpired:
             _kill_process_group(proc.pid, signal.SIGKILL)
             proc.wait()
-    # The CLI may have exited before one of its descendants.  They share the
-    # new process group and must not retain an authoring handoff after return.
     _kill_process_group(proc.pid, signal.SIGKILL)
+    managed.cleaned = True
 
 
 def _codex_config_value(value: Any) -> str:
@@ -1233,11 +1825,15 @@ def run_structured_cli(
     root = Path(repo_root)
     if (provider or "").strip().lower() == "claude":
         argv = build_claude_argv(
-            json_schema=json.dumps(output_schema, ensure_ascii=False, separators=(",", ":")),
+            json_schema=json.dumps(
+                output_schema, ensure_ascii=False, separators=(",", ":")
+            ),
             permission_mode=claude_permission_mode(sandbox),
             model=model,
         )
-        proc = run_process_tree(argv, input=prompt, timeout=timeout, env=run_env, cwd=str(root))
+        proc = run_process_tree(
+            argv, input=prompt, timeout=timeout, env=run_env, cwd=str(root)
+        )
         final, session_id = parse_claude_result(proc.stdout)
         if final is None:
             raise StructuredCliError(
@@ -1248,20 +1844,34 @@ def run_structured_cli(
     with tempfile.TemporaryDirectory(prefix="wa-siteai-cli-") as tmp:
         schema_path = Path(tmp) / "schema.json"
         out_path = Path(tmp) / "final.json"
-        schema_path.write_text(json.dumps(output_schema, ensure_ascii=False), encoding="utf-8")
+        schema_path.write_text(
+            json.dumps(output_schema, ensure_ascii=False), encoding="utf-8"
+        )
         argv = [
-            "codex", "exec",
-            "--cd", str(root),
-            "--sandbox", sandbox,
-            "--output-schema", str(schema_path),
-            "--output-last-message", str(out_path),
+            "codex",
+            "exec",
+            "--cd",
+            str(root),
+            "--sandbox",
+            sandbox,
+            "--output-schema",
+            str(schema_path),
+            "--output-last-message",
+            str(out_path),
             "--json",
         ]
         if model:
             argv += ["-m", model]
         if codex_profile:
             argv += ["-p", codex_profile]
-        append_codex_config_flags(argv, config_overrides if config_overrides is not None else codex_config_overrides())
+        append_codex_config_flags(
+            argv,
+            (
+                config_overrides
+                if config_overrides is not None
+                else codex_config_overrides()
+            ),
+        )
         argv += ["-"]
         proc = run_process_tree(argv, input=prompt, timeout=timeout, env=run_env)
         final = out_path.read_text(encoding="utf-8") if out_path.exists() else ""

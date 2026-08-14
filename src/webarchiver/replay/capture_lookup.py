@@ -4,10 +4,9 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 
-import xxhash
 from sqlalchemy.orm import Session
 
-from webarchiver.db.enums import CaptureStatus
+from webarchiver.artifact_identity import artifact_content_key
 from webarchiver.db.models import (
     ApexDomain,
     Artifact,
@@ -17,13 +16,15 @@ from webarchiver.db.models import (
     GetUrl,
     PostCapture,
     PostUrl,
-    RequestBody,
-    SchemeCode,
 )
 from webarchiver.request_identity import NormalizedRequestIdentity
 from webarchiver.scheduler.domain_identity import extract_domain_parts
 from webarchiver.storage.factory import build_artifact_storage
-from webarchiver.storage.shared import find_get_url_by_identity, persisted_url_identity
+from webarchiver.storage.shared import (
+    find_get_url_by_identity,
+    path_digest,
+    persisted_url_identity,
+)
 from webarchiver.time import unix_seconds
 
 
@@ -62,8 +63,6 @@ def get_capture_records(db: Session, url: str) -> list[ReplaySelection]:
         .join(Artifact, Artifact.id == GetCapture.artifact_id)
         .filter(
             GetCapture.url_id.in_(ids),
-            GetCapture.status == CaptureStatus.COMPLETED,
-            GetCapture.finished_at.is_not(None),
             GetCapture.is_deleted.is_(False),
             Artifact.is_deleted.is_(False),
         )
@@ -101,26 +100,12 @@ def nearest_post_capture(
         return None
     url_ids = [int(row.id) for row in url_rows]
     original_by_id = {int(row.id): str(row.original_url) for row in url_rows}
-    content_type_codes = {int(row.request_content_type_code) for row in url_rows}
-    request_body_ids = [
-        int(row.id)
-        for row in db.query(RequestBody)
-        .filter(
-            RequestBody.artifact_id == request_artifact.id,
-            RequestBody.request_content_type_code.in_(content_type_codes),
-        )
-        .all()
-    ]
-    if not request_body_ids:
-        return None
     rows = (
         db.query(PostCapture, Artifact)
         .join(Artifact, Artifact.id == PostCapture.response_artifact_id)
         .filter(
             PostCapture.url_id.in_(url_ids),
-            PostCapture.request_body_id.in_(request_body_ids),
-            PostCapture.status == CaptureStatus.COMPLETED,
-            PostCapture.finished_at.is_not(None),
+            PostCapture.request_artifact_id == request_artifact.id,
             PostCapture.is_deleted.is_(False),
             Artifact.is_deleted.is_(False),
         )
@@ -152,7 +137,7 @@ def read_selection_bytes(selection: ReplaySelection) -> bytes:
         raise ReplayStorageError(
             f"archived {selection.kind} capture {selection.capture.id} payload is corrupt"
         )
-    if xxhash.xxh3_128_hexdigest(payload) != str(selection.artifact.content_hash):
+    if artifact_content_key(payload) != selection.artifact.content_key:
         raise ReplayStorageError(
             f"archived {selection.kind} capture {selection.capture.id} payload digest is invalid"
         )
@@ -198,28 +183,15 @@ def select_nearest_capture(
 
 
 def _exact_request_artifact(db: Session, body: bytes) -> Artifact | None:
-    artifact = (
+    content_key = artifact_content_key(body)
+    return (
         db.query(Artifact)
         .filter(
-            Artifact.size_bytes == len(body),
-            Artifact.content_hash == xxhash.xxh3_128_hexdigest(body),
+            Artifact.content_key == content_key,
             Artifact.is_deleted.is_(False),
         )
         .one_or_none()
     )
-    if artifact is None:
-        return None
-    try:
-        persisted = build_artifact_storage().get_bytes(artifact.storage_path)
-    except Exception as exc:
-        raise ReplayStorageError("archived POST request body is unavailable") from exc
-    if (
-        not isinstance(persisted, bytes)
-        or len(persisted) != int(artifact.size_bytes)
-        or xxhash.xxh3_128_hexdigest(persisted) != str(artifact.content_hash)
-    ):
-        raise ReplayStorageError("archived POST request body is corrupt")
-    return artifact if persisted == body else None
 
 
 def _find_post_url_by_identity(db: Session, url: str, content_type: str) -> PostUrl | None:
@@ -245,15 +217,20 @@ def _find_post_url_by_identity(db: Session, url: str, content_type: str) -> Post
             )
             .one_or_none()
         )
-        scheme_row = db.query(SchemeCode).filter(SchemeCode.name == scheme).one_or_none()
-        content_type_row = db.query(ContentTypeCode).filter(ContentTypeCode.name == content_type).one_or_none()
-        if domain is None or scheme_row is None or content_type_row is None:
+        content_type_row = (
+            db.query(ContentTypeCode)
+            .filter(ContentTypeCode.name == content_type)
+            .one_or_none()
+        )
+        if domain is None or content_type_row is None:
             return None
+        digest = path_digest(path)
         return (
             db.query(PostUrl)
             .filter(
                 PostUrl.full_domain_id == domain.id,
-                PostUrl.scheme_code == scheme_row.id,
+                PostUrl.is_https.is_(scheme == "https"),
+                PostUrl.path_digest == digest,
                 PostUrl.path == path,
                 PostUrl.request_content_type_code == content_type_row.id,
                 PostUrl.is_deleted.is_(False),

@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+import webarchiver.site_ai.lifecycle_contract as lifecycle_contract_module
+from webarchiver.db.enums import CrawlPlanStatus
 from webarchiver.route_packages.execution_context import ExecutionFence
 from webarchiver.route_packages.gates import (
     GLOBAL_EXECUTION_GATE,
@@ -24,10 +26,12 @@ from webarchiver.site_ai.lifecycle_contract import (
     LifecycleContractError,
     LifecycleLoadError,
     LoadedPackage,
+    MissingCandidateModule,
     PackageContract,
     ResolvedPackageContract,
     load_package_contract,
     parse_package_contract,
+    resolve_package_contract,
     validate_package_contract,
 )
 from webarchiver.site_ai.lifecycle_executor import (
@@ -35,8 +39,9 @@ from webarchiver.site_ai.lifecycle_executor import (
     ActivationCommitOutcomeUnknown,
     InvocationContext,
     ValidationGateUnavailable,
+    ValidationPlanEvidenceMissing,
     ValidationTargetEvidenceMissing,
-    _probe_registered_plan_routes,
+    _exercise_registered_plan_routes,
     execute_accepted_prepare,
     invocation_trace_from_failure,
     validate_lifecycle,
@@ -47,6 +52,10 @@ from webarchiver.site_ai.limits import (
     resolve_effective_limits,
 )
 from webarchiver.site_ai.package_tree import PackageTree
+from webarchiver.site_ai.trial_evidence_manifest import (
+    TrialEvidenceManifest,
+    TrialEvidenceManifestError,
+)
 from webarchiver.settings import Settings
 
 GLOBAL_LIMITS = {
@@ -146,7 +155,9 @@ def test_invocation_trace_sanitizes_forged_rows_and_caps_count() -> None:
     assert "raw_url" not in trace[0]
 
 
-def test_invocation_trace_discards_mapping_rows_that_raise_without_masking_failure() -> None:
+def test_invocation_trace_discards_mapping_rows_that_raise_without_masking_failure() -> (
+    None
+):
     class ExplodingMapping(Mapping[str, object]):
         calls = 0
 
@@ -327,6 +338,390 @@ def trial(ctx):
     assert not marker.exists()
 
 
+def test_static_contract_reports_all_missing_internal_imports_without_source_values(
+    tmp_path: Path,
+) -> None:
+    private_value = "DO_NOT_EXPOSE_CANDIDATE_SOURCE_VALUE"
+    lifecycle = "from .missing_lifecycle_support import VALUE\n" + LIFECYCLE
+    root = _package(
+        tmp_path / "candidate",
+        lifecycle=lifecycle,
+        extra={
+            "nested/worker.py": "from .missing_worker_support import VALUE\n",
+            "unrelated.py": f"VALUE = {private_value!r}\n",
+        },
+    )
+
+    with pytest.raises(MissingCandidateModule) as raised:
+        parse_package_contract(PackageTree.capture(root))
+
+    message = str(raised.value)
+    assert "lifecycle.py:1" in message
+    assert ".missing_lifecycle_support" in message
+    assert "nested/worker.py:1" in message
+    assert ".missing_worker_support" in message
+    assert private_value not in message
+    assert str(tmp_path) not in message
+    assert len(message) <= 300
+
+
+def test_static_contract_rejects_unavailable_absolute_import_root(
+    tmp_path: Path,
+) -> None:
+    lifecycle = "import candidate_module_that_is_not_installed_8f4c1a\n" + LIFECYCLE
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
+
+    package = parse_package_contract(PackageTree.capture(root))
+    with pytest.raises(MissingCandidateModule, match="unavailable"):
+        resolve_package_contract(package, GLOBAL_LIMITS)
+    with pytest.raises(
+        MissingCandidateModule,
+        match="unavailable",
+    ):
+        validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+
+
+def test_static_contract_keeps_distinct_dotted_targets_under_one_root(
+    tmp_path: Path,
+) -> None:
+    lifecycle = "import email\nimport email.definitely_missing\n" + LIFECYCLE
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
+
+    with pytest.raises(MissingCandidateModule) as raised:
+        validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+
+    assert "email.definitely_missing" in str(raised.value)
+
+
+def test_static_contract_requires_candidate_absolute_imports_to_be_relative(
+    tmp_path: Path,
+) -> None:
+    lifecycle = "import helper\n" + LIFECYCLE
+    root = _package(
+        tmp_path / "candidate",
+        lifecycle=lifecycle,
+        extra={"helper.py": "VALUE = 1\n"},
+    )
+
+    with pytest.raises(MissingCandidateModule, match="rename-or-use-relative"):
+        parse_package_contract(PackageTree.capture(root))
+
+
+def test_static_contract_accepts_transitive_namespace_package_imports(
+    tmp_path: Path,
+) -> None:
+    lifecycle = "from .parsers.topic import parse\n" + LIFECYCLE
+    root = _package(
+        tmp_path / "candidate",
+        lifecycle=lifecycle,
+        extra={
+            "parsers/topic.py": (
+                "from .common import normalize\n"
+                "from ..shared import VALUE\n"
+                "def parse(value): return normalize(value) + VALUE\n"
+            ),
+            "parsers/common.py": "def normalize(value): return value\n",
+            "shared.py": "VALUE = 1\n",
+        },
+    )
+
+    parse_package_contract(PackageTree.capture(root))
+
+
+def test_static_contract_rejects_plain_module_shadowing_nested_target(
+    tmp_path: Path,
+) -> None:
+    lifecycle = "from .helpers.sub import VALUE\n" + LIFECYCLE
+    root = _package(
+        tmp_path / "candidate",
+        lifecycle=lifecycle,
+        extra={
+            "helpers.py": "VALUE = 1\n",
+            "helpers/sub.py": "VALUE = 2\n",
+        },
+    )
+
+    with pytest.raises(MissingCandidateModule, match="missing"):
+        parse_package_contract(PackageTree.capture(root))
+
+
+def test_static_contract_prefers_explicit_package_over_plain_module(
+    tmp_path: Path,
+) -> None:
+    lifecycle = "from .helpers.sub import VALUE\n" + LIFECYCLE
+    root = _package(
+        tmp_path / "candidate",
+        lifecycle=lifecycle,
+        extra={
+            "helpers.py": "VALUE = 1\n",
+            "helpers/__init__.py": "\n",
+            "helpers/sub.py": "VALUE = 2\n",
+        },
+    )
+
+    parse_package_contract(PackageTree.capture(root))
+
+
+def test_static_contract_checks_from_dot_import_against_package_bindings(
+    tmp_path: Path,
+) -> None:
+    missing = _package(
+        tmp_path / "missing",
+        extra={
+            "pkg/__init__.py": "\n",
+            "pkg/worker.py": "from . import absent\n",
+        },
+    )
+    with pytest.raises(MissingCandidateModule, match=r"\.absent \[missing\]"):
+        parse_package_contract(PackageTree.capture(missing))
+
+    bound = _package(
+        tmp_path / "bound",
+        extra={
+            "pkg/__init__.py": "VALUE = 1\n",
+            "pkg/worker.py": "from . import VALUE\n",
+        },
+    )
+    parse_package_contract(PackageTree.capture(bound))
+
+    self_missing = _package(
+        tmp_path / "self_missing",
+        extra={"pkg/__init__.py": "from . import absent\n"},
+    )
+    with pytest.raises(MissingCandidateModule, match=r"\.absent \[missing\]"):
+        parse_package_contract(PackageTree.capture(self_missing))
+
+    reexported = _package(
+        tmp_path / "reexported",
+        lifecycle="from .pkg import alias\n" + LIFECYCLE,
+        extra={
+            "pkg/__init__.py": "from . import helper as alias\n",
+            "pkg/helper.py": "VALUE = 1\n",
+        },
+    )
+    parse_package_contract(PackageTree.capture(reexported))
+
+
+def test_static_contract_accepts_asset_only_namespace_package(
+    tmp_path: Path,
+) -> None:
+    lifecycle = "from . import assets\n" + LIFECYCLE
+    root = _package(
+        tmp_path / "candidate",
+        lifecycle=lifecycle,
+        extra={"assets/template.html": "<article></article>\n"},
+    )
+
+    parse_package_contract(PackageTree.capture(root))
+
+
+def test_static_contract_does_not_use_unexecuted_root_init_bindings(
+    tmp_path: Path,
+) -> None:
+    lifecycle = "from . import ROOT_VALUE\n" + LIFECYCLE
+    root = _package(
+        tmp_path / "candidate",
+        lifecycle=lifecycle,
+        extra={"__init__.py": "ROOT_VALUE = 1\n"},
+    )
+
+    with pytest.raises(MissingCandidateModule, match=r"\.ROOT_VALUE \[missing\]"):
+        parse_package_contract(PackageTree.capture(root))
+
+
+def test_static_contract_checks_relative_from_list_targets(
+    tmp_path: Path,
+) -> None:
+    missing = _package(
+        tmp_path / "missing",
+        lifecycle="from .parsers import absent\n" + LIFECYCLE,
+        extra={"parsers/existing.py": "VALUE = 1\n"},
+    )
+    with pytest.raises(MissingCandidateModule, match=r"\.parsers:absent"):
+        parse_package_contract(PackageTree.capture(missing))
+
+    child = _package(
+        tmp_path / "child",
+        lifecycle="from .parsers import existing\n" + LIFECYCLE,
+        extra={"parsers/existing.py": "VALUE = 1\n"},
+    )
+    parse_package_contract(PackageTree.capture(child))
+
+    bound = _package(
+        tmp_path / "bound_from_list",
+        lifecycle="from .parsers import VALUE\n" + LIFECYCLE,
+        extra={"parsers/__init__.py": "VALUE = 1\n"},
+    )
+    parse_package_contract(PackageTree.capture(bound))
+
+
+def test_static_contract_rejects_relative_import_beyond_synthetic_root(
+    tmp_path: Path,
+) -> None:
+    lifecycle = "from ..outside import VALUE\n" + LIFECYCLE
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
+
+    with pytest.raises(MissingCandidateModule, match="escapes-package"):
+        parse_package_contract(PackageTree.capture(root))
+
+
+def test_static_contract_accepts_stdlib_and_system_runtime_dependencies(
+    tmp_path: Path,
+) -> None:
+    lifecycle = (
+        "import sys\n"
+        "import os\n"
+        "import os.path\n"
+        "import json\n"
+        "import email.parser\n"
+        "import httpx\n" + LIFECYCLE
+    )
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
+
+    validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+
+
+@pytest.mark.parametrize("module", ("winreg", "msvcrt", "email.definitely_missing"))
+def test_static_contract_rejects_runtime_invisible_or_missing_dotted_import(
+    tmp_path: Path,
+    module: str,
+) -> None:
+    root = _package(
+        tmp_path / module.replace(".", "_"),
+        lifecycle=f"import {module}\n" + LIFECYCLE,
+    )
+
+    with pytest.raises(MissingCandidateModule, match="unavailable"):
+        validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+
+
+@pytest.mark.parametrize(
+    ("label", "block"),
+    (
+        (
+            "typing",
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    import optional_module_not_installed_7cae12\n",
+        ),
+        (
+            "try",
+            "try:\n"
+            "    import optional_module_not_installed_7cae12\n"
+            "except ImportError:\n"
+            "    VALUE = None\n",
+        ),
+    ),
+)
+def test_static_contract_requires_optional_import_targets_to_exist(
+    tmp_path: Path,
+    label: str,
+    block: str,
+) -> None:
+    root = _package(tmp_path / label, lifecycle=block + LIFECYCLE)
+
+    with pytest.raises(MissingCandidateModule, match="unavailable"):
+        validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+
+
+def test_static_contract_bounds_import_graph_before_runtime_probes(
+    tmp_path: Path,
+) -> None:
+    imports = "".join(
+        f"import unavailable_module_{index:03d}\n" for index in range(257)
+    )
+    root = _package(tmp_path / "candidate", lifecycle=imports + LIFECYCLE)
+
+    with pytest.raises(
+        LifecycleContractError,
+        match="import graph exceeds 256 targets",
+    ):
+        parse_package_contract(PackageTree.capture(root))
+
+
+def test_static_contract_bounds_candidate_module_bindings(tmp_path: Path) -> None:
+    bindings = "".join(f"VALUE_{index:04d} = {index}\n" for index in range(8_193))
+    root = _package(
+        tmp_path / "candidate",
+        extra={"many_bindings.py": bindings},
+    )
+
+    with pytest.raises(
+        LifecycleContractError,
+        match="module bindings exceed structural limits",
+    ):
+        parse_package_contract(PackageTree.capture(root))
+
+
+@pytest.mark.parametrize(
+    "target",
+    (
+        ".".join(["segment"] * 33),
+        "module_" + "x" * 506,
+    ),
+)
+def test_static_contract_rejects_hostile_import_target_before_finder_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    probed = False
+
+    def forbidden_probe(*_args, **_kwargs):
+        nonlocal probed
+        probed = True
+        raise AssertionError("runtime finder must remain closed")
+
+    monkeypatch.setattr(
+        lifecycle_contract_module,
+        "_trusted_runtime_spec",
+        forbidden_probe,
+    )
+    root = _package(
+        tmp_path / str(len(target)),
+        lifecycle=f"import {target}\n" + LIFECYCLE,
+    )
+
+    with pytest.raises(MissingCandidateModule, match="target-too"):
+        validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    assert probed is False
+
+
+def test_runtime_finder_aggregates_namespaces_and_prefers_regular_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    (first / "shared").mkdir(parents=True)
+    (second / "shared").mkdir(parents=True)
+    (first / "shared" / "one.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (second / "shared" / "two.py").write_text("VALUE = 2\n", encoding="utf-8")
+    monkeypatch.setattr(
+        lifecycle_contract_module,
+        "_MOUNTED_RUNTIME_ROOT",
+        tmp_path,
+    )
+
+    namespace = lifecycle_contract_module._trusted_runtime_spec(
+        "shared",
+        (str(first), str(second)),
+    )
+    assert namespace is not None
+    locations = tuple(namespace.submodule_search_locations or ())
+    assert locations == (str(first / "shared"), str(second / "shared"))
+    assert lifecycle_contract_module._trusted_runtime_spec("shared.two", locations)
+
+    (second / "shared" / "__init__.py").write_text("\n", encoding="utf-8")
+    regular = lifecycle_contract_module._trusted_runtime_spec(
+        "shared",
+        (str(first), str(second)),
+    )
+    assert regular is not None
+    assert regular.origin == str(second / "shared" / "__init__.py")
+    assert tuple(regular.submodule_search_locations or ()) == (str(second / "shared"),)
+
+
 def test_static_contract_rejects_sqlalchemy_named_placeholders(
     tmp_path: Path,
 ) -> None:
@@ -368,6 +763,25 @@ def test_static_contract_accepts_psycopg_literal_placeholders(
             "storage.py": (
                 "def load(ctx, value):\n"
                 f"    return ctx.db.scalar({statement!r}, {parameters})\n"
+            ),
+        },
+    )
+
+    validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+
+
+@pytest.mark.parametrize("sql_keyword", ("sql", "statement"))
+def test_static_contract_validates_sql_supplied_by_keyword(
+    tmp_path: Path,
+    sql_keyword: str,
+) -> None:
+    root = _package(
+        tmp_path / "package",
+        extra={
+            "storage.py": (
+                "def load(ctx, value):\n"
+                f"    return ctx.db.scalar({sql_keyword}='SELECT %(value)s::text', "
+                "parameters={'value': value})\n"
             ),
         },
     )
@@ -438,6 +852,174 @@ def test_static_contract_compiles_every_python_file(tmp_path: Path) -> None:
 
     with pytest.raises(LifecycleContractError, match="arbitrary_name.py"):
         parse_package_contract(PackageTree.capture(root))
+
+
+def test_static_contract_rejects_statement_after_return_without_source_leak(
+    tmp_path: Path,
+) -> None:
+    relative = "parsers/crawler.py"
+    root = _package(
+        tmp_path / "candidate",
+        extra={
+            relative: """\
+def ingest(candidates):
+    item = candidates[0]
+    return item["source_id"]
+    work = {"r88_private_value": item}
+    return work
+""",
+        },
+    )
+
+    with pytest.raises(LifecycleContractError) as raised:
+        parse_package_contract(PackageTree.capture(root))
+
+    assert str(raised.value) == (
+        f"{relative} (line 4) "
+        "unreachable statement after unconditional control transfer"
+    )
+    assert "r88_private_value" not in str(raised.value)
+    assert str(root) not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    (
+        (
+            "def fail():\n"
+            "    raise RuntimeError('private_raise_value')\n"
+            "    result = 'unreachable'\n",
+            3,
+        ),
+        (
+            "def stop(values):\n"
+            "    for value in values:\n"
+            "        break\n"
+            "        result = value\n",
+            4,
+        ),
+        (
+            "def skip(values):\n"
+            "    for value in values:\n"
+            "        continue\n"
+            "        result = value\n",
+            4,
+        ),
+    ),
+)
+def test_static_contract_rejects_statement_after_other_control_transfers(
+    tmp_path: Path,
+    source: str,
+    line: int,
+) -> None:
+    relative = "parsers/control_flow.py"
+    root = _package(tmp_path / "candidate", extra={relative: source})
+
+    with pytest.raises(LifecycleContractError) as raised:
+        parse_package_contract(PackageTree.capture(root))
+
+    assert str(raised.value) == (
+        f"{relative} (line {line}) "
+        "unreachable statement after unconditional control transfer"
+    )
+    assert "private_raise_value" not in str(raised.value)
+    assert str(root) not in str(raised.value)
+
+
+def test_static_contract_accepts_statement_after_conditional_return(
+    tmp_path: Path,
+) -> None:
+    root = _package(
+        tmp_path / "candidate",
+        extra={
+            "ordinary.py": """\
+def choose(value):
+    if value:
+        return "selected"
+    fallback = "default"
+    return fallback
+""",
+        },
+    )
+
+    parse_package_contract(PackageTree.capture(root))
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    (
+        (
+            "def choose(require_media_r85_private_value):\n"
+            "    if require_media_r85_private_value:\n"
+            "        pass\n"
+            "    return True\n",
+            3,
+        ),
+        (
+            "def choose(require_media_r85_private_value):\n"
+            "    if require_media_r85_private_value:\n"
+            "        return True\n"
+            "    else:\n"
+            "        pass\n",
+            5,
+        ),
+    ),
+)
+def test_static_contract_rejects_pass_only_conditional_branch(
+    tmp_path: Path,
+    source: str,
+    line: int,
+) -> None:
+    relative = "parsers/site.py"
+    root = _package(
+        tmp_path / "candidate",
+        extra={relative: source},
+    )
+
+    with pytest.raises(LifecycleContractError) as raised:
+        parse_package_contract(PackageTree.capture(root))
+
+    assert str(raised.value) == (
+        f"{relative} (line {line}) conditional branch must not contain only pass"
+    )
+    assert "require_media_r85_private_value" not in str(raised.value)
+    assert str(root) not in str(raised.value)
+
+
+def test_static_contract_accepts_nonempty_conditionals_empty_functions_and_except(
+    tmp_path: Path,
+) -> None:
+    root = _package(
+        tmp_path / "candidate",
+        extra={
+            "ordinary.py": """\
+def choose(value):
+    if value == 1:
+        return "one"
+    elif value == 2:
+        return "two"
+    else:
+        return "other"
+
+def empty_function():
+    pass
+
+def mixed_branch(value):
+    if value:
+        pass
+        return "value"
+    return "empty"
+
+def ignored_except(value):
+    try:
+        return value()
+    except Exception:
+        pass
+""",
+        },
+    )
+
+    parse_package_contract(PackageTree.capture(root))
 
 
 def test_fixed_files_are_required_but_no_other_filename_is_special(
@@ -699,6 +1281,10 @@ class _Invocation:
         self.network_urls: tuple[str, ...] = ()
         self._load_scope: Any = None
 
+    @property
+    def requires_plan_route_evidence(self) -> bool:
+        return False
+
     def load(self) -> LoadedPackage:
         self.events.append("load")
         self._load_scope = load_package_contract(self.package, self.root)
@@ -884,6 +1470,185 @@ def trial(ctx):
     ]
 
 
+def test_settled_observer_runs_after_settlement_and_authorization_before_rollback(
+    tmp_path: Path,
+) -> None:
+    lifecycle = """\
+LIMITS = {"validation": {}, "runtime": {}}
+
+def prepare(ctx):
+    ctx.db["durable_candidate_fact"] = "visible"
+
+def trial(ctx):
+    pass
+"""
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    events: list[str] = []
+    transaction = _Transaction(events)
+    dependencies = _validation_dependencies(tmp_path, root, events, transaction)
+
+    def observe(active_transaction: object) -> None:
+        events.append("observe")
+        assert active_transaction is transaction
+        assert transaction["durable_candidate_fact"] == "visible"
+        assert events[-2] == "settled"
+        assert not transaction.rolled_back
+
+    validate_lifecycle(
+        resolved,
+        source=root,
+        settled_observer=observe,
+        **dependencies,
+    )
+
+    assert transaction.rolled_back
+    assert events.index("settled") < events.index("observe") < events.index("rollback")
+
+
+def test_settled_observer_failure_is_reported_and_rollback_still_runs(
+    tmp_path: Path,
+) -> None:
+    root = _package(tmp_path / "candidate")
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    events: list[str] = []
+    transaction = _Transaction(events)
+
+    def observe(_transaction: object) -> None:
+        events.append("observe")
+        raise RuntimeError("observation failed")
+
+    with pytest.raises(RuntimeError, match="observation failed"):
+        validate_lifecycle(
+            resolved,
+            source=root,
+            settled_observer=observe,
+            **_validation_dependencies(tmp_path, root, events, transaction),
+        )
+
+    assert transaction.rolled_back
+    assert events.index("settled") < events.index("observe") < events.index("rollback")
+
+
+def test_post_settlement_authorization_failure_skips_observer_and_rolls_back(
+    tmp_path: Path,
+) -> None:
+    root = _package(tmp_path / "candidate")
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    events: list[str] = []
+    transaction = _Transaction(events)
+    dependencies = _validation_dependencies(tmp_path, root, events, transaction)
+
+    class RevokingLease(_Lease):
+        def assert_held(self) -> None:
+            events.append("authorization")
+            if "settled" in events:
+                raise RuntimeError("authorization revoked after settlement")
+            super().assert_held()
+
+    class RevokingGate(_GateBackend):
+        def acquire_exclusive(
+            self,
+            key: GateKey,
+            *,
+            timeout: float | None = None,
+        ) -> _Lease:
+            del timeout
+            assert key == GLOBAL_EXECUTION_GATE
+            self.events.append("gate_acquire")
+            return RevokingLease(self.events, key)
+
+    dependencies["gate_backend"] = RevokingGate(events)
+
+    with pytest.raises(RuntimeError, match="authorization revoked after settlement"):
+        validate_lifecycle(
+            resolved,
+            source=root,
+            settled_observer=lambda _transaction: events.append("observe"),
+            **dependencies,
+        )
+
+    assert "settled" in events
+    assert "observe" not in events
+    assert transaction.rolled_back
+    assert events.index("settled") < events.index("rollback")
+
+
+def test_settled_observer_is_skipped_after_validation_or_settlement_failure(
+    tmp_path: Path,
+) -> None:
+    lifecycle = """\
+LIMITS = {"validation": {}, "runtime": {}}
+def prepare(ctx): pass
+def trial(ctx): raise ValueError("trial failed")
+"""
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    events: list[str] = []
+    transaction = _Transaction(events)
+
+    with pytest.raises(ExceptionGroup):
+        validate_lifecycle(
+            resolved,
+            source=root,
+            settled_observer=lambda _transaction: events.append("observe"),
+            **_validation_dependencies(
+                tmp_path,
+                root,
+                events,
+                transaction,
+                settlement_failure=True,
+            ),
+        )
+
+    assert "observe" not in events
+    assert transaction.rolled_back
+
+
+def test_settled_observer_is_skipped_when_post_settlement_authorization_is_lost(
+    tmp_path: Path,
+) -> None:
+    root = _package(tmp_path / "candidate")
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    events: list[str] = []
+    transaction = _Transaction(events)
+    dependencies = _validation_dependencies(tmp_path, root, events, transaction)
+
+    class ExpiringLease(_Lease):
+        def assert_held(self) -> None:
+            events.append("authorization_check")
+            if "settled" in events:
+                raise RuntimeError("authorization expired")
+            super().assert_held()
+
+    class ExpiringGateBackend(_GateBackend):
+        def acquire_exclusive(
+            self,
+            key: GateKey,
+            *,
+            timeout: float | None = None,
+        ) -> _Lease:
+            del timeout
+            assert key == GLOBAL_EXECUTION_GATE
+            events.append("gate_acquire")
+            return ExpiringLease(events, key)
+
+    dependencies["gate_backend"] = ExpiringGateBackend(events)
+    with pytest.raises(RuntimeError, match="authorization expired"):
+        validate_lifecycle(
+            resolved,
+            source=root,
+            settled_observer=lambda _transaction: events.append("observe"),
+            **dependencies,
+        )
+
+    assert "observe" not in events
+    assert transaction.rolled_back
+    settled_index = events.index("settled")
+    authorization_index = events.index("authorization_check", settled_index)
+    assert settled_index < authorization_index < events.index("rollback")
+
+
 def test_empty_trial_is_success_and_router_is_not_required_to_run(
     tmp_path: Path,
 ) -> None:
@@ -914,6 +1679,17 @@ def prepare(ctx):
 
 def trial(ctx):
     ctx.http.get("https://example.test/entry")
+    return {"v": 1, "items": [{
+        "entry": 0,
+        "rows": {"item": {"table": "items", "key": {"id": 1}}},
+        "source": ["item", "source_id"],
+        "owner": None,
+        "observed": ["item", "observed_at"],
+        "text": [],
+        "media": [],
+        "links": [],
+        "plan": None,
+    }]}
 """
     root = _package(tmp_path / "candidate", lifecycle=lifecycle)
     resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
@@ -921,6 +1697,7 @@ def trial(ctx):
     events: list[str] = []
     transaction = _Transaction(events)
     dependencies = _validation_dependencies(tmp_path, root, events, transaction)
+
     def context_factory(**kwargs: object) -> InvocationContext:
         events.append("context_create")
         ctx = _Ctx(
@@ -942,6 +1719,163 @@ def trial(ctx):
     assert transaction.rolled_back
 
 
+def test_target_manifest_reaches_controller_after_settlement_before_rollback(
+    tmp_path: Path,
+) -> None:
+    lifecycle = """\
+LIMITS = {"validation": {}, "runtime": {}}
+
+def prepare(ctx):
+    pass
+
+def trial(ctx):
+    ctx.http.get("https://example.test/entry")
+    return {"v": 1, "items": [{
+        "entry": 0,
+        "rows": {"item": {"table": "items", "key": {"id": 1}}},
+        "source": ["item", "source_id"],
+        "owner": None,
+        "observed": ["item", "observed_at"],
+        "text": [],
+        "media": [],
+        "links": [],
+        "plan": None,
+    }]}
+"""
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    events: list[str] = []
+    transaction = _Transaction(events)
+    dependencies = _validation_dependencies(tmp_path, root, events, transaction)
+
+    def context_factory(**kwargs: object) -> InvocationContext:
+        return InvocationContext(
+            _Ctx(
+                db=kwargs["transaction"],  # type: ignore[arg-type]
+                events=events,
+                scratch=Path("/scratch"),
+                http=_ObservedHttp(kwargs["invocation"]),  # type: ignore[arg-type]
+            ),
+            lambda: events.append("context_close"),
+        )
+
+    class Controller:
+        def bind(self, **kwargs: object) -> None:
+            assert kwargs["candidate_digest"] == resolved.digest
+            assert kwargs["required_target_urls"] == (
+                "https://example.test/entry",
+            )
+            events.append("controller_bind")
+
+        def schedule_plan_routes(self, *_args: object) -> tuple[()]:
+            pytest.fail("an apex-free validation has no plan routes")
+
+        def open_plan_route(self, *_args: object, **_kwargs: object) -> float:
+            pytest.fail("an apex-free validation has no plan routes")
+
+        def close_plan_route(self, *_args: object, **_kwargs: object) -> None:
+            pytest.fail("an apex-free validation has no plan routes")
+
+        def observe_settled(
+            self,
+            observed_transaction: object,
+            _invocation: object,
+            manifest: object,
+        ) -> None:
+            assert observed_transaction is transaction
+            assert type(manifest) is TrialEvidenceManifest
+            assert not transaction.rolled_back
+            events.append("controller_observe")
+
+        def validation_returned(self) -> None:
+            events.append("controller_returned")
+
+        def abort(self) -> None:
+            events.append("controller_abort")
+
+    dependencies["context_factory"] = context_factory
+    validate_lifecycle(
+        resolved,
+        source=root,
+        required_target_urls=("https://example.test/entry",),
+        pass_controller=Controller(),
+        **dependencies,
+    )
+
+    assert transaction.rolled_back
+    assert "controller_abort" not in events
+    assert events.index("settled") < events.index("controller_observe")
+    assert events.index("controller_observe") < events.index("rollback")
+    assert events.index("gate_release") < events.index("controller_returned")
+
+
+def test_invalid_target_manifest_aborts_controller_and_still_rolls_back(
+    tmp_path: Path,
+) -> None:
+    lifecycle = """\
+LIMITS = {"validation": {}, "runtime": {}}
+
+def prepare(ctx):
+    pass
+
+def trial(ctx):
+    ctx.http.get("https://example.test/entry")
+    return {"v": 1, "items": []}
+"""
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    events: list[str] = []
+    transaction = _Transaction(events)
+    dependencies = _validation_dependencies(tmp_path, root, events, transaction)
+
+    def context_factory(**kwargs: object) -> InvocationContext:
+        return InvocationContext(
+            _Ctx(
+                db=kwargs["transaction"],  # type: ignore[arg-type]
+                events=events,
+                scratch=Path("/scratch"),
+                http=_ObservedHttp(kwargs["invocation"]),  # type: ignore[arg-type]
+            ),
+            lambda: events.append("context_close"),
+        )
+
+    class Controller:
+        def bind(self, **_kwargs: object) -> None:
+            events.append("controller_bind")
+
+        def schedule_plan_routes(self, *_args: object) -> tuple[()]:
+            pytest.fail("an apex-free validation has no plan routes")
+
+        def open_plan_route(self, *_args: object, **_kwargs: object) -> float:
+            pytest.fail("an apex-free validation has no plan routes")
+
+        def close_plan_route(self, *_args: object, **_kwargs: object) -> None:
+            pytest.fail("an apex-free validation has no plan routes")
+
+        def observe_settled(self, *_args: object) -> None:
+            pytest.fail("invalid manifest must not reach settled observation")
+
+        def validation_returned(self) -> None:
+            pytest.fail("failed validation must not become claimable")
+
+        def abort(self) -> None:
+            events.append("controller_abort")
+
+    dependencies["context_factory"] = context_factory
+    with pytest.raises(TrialEvidenceManifestError):
+        validate_lifecycle(
+            resolved,
+            source=root,
+            required_target_urls=("https://example.test/entry",),
+            pass_controller=Controller(),
+            **dependencies,
+        )
+
+    assert transaction.rolled_back
+    assert events.count("controller_abort") == 1
+    assert events.index("settled") < events.index("rollback")
+
+
 def test_required_target_trial_must_cover_every_supplied_entry(
     tmp_path: Path,
 ) -> None:
@@ -953,6 +1887,20 @@ def prepare(ctx):
 
 def trial(ctx):
     ctx.http.get("https://example.test/one")
+    item = {
+        "rows": {"item": {"table": "items", "key": {"id": 1}}},
+        "source": ["item", "source_id"],
+        "owner": None,
+        "observed": ["item", "observed_at"],
+        "text": [],
+        "media": [],
+        "links": [],
+        "plan": None,
+    }
+    return {"v": 1, "items": [
+        {"entry": 0, **item},
+        {"entry": 1, **item},
+    ]}
 """
     root = _package(tmp_path / "candidate", lifecycle=lifecycle)
     resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
@@ -986,7 +1934,26 @@ def trial(ctx):
 def test_missing_required_target_evidence_revises_and_rolls_back(
     tmp_path: Path,
 ) -> None:
-    root = _package(tmp_path / "candidate")
+    lifecycle = """\
+LIMITS = {"validation": {}, "runtime": {}}
+
+def prepare(ctx):
+    pass
+
+def trial(ctx):
+    return {"v": 1, "items": [{
+        "entry": 0,
+        "rows": {"item": {"table": "items", "key": {"id": 1}}},
+        "source": ["item", "source_id"],
+        "owner": None,
+        "observed": ["item", "observed_at"],
+        "text": [],
+        "media": [],
+        "links": [],
+        "plan": None,
+    }]}
+"""
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
     resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
     events: list[str] = []
     transaction = _Transaction(events)
@@ -1442,18 +2409,21 @@ def test_registered_plan_probe_uses_exact_production_request_shape() -> None:
     class Transaction:
         def helper_execute(self, statement, parameters, *, max_rows):
             assert "ONLY public.crawl_plans" in statement
-            assert parameters == (7,)
+            assert "interval_seconds IS NOT NULL" in statement
+            assert parameters == (7, CrawlPlanStatus.ACTIVE.code)
             assert max_rows == 16
             return PlatformResult(
-                columns=("id", "entrypoint"),
-                rows=((11, "refresh"),),
+                columns=("id", "entrypoint", "interval_seconds"),
+                rows=((11, "refresh", 3600),),
             )
 
     class Invocation:
+        requires_plan_route_evidence = False
+
         def invoke_router(self, request):
             requests.append(dict(request))
 
-    _probe_registered_plan_routes(
+    _exercise_registered_plan_routes(
         transaction=Transaction(),  # type: ignore[arg-type]
         invocation=Invocation(),  # type: ignore[arg-type]
         context=InvocationContext(
@@ -1474,3 +2444,304 @@ def test_registered_plan_probe_uses_exact_production_request_shape() -> None:
             "budget": {"max_fetches": 1, "max_seconds": 15.0},
         }
     ]
+
+
+def test_registered_plan_probe_requires_exact_host_network_evidence() -> None:
+    phases: list[str] = []
+
+    class Evidence:
+        attempted_network_calls = 1
+        successful_network_calls = 1
+
+    class Transaction:
+        def helper_execute(self, _statement, _parameters, *, max_rows):
+            assert max_rows == 16
+            return PlatformResult(
+                columns=("id", "entrypoint", "interval_seconds"),
+                rows=((11, "refresh", 3600), (12, "secondary", 7200)),
+            )
+
+    class Invocation:
+        requires_plan_route_evidence = True
+
+        def set_diagnostic_phase(self, phase):
+            phases.append(phase)
+
+        def invoke_router(self, _request):
+            return None
+
+        def phase_evidence(self, phase):
+            assert phase == phases[-1]
+            return Evidence()
+
+    invocation = Invocation()
+    context = InvocationContext(
+        value=object(),
+        close=lambda: None,
+        apex_domain_id=7,
+        apex_hostname="example.test",
+    )
+    _exercise_registered_plan_routes(
+        transaction=Transaction(),  # type: ignore[arg-type]
+        invocation=invocation,  # type: ignore[arg-type]
+        context=context,
+        phase_prefix="before_trial",
+    )
+    _exercise_registered_plan_routes(
+        transaction=Transaction(),  # type: ignore[arg-type]
+        invocation=invocation,  # type: ignore[arg-type]
+        context=context,
+        phase_prefix="after_trial",
+    )
+
+    assert phases == [
+        "before_trial_1",
+        "before_trial_2",
+        "after_trial_1",
+        "after_trial_2",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("attempted", "successful"),
+    ((0, 0), (1, 0), (2, 1), (2, 2), (True, 1)),
+)
+def test_registered_plan_probe_rejects_missing_or_over_budget_network_evidence(
+    attempted: object,
+    successful: object,
+) -> None:
+    class Evidence:
+        attempted_network_calls = attempted
+        successful_network_calls = successful
+
+    class Transaction:
+        def helper_execute(self, _statement, _parameters, *, max_rows):
+            assert max_rows == 16
+            return PlatformResult(
+                columns=("id", "entrypoint", "interval_seconds"),
+                rows=((11, "refresh", 3600),),
+            )
+
+    class Invocation:
+        requires_plan_route_evidence = True
+
+        def set_diagnostic_phase(self, _phase):
+            return None
+
+        def invoke_router(self, _request):
+            return None
+
+        def phase_evidence(self, _phase):
+            return Evidence()
+
+    with pytest.raises(ValidationPlanEvidenceMissing):
+        _exercise_registered_plan_routes(
+            transaction=Transaction(),  # type: ignore[arg-type]
+            invocation=Invocation(),  # type: ignore[arg-type]
+            context=InvocationContext(
+                value=object(),
+                close=lambda: None,
+                apex_domain_id=7,
+                apex_hostname="example.test",
+            ),
+            phase_prefix="before_trial",
+        )
+
+
+def test_registered_plan_probe_fails_closed_without_production_evidence_interface() -> (
+    None
+):
+    class Transaction:
+        def helper_execute(self, _statement, _parameters, *, max_rows):
+            assert max_rows == 16
+            return PlatformResult(
+                columns=("id", "entrypoint", "interval_seconds"),
+                rows=((11, "refresh", 3600),),
+            )
+
+    class Invocation:
+        requires_plan_route_evidence = True
+
+        def invoke_router(self, _request):
+            pytest.fail("router must not run without evidence interface")
+
+    with pytest.raises(ValidationPlanEvidenceMissing):
+        _exercise_registered_plan_routes(
+            transaction=Transaction(),  # type: ignore[arg-type]
+            invocation=Invocation(),  # type: ignore[arg-type]
+            context=InvocationContext(
+                value=object(),
+                close=lambda: None,
+                apex_domain_id=7,
+                apex_hostname="example.test",
+            ),
+        )
+
+
+def test_validation_probes_production_route_before_and_after_trial(
+    tmp_path: Path,
+) -> None:
+    lifecycle = """\
+LIMITS = {"validation": {}, "runtime": {}}
+
+def prepare(ctx):
+    ctx.events.append("hook_prepare")
+
+def trial(ctx):
+    ctx.events.append("hook_trial")
+"""
+    root = _package(tmp_path / "candidate", lifecycle=lifecycle)
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    events: list[str] = []
+
+    class Transaction(_Transaction):
+        def helper_execute(self, statement, parameters, *, max_rows):
+            assert "interval_seconds IS NOT NULL" in statement
+            assert parameters == (7, CrawlPlanStatus.ACTIVE.code)
+            assert max_rows == 16
+            events.append("read_recurring_plans")
+            return PlatformResult(
+                columns=("id", "entrypoint", "interval_seconds"),
+                rows=((11, "refresh", 3600),),
+            )
+
+    class Evidence:
+        attempted_network_calls = 1
+        successful_network_calls = 1
+
+    class Invocation(_Invocation):
+        requires_plan_route_evidence = True
+
+        def set_diagnostic_phase(self, phase):
+            self.phase = phase
+            events.append(f"phase_{phase}")
+
+        def invoke_router(self, request):
+            assert request["plan_id"] == 11
+            events.append(f"router_{self.phase}")
+
+        def phase_evidence(self, phase):
+            assert phase == self.phase
+            events.append(f"evidence_{phase}")
+            return Evidence()
+
+    transaction = Transaction(events)
+
+    @contextmanager
+    def transaction_scope(_limits):
+        events.append("begin")
+        yield transaction
+
+    def context_factory(**kwargs):
+        ctx = _Ctx(
+            db=kwargs["transaction"],
+            events=events,
+            scratch=Path("/scratch"),
+            http=object(),
+        )
+        return InvocationContext(
+            ctx,
+            lambda: events.append("context_close"),
+            apex_domain_id=7,
+            apex_hostname="example.test",
+        )
+
+    class Supervisor:
+        def start(self, **_kwargs):
+            return Invocation(resolved.package, root, events)
+
+    validate_lifecycle(
+        resolved,
+        source=root,
+        apex_domain_id=7,
+        gate_backend=_GateBackend(events),
+        quarantine=ExecutionGateQuarantine(),
+        fence_check=lambda _transaction, _lease, _contract: None,
+        transaction_scope=transaction_scope,
+        context_factory=context_factory,
+        supervisor=Supervisor(),
+    )
+
+    ordered = [
+        "hook_prepare",
+        "router_before_trial_1",
+        "evidence_before_trial_1",
+        "hook_trial",
+        "router_after_trial_1",
+        "evidence_after_trial_1",
+    ]
+    assert [event for event in events if event in ordered] == ordered
+    assert events.count("read_recurring_plans") == 2
+    assert transaction.rolled_back
+
+
+def test_validation_rejects_recurring_plan_identity_change_between_probes(
+    tmp_path: Path,
+) -> None:
+    root = _package(tmp_path / "candidate")
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    events: list[str] = []
+
+    class Transaction(_Transaction):
+        reads = 0
+
+        def helper_execute(self, _statement, _parameters, *, max_rows):
+            assert max_rows == 16
+            self.reads += 1
+            return PlatformResult(
+                columns=("id", "entrypoint", "interval_seconds"),
+                rows=((11, "refresh", 3600 if self.reads == 1 else 7200),),
+            )
+
+    class Evidence:
+        attempted_network_calls = 1
+        successful_network_calls = 1
+
+    class Invocation(_Invocation):
+        requires_plan_route_evidence = True
+
+        def set_diagnostic_phase(self, phase):
+            self.phase = phase
+
+        def invoke_router(self, _request):
+            return None
+
+        def phase_evidence(self, phase):
+            assert phase == self.phase
+            return Evidence()
+
+    transaction = Transaction(events)
+
+    @contextmanager
+    def transaction_scope(_limits):
+        yield transaction
+
+    def context_factory(**kwargs):
+        return InvocationContext(
+            _Ctx(kwargs["transaction"], events, Path("/scratch"), object()),
+            lambda: None,
+            apex_domain_id=7,
+            apex_hostname="example.test",
+        )
+
+    class Supervisor:
+        def start(self, **_kwargs):
+            return Invocation(resolved.package, root, events)
+
+    with pytest.raises(
+        ValidationPlanEvidenceMissing,
+        match="plan set changed",
+    ):
+        validate_lifecycle(
+            resolved,
+            source=root,
+            apex_domain_id=7,
+            gate_backend=_GateBackend(events),
+            quarantine=ExecutionGateQuarantine(),
+            fence_check=lambda _transaction, _lease, _contract: None,
+            transaction_scope=transaction_scope,
+            context_factory=context_factory,
+            supervisor=Supervisor(),
+        )
+
+    assert transaction.rolled_back

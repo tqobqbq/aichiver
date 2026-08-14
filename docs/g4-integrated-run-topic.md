@@ -31,10 +31,10 @@ Frontier按`get_urls.id`执行id-watermark sweep：
 
 - topic score只参与发现准入，不重新排序已准入URL；
 - fast-feedback lane可以先执行，但属于同一完成屏障；
--成功/失败attempt与完成水位可靠结算后才推进cursor；
+- 成功/失败attempt与完成水位可靠结算后才推进cursor；
 - waiting/updating取消推进cursor但不记attempt/result；
 - global maintenance、DB读取/结算失败或COMMIT不确定不运行也不推进；
--达到本次时间/迭代边界时flush已可靠完成的buffer，不越过未结算项。
+- 达到本次时间/迭代边界时flush已可靠完成的buffer，不越过未结算项。
 
 详细语义见`docs/g2-topic-frontier-loop.md`。
 
@@ -63,4 +63,4 @@ static checks
 - 单个正常fetch失败是本轮attempt并可推进cursor；
 - Site-AI validation失败保留/结算当前workflow，由LLM决定是否修改继续；
 - LLM决定none不产生package row，与人工reject已创建candidate不同；
--第三方live target与真实LLM验证必须显式opt in，不属于默认unit test。
+- 第三方live target与真实LLM验证必须显式opt in，不属于默认unit test。

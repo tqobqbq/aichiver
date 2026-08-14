@@ -11,7 +11,6 @@ from webarchiver.db.roles import (
     quoted_database_role,
     set_sqlalchemy_owner_role,
 )
-from webarchiver.db.session import ensure_sqlite_physical_transaction
 from webarchiver.settings import get_settings
 
 config = context.config
@@ -24,7 +23,18 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def _require_postgresql_url(database_url: str) -> None:
+    if make_url(database_url).get_backend_name() != "postgresql":
+        raise RuntimeError("database migrations require PostgreSQL")
+
+
+def _require_postgresql_connection(connection) -> None:
+    if connection.dialect.name != "postgresql":
+        raise RuntimeError("database migrations require PostgreSQL")
+
+
 def run_migrations_offline() -> None:
+    _require_postgresql_url(settings.database_url)
     context.configure(
         url=settings.database_url,
         target_metadata=target_metadata,
@@ -33,10 +43,9 @@ def run_migrations_offline() -> None:
     )
 
     with context.begin_transaction():
-        if make_url(settings.database_url).get_backend_name() == "postgresql":
-            context.execute(
-                f"SET ROLE {quoted_database_role(settings.database_owner_role)}"
-            )
+        context.execute(
+            f"SET ROLE {quoted_database_role(settings.database_owner_role)}"
+        )
         context.run_migrations()
 
 
@@ -57,12 +66,12 @@ def run_migrations_online() -> None:
 
 
 def _run_migrations(connection) -> None:
+    _require_postgresql_connection(connection)
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
         # SET ROLE executes SQL, so it must be inside the transaction Alembic
         # owns; otherwise SQLAlchemy can leave the migration in an outer tx.
         set_sqlalchemy_owner_role(connection, settings.database_owner_role)
-        ensure_sqlite_physical_transaction(connection)
         context.run_migrations()
 
 

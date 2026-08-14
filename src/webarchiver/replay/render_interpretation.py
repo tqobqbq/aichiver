@@ -5,7 +5,8 @@ from typing import TypeAlias
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture
+from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, GetUrl, PostCapture, PostUrl
+from webarchiver.http_content_type import split_persisted_content_type_identity
 from webarchiver.replay.render_context import RenderContext, RenderContextArtifactMissing, RenderContextNotFound
 from webarchiver.storage.factory import build_artifact_storage
 
@@ -39,9 +40,11 @@ def build_render_context(
     normalized_kind = capture_kind.strip().lower()
     if normalized_kind == "get":
         capture_model = GetCapture
+        url_model = GetUrl
         artifact_attr = "artifact_id"
     elif normalized_kind == "post":
         capture_model = PostCapture
+        url_model = PostUrl
         artifact_attr = "response_artifact_id"
     else:
         raise ValueError(f"unsupported capture kind: {capture_kind}")
@@ -54,6 +57,13 @@ def build_render_context(
     )
     if capture is None:
         return RenderContextNotFound(kind="capture_not_found", message="Capture not found.")
+    url = (
+        db.query(url_model)
+        .filter(url_model.id == capture.url_id, url_model.is_deleted.is_(False))
+        .one_or_none()
+    )
+    if url is None:
+        return RenderContextNotFound(kind="capture_not_found", message="Capture URL not found.")
 
     artifact_id = getattr(capture, artifact_attr, None)
     artifact = None
@@ -71,15 +81,26 @@ def build_render_context(
         )
 
     content_type = _resolve_content_type(db, capture=capture, artifact=artifact)
-    decoded, decode_ok, decode_error = _decode_with_charset_detection(raw, content_type=content_type)
+    boundary_framed = _is_boundary_framed_content_type(content_type)
+    if boundary_framed:
+        # Framed payloads are canonical byte streams, even when their media
+        # type contains "html", "css", or "javascript".  Looking through the
+        # framing would misclassify part bytes as the top-level entity.
+        decoded, decode_ok, decode_error = None, False, None
+    else:
+        decoded, decode_ok, decode_error = _decode_with_charset_detection(
+            raw,
+            content_type=content_type,
+        )
 
     return RenderContext(
         capture_id=capture.id,
         capture_kind=normalized_kind,
-        final_url=capture.final_url,
+        final_url=capture.final_url_override or url.original_url,
         artifact_id=artifact.id,
         artifact_storage_path=artifact.storage_path,
         artifact_content_type=content_type,
+        boundary_framed=boundary_framed,
         decoded_html_or_text=decoded,
         decode_ok=decode_ok,
         decode_error_summary=decode_error,
@@ -189,6 +210,16 @@ def _normalize_content_type_name(value: object) -> str | None:
 
     normalized = value.strip().lower()
     return normalized or None
+
+
+def _is_boundary_framed_content_type(content_type: str | None) -> bool:
+    try:
+        _boundaryless, boundary_framed = split_persisted_content_type_identity(
+            content_type
+        )
+    except ValueError:
+        return False
+    return boundary_framed
 
 
 def _is_html_like(*, content_type: str | None, decoded_text: str | None) -> bool:

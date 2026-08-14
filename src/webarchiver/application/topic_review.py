@@ -176,7 +176,11 @@ class TopicReviewService:
         candidate = db.query(TopicTermCandidate).filter(TopicTermCandidate.id == candidate_id).one_or_none()
         if candidate is None:
             return None
-        candidate.status = status
+        candidate.is_approved = {
+            TopicTermStatus.PENDING: None,
+            TopicTermStatus.APPROVED: True,
+            TopicTermStatus.REJECTED: False,
+        }[status]
         evidence = dict(candidate.evidence_json or {})
         reviews = evidence.get("reviews")
         if not isinstance(reviews, list):

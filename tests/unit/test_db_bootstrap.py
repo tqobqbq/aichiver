@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import Engine, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -11,26 +11,16 @@ from webarchiver.db.bootstrap import (
 )
 from webarchiver.db.models import (
     ApexDomain,
-    Base,
     CrawlPlan,
     LlmJob,
-    SchemeCode,
     SiteAiPackage,
 )
 
 
 @pytest.fixture
-def db() -> Session:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-
-    @event.listens_for(engine, "connect")
-    def enable_foreign_keys(connection, _record) -> None:
-        connection.execute("PRAGMA foreign_keys=ON")
-
-    Base.metadata.create_all(engine)
-    with Session(engine, expire_on_commit=False) as session:
+def db(postgres_database_engine: Engine) -> Session:
+    with Session(postgres_database_engine, expire_on_commit=False) as session:
         yield session
-    engine.dispose()
 
 
 def test_default_package_seed_is_idempotent(db: Session) -> None:
@@ -39,30 +29,28 @@ def test_default_package_seed_is_idempotent(db: Session) -> None:
     db.commit()
 
     assert first is second
-    assert (first.id, first.status) == (0, "active")
+    assert (first.id, first.is_active) == (0, True)
     assert db.scalars(select(SiteAiPackage)).all() == [first]
 
 
 def test_default_package_seed_fails_closed_on_corrupt_zero_row(db: Session) -> None:
-    db.add(SiteAiPackage(id=0, status="updating"))
+    db.add(SiteAiPackage(id=0, is_active=False))
     db.commit()
 
     with pytest.raises(RuntimeError, match="package 0"):
         ensure_default_site_ai_package(db)
 
-    assert db.get(SiteAiPackage, 0).status == "updating"
+    assert db.get(SiteAiPackage, 0).is_active is False
 
 
-def test_bootstrap_seeds_required_rows_in_a_fresh_schema() -> None:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    with Session(engine, expire_on_commit=False) as db:
+def test_bootstrap_seeds_required_rows_in_a_fresh_schema(
+    postgres_database_engine: Engine,
+) -> None:
+    with Session(postgres_database_engine, expire_on_commit=False) as db:
         result = bootstrap_database(db)
 
         assert result == {"default_package_id": 0}
-        assert db.get(SiteAiPackage, 0).status == "active"
-        assert set(db.scalars(select(SchemeCode.name))) == {"http", "https"}
-    engine.dispose()
+        assert db.get(SiteAiPackage, 0).is_active is True
 
 
 def test_deleted_package_ids_are_not_reused(db: Session) -> None:

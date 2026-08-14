@@ -1,39 +1,57 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import Engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.application.human_labels import HumanLabelError, HumanLabelService
-from webarchiver.db.models import Base, GetUrl, HumanLabel
+from webarchiver.db.models import (
+    ApexDomain,
+    FullDomain,
+    GetUrl,
+    HumanLabel,
+    SiteAiPackage,
+)
+from webarchiver.storage.shared import path_digest
 
 
 @pytest.fixture
-def db():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    Session = sessionmaker(bind=engine, expire_on_commit=False)
+def db(postgres_database_engine: Engine):
+    Session = sessionmaker(bind=postgres_database_engine, expire_on_commit=False)
     with Session() as session:
+        session.add(SiteAiPackage(id=0, is_active=True))
+        session.flush()
+        session.add(ApexDomain(id=1, apex_hostname="example.com"))
+        session.flush()
+        session.add(FullDomain(id=1, apex_domain_id=1, subdomain=None))
+        session.flush()
         session.add_all(
             [
                 GetUrl(
                     id=1,
                     full_domain_id=1,
-                    scheme_code=1,
+                    is_https=True,
+                    path_digest=path_digest("/one"),
                     path="/one",
                     original_url="https://example.com/one",
                 ),
                 GetUrl(
                     id=2,
                     full_domain_id=1,
-                    scheme_code=1,
+                    is_https=True,
+                    path_digest=path_digest("/two"),
                     path="/two",
                     original_url="https://example.com/two",
                 ),
                 GetUrl(
                     id=3,
                     full_domain_id=1,
-                    scheme_code=1,
+                    is_https=True,
+                    path_digest=path_digest("/deleted"),
                     path="/deleted",
                     original_url="https://example.com/deleted",
                     is_deleted=True,
@@ -145,3 +163,23 @@ def test_label_subject_and_vocabulary_are_validated(db) -> None:
             reviewer=None,
             evidence=None,
         )
+
+
+def test_capture_review_subject_omits_unpersisted_completion_status() -> None:
+    finished_at = datetime(2026, 8, 9, 12, tzinfo=UTC)
+    capture = SimpleNamespace(
+        id=7,
+        url_id=3,
+        final_url_override=None,
+        http_status=200,
+        finished_at=finished_at,
+    )
+    db = MagicMock()
+    db.get.return_value = SimpleNamespace(original_url="https://example.com/page")
+
+    assert HumanLabelService._subject(db, "get_capture", capture) == {
+        "id": 7,
+        "url": "https://example.com/page",
+        "http_status": 200,
+        "finished_at": int(finished_at.timestamp()),
+    }

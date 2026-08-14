@@ -13,7 +13,7 @@ from webarchiver.time import unix_seconds
 
 
 def memento_headers_for_capture(capture: object, *, original_url: str | None = None) -> dict[str, str]:
-    original = original_url or _string_value(capture, "final_url")
+    original = original_url or _string_value(capture, "final_url_override")
     instant = _capture_datetime(capture)
     if not original or instant is None:
         return {}
@@ -29,7 +29,7 @@ def memento_descriptor_for_capture(
     capture_kind: str,
     original_url: str | None = None,
 ) -> dict[str, object]:
-    original = original_url or _string_value(capture, "final_url")
+    original = original_url or _string_value(capture, "final_url_override")
     instant = _capture_datetime(capture)
     missing = []
     if not original:

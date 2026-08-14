@@ -17,44 +17,45 @@ from webarchiver.db.models import (
     ApexDomain,
     Artifact,
     ArtifactFile,
-    Base,
+    ContentTypeCode,
     FullDomain,
     GetCapture,
     GetUrl,
     PostCapture,
     PostUrl,
-    RequestBody,
-    SchemeCode,
     SiteAiPackage,
     SweepCompletion,
     SweepState,
 )
-from webarchiver.db.session import build_session_factory
 from webarchiver.replay import capture_lookup
-from webarchiver.request_identity import normalize_request_identity
+from webarchiver.request_identity import (
+    DEFAULT_MULTIPART_BOUNDARY,
+    normalize_http_body_identity,
+)
 from webarchiver.route_packages.gates import (
     ExecutionGateQuarantine,
     InProcessGateBackend,
 )
 from webarchiver.route_packages.routing import RouteAdmissionController, RouteState
 from webarchiver.site_ai import tool_live_fetch
+from webarchiver.site_ai.db_broker import PlatformResult
+from webarchiver.site_ai.live_fetch_provenance import LiveFetchProvenance
 from webarchiver.site_ai.router_runtime import RouterExecutionResult
 from webarchiver.storage.local_backend import LocalArtifactStorage
-
+from webarchiver.storage.shared import path_digest
 
 _CONTENT_MODELS = (
     ArtifactFile,
     Artifact,
     GetUrl,
     PostUrl,
-    RequestBody,
     GetCapture,
     PostCapture,
 )
 
 
 @pytest.fixture()
-def db(tmp_path, monkeypatch) -> Iterator[Session]:
+def db(tmp_path, monkeypatch, postgres_session: Session) -> Iterator[Session]:
     storage = LocalArtifactStorage(
         str(tmp_path / "artifacts"),
         packfile_max_bytes=1024 * 1024,
@@ -70,18 +71,10 @@ def db(tmp_path, monkeypatch) -> Iterator[Session]:
     )
     monkeypatch.setenv(tool_live_fetch.LIVE_EXPLORE_ENV, "1")
 
-    engine, session_factory = build_session_factory(
-        f"sqlite+pysqlite:///{tmp_path / 'zero-persistence.sqlite3'}"
-    )
-    Base.metadata.create_all(engine)
-    session = session_factory()
-    session.add(SiteAiPackage(id=0, status="active"))
-    session.commit()
-    try:
-        yield session
-    finally:
-        session.close()
-        engine.dispose()
+    postgres_session.add(SiteAiPackage(id=0, is_active=True))
+    postgres_session.flush()
+    postgres_session.commit()
+    yield postgres_session
 
 
 def _content_counts(db: Session) -> dict[str, int]:
@@ -131,6 +124,9 @@ def test_live_fetch_returns_bounded_observation_without_archiving(
             db=db,
             apex_domain_id=1,
             apex_hostname="example.test",
+            live_fetch_provenance=LiveFetchProvenance.create(
+                apex_hostname="example.test"
+            ),
         ),
         {
             "url": "https://example.test/live",
@@ -159,16 +155,16 @@ def test_frontier_none_result_is_success_and_advances_watermark(db: Session) -> 
         apex_hostname="example.test",
         site_ai_package_id=0,
     )
-    scheme = SchemeCode(name="https")
-    db.add_all((apex, scheme))
+    db.add(apex)
     db.flush()
     domain = FullDomain(apex_domain_id=apex.id, subdomain=None)
     db.add(domain)
     db.flush()
     url = GetUrl(
         full_domain_id=domain.id,
-        scheme_code=scheme.id,
+        is_https=True,
         path="/frontier",
+        path_digest=path_digest("/frontier"),
         original_url="https://example.test/frontier",
         topic_score=50,
     )
@@ -192,7 +188,7 @@ def test_frontier_none_result_is_success_and_advances_watermark(db: Session) -> 
             return state
 
     class Transaction:
-        def platform_execute(self, statement, parameters):
+        def control_execute(self, statement, parameters):
             sql = str(statement)
             if "UPDATE ONLY public.get_urls" in sql:
                 row = db.get(GetUrl, int(parameters["url_id"]))
@@ -209,26 +205,14 @@ def test_frontier_none_result_is_success_and_advances_watermark(db: Session) -> 
                     row.last_error_kind = None
                     row.consecutive_failures = 0
                     db.flush()
-                return SimpleNamespace(
-                    rowcount=1 if matches else 0,
-                    close=lambda: None,
-                )
+                return PlatformResult(rowcount=1 if matches else 0)
             if "INSERT INTO public.sweep_completions" in sql:
-                key = (int(parameters["round_number"]), int(parameters["url_id"]))
-                marker = db.get(SweepCompletion, key)
+                url_id = int(parameters["url_id"])
+                marker = db.get(SweepCompletion, url_id)
                 if marker is None:
-                    db.add(
-                        SweepCompletion(
-                            round_number=key[0],
-                            url_id=key[1],
-                            kind="success",
-                        )
-                    )
+                    db.add(SweepCompletion(url_id=url_id))
                     db.flush()
-                return SimpleNamespace(
-                    rowcount=1 if marker is None else 0,
-                    close=lambda: None,
-                )
+                return PlatformResult(rowcount=1 if marker is None else 0)
             raise AssertionError(f"unexpected platform SQL: {sql}")
 
     class Execution:
@@ -270,7 +254,7 @@ def test_frontier_none_result_is_success_and_advances_watermark(db: Session) -> 
     assert url.last_error_kind is None
     assert url.consecutive_failures == 0
     assert db.get(SweepState, 1).cursor == url.id
-    assert db.get(SweepCompletion, (1, url.id)) is None
+    assert db.get(SweepCompletion, url.id) is None
     assert runner.sweep.status()["watermark"] == url.id
     assert _content_counts(db) == before
 
@@ -313,25 +297,30 @@ def test_explicit_archive_capture_creates_complete_graph_and_replays_bytes(
         "artifacts": 2,
         "get_urls": 0,
         "post_urls": 1,
-        "request_bodies": 1,
         "get_captures": 0,
         "post_captures": 1,
     }
     capture = db.get(PostCapture, result.capture_id)
     post_url = db.get(PostUrl, result.url_id)
-    request = db.get(RequestBody, result.request_body_id)
+    assert result.request_artifact_id is not None
+    request_artifact = db.get(Artifact, result.request_artifact_id)
     response_artifact = db.get(Artifact, result.artifact_id)
     assert capture is not None
     assert post_url is not None
-    assert request is not None
+    assert request_artifact is not None
     assert response_artifact is not None
     assert capture.url_id == post_url.id == result.url_id
-    assert capture.request_body_id == request.id == result.request_body_id
+    assert (
+        capture.request_artifact_id == request_artifact.id == result.request_artifact_id
+    )
     assert capture.response_artifact_id == response_artifact.id == result.artifact_id
-    assert request.request_content_type_code == post_url.request_content_type_code
-    assert request.artifact_id != response_artifact.id
+    assert request_artifact.id != response_artifact.id
 
-    identity = normalize_request_identity(request_content_type, request_body)
+    identity = normalize_http_body_identity(request_content_type, request_body)
+    assert (
+        capture_lookup.build_artifact_storage().get_bytes(request_artifact.storage_path)
+        == identity.body
+    )
     replay = capture_lookup.nearest_post_capture(
         db,
         url,
@@ -343,3 +332,118 @@ def test_explicit_archive_capture_creates_complete_graph_and_replays_bytes(
     assert replay.capture.id == result.capture_id
     assert replay.artifact.id == result.artifact_id
     assert capture_lookup.read_selection_bytes(replay) == response_body
+
+
+def test_archive_capture_multipart_post_stores_marker_and_fixed_body_identity(
+    db: Session,
+) -> None:
+    source_boundary = "BrowserBoundaryABC123"
+    marker = source_boundary.encode("ascii")
+    request_body = b"\r\n".join(
+        (
+            b"--" + marker,
+            b'Content-Disposition: form-data; name="value"',
+            b"",
+            b"archived",
+            b"--" + marker + b"--",
+        )
+    )
+    service = ArchiveCaptureService(
+        transport=lambda request, _execution_scope: CaptureResult(
+            request_url=request.url,
+            final_url=request.url,
+            status_code=201,
+            content_type="text/plain",
+            raw_bytes=b"ok",
+        )
+    )
+
+    result = service.capture(
+        db,
+        ArchiveCaptureRequest(
+            url="https://example.test/multipart",
+            method="post",
+            body=request_body,
+            content_type=f"multipart/form-data; boundary={source_boundary}",
+        ),
+        execution_scope=SimpleNamespace(
+            assert_active=lambda: None,
+            quarantine=lambda _cause=None: None,
+        ),
+    )
+    db.commit()
+
+    post_url = db.get(PostUrl, result.url_id)
+    request_artifact = db.get(Artifact, result.request_artifact_id)
+    assert post_url is not None
+    assert request_artifact is not None
+    content_type = db.get(ContentTypeCode, post_url.request_content_type_code)
+    assert content_type is not None
+    assert content_type.name == "multipart/form-data; boundary"
+    assert source_boundary not in content_type.name
+    assert DEFAULT_MULTIPART_BOUNDARY not in content_type.name
+    persisted_request = capture_lookup.build_artifact_storage().get_bytes(
+        request_artifact.storage_path
+    )
+    assert b"--" + marker not in persisted_request
+    assert (
+        persisted_request.count(b"--" + DEFAULT_MULTIPART_BOUNDARY.encode("ascii")) == 2
+    )
+
+
+@pytest.mark.parametrize(
+    "media_type",
+    ("multipart/x-mixed-replace", "application/x-boundary-stream"),
+)
+def test_archive_capture_normalizes_any_incomplete_boundary_response(
+    db: Session,
+    media_type: str,
+) -> None:
+    source_boundary = "RemoteDelimiterABC"
+    response_body = (
+        b"--RemoteDelimiterABC\r\n"
+        b"Content-Type: image/jpeg\r\n"
+        b"\r\n"
+        b"partial JPEG payload"
+    )
+    service = ArchiveCaptureService(
+        transport=lambda request, _execution_scope: CaptureResult(
+            request_url=request.url,
+            final_url=request.url,
+            status_code=200,
+            content_type=f"{media_type}; boundary={source_boundary}",
+            raw_bytes=response_body,
+        )
+    )
+
+    result = service.capture(
+        db,
+        ArchiveCaptureRequest(url="https://example.test/live-stream"),
+        execution_scope=SimpleNamespace(
+            assert_active=lambda: None,
+            quarantine=lambda _cause=None: None,
+        ),
+    )
+    db.commit()
+
+    capture = db.get(GetCapture, result.capture_id)
+    response_artifact = db.get(Artifact, result.artifact_id)
+    assert capture is not None
+    assert response_artifact is not None
+    content_type = db.get(ContentTypeCode, capture.content_type_code)
+    assert content_type is not None
+    assert content_type.name == f"{media_type}; boundary"
+    assert source_boundary not in content_type.name
+    assert DEFAULT_MULTIPART_BOUNDARY not in content_type.name
+    expected_body = response_body.replace(
+        b"--" + source_boundary.encode("ascii"),
+        b"--" + DEFAULT_MULTIPART_BOUNDARY.encode("ascii"),
+        1,
+    )
+    assert (
+        capture_lookup.build_artifact_storage().get_bytes(
+            response_artifact.storage_path
+        )
+        == expected_body
+    )
+    assert result.content_type == f"{media_type}; boundary"

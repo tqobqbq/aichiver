@@ -22,12 +22,15 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+import math
+from pathlib import Path
+import time
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
-from webarchiver.db.session import ensure_savepoint_parent_transaction
+from webarchiver.integer_limits import SIGNED_INT32_MAX
 from webarchiver.route_packages.gates import (
     ExecutionGateQuarantine,
     GateBackend,
@@ -35,6 +38,10 @@ from webarchiver.route_packages.gates import (
     GateLease,
 )
 from webarchiver.site_ai.candidate_store import CandidateStore
+from webarchiver.site_ai.authoring_process_resources import (
+    AuthoringProcessResourceError,
+    settle_package_authoring_cgroups,
+)
 from webarchiver.site_ai.delete_intent import (
     decode_replacement_intent as _decode_replacement_intent,
     encode_replacement_intent as _encode_replacement_intent,
@@ -45,9 +52,6 @@ from webarchiver.site_ai.package_repository import PackageRepository
 from webarchiver.site_ai.workflow_state import (
     JobSnapshot,
     OP_DELETE,
-    PACKAGE_ACTIVE,
-    PACKAGE_STATES,
-    PACKAGE_UPDATING,
     STATE_DRAINING,
     STATE_FENCING,
     WorkflowConflict,
@@ -224,6 +228,9 @@ class StoredPackageDeleteAssets:
         repository: PackageRepository,
         releases: PackageReleaseStore,
         candidates: CandidateStore,
+        authoring_cgroup_root: str | Path | None = None,
+        authoring_cleanup_seconds: float = 5.0,
+        authoring_cleanup_failed: Callable[[BaseException], None] | None = None,
     ) -> None:
         if releases.repository.layout != repository.layout:
             raise ValueError("repository and release store must share one backend")
@@ -232,6 +239,20 @@ class StoredPackageDeleteAssets:
         self.repository = repository
         self.releases = releases
         self.candidates = candidates
+        self.authoring_cgroup_root = authoring_cgroup_root
+        if (
+            isinstance(authoring_cleanup_seconds, bool)
+            or not isinstance(authoring_cleanup_seconds, (int, float))
+            or not math.isfinite(float(authoring_cleanup_seconds))
+            or authoring_cleanup_seconds <= 0
+        ):
+            raise ValueError("authoring cleanup seconds must be positive")
+        if authoring_cleanup_failed is not None and not callable(
+            authoring_cleanup_failed
+        ):
+            raise TypeError("authoring cleanup failure callback must be callable")
+        self.authoring_cleanup_seconds = float(authoring_cleanup_seconds)
+        self.authoring_cleanup_failed = authoring_cleanup_failed
 
     def discard_superseded_workflow(
         self,
@@ -245,6 +266,8 @@ class StoredPackageDeleteAssets:
         ) as lease:
             lease.validate()
             verify_ticket(ticket)
+            lease.validate()
+            self._settle_authoring(ticket.package_id)
             lease.validate()
             self.repository.ensure()
             self.repository.delete_job_refs(ticket.package_id, str(ticket.job_id))
@@ -267,6 +290,8 @@ class StoredPackageDeleteAssets:
             lease.validate()
             verify_ticket(ticket)
             lease.validate()
+            self._settle_authoring(ticket.package_id)
+            lease.validate()
             self.repository.ensure()
             pointer = self.releases.pointer_commit(ticket.package_id)
             if pointer is not None:
@@ -287,6 +312,24 @@ class StoredPackageDeleteAssets:
                 expected_package_id=ticket.package_id,
             )
             lease.validate()
+
+    def _settle_authoring(self, package_id: int) -> None:
+        root = self.authoring_cgroup_root
+        if root is None:
+            return
+        try:
+            settle_package_authoring_cgroups(
+                root,
+                package_id,
+                deadline=time.monotonic() + self.authoring_cleanup_seconds,
+            )
+        except AuthoringProcessResourceError as failure:
+            callback = self.authoring_cleanup_failed
+            if callback is not None:
+                callback(failure)
+            raise DeleteDrainUnavailable(
+                "package authoring processes did not settle reliably"
+            ) from failure
 
 
 class PackageDrainer(Protocol):
@@ -388,7 +431,6 @@ class PackageDeleteStore:
             else _decode_replacement_intent(requested_intent, package_id)
         )
         initial_intent = requested_intent if requested_intent is not None else "{}"
-        self._prepare_write()
         # Package zero is the permanent bootstrap row and doubles as a short
         # database mutex for delete-fence creation.  Different targets must
         # not be fenced concurrently into a cross-delete cycle.
@@ -398,10 +440,10 @@ class PackageDeleteStore:
             for locked_id in sorted({package_id, *requested.values()} - {0})
         }
         package = packages[package_id]
-        if package.status not in PACKAGE_STATES:
+        if package.is_active not in {True, False}:
             raise WorkflowInvariantError("delete target has an unknown package status")
         for replacement_package_id in sorted(set(requested.values()) - {0}):
-            if packages[replacement_package_id].status != PACKAGE_ACTIVE:
+            if packages[replacement_package_id].is_active is not True:
                 raise WorkflowConflict(
                     f"replacement package {replacement_package_id} is not active"
                 )
@@ -500,11 +542,11 @@ class PackageDeleteStore:
                             "replacement choices differ from the durable delete intent"
                         )
                     row.review_instruction = requested_intent
-                    row.claim_epoch = int(row.claim_epoch) + 1
+                    row.claim_epoch = _next_claim_epoch(row.claim_epoch)
             else:
                 took_over = True
-                old_operation = str(row.operation)
-                old_state = str(row.state)
+                old_operation = row.operation
+                old_state = row.state
                 old_epoch = int(row.claim_epoch)
                 result = self.db.execute(
                     update(self.models.job)
@@ -521,7 +563,7 @@ class PackageDeleteStore:
                         review_instruction=initial_intent,
                         candidate_digest=None,
                         claim_owner=None,
-                        claim_epoch=old_epoch + 1,
+                        claim_epoch=_next_claim_epoch(old_epoch),
                         claim_expires_at=None,
                     )
                     .execution_options(synchronize_session=False)
@@ -549,7 +591,7 @@ class PackageDeleteStore:
             self.db.add(row)
             self.db.flush()
 
-        package.status = PACKAGE_UPDATING
+        package.is_active = False
         self.db.flush()
         snapshot = job_snapshot(row)
         return DeleteFence(
@@ -689,15 +731,14 @@ class PackageDeleteStore:
         }
         package_ids = {ticket.package_id, *desired.values()}
 
-        self._prepare_write()
         packages = {
             package_id: self._lock_one(self.models.package, package_id, "package")
             for package_id in sorted(package_ids)
         }
-        if packages[ticket.package_id].status != PACKAGE_UPDATING:
+        if packages[ticket.package_id].is_active is not False:
             raise WorkflowConflict("delete target is no longer fenced")
         for replacement in sorted(set(desired.values())):
-            if packages[replacement].status != PACKAGE_ACTIVE:
+            if packages[replacement].is_active is not True:
                 raise WorkflowConflict(
                     f"replacement package {replacement} is not active"
                 )
@@ -858,7 +899,6 @@ class PackageDeleteStore:
                 "the complete replacement snapshot set was not verified"
             )
 
-        self._prepare_write()
         package_ids = sorted({ticket.package_id, *verified})
         packages = {
             package_id: self._lock_one(self.models.package, package_id, "package")
@@ -875,14 +915,14 @@ class PackageDeleteStore:
             ticket.package_id,
         )
         _require_requested_plan_matches(plan, durable_intent)
-        if packages[ticket.package_id].status != PACKAGE_UPDATING:
+        if packages[ticket.package_id].is_active is not False:
             raise WorkflowConflict("delete target is no longer updating")
         for replacement in sorted(verified):
             if replacement == ticket.package_id:
                 raise WorkflowInvariantError(
                     "delete replacement cannot be the target package"
                 )
-            if packages[replacement].status != PACKAGE_ACTIVE:
+            if packages[replacement].is_active is not True:
                 raise WorkflowConflict(
                     f"replacement package {replacement} is no longer active"
                 )
@@ -932,9 +972,6 @@ class PackageDeleteStore:
         raise DeleteOutcomeIndeterminate(
             "package and delete job disagree after settlement"
         )
-
-    def _prepare_write(self) -> None:
-        ensure_savepoint_parent_transaction(self.db)
 
     def _target_jobs(self, package_id: int, *, lock: bool) -> list[Any]:
         statement = (
@@ -1242,6 +1279,16 @@ def _require_requested_plan_matches(
 
 def _optional_int(value: object) -> int | None:
     return None if value is None else int(value)
+
+
+def _next_claim_epoch(value: object) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value < SIGNED_INT32_MAX
+    ):
+        raise WorkflowInvariantError("claim epoch is exhausted or invalid")
+    return value + 1
 
 
 __all__ = [

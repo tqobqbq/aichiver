@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from webarchiver.api.routes_executions import execution_trace, frontier_trace
+from webarchiver.db.models import GetUrl
 
 
 def test_execution_trace_route_exists() -> None:
@@ -44,9 +45,16 @@ def test_frontier_trace_serializes_recent_attempts() -> None:
 
 
 def test_execution_trace_returns_no_frontier_children_without_persisted_lineage() -> None:
-    capture = SimpleNamespace(id=8, final_url="https://example.com/root", http_status=200)
+    capture = SimpleNamespace(
+        id=8,
+        url_id=21,
+        final_url_override=None,
+        http_status=200,
+    )
+    url = SimpleNamespace(id=21, original_url="https://example.com/root")
     db = MagicMock()
     db.query.return_value.filter.return_value.one_or_none.return_value = capture
+    db.get.return_value = url
 
     result = execution_trace("get", 8, db=db)
 
@@ -59,3 +67,4 @@ def test_execution_trace_returns_no_frontier_children_without_persisted_lineage(
         },
         "frontier_children": [],
     }
+    db.get.assert_called_once_with(GetUrl, 21)

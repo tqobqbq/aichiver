@@ -34,11 +34,15 @@ def _fake_claude_run(
         env,
         cwd=None,
         authoring_handoff=None,
+        authoring_cgroup_root=None,
     ):
         captured.setdefault("argvs", []).append(argv)
         captured.setdefault("envs", []).append(env)
         captured.setdefault("cwds", []).append(cwd)
         captured.setdefault("authoring_handoffs", []).append(authoring_handoff)
+        captured.setdefault("authoring_cgroup_roots", []).append(
+            authoring_cgroup_root
+        )
         stdout = "\n".join(
             (
                 json.dumps(
@@ -165,6 +169,7 @@ def test_claude_agent_turn_read_only_returns_sanitized_metrics(
 def test_claude_agent_turn_forwards_authoring_handoff(monkeypatch, tmp_path) -> None:
     captured: dict = {}
     handoff = object()
+    cgroup_root = tmp_path / "authoring-cgroup"
     monkeypatch.setattr(
         agent_claude,
         "run_process_tree",
@@ -179,9 +184,11 @@ def test_claude_agent_turn_forwards_authoring_handoff(monkeypatch, tmp_path) -> 
         prompt="author",
         output_schema=control_envelope_schema(),
         authoring_handoff=handoff,  # type: ignore[arg-type]
+        authoring_cgroup_root=cgroup_root,
     )
 
     assert captured["authoring_handoffs"] == [handoff]
+    assert captured["authoring_cgroup_roots"] == [cgroup_root]
 
 
 def test_claude_agent_turn_accepts_strict_refusal(monkeypatch, tmp_path) -> None:

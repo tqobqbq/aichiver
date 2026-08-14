@@ -3,56 +3,72 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
-    Enum,
     ForeignKey,
     Index,
-    Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
+    func,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.db.model_base import Base, BigIntPk, CreatedOnlyMixin, JSONB, SoftDeleteMixin, TimestampMixin
+from webarchiver.db.enums import CrawlPlanStatus, TopicPageLabel, TopicTermStatus
+from webarchiver.db.model_base import (
+    Base,
+    JSONB,
+    SignedInt16,
+    SignedInt16Enum,
+    SignedInt32,
+    SignedInt64,
+)
 
 
-def _enum_values(enum_cls: type) -> list[str]:
-    return [member.value for member in enum_cls]
-
-
-class GetUrl(TimestampMixin, SoftDeleteMixin, Base):
+class GetUrl(Base):
     """One archivable GET resource. Scheduling is sweep-based: a row is due
     when `last_attempted_at` predates the current round; there is no state
     machine and no claim lease (single crawl process per database)."""
 
     __tablename__ = "get_urls"
     __table_args__ = (
-        UniqueConstraint("full_domain_id", "scheme_code", "path", name="uq_get_urls_identity"),
+        UniqueConstraint(
+            "full_domain_id",
+            "is_https",
+            "path_digest",
+            name="uq_get_urls_identity",
+        ),
     )
 
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    full_domain_id: Mapped[int] = mapped_column(ForeignKey("full_domains.id"))
-    scheme_code: Mapped[int] = mapped_column(ForeignKey("scheme_codes.id"))
-    path: Mapped[str] = mapped_column(Text)
-    original_url: Mapped[str] = mapped_column(Text)
-    score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    uncertainty: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    last_capture_id: Mapped[int | None] = mapped_column(SignedInt64, nullable=True)
+    last_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_success_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    full_domain_id: Mapped[int] = mapped_column(
+        SignedInt32,
+        ForeignKey("full_domains.id"),
+    )
+    score: Mapped[int] = mapped_column(SignedInt16, default=0, nullable=False)
+    topic_score: Mapped[int] = mapped_column(SignedInt16, default=0, nullable=False)
+    uncertainty: Mapped[int] = mapped_column(SignedInt16, default=100, nullable=False)
+    consecutive_failures: Mapped[int] = mapped_column(SignedInt16, default=0, nullable=False)
+    last_http_status: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
+    is_https: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    path_digest: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    original_url: Mapped[str] = mapped_column(Text, nullable=False)
     suppression_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    first_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_capture_id: Mapped[int | None] = mapped_column(BigIntPk, nullable=True)
-    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_error_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
-class PostUrl(TimestampMixin, SoftDeleteMixin, Base):
+class PostUrl(Base):
     """One POST endpoint dialect (form vs JSON). Never queued or retried:
     scripts fire POSTs explicitly during a capture session, and each request
     body lives on the post_captures row, not here."""
@@ -61,19 +77,27 @@ class PostUrl(TimestampMixin, SoftDeleteMixin, Base):
     __table_args__ = (
         UniqueConstraint(
             "full_domain_id",
-            "scheme_code",
-            "path",
+            "is_https",
+            "path_digest",
             "request_content_type_code",
             name="uq_post_urls_identity",
         ),
     )
 
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    full_domain_id: Mapped[int] = mapped_column(ForeignKey("full_domains.id"))
-    scheme_code: Mapped[int] = mapped_column(ForeignKey("scheme_codes.id"))
-    path: Mapped[str] = mapped_column(Text)
-    request_content_type_code: Mapped[int] = mapped_column(ForeignKey("content_type_codes.id"))
-    original_url: Mapped[str] = mapped_column(Text)
+    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    full_domain_id: Mapped[int] = mapped_column(
+        SignedInt32,
+        ForeignKey("full_domains.id"),
+    )
+    request_content_type_code: Mapped[int] = mapped_column(
+        SignedInt32,
+        ForeignKey("content_type_codes.id"),
+    )
+    is_https: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    path_digest: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    original_url: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class SweepState(Base):
@@ -83,10 +107,17 @@ class SweepState(Base):
 
     __tablename__ = "sweep_state"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
-    cursor: Mapped[int] = mapped_column(BigIntPk, default=0, nullable=False)
-    sweep_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    round_number: Mapped[int] = mapped_column(BigIntPk, default=1, nullable=False)
+    sweep_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cursor: Mapped[int] = mapped_column(SignedInt32, default=0, nullable=False)
+    round_number: Mapped[int] = mapped_column(SignedInt32, default=1, nullable=False)
+    id: Mapped[int] = mapped_column(
+        SignedInt16,
+        primary_key=True,
+        autoincrement=False,
+        default=1,
+    )
 
 
 class SweepCompletion(Base):
@@ -94,9 +125,11 @@ class SweepCompletion(Base):
 
     __tablename__ = "sweep_completions"
 
-    round_number: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    url_id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    url_id: Mapped[int] = mapped_column(
+        SignedInt32,
+        primary_key=True,
+        autoincrement=False,
+    )
 
 
 class CrawlPlan(Base):
@@ -121,67 +154,116 @@ class CrawlPlan(Base):
         UniqueConstraint("apex_domain_id", "entrypoint", name="uq_crawl_plans_entry"),
     )
 
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    apex_domain_id: Mapped[int] = mapped_column(
-        ForeignKey("apex_domains.id", ondelete="RESTRICT"),
-        nullable=False,
-    )
-    entrypoint: Mapped[str] = mapped_column(String(200), nullable=False)
-    interval_seconds: Mapped[int | None] = mapped_column(BigIntPk, nullable=True)  # NULL = one-shot
-    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active|paused|degraded|done
     next_run_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )  # earliest eligible start
-    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_run_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    apex_domain_id: Mapped[int] = mapped_column(
+        SignedInt32,
+        ForeignKey("apex_domains.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    interval_seconds: Mapped[int | None] = mapped_column(
+        SignedInt32, nullable=True
+    )  # NULL = one-shot
+    status: Mapped[CrawlPlanStatus] = mapped_column(
+        SignedInt16Enum(CrawlPlanStatus),
+        default=CrawlPlanStatus.ACTIVE,
+        server_default=text(str(CrawlPlanStatus.ACTIVE.code)),
+        nullable=False,
+    )
+    consecutive_failures: Mapped[int] = mapped_column(
+        SignedInt16, default=0, nullable=False
+    )
+    entrypoint: Mapped[str] = mapped_column(String(200), nullable=False)
     last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
-class FullDomain(TimestampMixin, SoftDeleteMixin, Base):
+class FullDomain(Base):
     __tablename__ = "full_domains"
     __table_args__ = (
-        Index(
-            "uq_full_domains_apex_root",
-            "apex_domain_id",
-            unique=True,
-            postgresql_where=text("subdomain IS NULL"),
-            sqlite_where=text("subdomain IS NULL"),
-        ),
-        Index(
-            "uq_full_domains_apex_subdomain",
+        UniqueConstraint(
             "apex_domain_id",
             "subdomain",
-            unique=True,
-            postgresql_where=text("subdomain IS NOT NULL"),
-            sqlite_where=text("subdomain IS NOT NULL"),
+            name="uq_full_domains_apex_subdomain",
+            postgresql_nulls_not_distinct=True,
         ),
     )
 
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), index=True)
+    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    apex_domain_id: Mapped[int] = mapped_column(
+        SignedInt32,
+        ForeignKey("apex_domains.id"),
+    )
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     subdomain: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
-class TopicPageLabelRecord(CreatedOnlyMixin, Base):
+class TopicPageLabelRecord(Base):
     __tablename__ = "topic_page_labels"
 
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    url_id: Mapped[int] = mapped_column(ForeignKey("get_urls.id"), index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    url_id: Mapped[int] = mapped_column(
+        SignedInt32,
+        ForeignKey("get_urls.id"),
+        nullable=False,
+    )
     label: Mapped[TopicPageLabel] = mapped_column(
-        Enum(TopicPageLabel, name="topic_page_label", values_callable=_enum_values), nullable=False
+        SignedInt16Enum(TopicPageLabel),
+        nullable=False,
     )
     reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
     evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
-class TopicTermCandidate(CreatedOnlyMixin, Base):
-    __tablename__ = "topic_term_candidates"
+Index(
+    "ix_topic_page_labels_url_history",
+    TopicPageLabelRecord.url_id,
+    TopicPageLabelRecord.created_at.desc(),
+    TopicPageLabelRecord.id.desc(),
+)
+Index(
+    "ix_topic_page_labels_recent",
+    TopicPageLabelRecord.created_at.desc(),
+    TopicPageLabelRecord.id.desc(),
+)
 
-    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
-    term: Mapped[str] = mapped_column(String(255), nullable=False)
-    evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    status: Mapped[TopicTermStatus] = mapped_column(
-        Enum(TopicTermStatus, name="topic_term_status", values_callable=_enum_values),
-        default=TopicTermStatus.PENDING,
+
+class TopicTermCandidate(Base):
+    __tablename__ = "topic_term_candidates"
+    __table_args__ = (
+        UniqueConstraint("term", name="uq_topic_term_candidates_term"),
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
         nullable=False,
     )
+    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    is_approved: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    term: Mapped[str] = mapped_column(String(255), nullable=False)
+    evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+    @property
+    def status(self) -> TopicTermStatus:
+        if self.is_approved is None:
+            return TopicTermStatus.PENDING
+        return TopicTermStatus.APPROVED if self.is_approved else TopicTermStatus.REJECTED
+
+    @status.setter
+    def status(self, value: TopicTermStatus | str) -> None:
+        normalized = value if isinstance(value, TopicTermStatus) else TopicTermStatus(value)
+        self.is_approved = (
+            None
+            if normalized is TopicTermStatus.PENDING
+            else normalized is TopicTermStatus.APPROVED
+        )

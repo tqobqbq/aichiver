@@ -17,6 +17,7 @@ from enum import Enum
 import asyncio
 import hashlib
 import json
+import re
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread, current_thread
 from typing import Any, Iterator, Literal, Protocol
@@ -30,9 +31,12 @@ from webarchiver.site_ai.candidate_store import (
 )
 from webarchiver.site_ai.lifecycle_contract import (
     LifecycleContractError,
+    LifecycleLoadError,
+    MissingCandidateModule,
     ResolvedPackageContract,
     parse_package_contract,
     validate_package_contract,
+    validate_package_imports,
 )
 from webarchiver.site_ai.lifecycle_executor import (
     AcceptedPrepareFailed,
@@ -45,6 +49,8 @@ from webarchiver.site_ai.lifecycle_executor import (
     TransactionScope,
     ValidationTransaction,
     ValidationSupervisor,
+    ValidationPlanEvidenceMissing,
+    ValidationTargetEvidenceMissing,
     execute_accepted_prepare,
     validate_lifecycle,
 )
@@ -67,6 +73,7 @@ from webarchiver.site_ai.package_repository import (
 )
 from webarchiver.site_ai.package_tree import PackageTree
 from webarchiver.site_ai.review_workflow import ReviewResult, ReviewWorkflow
+from webarchiver.site_ai.review_assets import remove_candidate_knowledge_scope
 from webarchiver.site_ai.workflow_state import (
     EXISTING_CHANGE_OPERATIONS,
     OP_CREATE,
@@ -121,20 +128,77 @@ class PublicationRetry(WorkflowRunnerError):
         super().__init__(message)
         names: list[str] = []
         for value in (failure_type, *failure_types):
-            if (
-                isinstance(value, str)
-                and value.isidentifier()
-                and value not in names
-            ):
+            if isinstance(value, str) and value.isidentifier() and value not in names:
                 names.append(value)
         self.failure_types = tuple(names[:16])
-        self.failure_type = (
-            self.failure_types[0] if self.failure_types else None
+        self.failure_type = self.failure_types[0] if self.failure_types else None
+
+
+class ValidationStateNoProgress(WorkflowRunnerError):
+    """A candidate revision revisited a validation state without progress."""
+
+    def __init__(
+        self,
+        *,
+        candidate_digest: str,
+        validation_fingerprint: str,
+        validation_feedback: str,
+        failure_types: tuple[str, ...],
+        reason: Literal[
+            "exact_candidate_validation_state_cycle",
+            "ready_without_candidate_delta",
+            "same_validation_failure_after_candidate_delta",
+        ],
+    ) -> None:
+        if reason == "exact_candidate_validation_state_cycle":
+            message = (
+                "candidate returned to an exact previously repaired validation "
+                "state; automatic revision stopped without progress"
+            )
+        elif reason == "ready_without_candidate_delta":
+            message = (
+                "candidate remained byte-identical after explicit no-op repair; "
+                "automatic revision stopped without progress"
+            )
+        elif reason == "same_validation_failure_after_candidate_delta":
+            message = (
+                "candidate changed after a repair but reproduced the same validation "
+                "failure; automatic revision stopped without semantic progress"
+            )
+        else:  # pragma: no cover - guarded by the typed internal call sites
+            raise ValueError("validation no-progress reason is invalid")
+        super().__init__(message)
+        self.candidate_digest = candidate_digest
+        self.validation_fingerprint = validation_fingerprint
+        self.validation_feedback = validation_feedback
+        self.failure_types = tuple(failure_types[:16])
+        self.failure_type = self.failure_types[0] if self.failure_types else None
+        self.revision_control = {
+            "profile": "webarchiver-validation-state-progress-v1",
+            "fingerprint": validation_fingerprint,
+            "candidate_digest": candidate_digest,
+            "decision": "stop_no_progress",
+            "reason": reason,
+        }
+
+
+# Compatibility import for callers that handled the old fingerprint-only
+# exception. New instances and reports use the progress-oriented class name.
+RepeatedValidationFailure = ValidationStateNoProgress
+
+
+class NoOpValidationRevision(WorkflowRunnerError):
+    """A READY validation revision did not change the candidate bytes."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "validation revision produced no candidate digest delta; "
+            "change the implicated draft bytes, then validate immediately"
         )
 
 
-class RepeatedValidationFailure(WorkflowRunnerError):
-    """The same authored validation failure survived one model repair."""
+class ValidationRevisionBudgetStop(WorkflowRunnerError):
+    """A host admission policy preserved the sealed candidate without a model call."""
 
     def __init__(
         self,
@@ -145,21 +209,20 @@ class RepeatedValidationFailure(WorkflowRunnerError):
         failure_types: tuple[str, ...],
     ) -> None:
         super().__init__(
-            "candidate repeated an unchanged validation failure; "
-            "automatic model revision stopped"
+            "candidate revision was not started because the remaining host "
+            "budget cannot support a minimum viable model turn"
         )
         self.candidate_digest = candidate_digest
         self.validation_fingerprint = validation_fingerprint
         self.validation_feedback = validation_feedback
         self.failure_types = tuple(failure_types[:16])
-        self.failure_type = (
-            self.failure_types[0] if self.failure_types else None
-        )
+        self.failure_type = self.failure_types[0] if self.failure_types else None
         self.revision_control = {
-            "profile": "webarchiver-validation-repeat-v1",
+            "profile": "webarchiver-validation-revision-admission-v1",
             "fingerprint": validation_fingerprint,
             "candidate_digest": candidate_digest,
             "decision": "stop_without_model",
+            "reason": "minimum_viable_next_turn_unavailable",
         }
 
 
@@ -178,6 +241,11 @@ class GenerationDisposition(str, Enum):
     STOP = "stop"
 
 
+class ValidationRevisionAdmission(str, Enum):
+    PROCEED = "proceed"
+    STOP_WITH_CURRENT_CANDIDATE = "stop_with_current_candidate"
+
+
 def _failure_type_names(failure: BaseException) -> tuple[str, ...]:
     """Return a bounded, value-independent exception type chain for diagnostics."""
 
@@ -193,13 +261,22 @@ def _failure_type_names(failure: BaseException) -> tuple[str, ...]:
         name = type(current).__name__
         if name.isidentifier() and name not in names:
             names.append(name)
+        link = _visible_exception_link(current)
+        if link is not None:
+            pending.append(link)
         if isinstance(current, BaseExceptionGroup):
             pending.extend(reversed(current.exceptions))
-        if current.__cause__ is not None:
-            pending.append(current.__cause__)
-        if current.__context__ is not None:
-            pending.append(current.__context__)
     return tuple(names)
+
+
+def _visible_exception_link(error: BaseException) -> BaseException | None:
+    """Follow the same explicit-cause/suppressed-context rules as traceback."""
+
+    if error.__cause__ is not None:
+        return error.__cause__
+    if not error.__suppress_context__:
+        return error.__context__
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +306,12 @@ class GenerationRequest:
     workspace: Path
     validation_feedback: str | None
     authoring_handoff: AuthoringProcessHandoff
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationRevisionAdmissionRequest:
+    candidate_digest: str
+    validation_fingerprint: str
 
 
 class PackageGenerator(Protocol):
@@ -385,6 +468,9 @@ class WorkflowRunner:
         clock: Clock = lambda: datetime.now(UTC),
         claim_ttl: timedelta = timedelta(minutes=5),
         claim_renew_interval: timedelta | None = None,
+        candidate_knowledge_cleanup: Callable[..., bool] = (
+            remove_candidate_knowledge_scope
+        ),
     ) -> None:
         normalized_owner = owner.strip() if isinstance(owner, str) else ""
         if not normalized_owner:
@@ -400,6 +486,8 @@ class WorkflowRunner:
             raise ValueError("validation and activation must share one gate backend")
         if validation.quarantine is not activation.quarantine:
             raise ValueError("validation and activation must share one quarantine")
+        if not callable(candidate_knowledge_cleanup):
+            raise TypeError("candidate_knowledge_cleanup must be callable")
         self.session_scope = session_scope
         self.candidates = candidate_store
         self.repository = repository
@@ -412,8 +500,16 @@ class WorkflowRunner:
         self.clock = clock
         self.claim_ttl = claim_ttl
         self.claim_renew_interval = renew_interval
+        self._candidate_knowledge_cleanup = candidate_knowledge_cleanup
         self._coordination_lock = RLock()
-        self._validation_revision_fingerprints: dict[int, set[str]] = {}
+        # A successful changed-candidate model turn consumes both the exact
+        # content/failure state and its normalized failure identity. Reproducing
+        # that failure on different bytes is not semantic validation progress.
+        self._consumed_validation_states: dict[
+            int,
+            set[tuple[str, str]],
+        ] = {}
+        self._consumed_validation_fingerprints: dict[int, set[str]] = {}
 
     # -- Human commands -------------------------------------------------------
 
@@ -912,13 +1008,14 @@ class WorkflowRunner:
                 job_id,
                 states=(STATE_GENERATING, STATE_VALIDATING),
             ) as (lease, heartbeat, asset_lease):
-                self._run_target_generation(
-                    lease.job,
-                    token=lease.token,
-                    scope=CandidateScope(job_id, lease.token.epoch),
-                    heartbeat=heartbeat,
-                    asset_lease=asset_lease,
-                )
+                with self._target_generation_conversation(lease.job):
+                    self._run_target_generation(
+                        lease.job,
+                        token=lease.token,
+                        scope=CandidateScope(job_id, lease.token.epoch),
+                        heartbeat=heartbeat,
+                        asset_lease=asset_lease,
+                    )
             return
 
         selection = self._take_claim(job_id, states=(STATE_GENERATING,))
@@ -990,13 +1087,40 @@ class WorkflowRunner:
             elif job.operation != OP_CREATE or job.target_package_id != package_id:
                 raise WorkflowConflict("created target changed before authoring")
 
-            self._run_target_generation(
-                job,
-                token=lease.token,
-                scope=CandidateScope(job_id, lease.token.epoch),
-                heartbeat=heartbeat,
-                asset_lease=asset_lease,
+            with self._target_generation_conversation(job):
+                self._run_target_generation(
+                    job,
+                    token=lease.token,
+                    scope=CandidateScope(job_id, lease.token.epoch),
+                    heartbeat=heartbeat,
+                    asset_lease=asset_lease,
+                )
+
+    @contextmanager
+    def _target_generation_conversation(
+        self,
+        job: JobSnapshot,
+    ) -> Iterator[None]:
+        """Optionally retain one process-local model thread across revisions."""
+
+        hook = getattr(self.generator, "generation_conversation", None)
+        if hook is None:
+            yield
+            return
+        if not callable(hook):
+            raise GeneratorDecisionError(
+                "generator generation conversation hook is invalid"
             )
+        manager = hook(job)
+        if not (
+            callable(getattr(manager, "__enter__", None))
+            and callable(getattr(manager, "__exit__", None))
+        ):
+            raise GeneratorDecisionError(
+                "generator generation conversation must be a context manager"
+            )
+        with manager:
+            yield
 
     def _run_target_generation(
         self,
@@ -1037,8 +1161,26 @@ class WorkflowRunner:
                 else self._generation_source(job)
             ),
         )
+        pending_revision_state: tuple[str, str] | None = None
+        if feedback is not None:
+            if job.candidate_digest is None:
+                raise WorkflowRunnerError(
+                    "validation revision lacks its failed candidate digest"
+                )
+            pending_revision_state = (
+                job.candidate_digest,
+                _validation_feedback_fingerprint(feedback),
+            )
+        pending_revision_feedback = feedback
+        no_op_repair_pending = False
+        no_op_origin_state: tuple[str, str] | None = None
         while True:
             heartbeat.renew_now()
+            revision_base_digest = (
+                job.candidate_digest
+                if feedback is not None and job.state == STATE_VALIDATING
+                else None
+            )
             disposition = self.generator.generate(
                 GenerationRequest(
                     job=job,
@@ -1049,7 +1191,8 @@ class WorkflowRunner:
             )
             heartbeat.raise_if_failed()
             if disposition is GenerationDisposition.STOP:
-                self._validation_revision_fingerprints.pop(job.job_id, None)
+                self._consumed_validation_states.pop(job.job_id, None)
+                self._consumed_validation_fingerprints.pop(job.job_id, None)
                 self._write(lambda store: store.request_abort(token))
                 heartbeat.stop()
                 self._run_cleanup(job.job_id, STATE_ABORTING)
@@ -1061,8 +1204,108 @@ class WorkflowRunner:
 
             seal = self.candidates.freeze(scope)
             tree = self.candidates.tree(seal)
+            if revision_base_digest is not None and seal.digest == revision_base_digest:
+                if pending_revision_state is None:
+                    raise WorkflowRunnerError(
+                        "validation revision lost its failed state identity"
+                    )
+                if pending_revision_feedback is None:
+                    raise WorkflowRunnerError(
+                        "validation revision lost its failure feedback"
+                    )
+                no_op = NoOpValidationRevision()
+                if no_op_repair_pending:
+                    if no_op_origin_state is None:
+                        raise WorkflowRunnerError(
+                            "explicit no-op repair lost its origin state"
+                        )
+                    consumed = self._consumed_validation_states.setdefault(
+                        job.job_id,
+                        set(),
+                    )
+                    consumed.update((no_op_origin_state, pending_revision_state))
+                    heartbeat.stop()
+                    self._write(lambda store: store.release_claim(token))
+                    raise ValidationStateNoProgress(
+                        candidate_digest=revision_base_digest,
+                        validation_fingerprint=pending_revision_state[1],
+                        validation_feedback=pending_revision_feedback,
+                        failure_types=_failure_type_names(no_op),
+                        reason="ready_without_candidate_delta",
+                    ) from no_op
+
+                no_op_feedback = _no_op_validation_revision_feedback(
+                    pending_revision_feedback
+                )
+                no_op_fingerprint = _validation_feedback_fingerprint(no_op_feedback)
+                no_op_state = (revision_base_digest, no_op_fingerprint)
+                consumed = self._consumed_validation_states.get(job.job_id)
+                if consumed is not None and no_op_state in consumed:
+                    heartbeat.stop()
+                    self._write(lambda store: store.release_claim(token))
+                    raise ValidationStateNoProgress(
+                        candidate_digest=revision_base_digest,
+                        validation_fingerprint=no_op_fingerprint,
+                        validation_feedback=no_op_feedback,
+                        failure_types=_failure_type_names(no_op),
+                        reason="exact_candidate_validation_state_cycle",
+                    ) from no_op
+
+                # Admit exactly one explicit no-op repair without replacing or
+                # revalidating the sealed digest.  Do not consume that chance
+                # until its model turn returns READY; provider/infrastructure
+                # failure before then remains safely retryable.
+                self._admit_validation_revision(
+                    token=token,
+                    heartbeat=heartbeat,
+                    candidate_digest=revision_base_digest,
+                    validation_fingerprint=no_op_fingerprint,
+                    validation_feedback=no_op_feedback,
+                    failure_types=_failure_type_names(no_op),
+                )
+                feedback = no_op_feedback
+                no_op_origin_state = pending_revision_state
+                pending_revision_state = no_op_state
+                pending_revision_feedback = no_op_feedback
+                no_op_repair_pending = True
+                continue
             self._fence_runtime_change_if_needed(job, token, tree)
-            job = self._write(lambda store: store.mark_validating(token, seal.digest))
+            if revision_base_digest is None:
+                job = self._write(
+                    lambda store: store.mark_validating(token, seal.digest)
+                )
+            else:
+                job = self._write(
+                    lambda store: store.replace_validating_candidate(
+                        token,
+                        expected_digest=revision_base_digest,
+                        replacement_digest=seal.digest,
+                    )
+                )
+                if pending_revision_state is None:
+                    raise WorkflowRunnerError(
+                        "validation revision lost its failed state identity"
+                    )
+                consumed = self._consumed_validation_states.setdefault(
+                    job.job_id,
+                    set(),
+                )
+                consumed.add(pending_revision_state)
+                consumed_fingerprints = (
+                    self._consumed_validation_fingerprints.setdefault(
+                        job.job_id,
+                        set(),
+                    )
+                )
+                consumed_fingerprints.add(pending_revision_state[1])
+                if no_op_origin_state is not None:
+                    consumed.add(no_op_origin_state)
+                    consumed_fingerprints.add(no_op_origin_state[1])
+                pending_revision_state = None
+                pending_revision_feedback = None
+                no_op_repair_pending = False
+                no_op_origin_state = None
+            feedback = None
             try:
                 contract = validate_package_contract(
                     tree,
@@ -1091,26 +1334,44 @@ class WorkflowRunner:
                     ) from exc
                 feedback = _bounded_feedback(exc)
                 fingerprint = _validation_feedback_fingerprint(feedback)
-                seen = self._validation_revision_fingerprints.setdefault(
-                    job.job_id,
-                    set(),
+                failed_state = (seal.digest, fingerprint)
+                consumed_fingerprints = self._consumed_validation_fingerprints.get(
+                    job.job_id
                 )
-                if fingerprint in seen:
+                if (
+                    consumed_fingerprints is not None
+                    and fingerprint in consumed_fingerprints
+                ):
                     heartbeat.stop()
                     self._write(lambda store: store.release_claim(token))
-                    raise RepeatedValidationFailure(
+                    raise ValidationStateNoProgress(
                         candidate_digest=seal.digest,
                         validation_fingerprint=fingerprint,
                         validation_feedback=feedback,
                         failure_types=_failure_type_names(exc),
+                        reason="same_validation_failure_after_candidate_delta",
                     ) from exc
-                seen.add(fingerprint)
-                job = self._write(
-                    lambda store: store.mark_validation_failed(
-                        token,
-                        expected_digest=seal.digest,
-                    )
+                consumed = self._consumed_validation_states.get(job.job_id)
+                if consumed is not None and failed_state in consumed:
+                    heartbeat.stop()
+                    self._write(lambda store: store.release_claim(token))
+                    raise ValidationStateNoProgress(
+                        candidate_digest=seal.digest,
+                        validation_fingerprint=fingerprint,
+                        validation_feedback=feedback,
+                        failure_types=_failure_type_names(exc),
+                        reason="exact_candidate_validation_state_cycle",
+                    ) from exc
+                self._admit_validation_revision(
+                    token=token,
+                    heartbeat=heartbeat,
+                    candidate_digest=seal.digest,
+                    validation_fingerprint=fingerprint,
+                    validation_feedback=feedback,
+                    failure_types=_failure_type_names(exc),
                 )
+                pending_revision_state = failed_state
+                pending_revision_feedback = feedback
                 continue
 
             heartbeat.renew_now()
@@ -1121,7 +1382,8 @@ class WorkflowRunner:
                 claim_scope=scope,
                 effective_limits=contract.effective_limits,
             )
-            self._validation_revision_fingerprints.pop(job.job_id, None)
+            self._consumed_validation_states.pop(job.job_id, None)
+            self._consumed_validation_fingerprints.pop(job.job_id, None)
             self._write(lambda store: store.mark_awaiting_review(token, seal.digest))
             return
 
@@ -1157,7 +1419,7 @@ class WorkflowRunner:
             )
         except BaseException as exc:
             policy = (
-                "revise"
+                "retry"
                 if isinstance(exc, CandidateStoreError)
                 else self.validation.failure_policy(exc)
             )
@@ -1175,28 +1437,45 @@ class WorkflowRunner:
                 ) from exc
             feedback = _bounded_feedback(exc)
             fingerprint = _validation_feedback_fingerprint(feedback)
-            seen = self._validation_revision_fingerprints.setdefault(
-                job.job_id,
-                set(),
+            failed_state = (digest, fingerprint)
+            consumed_fingerprints = self._consumed_validation_fingerprints.get(
+                job.job_id
             )
-            if fingerprint in seen:
+            if (
+                consumed_fingerprints is not None
+                and fingerprint in consumed_fingerprints
+            ):
                 heartbeat.stop()
                 self._write(lambda store: store.release_claim(token))
-                raise RepeatedValidationFailure(
+                raise ValidationStateNoProgress(
                     candidate_digest=digest,
                     validation_fingerprint=fingerprint,
                     validation_feedback=feedback,
                     failure_types=_failure_type_names(exc),
+                    reason="same_validation_failure_after_candidate_delta",
                 ) from exc
-            seen.add(fingerprint)
-            recovered_job = self._write(
-                lambda store: store.mark_validation_failed(
-                    token,
-                    expected_digest=digest,
-                )
+            consumed = self._consumed_validation_states.get(job.job_id)
+            if consumed is not None and failed_state in consumed:
+                heartbeat.stop()
+                self._write(lambda store: store.release_claim(token))
+                raise ValidationStateNoProgress(
+                    candidate_digest=digest,
+                    validation_fingerprint=fingerprint,
+                    validation_feedback=feedback,
+                    failure_types=_failure_type_names(exc),
+                    reason="exact_candidate_validation_state_cycle",
+                ) from exc
+            self._admit_validation_revision(
+                token=token,
+                heartbeat=heartbeat,
+                candidate_digest=digest,
+                validation_fingerprint=fingerprint,
+                validation_feedback=feedback,
+                failure_types=_failure_type_names(exc),
             )
             self.candidates.clear_reviewed(scope)
-            return recovered_job, tree, feedback
+            assert tree is not None
+            return job, tree, feedback
 
         heartbeat.renew_now()
         heartbeat.stop()
@@ -1206,9 +1485,58 @@ class WorkflowRunner:
             claim_scope=scope,
             effective_limits=contract.effective_limits,
         )
-        self._validation_revision_fingerprints.pop(job.job_id, None)
+        self._consumed_validation_states.pop(job.job_id, None)
+        self._consumed_validation_fingerprints.pop(job.job_id, None)
         self._write(lambda store: store.mark_awaiting_review(token, digest))
         return None
+
+    def _admit_validation_revision(
+        self,
+        *,
+        token: ClaimToken,
+        heartbeat: _ClaimHeartbeat,
+        candidate_digest: str,
+        validation_fingerprint: str,
+        validation_feedback: str,
+        failure_types: tuple[str, ...],
+    ) -> None:
+        """Ask an optional host policy before discarding the validating fence."""
+
+        try:
+            hook = getattr(self.generator, "admit_validation_revision", None)
+            if hook is None:
+                return
+            if not callable(hook):
+                raise GeneratorDecisionError(
+                    "generator validation revision admission hook is invalid"
+                )
+            decision = hook(
+                ValidationRevisionAdmissionRequest(
+                    candidate_digest=candidate_digest,
+                    validation_fingerprint=validation_fingerprint,
+                )
+            )
+            if decision is ValidationRevisionAdmission.PROCEED:
+                return
+            if decision is ValidationRevisionAdmission.STOP_WITH_CURRENT_CANDIDATE:
+                raise ValidationRevisionBudgetStop(
+                    candidate_digest=candidate_digest,
+                    validation_fingerprint=validation_fingerprint,
+                    validation_feedback=validation_feedback,
+                    failure_types=failure_types,
+                )
+            raise GeneratorDecisionError(
+                "generator validation revision admission decision is invalid"
+            )
+        except BaseException:
+            heartbeat.stop()
+            try:
+                self._write(lambda store: store.release_claim(token))
+            except BaseException:
+                # Preserve the admission/validation failure. A stale claim is
+                # lease-bounded and recovery can safely retake validating.
+                pass
+            raise
 
     def _validate_candidate(
         self,
@@ -1312,17 +1640,14 @@ class WorkflowRunner:
                 source=self.candidates.snapshot_path(seal),
                 heartbeat=heartbeat,
             )
-        except CandidateStoreError:
+        except CandidateStoreError as exc:
             heartbeat.stop()
-            self._write(
-                lambda store: store.mark_validation_failed(
-                    token,
-                    expected_digest=job.candidate_digest,
-                )
-            )
-            self.candidates.clear_reviewed(scope)
             self._release_claim_if_current(token)
-            return
+            raise PublicationRetry(
+                "review candidate validation is unavailable",
+                failure_type=type(exc).__name__,
+                failure_types=_failure_type_names(exc),
+            ) from exc
         except BaseException as exc:
             policy = self.validation.failure_policy(exc)
             if policy == "retry":
@@ -1334,12 +1659,10 @@ class WorkflowRunner:
                     failure_types=_failure_type_names(exc),
                 ) from exc
             if policy == "revise":
-                self._write(
-                    lambda store: store.mark_validation_failed(
-                        token,
-                        expected_digest=job.candidate_digest,
-                    )
-                )
+                # Keep the exact sealed digest fenced.  The next worker enters
+                # `_resume_interrupted_validation`, where the common revision
+                # admission policy runs before any model call.
+                self.candidates.clear_reviewed(scope)
                 heartbeat.stop()
                 self._release_claim_if_current(token)
                 return
@@ -1371,8 +1694,10 @@ class WorkflowRunner:
             raise CandidateStoreError("reviewed effective limits are missing")
         if review.digest != tree.digest:
             raise CandidateStoreError("reviewed limits belong to another candidate")
+        package = parse_package_contract(tree)
+        validate_package_imports(package)
         return ResolvedPackageContract(
-            package=parse_package_contract(tree),
+            package=package,
             effective_limits=review.effective_limits,
         )
 
@@ -1736,6 +2061,10 @@ class WorkflowRunner:
             ) from exc
 
         try:
+            # STATE_ACTIVATED is already a durable terminal journal. Remove
+            # unapproved notes before hard-deleting that journal so a crash or
+            # cleanup failure remains retryable from the job row.
+            self._remove_terminal_candidate_knowledge(job)
             self._write(lambda store: store.finish_activation(token))
         except CoordinationCommitOutcomeUnknown:
             try:
@@ -1745,6 +2074,9 @@ class WorkflowRunner:
             else:
                 self._release_claim_if_current(token)
                 raise
+        except BaseException:
+            self._release_claim_if_current(token)
+            raise
         self.candidates.discard_job(
             job.job_id,
             expected_package_id=job.target_package_id,
@@ -1845,6 +2177,15 @@ class WorkflowRunner:
             )
         else:
             raise WorkflowRunnerError(f"unsupported cleanup state: {state!r}")
+        if not accepted_advanced:
+            try:
+                # The durable cancel/abort/reject intent is no longer an
+                # authoring state. Clean its unapproved scope before settlement
+                # hard-deletes the only recovery journal for apex + job scope.
+                self._remove_terminal_candidate_knowledge(job)
+            except BaseException:
+                self._release_claim_if_current(lease.token)
+                raise
         self._write(operation)
 
         # Once settlement is known committed, the old claim epoch can no
@@ -1913,6 +2254,22 @@ class WorkflowRunner:
         # activation_failed settlement committed.  Git job refs remain the
         # durable publication proof.  Do not touch either here: a subsequent
         # human modification may already own a newer workspace.
+
+    def _remove_terminal_candidate_knowledge(self, job: JobSnapshot) -> None:
+        """Remove unapproved notes only after this job is durably terminal."""
+
+        if job.apex_domain_id is None:
+            raise WorkflowInvariantError(
+                "terminal candidate knowledge cleanup has no apex"
+            )
+        removed = self._candidate_knowledge_cleanup(
+            apex_domain_id=job.apex_domain_id,
+            candidate_scope_id=f"job-{job.job_id}",
+        )
+        if type(removed) is not bool:
+            raise WorkflowRunnerError(
+                "candidate knowledge cleanup returned an invalid result"
+            )
 
     # -- Small boundaries -----------------------------------------------------
 
@@ -2377,9 +2734,22 @@ def _without_lifecycle(tree: PackageTree) -> tuple[object, ...]:
 
 
 def _bounded_feedback(error: BaseException, *, limit: int = 4000) -> str:
-    from webarchiver.site_ai.tools import model_safe_error_message
+    from webarchiver.site_ai.lifecycle_contract import lifecycle_feedback_issue
+    from webarchiver.site_ai.invocation_supervisor import (
+        InvocationFailed,
+        invocation_feedback_projection,
+    )
+    from webarchiver.site_ai.validation_feedback_codec import (
+        ValidationFeedbackError,
+        base_summary,
+        dumps_summary,
+        fallback_summary,
+        invocation_diagnostic,
+        validation_diagnostic_code,
+        validation_diagnostic_contract,
+    )
 
-    diagnostics: list[dict[str, str]] = []
+    diagnostics: list[dict[str, object]] = []
     pending = [error]
     seen: set[int] = set()
     while pending and len(diagnostics) < 8:
@@ -2388,39 +2758,146 @@ def _bounded_feedback(error: BaseException, *, limit: int = 4000) -> str:
         if identity in seen:
             continue
         seen.add(identity)
-        diagnostics.append(
-            {
-                "kind": type(current).__name__[:100],
-                "message": model_safe_error_message(current, max_chars=500),
-            }
-        )
+        if isinstance(current, InvocationFailed):
+            projection = invocation_feedback_projection(current)
+            stage = projection.stage if projection is not None else None
+            # The invocation's own exception chain and candidate code frames
+            # are this run's single-round symptom.  They cross to repair
+            # feedback after infrastructure coordinates are scrubbed; the
+            # cause/context links stay terminal because the chain already
+            # carries them in bounded form.  Any post-construction tampering
+            # that fails canonical validation drops the extra detail rather
+            # than crossing or crashing.
+            try:
+                diagnostics.append(
+                    invocation_diagnostic(
+                        stage=stage,
+                        candidate_error=_candidate_error_feedback(current),
+                        frames=_candidate_frame_feedback(current),
+                    )
+                )
+            except ValidationFeedbackError:
+                diagnostics.append(invocation_diagnostic(stage=stage))
+            continue
+        fixed_codes = {
+            LifecycleContractError: "LifecycleContractError",
+            LifecycleLoadError: "LifecycleLoadError",
+            MissingCandidateModule: "MissingCandidateModule",
+            ValidationPlanEvidenceMissing: "ValidationPlanEvidenceMissing",
+            ValidationTargetEvidenceMissing: "ValidationTargetEvidenceMissing",
+        }
+        code = fixed_codes.get(type(current), "ValidationFailure")
+        if type(current) in {
+            LifecycleContractError,
+            LifecycleLoadError,
+            MissingCandidateModule,
+        }:
+            issue = lifecycle_feedback_issue(current) or "invalid_contract"
+            diagnostics.append(validation_diagnostic_contract(code, issue))
+        else:
+            diagnostics.append(validation_diagnostic_code(code))
+        link = _visible_exception_link(current)
+        if link is not None:
+            pending.append(link)
         if isinstance(current, BaseExceptionGroup):
             pending.extend(reversed(current.exceptions))
-        if current.__cause__ is not None:
-            pending.append(current.__cause__)
-        if current.__context__ is not None:
-            pending.append(current.__context__)
-    payload = {
-        "status": "failed",
-        "error_kinds": [item["kind"] for item in diagnostics],
-        "message": model_safe_error_message(error, max_chars=min(limit, 1000)),
-        "diagnostics": diagnostics,
-    }
-    return json.dumps(
-        payload,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    )[:limit]
+    summary = base_summary(diagnostics) if diagnostics else fallback_summary()
+    return dumps_summary(summary, limit=limit)
+
+
+_LOCAL_ENDPOINT_RE = re.compile(
+    r"\b(?:https?://)?(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0)(?::\d{1,5})?\b"
+)
+_HOST_PATH_RE = re.compile(
+    r"(?<![\w/])/(?:root|home|var|etc|usr|opt|tmp|proc|run|srv)(?:/[^\s'\"<>|]*)?"
+)
+
+
+def _candidate_frame_feedback(
+    error: BaseException,
+) -> list[dict[str, object]] | None:
+    frames = getattr(error, "frames", ()) or ()
+    wire = [
+        {
+            "role": frame.role,
+            "path": frame.path,
+            "line": frame.line,
+            "function": frame.function,
+        }
+        for frame in frames
+    ]
+    return wire or None
+
+
+def _candidate_error_feedback(
+    error: BaseException,
+) -> list[dict[str, object]] | None:
+    entries: list[dict[str, object]] = []
+    for item in getattr(error, "candidate_errors", ()) or ():
+        entry: dict[str, object] = {"type": item.type}
+        message = _scrub_single_round_message(item.message) if item.message else None
+        if message:
+            entry["message"] = message
+        entries.append(entry)
+    return entries or None
+
+
+def _scrub_single_round_message(text: str) -> str | None:
+    """Remove infrastructure coordinates from this run's own symptom text.
+
+    The sandboxed invocation cannot observe prior rounds or host secrets, so
+    only defense-in-depth patterns are replaced: loopback endpoints (the proxy
+    pool lives behind one) and host-absolute path prefixes.  Credential-shaped
+    assignment values are redacted with the central model-visibility rule; an
+    ambiguous assignment drops the whole message rather than risk a partial
+    value crossing.
+    """
+
+    from webarchiver.site_ai.model_visibility import (
+        redact_model_visible_credential_assignment_values,
+    )
+
+    scrubbed = _LOCAL_ENDPOINT_RE.sub("[local-endpoint]", text)
+    scrubbed = _HOST_PATH_RE.sub("[host-path]", scrubbed)
+    redacted, _count, ambiguous = redact_model_visible_credential_assignment_values(
+        scrubbed
+    )
+    if ambiguous:
+        return None
+    redacted = redacted[:600].strip()
+    return redacted or None
+
+
+def _no_op_validation_revision_feedback(
+    previous_feedback: str,
+    *,
+    limit: int = 4000,
+) -> str:
+    """Wrap already-safe validation feedback without reopening its exception."""
+
+    from webarchiver.site_ai.validation_feedback_codec import (
+        ValidationFeedbackError,
+        dumps_summary,
+        fallback_summary,
+        loads_summary,
+        no_op_summary,
+    )
+
+    try:
+        previous = loads_summary(previous_feedback)
+        if "previous_failure" in previous:
+            raise ValidationFeedbackError("nested no-op feedback is invalid")
+    except (TypeError, ValueError, ValidationFeedbackError):
+        previous = fallback_summary()
+    return dumps_summary(no_op_summary(previous), limit=limit)
 
 
 def _validation_feedback_fingerprint(feedback: str) -> str:
     """Hash only the already-scrubbed, bounded validation diagnostics."""
 
-    try:
-        decoded = json.loads(feedback)
-    except (json.JSONDecodeError, TypeError):
-        decoded = {"status": "failed", "feedback": str(feedback)[:4000]}
+    from webarchiver.site_ai.validation_feedback_codec import loads_summary
+
+    decoded = loads_summary(feedback)
     canonical = json.dumps(
         {
             "profile": "webarchiver-validation-fingerprint-v1",
@@ -2440,6 +2917,7 @@ __all__ = [
     "GenerationDisposition",
     "GenerationRequest",
     "GeneratorDecisionError",
+    "NoOpValidationRevision",
     "PackageGenerator",
     "PublicationOutcomeUnknown",
     "PublicationRetry",
@@ -2451,6 +2929,10 @@ __all__ = [
     "StorageReconcileReport",
     "TargetDecision",
     "TargetKind",
+    "ValidationRevisionAdmission",
+    "ValidationRevisionAdmissionRequest",
+    "ValidationRevisionBudgetStop",
+    "ValidationStateNoProgress",
     "ValidationRuntime",
     "WorkflowReconciler",
     "WorkflowRunner",

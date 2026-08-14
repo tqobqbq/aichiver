@@ -36,6 +36,7 @@ from typing import AbstractSet, Callable, Literal
 
 from sqlalchemy.orm import Session
 
+from webarchiver.db.enums import ApexDomainStatus
 from webarchiver.db.models import (
     ApexDomain,
     FullDomain,
@@ -43,6 +44,7 @@ from webarchiver.db.models import (
     SweepCompletion,
     SweepState,
 )
+from webarchiver.integer_limits import SIGNED_INT32_MAX
 from webarchiver.time import unix_seconds
 
 
@@ -359,7 +361,6 @@ class SweepFrontier:
                     int(url_id)
                     for (url_id,) in db.query(SweepCompletion.url_id)
                     .filter(
-                        SweepCompletion.round_number == self._round_number,
                         SweepCompletion.url_id.in_(self._completion_ids),
                     )
                     .all()
@@ -378,7 +379,6 @@ class SweepFrontier:
                     else self._scan_id
                 )
                 db.query(SweepCompletion).filter(
-                    SweepCompletion.round_number == self._round_number,
                     SweepCompletion.url_id <= watermark,
                 ).delete(synchronize_session=False)
                 self._persist_state(db, cursor=watermark)
@@ -441,10 +441,7 @@ class SweepFrontier:
     def _has_committed_completion(self, db: Session, url_id: int) -> bool:
         return (
             db.query(SweepCompletion.url_id)
-            .filter(
-                SweepCompletion.round_number == self._round_number,
-                SweepCompletion.url_id == url_id,
-            )
+            .filter(SweepCompletion.url_id == url_id)
             .scalar()
             is not None
         )
@@ -463,7 +460,6 @@ class SweepFrontier:
             int(url_id)
             for (url_id,) in db.query(SweepCompletion.url_id)
             .filter(
-                SweepCompletion.round_number == self._round_number,
                 SweepCompletion.url_id > self._watermark,
                 SweepCompletion.url_id <= self._scan_id,
             )
@@ -517,7 +513,11 @@ class SweepFrontier:
                 GetUrl.id <= self._round_tail_id,
                 GetUrl.is_deleted.is_(False),
                 GetUrl.suppression_reason.is_(None),
-                ApexDomain.status.not_in(("paused", "banned")),
+                FullDomain.is_deleted.is_(False),
+                ApexDomain.is_deleted.is_(False),
+                ApexDomain.status.not_in(
+                    (ApexDomainStatus.PAUSED, ApexDomainStatus.BANNED)
+                ),
                 (GetUrl.last_attempted_at.is_(None)) | (GetUrl.last_attempted_at < self._sweep_started_at),
             )
             .filter(
@@ -558,11 +558,12 @@ class SweepFrontier:
 
         self.flush(db, before_commit=before_commit)
         try:
-            completed_round = self._round_number
-            db.query(SweepCompletion).filter(
-                SweepCompletion.round_number == completed_round
-            ).delete(synchronize_session=False)
-            self._round_number += 1
+            db.query(SweepCompletion).delete(synchronize_session=False)
+            self._round_number = (
+                1
+                if self._round_number >= SIGNED_INT32_MAX
+                else self._round_number + 1
+            )
             self._sweep_started_at = datetime.now(UTC)
             self._round_started_monotonic = time.monotonic()
             self._scan_id = 0

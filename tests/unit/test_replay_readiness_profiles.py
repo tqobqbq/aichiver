@@ -6,6 +6,12 @@ from webarchiver.replay.readiness_profiles import replay_readiness_profile
 
 def test_replay_readiness_profile_summarizes_without_payload_or_artifact_paths() -> None:
     package = {
+        "manifest": {
+            "capture": {
+                "original_url": "https://example.com/private/page",
+                "final_url": "https://example.com/private/page",
+            }
+        },
         "replay_ready": False,
         "replay_qa": {
             "qa_version": "2026-05-16.1",
@@ -30,7 +36,8 @@ def test_replay_readiness_profile_summarizes_without_payload_or_artifact_paths()
         "Capture",
         (),
         {
-            "final_url": "https://example.com/private/page",
+            "url_id": 3,
+            "final_url_override": None,
             "started_at": datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
             "finished_at": datetime(2026, 5, 11, 9, 30, tzinfo=UTC),
         },

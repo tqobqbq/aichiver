@@ -6,6 +6,8 @@ from urllib.parse import urljoin, urlsplit
 
 from selectolax.parser import HTMLParser
 
+from webarchiver.http_content_type import split_persisted_content_type_identity
+
 DEPENDENCY_INDEX_VERSION = "2026-05-16.1"
 
 _URL_ATTRS = ("href", "src", "action", "poster")
@@ -18,10 +20,24 @@ class ReplayRewriteDecision:
     mode: str
     should_rewrite: bool
     reason: str
+    boundary_framed: bool = False
 
 
 def decide_replay_rewrite(content_type: str | None, *, decoded_text: str | None = None) -> ReplayRewriteDecision:
-    normalized = _normalize_content_type(content_type)
+    normalized, boundary_framed = _normalized_content_type_identity(content_type)
+    if boundary_framed:
+        return ReplayRewriteDecision(
+            mode="pass_through",
+            should_rewrite=False,
+            reason="boundary_framed_content_type",
+            boundary_framed=True,
+        )
+    if normalized and normalized.startswith("multipart/"):
+        return ReplayRewriteDecision(
+            mode="pass_through",
+            should_rewrite=False,
+            reason="multipart_content_type",
+        )
     if normalized and "html" in normalized:
         return ReplayRewriteDecision(mode="html", should_rewrite=True, reason="content_type_html")
     if normalized and "css" in normalized:
@@ -56,7 +72,7 @@ def build_dependency_index(
     return {
         "dependency_index_version": DEPENDENCY_INDEX_VERSION,
         "base_url": base_url,
-        "content_type": _normalize_content_type(content_type),
+        "content_type": _normalized_persisted_content_type(content_type),
         "rewrite_decision": {
             "mode": decision.mode,
             "should_rewrite": decision.should_rewrite,
@@ -173,6 +189,23 @@ def _normalize_content_type(value: str | None) -> str | None:
         return None
     normalized = value.split(";", 1)[0].strip().lower()
     return normalized or None
+
+
+def _normalized_content_type_identity(value: str | None) -> tuple[str | None, bool]:
+    try:
+        boundaryless, boundary_framed = split_persisted_content_type_identity(value)
+    except ValueError:
+        # Dependency inspection is also used with best-effort legacy/external
+        # values.  Only the trusted bare marker changes rewrite behavior.
+        return _normalize_content_type(value), False
+    return _normalize_content_type(boundaryless), boundary_framed
+
+
+def _normalized_persisted_content_type(value: str | None) -> str | None:
+    normalized, boundary_framed = _normalized_content_type_identity(value)
+    if normalized is None:
+        return None
+    return f"{normalized}; boundary" if boundary_framed else normalized
 
 
 def _looks_html_like(text: str | None) -> bool:

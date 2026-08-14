@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from webarchiver.api.app import create_app
 from webarchiver.application import runtime_settings
-from webarchiver.db.models import Base, RuntimeSetting
+from webarchiver.db.models import RuntimeSetting
 from webarchiver.settings import Settings
 
 
@@ -42,15 +41,8 @@ LEGACY_SETTING_PREFIXES = (
 
 
 @pytest.fixture()
-def db() -> Session:
-    engine = create_engine(
-        "sqlite+pysqlite:///:memory:",
-        future=True,
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    Base.metadata.create_all(engine)
-    maker = sessionmaker(bind=engine, expire_on_commit=False)
+def db(postgres_database_engine: Engine) -> Session:
+    maker = sessionmaker(bind=postgres_database_engine, expire_on_commit=False)
     session = maker()
     runtime_settings.clear_overlay_cache()
     yield session

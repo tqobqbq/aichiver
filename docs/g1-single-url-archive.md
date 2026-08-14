@@ -36,24 +36,26 @@ POST archive需要明确body和Content-Type：
 - domain和GET/POST URL identity；
 - response Artifact；
 - GET或POST capture；
-- POST时的request-body Artifact、规范Content-Type和`RequestBody`。
+- POST时的request Artifact和规范Content-Type；`post_captures.request_artifact_id`直接引用该
+  Artifact，不建立request-body中间实体。
 
-GET identity是`(full_domain_id, scheme_code, path)`；POST identity另含
-`request_content_type_code`。`path`包含query、不含fragment。POST body不参与endpoint identity，只参与
-该次capture的request identity。
+GET identity是`(full_domain_id, is_https, path_digest)`；POST identity另含
+`request_content_type_code`。`path`包含query、不含fragment，`path_digest`是canonical path+query的
+32-byte SHA-256；命中后仍逐字节复核原始`path`。POST body不参与endpoint identity，只参与该次
+capture的request identity。
 
 输入先统一为`canonical_wire_url`，再派生domain/path并持久化。archive写入、查询、回放和Memento只读取
 这一种identity；不尝试Unicode旧格式、percent-decoded变体或`equivalent_persisted_urls`。`%2F`、`%23`
 等reserved escape和query顺序保持身份语义，canonical未命中即本站未命中。
 
-Artifact按`(size_bytes, content_hash)`复用exact bytes。平台不创建统一record、package provenance或
+Artifact按单列UUID `content_key`（40-bit size + 88-bit hash）复用，命中不复读payload。平台不创建统一record、package provenance或
 正文去重签名。
 
 ## 与 Site-AI runtime 的关系
 
 ```text
 router.run / prepare / trial
-  ├─ ctx.http / ctx.browser / direct network → memory only
+  ├─ ctx.http / ctx.browser                → host-helper fetch, memory only
   ├─ ctx.submit_url                       → GET frontier only
   ├─ ctx.store_artifact                   → explicit bytes only
   ├─ ctx.db                               → explicit SQL only
@@ -64,6 +66,9 @@ package ID、candidate digest或router返回值不会自动进入capture。Valid
 transaction控制的项目数据库写入，但网络/外部效果仍不可rollback；正式持久成功必须等待transaction
 settlement明确完成。
 
+图中的联网能力都由宿主helper执行；package无egress的网络边界与`direct` route语义见
+`docs/script-runtime.md`与`docs/security.md`。
+
 ## 回放
 
 可分享URL为：
@@ -72,7 +77,7 @@ settlement明确完成。
 {APP_ORIGIN}/render/{unix_second}/{canonical_wire_url}
 ```
 
-APP origin返回wrapper，REPLAY origin返回payload；二者必须不同。GET按精确URL identity取得已完成capture
+APP origin返回wrapper，REPLAY origin返回payload；二者必须不同。GET按精确URL identity取得已持久化capture
 候选，再确定性选择目标秒最近者。POST replay还要求URL、规范Content-Type和完整request bytes匹配。
 
 回放只读取已保存数据：

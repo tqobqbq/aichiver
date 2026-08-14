@@ -17,7 +17,6 @@ from webarchiver.time import unix_seconds
 
 
 router = APIRouter(prefix="/api/tables", tags=["tables"])
-_EXACT_COUNT_DIALECTS = {"sqlite"}
 _SENSITIVE_PARTS = ("password", "secret", "credential", "token", "cookie", "username_enc", "extra_fields")
 
 
@@ -153,38 +152,31 @@ def list_table_rows(
 
 
 def _table_statistics(db: Session, table_name: str) -> dict[str, object]:
-    bind = db.get_bind()
-    if bind.dialect.name == "postgresql":
-        row = db.execute(
-            sa.text(
-                """
-                SELECT GREATEST(c.reltuples::bigint, 0) AS row_count,
-                       pg_relation_size(c.oid) AS table_bytes,
-                       pg_indexes_size(c.oid) AS index_bytes,
-                       pg_total_relation_size(c.oid) AS total_bytes,
-                       EXTRACT(EPOCH FROM GREATEST(s.last_analyze, s.last_autoanalyze))::bigint AS analyzed_at
-                  FROM pg_class c
-             LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
-                 WHERE c.oid = to_regclass(:name)
-                """
-            ),
-            {"name": table_name},
-        ).mappings().one_or_none()
-        if row is None:
-            return _empty_stats()
-        return {
-            "row_count": int(row["row_count"]),
-            "estimated": True,
-            "table_bytes": int(row["table_bytes"]),
-            "index_bytes": int(row["index_bytes"]),
-            "total_bytes": int(row["total_bytes"]),
-            "analyzed_at": int(row["analyzed_at"]) if row["analyzed_at"] is not None else None,
-        }
-    if bind.dialect.name in _EXACT_COUNT_DIALECTS:
-        quoted = bind.dialect.identifier_preparer.quote(table_name)
-        count = db.execute(sa.text(f"SELECT COUNT(*) FROM {quoted}")).scalar()
-        return {**_empty_stats(), "row_count": int(count or 0), "estimated": False}
-    return _empty_stats()
+    row = db.execute(
+        sa.text(
+            """
+            SELECT GREATEST(c.reltuples::bigint, 0) AS row_count,
+                   pg_relation_size(c.oid) AS table_bytes,
+                   pg_indexes_size(c.oid) AS index_bytes,
+                   pg_total_relation_size(c.oid) AS total_bytes,
+                   EXTRACT(EPOCH FROM GREATEST(s.last_analyze, s.last_autoanalyze))::bigint AS analyzed_at
+              FROM pg_class c
+         LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+             WHERE c.oid = to_regclass(:name)
+            """
+        ),
+        {"name": table_name},
+    ).mappings().one_or_none()
+    if row is None:
+        return _empty_stats()
+    return {
+        "row_count": int(row["row_count"]),
+        "estimated": True,
+        "table_bytes": int(row["table_bytes"]),
+        "index_bytes": int(row["index_bytes"]),
+        "total_bytes": int(row["total_bytes"]),
+        "analyzed_at": int(row["analyzed_at"]) if row["analyzed_at"] is not None else None,
+    }
 
 
 def _empty_stats() -> dict[str, object]:

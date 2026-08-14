@@ -15,9 +15,8 @@ does not.
 Exploration is available by default and can be disabled explicitly with
 ``WEBARCHIVER_SITE_AI_LIVE_EXPLORE=0``. The tool adds no fetch-count budget or
 local pacing layer. Every actual transport still consumes the mandatory
-PostgreSQL global per-apex policy. Cross-origin HTTP(S) URLs are accepted so an
-agent can inspect public API and media origins discovered while understanding a
-site.
+PostgreSQL global per-apex policy. Cross-apex requests require an exact URL
+seeded by the host or observed in a successful response in this capability.
 """
 
 from __future__ import annotations
@@ -36,26 +35,44 @@ from webarchiver.capture.global_politeness import (
     RateLimitUnavailable,
     canonical_apex_hostname,
 )
+from webarchiver.capture.base import is_html_content_type
 from webarchiver.capture.network_policy import (
     NetworkTargetBlocked,
     require_public_http_url,
 )
 from webarchiver.capture.politeness import apex_throttle
 from webarchiver.capture.request_cost import request_cost_for_url
+from webarchiver.db.enums import ProxyHealth
+from webarchiver.site_ai.live_fetch_headers import (
+    validate_live_fetch_request_headers,
+)
+from webarchiver.site_ai.live_fetch_provenance import LiveFetchProvenance
+from webarchiver.url_identity import canonical_wire_url
 
 LIVE_EXPLORE_ENV = "WEBARCHIVER_SITE_AI_LIVE_EXPLORE"
 DIRECT_FETCH_ROUTE_ID = "direct"
 AUTO_POOL_FETCH_ROUTE_ID = "pool:auto"
-DEFAULT_FETCH_ROUTE_ID = AUTO_POOL_FETCH_ROUTE_ID
 _BODY_HEAD_CHARS = 1200
 _BODY_CHUNK_MAX_CHARS = 8000
 _BODY_OFFSET_MAX = 10_000_000
 _BODY_QUERY_MAX_CHARS = 200
+_BODY_QUERIES_MAX_ITEMS = 8
 _BODY_MATCH_LIMIT_MAX = 10
 _BODY_MATCH_CONTEXT_MAX_CHARS = 1000
+_BODY_MATCH_OUTPUT_MAX_CHARS = 8000
 _LIVE_RESPONSE_CACHE_MAX_ITEMS = 8
 _LIVE_RESPONSE_CACHE_MAX_CHARS = 1_000_000
 _LIVE_RESPONSE_HANDLE_ATTEMPTS = 8
+_UNKNOWN_RESPONSE_HANDLE_RECOVERY = (
+    "Only the 8 most recently created textual response handles are retained in "
+    "this session. Do not guess or retry this handle. If the evidence is still "
+    "necessary, fetch its original URL once to obtain a new handle."
+)
+_FETCH_ROUTE_RECOVERY = (
+    "Do not retry the failed route_id. If the same URL is still necessary, make "
+    "at most one new fetch_live_url call with retry_route_id; otherwise continue "
+    "without this evidence. The host has not retried the network request."
+)
 _URL_CHARS = 500
 _OPAQUE_ROUTE_TOKEN_CHARS = 20
 _ROUTE_TOKEN_KEY = secrets.token_bytes(32)
@@ -102,11 +119,81 @@ def _title_of(html: str | None) -> str | None:
     return html[open_end + 1 : close].strip()[:300] or None
 
 
-def _decoded_body_text(capture_result: Any) -> str:
-    text = capture_result.html or capture_result.text_content
-    if text is None and capture_result.raw_bytes is not None:
-        text = capture_result.raw_bytes.decode("utf-8", "replace")
-    return str(text or "")
+def _is_textual_content_type(content_type: object) -> bool:
+    media_type = str(content_type or "").split(";", 1)[0].strip().casefold()
+    return bool(
+        media_type.startswith("text/")
+        or media_type
+        in {
+            "application/json",
+            "application/javascript",
+            "application/x-javascript",
+            "application/xhtml+xml",
+            "application/xml",
+        }
+        or media_type.endswith("+json")
+        or media_type.endswith("+xml")
+    )
+
+
+def _decode_textual_raw_body(raw_bytes: bytes, content_type: object) -> str | None:
+    if not _is_textual_content_type(content_type):
+        return None
+    charset = "utf-8"
+    for parameter in str(content_type or "").split(";")[1:]:
+        name, separator, value = parameter.partition("=")
+        if separator and name.strip().casefold() == "charset":
+            candidate = value.strip().strip("\"'").casefold()
+            if (
+                not candidate
+                or len(candidate) > 64
+                or not all(
+                    character.isalnum() or character in {"-", "_", "."}
+                    for character in candidate
+                )
+            ):
+                return None
+            charset = candidate
+            break
+    try:
+        return raw_bytes.decode(charset, "strict")
+    except (LookupError, UnicodeDecodeError):
+        return None
+
+
+def _capture_body_observation(
+    capture_result: Any,
+) -> tuple[bytes | None, str | None, str, str | None]:
+    """Bind byte identity and optional text to one captured response."""
+
+    html = capture_result.html
+    text_content = capture_result.text_content
+    decoded_text = (
+        str(html)
+        if html is not None
+        else str(text_content) if text_content is not None else None
+    )
+    raw_bytes = capture_result.raw_bytes
+    if decoded_text is None and raw_bytes is not None:
+        decoded_text = _decode_textual_raw_body(
+            raw_bytes,
+            capture_result.content_type,
+        )
+    if raw_bytes is not None:
+        return (
+            bytes(raw_bytes),
+            decoded_text,
+            "text" if decoded_text is not None else "bytes_only",
+            "capture_raw_bytes",
+        )
+    if decoded_text is not None:
+        return (
+            decoded_text.encode("utf-8", errors="surrogateescape"),
+            decoded_text,
+            "text",
+            "text_utf8_fallback",
+        )
+    return None, None, "unavailable", None
 
 
 def _body_chunk(
@@ -127,10 +214,11 @@ def _body_chunk(
 
 def _body_arguments(
     arguments: dict[str, object],
-) -> tuple[int, int, str | None, int, int] | dict[str, object]:
+) -> tuple[int, int, tuple[str, ...], int, int] | dict[str, object]:
     raw_offset = arguments.get("body_offset", 0)
     raw_chars = arguments.get("body_chars", _BODY_HEAD_CHARS)
     raw_query = arguments.get("body_query")
+    raw_queries = arguments.get("body_queries")
     raw_match_limit = arguments.get("body_match_limit", 5)
     raw_context = arguments.get("body_match_context_chars", 300)
     if (
@@ -143,13 +231,53 @@ def _body_arguments(
         or raw_chars < 1
         or raw_chars > _BODY_CHUNK_MAX_CHARS
     ):
-        return {"status": "error", "error": "invalid_body_range"}
-    if raw_query is not None and (
-        not isinstance(raw_query, str)
-        or not raw_query
-        or len(raw_query) > _BODY_QUERY_MAX_CHARS
-    ):
-        return {"status": "error", "error": "invalid_body_query"}
+        return {
+            "status": "error",
+            "error": "invalid_body_range",
+            "limits": {
+                "body_offset": {"minimum": 0, "maximum": _BODY_OFFSET_MAX},
+                "body_chars": {"minimum": 1, "maximum": _BODY_CHUNK_MAX_CHARS},
+            },
+        }
+    if raw_query is not None and raw_queries is not None:
+        return {"status": "error", "error": "ambiguous_body_query"}
+    queries: tuple[str, ...]
+    if raw_query is not None:
+        if (
+            not isinstance(raw_query, str)
+            or not raw_query
+            or len(raw_query) > _BODY_QUERY_MAX_CHARS
+        ):
+            return {
+                "status": "error",
+                "error": "invalid_body_query",
+                "limits": {"body_query_max_chars": _BODY_QUERY_MAX_CHARS},
+            }
+        queries = (raw_query,)
+    elif raw_queries is not None:
+        valid_queries = (
+            isinstance(raw_queries, list)
+            and 1 <= len(raw_queries) <= _BODY_QUERIES_MAX_ITEMS
+            and all(
+                isinstance(query, str)
+                and bool(query)
+                and len(query) <= _BODY_QUERY_MAX_CHARS
+                for query in raw_queries
+            )
+        )
+        if not valid_queries or len(set(raw_queries)) != len(raw_queries):
+            return {
+                "status": "error",
+                "error": "invalid_body_queries",
+                "limits": {
+                    "maximum_items": _BODY_QUERIES_MAX_ITEMS,
+                    "item_max_chars": _BODY_QUERY_MAX_CHARS,
+                    "unique_items": True,
+                },
+            }
+        queries = tuple(raw_queries)
+    else:
+        queries = ()
     if (
         isinstance(raw_match_limit, bool)
         or not isinstance(raw_match_limit, int)
@@ -158,24 +286,36 @@ def _body_arguments(
         or not isinstance(raw_context, int)
         or not 1 <= raw_context <= _BODY_MATCH_CONTEXT_MAX_CHARS
     ):
-        return {"status": "error", "error": "invalid_body_match_range"}
+        return {
+            "status": "error",
+            "error": "invalid_body_match_range",
+            "limits": {
+                "body_match_limit": {
+                    "minimum": 1,
+                    "maximum": _BODY_MATCH_LIMIT_MAX,
+                },
+                "body_match_context_chars": {
+                    "minimum": 1,
+                    "maximum": _BODY_MATCH_CONTEXT_MAX_CHARS,
+                },
+            },
+        }
     return (
         int(raw_offset),
         int(raw_chars),
-        raw_query,
+        queries,
         int(raw_match_limit),
         int(raw_context),
     )
 
 
-def _body_matches(
+def _body_match_offsets(
     text: str,
     query: str,
     *,
     limit: int,
-    context_chars: int,
-) -> tuple[list[dict[str, object]], bool]:
-    matches: list[dict[str, object]] = []
+) -> tuple[list[int], bool]:
+    matches: list[int] = []
     offset = 0
     truncated = False
     while True:
@@ -185,17 +325,109 @@ def _body_matches(
         if len(matches) >= limit:
             truncated = True
             break
-        start = max(0, found - context_chars // 2)
-        end = min(len(text), found + len(query) + context_chars // 2)
-        matches.append(
-            {
-                "match_offset": found,
-                "chunk_offset": start,
-                "body_chunk": text[start:end],
-            }
-        )
+        matches.append(found)
         offset = found + max(1, len(query))
     return matches, truncated
+
+
+def _merged_body_intervals(
+    intervals: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(intervals):
+        if not merged or start > merged[-1][1]:
+            merged.append((start, end))
+            continue
+        previous_start, previous_end = merged[-1]
+        merged[-1] = (previous_start, max(previous_end, end))
+    return merged
+
+
+def _body_query_observation(
+    text: str,
+    queries: tuple[str, ...],
+    *,
+    limit: int,
+    context_chars: int,
+) -> dict[str, object]:
+    """Search one cached body and share bounded context across all literals."""
+
+    offsets_by_query: list[list[int]] = []
+    source_truncated: list[bool] = []
+    for query in queries:
+        offsets, truncated = _body_match_offsets(text, query, limit=limit)
+        offsets_by_query.append(offsets)
+        source_truncated.append(truncated)
+
+    # Round-robin selection keeps one frequent literal from consuming the
+    # shared body-text allowance before another literal returns any evidence.
+    candidates: list[tuple[int, int, int, int]] = []
+    for match_index in range(limit):
+        for query_index, offsets in enumerate(offsets_by_query):
+            if match_index >= len(offsets):
+                continue
+            match_offset = offsets[match_index]
+            start = max(0, match_offset - context_chars // 2)
+            end = min(
+                len(text),
+                match_offset + len(queries[query_index]) + context_chars // 2,
+            )
+            candidates.append((query_index, match_offset, start, end))
+
+    selected: list[tuple[int, int, int, int]] = []
+    selected_intervals: list[tuple[int, int]] = []
+    output_truncated_by_query = [False] * len(queries)
+    for candidate in candidates:
+        query_index, _match_offset, start, end = candidate
+        proposed = _merged_body_intervals([*selected_intervals, (start, end)])
+        if sum(
+            interval_end - interval_start for interval_start, interval_end in proposed
+        ) <= (_BODY_MATCH_OUTPUT_MAX_CHARS):
+            selected.append(candidate)
+            selected_intervals = proposed
+        else:
+            output_truncated_by_query[query_index] = True
+
+    chunks = [
+        {
+            "chunk_index": index,
+            "chunk_offset": start,
+            "body_chunk": text[start:end],
+        }
+        for index, (start, end) in enumerate(selected_intervals)
+    ]
+    chunk_by_match: dict[tuple[int, int], int] = {}
+    for query_index, match_offset, start, end in selected:
+        chunk_index = next(
+            index
+            for index, (chunk_start, chunk_end) in enumerate(selected_intervals)
+            if chunk_start <= start and end <= chunk_end
+        )
+        chunk_by_match[(query_index, match_offset)] = chunk_index
+
+    return {
+        "body_query_results": [
+            {
+                "query": query,
+                "matches": [
+                    {
+                        "match_offset": match_offset,
+                        "chunk_index": chunk_by_match.get((index, match_offset)),
+                    }
+                    for match_offset in offsets_by_query[index]
+                ],
+                "matches_truncated": source_truncated[index],
+                "match_context_truncated": output_truncated_by_query[index],
+            }
+            for index, query in enumerate(queries)
+        ],
+        "body_match_chunks": chunks,
+        "body_match_output_chars": sum(
+            len(str(chunk["body_chunk"])) for chunk in chunks
+        ),
+        "body_match_output_limit_chars": _BODY_MATCH_OUTPUT_MAX_CHARS,
+        "body_match_output_truncated": any(output_truncated_by_query),
+    }
 
 
 def _render_body_observation(
@@ -204,15 +436,12 @@ def _render_body_observation(
     *,
     offset: int,
     chars: int,
-    query: str | None,
+    queries: tuple[str, ...],
     match_limit: int,
     match_context_chars: int,
     include_chunk: bool,
 ) -> None:
     payload["body_total_chars"] = len(text)
-    payload["body_sha256"] = hashlib.sha256(
-        text.encode("utf-8", errors="surrogateescape")
-    ).hexdigest()
     if include_chunk:
         chunk, _total, next_offset = _body_chunk(text, offset=offset, chars=chars)
         payload["body_offset"] = offset
@@ -222,16 +451,15 @@ def _render_body_observation(
             if offset == 0:
                 payload["body_head"] = chunk
             payload["body_chunk"] = chunk
-    if query is not None:
-        matches, truncated = _body_matches(
-            text,
-            query,
-            limit=match_limit,
-            context_chars=match_context_chars,
+    if queries:
+        payload.update(
+            _body_query_observation(
+                text,
+                queries,
+                limit=match_limit,
+                context_chars=match_context_chars,
+            )
         )
-        payload["body_query"] = query
-        payload["body_matches"] = matches
-        payload["body_matches_truncated"] = truncated
 
 
 def _response_cache(context: Any) -> dict[str, object] | None:
@@ -271,6 +499,45 @@ def _cache_response(
     return handle
 
 
+def live_response_samples(
+    context: Any,
+    handles: object,
+    *,
+    maximum: int = _LIVE_RESPONSE_CACHE_MAX_ITEMS,
+) -> list[dict[str, str]]:
+    """Resolve current-session handles for host-side authoring tools.
+
+    Full response bodies never cross the model boundary through this helper.
+    Callers receive only the in-process values needed to run another audited
+    authoring capability, such as codec induction or validation.
+    """
+
+    if not isinstance(handles, list) or not handles:
+        raise ValueError("response_handles must be a non-empty list")
+    if len(handles) > max(1, int(maximum)):
+        raise ValueError("response_handles exceeds the session response limit")
+    cache = _response_cache(context)
+    if cache is None:
+        raise ValueError("live response cache is unavailable")
+    samples: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_handle in handles:
+        if not isinstance(raw_handle, str) or not raw_handle.strip():
+            raise ValueError("response_handles must contain non-empty strings")
+        handle = raw_handle.strip()
+        if handle in seen:
+            raise ValueError("response_handles must not contain duplicates")
+        seen.add(handle)
+        cached = cache.get(handle)
+        if not isinstance(cached, _CachedLiveResponse):
+            raise ValueError("unknown or expired live response handle")
+        url = str(cached.payload.get("final_url") or "").strip()
+        if not url:
+            raise ValueError("live response has no final URL")
+        samples.append({"handle": handle, "url": url, "html": cached.body})
+    return samples
+
+
 def _opaque_route_id(proxy_endpoint_id: int, proxy_url: str) -> str:
     material = f"webarchiver-site-ai-route-v1\0{proxy_endpoint_id}\0{proxy_url}".encode(
         "utf-8", errors="surrogateescape"
@@ -297,14 +564,16 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC)
 
 
-def _endpoint_availability(row: Any, *, pool_enabled: bool, now: datetime) -> tuple[bool, str]:
+def _endpoint_availability(
+    row: Any, *, pool_enabled: bool, now: datetime
+) -> tuple[bool, str]:
     if not pool_enabled:
         return False, "pool_disabled"
     if bool(row.is_deleted):
         return False, "deleted"
     if not bool(row.enabled):
         return False, "disabled"
-    if str(row.health or "").casefold() == "dead":
+    if row.health == ProxyHealth.DEAD:
         return False, "dead"
     cooldown_until = _as_utc(row.cooldown_until)
     if cooldown_until is not None and cooldown_until > now:
@@ -346,7 +615,9 @@ def _successful_route_observations(context: Any) -> dict[int | None, int]:
     }
 
 
-def list_fetch_routes(context: Any, _arguments: dict[str, object] | None = None) -> dict[str, object]:
+def list_fetch_routes(
+    context: Any, _arguments: dict[str, object] | None = None
+) -> dict[str, object]:
     """List usable network routes without revealing proxy endpoint material."""
     if not live_explore_enabled():
         return {"status": "error", "error": "live_exploration_disabled"}
@@ -385,13 +656,13 @@ def list_fetch_routes(context: Any, _arguments: dict[str, object] | None = None)
     pool_successes = sum(
         count for endpoint_id, count in observations.items() if endpoint_id is not None
     )
-    default_route_id = AUTO_POOL_FETCH_ROUTE_ID if auto_available else DIRECT_FETCH_ROUTE_ID
+    default_route_id = (
+        AUTO_POOL_FETCH_ROUTE_ID if auto_available else DIRECT_FETCH_ROUTE_ID
+    )
     recommended_route_id = (
         DIRECT_FETCH_ROUTE_ID
         if direct_successes > pool_successes
-        else AUTO_POOL_FETCH_ROUTE_ID
-        if auto_available
-        else DIRECT_FETCH_ROUTE_ID
+        else AUTO_POOL_FETCH_ROUTE_ID if auto_available else DIRECT_FETCH_ROUTE_ID
     )
     direct_route = {
         "route_id": DIRECT_FETCH_ROUTE_ID,
@@ -407,17 +678,23 @@ def list_fetch_routes(context: Any, _arguments: dict[str, object] | None = None)
         "availability": (
             "observed_success"
             if auto_available and pool_successes > 0
-            else "ready"
-            if auto_available
-            else "pool_disabled"
-            if not settings.proxy_pool_enabled
-            else "no_available_endpoints"
+            else (
+                "ready"
+                if auto_available
+                else (
+                    "pool_disabled"
+                    if not settings.proxy_pool_enabled
+                    else "no_available_endpoints"
+                )
+            )
         ),
         "available_endpoint_count": available_count,
         "endpoint_count": len(rows),
         "observed_apex_success_count": pool_successes,
     }
-    primary = auto_route if recommended_route_id == AUTO_POOL_FETCH_ROUTE_ID else direct_route
+    primary = (
+        auto_route if recommended_route_id == AUTO_POOL_FETCH_ROUTE_ID else direct_route
+    )
     secondary = direct_route if primary is auto_route else auto_route
     routes: list[dict[str, object]] = [primary, secondary, *endpoint_routes]
     return {
@@ -426,14 +703,19 @@ def list_fetch_routes(context: Any, _arguments: dict[str, object] | None = None)
         "recommended_route_id": recommended_route_id,
         "probe_guidance": (
             "Representative success can justify reusing a route for similar requests. "
-            "On connect, timeout, TLS, or blocking failure, retry through another available route."
+            "Do not reuse a stale or unavailable route. On connect, timeout, TLS, or "
+            "proxy-sensitive blocking failure, try another currently available route at "
+            "most once. An ordinary HTTP non-2xx response is evidence, not by itself a "
+            "route failure."
         ),
         "routes": routes,
     }
 
 
-def _resolve_fetch_route(context: Any, route_id: str) -> tuple[_ResolvedFetchRoute | None, dict[str, object] | None]:
-    normalized = route_id.strip() or DEFAULT_FETCH_ROUTE_ID
+def _resolve_fetch_route(
+    context: Any, route_id: str
+) -> tuple[_ResolvedFetchRoute | None, dict[str, object] | None]:
+    normalized = route_id.strip() or DIRECT_FETCH_ROUTE_ID
     if normalized == DIRECT_FETCH_ROUTE_ID:
         return _ResolvedFetchRoute(route_id=DIRECT_FETCH_ROUTE_ID), None
 
@@ -511,6 +793,66 @@ def _resolve_fetch_route(context: Any, route_id: str) -> tuple[_ResolvedFetchRou
     )
 
 
+def _catalog_default_fetch_route_id(context: Any) -> str:
+    catalog = list_fetch_routes(context)
+    if catalog.get("status") != "ok":
+        return DIRECT_FETCH_ROUTE_ID
+    route_id = str(catalog.get("default_route_id") or "").strip()
+    if route_id not in {DIRECT_FETCH_ROUTE_ID, AUTO_POOL_FETCH_ROUTE_ID}:
+        return DIRECT_FETCH_ROUTE_ID
+    return route_id
+
+
+def _catalog_retry_fetch_route_id(context: Any, failed_route_id: str) -> str | None:
+    """Return one different, currently advertised, credential-safe route."""
+
+    try:
+        catalog = list_fetch_routes(context)
+    except Exception:
+        return None
+    if catalog.get("status") != "ok":
+        return None
+    routes = catalog.get("routes")
+    if not isinstance(routes, list):
+        return None
+    available_ids: list[str] = []
+    for route in routes:
+        if not isinstance(route, dict) or route.get("available") is not True:
+            continue
+        route_id = str(route.get("route_id") or "").strip()
+        if _safe_route_id_for_output(route_id) == route_id:
+            available_ids.append(route_id)
+    failed_safe_id = _safe_route_id_for_output(failed_route_id.strip())
+    preferred = (
+        str(catalog.get("recommended_route_id") or "").strip(),
+        str(catalog.get("default_route_id") or "").strip(),
+        DIRECT_FETCH_ROUTE_ID,
+        *available_ids,
+    )
+    for route_id in preferred:
+        if route_id != failed_safe_id and route_id in available_ids:
+            return route_id
+    return None
+
+
+def _route_error_with_recovery(
+    context: Any,
+    failed_route_id: str,
+    route_error: dict[str, object],
+) -> dict[str, object]:
+    if route_error.get("error") not in {
+        "unknown_fetch_route",
+        "fetch_route_unavailable",
+    }:
+        return route_error
+    payload = dict(route_error)
+    retry_route_id = _catalog_retry_fetch_route_id(context, failed_route_id)
+    if retry_route_id is not None:
+        payload["retry_route_id"] = retry_route_id
+        payload["recovery"] = _FETCH_ROUTE_RECOVERY
+    return payload
+
+
 def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, object]:
     """Fetch or continue one bounded in-memory live response observation."""
     if not live_explore_enabled():
@@ -518,29 +860,36 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
     body_arguments = _body_arguments(arguments)
     if isinstance(body_arguments, dict):
         return body_arguments
-    body_offset, body_chars, body_query, match_limit, match_context_chars = (
+    body_offset, body_chars, body_queries, match_limit, match_context_chars = (
         body_arguments
     )
-    url = str(arguments.get("url") or "").strip()
+    raw_url = arguments.get("url")
+    url = raw_url if type(raw_url) is str else ""
     requested_handle = str(arguments.get("response_handle") or "").strip()
     if requested_handle:
         if url:
             return {"status": "error", "error": "ambiguous_live_response"}
+        if "request_headers" in arguments:
+            return {"status": "error", "error": "request_headers_url_only"}
         cache = _response_cache(context)
         cached = None if cache is None else cache.get(requested_handle)
         if not isinstance(cached, _CachedLiveResponse):
-            return {"status": "error", "error": "unknown_response_handle"}
+            return {
+                "status": "error",
+                "error": "unknown_response_handle",
+                "recovery": _UNKNOWN_RESPONSE_HANDLE_RECOVERY,
+            }
         payload = dict(cached.payload)
         _render_body_observation(
             payload,
             cached.body,
             offset=body_offset,
             chars=body_chars,
-            query=body_query,
+            queries=body_queries,
             match_limit=match_limit,
             match_context_chars=match_context_chars,
             include_chunk=(
-                body_query is None
+                not body_queries
                 or "body_offset" in arguments
                 or "body_chars" in arguments
             ),
@@ -548,8 +897,27 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         return payload
     if not url:
         return {"status": "error", "error": "url_or_response_handle_required"}
+    request_headers, request_header_error = validate_live_fetch_request_headers(
+        arguments.get("request_headers")
+    )
+    if request_header_error is not None:
+        return request_header_error
     transport = str(arguments.get("transport") or "http").strip().lower()
-    route_id = str(arguments.get("route_id") or DEFAULT_FETCH_ROUTE_ID).strip()
+    try:
+        url = canonical_wire_url(url)
+    except ValueError:
+        return {"status": "error", "error": "invalid_url"}
+    provenance = getattr(context, "live_fetch_provenance", None)
+    if not isinstance(provenance, LiveFetchProvenance):
+        return {
+            "status": "error",
+            "error": "live_fetch_provenance_unavailable",
+        }
+    if not provenance.admits(url):
+        return {
+            "status": "error",
+            "error": "cross_apex_provenance_required",
+        }
     try:
         require_public_http_url(url)
     except NetworkTargetBlocked as exc:
@@ -560,9 +928,13 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
             "error": "invalid_transport",
             "transport": transport[:40],
         }
+    raw_route_id = arguments.get("route_id")
+    route_id = str(raw_route_id or "").strip()
+    if not route_id:
+        route_id = _catalog_default_fetch_route_id(context)
     route, route_error = _resolve_fetch_route(context, route_id)
     if route_error is not None:
-        return route_error
+        return _route_error_with_recovery(context, route_id, route_error)
     assert route is not None
 
     try:
@@ -586,16 +958,10 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
 
     try:
         if transport == "browser":
-            from webarchiver.capture.playwright_capture import capture_with_playwright
-
-            browser_kwargs: dict[str, object] = {
-                "proxy": route.proxy_url,
-                "fallback_to_requests": False,
-                "url_validator": require_public_http_url,
-            }
-            if route.proxy_endpoint_id is None:
-                browser_kwargs["ignore_capture_proxy"] = True
-            capture_result = capture_with_playwright(url, **browser_kwargs)
+            # Chromium owns both its sockets and proxy CONNECT/hostname
+            # resolution.  Until it can consume the same numeric-target
+            # transport as HTTP exploration, browser authoring fails closed.
+            raise NetworkTargetBlocked("connection_pin_unavailable")
         else:
             from webarchiver.capture.requests_capture import fetch_url
 
@@ -603,15 +969,27 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
                 "proxy": route.proxy_url,
                 "url_validator": require_public_http_url,
             }
+            if request_headers:
+                fetch_kwargs["headers"] = request_headers
+                fetch_kwargs["initial_headers_only"] = True
             if route.proxy_endpoint_id is None:
-                fetch_kwargs.update(trust_env=False, ignore_capture_proxy=True)
+                fetch_kwargs.update(
+                    trust_env=False,
+                    ignore_capture_proxy=True,
+                    pin_direct_connections=True,
+                )
+            else:
+                fetch_kwargs.update(
+                    trust_env=False,
+                    pin_proxy_target_connections=True,
+                )
             capture_result = fetch_url(url, **fetch_kwargs)
         require_public_http_url(capture_result.final_url or url)
     except NetworkTargetBlocked as exc:
         # Redirect targets are screened by an HTTP request hook or browser
-        # routing and checked again before returning the observation. This does
-        # not pin the transport's DNS answer; the network layer must enforce
-        # egress policy.
+        # routing. Direct HTTP additionally pins every newly created socket;
+        # browser and proxy paths fail closed unless their separate boundary is
+        # available.
         # Never echo a target or resolved route: either may contain credentials.
         return _network_target_error(exc)
     except Exception as exc:
@@ -669,35 +1047,93 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         title = _title_of(capture_result.html)
         if title:
             payload["title"] = title
-        raw_body = capture_result.raw_bytes
-        text_body = capture_result.html or capture_result.text_content or ""
-        payload["body_bytes"] = (
-            len(raw_body)
-            if raw_body is not None
-            else len(text_body.encode("utf-8", errors="surrogateescape"))
+        captured_bytes, decoded_body, observation, hash_basis = (
+            _capture_body_observation(capture_result)
         )
-        decoded_body = _decoded_body_text(capture_result)
-        _cache_response(context, payload, decoded_body)
-        _render_body_observation(
-            payload,
-            decoded_body,
-            offset=body_offset,
-            chars=body_chars,
-            query=body_query,
-            match_limit=match_limit,
-            match_context_chars=match_context_chars,
-            include_chunk=True,
-        )
+        payload["body_observation"] = observation
+        payload["body_text_available"] = decoded_body is not None
+        if captured_bytes is not None:
+            payload["body_bytes"] = len(captured_bytes)
+            payload["body_sha256"] = hashlib.sha256(captured_bytes).hexdigest()
+            payload["body_sha256_basis"] = hash_basis
+        if decoded_body is not None:
+            _cache_response(context, payload, decoded_body)
+            _render_body_observation(
+                payload,
+                decoded_body,
+                offset=body_offset,
+                chars=body_chars,
+                queries=body_queries,
+                match_limit=match_limit,
+                match_context_chars=match_context_chars,
+                include_chunk=True,
+            )
+        elif body_queries:
+            payload["body_query_unavailable"] = "body_text_unavailable"
     if fetch_error:
         payload["error"] = fetch_error
+    if succeeded and capture_result is not None:
+        _publish_successful_provenance(
+            provenance,
+            capture_result,
+            final_url=final_url,
+            transport=transport,
+            request_headers_present=bool(request_headers),
+        )
     return payload
+
+
+def _publish_successful_provenance(
+    provenance: LiveFetchProvenance,
+    capture_result: Any,
+    *,
+    final_url: str,
+    transport: str,
+    request_headers_present: bool,
+) -> None:
+    """Publish only bounded facts produced by one successful host fetch."""
+
+    # Request headers are model-authored and can influence redirects or a
+    # reflected response body.  The tool contract therefore treats a
+    # header-shaped fetch as evidence for that one already-admitted URL only;
+    # it must not mint any new final/redirect/resource/body URL authority.
+    if request_headers_present:
+        return
+
+    observed: list[str] = [final_url]
+    metadata = getattr(capture_result, "metadata", None)
+    if isinstance(metadata, dict):
+        redirects = metadata.get("redirect_urls")
+        if isinstance(redirects, list):
+            observed.extend(value for value in redirects if type(value) is str)
+        if transport == "browser":
+            resources = metadata.get("resource_urls")
+            if isinstance(resources, list):
+                observed.extend(value for value in resources if type(value) is str)
+
+    html = getattr(capture_result, "html", None)
+    if isinstance(html, str) and is_html_content_type(
+        getattr(capture_result, "content_type", None)
+    ):
+        from webarchiver.site_ai.discovery import discover_urls
+
+        try:
+            observed.extend(discover_urls(html, final_url))
+        except (TypeError, ValueError):
+            pass
+    provenance.publish(observed)
 
 
 def _network_target_error(exc: NetworkTargetBlocked) -> dict[str, object]:
     reason = str(exc)
     if reason == "invalid_url":
         return {"status": "error", "error": "invalid_url"}
-    if reason not in {"dns_resolution_failed", "non_public_target"}:
+    if reason not in {
+        "dns_resolution_failed",
+        "non_public_target",
+        "connection_pin_unavailable",
+        "proxy_secondary_resolution_unavailable",
+    }:
         reason = "non_public_target"
     return {
         "status": "error",
@@ -719,10 +1155,10 @@ def _route_response_ok(capture_result: object, http_status: object) -> bool:
 
 __all__ = [
     "AUTO_POOL_FETCH_ROUTE_ID",
-    "DEFAULT_FETCH_ROUTE_ID",
     "DIRECT_FETCH_ROUTE_ID",
     "LIVE_EXPLORE_ENV",
     "fetch_live_url",
+    "live_response_samples",
     "list_fetch_routes",
     "live_explore_enabled",
 ]

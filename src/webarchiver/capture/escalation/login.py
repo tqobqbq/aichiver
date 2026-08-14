@@ -36,7 +36,7 @@ def attempt_login(
     storage_state: dict | None = None,
     user_agent: str | None = None,
 ) -> LoginResult:
-    if credential.login_kind == "browser":
+    if credential.browser_login:
         return _browser_login(credential, proxy_url=proxy_url, storage_state=storage_state, user_agent=user_agent)
     return _form_post_login(credential, proxy_url=proxy_url, cookies=cookies, user_agent=user_agent)
 

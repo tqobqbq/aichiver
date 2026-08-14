@@ -9,7 +9,7 @@ meta-tools. Pure logic; the stdio transport lives in
 from __future__ import annotations
 
 import json
-import logging
+from collections.abc import Callable, Collection
 from copy import deepcopy
 from typing import Any
 
@@ -19,6 +19,9 @@ from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from webarchiver.site_ai.tool_catalog import (
     BUILD_DIRECT_TOOL_NAMES,
     BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+    DRAFT_FILE_ARGUMENT_ERROR_RECOVERY,
+    PATCH_DRAFT_FILES_MINIMAL_ARGUMENTS,
+    READ_DRAFT_FILES_MINIMAL_ARGUMENTS,
     site_ai_tool_definitions,
 )
 from webarchiver.site_ai.tools import (
@@ -29,12 +32,15 @@ from webarchiver.site_ai.tools import (
     tool_available_in_phase,
 )
 
-
 META_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "list_tools",
         "description": "Escape hatch: list low-frequency tools only for one named capability absent from the direct path.",
-        "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {},
+        },
     },
     {
         "name": "describe_tool",
@@ -75,7 +81,10 @@ _CAPTURE_SUMMARY_LIMIT = 10
 _CAPTURE_URL_CHARS = 300
 _CAPTURE_CONTENT_TYPE_CHARS = 100
 
-_LOGGER = logging.getLogger(__name__)
+_DIRECT_ARGUMENT_EXAMPLES = {
+    "patch_draft_files": PATCH_DRAFT_FILES_MINIMAL_ARGUMENTS,
+    "read_draft_files": READ_DRAFT_FILES_MINIMAL_ARGUMENTS,
+}
 _META_DEFINITIONS_BY_NAME = {
     str(definition["name"]): definition for definition in META_TOOL_DEFINITIONS
 }
@@ -83,13 +92,14 @@ if len(_META_DEFINITIONS_BY_NAME) != len(META_TOOL_DEFINITIONS):  # pragma: no c
     raise RuntimeError("duplicate Site-AI MCP meta-tool definition")
 
 
-
 def _one_line(text: str) -> str:
     stripped = str(text or "").strip()
     return stripped.splitlines()[0][:200] if stripped else ""
 
 
-def _schema_error_sort_key(error: JsonSchemaValidationError) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _schema_error_sort_key(
+    error: JsonSchemaValidationError,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return (
         tuple(str(part) for part in error.absolute_path),
         tuple(str(part) for part in error.absolute_schema_path),
@@ -122,6 +132,30 @@ def _missing_required_property(error: JsonSchemaValidationError) -> str | None:
     return None
 
 
+def _not_required_properties(
+    error: JsonSchemaValidationError,
+) -> tuple[str, ...]:
+    """Name a violated ``not: {required: ...}`` shape without guessing."""
+
+    if error.validator != "not" or not isinstance(error.instance, dict):
+        return ()
+    forbidden_schema = error.validator_value
+    if not isinstance(forbidden_schema, dict):
+        return ()
+    forbidden = forbidden_schema.get("required")
+    if not isinstance(forbidden, list) or not forbidden:
+        return ()
+    companion = error.schema.get("required")
+    names = [
+        name
+        for group in (companion, forbidden)
+        if isinstance(group, list)
+        for name in group
+        if isinstance(name, str) and name in error.instance
+    ]
+    return tuple(sorted(set(names))) if len(set(names)) >= 2 else ()
+
+
 def _schema_error_reason(error: JsonSchemaValidationError) -> str:
     validator = str(error.validator or "schema")
     if validator == "required":
@@ -134,8 +168,7 @@ def _schema_error_reason(error: JsonSchemaValidationError) -> str:
         properties = error.schema.get("properties", {})
         if isinstance(instance, dict) and isinstance(properties, dict):
             unknown = sorted(
-                _schema_property_name(name)
-                for name in set(instance) - set(properties)
+                _schema_property_name(name) for name in set(instance) - set(properties)
             )
             if unknown:
                 rendered = ", ".join(repr(name) for name in unknown[:3])
@@ -177,16 +210,38 @@ def _schema_error_reason(error: JsonSchemaValidationError) -> str:
                 rendered = ", ".join(repr(option) for option in options)
                 return f"requires one of {rendered}"
         return "must match one declared shape"
+    if validator == "not":
+        names = _not_required_properties(error)
+        if names:
+            rendered = " and ".join(repr(name) for name in names)
+            return f"must not combine {rendered}"
+        return "violates the declared exclusion constraint"
     if validator == "minItems":
         return f"must contain at least {int(error.validator_value)} item(s)"
     if validator == "maxItems":
         return f"must contain at most {int(error.validator_value)} item(s)"
-    if validator == "minProperties":
-        return f"must contain at least {int(error.validator_value)} property"
+    if validator in {"minProperties", "maxProperties"}:
+        bound = error.validator_value
+        if isinstance(bound, bool) or not isinstance(bound, int):
+            return f"violates the declared {validator} constraint"
+        if validator == "minProperties":
+            return f"must contain at least {bound} property"
+        return f"must contain at most {bound} properties"
     if validator == "uniqueItems":
         return "must not contain duplicate items"
-    if validator in {"minLength", "pattern", "minimum", "maximum"}:
-        return f"violates the declared {validator} constraint"
+    if validator in {"minLength", "maxLength", "minimum", "maximum"}:
+        bound = error.validator_value
+        if isinstance(bound, bool) or not isinstance(bound, (int, float)):
+            return f"violates the declared {validator} constraint"
+        if validator == "minLength":
+            return f"must contain at least {bound} character(s)"
+        if validator == "maxLength":
+            return f"must contain at most {bound} character(s)"
+        if validator == "minimum":
+            return f"must be at least {bound}"
+        return f"must be at most {bound}"
+    if validator == "pattern":
+        return "violates the declared pattern constraint"
     return f"violates the declared {validator} constraint"
 
 
@@ -237,14 +292,25 @@ def _tool_argument_error(
         Draft202012Validator(schema).iter_errors(arguments),
         key=_schema_error_sort_key,
     )
-    if not errors:
+    duplicate_path = _has_duplicate_file_path(name, arguments)
+    noop_replacement = _patch_noop_replacement(arguments) if not errors else None
+    if not errors and not duplicate_path and noop_replacement is None:
         return None
-    error = errors[0]
-    actionable = _actionable_schema_errors(error)
-    details = "; ".join(
-        f"{_schema_error_path(item)} {_schema_error_reason(item)}"
-        for item in actionable
-    )
+    if duplicate_path:
+        details = "$.files must contain each path at most once"
+    elif noop_replacement is not None:
+        file_index, replacement_index = noop_replacement
+        details = (
+            f"$.files[{file_index}].replacements[{replacement_index}] old and new "
+            "must differ"
+        )
+    else:
+        error = errors[0]
+        actionable = _actionable_schema_errors(error)
+        details = "; ".join(
+            f"{_schema_error_path(item)} {_schema_error_reason(item)}"
+            for item in actionable
+        )
     result: dict[str, Any] = {
         "status": "error",
         "error": "invalid_tool_arguments",
@@ -257,13 +323,70 @@ def _tool_argument_error(
     required = schema.get("required")
     if isinstance(required, list):
         result["required_properties"] = sorted(str(item) for item in required)
+    example = _DIRECT_ARGUMENT_EXAMPLES.get(name)
+    if example is not None:
+        result["minimal_argument_example"] = example
+        result["recovery"] = (
+            "Remove this no-op replacement; do not retry it unchanged."
+            if noop_replacement is not None
+            else DRAFT_FILE_ARGUMENT_ERROR_RECOVERY
+        )
     return result
+
+
+def _patch_noop_replacement(arguments: object) -> tuple[int, int] | None:
+    """Locate the first value-equal patch entry without echoing its content."""
+
+    if not isinstance(arguments, dict):
+        return None
+    files = arguments.get("files")
+    if not isinstance(files, list):
+        return None
+    for file_index, item in enumerate(files):
+        if not isinstance(item, dict):
+            continue
+        replacements = item.get("replacements")
+        if not isinstance(replacements, list):
+            continue
+        for replacement_index, replacement in enumerate(replacements):
+            if (
+                isinstance(replacement, dict)
+                and isinstance(replacement.get("old"), str)
+                and replacement.get("old") == replacement.get("new")
+            ):
+                return file_index, replacement_index
+    return None
+
+
+def _has_duplicate_file_path(name: str, arguments: object) -> bool:
+    if name not in _DIRECT_ARGUMENT_EXAMPLES or not isinstance(arguments, dict):
+        return False
+    files = arguments.get("files")
+    if not isinstance(files, list):
+        return False
+    seen: set[str] = set()
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        if not isinstance(path, str):
+            continue
+        if path in seen:
+            return True
+        seen.add(path)
+    return False
 
 
 class SiteAiMetaTools:
     """The autonomous MCP tools bound to one :class:`SiteAiToolContext`."""
 
-    def __init__(self, context: SiteAiToolContext) -> None:
+    def __init__(
+        self,
+        context: SiteAiToolContext,
+        *,
+        allowed_direct_tool_names: Collection[str] | None = None,
+        tool_call_gate: Callable[[str], str | None] | None = None,
+    ) -> None:
         definitions = site_ai_tool_definitions()
         self._defs = {str(definition["name"]): definition for definition in definitions}
         if len(self._defs) != len(definitions):
@@ -289,14 +412,36 @@ class SiteAiMetaTools:
             raise ValueError("SiteAiMetaTools requires the autonomous build context")
         self._phase = "build"
         self._execute = build_site_ai_tool_executor(context)
+        if tool_call_gate is not None and not callable(tool_call_gate):
+            raise TypeError("tool_call_gate must be callable or None")
+        self._tool_call_gate = tool_call_gate
         self._indirect_names = frozenset(self._defs) - frozenset(
             BUILD_DIRECT_TOOL_NAMES
         )
+        if allowed_direct_tool_names is None:
+            self._direct_names = tuple(BUILD_DIRECT_TOOL_NAMES)
+            self._restricted = False
+        else:
+            if isinstance(allowed_direct_tool_names, (str, bytes)):
+                raise TypeError("allowed direct tool names must be a collection")
+            allowed = tuple(allowed_direct_tool_names)
+            if (
+                any(type(name) is not str for name in allowed)
+                or len(allowed) != len(set(allowed))
+                or set(allowed) - set(BUILD_DIRECT_TOOL_NAMES)
+            ):
+                raise ValueError("allowed direct tool names are invalid")
+            self._direct_names = tuple(
+                name for name in BUILD_DIRECT_TOOL_NAMES if name in set(allowed)
+            )
+            self._restricted = True
 
     def mcp_tool_definitions(self) -> list[dict[str, Any]]:
+        if self._restricted:
+            return [self._direct_tool_definition(name) for name in self._direct_names]
         return [
             deepcopy(BUILD_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION),
-            *(self._direct_tool_definition(name) for name in BUILD_DIRECT_TOOL_NAMES),
+            *(self._direct_tool_definition(name) for name in self._direct_names),
             *(deepcopy(definition) for definition in META_TOOL_DEFINITIONS),
         ]
 
@@ -323,6 +468,12 @@ class SiteAiMetaTools:
         return parameters if isinstance(parameters, dict) else {}
 
     def inspect_apex_evidence(self, arguments: object | None = None) -> dict[str, Any]:
+        if self._restricted:
+            return {
+                "status": "error",
+                "error": "tool_not_allowed_in_validation_revision",
+                "tool": BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+            }
         raw_arguments: object = {} if arguments is None else arguments
         argument_error = _tool_argument_error(
             BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
@@ -378,9 +529,7 @@ class SiteAiMetaTools:
             if isinstance(item.get("capture_id"), int)
             and not isinstance(item.get("capture_id"), bool)
         ]
-        upstream_ok = (
-            counts.get("status") == "ok" and captures.get("status") == "ok"
-        )
+        upstream_ok = counts.get("status") == "ok" and captures.get("status") == "ok"
         return {
             "status": "ok" if upstream_ok else "error",
             "count_apex_evidence": count_payload,
@@ -389,9 +538,18 @@ class SiteAiMetaTools:
         }
 
     def list_tools(self) -> dict[str, Any]:
+        if self._restricted:
+            return {
+                "status": "error",
+                "error": "tool_not_allowed_in_validation_revision",
+                "tool": "list_tools",
+            }
         return {
             "tools": [
-                {"name": definition["name"], "summary": _one_line(definition.get("description", ""))}
+                {
+                    "name": definition["name"],
+                    "summary": _one_line(definition.get("description", "")),
+                }
                 for name, definition in self._defs.items()
                 if name in self._indirect_names
                 and tool_available_in_phase(name, self._phase)
@@ -399,6 +557,12 @@ class SiteAiMetaTools:
         }
 
     def describe_tool(self, name: str) -> dict[str, Any]:
+        if self._restricted:
+            return {
+                "status": "error",
+                "error": "tool_not_allowed_in_validation_revision",
+                "tool": "describe_tool",
+            }
         definition = self._defs.get(name)
         if definition is None:
             return {"status": "error", "error": "unknown_tool"}
@@ -418,6 +582,12 @@ class SiteAiMetaTools:
         }
 
     def call_tool(self, name: str, arguments: object | None) -> dict[str, Any]:
+        if self._restricted:
+            return {
+                "status": "error",
+                "error": "tool_not_allowed_in_validation_revision",
+                "tool": "call_tool",
+            }
         if name not in self._defs:
             return {"status": "error", "error": "unknown_tool"}
         if name not in self._indirect_names:
@@ -433,7 +603,13 @@ class SiteAiMetaTools:
         name: str,
         arguments: object | None,
     ) -> dict[str, Any]:
-        if name not in BUILD_DIRECT_TOOL_NAMES:
+        if name not in self._direct_names:
+            if self._restricted and name in BUILD_DIRECT_TOOL_NAMES:
+                return {
+                    "status": "error",
+                    "error": "tool_not_allowed_in_validation_revision",
+                    "tool": name,
+                }
             return {"status": "error", "error": "unknown_tool"}
         return self._invoke_catalog_tool(name, arguments)
 
@@ -473,16 +649,24 @@ class SiteAiMetaTools:
                 }
         if self._execute is None:
             return {"status": "error", "error": "tools_unavailable"}
+        if self._tool_call_gate is not None:
+            gate_error = self._tool_call_gate(name)
+            if gate_error is not None:
+                return {
+                    "status": "error",
+                    "error": str(gate_error)[:100],
+                    "tool": name,
+                }
         try:
             result = self._execute(name, args)
         except Exception:
-            _LOGGER.error("Site-AI MCP audited executor failed: tool=%s", name)
+            # The stdio/host process logger is not a bound audit sink and may
+            # fall through to logging.lastResort.  Return only the fixed MCP
+            # error; the host broker records its low-cardinality outcome.
             return {"status": "error", "error": "tool_execution_failed"}
         if not isinstance(result, dict):
-            _LOGGER.error("Site-AI MCP executor returned a non-object: tool=%s", name)
             return {"status": "error", "error": "invalid_tool_result"}
         if result.get("error") == "unknown_tool":
-            _LOGGER.error("Site-AI MCP catalog/handler mismatch: tool=%s", name)
             return {"status": "error", "error": "tool_handler_unavailable"}
         return result
 

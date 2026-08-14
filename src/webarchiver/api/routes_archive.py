@@ -8,6 +8,7 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from webarchiver.artifact_identity import ARTIFACT_HASH_BYTES
 from webarchiver.api.deps import db_session, global_execution_scope
 from webarchiver.application.archive_capture import ArchiveCaptureRequest, ArchiveCaptureService
 from webarchiver.capture.proxy_context import use_capture_proxy
@@ -18,7 +19,6 @@ from webarchiver.db.models import (
     GetUrl,
     PostCapture,
     PostUrl,
-    RequestBody,
 )
 from webarchiver.route_packages.routing import GlobalExecutionScope
 from webarchiver.replay.capture_lookup import get_url_rows
@@ -150,33 +150,48 @@ def url_capture_history(
         raise HTTPException(status_code=404, detail="archived URL identity not found")
     items: list[dict[str, object]] = []
     if get_urls and capture_kind in {"all", "get"}:
+        get_url_by_id = {int(row.id): row for row in get_urls}
         rows = (
             db.query(GetCapture)
             .filter(GetCapture.url_id.in_([row.id for row in get_urls]), GetCapture.is_deleted.is_(False))
             .all()
         )
-        items.extend(_get_item(row) for row in rows if _matches(row, http_status, from_second, to_second))
+        items.extend(
+            _get_item(row, get_url_by_id[int(row.url_id)])
+            for row in rows
+            if _matches(row, http_status, from_second, to_second)
+        )
     if post_urls and capture_kind in {"all", "post"}:
+        post_url_by_id = {int(row.id): row for row in post_urls}
         rows = (
             db.query(PostCapture)
             .filter(PostCapture.url_id.in_([row.id for row in post_urls]), PostCapture.is_deleted.is_(False))
             .all()
         )
-        request_bodies = {
-            row.id: row
-            for row in db.query(RequestBody).filter(RequestBody.id.in_([item.request_body_id for item in rows])).all()
-        } if rows else {}
-        artifact_ids = [body.artifact_id for body in request_bodies.values()]
+        artifact_ids = [item.request_artifact_id for item in rows]
         artifacts = {
-            row.id: row for row in db.query(Artifact).filter(Artifact.id.in_(artifact_ids)).all()
+            row.id: row
+            for row in db.query(Artifact)
+            .filter(
+                Artifact.id.in_(artifact_ids),
+                Artifact.is_deleted.is_(False),
+            )
+            .all()
         } if artifact_ids else {}
-        content_type_ids = {body.request_content_type_code for body in request_bodies.values()}
+        content_type_ids = {
+            row.request_content_type_code for row in post_urls
+        }
         content_types = {
             row.id: row.name
             for row in db.query(ContentTypeCode).filter(ContentTypeCode.id.in_(content_type_ids)).all()
         } if content_type_ids else {}
         items.extend(
-            _post_item(row, request_bodies, artifacts, content_types)
+            _post_item(
+                row,
+                post_url_by_id[int(row.url_id)],
+                artifacts,
+                content_types,
+            )
             for row in rows
             if _matches(row, http_status, from_second, to_second)
         )
@@ -201,39 +216,39 @@ def url_capture_history(
     }
 
 
-def _get_item(row: GetCapture) -> dict[str, object]:
+def _get_item(row: GetCapture, url: GetUrl) -> dict[str, object]:
     return {
         "kind": "get",
         "id": row.id,
         "url_id": row.url_id,
-        "status": row.status.value,
         "http_status": row.http_status,
-        "final_url": row.final_url,
+        "final_url": row.final_url_override or url.original_url,
         "started_at": unix_seconds(row.started_at),
         "finished_at": unix_seconds(row.finished_at),
         "artifact_id": row.artifact_id,
-        "artifact_available": row.artifact_id is not None,
         "content_type_code": row.content_type_code,
     }
 
 
-def _post_item(row: PostCapture, bodies: dict, artifacts: dict, content_types: dict) -> dict[str, object]:
-    body = bodies.get(row.request_body_id)
-    artifact = artifacts.get(body.artifact_id) if body is not None else None
+def _post_item(
+    row: PostCapture,
+    url: PostUrl,
+    artifacts: dict,
+    content_types: dict,
+) -> dict[str, object]:
+    artifact = artifacts.get(row.request_artifact_id)
     return {
         "kind": "post",
         "id": row.id,
         "url_id": row.url_id,
-        "status": row.status.value,
         "http_status": row.http_status,
-        "final_url": row.final_url,
+        "final_url": row.final_url_override or url.original_url,
         "started_at": unix_seconds(row.started_at),
         "finished_at": unix_seconds(row.finished_at),
         "response_artifact_id": row.response_artifact_id,
-        "artifact_available": row.response_artifact_id is not None,
-        "request_body_id": row.request_body_id,
-        "request_content_type": content_types.get(body.request_content_type_code) if body is not None else None,
-        "request_body_digest": artifact.content_hash if artifact is not None else None,
+        "request_artifact_id": row.request_artifact_id,
+        "request_content_type": content_types.get(url.request_content_type_code),
+        "request_body_digest": _content_hash_hex(artifact.content_hash) if artifact is not None else None,
         "request_body_size": artifact.size_bytes if artifact is not None else None,
         "content_type_code": row.content_type_code,
     }
@@ -292,3 +307,14 @@ def _query_quote(value: str) -> str:
     from urllib.parse import quote
 
     return quote(value, safe="")
+
+
+def _content_hash_hex(value: object) -> str:
+    if (
+        isinstance(value, (bytes, bytearray, memoryview))
+        and len(value) == ARTIFACT_HASH_BYTES
+    ):
+        return bytes(value).hex()
+    raise TypeError(
+        f"Artifact content_hash must be {ARTIFACT_HASH_BYTES}-byte binary data"
+    )

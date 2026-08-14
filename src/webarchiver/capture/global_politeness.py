@@ -424,6 +424,8 @@ def _database_decision(
     statuses: list[RateLimitWindowStatus] = []
     updates: list[dict[str, object]] = []
     for spec, end_at, count in observed:
+        # Window capacities are validated as signed int32, so every allowed
+        # result also fits the persisted ``used_cost`` INTEGER column.
         result_count = count + cost if allowed and consume else count
         if end_at is None:
             reset_after = spec.duration_seconds if allowed and consume else 0.0

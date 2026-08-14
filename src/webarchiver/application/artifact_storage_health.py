@@ -46,17 +46,13 @@ def build_artifact_storage_health(
             "storage_backend": type(storage).__name__,
             "backend_capability_profile": profile,
             "prefix": None,
-            "capacity_status": (
-                "reclaimable"
-                if inventory["reclaimable_pack_file_ids_count"]
-                else "no_reclaimable_packs"
-            ),
             **integrity,
             "limitations": [
                 "point_in_time_health_snapshot",
                 "diagnostic_lists_are_bounded_with_exact_total_counts",
                 "does_not_read_payload_bytes",
-                "packfile_integrity_uses_database_ranges_and_filesystem_size",
+                "packfile_integrity_compares_written_bytes_with_filesystem_size",
+                "does_not_scan_or_validate_artifact_byte_ranges",
                 "local_packfile_writes_rely_on_database_row_locks",
                 "not_multi_host_object_storage",
             ],

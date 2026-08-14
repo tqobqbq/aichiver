@@ -26,7 +26,7 @@ WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取
 ## 全局硬约束
 
 - 数据正确性优先于吞吐量、兼容性和表面完整度。
-- 项目尚未开始运行；目标是直接建立 fresh schema 和新代码，不设计旧库 upgrade、backfill、downgrade、双写、兼容读取或旧目录迁移。
+- 项目尚未开始运行；目标是直接建立 PostgreSQL 15+ fresh schema 和新代码，不设计旧库 upgrade、backfill、downgrade、双写、兼容读取或旧目录迁移；fresh baseline 本身也不提供反向删除整个 schema 的 `downgrade()`。
 - package 能力最大，平台主线最小：站点特化行为和内容存储属于 package，平台只保留最小身份、调度、发布、事务和进程资源协调。
 - 默认零内容持久化：一次网络抓取可以只在当前执行内存中存在并在执行结束后消失；成功不得以创建 URL、capture、Artifact、record 或 provenance 为前提。
 - 删除持久概念时不得增加同义替代表、影子索引、双写兼容层、逐文件注册表或逐 trial 历史表。
@@ -37,12 +37,12 @@ WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取
 ## 抓取、内容持久化与回放
 
 - Site-AI 的网络响应、package 输出和渲染结果默认只存在于当前执行内存中。执行 routed fetch 本身不授权任何内容持久化。
-- 网络抓取不得隐式创建或更新 domain/URL、GET/POST capture、request body、Artifact、统一 record，亦不得隐式建立内容到 package 的 provenance。调度器在抓取前已经拥有的 frontier/domain 事实不属于抓取结果的隐式写入。
+- 网络抓取不得隐式创建或更新 domain/URL、GET/POST capture、Artifact、统一 record，亦不得隐式建立内容到 package 的 provenance。调度器在抓取前已经拥有的 frontier/domain 事实不属于抓取结果的隐式写入。
 - 只有 package 显式调用 `submit_url`、持久 archive-capture API、`store_artifact` 或通过 `ctx.db` 写表时，才产生对应 durable effect。package 可以只保存少量字段、创建或修改表、保存完整响应，也可以什么都不保存。
 - `site_ai_record_views` 必须彻底删除，且不得用统一 record index、物化视图、Artifact locator 或其他平台投影替代。平台不规定每个 package 的表结构、字段语义、JSON/TEXT/二进制表示或保留周期。
-- `store_artifact` 是纯显式工具。平台不得自动保存 source-response、derived、request-body Artifact，或因为结果大小而强制 Artifact indirection。
+- `store_artifact` 是纯显式工具。平台不得自动保存 source-response、derived 或 request bytes，也不得因为结果大小而强制 Artifact indirection。显式 POST archive capture 的请求 bytes 直接作为 Artifact 被 capture 引用，不增加中间实体。
 - 对象存储未被使用时，其故障不应影响执行；数据库是路由、状态和调度的控制依赖。数据库不可用时可以重试数据库请求，但不得绕过状态检查、猜测 package 或继续任何依赖数据库的流程。
-- Artifact 若被显式创建，只按 `(size_bytes, content_hash)` 复用完全相同的字节。这不是页面内容去重；仍不实现 `content_signature`、SimHash、duplicate reward 或相似页面唯一索引。
+- Artifact 若被显式创建，只按原生 16-byte UUID `content_key`（40-bit size + 88-bit hash）复用；命中不再读取 payload 复核。这不是页面内容去重；仍不实现 `content_signature`、SimHash、duplicate reward 或相似页面唯一索引。
 - 公开回放和 `render_capture` 只适用于显式创建的 archive capture。其公开身份为 `/render/{unix_seconds}/{original_url:path}`，APP origin 与 REPLAY origin 必须分离；读取只使用已保存数据，匹配失败在本站失败且不得回源。
 - 没有显式持久化的执行不承诺按 URL 查询、历史重提取、统一 review、通用渲染、人工 record 标注、恢复原始响应或证明内容由哪个 package 产生。这些是明确接受的存储换能力取舍。
 
@@ -50,11 +50,11 @@ WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取
 
 - 域名模型保留 `apex_domains` 和 `full_domains`；`full_domains` 指向 apex，apex 自身的 `subdomain` 为 `NULL`。
 - GET 与 POST 分表。`get_urls` 是显式提交后的 GET frontier 身份；`post_urls` 仅在显式登记或保存 POST archive capture 时作为无调度语义的 fire-once 端点身份。普通 fetch 不创建二者。
-- `get_urls` 身份为 `(full_domain_id, scheme_code, path)`。
-- `post_urls` 身份为 `(full_domain_id, scheme_code, path, request_content_type_code)`。
-- `path` 包含 query、不含 fragment；HTTP method 由表名承载。
+- `get_urls` 身份为 `(full_domain_id, is_https, path_digest)`。
+- `post_urls` 身份为 `(full_domain_id, is_https, path_digest, request_content_type_code)`。
+- `is_https BOOLEAN` 直接承载 HTTP/HTTPS 二态，不为协议建 codebook。`path` 包含 query、不含 fragment；`path_digest` 是 canonical path+query 的 32-byte SHA-256，用于使唯一索引定长。命中后必须复核原始 `path`，摘要碰撞时 fail closed。HTTP method 由表名承载。
 - 所有 URL 写入、查询、archive/replay 和公开链接都先使用唯一 `canonical_wire_url`：host 使用 IDNA A-label，默认端口和浏览器 dot-segment 按 canonical serializer 处理，非 ASCII path/query 以 UTF-8 percent-encoding 表示，并保留 `%2F`、`%23` 等 ASCII reserved escape 与 query 顺序。fresh 主线不生成或读取 Unicode 旧格式、解码后的 percent 变体或 `equivalent_persisted_urls` 候选；canonical identity 未命中就直接未命中。
-- POST body 不参与 URL 身份。只有显式保存 POST archive capture 时，请求字节才保存为 Artifact，并与规范化 Content-Type 组成 `RequestBody`；响应 Artifact 也是显式 archive capture 的组成部分。
+- POST body 不参与 URL 身份。只有显式保存 POST archive capture 时，请求字节才保存为 Artifact，并由 `post_captures.request_artifact_id` 直接引用；规范化的 request Content-Type 属于 POST URL 身份，响应 Artifact 和 response Content-Type 属于 capture。
 - POST 只能由 package 显式发起，平台不把它加入 GET frontier，也不自动重试；package 自己可以在代码中决定网络重试，但外部效果不保证 exactly-once。
 
 ## Frontier、路由与主题学习
@@ -62,7 +62,7 @@ WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取
 - GET 调度保持 id-watermark sweep：按 `get_urls.id` 升序扫描，以持久完成水位恢复，不改成持久优先队列。
 - `topic_score` 和在线模型只控制发现阶段的准入；已准入 URL 不按主题分重排。
 - fast-feedback lane 可以在普通 FIFO 前执行，但仍受同一准入、安全和平台 transport 限速门约束，且不改变持久 sweep 身份。
-- `get_urls` 保存 URL 身份、评分、抑制、seen/attempt/success 时间和最近抓取摘要；不增加持久执行状态机或 claim lease。
+- `get_urls` 保存 URL 身份、评分、抑制、最近 attempt/success 时间和最近抓取摘要；不增加冗余 seen 时间、持久执行状态机或 claim lease。
 - scheduler 必须先取得共享 execution lease，再选择或 claim 本轮待处理项。validation/publish 持有全局独占 execution gate 或共享 lease 暂时不可取得时属于系统维护：scheduler 不取项、不推进 cursor，API/render 返回维护结果；这不是某个 apex 的 waiting/updating 取消。
 - 取得共享 execution lease 后，请求只有在可靠确认 apex 不处于 waiting 且当前 package 为 `active` 时才能进入 package。否则直接取消，不延后、不重新排队；若请求来自 scheduler，则推进本轮调度 cursor，同步 API/render 则只返回取消结果。这种取消不计成功、失败或网络 attempt。
 - package publish/delete generation gate 冲突时必须重读数据库；只有可靠确认 waiting 或当前 package 非 active 后，才按取消语义推进 cursor。无法确认原因时 fail closed且不推进。
@@ -70,40 +70,46 @@ WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取
 - 正常抓取失败是本轮已完成的 attempt，推进 cursor并记录对应结果；准入前因 waiting/updating 取消也推进 cursor，但不记录 attempt/result；数据库读取、COMMIT 或取消结算不确定时不推进，恢复后重试且可能产生重复效果。
 - FTRL 特征只来自结构型页面文本和有限 DOM 结构：`head/script/style/noscript/template` 及其后代不贡献文本；不检查 `hidden`、`aria-hidden`、CSS 或 computed style，带这些属性的 `<a>` 按普通 `<a>` 处理。URL、host、path、query、document title 和 aria 属性值不进入模型。
 - 平台 transport 必须按规范 apex hostname 共用 PostgreSQL 全局 fixed-window 额度：数据库时钟定义过期，per-apex advisory transaction lock 串行判断，拒绝零 counter 写入，允许时原子 upsert 全部 AND window；不确定故障 fail closed。平台默认 policy 不可放宽，package 只能为平台 transport 加严或添加窗口。
-- package 可使用自建网络客户端、raw socket 或子进程直接联网；这类请求不在平台 transport 保证内，可以绕过平台单请求限制和 apex 限流。这是明确接受的取舍。
+- package invocation 使用无宿主/公网 egress 的独立 network namespace。出站只能调用 `ctx.http`、`ctx.browser` 或 `ctx.archive_capture`，实际联网由宿主 helper 执行；普通 INET socket 无 route，raw socket 因 capability set 清零不可用，子进程继承同一边界。宿主 transport 可使用 `direct`、`pool:auto` 或 opaque route，其中 `direct` 只表示 helper worker 直连，package 不获得 proxy 坐标或凭据。
 
 ## Package、Apex 与最小数据模型
 
 - `site_ai_packages` 是唯一 package 注册表和审核单位；`crawler_scripts`、`script_trials`、`site_ai_trial_runs` 和 `site_ai_record_views` 必须删除，不新增同义注册表或事件表。
 - 一条 `site_ai_packages` 记录表示一个实际 package；多个 apex 可以引用同一个 package。package 不保存 `apex_domain_id`、hostname、路径、manifest、版本、hash、trial 计数、失败原因、审核数据或 Git 信息。
-- package 生命周期只有 `updating` 和 `active`。状态值由业务层校验，不使用数据库 enum、status CHECK 或 trigger。
-- fresh schema 必须预置 `id=0, status=active`。package `0` 是默认路由，受支持的 package lifecycle API/workflow 永不允许修改或删除它；这不是对任意 package SQL 的表级隔离承诺。
+- package wire/API 生命周期只有 `updating` 和 `active`；数据库不重复保存这两个字符串，而用 `is_active BOOLEAN` 表示。
+- fresh schema 必须预置 `id=0, is_active=true`。package `0` 是默认路由，受支持的 package lifecycle API/workflow 永不允许修改或删除它；这不是对任意 package SQL 的表级隔离承诺。
 - 所有已分配的非零 package ID 全局永不复用，无论对应行后来因拒绝还是显式删除而消失；普通 ID allocator 从 1 单调前进，`0` 不参与分配。
 
 目标核心字段为：
 
 ```text
 site_ai_packages
-  id          BIGINT PRIMARY KEY
-  status      VARCHAR NOT NULL DEFAULT 'updating'
+  id          INTEGER PRIMARY KEY
+  is_active   BOOLEAN NOT NULL DEFAULT false
   created_at  NOT NULL
   updated_at  NOT NULL
 
 apex_domains
-  site_ai_package_id          BIGINT NOT NULL DEFAULT 0
-  pending_site_ai_package_id  BIGINT NULL
+  site_ai_package_id          INTEGER NOT NULL DEFAULT 0
+  pending_site_ai_package_id  INTEGER NULL
   site_ai_package_waiting     BOOLEAN NOT NULL DEFAULT false
 
 crawl_plans
-  apex_domain_id  BIGINT NOT NULL
+  apex_domain_id  INTEGER NOT NULL
   entrypoint      NOT NULL
   UNIQUE (apex_domain_id, entrypoint)
 ```
 
-- 两个 apex package ID 都以 `ON DELETE RESTRICT` 外键指向 `site_ai_packages.id`，并建立普通索引；`crawl_plans.apex_domain_id` 保留必要外键。
+- 这些 `INTEGER` 是 PostgreSQL 有符号 32 位整数；capture、Artifact 和其他整数列的完整宽度设计见
+  `docs/persistence-principles.md`，主键身份不编码在整数类型别名中。
+- 两个 apex package ID 都以 `ON DELETE RESTRICT` 外键指向 `site_ai_packages.id`。current ID 建普通索引；nullable pending ID 建 `WHERE pending_site_ai_package_id IS NOT NULL` 部分索引；`crawl_plans.apex_domain_id` 保留必要外键。
 - current ID 始终是最后一次已提交并可作为 live route 的 binding；pending 保存尚未激活的下一 binding，来源可以是候选接受，也可以是显式删除当前 package 时暂存的 replacement。在候选 workflow 内只有人工接受会切换 current，删除替代重绑是唯一管理例外。package 自身不会“切换到另一个 package”。
 - `crawl_plans.entrypoint` 是传给 `router.run` 的逻辑路由名，不是 `文件.py:函数名`，也不绑定某个 package 版本。
 - 除必要的主键、外键、NOT NULL、plan 唯一约束和路由索引外，不增加 ID 正负、状态、waiting/pending 组合、JSON 或工作流数据库约束；并发和状态机由业务层锁与 CAS 保证。
+
+其他有界状态/类别列以 `SMALLINT` code 持久化，wire/API 仍使用稳定字符串；code 一旦发布不得重排或复用。不使用 PostgreSQL native enum，避免类型 DDL 与 schema 演进成本。二态使用 `BOOLEAN`；确有 unknown/pending 语义的三态使用 nullable `BOOLEAN`。
+
+最小 schema 仍必须保留承担正确性的唯一约束：`content_type_codes.name` 使用 `TEXT COLLATE "C"` 保证并发 codebook 映射唯一，`full_domains` 使用 PostgreSQL 15+ `UNIQUE NULLS NOT DISTINCT (apex_domain_id, subdomain)` 使 apex 自身的 NULL subdomain 也唯一，`topic_term_candidates.term` 唯一，GET/POST URL 使用上述定长 digest 身份键唯一。这些不是可由进程内缓存或先查后写替代的查询加速索引。
 
 ## Package 文件、Git 与运行目录
 
@@ -165,11 +171,11 @@ def trial(ctx) -> None:
 - `prepare` 与 `trial` 共享同一事务并能看见彼此的表变化；验证成功也始终 rollback。接受时不重跑 `trial`，只正式执行 `prepare`。
 - `prepare` 是每个 accepted 候选的逻辑一次性安装/变更入口，但必须可安全重入：验证、故障恢复和提交结果不确定都可能再次调用。
 - `prepare`、`trial` 和 `router.run` 均可通过 `ctx.db` 读写、创建、修改或删除任意项目表，不区分公共表、package 表或其他 package 的表。
-- 对项目 PostgreSQL 的所有操作必须经过 `ctx.db`；平台持有连接和事务，package 不获得项目数据库凭据，不能自行 commit、rollback 或另建项目数据库连接。package 仍可把外部数据库当作普通网络服务访问，其效果不属于项目事务。
+- 对项目 PostgreSQL 的所有操作必须经过 `ctx.db`；平台持有连接和事务，package 不获得项目数据库凭据，不能自行 commit、rollback 或另建项目数据库连接。package 也不能以外部数据库协议直接联网；若通过获准的 HTTP(S) helper 调用外部服务，其效果不属于项目事务。
 - fresh PostgreSQL 必须使用一个共同 `NOLOGIN` owner 持有项目 schema/objects；平台 app login 与 broker data login 都是其 `INHERIT` member，受信任宿主连接在 migration、bootstrap 和 package SQL 前显式 `SET ROLE` 到共同 owner，使所有新对象 owner 一致。role/login 凭据和已认证 connection 不得进入 package child。
 - 任意项目表能力不包含 transaction/session/role/cluster/server-file 管理。`ctx.db` broker 必须拒绝事务控制、role/cluster 管理和 server file/program 等破坏平台边界的命令，执行角色不是 superuser；这不建立任何 package 间表权限。
 - 每次 invocation 必须由 broker 新建并独占一条物理 data connection；事务结算后无论成功或失败都关闭该连接，并确认对应 PostgreSQL backend 已消失，绝不归还连接池。若未来改为复用物理连接，则完整 session reset、reset 成功验证以及失败即关闭是启用复用前的硬门；session advisory lock、临时对象、prepared statement 或设置不得泄漏到下一次 invocation。
-- 三个入口都可以联网，并可自建客户端、使用 raw socket 或启动子进程。数据库 rollback 无法撤销网络、对象存储、PostgreSQL sequence 的 `nextval/setval`（包括 identity 取号）或其他外部效果；验证、正式接受和故障重试都可能重复这些效果，不提供 exactly-once。
+- 三个入口都可以通过平台 helper 联网，也可以启动子进程；package 及其子进程的自建 client/INET socket 没有宿主或公网 route，raw socket 不可用，不能替代 helper。数据库 rollback 无法撤销已经由 helper 发出的网络请求、对象存储、PostgreSQL sequence 的 `nextval/setval`（包括 identity 取号）或其他外部效果；验证、正式接受和故障重试都可能重复这些效果，不提供 exactly-once。
 - 数据库无法访问时停止当前依赖数据库的阶段；可以稍后重试，但不能在没有事务的情况下运行 hook 后假装验证成功。
 
 人工审核动作只有：
@@ -204,6 +210,7 @@ COMMIT
 
 - 全局 validation/runtime 默认值复用 `runtime_settings` 并可由前端修改；`lifecycle.py.LIMITS` 可分别覆盖。package 值优先，缺失项回退全局默认，不设置全局硬上限，只要求有效、有限且为正数。
 - supervisor 用 monotonic deadline 管理 invocation 总时间。每次执行先创建唯一 `invocation-<id>` 父 cgroup，由父层 `memory.max` / `pids.max` 对 `package-*`、`db-*`、`http-*` 和 `browser-*` 四类兄弟 leaf 汇总执行 effective memory/PID 上限；leaf 不写独立额度，只继承父级限制并用于单类 worker 的 attach、kill、排空和 reap 证明。依赖于同一 transaction 的 DB broker 在 COMMIT/ROLLBACK 前保持存活；终结后还必须确认父 cgroup `populated=0` 才能释放 invocation。任一资源或清理证明不确定都 fail closed 并 quarantine。
+- scheduler plan 的 host-owned `budget.max_fetches/max_seconds` 是 immutable ceiling。宿主在 dispatch 每个 `ctx.http.get/post`、`ctx.browser.fetch` 或 `ctx.archive_capture` 前预扣一次 fetch attempt，失败不退还；预算耗尽 latch 即使被 package 捕获也阻止普通成功。`max_seconds` 由宿主 monotonic deadline 强制并收紧 invocation/helper deadline；可证明清理且仅正常预算耗尽时按 plan continuation 结算，其他平台、清理或事务故障仍 rollback/indeterminate。
 - `ctx.browser` 不能额外获得一份完整 scratch 预算。平台在每次 browser 调用前冻结唯一 `package-*` leaf，从 leaf 成员中识别实际挂载 `/scratch` tmpfs 的 mount namespace并计量已用字节，只把 `scratch_bytes - used` 作为 browser bubblewrap 独立 `/scratch` tmpfs 的大小。package leaf 保持冻结直到 browser worker 终止且排空，随后必须成功解冻；冻结、计量、worker 结算或解冻无法证明时整个 invocation fail closed。
 - accepted 运行目录只读；每次执行可使用隔离的有界临时目录。bare Git、候选目录、其他 package 源码和宿主凭据不暴露给运行进程，以防运行时自改代码绕过审核。
 - 每次 `router.run` 使用平台代持的单一数据库事务；只有函数返回、返回值校验、package/helper worker leaf 结算、COMMIT 结果和最终父 cgroup 清理都明确成功时才成功。COMMIT 前的失败 rollback；COMMIT 回包不确定时结果是 indeterminate，停止后续 DB-dependent 流程，不能声称已经 rollback。数据库恢复后重试可能重复已提交的 DB 或外部效果，不提供 exactly-once。
@@ -212,7 +219,7 @@ COMMIT
 - 上述第一个 delete fence 是纯数据库协调事务：它不取得也不等待 package asset lock，否则长时间运行的旧 authoring child 会阻止删除意图落库，并可能在 fence 建立前完成更多发布动作。fence 提交后的 Git/candidate/runtime 清理必须取得 asset lock，再用新建的短数据库 scope 复核同一 delete job/fencing epoch，之后才产生文件副作用。
 - delete fence 后不自动 cancel/abort/reject 其他 workflow；首事务已证明不存在跨 target 冲突，恢复时若再观察到此类 job必须 fail closed。被接管 writer 的发起 apex 仅 pending 指向 target 而 current 不指向时，在 replacement-plan 事务中清该候选 binding和waiting。随后为每个 current 引用选择 active 替代 package（默认 `0`），把 replacement 写入 pending、置 waiting=true，并将 delete job 转为 `draining`。排空后，最终事务复查引用集合与替代仍 active，再原子重绑 current、清 pending/waiting、删除 delete job 和 package 行；COMMIT 回包不确定时先重读 DB 判定，不能重复猜测。提交后删除运行目录和 Git ref，Git 对象以后 GC。
 - 删除 package 不自动删除、迁移或判定任何业务表和数据。受支持的 package lifecycle/workflow/API 永不修改或删除 package `0`；不声称能阻止受信任 package 用已授权的 `ctx.db` SQL 破坏治理行。
-- 任意项目表读取加任意网络意味着 package 和候选生成器都处于 trusted-code threat model，不是 hostile-code sandbox：candidate 在人工审核前的 validation 就能读取项目表、破坏外部服务或发送数据。人工审核只是发布门，不是保密/防外传安全边界；事务、只读源码和凭据隔离也不构成表级隔离或防外传承诺。
+- 任意项目表读取加获准的公网 helper 请求意味着 package 和候选生成器仍处于 trusted-code threat model，不是完整 hostile-code sandbox：candidate 在人工审核前的 validation 就能读取项目表，并把数据放入通过平台策略的 URL/header/body。独立 network namespace 阻止宿主/外网直连和 raw-socket 绕过，但人工审核仍只是发布门，不是保密/防外传安全边界；事务、只读源码和凭据隔离也不构成表级隔离或防外传承诺。
 
 ## Site-AI 生成约束
 
@@ -223,7 +230,7 @@ COMMIT
 - codec、crawler、解析器、模板和 fixture 都只是任意可选内部文件，没有特殊平台身份或统一输出契约。固定平台入口只有 `router.py` 和 `lifecycle.py`。
 - 运行时确定性 package 契约错误 fail closed；LLM 只参与离线生成、审查或修复，不参与一次正常请求的在线仲裁。
 - LLM 的“不创建 package”与人工拒绝一个已创建候选是两件事：前者从不产生 package 行，后者删除已创建的 `updating` 行且不复用 ID。
-- 现场探索由 LLM 自主决定，不是固定步骤，也没有平台固定抓取次数；通过平台 transport 的请求受平台 policy，直接网络只受前述进程资源边界。
+- 现场探索由 LLM 自主决定，不是固定步骤；authoring live-fetch 工具可从已公布的 `direct`、`pool:auto` 或 opaque route 中选择，但不暴露代理坐标。accepted/candidate package runtime 的网络只经宿主 helper；scheduler plan 的 helper attempt 另受 host-owned `max_fetches/max_seconds` 强制。
 - Site-AI 不使用站点级 `mission`。主题词以结构化代码数据传入，所有站点共用通用 prompt，代理地址和凭据不向模型暴露。
 - 一次性站点、模型、推理强度、代理设置和评测归档层级只属于对应评测参数，不是持续产品约束。
 

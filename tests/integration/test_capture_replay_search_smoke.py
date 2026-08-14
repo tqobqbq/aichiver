@@ -9,9 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from webarchiver.api.background_maintenance import BackgroundMaintenanceConfig, BackgroundMaintenanceService
 from webarchiver.api.app import create_app
@@ -22,7 +21,6 @@ from webarchiver.candidate_discovery.config import cached_url_filter_policy
 from webarchiver.capture.persistence import capture_is_persisted
 from webarchiver.capture.requests_capture import request_url
 from webarchiver.db.models import Artifact, GetCapture
-from webarchiver.db.models import Base
 from webarchiver.search.service import search_captures
 from webarchiver.settings import Settings, get_settings
 from webarchiver.storage.factory import build_artifact_storage
@@ -31,7 +29,11 @@ from webarchiver.storage.factory import build_artifact_storage
 pytestmark = pytest.mark.integration
 
 
-def test_capture_storage_replay_search_local_smoke(tmp_path, monkeypatch) -> None:
+def test_capture_storage_replay_search_local_smoke(
+    tmp_path,
+    monkeypatch,
+    postgres_database_engine: Engine,
+) -> None:
     topic_profile = tmp_path / "topic-profile.json"
     topic_profile.write_text(
         json.dumps(
@@ -70,8 +72,12 @@ def test_capture_storage_replay_search_local_smoke(tmp_path, monkeypatch) -> Non
     get_settings.cache_clear()
     cached_url_filter_policy.cache_clear()
 
-    db, engine = _db()
-    try:
+    maker = sessionmaker(
+        bind=postgres_database_engine,
+        future=True,
+        expire_on_commit=False,
+    )
+    with maker() as db:
         service = ArchiveService(
             archive_capture=ArchiveCaptureService(
                 transport=lambda request, _execution_scope: request_url(
@@ -123,27 +129,12 @@ def test_capture_storage_replay_search_local_smoke(tmp_path, monkeypatch) -> Non
             assert match["capture_id"] == capture_id
             assert "final_url" in match["matched_fields"]
             assert match["search_source"] == "metadata"
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def _db() -> tuple[Session, object]:
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        future=True,
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    Base.metadata.create_all(engine)
-    return sessionmaker(bind=engine, future=True, expire_on_commit=False)(), engine
 
 
 @contextmanager
 def _replay_client(db: Session, service: ArchiveService, settings: Settings) -> Iterator[TestClient]:
     maintenance = BackgroundMaintenanceService(
         frontier_runner=service.frontier_runner,
-        session_factory=lambda: db,
         config=BackgroundMaintenanceConfig(enabled=False),
     )
     app = create_app(background_maintenance_service=maintenance)

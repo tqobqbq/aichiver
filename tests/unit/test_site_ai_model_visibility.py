@@ -9,10 +9,20 @@ import pytest
 from webarchiver.site_ai.model_visibility import (
     audit_codex_jsonl_model_visible_output,
     audit_codex_rollout,
+    audit_model_visible_model_authored_source_tree,
+    audit_model_visible_model_authored_source_value,
     audit_model_visible_source_value,
     audit_model_visible_value,
+    merge_model_visibility_audits,
     model_boundary_forbidden_values,
+    redact_model_visible_credential_assignment_values,
 )
+
+
+def _assert_audit_count_conservation(audit: dict[str, object]) -> None:
+    assert audit["violation_count"] == sum(audit["category_counts"].values())
+    assert audit["violation_count"] == sum(audit["detector_counts"].values())
+    assert audit["checked_sources"] == sum(audit["source_class_counts"].values())
 
 
 @pytest.mark.parametrize(
@@ -32,6 +42,131 @@ def test_exact_fixed_credential_redaction_placeholder_is_allowed(text: str) -> N
     assert audit["passed"] is True
     assert audit["violation_count"] == 0
     assert audit["category_counts"] == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        'token="[redacted]"opaqueTail',
+        "password=None opaqueTail",
+    ),
+)
+def test_safe_credential_placeholder_requires_complete_rhs_boundary(text: str) -> None:
+    redacted, count, ambiguous = redact_model_visible_credential_assignment_values(text)
+
+    assert redacted == text
+    assert count == 0
+    assert ambiguous is True
+
+
+def test_credential_assignment_value_redaction_preserves_surrounding_source() -> None:
+    source = (
+        "secret=e;password=client.current();" "token=null;const keep='route evidence';"
+    )
+
+    redacted, count, ambiguous = redact_model_visible_credential_assignment_values(
+        source
+    )
+
+    assert redacted == (
+        "secret=[redacted];password=[redacted];"
+        "token=null;const keep='route evidence';"
+    )
+    assert count == 2
+    assert ambiguous is False
+    assert audit_model_visible_value(redacted)["passed"] is True
+
+
+def test_credential_assignment_value_redaction_preserves_quote_style() -> None:
+    source = "token=\"synthetic-private-value\";password='another-private-value'"
+
+    redacted, count, ambiguous = redact_model_visible_credential_assignment_values(
+        source
+    )
+
+    assert redacted == "token=\"[redacted]\";password='[redacted]'"
+    assert count == 2
+    assert ambiguous is False
+    assert audit_model_visible_value(redacted)["passed"] is True
+
+
+def test_credential_assignment_value_redaction_keeps_proven_contextvar_handle() -> None:
+    source = (
+        "import contextvars\n"
+        'scope = contextvars.ContextVar("scope")\n'
+        "token = scope.set(value);"
+    )
+
+    redacted, count, ambiguous = redact_model_visible_credential_assignment_values(
+        source
+    )
+
+    assert redacted == source
+    assert count == 0
+    assert ambiguous is False
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    (
+        (
+            "Authorization: Bearer opaqueBearerValue0123456789",
+            "Authorization: [redacted]",
+        ),
+        (
+            "authorization=Basic YWxpY2U6c3ludGhldGlj=",
+            "authorization=[redacted]",
+        ),
+    ),
+)
+def test_credential_assignment_redacts_complete_authorization_value(
+    source: str,
+    expected: str,
+) -> None:
+    redacted, count, ambiguous = redact_model_visible_credential_assignment_values(
+        source
+    )
+
+    assert redacted == expected
+    assert count == 1
+    assert ambiguous is False
+    assert audit_model_visible_value(redacted)["passed"] is True
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        'token=build("opaqueCredentialTail")',
+        r'{"token":"prefix\"remainingSyntheticValue"}',
+        '{"token":"prefix\'remainingSyntheticValue"}',
+        'token="[redacted]"opaqueTail',
+        'token=[redacted]"quoteEnvelopeTail"',
+        'token=guardValue&&"secondOpaqueCredential"',
+        "token=guardValue}opaqueTail",
+        "token=guardValue]opaqueTail",
+        'token=client\n.current("crossLineOpaqueCredential")',
+        'token="unterminatedSyntheticCredential',
+        "token='unterminatedSyntheticCredential",
+        r"token=\escapedSyntheticCredential",
+        "token=\ncrossLineSyntheticCredential",
+        "token\\\n=crossLineSyntheticCredential",
+        "obj.token\\\n=crossLineSyntheticCredential",
+        "Authorization: Bearer firstOpaqueValue secondOpaqueValue",
+        "Authorization: Bearer firstOpaqueValue\nsecondOpaqueValue",
+        "Authorization:\nBearer crossLineOpaqueValue",
+        "Authorization\\\n: Bearer crossLineOpaqueValue",
+    ),
+)
+def test_credential_assignment_redaction_leaves_ambiguous_rhs_for_hard_gate(
+    source: str,
+) -> None:
+    redacted, count, ambiguous = redact_model_visible_credential_assignment_values(
+        source
+    )
+
+    assert redacted == source
+    assert count == 0
+    assert ambiguous is True
 
 
 @pytest.mark.parametrize(
@@ -169,10 +304,7 @@ def test_python_prefix_probe_suppresses_invalid_escape_syntax_warning() -> None:
 
 def test_cross_item_contextvar_proof_is_revoked_by_rebinding() -> None:
     visible_items = [
-        (
-            "import contextvars\n"
-            '_requested_scope = contextvars.ContextVar("scope")\n'
-        ),
+        ("import contextvars\n" '_requested_scope = contextvars.ContextVar("scope")\n'),
         "_requested_scope = secret_store\n",
         "token = _requested_scope.set(value)\n",
     ]
@@ -288,10 +420,13 @@ def test_proxy_pool_boolean_control_is_not_treated_as_an_endpoint() -> None:
     )
 
     assert "proxy_endpoint" not in forbidden
-    assert audit_model_visible_value(
-        "expect_media=true and passive_discovery_disabled=true",
-        forbidden_values=forbidden,
-    )["passed"] is True
+    assert (
+        audit_model_visible_value(
+            "expect_media=true and passive_discovery_disabled=true",
+            forbidden_values=forbidden,
+        )["passed"]
+        is True
+    )
 
 
 def test_concrete_proxy_environment_value_remains_forbidden() -> None:
@@ -307,9 +442,7 @@ def test_concrete_proxy_environment_value_remains_forbidden() -> None:
 
 def test_stream_token_budget_controls_are_not_credential_values() -> None:
     budget_controls = {
-        "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS": (
-            "12000000"
-        ),
+        "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS": ("12000000"),
         "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS": (
             "1000000"
         ),
@@ -317,10 +450,13 @@ def test_stream_token_budget_controls_are_not_credential_values() -> None:
     forbidden = model_boundary_forbidden_values(budget_controls)
 
     assert "credential_or_connection_string" not in forbidden
-    assert audit_model_visible_value(
-        "MAX_CONTENT_CHARS = 1000000",
-        forbidden_values=forbidden,
-    )["passed"] is True
+    assert (
+        audit_model_visible_value(
+            "MAX_CONTENT_CHARS = 1000000",
+            forbidden_values=forbidden,
+        )["passed"]
+        is True
+    )
 
     forbidden = model_boundary_forbidden_values(
         {
@@ -329,12 +465,11 @@ def test_stream_token_budget_controls_are_not_credential_values() -> None:
         }
     )
 
-    assert forbidden["credential_or_connection_string"] == (
-        "1000000",
+    assert forbidden["credential_or_connection_string"] == ("1000000",)
+    assert (
+        audit_model_visible_value("1000000", forbidden_values=forbidden)["passed"]
+        is False
     )
-    assert audit_model_visible_value("1000000", forbidden_values=forbidden)[
-        "passed"
-    ] is False
 
 
 @pytest.mark.parametrize(
@@ -371,6 +506,199 @@ def test_source_audit_allows_code_syntax_but_keeps_real_leaks_blocked() -> None:
     assert exact["category_counts"]["proxy_endpoint"] >= 1
 
 
+def test_url_userinfo_detector_ignores_angle_bracket_placeholders() -> None:
+    # Codex CLI documentation templates surfaced in a tool output, e.g.
+    # ``plugin://<plugin-name>@<marketplace-name>``, use angle-bracket
+    # placeholders and are not credentials; a concrete userinfo authority is.
+    placeholder = (
+        "mention target such as app://<connector-id> or "
+        "plugin://<plugin-name>@<marketplace-name> when type is set"
+    )
+    audit = audit_model_visible_value(placeholder)
+    assert audit["passed"] is True
+    assert "url_userinfo" not in audit["detector_counts"]
+
+    real = "connect scheme://reader:private@host.example/path once"
+    blocked = audit_model_visible_value(real)
+    assert blocked["passed"] is False
+    assert blocked["detector_counts"]["url_userinfo"] >= 1
+
+
+def test_model_authored_source_allows_ordinary_pagination_token_assignments() -> None:
+    source = (
+        "token = page.get(next_page)\n"
+        "token = cursor\n"
+        "self.token = resolve_cursor()\n"
+        "token = state.next_token\n"
+    )
+
+    authored = audit_model_visible_model_authored_source_value(source)
+    strict = audit_model_visible_value(source)
+
+    assert authored["passed"] is True
+    assert authored["category_counts"] == {}
+    assert authored["detector_counts"] == {}
+    assert authored["source_class_counts"] == {"model_authored_source": 1}
+    assert strict["passed"] is False
+    assert strict["category_counts"] == {"credential_or_connection_string": 4}
+    assert strict["detector_counts"] == {"credential_assignment": 4}
+    assert strict["source_class_counts"] == {"strict": 1}
+    _assert_audit_count_conservation(authored)
+    _assert_audit_count_conservation(strict)
+
+
+@pytest.mark.parametrize(
+    ("source", "forbidden_values", "expected_detector"),
+    (
+        (
+            "opaque-exact-host-secret-7d92a5",
+            {"credential_or_connection_string": ("opaque-exact-host-secret-7d92a5",)},
+            "exact_forbidden_literal",
+        ),
+        ("proxy http://127.0.0.1:20171", None, "proxy_endpoint"),
+        (
+            "postgresql://reader:private@db.example.test/site",
+            None,
+            "database_dsn",
+        ),
+        ("sk-abcdefghijklmnopqrstuvwxyz012345", None, "secret_signature"),
+        (
+            "https://reader:private@example.test/items",
+            None,
+            "url_userinfo",
+        ),
+        (
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
+            None,
+            "authorization_scheme",
+        ),
+        ("/root/.codex/private/session.jsonl", None, "host_path"),
+        (
+            ".webarchiver-site-ai-runtime/private-run",
+            None,
+            "prior_workspace_or_evaluation",
+        ),
+    ),
+)
+def test_model_authored_source_keeps_concrete_sensitive_detectors_strict(
+    source: str,
+    forbidden_values,
+    expected_detector: str,
+) -> None:
+    audit = audit_model_visible_model_authored_source_value(
+        source,
+        forbidden_values=forbidden_values,
+    )
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"][expected_detector] >= 1
+    assert audit["source_class_counts"] == {"model_authored_source": 1}
+    assert source not in repr(audit)
+    assert not {"value", "snippet", "hash", "path", "call_id"} & set(audit)
+    _assert_audit_count_conservation(audit)
+
+
+def test_model_authored_source_tree_relaxes_only_file_bodies(tmp_path) -> None:
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    (draft / "plans.py").write_text(
+        "token = page.get(next_page)\n",
+        encoding="utf-8",
+    )
+
+    ordinary = audit_model_visible_model_authored_source_tree(draft)
+
+    assert ordinary["passed"] is True
+    assert ordinary["source_class_counts"] == {"model_authored_source": 1}
+
+    marker = "postgresql://user:pass@db.example.invalid/site"
+    (draft / "extract.py").write_text(marker, encoding="utf-8")
+
+    blocked = audit_model_visible_model_authored_source_tree(
+        draft,
+        forbidden_values={"database_or_environment_connection": (marker,)},
+    )
+
+    assert blocked["passed"] is False
+    assert blocked["detector_counts"]["exact_forbidden_literal"] >= 1
+    assert blocked["detector_counts"]["database_dsn"] >= 1
+    _assert_audit_count_conservation(blocked)
+
+
+@pytest.mark.parametrize(
+    ("content", "allowed", "category", "expected_detector"),
+    (
+        (
+            "proxy=http://198.51.100.7:54321",
+            "proxy=http",
+            "proxy_endpoint",
+            "proxy_endpoint",
+        ),
+        (
+            "postgresql://user:pass@db.example.invalid/site",
+            "postgresql",
+            "database_or_environment_connection",
+            "database_dsn",
+        ),
+        (
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
+            "Authorization: Bearer",
+            "credential_or_connection_string",
+            "authorization_scheme",
+        ),
+        (
+            "/root/.codex/private/session.jsonl",
+            ".codex",
+            "host_path",
+            "host_path",
+        ),
+    ),
+)
+def test_allowed_substring_cannot_hide_sensitive_source_tree(
+    tmp_path,
+    content: str,
+    allowed: str,
+    category: str,
+    expected_detector: str,
+) -> None:
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    (draft / "plans.py").write_text(content, encoding="utf-8")
+
+    audit = audit_model_visible_model_authored_source_tree(
+        draft,
+        allowed_literals=(allowed,),
+        forbidden_values={category: (content,)},
+    )
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["exact_forbidden_literal"] >= 1
+    assert audit["detector_counts"][expected_detector] >= 1
+    _assert_audit_count_conservation(audit)
+
+
+def test_model_visibility_diagnostics_merge_without_losing_counts_or_classes() -> None:
+    exact = "opaque-exact-host-secret-4d6c9a"
+    merged = merge_model_visibility_audits(
+        audit_model_visible_model_authored_source_value("token = next_cursor"),
+        audit_model_visible_value("token=live_page_value"),
+        audit_model_visible_model_authored_source_value(
+            exact,
+            forbidden_values={
+                "credential_or_connection_string": (exact,),
+            },
+        ),
+    )
+
+    assert merged["passed"] is False
+    assert merged["source_class_counts"] == {
+        "model_authored_source": 2,
+        "strict": 1,
+    }
+    assert exact not in repr(merged)
+    _assert_audit_count_conservation(merged)
+
+
 def test_allowed_literals_cover_only_explicit_anonymous_cli_roots() -> None:
     workspace = "/workspace/site-ai-current"
     codex_home = "/workspace/codex-home"
@@ -396,6 +724,130 @@ def test_allowed_literals_cover_only_explicit_anonymous_cli_roots() -> None:
     assert allowed["passed"] is True
     assert leaked_repo["passed"] is False
     assert leaked_repo["category_counts"]["host_path"] >= 1
+
+
+@pytest.mark.parametrize(
+    ("text", "allowed", "forbidden_values", "expected_detectors"),
+    (
+        (
+            "proxy=http://198.51.100.7:54321",
+            "proxy=http",
+            {"proxy_endpoint": ("http://198.51.100.7:54321",)},
+            {"exact_forbidden_literal", "proxy_endpoint"},
+        ),
+        (
+            "postgresql://user:pass@db.example.invalid/site",
+            "postgresql",
+            {
+                "database_or_environment_connection": (
+                    "postgresql://user:pass@db.example.invalid/site",
+                )
+            },
+            {"database_dsn", "exact_forbidden_literal", "url_userinfo"},
+        ),
+        (
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
+            "Authorization: Bearer",
+            {
+                "credential_or_connection_string": (
+                    "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
+                )
+            },
+            {"credential_assignment", "exact_forbidden_literal"},
+        ),
+        (
+            "token=unredacted-value",
+            "token",
+            None,
+            {"credential_assignment"},
+        ),
+    ),
+)
+def test_allowed_substring_cannot_hide_sensitive_detector(
+    text: str,
+    allowed: str,
+    forbidden_values,
+    expected_detectors: set[str],
+) -> None:
+    audit = audit_model_visible_value(
+        text,
+        allowed_literals=(allowed,),
+        forbidden_values=forbidden_values,
+    )
+
+    assert audit["passed"] is False
+    assert expected_detectors <= set(audit["detector_counts"])
+    _assert_audit_count_conservation(audit)
+
+
+@pytest.mark.parametrize(
+    ("category", "value"),
+    (
+        ("proxy_endpoint", "http://198.51.100.7:54321"),
+        (
+            "database_or_environment_connection",
+            "postgresql://user:pass@db.example.invalid/site",
+        ),
+        (
+            "credential_or_connection_string",
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
+        ),
+    ),
+)
+def test_allowed_full_sensitive_value_cannot_override_exact_forbidden(
+    category: str,
+    value: str,
+) -> None:
+    audit = audit_model_visible_value(
+        value,
+        allowed_literals=(value,),
+        forbidden_values={category: (value,)},
+    )
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["exact_forbidden_literal"] >= 1
+    _assert_audit_count_conservation(audit)
+
+
+def test_allowed_code_owned_host_path_still_exempts_path_only() -> None:
+    workspace = "/workspace/site-ai-current"
+
+    audit = audit_model_visible_value(
+        {"cwd": workspace, "draft": f"{workspace}/drafts/current"},
+        allowed_literals=(workspace,),
+        forbidden_values={"host_path": (workspace,)},
+    )
+
+    assert audit["passed"] is True
+    assert audit["category_counts"] == {}
+    _assert_audit_count_conservation(audit)
+
+
+@pytest.mark.parametrize(
+    ("text", "allowed", "expected_detector"),
+    (
+        (
+            "/root/.codex/private/session.jsonl",
+            ".codex",
+            "host_path",
+        ),
+        (
+            ".webarchiver-site-ai-runtime/private-run",
+            "webarchiver-site-ai-runtime",
+            "prior_workspace_or_evaluation",
+        ),
+    ),
+)
+def test_non_path_allowed_literal_cannot_hide_host_or_prior_detector(
+    text: str,
+    allowed: str,
+    expected_detector: str,
+) -> None:
+    audit = audit_model_visible_value(text, allowed_literals=(allowed,))
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"][expected_detector] >= 1
+    _assert_audit_count_conservation(audit)
 
 
 def _write_rollout(codex_home: Path, session_id: str, payloads: list[object]) -> None:
@@ -439,6 +891,22 @@ def test_rollout_audit_allows_empty_session_when_model_never_started(
     assert audit["checked_chars"] == 0
 
 
+@pytest.mark.parametrize("session_id", (None, "", "not-a-session-uuid"))
+def test_rollout_audit_requires_canonical_session_for_completed_model_attempt(
+    tmp_path,
+    session_id,
+) -> None:
+    audit = audit_codex_rollout(
+        tmp_path / "missing-codex-home",
+        session_id,
+        required=True,
+    )
+
+    assert audit["passed"] is False
+    assert audit["category_counts"] == {"scan_unavailable": 1}
+    assert audit["checked_sources"] == 0
+
+
 def test_rollout_audit_fails_closed_when_canonical_storage_is_missing(
     tmp_path,
 ) -> None:
@@ -460,6 +928,29 @@ def test_rollout_audit_fails_closed_when_canonical_storage_is_missing(
         assert audit["category_counts"] == {"scan_unavailable": 1}
         assert audit["checked_sources"] == 0
         assert audit["checked_chars"] == 0
+
+
+def test_rollout_audit_requires_exactly_one_canonical_rollout(tmp_path) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    _write_rollout(tmp_path, session_id, [{"type": "message", "text": "safe"}])
+    second_root = tmp_path / "sessions/2026/07/26"
+    second_root.mkdir(parents=True)
+    second_rollout = second_root / f"rollout-2026-07-26T13-39-19-{session_id}.jsonl"
+    second_rollout.write_text(
+        json.dumps(
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "text": "safe"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id, required=True)
+
+    assert audit["passed"] is False
+    assert audit["category_counts"] == {"scan_unavailable": 1}
+    assert audit["checked_sources"] == 0
 
 
 def test_rollout_audit_blocks_codex_bootstrap_input_envelope(tmp_path) -> None:
@@ -487,9 +978,7 @@ def test_rollout_audit_blocks_codex_bootstrap_input_envelope(tmp_path) -> None:
             {
                 "type": "message",
                 "role": "user",
-                "content": (
-                    f"cwd={current_draft}; temp={codex_home}/tmp/arg0/private"
-                ),
+                "content": (f"cwd={current_draft}; temp={codex_home}/tmp/arg0/private"),
             },
         ],
     )
@@ -647,7 +1136,803 @@ def test_rollout_audit_still_blocks_assistant_and_tool_output(tmp_path) -> None:
     assert audit["category_counts"]["host_path"] >= 2
 
 
-def test_rollout_audit_treats_only_reference_tool_results_as_verified_source(
+def test_rollout_allowed_substring_cannot_hide_complete_dsn(tmp_path) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    marker = "postgresql://user:pass@db.example.invalid/site"
+    _write_rollout(
+        tmp_path,
+        session_id,
+        [{"type": "message", "role": "assistant", "content": marker}],
+    )
+
+    audit = audit_codex_rollout(
+        tmp_path,
+        session_id,
+        allowed_literals=("postgresql",),
+        forbidden_values={"database_or_environment_connection": (marker,)},
+        required=True,
+    )
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["exact_forbidden_literal"] >= 1
+    assert audit["detector_counts"]["database_dsn"] >= 1
+    assert audit["detector_counts"]["url_userinfo"] >= 1
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_audit_splits_host_proven_model_authored_source(tmp_path) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    source = (
+        "# topic: マリア様がみてる\n"
+        "token = page.get(next_page)\n"
+        "token = cursor\n"
+        "self.token = resolve_cursor()\n"
+        "token = state.next_token\n"
+    )
+    arguments = {
+        "files": [
+            {
+                "path": "plans.py",
+                "content": source,
+                "expected_sha256": "absent",
+            }
+        ]
+    }
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "mutation-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__write_draft_files("
+                        f"{json.dumps(arguments)});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "write_draft_files",
+                        "arguments": arguments,
+                    },
+                    "result": {"Ok": {"status": "ok"}},
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "mutation-call",
+                    "output": "mutation accepted",
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id)
+
+    assert audit["passed"] is True
+    assert audit["category_counts"] == {}
+    assert audit["source_class_counts"] == {
+        "model_authored_source": 1,
+        "strict": 2,
+    }
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_audit_splits_host_proven_patch_fragments(tmp_path) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    arguments = {
+        "files": [
+            {
+                "path": "plans.py",
+                "expected_sha256": "a" * 64,
+                "replacements": [
+                    {
+                        "old": "token = cursor",
+                        "new": "token = page.get(next_page)",
+                    }
+                ],
+            }
+        ]
+    }
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "patch-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__patch_draft_files("
+                        f"{json.dumps(arguments)});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "patch_draft_files",
+                        "arguments": arguments,
+                    },
+                    "result": {"Ok": {"status": "ok"}},
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id)
+
+    assert audit["passed"] is True
+    assert audit["source_class_counts"] == {
+        "model_authored_source": 1,
+        "strict": 2,
+    }
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_model_source_split_does_not_mask_concrete_connection(tmp_path) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    source = "DATABASE_URL=postgresql://reader:private@db.example.test/site"
+    arguments = {"files": [{"path": "plans.py", "content": source}]}
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "mutation-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__write_draft_files("
+                        f"{json.dumps(arguments)});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "write_draft_files",
+                        "arguments": arguments,
+                    },
+                    "result": {"Ok": {"status": "ok"}},
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id)
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["database_dsn"] >= 1
+    assert audit["detector_counts"]["url_userinfo"] >= 1
+    assert source not in repr(audit)
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_model_source_keeps_same_assistant_and_live_output_strict(
+    tmp_path,
+) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    source = "token = page.get(next_page)"
+    arguments = {
+        "files": [{"path": "plans.py", "content": source}],
+    }
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "mutation-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__write_draft_files("
+                        f"{json.dumps(arguments)});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "write_draft_files",
+                        "arguments": arguments,
+                    },
+                    "result": {"Ok": {"status": "ok"}},
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": source,
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "live-fetch-call",
+                    "output": source,
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id)
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["credential_assignment"] >= 2
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_model_source_keeps_mutation_metadata_strict(tmp_path) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    forbidden_path = "/root/.codex/private/plans.py"
+    arguments = {
+        "files": [
+            {
+                "path": forbidden_path,
+                "content": "token = page.get(next_page)",
+            }
+        ],
+    }
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "mutation-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__write_draft_files("
+                        f"{json.dumps(arguments)});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "write_draft_files",
+                        "arguments": arguments,
+                    },
+                    "result": {"Err": {"status": "error"}},
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(
+        tmp_path,
+        session_id,
+        forbidden_values={"host_path": (forbidden_path,)},
+    )
+
+    assert audit["passed"] is False
+    assert audit["category_counts"]["host_path"] >= 1
+    assert forbidden_path not in repr(audit)
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_same_source_text_in_metadata_remains_strict(tmp_path) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    source = "token = cursor"
+    arguments = {"files": [{"path": source, "content": source}]}
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "same-text-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__write_draft_files("
+                        f"{json.dumps(arguments)});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "write_draft_files",
+                        "arguments": arguments,
+                    },
+                    "result": {"Ok": {"status": "ok"}},
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id, required=True)
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["credential_assignment"] >= 1
+    assert audit["source_class_counts"]["model_authored_source"] == 1
+    _assert_audit_count_conservation(audit)
+
+
+@pytest.mark.parametrize(
+    ("category", "marker", "source", "metadata", "hard_detector"),
+    (
+        (
+            "credential_or_connection_string",
+            "opaque-host-only-marker-7d92a5",
+            "opaque-host-only-marker-7d92a5",
+            "opaque-host-only-marker-7d92a5",
+            "exact_forbidden_literal",
+        ),
+        (
+            "proxy_endpoint",
+            "http://198.51.100.7:54321",
+            "http://198.51.100.7:54321",
+            "http://198.51.100.7:54321",
+            "exact_forbidden_literal",
+        ),
+        (
+            "proxy_endpoint",
+            "http://198.51.100.7:54321",
+            "proxy=http",
+            "proxy=http://198.51.100.7:54321",
+            "proxy_endpoint",
+        ),
+        (
+            "database_or_environment_connection",
+            "postgresql://user:pass@db.example.invalid/site",
+            "postgresql",
+            "postgresql://user:pass@db.example.invalid/site",
+            "database_dsn",
+        ),
+        (
+            "database_or_environment_connection",
+            "postgresql://same:same@db.example.invalid/site",
+            "postgresql://same:same@db.example.invalid/site",
+            "postgresql://same:same@db.example.invalid/site",
+            "database_dsn",
+        ),
+        (
+            "host_path",
+            "/root/.codex/private/session.jsonl",
+            "/root/.codex/private/session.jsonl",
+            "/root/.codex/private/session.jsonl",
+            "host_path",
+        ),
+    ),
+)
+def test_rollout_source_value_cannot_hide_strict_metadata(
+    tmp_path,
+    category: str,
+    marker: str,
+    source: str,
+    metadata: str,
+    hard_detector: str,
+) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    arguments = {"files": [{"path": metadata, "content": source}]}
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "overlap-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__write_draft_files("
+                        f"{json.dumps(arguments)});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "write_draft_files",
+                        "arguments": arguments,
+                    },
+                    "result": {"Ok": {"status": "ok"}},
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(
+        tmp_path,
+        session_id,
+        forbidden_values={category: (marker,)},
+        required=True,
+    )
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["exact_forbidden_literal"] >= 1
+    assert audit["detector_counts"][hard_detector] >= 1
+    _assert_audit_count_conservation(audit)
+
+
+@pytest.mark.parametrize(
+    ("invocation", "result", "expected_relaxed"),
+    (
+        (
+            {
+                "server": "webarchiver",
+                "tool": "write_draft_files",
+            },
+            {"Err": {"status": "error"}},
+            True,
+        ),
+        (
+            {"tool": "other__write_draft_files"},
+            {"Ok": {"status": "ok"}},
+            False,
+        ),
+    ),
+)
+def test_rollout_host_proven_failed_mutation_relaxes_only_source(
+    tmp_path,
+    invocation: dict[str, object],
+    result: dict[str, object],
+    expected_relaxed: bool,
+) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    source = "token = cursor"
+    arguments = {"files": [{"path": "plans.py", "content": source}]}
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "failed-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__write_draft_files("
+                        f"{json.dumps(arguments)});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {**invocation, "arguments": arguments},
+                    "result": result,
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id, required=True)
+
+    assert audit["passed"] is expected_relaxed
+    if expected_relaxed:
+        assert audit["source_class_counts"] == {
+            "model_authored_source": 1,
+            # One strict scan covers the custom-call envelope/metadata and a
+            # second covers the projected arguments after the source leaf is
+            # removed.  The rejected result is never granted source status.
+            "strict": 2,
+        }
+    else:
+        assert audit["detector_counts"]["credential_assignment"] >= 1
+        assert audit["source_class_counts"] == {"strict": 1}
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_failed_mutation_result_and_extra_metadata_remain_strict(
+    tmp_path,
+) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    source = "token = cursor"
+    strict_marker = "password=unredacted-result-value"
+    arguments = {
+        "files": [{"path": "plans.py", "content": source}],
+        "metadata": strict_marker,
+    }
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "failed-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__write_draft_files("
+                        f"{json.dumps(arguments)});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "write_draft_files",
+                        "arguments": arguments,
+                    },
+                    "result": {"Err": {"message": strict_marker}},
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "failed-call",
+                    "output": strict_marker,
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id, required=True)
+
+    assert audit["passed"] is False
+    assert audit["source_class_counts"]["model_authored_source"] == 1
+    assert audit["detector_counts"]["credential_assignment"] >= 2
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_unproven_mutation_input_remains_strict(tmp_path) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    source = "token = page.get(next_page)"
+    arguments = {"files": [{"path": "plans.py", "content": source}]}
+    _write_rollout(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "unproven-call",
+                "input": (
+                    "await tools.mcp__webarchiver__write_draft_files("
+                    f"{json.dumps(arguments)});"
+                ),
+            }
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id)
+
+    assert audit["passed"] is False
+    assert audit["source_class_counts"] == {"strict": 1}
+    assert audit["detector_counts"]["credential_assignment"] >= 1
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_audit_treats_only_host_proven_reference_results_as_source(
+    tmp_path,
+) -> None:
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    reference_result = {
+        "content": [
+            {
+                "type": "text",
+                "text": "token: str; authorization=authorization",
+            }
+        ]
+    }
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "reference-call",
+                    "input": (
+                        "const value = await "
+                        "tools.mcp__webarchiver__read_reference_file({});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "read_reference_file",
+                    },
+                    "result": {"Ok": reference_result},
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "reference-call",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\n"},
+                        {
+                            "type": "input_text",
+                            "text": json.dumps([reference_result]),
+                        },
+                    ],
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id)
+
+    assert audit["passed"] is True
+
+
+def test_rollout_audit_treats_batched_per_call_dict_results_as_source(
+    tmp_path,
+) -> None:
+    # The unified exec wire returns one JSON block per batched MCP call, each a
+    # single result object (not one block wrapping a list). Host-proven
+    # reference reads must keep their trusted-source exemption in that shape, so
+    # ordinary identifiers such as ``authorization`` are not misread as secrets.
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    first_result = {
+        "content": [
+            {"type": "text", "text": "authorization: ExecutionFence"}
+        ]
+    }
+    second_result = {
+        "content": [
+            {"type": "text", "text": "self.authorization = authorization"}
+        ]
+    }
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "batch-call",
+                    "input": (
+                        "await tools.mcp__webarchiver__read_reference_file({});"
+                        "await tools.mcp__webarchiver__read_reference_file({});"
+                    ),
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "read_reference_file",
+                    },
+                    "result": {"Ok": first_result},
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "mcp_tool_call_end",
+                    "invocation": {
+                        "server": "webarchiver",
+                        "tool": "read_reference_file",
+                    },
+                    "result": {"Ok": second_result},
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "batch-call",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\n"},
+                        {"type": "input_text", "text": json.dumps(first_result)},
+                        {"type": "input_text", "text": json.dumps(second_result)},
+                    ],
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id, required=True)
+
+    assert audit["passed"] is True
+    assert audit["detector_counts"].get("credential_assignment", 0) == 0
+    assert audit["source_class_counts"].get("trusted_source", 0) >= 1
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_batched_dict_result_without_host_proof_remains_strict(
+    tmp_path,
+) -> None:
+    # A per-call dict block that no successful source ``mcp_tool_call_end`` proves
+    # must fail closed to the strict credential scan, exactly like the list shape.
+    session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
+    unproven_result = {
+        "content": [{"type": "text", "text": "token=unredacted-value"}]
+    }
+    _write_rollout_events(
+        tmp_path,
+        session_id,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "batch-call",
+                    "input": "if (false) { read_reference_file({}); }",
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "batch-call",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\n"},
+                        {
+                            "type": "input_text",
+                            "text": json.dumps(unproven_result),
+                        },
+                    ],
+                },
+            },
+        ],
+    )
+
+    audit = audit_codex_rollout(tmp_path, session_id, required=True)
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["credential_assignment"] >= 1
+    assert audit["source_class_counts"].get("trusted_source", 0) == 0
+    _assert_audit_count_conservation(audit)
+
+
+def test_rollout_scalar_reference_output_without_host_result_remains_strict(
     tmp_path,
 ) -> None:
     session_id = "019f97c8-fb92-7bb0-a07b-019237c3641b"
@@ -658,28 +1943,25 @@ def test_rollout_audit_treats_only_reference_tool_results_as_verified_source(
             {
                 "type": "custom_tool_call",
                 "name": "exec",
-                "call_id": "reference-call",
+                "call_id": "unproven-reference-call",
                 "input": (
-                    "const value = await "
-                    "tools.mcp__webarchiver__read_reference_file({});"
+                    "if (false) { " "tools.mcp__webarchiver__read_reference_file({}); }"
                 ),
             },
             {
                 "type": "custom_tool_call_output",
-                "call_id": "reference-call",
-                "output": [
-                    {
-                        "type": "input_text",
-                        "text": "token: str; authorization=authorization",
-                    }
-                ],
+                "call_id": "unproven-reference-call",
+                "output": "token=unredacted-value",
             },
         ],
     )
 
-    audit = audit_codex_rollout(tmp_path, session_id)
+    audit = audit_codex_rollout(tmp_path, session_id, required=True)
 
-    assert audit["passed"] is True
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["credential_assignment"] >= 1
+    assert audit["source_class_counts"] == {"strict": 1}
+    _assert_audit_count_conservation(audit)
 
 
 def test_rollout_source_can_prove_contextvar_for_later_patch_fragment(
@@ -795,9 +2077,7 @@ def test_rollout_splits_mixed_exec_results_using_host_mcp_provenance(
     reference_result = {
         "content": [{"type": "text", "text": "token: str; authorization=authorization"}]
     }
-    live_result = {
-        "content": [{"type": "text", "text": "token=unredacted-value"}]
-    }
+    live_result = {"content": [{"type": "text", "text": "token=unredacted-value"}]}
     output = [
         {"type": "input_text", "text": "Script completed\n"},
         {
@@ -927,9 +2207,7 @@ def test_codex_jsonl_audit_ignores_cli_owned_file_change_paths() -> None:
             "item": {
                 "id": "patch-1",
                 "type": "file_change",
-                "changes": [
-                    {"path": f"{current_draft}/plans.py", "kind": "update"}
-                ],
+                "changes": [{"path": f"{current_draft}/plans.py", "kind": "update"}],
                 "status": "completed",
             },
         }
@@ -979,6 +2257,27 @@ def test_codex_jsonl_audit_still_blocks_substantive_item_values(item) -> None:
     assert audit["category_counts"]["host_path"] >= 1
 
 
+def test_codex_jsonl_allowed_substring_cannot_hide_authorization() -> None:
+    marker = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345"
+    stdout = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": marker},
+        }
+    )
+
+    audit = audit_codex_jsonl_model_visible_output(
+        stdout,
+        allowed_literals=("Authorization: Bearer",),
+        forbidden_values={"credential_or_connection_string": (marker,)},
+    )
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["exact_forbidden_literal"] >= 1
+    assert audit["detector_counts"]["credential_assignment"] >= 1
+    _assert_audit_count_conservation(audit)
+
+
 def test_codex_jsonl_reference_result_uses_verified_source_scan() -> None:
     stdout = json.dumps(
         {
@@ -994,6 +2293,298 @@ def test_codex_jsonl_reference_result_uses_verified_source_scan() -> None:
     audit = audit_codex_jsonl_model_visible_output(stdout)
 
     assert audit["passed"] is True
+
+
+def test_codex_jsonl_completed_mutation_splits_model_authored_source() -> None:
+    source = "token = page.get(next_page)"
+    stdout = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "server": "webarchiver",
+                "name": "write_draft_files",
+                "arguments": {
+                    "files": [{"path": "plans.py", "content": source}],
+                },
+                "result": {"status": "ok"},
+            },
+        }
+    )
+
+    audit = audit_codex_jsonl_model_visible_output(stdout)
+
+    assert audit["passed"] is True
+    assert audit["source_class_counts"] == {
+        "model_authored_source": 1,
+        "strict": 1,
+    }
+    _assert_audit_count_conservation(audit)
+
+
+def test_codex_jsonl_mutation_result_remains_strict() -> None:
+    source = "token = page.get(next_page)"
+    stdout = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "server": "webarchiver",
+                "name": "write_draft_files",
+                "arguments": {
+                    "files": [{"path": "plans.py", "content": source}],
+                },
+                "result": {"status": "ok", "live_echo": source},
+            },
+        }
+    )
+
+    audit = audit_codex_jsonl_model_visible_output(stdout)
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["credential_assignment"] >= 1
+    _assert_audit_count_conservation(audit)
+
+
+def test_codex_jsonl_same_source_text_in_metadata_remains_strict() -> None:
+    source = "token = cursor"
+    stdout = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "server": "webarchiver",
+                "name": "write_draft_files",
+                "arguments": {
+                    "files": [{"path": source, "content": source}],
+                },
+                "result": {"status": "ok"},
+            },
+        }
+    )
+
+    audit = audit_codex_jsonl_model_visible_output(stdout)
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["credential_assignment"] >= 1
+    assert audit["source_class_counts"]["model_authored_source"] == 1
+    _assert_audit_count_conservation(audit)
+
+
+@pytest.mark.parametrize(
+    ("category", "marker", "source", "metadata", "hard_detector"),
+    (
+        (
+            "credential_or_connection_string",
+            "opaque-host-only-marker-7d92a5",
+            "opaque-host-only-marker-7d92a5",
+            "opaque-host-only-marker-7d92a5",
+            "exact_forbidden_literal",
+        ),
+        (
+            "proxy_endpoint",
+            "http://198.51.100.7:54321",
+            "http://198.51.100.7:54321",
+            "http://198.51.100.7:54321",
+            "exact_forbidden_literal",
+        ),
+        (
+            "proxy_endpoint",
+            "http://198.51.100.7:54321",
+            "proxy=http",
+            "proxy=http://198.51.100.7:54321",
+            "proxy_endpoint",
+        ),
+        (
+            "database_or_environment_connection",
+            "postgresql://user:pass@db.example.invalid/site",
+            "postgresql",
+            "postgresql://user:pass@db.example.invalid/site",
+            "database_dsn",
+        ),
+        (
+            "database_or_environment_connection",
+            "postgresql://same:same@db.example.invalid/site",
+            "postgresql://same:same@db.example.invalid/site",
+            "postgresql://same:same@db.example.invalid/site",
+            "database_dsn",
+        ),
+        (
+            "host_path",
+            "/root/.codex/private/session.jsonl",
+            "/root/.codex/private/session.jsonl",
+            "/root/.codex/private/session.jsonl",
+            "host_path",
+        ),
+    ),
+)
+def test_codex_jsonl_source_value_cannot_hide_strict_metadata(
+    category: str,
+    marker: str,
+    source: str,
+    metadata: str,
+    hard_detector: str,
+) -> None:
+    stdout = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "server": "webarchiver",
+                "name": "write_draft_files",
+                "arguments": {
+                    "files": [{"path": metadata, "content": source}],
+                },
+                "result": {"status": "ok"},
+            },
+        }
+    )
+
+    audit = audit_codex_jsonl_model_visible_output(
+        stdout,
+        forbidden_values={category: (marker,)},
+    )
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["exact_forbidden_literal"] >= 1
+    assert audit["detector_counts"][hard_detector] >= 1
+    _assert_audit_count_conservation(audit)
+
+
+@pytest.mark.parametrize(
+    ("item", "expected_relaxed"),
+    (
+        (
+            {
+                "type": "mcp_tool_call",
+                "status": "failed",
+                "server": "webarchiver",
+                "name": "write_draft_files",
+                "arguments": {
+                    "files": [{"path": "plans.py", "content": "token = cursor"}]
+                },
+                "result": {"isError": True},
+            },
+            True,
+        ),
+        (
+            {
+                "type": "mcp_tool_call",
+                "name": "other__write_draft_files",
+                "arguments": {
+                    "files": [{"path": "plans.py", "content": "token = cursor"}]
+                },
+                "result": {"status": "ok"},
+            },
+            False,
+        ),
+    ),
+)
+def test_codex_jsonl_host_proven_failed_mutation_relaxes_only_source(
+    item: dict[str, object],
+    expected_relaxed: bool,
+) -> None:
+    stdout = json.dumps({"type": "item.completed", "item": item})
+
+    audit = audit_codex_jsonl_model_visible_output(stdout)
+
+    assert audit["passed"] is expected_relaxed
+    if expected_relaxed:
+        assert audit["source_class_counts"] == {
+            "model_authored_source": 1,
+            "strict": 1,
+        }
+    else:
+        assert audit["detector_counts"]["credential_assignment"] >= 1
+        assert audit["source_class_counts"] == {"strict": 1}
+    _assert_audit_count_conservation(audit)
+
+
+def test_codex_jsonl_failed_mutation_result_and_extra_metadata_remain_strict() -> None:
+    source = "token = cursor"
+    strict_marker = "password=unredacted-result-value"
+    stdout = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "status": "failed",
+                "server": "webarchiver",
+                "name": "write_draft_files",
+                "arguments": {
+                    "files": [{"path": "plans.py", "content": source}],
+                    "metadata": strict_marker,
+                },
+                "result": {"isError": True, "message": strict_marker},
+            },
+        }
+    )
+
+    audit = audit_codex_jsonl_model_visible_output(stdout)
+
+    assert audit["passed"] is False
+    assert audit["source_class_counts"]["model_authored_source"] == 1
+    assert audit["detector_counts"]["credential_assignment"] >= 2
+    _assert_audit_count_conservation(audit)
+
+
+@pytest.mark.parametrize(
+    "item",
+    (
+        {
+            "type": "mcp_tool_call",
+            "server": "other",
+            "name": "write_draft_files",
+            "arguments": {"files": [{"path": "plans.py", "content": "token = cursor"}]},
+            "result": {"status": "ok"},
+        },
+        {
+            "type": "mcp_tool_call",
+            "server": "webarchiver",
+            "name": "write_draft_files",
+            "tool": "fetch_live_url",
+            "arguments": {"files": [{"path": "plans.py", "content": "token = cursor"}]},
+            "result": {"status": "ok"},
+        },
+    ),
+)
+def test_codex_jsonl_forged_or_conflicting_mutation_identity_remains_strict(
+    item: dict[str, object],
+) -> None:
+    audit = audit_codex_jsonl_model_visible_output(
+        json.dumps({"type": "item.completed", "item": item})
+    )
+
+    assert audit["passed"] is False
+    assert audit["source_class_counts"] == {"strict": 1}
+    assert audit["detector_counts"]["credential_assignment"] >= 1
+    _assert_audit_count_conservation(audit)
+
+
+def test_codex_jsonl_reference_arguments_remain_strict() -> None:
+    marker = "postgresql://user:pass@db.example.invalid/site"
+    stdout = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "name": "read_reference_file",
+                "arguments": {"path": marker},
+                "result": "token: str; authorization=authorization",
+            },
+        }
+    )
+
+    audit = audit_codex_jsonl_model_visible_output(stdout)
+
+    assert audit["passed"] is False
+    assert audit["detector_counts"]["database_dsn"] >= 1
+    assert audit["detector_counts"]["url_userinfo"] >= 1
+    assert audit["source_class_counts"] == {
+        "strict": 1,
+        "trusted_source": 1,
+    }
+    _assert_audit_count_conservation(audit)
 
 
 @pytest.mark.parametrize(
