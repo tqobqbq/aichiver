@@ -24,6 +24,230 @@ from webarchiver.site_ai.package_tree import PackageTree, PackageTreeError
 from webarchiver.site_ai.runtime_limits import RuntimeLimitSettingError
 
 
+def test_startup_artifact_sentinel_uses_the_bootstrap_lease_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    expected_storage = object()
+
+    class Lease:
+        def assert_held(self) -> None:
+            events.append("lease-held")
+
+    lease = Lease()
+
+    class Db:
+        def __enter__(self):
+            events.append("session-enter")
+            return self
+
+        def rollback(self) -> None:
+            events.append("session-rollback")
+
+        def __exit__(self, *_args):
+            events.append("session-exit")
+
+    def session_factory(**kwargs):
+        scope = kwargs.pop("execution_scope")
+        assert kwargs == {}
+        assert scope.can_execute is True
+        assert current_execution_scope() is scope
+        events.append("session-create")
+        return Db()
+
+    def require(db, *, storage):
+        assert isinstance(db, Db)
+        assert storage is expected_storage
+        current_execution_scope().assert_active()
+        events.append("sentinel-verified")
+
+    monkeypatch.setattr(dependencies, "require_empty_artifact", require)
+
+    dependencies._require_startup_artifact_sentinel(
+        lease=lease,  # type: ignore[arg-type]
+        quarantine=ExecutionGateQuarantine(),
+        session_factory=session_factory,
+        storage_factory=lambda: (
+            events.append("storage-create") or expected_storage
+        ),
+    )
+
+    assert events == [
+        "storage-create",
+        "session-create",
+        "session-enter",
+        "lease-held",
+        "sentinel-verified",
+        "session-rollback",
+        "lease-held",
+        "session-exit",
+    ]
+
+
+def test_startup_recovery_verifies_artifact_sentinel_before_latch_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    session_factory = object()
+    storage_factory = object()
+
+    class Lease:
+        def assert_held(self) -> None:
+            events.append("lease-held")
+
+        def recover_latch(self) -> None:
+            events.append("latch-recovered")
+
+        def release(self) -> None:
+            events.append("lease-released")
+
+    lease = Lease()
+    backend = SimpleNamespace(
+        acquire_bootstrap_exclusive=lambda *, timeout: (
+            events.append(f"exclusive:{timeout}") or lease
+        )
+    )
+
+    class Cursor:
+        def execute(self, statement, parameters) -> None:
+            assert "lock_timeout" in statement
+            assert parameters[0].endswith("ms")
+            events.append("lock-timeout")
+
+        def close(self) -> None:
+            events.append("cursor-closed")
+
+    class Connection:
+        autocommit = True
+
+        def cursor(self):
+            return Cursor()
+
+        def rollback(self) -> None:
+            events.append("connection-rollback")
+
+        def close(self) -> None:
+            events.append("connection-closed")
+
+    connection = Connection()
+    isolation = SimpleNamespace(
+        cleanup_seconds=3.0,
+        invocation_state_root=tmp_path / "state",
+    )
+    monkeypatch.setattr(
+        dependencies,
+        "_recover_startup_resources",
+        lambda *_args, **_kwargs: events.append("resources-recovered") or (),
+    )
+
+    def verify_sentinel(**kwargs) -> None:
+        assert kwargs == {
+            "lease": lease,
+            "quarantine": quarantine,
+            "session_factory": session_factory,
+            "storage_factory": storage_factory,
+        }
+        events.append("sentinel-verified")
+
+    quarantine = ExecutionGateQuarantine()
+    monkeypatch.setattr(
+        dependencies,
+        "_require_startup_artifact_sentinel",
+        verify_sentinel,
+    )
+    def acquire_data_fence(current, fence) -> None:
+        assert current is connection
+        assert fence == dependencies.DataTransactionFence.validation()
+        events.append("data-fence")
+
+    monkeypatch.setattr(
+        dependencies,
+        "acquire_dbapi_data_transaction_fence",
+        acquire_data_fence,
+    )
+
+    dependencies._recover_startup_boundary(
+        gate_backend=backend,  # type: ignore[arg-type]
+        quarantine=quarantine,
+        control_connect=lambda: connection,
+        isolation=isolation,  # type: ignore[arg-type]
+        data_role="site_ai_data",
+        session_factory=session_factory,  # type: ignore[arg-type]
+        artifact_storage_factory=storage_factory,  # type: ignore[arg-type]
+    )
+
+    assert events.index("sentinel-verified") < events.index("data-fence")
+    assert events.index("data-fence") < events.index("latch-recovered")
+    assert events[-3:] == [
+        "connection-rollback",
+        "connection-closed",
+        "lease-released",
+    ]
+    assert quarantine.poisoned is False
+
+
+def test_missing_startup_artifact_sentinel_keeps_latch_closed_and_quarantined(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class Lease:
+        def assert_held(self) -> None:
+            events.append("lease-held")
+
+        def recover_latch(self) -> None:
+            events.append("unexpected-latch-recovery")
+
+        def release(self) -> None:
+            events.append("unexpected-lease-release")
+
+    lease = Lease()
+    backend = SimpleNamespace(
+        acquire_bootstrap_exclusive=lambda *, timeout: lease
+    )
+    isolation = SimpleNamespace(
+        cleanup_seconds=3.0,
+        invocation_state_root=tmp_path / "state",
+    )
+    quarantine = ExecutionGateQuarantine()
+    monkeypatch.setattr(
+        dependencies,
+        "_recover_startup_resources",
+        lambda *_args, **_kwargs: (),
+    )
+    monkeypatch.setattr(
+        dependencies,
+        "_require_startup_artifact_sentinel",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("empty Artifact bootstrap has not been completed")
+        ),
+    )
+
+    with pytest.raises(dependencies.ProductionRuntimeQuarantined) as raised:
+        dependencies._recover_startup_boundary(
+            gate_backend=backend,  # type: ignore[arg-type]
+            quarantine=quarantine,
+            control_connect=lambda: pytest.fail(
+                "the final data fence must not open without the sentinel"
+            ),
+            isolation=isolation,  # type: ignore[arg-type]
+            data_role="site_ai_data",
+            session_factory=lambda **_kwargs: pytest.fail(
+                "the patched verifier owns session construction"
+            ),
+            artifact_storage_factory=lambda: pytest.fail(
+                "the patched verifier owns storage construction"
+            ),
+        )
+
+    assert raised.value.quarantine is quarantine
+    assert quarantine.poisoned is True
+    assert quarantine.held_count == 1
+    assert events == ["lease-held"]
+
+
 def test_environment_limit_baseline_ignores_the_mutable_settings_singleton(
     monkeypatch,
 ) -> None:
@@ -264,9 +488,14 @@ def test_builder_exports_a_poisoned_startup_boundary_without_error_values(
     assert secret not in repr(raised.value)
 
 
+@pytest.mark.parametrize(
+    "apex_domain_id",
+    (-(1 << 31), -1, 0, (1 << 31) - 1),
+)
 def test_execution_preflight_uses_the_real_transaction_boundary(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    apex_domain_id: int,
 ) -> None:
     events: list[str] = []
     contract = object()
@@ -328,7 +557,7 @@ def test_execution_preflight_uses_the_real_transaction_boundary(
         assert resolved is contract
         assert kwargs == {
             "source": source,
-            "apex_domain_id": 23,
+            "apex_domain_id": apex_domain_id,
             "gate_backend": execution.gate_backend,
             "quarantine": execution.quarantine,
             "fence_check": kwargs["fence_check"],
@@ -341,7 +570,7 @@ def test_execution_preflight_uses_the_real_transaction_boundary(
 
     monkeypatch.setattr(dependencies, "validate_lifecycle", validate)
 
-    dependencies._preflight_execution_boundary(execution, limits, 23)
+    dependencies._preflight_execution_boundary(execution, limits, apex_domain_id)
 
     assert events == [
         "global-enter",
@@ -388,7 +617,10 @@ def test_execution_preflight_without_an_apex_proves_only_the_unbound_boundary(
     ]
 
 
-@pytest.mark.parametrize("apex_domain_id", (False, 0, -1, 1.0, "1"))
+@pytest.mark.parametrize(
+    "apex_domain_id",
+    (False, -(1 << 31) - 1, 1 << 31, 1.0, "1"),
+)
 def test_execution_preflight_rejects_a_fabricated_apex_before_side_effects(
     tmp_path: Path,
     apex_domain_id: object,
@@ -459,7 +691,13 @@ def _stub_preflight_execution(
 
 @pytest.mark.parametrize(
     ("selected", "expected"),
-    ((19, 19), (None, None)),
+    (
+        (-(1 << 31), -(1 << 31)),
+        (-1, -1),
+        (0, 0),
+        ((1 << 31) - 1, (1 << 31) - 1),
+        (None, None),
+    ),
 )
 def test_preflight_apex_selection_is_gate_bound_and_allows_an_empty_database(
     selected: int | None,
@@ -486,7 +724,7 @@ def test_preflight_apex_selection_is_gate_bound_and_allows_an_empty_database(
         def execute(self, statement):
             current_execution_scope().assert_active()
             rendered = str(statement.compile(compile_kwargs={"literal_binds": True}))
-            assert "WHERE apex_domains.is_deleted IS false" in rendered
+            assert "is_deleted" not in rendered
             assert "ORDER BY apex_domains.id" in rendered
             assert "LIMIT 1" in rendered
             events.append("query")

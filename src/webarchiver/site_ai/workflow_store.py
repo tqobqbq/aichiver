@@ -14,7 +14,7 @@ from typing import Any, Iterable
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
-from webarchiver.integer_limits import SIGNED_INT32_MAX
+from webarchiver.integer_limits import SIGNED_INT32_MAX, validate_signed_int32
 from webarchiver.site_ai.delete_intent import decode_replacement_intent
 from webarchiver.site_ai.workflow_state import (
     CLAIMABLE_JOB_STATES,
@@ -159,9 +159,7 @@ def require_package_not_reserved_for_delete(
     if excluding_job_id is not None:
         reservation = reservation.where(job.id != excluding_job_id)
     if db.execute(reservation).scalar_one_or_none() is not None:
-        raise WorkflowConflict(
-            "package is reserved as a draining delete replacement"
-        )
+        raise WorkflowConflict("package is reserved as a draining delete replacement")
 
     fencing_statement = select(
         job.target_package_id,
@@ -803,13 +801,9 @@ class WorkflowStore:
                     "created review target must differ from its source"
                 )
             if packages[current_package_id].is_active is not True:
-                raise WorkflowConflict(
-                    "create review source is not active"
-                )
+                raise WorkflowConflict("create review source is not active")
             if package.is_active is not False:
-                raise WorkflowConflict(
-                    "created review target is not updating"
-                )
+                raise WorkflowConflict("created review target is not updating")
         elif preliminary.operation == OP_REUSE:
             if current_package_id == preliminary.target_package_id:
                 raise WorkflowInvariantError(
@@ -820,9 +814,7 @@ class WorkflowStore:
                     "reused review target has an unknown status"
                 )
             if packages[current_package_id].is_active is not True:
-                raise WorkflowConflict(
-                    "cross-package review source is not active"
-                )
+                raise WorkflowConflict("cross-package review source is not active")
             self._require_no_package_writer(
                 preliminary.target_package_id,
                 excluding_job_id=job_id,
@@ -985,12 +977,8 @@ class WorkflowStore:
         """
 
         package_id = require_package_id(package_id)
-        if job_id is not None and (
-            isinstance(job_id, bool)
-            or not isinstance(job_id, int)
-            or job_id <= 0
-        ):
-            raise WorkflowInvariantError("job id must be a positive integer")
+        if job_id is not None:
+            job_id = _job_id(job_id)
         package = self.db.execute(
             select(self.models.package)
             .where(self.models.package.id == package_id)
@@ -1018,6 +1006,7 @@ class WorkflowStore:
     # -- Reads -------------------------------------------------------------------
 
     def get_job(self, job_id: int) -> JobSnapshot:
+        job_id = _job_id(job_id)
         row = self.db.execute(
             select(self.models.job)
             .where(self.models.job.id == job_id)
@@ -1062,7 +1051,7 @@ class WorkflowStore:
                 writer_job_ids=tuple(writers.get(int(package.id), ())),
             )
             for package in packages
-            if int(package.id) > 0
+            if int(package.id) != 0
         )
 
     def lock_package_coordination(
@@ -1072,15 +1061,12 @@ class WorkflowStore:
         """Freeze one package's DB ownership while external assets are checked."""
 
         package_id = require_package_id(package_id)
-        package = (
-            self.db.execute(
-                select(self.models.package)
-                .where(self.models.package.id == package_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            .scalar_one_or_none()
-        )
+        package = self.db.execute(
+            select(self.models.package)
+            .where(self.models.package.id == package_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         if package is None:
             return None
         jobs = (
@@ -1320,7 +1306,7 @@ class WorkflowStore:
         )
 
     def _lock_job(self, job_id: int) -> Any:
-        return self._lock_one(self.models.job, job_id, label="job")
+        return self._lock_one(self.models.job, _job_id(job_id), label="job")
 
     def _lock_one(self, model: type, row_id: int, *, label: str) -> Any:
         row = self.db.execute(
@@ -1526,8 +1512,6 @@ class WorkflowStore:
         )
 
     def _require_apex_available(self, apex: Any) -> None:
-        if bool(getattr(apex, "is_deleted", False)):
-            raise WorkflowConflict("apex is deleted")
         if bool(apex.site_ai_package_waiting):
             raise WorkflowConflict("apex already has an unfinished workflow")
         if apex.pending_site_ai_package_id is not None:
@@ -1637,6 +1621,13 @@ def _normalize_owner(owner: str) -> str:
     if not value or len(value) > 120:
         raise ValueError("claim owner must contain 1 to 120 characters")
     return value
+
+
+def _job_id(value: object) -> int:
+    try:
+        return validate_signed_int32(value, label="job id")
+    except ValueError as exc:
+        raise WorkflowInvariantError(str(exc)) from exc
 
 
 def _next_claim_epoch(value: object) -> int:

@@ -4867,6 +4867,52 @@ def test_broker_accepts_exact_projector_tool_event_limit(tmp_path: Path) -> None
     assert broker._stage_limit == broker_module._AUTHORING_STAGE_MAX_CALLS == 100
 
 
+@pytest.mark.parametrize("apex_domain_id", (-(1 << 31), -1, 0, (1 << 31) - 1))
+def test_broker_accepts_any_apex_database_integer(
+    tmp_path: Path,
+    apex_domain_id: int,
+) -> None:
+    package = tmp_path / "candidate"
+    reference = tmp_path / "reference"
+    package.mkdir()
+    reference.mkdir()
+
+    broker = AuthoringToolBroker(
+        session_scope=lambda: None,  # type: ignore[arg-type]
+        apex_domain_id=apex_domain_id,
+        apex_hostname="example.test",
+        candidate_knowledge_scope_id="job-test",
+        package_path=package,
+        reference_root=reference,
+    )
+
+    assert broker._apex_domain_id == apex_domain_id
+
+
+@pytest.mark.parametrize(
+    "apex_domain_id",
+    (True, "1", 1.0, -(1 << 31) - 1, 1 << 31),
+)
+def test_broker_rejects_non_database_apex_ids(
+    tmp_path: Path,
+    apex_domain_id: object,
+) -> None:
+    package = tmp_path / "candidate"
+    reference = tmp_path / "reference"
+    package.mkdir()
+    reference.mkdir()
+
+    with pytest.raises(ValueError, match="apex_domain_id"):
+        AuthoringToolBroker(
+            session_scope=lambda: None,  # type: ignore[arg-type]
+            apex_domain_id=apex_domain_id,  # type: ignore[arg-type]
+            apex_hostname="example.test",
+            candidate_knowledge_scope_id="job-test",
+            package_path=package,
+            reference_root=reference,
+        )
+
+
 def test_fresh_stage_envelope_keeps_a_lower_round_limit(tmp_path: Path) -> None:
     package = tmp_path / "candidate"
     reference = tmp_path / "reference"

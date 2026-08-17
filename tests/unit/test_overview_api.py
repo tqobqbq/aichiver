@@ -3,7 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from webarchiver.api.routes_overview import operator_dashboard, system_overview
+from webarchiver.api.routes_overview import operator_dashboard
 
 
 class _QueryStub:
@@ -15,6 +15,9 @@ class _QueryStub:
 
     def filter(self, *conditions: object) -> "_QueryStub":
         self.conditions.extend(conditions)
+        return self
+
+    def join(self, *_args: object) -> "_QueryStub":
         return self
 
     def order_by(self, *_args: object) -> "_QueryStub":
@@ -32,33 +35,42 @@ class _QueryStub:
         return len(self.all())
 
     def _matches(self, row: object) -> bool:
+        subject = row[0] if isinstance(row, tuple) else row
         for condition in self.conditions:
             text = str(condition)
-            if "is_deleted IS false" in text and getattr(row, "is_deleted", False):
-                return False
+            state = (
+                row[1]
+                if isinstance(row, tuple)
+                and len(row) >= 2
+                and "get_url_states." in text
+                else subject
+            )
             if "site_ai_package_waiting IS true" in text and not getattr(
-                row, "site_ai_package_waiting", False
+                subject, "site_ai_package_waiting", False
             ):
                 return False
-            if "suppression_reason IS NULL" in text and getattr(
-                row, "suppression_reason", None
-            ) is not None:
+            if (
+                "suppression_reason IS NULL" in text
+                and getattr(state, "suppression_reason", None) is not None
+            ):
                 return False
-            if "suppression_reason IS NOT NULL" in text and getattr(
-                row, "suppression_reason", None
-            ) is None:
+            if (
+                "suppression_reason IS NOT NULL" in text
+                and getattr(state, "suppression_reason", None) is None
+            ):
                 return False
-            if "last_error_kind IS NOT NULL" in text and getattr(
-                row, "last_error_kind", None
-            ) is None:
+            if (
+                "last_error_kind IS NOT NULL" in text
+                and getattr(state, "last_error_kind", None) is None
+            ):
                 return False
             if "apex_domains.site_ai_package_id =" in text:
                 expected = getattr(getattr(condition, "right", None), "value", None)
-                if getattr(row, "site_ai_package_id", None) != expected:
+                if getattr(subject, "site_ai_package_id", None) != expected:
                     return False
             if "apex_domains.pending_site_ai_package_id =" in text:
                 expected = getattr(getattr(condition, "right", None), "value", None)
-                if getattr(row, "pending_site_ai_package_id", None) != expected:
+                if getattr(subject, "pending_site_ai_package_id", None) != expected:
                     return False
         return True
 
@@ -70,21 +82,24 @@ class _OverviewDb:
         packages: list[object],
         domains: list[object],
         frontier: list[object],
-        get_captures: int = 0,
-        post_captures: int = 0,
         jobs: int = 0,
     ) -> None:
         self.rows = {
             "SiteAiPackage": packages,
             "ApexDomain": domains,
             "GetUrl": frontier,
-            "GetCapture": [object() for _ in range(get_captures)],
-            "PostCapture": [object() for _ in range(post_captures)],
+            "GetUrlState": [row.state for row in frontier],
             "LlmJob": [object() for _ in range(jobs)],
         }
 
-    def query(self, model: object) -> _QueryStub:
-        return _QueryStub(getattr(model, "__name__", ""), list(self.rows.get(getattr(model, "__name__", ""), [])))
+    def query(self, *models: object) -> _QueryStub:
+        model_names = tuple(getattr(model, "__name__", "") for model in models)
+        rows = list(self.rows.get(model_names[0], [])) if model_names else []
+        if model_names == ("GetUrl", "GetUrlState", "FullDomain", "ApexDomain"):
+            rows = [(row, row.state, row.full_domain, row.apex_domain) for row in rows]
+        elif model_names == ("GetUrl", "FullDomain", "ApexDomain"):
+            rows = [(row, row.full_domain, row.apex_domain) for row in rows]
+        return _QueryStub(",".join(model_names), rows)
 
 
 def _fixture_db() -> _OverviewDb:
@@ -102,7 +117,6 @@ def _fixture_db() -> _OverviewDb:
             site_ai_package_id=6,
             pending_site_ai_package_id=7,
             site_ai_package_waiting=True,
-            is_deleted=False,
         ),
         SimpleNamespace(
             id=8,
@@ -112,94 +126,55 @@ def _fixture_db() -> _OverviewDb:
             site_ai_package_id=6,
             pending_site_ai_package_id=None,
             site_ai_package_waiting=False,
-            is_deleted=False,
         ),
     ]
     frontier = [
         SimpleNamespace(
             id=12,
-            original_url="https://active.example/a",
-            topic_score=80,
-            last_error_kind=None,
-            consecutive_failures=0,
-            suppression_reason=None,
-            is_deleted=False,
+            is_https=True,
+            path="/a",
+            full_domain=SimpleNamespace(subdomain=None),
+            apex_domain=SimpleNamespace(apex_hostname="active.example"),
+            state=SimpleNamespace(
+                topic_score=80,
+                last_error_kind=None,
+                consecutive_failures=0,
+                suppression_reason=None,
+            ),
         ),
         SimpleNamespace(
             id=11,
-            original_url="https://waiting.example/b",
-            topic_score=40,
-            last_error_kind="timeout",
-            consecutive_failures=1,
-            suppression_reason="manual",
-            is_deleted=False,
+            is_https=True,
+            path="/b",
+            full_domain=SimpleNamespace(subdomain=None),
+            apex_domain=SimpleNamespace(apex_hostname="waiting.example"),
+            state=SimpleNamespace(
+                topic_score=40,
+                last_error_kind="timeout",
+                consecutive_failures=1,
+                suppression_reason="manual",
+            ),
         ),
         SimpleNamespace(
             id=10,
-            original_url="https://deleted.example/c",
-            topic_score=10,
-            last_error_kind=None,
-            consecutive_failures=0,
-            suppression_reason=None,
-            is_deleted=True,
+            is_https=True,
+            path="/c",
+            full_domain=SimpleNamespace(subdomain=None),
+            apex_domain=SimpleNamespace(apex_hostname="retained.example"),
+            state=SimpleNamespace(
+                topic_score=10,
+                last_error_kind=None,
+                consecutive_failures=0,
+                suppression_reason=None,
+            ),
         ),
     ]
     return _OverviewDb(
         packages=packages,
         domains=domains,
         frontier=frontier,
-        get_captures=5,
-        post_captures=6,
         jobs=2,
     )
-
-
-def test_system_overview_reports_fresh_package_and_routing_state() -> None:
-    result = system_overview(db=_fixture_db())
-
-    assert result["counts"] == {
-        "site_ai_packages": 3,
-        "unfinished_site_ai_jobs": 2,
-        "apex_domains": 2,
-        "frontier_items": 2,
-        "get_captures": 5,
-        "post_captures": 6,
-    }
-    assert result["recent"]["packages"] == [
-        {"id": 7, "status": "updating"},
-        {"id": 6, "status": "active"},
-        {"id": 0, "status": "active"},
-    ]
-    assert result["recent"]["frontier"] == [
-        {
-            "id": 12,
-            "url_id": 12,
-            "url": "https://active.example/a",
-            "topic_score": 80,
-            "last_error_kind": None,
-            "consecutive_failures": 0,
-        }
-    ]
-    assert result["governance"] == {
-        "active_package_count": 2,
-        "updating_package_count": 1,
-        "waiting_apex_count": 1,
-        "unfinished_job_count": 2,
-    }
-
-
-def test_system_overview_limits_recent_packages_without_losing_totals() -> None:
-    packages = [
-        SimpleNamespace(id=identifier, is_active=True, updated_at=None)
-        for identifier in range(15, -1, -1)
-    ]
-    result = system_overview(
-        db=_OverviewDb(packages=packages, domains=[], frontier=[])
-    )
-
-    assert result["counts"]["site_ai_packages"] == 16
-    assert [row["id"] for row in result["recent"]["packages"]] == list(range(15, 5, -1))
-    assert result["governance"]["active_package_count"] == 16
 
 
 def test_operator_dashboard_summarizes_fresh_runtime_and_package_bindings() -> None:
@@ -282,8 +257,8 @@ def test_operator_dashboard_summarizes_fresh_runtime_and_package_bindings() -> N
         "Artifact storage",
     ]
     assert result["frontier"]["queue"] == {
-        "total": 2,
-        "eligible": 1,
+        "total": 3,
+        "eligible": 2,
         "suppressed": 1,
         "failed": 1,
     }

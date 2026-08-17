@@ -21,10 +21,10 @@ from webarchiver.db.models import (
     FullDomain,
     GetCapture,
     GetUrl,
+    GetUrlState,
     PostCapture,
     PostUrl,
     SiteAiPackage,
-    SweepCompletion,
     SweepState,
 )
 from webarchiver.replay import capture_lookup
@@ -42,7 +42,8 @@ from webarchiver.site_ai.db_broker import PlatformResult
 from webarchiver.site_ai.live_fetch_provenance import LiveFetchProvenance
 from webarchiver.site_ai.router_runtime import RouterExecutionResult
 from webarchiver.storage.local_backend import LocalArtifactStorage
-from webarchiver.storage.shared import path_digest
+from webarchiver.time import decode_project_second
+from webarchiver.url_identity import path_digest
 
 _CONTENT_MODELS = (
     ArtifactFile,
@@ -148,7 +149,7 @@ def test_live_fetch_returns_bounded_observation_without_archiving(
     assert _content_counts(db) == before
 
 
-def test_frontier_none_result_is_success_and_advances_watermark(db: Session) -> None:
+def test_frontier_none_result_is_success_and_advances_cursor(db: Session) -> None:
     from webarchiver.application.frontier import FrontierRunner
 
     apex = ApexDomain(
@@ -165,10 +166,11 @@ def test_frontier_none_result_is_success_and_advances_watermark(db: Session) -> 
         is_https=True,
         path="/frontier",
         path_digest=path_digest("/frontier"),
-        original_url="https://example.test/frontier",
-        topic_score=50,
     )
     db.add(url)
+    db.flush()
+    url_state = GetUrlState(url_id=url.id, topic_score=50)
+    db.add(url_state)
     db.commit()
     before = _content_counts(db)
 
@@ -190,29 +192,25 @@ def test_frontier_none_result_is_success_and_advances_watermark(db: Session) -> 
     class Transaction:
         def control_execute(self, statement, parameters):
             sql = str(statement)
-            if "UPDATE ONLY public.get_urls" in sql:
-                row = db.get(GetUrl, int(parameters["url_id"]))
+            if "UPDATE ONLY public.get_url_states" in sql:
+                row = db.get(GetUrlState, int(parameters["url_id"]))
+                expected = parameters["expected_last_attempted_at"]
+                expected_at = (
+                    None if expected is None else decode_project_second(expected)
+                )
                 matches = (
                     row is not None
-                    and not row.is_deleted
                     and row.suppression_reason is None
-                    and row.last_attempted_at
-                    == parameters["expected_last_attempted_at"]
+                    and row.last_attempted_at == expected_at
                 )
                 if matches:
-                    row.last_attempted_at = parameters["finished_at"]
-                    row.last_success_at = parameters["finished_at"]
+                    finished_at = decode_project_second(parameters["finished_at"])
+                    row.last_attempted_at = finished_at
+                    row.last_success_at = finished_at
                     row.last_error_kind = None
                     row.consecutive_failures = 0
                     db.flush()
                 return PlatformResult(rowcount=1 if matches else 0)
-            if "INSERT INTO public.sweep_completions" in sql:
-                url_id = int(parameters["url_id"])
-                marker = db.get(SweepCompletion, url_id)
-                if marker is None:
-                    db.add(SweepCompletion(url_id=url_id))
-                    db.flush()
-                return PlatformResult(rowcount=1 if marker is None else 0)
             raise AssertionError(f"unexpected platform SQL: {sql}")
 
     class Execution:
@@ -225,7 +223,7 @@ def test_frontier_none_result_is_success_and_advances_watermark(db: Session) -> 
 
         def execute_admitted(self, admission, request, *, before_commit=None):
             assert admission.package_id == 0
-            assert request["url"] == url.original_url
+            assert request["url"] == "https://example.test/frontier"
             assert before_commit is not None
             before_commit(Transaction(), None)
             db.commit()
@@ -240,22 +238,21 @@ def test_frontier_none_result_is_success_and_advances_watermark(db: Session) -> 
     result = runner.run_next(db)
 
     assert result == {
-        "url": url.original_url,
+        "url": "https://example.test/frontier",
         "url_id": url.id,
-        "topic_score": url.topic_score,
+        "topic_score": url_state.topic_score,
         "status": "completed",
         "package_id": 0,
         "result": None,
     }
-    db.refresh(url)
-    assert url.last_attempted_at is not None
-    assert url.last_success_at is not None
-    assert url.last_capture_id is None
-    assert url.last_error_kind is None
-    assert url.consecutive_failures == 0
+    db.refresh(url_state)
+    assert url_state.last_attempted_at is not None
+    assert url_state.last_success_at is not None
+    assert url_state.last_capture_id is None
+    assert url_state.last_error_kind is None
+    assert url_state.consecutive_failures == 0
     assert db.get(SweepState, 1).cursor == url.id
-    assert db.get(SweepCompletion, url.id) is None
-    assert runner.sweep.status()["watermark"] == url.id
+    assert runner.sweep.status()["persisted_cursor"] == url.id
     assert _content_counts(db) == before
 
 
@@ -325,7 +322,7 @@ def test_explicit_archive_capture_creates_complete_graph_and_replays_bytes(
         db,
         url,
         identity,
-        capture_lookup.capture_second(result.finished_at),
+        capture_lookup.capture_second(result.capture_id),
     )
     assert replay is not None
     assert replay.kind == "post"

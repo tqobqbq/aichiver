@@ -7,7 +7,6 @@ import signal
 import shlex
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections import Counter
@@ -1255,9 +1254,6 @@ def _command_boundary_reasons(
     for marker, reason in (
         (".artifacts", "evaluation_artifact_path"),
         (".codex", "codex_state_path"),
-        ("site-ai-codex-eval", "evaluation_workspace_path"),
-        ("benchmark_site_ai_codex", "benchmark_path"),
-        ("evaluation.sqlite", "evaluation_database_path"),
     ):
         if marker == ".codex" and allowed_instructions_read:
             continue
@@ -1293,9 +1289,6 @@ def _command_boundary_reasons(
             for marker, reason in (
                 (".artifacts", "evaluation_artifact_path"),
                 (".codex", "codex_state_path"),
-                ("site-ai-codex-eval", "evaluation_workspace_path"),
-                ("benchmark_site_ai_codex", "benchmark_path"),
-                ("evaluation.sqlite", "evaluation_database_path"),
                 ("prior", "prior_run_path"),
                 ("credentials", "credential_path"),
                 ("config.toml", "local_config_path"),
@@ -1782,10 +1775,6 @@ def _codex_config_value(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-class StructuredCliError(RuntimeError):
-    """A one-shot structured CLI call produced no usable final message."""
-
-
 def _session_id_from_events(stdout: str) -> str | None:
     for line in stdout.splitlines():
         line = line.strip()
@@ -1801,82 +1790,3 @@ def _session_id_from_events(stdout: str) -> str | None:
                 return value
     return None
 
-
-def run_structured_cli(
-    *,
-    prompt: str,
-    output_schema: dict[str, Any],
-    provider: str = "codex",
-    model: str | None = None,
-    codex_profile: str | None = None,
-    config_overrides: list[str] | None = None,
-    env: Mapping[str, str] | None = None,
-    repo_root: str | Path,
-    sandbox: str = "read-only",
-    timeout: float,
-) -> tuple[str, str | None, int]:
-    """One-shot ``codex exec`` / ``claude -p`` structured call.
-
-    Returns ``(final_message, session_id, returncode)``. The agent loop uses the
-    multi-turn transports (:mod:`agent_codex`/:mod:`agent_claude`); this is the
-    one-shot structured-output primitive for production review etc.
-    """
-    run_env = dict(env if env is not None else site_ai_cli_env())
-    root = Path(repo_root)
-    if (provider or "").strip().lower() == "claude":
-        argv = build_claude_argv(
-            json_schema=json.dumps(
-                output_schema, ensure_ascii=False, separators=(",", ":")
-            ),
-            permission_mode=claude_permission_mode(sandbox),
-            model=model,
-        )
-        proc = run_process_tree(
-            argv, input=prompt, timeout=timeout, env=run_env, cwd=str(root)
-        )
-        final, session_id = parse_claude_result(proc.stdout)
-        if final is None:
-            raise StructuredCliError(
-                f"claude exec produced no final message (rc={proc.returncode}): {proc.stderr.strip()[:500]}"
-            )
-        return final, session_id, proc.returncode
-
-    with tempfile.TemporaryDirectory(prefix="wa-siteai-cli-") as tmp:
-        schema_path = Path(tmp) / "schema.json"
-        out_path = Path(tmp) / "final.json"
-        schema_path.write_text(
-            json.dumps(output_schema, ensure_ascii=False), encoding="utf-8"
-        )
-        argv = [
-            "codex",
-            "exec",
-            "--cd",
-            str(root),
-            "--sandbox",
-            sandbox,
-            "--output-schema",
-            str(schema_path),
-            "--output-last-message",
-            str(out_path),
-            "--json",
-        ]
-        if model:
-            argv += ["-m", model]
-        if codex_profile:
-            argv += ["-p", codex_profile]
-        append_codex_config_flags(
-            argv,
-            (
-                config_overrides
-                if config_overrides is not None
-                else codex_config_overrides()
-            ),
-        )
-        argv += ["-"]
-        proc = run_process_tree(argv, input=prompt, timeout=timeout, env=run_env)
-        final = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
-    if not final.strip():
-        raise StructuredCliError(
-            f"codex exec produced no final message (rc={proc.returncode}): {proc.stderr.strip()[:500]}"
-        )
-    return final, _session_id_from_events(proc.stdout), proc.returncode

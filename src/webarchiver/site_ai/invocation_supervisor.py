@@ -639,6 +639,7 @@ class LinuxInvocation:
             if plan_budget is None
             else min(runtime_deadline, plan_budget.deadline)
         )
+        self._host_command_deadline: float | None = None
         self._root = supervisor.state_root / self._id
         self._cleanup_debt: list[str] = []
         self._listener: socket.socket | None = None
@@ -650,8 +651,7 @@ class LinuxInvocation:
             self._ipc.mkdir(mode=0o755)
             self._control_path = self._ipc / "control.sock"
             self._control_token = secrets.token_urlsafe(32)
-            self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._listener.bind(os.fspath(self._control_path))
+            self._listener = _bind_unix_listener(self._control_path)
             os.chmod(self._control_path, 0o666)
             self._listener.listen(1)
             self._listener.settimeout(self._remaining())
@@ -686,7 +686,6 @@ class LinuxInvocation:
         self._result_used = 0
         self._apex_domain_id: int | None = None
         self._apex_hostname: str | None = None
-        self._host_command_deadline: float | None = None
 
     def bind_transaction(
         self,
@@ -1604,8 +1603,8 @@ def _validate_apex_identity(
 
 
 def _validate_apex_domain_id(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError("apex_domain_id must be a positive integer")
+    if type(value) is not int or not -(1 << 31) <= value <= (1 << 31) - 1:
+        raise ValueError("apex_domain_id must be a PostgreSQL INTEGER")
     return value
 
 
@@ -1829,7 +1828,7 @@ def _resolve_apex_identity(
     apex_id = _validate_apex_domain_id(apex_domain_id)
     result = transaction.control_execute(
         "SELECT apex_hostname FROM ONLY public.apex_domains "
-        "WHERE id = %s AND is_deleted = FALSE",
+        "WHERE id = %s",
         (apex_id,),
         max_rows=1,
     )
@@ -2167,6 +2166,30 @@ def _close_socket(channel: socket.socket | None) -> None:
             channel.close()
         except OSError:
             pass
+
+
+def _bind_unix_listener(path: Path) -> socket.socket:
+    """Bind below a trusted directory without exposing its full path to AF_UNIX.
+
+    Linux limits a filesystem Unix-socket address to 107 bytes even when the
+    backing directory itself is valid.  A procfs descriptor path keeps the
+    address short without changing the process-wide working directory; the
+    socket inode is still created at ``path`` and remains visible through the
+    sandbox's bind mount of that directory.
+    """
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    directory_fd = os.open(path.parent, flags)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(f"/proc/self/fd/{directory_fd}/{path.name}")
+    except BaseException:
+        _close_socket(listener)
+        raise
+    finally:
+        os.close(directory_fd)
+    return listener
 
 
 def _remove_invocation_root(root: Path, *, expected_parent: Path) -> None:

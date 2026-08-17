@@ -95,6 +95,55 @@ def _layout(tmp_path: Path) -> PackageLayout:
     )
 
 
+def _supervisor_with_apex_id(
+    tmp_path: Path,
+    apex_domain_id: object,
+) -> SiteAiAgentSupervisor:
+    layout = _layout(tmp_path)
+    run = AgentRun(
+        tmp_path / "runs",
+        "apex-identity",
+        repo_root=layout.project_root,
+    ).ensure_dirs()
+    with package_asset_lock(layout, 12) as asset_lease:
+        return SiteAiAgentSupervisor(
+            run=run,
+            repo_root=layout.project_root,
+            apex_domain_id=apex_domain_id,  # type: ignore[arg-type]
+            apex_hostname="example.test",
+            authoring_mcp_env={
+                BROKER_SOCKET_ENV: "/tmp/site-ai-broker.sock",
+                BROKER_TOKEN_ENV: "0" * 64,
+            },
+            authoring_handoff=asset_lease.authoring_handoff(),
+            authoring_cgroup_root=_TEST_AUTHORING_CGROUP_ROOT,
+            agent_turn=lambda **_kwargs: None,  # type: ignore[arg-type]
+            validate_target=lambda _request: None,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("apex_domain_id", (-(1 << 31), -1, 0, (1 << 31) - 1))
+def test_supervisor_accepts_any_apex_database_integer(
+    tmp_path: Path,
+    apex_domain_id: int,
+) -> None:
+    supervisor = _supervisor_with_apex_id(tmp_path, apex_domain_id)
+
+    assert supervisor.apex_domain_id == apex_domain_id
+
+
+@pytest.mark.parametrize(
+    "apex_domain_id",
+    (True, "1", 1.0, -(1 << 31) - 1, 1 << 31),
+)
+def test_supervisor_rejects_non_database_apex_ids(
+    tmp_path: Path,
+    apex_domain_id: object,
+) -> None:
+    with pytest.raises(SupervisorStateError, match="apex_domain_id"):
+        _supervisor_with_apex_id(tmp_path, apex_domain_id)
+
+
 def test_supervisor_forwards_the_frozen_package_handoff_to_authoring_turn(
     tmp_path: Path,
 ) -> None:

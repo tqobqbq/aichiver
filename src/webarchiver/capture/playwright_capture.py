@@ -12,11 +12,7 @@ from webarchiver.capture.network_policy import (
     decide_network_route,
 )
 from webarchiver.capture.playwright_navigation import navigate_once
-from webarchiver.capture.proxy_context import (
-    current_capture_proxy,
-    current_capture_storage_state,
-    current_capture_user_agent,
-)
+from webarchiver.capture.proxy_context import current_capture_proxy
 from webarchiver.capture.requests_capture import fetch_url
 from webarchiver.http_content_type import normalize_content_type_header
 from webarchiver.request_identity import validate_multipart_boundary
@@ -76,10 +72,6 @@ def capture_with_playwright(
         return result
 
     settings = get_settings()
-    if storage_state is None:
-        storage_state = current_capture_storage_state()
-    if user_agent is None:
-        user_agent = current_capture_user_agent()
     resource_urls: list[str] = []
     validated_response_urls: set[str] = set()
     network_requests: list[dict[str, str]] = []

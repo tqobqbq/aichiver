@@ -1,923 +1,569 @@
-# 持久化密度改造执行方案
+# 持久化密度改造：执行记录与当前计划
 
-状态：详细实施计划，尚未执行 WebArchiver schema/code 改造。
+状态：Artifact packed locator、Artifact/File 0 初始化、高频 FK/冗余 CHECK 收缩和 signed-ID
+收口已经实施；第 19 节功能发布门与 live reset/bootstrap 均于 2026-08-15 通过。第 18.2 节的
+真实规模/长期运维 benchmark 仍是独立待办，不冒充本轮功能验收。
 
-目标决策见 [persistence-density-decisions.md](persistence-density-decisions.md)。本计划按依赖顺序把
-已批准设计导通到 codec、fresh schema、写入、sweep、replay、测试、benchmark 和现行权威文档。
+最终契约见 [persistence-density-decisions.md](persistence-density-decisions.md)。
 
-## 1. 交付结果
+## 1. 交付边界
 
-完成后应同时满足：
+这次变更没有兼容负担，只维护一个 fresh revision：
 
-- 支持的数据库基线是 PostgreSQL 18，运行环境跟随最新 18.x 修复版本；
-- get_captures/post_captures 是未分区普通表；
-- 所有平台持久时间点使用同一个 ProjectSecond INTEGER codec；
-- Capture ID 使用 31-bit finished second + 8-bit slot + 24-bit duration tick；
-- Capture 正常写入不取 sequence，PK 冲突仅 duration tick 自增；
-- URL path_digest 使用完整 XXH3-128 UUID；
-- Proxy ID 全链路为 SMALLINT；
-- Capture 无 FK，但应用 graph verifier fail closed；
-- 平台通用软删除语义已删除；
-- Sweep 只持久 cursor + sweep_started_at；
-- nearest replay 在一个 SQL round trip 内最多返回左右两条 Capture 候选；
-- fresh 0001 schema、ORM metadata、raw SQL、测试 fixture、API 和文档一致；
-- PG18 基准给出真实 heap/index/WAL/HOT/replay 数据，不沿用未经验证的 TB 估算。
+- `migrations/versions/0001_fresh_schema.py` 是唯一 baseline；
+- 不提供从 `0099_final_schema` 的 Alembic upgrade、backfill、dual-read、dual-write 或 downgrade；
+- 隔离测试数据库可以 create/drop/reset；未明确授权时不得 reset live DSN；
+- PostgreSQL 系统升级与 WebArchiver schema reset 是两件事：两者均已完成并分别验收，schema 是直接
+  fresh rebuild，不是 legacy upgrade。
 
-不在本计划默认交付：
+上一阶段 as-built 已包含：PG18 gate、ProjectSecond、compact Capture ID、XXH3-128、无通用软删除、Proxy
+SMALLINT、Capture 无 FK、hot/cold URL 状态、简化 Sweep、SQL nearest、Timemap keyset、不分区、46h
+timeout、序列策略和 graph verifier。
 
-- PostgreSQL 分区、分库分表或 global index；
-- Artifact locator 打包；
-- 删除 original_url；
-- get_urls 热冷拆表；
-- 默认 BRIN；
-- 未经基准固定 fillfactor、autovacuum、LZ4 或 sequence CACHE 数值。
+本轮新增交付是：Artifact ID 改为 23/40 packed locator，删除分列 locator/Artifact sequence/FK；
+以 ArtifactFile 0 + Artifact 0 + 1-byte pack 0 一次性初始化空内容；使通用 ID 不再默认
+要求大于 0；删除指定高频 FK 和仅重复 codec 的 CHECK。仍明确不实施 Capture 分区、
+分库分表、默认 BRIN、固定 fillfactor、全局 LZ4、固定 autovacuum 参数、删除侧表和旧库兼容层。
 
-这些条件项有独立决策门，不能和无条件改造混在一次机械 schema rewrite 中。
+## 2. 执行阶段总览
 
-## 2. 当前基线与操作边界
-
-### 2.1 已完成的环境阶段
-
-本机 PG16 → PG18.6 dump/restore 升级、扩展恢复、事务读写和 sub2api 重新连接已经完成。18/main 在
-5432 online；16/main 在 5433 down 并保留。实施期间不得删除旧集群或现有备份。
-
-### 2.2 Dirty tree
-
-当前工作树有大量既有 staged/unstaged/untracked 修改，它们均属于当前事实基线。实施者必须：
-
-1. 先保存 git status、git diff --stat 和任务相关文件 diff 清单；
-2. 不 reset、checkout、clean 或覆盖无关修改；
-3. 每个阶段只编辑清单内文件；
-4. 每阶段结束分别审查新增 diff 与预先存在的 diff；
-5. 发现同一代码块存在不明用户修改时先停在该文件，不用整文件重写绕过冲突。
-
-### 2.3 Fresh schema
-
-项目尚未投入运行，只修改 migrations/versions/0001_fresh_schema.py，不新增 0002、不写 backfill、
-双写、兼容读或 downgrade。现有本地 WebArchiver 数据库只有在明确核对 DSN、数据库名和备份后，才可运行
-破坏性的 fresh reset。
-
-不要把系统 PG18 升级与 WebArchiver fresh schema reset 混为一件事：前者已经完成，后者尚未授权执行。
-
-## 3. 阶段与硬门
-
-| 阶段 | 内容 | 进入下一阶段的硬门 |
+| 阶段 | 状态 | 已执行结果 |
 |---|---|---|
-| 0 | 冻结格式常量、盘点引用面 | owner 冻结 epoch；golden vector 评审通过 |
-| 1 | ProjectSecond 与 Capture ID codec | 全部边界/属性测试通过 |
-| 2 | XXH3-128 URL codec | Python/UUID golden vector 与碰撞复核测试通过 |
-| 3 | ORM 与 0001 fresh schema rewrite | metadata、migration、schema inventory 一致 |
-| 4 | 时间点与 raw SQL 全链路转换 | 无平台 TIMESTAMPTZ 遗留；语义测试通过 |
-| 5 | Capture 写入、无 FK verifier | 并发、冲突、时钟回退、commit unknown 测试通过 |
-| 6 | 删除通用软删除 | 静态搜索和 API/业务回归通过 |
-| 7 | Sweep 简化 | crash/cursor 故障矩阵通过 |
-| 8 | SQL nearest replay 与 identity JOIN | EXPLAIN 只做两个 index probe |
-| 9 | timeout、可选 enum、物理 benchmark | 性能报告与条件项决策完成 |
-| 10 | fresh reset、全量验收、权威文档同步 | drift/readiness/integration/frontend 全绿 |
+| 0. 环境与备份 | 已完成，restore 已演练 | PG18.6 online；PG16 down；custom dump 校验并实际恢复成功 |
+| 1. ProjectSecond | 已实施并定向验证 | Python/SQL 共用 2026-08-01 epoch、floor/deadline/horizon |
+| 2. Capture identity | 已实施并定向验证 | 31/8/24 layout、slot 0、duration++、46h、溢出 fail closed |
+| 3. ORM/0001 | 已实施并隔离验证 | fresh metadata/migration 一致；Capture 普通表；PG18 gate |
+| 4. URL identity | 已实施并定向验证 | XXH3-128 UUID、path 复核、`original_url` 删除与 URL 重建 |
+| 5. Capture writer | 已实施并定向验证 | 无 sequence、单次 INSERT 正常路径、graph verifier、unknown outcome |
+| 6. 删除/Proxy/FK（上阶段） | 已实施并定向验证 | 无通用软删除；Proxy SMALLINT；Capture FK 删除 |
+| 7. Sweep | 已实施并定向验证 | singleton cursor/start；lazy flush；无 marker/round/lease |
+| 8. Replay/Timemap | 已实施并定向验证 | nearest 双 probe 单 graph SQL；Timemap ID keyset `limit+1` |
+| 9. hot/cold 与 error code | 已实施并 CI benchmark | `get_url_states` 采用；21-code SMALLINT CHECK |
+| 10. sequence/物理参数（上阶段） | 已按 benchmark 决策完成 | 当时三个 Identity `CACHE 1024`；fillfactor/LZ4/BRIN/autovacuum 有意暂缓 |
+| 11. Public Capture wire（上阶段） | 已完成并通过聚合回归 | 当时的 strict codec 排除 0；本轮改为 canonical nonnegative |
+| 12. 发布门（上阶段） | 已完成 | live reset/readiness/gate、全量 unit、integration skip 审计和 frontend test/build 均已闭合 |
+| 13. Artifact locator/schema | 已完成 | 23/40 codec；Artifact 三列表；删除分列 locator、sequence 和 FK |
+| 14. 一次性初始化 | 已完成 | file 0/Artifact 0/1-byte pack 0 一致、durable、幂等建立 |
+| 15. 存储与全链路 | 已完成 | 容量允许时 file 0 从 offset 1 继续写；所有 locator consumer 从 ID 解码 |
+| 16. ID/FK/CHECK 收缩 | 已完成 | Capture 0 合法；public nonnegative wire；普通实体 signed 全范围；指定高频约束删除 |
+| 17. 本轮发布门 | 已完成 | 第 19 节 schema/storage/crash/API/聚合/Live 三方证据全部通过 |
+
+## 3. 环境、备份与实时数据库核对
+
+### 3.1 PostgreSQL 集群
+
+实际执行 `pg_lsclusters`，结果为：
+
+```text
+18 main 5432 online
+16 main 5433 down
+```
+
+PG18 实时版本为 `18.6 (Ubuntu 18.6-1.pgdg24.04+2)`，checksums on。迁移与 schema inspection 还会
+独立校验 `server_version_num >= 180000`，不能只靠运维文档保证版本。
+
+### 3.2 新备份
+
+fresh-baseline 前生成：
+
+```text
+/var/backups/postgresql/webarchiver-pre-fresh-baseline-2026-08-14.dump
+SHA-256 bc5ee96683465a50ae4689b6d35406126400f07597c43158461a51b0ba406287
+```
+
+`file` 与 `pg_restore --list` 确认它是 PostgreSQL custom-format archive，创建/来源/工具版本均为 18.6，
+TOC 可读。2026-08-15 又将它以 `--exit-on-error` 实际恢复到隔离库：得到 26 张旧表、总计 10 行和
+`0099_final_schema` revision；逐表读取成功后，确认 owner 与零连接并删除隔离库。备份文件继续保留。
+
+系统升级前备份仍有：
+
+```text
+/var/backups/postgresql/pre-pg18-final-2026-08-14.sql
+SHA-256 a5ebe50c76d014b5aa8c2533823b9ef30de31592b2a7a0ac35346df987fc9b20
+```
+
+packed Artifact live reset 前又以 PostgreSQL superuser 生成一份包含 `public` 和私有 control schema
+的 exact whole-database custom dump：
+
+```text
+/var/backups/postgresql/webarchiver-pre-packed-artifact-reset-2026-08-15.dump
+size 68,191 bytes
+SHA-256 1d479748838138e81203343adad2e2c7225ca14f3a948a6b3bab1012c40f60f5
+```
+
+TOC 明确包含 `webarchiver_control.execution_gate` 的 TABLE/TABLE DATA、旧 `artifacts`/
+`artifact_files` 和 `artifacts_id_seq`。该 dump 以 `--exit-on-error` 恢复到隔离库，核对 23 张
+public 表、latch `1/false/5`、旧 Artifact 五列、sequence 与行数后删除隔离库。旧 131-byte
+orphan file 1 未删除，而是移动到：
+
+```text
+/var/backups/postgresql/webarchiver-packfiles-pre-packed-reset-2026-08-15/00000000000000000001.pack
+SHA-256 36497946efaec1999ab040509875916b6887e663954e0f1b9206d2f384f04a80
+```
+
+### 3.3 本轮开始前的 Live schema 事实
+
+2026-08-15 在再次核对目标、连接数和备份 SHA 后，按用户明确授权执行 destructive fresh
+reset/bootstrap。以下是 Artifact locator 本轮改造前的历史 gate 结果，不是新 schema 的验收：
+
+- `server_version_num=180006`，即 PostgreSQL 18.6；
+- database、`public` schema、23 张 public table 及其 sequence/function 均归
+  `webarchiver_owner`，owner drift 为零；
+- `alembic_version.version_num=0001_fresh_schema`，唯一 revision 与唯一 head 一致；
+- Capture PK 为 BIGINT（当时仍有正数契约，本轮已明确取消），无 `started_at/finished_at/is_deleted`
+  和 Capture FK，两个 Capture 表均为普通
+  未分区表；Proxy 引用为 SMALLINT；
+- `get_urls/get_url_states/sweep_state` 新组合存在，URL digest 为 UUID，ProjectSecond 列为 INTEGER；
+- `(url_id,id)` nearest 索引、URL identity 索引和三条 `CACHE 1024` sequence 均与 frozen baseline 一致；
+- `webarchiver_control.execution_gate` 保留在私有 schema，最终 `poisoned=false`、epoch 已增长，且没有遗留
+  advisory lock。
+
+旧 `0099_final_schema` 没有 upgrade、stamp 或兼容读取路径；只能从已验证备份恢复到隔离环境。
+
+## 4. ProjectSecond 与 Capture identity
+
+冻结的格式常量：
+
+```text
+PROJECT_EPOCH_UTC = 2026-08-01T00:00:00Z
+PROJECT_SECOND_MAX = 2_147_483_647
+Capture BIGINT = [0 sign][31-bit finished][8-bit slot][24-bit duration]
+CAPTURE_GENERATOR_SLOT = 0
+CAPTURE_DURATION_TICK_NS = 10_000_000
+CAPTURE_DURATION_MAX = 16_777_215
+CAPTURE_TIMEOUT_MAX_SECONDS = 165_600
+```
+
+实施点：
+
+- 所有 ORM 平台时间点改为 `ProjectSecond INTEGER`；没有残留 ORM `DateTime/TIMESTAMPTZ` 列；
+- SQL function 使用同一 epoch、floor 和 `0..INT32_MAX` 检查；
+- deadline codec 向上取整；普通观测时间向下取整；
+- Capture ID 正常路径不读 sequence，不做 INSERT 前 SELECT；
+- 主键冲突只增加低 24-bit duration；低位耗尽硬失败；
+- wall-clock 回退允许，duration 始终来自 monotonic elapsed；
+- all-zero ID 合法，epoch+zero-duration seed 不再自动提升为 tick 1；
+- approximate start 只由 finished minus decoded duration 推导。
+
+公开浏览器 JSON 的 Capture identity 不能用 JavaScript `number`。内部 DB/Python 保持 `int`；公开值使用
+canonical nonnegative decimal string，并在输入边界严格 parse/unpack；`"0"` 合法，
+`"00"`、正号、负号和空白包裹都不是 canonical 输入。
+
+`PROJECT_EPOCH_UTC` 继续固定为 `2026-08-01T00:00:00Z`。本轮一次性 Artifact 初始化器只记录
+operational initialization time，不参与 ProjectSecond 编解码，也不生成动态 epoch。
 
-PROJECT_EPOCH_UTC、Capture bit layout 和数据库首写是不可逆边界。阶段 0 未完成时不得先改 migration
-产生可写 schema。
+## 5. Fresh schema 本轮验收目标
 
-## 4. 阶段 0：冻结常量与引用盘点
+本轮 ORM、唯一 `0001_fresh_schema` 和 schema drift 必须收敛到以下核心布局：
 
-### 4.1 冻结常量
+```text
+artifacts:
+  id BIGINT PK                         # (file_id << 40) | offset，无 Identity/sequence
+  created_at INTEGER NOT NULL DEFAULT ProjectSecond-now, content_key UUID UNIQUE
 
-建议初值：
+get_urls:
+  id INTEGER Identity CACHE 1024
+  full_domain_id INTEGER, is_https BOOL, path_digest UUID, path TEXT
 
-    PROJECT_EPOCH_UTC = 2026-08-01T00:00:00Z
-    PROJECT_SECOND_MAX = 2_147_483_647
-    CAPTURE_SLOT = 0
-    CAPTURE_DURATION_TICK_NS = 10_000_000
-    CAPTURE_DURATION_MAX = 0xFFFFFF
-    HTTP_TIMEOUT_MAX_SECONDS = 165_600
+get_url_states:
+  last_capture_id BIGINT NULL
+  last_attempted_at/last_success_at INTEGER NULL
+  url_id INTEGER PK
+  score/topic_score/uncertainty/consecutive_failures SMALLINT
+  last_http_status SMALLINT NULL
+  last_error_kind SMALLINT NULL CHECK 0..20
+  suppression_reason VARCHAR(120) NULL
 
-只有 PROJECT_EPOCH_UTC 尚未由 owner 明确选定。确认后把实际值记录进：
+post_urls:
+  id INTEGER Identity CACHE 1024
+  full_domain_id/request_content_type_code INTEGER（无 FK）, is_https BOOL,
+  path_digest UUID, path TEXT
 
-- src/webarchiver/time.py；
-- Capture identity module；
-- migrations/versions/0001_fresh_schema.py；
-- schema/readiness 输出；
-- 两份持久化决策文档；
-- Python/SQL golden vectors。
+get_captures:
+  id BIGINT PK, artifact_id BIGINT, url_id INTEGER, content_type_code INTEGER,
+  proxy_endpoint_id/http_status SMALLINT NULL, final_url_override TEXT NULL
+
+post_captures:
+  id BIGINT PK, request_artifact_id/response_artifact_id BIGINT,
+  url_id/content_type_code INTEGER, proxy_endpoint_id/http_status SMALLINT NULL,
+  final_url_override TEXT NULL
+
+sweep_state:
+  sweep_started_at INTEGER NULL, cursor INTEGER, id SMALLINT PK CHECK id=1
+```
 
-不得从配置读取 epoch，也不得允许部署覆盖。
+Capture 的 reference columns 没有 FK。Artifact → ArtifactFile、`get_urls.full_domain_id`、
+`get_url_states.url_id`、`post_urls.full_domain_id` 和 `post_urls.request_content_type_code` 也没有 FK。
+Capture 表的 relkind/partition inspection 仍要求普通 `r` 且 `relispartition=false`。
 
-### 4.2 建立全仓 inventory
+`original_url`、Capture `started_at/finished_at/is_deleted`、`sweep_completions` 和 durable round 不在 fresh
+baseline。`artifacts.file_id`、`artifacts.offset`、Artifact sequence、GET/POST Capture `id > 0`、
+Proxy ID `1..32767`、Artifact `created_at >= 0`、GetUrlState attempt/success 非负 CHECK 也不在 baseline。
+error-code domain、Sweep singleton/cursor、rate-limit window duration/order以及其余实际存在的低频
+ProjectSecond CHECK 必须保留；当前 metadata 没有 HTTP/status/score CHECK，也不新增。
 
-在修改前运行并保存结果：
+## 6. URL identity 与重建
+
+中央 `path_digest` 直接返回 `UUID(bytes=xxh3_128_digest(path UTF-8))`，保存全部 128 bit。GET identity 为
+`(full_domain_id,is_https,path_digest)`；POST 再增加 request Content-Type code。所有 lookup 在摘要命中后
+比较原始 path，强制碰撞时 fail closed。
 
-    rtk rg -n "DateTime\\(timezone=True\\)|TIMESTAMP|CURRENT_TIMESTAMP|func.now|statement_timestamp|clock_timestamp" src migrations tests
-    rtk rg -n "started_at|finished_at|created_at|updated_at|last_attempted_at|last_success_at" src migrations tests
-    rtk rg -n "path_digest|sha256|LargeBinary\\(32\\)" src migrations tests
-    rtk rg -n "is_deleted|include_deleted|revive" src migrations tests frontend
-    rtk rg -n "sweep_completions|SweepCompletion|round_number" src migrations tests frontend docs
-    rtk rg -n "GetCapture|PostCapture|capture_id|finished_at" src tests
-    rtk rg -n "proxy_endpoint_id|sticky_proxy_id|ProxyEndpoint.id" src migrations tests
-    rtk rg -n "original_url" src migrations tests frontend docs
+删除 `original_url` 前已统一 URL reconstruction，并覆盖 IDNA、IPv6、默认/非默认端口 sentinel、percent
+escape 和 query。archive、replay、search、manifest、domain view、human label 与 Site-AI consumer 不再从
+URL 行读取 `original_url`。
+
+## 7. Capture persistence 与 graph 完整性
 
-把结果按 model、ORM query、raw SQL、API/wire、frontend、fixture、文档分类。TypeDecorator 不会自动修正
-sa.text/raw SQL，因此仅修改 model 不能通过此门。
+writer 构造 URL/Artifact/code/proxy graph 后，用 Capture PK 的 `ON CONFLICT DO NOTHING RETURNING` 作为
+唯一跨进程协调点。正常路径一条 INSERT；冲突只推进 duration。提交前 verifier 会强制 current-row read，
+并检查 Capture intent、URL/domain/path digest、Artifact packed ID 解码、ArtifactFile 存在性、packfile
+boundary、Content-Type、Proxy 和 slot/tick。无 FK 的 URL/state 写入路径同样必须在应用协调路径内
+先 get-or-create/查得引用行，readiness 和定向完整性检查对悬空引用 fail closed。
+
+COMMIT 结果不确定进入 indeterminate/quarantine；reconciliation 只有在完整 graph 与原 intent 相符时才承认
+候选已存在。ID 相同但 graph 不同才是真冲突；不能在事务整体效果未知时直接换 ID 插第二行。
+
+读取端同样使用 outer-join graph verifier。identity map 读取强制 refresh；Apex、Proxy、ArtifactFile 和
+ContentType 使用窄标量投影，避免旧 Session 值掩盖破损 graph，也避免读取 notes/credential 等宽列。
 
-### 4.3 基准快照
+## 8. Sweep 执行结果
 
-在独立 scratch database 记录旧 baseline：
+持久状态缩为 `sweep_state(id=1,cursor,sweep_started_at)`。默认 batch 100；完成前缀每 1,024 settled item
+或 30 秒 lazy flush。scan position、fixed tail、FIFO、selected set 和 fast-lane claims 都是进程内状态，
+没有持久 marker/round/lease。
 
-- 代表性 GetCapture/PostCapture/GetUrl/Artifact 的 pg_column_size；
-- heap、PK、URL/replay 索引的 pg_relation_size；
-- 每百万 capture INSERT 的吞吐与 WAL；
-- 一个 URL 分别有 1、10^3、10^5 capture 时的 nearest p50/p95；
-- GetUrl attempt UPDATE 的 WAL/row 和 HOT ratio；
-- 当前 EXPLAIN (ANALYZE, BUFFERS, WAL)。
+cursor 只能落后，不能越过未结算选项；重启依据 `GetUrlState.last_attempted_at` 跳过本轮已提交 attempt。
+换轮事务写 cursor 0 与严格更大的 DB ProjectSecond；时钟未前进时事务外短等待。一个数据库只允许一个
+coordinator；多 coordinator 不在本次契约内。
 
-旧数据仅用于对比，不设计 schema 迁移。
+## 9. Replay 与 Timemap 执行结果
 
-## 5. 阶段 1：ProjectSecond 基础层
+GET 使用 `(url_id,id)`；POST 的普通 URL history/domain page 使用 `(url_id,id)`，精确 request-body nearest
+使用 `(request_artifact_id,url_id,id)`。范围内 nearest 在单个候选+graph SQL
+中合并左右两次 `LIMIT 1` probe，最多两条候选；epoch/horizon 外只做一次。最终 tie 只按绝对秒差和较早秒，
+不承诺同秒最小 ID，不做全量 COUNT，也不回退到损坏候选之后的更远记录。
 
-### 5.1 Python codec
+Timemap 已从全历史 Python 过滤改为 `(url_id,id)` ASC keyset + `limit+1`，cursor 同时校验 Unix 秒、Capture
+ID 和 slot。lookup profile 只返回 count/min/max 聚合并验证 first/latest 与可选 nearest；temporal coverage
+验证 cursor predecessor 和当前 keyset page 加一条 lookahead。两个 profile 都不在单次请求中加载完整历史。
 
-主要文件：
+Capture 表没有分区；EXPLAIN 验证的是普通复合 B-tree，不是 PG18 global index。
 
-- src/webarchiver/time.py；
-- src/webarchiver/db/model_base.py；
-- src/webarchiver/integer_limits.py；
-- 新建 src/webarchiver/capture_identity.py。
+## 10. Hot/cold 与 PG18 benchmark
 
-实现：
+实际 CI 命令：
 
-    encode_project_second(datetime) -> int
-    decode_project_second(int) -> aware UTC datetime
+```text
+rtk python3 local_experiments/persistence_hot_paths.py \
+  --admin-url <dedicated-maintenance-DSN> \
+  --profile ci \
+  --output benchmark-results/persistence-hot-paths-pg18-ci-2026-08-14.json
+```
 
-规则：
+报告不保存 DSN；随机 scratch database 在结束后 drop，残留计数为 0。profile 为 100k URL/digest、2 update
+passes、80 lookups/position、2k TOAST、100k sequence calls × 3 trials/4 workers。
 
-- 只接受 aware datetime；
-- 转 UTC 后使用 timedelta 的 days/seconds/microseconds 做整数运算；
-- observed time 向下取整到秒；
-- 负值、bool、非 int、超 2^31-1 明确失败；
-- decode 后必须可再次 encode 为原值；
-- 不经过 float timestamp；
-- 普通时间点与 Capture 高 32 位只能导入这一实现。
+报告状态为 `ok`，SHA-256 为
+`ea245917e38c25e44a2dc2208f069a460513ac35147214a0de8091d8e78d4b55`。
 
-ProjectSecond 只用于内部存储。公开 Unix second/ISO 8601 与 API datetime 在边界转换，不能直接暴露
-项目相对秒。为 replay target 另提供范围分类：epoch 前、可编码范围内、horizon 后；前后两类不调用
-严格 encoder 报错，而分别选择最早或最新 Capture。
+已据报告实施：
 
-实现 SQLAlchemy ProjectSecond TypeDecorator，使 ORM 边界仍可使用 aware datetime，而 PostgreSQL
-物理列为 INTEGER。bind/result 处理器必须保留 NULL，不能把 0 当 false。
+- hot/cold：每 attempt WAL -50.34%、update time -43.03%；即使 initial storage/insert 更贵，约 0.77 次
+  attempt 在 storage+WAL 回本、2.63 次在时间回本，因此采用；
+- XXH3 UUID：heap+identity index 相对 SHA-256 BYTEA -14.0%，约 -40.96 B/URL；
+- replay：1、1k、100k Capture/URL 均为双 index probe，无 SeqScan；
+- sequence：当时给 `artifacts/get_urls/post_urls` Identity 设 `CACHE 1024`；本轮 Artifact 改为
+  packed locator 后删除其 Identity，GET/POST URL 的结论不变。
 
-### 5.2 SQL companion
+未据 CI 快档冻结：
 
-在 fresh migration 建立一个 schema-owned immutable input codec，例如：
+- fillfactor：默认 HOT 仍很低，80/85/90 的最高值也仅 34.85%，全部 defer；
+- LZ4：不改全局 `default_toast_compression`，真实 payload 分布尚未测；
+- BRIN：不添加默认索引；
+- autovacuum：不写固定参数；
+- Artifact locator：CI 快档当时不足以单独证明其收益；后续 owner 已在明确接受无 FK、
+  23-bit file 空间和位置不变代价后冻结实施。这是新契约，不应伪装成旧 benchmark 的结论。
 
-    webarchiver_project_second(timestamptz) RETURNS integer
+这些数字来自内存可容纳的 CI 快档，只能作为相对决策证据。10M manual 档曾启动，但主机意外重启使其
+中断；没有完整报告，重启日志也没有 orderly shutdown/OOM 证据，所以它不能算通过。超
+`shared_buffers`、真实 TOAST、autovacuum 和大表维护档同样尚待规模验证。
 
-数据库 now/default 可再调用该 codec，但不能复制 epoch 算法。函数必须：
+## 11. Sequence 策略
 
-- 只用整数/numeric 语义；
-- 对 epoch 前和 horizon 后值抛错；
-- 与 Python golden vectors 完全一致；
-- owner/search_path/权限符合现有共同 NOLOGIN owner 规则。
+中央 policy 明确：
 
-Base.metadata.create_all 不会自动创建 SQL function。tests/conftest.py 和 scratch schema builder
-必须显式安装同一函数，或统一改为只运行 Alembic baseline；不能让 unit/integration schema 不同。
+```text
+CACHE 1024: get_urls.id, post_urls.id
+CACHE 1:    apex_domains, artifact_files, content_type_codes, crawl_plans,
+            full_domains, human_labels, llm_jobs, proxy_endpoints,
+            site_ai_packages, topic_page_labels, topic_term_candidates
+no sequence: artifacts.id, get_captures.id, post_captures.id, sweep_state.id
+```
 
-### 5.3 时间语义
+`artifact_files` 的低速 sequence 可自然从 1 生成，ID 0 由一次性初始化器显式建立；
+“从 1 生成”不等于“ID 必须为正”的持久契约。cache 允许 crash gap，不改变唯一性。
+Proxy 是 SMALLINT lifetime ID，不能因吞吐方便而扩大 cache。
 
-- created/observed 时间向下取整；
-- expiry/not-before 若由亚秒 duration 推导，向上取整以避免提前到期；
-- rate-limit window 只接受 >=1 秒的整秒 duration；
-- updated_at 同秒不变不能作为 CAS；
-- sweep rollover 必须等待数据库 ProjectSecond 严格大于 previous，不能写未来值。
+## 12. Public wire 切换
 
-### 5.4 测试
+Capture ID 的 DB/Python 类型仍为 `BIGINT/int`，排序、索引、cursor 解码和 graph verifier 不改为字符串。
+公开浏览器 JSON 中的 Capture identity 必须统一调用 central wire codec 输出 decimal string；JSON body 入口
+只接受 canonical nonnegative decimal string；`"0"` 合法而 `"00"` 非法。前端类型、API client、
+详情 URL、search/domain/archive/replay/
+manifest/memento payload 与测试必须一起切换，禁止局部 number/string 双态兼容。
 
-扩展 tests/unit/test_time.py，覆盖：
+上一阶段源码与前端类型已完成 Capture wire 切换；本轮要求输入 codec 改为接受 0 的
+canonical nonnegative 契约。Artifact packed ID 同样可超过 `2^53-1`，因此它的公开浏览器 JSON/API
+identity 也必须改为 canonical nonnegative decimal string，不得经过 JavaScript `number`。普通 URL/domain
+ID 和 Unix 秒仍为 number。旧的 7 files/36 tests 只证明上一阶段 Capture wire；新 Artifact wire 与
+Capture 0 必须通过第 19 节的新回归。
 
-- epoch、epoch 前 1 微秒；
-- 1 秒、带微秒、非 UTC offset；
-- naive datetime；
-- 最大秒、最大秒后 1 秒；
-- NULL ORM round trip；
-- Python/SQL golden vectors；
-- 任意合法 int 的 encode(decode(x)) == x；
-- expiry ceil 和 observed floor；
-- 同秒 update；
-- horizon readiness 报告。
+## 13. last_error_kind 实施
 
-## 6. 阶段 1B：Capture ID codec
+`GetUrlErrorKind` 是冻结的 SMALLINT adapter；wire/API 仍输出稳定字符串。code 0..20 只能追加不能重排，
+raw SQL code 21 会被 CHECK 拒绝。成功、operator retry 和 workflow reset 清空为 NULL；三个 transient requeue
+outcome 不持久化。`suppression_reason` 保持自由文本。
 
-在 src/webarchiver/capture_identity.py 实现纯函数：
-
-    pack_capture_id(finished_project_second, slot, duration_tick) -> int
-    unpack_capture_id(id) -> fields
-    capture_finished_at(id) -> datetime
-    capture_duration(id) -> timedelta
-    capture_second_boundary(project_second) -> int
-
-校验：
-
-- finished 在 0..0x7FFFFFFF；
-- slot 在 0..0xFF，生产配置当前必须等于 0；
-- duration 在 0..0xFFFFFF；
-- bit 63 恒 0；
-- pack/unpack 完全互逆；
-- duration 不能向 slot/time carry；
-- 非 int 与 bool fail closed。
-
-Capture ID 必须严格大于 0。全零字段组合保留为非法值；allocator 在这一唯一组合把初始 duration tick
-提升到 1。普通 ProjectSecond 列仍允许 0。
-
-测试文件 tests/unit/test_capture_identity.py 至少覆盖：
-
-- 全零字段组合被 Capture pack/allocator 拒绝、普通 ProjectSecond 0 仍合法、每字段最大值；
-- 9ms/10ms/46h/46h 上限；
-- 46h timeout 后的 217,215 tick 余量；
-- finished second 相邻边界；
-- slot 非零的 codec 正确性和生产配置拒绝；
-- 低位溢出、负数、BIGINT 符号位；
-- ProjectSecond golden vector 被高 32 位原样复用。
-
-## 7. 阶段 2：XXH3-128 URL identity
-
-主要文件：
-
-- src/webarchiver/storage/shared.py；
-- src/webarchiver/url_identity.py 或当前 canonical identity module；
-- src/webarchiver/request_identity.py；
-- pyproject.toml；
-- URL/replay/archive/search 测试。
-
-实现一个唯一函数：
-
-    path_digest(persisted_request_target_identity: str) -> UUID
-
-具体算法：
-
-    payload = persisted_request_target_identity.encode("utf-8")
-    digest = xxhash.xxh3_128_digest(payload)
-    return UUID(bytes=digest)
-
-不设置 UUID version/variant。为若干 ASCII、Unicode percent-encoded、空 query、保留 escape 和长 path
-固定 hex/UUID golden vector。
-
-输入必须是数据库完整 path 身份；非默认端口若由 @port=... sentinel 表达，也必须进入 hash。所有身份
-写入和 lookup 必须先得到同一个 canonical_wire_url/path，再调用 digest。唯一冲突或命中后
-比较原始 path；强制 digest collision 的测试必须证明不同 path fail closed。
-
-数据库列从 BYTEA(32) 改为 UUID，GET/POST 唯一约束保持原字段语义。检查 Alembic、metadata、fixture、
-Pydantic/API 和 mock 中没有 bytes/hex 混用。
-
-## 8. 阶段 3：重写 ORM 与 fresh 0001
-
-### 8.1 支持版本
-
-修改 schema_status/readiness：
-
-- server_version_num 必须 >= 180000；
-- 输出实际 18.x patch，不把代码写死为 18.6；
-- 明确检查 Capture 表 relkind 是普通 table，不是 partitioned table；
-- 不检查或依赖 global index。
-
-### 8.2 Capture schema
-
-修改：
-
-- src/webarchiver/db/model_captures.py；
-- src/webarchiver/db/models.py；
-- migrations/versions/0001_fresh_schema.py；
-- tests/unit/test_db_models.py；
-- tests/unit/test_schema_status.py。
-
-动作：
-
-- Capture id 仍为 BIGINT PK，但 autoincrement=False 且无 sequence/default；
-- 删除 started_at、finished_at、is_deleted；
-- proxy_endpoint_id 改 SMALLINT；
-- 删除 GetCapture 的 4 个 FK；
-- 删除 PostCapture 的 5 个 FK；
-- 添加 GET (url_id,id)；
-- 添加 POST (request_artifact_id,url_id,id)；
-- 保留 Artifact/reverse lookup 所必需的索引，先用 query inventory 消除真正重复索引；
-- 不创建任何 Capture partition、partition bound、DEFAULT partition 或 trigger routing。
-
-按 8-byte → 4-byte → 2-byte → boolean → varlena 排列 heap 列；索引 key 顺序只由查询语义决定。
-
-### 8.3 Proxy SMALLINT
-
-连带修改：
-
-- proxy_endpoints.id；
-- get_captures.proxy_endpoint_id；
-- post_captures.proxy_endpoint_id；
-- apex_sessions.sticky_proxy_id；
-- sequence、raw SQL bind、API 输入、fixture、frontend type 假设。
-
-数据库 fresh allocator 的最大值和应用 validation 均为 32,767。达到上限 fail closed。不要给 proxy
-sequence 设置大 CACHE。
-
-### 8.4 Sweep schema
-
-- sweep_state 只保留 id SMALLINT、cursor INTEGER、sweep_started_at ProjectSecond；
-- 删除 round_number；
-- 删除 SweepCompletion model、sweep_completions 表、索引、bootstrap 与 readiness 检查；
-- 不建立替代 marker/event/history 表。
-
-### 8.5 Soft-delete schema
-
-从下列表中删除 is_deleted：
-
-- apex_domains；
-- full_domains；
-- get_urls；
-- post_urls；
-- proxy_endpoints；
-- artifacts；
-- get_captures；
-- post_captures。
-
-不建立删除侧表。保留业务上的 enabled、health、suppression、is_active、waiting 和 nullable tri-state。
-
-### 8.6 所有时间点
-
-将已知平台 DateTime 列改为 ProjectSecond INTEGER：
-
-- runtime_settings.created_at/updated_at；
-- llm_jobs.claim_expires_at/created_at/updated_at；
-- human_labels.created_at；
-- apex_domains.created_at/updated_at；
-- apex_rate_limit_windows.window_started_at/window_ends_at；
-- site_ai_packages.created_at/updated_at；
-- proxy_endpoints.last_used_at/last_failed_at/cooldown_until/created_at/updated_at；
-- apex_sessions.cookies_updated_at/last_login_at/created_at/updated_at；
-- apex_credentials.created_at/updated_at；
-- get_urls.last_attempted_at/last_success_at；
-- sweep_state.sweep_started_at；
-- crawl_plans.next_run_at/last_run_at；
-- topic_page_labels.created_at；
-- topic_term_candidates.created_at；
-- artifacts.created_at。
-
-这是当前已知 inventory，不是跳过重跑 rg 的许可。若 dirty tree 新增平台时间点，也必须按“时间点还是
-duration/counter”分类后处理。
-
-Artifact.created_at 保留。content_key 保持现行 UUID 打包。Artifact locator 不在本阶段修改。
-
-### 8.7 Schema 完成检查
-
-在空 scratch database 执行 0001 后自动核对：
-
-- migration head 唯一；
-- metadata 与数据库 drift 为零；
-- 所有目标列类型和 NULL 语义正确；
-- Capture 无 sequence/default/FK；
-- 非 Capture FK 未被误删；
-- Proxy 引用全为 SMALLINT；
-- Capture 索引顺序正确；
-- path_digest 为 UUID；
-- 不存在通用 is_deleted、sweep_completions、round_number；
-- 不存在 Capture partition；
-- ProjectSecond SQL function 存在且 golden vector 正确。
-
-## 9. 阶段 4：时间点消费者与 raw SQL
-
-重点文件：
-
-- src/webarchiver/application/frontier.py；
-- src/webarchiver/application/crawl_plans.py；
-- src/webarchiver/application/plan_scheduler.py；
-- src/webarchiver/application/readiness.py；
-- src/webarchiver/capture/global_politeness.py；
-- src/webarchiver/site_ai/production_workflow.py；
-- src/webarchiver/site_ai/transaction_helper_store.py；
-- src/webarchiver/db/bootstrap.py；
-- 所有 sa.text/exec_driver_sql。
-
-逐个替换：
-
-- CURRENT_TIMESTAMP/now/statement_timestamp 与 INTEGER 列的直接比较；
-- raw SQL 中 datetime 参数绑定；
-- order/filter/range 运算；
-- JSON/API 序列化；
-- frontend 显示；
-- test double 中直接 datetime 值。
-
-ORM 对外仍可返回 datetime，但 raw SQL 明确使用 ProjectSecond int。数据库窗口/claim 比较必须在同一
-单位完成，不能把 Unix seconds 与 ProjectSecond 混用。
-
-为 API 添加边界测试，确认公开 Unix seconds 与内部 ProjectSecond 的转换只发生在明确边界。
-
-## 10. 阶段 5：Capture 写入与 graph verifier
-
-### 10.1 采集计时
-
-重点文件：
-
-- src/webarchiver/capture/base.py；
-- src/webarchiver/capture/requests_capture.py；
-- src/webarchiver/capture/playwright_capture.py；
-- src/webarchiver/application/archive_capture.py；
-- src/webarchiver/capture/persistence.py；
-- src/webarchiver/site_ai/platform_helpers.py；
-- src/webarchiver/site_ai/transaction_helper_store.py。
-
-每个真正网络 attempt：
-
-1. dispatch 前记录 monotonic_ns start；
-2. 完成时读取 monotonic_ns elapsed；
-3. 读取 aware UTC wall-clock finished；
-4. finished 通过 ProjectSecond 编码；
-5. elapsed // 10ms 得初始 duration tick；
-6. 如果三个字段全零，仅把初始 tick 提升到 1，保持 Capture ID 为正；
-7. timeout/elapsed 超范围在写 Artifact/Capture 前 fail closed。
-
-不能用 finished-started wall clock 计算 duration；时钟回退只会使 finished second 非单调，不影响 elapsed。
-
-### 10.2 高效插入
-
-使用 PostgreSQL dialect INSERT：
-
-    INSERT INTO ... VALUES (...)
-    ON CONFLICT (id) DO NOTHING
-    RETURNING id
-
-若 RETURNING 无行，只递增 tick 并重新 pack。不要捕获泛化 IntegrityError 后递增，因为那会吞掉非 PK
-问题并让 transaction 进入错误状态。
-
-把 GET/POST 共用分配器做成小的、无进程共享状态 helper。正常路径一次 round trip；不做预查。
-
-### 10.3 COMMIT indeterminate
-
-Archive transaction 必须保留最后候选 ID 和预期 graph identity。连接/COMMIT 结果不确定时：
-
-1. 返回 indeterminate/quarantine，不立即换 ID；
-2. 新连接查询原候选；
-3. 逐字段验证 URL、Artifact、Content-Type、proxy、status、override 与 ID 解码；
-4. 匹配则恢复为 committed；
-5. 不存在才可重试原候选；
-6. 不匹配按冲突处理并递增低 24 位。
-
-外部 packfile effect 的恢复仍按现行 Artifact 健康/库存契约处理，不能把 DB 结论替代物理校验。
-
-### 10.4 无 FK verifier
-
-扩充 capture_is_persisted/production acceptance verifier，提交前在同一事务中验证所有非 NULL 引用，
-特别补上 proxy existence。ID 检查 finished ProjectSecond 相同、slot=0、decoded tick 不小于初始
-measured tick 且不超过 0xFFFFFF，不要求冲突递增后的 tick 精确等于 duration。任何缺失或越界都
-rollback/fail closed。
-
-建立故障测试：直接 raw SQL 插入悬空 capture 应被 PostgreSQL 接受，但 verifier 和正式 archive
-入口必须拒绝它成为成功结果。这证明“删 FK”没有被误解成“不验证”。
-
-## 11. 阶段 6：删除通用软删除
-
-按阶段 0 inventory 清理 model 以外的全部消费者：
-
-- storage/shared 与 capture persistence；
-- replay；
-- archive/captures/domains/executions/frontier/overview/replay API；
-- frontier/sweep/human labels/topic/capture application；
-- search；
-- Site-AI broker/workflow/helper/tool；
-- frontend wire type；
-- fixture 和测试。
-
-删除：
-
-- is_deleted=false；
-- include_deleted；
-- revive helper 和 revive UPDATE；
-- API 返回的通用 deletion flag；
-- 基于软删除行复活的唯一冲突分支。
-
-保留：
-
-- Proxy enabled/health；
-- URL suppression；
-- Site-AI package 显式治理删除；
-- 其他表真实的生命周期状态；
-- 必要的 ON DELETE RESTRICT FK。
-
-静态门：
-
-    rtk rg -n "is_deleted|include_deleted|_revive_soft_deleted" src migrations frontend
-
-预期平台通用软删除零遗留；如果名称属于另一业务且确实保留，必须在测试和文档列出，不以模糊 allowlist
-静默跳过。
-
-## 12. 阶段 7：Sweep 简化
-
-重点文件：
-
-- src/webarchiver/application/sweep_frontier.py；
-- src/webarchiver/application/frontier.py；
-- src/webarchiver/application/crawl_pool.py；
-- src/webarchiver/db/model_frontier.py；
-- bootstrap/readiness/status API；
-- tests/unit/test_frontier_runner.py。
-
-### 12.1 内存结构
-
-建议最小状态：
-
-    scan_id
-    volatile_cursor
-    persisted_cursor
-    round_tail_id
-    sweep_started_project_second
-    queue_ids
-    in_flight_ids
-    last_flush_monotonic
-    advances_since_flush
-
-pending = queue_ids ∪ in_flight_ids。只有 outcome 已可靠结算后才从 pending 删除。
-
-安全水位：
-
-    if pending is empty:
-        candidate = scan_id
-    else:
-        candidate = min(scan_id, min(pending) - 1)
-
-    volatile_cursor = max(volatile_cursor, candidate)
-
-URL ID 可以稀疏；cursor 表示扫描边界，不表示每个整数 ID 都存在。
-
-### 12.2 Flush
-
-满足任一条件时在短事务更新 singleton：
-
-- 自上次 flush 后安全推进约 1,024 项；
-- 经过约 30 秒；
-- graceful shutdown；
-- barrier/rollover。
-
-单 coordinator 下只需 UPDATE 当前行，不引入 lease/marker。提交结果不确定时 persisted_cursor 仍按旧值
-处理，重启允许重复扫描。任何路径都不能把 volatile cursor 推过 pending 后落盘。
-
-### 12.3 Restart
-
-- 从持久 cursor 之后扫描；
-- last_attempted_at >= sweep_started_at 的 URL 跳过；
-- round tail 重读 max(get_urls.id)；
-- 没有 attempt 的 cancellation 可能重复；
-- crash 前未 flush 的已完成项可能重复检查；
-- 新插入 URL 是否进入当前轮允许近似。
-
-rollover 必须成功提交一个同时写 cursor=0 与新 sweep_started 的事务。如果数据库当前 ProjectSecond
-<= old_started，则等待整秒严格前进，不写未来时间点；严格大于后使用实际数据库值。事务失败维持旧轮
-并 fail closed，达到 horizon 也 fail closed。没有 round_number，也不创建隐藏 generation ID。
-
-### 12.4 Crash matrix
-
-至少覆盖：
-
-- 选中后、运行前 crash；
-- package outcome COMMIT 前/后 crash；
-- pending 移除前/后 crash；
-- volatile cursor 推进前/后 crash；
-- cursor flush COMMIT 前/结果不确定/后 crash；
-- waiting cancellation；
-- 同秒 rollover；
-- URL 在运行中插入；
-- worker out-of-order 完成；
-- DB 暂时不可用。
-
-验收重点不是 exactly-once，而是持久 cursor 不越过未结算项，且重复/漏项符合已接受的近似边界。
-
-## 13. 阶段 8：SQL nearest replay
-
-重点文件：
-
-- src/webarchiver/replay/capture_lookup.py；
-- src/webarchiver/replay/memento.py 及相关服务；
-- src/webarchiver/application/capture_manifest.py；
-- src/webarchiver/application/capture_revisit_profile.py；
-- archive/captures/domains/executions/replay API；
-- render/revisit consumers。
-
-### 13.1 Identity lookup
-
-find_get_url_by_identity 合并为 ApexDomain + FullDomain + GetUrl 一条 JOIN，条件包含 canonical apex、
-subdomain、scheme、digest 和原始 path 复核。POST 可在同一轮重构为含 Content-Type 的一条 JOIN。
-
-不要为减少 round trip 放弃 path 碰撞复核。
-
-### 13.2 Candidate SQL
-
-GET：
-
-    boundary = target_project_second << 32
-
-    left:
-      WHERE url_id = :url_id AND id < :boundary
-      ORDER BY id DESC LIMIT 1
-
-    right:
-      WHERE url_id = :url_id AND id >= :boundary
-      ORDER BY id ASC LIMIT 1
-
-POST 再带 request_artifact_id。用两个独立子查询/CTE/LATERAL 加 UNION ALL，一次发送给 PostgreSQL，
-最多返回两条 Capture。必须先只按 Capture 索引在每个方向 LIMIT 1，再在外层 LEFT JOIN response
-Artifact 并验证非 NULL；不能把 INNER JOIN 放进 LIMIT 子查询，否则最近 Capture 悬空时会静默扫描并
-回退到更远 Capture，而不是 fail closed。
-
-Python 只做：
-
-    abs(candidate_finished_second - target_second)
-    tie -> earlier finished second
-
-不再比较同秒 ID。target=None 直接 ORDER BY id DESC LIMIT 1。
-
-### 13.3 完整历史分流
-
-Timemap/明确历史导出可以有独立 get_capture_records，不得让普通 nearest 调用它。删除 nearest 的
-全量 candidate_count；诊断值最多为本次探测返回的 0..2。
-
-所有 finished_at range SQL 改为 Capture ID 边界。公开 render Unix second 先分类：epoch 前只探测
-最早 Capture，horizon 后只探测最新 Capture，可编码范围内才转换为 ProjectSecond 并做左右探测。
-
-### 13.4 EXPLAIN 门
-
-在每 URL 1、10^3、10^5 capture 三档并加入足够多 distractor rows，ANALYZE 后执行
-EXPLAIN (ANALYZE, BUFFERS)：
-
-- 完整 graph 的正常路径中，两个方向各至多一次目标复合索引 search，报告 Index Searches/buffers；
-- production-like 数据与统计下命中目标复合索引；极小 fixture 中 planner 合理选择 Seq Scan 不单独判失败；
-- 返回不超过两行；
-- 不读取该 URL 全历史；
-- p95 不随单 URL capture 数线性增长；
-- POST 使用 request_artifact_id,url_id,id 索引前缀；
-- planner 不出现 partition Append/MergeAppend，因为目标表未分区。
-
-## 14. 阶段 9：Timeout、类别与物理参数
+## 14. Timeout、错误码与物理参数
 
 ### 14.1 Timeout
 
-修改 settings、runtime_settings、HTTP/Playwright validation 和前端：
-
-- 165,600 秒允许；
-- 165,600 秒以上拒绝；
-- 默认 timeout 无需因此改成 46h；
-- Playwright 转换值 165,600,000ms，仍在 signed int32；
-- host-owned monotonic deadline 与 package budget 继续收紧实际执行；
-- 超时必须在 duration 低 24 位溢出前终止。
-
-165,600 秒上限只适用于 HTTP/Playwright 单次 fetch 的 requested/effective timeout 及相应 trace
-validation，不给 plan budget.max_seconds、invocation、review 或通用进程 timeout 新增全局硬上限。
-
-覆盖 HTTP、browser、archive helper、配置 round trip 和边界测试。
+HTTP/Playwright requested/effective timeout 接受最大 165,600 秒，超过即拒绝；Playwright 转换为
+165,600,000ms。默认 timeout 不因此变成 46h，host monotonic deadline 和 package budget 仍可进一步收紧。
 
 ### 14.2 last_error_kind
 
-先 inventory 所有实际字符串，包括 routing_indeterminate、rate_limited、
-platform_persistence_failed 等。只有能冻结一份稳定且永不重排/复用的 code 表时才改 SMALLINT adapter。
-suppression_reason 不改。
+生产 inventory 已确认持久值域封闭：普通失败统一经过 normalize_error_kind，成功与人工重试只清空为
+NULL；routing_indeterminate、rate_limited、platform_persistence_failed 只作为非持久 requeue 结果返回，
+不写数据库。get_url_states.last_error_kind 因此改为 GetUrlErrorKind nullable SMALLINT adapter，初始
+21 个 code 冻结且只能追加、不得重排或复用；列 CHECK 只接受 NULL 或这 21 个 code，raw SQL 非法值
+fail closed；API/wire 继续输出原字符串。suppression_reason 不改。
 
-这是阶段内独立提交和独立 benchmark；不应阻塞 Capture 核心改造。
+这项变更已纳入本轮聚合实现与回归，不阻塞 Capture 核心改造。
 
-### 14.3 PG18 物理 benchmark
+### 14.3 物理参数
 
-建议新增 scripts/benchmark_persistence_hot_paths.py，在独立 scratch database 跑：
+CI 快档已经足以选择 hot/cold 与三个高吞吐 sequence cache，但不足以选择 fillfactor、全局/列级 LZ4、
+autovacuum 或 BRIN。这些选项保持数据库默认或不存在，而不是“忘记实施”。
 
-- CI 快档：约 100,000 行；
-- 人工容量档：约 10,000,000 行；
-- 不实际生成 10^11 行；只有 heap/index bytes/row 和明确稳态条件下的 WAL 量级可以线性外推，并注明
-  page density 等假设。延迟、吞吐、cache miss、B-tree 高度、vacuum/freeze/reindex 时间不得线性外推。
+## 15. 已执行验收记录
 
-测量：
+以下只登记 Artifact locator 本轮开始前实际运行的结果。它们是回归基线，不是当前未经重跑
+的 schema、initializer、storage 或 wire 改动的通过证明：
 
-- pg_column_size 与 tuple NULL 组合；
-- heap、PK、URL identity、replay B-tree bytes/row；
-- pg_stat_wal 或 EXPLAIN WAL bytes；
-- 正常 10^6 Capture INSERT 吞吐、p50/p95；
-- 强制 1、10、100 次 ID 冲突的额外成本；
-- replay 1、10^3、10^5 captures/URL 的 p50/p95 与 buffers；
-- GetUrl attempt UPDATE WAL/row；
-- n_tup_hot_upd / n_tup_upd；
-- ProjectSecond 与 XXH3 CPU；
-- JSONB/TEXT 实际 TOAST 命中率；
-- sequence cache 的 WAL/争用；
-- default_toast_compression 与 PG18 io_method 实际值。
+| 命令/检查 | 结果 | 证据边界 |
+|---|---|---|
+| `rtk proxy pytest -q tests/unit/test_db_models.py` | 27 passed | ORM/migration结构与不分区静态契约 |
+| `rtk proxy pytest -q tests/unit/test_schema_status.py` | 13 passed | 真实 PG18 隔离随机 test DB；含 reentrant reset/function/width/error-code drift；不是 live reset |
+| Capture/ProjectSecond/config 定向 pytest 组 | 122 passed, 2 deselected | 默认选择；两个 integration marker 不计通过 |
+| `pytest -q -m integration tests/integration/test_capture_id_persistence.py` | 2 passed | 真实 PostgreSQL Capture persistence integration |
+| replay/archive/domain/search/artifact/human-label/smoke 定向组 | 129 passed | public-wire 最终 patch 前的 subsystem 记录；最终覆盖由下方全量回归给出 |
+| `tests/unit/test_capture_id_public_wire.py` 与相关后端 wire 回归 | passed，含 9 项新增 | 公开字段、path/query/filter/body 与 OpenAPI；纯后端，不含真实 PG |
+| `rtk make test` | 5,981 collected；exit 0 | 最终全量 unit suite；Public Capture wire 聚合回归包含在内 |
+| disposable PG18 integration suite | 18 passed，8 skipped | 7 项是需显式授权的 live-network smoke；1 项缺 Playwright Firefox binary，均已审计 |
+| live app DSN schema/readiness integration | 2 passed | 使用正式 app credential 验证实时 schema/readiness |
+| frontend Capture wire 全量 | 7 files / 36 tests passed；TypeScript + Vite production build passed | 最终合并树验证；Capture ID 不经 JS number |
+| `rtk python3 -m compileall`（排除默认 Site-AI package 目录） | passed | 语法检查；刻意不在 package contract 禁止 cache 的目录生成 `.pyc` |
+| `rtk git diff --check` | passed | 最终合并树 whitespace/error 检查 |
+| `local-reset-schema ... BOOTSTRAP=true` | passed | live 直接重建为 `0001_fresh_schema`；内置 drift 全 ready，default package 0 |
+| reset 后 live drift + catalog 核对 | passed | 23 张 public table、owner/relkind/constraint/index/cache、无 Capture FK/分区均符合 baseline |
+| control latch 跨物理连接回归 | passed | reset 期间 poison 可见，成功后恢复且 epoch 增长；无遗留 advisory lock |
+| data-role catalog proof + 恶意 wrapper canary | passed | membership options、`rolinherit` 与可执行函数面 fail closed；live data credential 通过同一证明 |
+| `local-readiness` + `local-gate` | ready | schema/readiness summary 与 productization checks 全部通过 |
+| `pg_lsclusters` | passed | PG18.6/5432 online；PG16/5433 down 且保留 |
+| 新 dump checksum/TOC + 隔离 restore drill | passed | 26 张旧表、10 行、`0099_final_schema`；隔离库已删除 |
+| PG18 CI benchmark | completed, scratch residue 0 | 报告路径与 SHA 已固化；仅为 CI 快档 |
 
-先测再定：
+Capture/ProjectSecond 默认选择的精确命令为：
 
-- get_urls fillfactor 80、85、90 与默认值；
-- autovacuum threshold/scale factor；
-- LZ4 只对真正 TOAST 的列；
-- Artifact/高频 URL sequence CACHE 1024～4096 候选；
-- 是否需要 get_urls 热冷拆分。
+```text
+rtk python3 -m pytest -q \
+  tests/unit/test_capture_identity.py \
+  tests/unit/test_time.py \
+  tests/unit/test_project_second_postgres.py \
+  tests/unit/test_config_validation.py \
+  tests/unit/test_runtime_settings.py \
+  tests/integration/test_capture_id_persistence.py
+```
 
-在独立 scratch 环境做一次数据量超过 shared_buffers、URL/capture 分布相同的单表与粗粒度 RANGE(id)
-对照，用来量化已经接受的查询/写入/维护取舍。结果不授权改变 owner 的不分区决定；任何分区 DDL 都不能
-进入 baseline，除非以后另立决定。
+## 16. 最终回归与尚待规模验证
 
-### 14.4 初始相对验收
+上一阶段结果保留在第 15 节作为历史基线。本轮合并树已经重新完成定向、5,936 项
+non-integration 全量、真实 PG18 integration、frontend test/build、live drift/readiness/gate 和
+Artifact 三方哨兵验收，精确新结果见第 19.6 节。integration 的 8 个 skip 已逐项审计，未把它们
+计为通过。
 
-- nearest 返回行数 <=2，复杂度不随单 URL 历史线性增长；
-- Capture 正常无冲突 INSERT 不比旧 baseline 慢 5% 以上；若超过必须分析；
-- XXH3 UUID 的 heap+唯一索引小于 SHA-256 BYTEA baseline；
-- 所有 TB 数字用 PG18 实测 bytes/row 重算；
-- fillfactor 后稳定负载 HOT ratio 以 90% 为探索目标，达不到再评审热冷拆表；
-- replay 索引外推分别报告 GET 两列、POST 三列、PK 和其他索引，并同时报告 fillfactor、页利用率、
-  GET/POST 行数与十进制 TB/TiB 口径。
+以下容量/运维验证尚待真实规模环境执行，不是本次 fresh schema 与代码功能发布门：
 
-这些是工程 gate，不是对硬件无关的永久 SLA。变更阈值必须在 benchmark 报告中给理由。
+- 10M 人工 benchmark；
+- 数据集超过 shared_buffers 的 lookup/update 对照；
+- 真实 cookies/evidence TOAST 与 LZ4 对照；
+- autovacuum/freeze/REINDEX 档；
+- TB 级未分区表维护和恢复演练；
+- TB 级或大数据量 restore drill（本轮只证明小型旧库备份可恢复）。
 
-## 15. 条件项决策门
+## 17. 已执行 Reset 与回退边界
 
-### 15.1 original_url
+用户确认 live 开发数据可丢失后，实际执行顺序为：
 
-只有 property/golden tests 证明以下全部正确才删除：
+1. 再次核对目标为 PG18.6/5432 的 `webarchiver`、零普通连接、零 advisory lock，并复核两份备份 SHA；
+2. provision 共同 `NOLOGIN` owner、独立 app/data/control LOGIN、私有 control schema/latch 和 `0600`
+   `.env.local`，凭据未写入提交或命令输出；
+3. 在全局 exclusive advisory lease 与 data transaction fence 下执行显式 `local-reset-schema`；
+4. bootstrap default package 0，验证 schema drift/readiness/productization gate；
+5. 实时核对 owner、ACL、relkind、constraint、index、ProjectSecond、Capture storage 和 sequence cache；
+6. 修复 SQLAlchemy raw control connection 未将 autocommit 传给 psycopg driver 的问题，增加跨物理连接回归，
+   再次执行 fresh reset，证明 durable latch 从 `false → true → false` 且 epoch 严格增长。
 
-- 至多一个可规范化终止点；
-- leading、interior、multiple-trailing 空 DNS label 拒绝；
-- IDNA A-label；
-- IPv6 方括号；
-- 默认/非默认端口；
-- percent escape、query 顺序；
-- 唯一 reconstruct_persisted_url；
-- search/API/replay/manifest/topic/Site-AI 全部消费者。
+Artifact packed locator 本轮又在同样的显式授权下执行了一次独立、可审计的发布序列：精确核对
+`webarchiver/public`、0 普通连接、0 advisory lock、0 prepared transaction 和新 whole-database dump；
+先不带 bootstrap reset，证明 latch `false/5 → true/6` 且三个哨兵/pack 0 均不存在、readiness 因
+maintenance 拒绝；随后单独 bootstrap，证明 ArtifactFile/Artifact/package 都为 0、latch 重开为
+`false/7`。再次运行 bootstrap 只使维护 epoch 到 9，Artifact 0 `created_at`、三行、sequence 状态、
+pack 0 mtime/内容/SHA 均未改变。
 
-否则保留列，并在 benchmark 中报告实际成本。
+Fresh baseline 没有 downgrade。首写前代码回退仍要求销毁并重建 fresh 开发库；首写后 epoch、Capture ID、
+Artifact 23/40 locator、Artifact/File 0、删除的列与无 FK graph 都不能靠普通 downgrade 恢复。
+Artifact ID 就是物理位置，所以现有 Artifact 不得就地 relocation/repack；未来要增加该功能时
+必须重新设计间接层和升级路径。PG16 回退是另一个需停写、核对端口和处理 PG18 新写入的
+运维事件，不能自动执行。
 
-### 15.2 Artifact locator
+## 18. 最终验收清单
 
-当前目标布局预计 locator 前后实际 heap tuple 都约 68 bytes，因此默认不实施。只有 pg_column_size/WAL
-实测出现其他净收益时才重新进入以下条件：
+### 18.1 上一阶段已实施并有定向证据
 
-- owner 明确接受同时失去 Artifact-file FK；
-- 23-bit file ID 与 40-bit offset 容量满足配置上限；
-- 写物理文件前验证 file_id、offset、offset+size；
-- inventory/health/verifier 全部支持 pack/unpack；
-- commit/crash 恢复测试通过。
+- [x] `PROJECT_EPOCH_UTC = 2026-08-01T00:00:00Z` 已冻结；
+- [x] PG18 migration/readiness version gate；
+- [x] ProjectSecond Python/SQL golden vectors与边界；
+- [x] Capture 31/8/24 layout、duration++、回退、溢出与 46h timeout；
+- [x] Capture 无 sequence、时间列、软删除列和 FK；
+- [x] Proxy SMALLINT 全链路；
+- [x] XXH3-128 UUID、完整 path 复核与 `original_url` 重建；
+- [x] ORM/migration 平台时间点使用 ProjectSecond；
+- [x] `get_urls/get_url_states` 热冷拆分与 21-code error adapter；
+- [x] Sweep marker/round 删除、lazy safe cursor；
+- [x] nearest 有界双 probe、graph fail closed、Timemap keyset；
+- [x] Capture 表未分区；
+- [x] 上一阶段 Identity `CACHE 1024` 用于 artifacts/get_urls/post_urls；本轮删除 Artifact sequence；
+- [x] 上一阶段曾暂缓 Artifact locator；该决定已被本轮 owner 指令取代；fillfactor/LZ4/BRIN/
+  autovacuum 仍明确暂缓；
+- [x] fresh-baseline 前 custom dump 已生成，SHA 与 TOC 已核对；
+- [x] Public Capture decimal-string wire 已通过最终 API/frontend 聚合回归；
+- [x] 最终全量 unit suite：5,981 collected，exit 0；
+- [x] 最终 disposable PG18 integration：18 passed、8 skipped，skip 已逐项审计；
+- [x] live app DSN schema/readiness integration：2 passed；
+- [x] frontend 最终 7 files/36 tests 与 TypeScript/Vite production build 通过；
+- [x] live local readiness/productization gate 与 reset 后 schema/catalog 核对通过；
+- [x] 用户授权并完成 live `webarchiver` fresh reset/bootstrap；
+- [x] 新 custom dump restore drill（26 表、10 行、旧 revision，隔离库已清理）；
+- [x] data-role membership/function-surface proof、恶意 wrapper canary 与 live credential proof 通过；
+- [x] benchmark CI JSON 的最终路径与 SHA 已固化；
+- [x] 最终 compileall、旧字段静态扫描与 `git diff --check` 通过。
 
-未通过就保留 file_id INTEGER + offset BIGINT。
+### 18.2 尚待规模与运维证据
 
-### 15.3 GetUrl 热冷拆表
+- [ ] 10M、超 shared_buffers、真实 TOAST、autovacuum 与大表运维 benchmark；
 
-只有相同负载下，拆表的 WAL/HOT/吞吐收益显著超过新增 PK、JOIN 和首次 INSERT 成本才采用。不能用旧
-约 200-byte 行宽推导新布局必然 5 倍。
+## 19. Artifact locator 本轮详细执行计划
 
-### 15.4 BRIN
+本节是当前实施与验收 checklist。不提供旧 Artifact layout 的 migration/backfill/dual-read；项目未投产，
+直接修改唯一 fresh baseline。某项只有在代码完成且对应证据实际通过后才能从 `[ ]` 改为
+`[x]`。
 
-仅当真实范围查询证明现有 PK B-tree 访问代价不可接受且 BRIN 有净收益时添加。默认无 BRIN(id)。
+### 19.1 Codec、schema 与约束
 
-## 16. 测试矩阵
+- [x] 增加中央 Artifact locator codec 与常量：`FILE_BITS=23`、`OFFSET_BITS=40`、
+  `OFFSET_MASK=(1 << 40) - 1`；覆盖 ID 0、file 0/offset 1、file 1/offset 0 和 `2^63-1`
+  golden vectors。
+- [x] ORM 与 `0001_fresh_schema` 把 `artifacts` 收缩为
+  `id BIGINT PK, created_at INTEGER NOT NULL, content_key UUID NOT NULL UNIQUE`；删除 `file_id`、
+  `offset`、Artifact Identity/sequence 和 ArtifactFile FK。
+- [x] 删除 GET/POST Capture `id > 0`、Proxy ID `1..32767`、Artifact `created_at >= 0`、
+  `get_url_states.last_attempted_at >= 0` 和 `last_success_at >= 0` CHECK；不注册通用
+  `_positive_id` 之类的主键校验。
+- [x] 删除 `get_urls.full_domain_id`、`get_url_states.url_id`、`post_urls.full_domain_id`、
+  `post_urls.request_content_type_code` 外键；保留它们的必要列、PK/identity UNIQUE 与查询索引。
+- [x] 用 metadata/migration/catalog 定向测试证明上述列、sequence、FK 和 CHECK 精确存在/不存在，
+  同时证明 PK、`content_key`/URL/domain/code UNIQUE、NOT NULL、Sweep singleton/cursor、
+  error-code、rate-limit window 等实际语义约束没有被误删。
 
-### 16.1 单元测试
+### 19.2 一次性、幂等且 durable 的项目初始化
 
-最低运行集：
+- [x] standalone storage-aware bootstrap 在 exclusive maintenance scope 内运行，并用空内容
+  advisory lock 串行化哨兵建立；安全解析 Artifact root 与 packfile 目录。reset 后未 bootstrap
+  时 execution latch 保持关闭，只有完整成功后才 reopen，因此普通 writer 不能在初始化
+  未闭合时进入。
+- [x] 首次运行用 exclusive create 创建 `00000000000000000000.pack`，写入固定 NUL 字节，
+  fsync 文件和父目录；随后在一个 DB 事务中建立
+  `artifact_files(id=0,written_bytes=1)`、`artifacts(id=0,created_at=<DB ProjectSecond-now>,empty_content_key)` 以及现有
+  default package 0。
+- [x] 无 DB 哨兵时，崩溃重试可把 O_EXCL 后留下的 0-byte file 0 继续写成 NUL，或对
+  精确 1-byte NUL file 0 继续完成尚未 commit 的 DB 阶段。已有 DB 哨兵时文件只读验证；
+  哨兵却缺文件、首字节非 NUL、物理长度小于已 commit `written_bytes`、非普通文件、
+  行内容不同或其他不一致状态均 fail closed；不覆盖、truncate 或修复性重写已初始化 pack 0。
+- [x] 以 Artifact 0 首次 INSERT 的 `created_at` 记录 operational initialization time，但验证 Python
+  codec、SQL function、migration 与 schema drift 仍全部使用固定 `2026-08-01T00:00:00Z`
+  epoch。重跑 initializer 不更新 Artifact 0，因此不改写初始化时间。
+- [x] 覆盖全新、成功重入、FS durable/DB commit 之间崩溃、并发初始化、文件丢失、
+  字节/长度篡改和数据库行篡改的故障矩阵。
 
-    rtk python -m pytest \
-      tests/unit/test_time.py \
-      tests/unit/test_capture_identity.py \
-      tests/unit/test_artifact_identity.py \
-      tests/unit/test_db_models.py \
-      tests/unit/test_frontier_runner.py \
-      tests/unit/test_replay_capture_lookup.py \
-      tests/unit/test_apex_rate_limit.py \
-      tests/unit/test_runtime_settings.py \
-      tests/unit/test_schema_status.py
+### 19.3 存储写入、读取与不变性
 
-新增/扩展断言：
+- [x] 在 Settings 配置加载以及所有 backend/writer 构造边界强制
+  `0 < packfile_soft_limit < 2^40`；该设置在 runtime overlay 中只读，不存在运行时修改入口；
+  不增加数据库 offset CHECK 或每次 append 的重复位宽分支。
+- [x] 把 allocator 与 Artifact INSERT 改为直接以 `(file_id << 40) | offset` 产生 PK；file 0
+  是普通当前 packfile；payload 能装入剩余 soft limit 时，第一个非空内容从 offset 1 写入，
+  否则按普通 rollover 写入 file 1/offset 0；不为空内容执行 `reserved_bytes=max(1, logical_size)`，
+  也不增加“首个非空 ID 必须为 1”的特殊分支。
+- [x] 空 bytes 的常规 persistence 不执行 pack I/O，稳定命中 `content_key` 唯一行并返回
+  Artifact 0；读取 Artifact 0 返回 `b""`，不把 padding byte 当成内容。
+- [x] 所有存储、inventory、readiness、cleanup、replay 和 graph verifier 都允许
+  ArtifactFile/Artifact 0，从 Artifact ID 解码 file/offset，不再读已删列或假定 ID 大于 0。
+- [x] 不对 Artifact locator 提供 UPDATE/relocation/repack 路径；代码注释和存储契约明确指向
+  未来的格式重设计，不预留当前写路径分支。
+- [x] 23-bit file 空间只作为文档不变量：可编码 `0..2^23-1`、最多 `2^23` 个 ID；
+  不增加 DB CHECK 或常规 allocator 上限分支。
 
-- ProjectSecond Python/SQL 一致；
-- Capture pack/unpack 与边界；
-- 多 worker 相同初始 ID 最终全部唯一；
-- wall clock 回退；
-- duration tick 强制连续冲突与溢出；
-- COMMIT outcome unknown 不产生第二行；
-- XXH3 UUID golden vectors 和强制碰撞；
-- Proxy 32,767 边界；
-- 无 FK 时 verifier 拒绝悬空 graph；
-- sweep crash matrix；
-- nearest 同秒不承诺 ID，但秒差 tie 取较早；
-- target epoch/horizon 边界；
-- 46h timeout。
+### 19.4 消费者与 public wire
 
-### 16.2 集成与 fresh schema
+- [x] 修改 Capture persistence/reconciliation、Replay、archive/search/domain/manifest、Site-AI transaction/
+  helper/RPC/tool schema、production oracle/ledger 和所有 fixture，使 Artifact 引用只依赖 packed ID。
+- [x] 通用 ID validator 不再校验“大于 0”。只保留真正的位布局、参数范围、字节长度、
+  timeout/容量和算法语义校验；不得顺手删除非 ID 的严格正值契约。
+- [x] Capture public wire 改为严格 canonical nonnegative decimal string，覆盖 `"0"` 接受和
+  `"00"`/符号/空白拒绝；Artifact public wire 与前端类型也改为不经 JavaScript `number` 的
+  canonical nonnegative decimal string。
 
-先确认目标是可销毁的本地开发数据库，才执行：
+### 19.5 验收门与发布顺序
 
-    rtk make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true
-    rtk make local-schema-drift-check
-    rtk make test-integration
+- [x] 定向 unit：locator 边界、ID 0、content-key dedupe、容量允许时首个非空 Artifact=1、
+  soft-limit 触发 rollover 到 file 1/offset 0、不变位置、strict wire 和旧列/正数假设静态扫描通过。
+- [x] 真实 PostgreSQL 定向集成：fresh migration/metadata/catalog、initializer 幂等与崩溃矩阵、
+  并发空/非空 persistence、Capture graph/reconciliation 和 dangling-reference fail-closed 通过。
+- [x] 重跑受影响的 replay/archive/search/domain/Site-AI/API 定向回归、全量 unit、disposable PG18
+  integration 与 frontend test/build；记录实际 pass/fail/skip，不继承第 15 节的旧数字。
+- [x] 运行 `git diff --check`、旧 `artifacts.file_id/offset`/Artifact sequence/正-ID 契约定向静态扫描、
+  schema drift、local readiness 和 productization gate。
+- [x] 只在精确核对 live 目标、连接数、备份与破坏性授权后重建 live fresh schema；然后在
+  writer 启动前运行一次性 storage-aware initializer，并以 catalog + DB sentinel + pack 0 实体三方
+  证据闭合最终 readiness。
 
-集成测试必须连接真实 PG18，不允许 SQLite/test double 替代以下证据：
+### 19.6 本轮最终实测证据
 
-- SQL function/default；
-- ON CONFLICT 并发；
-- FK 确实不存在；
-- UUID/index operator；
-- cursor transaction/crash；
-- EXPLAIN index probe；
-- schema relkind 非 partition；
-- server_version_num gate。
+| 验收面 | 2026-08-15 最终结果 |
+|---|---|
+| 定向 Artifact/schema/bootstrap | `test_db_bootstrap.py` 22 passed；`test_db_models.py` 27 passed；`test_schema_status.py` 28 passed；`test_sequence_policy.py` 3 passed；initializer 故障矩阵、locator/public-wire/consumer 定向组均 exit 0 |
+| 普通实体 signed-ID 静态与边界回归 | URL/Domain/Apex/Job/Plan/Label/Proxy 接受对应 signed 全范围；package 0 仅作默认值、非默认流程排除 0；Capture/Artifact 0 合法；最终全文扫描只剩 locator、singleton、epoch、PID、容量等必要领域约束 |
+| 全量 non-integration | 5,936 collected，单进程、exit 0；其中两个退休占位测试后来连同对应入口一并删除，本行仅记录当时运行快照 |
+| 真实 PostgreSQL 18 integration | 29 collected：21 passed、8 skipped、exit 0；7 skip 为未授权 live-network，1 skip 为本机缺 Playwright Firefox binary。migrated `wa_test_*` base 与空 maintenance `wa_test_*` base 分离，避免 broker function-surface 测试继承 baseline 函数；全部 child/base DB、临时 role 和 broker role 已核对并删除 |
+| Frontend | 7 files / 38 tests passed；TypeScript 与 Vite production build passed；Capture/Artifact 不经 JS number，普通 URL subject 支持 signed ID |
+| 静态门 | 源码树外 `compileall`（排除默认 package 0）passed；`git diff --check` passed；旧 Artifact 分列/sequence、Capture 正数 CHECK 与普通实体正-ID 扫描无残余 |
+| reset 前备份 | exact custom dump 68,191 bytes，SHA-256 `1d479748838138e81203343adad2e2c7225ca14f3a948a6b3bab1012c40f60f5`；TOC 含 control latch，隔离 restore 得到 23 张 public 表并核对旧 Artifact/latch 后清理 |
+| reset 后 schema | PostgreSQL 18.6；`0001_fresh_schema`；fingerprint `e3adf9f09a7e40039f8da165e3a106b2e54905126ef837ff63a8c8a906e82076`；`artifacts` 只有 `id/created_at/content_key`；Artifact/Capture sequence 不存在；目标高频 FK/CHECK 不存在 |
+| DB sentinel | `artifact_files(0,1)`、空 `artifacts.id=0`、active package 0 各恰好一行；empty content key 为 `00000000-0099-aa06-d301-4798d86001c3`；Artifact 0 `created_at=1273784`，幂等重入未改写 |
+| pack 0 | 普通单链接 1-byte 文件，首字节 `00`，无 tail/orphan/invalid path；SHA-256 `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d` |
+| Live readiness | schema drift `ready`；`artifact_bootstrap.status=ready`；`storage.status=healthy`；`production_secret_configured=true`；productization gate status `ready` 且所有 checks 为 true |
 
-### 16.3 全量门
-
-    rtk make test
-    rtk make local-readiness
-    rtk make local-gate
-    rtk make frontend-test
-    rtk make frontend-build
-
-任何 skip 必须说明为何不影响本次改造；真实 PostgreSQL、多进程和故障注入测试被 skip 不能算通过。
-
-### 16.4 静态清理
-
-    rtk rg -n "sweep_completions|SweepCompletion|round_number" src migrations tests
-    rtk rg -n "is_deleted|include_deleted|_revive_soft_deleted" src migrations frontend
-    rtk rg -n "DateTime\\(timezone=True\\)" src/webarchiver/db
-    rtk rg -n "LargeBinary\\(32\\).*path|sha256.*path" src migrations
-    rtk rg -n "started_at|finished_at" src/webarchiver/db/model_captures.py migrations/versions/0001_fresh_schema.py
-
-期望前两项无平台目标遗留；DateTime 只允许经评审确认不属于平台持久时间点的例外。
-
-## 17. 实施提交顺序
-
-建议保持可审查的小批次：
-
-1. 决策文档与冻结常量；
-2. ProjectSecond/capture identity 纯 codec + tests；
-3. XXH3 path digest 纯 codec + tests；
-4. ORM/0001 schema rewrite；
-5. raw SQL 与时间消费者；
-6. Capture writer + graph verifier；
-7. soft-delete 全链路删除；
-8. sweep rewrite；
-9. replay SQL 与 identity JOIN；
-10. timeout/enum；
-11. benchmark 与物理参数；
-12. fresh reset/integration/frontend；
-13. 权威文档同步。
-
-每批都单独查看 git diff --check 和目标测试。不要把 formatter 对全仓的机械改写混入。
-
-## 18. 文档同步
-
-代码通过验收后再把目标写成当前事实：
-
-- docs/requirements-and-framework.md：
-  - PG18；
-  - ProjectSecond/Capture identity；
-  - XXH3-128 URL identity；
-  - 无通用删除；
-  - 简化 sweep；
-  - 不分区；
-- docs/persistence-principles.md：
-  - 最终列宽和列序；
-  - 时间 codec；
-  - Capture FK 例外；
-  - replay 索引与容量；
-  - 条件项最终结果；
-- docs/architecture.md：
-  - 只在实现和真实 PG18 测试完成后改为“已落地”；
-- docs/current-state-and-architecture-debt.md：
-  - 尚未完成的 benchmark、故障注入和单表多 TB 运维演练；
-- docs/review-decisions.md：
-  - 摘要最终 owner 决策。
-
-删除失效的 SHA-256、PostgreSQL 15+、marker sweep、BIGSERIAL Capture 和软删除描述，不保留相互矛盾的
-“旧方案/新方案”并列正文。
-
-## 19. 回滚
-
-### 19.1 代码/schema
-
-Fresh baseline 不提供数据库 downgrade。生产首写前的回滚方式是：
-
-1. 回退本任务代码与 0001 baseline；
-2. 核对目标确为可销毁开发库；
-3. 删除并重建该开发 schema/database；
-4. Alembic upgrade head；
-5. bootstrap；
-6. drift/readiness/test。
-
-不得对不明确的 DSN 自动 reset。正式产生新格式数据后，ProjectSecond epoch、Capture ID、删除的时间列/
-软删除列、Proxy SMALLINT 和无 FK graph 不能靠普通代码回退恢复。
-
-### 19.2 系统 PostgreSQL
-
-PG16 旧集群仍在 5433 且停机，升级前 SQL/config 备份仍在。若 PG18 观察期发现阻断问题，回退必须在
-停止写入服务、核对两个 cluster/port 和确认 PG18 新写入处置方案后单独执行。不能同时启动两个集群争用
-5432，也不能在未决定新写入去向时直接切回。
-
-## 20. 最终验收清单
-
-- [ ] PROJECT_EPOCH_UTC 已明确冻结；
-- [ ] PG18 version/readiness gate；
-- [ ] ProjectSecond Python/SQL golden vectors；
-- [ ] Capture ID 位布局、冲突、回退、溢出和 commit unknown；
-- [ ] Capture 无 sequence、时间列、软删除和 FK；
-- [ ] Proxy SMALLINT 全链路；
-- [ ] XXH3-128 UUID + path 复核；
-- [ ] 所有平台时间点已转换；
-- [ ] sweep marker/round 已删除，lazy cursor crash tests；
-- [ ] nearest 单 round trip、最多两行、复合索引命中；
-- [ ] Capture 表未分区；
-- [ ] 46h timeout；
-- [ ] fresh reset、drift、unit、integration、frontend 全绿；
-- [ ] PG18 heap/index/WAL/HOT/replay benchmark；
-- [ ] Artifact locator/original_url/hot-cold 等条件项有明确 yes/no 记录；
-- [ ] 权威文档与代码一致；
-- [ ] 备份与回退演练记录完整。
+唯一仍未完成的是第 18.2 节的真实规模/长期运维证据；它不改变本轮 fresh schema 与功能发布门的
+通过结论。

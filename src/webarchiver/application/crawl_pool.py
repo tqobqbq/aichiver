@@ -135,8 +135,8 @@ class CrawlPool:
         admission_cycle_denied = 0
         admission_cycle_earliest_retry_at: float | None = None
         admission_cycle_parked = False
-        # Absolute monotonic deadline. It represents either the sweep's own
-        # minimum-round barrier or an all-denied admission-cycle retry.
+        # Absolute monotonic deadline. It represents either the sweep's
+        # transaction-free round wait or an all-denied admission-cycle retry.
         sweep_wakeup_at: float | None = None
 
         def total_dispatched() -> int:
@@ -354,7 +354,6 @@ class CrawlPool:
                         submit_plans(executor, plan_futures)
 
                         launched = 0
-                        selection_blocked = False
                         now_mono = time.monotonic()
                         if sweep_wakeup_at is not None:
                             if FAST_LANE.size() > 0:
@@ -387,7 +386,6 @@ class CrawlPool:
                             poll = routed.poll
                             if poll is None:
                                 routed_scope.__exit__(None, None, None)
-                                selection_blocked = True
                                 sweep_wakeup_at = time.monotonic() + max(
                                     self._idle_sleep_seconds,
                                     0.001,
@@ -468,8 +466,7 @@ class CrawlPool:
                                 idle_streak = 0
                                 continue
                             if launched == 0 and sweep_wakeup_at is None:
-                                if not selection_blocked:
-                                    idle_streak += 1
+                                idle_streak += 1
                                 scheduler = self.plan_scheduler
                                 bounded_run = max_iterations is not None
                                 if idle_streak >= 3 and bounded_run and not (
@@ -543,8 +540,8 @@ class CrawlPool:
                             cleanup_failures,
                         )
         finally:
-            # Marker-backed completions survive when maintenance prevents this
-            # best-effort cursor flush; restart consumes them without rerunning.
+            # Best-effort graceful flush.  Failure leaves the durable cursor
+            # behind and restart safely repeats/skips by last_attempted_at.
             self._flush_frontier()
         evidence: dict[str, object] = {
             "profile": "crawl-pool-run-v1",

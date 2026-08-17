@@ -19,6 +19,7 @@ from webarchiver.application.archive_capture import ArchiveCaptureService
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.candidate_discovery.config import cached_url_filter_policy
 from webarchiver.capture.persistence import capture_is_persisted
+from webarchiver.capture_identity import capture_finished_at, capture_id_wire
 from webarchiver.capture.requests_capture import request_url
 from webarchiver.db.models import Artifact, GetCapture
 from webarchiver.search.service import search_captures
@@ -114,7 +115,7 @@ def test_capture_storage_replay_search_local_smoke(
             assert capture_is_persisted(db, capture_kind="get", capture_id=capture_id)
 
             with _replay_client(db, service, settings) as client:
-                timestamp = int(capture.finished_at.timestamp())
+                timestamp = int(capture_finished_at(capture_id).timestamp())
                 replay = client.get(
                     f"/render/{timestamp}/{url}",
                     headers={"Sec-Fetch-Dest": "iframe", "Sec-Fetch-Site": "same-site"},
@@ -126,7 +127,7 @@ def test_capture_storage_replay_search_local_smoke(
 
             [match] = search_captures(db, "article", deduplicate=True)
             assert match["capture_kind"] == "get"
-            assert match["capture_id"] == capture_id
+            assert match["capture_id"] == capture_id_wire(capture_id)
             assert "final_url" in match["matched_fields"]
             assert match["search_source"] == "metadata"
 

@@ -197,26 +197,6 @@ def fail_closed_savepoint(db: Session):
         release_savepoint(db, savepoint)
 
 
-@contextmanager
-def rollback_only_savepoint(db: Session):
-    """Run untrusted reads locally and discard every write they attempt."""
-
-    savepoint = db.begin_nested()
-    try:
-        yield
-    except BaseException as body_error:
-        try:
-            rollback_savepoint(db, savepoint)
-        except BaseException as settlement_error:
-            raise BaseExceptionGroup(
-                "rollback-only SAVEPOINT body and settlement both failed",
-                [body_error, settlement_error],
-            ) from None
-        raise
-    else:
-        rollback_savepoint(db, savepoint)
-
-
 @event.listens_for(Session, "before_commit")
 def _reject_commit_after_uncertain_savepoint(session: Session) -> None:
     reason = session.info.get(_ABORTED_ROOT_TRANSACTION_INFO_KEY)

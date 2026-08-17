@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.site_ai import authoring_process_resources as resources
 from webarchiver.site_ai.authoring_process_resources import (
     AuthoringProcessResourceError,
@@ -98,7 +99,7 @@ def test_create_binds_canonical_package_to_two_sibling_leaves(
         worker_id=managed.worker_id,
     ).package_id == 17
 
-    with pytest.raises(ValueError, match="positive integer"):
+    with pytest.raises(ValueError, match="nonzero integer"):
         AuthoringProcessResources.create(fake_cgroup, package_id=0)
     with pytest.raises(ValueError, match="invocation identity"):
         AuthoringProcessResources.open(
@@ -106,6 +107,17 @@ def test_create_binds_canonical_package_to_two_sibling_leaves(
             invocation_id=f"p017-{managed.invocation_id.rsplit('-', 1)[1]}",
             worker_id=managed.worker_id,
         )
+
+    negative = AuthoringProcessResources.create(
+        fake_cgroup,
+        package_id=SIGNED_INT32_MIN,
+    )
+    assert negative.invocation_id.startswith(f"p{SIGNED_INT32_MIN}-")
+    assert AuthoringProcessResources.open(
+        fake_cgroup,
+        invocation_id=negative.invocation_id,
+        worker_id=negative.worker_id,
+    ).package_id == SIGNED_INT32_MIN
 
 
 def test_attach_dispatches_guardian_and_model_to_distinct_sibling_leaves(
@@ -335,11 +347,24 @@ def test_parent_kill_is_issued_before_empty_wait(
 
 def test_name_parser_rejects_aliases_and_out_of_range_values() -> None:
     assert authoring_cgroup_package_id(f"authoring-p1-{'a' * 32}") == 1
+    assert (
+        authoring_cgroup_package_id(
+            f"authoring-p{SIGNED_INT32_MIN}-{'a' * 32}"
+        )
+        == SIGNED_INT32_MIN
+    )
     assert authoring_cgroup_package_id(f"authoring-p01-{'a' * 32}") is None
+    assert authoring_cgroup_package_id(f"authoring-p-01-{'a' * 32}") is None
     assert authoring_cgroup_package_id("../authoring-p1-" + "a" * 32) is None
     assert (
         authoring_cgroup_package_id(
-            f"authoring-p{1 << 63}-{'a' * 32}"
+            f"authoring-p{SIGNED_INT32_MAX + 1}-{'a' * 32}"
+        )
+        is None
+    )
+    assert (
+        authoring_cgroup_package_id(
+            f"authoring-p{SIGNED_INT32_MIN - 1}-{'a' * 32}"
         )
         is None
     )

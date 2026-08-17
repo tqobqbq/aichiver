@@ -155,7 +155,6 @@ class SiteAiConsoleService:
             current_counts = dict(
                 db.query(ApexDomain.site_ai_package_id, func.count(ApexDomain.id))
                 .filter(
-                    ApexDomain.is_deleted.is_(False),
                     ApexDomain.site_ai_package_id.in_(package_ids),
                 )
                 .group_by(ApexDomain.site_ai_package_id)
@@ -167,7 +166,6 @@ class SiteAiConsoleService:
                     func.count(ApexDomain.id),
                 )
                 .filter(
-                    ApexDomain.is_deleted.is_(False),
                     ApexDomain.pending_site_ai_package_id.in_(package_ids),
                 )
                 .group_by(ApexDomain.pending_site_ai_package_id)
@@ -189,11 +187,9 @@ class SiteAiConsoleService:
     def package(self, db: Session, package_id: int) -> dict[str, object]:
         row = _package(db, package_id)
         current = db.query(ApexDomain).filter(
-            ApexDomain.is_deleted.is_(False),
             ApexDomain.site_ai_package_id == package_id,
         ).count()
         pending = db.query(ApexDomain).filter(
-            ApexDomain.is_deleted.is_(False),
             ApexDomain.pending_site_ai_package_id == package_id,
         ).count()
         return _package_payload(row, current_count=current, pending_count=pending)

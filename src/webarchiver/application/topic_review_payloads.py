@@ -3,27 +3,32 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from webarchiver.integer_limits import validate_signed_int32
+
 
 HIGH_TOPIC_THRESHOLD = 50
 UNCERTAIN_TOPIC_THRESHOLD = 50
 LABEL_STUDIO_IMPORT_PROFILE = "label-studio-inspired-topic-review-annotation-import-v1"
 
 
-def is_reviewable_url(url: object) -> bool:
-    if getattr(url, "is_deleted", False):
-        return False
-    return not getattr(url, "suppression_reason", None)
+def is_reviewable_url(state: object) -> bool:
+    return not getattr(state, "suppression_reason", None)
 
 
-def serialize_review_candidate(url: object) -> dict[str, object]:
-    topic_score = int(getattr(url, "topic_score", 0) or 0)
-    uncertainty_score = int(getattr(url, "uncertainty", 0) or 0)
+def serialize_review_candidate(
+    url: object,
+    state: object,
+    *,
+    original_url: str,
+) -> dict[str, object]:
+    topic_score = int(getattr(state, "topic_score", 0) or 0)
+    uncertainty_score = int(getattr(state, "uncertainty", 0) or 0)
     return {
         "url_id": getattr(url, "id"),
-        "url": getattr(url, "original_url"),
+        "url": original_url,
         "topic_hit_score": topic_score,
         "topic_uncertainty_score": uncertainty_score,
-        "priority_score": int(getattr(url, "score", 0) or 0),
+        "priority_score": int(getattr(state, "score", 0) or 0),
         "review_reason": review_reason(topic_score=topic_score, uncertainty_score=uncertainty_score),
     }
 
@@ -107,12 +112,16 @@ def label_studio_choice(container: dict[str, object]) -> str:
 def label_studio_url_id(task: dict[str, object]) -> int:
     data = task.get("data")
     if isinstance(data, dict) and data.get("url_id") is not None:
-        return int(data["url_id"])
+        return validate_signed_int32(data["url_id"], label="url_id")
     task_id = str(task.get("id") or "")
-    match = re.fullmatch(r"topic-review-url-(\d+)", task_id)
+    match = re.fullmatch(r"topic-review-url-(-?(?:0|[1-9]\d*))", task_id)
     if match is None:
         raise ValueError("missing url_id")
-    return int(match.group(1))
+    encoded = match.group(1)
+    url_id = int(encoded)
+    if str(url_id) != encoded:
+        raise ValueError("url_id must use canonical decimal spelling")
+    return validate_signed_int32(url_id, label="url_id")
 
 
 def label_studio_reviewer(annotation: dict[str, object]) -> str | None:
@@ -142,25 +151,31 @@ def label_studio_review_reason(task: dict[str, object]) -> str | None:
     return None
 
 
-def serialize_training_example(label: object, url: object) -> dict[str, object]:
+def serialize_training_example(
+    label: object,
+    url: object,
+    state: object,
+    *,
+    original_url: str,
+) -> dict[str, object]:
     label_value = getattr(getattr(label, "label", None), "value", getattr(label, "label", None))
     return {
         "url_id": getattr(label, "url_id"),
-        "url": getattr(url, "original_url"),
+        "url": original_url,
         "label": str(label_value),
         "reviewer": getattr(label, "reviewer", None),
         "evidence": getattr(label, "evidence_json", None) or {},
-        "features": training_features(url),
+        "features": training_features(state),
     }
 
 
-def training_features(url: object | None) -> dict[str, object]:
-    if url is None:
+def training_features(state: object | None) -> dict[str, object]:
+    if state is None:
         return {}
     return {
-        "topic_hit_score": int(getattr(url, "topic_score", 0) or 0),
-        "topic_uncertainty_score": int(getattr(url, "uncertainty", 0) or 0),
-        "priority_score": int(getattr(url, "score", 0) or 0),
+        "topic_hit_score": int(getattr(state, "topic_score", 0) or 0),
+        "topic_uncertainty_score": int(getattr(state, "uncertainty", 0) or 0),
+        "priority_score": int(getattr(state, "score", 0) or 0),
     }
 
 

@@ -13,7 +13,12 @@ from sqlalchemy import text
 from webarchiver.db.models import ApexDomain, LlmJob, SiteAiPackage
 from webarchiver.route_packages.gates import ExecutionGateQuarantine, GateKey
 from webarchiver.site_ai.candidate_store import CandidateScope, CandidateStore
+from webarchiver.site_ai.delete_intent import (
+    decode_replacement_intent,
+    encode_replacement_intent,
+)
 from webarchiver.site_ai.delete_workflow import (
+    ApexReplacement,
     DeleteCleanupPending,
     DeleteConflictsRemain,
     DeleteDrainUnavailable,
@@ -48,6 +53,46 @@ from webarchiver.site_ai.workflow_state import (
 from webarchiver.site_ai.workflow_store import WorkflowStore
 
 NOW = datetime(2026, 8, 4, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("job_id", (-(1 << 31), -1, 0, (1 << 31) - 1))
+def test_delete_ticket_accepts_full_signed_job_identity_range(job_id: int) -> None:
+    assert DeleteTicket(job_id=job_id, package_id=-1).job_id == job_id
+
+
+@pytest.mark.parametrize("job_id", (True, 0.0, "0", -(1 << 31) - 1, 1 << 31))
+def test_delete_ticket_rejects_non_database_job_identity(job_id: object) -> None:
+    with pytest.raises(WorkflowInvariantError, match="delete job id"):
+        DeleteTicket(
+            job_id=job_id,  # type: ignore[arg-type]
+            package_id=-1,
+        )
+
+
+@pytest.mark.parametrize("apex_id", (-(1 << 31), -1, 0, 1, (1 << 31) - 1))
+def test_delete_replacement_accepts_full_signed_apex_database_integer(
+    apex_id: int,
+) -> None:
+    encoded = encode_replacement_intent({apex_id: 0}, target_package_id=1)
+
+    assert decode_replacement_intent(encoded, target_package_id=1) == {apex_id: 0}
+    assert (
+        ApexReplacement(apex_domain_id=apex_id, package_id=0).apex_domain_id == apex_id
+    )
+
+
+@pytest.mark.parametrize("apex_id", (True, "1", 1.0, -(1 << 31) - 1, 1 << 31))
+def test_delete_replacement_rejects_invalid_apex_ids(apex_id: object) -> None:
+    with pytest.raises(WorkflowInvariantError, match="replacement apex id"):
+        encode_replacement_intent(  # type: ignore[arg-type]
+            {apex_id: 0},
+            target_package_id=1,
+        )
+    with pytest.raises(WorkflowInvariantError, match="replacement apex id"):
+        ApexReplacement(  # type: ignore[arg-type]
+            apex_domain_id=apex_id,
+            package_id=0,
+        )
 
 
 @pytest.fixture
@@ -183,8 +228,9 @@ def test_same_delete_intent_is_idempotent_before_and_after_drain(database) -> No
 @pytest.mark.parametrize(
     "replacements",
     (
-        {0: 0},
         {True: 0},
+        {-(1 << 31) - 1: 0},
+        {1 << 31: 0},
         {1: True},
         {(1 << 63): 0},
         {1: (1 << 63)},
@@ -807,10 +853,14 @@ def test_coordinator_recovers_explicit_fencing_intent_after_crash(database) -> N
     _package(database, 2)
     apex_id = _apex(database, "fenced-resume.example", current=1)
     events: list[object] = []
-    ticket = _coordinator(database, events).request(
-        1,
-        {apex_id: 2},
-    ).ticket
+    ticket = (
+        _coordinator(database, events)
+        .request(
+            1,
+            {apex_id: 2},
+        )
+        .ticket
+    )
 
     # A new coordinator has only durable DB state; no request-local mapping.
     outcome = _coordinator(database, events).advance(ticket)
@@ -1103,8 +1153,7 @@ def test_superseded_cleanup_rechecks_ticket_after_waiting_for_asset_lock(
 
     assert verified.is_set()
     assert (
-        case.repository.publishing_candidate(1, str(ticket.job_id))
-        == case.commit_oid
+        case.repository.publishing_candidate(1, str(ticket.job_id)) == case.commit_oid
     )
     assert case.layout.candidate(str(ticket.job_id)).is_dir()
     assert case.releases.pointer_commit(1) == case.commit_oid
@@ -1152,8 +1201,7 @@ def test_deleted_cleanup_rechecks_ticket_after_waiting_for_asset_lock(
     assert verified.is_set()
     assert case.repository.accepted_commit(1) == case.commit_oid
     assert (
-        case.repository.publishing_candidate(1, str(ticket.job_id))
-        == case.commit_oid
+        case.repository.publishing_candidate(1, str(ticket.job_id)) == case.commit_oid
     )
     assert case.layout.candidate(str(ticket.job_id)).is_dir()
     assert case.releases.pointer_commit(1) == case.commit_oid

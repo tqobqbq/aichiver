@@ -1,6 +1,4 @@
 from webarchiver.parsing.links import extract_links
-from webarchiver.scoring.link_context import LinkDomContext
-from webarchiver.scoring.link_features import compute_features
 
 
 def test_extract_links_returns_anchor_context_and_dom_region() -> None:
@@ -30,20 +28,6 @@ def test_extract_links_returns_anchor_context_and_dom_region() -> None:
     assert links[0].dom.container_tag == "p"
     assert links[1].target_url == "https://example.org/about"
     assert links[1].dom.region == "footer"
-
-
-def test_compute_features_includes_context_fields() -> None:
-    features = compute_features(
-        anchor_text="Context",
-        surrounding_text="Read the Context article.",
-        dom=LinkDomContext.bounded(region="main"),
-        source_page_score=42,
-    )
-
-    assert features.anchor_text == "Context"
-    assert features.surrounding_text == "Read the Context article."
-    assert features.dom.region == "main"
-    assert features.source_page_score == 42
 
 
 def test_extract_links_uses_meaningful_ancestor_for_nested_context() -> None:
@@ -312,15 +296,6 @@ def test_extract_links_does_not_interpret_visibility_attributes_or_css() -> None
         "plain link",
     ]
     assert [link.dom.link_position for link in links] == ["first", "middle", "middle", "last"]
-
-
-def test_compute_features_defaults_for_context_fields() -> None:
-    features = compute_features()
-
-    assert features.anchor_text is None
-    assert features.surrounding_text is None
-    assert features.dom.region == "unknown"
-    assert features.source_page_score == 0
 
 
 def test_extract_links_ignores_non_visible_link_attributes() -> None:

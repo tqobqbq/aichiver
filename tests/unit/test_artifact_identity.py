@@ -15,6 +15,18 @@ from webarchiver.artifact_identity import (
     artifact_size_bytes,
     pack_artifact_content_key,
 )
+from webarchiver.artifact_locator import (
+    ARTIFACT_FILE_ID_LIMIT,
+    ARTIFACT_OFFSET_BITS,
+    ARTIFACT_OFFSET_LIMIT,
+    MAX_ARTIFACT_ID,
+    artifact_file_id,
+    artifact_id_wire,
+    artifact_offset,
+    pack_artifact_id,
+    parse_artifact_id_wire,
+    unpack_artifact_id,
+)
 
 
 def test_artifact_content_key_has_exact_big_endian_layout() -> None:
@@ -136,3 +148,78 @@ def test_advisory_lock_uses_first_eight_hash_bytes_not_size_prefix() -> None:
 def test_artifact_identity_extractors_require_uuid(extractor) -> None:
     with pytest.raises(TypeError, match="content_key"):
         extractor(b"\x00" * 16)
+
+
+def test_artifact_id_has_exact_23_40_bit_layout() -> None:
+    file_id = 0x654321
+    offset = 0xFEDCBA9876
+
+    artifact_id = pack_artifact_id(file_id, offset)
+
+    assert artifact_id == (file_id << ARTIFACT_OFFSET_BITS) | offset
+    assert unpack_artifact_id(artifact_id) == (file_id, offset)
+    assert artifact_file_id(artifact_id) == file_id
+    assert artifact_offset(artifact_id) == offset
+
+
+def test_all_zero_artifact_locator_is_valid() -> None:
+    assert pack_artifact_id(0, 0) == 0
+    assert unpack_artifact_id(0) == (0, 0)
+    assert artifact_id_wire(0) == "0"
+    assert parse_artifact_id_wire("0") == 0
+
+
+def test_maximum_artifact_locator_fills_signed_bigint() -> None:
+    artifact_id = pack_artifact_id(
+        ARTIFACT_FILE_ID_LIMIT - 1,
+        ARTIFACT_OFFSET_LIMIT - 1,
+    )
+
+    assert artifact_id == MAX_ARTIFACT_ID
+    assert unpack_artifact_id(artifact_id) == (
+        ARTIFACT_FILE_ID_LIMIT - 1,
+        ARTIFACT_OFFSET_LIMIT - 1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("file_id", "offset", "error"),
+    (
+        (-1, 0, ValueError),
+        (0, -1, ValueError),
+        (0, ARTIFACT_OFFSET_LIMIT, ValueError),
+        (True, 0, TypeError),
+        (0, 1.0, TypeError),
+    ),
+)
+def test_artifact_locator_rejects_unrepresentable_fields(
+    file_id: object,
+    offset: object,
+    error: type[Exception],
+) -> None:
+    with pytest.raises(error):
+        pack_artifact_id(file_id, offset)  # type: ignore[arg-type]
+
+
+def test_artifact_locator_does_not_duplicate_the_documented_file_count_limit() -> None:
+    assert pack_artifact_id(ARTIFACT_FILE_ID_LIMIT, 0) == MAX_ARTIFACT_ID + 1
+
+
+@pytest.mark.parametrize("artifact_id", [-1, MAX_ARTIFACT_ID + 1])
+def test_artifact_locator_rejects_foreign_bigint_layouts(artifact_id: int) -> None:
+    with pytest.raises(ValueError, match="artifact id"):
+        unpack_artifact_id(artifact_id)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "00", "01", "+1", "-1", " 1", "1 ", "1.0", 1, True],
+)
+def test_artifact_wire_rejects_noncanonical_decimal(value: object) -> None:
+    with pytest.raises((TypeError, ValueError), match="artifact id"):
+        parse_artifact_id_wire(value)
+
+
+def test_artifact_wire_round_trips_maximum_id() -> None:
+    assert artifact_id_wire(MAX_ARTIFACT_ID) == str(MAX_ARTIFACT_ID)
+    assert parse_artifact_id_wire(str(MAX_ARTIFACT_ID)) == MAX_ARTIFACT_ID

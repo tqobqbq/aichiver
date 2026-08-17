@@ -2,10 +2,7 @@ from __future__ import annotations
 
 import hashlib
 
-from webarchiver.scheduler.url_identity import canonical_frontier_key, frontier_url_seen_filter_key, mercator_host_locality_key, surt_canonical_key
-
-
-
+from webarchiver.scheduler.url_identity import canonical_frontier_key, frontier_url_seen_filter_key, surt_canonical_key
 
 def test_surt_canonical_key_uses_archive_lookup_rules_without_overwriting_frontier_identity() -> None:
     key = surt_canonical_key(
@@ -23,26 +20,6 @@ def test_canonical_frontier_key_preserves_ipv6_brackets() -> None:
     assert canonical_frontier_key("https://[2001:4860:4860::8888]:8443/path") == (
         "https://[2001:4860:4860::8888]:8443/path"
     )
-
-
-def test_mercator_host_locality_key_groups_by_normalized_host_with_full_url_suffix() -> None:
-    first = mercator_host_locality_key("https://Example.com/thread/1?utm_source=newsletter", prefix_bits=64)
-    second = mercator_host_locality_key("https://example.com/thread/2#comments", prefix_bits=64)
-    other_host = mercator_host_locality_key("https://other.example/thread/1", prefix_bits=64)
-    expected_host_prefix = hashlib.sha256(b"example.com").hexdigest()[:16]
-
-    assert first["profile"] == "mercator-inspired-host-locality-url-key-v1"
-    assert first["source"] == "scheduler.url_identity.mercator_host_locality_key"
-    assert first["host_hash_prefix"] == expected_host_prefix
-    assert first["locality_key"].startswith(expected_host_prefix)
-    assert second["locality_key"].startswith(expected_host_prefix)
-    assert first["locality_key"] != second["locality_key"]
-    assert other_host["host_hash_prefix"] != expected_host_prefix
-    assert first["limitations"] == [
-        "not_url_seen_store",
-        "not_content_seen_fingerprint",
-        "diagnostic_identity_only",
-    ]
 
 
 def test_frontier_url_seen_filter_key_compacts_canonical_url_without_raw_url() -> None:

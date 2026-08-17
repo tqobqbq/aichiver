@@ -22,6 +22,10 @@ from pathlib import Path
 from threading import Event, Lock, RLock, Thread, current_thread
 from typing import Any, Iterator, Literal, Protocol
 
+from webarchiver.integer_limits import (
+    validate_nonzero_signed_int32,
+    validate_signed_int32,
+)
 from webarchiver.route_packages.gates import ExecutionGateQuarantine, GateBackend
 from webarchiver.site_ai.candidate_store import (
     CandidateReview,
@@ -182,11 +186,6 @@ class ValidationStateNoProgress(WorkflowRunnerError):
         }
 
 
-# Compatibility import for callers that handled the old fingerprint-only
-# exception. New instances and reports use the progress-oriented class name.
-RepeatedValidationFailure = ValidationStateNoProgress
-
-
 class NoOpValidationRevision(WorkflowRunnerError):
     """A READY validation revision did not change the candidate bytes."""
 
@@ -286,14 +285,16 @@ class TargetDecision:
 
     def __post_init__(self) -> None:
         if self.kind is TargetKind.EXISTING:
-            if (
-                isinstance(self.package_id, bool)
-                or not isinstance(self.package_id, int)
-                or self.package_id <= 0
-            ):
-                raise GeneratorDecisionError(
-                    "existing target decision requires a positive package id"
+            try:
+                validate_nonzero_signed_int32(
+                    self.package_id,
+                    label="existing target package id",
                 )
+            except ValueError as exc:
+                raise GeneratorDecisionError(
+                    "existing target decision requires a nonzero signed "
+                    "32-bit package id"
+                ) from exc
         elif self.package_id is not None:
             raise GeneratorDecisionError(
                 "only an existing target decision may contain a package id"
@@ -992,7 +993,14 @@ class WorkflowRunner:
         except ValueError:
             numeric_job_id = None
         else:
-            if numeric_job_id <= 0 or str(numeric_job_id) != job_id:
+            try:
+                numeric_job_id = validate_signed_int32(
+                    numeric_job_id,
+                    label="publishing journal job id",
+                )
+            except ValueError:
+                numeric_job_id = None
+            if numeric_job_id is not None and str(numeric_job_id) != job_id:
                 numeric_job_id = None
         if store.lock_publishing_journal_owner(package_id, numeric_job_id):
             return False
@@ -2921,7 +2929,6 @@ __all__ = [
     "PackageGenerator",
     "PublicationOutcomeUnknown",
     "PublicationRetry",
-    "RepeatedValidationFailure",
     "ReconcileCycleReport",
     "ReconcileFailure",
     "ReconcileReport",

@@ -6485,7 +6485,7 @@ def test_codex_agent_turn_fails_closed_on_command_filesystem_boundary_violation(
             "item": {
                 "id": "unsafe-command",
                 "type": "command_execution",
-                "command": "cat ../.artifacts/site-ai-codex-eval/prior.json",
+                "command": "cat ../.artifacts/site-ai-real-generation/prior.json",
             },
         }
     )

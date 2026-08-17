@@ -2,7 +2,8 @@ import { useMemo, useState, type FormEvent } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckSquare, History } from 'lucide-react';
 import { api } from '../api/client';
-import type { HumanLabelRecord, TopicReviewItem } from '../api/types';
+import { captureIdFromWire } from '../api/types';
+import type { HumanLabelQueueItem, HumanLabelRecord, HumanSubjectId, TopicReviewItem } from '../api/types';
 import { CursorLoadMore, JsonBlock, PageSection, QueryState, StatusBadge, formatUnix, toneFor } from '../components/Console';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '../lib/pagination';
 import { useToast } from '../lib/toast';
@@ -14,8 +15,22 @@ const QUEUES = [
   { kind: 'link_importance', label: 'Link Importance' },
 ] as const;
 
-type ReviewItem = Record<string, unknown>;
-const itemId = (item: ReviewItem, topic: boolean): number => Number(topic ? item.url_id : item.id);
+type ReviewItem = HumanLabelQueueItem | TopicReviewItem;
+const isCaptureSubject = (subjectKind: string): boolean => subjectKind === 'get_capture' || subjectKind === 'post_capture';
+const itemId = (item: ReviewItem, topic: boolean, subjectKind: string): HumanSubjectId => {
+  const value = topic ? item.url_id : item.id;
+  if (!topic && isCaptureSubject(subjectKind)) return captureIdFromWire(value);
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+    throw new TypeError('Subject ID must be a safe integer');
+  }
+  return value;
+};
+const selectedItemId = (value: string, topic: boolean, subjectKind: string): HumanSubjectId => {
+  if (!topic && isCaptureSubject(subjectKind)) return captureIdFromWire(value);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) throw new TypeError('Subject ID must be a safe integer');
+  return parsed;
+};
 const itemTitle = (item: ReviewItem, subjectKind: string): string => String(item.url ?? item.source_url ?? `${subjectKind} #${item.id ?? item.url_id}`);
 const itemContext = (item: ReviewItem | undefined): string => {
   if (!item) return '';
@@ -32,9 +47,9 @@ export const ReviewPage = () => {
   const { pushError, pushToast } = useToast();
   const [kind, setKind] = useState<string>('topic_relevance');
   const [subjectKind, setSubjectKind] = useState('get_capture');
-  const [selectedSubject, setSelectedSubject] = useState<number | null>(null);
+  const [selectedSubject, setSelectedSubject] = useState<HumanSubjectId | null>(null);
   const [note, setNote] = useState('');
-  const [historySubject, setHistorySubject] = useState<number | null>(null);
+  const [historySubject, setHistorySubject] = useState<HumanSubjectId | null>(null);
   const [historySubjectInput, setHistorySubjectInput] = useState('');
   const [correctionNote, setCorrectionNote] = useState('');
 
@@ -52,21 +67,21 @@ export const ReviewPage = () => {
   const genericQueue = useInfiniteQuery({
     queryKey: ['human-label', 'queue', kind, effectiveSubjectKind],
     queryFn: ({ pageParam }) => api.humanLabelQueue(kind, effectiveSubjectKind, pageParam),
-    initialPageParam: null as number | null,
+    initialPageParam: null as HumanSubjectId | null,
     getNextPageParam: cursorFromPage,
     enabled: !isTopic && Boolean(spec),
   });
   const topicItems = useMemo(() => flattenCursorPages(topicQueue.data, (item: TopicReviewItem) => String(item.url_id)), [topicQueue.data]);
   const genericItems = useMemo(() => flattenCursorPages(genericQueue.data, (item: ReviewItem) => String(item.id)), [genericQueue.data]);
   const queueItems: ReviewItem[] = isTopic ? topicItems : genericItems;
-  const current = queueItems.find((item) => itemId(item, isTopic) === selectedSubject) ?? queueItems[0];
+  const current = queueItems.find((item) => itemId(item, isTopic, effectiveSubjectKind) === selectedSubject) ?? queueItems[0];
   const vocabulary = isTopic ? ['strong', 'weak', 'irrelevant'] : (genericQueue.data?.pages[0]?.vocabulary ?? spec?.vocabulary ?? []);
 
   const history = useInfiniteQuery({
     queryKey: ['human-label', 'history', kind, effectiveSubjectKind, historySubject],
     queryFn: ({ pageParam }) => isTopic
       ? api.topicLabelHistory(historySubject as number, typeof pageParam === 'string' ? pageParam : null)
-      : api.humanLabelHistory(kind, effectiveSubjectKind, historySubject as number, typeof pageParam === 'number' ? pageParam : null),
+      : api.humanLabelHistory(kind, effectiveSubjectKind, historySubject as HumanSubjectId, typeof pageParam === 'number' ? pageParam : null),
     initialPageParam: null as string | number | null,
     getNextPageParam: cursorFromPage,
     enabled: historySubject !== null,
@@ -76,11 +91,11 @@ export const ReviewPage = () => {
 
   const label = useMutation({
     mutationFn: async ({ value, item }: { value: string; item: ReviewItem }) => {
-      if (isTopic) return api.topicLabel(Number(item.url_id), value, { profile: 'operator-topic-review-evidence-v1', queue_item: item });
+      if (isTopic) return api.topicLabel(itemId(item, true, effectiveSubjectKind) as number, value, { profile: 'operator-topic-review-evidence-v1', queue_item: item });
       return api.humanLabel({
         kind,
         subject_kind: effectiveSubjectKind,
-        subject_id: Number(item.id),
+        subject_id: itemId(item, false, effectiveSubjectKind),
         label: value,
         note,
         reviewer: 'operator',
@@ -88,7 +103,7 @@ export const ReviewPage = () => {
       });
     },
     onSuccess: async (_result, variables) => {
-      const reviewedId = itemId(variables.item, isTopic);
+      const reviewedId = itemId(variables.item, isTopic, effectiveSubjectKind);
       setHistorySubject(reviewedId);
       setSelectedSubject(null);
       setNote('');
@@ -101,7 +116,7 @@ export const ReviewPage = () => {
   const correction = useMutation({
     mutationFn: (value: string) => {
       if (historySubject === null) throw new Error('Select a label history first');
-      if (isTopic) return api.topicLabel(historySubject, value, {
+      if (isTopic) return api.topicLabel(historySubject as number, value, {
         profile: 'operator-topic-label-correction-v1',
         note: correctionNote,
         previous_label_id: latest?.id ?? null,
@@ -136,9 +151,17 @@ export const ReviewPage = () => {
   };
   const openHistory = (event: FormEvent) => {
     event.preventDefault();
+    if (!isTopic && isCaptureSubject(effectiveSubjectKind)) {
+      try {
+        setHistorySubject(captureIdFromWire(historySubjectInput));
+      } catch (error) {
+        pushError('History lookup failed', error);
+      }
+      return;
+    }
     const parsed = Number(historySubjectInput);
-    if (Number.isInteger(parsed) && parsed > 0) setHistorySubject(parsed);
-    else pushError('History lookup failed', new Error('Subject ID must be a positive integer'));
+    if (Number.isSafeInteger(parsed)) setHistorySubject(parsed);
+    else pushError('History lookup failed', new Error('Subject ID must be a safe integer'));
   };
 
   return (
@@ -146,13 +169,13 @@ export const ReviewPage = () => {
       <div className="review-tabs" role="tablist">{QUEUES.map((queue) => <button type="button" role="tab" disabled={label.isPending || correction.isPending} aria-selected={kind === queue.kind} className={kind === queue.kind ? 'active' : ''} key={queue.kind} onClick={() => chooseQueue(queue.kind)}>{queue.label}</button>)}</div>
       {spec && spec.subjects.length > 1 ? <div className="segmented subject-switch" role="group" aria-label="Subject type">{spec.subjects.map((subject) => <button type="button" disabled={label.isPending || correction.isPending} className={effectiveSubjectKind === subject ? 'active' : ''} key={subject} onClick={() => { setSubjectKind(subject); setSelectedSubject(null); setHistorySubject(null); setHistorySubjectInput(''); }}>{subject.replaceAll('_', ' ')}</button>)}</div> : null}
       <div className="review-layout">
-        <PageSection title="Review Item" actions={<><StatusBadge tone="info">{queueItems.length} loaded</StatusBadge>{queueItems.length > 1 ? <select aria-label="Review item" value={String(itemId(current, isTopic))} onChange={(event) => setSelectedSubject(Number(event.target.value))}>{queueItems.map((item) => <option key={itemId(item, isTopic)} value={itemId(item, isTopic)}>#{itemId(item, isTopic)} · {itemTitle(item, effectiveSubjectKind).slice(0, 72)}</option>)}</select> : null}</>}>
+        <PageSection title="Review Item" actions={<><StatusBadge tone="info">{queueItems.length} loaded</StatusBadge>{queueItems.length > 1 ? <select aria-label="Review item" value={String(itemId(current, isTopic, effectiveSubjectKind))} onChange={(event) => setSelectedSubject(selectedItemId(event.target.value, isTopic, effectiveSubjectKind))}>{queueItems.map((item) => <option key={itemId(item, isTopic, effectiveSubjectKind)} value={itemId(item, isTopic, effectiveSubjectKind)}>#{itemId(item, isTopic, effectiveSubjectKind)} · {itemTitle(item, effectiveSubjectKind).slice(0, 72)}</option>)}</select> : null}</>}>
           <QueryState loading={queueLoading} error={!queueItems.length ? queueError : null} staleError={queueItems.length ? queueError : null} empty={!current} emptyLabel="This review queue is complete" refreshing={queueRefreshing} onRetry={() => void (isTopic ? topicQueue.refetch() : genericQueue.refetch())}>
             <div className="review-subject"><CheckSquare size={22} /><div><strong>{current ? itemTitle(current, effectiveSubjectKind) : ''}</strong><small>{itemContext(current)}</small></div></div>
             <dl className="evidence-grid">{evidenceRows.map(([key, value]) => <div key={key}><dt>{key.replaceAll('_', ' ')}</dt><dd>{typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')}</dd></div>)}</dl>
             {!isTopic ? <label className="field"><span>Review note</span><textarea rows={3} value={note} onChange={(event) => setNote(event.target.value)} /></label> : null}
             <div className="label-actions">{vocabulary.map((value) => <button type="button" disabled={label.isPending || !current} key={value} onClick={() => current && label.mutate({ value, item: current })}>{value.replaceAll('_', ' ')}</button>)}</div>
-            <button type="button" className="secondary history-button" onClick={() => current && setHistorySubject(itemId(current, isTopic))}><History size={17} />History</button>
+            <button type="button" className="secondary history-button" onClick={() => current && setHistorySubject(itemId(current, isTopic, effectiveSubjectKind))}><History size={17} />History</button>
             <CursorLoadMore hasMore={isTopic ? topicQueue.hasNextPage : genericQueue.hasNextPage} loading={isTopic ? topicQueue.isFetchingNextPage : genericQueue.isFetchingNextPage} error={isTopic ? cursorLoadError(topicQueue) : cursorLoadError(genericQueue)} onLoad={() => void (isTopic ? topicQueue.fetchNextPage() : genericQueue.fetchNextPage())} onRetry={() => void (isTopic ? topicQueue.fetchNextPage() : genericQueue.fetchNextPage())} label="Load more review items" />
           </QueryState>
         </PageSection>
@@ -165,7 +188,7 @@ export const ReviewPage = () => {
               <div className="correction-box"><label className="field"><span>Correction note</span><textarea rows={2} value={correctionNote} onChange={(event) => setCorrectionNote(event.target.value)} /></label><div className="label-actions">{vocabulary.map((value) => <button className="secondary" type="button" disabled={correction.isPending || value === latest?.label} key={value} onClick={() => correction.mutate(value)}>{value.replaceAll('_', ' ')}</button>)}</div></div>
             </QueryState>
           )}
-          <form className="history-lookup" onSubmit={openHistory}><label className="field"><span>Open existing subject by ID</span><input type="number" min="1" step="1" value={historySubjectInput} onChange={(event) => setHistorySubjectInput(event.target.value)} /></label><button className="secondary" type="submit" disabled={!historySubjectInput}>Open history</button></form>
+          <form className="history-lookup" onSubmit={openHistory}><label className="field"><span>Open existing subject by ID</span><input type="text" inputMode="numeric" pattern={!isTopic && isCaptureSubject(effectiveSubjectKind) ? '[0-9]+' : '-?(0|[1-9][0-9]*)'} value={historySubjectInput} onChange={(event) => setHistorySubjectInput(event.target.value)} /></label><button className="secondary" type="submit" disabled={!historySubjectInput}>Open history</button></form>
         </PageSection>
       </div>
     </div>

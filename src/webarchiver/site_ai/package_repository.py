@@ -28,9 +28,9 @@ from webarchiver.site_ai.package_durability import (
 from webarchiver.site_ai.package_layout import (
     PackageLayout,
     PackageLayoutError,
+    nondefault_package_id,
     normalize_job_id,
     normalize_object_id,
-    positive_package_id,
 )
 from webarchiver.site_ai.package_tree import (
     PackageTree,
@@ -1028,7 +1028,7 @@ class PackageRepository:
 
         if not isinstance(is_new_package, bool):
             raise TypeError("is_new_package must be a boolean")
-        normalized_package_id = positive_package_id(package_id)
+        normalized_package_id = nondefault_package_id(package_id)
         normalized_job_id = normalize_job_id(job_id)
         candidate.require_digest(expected_digest)
         self.ensure()
@@ -1242,7 +1242,7 @@ class PackageRepository:
             return prepared.commit_oid
 
     def _validate_prepared_locked(self, prepared: PreparedPackageCommit) -> None:
-        package = positive_package_id(prepared.package_id)
+        package = nondefault_package_id(prepared.package_id)
         job = normalize_job_id(prepared.job_id)
         commit = normalize_object_id(prepared.commit_oid)
         normalize_object_id(prepared.tree_oid)
@@ -1373,7 +1373,7 @@ class PackageRepository:
         package_id: object,
         job_id: object,
     ) -> tuple[str, ...]:
-        package = positive_package_id(package_id)
+        package = nondefault_package_id(package_id)
         job = normalize_job_id(job_id)
         refs = (
             self.layout.publishing_ref(package, job, "base"),
@@ -1427,7 +1427,7 @@ class PackageRepository:
         """
 
         self.ensure()
-        package = positive_package_id(package_id)
+        package = nondefault_package_id(package_id)
         job = normalize_job_id(job_id)
         with repository_operation_lock(self.layout, exclusive=False):
             return self._retain_publication_base_locked(package, job)
@@ -1501,7 +1501,7 @@ class PackageRepository:
 
         if not isinstance(is_new_package, bool):
             raise TypeError("is_new_package must be a boolean")
-        package = positive_package_id(package_id)
+        package = nondefault_package_id(package_id)
         job = normalize_job_id(job_id)
         with repository_operation_lock(self.layout, exclusive=False):
             return self._rewind_unadvanced_candidate_locked(
@@ -1689,10 +1689,10 @@ class PackageRepository:
                 # Accepted refs are intentionally not job journals.
                 if parts[3] != "accepted":
                     raise PackageRepositoryError("unknown managed Git ref")
-                positive_package_id(parts[2])
+                nondefault_package_id(parts[2])
                 continue
             _require_managed_ref(ref)
-            package = positive_package_id(parts[2])
+            package = nondefault_package_id(parts[2])
             job = normalize_job_id(parts[4])
             kind = parts[5]
             entry = grouped.setdefault((package, job), {})
@@ -1736,7 +1736,7 @@ class PackageRepository:
             if len(parts) == 4 and parts[:2] == ["refs", "packages"]:
                 if parts[3] != "accepted":
                     raise PackageRepositoryError("unknown managed Git ref")
-                package = positive_package_id(parts[2])
+                package = nondefault_package_id(parts[2])
                 normalize_object_id(oid)
                 accepted.append((package, oid))
         return tuple(sorted(accepted))
@@ -2564,7 +2564,7 @@ def _require_managed_ref(ref: object) -> str:
     parts = ref.split("/")
     try:
         if len(parts) == 4 and parts[:2] == ["refs", "packages"]:
-            positive_package_id(parts[2])
+            nondefault_package_id(parts[2])
             if parts[3] == "accepted":
                 return ref
         elif (
@@ -2573,7 +2573,7 @@ def _require_managed_ref(ref: object) -> str:
             and parts[3] == "publishing"
             and parts[5] in {"base", "candidate"}
         ):
-            positive_package_id(parts[2])
+            nondefault_package_id(parts[2])
             normalize_job_id(parts[4])
             return ref
     except PackageLayoutError as exc:

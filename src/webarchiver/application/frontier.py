@@ -1,10 +1,9 @@
-"""Sweep-driven crawl runner.
+"""Execute URLs selected by the process-local id-watermark sweep.
 
-Replaces the projection/claim frontier: selection is the SweepFrontier's
-discovery-order scan, mutual exclusion is process-local (single crawl process
-per database), and outcomes are buffered facts flushed with the watermark.
-Selected items are plain values, so selection and execution may live on
-different threads and sessions.
+Selection and execution may use different sessions and threads.  Durable
+attempt facts commit before the coordinator releases the selection; the
+sweep then advances its in-memory safe prefix and lazily persists one cursor.
+There are no per-URL completion markers or durable round numbers.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, FastFeedbac
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.capture.politeness import RateLimitDeferred
 from webarchiver.db.enums import ApexDomainStatus
-from webarchiver.db.models import ApexDomain, FullDomain, GetUrl, SweepCompletion
+from webarchiver.db.models import ApexDomain, FullDomain, GetUrl, GetUrlState
 from webarchiver.integer_limits import SIGNED_INT16_MAX
 from webarchiver.route_packages.execution_context import (
     ExecutionScope,
@@ -43,13 +42,13 @@ from webarchiver.route_packages.execution_context import (
 from webarchiver.route_packages.routing import (
     RouteAdmission,
     RouteDecision,
-    RouteReason,
     GlobalExecutionScope,
     RouteSelectionScope,
 )
 from webarchiver.site_ai.errors import SiteAiPlatformExecutionError
 from webarchiver.site_ai.db_broker import PlatformResult
-from webarchiver.storage.shared import persisted_url_identity
+from webarchiver.time import encode_project_second
+from webarchiver.url_identity import persisted_url_identity, reconstruct_persisted_url
 
 _FAST_LANE_MISSING_TTL_SECONDS = 30.0
 _FRONTIER_RUNTIME_LOCK = RLock()
@@ -65,8 +64,6 @@ class RoutedSweepPoll:
 
     poll: SweepPoll | None
     admission: RouteAdmission[object] | None = None
-    blocked: RouteDecision | None = None
-    reason: RouteReason | None = None
     _route_scope: ExecutionScope | None = field(
         default=None,
         repr=False,
@@ -79,21 +76,11 @@ class RoutedSweepPoll:
     )
 
     def __post_init__(self) -> None:
-        item = self.poll is not None and self.poll.kind == "item"
-        if self.blocked is not None:
-            if (
-                self.blocked
-                not in {
-                    RouteDecision.MAINTENANCE,
-                    RouteDecision.INDETERMINATE,
-                }
-                or self.poll is not None
-                or self.admission is not None
-            ):
-                raise ValueError("invalid pre-selection route block")
-            return
         if self.poll is None:
-            raise ValueError("an unblocked routed poll requires a sweep event")
+            if self.admission is not None:
+                raise ValueError("a missing poll cannot have a route admission")
+            return
+        item = self.poll.kind == "item"
         if item != (self.admission is not None):
             raise ValueError("only an item poll has a route admission")
         if item and (self._route_scope is None or self._execution_scope is None):
@@ -134,7 +121,7 @@ class FrontierRunner:
         *,
         package_execution: AdmittedPackageExecution,
         batch_size: int = 100,
-        flush_every: int = 50,
+        flush_every: int = 1_024,
         min_round_interval_seconds: float | None = None,
     ) -> None:
         if min_round_interval_seconds is None:
@@ -160,12 +147,6 @@ class FrontierRunner:
 
     def execution_scope(self) -> GlobalExecutionScope:
         return self.package_execution.execution_scope()
-
-    def clear_runtime_frontier_queue(self) -> None:
-        with _FRONTIER_RUNTIME_LOCK:
-            self.sweep.clear()
-            self._fast_lane_missing_since.clear()
-            FAST_LANE.clear(clear_callback=PENDING_TRAINING_FEATURES.clear)
 
     def flush(
         self,
@@ -221,11 +202,7 @@ class FrontierRunner:
             global_scope=global_scope
         ) as scope:
             if not scope.can_select:
-                yield RoutedSweepPoll(
-                    poll=None,
-                    blocked=scope.decision,
-                    reason=scope.reason,
-                )
+                yield RoutedSweepPoll(poll=None)
                 return
             yield self._route_in_scope(
                 db,
@@ -245,11 +222,7 @@ class FrontierRunner:
 
         with self.package_execution.admissions.selection_scope() as scope:
             if not scope.can_select:
-                yield RoutedSweepPoll(
-                    poll=None,
-                    blocked=scope.decision,
-                    reason=scope.reason,
-                )
+                yield RoutedSweepPoll(poll=None)
                 return
             with bind_execution_scope(scope):
                 db = session_factory()
@@ -397,7 +370,7 @@ class FrontierRunner:
         if selected is None or admission is None:
             raise ValueError("routed execution requires an admitted sweep item")
         if routed.poll is None:
-            raise ValueError("routed execution requires a sweep round")
+            raise ValueError("routed execution requires a sweep event")
         run_now = datetime.now(UTC)
         if admission.decision is RouteDecision.CANCELLED:
             try:
@@ -405,7 +378,6 @@ class FrontierRunner:
                 self._record_cancellation(
                     db,
                     selected,
-                    run_now=run_now,
                     before_commit=routed.assert_active,
                 )
                 return self._payload(
@@ -449,7 +421,6 @@ class FrontierRunner:
                 self._record_cancellation(
                     db,
                     selected,
-                    run_now=run_now,
                     before_commit=routed.assert_active,
                 )
                 return self._payload(
@@ -506,7 +477,6 @@ class FrontierRunner:
                 self._record_cancellation(
                     db,
                     selected,
-                    run_now=run_now,
                     before_commit=routed.assert_active,
                 )
                 return self._payload(
@@ -577,22 +547,24 @@ class FrontierRunner:
         """
 
         row = (
-            db.query(GetUrl)
+            db.query(GetUrl, GetUrlState)
+            .outerjoin(GetUrlState, GetUrlState.url_id == GetUrl.id)
             .filter(GetUrl.id == url_id)
             .populate_existing()
             .one_or_none()
         )
         if row is None:
             return None, True
-        if row.is_deleted or row.suppression_reason is not None:
+        identity, state = row
+        if state is None or state.suppression_reason is not None:
             return None, False
         full_domain = (
             db.query(FullDomain)
-            .filter(FullDomain.id == row.full_domain_id)
+            .filter(FullDomain.id == identity.full_domain_id)
             .populate_existing()
             .one_or_none()
         )
-        if full_domain is None or full_domain.is_deleted:
+        if full_domain is None:
             return None, False
         apex = (
             db.query(ApexDomain)
@@ -600,24 +572,24 @@ class FrontierRunner:
             .populate_existing()
             .one_or_none()
         )
-        if (
-            apex is None
-            or apex.is_deleted
-            or apex.status
-            in (
-                ApexDomainStatus.PAUSED,
-                ApexDomainStatus.BANNED,
-            )
+        if apex is None or apex.status in (
+            ApexDomainStatus.PAUSED,
+            ApexDomainStatus.BANNED,
         ):
             return None, False
         return (
             SweepItem(
-                url_id=row.id,
-                url=row.original_url,
+                url_id=identity.id,
+                url=reconstruct_persisted_url(
+                    apex_hostname=str(apex.apex_hostname),
+                    subdomain=full_domain.subdomain,
+                    is_https=bool(identity.is_https),
+                    path=str(identity.path),
+                ),
                 apex_id=apex.id,
                 apex_hostname=str(apex.apex_hostname),
-                topic_score=row.topic_score,
-                last_attempted_at=_as_utc(row.last_attempted_at),
+                topic_score=state.topic_score,
+                last_attempted_at=_as_utc(state.last_attempted_at),
             ),
             False,
         )
@@ -645,16 +617,11 @@ class FrontierRunner:
         db: Session,
         selected: SweepItem,
         *,
-        run_now: datetime,
         before_commit: Callable[[], None],
     ) -> None:
-        _persist_platform_completion(
-            db,
-            selected,
-            kind="cancelled",
-            finished_at=run_now,
-            before_commit=before_commit,
-        )
+        # Cancellation has no durable attempt fact.  Close its short routing
+        # transaction under the gate, then settle it only in coordinator memory.
+        _commit_platform_completion(db, before_commit=before_commit)
         if selected.feedback_attempt_id is not None:
             PENDING_TRAINING_FEATURES.discard(
                 selected.url_id,
@@ -670,14 +637,15 @@ class FrontierRunner:
     def _selection_change(db: Session, selected: SweepItem) -> str | None:
         row = (
             db.query(
-                GetUrl.original_url,
-                GetUrl.last_attempted_at,
-                GetUrl.is_deleted,
-                GetUrl.suppression_reason,
-                FullDomain.is_deleted,
-                ApexDomain.is_deleted,
+                GetUrl.is_https,
+                GetUrl.path,
+                GetUrlState.last_attempted_at,
+                GetUrlState.suppression_reason,
+                FullDomain.subdomain,
+                ApexDomain.apex_hostname,
                 ApexDomain.status,
             )
+            .join(GetUrlState, GetUrlState.url_id == GetUrl.id)
             .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
             .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
             .filter(
@@ -689,21 +657,20 @@ class FrontierRunner:
         )
         if row is None:
             return "selection_missing"
-        if (
-            bool(row[2])
-            or row[3] is not None
-            or bool(row[4])
-            or bool(row[5])
-            or row[6]
-            in {
-                ApexDomainStatus.PAUSED,
-                ApexDomainStatus.BANNED,
-            }
-        ):
+        if row[3] is not None or row[6] in {
+            ApexDomainStatus.PAUSED,
+            ApexDomainStatus.BANNED,
+        }:
             return "selection_ineligible"
-        if persisted_url_identity(selected.url) != persisted_url_identity(str(row[0])):
+        current_url = reconstruct_persisted_url(
+            apex_hostname=str(row[5]),
+            subdomain=row[4],
+            is_https=bool(row[0]),
+            path=str(row[1]),
+        )
+        if persisted_url_identity(selected.url) != persisted_url_identity(current_url):
             return "selection_identity_changed"
-        if _as_utc(row[1]) != _as_utc(selected.last_attempted_at):
+        if _as_utc(row[2]) != _as_utc(selected.last_attempted_at):
             return "selection_schedule_changed"
         return None
 
@@ -716,10 +683,9 @@ class FrontierRunner:
         error_kind: str,
         before_commit: Callable[[], None],
     ) -> None:
-        _persist_platform_completion(
+        _persist_failure(
             db,
             selected,
-            kind="failed",
             finished_at=run_now,
             error_kind=error_kind,
             before_commit=before_commit,
@@ -810,53 +776,41 @@ def _bounded_failure_reason(exc: BaseException, *, limit: int = 1000) -> str:
     return message[:limit]
 
 
-def _persist_platform_completion(
+def _persist_failure(
     db: Session,
     selected: SweepItem,
     *,
-    kind: str,
     finished_at: datetime,
-    error_kind: str | None = None,
+    error_kind: str,
     before_commit: Callable[[], None],
 ) -> None:
-    """Atomically persist a platform-settled outcome and its marker."""
+    """Commit one failed attempt before releasing its selection."""
 
-    existing = db.get(SweepCompletion, selected.url_id)
-    if existing is not None:
-        db.rollback()
-        return
-
-    if kind == "failed":
-        statement = (
-            update(GetUrl)
-            .where(
-                GetUrl.id == selected.url_id,
-                GetUrl.is_deleted.is_(False),
-                GetUrl.suppression_reason.is_(None),
-                _expected_attempt_predicate(selected.last_attempted_at),
-            )
-            .values(
-                last_attempted_at=finished_at,
-                last_error_kind=error_kind,
-                consecutive_failures=case(
-                    (
-                        GetUrl.consecutive_failures < SIGNED_INT16_MAX,
-                        GetUrl.consecutive_failures + 1,
-                    ),
-                    else_=SIGNED_INT16_MAX,
-                ),
-            )
+    statement = (
+        update(GetUrlState)
+        .where(
+            GetUrlState.url_id == selected.url_id,
+            GetUrlState.suppression_reason.is_(None),
+            _expected_attempt_predicate(selected.last_attempted_at),
         )
-        if db.execute(statement).rowcount != 1:
-            db.rollback()
-            raise _SweepSelectionChanged(
-                "sweep selection changed before failure settlement"
-            )
-    elif kind != "cancelled":
+        .values(
+            last_attempted_at=finished_at,
+            last_error_kind=error_kind,
+            consecutive_failures=case(
+                (
+                    GetUrlState.consecutive_failures < SIGNED_INT16_MAX,
+                    GetUrlState.consecutive_failures + 1,
+                ),
+                else_=SIGNED_INT16_MAX,
+            ),
+        )
+    )
+    if db.execute(statement).rowcount != 1:
         db.rollback()
-        raise ValueError(f"unsupported platform completion kind: {kind!r}")
+        raise _SweepSelectionChanged(
+            "sweep selection changed before failure settlement"
+        )
 
-    db.add(SweepCompletion(url_id=selected.url_id))
     _commit_platform_completion(db, before_commit=before_commit)
 
 
@@ -866,7 +820,7 @@ def _broker_settle_success(
     *,
     finished_at: datetime,
 ) -> None:
-    """Persist URL success and its marker in the authored broker transaction."""
+    """Persist URL success in the authored broker transaction."""
 
     execute = getattr(transaction, "control_execute", None)
     if not callable(execute):
@@ -875,20 +829,23 @@ def _broker_settle_success(
         )
     update_result = execute(
         """
-        UPDATE ONLY public.get_urls
+        UPDATE ONLY public.get_url_states
         SET last_attempted_at = %(finished_at)s,
             last_success_at = %(finished_at)s,
             last_error_kind = NULL,
             consecutive_failures = 0
-        WHERE id = %(url_id)s
-          AND is_deleted = false
+        WHERE url_id = %(url_id)s
           AND suppression_reason IS NULL
           AND last_attempted_at IS NOT DISTINCT FROM %(expected_last_attempted_at)s
         """,
         {
-            "finished_at": finished_at,
+            "finished_at": encode_project_second(finished_at),
             "url_id": selected.url_id,
-            "expected_last_attempted_at": selected.last_attempted_at,
+            "expected_last_attempted_at": (
+                None
+                if selected.last_attempted_at is None
+                else encode_project_second(selected.last_attempted_at)
+            ),
         },
     )
     if type(update_result) is not PlatformResult:
@@ -898,26 +855,11 @@ def _broker_settle_success(
     if update_result.rowcount != 1:
         raise _SweepSelectionChanged("sweep selection changed during package execution")
 
-    marker_result = execute(
-        """
-        INSERT INTO public.sweep_completions (url_id)
-        VALUES (%(url_id)s)
-        ON CONFLICT (url_id) DO NOTHING
-        """,
-        {"url_id": selected.url_id},
-    )
-    if type(marker_result) is not PlatformResult:
-        raise SiteAiPlatformExecutionError(
-            "router transaction returned an invalid settlement result"
-        )
-    if marker_result.rowcount != 1:
-        raise _SweepSelectionChanged("sweep selection already has a completion marker")
-
 
 def _expected_attempt_predicate(expected: datetime | None):
     if expected is None:
-        return GetUrl.last_attempted_at.is_(None)
-    return GetUrl.last_attempted_at == expected
+        return GetUrlState.last_attempted_at.is_(None)
+    return GetUrlState.last_attempted_at == expected
 
 
 def _commit_platform_completion(

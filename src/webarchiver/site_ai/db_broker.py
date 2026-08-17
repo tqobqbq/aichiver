@@ -33,7 +33,6 @@ from webarchiver.site_ai.rpc_budget import RpcLimitExceeded
 SqlParameters = Mapping[str, object] | Sequence[object] | None
 _FRAME_HEADER = struct.Struct("!Q")
 _VALUE_ENVELOPE = "$wa"
-_SQL_ARGUMENT_UNSET = object()
 _ALLOWED_DROP_TYPES = {
     ObjectType.OBJECT_INDEX,
     ObjectType.OBJECT_MATVIEW,
@@ -419,12 +418,9 @@ class DatabaseClient:
 
     def execute(
         self,
-        sql: object = _SQL_ARGUMENT_UNSET,
+        sql: object,
         parameters: SqlParameters = None,
-        *,
-        statement: object = _SQL_ARGUMENT_UNSET,
     ) -> DatabaseResult:
-        sql = _resolve_sql_argument(sql, statement)
         _send_frame(
             self.__socket,
             {
@@ -467,73 +463,142 @@ class DatabaseClient:
 
     def scalar(
         self,
-        sql: object = _SQL_ARGUMENT_UNSET,
+        sql: object,
         parameters: SqlParameters = None,
-        *,
-        statement: object = _SQL_ARGUMENT_UNSET,
     ) -> object | None:
-        return self.execute(
-            sql=sql,
-            parameters=parameters,
-            statement=statement,
-        ).scalar()
+        return self.execute(sql=sql, parameters=parameters).scalar()
 
     def scalars(
         self,
-        sql: object = _SQL_ARGUMENT_UNSET,
+        sql: object,
         parameters: SqlParameters = None,
-        *,
-        statement: object = _SQL_ARGUMENT_UNSET,
     ) -> list[object]:
-        return self.execute(
-            sql=sql,
-            parameters=parameters,
-            statement=statement,
-        ).scalars()
+        return self.execute(sql=sql, parameters=parameters).scalars()
 
     def close(self) -> None:
         channel, self.__socket = self.__socket, None  # type: ignore[assignment]
         _close_socket(channel)
 
 
-def _resolve_sql_argument(sql: object, statement: object) -> object:
-    """Prefer the public ``sql=`` name while retaining the legacy alias."""
-
-    if sql is _SQL_ARGUMENT_UNSET:
-        if statement is _SQL_ARGUMENT_UNSET:
-            raise TypeError("ctx.db SQL is required")
-        return statement
-    if statement is not _SQL_ARGUMENT_UNSET:
-        raise TypeError("ctx.db SQL was provided more than once")
-    return sql
-
-
 def _verify_data_role(connection: object, *, owner_role: str) -> None:
     cursor = connection.cursor()
     try:
         cursor.execute(
-            "SELECT session_user, current_user, "
-            "owner.rolcanlogin, owner.rolsuper, owner.rolcreatedb, "
-            "owner.rolcreaterole, owner.rolreplication, owner.rolbypassrls, "
-            "login.rolcanlogin, login.rolsuper, login.rolcreatedb, "
-            "login.rolcreaterole, login.rolreplication, login.rolbypassrls, "
-            "pg_has_role(login.oid, owner.oid, 'MEMBER'), "
-            "NOT EXISTS ("
-            "  SELECT 1 FROM pg_auth_members membership "
-            "  WHERE membership.member IN (login.oid, owner.oid) "
-            "  AND NOT (membership.member = login.oid "
-            "           AND membership.roleid = owner.oid)"
-            "), NOT EXISTS ("
-            "  SELECT 1 FROM pg_proc p WHERE p.prosecdef "
-            "  AND has_function_privilege(current_user, p.oid, 'EXECUTE')"
-            ") FROM pg_roles owner, pg_roles login "
-            "WHERE owner.rolname = %s AND login.rolname = session_user",
+            """
+            SELECT
+                session_user,
+                current_user,
+                owner.rolcanlogin,
+                owner.rolsuper,
+                owner.rolcreatedb,
+                owner.rolcreaterole,
+                owner.rolreplication,
+                owner.rolbypassrls,
+                login.rolcanlogin,
+                login.rolinherit,
+                login.rolsuper,
+                login.rolcreatedb,
+                login.rolcreaterole,
+                login.rolreplication,
+                login.rolbypassrls,
+                (
+                    SELECT pg_catalog.count(*) = 1
+                       AND pg_catalog.bool_and(
+                           membership.admin_option IS FALSE
+                           AND membership.inherit_option IS TRUE
+                           AND membership.set_option IS TRUE
+                       )
+                    FROM pg_catalog.pg_auth_members AS membership
+                    WHERE membership.member = login.oid
+                      AND membership.roleid = owner.oid
+                ),
+                NOT EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_auth_members AS membership
+                    WHERE membership.member IN (login.oid, owner.oid)
+                      AND NOT (
+                          membership.member = login.oid
+                          AND membership.roleid = owner.oid
+                      )
+                ),
+                NOT EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_proc AS function_proc
+                    JOIN pg_catalog.pg_namespace AS function_namespace
+                      ON function_namespace.oid = function_proc.pronamespace
+                    JOIN pg_catalog.pg_language AS function_language
+                      ON function_language.oid = function_proc.prolang
+                    LEFT JOIN pg_catalog.pg_depend AS extension_membership
+                      ON extension_membership.classid =
+                         'pg_catalog.pg_proc'::pg_catalog.regclass
+                     AND extension_membership.objid = function_proc.oid
+                     AND extension_membership.objsubid = 0
+                     AND extension_membership.refclassid =
+                         'pg_catalog.pg_extension'::pg_catalog.regclass
+                     AND extension_membership.deptype = 'e'
+                    LEFT JOIN pg_catalog.pg_extension AS installed_extension
+                      ON installed_extension.oid = extension_membership.refobjid
+                    WHERE (
+                        pg_catalog.has_function_privilege(
+                            login.oid, function_proc.oid, 'EXECUTE'
+                        )
+                        OR pg_catalog.has_function_privilege(
+                            owner.oid, function_proc.oid, 'EXECUTE'
+                        )
+                    )
+                      AND (
+                          function_proc.prosecdef IS FALSE
+                          AND (
+                              (
+                                  function_namespace.nspname IN (
+                                      'pg_catalog', 'information_schema'
+                                  )
+                                  AND (
+                                      installed_extension.oid IS NULL
+                                      OR installed_extension.extname = 'plpgsql'
+                                  )
+                              )
+                              OR (
+                                  function_namespace.nspname = 'public'
+                                  AND function_proc.proname =
+                                      'webarchiver_project_second'
+                                  AND function_proc.prokind = 'f'
+                                  AND function_proc.pronargs = 1
+                                  AND pg_catalog.oidvectortypes(
+                                      function_proc.proargtypes
+                                  ) = 'timestamp with time zone'
+                                  AND function_proc.prorettype =
+                                      'pg_catalog.int4'::pg_catalog.regtype
+                                  AND function_proc.proretset IS FALSE
+                                  AND function_proc.proallargtypes IS NULL
+                                  AND function_proc.proargmodes IS NULL
+                                  AND function_proc.proargnames =
+                                      ARRAY['value']
+                                  AND function_language.lanname = 'plpgsql'
+                                  AND function_proc.provolatile = 'i'
+                                  AND function_proc.proisstrict IS TRUE
+                                  AND function_proc.proparallel = 's'
+                                  AND function_proc.proleakproof IS FALSE
+                                  AND function_proc.proconfig =
+                                      ARRAY['search_path=""']
+                                  AND function_proc.proacl IS NULL
+                                  AND function_proc.proowner = owner.oid
+                                  AND installed_extension.oid IS NULL
+                              )
+                          )
+                      ) IS NOT TRUE
+                )
+            FROM pg_catalog.pg_roles AS owner
+            CROSS JOIN pg_catalog.pg_roles AS login
+            WHERE owner.rolname = %s
+              AND login.rolname = session_user
+            """,
             (owner_role,),
         )
         row = cursor.fetchone()
     finally:
         cursor.close()
-    if row is None or len(row) != 17:
+    if row is None or len(row) != 18:
         raise DatabaseBrokerError("ctx.db execution role cannot be verified")
     (
         session_identity,
@@ -545,14 +610,15 @@ def _verify_data_role(connection: object, *, owner_role: str) -> None:
         owner_replication,
         owner_bypassrls,
         data_login,
+        data_inherit,
         data_superuser,
         data_createdb,
         data_createrole,
         data_replication,
         data_bypassrls,
-        inherits_owner,
+        safe_owner_membership,
         only_owner_membership,
-        no_security_definer_execute,
+        safe_executable_function_surface,
     ) = row
     if (
         session_identity == owner_role
@@ -564,14 +630,15 @@ def _verify_data_role(connection: object, *, owner_role: str) -> None:
         or owner_replication is not False
         or owner_bypassrls is not False
         or data_login is not True
+        or data_inherit is not True
         or data_superuser is not False
         or data_createdb is not False
         or data_createrole is not False
         or data_replication is not False
         or data_bypassrls is not False
-        or inherits_owner is not True
+        or safe_owner_membership is not True
         or only_owner_membership is not True
-        or no_security_definer_execute is not True
+        or safe_executable_function_surface is not True
     ):
         raise DatabaseBrokerError("ctx.db execution role has forbidden privileges")
 

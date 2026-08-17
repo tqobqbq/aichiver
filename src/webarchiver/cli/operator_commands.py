@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import json
 
+import sqlalchemy as sa
+
 from webarchiver.ai.response_cache import ai_response_cache_clear_profile, ai_response_cache_maintenance_profile
 from webarchiver.api.app import app
 from webarchiver.api.route_inventory import build_route_inventory, write_route_inventory_markdown
+from webarchiver.application.artifact_storage_cleanup import cleanup_orphan_artifacts
+from webarchiver.application.artifact_storage_health import build_artifact_storage_health
+from webarchiver.application.artifact_storage_inventory import audit_artifact_storage
 from webarchiver.application.config_validation import validate_config
 from webarchiver.application.readiness import build_ai_provider_status, build_readiness_snapshot
-from webarchiver.application.storage_lifecycle import (
-    audit_artifact_storage,
-    build_artifact_storage_health,
-    cleanup_orphan_artifacts,
-)
 from webarchiver.cli.background import run_background_maintenance_daemon
 from webarchiver.cli.gate import build_ai_provider_smoke, build_productization_gate, generate_secret_key
 from webarchiver.cli.output import (
@@ -91,6 +91,38 @@ def run_productization_gate() -> None:
     print(json.dumps(gate_result, indent=2, sort_keys=True))
     if gate_result.get("status") != "ready":
         raise SystemExit(1)
+
+
+def run_database_status() -> None:
+    db = SessionLocal()
+    try:
+        row = db.execute(
+            sa.text(
+                "SELECT current_database() AS database_name, "
+                "session_user AS session_role, current_user AS current_role, "
+                "current_schema() AS schema_name, "
+                "current_setting('server_version') AS postgresql_version, "
+                "current_setting('server_version_num')::integer "
+                "AS postgresql_version_num"
+            )
+        ).mappings().one()
+    finally:
+        db.close()
+    print(
+        json.dumps(
+            {
+                "status": "ready",
+                "database": str(row["database_name"]),
+                "session_role": str(row["session_role"]),
+                "current_role": str(row["current_role"]),
+                "schema": str(row["schema_name"]),
+                "postgresql_version": str(row["postgresql_version"]),
+                "postgresql_version_num": int(row["postgresql_version_num"]),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
 
 
 def run_schema_drift_check() -> None:

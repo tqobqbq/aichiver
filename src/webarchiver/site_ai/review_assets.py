@@ -14,6 +14,7 @@ from typing import Iterable, Iterator, Mapping
 
 import fcntl
 
+from webarchiver.integer_limits import SIGNED_INT32_MAX
 from webarchiver.paths import scripts_root, site_packages_root_in
 
 
@@ -23,6 +24,7 @@ GLOBAL_KNOWLEDGE_CANDIDATE_DIR = GLOBAL_KNOWLEDGE_DIR / "candidate"
 _KNOWLEDGE_SCOPES = frozenset({"approved", "candidate", "all"})
 _CANDIDATE_APEX_PREFIX = "apex-"
 _CANDIDATE_SCOPE_PREFIX = "scope-"
+_SIGNED_INT32_MIN = -SIGNED_INT32_MAX - 1
 _CANDIDATE_SCOPE_ID_RE = re.compile(
     r"[a-z0-9](?:[a-z0-9-]{0,94}[a-z0-9])?\Z"
 )
@@ -60,8 +62,8 @@ _CANDIDATE_NOISE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "run_specific_identifier",
         re.compile(
             r"(?ix)(?:"
-            r"\b(?:capture|artifact|apex|package|script|run|post|thread|user|work|item|entity)"
-            r"[\s_-]*(?:id\s*)?(?:[:=#]\s*)?[0-9][a-z0-9_-]*\b"
+            r"\b(?:capture|artifact|apex|package|job|script|run|post|thread|user|work|item|entity)"
+            r"[\s_-]*(?:id\s*)?(?:[:=#]\s*)?-?[0-9][a-z0-9_-]*\b"
             r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b"
             r")"
         ),
@@ -118,9 +120,9 @@ class CandidateKnowledgeBaseline:
     sha256: str
 
     def __post_init__(self) -> None:
-        if type(self.apex_domain_id) is not int or self.apex_domain_id <= 0:
-            raise ValueError("candidate knowledge baseline requires a positive apex id")
-        apex_domain_id = self.apex_domain_id
+        apex_domain_id = require_candidate_knowledge_apex_domain_id(
+            self.apex_domain_id
+        )
         scope_id = require_candidate_knowledge_scope_id(self.candidate_scope_id)
         if not isinstance(self.topics, tuple):
             raise ValueError("candidate knowledge baseline topics must be immutable")
@@ -701,8 +703,7 @@ def require_candidate_knowledge_baseline(
 
     if not isinstance(baseline, CandidateKnowledgeBaseline):
         raise ValueError("sealed candidate knowledge baseline is required")
-    if type(apex_domain_id) is not int or apex_domain_id <= 0:
-        raise ValueError("candidate knowledge baseline requires a positive apex id")
+    require_candidate_knowledge_apex_domain_id(apex_domain_id)
     scope_id = require_candidate_knowledge_scope_id(candidate_scope_id)
     if (
         baseline.apex_domain_id != apex_domain_id
@@ -1049,7 +1050,7 @@ def _candidate_knowledge_baseline_digest(
     topics: tuple[tuple[str, str], ...],
 ) -> str:
     digest = hashlib.sha256(_CANDIDATE_BASELINE_PROFILE)
-    digest.update(int(apex_domain_id).to_bytes(8, "big", signed=False))
+    digest.update(apex_domain_id.to_bytes(8, "big", signed=True))
     encoded_scope = str(candidate_scope_id).encode("ascii")
     digest.update(len(encoded_scope).to_bytes(2, "big"))
     digest.update(encoded_scope)
@@ -1281,13 +1282,22 @@ def _knowledge_matches_prefix(
     return tuple(parts[: len(prefix_parts)]) == prefix_parts
 
 
+def require_candidate_knowledge_apex_domain_id(value: object) -> int:
+    """Return an exact PostgreSQL ``INTEGER`` identity, including zero."""
+
+    if (
+        type(value) is not int
+        or not _SIGNED_INT32_MIN <= value <= SIGNED_INT32_MAX
+    ):
+        raise ValueError(
+            "candidate knowledge apex_domain_id must be an integer in "
+            f"{_SIGNED_INT32_MIN}..{SIGNED_INT32_MAX}"
+        )
+    return value
+
+
 def _candidate_apex_relative(apex_domain_id: int) -> Path:
-    try:
-        normalized = int(apex_domain_id)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("candidate knowledge requires a positive apex_domain_id") from exc
-    if isinstance(apex_domain_id, bool) or normalized <= 0:
-        raise ValueError("candidate knowledge requires a positive apex_domain_id")
+    normalized = require_candidate_knowledge_apex_domain_id(apex_domain_id)
     return Path(GLOBAL_KNOWLEDGE_CANDIDATE_DIR.name) / f"{_CANDIDATE_APEX_PREFIX}{normalized}"
 
 
@@ -1403,7 +1413,3 @@ def _is_candidate_relative(relative_path: str | Path) -> bool:
     relative = Path(relative_path)
     return bool(relative.parts) and relative.parts[0] == GLOBAL_KNOWLEDGE_CANDIDATE_DIR.name
 
-
-def _write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(str(content), encoding="utf-8")

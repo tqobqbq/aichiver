@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
 
-export interface Toast {
+interface Toast {
   id: number;
   kind: 'error' | 'success';
   title: string;

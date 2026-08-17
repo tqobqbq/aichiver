@@ -1,70 +1,92 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from webarchiver.api.routes_executions import execution_trace, frontier_trace
-from webarchiver.db.models import GetUrl
+import pytest
+from fastapi import HTTPException
+
+from webarchiver.api import routes_executions
+from webarchiver.capture_identity import pack_capture_id
+from webarchiver.replay.capture_lookup import ReplayGraphError, ReplaySelection
+from webarchiver.time import PROJECT_EPOCH_UTC
+
+
+_CAPTURE_FINISHED_AT = PROJECT_EPOCH_UTC + timedelta(seconds=2_097_152)
+_CAPTURE_ID = pack_capture_id(2_097_152, 0, 1)
 
 
 def test_execution_trace_route_exists() -> None:
-    assert callable(execution_trace)
+    assert callable(routes_executions.execution_trace)
 
 
-def test_frontier_trace_serializes_recent_attempts() -> None:
-    attempted_at = datetime(2026, 7, 10, 12, 0, tzinfo=UTC)
-    row = SimpleNamespace(
-        id=21,
-        original_url="https://example.com/thread/1",
-        last_attempted_at=attempted_at,
-        last_error_kind=None,
-        last_capture_id=8,
-        consecutive_failures=0,
-        suppression_reason=None,
-    )
-    db = MagicMock()
-    db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [row]
-
-    result = frontier_trace(db=db)
-
-    assert result == {
-        "items": [
-            {
-                "id": 21,
-                "url_id": 21,
-                "url": "https://example.com/thread/1",
-                    "last_attempted_at": int(attempted_at.timestamp()),
-                "last_error_kind": None,
-                "last_capture_id": 8,
-                "consecutive_failures": 0,
-                "suppression_reason": None,
-            }
-        ]
-    }
-
-
-def test_execution_trace_returns_no_frontier_children_without_persisted_lineage() -> None:
+def test_execution_trace_returns_verified_capture_without_frontier_lineage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     capture = SimpleNamespace(
-        id=8,
+        id=_CAPTURE_ID,
         url_id=21,
         final_url_override=None,
         http_status=200,
     )
-    url = SimpleNamespace(id=21, original_url="https://example.com/root")
+    selection = ReplaySelection(
+        kind="get",
+        capture=capture,
+        url=SimpleNamespace(id=21),
+        artifact=SimpleNamespace(),
+        original_url="https://example.com/root",
+        capture_second=int(_CAPTURE_FINISHED_AT.timestamp()),
+        response_content_type="text/html",
+    )
+    loader = MagicMock(return_value=selection)
+    monkeypatch.setattr(routes_executions, "capture_selection", loader)
     db = MagicMock()
-    db.query.return_value.filter.return_value.one_or_none.return_value = capture
-    db.get.return_value = url
 
-    result = execution_trace("get", 8, db=db)
+    result = routes_executions.execution_trace("get", str(_CAPTURE_ID), db=db)
 
     assert result == {
         "capture": {
-            "id": 8,
+            "id": str(_CAPTURE_ID),
             "kind": "get",
             "final_url": "https://example.com/root",
             "http_status": 200,
         },
         "frontier_children": [],
     }
-    db.get.assert_called_once_with(GetUrl, 21)
+    loader.assert_called_once_with(
+        db,
+        capture_kind="get",
+        capture_id=_CAPTURE_ID,
+    )
+
+
+def test_execution_trace_maps_invalid_slot_to_400() -> None:
+    foreign_slot_id = pack_capture_id(2_097_152, 1, 1)
+
+    with pytest.raises(HTTPException) as exc_info:
+        routes_executions.execution_trace(
+            "get",
+            str(foreign_slot_id),
+            db=MagicMock(),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["reason"] == "invalid_capture_id"
+
+
+def test_execution_trace_maps_corrupt_graph_to_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        routes_executions,
+        "capture_selection",
+        MagicMock(side_effect=ReplayGraphError("path digest mismatch")),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        routes_executions.execution_trace("get", str(_CAPTURE_ID), db=MagicMock())
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail["reason"] == "capture_graph_invalid"
+

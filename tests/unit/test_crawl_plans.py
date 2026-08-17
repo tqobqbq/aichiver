@@ -15,15 +15,12 @@ from webarchiver.application.crawl_plans import (
     PlanRunner,
     PlanSnapshot,
     PlanSettlementIndeterminate,
-    _interval,
     normalize_entrypoint,
-    pause_plans,
-    register_plan,
 )
 from webarchiver.application.plan_scheduler import ActivePlanScheduler
 from webarchiver.db.enums import CrawlPlanStatus
 from webarchiver.db.models import ApexDomain, CrawlPlan, SiteAiPackage
-from webarchiver.integer_limits import SIGNED_INT16_MAX, SIGNED_INT32_MAX
+from webarchiver.integer_limits import SIGNED_INT16_MAX
 from webarchiver.route_packages.gates import (
     GLOBAL_EXECUTION_GATE,
     ExecutionGateQuarantine,
@@ -38,6 +35,7 @@ from webarchiver.site_ai.db_broker import CommitOutcomeUnknown, PlatformResult
 from webarchiver.site_ai.db_broker_transaction import BrokeredTransaction
 from webarchiver.site_ai.package_execution import RuntimeSnapshotResolutionUnknown
 from webarchiver.site_ai.router_runtime import RouterExecutionResult
+from webarchiver.time import decode_project_second
 
 
 @pytest.fixture()
@@ -72,14 +70,15 @@ def _plan(
     interval_seconds: int | None = None,
     now: datetime | None = None,
 ) -> CrawlPlan:
-    row = register_plan(
-        db,
+    row = CrawlPlan(
         apex_domain_id=int(apex.id),
         entrypoint=entrypoint,
         interval_seconds=interval_seconds,
-        now=now or datetime.now(UTC) - timedelta(seconds=1),
-        rng=SimpleNamespace(random=lambda: 0.0),
+        status=CrawlPlanStatus.ACTIVE,
+        next_run_at=now or datetime.now(UTC) - timedelta(seconds=1),
+        consecutive_failures=0,
     )
+    db.add(row)
     db.commit()
     return row
 
@@ -160,11 +159,14 @@ class _FakeTransaction:
         assert "UPDATE ONLY public.crawl_plans" in str(statement)
         row = self.db.get(CrawlPlan, int(parameters["plan_id"]))
         expected_status = CrawlPlanStatus.from_code(parameters["expected_status"])
+        expected_next_run_at = decode_project_second(
+            parameters["expected_next_run_at"]
+        )
         matches = row is not None and (
             row.apex_domain_id == parameters["apex_domain_id"]
             and row.entrypoint == parameters["entrypoint"]
             and row.status == expected_status
-            and _utc(row.next_run_at) == _utc(parameters["expected_next_run_at"])
+            and _utc(row.next_run_at) == expected_next_run_at
             and row.interval_seconds == parameters["interval_seconds"]
             and row.consecutive_failures == parameters["consecutive_failures"]
         )
@@ -172,11 +174,11 @@ class _FakeTransaction:
             if "new_status" in parameters:
                 row.status = CrawlPlanStatus.from_code(parameters["new_status"])
             row.next_run_at = (
-                parameters["new_next_run_at"]
+                decode_project_second(parameters["new_next_run_at"])
                 if "new_next_run_at" in parameters
-                else parameters["next_run_at"]
+                else decode_project_second(parameters["next_run_at"])
             )
-            row.last_run_at = parameters["last_run_at"]
+            row.last_run_at = decode_project_second(parameters["last_run_at"])
             if "new_status" in parameters:
                 row.consecutive_failures = 0
                 row.last_error = None
@@ -225,16 +227,6 @@ def test_entrypoint_is_a_bounded_logical_name_not_a_file_function() -> None:
             normalize_entrypoint(value)
 
 
-def test_plan_interval_is_bounded_by_signed_int32_storage() -> None:
-    assert _interval(None) is None
-    assert _interval(SIGNED_INT32_MAX) == SIGNED_INT32_MAX
-    with pytest.raises(
-        ValueError,
-        match=r"interval_seconds must be an integer in 1\.\.2147483647",
-    ):
-        _interval(SIGNED_INT32_MAX + 1)
-
-
 def test_plan_failure_count_saturates_at_signed_int16(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -280,24 +272,6 @@ def test_plan_failure_count_saturates_at_signed_int16(
     assert captured["consecutive_failures"] == SIGNED_INT16_MAX
     assert captured["status"] is CrawlPlanStatus.DEGRADED
     assert outcome.status == "degraded"
-
-
-def test_registration_identity_is_apex_plus_entrypoint(db: Session) -> None:
-    first_apex = _apex(db)
-    second_apex = _apex(db)
-    first = _plan(db, first_apex, entrypoint="refresh")
-    same = register_plan(
-        db,
-        apex_domain_id=first_apex.id,
-        entrypoint="refresh",
-    )
-    second = _plan(db, second_apex, entrypoint="refresh")
-
-    assert same.id == first.id
-    assert second.id != first.id
-    assert pause_plans(db, apex_domain_id=first_apex.id) == 1
-    assert db.get(CrawlPlan, first.id).status == "paused"
-    assert db.get(CrawlPlan, second.id).status == "active"
 
 
 def test_global_maintenance_happens_before_plan_selection(db: Session) -> None:
@@ -546,7 +520,9 @@ def test_plan_budget_exhaustion_commits_checkpoint_and_keeps_plan_immediately_du
     assert row.last_error == "earlier failure"
     assert row.last_run_at is not None
     assert _utc(row.next_run_at) >= started
-    assert _utc(row.next_run_at) <= datetime.now(UTC)
+    # Deadline ProjectSecond rounds up, so "due now" may decode less than one
+    # second ahead of the process clock that requested it.
+    assert _utc(row.next_run_at) <= datetime.now(UTC) + timedelta(seconds=1)
 
 
 def test_indeterminate_route_retries_same_selection_without_advancing(

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from webarchiver.db.enums import GetUrlErrorKind
+
 
 _CLASS_ERROR_KIND_MAP = {
     "ConnectionError": "network_error",
@@ -17,29 +19,7 @@ _CLASS_ERROR_KIND_MAP = {
     "ValueError": "validation_error",
 }
 
-_ALLOWED_ERROR_KINDS = {
-    "auth_error",
-    "challenge_blocked",
-    "configuration_error",
-    "conflict",
-    "historical_acceptance_fail",
-    "network_error",
-    "not_found",
-    "permission_denied",
-    "quota_exhausted",
-    "record_assert_fail",
-    "render_assert_fail",
-    "runtime_error",
-    "script_error",
-    "site_ai_runtime_error",
-    "storage_error",
-    "structure_assert_fail",
-    "timeout",
-    "unavailable",
-    "unknown_route",
-    "validation_error",
-    "worker_error",
-}
+_ALLOWED_ERROR_KINDS = frozenset(kind.value for kind in GetUrlErrorKind)
 
 _ALLOWED_NEXT_ACTIONS = {
     "fix_request",

@@ -107,6 +107,51 @@ def test_reviewed_contract_rechecks_runtime_import_visibility() -> None:
         runner._resolved_review_contract(tree, review)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("package_id", (-(1 << 31), -1, 1, (1 << 31) - 1))
+def test_existing_target_decision_accepts_every_nonzero_package_id(
+    package_id: int,
+) -> None:
+    decision = TargetDecision(TargetKind.EXISTING, package_id)
+
+    assert decision.package_id == package_id
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    (0, True, 1.0, "1", -(1 << 31) - 1, 1 << 31),
+)
+def test_existing_target_decision_rejects_invalid_nondefault_package_id(
+    package_id: object,
+) -> None:
+    with pytest.raises(
+        workflow_runner_module.GeneratorDecisionError,
+        match="nonzero signed 32-bit package id",
+    ):
+        TargetDecision(
+            TargetKind.EXISTING,
+            package_id,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("job_id", ("-2147483648", "-1", "0", "2147483647"))
+def test_publishing_ref_reconciliation_accepts_canonical_signed_job_ids(
+    job_id: str,
+) -> None:
+    observed: list[int | None] = []
+    store = SimpleNamespace(
+        lock_publishing_journal_owner=lambda _package, candidate: (
+            observed.append(candidate) or True
+        )
+    )
+    runner = object.__new__(WorkflowRunner)
+    runner.repository = SimpleNamespace(
+        delete_job_refs=lambda *_args: pytest.fail("owned ref was deleted")
+    )
+
+    assert runner._delete_publishing_ref_if_orphan(store, -1, job_id) is False
+    assert observed == [int(job_id)]
+
+
 class Generator:
     def __init__(self) -> None:
         self.requests: list[GenerationRequest] = []
@@ -1217,76 +1262,6 @@ def test_noop_explicit_repair_provider_failure_does_not_consume_retry(
     assert "NoOpValidationRevision" in (generator.requests[4].validation_feedback or "")
 
 
-def test_time_only_wrapper_stops_changed_candidate_with_same_feedback(
-    harness,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from scripts.benchmark_site_ai_real_generation import _TimeOnlyGenerator
-
-    validation_calls = 0
-
-    def reject(*_args, **_kwargs):
-        nonlocal validation_calls
-        validation_calls += 1
-        if validation_calls <= 3:
-            raise RuntimeError("stable authored validation failure")
-
-    monkeypatch.setattr(workflow_runner_module, "validate_lifecycle", reject)
-
-    class ChangingRevisionGenerator(Generator):
-        def __init__(self) -> None:
-            super().__init__()
-            self.conversation_entries = 0
-            self.conversation_exits = 0
-            self.conversation_active = False
-
-        @contextmanager
-        def generation_conversation(self, _job):
-            assert not self.conversation_active
-            self.conversation_entries += 1
-            self.conversation_active = True
-            try:
-                yield
-            finally:
-                self.conversation_active = False
-                self.conversation_exits += 1
-
-        def generate(self, request: GenerationRequest) -> GenerationDisposition:
-            assert self.conversation_active
-            disposition = super().generate(request)
-            if request.validation_feedback is not None:
-                request.workspace.joinpath("router.py").write_text(
-                    "def run(ctx, request):\n"
-                    "    return None\n"
-                    f"# revision {len(self.requests)}\n",
-                    encoding="utf-8",
-                )
-            return disposition
-
-    delegate = ChangingRevisionGenerator()
-    generator = _TimeOnlyGenerator(delegate, timeout_seconds=5400)
-    runner = harness["build_runner"](active_generator=generator)
-    job_id = _open_job(harness)
-
-    with pytest.raises(ValidationStateNoProgress) as raised:
-        runner.run_once(job_id)
-
-    assert _snapshot(harness, job_id).state == "validating"
-    assert validation_calls == 2
-    assert len(delegate.requests) == 2
-    assert generator.snapshot()["model_calls"] == 2
-    assert generator.snapshot()["generation_invocations"] == 2
-    assert delegate.conversation_entries == delegate.conversation_exits == 1
-    assert all(
-        json.loads(request.validation_feedback or "")["diagnostics"][0]["code"]
-        == "ValidationFailure"
-        for request in delegate.requests[1:]
-    )
-    assert raised.value.revision_control["reason"] == (
-        "same_validation_failure_after_candidate_delta"
-    )
-
-
 def test_distinct_validation_fingerprints_allow_separate_repairs(
     harness,
     monkeypatch: pytest.MonkeyPatch,
@@ -1589,7 +1564,12 @@ def test_noop_validation_revision_feedback_is_generic_structured_and_stable() ->
         "kind": "InvocationFailed",
         "message": "candidate execution failed",
         "frames": [
-            {"role": "caller", "path": "helpers.py", "line": 19, "function": "dispatch"},
+            {
+                "role": "caller",
+                "path": "helpers.py",
+                "line": 19,
+                "function": "dispatch",
+            },
             {"role": "symptom", "path": "router.py", "line": 41, "function": "run"},
         ],
     }
@@ -1674,9 +1654,24 @@ def test_validation_feedback_attaches_dynamic_context_only_to_invocation_error()
             "kind": "InvocationFailed",
             "message": "candidate execution failed",
             "frames": [
-                {"role": "upstream", "path": "engine.py", "line": 8, "function": "run_trial"},
-                {"role": "caller", "path": "helpers.py", "line": 12, "function": "dispatch"},
-                {"role": "symptom", "path": "worker.py", "line": 27, "function": "upsert_items"},
+                {
+                    "role": "upstream",
+                    "path": "engine.py",
+                    "line": 8,
+                    "function": "run_trial",
+                },
+                {
+                    "role": "caller",
+                    "path": "helpers.py",
+                    "line": 12,
+                    "function": "dispatch",
+                },
+                {
+                    "role": "symptom",
+                    "path": "worker.py",
+                    "line": 27,
+                    "function": "upsert_items",
+                },
             ],
         },
     ]
@@ -1730,14 +1725,24 @@ def test_validation_feedback_preserves_group_member_dynamic_context() -> None:
         "kind": "InvocationFailed",
         "message": "candidate execution failed",
         "frames": [
-            {"role": "symptom", "path": "first.py", "line": 3, "function": "prepare_candidate"},
+            {
+                "role": "symptom",
+                "path": "first.py",
+                "line": 3,
+                "function": "prepare_candidate",
+            },
         ],
     }
     assert feedback["diagnostics"][2] == {
         "kind": "InvocationFailed",
         "message": "candidate execution failed",
         "frames": [
-            {"role": "caller", "path": "second_helpers.py", "line": 7, "function": "dispatch"},
+            {
+                "role": "caller",
+                "path": "second_helpers.py",
+                "line": 7,
+                "function": "dispatch",
+            },
             {"role": "symptom", "path": "second.py", "line": 9, "function": "run"},
         ],
     }
@@ -1763,9 +1768,24 @@ def test_validation_feedback_preserves_only_allowlisted_database_codes() -> None
             "kind": "InvocationFailed",
             "message": "candidate execution failed",
             "frames": [
-                {"role": "upstream", "path": "worker.py", "line": 270, "function": "run_plan"},
-                {"role": "caller", "path": "worker.py", "line": 90, "function": "_probe"},
-                {"role": "symptom", "path": "repository.py", "line": 217, "function": "stage_listing"},
+                {
+                    "role": "upstream",
+                    "path": "worker.py",
+                    "line": 270,
+                    "function": "run_plan",
+                },
+                {
+                    "role": "caller",
+                    "path": "worker.py",
+                    "line": 90,
+                    "function": "_probe",
+                },
+                {
+                    "role": "symptom",
+                    "path": "repository.py",
+                    "line": 217,
+                    "function": "stage_listing",
+                },
             ],
         }
     ]
@@ -1804,7 +1824,12 @@ def test_validation_feedback_preserves_only_fixed_database_error_context() -> No
             "kind": "InvocationFailed",
             "message": "candidate execution failed",
             "frames": [
-                {"role": "symptom", "path": "repository.py", "line": 217, "function": "stage_listing"},
+                {
+                    "role": "symptom",
+                    "path": "repository.py",
+                    "line": 217,
+                    "function": "stage_listing",
+                },
             ],
         }
     ]

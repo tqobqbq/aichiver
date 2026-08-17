@@ -15,6 +15,7 @@ from webarchiver.application.platform_failures import (
     is_non_durable_platform_failure,
 )
 from webarchiver.db.models import ApexDomain, SiteAiPackage
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.route_packages.gates import (
     DataTransactionFence,
     GLOBAL_EXECUTION_GATE,
@@ -123,10 +124,10 @@ def test_child_handshake_requires_exact_valid_apex_identity() -> None:
         "apex_hostname": "example.test",
     }
 
-    assert invocation_child._parse_configuration(payload)[4:] == (
-        7,
-        "example.test",
-    )
+    for apex_domain_id in (-(1 << 31), -1, 0, (1 << 31) - 1):
+        assert invocation_child._parse_configuration(
+            {**payload, "apex_domain_id": apex_domain_id}
+        )[4:] == (apex_domain_id, "example.test")
     assert invocation_child._parse_configuration(
         {**payload, "apex_domain_id": None, "apex_hostname": None}
     )[4:] == (None, None)
@@ -134,8 +135,10 @@ def test_child_handshake_requires_exact_valid_apex_identity() -> None:
     invalid_payloads = (
         {key: value for key, value in payload.items() if key != "apex_hostname"},
         {**payload, "unexpected": True},
-        {**payload, "apex_domain_id": 0},
+        {**payload, "apex_domain_id": -(1 << 31) - 1},
+        {**payload, "apex_domain_id": 1 << 31},
         {**payload, "apex_domain_id": True},
+        {**payload, "apex_domain_id": 7.0},
         {**payload, "apex_hostname": None},
         {**payload, "apex_hostname": " example.test"},
     )
@@ -144,7 +147,13 @@ def test_child_handshake_requires_exact_valid_apex_identity() -> None:
             invocation_child._parse_configuration(invalid)
 
 
-def test_supervisor_resolves_apex_hostname_from_platform_transaction() -> None:
+@pytest.mark.parametrize(
+    "apex_domain_id",
+    (-(1 << 31), -1, 0, (1 << 31) - 1),
+)
+def test_supervisor_resolves_apex_hostname_from_platform_transaction(
+    apex_domain_id: int,
+) -> None:
     observed: list[tuple[str, object, int]] = []
 
     class Transaction:
@@ -160,10 +169,18 @@ def test_supervisor_resolves_apex_hostname_from_platform_transaction() -> None:
 
     assert linux_boundary._resolve_apex_identity(  # type: ignore[arg-type]
         Transaction(),
-        7,
-    ) == (7, "example.test")
+        apex_domain_id,
+    ) == (apex_domain_id, "example.test")
     assert "public.apex_domains" in observed[0][0]
-    assert observed[0][1:] == ((7,), 1)
+    assert observed[0][1:] == ((apex_domain_id,), 1)
+
+
+@pytest.mark.parametrize("value", (True, 0.0, "0", -(1 << 31) - 1, 1 << 31))
+def test_supervisor_rejects_non_integer_or_out_of_range_apex_identity(
+    value: object,
+) -> None:
+    with pytest.raises(ValueError, match="PostgreSQL INTEGER"):
+        linux_boundary._validate_apex_domain_id(value)
 
 
 @pytest.mark.parametrize(
@@ -433,10 +450,14 @@ def test_postgres_gate_uses_collision_free_two_int_keys_and_fence() -> None:
         return connection
 
     backend = PostgresAdvisoryGateBackend(connect)
-    shared = backend.try_acquire_shared(GateKey.package_generation(2**32))
+    shared = backend.try_acquire_shared(
+        GateKey.package_generation(SIGNED_INT32_MIN)
+    )
     assert shared is not None
     assert shared.mode is GateMode.SHARED
-    assert (1, 0) in [parameters for _sql, parameters in connections[0].calls]
+    assert (-1, SIGNED_INT32_MIN) in [
+        parameters for _sql, parameters in connections[0].calls
+    ]
     shared.release()
 
     exclusive = backend.acquire_exclusive(GLOBAL_EXECUTION_GATE, timeout=0)
@@ -459,10 +480,41 @@ def test_postgres_gate_uses_collision_free_two_int_keys_and_fence() -> None:
     exclusive.release()
 
 
+def test_postgres_gate_enables_autocommit_on_wrapped_driver_connection() -> None:
+    driver = _GateConnection()
+
+    class WrappedConnection:
+        def __init__(self) -> None:
+            self.driver_connection: _GateConnection | None = driver
+            self.autocommit = False
+
+        def cursor(self) -> _GateCursor:
+            assert self.driver_connection is not None
+            return self.driver_connection.cursor()
+
+        def close(self) -> None:
+            assert self.driver_connection is not None
+            self.driver_connection.close()
+            self.driver_connection = None
+
+    connection = WrappedConnection()
+    lease = PostgresAdvisoryGateBackend(
+        lambda: connection
+    ).try_acquire_shared(GLOBAL_EXECUTION_GATE)
+
+    assert lease is not None
+    assert connection.autocommit is False
+    assert driver.autocommit is True
+    lease.release()
+    assert connection.driver_connection is None
+
+
 def test_postgres_gate_assert_held_rejects_missing_exact_lock() -> None:
     connection = _GateConnection()
     backend = PostgresAdvisoryGateBackend(lambda: connection)
-    lease = backend.try_acquire_shared(GateKey.package_generation((1 << 32) - 1))
+    lease = backend.try_acquire_shared(
+        GateKey.package_generation(SIGNED_INT32_MAX)
+    )
     assert lease is not None
     connection.lock_held = False
 
@@ -472,7 +524,7 @@ def test_postgres_gate_assert_held_rejects_missing_exact_lock() -> None:
     assertion_parameters = next(
         parameters for sql, parameters in connection.calls if "FROM pg_locks" in sql
     )
-    assert assertion_parameters == (77, 0, (1 << 32) - 1, "ShareLock", 1)
+    assert assertion_parameters == (77, 0, SIGNED_INT32_MAX, "ShareLock", 1)
     lease.release()
 
 
@@ -568,6 +620,40 @@ def test_postgres_gate_discards_connection_when_autocommit_setup_fails() -> None
 
     assert connection.invalidated is True
     assert connection.closed is True
+
+
+def test_postgres_gate_discards_wrapper_when_driver_autocommit_fails() -> None:
+    class Driver:
+        @property
+        def autocommit(self) -> bool:
+            return False
+
+        @autocommit.setter
+        def autocommit(self, value: bool) -> None:
+            raise OSError(f"cannot set driver autocommit to {value}")
+
+    class WrappedConnection:
+        def __init__(self) -> None:
+            self.driver_connection: Driver | None = Driver()
+            self.invalidated = False
+            self.closed = False
+
+        def invalidate(self) -> None:
+            self.invalidated = True
+            self.driver_connection = None
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = WrappedConnection()
+    backend = PostgresAdvisoryGateBackend(lambda: connection)
+
+    with pytest.raises(GateBackendError, match="control lane is unavailable"):
+        backend.try_acquire_shared(GLOBAL_EXECUTION_GATE)
+
+    assert connection.invalidated is True
+    assert connection.closed is True
+    assert connection.driver_connection is None
 
 
 def test_quarantine_retains_lease_before_durable_poison_failure() -> None:
@@ -749,7 +835,6 @@ def test_route_state_reader_resolves_only_stable_routable_current(
             if model is ApexDomain:
                 assert identity == 11
                 return SimpleNamespace(
-                    is_deleted=False,
                     site_ai_package_id=0,
                     pending_site_ai_package_id=pending,
                     site_ai_package_waiting=waiting,
@@ -798,7 +883,6 @@ def test_route_state_reader_cancels_unavailable_snapshot_but_propagates_unknown(
         def get(self, model: object, identity: int) -> object:
             if model is ApexDomain:
                 return SimpleNamespace(
-                    is_deleted=False,
                     site_ai_package_id=7,
                     pending_site_ai_package_id=None,
                     site_ai_package_waiting=False,
@@ -858,6 +942,50 @@ def _resolved_contract() -> ResolvedPackageContract:
     return ResolvedPackageContract(
         PackageContract(tree, limits, ("router.py", "lifecycle.py")), limits
     )
+
+
+def test_linux_invocation_initializes_host_deadline_before_first_timeout(
+    tmp_path: Path,
+) -> None:
+    contract = _resolved_contract()
+    invocation = LinuxInvocation(
+        supervisor=SimpleNamespace(state_root=tmp_path),
+        contract=contract,
+        limits=InvocationLimits.parse(contract.effective_limits.validation),
+        authorization=SimpleNamespace(assert_active=lambda: None),
+    )
+    try:
+        assert invocation._host_command_deadline is None
+        assert invocation._listener is not None
+    finally:
+        invocation.close_ingress()
+        linux_boundary._remove_invocation_root(
+            invocation._root,
+            expected_parent=tmp_path,
+        )
+
+
+def test_linux_invocation_binds_control_socket_below_a_long_state_path(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / ("long-invocation-state-" + "x" * 96)
+    state_root.mkdir()
+    contract = _resolved_contract()
+    invocation = LinuxInvocation(
+        supervisor=SimpleNamespace(state_root=state_root),
+        contract=contract,
+        limits=InvocationLimits.parse(contract.effective_limits.validation),
+        authorization=SimpleNamespace(assert_active=lambda: None),
+    )
+    try:
+        assert len(str(invocation._control_path).encode()) > 107
+        assert invocation._control_path.is_socket()
+    finally:
+        invocation.close_ingress()
+        linux_boundary._remove_invocation_root(
+            invocation._root,
+            expected_parent=state_root,
+        )
 
 
 def test_production_execution_proves_and_pins_admission(tmp_path: Path) -> None:
@@ -1278,8 +1406,13 @@ def test_execution_boundary_failure_quarantines_both_route_leases(
         assert blocked.reason is RouteReason.EXECUTION_QUARANTINED
 
 
-def test_router_commits_only_after_ingress_child_and_rpc_cleanup(
+@pytest.mark.parametrize(
+    "package_id",
+    (SIGNED_INT32_MIN, -1, 0, SIGNED_INT32_MAX),
+)
+def test_router_accepts_every_signed_package_and_commits_after_cleanup(
     tmp_path: Path,
+    package_id: int,
 ) -> None:
     events: list[str] = []
 
@@ -1293,9 +1426,9 @@ def test_router_commits_only_after_ingress_child_and_rpc_cleanup(
     @contextmanager
     def transaction_scope(
         _limits: object,
-        package_id: int,
+        observed_package_id: int,
     ) -> Iterator[Transaction]:
-        assert package_id == 9
+        assert observed_package_id == package_id
         events.append("begin")
         yield Transaction()
 
@@ -1351,7 +1484,7 @@ def test_router_commits_only_after_ingress_child_and_rpc_cleanup(
         context_factory=context_factory,
         supervisor=Supervisor(),
     ).execute(
-        package_id=9,
+        package_id=package_id,
         contract=_resolved_contract(),
         request={"url": "https://example.test"},
         authorization=authorization,
@@ -1361,7 +1494,7 @@ def test_router_commits_only_after_ingress_child_and_rpc_cleanup(
         ),
     )
 
-    assert result == RouterExecutionResult(9, {"ok": True})
+    assert result == RouterExecutionResult(package_id, {"ok": True})
     assert events == [
         "authorize",
         "begin",
@@ -1377,6 +1510,28 @@ def test_router_commits_only_after_ingress_child_and_rpc_cleanup(
         "authorize",
         "commit",
     ]
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    (True, SIGNED_INT32_MIN - 1, SIGNED_INT32_MAX + 1),
+)
+def test_router_rejects_non_database_package_identity(package_id: object) -> None:
+    executor = RouterExecutor(
+        transaction_scope=lambda *_args: pytest.fail("transaction must not open"),
+        context_factory=lambda **_kwargs: pytest.fail("context must not open"),
+        supervisor=object(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ValueError, match="package_id"):
+        executor.execute(
+            package_id=package_id,  # type: ignore[arg-type]
+            contract=object(),  # type: ignore[arg-type]
+            request={},
+            authorization=SimpleNamespace(
+                assert_active=lambda: pytest.fail("authorization must not run")
+            ),
+        )
 
 
 @pytest.mark.parametrize(
@@ -1407,11 +1562,61 @@ def test_router_rejects_request_identity_that_differs_from_host_context(
         )
 
 
-def test_router_rejects_context_identity_that_differs_from_admission() -> None:
+@pytest.mark.parametrize(
+    "apex_domain_id",
+    (-(1 << 31), -1, 0, (1 << 31) - 1),
+)
+def test_router_binds_every_postgresql_integer_apex_identity(
+    apex_domain_id: int,
+) -> None:
     context = InvocationContext(
         value=object(),
         close=lambda: None,
-        apex_domain_id=8,
+        apex_domain_id=apex_domain_id,
+        apex_hostname="example.test",
+    )
+
+    assert router_runtime._bind_request_identity(
+        {},
+        context,
+        apex_domain_id=apex_domain_id,
+    ) == {
+        "apex_domain_id": apex_domain_id,
+        "apex_hostname": "example.test",
+    }
+
+
+@pytest.mark.parametrize("value", (True, 0.0, "0", -(1 << 31) - 1, 1 << 31))
+def test_router_rejects_non_integer_or_out_of_range_admitted_apex_identity(
+    value: object,
+) -> None:
+    context = InvocationContext(
+        value=object(),
+        close=lambda: None,
+        apex_domain_id=7,
+        apex_hostname="example.test",
+    )
+
+    with pytest.raises(ValueError, match="PostgreSQL INTEGER"):
+        router_runtime._bind_request_identity(
+            {},
+            context,
+            apex_domain_id=value,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    ("context_apex_domain_id", "admitted_apex_domain_id"),
+    ((8, 7), (True, 1)),
+)
+def test_router_rejects_context_identity_that_differs_from_admission(
+    context_apex_domain_id: object,
+    admitted_apex_domain_id: int,
+) -> None:
+    context = InvocationContext(
+        value=object(),
+        close=lambda: None,
+        apex_domain_id=context_apex_domain_id,  # type: ignore[arg-type]
         apex_hostname="example.test",
     )
 
@@ -1419,7 +1624,7 @@ def test_router_rejects_context_identity_that_differs_from_admission() -> None:
         router_runtime._bind_request_identity(
             {},
             context,
-            apex_domain_id=7,
+            apex_domain_id=admitted_apex_domain_id,
         )
 
 

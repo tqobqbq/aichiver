@@ -7,9 +7,6 @@ from sqlalchemy.orm import Session
 from webarchiver.db import codebooks
 from webarchiver.db.codebooks import (
     BidirectionalCodebook,
-    CONTENT_TYPE_CODEBOOK_CACHE_MAX_ENTRIES,
-    clear_codebook_caches,
-    codebook_cache_info,
     content_type_codes,
 )
 from webarchiver.db.models import ContentTypeCode
@@ -24,6 +21,16 @@ from webarchiver.http_content_type import (
 def db(postgres_database_engine: Engine) -> Session:
     with Session(postgres_database_engine, expire_on_commit=False) as session:
         yield session
+
+
+def _cached_content_type_entries() -> int:
+    with codebooks._LOCK:
+        return content_type_codes._cached_entries()
+
+
+def _clear_content_type_cache() -> None:
+    with codebooks._LOCK:
+        content_type_codes._clear()
 
 
 def test_hit_after_commit_skips_the_database(db: Session) -> None:
@@ -43,10 +50,9 @@ def test_hit_after_commit_skips_the_database(db: Session) -> None:
 
 def test_uncommitted_id_is_not_published(db: Session) -> None:
     content_type_codes.get_or_create(db, "text/html")
-    info = codebook_cache_info()
-    assert info["cached_entries"]["content_type_codes"] == 0
+    assert _cached_content_type_entries() == 0
     db.commit()
-    assert codebook_cache_info()["cached_entries"]["content_type_codes"] == 1
+    assert _cached_content_type_entries() == 1
 
 
 def test_uncommitted_entry_is_reused_without_requery_or_duplicate_staging(
@@ -71,19 +77,19 @@ def test_uncommitted_entry_is_reused_without_requery_or_duplicate_staging(
 
 
 def test_savepoint_commit_does_not_publish_before_root_commit(db: Session) -> None:
-    clear_codebook_caches()
+    _clear_content_type_cache()
     savepoint = db.begin_nested()
     ghost = content_type_codes.get_or_create(db, "application/x-nested")
     savepoint.commit()
 
-    assert codebook_cache_info()["cached_entries"]["content_type_codes"] == 0
+    assert _cached_content_type_entries() == 0
     db.rollback()
-    assert codebook_cache_info()["cached_entries"]["content_type_codes"] == 0
+    assert _cached_content_type_entries() == 0
 
     real = content_type_codes.get_or_create(db, "application/x-nested")
     db.commit()
     assert db.get(ContentTypeCode, real) is not None
-    assert codebook_cache_info()["cached_entries"]["content_type_codes"] == 1
+    assert _cached_content_type_entries() == 1
     assert ghost > 0
 
 
@@ -196,17 +202,6 @@ def test_persisted_identity_rejects_controls_before_removing_marker(
 ) -> None:
     with pytest.raises(ValueError, match="control characters"):
         normalize_persisted_content_type_identity(value)
-
-
-def test_clear_and_info_shapes() -> None:
-    clear_codebook_caches()
-    info = codebook_cache_info()
-    assert info["profile"] == "webarchiver-codebook-cache-v2"
-    assert info["max_entries"] == {
-        "content_type_codes": CONTENT_TYPE_CODEBOOK_CACHE_MAX_ENTRIES,
-    }
-    assert set(info["cached_entries"]) == {"content_type_codes"}
-    assert all(count == 0 for count in info["cached_entries"].values())
 
 
 def test_empty_name_rejected(db: Session) -> None:

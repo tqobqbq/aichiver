@@ -20,7 +20,13 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import Request as UrlRequest
 from uuid import uuid4
 
+from webarchiver.artifact_locator import unpack_artifact_id
 from webarchiver.capture.global_politeness import canonical_apex_hostname
+from webarchiver.capture_identity import (
+    CAPTURE_TIMEOUT_MAX_SECONDS,
+    capture_finished_at,
+    unpack_capture_id,
+)
 from webarchiver.capture.network_policy import require_http_url_syntax
 from webarchiver.capture.politeness import RateLimitDeferred, Throttle, apex_throttle
 from webarchiver.capture.request_cost import request_cost_for_url
@@ -75,7 +81,7 @@ class ArchiveRequest:
     method: str
     body: bytes
     content_type: str | None
-    started_at: datetime
+    elapsed_ns: int | None = None
     finished_at: datetime | None = None
     headers: Mapping[str, str] = field(default_factory=dict)
 
@@ -194,7 +200,7 @@ class ProductionHelperBackend(TransactionHelperBackend):
         if apex_domain_id is not None and (
             isinstance(apex_domain_id, bool)
             or not isinstance(apex_domain_id, int)
-            or apex_domain_id <= 0
+            or not -(1 << 31) <= apex_domain_id <= (1 << 31) - 1
         ):
             raise TypeError("production helper apex identifier is invalid")
         self.apex_domain_id = apex_domain_id
@@ -298,7 +304,7 @@ class ProductionHelperBackend(TransactionHelperBackend):
             _exact_keys(parameters, {"url"})
             url = _public_url(parameters.get("url"))
             self.authorization.assert_active()
-            value = _positive_id(self.store.submit_url(url))
+            value = _database_identifier(self.store.submit_url(url))
             self.authorization.assert_active()
             host_effect = HelperBackendEffect(
                 method=method,
@@ -312,7 +318,7 @@ class ProductionHelperBackend(TransactionHelperBackend):
             entrypoint = _plan_entrypoint(parameters.get("entrypoint"))
             interval_seconds = _plan_interval(parameters.get("interval_seconds"))
             self.authorization.assert_active()
-            value = _positive_id(
+            value = _database_identifier(
                 self.store.ensure_crawl_plan(entrypoint, interval_seconds)
             )
             self.authorization.assert_active()
@@ -338,7 +344,9 @@ class ProductionHelperBackend(TransactionHelperBackend):
                     "artifact content type must be a string or null",
                 )
             self.authorization.assert_active()
-            value = _positive_id(self.store.store_artifact(data, content_type))
+            value = _artifact_identifier(
+                self.store.store_artifact(data, content_type)
+            )
             self.authorization.assert_active()
             host_effect = HelperBackendEffect(
                 method=method,
@@ -351,6 +359,7 @@ class ProductionHelperBackend(TransactionHelperBackend):
         elif method == "archive_capture":
             request = _archive_request(parameters)
             request_timeout = _requested_timeout(parameters, timeout)
+            started_ns = time.monotonic_ns()
             response = self._fetch_http(
                 FetchRequest(
                     request.url,
@@ -362,10 +371,16 @@ class ProductionHelperBackend(TransactionHelperBackend):
                 timeout=request_timeout,
                 max_response_bytes=max_response_bytes,
             )
+            elapsed_ns = time.monotonic_ns() - started_ns
+            finished_at = datetime.now(UTC)
             self.authorization.assert_active()
             value = dict(
                 self.store.archive_capture(
-                    replace(request, finished_at=datetime.now(UTC)),
+                    replace(
+                        request,
+                        elapsed_ns=elapsed_ns,
+                        finished_at=finished_at,
+                    ),
                     response,
                 )
             )
@@ -584,9 +599,9 @@ class ProductionHelperFactory:
         if (
             isinstance(apex_domain_id, bool)
             or not isinstance(apex_domain_id, int)
-            or apex_domain_id <= 0
+            or not -(1 << 31) <= apex_domain_id <= (1 << 31) - 1
         ):
-            raise TypeError("production helper requires a positive apex identifier")
+            raise TypeError("production helper requires an INTEGER apex identifier")
         http: HttpTransport | None = None
         browser: BrowserTransport | None = None
         try:
@@ -693,25 +708,39 @@ def _archive_host_effect(
         raise TypeError("archive helper persistence evidence is invalid")
 
     capture_kind = persisted.get("capture_kind")
-    capture_id = _positive_id(persisted.get("capture_id"))
-    url_id = _positive_id(persisted.get("url_id"))
-    artifact_id = _positive_id(persisted.get("artifact_id"))
+    capture_id = _capture_identifier(persisted.get("capture_id"))
+    url_id = _database_identifier(persisted.get("url_id"))
+    artifact_id = _artifact_identifier(persisted.get("artifact_id"))
     request_artifact_id = (
-        _positive_id(persisted.get("request_artifact_id"))
+        _artifact_identifier(persisted.get("request_artifact_id"))
         if kind == "post"
         else None
     )
     response_artifact_id = (
-        _positive_id(persisted.get("response_artifact_id"))
+        _artifact_identifier(persisted.get("response_artifact_id"))
         if kind == "post"
         else None
     )
     finished_at = persisted.get("finished_at")
+    try:
+        decoded_finished_at = (
+            capture_finished_at(capture_id) if capture_id is not None else None
+        )
+        decoded_slot = (
+            unpack_capture_id(capture_id).generator_slot
+            if capture_id is not None
+            else None
+        )
+    except (TypeError, ValueError, OverflowError):
+        decoded_finished_at = None
+        decoded_slot = None
     if (
         capture_kind != kind
         or persisted.get("http_status") != response.status_code
         or not isinstance(finished_at, datetime)
         or finished_at.tzinfo is None
+        or decoded_finished_at != finished_at.astimezone(UTC)
+        or decoded_slot != 0
         or canonical_wire_url(persisted.get("final_url"))
         != canonical_wire_url(response.final_url)
         or (kind == "post" and response_artifact_id != artifact_id)
@@ -727,9 +756,7 @@ def _archive_host_effect(
         method=method,
         requested_url=canonical_wire_url(request.url),
         final_url=canonical_wire_url(response.final_url),
-        request_headers=tuple(
-            (name, value) for name, value in request.headers.items()
-        ),
+        request_headers=tuple((name, value) for name, value in request.headers.items()),
         status_code=response.status_code,
         content_type=response.content_type,
         response_body=response.body,
@@ -835,7 +862,6 @@ def _archive_request(parameters: Mapping[str, object]) -> ArchiveRequest:
         method,
         body,
         content_type,
-        started_at=datetime.now(UTC),
         headers=normalized_headers,
     )
 
@@ -843,7 +869,7 @@ def _archive_request(parameters: Mapping[str, object]) -> ArchiveRequest:
 def _requested_timeout(parameters: Mapping[str, object], remaining: float) -> float:
     value = parameters.get("timeout")
     if value is None:
-        return float(remaining)
+        return min(float(remaining), float(CAPTURE_TIMEOUT_MAX_SECONDS))
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
@@ -853,7 +879,16 @@ def _requested_timeout(parameters: Mapping[str, object], remaining: float) -> fl
         raise HelperCallError(
             "invalid_arguments", "timeout must be finite and positive"
         )
-    return min(float(value), float(remaining))
+    if float(value) > CAPTURE_TIMEOUT_MAX_SECONDS:
+        raise HelperCallError(
+            "invalid_arguments",
+            f"timeout must not exceed {CAPTURE_TIMEOUT_MAX_SECONDS} seconds",
+        )
+    return min(
+        float(value),
+        float(remaining),
+        float(CAPTURE_TIMEOUT_MAX_SECONDS),
+    )
 
 
 def _plan_entrypoint(value: object) -> str:
@@ -1141,10 +1176,34 @@ def _failure_cause(
     return BaseExceptionGroup(message, list(failures))
 
 
-def _positive_id(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+def _database_identifier(value: object) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not -(1 << 63) <= value <= (1 << 63) - 1
+    ):
         raise TypeError("transaction helper store returned an invalid identifier")
     return value
+
+
+def _capture_identifier(value: object) -> int:
+    try:
+        unpack_capture_id(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TypeError(
+            "transaction helper store returned an invalid Capture identifier"
+        ) from exc
+    return value  # type: ignore[return-value]
+
+
+def _artifact_identifier(value: object) -> int:
+    try:
+        unpack_artifact_id(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TypeError(
+            "transaction helper store returned an invalid Artifact identifier"
+        ) from exc
+    return value  # type: ignore[return-value]
 
 
 def _exact_keys(value: Mapping[str, object], expected: set[str]) -> None:

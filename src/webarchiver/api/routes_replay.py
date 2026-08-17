@@ -9,11 +9,9 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.application.capture_manifest import build_capture_debug_package
-from webarchiver.db.models import GetCapture, PostCapture
-from webarchiver.replay import capture_lookup, memento_http, memento_service, readiness_profiles
+from webarchiver.replay import capture_lookup, memento_http
 from webarchiver.replay.dependency_index import decide_replay_rewrite
-from webarchiver.replay.memento import cdxj_lookup_key_evidence, memento_headers_for_capture
+from webarchiver.replay.memento import memento_headers_for_capture
 from webarchiver.replay.rewriter import (
     replay_worker_runtime_script,
     rewrite_replay_css,
@@ -21,7 +19,6 @@ from webarchiver.replay.rewriter import (
     rewrite_replay_javascript,
 )
 from webarchiver.url_identity import (
-    canonical_wire_url,
     embedded_original_url,
     parse_unix_second,
     replay_url,
@@ -35,63 +32,6 @@ from webarchiver.settings import get_settings
 
 router = APIRouter(prefix="/api/replay", tags=["replay"])
 render_router = APIRouter(tags=["replay"])
-
-@router.get("/cdxj-lookup-key")
-def replay_cdxj_lookup_key(url: str = Query(...), timestamp: int = Query(..., ge=0)) -> dict[str, object]:
-    try:
-        return cdxj_lookup_key_evidence(canonical_wire_url(url), capture_second=timestamp)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/lookup-profile")
-def replay_lookup_profile(
-    url: str = Query(...),
-    timestamp: int | None = Query(default=None, ge=0),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    return _url_lookup(lambda: memento_service.lookup_profile(db, url, target_second=timestamp))
-
-
-@router.get("/temporal-coverage-profile")
-def replay_temporal_coverage_profile(
-    url: str = Query(...),
-    stale_gap_days: int = Query(default=30, ge=1, le=3650),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    return _url_lookup(lambda: memento_service.temporal_coverage_profile(db, url, stale_gap_days=stale_gap_days))
-
-
-@router.get("/timegate-preview")
-def replay_timegate_preview(
-    url: str = Query(...),
-    timestamp: int | None = Query(default=None, ge=0),
-    accept_datetime: str | None = Header(default=None, alias="Accept-Datetime"),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        target = timestamp if timestamp is not None else memento_http.parse_accept_datetime(accept_datetime)
-        profile = memento_service.timegate_preview(db, url, target_second=target)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if profile is None:
-        raise HTTPException(status_code=404, detail="memento not found")
-    return profile
-
-
-@router.get("/{capture_kind}/{capture_id}/readiness-profile")
-def replay_readiness_profile(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
-    package = build_capture_debug_package(db, capture_kind=capture_kind, capture_id=capture_id)
-    model = GetCapture if capture_kind == "get" else PostCapture if capture_kind == "post" else None
-    capture = (
-        db.query(model).filter(model.id == capture_id, model.is_deleted.is_(False)).one_or_none()
-        if model is not None
-        else None
-    )
-    if package is None or capture is None:
-        raise HTTPException(status_code=404, detail="capture not found")
-    return readiness_profiles.replay_readiness_profile(package, capture, capture_kind=capture_kind, capture_id=capture_id)
-
 
 @router.get("/timemap", response_model=None)
 def replay_timemap(
@@ -113,6 +53,8 @@ def replay_timemap(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except capture_lookup.ReplayStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if result.is_payload:
         return result.payload
     return Response(content=result.content or "", media_type=result.media_type)
@@ -134,6 +76,8 @@ def replay_timegate(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except capture_lookup.ReplayStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if redirect is None:
         raise HTTPException(status_code=404, detail="memento not found")
     response = RedirectResponse(url=redirect.memento_url, status_code=302)
@@ -199,7 +143,7 @@ async def render_archive(
         payload = capture_lookup.read_selection_bytes(selection)
     except capture_lookup.ReplayStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    content_type = capture_lookup.response_content_type(db, selection)
+    content_type = capture_lookup.response_content_type(selection)
     return _payload_response(
         db,
         selection=selection,
@@ -273,7 +217,7 @@ def _payload_response(
         app_origin=app_origin,
         replay_origin=replay_origin,
         lookup_ms=lookup_ms,
-        candidate_count=selection.candidate_count,
+        candidate_count=_probe_candidate_count(selection),
         capture_second=selection.capture_second,
     )
     return Response(
@@ -332,6 +276,16 @@ def _payload_headers(
         "X-Archive-Capture-Timestamp": str(capture_second),
         **extra,
     }
+
+
+def _probe_candidate_count(selection: capture_lookup.ReplaySelection) -> int:
+    count = selection.probe_candidate_count
+    if isinstance(count, bool) or not isinstance(count, int) or count not in {1, 2}:
+        raise HTTPException(
+            status_code=503,
+            detail="nearest replay selection has invalid probe metadata",
+        )
+    return count
 
 
 def _decode_text(payload: bytes, content_type: str | None) -> str:
@@ -394,13 +348,6 @@ def _origin(value: str) -> str:
     default = 80 if parts.scheme == "http" else 443
     host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
     return f"{parts.scheme}://{host}{f':{port}' if port is not None and port != default else ''}"
-
-
-def _url_lookup(operation):
-    try:
-        return operation()
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 __all__ = ["render_archive", "render_router", "router"]

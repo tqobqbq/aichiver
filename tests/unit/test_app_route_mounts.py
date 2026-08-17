@@ -69,12 +69,9 @@ def test_health_liveness_stays_ok_when_background_probe_has_an_error() -> None:
 def test_app_routes_expose_current_frontier_surface() -> None:
     paths = {route.path for route in app.router.routes}
 
-    assert "/api/frontier" in paths
     assert "/api/frontier/page" in paths
-    assert "/api/frontier/runtime-queue" in paths
     assert "/api/frontier/fast-feedback-policy" in paths
     assert "/api/frontier/run-next" in paths
-    assert "/api/frontier/seen-filter-key" in paths
     assert "/api/frontier/{frontier_id}/suppress" in paths
 
 
@@ -96,7 +93,7 @@ def test_fast_feedback_probabilities_can_be_updated_without_restart() -> None:
         }
         assert client.get("/api/frontier/fast-feedback-policy").json() == payload
     finally:
-        RUNTIME_FAST_FEEDBACK_PROBABILITIES.replace(previous)
+        RUNTIME_FAST_FEEDBACK_PROBABILITIES.update(previous.as_dict())
 
 
 def test_app_routes_keep_frontier_runtime_surface_small() -> None:

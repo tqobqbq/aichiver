@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import Engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.artifact_identity import artifact_content_key
+from webarchiver.artifact_locator import pack_artifact_id
+from webarchiver.application import topic_term_mining as topic_term_mining_module
 from webarchiver.application.topic_term_mining import (
     LexiconSnapshot,
     _lexicon_snapshot,
@@ -17,6 +19,7 @@ from webarchiver.application.topic_term_mining import (
     _upsert_candidates,
     mine_topic_terms_from_content,
 )
+from webarchiver.capture_identity import pack_capture_id, unpack_capture_id
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 from webarchiver.db.models import (
     ApexDomain,
@@ -26,6 +29,7 @@ from webarchiver.db.models import (
     FullDomain,
     GetCapture,
     GetUrl,
+    GetUrlState,
     SiteAiPackage,
     TopicPageLabelRecord,
     TopicTermCandidate,
@@ -38,11 +42,17 @@ from webarchiver.scoring.term_mining import (
     TermMiningParameters,
 )
 from webarchiver.scoring.topic_profile import TopicProfile
-from webarchiver.storage.shared import path_digest
+from webarchiver.url_identity import path_digest
+from webarchiver.time import PROJECT_EPOCH_UTC, encode_project_second
 
 
 @pytest.fixture()
-def db(postgres_database_engine: Engine):
+def db(postgres_database_engine: Engine, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        topic_term_mining_module.capture_lookup,
+        "read_selection_bytes",
+        lambda _selection: b"",
+    )
     session = sessionmaker(
         bind=postgres_database_engine,
         future=True,
@@ -58,11 +68,8 @@ def db(postgres_database_engine: Engine):
     session.flush()
     session.add(
         Artifact(
-            id=1,
-            file_id=1,
-            offset=0,
+            id=pack_artifact_id(1, 0),
             content_key=artifact_content_key(b""),
-            is_deleted=False,
         )
     )
     session.commit()
@@ -90,29 +97,43 @@ def _seed_url(db, *, host: str, path: str, topic_score: int, capture_id: int) ->
         is_https=True,
         path_digest=path_digest(path),
         path=path,
-        original_url=f"https://{host}{path}",
-        topic_score=topic_score,
     )
     db.add(row)
     db.flush()
-    captured_at = datetime.now(UTC)
+    stored_capture_id = _capture_id(capture_id)
     capture = GetCapture(
-        id=capture_id,
+        id=stored_capture_id,
         url_id=row.id,
-        artifact_id=1,
+        artifact_id=pack_artifact_id(1, 0),
         content_type_code=1,
         http_status=200,
-        started_at=captured_at,
-        finished_at=captured_at,
     )
-    db.add(capture)
-    row.last_capture_id = capture_id
+    db.add_all(
+        [
+            capture,
+            GetUrlState(
+                url_id=row.id,
+                topic_score=topic_score,
+                last_capture_id=stored_capture_id,
+            ),
+        ]
+    )
     db.commit()
     return row
 
 
+def _capture_id(logical_id: int) -> int:
+    finished_at = PROJECT_EPOCH_UTC + timedelta(seconds=logical_id)
+    return pack_capture_id(encode_project_second(finished_at), 0, 0)
+
+
 def _loader(texts: dict[int, str]):
-    return lambda _db, capture_id: texts.get(capture_id)
+    return lambda _db, _url_id, selection, _raw: texts.get(
+        int(selection.capture.id),
+        texts.get(
+            unpack_capture_id(int(selection.capture.id)).finished_project_second
+        ),
+    )
 
 
 _PARAMS = TermMiningParameters(min_positive_doc_freq=3, top_k=10)
@@ -121,15 +142,27 @@ _PARAMS = TermMiningParameters(min_positive_doc_freq=3, top_k=10)
 def test_mining_job_buckets_by_topic_score_and_upserts_pending_candidates(db) -> None:
     texts: dict[int, str] = {}
     for i in range(6):
-        _seed_url(db, host="one.example.com", path=f"/p{i}", topic_score=5, capture_id=100 + i)
+        _seed_url(
+            db, host="one.example.com", path=f"/p{i}", topic_score=5, capture_id=100 + i
+        )
         # "marimite" is already an alias in the active topic profile -> must be skipped;
         # "rosarium" is genuinely new vocabulary -> must be proposed
-        texts[100 + i] = f"marimite 玛莉亚的凝望 圣母在上 rosarium sequel announcement chapter{i}"
+        texts[_capture_id(100 + i)] = (
+            f"marimite 玛莉亚的凝望 圣母在上 rosarium sequel announcement chapter{i}"
+        )
     for i in range(6):
-        _seed_url(db, host=f"n{i}.example.net", path=f"/b{i}", topic_score=90, capture_id=200 + i)
-        texts[200 + i] = f"checkout cart shipping payment page{i}"
+        _seed_url(
+            db,
+            host=f"n{i}.example.net",
+            path=f"/b{i}",
+            topic_score=90,
+            capture_id=200 + i,
+        )
+        texts[_capture_id(200 + i)] = f"checkout cart shipping payment page{i}"
 
-    evidence = mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader(texts))
+    evidence = mine_topic_terms_from_content(
+        db, parameters=_PARAMS, text_loader=_loader(texts)
+    )
 
     assert evidence["positive_documents"] == 6
     assert evidence["background_documents"] == 6
@@ -151,20 +184,42 @@ def test_mining_job_buckets_by_topic_score_and_upserts_pending_candidates(db) ->
 
 
 def test_mining_job_skips_terms_already_known_to_review_or_profile(db) -> None:
-    db.add(TopicTermCandidate(term="rosarium", status=TopicTermStatus.REJECTED, evidence_json={}))
+    db.add(
+        TopicTermCandidate(
+            term="rosarium", status=TopicTermStatus.REJECTED, evidence_json={}
+        )
+    )
     db.commit()
     texts: dict[int, str] = {}
     for i in range(4):
-        _seed_url(db, host=f"h{i % 2}.example.com", path=f"/p{i}", topic_score=90, capture_id=300 + i)
-        texts[300 + i] = f"marimite 玛莉亚的凝望 圣母在上 rosarium story volume{i}"
+        _seed_url(
+            db,
+            host=f"h{i % 2}.example.com",
+            path=f"/p{i}",
+            topic_score=90,
+            capture_id=300 + i,
+        )
+        texts[_capture_id(300 + i)] = (
+            f"marimite 玛莉亚的凝望 圣母在上 rosarium story volume{i}"
+        )
     for i in range(4):
-        _seed_url(db, host=f"n{i}.example.net", path=f"/b{i}", topic_score=5, capture_id=400 + i)
-        texts[400 + i] = f"unrelated noise words page{i}"
+        _seed_url(
+            db,
+            host=f"n{i}.example.net",
+            path=f"/b{i}",
+            topic_score=5,
+            capture_id=400 + i,
+        )
+        texts[_capture_id(400 + i)] = f"unrelated noise words page{i}"
 
-    evidence = mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader(texts))
+    evidence = mine_topic_terms_from_content(
+        db, parameters=_PARAMS, text_loader=_loader(texts)
+    )
 
     assert evidence["skipped_known_terms"] >= 1
-    rows = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").all()
+    rows = (
+        db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").all()
+    )
     assert len(rows) == 1  # the rejected row was not duplicated or resurrected
     assert rows[0].status == TopicTermStatus.REJECTED
 
@@ -172,7 +227,9 @@ def test_mining_job_skips_terms_already_known_to_review_or_profile(db) -> None:
 def test_mining_job_counts_unreadable_captures_and_survives_empty_corpora(db) -> None:
     _seed_url(db, host="h0.example.com", path="/p0", topic_score=90, capture_id=500)
 
-    evidence = mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader({}))
+    evidence = mine_topic_terms_from_content(
+        db, parameters=_PARAMS, text_loader=_loader({})
+    )
 
     assert evidence["unreadable_documents"] == 1
     assert evidence["positive_documents"] == 0
@@ -182,10 +239,18 @@ def test_mining_job_counts_unreadable_captures_and_survives_empty_corpora(db) ->
 def test_mining_job_marks_term_review_ready_after_stable_independent_runs(db) -> None:
     texts: dict[int, str] = {}
     for i in range(4):
-        _seed_url(db, host="one.example.com", path=f"/p{i}", topic_score=90, capture_id=600 + i)
+        _seed_url(
+            db,
+            host="one.example.com",
+            path=f"/p{i}",
+            topic_score=90,
+            capture_id=600 + i,
+        )
         texts[600 + i] = f"marimite 玛莉亚的凝望 圣母在上 rosarium story first{i}"
     for i in range(4):
-        _seed_url(db, host="one.example.com", path=f"/b{i}", topic_score=5, capture_id=700 + i)
+        _seed_url(
+            db, host="one.example.com", path=f"/b{i}", topic_score=5, capture_id=700 + i
+        )
         texts[700 + i] = f"unrelated checkout shipping first{i}"
 
     mine_topic_terms_from_content(
@@ -196,10 +261,22 @@ def test_mining_job_marks_term_review_ready_after_stable_independent_runs(db) ->
     )
 
     for i in range(4):
-        _seed_url(db, host="one.example.com", path=f"/p-new-{i}", topic_score=90, capture_id=800 + i)
+        _seed_url(
+            db,
+            host="one.example.com",
+            path=f"/p-new-{i}",
+            topic_score=90,
+            capture_id=800 + i,
+        )
         texts[800 + i] = f"marimite 玛莉亚的凝望 圣母在上 rosarium sequel second{i}"
     for i in range(4):
-        _seed_url(db, host="one.example.com", path=f"/b-new-{i}", topic_score=5, capture_id=810 + i)
+        _seed_url(
+            db,
+            host="one.example.com",
+            path=f"/b-new-{i}",
+            topic_score=5,
+            capture_id=810 + i,
+        )
         texts[810 + i] = f"unrelated checkout shipping second{i}"
     mine_topic_terms_from_content(
         db,
@@ -208,7 +285,9 @@ def test_mining_job_marks_term_review_ready_after_stable_independent_runs(db) ->
         text_loader=_loader(texts),
     )
 
-    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    row = (
+        db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    )
     assert row.evidence_json["run_count"] == 2
     assert row.evidence_json["log_odds_stable"] is True
     assert row.evidence_json["review_ready"] is True
@@ -227,10 +306,22 @@ def test_mining_job_marks_term_review_ready_after_stable_independent_runs(db) ->
     }
 
     for i in range(4):
-        _seed_url(db, host="one.example.com", path=f"/p-drop-{i}", topic_score=90, capture_id=820 + i)
+        _seed_url(
+            db,
+            host="one.example.com",
+            path=f"/p-drop-{i}",
+            topic_score=90,
+            capture_id=820 + i,
+        )
         texts[820 + i] = f"marimite 玛莉亚的凝望 圣母在上 different vocabulary third{i}"
     for i in range(4):
-        _seed_url(db, host="one.example.com", path=f"/b-drop-{i}", topic_score=5, capture_id=830 + i)
+        _seed_url(
+            db,
+            host="one.example.com",
+            path=f"/b-drop-{i}",
+            topic_score=5,
+            capture_id=830 + i,
+        )
         texts[830 + i] = f"unrelated checkout shipping third{i}"
     mine_topic_terms_from_content(
         db,
@@ -242,26 +333,41 @@ def test_mining_job_marks_term_review_ready_after_stable_independent_runs(db) ->
     assert row.evidence_json["runs"][-1]["qualified"] is False
     assert row.evidence_json["review_ready"] is False
     assert {
-        key: row.evidence_json[key]
-        for key in last_qualified_stats
+        key: row.evidence_json[key] for key in last_qualified_stats
     } == last_qualified_stats
 
 
 def test_mining_job_overlapping_window_does_not_count_as_independent(db) -> None:
     texts: dict[int, str] = {}
     for i in range(4):
-        _seed_url(db, host="same.example.com", path=f"/p{i}", topic_score=90, capture_id=840 + i)
+        _seed_url(
+            db,
+            host="same.example.com",
+            path=f"/p{i}",
+            topic_score=90,
+            capture_id=840 + i,
+        )
         texts[840 + i] = f"marimite 玛莉亚的凝望 圣母在上 rosarium first{i}"
     for i in range(4):
-        _seed_url(db, host="same.example.com", path=f"/b{i}", topic_score=5, capture_id=850 + i)
+        _seed_url(
+            db,
+            host="same.example.com",
+            path=f"/b{i}",
+            topic_score=5,
+            capture_id=850 + i,
+        )
         texts[850 + i] = f"unrelated checkout shipping first{i}"
     mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader(texts))
 
-    _seed_url(db, host="same.example.com", path="/p-extra", topic_score=90, capture_id=860)
+    _seed_url(
+        db, host="same.example.com", path="/p-extra", topic_score=90, capture_id=860
+    )
     texts[860] = "marimite 玛莉亚的凝望 圣母在上 rosarium extra"
     mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader(texts))
 
-    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    row = (
+        db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    )
     assert row.evidence_json["run_count"] == 2
     assert row.evidence_json["runs"][-1]["independent"] is False
     assert row.evidence_json["review_ready"] is False
@@ -289,15 +395,29 @@ def test_mining_job_does_not_count_legacy_host_aware_run_history(db) -> None:
     db.commit()
     texts: dict[int, str] = {}
     for i in range(4):
-        _seed_url(db, host="same.example.com", path=f"/p{i}", topic_score=90, capture_id=900 + i)
+        _seed_url(
+            db,
+            host="same.example.com",
+            path=f"/p{i}",
+            topic_score=90,
+            capture_id=900 + i,
+        )
         texts[900 + i] = f"marimite 玛莉亚的凝望 圣母在上 rosarium story legacy{i}"
     for i in range(4):
-        _seed_url(db, host="same.example.com", path=f"/b{i}", topic_score=5, capture_id=950 + i)
+        _seed_url(
+            db,
+            host="same.example.com",
+            path=f"/b{i}",
+            topic_score=5,
+            capture_id=950 + i,
+        )
         texts[950 + i] = f"unrelated checkout shipping legacy{i}"
 
     mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader(texts))
 
-    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    row = (
+        db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    )
     assert row.evidence_json["profile"] == "content-term-mining-v5"
     assert row.evidence_json["run_count"] == 1
     assert row.evidence_json["review_ready"] is False
@@ -309,11 +429,23 @@ def test_mining_job_uses_latest_human_labels_as_hard_corpus_assignments(db) -> N
     strong_rows = []
     irrelevant_rows = []
     for i in range(3):
-        row = _seed_url(db, host=f"strong{i}.example.com", path="/p", topic_score=0, capture_id=1000 + i)
+        row = _seed_url(
+            db,
+            host=f"strong{i}.example.com",
+            path="/p",
+            topic_score=0,
+            capture_id=1000 + i,
+        )
         strong_rows.append(row)
         texts[1000 + i] = f"rosarium human-labeled page{i}"
     for i in range(3):
-        row = _seed_url(db, host=f"irrelevant{i}.example.com", path="/p", topic_score=100, capture_id=1100 + i)
+        row = _seed_url(
+            db,
+            host=f"irrelevant{i}.example.com",
+            path="/p",
+            topic_score=100,
+            capture_id=1100 + i,
+        )
         irrelevant_rows.append(row)
         texts[1100 + i] = f"unrelated human-labeled page{i}"
     for row in strong_rows:
@@ -322,7 +454,9 @@ def test_mining_job_uses_latest_human_labels_as_hard_corpus_assignments(db) -> N
         db.add(TopicPageLabelRecord(url_id=row.id, label=TopicPageLabel.IRRELEVANT))
     db.commit()
 
-    evidence = mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader(texts))
+    evidence = mine_topic_terms_from_content(
+        db, parameters=_PARAMS, text_loader=_loader(texts)
+    )
 
     assert evidence["human_strong_documents"] == 3
     assert evidence["human_irrelevant_documents"] == 3
@@ -342,19 +476,45 @@ def test_mining_job_decodes_non_utf8_html_before_scoring() -> None:
 def test_identical_text_captures_keep_their_independent_human_labels(db) -> None:
     texts: dict[int, str] = {}
     conflict_rows = [
-        _seed_url(db, host=f"conflict{i}.example", path="/same", topic_score=50, capture_id=1200 + i)
+        _seed_url(
+            db,
+            host=f"conflict{i}.example",
+            path="/same",
+            topic_score=50,
+            capture_id=1200 + i,
+        )
         for i in range(2)
     ]
     texts[1200] = texts[1201] = "the exact same normalized readable content"
-    db.add(TopicPageLabelRecord(url_id=conflict_rows[0].id, label=TopicPageLabel.STRONG))
-    db.add(TopicPageLabelRecord(url_id=conflict_rows[1].id, label=TopicPageLabel.IRRELEVANT))
+    db.add(
+        TopicPageLabelRecord(url_id=conflict_rows[0].id, label=TopicPageLabel.STRONG)
+    )
+    db.add(
+        TopicPageLabelRecord(
+            url_id=conflict_rows[1].id, label=TopicPageLabel.IRRELEVANT
+        )
+    )
     for i in range(3):
-        positive = _seed_url(db, host=f"positive{i}.example", path="/p", topic_score=0, capture_id=1210 + i)
-        background = _seed_url(db, host=f"background{i}.example", path="/b", topic_score=100, capture_id=1220 + i)
+        positive = _seed_url(
+            db,
+            host=f"positive{i}.example",
+            path="/p",
+            topic_score=0,
+            capture_id=1210 + i,
+        )
+        background = _seed_url(
+            db,
+            host=f"background{i}.example",
+            path="/b",
+            topic_score=100,
+            capture_id=1220 + i,
+        )
         texts[1210 + i] = f"rosarium human positive document {i}"
         texts[1220 + i] = f"checkout unrelated background document {i}"
         db.add(TopicPageLabelRecord(url_id=positive.id, label=TopicPageLabel.STRONG))
-        db.add(TopicPageLabelRecord(url_id=background.id, label=TopicPageLabel.IRRELEVANT))
+        db.add(
+            TopicPageLabelRecord(url_id=background.id, label=TopicPageLabel.IRRELEVANT)
+        )
     db.commit()
 
     evidence = mine_topic_terms_from_content(
@@ -392,7 +552,9 @@ def test_corpus_not_ready_does_not_append_negative_pending_run(db) -> None:
         text_loader=_loader({}),
     )
 
-    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    row = (
+        db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    )
     assert evidence["corpus_ready"] is False
     assert evidence["candidate_confidence"] == 0.0
     assert row.evidence_json == original
@@ -409,9 +571,13 @@ def test_pending_term_outside_top_k_remains_qualified(db) -> None:
     db.commit()
     texts: dict[int, str] = {}
     for i in range(4):
-        _seed_url(db, host=f"topic{i}.example", path="/p", topic_score=90, capture_id=1400 + i)
+        _seed_url(
+            db, host=f"topic{i}.example", path="/p", topic_score=90, capture_id=1400 + i
+        )
         texts[1400 + i] = f"marimite alpha beta zeta topic{i}"
-        _seed_url(db, host=f"noise{i}.example", path="/b", topic_score=5, capture_id=1410 + i)
+        _seed_url(
+            db, host=f"noise{i}.example", path="/b", topic_score=5, capture_id=1410 + i
+        )
         texts[1410 + i] = f"unrelated checkout background{i}"
 
     mine_topic_terms_from_content(
@@ -482,7 +648,9 @@ def test_fixed_folds_only_fallback_after_same_contract_high_overlap(db) -> None:
         capture_window_digest="window-one",
         window_sample=("a", "b", "c"),
     )
-    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    row = (
+        db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    )
     assert row.evidence_json["review_ready"] is False
     assert row.evidence_json["fixed_fold_fallback"] is False
 
@@ -613,7 +781,9 @@ def test_run_identity_changes_when_same_capture_is_relabelled(db) -> None:
         text_loader=_loader(texts),
     )
 
-    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    row = (
+        db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    )
     assert first["run_id"] != second["run_id"]
     assert first["capture_window_digest"] != second["capture_window_digest"]
     assert len(row.evidence_json["runs"]) == 2

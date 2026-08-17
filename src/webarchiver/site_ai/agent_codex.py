@@ -379,11 +379,6 @@ def site_ai_codex_model_policy(
     }
 
 
-def resolve_site_ai_codex_model(model: str | None = None) -> tuple[str, str]:
-    policy = _validated_model_policy(model, None)
-    return str(policy["model"]), str(policy["selection_source"])
-
-
 def _validated_model_policy(
     model: str | None,
     reasoning_effort: str | None = None,

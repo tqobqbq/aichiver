@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
 from threading import Lock
 
 import pytest
@@ -16,7 +15,7 @@ from webarchiver.route_packages.execution_context import (
     bind_execution_scope,
     current_execution_scope,
 )
-from webarchiver.route_packages.routing import RouteDecision, RouteReason
+from webarchiver.route_packages.routing import RouteDecision
 
 
 class _Session:
@@ -74,10 +73,8 @@ class _Sessions:
             return session
 
 
-@dataclass(frozen=True, slots=True)
 class _Blocked:
-    decision: RouteDecision
-    reason: RouteReason
+    pass
 
 
 class _GlobalScope:
@@ -161,11 +158,7 @@ class _RouteScope:
         self.frontier.events_log.append("route_scope_enter")
         event = self.frontier.events.popleft() if self.frontier.events else "rollover"
         if isinstance(event, _Blocked):
-            self.routed = RoutedSweepPoll(
-                poll=None,
-                blocked=event.decision,
-                reason=event.reason,
-            )
+            self.routed = RoutedSweepPoll(poll=None)
         else:
             with bind_execution_scope(self):
                 self.selection_session = self.session_factory()
@@ -175,7 +168,7 @@ class _RouteScope:
                     if isinstance(event, SweepItem):
                         if event.url_id in self.exclude_url_ids:
                             raise AssertionError("excluded URL was selected")
-                        poll = SweepPoll(kind="item", round_number=1, item=event)
+                        poll = SweepPoll(kind="item", item=event)
                         self.routed = RoutedSweepPoll(
                             poll=poll,
                             admission=_Admission(self),
@@ -188,10 +181,7 @@ class _RouteScope:
                         self.routed = RoutedSweepPoll(
                             poll=SweepPoll(
                                 kind=kind,  # type: ignore[arg-type]
-                                round_number=2 if kind == "rollover" else 1,
-                                completed_round_number=(
-                                    1 if kind == "rollover" else None
-                                ),
+                                wait_seconds=0.001 if kind == "round_wait" else None,
                             )
                         )
                 finally:
@@ -514,7 +504,7 @@ def test_maintenance_block_does_not_poll_or_consume_an_iteration() -> None:
     events: list[str] = []
     sessions = _Sessions(events)
     frontier = _Frontier(
-        [_Blocked(RouteDecision.MAINTENANCE, RouteReason.GLOBAL_GATE_BUSY)],
+        [_Blocked()],
         events_log=events,
     )
     stop_checks = 0
@@ -540,6 +530,17 @@ def test_maintenance_block_does_not_poll_or_consume_an_iteration() -> None:
     assert frontier.flush_calls == [(sessions.created[0], frontier.global_scopes[0])]
     assert events.index("route_scope_exit") < events.index("global_scope_enter:0")
     assert events.index("global_scope_enter:0") < events.index("session_open:0")
+
+
+def test_round_wait_parks_selection_until_the_frontier_deadline() -> None:
+    item = _item()
+    frontier = _Frontier(["round_wait", item])
+
+    evidence = _pool(frontier, idle_sleep_seconds=0.001).crawl(max_iterations=1)
+
+    assert evidence["iterations"] == 1
+    assert frontier.executed == [item.url_id]
+    assert frontier.polls == 2
 
 
 def test_successful_execution_is_not_requeued_when_worker_session_close_fails() -> None:

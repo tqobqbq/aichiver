@@ -46,11 +46,11 @@ export const OperatorDashboard = () => {
   const sweepRows = failed
     ? []
     : [
-        { primary: 'Round', secondary: String(sweep.round_number ?? 0) },
-        { primary: 'Watermark', secondary: `${sweep.watermark ?? 0} / scan ${sweep.scan_id ?? 0}` },
+        { primary: 'Persisted cursor', secondary: String(sweep.persisted_cursor ?? 0) },
+        { primary: 'Volatile cursor', secondary: `${sweep.volatile_cursor ?? 0} / scan ${sweep.scan_id ?? 0}` },
         { primary: 'Queue size', secondary: String(sweep.queue_size ?? 0) },
-        { primary: 'Selected', secondary: String(sweep.selected_count ?? 0) },
-        { primary: 'Unflushed', secondary: String(sweep.unflushed_outcomes ?? 0) },
+        { primary: 'In flight', secondary: String(sweep.in_flight_count ?? 0) },
+        { primary: 'Settled since flush', secondary: String(sweep.settled_since_flush ?? 0) },
       ];
 
   const packageRows = failed
@@ -90,7 +90,7 @@ export const OperatorDashboard = () => {
       </Panel>
       <Panel
         title="Sweep Status"
-        pill={failed ? 'Unavailable' : loading ? 'Loading' : `round ${sweep.round_number ?? 0}`}
+        pill={failed ? 'Unavailable' : loading ? 'Loading' : `cursor ${sweep.persisted_cursor ?? 0}`}
         pillTone={failed ? 'bad' : (sweep.queue_size ?? 0) > 0 ? 'ok' : 'info'}
       >
         <KeyValueList rows={sweepRows} emptyLabel="Sweep data unavailable" loading={loading} />

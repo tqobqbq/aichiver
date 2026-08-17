@@ -20,6 +20,7 @@ import webarchiver.site_ai.package_tree as package_tree_module
 import webarchiver.site_ai.package_layout as package_layout_module
 import webarchiver.site_ai.package_releases as package_releases_module
 import webarchiver.site_ai.package_repository as package_repository_module
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.package_layout import PackageLayout, PackageLayoutError
 from webarchiver.site_ai.package_releases import (
@@ -137,6 +138,60 @@ def test_layout_requires_default_package_to_belong_to_main_project(
             default_package_root=default,
             project_root=project,
         )
+
+
+def test_package_ids_use_full_signed_int32_with_zero_reserved_for_default(
+    tmp_path: Path,
+) -> None:
+    layout, _repository, _releases = _store(tmp_path)
+
+    for value in (SIGNED_INT32_MIN, -1, 0, 1, SIGNED_INT32_MAX):
+        assert package_layout_module.package_id(value) == value
+        assert package_layout_module.package_id(str(value)) == value
+        if value != 0:
+            assert package_layout_module.nondefault_package_id(value) == value
+
+    assert layout.accepted_ref(SIGNED_INT32_MIN) == (
+        f"refs/packages/{SIGNED_INT32_MIN}/accepted"
+    )
+    assert layout.package_releases(SIGNED_INT32_MIN).name == str(SIGNED_INT32_MIN)
+    assert layout.pointer(SIGNED_INT32_MIN).name == f"{SIGNED_INT32_MIN}.json"
+    assert layout.pointer_lock(SIGNED_INT32_MIN).name == f"{SIGNED_INT32_MIN}.lock"
+    assert layout.candidate(str(SIGNED_INT32_MIN)).name == str(SIGNED_INT32_MIN)
+    assert layout.publishing_ref(
+        SIGNED_INT32_MIN,
+        str(SIGNED_INT32_MIN),
+        "candidate",
+    ) == (
+        f"refs/packages/{SIGNED_INT32_MIN}/publishing/"
+        f"{SIGNED_INT32_MIN}/candidate"
+    )
+
+    with pytest.raises(PackageLayoutError, match="package 0"):
+        package_layout_module.nondefault_package_id(0)
+    with pytest.raises(PackageLayoutError, match="package 0"):
+        layout.accepted_ref(0)
+    for invalid in (
+        True,
+        SIGNED_INT32_MIN - 1,
+        SIGNED_INT32_MAX + 1,
+        "-01",
+        "-0",
+        "+1",
+        " -1",
+        "-1 ",
+    ):
+        with pytest.raises(PackageLayoutError):
+            package_layout_module.package_id(invalid)
+    for invalid_job in (
+        "-0",
+        "-01",
+        str(SIGNED_INT32_MIN - 1),
+        "-unsafe",
+        "../-1",
+    ):
+        with pytest.raises(PackageLayoutError):
+            package_layout_module.normalize_job_id(invalid_job)
 
 
 def test_layout_durably_creates_every_missing_ancestor_once(
@@ -2093,6 +2148,48 @@ def test_default_package_zero_reads_project_source_without_git_or_pointer(
     assert snapshot.commit_oid is None
     assert snapshot.tree_oid is None
     assert repository.accepted_commit(1) is None
+
+
+def test_negative_package_round_trips_through_git_release_and_runtime_storage(
+    tmp_path: Path,
+) -> None:
+    layout, repository, releases = _store(tmp_path)
+    package = SIGNED_INT32_MIN
+    tree = _tree(("router.py", b"negative package", REGULAR_FILE_MODE))
+    job = str(SIGNED_INT32_MIN)
+    prepared = _prepare(repository, package, job, tree)
+    release = releases.materialize_prepared(prepared)
+
+    assert prepared.accepted_ref == f"refs/packages/{package}/accepted"
+    assert prepared.candidate_ref == (
+        f"refs/packages/{package}/publishing/{job}/candidate"
+    )
+    assert repository.publishing_refs()[0].package_id == package
+    repository.advance_accepted(prepared)
+    snapshot = releases.activate(release, expected_current=None)
+
+    assert repository.accepted_refs() == ((package, prepared.commit_oid),)
+    assert releases.runtime_package_ids() == (package,)
+    assert releases.current(package) == snapshot
+    assert snapshot.package_id == package
+    assert snapshot.source == (
+        layout.release(package, prepared.commit_oid) / "source"
+    )
+
+
+def test_negative_package_runtime_transient_names_round_trip(tmp_path: Path) -> None:
+    layout, _repository, releases = _store(tmp_path)
+    package = -1
+    staging = layout.staged_release(package, "a" * 32)
+    staging.mkdir()
+    pointer = layout.pointers / f".{layout.pointer(package).name}.{'b' * 32}.tmp"
+    pointer.write_bytes(b"temporary")
+
+    assert releases.transient_package_ids() == (package,)
+    removed_staging, removed_pointers = releases.cleanup_transients(package)
+    assert removed_staging == (staging.name,)
+    assert removed_pointers == (pointer.name,)
+    assert releases.transient_package_ids() == ()
 
 
 def test_incomplete_or_corrupt_release_cannot_be_used(

@@ -9,16 +9,24 @@ G2把显式提交的GET URL扩展成持续sweep。它只持久化URL身份、准
 
 ## 持久事实
 
-`get_urls`保存：
+`get_urls`只保存冷身份：
 
-- `(full_domain_id, is_https, path_digest)`身份及用于碰撞复核/回放的原始`path`；
+- `(full_domain_id, is_https, path_digest)`身份，其中`path_digest`是完整XXH3-128 UUID，原始`path`用于
+  摘要命中后的碰撞复核和回放。
+
+一对一的`get_url_states(url_id)`保存热状态：
+
 - score/topic_score/uncertainty与suppression；
-- 最近attempt/success时间；
+- 最近attempt/success ProjectSecond时间；
 - 最近HTTP/result摘要和consecutive failures。
 
-`sweep_state`保存连续完成水位、轮次开始时间和轮次号。`sweep_completions`只保存当前轮次尚未被水位
-消费的`url_id`证明，不重复保存round或outcome；rollover与清空遗留marker在同一transaction提交。
-FIFO、fast-feedback lane、in-flight集合、marker通知buffer和round tail只在进程内。
+创建GET identity时同transaction建立state行；sweep明确join两表。这样每轮更新attempt摘要不会重写带
+完整path的身份tuple。`last_error_kind` 在库内是 nullable SMALLINT code，代码和API边界使用稳定的
+字符串枚举；已发布code只能追加，不能重排或复用。
+
+`sweep_state`只有singleton `id`、完成水位`cursor`和本轮起点`sweep_started_at`。数据库没有
+`sweep_completions`、durable round number、逐URL claim或outcome表。scan position、FIFO、fast-feedback
+lane、in-flight集合、完成前缀和round tail都只在单coordinator进程内。
 
 普通Site-AI routed fetch默认不创建capture、Artifact或record。frontier已有的URL/domain和调度事实不属于
 隐式内容写入；package只有显式调用archive capture或其他持久化接口才保存内容。
@@ -27,13 +35,19 @@ FIFO、fast-feedback lane、in-flight集合、marker通知buffer和round tail只
 
 每轮按`get_urls.id`升序扫描，并以轮次开始时的max ID作为普通lane尾界。`topic_score`只在发现准入时
 使用，不重新排序已准入URL。fast-feedback lane可先于普通FIFO执行，但仍受同一安全、gate和transport
-规则，并计入同一完成屏障。
+规则，并计入同一完成屏障。`get_urls.id`的Identity使用`CACHE 1024`，所以ID允许有gap；cursor是水位，
+不是连续行号或已处理数量。
 
-RUN success把package authored effects、URL success摘要和该URL的completion marker放在同一个
-invocation transaction；普通失败把URL failure摘要和相同结构的marker放在同一个平台transaction；
-取消只写该URL的marker，不写attempt/result。outcome由URL结算事实或其缺省表达，不在marker中重复保存。
-cursor flush先验证durable marker，再在同一个transaction推进连续水位并删除已消费marker。进程崩溃从
-水位和marker恢复；已提交的URL不因内存通知丢失而重复运行。
+RUN success把package authored effects和URL success摘要放在同一个invocation transaction；普通失败在
+平台transaction提交URL failure摘要；waiting/updating取消不写attempt/result。对应durable outcome已经
+确定后，coordinator才从in-flight移除URL，并按`min(scan_id, min(queue ∪ in-flight)-1)`推进安全前缀。
+多worker乱序完成不能越过更早的pending项。
+
+cursor不逐项写盘：默认累计约1,024次结算或约30秒后批量flush，barrier、rollover和正常shutdown也会
+尝试flush。重启从持久cursor之后重扫，并以`last_attempted_at IS NULL OR last_attempted_at <
+sweep_started_at`过滤本轮已经提交的attempt。落盘水位可能滞后，crash因此可能重复扫描或让没有attempt
+时间的取消项再次经过gate；设计不声称exactly-once。rollover在一个transaction内写`cursor=0`和严格递增
+的数据库ProjectSecond，round tail在重启时重新读取。
 
 ## 路由准入与 Cursor
 
@@ -62,8 +76,9 @@ acquire global shared lease
 → reread status/binding/snapshot
 → router.py:run(ctx, bounded request)
 → close ingress and drain invocation
-→ COMMIT package effects + URL settlement + marker, or ROLLBACK
-→ verify marker and atomically advance cursor + delete consumed markers
+→ COMMIT package effects + URL settlement, or ROLLBACK
+→ settle the process-local selection and advance only the safe completion prefix
+→ lazily flush the singleton cursor
 ```
 
 默认current是package `0`，不是NULL哨兵。路由不使用旧script ID、编号crawler或manifest。pending从不参与
@@ -94,8 +109,9 @@ package只能对helper加严或添加AND window。
 - pending永不运行；
 - 更新共享package期间没有新旧snapshot混跑；
 - 普通fetch前后内容表/object bytes不增长，除非package显式保存；
-- crash重启从完成水位恢复，不越过未结算项。
-- 多worker乱序完成时，水位只越过连续已结算前缀；COMMIT回包丢失后以marker恢复且不重跑。
+- crash重启从持久水位恢复，已提交attempt由本轮时间过滤，允许水位滞后造成的有界重复；
+- 多worker乱序完成时，水位只越过连续已结算前缀，绝不越过未结算项；
+- schema中没有completion marker或round number，单数据库只运行一个拥有该易失完成前缀的coordinator。
 
 当前本机CLI名称和参数以`python3 -m webarchiver.main --help`为准；不要从历史命令或测试文件推断
 mounted运行面。

@@ -20,6 +20,7 @@ from webarchiver.ai.cli_runtime import (
     resolve_claude_binary,
     run_process_tree,
 )
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.runtime_safety import (
     SQLALCHEMY_CEXT_RUNTIME_DISABLED,
     SQLALCHEMY_CEXT_RUNTIME_ENV,
@@ -968,7 +969,12 @@ def _codex_permission_profile_status(
             project_root=package_project,
         )
         package_layout.ensure_directories()
-        canary_package_id = secrets.randbelow(9_000_000_000) + 1_000_000_000
+        canary_package_id = (
+            secrets.randbelow(SIGNED_INT32_MAX - SIGNED_INT32_MIN)
+            + SIGNED_INT32_MIN
+        )
+        if canary_package_id >= 0:
+            canary_package_id += 1
         guardian_lock = package_layout.pointer_lock(canary_package_id)
         try:
             with package_asset_lock(package_layout, canary_package_id) as seed_lease:

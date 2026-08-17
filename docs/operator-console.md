@@ -34,7 +34,8 @@
 ## Archive 与离线回放
 
 Archive 先搜索 URL identity，再按 cursor 加载其完整 capture 时间线。时间输入和普通 API 输出均使用
-非负整数 Unix 秒；数据库仍保存 timezone-aware `TIMESTAMPTZ`。
+非负整数 Unix 秒；数据库实际保存从 `2026-08-01T00:00:00Z` 起算的 32 位 `ProjectSecond` 整秒，ORM/API
+边界才转换为 aware UTC 时间或 Unix 秒；这些平台时间列不保存 `TIMESTAMPTZ`。
 
 GET 分享地址为：
 
@@ -42,8 +43,15 @@ GET 分享地址为：
 {APP_ORIGIN}/render/{unix_second}/{canonical_wire_url}
 ```
 
-目标秒不必精确命中。后端在该 URL 的已持久化 GET capture 中选择绝对时间距离最近者；等距选较早者，
-同秒选较小 capture ID。Timemap 和 Timegate 只含 GET。
+目标秒不必精确命中。ordinary nearest 不加载该 URL 的完整历史：候选 SQL 对 `(url_id, id)` 复合索引做
+左右两个有界 probe，最多返回两条，再按完成秒的绝对距离选择；等距选较早秒，同一秒内不承诺具体
+capture ID。Timemap 和 Timegate 只含 GET；lookup profile 只验证边界与被选项，temporal coverage 也按
+keyset page 加一条 lookahead 有界读取。完整 timeline 必须由调用方显式逐页取得，不存在单请求全量入口。
+
+Capture 行没有独立 `started_at`/`finished_at`：界面时间从主键高位的 finished ProjectSecond 解码。主键低
+24 位是 10 ms duration tick，可能因极少的主键冲突递增，只适合作为近似诊断值。
+控制台把 Capture ID 当作十进制字符串透传和显示，不转换成 JavaScript `number`；GET/POST kind 是身份的
+另一部分，不能只凭数值 ID 混合两表。
 
 搜索、timeline 和 replay 都只使用同一 `canonical_wire_url` identity；UI 不发送 Unicode/percent legacy
 候选，后端也不做 equivalent-row 聚合。canonical identity 未命中时显示空结果，而不是兼容猜测。
@@ -63,6 +71,12 @@ HTML、CSS、module URL 和常见动态浏览器请求会被改写到 REPLAY ori
 Manual Capture 支持 GET 与 POST。POST 需要显式 Content-Type 和 request body；结果会显示 capture 或
 结构化失败原因。Frontier 列表支持稳定 cursor、run-next、retry 和带人工原因的 suppress。Domain、
 Crawl Plans 和 Executions 各自分页；选中执行事实后可查看 capture trace。
+
+Frontier 状态同时显示 persisted cursor 和 volatile cursor。后者是当前进程已经安全结算的前缀，可以暂时
+领先前者；系统按批次或时间间隔刷盘，crash 后从 persisted cursor 重扫，并用本轮 attempt 时间跳过已提交
+请求。数据库没有逐 URL completion marker 或 round number，因此运维上应接受少量重复扫描，不应把两个
+cursor 的短暂差值当成数据丢失。`get_urls.id`使用 sequence cache，ID gap也属正常；cursor是水位而非
+已处理行数。
 
 POST 是 fire-once 请求，不进入 GET sweep，也不会由框架自动重试。操作按钮处于 pending 时会禁用，
 避免重复提交。
@@ -105,7 +119,8 @@ delete coordinator尚未通过 readiness/集成验证，UI/API应明确失败，
 ## Data 与 Review
 
 Data 默认使用 PostgreSQL planner estimate，不为大表自动执行精确 `COUNT(*)`。筛选、排序和 keyset
-分页均在后端完成；credential 等敏感列遮蔽，artifact 正文不内联，也没有任意 SQL 控制台。
+分页均在后端完成；credential 等敏感列遮蔽，artifact 正文不内联，也没有任意 SQL 控制台。当前唯一
+数据库基线是 PostgreSQL 18，Capture 表不分区；控制台不提供旧版本或分区路由兼容层。
 
 Review 聚合四类判断：Topic Relevance 使用 `topic_page_labels`，继续影响已有主题学习链路；Capture
 Quality、Search Relevance 和 Link Importance 写入 `human_labels`。通用标签是append-only，人为纠错通过
@@ -124,6 +139,9 @@ Quality、Search Relevance 和 Link Importance 写入 `human_labels`。通用标
 - `max_link_candidates_per_page`、`frontier_model_save_every_updates`；
 - `escalation_enabled`、`escalation_max_tiers`、`proxy_pool_enabled`、`proxy_cooldown_seconds`；
 - 两组`site_ai_validation_*` / `site_ai_runtime_*` invocation defaults。
+
+两个 fetch timeout 的当前校验上限均为 165,600 秒（46 小时）；这是允许的配置上限，不是默认值，也不会
+扩大 Site-AI invocation/plan 自己的总 wall-time budget。
 
 Site-AI 的 validation/runtime 全局 defaults也从 Settings 编辑。两组都包含 `wall_seconds`、
 `memory_bytes`、`pids`、`scratch_bytes`、`result_bytes`、`log_bytes` 和 `rpc_bytes`；package

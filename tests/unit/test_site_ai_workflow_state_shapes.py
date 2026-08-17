@@ -34,7 +34,6 @@ from webarchiver.site_ai.workflow_state import (
     require_job_snapshot,
 )
 
-
 DIGEST = "a" * 64
 EXPIRY = datetime(2030, 1, 1, tzinfo=UTC)
 
@@ -401,9 +400,32 @@ def test_claim_epoch_must_be_a_nonnegative_integer(
         )
 
 
-@pytest.mark.parametrize("field", ("job_id", "apex_domain_id", "target_package_id"))
-@pytest.mark.parametrize("value", (0, -1, True, "1"))
-def test_persisted_ids_must_be_positive_integers(
+@pytest.mark.parametrize("value", (-(1 << 31), -1, 0, (1 << 31) - 1))
+def test_job_id_accepts_full_database_integer_range(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+    value: int,
+) -> None:
+    snapshot = replace(_snapshot(OP_CREATE, STATE_GENERATING), job_id=value)
+
+    assert boundary(snapshot).job_id == value
+
+
+@pytest.mark.parametrize("value", (-(1 << 31), -1, 1, (1 << 31) - 1))
+def test_target_package_id_accepts_full_nonzero_database_integer_range(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+    value: int,
+) -> None:
+    snapshot = replace(
+        _snapshot(OP_CREATE, STATE_GENERATING),
+        target_package_id=value,
+    )
+
+    assert boundary(snapshot).target_package_id == value
+
+
+@pytest.mark.parametrize("field", ("job_id", "target_package_id"))
+@pytest.mark.parametrize("value", (True, "1", 1.0, -(1 << 31) - 1, 1 << 31))
+def test_persisted_ids_reject_non_database_integers(
     boundary: Callable[[JobSnapshot], JobSnapshot],
     field: str,
     value: object,
@@ -413,6 +435,45 @@ def test_persisted_ids_must_be_positive_integers(
             replace(
                 _snapshot(OP_CREATE, STATE_GENERATING),
                 **{field: value},
+            )
+        )
+
+
+def test_target_package_id_rejects_reserved_default(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+) -> None:
+    with pytest.raises(WorkflowInvariantError, match="target package id"):
+        boundary(
+            replace(
+                _snapshot(OP_CREATE, STATE_GENERATING),
+                target_package_id=0,
+            )
+        )
+
+
+@pytest.mark.parametrize("value", (-(1 << 31), -1, 0, (1 << 31) - 1))
+def test_apex_id_accepts_full_database_integer_range(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+    value: int,
+) -> None:
+    snapshot = replace(
+        _snapshot(OP_CREATE, STATE_GENERATING),
+        apex_domain_id=value,
+    )
+
+    assert boundary(snapshot) == snapshot
+
+
+@pytest.mark.parametrize("value", (True, "1", 1.0, -(1 << 31) - 1, 1 << 31))
+def test_apex_id_rejects_non_database_integers(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+    value: object,
+) -> None:
+    with pytest.raises(WorkflowInvariantError, match="apex domain id"):
+        boundary(
+            replace(
+                _snapshot(OP_CREATE, STATE_GENERATING),
+                apex_domain_id=value,  # type: ignore[arg-type]
             )
         )
 

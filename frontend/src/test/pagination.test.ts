@@ -1,8 +1,13 @@
 import type { InfiniteData } from '@tanstack/react-query';
 import { describe, expect, it } from 'vitest';
-import { cursorFromPage, cursorLoadError, flattenCursorPages, type CursorPage } from '../lib/pagination';
+import { cursorFromPage, cursorLoadError, flattenCursorPages } from '../lib/pagination';
 
 interface Row { id: number; value: string }
+interface CursorPage<T, C = string | number | null> {
+  items?: T[];
+  has_more?: boolean;
+  next_cursor?: C | null;
+}
 
 describe('cursor pagination helpers', () => {
   it('accumulates pages in server order and removes overlapping rows', () => {

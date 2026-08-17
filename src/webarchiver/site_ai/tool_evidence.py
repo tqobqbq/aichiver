@@ -5,12 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from webarchiver.db.models import (
-    Artifact,
-    ContentTypeCode,
     FullDomain,
     GetCapture,
     GetUrl,
 )
+from webarchiver.replay import capture_lookup
+from webarchiver.replay.capture_lookup import ReplaySelection
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 
 
@@ -32,63 +32,110 @@ def _apex_html_samples(
 
     if limit < 1 or getattr(context, "storage", None) is None:
         return []
-
-    query = (
-        context.db.query(GetCapture, GetUrl, Artifact, ContentTypeCode.name)
-        .join(GetUrl, GetUrl.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .join(Artifact, Artifact.id == GetCapture.artifact_id)
-        .outerjoin(
-            ContentTypeCode,
-            ContentTypeCode.id == GetCapture.content_type_code,
-        )
-        .filter(
-            FullDomain.apex_domain_id == int(context.apex_domain_id),
-            GetCapture.is_deleted.is_(False),
-            GetCapture.http_status >= 200,
-            GetCapture.http_status < 300,
-            Artifact.is_deleted.is_(False),
-        )
+    bounded_limit = min(
+        int(limit),
+        capture_lookup.MAX_CAPTURE_SELECTION_BATCH_SIZE,
     )
-    if capture_ids is not None:
-        query = query.filter(GetCapture.id.in_(capture_ids))
-    rows = (
-        query.order_by(GetCapture.id.asc())
-        .limit(
-            len(capture_ids)
-            if capture_ids is not None
-            else max(limit * 3, limit)
+    requested_ids = list(capture_ids) if capture_ids is not None else None
+    if requested_ids is not None:
+        selections = capture_lookup.capture_selections(
+            context.db,
+            capture_kind="get",
+            capture_ids=requested_ids,
         )
-        .all()
-    )
+        allowed_full_domains = _apex_full_domain_ids(context, selections)
+        selections = [
+            selection
+            for selection in selections
+            if int(selection.url.full_domain_id) in allowed_full_domains
+        ]
+    else:
+        candidate_limit = min(
+            max(bounded_limit * 3, bounded_limit),
+            capture_lookup.MAX_CAPTURE_SELECTION_BATCH_SIZE,
+        )
+        candidate_ids = [
+            int(capture_id)
+            for (capture_id,) in (
+                context.db.query(GetCapture.id)
+                .join(GetUrl, GetUrl.id == GetCapture.url_id)
+                .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+                .filter(
+                    FullDomain.apex_domain_id == int(context.apex_domain_id),
+                    GetCapture.http_status >= 200,
+                    GetCapture.http_status < 300,
+                )
+                .order_by(GetCapture.id.asc())
+                .limit(candidate_limit)
+                .all()
+            )
+        ]
+        selections = (
+            capture_lookup.capture_selections(
+                context.db,
+                capture_kind="get",
+                capture_ids=candidate_ids,
+            )
+            if candidate_ids
+            else []
+        )
+        allowed_full_domains = _apex_full_domain_ids(context, selections)
+        selections = [
+            selection
+            for selection in selections
+            if int(selection.url.full_domain_id) in allowed_full_domains
+        ]
 
     samples: list[dict[str, object]] = []
-    for capture, url, artifact, content_type in rows:
-        if not _is_html_content_type(content_type):
+    for selection in selections:
+        capture = selection.capture
+        if not isinstance(capture.http_status, int) or not 200 <= capture.http_status < 300:
             continue
-        html = _decode_html_artifact(
-            context.storage,
-            storage_path=artifact.storage_path,
-            content_type=content_type,
+        if not _is_html_content_type(selection.response_content_type):
+            continue
+        html = _decode_html_bytes(
+            capture_lookup.read_selection_bytes(selection),
+            content_type=selection.response_content_type,
         )
         if html is None:
             continue
         samples.append(
             {
                 "capture_id": int(capture.id),
-                "url": capture.final_url_override or url.original_url,
+                "url": capture.final_url_override or selection.original_url,
                 "html": html,
             }
         )
 
-    if capture_ids is None:
-        return samples[:limit]
+    if requested_ids is None:
+        return samples[:bounded_limit]
     by_id = {int(sample["capture_id"]): sample for sample in samples}
     return [
         by_id[capture_id]
-        for capture_id in capture_ids
+        for capture_id in requested_ids
         if capture_id in by_id
-    ][:limit]
+    ][:bounded_limit]
+
+
+def _apex_full_domain_ids(
+    context: Any,
+    selections: list[ReplaySelection],
+) -> set[int]:
+    full_domain_ids = {int(selection.url.full_domain_id) for selection in selections}
+    if not full_domain_ids:
+        return set()
+    return {
+        int(full_domain_id)
+        for (full_domain_id,) in (
+            context.db.query(FullDomain.id)
+            .filter(
+                FullDomain.id.in_(full_domain_ids),
+                FullDomain.apex_domain_id == int(context.apex_domain_id),
+            )
+            .limit(capture_lookup.MAX_CAPTURE_SELECTION_BATCH_SIZE)
+            .all()
+        )
+    }
 
 
 def _is_html_content_type(content_type: object) -> bool:
@@ -106,6 +153,14 @@ def _decode_html_artifact(
         raw = storage.get_bytes(storage_path)
     except FileNotFoundError:
         return None
+    return _decode_html_bytes(raw, content_type=content_type)
+
+
+def _decode_html_bytes(
+    raw: bytes,
+    *,
+    content_type: object,
+) -> str | None:
     decoded, ok, _error = _decode_with_charset_detection(
         raw,
         content_type=str(content_type or "text/html"),

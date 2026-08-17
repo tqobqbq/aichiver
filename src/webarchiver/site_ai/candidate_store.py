@@ -13,6 +13,10 @@ import stat
 from typing import Callable, Iterator
 from uuid import uuid4
 
+from webarchiver.integer_limits import (
+    validate_nonzero_signed_int32,
+    validate_signed_int32,
+)
 from webarchiver.site_ai.package_tree import (
     EXECUTABLE_FILE_MODE,
     PackageTree,
@@ -43,7 +47,7 @@ class CandidateScope:
     claim_epoch: int
 
     def __post_init__(self) -> None:
-        _positive_int(self.job_id, label="job_id")
+        _job_id(self.job_id)
         _positive_int(self.claim_epoch, label="claim_epoch")
 
 
@@ -54,7 +58,7 @@ class CandidateSeal:
     creator_epoch: int
 
     def __post_init__(self) -> None:
-        _positive_int(self.job_id, label="job_id")
+        _job_id(self.job_id)
         require_candidate_digest(self.digest)
         _positive_int(self.creator_epoch, label="creator_epoch")
 
@@ -108,7 +112,7 @@ class CandidateStore:
         job lock.  The hint is never authority by itself.
         """
 
-        job = _positive_int(job_id, label="job_id")
+        job = _job_id(job_id)
         return _read_owner(self._owner_path(job), expected_job_id=job)
 
     def workspace_path(self, scope: CandidateScope) -> Path:
@@ -246,7 +250,7 @@ class CandidateStore:
     def find(self, job_id: int, digest: str) -> CandidateSeal:
         """Resolve and verify a sealed digest without trusting caller metadata."""
 
-        expected_job_id = _positive_int(job_id, label="job_id")
+        expected_job_id = _job_id(job_id)
         expected_digest = require_candidate_digest(digest)
         root = self._snapshot_root(expected_job_id, expected_digest)
         manifest = _read_manifest(root / _MANIFEST_NAME)
@@ -254,9 +258,7 @@ class CandidateStore:
             manifest.get("job_id") != expected_job_id
             or manifest.get("digest") != expected_digest
         ):
-            raise CandidateStoreError(
-                "sealed candidate manifest identity mismatch"
-            )
+            raise CandidateStoreError("sealed candidate manifest identity mismatch")
         seal = CandidateSeal(
             job_id=int(manifest["job_id"]),
             digest=str(manifest["digest"]),
@@ -488,7 +490,13 @@ class CandidateStore:
                 raise CandidateStoreError(
                     "candidate job directory name is invalid"
                 ) from exc
-            if job_id <= 0 or str(job_id) != root.name:
+            try:
+                job_id = _job_id(job_id)
+            except CandidateStoreError as exc:
+                raise CandidateStoreError(
+                    "candidate job directory name is invalid"
+                ) from exc
+            if str(job_id) != root.name:
                 raise CandidateStoreError("candidate job directory name is invalid")
             _require_plain_descendant(self.root, root)
             try:
@@ -613,18 +621,18 @@ class CandidateStore:
         return observed
 
     def _job_root(self, job_id: int) -> Path:
-        return self.root / str(_positive_int(job_id, label="job_id"))
+        return self.root / str(_job_id(job_id))
 
     def _snapshot_root(self, job_id: int, digest: str) -> Path:
         return self._job_root(job_id) / "snapshots" / require_candidate_digest(digest)
 
     def _owner_path(self, job_id: int) -> Path:
-        job = _positive_int(job_id, label="job_id")
+        job = _job_id(job_id)
         return self._locks_root / f"{job}.owner.json"
 
     @contextmanager
     def _job_lock(self, job_id: int) -> Iterator[Path]:
-        job = _positive_int(job_id, label="job_id")
+        job = _job_id(job_id)
         self.ensure()
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         directory = getattr(os, "O_DIRECTORY", 0)
@@ -882,8 +890,8 @@ def _claim_bytes(scope: CandidateScope) -> bytes:
 
 def _owner_bytes(*, job_id: int, package_id: int) -> bytes:
     payload = {
-        "job_id": _positive_int(job_id, label="job_id"),
-        "package_id": _positive_int(package_id, label="package_id"),
+        "job_id": _job_id(job_id),
+        "package_id": _package_id(package_id),
         "version": _OWNER_VERSION,
     }
     return (
@@ -898,7 +906,7 @@ def _owner_bytes(*, job_id: int, package_id: int) -> bytes:
 
 
 def _bind_owner(path: Path, *, job_id: int, package_id: int) -> None:
-    expected = _positive_int(package_id, label="package_id")
+    expected = _package_id(package_id)
     if _path_exists(path):
         observed = _read_owner(path, expected_job_id=job_id)
         if observed != expected:
@@ -947,7 +955,10 @@ def _require_owner(
     job_id: int,
     expected_package_id: int,
 ) -> None:
-    expected = _positive_int(expected_package_id, label="expected_package_id")
+    expected = _package_id(
+        expected_package_id,
+        label="expected_package_id",
+    )
     if _read_owner(path, expected_job_id=job_id) != expected:
         raise CandidateStoreError("candidate job belongs to another package")
 
@@ -975,7 +986,7 @@ def _read_owner(path: Path, *, expected_job_id: int) -> int:
         or value.get("job_id") != expected_job_id
     ):
         raise CandidateStoreError("candidate package owner marker is malformed")
-    package = _positive_int(value["package_id"], label="package_id")
+    package = _package_id(value["package_id"])
     if raw != _owner_bytes(job_id=expected_job_id, package_id=package):
         raise CandidateStoreError("candidate package owner marker is not canonical")
     return package
@@ -1269,6 +1280,20 @@ def _positive_int(value: object, *, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise CandidateStoreError(f"{label} must be a positive integer")
     return value
+
+
+def _job_id(value: object) -> int:
+    try:
+        return validate_signed_int32(value, label="job_id")
+    except ValueError as exc:
+        raise CandidateStoreError(str(exc)) from exc
+
+
+def _package_id(value: object, *, label: str = "package_id") -> int:
+    try:
+        return validate_nonzero_signed_int32(value, label=label)
+    except ValueError as exc:
+        raise CandidateStoreError(str(exc)) from exc
 
 
 def _absolute(path: str | Path) -> Path:

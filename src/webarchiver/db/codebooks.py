@@ -163,27 +163,6 @@ def _discard_unsettled_codebook_entries(session: Session, transaction: object) -
         session.info.pop(_PENDING_INFO_KEY, None)
 
 
-def codebook_cache_info() -> dict[str, object]:
-    with _LOCK:
-        return {
-            "profile": "webarchiver-codebook-cache-v2",
-            "scope": "single_process_memory",
-            "max_entries": {
-                codebook.model.__tablename__: codebook._max_entries
-                for codebook in _REGISTRY
-            },
-            "cached_entries": {
-                codebook.model.__tablename__: codebook._cached_entries() for codebook in _REGISTRY
-            },
-        }
-
-
-def clear_codebook_caches() -> None:
-    with _LOCK:
-        for codebook in _REGISTRY:
-            codebook._clear()
-
-
 def _normalize_token(value: object) -> str | None:
     normalized = str(value or "").strip().lower()
     return normalized or None

@@ -41,7 +41,7 @@ POST archive需要明确body和Content-Type：
 
 GET identity是`(full_domain_id, is_https, path_digest)`；POST identity另含
 `request_content_type_code`。`path`包含query、不含fragment，`path_digest`是canonical path+query的
-32-byte SHA-256；命中后仍逐字节复核原始`path`。POST body不参与endpoint identity，只参与该次
+完整XXH3-128，以原生UUID定长保存；命中后仍逐字节复核原始`path`。POST body不参与endpoint identity，只参与该次
 capture的request identity。
 
 输入先统一为`canonical_wire_url`，再派生domain/path并持久化。archive写入、查询、回放和Memento只读取
@@ -78,7 +78,13 @@ settlement明确完成。
 ```
 
 APP origin返回wrapper，REPLAY origin返回payload；二者必须不同。GET按精确URL identity取得已持久化capture
-候选，再确定性选择目标秒最近者。POST replay还要求URL、规范Content-Type和完整request bytes匹配。
+候选。ordinary nearest 对`(url_id,id)`复合索引做目标秒边界左右各一个`LIMIT 1` probe，最多验证两条候选，
+再按完成秒距离选择；等距取较早秒，同秒不承诺最小ID，也不加载该URL的完整历史。POST replay还要求URL、
+规范Content-Type和完整request bytes匹配。
+
+Capture数据库身份是非负`BIGINT`，`0`合法；公开JSON一律输出canonical nonnegative
+decimal string（`"0"`合法，`"00"`非法），避免超过JavaScript `2^53-1`后的精度损失；数据库和
+Python内部继续使用整数。
 
 回放只读取已保存数据：
 

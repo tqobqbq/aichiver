@@ -40,7 +40,7 @@ describe('StatusGrid', () => {
           failed_count: 1,
           suppressed_count: 2,
           total_count: 7,
-          sweep: { round_number: 5 },
+          sweep: { persisted_cursor: 5 },
         });
       }
       throw new Error(`unexpected fetch ${url}`);
@@ -58,7 +58,7 @@ describe('StatusGrid', () => {
     expect(screen.getByText('3 active')).toBeInTheDocument();
     expect(screen.getByText('2 updating / 1 waiting apex / 4 unfinished jobs')).toBeInTheDocument();
     expect(screen.getByText('4 ready')).toBeInTheDocument();
-    expect(screen.getByText('7 total / 1 failed / 2 suppressed / sweep round 5')).toBeInTheDocument();
+    expect(screen.getByText('7 total / 1 failed / 2 suppressed / sweep cursor 5')).toBeInTheDocument();
   });
 
   it('shows unavailable cards when the readiness endpoint fails', async () => {

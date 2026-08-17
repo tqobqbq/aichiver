@@ -15,7 +15,6 @@ from webarchiver.application.platform_failures import (
     is_non_durable_platform_failure,
 )
 from webarchiver.capture.politeness import (
-    ApexThrottle,
     RateLimitDeferred,
     _normalize_windows,
 )
@@ -23,6 +22,7 @@ from webarchiver.capture.global_politeness import (
     PostgresApexThrottle,
     RateLimitUnavailable,
     _database_decision,
+    _validate_project_second_window_horizon,
     canonical_apex_hostname,
 )
 from webarchiver.route_packages.gates import DataTransactionFence
@@ -32,14 +32,10 @@ from webarchiver.capture.request_cost import (
 )
 from webarchiver.capture.contracts import RateLimitDecision
 from webarchiver.integer_limits import SIGNED_INT32_MAX
-
-
-class _Clock:
-    def __init__(self, value: float = 1000.0) -> None:
-        self.value = value
-
-    def __call__(self) -> float:
-        return self.value
+from webarchiver.time import (
+    PROJECT_SECOND_HORIZON_UTC,
+    PROJECT_SECOND_MAX,
+)
 
 
 class _ExecutionFence:
@@ -57,104 +53,15 @@ class _ExecutionFence:
         self.quarantined_by = cause
 
 
-def test_fixed_windows_are_atomic_and_denial_does_not_reset_expired_state() -> None:
-    clock = _Clock()
-    throttle = ApexThrottle(windows=((10.0, 1), (100.0, 2)), clock=clock)
+def test_capacity_is_bounded_by_signed_int32_storage() -> None:
+    specs = _normalize_windows(((30.0, SIGNED_INT32_MAX),))
 
-    assert throttle.reserve(7).allowed is True
-    before = dict(throttle._states[7].windows)
-
-    denied = throttle.reserve(7)
-
-    assert denied.allowed is False
-    assert denied.reserved is False
-    assert denied.retry_after_seconds == pytest.approx(10.0)
-    assert throttle._states[7].windows == before
-
-    clock.value += 10.0
-    assert throttle.reserve(7).allowed is True
-    short_after_second = throttle._states[7].windows[10_000_000_000]
-    long_after_second = throttle._states[7].windows[100_000_000_000]
-    assert short_after_second.count == 1
-    assert long_after_second.count == 2
-
-    # The short window expires, but the long window still denies. The short
-    # window's old end/count remain byte-for-byte unchanged until a whole
-    # multi-window reservation succeeds.
-    clock.value += 10.0
-    before = dict(throttle._states[7].windows)
-    denied = throttle.reserve(7)
-    assert denied.allowed is False
-    assert denied.retry_after_seconds == pytest.approx(80.0)
-    assert throttle._states[7].windows == before
-
-
-def test_retry_after_uses_latest_exhausted_window_end() -> None:
-    clock = _Clock()
-    throttle = ApexThrottle(windows=((10.0, 1), (100.0, 1)), clock=clock)
-    throttle.reserve(1)
-
-    decision = throttle.peek(1)
-
-    assert decision.allowed is False
-    assert decision.reserved is False
-    assert decision.retry_after_seconds == pytest.approx(100.0)
-
-
-def test_peek_is_non_consuming_and_reserve_consumes_once() -> None:
-    throttle = ApexThrottle(windows=((60.0, 1),))
-
-    first = throttle.peek(3)
-    second = throttle.peek(3)
-    reserved = throttle.reserve(3)
-    blocked = throttle.peek(3)
-
-    assert first.allowed and second.allowed
-    assert not first.reserved and not second.reserved
-    assert reserved.allowed and reserved.reserved
-    assert blocked.allowed is False
-
-
-def test_cost_is_checked_and_consumed_atomically_across_all_windows() -> None:
-    throttle = ApexThrottle(windows=((30.0, 30), (3600.0, 50)))
-
-    peeked = throttle.peek(3, cost=10)
-    first = throttle.reserve(3, cost=10)
-    second = throttle.reserve(3, cost=10)
-    third = throttle.reserve(3, cost=10)
-    before_denial = dict(throttle._states[3].windows)
-    denied = throttle.reserve(3, cost=10)
-
-    assert peeked.allowed is True and peeked.reserved is False
-    assert peeked.cost == 10
-    assert [(window.capacity, window.cost, window.count) for window in peeked.windows] == [
-        (30, 10, 0),
-        (50, 10, 0),
-    ]
-    assert first.allowed and second.allowed and third.allowed
-    assert [window.count for window in third.windows] == [30, 30]
-    assert denied.allowed is False and denied.cost == 10
-    assert throttle._states[3].windows == before_denial
-
-
-def test_capacity_and_cost_are_bounded_by_signed_int32_storage() -> None:
-    throttle = ApexThrottle(windows=((30.0, SIGNED_INT32_MAX),))
-
-    accepted = throttle.reserve("example.com", cost=SIGNED_INT32_MAX)
-
-    assert accepted.allowed and accepted.reserved
-    assert accepted.windows[0].count == SIGNED_INT32_MAX
-    assert accepted.windows[0].remaining == 0
-    with pytest.raises(
-        ValueError,
-        match=r"request cost must be an integer in 1\.\.2147483647",
-    ):
-        throttle.reserve("example.net", cost=SIGNED_INT32_MAX + 1)
+    assert specs[0].limit == SIGNED_INT32_MAX
     with pytest.raises(
         ValueError,
         match=r"rate-limit capacity must be an integer in 1\.\.2147483647",
     ):
-        ApexThrottle(windows=((30.0, SIGNED_INT32_MAX + 1),))
+        _normalize_windows(((30.0, SIGNED_INT32_MAX + 1),))
 
 
 @pytest.mark.parametrize("duration", [10_000_000_000.0, 1e308])
@@ -165,42 +72,13 @@ def test_rate_limit_duration_must_fit_signed_int64_nanoseconds(
         ValueError,
         match="rate-limit duration exceeds signed int64 nanoseconds",
     ):
-        ApexThrottle(windows=((duration, 1),))
+        _normalize_windows(((duration, 1),))
 
 
 def test_rate_limit_duration_accepts_large_signed_int64_value() -> None:
-    throttle = ApexThrottle(windows=((9_000_000_000.0, 1),))
+    specs = _normalize_windows(((9_000_000_000.0, 1),))
 
-    assert throttle.default_windows[0].duration_ns == 9_000_000_000_000_000_000
-
-
-def test_same_duration_with_different_capacities_shares_the_counter() -> None:
-    throttle = ApexThrottle(windows=())
-
-    throttle.reserve(5, ((60.0, 5),))
-    throttle.reserve(5, ((60.0, 5),))
-
-    assert throttle.peek(5, ((60.0, 1),)).allowed is False
-    assert throttle.peek(5, ((60.0, 3),)).allowed is True
-
-
-def test_override_policy_can_only_tighten_or_add_to_default() -> None:
-    throttle = ApexThrottle(windows=((60.0, 3),))
-
-    first = throttle.reserve(
-        "example.com",
-        ((60.0, 99), (3600.0, 2)),
-    )
-    second = throttle.reserve("example.com", ())
-    third = throttle.reserve("example.com", ())
-    denied = throttle.reserve("example.com", ())
-
-    assert [(window.duration_seconds, window.capacity) for window in first.windows] == [
-        (60.0, 3),
-        (3600.0, 2),
-    ]
-    assert first.allowed and second.allowed and third.allowed
-    assert denied.allowed is False
+    assert specs[0].duration_ns == 9_000_000_000_000_000_000
 
 
 def test_canonical_apex_hostname_is_shared_by_subdomains() -> None:
@@ -226,7 +104,6 @@ def test_database_decision_denial_has_no_window_updates() -> None:
         rows,
         now=now,
         cost=1,
-        consume=True,
     )
 
     assert decision.allowed is False
@@ -245,7 +122,6 @@ def test_database_decision_success_upserts_every_effective_window() -> None:
         {},
         now=now,
         cost=1,
-        consume=True,
     )
 
     assert decision.allowed and decision.reserved
@@ -272,7 +148,6 @@ def test_database_decision_never_writes_used_cost_above_signed_int32() -> None:
         {duration_ns: active_window},
         now=now,
         cost=1,
-        consume=True,
     )
     denied, denied_updates = _database_decision(
         "example.com",
@@ -286,13 +161,71 @@ def test_database_decision_never_writes_used_cost_above_signed_int32() -> None:
         },
         now=now,
         cost=1,
-        consume=True,
     )
 
     assert accepted.allowed is True
     assert updates[0]["used_cost"] == SIGNED_INT32_MAX
     assert denied.allowed is False
     assert denied_updates == []
+
+
+@pytest.mark.parametrize("duration", [0.000_001, 0.5, 0.999_999_999])
+def test_postgres_rate_limit_duration_is_at_least_one_second(
+    duration: float,
+) -> None:
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+    with pytest.raises(ValueError, match="at least one second"):
+        PostgresApexThrottle(
+            engine=engine,  # type: ignore[arg-type]
+            windows=((duration, 1),),
+        )
+
+
+@pytest.mark.parametrize("duration", [1.000_000_001, 1.5, 60.000_001])
+def test_postgres_rate_limit_duration_is_a_whole_second_multiple(
+    duration: float,
+) -> None:
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+    with pytest.raises(ValueError, match="whole-second multiple"):
+        PostgresApexThrottle(
+            engine=engine,  # type: ignore[arg-type]
+            windows=((duration, 1),),
+        )
+
+
+@pytest.mark.parametrize("duration", [1, 1.0, 60.0, 86_400.0])
+def test_postgres_rate_limit_accepts_positive_whole_seconds(
+    duration: float,
+) -> None:
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+    throttle = PostgresApexThrottle(
+        engine=engine,  # type: ignore[arg-type]
+        windows=((duration, 1),),
+    )
+
+    assert throttle.default_windows[0].duration_seconds == float(duration)
+
+
+def test_postgres_rate_limit_override_uses_the_same_second_precision() -> None:
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    throttle = PostgresApexThrottle(
+        engine=engine,  # type: ignore[arg-type]
+        windows=(),
+    )
+
+    with pytest.raises(ValueError, match="whole-second multiple"):
+        throttle.reserve("example.com", ((1.5, 1),))
+
+
+def test_postgres_rate_limit_horizon_addition_is_checked_without_wrap() -> None:
+    one_second = _normalize_windows(((1.0, 1),))
+
+    _validate_project_second_window_horizon(PROJECT_SECOND_MAX - 1, one_second)
+    with pytest.raises(ValueError, match="ProjectSecond horizon"):
+        _validate_project_second_window_horizon(PROJECT_SECOND_MAX, one_second)
 
 
 def test_postgres_limiter_fails_closed_when_transaction_cannot_start(
@@ -321,6 +254,72 @@ def test_postgres_limiter_fails_closed_when_transaction_cannot_start(
         assert throttle.status()["observed_error_count"] == 1
     finally:
         sa.event.remove(engine, "checkout", unavailable_connection)
+
+
+def test_postgres_limiter_writes_exact_horizon_but_rejects_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+    postgres_database_engine: sa.Engine,
+) -> None:
+    from webarchiver.db.model_site_ai import ApexRateLimitWindow
+
+    engine = postgres_database_engine
+    exact_hostname = f"rate-limit-horizon-{uuid.uuid4().hex}.example"
+    overflow_hostname = f"rate-limit-overflow-{uuid.uuid4().hex}.example"
+    throttle = PostgresApexThrottle(engine=engine, windows=((1.0, 1),))
+    monkeypatch.setattr(
+        throttle,
+        "_read_database_time",
+        lambda _connection: (
+            PROJECT_SECOND_HORIZON_UTC - timedelta(seconds=1),
+            PROJECT_SECOND_MAX - 1,
+        ),
+    )
+
+    decision = throttle.reserve(
+        exact_hostname,
+        execution_scope=_ExecutionFence(),
+    )
+
+    assert decision.allowed and decision.reserved
+    with engine.connect() as connection:
+        row = connection.execute(
+            sa.text(
+                "SELECT window_started_at, window_ends_at "
+                "FROM apex_rate_limit_windows "
+                "WHERE apex_hostname = :hostname"
+            ),
+            {"hostname": exact_hostname},
+        ).one()
+    assert tuple(row) == (PROJECT_SECOND_MAX - 1, PROJECT_SECOND_MAX)
+
+    monkeypatch.setattr(
+        throttle,
+        "_read_database_time",
+        lambda _connection: (
+            PROJECT_SECOND_HORIZON_UTC,
+            PROJECT_SECOND_MAX,
+        ),
+    )
+    with pytest.raises(RateLimitUnavailable, match="could not be settled") as caught:
+        throttle.reserve(
+            overflow_hostname,
+            execution_scope=_ExecutionFence(),
+        )
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert "ProjectSecond horizon" in str(caught.value.__cause__)
+
+    with engine.begin() as connection:
+        overflow_count = connection.scalar(
+            sa.select(sa.func.count())
+            .select_from(ApexRateLimitWindow)
+            .where(ApexRateLimitWindow.apex_hostname == overflow_hostname)
+        )
+        connection.execute(
+            sa.delete(ApexRateLimitWindow).where(
+                ApexRateLimitWindow.apex_hostname == exact_hostname
+            )
+        )
+    assert overflow_count == 0
 
 
 def test_postgres_limiter_requires_fence_before_session_construction(
@@ -457,7 +456,7 @@ def test_default_apex_throttle_uses_postgres_backend(monkeypatch) -> None:
     from webarchiver.db import session as db_session
 
     engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
-    politeness.reset_apex_throttle()
+    monkeypatch.setattr(politeness, "_THROTTLE", None)
     monkeypatch.setattr(db_session, "engine", engine)
 
     throttle = politeness.apex_throttle()
@@ -519,65 +518,6 @@ def test_postgres_limiter_coordinates_concurrent_instances(
             )
 
 
-def test_denied_access_touches_lru_before_next_eviction() -> None:
-    throttle = ApexThrottle(windows=((60.0, 1),), max_entries=2)
-    throttle.reserve(1)
-    throttle.reserve(2)
-
-    assert throttle.reserve(1).allowed is False  # apex 1 becomes most recent
-    throttle.reserve(3)
-
-    assert list(throttle._states) == [1, 3]
-    assert throttle.reserve(2).allowed is True  # evicted state starts fresh
-    assert throttle.status()["eviction_count"] == 2
-
-
-def test_reserve_is_atomic_across_threads() -> None:
-    throttle = ApexThrottle(windows=((60.0, 25),))
-    barrier = threading.Barrier(101)
-    decisions: list[bool] = []
-    decisions_lock = threading.Lock()
-
-    def run() -> None:
-        barrier.wait(timeout=5.0)
-        allowed = throttle.reserve(11).allowed
-        with decisions_lock:
-            decisions.append(allowed)
-
-    threads = [threading.Thread(target=run) for _ in range(100)]
-    for thread in threads:
-        thread.start()
-    barrier.wait(timeout=5.0)
-    for thread in threads:
-        thread.join(timeout=5.0)
-
-    assert len(decisions) == 100
-    assert sum(decisions) == 25
-
-
-def test_positive_cost_is_atomic_across_threads() -> None:
-    throttle = ApexThrottle(windows=((60.0, 25),))
-    barrier = threading.Barrier(11)
-    decisions: list[bool] = []
-    decisions_lock = threading.Lock()
-
-    def run() -> None:
-        barrier.wait(timeout=5.0)
-        allowed = throttle.reserve(11, cost=5).allowed
-        with decisions_lock:
-            decisions.append(allowed)
-
-    threads = [threading.Thread(target=run) for _ in range(10)]
-    for thread in threads:
-        thread.start()
-    barrier.wait(timeout=5.0)
-    for thread in threads:
-        thread.join(timeout=5.0)
-
-    assert len(decisions) == 10
-    assert sum(decisions) == 5
-
-
 def test_rate_limit_deferred_round_trips_through_pickle_with_sent_count() -> None:
     decision = RateLimitDecision(
         apex_id=11,
@@ -593,22 +533,12 @@ def test_rate_limit_deferred_round_trips_through_pickle_with_sent_count() -> Non
     assert "2 started transport attempt" in str(restored)
 
 
-def test_rate_limit_policy_and_per_apex_duration_state_are_bounded() -> None:
+def test_rate_limit_policy_is_bounded() -> None:
     with pytest.raises(ValueError, match="at most 2 windows"):
-        ApexThrottle(
-            windows=((1.0, 1), (2.0, 1), (3.0, 1)),
-            max_windows_per_policy=2,
+        _normalize_windows(
+            ((1.0, 1), (2.0, 1), (3.0, 1)),
+            max_windows=2,
         )
-
-    throttle = ApexThrottle(
-        windows=(),
-        max_windows_per_policy=2,
-        max_durations_per_apex=2,
-    )
-    assert throttle.reserve(7, ((1.0, 10),)).allowed
-    assert throttle.reserve(7, ((2.0, 10),)).allowed
-    with pytest.raises(ValueError, match="duration state"):
-        throttle.reserve(7, ((3.0, 10),))
 
 
 @pytest.mark.parametrize(
@@ -622,27 +552,29 @@ def test_rate_limit_policy_and_per_apex_duration_state_are_bounded() -> None:
 )
 def test_invalid_window_configuration_is_rejected(windows) -> None:
     with pytest.raises((TypeError, ValueError)):
-        ApexThrottle(windows=windows)
+        _normalize_windows(windows)
 
 
 @pytest.mark.parametrize("cost", [0, -1, True, 1.5, "10"])
 def test_invalid_cost_is_rejected(cost) -> None:
-    throttle = ApexThrottle(windows=((30.0, 30),))
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    throttle = PostgresApexThrottle(
+        engine=engine,  # type: ignore[arg-type]
+        windows=((30.0, 30),),
+    )
     with pytest.raises((TypeError, ValueError)):
-        throttle.peek(1, cost=cost)
-    with pytest.raises((TypeError, ValueError)):
-        throttle.reserve(1, cost=cost)
+        throttle.reserve("example.com", cost=cost)
 
 
 def test_cost_larger_than_a_window_capacity_is_a_configuration_error() -> None:
-    throttle = ApexThrottle(windows=((30.0, 5), (3600.0, 20)))
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    throttle = PostgresApexThrottle(
+        engine=engine,  # type: ignore[arg-type]
+        windows=((30.0, 5), (3600.0, 20)),
+    )
 
     with pytest.raises(ValueError, match=r"request cost 10 exceeds.*30s capacity 5"):
-        throttle.peek(1, cost=10)
-    with pytest.raises(ValueError, match=r"request cost 10 exceeds.*30s capacity 5"):
-        throttle.reserve(1, cost=10)
-
-    assert throttle.status()["tracked_apex_count"] == 0
+        throttle.reserve("example.com", cost=10)
 
 
 @pytest.mark.parametrize(

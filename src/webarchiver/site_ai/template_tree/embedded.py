@@ -695,21 +695,6 @@ class _JsonProjector:
                 pos = self._ws(pos + 1)
         return self._skip_scalar(pos)
 
-    def _scalar(self, pos: int) -> tuple[object, int]:
-        c = self._peek(pos)
-        if c == '"':
-            return self._string(pos)
-        if self.source.startswith("true", pos):
-            return True, pos + 4
-        if self.source.startswith("false", pos):
-            return False, pos + 5
-        if self.source.startswith("null", pos):
-            return None, pos + 4
-        m = _NUMBER_RE.match(self.source, pos)
-        if m:
-            return m.group(0), m.end()
-        raise ValueError("invalid JSON scalar")
-
     def _skip_scalar(self, pos: int) -> int:
         c = self._peek(pos)
         if c == '"':

@@ -820,6 +820,17 @@ def _positive_integer_expression(
     )
 
 
+def _integer_literal_expression(node: ast.expr | None) -> bool:
+    if isinstance(node, ast.Constant):
+        return type(node.value) is int
+    return bool(
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.USub, ast.UAdd))
+        and isinstance(node.operand, ast.Constant)
+        and type(node.operand.value) is int
+    )
+
+
 def _runtime_api_issue(
     tree: ast.Module,
     path: str,
@@ -1244,11 +1255,11 @@ def _literal_apex_identity_compare(node: ast.Compare) -> bool:
         and (
             (
                 _is_apex_domain_id(left)
-                and _positive_integer_expression(right, frozenset())
+                and _integer_literal_expression(right)
             )
             or (
                 _is_apex_domain_id(right)
-                and _positive_integer_expression(left, frozenset())
+                and _integer_literal_expression(left)
             )
         )
         for operator, left, right in zip(
@@ -1493,7 +1504,7 @@ def _literal_scheduler_plan_id_issue(
     return None
 
 
-def _literal_scheduler_plan_id(node: ast.Dict) -> ast.Constant | None:
+def _literal_scheduler_plan_id(node: ast.Dict) -> ast.expr | None:
     entries: dict[str, ast.expr] = {}
     for key, value in zip(node.keys, node.values, strict=True):
         if (
@@ -1509,11 +1520,7 @@ def _literal_scheduler_plan_id(node: ast.Dict) -> ast.Constant | None:
     if not isinstance(kind, ast.Constant) or kind.value != "plan":
         return None
     plan_id = entries["plan_id"]
-    if (
-        isinstance(plan_id, ast.Constant)
-        and type(plan_id.value) is int
-        and plan_id.value > 0
-    ):
+    if _integer_literal_expression(plan_id):
         return plan_id
     return None
 
@@ -1879,19 +1886,19 @@ def _false_branch_increment(
 def _handler_failure_transition(
     handler: ast.ExceptHandler,
 ) -> tuple[str, ast.Name, ast.Call, str] | None:
-    append_entries: list[tuple[int, str, ast.Name, ast.Call]] = []
-    false_entries: list[tuple[int, str, ast.Name]] = []
-    for index, statement in enumerate(handler.body):
+    append_entries: list[tuple[str, ast.Name, ast.Call]] = []
+    false_entries: list[tuple[str, ast.Name]] = []
+    for statement in handler.body:
         append = _direct_append_call(statement)
         if append is not None:
-            append_entries.append((index, *append))
+            append_entries.append(append)
         assignment = _direct_false_assignment(statement)
         if assignment is not None:
-            false_entries.append((index, *assignment))
+            false_entries.append(assignment)
     if len(append_entries) != 1 or len(false_entries) != 1:
         return None
-    append_index, failure_name, receiver, append_call = append_entries[0]
-    false_index, flag_name, false_target = false_entries[0]
+    failure_name, receiver, append_call = append_entries[0]
+    flag_name, false_target = false_entries[0]
     stores: list[ast.Name] = []
     for statement in handler.body:
         for node in ast.walk(statement):

@@ -44,7 +44,7 @@ def test_probability_readers_never_observe_a_mixed_generation() -> None:
     def write() -> None:
         for index in range(500):
             value = float(index % 2)
-            controller.replace(FastFeedbackProbabilities(value, value, value))
+            controller.update(FastFeedbackProbabilities(value, value, value).as_dict())
 
     def read() -> set[tuple[float, float, float]]:
         observed = set()

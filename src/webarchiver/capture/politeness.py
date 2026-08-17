@@ -1,33 +1,14 @@
-"""Per-apex fixed-window request admission.
-
-``ApexThrottle`` is the bounded in-memory implementation retained for tests and
-explicit embedding. Production callers obtain the PostgreSQL-backed global
-implementation from :func:`apex_throttle`.
-
-Each admission policy is an AND of fixed windows expressed as
-``(duration_seconds, capacity)``.  One operation has a positive integer
-``cost``. A non-consuming :meth:`peek` tests ``count + cost <= capacity`` in
-every window; :meth:`reserve` performs the same test and, only when all windows
-allow it, adds ``cost`` to every counter atomically under one re-entrant lock.
-
-Expired windows are interpreted as count zero while deciding.  Their stored
-state is replaced only when the *entire* policy allows the request.  A denied
-reservation therefore changes no window counter or end time; touching the LRU
-and denial metrics is the only mutation.
-"""
+"""Shared fixed-window policy types and global throttle construction."""
 
 from __future__ import annotations
 
 import math
-import time
-from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from threading import RLock
 from typing import Protocol
 
-from webarchiver.capture.contracts import RateLimitDecision, RateLimitWindowStatus
-from webarchiver.capture.request_cost import validate_request_cost
+from webarchiver.capture.contracts import RateLimitDecision
 from webarchiver.integer_limits import (
     SIGNED_INT64_MAX,
     validate_positive_signed_int32,
@@ -43,18 +24,6 @@ RateLimitWindows = tuple[RateLimitWindow, ...]
 
 
 class Throttle(Protocol):
-    def peek(
-        self,
-        apex_id: int | str,
-        windows: Sequence[RateLimitWindow] | None = None,
-        *,
-        cost: int = 1,
-        execution_scope: ExecutionFence | None = None,
-        parent_data_transaction_fence: DataTransactionFence | None = None,
-        deadline_monotonic: float | None = None,
-    ) -> RateLimitDecision:
-        ...
-
     def reserve(
         self,
         apex_id: int | str,
@@ -76,9 +45,7 @@ DEFAULT_RATE_LIMIT_WINDOWS: RateLimitWindows = (
     (3600.0, 500),
     (86400.0, 1500),
 )
-DEFAULT_RATE_LIMIT_LRU_ENTRIES = 100_000
 DEFAULT_RATE_LIMIT_MAX_WINDOWS_PER_POLICY = 16
-DEFAULT_RATE_LIMIT_MAX_DURATIONS_PER_APEX = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,20 +56,6 @@ class _WindowSpec:
     @property
     def duration_seconds(self) -> float:
         return self.duration_ns / 1_000_000_000.0
-
-
-@dataclass(frozen=True, slots=True)
-class _WindowState:
-    end_ns: int
-    count: int
-
-
-@dataclass(slots=True)
-class _ApexState:
-    # Duration is the window identity. Capacities are supplied by the current
-    # caller, so a stricter/looser script override shares the existing count
-    # instead of resetting the apex by changing configuration.
-    windows: dict[int, _WindowState]
 
 
 class RateLimitDeferred(RuntimeError):
@@ -129,257 +82,12 @@ class RateLimitDeferred(RuntimeError):
         return (type(self), (self.decision, self.sent_count))
 
 
-class ApexThrottle:
-    """Thread-safe, bounded, process-local fixed-window limiter."""
-
-    def __init__(
-        self,
-        *,
-        windows: Sequence[RateLimitWindow] = DEFAULT_RATE_LIMIT_WINDOWS,
-        max_entries: int = DEFAULT_RATE_LIMIT_LRU_ENTRIES,
-        max_windows_per_policy: int = DEFAULT_RATE_LIMIT_MAX_WINDOWS_PER_POLICY,
-        max_durations_per_apex: int = DEFAULT_RATE_LIMIT_MAX_DURATIONS_PER_APEX,
-        clock=time.monotonic,
-    ) -> None:
-        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
-            raise ValueError("rate-limit max_entries must be an integer >= 1")
-        if (
-            isinstance(max_windows_per_policy, bool)
-            or not isinstance(max_windows_per_policy, int)
-            or max_windows_per_policy < 1
-        ):
-            raise ValueError("max_windows_per_policy must be an integer >= 1")
-        if (
-            isinstance(max_durations_per_apex, bool)
-            or not isinstance(max_durations_per_apex, int)
-            or max_durations_per_apex < 1
-        ):
-            raise ValueError("max_durations_per_apex must be an integer >= 1")
-        self.max_windows_per_policy = max_windows_per_policy
-        self.max_durations_per_apex = max_durations_per_apex
-        self.default_windows = _normalize_windows(
-            windows,
-            max_windows=max_windows_per_policy,
-        )
-        if len(self.default_windows) > max_durations_per_apex:
-            raise ValueError(
-                "default rate-limit policy exceeds max_durations_per_apex"
-            )
-        self.max_entries = max_entries
-        self._clock = clock
-        self._lock = RLock()
-        self._states: OrderedDict[int | str, _ApexState] = OrderedDict()
-        self._allowed_count = 0
-        self._denied_count = 0
-        self._peek_count = 0
-        self._eviction_count = 0
-
-    def peek(
-        self,
-        apex_id: int | str,
-        windows: Sequence[RateLimitWindow] | None = None,
-        *,
-        cost: int = 1,
-        execution_scope: ExecutionFence | None = None,
-        parent_data_transaction_fence: DataTransactionFence | None = None,
-        deadline_monotonic: float | None = None,
-    ) -> RateLimitDecision:
-        """Return eligibility for ``cost`` units without consuming them."""
-
-        del execution_scope, parent_data_transaction_fence, deadline_monotonic
-        key = _validate_apex_key(apex_id)
-        normalized_cost = validate_request_cost(cost)
-        specs = _effective_window_specs(
-            self.default_windows,
-            windows,
-            max_windows=self.max_windows_per_policy,
-        )
-        _validate_cost_fits_policy(normalized_cost, specs)
-        with self._lock:
-            now_ns = _clock_ns(self._clock)
-            self._peek_count += 1
-            state = self._states.get(key)
-            if state is not None:
-                self._states.move_to_end(key)
-            return self._decide(
-                key,
-                specs,
-                state,
-                now_ns=now_ns,
-                consume=False,
-                cost=normalized_cost,
-            )
-
-    def reserve(
-        self,
-        apex_id: int | str,
-        windows: Sequence[RateLimitWindow] | None = None,
-        *,
-        cost: int = 1,
-        execution_scope: ExecutionFence | None = None,
-        parent_data_transaction_fence: DataTransactionFence | None = None,
-        deadline_monotonic: float | None = None,
-    ) -> RateLimitDecision:
-        """Atomically consume ``cost`` units from every configured window."""
-
-        del execution_scope, parent_data_transaction_fence, deadline_monotonic
-        key = _validate_apex_key(apex_id)
-        normalized_cost = validate_request_cost(cost)
-        specs = _effective_window_specs(
-            self.default_windows,
-            windows,
-            max_windows=self.max_windows_per_policy,
-        )
-        _validate_cost_fits_policy(normalized_cost, specs)
-        with self._lock:
-            now_ns = _clock_ns(self._clock)
-            state = self._states.get(key)
-            known_durations = set(state.windows) if state is not None else set()
-            if len(known_durations | {spec.duration_ns for spec in specs}) > self.max_durations_per_apex:
-                raise ValueError(
-                    "rate-limit duration state for one apex exceeds "
-                    f"{self.max_durations_per_apex} entries"
-                )
-            decision = self._decide(
-                key,
-                specs,
-                state,
-                now_ns=now_ns,
-                consume=True,
-                cost=normalized_cost,
-            )
-            if not decision.allowed:
-                self._denied_count += 1
-                if state is not None:
-                    # User-approved exception to the no-state-change rule: a
-                    # denied access may keep a hot apex resident in the LRU.
-                    self._states.move_to_end(key)
-                return decision
-
-            self._allowed_count += 1
-            if specs:
-                if state is None:
-                    state = _ApexState(windows={})
-                    self._states[key] = state
-                for spec in specs:
-                    current = state.windows.get(spec.duration_ns)
-                    if current is None or now_ns >= current.end_ns:
-                        state.windows[spec.duration_ns] = _WindowState(
-                            end_ns=now_ns + spec.duration_ns,
-                            count=normalized_cost,
-                        )
-                    else:
-                        state.windows[spec.duration_ns] = _WindowState(
-                            end_ns=current.end_ns,
-                            count=current.count + normalized_cost,
-                        )
-                self._states.move_to_end(key)
-                self._evict_if_needed()
-            return decision
-
-    def default_window_policy(self) -> RateLimitWindows:
-        """Return the limiter's default policy in public tuple form."""
-
-        return tuple((spec.duration_seconds, spec.limit) for spec in self.default_windows)
-
-    def _decide(
-        self,
-        apex_id: int | str,
-        specs: tuple[_WindowSpec, ...],
-        state: _ApexState | None,
-        *,
-        now_ns: int,
-        consume: bool,
-        cost: int,
-    ) -> RateLimitDecision:
-        observed: list[tuple[_WindowSpec, int, int | None]] = []
-        blocked_until: list[int] = []
-        for spec in specs:
-            current = state.windows.get(spec.duration_ns) if state is not None else None
-            if current is None or now_ns >= current.end_ns:
-                count = 0
-                end_ns = None
-            else:
-                count = current.count
-                end_ns = current.end_ns
-            observed.append((spec, count, end_ns))
-            if count + cost > spec.limit:
-                # A blocking window is necessarily unexpired: validated limits
-                # are >= 1, while an expired window is viewed as count zero.
-                blocked_until.append(end_ns or now_ns)
-
-        allowed = not blocked_until
-        statuses: list[RateLimitWindowStatus] = []
-        for spec, count, end_ns in observed:
-            result_count = count + cost if allowed and consume else count
-            if end_ns is None:
-                reset_after = spec.duration_seconds if allowed and consume else 0.0
-            else:
-                reset_after = max(0.0, (end_ns - now_ns) / 1_000_000_000.0)
-            statuses.append(
-                RateLimitWindowStatus(
-                    duration_seconds=spec.duration_seconds,
-                    capacity=spec.limit,
-                    cost=cost,
-                    count=result_count,
-                    remaining=max(0, spec.limit - result_count),
-                    reset_after_seconds=reset_after,
-                )
-            )
-
-        retry_after = (
-            max(0.0, (max(blocked_until) - now_ns) / 1_000_000_000.0)
-            if blocked_until
-            else 0.0
-        )
-        return RateLimitDecision(
-            apex_id=apex_id,
-            allowed=allowed,
-            reserved=bool(allowed and consume),
-            retry_after_seconds=retry_after,
-            windows=tuple(statuses),
-            cost=cost,
-        )
-
-    def _evict_if_needed(self) -> None:
-        while len(self._states) > self.max_entries:
-            self._states.popitem(last=False)
-            self._eviction_count += 1
-
-    def status(self) -> dict[str, object]:
-        with self._lock:
-            return {
-                "profile": "apex-fixed-window-lru-status-v1",
-                "source": "process_local_memory",
-                "coordination_scope": "current_process",
-                "tracked_apex_count": len(self._states),
-                "max_entries": self.max_entries,
-                "max_windows_per_policy": self.max_windows_per_policy,
-                "max_durations_per_apex": self.max_durations_per_apex,
-                "default_windows": [
-                    {
-                        "duration_seconds": spec.duration_seconds,
-                        "capacity": spec.limit,
-                    }
-                    for spec in self.default_windows
-                ],
-                "allowed_count": self._allowed_count,
-                "denied_count": self._denied_count,
-                "peek_count": self._peek_count,
-                "eviction_count": self._eviction_count,
-            }
-
-
 _THROTTLE: Throttle | None = None
 _THROTTLE_LOCK = RLock()
 
 
 def apex_throttle() -> Throttle:
-    """Return the database-coordinated limiter singleton.
-
-    ``configure_apex_throttle`` remains the explicit test/embedding hook for
-    replacing this with the in-memory implementation.
-    """
+    """Return the database-coordinated limiter singleton."""
 
     global _THROTTLE
     with _THROTTLE_LOCK:
@@ -405,34 +113,6 @@ def apex_throttle() -> Throttle:
                 ),
             )
         return _THROTTLE
-
-
-def configure_apex_throttle(
-    *,
-    windows: Sequence[RateLimitWindow] = DEFAULT_RATE_LIMIT_WINDOWS,
-    max_entries: int = DEFAULT_RATE_LIMIT_LRU_ENTRIES,
-    max_windows_per_policy: int = DEFAULT_RATE_LIMIT_MAX_WINDOWS_PER_POLICY,
-    max_durations_per_apex: int = DEFAULT_RATE_LIMIT_MAX_DURATIONS_PER_APEX,
-    clock=time.monotonic,
-) -> ApexThrottle:
-    """Replace the current process singleton, primarily for tests/embedding."""
-
-    global _THROTTLE
-    with _THROTTLE_LOCK:
-        _THROTTLE = ApexThrottle(
-            windows=windows,
-            max_entries=max_entries,
-            max_windows_per_policy=max_windows_per_policy,
-            max_durations_per_apex=max_durations_per_apex,
-            clock=clock,
-        )
-        return _THROTTLE
-
-
-def reset_apex_throttle() -> None:
-    global _THROTTLE
-    with _THROTTLE_LOCK:
-        _THROTTLE = None
 
 
 def _normalize_windows(
@@ -484,8 +164,6 @@ def _validate_apex_key(apex_id: int | str) -> int | str:
     if isinstance(apex_id, bool):
         raise ValueError("apex identity must be an integer id or canonical hostname")
     if isinstance(apex_id, int):
-        if apex_id < 1:
-            raise ValueError("apex_id must be an integer >= 1")
         return apex_id
     if isinstance(apex_id, str):
         value = apex_id.strip().lower().rstrip(".")
@@ -538,17 +216,7 @@ def _validate_cost_fits_policy(
     )
 
 
-def _clock_ns(clock) -> int:
-    value = float(clock())
-    if not math.isfinite(value):
-        raise ValueError("rate-limit clock returned a non-finite value")
-    return round(value * 1_000_000_000)
-
-
 __all__ = [
-    "ApexThrottle",
-    "DEFAULT_RATE_LIMIT_LRU_ENTRIES",
-    "DEFAULT_RATE_LIMIT_MAX_DURATIONS_PER_APEX",
     "DEFAULT_RATE_LIMIT_MAX_WINDOWS_PER_POLICY",
     "DEFAULT_RATE_LIMIT_WINDOWS",
     "RateLimitDeferred",
@@ -556,6 +224,4 @@ __all__ = [
     "RateLimitWindows",
     "Throttle",
     "apex_throttle",
-    "configure_apex_throttle",
-    "reset_apex_throttle",
 ]

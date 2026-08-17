@@ -23,6 +23,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from webarchiver.application.archive_service import ArchiveService
+from webarchiver.integer_limits import SIGNED_INT32_MAX
 from webarchiver.route_packages.execution_context import current_execution_scope
 from webarchiver.site_ai.mcp_meta import SiteAiMetaTools
 from webarchiver.site_ai.mcp_runtime import BROKER_SOCKET_ENV, BROKER_TOKEN_ENV
@@ -1122,9 +1123,12 @@ class AuthoringToolBroker:
         if (
             isinstance(apex_domain_id, bool)
             or not isinstance(apex_domain_id, int)
-            or apex_domain_id <= 0
+            or not -(1 << 31) <= apex_domain_id <= SIGNED_INT32_MAX
         ):
-            raise ValueError("apex_domain_id must be a positive integer")
+            raise ValueError(
+                "apex_domain_id must be an integer in "
+                f"{-(1 << 31)}..{SIGNED_INT32_MAX}"
+            )
         hostname = str(apex_hostname).strip()
         if not hostname:
             raise ValueError("apex_hostname is required")
@@ -1442,10 +1446,6 @@ class AuthoringToolBroker:
             self._active_lifetime = lifetime
             self._latest_lifetime = lifetime
         return lifetime
-
-    def _abort_lifetime(self, lifetime: _AuthoringCapabilityLifetime) -> None:
-        with lifetime.audit_lock:
-            lifetime.closure_gate.abort()
 
     def _seal_lifetime(self, lifetime: _AuthoringCapabilityLifetime) -> None:
         with lifetime.audit_lock:

@@ -114,7 +114,7 @@ def test_public_suffix_identity_profile_exposes_private_suffix_contract_without_
 
     assert result["profile"] == "tldextract-inspired-public-suffix-identity-profile-v1"
     assert result["source"] == "scheduler.url_identity.public_suffix_identity_profile"
-    assert result["extractor"] in {"tldextract", "bare-hostname-fallback"}
+    assert result["extractor"] == "tldextract"
     assert result["apex_storage_contract"] == "apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner"
     assert result["full_domain_storage_contract"] == "full_domains.subdomain=labels_above_apex_or_null"
     assert result["frontier_grouping_contract"] == "frontier_grouping_uses_apex_domain"

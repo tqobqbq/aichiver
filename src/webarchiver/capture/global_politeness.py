@@ -22,7 +22,6 @@ from webarchiver.capture.politeness import (
     DEFAULT_RATE_LIMIT_MAX_WINDOWS_PER_POLICY,
     DEFAULT_RATE_LIMIT_WINDOWS,
     RateLimitWindow,
-    RateLimitWindows,
     _WindowSpec,
     _effective_window_specs,
     _normalize_windows,
@@ -35,8 +34,10 @@ from webarchiver.db.session import ProjectSession, commit_outcome_may_be_unknown
 from webarchiver.route_packages.execution_context import ExecutionFence
 from webarchiver.route_packages.gates import DataTransactionFence, GateMode
 from webarchiver.scheduler.domain_identity import extract_apex_domain
+from webarchiver.time import PROJECT_SECOND_MAX, validate_project_second
 
 
+_NANOSECONDS_PER_SECOND = 1_000_000_000
 _PUBLIC_METADATA = sa.MetaData()
 _PUBLIC_APEX_DOMAINS = ApexDomain.__table__.to_metadata(
     _PUBLIC_METADATA,
@@ -131,33 +132,7 @@ class PostgresApexThrottle:
         self._metrics_lock = Lock()
         self._allowed_count = 0
         self._denied_count = 0
-        self._peek_count = 0
         self._error_count = 0
-
-    def default_window_policy(self) -> RateLimitWindows:
-        return tuple(
-            (spec.duration_seconds, spec.limit) for spec in self.default_windows
-        )
-
-    def peek(
-        self,
-        apex_id: int | str,
-        windows: Sequence[RateLimitWindow] | None = None,
-        *,
-        cost: int = 1,
-        execution_scope: ExecutionFence | None = None,
-        parent_data_transaction_fence: DataTransactionFence | None = None,
-        deadline_monotonic: float | None = None,
-    ) -> RateLimitDecision:
-        return self._admit(
-            apex_id,
-            windows,
-            cost=cost,
-            consume=False,
-            execution_scope=execution_scope,
-            parent_data_transaction_fence=parent_data_transaction_fence,
-            deadline_monotonic=deadline_monotonic,
-        )
 
     def reserve(
         self,
@@ -168,27 +143,6 @@ class PostgresApexThrottle:
         execution_scope: ExecutionFence | None = None,
         parent_data_transaction_fence: DataTransactionFence | None = None,
         deadline_monotonic: float | None = None,
-    ) -> RateLimitDecision:
-        return self._admit(
-            apex_id,
-            windows,
-            cost=cost,
-            consume=True,
-            execution_scope=execution_scope,
-            parent_data_transaction_fence=parent_data_transaction_fence,
-            deadline_monotonic=deadline_monotonic,
-        )
-
-    def _admit(
-        self,
-        apex_id: int | str,
-        windows: Sequence[RateLimitWindow] | None,
-        *,
-        cost: int,
-        consume: bool,
-        execution_scope: ExecutionFence | None,
-        parent_data_transaction_fence: DataTransactionFence | None,
-        deadline_monotonic: float | None,
     ) -> RateLimitDecision:
         identity = _validate_apex_key(apex_id)
         normalized_cost = validate_request_cost(cost)
@@ -262,9 +216,7 @@ class PostgresApexThrottle:
                 ),
                 {"apex_hostname": hostname},
             )
-            now = db.execute(
-                sa.text("SELECT clock_timestamp()")
-            ).scalar_one()
+            now, current_project_second = self._read_database_time(db)
             rows = self._read_windows(db, hostname, specs)
             decision, updates = _database_decision(
                 hostname,
@@ -272,9 +224,14 @@ class PostgresApexThrottle:
                 rows,
                 now=now,
                 cost=normalized_cost,
-                consume=consume,
             )
             if updates:
+                # ProjectSecond has no carry, saturation, or wrap rule.  Prove
+                # every whole-second window fits before issuing its upsert.
+                _validate_project_second_window_horizon(
+                    current_project_second,
+                    specs,
+                )
                 self._upsert_windows(db, updates)
             _bounded_timeout_ms(self.lock_timeout_ms, deadline_monotonic)
             _assert_execution_scope(execution_scope)
@@ -305,13 +262,27 @@ class PostgresApexThrottle:
                     raise
 
         with self._metrics_lock:
-            if not consume:
-                self._peek_count += 1
-            elif decision.allowed:
+            if decision.allowed:
                 self._allowed_count += 1
             else:
                 self._denied_count += 1
         return decision
+
+    @staticmethod
+    def _read_database_time(connection) -> tuple[datetime, int]:
+        row = connection.execute(
+            sa.text(
+                "WITH observed AS MATERIALIZED ("
+                "SELECT clock_timestamp() AS value"
+                ") "
+                "SELECT value, public.webarchiver_project_second(value) "
+                "FROM observed"
+            )
+        ).one()
+        observed_at, encoded = row
+        if not isinstance(observed_at, datetime):
+            raise RuntimeError("PostgreSQL returned an invalid rate-limit clock")
+        return observed_at, validate_project_second(encoded)
 
     @staticmethod
     def _resolve_hostname(connection, identity: int | str) -> str:
@@ -393,7 +364,6 @@ class PostgresApexThrottle:
                 ],
                 "observed_allowed_count": self._allowed_count,
                 "observed_denied_count": self._denied_count,
-                "observed_peek_count": self._peek_count,
                 "observed_error_count": self._error_count,
             }
 
@@ -405,7 +375,6 @@ def _database_decision(
     *,
     now: datetime,
     cost: int,
-    consume: bool,
 ) -> tuple[RateLimitDecision, list[dict[str, object]]]:
     observed: list[tuple[_WindowSpec, datetime | None, int]] = []
     blocked_until: list[datetime] = []
@@ -426,10 +395,11 @@ def _database_decision(
     for spec, end_at, count in observed:
         # Window capacities are validated as signed int32, so every allowed
         # result also fits the persisted ``used_cost`` INTEGER column.
-        result_count = count + cost if allowed and consume else count
+        result_count = count + cost if allowed else count
         if end_at is None:
-            reset_after = spec.duration_seconds if allowed and consume else 0.0
-            result_end = now + timedelta(seconds=spec.duration_seconds)
+            duration_seconds = _postgres_duration_seconds(spec)
+            reset_after = float(duration_seconds) if allowed else 0.0
+            result_end = now + timedelta(seconds=duration_seconds)
             result_start = now
         else:
             reset_after = max(0.0, (end_at - now).total_seconds())
@@ -445,7 +415,7 @@ def _database_decision(
                 reset_after_seconds=reset_after,
             )
         )
-        if allowed and consume:
+        if allowed:
             updates.append(
                 {
                     "apex_hostname": hostname,
@@ -465,7 +435,7 @@ def _database_decision(
         RateLimitDecision(
             apex_id=hostname,
             allowed=allowed,
-            reserved=bool(allowed and consume),
+            reserved=allowed,
             retry_after_seconds=retry_after,
             windows=tuple(statuses),
             cost=cost,
@@ -475,10 +445,31 @@ def _database_decision(
 
 
 def _validate_postgres_precision(specs: tuple[_WindowSpec, ...]) -> None:
-    if any(spec.duration_ns < 1_000 for spec in specs):
+    for spec in specs:
+        _postgres_duration_seconds(spec)
+
+
+def _postgres_duration_seconds(spec: _WindowSpec) -> int:
+    if spec.duration_ns < _NANOSECONDS_PER_SECOND:
+        raise ValueError("global rate-limit duration must be at least one second")
+    if spec.duration_ns % _NANOSECONDS_PER_SECOND:
         raise ValueError(
-            "global rate-limit duration must be at least one microsecond"
+            "global rate-limit duration must be a whole-second multiple"
         )
+    return spec.duration_ns // _NANOSECONDS_PER_SECOND
+
+
+def _validate_project_second_window_horizon(
+    current_project_second: object,
+    specs: tuple[_WindowSpec, ...],
+) -> None:
+    current = validate_project_second(current_project_second)
+    for spec in specs:
+        duration_seconds = _postgres_duration_seconds(spec)
+        if duration_seconds > PROJECT_SECOND_MAX - current:
+            raise ValueError(
+                "global rate-limit window exceeds the ProjectSecond horizon"
+            )
 
 
 __all__ = [

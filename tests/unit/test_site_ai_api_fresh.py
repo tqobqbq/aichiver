@@ -154,9 +154,18 @@ def test_site_ai_responses_are_never_http_cached(api) -> None:
 def test_package_status_filter_is_the_fresh_two_state_vocabulary(api) -> None:
     client, _db, _console = api
 
-    assert client.get("/api/site-ai/packages", params={"status": "active"}).status_code == 200
-    assert client.get("/api/site-ai/packages", params={"status": "updating"}).status_code == 200
-    assert client.get("/api/site-ai/packages", params={"status": "candidate"}).status_code == 422
+    assert (
+        client.get("/api/site-ai/packages", params={"status": "active"}).status_code
+        == 200
+    )
+    assert (
+        client.get("/api/site-ai/packages", params={"status": "updating"}).status_code
+        == 200
+    )
+    assert (
+        client.get("/api/site-ai/packages", params={"status": "candidate"}).status_code
+        == 422
+    )
 
 
 def test_default_package_browser_reads_main_project_source(api) -> None:
@@ -172,9 +181,10 @@ def test_default_package_browser_reads_main_project_source(api) -> None:
     ]
     assert router.status_code == 200
     assert router.json()["encoding"] == "utf-8"
-    assert router.json()["content"] == (
-        console.layout.default_package_root / "router.py"
-    ).read_text()
+    assert (
+        router.json()["content"]
+        == (console.layout.default_package_root / "router.py").read_text()
+    )
 
 
 def test_select_and_cancel_only_change_coordination_rows(api) -> None:
@@ -219,10 +229,57 @@ def test_explicit_existing_target_cannot_bypass_llm_selection(api) -> None:
 
 
 @pytest.mark.parametrize(
+    "apex_domain_id",
+    [-(1 << 31), -1, 0, (1 << 31) - 1],
+)
+def test_start_job_request_accepts_the_full_signed_int32_apex_range(
+    apex_domain_id: int,
+) -> None:
+    request = routes.StartJobRequest.model_validate(
+        {"apex_domain_id": apex_domain_id, "operation": "select"}
+    )
+
+    assert request.apex_domain_id == apex_domain_id
+
+
+@pytest.mark.parametrize(
+    "apex_domain_id",
+    [-(1 << 31) - 1, 1 << 31, True, 1.0, "1"],
+)
+def test_start_job_request_rejects_non_signed_int32_apex_values(
+    apex_domain_id: object,
+) -> None:
+    with pytest.raises(ValueError):
+        routes.StartJobRequest.model_validate(
+            {"apex_domain_id": apex_domain_id, "operation": "select"}
+        )
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    [-(1 << 31), -1, 1, (1 << 31) - 1],
+)
+def test_start_job_request_accepts_full_nonzero_package_range(
+    package_id: int,
+) -> None:
+    request = routes.StartJobRequest.model_validate(
+        {
+            "apex_domain_id": 1,
+            "operation": "repair",
+            "target_package_id": package_id,
+        }
+    )
+
+    assert request.target_package_id == package_id
+
+
+@pytest.mark.parametrize(
     "payload",
     [
         {"apex_domain_id": 1, "operation": "generate"},
         {"apex_domain_id": 1, "operation": "select", "trial_count": 3},
+        {"apex_domain_id": -(1 << 31) - 1, "operation": "select"},
+        {"apex_domain_id": 1 << 31, "operation": "select"},
         {"apex_domain_id": True, "operation": "select"},
         {"apex_domain_id": 1.0, "operation": "select"},
         {"apex_domain_id": "1", "operation": "select"},
@@ -230,6 +287,21 @@ def test_explicit_existing_target_cannot_bypass_llm_selection(api) -> None:
             "apex_domain_id": 1,
             "operation": "repair",
             "target_package_id": True,
+        },
+        {
+            "apex_domain_id": 1,
+            "operation": "repair",
+            "target_package_id": 0,
+        },
+        {
+            "apex_domain_id": 1,
+            "operation": "repair",
+            "target_package_id": -(1 << 31) - 1,
+        },
+        {
+            "apex_domain_id": 1,
+            "operation": "repair",
+            "target_package_id": 1 << 31,
         },
         {
             "apex_domain_id": 1,
@@ -248,6 +320,59 @@ def test_start_job_rejects_nonfresh_or_malformed_requests(api, payload) -> None:
     apex = db.get(ApexDomain, 1)
     assert apex.pending_site_ai_package_id is None
     assert apex.site_ai_package_waiting is False
+
+
+@pytest.mark.parametrize("job_id", [-(1 << 31), -1, 0, (1 << 31) - 1])
+def test_job_routes_accept_full_signed_path_identity(api, job_id: int) -> None:
+    client, _db, _console = api
+
+    response = client.get(f"/api/site-ai/jobs/{job_id}")
+
+    assert response.status_code != 422
+
+
+@pytest.mark.parametrize("job_id", [-(1 << 31) - 1, 1 << 31])
+def test_job_routes_reject_out_of_range_path_identity(api, job_id: int) -> None:
+    client, _db, _console = api
+
+    assert client.get(f"/api/site-ai/jobs/{job_id}").status_code == 422
+
+
+@pytest.mark.parametrize("package_id", [-(1 << 31), -1, 0, (1 << 31) - 1])
+def test_package_routes_accept_full_signed_path_identity(
+    api,
+    package_id: int,
+) -> None:
+    client, _db, _console = api
+
+    response = client.get(f"/api/site-ai/packages/{package_id}")
+
+    assert response.status_code != 422
+
+
+def test_job_and_package_cursors_accept_negative_signed_positions(api) -> None:
+    client, _db, _console = api
+    job_cursor = routes.encode_cursor("site-ai-jobs", {"job_id": -1})
+    package_cursor = routes.encode_cursor(
+        "site-ai-packages",
+        {"package_id": -1},
+        filters={"status": None},
+    )
+
+    assert (
+        client.get(
+            "/api/site-ai/jobs",
+            params={"cursor": job_cursor},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.get(
+            "/api/site-ai/packages",
+            params={"cursor": package_cursor},
+        ).status_code
+        == 200
+    )
 
 
 def test_candidate_browser_reads_only_the_sealed_digest(api) -> None:
@@ -301,7 +426,10 @@ def test_candidate_browser_reads_only_the_sealed_digest(api) -> None:
         "lifecycle.py",
         "router.py",
     ]
-    assert all(set(row) == {"executable", "path", "sha256", "size", "type"} for row in files["items"])
+    assert all(
+        set(row) == {"executable", "path", "sha256", "size", "type"}
+        for row in files["items"]
+    )
     assert files["tree_digest"] == seal.digest
     assert content["content"].endswith("return {'ok': True}\n")
     assert content["encoding"] == "utf-8"
@@ -382,7 +510,9 @@ def test_non_modify_review_rejects_an_ignored_instruction(api) -> None:
     )
 
     assert response.status_code == 409
-    assert response.json()["detail"] == "instruction is only valid for the modify action"
+    assert (
+        response.json()["detail"] == "instruction is only valid for the modify action"
+    )
     db.refresh(job)
     assert job.state == "awaiting_review"
     assert job.candidate_digest == digest
@@ -590,7 +720,9 @@ def test_activation_failed_offers_modify_but_not_meaningless_cancel(api) -> None
     assert response.json()["allowed_actions"] == ["modify"]
 
 
-def test_job_payload_marks_previous_review_as_superseded_during_revalidation(api) -> None:
+def test_job_payload_marks_previous_review_as_superseded_during_revalidation(
+    api,
+) -> None:
     client, db, console = api
     apex = db.get(ApexDomain, 1)
     apex.pending_site_ai_package_id = 1
@@ -618,7 +750,9 @@ def test_job_payload_marks_previous_review_as_superseded_during_revalidation(api
         ),
     )
     old_seal = console.candidates.freeze(old_scope)
-    limits = LifecycleLimits(validation={"wall_seconds": 1}, runtime={"wall_seconds": 2})
+    limits = LifecycleLimits(
+        validation={"wall_seconds": 1}, runtime={"wall_seconds": 2}
+    )
     console.candidates.mark_reviewed(
         old_seal,
         claim_scope=old_scope,
@@ -765,6 +899,58 @@ def test_delete_endpoint_is_idempotent_and_can_refine_fencing_intent(api) -> Non
     assert db.get(LlmJob, first.json()["job_id"]).review_instruction == '{"1":2}'
 
 
+@pytest.mark.parametrize(
+    "apex_domain_id",
+    [-(1 << 31), -1, 0, (1 << 31) - 1],
+)
+def test_delete_replacement_map_accepts_the_full_signed_int32_apex_range(
+    apex_domain_id: int,
+) -> None:
+    request = routes.DeletePackageRequest.model_validate(
+        {"replacements": {str(apex_domain_id): 0}}
+    )
+
+    assert request.replacements == {apex_domain_id: 0}
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    [-(1 << 31), -1, 0, (1 << 31) - 1],
+)
+def test_delete_replacement_map_accepts_the_full_signed_package_range(
+    package_id: int,
+) -> None:
+    request = routes.DeletePackageRequest.model_validate(
+        {"replacements": {"1": package_id}}
+    )
+
+    assert request.replacements == {1: package_id}
+
+
+@pytest.mark.parametrize(
+    "apex_domain_id",
+    [
+        -(1 << 31) - 1,
+        1 << 31,
+        True,
+        1.0,
+        str(-(1 << 31) - 1),
+        str(1 << 31),
+        "01",
+        "+1",
+        "-0",
+        "true",
+    ],
+)
+def test_delete_replacement_map_rejects_non_signed_int32_apex_values(
+    apex_domain_id: object,
+) -> None:
+    with pytest.raises(ValueError):
+        routes.DeletePackageRequest.model_validate(
+            {"replacements": {apex_domain_id: 0}}
+        )
+
+
 def test_delete_endpoint_rejects_default_missing_and_invalid_targets(api) -> None:
     client, db, _console = api
 
@@ -792,8 +978,12 @@ def test_delete_endpoint_rejects_default_missing_and_invalid_targets(api) -> Non
 @pytest.mark.parametrize(
     "replacements",
     [
-        {"-1": 0},
-        {"1": -1},
+        {str(-(1 << 31) - 1): 0},
+        {str(1 << 31): 0},
+        {"01": 0},
+        {"true": 0},
+        {"1": -(1 << 31) - 1},
+        {"1": 1 << 31},
         {"1": True},
     ],
 )

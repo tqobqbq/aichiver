@@ -10,9 +10,10 @@ from webarchiver.replay import memento_http
 
 def test_decode_timemap_cursor_validates_shape_and_values() -> None:
     assert memento_http.decode_timemap_cursor("1778490000:7") == (1778490000, 7)
+    assert memento_http.decode_timemap_cursor("1778490000:0") == (1778490000, 0)
 
     assert memento_http.decode_timemap_cursor("") is None
-    for cursor in ("bad", "1778490000:get:7", "-1:7", "1778490000:0"):
+    for cursor in ("bad", "1778490000:get:7", "-1:7"):
         with pytest.raises(ValueError, match="invalid timemap cursor"):
             memento_http.decode_timemap_cursor(cursor)
 

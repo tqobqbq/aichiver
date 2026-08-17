@@ -65,7 +65,7 @@ export const StatusGrid = () => {
           tone={eligible > 0 ? 'ok' : failed > 0 ? 'warn' : 'info'}
           detail={`${frontierData?.total_count ?? 0} total / ${failed} failed / ${
             frontierData?.suppressed_count ?? 0
-          } suppressed / sweep round ${frontierData?.sweep?.round_number ?? 0}`}
+          } suppressed / sweep cursor ${frontierData?.sweep?.persisted_cursor ?? 0}`}
         />
       )}
       {readiness.isError ? (

@@ -33,7 +33,7 @@ def client_and_session(postgres_database_engine: Engine):
 
 def test_crawl_plan_list_uses_id_cursor_and_unix_seconds(client_and_session) -> None:
     client, db, apex_id = client_and_session
-    when = datetime(2026, 7, 29, 12, 30, tzinfo=timezone.utc)
+    when = datetime(2026, 8, 9, 12, 30, tzinfo=timezone.utc)
     for identifier in range(1, 4):
         db.add(
             CrawlPlan(

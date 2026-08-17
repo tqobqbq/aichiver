@@ -50,6 +50,8 @@ README 只提供入口和导航，不是需求或架构的独立权威来源。
 
 - `docs/review-decisions.md`：当前明确决定的精简登记，不另造一套架构
 - `docs/current-state-and-architecture-debt.md`：dirty working tree 的实现事实与未落地需求
+- `docs/persistence-density-decisions.md`：当前 PostgreSQL 密度、ID、Sweep、Replay 与 Artifact locator 决策
+- `docs/persistence-density-execution-plan.md`：上述改造的实施清单、验证证据和剩余规模项
 - `docs/open-questions.md`：真正未决或已接受但尚未实现的事项
 - `docs/api-route-inventory.md`：当前 mounted API 清单
 - `docs/setup-local.md`：本机安装、配置和启动

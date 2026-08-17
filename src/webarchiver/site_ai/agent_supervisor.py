@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
+from webarchiver.integer_limits import (
+    SIGNED_INT32_MAX,
+    validate_nonzero_signed_int32,
+)
 from webarchiver.site_ai.agent_lease import (
     ControlEnvelope,
     FolderRequest,
@@ -236,16 +240,13 @@ def _accepts_keyword(callable_object: object, name: str) -> bool:
     )
 
 
-def _positive_int(value: object, *, name: str) -> int:
-    if isinstance(value, bool):
-        raise SupervisorStateError(f"{name} must be a positive integer")
+def _nondefault_package_id(value: object, *, name: str) -> int:
     try:
-        parsed = int(value)
-    except (TypeError, ValueError) as exc:
-        raise SupervisorStateError(f"{name} must be a positive integer") from exc
-    if parsed <= 0:
-        raise SupervisorStateError(f"{name} must be a positive integer")
-    return parsed
+        return validate_nonzero_signed_int32(value, label=name)
+    except ValueError as exc:
+        raise SupervisorStateError(
+            f"{name} must be a nonzero PostgreSQL INTEGER"
+        ) from exc
 
 
 def _authoring_capability_env(values: Mapping[str, str]) -> dict[str, str]:
@@ -320,7 +321,15 @@ class SiteAiAgentSupervisor:
             raise SupervisorStateError(
                 "site-ai run root must be outside repository root"
             )
-        self.apex_domain_id = int(apex_domain_id)
+        if (
+            type(apex_domain_id) is not int
+            or not -(1 << 31) <= apex_domain_id <= SIGNED_INT32_MAX
+        ):
+            raise SupervisorStateError(
+                "apex_domain_id must be an integer in "
+                f"{-(1 << 31)}..{SIGNED_INT32_MAX}"
+            )
+        self.apex_domain_id = apex_domain_id
         self.apex_hostname = str(apex_hostname)
         self._authoring_mcp_env = _authoring_capability_env(authoring_mcp_env)
         if not isinstance(authoring_handoff, AuthoringProcessHandoff):
@@ -867,7 +876,7 @@ class SiteAiAgentSupervisor:
             apex_hostname=self.apex_hostname,
             folder_key=folder_key,
             draft_root=str(self.run.draft_root(folder_key)),
-            target_package_id=_positive_int(
+            target_package_id=_nondefault_package_id(
                 event.get("target_package_id"),
                 name="restored target_package_id",
             ),

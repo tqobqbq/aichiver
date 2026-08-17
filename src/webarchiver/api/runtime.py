@@ -13,7 +13,6 @@ from collections.abc import Callable
 from threading import RLock
 from typing import Any, Protocol
 
-from webarchiver.api.runtime_search import SearchService
 from webarchiver.application.topic_review import TopicReviewService
 
 
@@ -382,9 +381,8 @@ def _build_default_runtime() -> SiteAiRuntimeComponents:
     return build_production_site_ai_runtime()
 
 
-# These services do not own the package execution boundary and are safe to
-# construct at import time.
-search_service = SearchService()
+# The topic-review service does not own the package execution boundary and is
+# safe to construct at import time.
 topic_review_service = TopicReviewService()
 
 
@@ -393,6 +391,5 @@ __all__ = [
     "SiteAiRuntimeComponents",
     "SiteAiRuntimeManager",
     "SiteAiRuntimeUnavailable",
-    "search_service",
     "topic_review_service",
 ]

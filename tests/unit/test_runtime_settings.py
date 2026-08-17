@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from webarchiver.api.app import create_app
 from webarchiver.application import runtime_settings
+from webarchiver.capture_identity import CAPTURE_TIMEOUT_MAX_SECONDS
 from webarchiver.db.models import RuntimeSetting
 from webarchiver.settings import Settings
 
@@ -42,13 +43,24 @@ LEGACY_SETTING_PREFIXES = (
 
 @pytest.fixture()
 def db(postgres_database_engine: Engine) -> Session:
+    settings = runtime_settings.get_settings()
+    active_values = {
+        key: getattr(settings, key) for key in runtime_settings.SETTING_SPECS
+    }
+    restart_values = runtime_settings._restart_active_value
+    if restart_values is not None:
+        restart_values = dict(restart_values)
     maker = sessionmaker(bind=postgres_database_engine, expire_on_commit=False)
     session = maker()
     runtime_settings.clear_overlay_cache()
-    yield session
-    session.close()
-    runtime_settings.clear_overlay_cache()
-    runtime_settings.restore_environment_baseline()
+    try:
+        yield session
+    finally:
+        session.close()
+        for key, value in active_values.items():
+            setattr(settings, key, value)
+        runtime_settings._restart_active_value = restart_values
+        runtime_settings.clear_overlay_cache()
 
 
 def test_list_settings_reports_defaults_and_masks_sensitive_values(db: Session) -> None:
@@ -110,6 +122,21 @@ def test_site_ai_wall_limit_accepts_any_finite_positive_value() -> None:
         Settings(site_ai_validation_wall_seconds=float("inf"))
 
 
+@pytest.mark.parametrize(
+    "key",
+    ("default_request_timeout_seconds", "default_playwright_timeout_seconds"),
+)
+def test_runtime_capture_timeout_uses_compact_capture_id_limit(key: str) -> None:
+    spec = runtime_settings.SETTING_SPECS[key]
+
+    assert spec.maximum == CAPTURE_TIMEOUT_MAX_SECONDS
+    assert spec.validate(CAPTURE_TIMEOUT_MAX_SECONDS) == float(
+        CAPTURE_TIMEOUT_MAX_SECONDS
+    )
+    with pytest.raises(ValueError, match=str(CAPTURE_TIMEOUT_MAX_SECONDS)):
+        spec.validate(CAPTURE_TIMEOUT_MAX_SECONDS + 1)
+
+
 def test_set_setting_persists_and_overrides_effective_value(db: Session) -> None:
     result = runtime_settings.set_setting(db, key="crawl_workers", value=8, updated_by="operator")
 
@@ -117,7 +144,6 @@ def test_set_setting_persists_and_overrides_effective_value(db: Session) -> None
     assert result["override_value"] == 8
     assert result["active_value"] == 4
     assert result["pending_value"] == 8
-    assert runtime_settings.overlay_value(db, "crawl_workers") == 4
     listed = {item["key"]: item for item in runtime_settings.list_settings(db)["editable"]}
     assert listed["crawl_workers"]["override_value"] == 8
     assert listed["crawl_workers"]["updated_by"] == "operator"
@@ -135,11 +161,13 @@ def test_set_setting_rejects_out_of_bounds_and_wrong_type(db: Session) -> None:
 
 
 def test_delete_setting_restores_environment_baseline(db: Session) -> None:
+    from webarchiver.settings import get_settings
+
     runtime_settings.set_setting(db, key="proxy_pool_enabled", value=True)
-    assert runtime_settings.overlay_value(db, "proxy_pool_enabled") is True
+    assert get_settings().proxy_pool_enabled is True
 
     assert runtime_settings.delete_setting(db, key="proxy_pool_enabled") is True
-    assert runtime_settings.overlay_value(db, "proxy_pool_enabled") is False
+    assert get_settings().proxy_pool_enabled is False
     assert runtime_settings.delete_setting(db, key="proxy_pool_enabled") is False
 
 
@@ -150,7 +178,8 @@ def test_overlay_ignores_corrupt_or_unknown_rows(db: Session) -> None:
     runtime_settings.clear_overlay_cache()
 
     # Corrupt/unknown rows fall back to the environment baseline.
-    assert runtime_settings.overlay_value(db, "crawl_workers") == 4
+    listed = {item["key"]: item for item in runtime_settings.list_settings(db)["editable"]}
+    assert listed["crawl_workers"]["override_value"] is None
 
 
 def test_apply_runtime_overrides_keeps_restart_values_pending(db: Session) -> None:
@@ -173,7 +202,6 @@ def test_restart_override_activates_once_then_remains_pending_until_next_restart
 
     runtime_settings.apply_runtime_overrides(db, activate_restart_required=True)
     assert get_settings().crawl_workers == baseline + 2
-    assert runtime_settings.overlay_value(db, "crawl_workers") == baseline + 2
     assert {
         item["key"]: item for item in runtime_settings.list_settings(db)["editable"]
     }["crawl_workers"]["pending_value"] is None

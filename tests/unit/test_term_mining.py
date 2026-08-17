@@ -13,13 +13,22 @@ from webarchiver.scoring.term_mining import (
     OUTSIDE_TOP_K,
     TermMiningParameters,
     mine_term_report,
-    mine_terms,
     weighted_log_odds_z,
 )
+from webarchiver.scoring.lexical import normalize_text
 
 
 def _doc(text: str, score: int) -> MinedDocument:
     return MinedDocument(text=text, topic_score=score, document_key=text)
+
+
+def _mine_terms(documents: list[MinedDocument], params: TermMiningParameters):
+    return list(mine_term_report(documents, params).selected_terms)
+
+
+def _outcome(report, term: str):
+    key = normalize_text(term)
+    return next((outcome for outcome in report.outcomes if outcome.term == key), None)
 
 
 def test_weighted_log_odds_positive_when_term_favors_positive_corpus() -> None:
@@ -64,7 +73,7 @@ def test_mine_terms_surfaces_word_that_marks_positive_corpus() -> None:
     ]
     docs += [_doc("generic unrelated shopping cart checkout", 5) for _ in range(6)]
 
-    terms = {t.term: t for t in mine_terms(docs, params)}
+    terms = {t.term: t for t in _mine_terms(docs, params)}
 
     assert "marimite" in terms
     assert terms["marimite"].positive_doc_freq >= 3
@@ -82,7 +91,7 @@ def test_mine_terms_compares_occurrence_counts_in_both_corpora() -> None:
         _doc("common common common common unrelated", 5) for _ in range(6)
     ]
 
-    terms = {term.term for term in mine_terms(docs, params)}
+    terms = {term.term for term in _mine_terms(docs, params)}
 
     assert "topical" in terms
     assert "common" not in terms
@@ -93,14 +102,14 @@ def test_mine_terms_requires_rare_background_document_rate() -> None:
     docs = [_doc("topic topic topic", 90) for _ in range(6)]
     docs += [_doc("topic topic", 5) for _ in range(6)]
 
-    assert "topic" not in {term.term for term in mine_terms(docs, params)}
+    assert "topic" not in {term.term for term in _mine_terms(docs, params)}
 
 
 def test_mine_terms_needs_background_evidence() -> None:
     params = TermMiningParameters(min_positive_doc_freq=3)
     docs = [_doc("marimite story", 90) for _ in range(6)]
 
-    assert mine_terms(docs, params) == []
+    assert _mine_terms(docs, params) == []
 
 
 def test_mine_terms_requires_independent_document_support() -> None:
@@ -109,7 +118,7 @@ def test_mine_terms_requires_independent_document_support() -> None:
     docs += [_doc("marimite yamayurikai", 90) for _ in range(2)]
     docs += [_doc("noise", 5) for _ in range(3)]
 
-    terms = {term.term: term for term in mine_terms(docs, params)}
+    terms = {term.term: term for term in _mine_terms(docs, params)}
 
     assert "repeated" not in terms
     assert "marimite" in terms
@@ -121,7 +130,7 @@ def test_mine_terms_supports_unicode_words_in_spaced_scripts() -> None:
     docs = [_doc("маримите розарий история", 90) for _ in range(4)]
     docs += [_doc("магазин корзина доставка", 5) for _ in range(4)]
 
-    terms = {t.term for t in mine_terms(docs, params)}
+    terms = {t.term for t in _mine_terms(docs, params)}
 
     assert "розарий" in terms
     assert "корзина" not in terms
@@ -133,7 +142,7 @@ def test_mine_terms_ignores_documents_in_the_grey_band() -> None:
     docs += [_doc("marimite yamayurikai", 90) for _ in range(3)]
     docs += [_doc("noise page", 5) for _ in range(3)]
 
-    terms = {t.term for t in mine_terms(docs, params)}
+    terms = {t.term for t in _mine_terms(docs, params)}
     # greyband-only word never reaches the positive corpus
     assert "greyband" not in terms
 
@@ -157,7 +166,7 @@ def test_mine_terms_discovers_cjk_ngram_with_free_boundaries() -> None:
     docs = [_doc(body, 90) for body in positive_bodies]
     docs += [_doc("购物车结账页面", 5) for _ in range(4)]
 
-    terms = {t.term: t for t in mine_terms(docs, params)}
+    terms = {t.term: t for t in _mine_terms(docs, params)}
 
     assert "玛丽美帆" in terms
     assert terms["玛丽美帆"].kind == "no_space"
@@ -176,7 +185,7 @@ def test_mine_terms_accepts_standalone_no_space_run() -> None:
     docs = [_doc("玛丽美帆", 90) for _ in range(4)]
     docs += [_doc("购物车结账", 5) for _ in range(4)]
 
-    terms = {term.term: term for term in mine_terms(docs, params)}
+    terms = {term.term: term for term in _mine_terms(docs, params)}
 
     assert "玛丽美帆" in terms
     assert terms["玛丽美帆"].boundary_entropy == float("inf")
@@ -191,7 +200,7 @@ def test_mine_terms_handles_thai_no_space_runs() -> None:
     docs = [_doc("ภาษา", 90) for _ in range(4)]
     docs += [_doc("ร้านค้า", 5) for _ in range(4)]
 
-    terms = {term.term for term in mine_terms(docs, params)}
+    terms = {term.term for term in _mine_terms(docs, params)}
 
     assert "ภาษา" in terms
 
@@ -207,7 +216,7 @@ def test_mine_terms_keeps_mixed_no_space_run_together() -> None:
     docs = [_doc("第2章", 90) for _ in range(4)]
     docs += [_doc("购物车结账", 5) for _ in range(4)]
 
-    terms = {term.term for term in mine_terms(docs, params)}
+    terms = {term.term for term in _mine_terms(docs, params)}
 
     assert "第2章" in terms
 
@@ -230,7 +239,7 @@ def test_mine_terms_never_labels_pure_word_ngram_as_no_space() -> None:
 
     report = mine_term_report(docs, params)
 
-    outcome = report.outcome_for("foo")
+    outcome = _outcome(report, "foo")
     assert outcome is None or outcome.kind != "no_space"
 
 
@@ -247,7 +256,7 @@ def test_mine_terms_rejects_cjk_ngram_locked_inside_a_fixed_context() -> None:
     docs += [_doc("玛丽美帆棒", 90) for _ in range(3)]
     docs += [_doc("其它内容", 5) for _ in range(3)]
 
-    terms = {t.term for t in mine_terms(docs, params)}
+    terms = {t.term for t in _mine_terms(docs, params)}
     # 丽美 is always preceded by 玛 and followed by 帆 -> zero-entropy boundaries -> rejected
     assert "丽美" not in terms
 
@@ -263,7 +272,7 @@ def test_mine_terms_treats_complete_cjk_run_edges_as_word_boundaries() -> None:
     docs = [_doc("玛丽美帆", 90) for _ in range(4)]
     docs += [_doc("购物车结账", 5) for _ in range(4)]
 
-    terms = {term.term for term in mine_terms(docs, params)}
+    terms = {term.term for term in _mine_terms(docs, params)}
 
     assert "玛丽美帆" in terms
     assert "玛丽美" not in terms
@@ -279,8 +288,8 @@ def test_mine_terms_is_deterministic_and_top_k_bounded() -> None:
     ]
     docs += [_doc("noise", 5) for _ in range(4)]
 
-    first = mine_terms(docs, params)
-    second = mine_terms(list(reversed(docs)), params)
+    first = _mine_terms(docs, params)
+    second = _mine_terms(list(reversed(docs)), params)
 
     assert [t.term for t in first] == [t.term for t in second]
     assert len(first) <= 3
@@ -291,7 +300,7 @@ def test_mine_terms_is_deterministic_and_top_k_bounded() -> None:
 def test_mine_terms_empty_positive_corpus_returns_nothing() -> None:
     params = TermMiningParameters()
     docs = [_doc("only background", 5) for _ in range(5)]
-    assert mine_terms(docs, params) == []
+    assert _mine_terms(docs, params) == []
 
 
 def test_mining_report_discovers_word_phrases_with_split_pmi() -> None:
@@ -299,7 +308,7 @@ def test_mining_report_discovers_word_phrases_with_split_pmi() -> None:
     docs = [_doc(f"lillian academy story volume{i}", 90) for i in range(6)]
     docs += [_doc(f"generic checkout shipping page{i}", 5) for i in range(6)]
 
-    outcome = mine_term_report(docs, params).outcome_for("lillian academy")
+    outcome = _outcome(mine_term_report(docs, params), "lillian academy")
 
     assert outcome is not None
     assert outcome.qualified is True
@@ -313,7 +322,7 @@ def test_split_pmi_uses_length_matched_sequence_opportunities() -> None:
     docs = [_doc("alpha beta gamma", 90) for _ in range(3)]
     docs += [_doc("unrelated checkout shipping", 5) for _ in range(3)]
 
-    outcome = mine_term_report(docs, params).outcome_for("alpha beta")
+    outcome = _outcome(mine_term_report(docs, params), "alpha beta")
 
     assert outcome is not None and outcome.evidence is not None
     # P(term)=3/6, P(alpha)=P(beta)=3/9, so PMI is log2(4.5).
@@ -332,7 +341,7 @@ def test_mining_report_rejects_accidental_phrase_by_internal_cohesion() -> None:
     ]
     docs += [_doc("unrelated checkout", 5) for _ in range(4)]
 
-    outcome = mine_term_report(docs, params).outcome_for("alpha beta")
+    outcome = _outcome(mine_term_report(docs, params), "alpha beta")
 
     assert outcome is not None
     assert outcome.qualified is False
@@ -346,10 +355,10 @@ def test_mining_report_discovers_eight_grapheme_no_space_term() -> None:
     docs = [_doc(term, 90) for _ in range(4)]
     docs += [_doc("购物车结账页面", 5) for _ in range(4)]
 
-    outcome = mine_term_report(
+    outcome = _outcome(mine_term_report(
         docs,
         TermMiningParameters(min_positive_doc_freq=3, top_k=100),
-    ).outcome_for(term)
+    ), term)
 
     assert outcome is not None
     assert outcome.qualified is True
@@ -364,8 +373,8 @@ def test_top_k_is_queue_selection_not_negative_evidence() -> None:
     docs += [_doc("unrelated checkout", 5) for _ in range(5)]
 
     report = mine_term_report(docs, params, tracked_terms=("zeta", "missing"))
-    outside = report.outcome_for("zeta")
-    missing = report.outcome_for("missing")
+    outside = _outcome(report, "zeta")
+    missing = _outcome(report, "missing")
 
     assert len(report.selected_terms) == 1
     assert outside is not None
@@ -385,7 +394,7 @@ def test_corpus_not_ready_has_explicit_outcome_without_candidates() -> None:
 
     assert report.corpus_ready is False
     assert report.selected_terms == ()
-    outcome = report.outcome_for("rosarium")
+    outcome = _outcome(report, "rosarium")
     assert outcome is not None
     assert outcome.reason == CORPUS_NOT_READY
 
@@ -404,7 +413,7 @@ def test_background_only_vocabulary_is_streamed_except_tracked_terms() -> None:
 
     assert untracked.first_pass_candidate_count == 1
     assert tracked.first_pass_candidate_count == 2
-    outcome = tracked.outcome_for("backgroundword17")
+    outcome = _outcome(tracked, "backgroundword17")
     assert outcome is not None and outcome.evidence is not None
     assert outcome.reason == INSUFFICIENT_POSITIVE_DOCUMENT_FREQUENCY
     assert outcome.evidence.positive_doc_freq == 0
@@ -422,7 +431,7 @@ def test_fixed_fold_stability_uses_disjoint_document_keys() -> None:
         for index in range(60)
     ]
 
-    outcome = mine_term_report(docs, params).outcome_for("rosarium")
+    outcome = _outcome(mine_term_report(docs, params), "rosarium")
 
     assert outcome is not None and outcome.evidence is not None
     assert outcome.evidence.eligible_fold_count == params.fixed_fold_count

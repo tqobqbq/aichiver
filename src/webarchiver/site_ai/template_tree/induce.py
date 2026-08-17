@@ -32,7 +32,6 @@ from webarchiver.site_ai.template_tree.relations import collapse_exact_equal_fie
 
 _ITER_MIN = 3              # a unit repeating >= this in any one page is an iterator outright
 _ITER_MIN_VARYING = 2      # >= this, plus a per-page count that varies across pages, is also an iterator
-_CLUSTER_JACCARD = 0.7
 _MIN_SAMPLES = 5       # below this, confidence is scaled down
 _ENVELOPE_MIN_ANCHOR = 64
 _ENVELOPE_STRUCTURAL_MIN_ANCHOR = 48
@@ -411,12 +410,6 @@ def _key_repeat_count(keys: tuple[tuple, ...], start: int, width: int) -> int:
     return count
 
 
-def _pattern_count(toks: list[Tok], pattern: _IterPattern) -> int:
-    contexts = _parent_contexts(toks)
-    keys = tuple(_iter_token_key(tok) for tok in toks)
-    return _pattern_observation(toks, contexts, keys, pattern)[0]
-
-
 def _pattern_observation(
     toks: list[Tok],
     contexts: list[tuple],
@@ -462,23 +455,6 @@ def _pattern_observation(
     return best
 
 
-def _pattern(
-    toks: list[Tok],
-    contexts: list[tuple],
-    start: int,
-    width: int,
-    count: int,
-) -> _IterPattern:
-    end = start + width * count
-    return _IterPattern(
-        sig=_unit_sig(toks[start:start + width]),
-        separator_sig=None,
-        parent=contexts[start],
-        before=toks[start - 1].key if start else None,
-        after=_repeat_after(toks, end, _unit_sig(toks[start:start + width])),
-    )
-
-
 def _repeat_after(toks: list[Tok], end: int, signature: tuple) -> tuple | None:
     """Context after a run, ignoring one optional proper-prefix tail."""
     end += _proper_prefix_tail_width(toks, end, signature)
@@ -493,12 +469,6 @@ def _proper_prefix_tail_width(toks: list[Tok], end: int, signature: tuple) -> in
     return 0
 
 
-def _pattern_tail_width(toks: list[Tok], pattern: _IterPattern) -> int | None:
-    contexts = _parent_contexts(toks)
-    keys = tuple(_iter_token_key(tok) for tok in toks)
-    return _pattern_observation(toks, contexts, keys, pattern)[1]
-
-
 def _parent_contexts(toks: list[Tok]) -> list[tuple]:
     stack: list[Tok] = []
     contexts: list[tuple] = []
@@ -511,15 +481,6 @@ def _parent_contexts(toks: list[Tok]) -> list[tuple]:
             if match is not None:
                 del stack[match:]
     return contexts
-
-
-def _count_reps(toks: list[Tok], i: int, w: int) -> int:
-    sig = _unit_sig(toks[i:i + w])
-    reps, j = 0, i
-    while j + w <= len(toks) and _unit_sig(toks[j:j + w]) == sig:
-        reps += 1
-        j += w
-    return reps
 
 
 def _collapse(toks: list[Tok], patterns: set[_IterPattern]) -> list[_Node]:
@@ -1691,50 +1652,8 @@ def _signature(toks: list[Tok]) -> frozenset[tuple[str, ...]]:
     return frozenset(paths)
 
 
-def _cluster(pages: list[list[Tok]]) -> list[list[int]]:
-    """Group page types by deterministic single-link connectivity.
-
-    A bridge page is useful evidence for the same template family even when two
-    endpoint pages differ in incidental markup.  Complete-link clustering made
-    that bridge an artificial singleton and reduced the largest recoverable
-    template.  Drift is handled by assertion/repair after induction, so the
-    induction phase deliberately maximizes connected coverage here.
-    """
-    sigs = [_signature(p) for p in pages]
-    parent = list(range(len(sigs)))
-
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    def union(left: int, right: int) -> None:
-        left_root, right_root = find(left), find(right)
-        if left_root != right_root:
-            parent[right_root] = left_root
-
-    for left in range(len(sigs)):
-        for right in range(left + 1, len(sigs)):
-            if _jaccard(sigs[left], sigs[right]) >= _CLUSTER_JACCARD:
-                union(left, right)
-
-    components: defaultdict[int, list[int]] = defaultdict(list)
-    for index in range(len(sigs)):
-        components[find(index)].append(index)
-    ordered = sorted(
-        (tuple(sorted(members)) for members in components.values()),
-        key=lambda members: _member_key(members, sigs),
-    )
-    return [list(members) for members in ordered]
-
-
 def _jaccard(left: frozenset, right: frozenset) -> float:
     return len(left & right) / (len(left | right) or 1)
-
-
-def _member_key(members: tuple[int, ...], sigs: list[frozenset]) -> tuple:
-    return tuple(sorted(tuple(sorted(sigs[index])) for index in members))
 
 
 def _url_patterns(urls: list[str]) -> list[str]:
@@ -1770,33 +1689,6 @@ def _read_samples(samples: Iterable[dict | str]) -> tuple[list[list[Tok]], list[
         pages.append(tokenize(html))
         urls.append(url)
     return pages, urls
-
-
-def _finish_candidates(
-    candidates: list[tuple[tuple[int, ...], Template]],
-    pages: list[list[Tok]],
-) -> list[Template]:
-    candidates.sort(key=lambda item: (-len(item[0]), tuple(_page_order_key(pages[index]) for index in item[0])))
-    for index, (_members, template) in enumerate(candidates):
-        template.page_type = f"type-{index}"
-    return [template for _members, template in candidates]
-
-
-def _induce_clustered(samples: Iterable[dict | str], *, lcs: _Lcs) -> list[Template]:
-    pages, urls = _read_samples(samples)
-    if not pages:
-        return []
-    candidates: list[tuple[tuple[int, ...], Template]] = []
-    for members in _cluster(pages):
-        ordered = tuple(sorted(members, key=lambda index: _page_order_key(pages[index])))
-        candidates.extend(_certified_candidates(pages, urls, ordered, lcs=lcs))
-    return _finish_candidates(candidates, pages)
-
-
-def induce_legacy(samples: Iterable[dict | str]) -> list[Template]:
-    """Historical clustered Myers implementation, retained as a benchmark oracle."""
-    with _induction_gc_guard():
-        return _induce_clustered(samples, lcs=_lcs)
 
 
 def induce(samples: Iterable[dict | str]) -> list[Template]:
@@ -1886,36 +1778,6 @@ def _relax_standard_optional_directives(template: Template) -> Template:
 
     visit(relaxed)
     return relaxed
-
-
-def induce_incremental(samples: Iterable[dict | str]) -> list[Template]:
-    """Induce without pre-clustering, using an exact sparse incremental LCS.
-
-    This compatibility entry point uses the same canonical incremental merge
-    but skips the production entry point's final unified fallback wrapper.
-    Pages are collected for one deterministic checkpoint and placed in a
-    content-derived canonical order, so the result is a pure function of the
-    sample multiset rather than arrival order.
-
-    The first canonical page starts as an all-literal slot stream; every later
-    page monotonically relaxes or extends it.  Low-distance alignments use a
-    bounded Myers fast path, sparse alignments use Hunt--Szymanski, and dense
-    high-distance ambiguity falls back to the historical exact matcher before
-    certification, preserving the legacy maximal-template capability.
-    """
-    with _induction_gc_guard():
-        pages, urls = _read_samples(samples)
-        if not pages:
-            return []
-        members = tuple(sorted(range(len(pages)), key=lambda index: _page_order_key(pages[index])))
-        candidates = _certified_candidates(
-            pages,
-            urls,
-            members,
-            lcs=_indexed_lcs,
-            allow_nway_hybrids=True,
-        )
-        return _finish_candidates(candidates, pages)
 
 
 def _certified_candidates(
@@ -3302,14 +3164,6 @@ def _hybrid_keyed_row_variants(
             continue
         variants[label] = rows
     return variants
-
-
-def _hybrid_keyed_row_gap(
-    samples: tuple[str, ...],
-    namer: _Namer,
-    label: str,
-) -> list | None:
-    return _hybrid_keyed_rows_gap(samples, namer, (label,))
 
 
 def _hybrid_keyed_rows_template(samples: tuple[str, ...]) -> Template | None:

@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.crawl_plans import PlanRunner
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.db.models import FullDomain, GetUrl
+from webarchiver.db.models import ApexDomain, FullDomain, GetUrl
 from webarchiver.paths import DEFAULT_PROJECT_ROOT
 from webarchiver.db.session import bind_data_transaction_fence
 from webarchiver.route_packages.execution_context import (
@@ -64,6 +64,7 @@ from webarchiver.site_ai.workflow_runner import (
     WorkflowReconciler,
     WorkflowRunner,
 )
+from webarchiver.url_identity import reconstruct_persisted_url
 
 SessionFactory = Callable[[], Session]
 SessionScope = Callable[[], AbstractContextManager[Session]]
@@ -78,19 +79,24 @@ def _validation_target_urls(
 
     with session_scope() as db:
         rows = (
-            db.query(GetUrl.original_url)
+            db.query(GetUrl, FullDomain, ApexDomain)
             .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
             .filter(
                 FullDomain.apex_domain_id == int(apex_domain_id),
-                FullDomain.is_deleted.is_(False),
-                GetUrl.is_deleted.is_(False),
             )
             .order_by(GetUrl.id.asc())
             .limit(10)
             .all()
         )
     return tuple(
-        value.strip() for (value,) in rows if isinstance(value, str) and value.strip()
+        reconstruct_persisted_url(
+            apex_hostname=str(apex.apex_hostname),
+            subdomain=full_domain.subdomain,
+            is_https=bool(url.is_https),
+            path=str(url.path),
+        )
+        for url, full_domain, apex in rows
     )
 
 

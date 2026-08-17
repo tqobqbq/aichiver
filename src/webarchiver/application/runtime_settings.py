@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from webarchiver.capture_identity import CAPTURE_TIMEOUT_MAX_SECONDS
 from webarchiver.db.models import RuntimeSetting
 from webarchiver.settings import Settings, get_settings
 from webarchiver.time import unix_seconds
@@ -64,8 +65,8 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec("crawl_workers", int, "Concurrent crawl workers per sweep round", "Concurrency", "restart-required", 1, 64, ("crawl pool",)),
         SettingSpec("plan_workers", int, "Concurrent crawl-plan workers", "Concurrency", "restart-required", 0, 32, ("plan pool",)),
         SettingSpec("sweep_min_round_interval_seconds", float, "Minimum delay between sweep rounds", "Scheduling", "restart-required", 0, 86400, ("sweep runner",)),
-        SettingSpec("default_request_timeout_seconds", float, "HTTP fetch timeout", "Fetching", "next-run", 1, 600),
-        SettingSpec("default_playwright_timeout_seconds", float, "Browser fetch timeout", "Fetching", "next-run", 1, 600),
+        SettingSpec("default_request_timeout_seconds", float, "HTTP fetch timeout", "Fetching", "next-run", 1, CAPTURE_TIMEOUT_MAX_SECONDS),
+        SettingSpec("default_playwright_timeout_seconds", float, "Browser fetch timeout", "Fetching", "next-run", 1, CAPTURE_TIMEOUT_MAX_SECONDS),
         SettingSpec("max_link_candidates_per_page", int, "Maximum discovered links admitted from one page", "Frontier", "next-run", 1, 10_000),
         SettingSpec("frontier_model_save_every_updates", int, "Frontier model checkpoint interval", "Frontier", "next-run", 1, 100_000),
         SettingSpec("escalation_enabled", bool, "Enable the fetch-escalation pipeline", "Escalation", "next-run"),
@@ -139,25 +140,6 @@ def clear_overlay_cache() -> None:
         _cache_at = 0.0
 
 
-def restore_environment_baseline() -> None:
-    """Undo any applied overrides on the ``Settings`` singleton (test teardown)."""
-    with _baseline_lock:
-        baselines = _baseline_value
-    if not baselines:
-        return
-    settings = get_settings()
-    for key, baseline in baselines.items():
-        if getattr(settings, key) != baseline:
-            setattr(settings, key, baseline)
-    with _restart_active_lock:
-        global _restart_active_value
-        _restart_active_value = {
-            key: value
-            for key, value in baselines.items()
-            if SETTING_SPECS[key].apply_mode == "restart-required"
-        }
-
-
 def _overrides(db: Session) -> dict[str, Any]:
     rows = db.query(RuntimeSetting).all()
     overrides: dict[str, Any] = {}
@@ -186,16 +168,6 @@ def cached_overrides(db: Session) -> dict[str, Any]:
         _cache_value = fresh
         _cache_at = time.monotonic()
     return fresh
-
-
-def overlay_value(db: Session, key: str) -> Any:
-    """Value used at the next operation boundary in this process."""
-    if key not in SETTING_SPECS:
-        raise KeyError(key)
-    overrides = cached_overrides(db)
-    if SETTING_SPECS[key].apply_mode == "restart-required":
-        return _active_restart_values()[key]
-    return overrides.get(key, _baselines().get(key, getattr(get_settings(), key)))
 
 
 _baseline_lock = Lock()

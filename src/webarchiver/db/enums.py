@@ -19,6 +19,37 @@ class ProxyHealth(CodedStrEnum):
     DEAD = ("dead", 3)
 
 
+class GetUrlErrorKind(CodedStrEnum):
+    """Stable wire values persisted by ``get_url_states.last_error_kind``.
+
+    Codes 0 through 20 are frozen by the fresh baseline.  New kinds may only
+    be appended with a new code; published codes must never be reordered or
+    reused.
+    """
+
+    AUTH_ERROR = ("auth_error", 0)
+    CHALLENGE_BLOCKED = ("challenge_blocked", 1)
+    CONFIGURATION_ERROR = ("configuration_error", 2)
+    CONFLICT = ("conflict", 3)
+    HISTORICAL_ACCEPTANCE_FAIL = ("historical_acceptance_fail", 4)
+    NETWORK_ERROR = ("network_error", 5)
+    NOT_FOUND = ("not_found", 6)
+    PERMISSION_DENIED = ("permission_denied", 7)
+    QUOTA_EXHAUSTED = ("quota_exhausted", 8)
+    RECORD_ASSERT_FAIL = ("record_assert_fail", 9)
+    RENDER_ASSERT_FAIL = ("render_assert_fail", 10)
+    RUNTIME_ERROR = ("runtime_error", 11)
+    SCRIPT_ERROR = ("script_error", 12)
+    SITE_AI_RUNTIME_ERROR = ("site_ai_runtime_error", 13)
+    STORAGE_ERROR = ("storage_error", 14)
+    STRUCTURE_ASSERT_FAIL = ("structure_assert_fail", 15)
+    TIMEOUT = ("timeout", 16)
+    UNAVAILABLE = ("unavailable", 17)
+    UNKNOWN_ROUTE = ("unknown_route", 18)
+    VALIDATION_ERROR = ("validation_error", 19)
+    WORKER_ERROR = ("worker_error", 20)
+
+
 class CrawlPlanStatus(CodedStrEnum):
     ACTIVE = ("active", 0)
     PAUSED = ("paused", 1)

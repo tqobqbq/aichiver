@@ -12,7 +12,10 @@ import re
 from typing import Final
 
 from webarchiver.db.enums import LlmOperation, LlmState
-
+from webarchiver.integer_limits import (
+    validate_nonzero_signed_int32,
+    validate_signed_int32,
+)
 
 PACKAGE_UPDATING: Final = "updating"
 PACKAGE_ACTIVE: Final = "active"
@@ -28,9 +31,7 @@ OPERATIONS: Final = frozenset(
     {OP_SELECT, OP_CREATE, OP_REUSE, OP_CHANGE, OP_REPAIR, OP_DELETE}
 )
 EXISTING_CHANGE_OPERATIONS: Final = frozenset({OP_REUSE, OP_CHANGE})
-REVIEWABLE_OPERATIONS: Final = frozenset(
-    {OP_CREATE, OP_REUSE, OP_CHANGE, OP_REPAIR}
-)
+REVIEWABLE_OPERATIONS: Final = frozenset({OP_CREATE, OP_REUSE, OP_CHANGE, OP_REPAIR})
 
 STATE_GENERATING: Final = LlmState.GENERATING
 STATE_VALIDATING: Final = LlmState.VALIDATING
@@ -188,7 +189,7 @@ class ClaimToken:
     epoch: int
 
     def __post_init__(self) -> None:
-        _positive_int(self.job_id, label="claim job id")
+        _signed_int32(self.job_id, label="claim job id")
         _positive_int(self.epoch, label="claim epoch")
         if (
             not isinstance(self.owner, str)
@@ -216,12 +217,12 @@ def job_snapshot(row: object) -> JobSnapshot:
         getattr(row, "state"),
     )
     snapshot = JobSnapshot(
-        job_id=_positive_int(getattr(row, "id"), label="job id"),
-        apex_domain_id=_optional_positive_int(
+        job_id=_signed_int32(getattr(row, "id"), label="job id"),
+        apex_domain_id=_optional_signed_int32(
             getattr(row, "apex_domain_id"),
             label="apex domain id",
         ),
-        target_package_id=_optional_positive_int(
+        target_package_id=_optional_nonzero_signed_int32(
             getattr(row, "target_package_id"),
             label="target package id",
         ),
@@ -242,11 +243,14 @@ def job_snapshot(row: object) -> JobSnapshot:
 def require_job_snapshot(snapshot: JobSnapshot) -> JobSnapshot:
     """Validate the complete persisted identity and lifecycle shape."""
 
-    _positive_int(snapshot.job_id, label="job id")
+    _signed_int32(snapshot.job_id, label="job id")
     if snapshot.apex_domain_id is not None:
-        _positive_int(snapshot.apex_domain_id, label="apex domain id")
+        _signed_int32(snapshot.apex_domain_id, label="apex domain id")
     if snapshot.target_package_id is not None:
-        _positive_int(snapshot.target_package_id, label="target package id")
+        _nonzero_signed_int32(
+            snapshot.target_package_id,
+            label="target package id",
+        )
     _nonnegative_int(snapshot.claim_epoch, label="claim epoch")
     operation, state = require_operation_state(snapshot.operation, snapshot.state)
     if snapshot.operation is not operation or snapshot.state is not state:
@@ -311,8 +315,7 @@ def require_job_snapshot(snapshot: JobSnapshot) -> JobSnapshot:
             "claim epoch zero is reserved for a new unclaimed workflow"
         )
     if (
-        snapshot.state == STATE_ACTIVATION_FAILED
-        or snapshot.operation == OP_DELETE
+        snapshot.state == STATE_ACTIVATION_FAILED or snapshot.operation == OP_DELETE
     ) and owner is not None:
         raise WorkflowInvariantError(
             "activation-failed and delete jobs must be unclaimed"
@@ -378,11 +381,16 @@ def is_candidate_digest(digest: object) -> bool:
 
 
 def require_package_id(package_id: int, *, allow_default: bool = False) -> int:
-    if isinstance(package_id, bool) or not isinstance(package_id, int):
-        raise WorkflowInvariantError("package id must be an integer")
-    if package_id < 0 or (package_id == 0 and not allow_default):
-        raise WorkflowInvariantError("package 0 is outside the Site-AI workflow")
-    return package_id
+    if allow_default:
+        return _signed_int32(package_id, label="package id")
+    try:
+        return validate_nonzero_signed_int32(package_id, label="package id")
+    except ValueError as exc:
+        if package_id == 0 and not isinstance(package_id, bool):
+            raise WorkflowInvariantError(
+                "package 0 is outside the Site-AI workflow"
+            ) from exc
+        raise WorkflowInvariantError(str(exc)) from exc
 
 
 def require_job_state(state: object) -> LlmState:
@@ -394,7 +402,11 @@ def require_job_state(state: object) -> LlmState:
 
 def require_operation(operation: object) -> LlmOperation:
     try:
-        return operation if isinstance(operation, LlmOperation) else LlmOperation(operation)
+        return (
+            operation
+            if isinstance(operation, LlmOperation)
+            else LlmOperation(operation)
+        )
     except (TypeError, ValueError) as exc:
         raise WorkflowInvariantError(
             f"unknown workflow operation: {operation!r}"
@@ -420,8 +432,30 @@ def _positive_int(value: object, *, label: str) -> int:
     return value
 
 
-def _optional_positive_int(value: object, *, label: str) -> int | None:
-    return None if value is None else _positive_int(value, label=label)
+def _signed_int32(value: object, *, label: str) -> int:
+    try:
+        return validate_signed_int32(value, label=label)
+    except ValueError as exc:
+        raise WorkflowInvariantError(str(exc)) from exc
+
+
+def _nonzero_signed_int32(value: object, *, label: str) -> int:
+    try:
+        return validate_nonzero_signed_int32(value, label=label)
+    except ValueError as exc:
+        raise WorkflowInvariantError(str(exc)) from exc
+
+
+def _optional_signed_int32(value: object, *, label: str) -> int | None:
+    return None if value is None else _signed_int32(value, label=label)
+
+
+def _optional_nonzero_signed_int32(
+    value: object,
+    *,
+    label: str,
+) -> int | None:
+    return None if value is None else _nonzero_signed_int32(value, label=label)
 
 
 def _nonnegative_int(value: object, *, label: str) -> int:

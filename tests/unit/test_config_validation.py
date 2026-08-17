@@ -5,8 +5,37 @@ import json
 import pytest
 
 from webarchiver.application.config_validation import validate_config
-from webarchiver.integer_limits import SIGNED_INT16_MAX, SIGNED_INT64_MAX
+from webarchiver.artifact_locator import ARTIFACT_OFFSET_LIMIT
+from webarchiver.capture_identity import CAPTURE_TIMEOUT_MAX_SECONDS
+from webarchiver.integer_limits import SIGNED_INT16_MAX
 from webarchiver.settings import Settings
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ("default_request_timeout_seconds", "default_playwright_timeout_seconds"),
+)
+def test_single_capture_timeouts_round_trip_at_compact_id_limit(
+    field_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        **{field_name: CAPTURE_TIMEOUT_MAX_SECONDS},
+    )
+    assert getattr(settings, field_name) == CAPTURE_TIMEOUT_MAX_SECONDS
+
+    with pytest.raises(ValueError, match=field_name):
+        Settings(
+            _env_file=None,
+            **{field_name: CAPTURE_TIMEOUT_MAX_SECONDS + 1},
+        )
+
+    monkeypatch.setenv(
+        f"WEBARCHIVER_{field_name.upper()}",
+        str(CAPTURE_TIMEOUT_MAX_SECONDS),
+    )
+    assert getattr(Settings(_env_file=None), field_name) == CAPTURE_TIMEOUT_MAX_SECONDS
 
 
 @pytest.mark.parametrize(
@@ -65,16 +94,16 @@ def test_database_owner_role_is_one_safe_postgres_identifier(role: str) -> None:
 def test_persisted_integer_configuration_matches_database_widths() -> None:
     settings = Settings(
         _env_file=None,
-        local_artifact_packfile_max_bytes=SIGNED_INT64_MAX,
+        local_artifact_packfile_max_bytes=ARTIFACT_OFFSET_LIMIT - 1,
         plan_degraded_after=SIGNED_INT16_MAX,
     )
 
-    assert settings.local_artifact_packfile_max_bytes == SIGNED_INT64_MAX
+    assert settings.local_artifact_packfile_max_bytes == ARTIFACT_OFFSET_LIMIT - 1
     assert settings.plan_degraded_after == SIGNED_INT16_MAX
     with pytest.raises(ValueError, match="local_artifact_packfile_max_bytes"):
         Settings(
             _env_file=None,
-            local_artifact_packfile_max_bytes=SIGNED_INT64_MAX + 1,
+            local_artifact_packfile_max_bytes=ARTIFACT_OFFSET_LIMIT,
         )
     with pytest.raises(ValueError, match="plan_degraded_after"):
         Settings(_env_file=None, plan_degraded_after=SIGNED_INT16_MAX + 1)

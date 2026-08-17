@@ -5,14 +5,18 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GetCapture, GetUrl
 from webarchiver.http_content_type import (
     content_type_media_type,
     normalize_persisted_content_type_identity,
 )
+from webarchiver.replay import capture_lookup
 from webarchiver.replay.dependency_index import build_dependency_index
 from webarchiver.storage.factory import build_artifact_storage
-from webarchiver.storage.shared import persisted_url_identity
+from webarchiver.url_identity import canonical_wire_url, persisted_url_identity
+
+
+MAX_DEPENDENCY_QA_ENTRIES = 4096
+MAX_DEPENDENCY_QA_IDENTITIES = capture_lookup.MAX_GET_CAPTURE_IDENTITY_PROBES
 
 
 def build_capture_replay_interpretation(db: Session, manifest: dict[str, object]) -> dict[str, object]:
@@ -87,6 +91,7 @@ def normalize_content_type_name(value: object) -> str | None:
 
 def _dependency_qa(db: Session, dependency_indexes: list[dict[str, object]]) -> dict[str, object]:
     dependencies: list[dict[str, object]] = []
+    unique_identities: set[tuple[str, str, str]] = set()
     for entry in dependency_indexes:
         index = entry.get("index")
         if not isinstance(index, dict):
@@ -98,6 +103,19 @@ def _dependency_qa(db: Session, dependency_indexes: list[dict[str, object]]) -> 
             resolved_url = dependency.get("resolved_url")
             if not isinstance(resolved_url, str) or not resolved_url:
                 continue
+            if len(dependencies) >= MAX_DEPENDENCY_QA_ENTRIES:
+                raise capture_lookup.ReplayStorageError(
+                    "selected Capture dependency QA exceeds "
+                    f"{MAX_DEPENDENCY_QA_ENTRIES} entries"
+                )
+            identity = _http_url_identity(resolved_url)
+            if identity is not None and identity not in unique_identities:
+                if len(unique_identities) >= MAX_DEPENDENCY_QA_IDENTITIES:
+                    raise capture_lookup.ReplayStorageError(
+                        "selected Capture dependency QA exceeds "
+                        f"{MAX_DEPENDENCY_QA_IDENTITIES} unique URL identities"
+                    )
+                unique_identities.add(identity)
             dependencies.append(
                 {
                     "resolved_url": resolved_url,
@@ -106,7 +124,7 @@ def _dependency_qa(db: Session, dependency_indexes: list[dict[str, object]]) -> 
                 }
             )
 
-    archived_urls = _archived_final_urls(db) if dependencies else set()
+    archived_urls = _archived_dependency_identities(db, dependencies)
     missing_dependencies = [
         dependency
         for dependency in dependencies
@@ -121,6 +139,10 @@ def _dependency_qa(db: Session, dependency_indexes: list[dict[str, object]]) -> 
         "missing_dependencies": missing_dependencies,
         "missing_by_host": _missing_dependencies_by_host(missing_dependencies),
         "missing_by_source": _missing_dependencies_by_source(missing_dependencies),
+        "archive_lookup_scope": "exact_get_replay_identity",
+        "graph_verification_scope": "batched_latest_capture_per_unique_dependency_identity",
+        "dependency_entry_limit": MAX_DEPENDENCY_QA_ENTRIES,
+        "dependency_identity_limit": MAX_DEPENDENCY_QA_IDENTITIES,
     }
 
 
@@ -153,22 +175,41 @@ def _missing_dependencies_by_source(missing_dependencies: list[dict[str, object]
     ]
 
 
-def _archived_final_urls(db: Session) -> set[tuple[str, str, str]]:
-    identities: set[tuple[str, str, str]] = set()
-    rows = (
-        db.query(GetCapture.final_url_override, GetUrl.original_url)
-        .join(GetUrl, GetUrl.id == GetCapture.url_id)
-        .filter(
-            GetCapture.is_deleted.is_(False),
-            GetUrl.is_deleted.is_(False),
-        )
-        .all()
+def _archived_dependency_identities(
+    db: Session,
+    dependencies: list[dict[str, object]],
+) -> set[tuple[str, str, str]]:
+    """Probe only request-local dependency identities through verified replay.
+
+    The former implementation materialized every GET Capture in the archive
+    and treated its final redirect URL as replayable.  Dependency replay is
+    actually addressed by the persisted original URL, so each unique URL in
+    the selected Capture's dependency index now receives one bounded latest
+    probe through the central complete-graph verifier.
+    """
+
+    urls_by_identity: dict[tuple[str, str, str], str] = {}
+    for dependency in dependencies:
+        resolved_url = dependency.get("resolved_url")
+        if not isinstance(resolved_url, str):
+            continue
+        identity = _http_url_identity(resolved_url)
+        if identity is None or identity in urls_by_identity:
+            continue
+        try:
+            urls_by_identity[identity] = canonical_wire_url(resolved_url)
+        except ValueError:
+            continue
+
+    selections = capture_lookup.latest_get_capture_selections(
+        db,
+        urls_by_identity.values(),
     )
-    for final_url_override, original_url in rows:
-        identity = _http_url_identity(final_url_override or original_url)
-        if identity is not None:
-            identities.add(identity)
-    return identities
+    return {
+        identity
+        for identity, url in urls_by_identity.items()
+        if url in selections
+    }
 
 
 def _http_url_identity(value: object) -> tuple[str, str, str] | None:

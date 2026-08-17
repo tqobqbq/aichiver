@@ -136,7 +136,7 @@ def test_indexed_lcs_bounds_dense_high_distance_alignment(monkeypatch):
         induce_mod._indexed_lcs(left, right)
 
 
-def test_default_induction_preserves_legacy_output_after_alignment_budget(monkeypatch):
+def test_default_induction_recovers_after_alignment_budget(monkeypatch):
     from importlib import import_module
 
     induce_mod = import_module("webarchiver.site_ai.template_tree.induce")
@@ -154,17 +154,13 @@ def test_default_induction_preserves_legacy_output_after_alignment_budget(monkey
     ]
 
     templates = induce_mod.induce(pages)
-    legacy = induce_mod.induce_legacy(pages)
 
     assert templates
     assert calls > 0
-    assert [to_codec_html(template) for template in templates] == [
-        to_codec_html(template) for template in legacy
-    ]
     assert all(any(assert_extract(template, page).status == "ok" for template in templates) for page in pages)
 
 
-def test_iterator_recursive_alignment_budget_preserves_legacy_codec(monkeypatch):
+def test_iterator_recursive_alignment_budget_preserves_extractability(monkeypatch):
     from importlib import import_module
 
     induce_mod = import_module("webarchiver.site_ai.template_tree.induce")
@@ -190,12 +186,8 @@ def test_iterator_recursive_alignment_budget_preserves_legacy_codec(monkeypatch)
     monkeypatch.setattr(induce_mod, "_indexed_lcs", reject_item_alignment)
 
     default = induce_mod.induce(pages)
-    legacy = induce_mod.induce_legacy(pages)
 
     assert recursive_calls > 0
-    assert [to_codec_html(template) for template in default] == [
-        to_codec_html(template) for template in legacy
-    ]
     assert all(assert_extract(default[0], page_html).status == "ok" for page_html in pages)
 
 

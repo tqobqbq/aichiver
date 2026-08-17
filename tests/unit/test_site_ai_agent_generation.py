@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.site_ai import agent_generation
 from webarchiver.site_ai import agent_reference
 from webarchiver.site_ai.agent_lease import ControlEnvelope
@@ -212,9 +213,22 @@ def test_fresh_generation_api_requires_workflow_frozen_package_and_validator() -
         assert legacy not in parameters
 
 
-@pytest.mark.parametrize("package_id", [0, -1, True, "bad"])
+@pytest.mark.parametrize(
+    "package_id",
+    [
+        0,
+        True,
+        1.0,
+        "bad",
+        SIGNED_INT32_MIN - 1,
+        SIGNED_INT32_MAX + 1,
+    ],
+)
 def test_generation_rejects_default_or_invalid_package_ids(package_id) -> None:
-    with pytest.raises(agent_generation.AgentGenerationError, match="positive integer"):
+    with pytest.raises(
+        agent_generation.AgentGenerationError,
+        match="nonzero PostgreSQL INTEGER",
+    ):
         agent_generation.run_agent_generation(
             apex=SimpleNamespace(id=1, apex_hostname="example.test"),
             target_package_id=package_id,
@@ -233,6 +247,85 @@ def test_generation_rejects_default_or_invalid_package_ids(package_id) -> None:
             authoring_wall_time_limit_seconds=None,
             authoring_handoff=object(),  # type: ignore[arg-type]
             authoring_cgroup_root=_TEST_AUTHORING_CGROUP_ROOT,
+        )
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    [SIGNED_INT32_MIN, -1, 1, SIGNED_INT32_MAX],
+)
+def test_generation_accepts_every_nondefault_signed_package_id(
+    package_id: int,
+) -> None:
+    assert agent_generation._nondefault_package_id(package_id) == package_id
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (f"reuse:{SIGNED_INT32_MIN}", SIGNED_INT32_MIN),
+        ("reuse:-1", -1),
+        ("reuse:1", 1),
+        (f"reuse:{SIGNED_INT32_MAX}", SIGNED_INT32_MAX),
+    ],
+)
+def test_target_selection_accepts_canonical_signed_package_reason(
+    tmp_path: Path,
+    reason: str,
+    expected: int,
+) -> None:
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+
+    result = agent_generation.run_agent_target_selection(
+        workspace=catalog,
+        prompt="choose",
+        provider="codex",
+        agent_turn=lambda **_kwargs: SimpleNamespace(
+            envelope=SimpleNamespace(
+                action="finish",
+                reason=reason,
+                payload_json="{}",
+            ),
+            metrics={},
+        ),
+    )
+
+    assert result.choice == "reuse"
+    assert result.package_id == expected
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "reuse:0",
+        "reuse:-0",
+        "reuse:+1",
+        "reuse:01",
+        f"reuse:{SIGNED_INT32_MIN - 1}",
+        f"reuse:{SIGNED_INT32_MAX + 1}",
+    ],
+)
+def test_target_selection_rejects_noncanonical_or_out_of_range_package_reason(
+    tmp_path: Path,
+    reason: str,
+) -> None:
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+
+    with pytest.raises(agent_generation.AgentGenerationError):
+        agent_generation.run_agent_target_selection(
+            workspace=catalog,
+            prompt="choose",
+            provider="codex",
+            agent_turn=lambda **_kwargs: SimpleNamespace(
+                envelope=SimpleNamespace(
+                    action="finish",
+                    reason=reason,
+                    payload_json="{}",
+                ),
+                metrics={},
+            ),
         )
 
 

@@ -10,6 +10,7 @@ import pytest
 
 import webarchiver.site_ai.lifecycle_contract as lifecycle_contract_module
 from webarchiver.db.enums import CrawlPlanStatus
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.route_packages.execution_context import ExecutionFence
 from webarchiver.route_packages.gates import (
     GLOBAL_EXECUTION_GATE,
@@ -42,6 +43,7 @@ from webarchiver.site_ai.lifecycle_executor import (
     ValidationPlanEvidenceMissing,
     ValidationTargetEvidenceMissing,
     _exercise_registered_plan_routes,
+    _optional_apex_domain_id,
     execute_accepted_prepare,
     invocation_trace_from_failure,
     validate_lifecycle,
@@ -52,10 +54,6 @@ from webarchiver.site_ai.limits import (
     resolve_effective_limits,
 )
 from webarchiver.site_ai.package_tree import PackageTree
-from webarchiver.site_ai.trial_evidence_manifest import (
-    TrialEvidenceManifest,
-    TrialEvidenceManifestError,
-)
 from webarchiver.settings import Settings
 
 GLOBAL_LIMITS = {
@@ -72,6 +70,21 @@ GLOBAL_LIMITS = {
         "scratch_bytes": 32 * 1024 * 1024,
     },
 }
+
+
+@pytest.mark.parametrize("value", (-(1 << 31), -1, 0, (1 << 31) - 1))
+def test_lifecycle_accepts_any_apex_database_integer(value: int) -> None:
+    assert _optional_apex_domain_id(value) == value
+
+
+def test_lifecycle_uses_none_as_the_only_absent_apex_identity() -> None:
+    assert _optional_apex_domain_id(None) is None
+
+
+@pytest.mark.parametrize("value", (True, "1", 1.0, -(1 << 31) - 1, 1 << 31))
+def test_lifecycle_rejects_non_database_apex_ids(value: object) -> None:
+    with pytest.raises(ValueError, match="apex_domain_id"):
+        _optional_apex_domain_id(value)
 
 
 def test_invocation_trace_is_recovered_from_nested_validation_failure() -> None:
@@ -1719,7 +1732,7 @@ def trial(ctx):
     assert transaction.rolled_back
 
 
-def test_target_manifest_reaches_controller_after_settlement_before_rollback(
+def test_observed_target_reaches_settled_observer_before_rollback(
     tmp_path: Path,
 ) -> None:
     lifecycle = """\
@@ -1759,57 +1772,26 @@ def trial(ctx):
             lambda: events.append("context_close"),
         )
 
-    class Controller:
-        def bind(self, **kwargs: object) -> None:
-            assert kwargs["candidate_digest"] == resolved.digest
-            assert kwargs["required_target_urls"] == (
-                "https://example.test/entry",
-            )
-            events.append("controller_bind")
-
-        def schedule_plan_routes(self, *_args: object) -> tuple[()]:
-            pytest.fail("an apex-free validation has no plan routes")
-
-        def open_plan_route(self, *_args: object, **_kwargs: object) -> float:
-            pytest.fail("an apex-free validation has no plan routes")
-
-        def close_plan_route(self, *_args: object, **_kwargs: object) -> None:
-            pytest.fail("an apex-free validation has no plan routes")
-
-        def observe_settled(
-            self,
-            observed_transaction: object,
-            _invocation: object,
-            manifest: object,
-        ) -> None:
-            assert observed_transaction is transaction
-            assert type(manifest) is TrialEvidenceManifest
-            assert not transaction.rolled_back
-            events.append("controller_observe")
-
-        def validation_returned(self) -> None:
-            events.append("controller_returned")
-
-        def abort(self) -> None:
-            events.append("controller_abort")
+    def observe(observed_transaction: object) -> None:
+        assert observed_transaction is transaction
+        assert not transaction.rolled_back
+        events.append("observe")
 
     dependencies["context_factory"] = context_factory
     validate_lifecycle(
         resolved,
         source=root,
         required_target_urls=("https://example.test/entry",),
-        pass_controller=Controller(),
+        settled_observer=observe,
         **dependencies,
     )
 
     assert transaction.rolled_back
-    assert "controller_abort" not in events
-    assert events.index("settled") < events.index("controller_observe")
-    assert events.index("controller_observe") < events.index("rollback")
-    assert events.index("gate_release") < events.index("controller_returned")
+    assert events.index("settled") < events.index("observe")
+    assert events.index("observe") < events.index("rollback")
 
 
-def test_invalid_target_manifest_aborts_controller_and_still_rolls_back(
+def test_trial_return_shape_is_not_a_validation_contract(
     tmp_path: Path,
 ) -> None:
     lifecycle = """\
@@ -1839,41 +1821,18 @@ def trial(ctx):
             lambda: events.append("context_close"),
         )
 
-    class Controller:
-        def bind(self, **_kwargs: object) -> None:
-            events.append("controller_bind")
-
-        def schedule_plan_routes(self, *_args: object) -> tuple[()]:
-            pytest.fail("an apex-free validation has no plan routes")
-
-        def open_plan_route(self, *_args: object, **_kwargs: object) -> float:
-            pytest.fail("an apex-free validation has no plan routes")
-
-        def close_plan_route(self, *_args: object, **_kwargs: object) -> None:
-            pytest.fail("an apex-free validation has no plan routes")
-
-        def observe_settled(self, *_args: object) -> None:
-            pytest.fail("invalid manifest must not reach settled observation")
-
-        def validation_returned(self) -> None:
-            pytest.fail("failed validation must not become claimable")
-
-        def abort(self) -> None:
-            events.append("controller_abort")
-
     dependencies["context_factory"] = context_factory
-    with pytest.raises(TrialEvidenceManifestError):
-        validate_lifecycle(
-            resolved,
-            source=root,
-            required_target_urls=("https://example.test/entry",),
-            pass_controller=Controller(),
-            **dependencies,
-        )
+    validate_lifecycle(
+        resolved,
+        source=root,
+        required_target_urls=("https://example.test/entry",),
+        settled_observer=lambda _transaction: events.append("observe"),
+        **dependencies,
+    )
 
     assert transaction.rolled_back
-    assert events.count("controller_abort") == 1
-    assert events.index("settled") < events.index("rollback")
+    assert events.index("settled") < events.index("observe")
+    assert events.index("observe") < events.index("rollback")
 
 
 def test_required_target_trial_must_cover_every_supplied_entry(
@@ -2136,6 +2095,73 @@ class _ActivationGateBackend:
 
     def try_acquire_shared(self, key: GateKey) -> None:
         raise AssertionError(f"unexpected shared gate: {key}")
+
+
+def test_accepted_prepare_accepts_every_nondefault_signed_package_boundary(
+    tmp_path: Path,
+) -> None:
+    root = _package(tmp_path / "candidate")
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+    acquisitions: list[GateKey] = []
+
+    class UnavailableBackend:
+        def acquire_exclusive(self, key, *, timeout=None):
+            del timeout
+            acquisitions.append(key)
+            return None
+
+    for package_id in (SIGNED_INT32_MIN, -1, 1, SIGNED_INT32_MAX):
+        with pytest.raises(ValidationGateUnavailable, match="global execution gate"):
+            execute_accepted_prepare(
+                resolved,
+                package_id=package_id,
+                source=root,
+                gate_backend=UnavailableBackend(),  # type: ignore[arg-type]
+                quarantine=ExecutionGateQuarantine(),
+                fence_check=lambda *_args: None,
+                transaction_scope=lambda *_args: pytest.fail(
+                    "transaction must not open without the global gate"
+                ),
+                context_factory=lambda **_kwargs: pytest.fail(
+                    "context must not open without the global gate"
+                ),
+                supervisor=object(),  # type: ignore[arg-type]
+                activate=lambda _transaction: None,
+            )
+
+    assert acquisitions == [GLOBAL_EXECUTION_GATE] * 4
+
+
+def test_accepted_prepare_rejects_default_or_non_database_package_id(
+    tmp_path: Path,
+) -> None:
+    root = _package(tmp_path / "candidate")
+    resolved = validate_package_contract(root, global_limits=GLOBAL_LIMITS)
+
+    class UnexpectedBackend:
+        def acquire_exclusive(self, _key, *, timeout=None):
+            del timeout
+            pytest.fail("invalid package identity must fail before gate acquisition")
+
+    for package_id in (
+        True,
+        0,
+        SIGNED_INT32_MIN - 1,
+        SIGNED_INT32_MAX + 1,
+    ):
+        with pytest.raises(ValueError, match="package id"):
+            execute_accepted_prepare(
+                resolved,
+                package_id=package_id,  # type: ignore[arg-type]
+                source=root,
+                gate_backend=UnexpectedBackend(),  # type: ignore[arg-type]
+                quarantine=ExecutionGateQuarantine(),
+                fence_check=lambda *_args: None,
+                transaction_scope=lambda *_args: pytest.fail("unreachable"),
+                context_factory=lambda **_kwargs: pytest.fail("unreachable"),
+                supervisor=object(),  # type: ignore[arg-type]
+                activate=lambda _transaction: None,
+            )
 
 
 def test_accepted_prepare_never_runs_trial_and_activates_after_cleanup(
@@ -2410,7 +2436,7 @@ def test_registered_plan_probe_uses_exact_production_request_shape() -> None:
         def helper_execute(self, statement, parameters, *, max_rows):
             assert "ONLY public.crawl_plans" in statement
             assert "interval_seconds IS NOT NULL" in statement
-            assert parameters == (7, CrawlPlanStatus.ACTIVE.code)
+            assert parameters == (0, CrawlPlanStatus.ACTIVE.code)
             assert max_rows == 16
             return PlatformResult(
                 columns=("id", "entrypoint", "interval_seconds"),
@@ -2429,7 +2455,7 @@ def test_registered_plan_probe_uses_exact_production_request_shape() -> None:
         context=InvocationContext(
             value=object(),
             close=lambda: None,
-            apex_domain_id=7,
+            apex_domain_id=0,
             apex_hostname="example.test",
         ),
     )
@@ -2439,11 +2465,77 @@ def test_registered_plan_probe_uses_exact_production_request_shape() -> None:
             "kind": "plan",
             "entrypoint": "refresh",
             "plan_id": 11,
-            "apex_domain_id": 7,
+            "apex_domain_id": 0,
             "apex_hostname": "example.test",
             "budget": {"max_fetches": 1, "max_seconds": 15.0},
         }
     ]
+
+
+def test_registered_plan_probe_accepts_complete_signed_plan_identity_range() -> None:
+    requests: list[dict[str, object]] = []
+    plan_ids = (SIGNED_INT32_MIN, -1, 0, SIGNED_INT32_MAX)
+
+    class Transaction:
+        def helper_execute(self, _statement, _parameters, *, max_rows):
+            assert max_rows == 16
+            return PlatformResult(
+                columns=("id", "entrypoint", "interval_seconds"),
+                rows=tuple((plan_id, f"route-{index}", 1) for index, plan_id in enumerate(plan_ids)),
+            )
+
+    class Invocation:
+        requires_plan_route_evidence = False
+
+        def invoke_router(self, request):
+            requests.append(dict(request))
+
+    _exercise_registered_plan_routes(
+        transaction=Transaction(),  # type: ignore[arg-type]
+        invocation=Invocation(),  # type: ignore[arg-type]
+        context=InvocationContext(
+            value=object(),
+            close=lambda: None,
+            apex_domain_id=SIGNED_INT32_MIN,
+            apex_hostname="example.test",
+        ),
+    )
+
+    assert tuple(request["plan_id"] for request in requests) == plan_ids
+
+
+@pytest.mark.parametrize(
+    "plan_id",
+    (True, SIGNED_INT32_MIN - 1, SIGNED_INT32_MAX + 1),
+)
+def test_registered_plan_probe_rejects_non_database_plan_identity(
+    plan_id: object,
+) -> None:
+    class Transaction:
+        def helper_execute(self, _statement, _parameters, *, max_rows):
+            assert max_rows == 16
+            return PlatformResult(
+                columns=("id", "entrypoint", "interval_seconds"),
+                rows=((plan_id, "refresh", 1),),
+            )
+
+    class Invocation:
+        requires_plan_route_evidence = False
+
+        def invoke_router(self, _request):
+            pytest.fail("invalid plan identity must not reach the router")
+
+    with pytest.raises(RuntimeError, match="invalid plan"):
+        _exercise_registered_plan_routes(
+            transaction=Transaction(),  # type: ignore[arg-type]
+            invocation=Invocation(),  # type: ignore[arg-type]
+            context=InvocationContext(
+                value=object(),
+                close=lambda: None,
+                apex_domain_id=0,
+                apex_hostname="example.test",
+            ),
+        )
 
 
 def test_registered_plan_probe_requires_exact_host_network_evidence() -> None:

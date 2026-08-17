@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from webarchiver.db.models import Base
+from webarchiver.db.schema_status import PROJECT_SECOND_FUNCTION_SQL
 
 
 _DEFAULT_TEST_POSTGRES_URL = (
@@ -185,6 +186,8 @@ def postgres_engine(postgres_database_name: str) -> sa.Engine:
 
 @pytest.fixture()
 def postgres_database_engine(postgres_engine: sa.Engine) -> sa.Engine:
+    with postgres_engine.begin() as connection:
+        connection.execute(sa.text(PROJECT_SECOND_FUNCTION_SQL))
     Base.metadata.create_all(postgres_engine)
     return postgres_engine
 
@@ -210,23 +213,38 @@ def postgres_session(postgres_session_factory: sessionmaker[Session]):
 @pytest.fixture(autouse=True)
 def _clear_process_caches():
     """Each test gets a fresh DB; process-wide cached ids must not leak across."""
-    from webarchiver.candidate_discovery.frontier_gate import clear_apex_resolution_cache
-    from webarchiver.capture.escalation.proxy_pool import clear_proxy_endpoint_cache
-    from webarchiver.capture.politeness import (
-        configure_apex_throttle,
-        reset_apex_throttle,
-    )
-    from webarchiver.db.codebooks import clear_codebook_caches
+    from webarchiver.capture.escalation import proxy_pool
+    from webarchiver.capture.contracts import RateLimitDecision
+    from webarchiver.capture import politeness
+    from webarchiver.db import codebooks
+
+    class _AllowAllThrottle:
+        def reserve(self, apex_id, windows=None, *, cost=1, **_kwargs):
+            return RateLimitDecision(
+                apex_id=apex_id,
+                allowed=True,
+                reserved=True,
+                retry_after_seconds=0.0,
+                cost=cost,
+            )
+
+        def status(self):
+            return {"source": "test_allow_all"}
 
     def clear_all():
-        clear_codebook_caches()
-        clear_apex_resolution_cache()
-        clear_proxy_endpoint_cache()
+        with codebooks._LOCK:
+            for codebook in codebooks._REGISTRY:
+                codebook._clear()
+        with proxy_pool._LOCK:
+            proxy_pool._CACHE.clear()
+            proxy_pool._CACHE_EXPIRES_AT = 0.0
 
     clear_all()
     # No rate-limit denials inside unrelated unit tests; limiter behavior itself
     # is tested with explicit fixed windows and fake clocks.
-    configure_apex_throttle(windows=())
+    with politeness._THROTTLE_LOCK:
+        politeness._THROTTLE = _AllowAllThrottle()
     yield
     clear_all()
-    reset_apex_throttle()
+    with politeness._THROTTLE_LOCK:
+        politeness._THROTTLE = None

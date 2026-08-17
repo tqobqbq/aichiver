@@ -8,7 +8,13 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from webarchiver.integer_limits import (
+    SIGNED_INT32_MAX,
+    SIGNED_INT32_MIN,
+    validate_nonzero_signed_int32,
+)
 
 
 class LeaseState(str, Enum):
@@ -57,7 +63,15 @@ class FolderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     choice: Literal["create", "reuse", "repair"]
-    target_package_id: Annotated[int, Field(strict=True, gt=0)]
+    target_package_id: Annotated[
+        int,
+        Field(strict=True, ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX),
+    ]
+
+    @field_validator("target_package_id")
+    @classmethod
+    def _validate_target_package_id(cls, value: int) -> int:
+        return validate_nonzero_signed_int32(value, label="target_package_id")
 
 
 class ControlEnvelope(BaseModel):
@@ -125,12 +139,10 @@ class Lease:
     revoked_at: datetime | None = None
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.target_package_id, bool)
-            or not isinstance(self.target_package_id, int)
-            or self.target_package_id <= 0
-        ):
-            raise ValueError("target_package_id must be a positive integer")
+        validate_nonzero_signed_int32(
+            self.target_package_id,
+            label="target_package_id",
+        )
 
     def transition(self, target: LeaseState) -> None:
         if target not in _ALLOWED_TRANSITIONS[self.state]:

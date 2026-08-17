@@ -11,7 +11,12 @@ import re
 from threading import Lock
 from typing import Any, Literal, Protocol, TypeVar
 
+from webarchiver.capture_identity import CAPTURE_TIMEOUT_MAX_SECONDS
 from webarchiver.db.enums import CrawlPlanStatus
+from webarchiver.integer_limits import (
+    validate_nonzero_signed_int32,
+    validate_signed_int32,
+)
 from webarchiver.route_packages.execution_context import ExecutionFence
 from webarchiver.route_packages.gates import (
     GLOBAL_EXECUTION_GATE,
@@ -27,10 +32,6 @@ from webarchiver.site_ai.db_broker import (
 )
 from webarchiver.site_ai.lifecycle_contract import ResolvedPackageContract
 from webarchiver.site_ai.limits import LimitValue
-from webarchiver.site_ai.trial_evidence_manifest import (
-    TrialEvidenceManifest,
-    parse_trial_evidence_manifest,
-)
 from webarchiver.url_identity import canonical_wire_url
 
 LifecycleHook = Literal["prepare", "trial"]
@@ -179,55 +180,6 @@ ContextFactory = Callable[..., InvocationContext]
 SettledObserver = Callable[[ValidationTransaction], None]
 
 
-class ValidationPassController(Protocol):
-    """Optional host-owned policy around a normal rollback validation pass.
-
-    The lifecycle executor owns ordering, candidate invocation, settlement and
-    rollback.  A controller may narrow plan-route scheduling and observe the
-    parsed, locator-only trial manifest, but it is never candidate-visible and
-    cannot replace the ordinary validation invariants.
-    """
-
-    def bind(
-        self,
-        *,
-        candidate_digest: str,
-        apex_domain_id: int | None,
-        required_target_urls: tuple[str, ...],
-    ) -> None: ...
-
-    def schedule_plan_routes(
-        self,
-        checkpoint: str,
-        identities: tuple[tuple[int, str, int], ...],
-    ) -> Sequence[tuple[int, str, int]]: ...
-
-    def open_plan_route(
-        self,
-        invocation: ValidationInvocation,
-        *,
-        phase: str,
-        plan_identity: tuple[int, str, int],
-        required_target_urls: tuple[str, ...],
-    ) -> float: ...
-
-    def close_plan_route(
-        self,
-        invocation: ValidationInvocation,
-        *,
-        phase: str,
-    ) -> None: ...
-
-    def observe_settled(
-        self,
-        transaction: ValidationTransaction,
-        invocation: ValidationInvocation,
-        manifest: TrialEvidenceManifest | None,
-    ) -> None: ...
-
-    def validation_returned(self) -> None: ...
-
-    def abort(self) -> None: ...
 FenceCheck = Callable[
     [ValidationTransaction, GateLease, ResolvedPackageContract],
     None,
@@ -304,22 +256,13 @@ def validate_lifecycle(
     gate_timeout: float | None = None,
     required_target_urls: Sequence[str] = (),
     settled_observer: SettledObserver | None = None,
-    pass_controller: ValidationPassController | None = None,
 ) -> ValidationResult:
-    """Run exactly one ``prepare`` followed by one ``trial`` and roll back.
+    """Run one production-shaped ``prepare``/``trial`` pass and roll it back.
 
-    The caller supplies all effectful boundaries.  Candidate code receives only
-    ``InvocationContext.value``; it never receives the platform transaction.
-    ``prepare`` may use every capability deliberately exposed on that context,
-    including networking and arbitrary project-table operations through its DB
-    broker.  This function neither retries hooks nor invokes ``router.run``.
-
-    Cleanup order is part of the contract: ctx ingress, helper/broker ingress,
-    cgroup/process cleanup, backend settlement proof, an optional host-only
-    observation of the still-open transaction, then database rollback.  The
-    observer runs only after successful hooks, settlement, and authorization
-    revalidation.  Each cleanup step, including rollback, is attempted even
-    when an earlier step fails.
+    Candidate code receives only ``InvocationContext.value``.  The executor
+    validates every supplied entry URL, exercises each active recurring plan
+    before and after ``trial``, settles all child/helper resources, optionally
+    lets the host inspect the still-open transaction, and then rolls back.
     """
 
     if not isinstance(contract, ResolvedPackageContract):
@@ -331,75 +274,53 @@ def validate_lifecycle(
         )
     except (TypeError, ValueError) as exc:
         raise ValueError("validation target URLs are invalid") from exc
-    if pass_controller is not None:
-        _validate_pass_controller(pass_controller)
-
-    controller_returned = False
-    try:
-        if pass_controller is not None:
-            pass_controller.bind(
-                candidate_digest=contract.digest,
-                apex_domain_id=apex_domain_id,
-                required_target_urls=canonical_targets,
-            )
-        if quarantine.poisoned:
-            raise ValidationGateUnavailable("global execution is quarantined")
-        lease = gate_backend.acquire_exclusive(
-            GLOBAL_EXECUTION_GATE,
-            timeout=gate_timeout,
+    if quarantine.poisoned:
+        raise ValidationGateUnavailable("global execution is quarantined")
+    lease = gate_backend.acquire_exclusive(
+        GLOBAL_EXECUTION_GATE,
+        timeout=gate_timeout,
+    )
+    if lease is None:
+        raise ValidationGateUnavailable(
+            "global execution gate is unavailable for validation"
         )
-        if lease is None:
-            raise ValidationGateUnavailable(
-                "global execution gate is unavailable for validation"
-            )
 
-        validation_limits = contract.effective_limits.validation
-        with _exclusive_lease_scope(lease, quarantine):
-            authorization = _LeaseExecutionFence(quarantine, lease)
-            failures: list[BaseException] = []
-            try:
-                with transaction_scope(validation_limits) as transaction:
-                    # The fence read and lifecycle hooks share one physical
-                    # transaction.  This avoids opening a global-shared ORM
-                    # session while the global-exclusive gate is held.
-                    try:
-                        authorization.assert_active()
-                        fence_check(transaction, lease, contract)
-                        authorization.assert_active()
-                    except BaseException as exc:
-                        failures.append(exc)
-                    if failures:
-                        _capture_failure(failures, transaction.rollback)
-                    else:
-                        _run_validation_pass(
-                            contract=contract,
-                            source=source,
-                            transaction=transaction,
-                            limits=validation_limits,
-                            authorization=authorization,
-                            context_factory=context_factory,
-                            supervisor=supervisor,
-                            failures=failures,
-                            required_target_urls=canonical_targets,
-                            apex_domain_id=apex_domain_id,
-                            settled_observer=settled_observer,
-                            pass_controller=pass_controller,
-                        )
-            except BaseException as exc:
-                failures.append(exc)
-            _raise_failures(failures)
+    validation_limits = contract.effective_limits.validation
+    with _exclusive_lease_scope(lease, quarantine):
+        authorization = _LeaseExecutionFence(quarantine, lease)
+        failures: list[BaseException] = []
+        try:
+            with transaction_scope(validation_limits) as transaction:
+                try:
+                    authorization.assert_active()
+                    fence_check(transaction, lease, contract)
+                    authorization.assert_active()
+                except BaseException as exc:
+                    failures.append(exc)
+                if failures:
+                    _capture_failure(failures, transaction.rollback)
+                else:
+                    _run_validation_pass(
+                        contract=contract,
+                        source=source,
+                        transaction=transaction,
+                        limits=validation_limits,
+                        authorization=authorization,
+                        context_factory=context_factory,
+                        supervisor=supervisor,
+                        failures=failures,
+                        required_target_urls=canonical_targets,
+                        apex_domain_id=apex_domain_id,
+                        settled_observer=settled_observer,
+                    )
+        except BaseException as exc:
+            failures.append(exc)
+        _raise_failures(failures)
 
-        result = ValidationResult(
-            digest=contract.digest,
-            effective_limits=validation_limits,
-        )
-        if pass_controller is not None:
-            pass_controller.validation_returned()
-        controller_returned = True
-        return result
-    finally:
-        if pass_controller is not None and not controller_returned:
-            pass_controller.abort()
+    return ValidationResult(
+        digest=contract.digest,
+        effective_limits=validation_limits,
+    )
 
 
 def execute_accepted_prepare(
@@ -436,12 +357,10 @@ def execute_accepted_prepare(
     apex_domain_id = _optional_apex_domain_id(apex_domain_id)
     if quarantine.poisoned:
         raise ValidationGateUnavailable("global execution is quarantined")
-    if (
-        isinstance(package_id, bool)
-        or not isinstance(package_id, int)
-        or package_id <= 0
-    ):
-        raise ValueError("accepted Site-AI prepare requires a positive package id")
+    package_id = validate_nonzero_signed_int32(
+        package_id,
+        label="accepted Site-AI prepare package id",
+    )
     package_key = GateKey.package_generation(package_id)
     global_lease = gate_backend.acquire_exclusive(
         GLOBAL_EXECUTION_GATE,
@@ -561,9 +480,8 @@ def _run_validation_pass(
     required_target_urls: Sequence[str],
     apex_domain_id: int | None,
     settled_observer: SettledObserver | None,
-    pass_controller: ValidationPassController | None,
 ) -> None:
-    invocation, trial_manifest = _run_hooks(
+    _run_hooks(
         contract=contract,
         source=source,
         transaction=transaction,
@@ -575,22 +493,8 @@ def _run_validation_pass(
         failures=failures,
         required_target_urls=required_target_urls,
         apex_domain_id=apex_domain_id,
-        pass_controller=pass_controller,
     )
     _capture_failure(failures, authorization.assert_active)
-    if (
-        not failures
-        and pass_controller is not None
-        and invocation is not None
-    ):
-        _capture_failure(
-            failures,
-            lambda: pass_controller.observe_settled(
-                transaction,
-                invocation,
-                trial_manifest,
-            ),
-        )
     if not failures and settled_observer is not None:
         _capture_failure(failures, lambda: settled_observer(transaction))
     _capture_failure(failures, transaction.rollback)
@@ -609,12 +513,10 @@ def _run_hooks(
     failures: list[BaseException],
     required_target_urls: Sequence[str] = (),
     apex_domain_id: int | None = None,
-    pass_controller: ValidationPassController | None = None,
-) -> tuple[ValidationInvocation | None, TrialEvidenceManifest | None]:
+) -> None:
     invocation: ValidationInvocation | None = None
     context: InvocationContext | None = None
     initial_plan_identities: tuple[tuple[int, str, int], ...] | None = None
-    trial_manifest: TrialEvidenceManifest | None = None
     try:
         invocation = supervisor.start(
             contract=contract,
@@ -641,16 +543,9 @@ def _run_hooks(
                     invocation=invocation,
                     context=context,
                     phase_prefix="before_trial",
-                    required_target_urls=required_target_urls,
-                    pass_controller=pass_controller,
                 )
             _set_diagnostic_phase(invocation, hook)
-            hook_result = invocation.invoke(loaded, hook, context.value)
-            if hook == "trial" and required_target_urls:
-                trial_manifest = parse_trial_evidence_manifest(
-                    hook_result,
-                    entry_count=len(required_target_urls),
-                )
+            invocation.invoke(loaded, hook, context.value)
             if hook == "prepare":
                 reset = getattr(invocation, "reset_network_urls", None)
                 if callable(reset):
@@ -662,7 +557,7 @@ def _run_hooks(
                     observed if isinstance(observed, tuple) else (),
                 ):
                     raise ValidationTargetEvidenceMissing(
-                        "trial did not fetch a required target through a platform helper"
+                        "trial did not fetch every supplied target through a platform helper"
                     )
         if "trial" in hooks:
             recurring_plan_identities = _exercise_registered_plan_routes(
@@ -670,8 +565,6 @@ def _run_hooks(
                 invocation=invocation,
                 context=context,
                 phase_prefix="after_trial",
-                required_target_urls=required_target_urls,
-                pass_controller=pass_controller,
             )
             if recurring_plan_identities != initial_plan_identities:
                 raise ValidationPlanEvidenceMissing(
@@ -689,7 +582,6 @@ def _run_hooks(
             _capture_failure(failures, invocation.assert_settled)
             for failure in failures:
                 _attach_invocation_trace(failure, invocation)
-    return invocation, trial_manifest
 
 
 def _set_diagnostic_phase(invocation: object, phase: str) -> None:
@@ -745,53 +637,6 @@ def invocation_trace_from_failure(
         if remaining:
             pending.extend(_trace_exception_children(current, remaining))
     return best
-
-
-def helper_observation_from_failure(
-    failure: BaseException,
-) -> dict[str, object] | None:
-    """Project the host's own last helper observation when it looks anomalous.
-
-    Dynamic failures are otherwise indistinguishable to the model, which cannot
-    read the candidate's exception text.  Only the broker's record of the call
-    it served is used, and only its closed-vocabulary fields: the request
-    method, a generic origin/path class, the host outcome token and the HTTP
-    status.  Digests, routes, URLs, timings, sizes and MIME types stay
-    host-only.  Nothing is projected unless the last observation is anomalous,
-    so a failure elsewhere is never given a misleading network explanation.
-    """
-
-    from webarchiver.site_ai.validation_feedback_codec import (
-        HELPER_OUTCOMES,
-        ValidationFeedbackError,
-        helper_observation,
-    )
-
-    try:
-        rows = invocation_trace_from_failure(failure)
-    except BaseException:
-        return None
-    served = [row for row in rows if row.get("method") in _OBSERVABLE_TRACE_METHODS]
-    if not served:
-        return None
-    row = served[-1]
-    result = row.get("result")
-    status = row.get("http_status")
-    if type(status) is not int or not 100 <= status <= 599:
-        status = None
-    if result == "ok" and (status is None or 200 <= status <= 299):
-        return None
-    outcome = result if result in HELPER_OUTCOMES else "helper_failed"
-    target_class = row.get("target_class")
-    try:
-        return helper_observation(
-            method=str(row["method"]),
-            outcome=str(outcome),
-            target_class=target_class if type(target_class) is str else None,
-            http_status=status,
-        )
-    except (ValidationFeedbackError, KeyError, TypeError, ValueError):
-        return None
 
 
 def _trace_exception_children(
@@ -858,10 +703,12 @@ def _sanitize_invocation_trace(value: object) -> tuple[dict[str, object], ...]:
                 else None
             )
             row["requested_timeout_seconds"] = _trace_positive_float(
-                raw.get("requested_timeout_seconds"), maximum=3600.0
+                raw.get("requested_timeout_seconds"),
+                maximum=float(CAPTURE_TIMEOUT_MAX_SECONDS),
             )
             row["effective_timeout_seconds"] = _trace_positive_float(
-                raw.get("effective_timeout_seconds"), maximum=3600.0
+                raw.get("effective_timeout_seconds"),
+                maximum=float(CAPTURE_TIMEOUT_MAX_SECONDS),
             )
             row["started_ms"] = _trace_nonnegative_int(
                 raw.get("started_ms"), maximum=10**12
@@ -937,35 +784,18 @@ def _capture_failure(
         failures.append(exc)
 
 
-def _validate_pass_controller(controller: object) -> None:
-    for name in (
-        "bind",
-        "schedule_plan_routes",
-        "open_plan_route",
-        "close_plan_route",
-        "observe_settled",
-        "validation_returned",
-        "abort",
-    ):
-        if not callable(getattr(controller, name, None)):
-            raise TypeError("validation pass controller is invalid")
-
-
 def _exercise_registered_plan_routes(
     *,
     transaction: ValidationTransaction,
     invocation: ValidationInvocation,
     context: InvocationContext,
     phase_prefix: str = "plan_route",
-    required_target_urls: Sequence[str] = (),
-    pass_controller: ValidationPassController | None = None,
 ) -> tuple[tuple[int, str, int], ...]:
-    """Exercise every bounded active plan through the production request shape."""
+    """Exercise every active plan through the same bounded router request."""
 
     execute = getattr(transaction, "helper_execute", None)
     invoke_router = getattr(invocation, "invoke_router", None)
     if not callable(execute) and not callable(invoke_router):
-        # Lightweight protocol fakes need not model the production broker.
         return ()
     if not callable(execute) or not callable(invoke_router):
         raise TypeError("plan validation requires broker SQL and router invocation")
@@ -974,9 +804,7 @@ def _exercise_registered_plan_routes(
     if apex_id is None and apex_hostname is None:
         return ()
     if (
-        isinstance(apex_id, bool)
-        or not isinstance(apex_id, int)
-        or apex_id <= 0
+        not _is_apex_domain_id(apex_id)
         or not isinstance(apex_hostname, str)
         or not apex_hostname
     ):
@@ -998,8 +826,6 @@ def _exercise_registered_plan_routes(
     if not isinstance(rows, tuple):
         raise RuntimeError("active plan validation returned invalid rows")
     if not rows:
-        if pass_controller is not None:
-            pass_controller.schedule_plan_routes(phase_prefix, ())
         return ()
     evidence_required = getattr(invocation, "requires_plan_route_evidence", None)
     if type(evidence_required) is not bool:
@@ -1007,19 +833,16 @@ def _exercise_registered_plan_routes(
             "registered plan helper evidence policy is unavailable"
         )
     phase_evidence = getattr(invocation, "phase_evidence", None)
-    if not callable(phase_evidence):
-        if evidence_required is True:
-            raise ValidationPlanEvidenceMissing(
-                "registered plan helper evidence is unavailable"
-            )
+    if evidence_required and not callable(phase_evidence):
+        raise ValidationPlanEvidenceMissing(
+            "registered plan helper evidence is unavailable"
+        )
     identities: list[tuple[int, str, int]] = []
     for row in rows:
         if (
             not isinstance(row, tuple)
             or len(row) != 3
-            or isinstance(row[0], bool)
-            or not isinstance(row[0], int)
-            or row[0] <= 0
+            or not _is_signed_int32_identity(row[0])
             or not isinstance(row[1], str)
             or not row[1]
             or isinstance(row[2], bool)
@@ -1028,72 +851,23 @@ def _exercise_registered_plan_routes(
         ):
             raise RuntimeError("active plan validation returned an invalid plan")
         identities.append((row[0], row[1], row[2]))
-    scheduled: Sequence[tuple[int, str, int]] = identities
-    if pass_controller is not None:
-        scheduled = pass_controller.schedule_plan_routes(
-            phase_prefix,
-            tuple(identities),
-        )
-        if (
-            isinstance(scheduled, (str, bytes))
-            or not isinstance(scheduled, Sequence)
-            or not scheduled
-            or any(type(item) is not tuple or item not in identities for item in scheduled)
-        ):
-            raise ValidationPlanEvidenceMissing(
-                "host plan-route schedule is invalid"
-            )
-    for index, identity in enumerate(scheduled, start=1):
-        plan_id, entrypoint, _interval_seconds = identity
+    for index, (plan_id, entrypoint, _interval_seconds) in enumerate(
+        identities,
+        start=1,
+    ):
         phase = f"{phase_prefix}_{index}"
         _set_diagnostic_phase(invocation, phase)
-        route_wall_seconds = 15.0
-        if pass_controller is not None:
-            route_wall_seconds = pass_controller.open_plan_route(
-                invocation,
-                phase=phase,
-                plan_identity=identity,
-                required_target_urls=tuple(required_target_urls),
-            )
-            if (
-                type(route_wall_seconds) not in {int, float}
-                or isinstance(route_wall_seconds, bool)
-                or not math.isfinite(float(route_wall_seconds))
-                or float(route_wall_seconds) <= 0
-            ):
-                raise ValidationPlanEvidenceMissing(
-                    "host plan-route wall time is invalid"
-                )
-        command_failures: list[BaseException] = []
-        try:
-            invoke_router(
-                {
-                    "kind": "plan",
-                    "entrypoint": entrypoint,
-                    "plan_id": plan_id,
-                    "apex_domain_id": apex_id,
-                    "apex_hostname": apex_hostname,
-                    # One fetch is deliberately enough for the host route. A
-                    # host controller may additionally narrow this command's
-                    # wall-time slice without changing the request shape.
-                    "budget": {
-                        "max_fetches": 1,
-                        "max_seconds": float(route_wall_seconds),
-                    },
-                }
-            )
-        except BaseException as exc:
-            command_failures.append(exc)
-        if pass_controller is not None:
-            try:
-                pass_controller.close_plan_route(
-                    invocation,
-                    phase=phase,
-                )
-            except BaseException as exc:
-                command_failures.append(exc)
-        _raise_failures(command_failures)
-        if evidence_required is False:
+        invoke_router(
+            {
+                "kind": "plan",
+                "entrypoint": entrypoint,
+                "plan_id": plan_id,
+                "apex_domain_id": apex_id,
+                "apex_hostname": apex_hostname,
+                "budget": {"max_fetches": 1, "max_seconds": 15.0},
+            }
+        )
+        if not evidence_required:
             continue
         try:
             evidence = phase_evidence(phase)
@@ -1117,9 +891,19 @@ def _exercise_registered_plan_routes(
 def _optional_apex_domain_id(value: object) -> int | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError("apex_domain_id must be a positive integer or None")
-    return value
+    return validate_signed_int32(value, label="apex_domain_id")
+
+
+def _is_apex_domain_id(value: object) -> bool:
+    return _is_signed_int32_identity(value)
+
+
+def _is_signed_int32_identity(value: object) -> bool:
+    try:
+        validate_signed_int32(value, label="database identity")
+    except ValueError:
+        return False
+    return True
 
 
 def _target_url_was_observed(

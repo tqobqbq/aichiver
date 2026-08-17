@@ -138,44 +138,6 @@ def word_tokens(value: str | None) -> list[str]:
     return [word.value for word in lexical_words(value)]
 
 
-def grapheme_ngrams(
-    value: str | None,
-    *,
-    min_n: int = 2,
-    max_n: int = 6,
-    no_space_only: bool = False,
-    unique: bool = False,
-) -> list[str]:
-    """Generate bounded grapheme n-grams inside each lexical run.
-
-    N-grams never cross a whitespace or punctuation boundary.  ``no_space_only``
-    is useful for an explainable term miner; the online link model can leave it
-    false to get the same subword fallback for every script.
-    """
-
-    if min_n < 1 or max_n < min_n:
-        raise ValueError("grapheme n-gram bounds are invalid")
-    result: list[str] = []
-    seen: set[str] = set()
-    for word in compact_grapheme_runs(value):
-        clusters = tuple(_GRAPHEME_RE.findall(word.value))
-        for n in range(min_n, max_n + 1):
-            if len(clusters) < n:
-                break
-            for start in range(len(clusters) - n + 1):
-                if no_space_only and not any(
-                    _cluster_is_no_space(cluster)
-                    for cluster in clusters[start : start + n]
-                ):
-                    continue
-                gram = "".join(clusters[start : start + n])
-                if unique and gram in seen:
-                    continue
-                result.append(gram)
-                seen.add(gram)
-    return result
-
-
 def word_phrases(
     value: str | None,
     *,
@@ -226,31 +188,6 @@ def term_match_mode(term: str | None) -> TermMatchMode | None:
     if any(_cluster_is_no_space(cluster) for cluster in clusters):
         return "no_space"
     return "word" if _WORD_RE.fullmatch(normalized) else "literal"
-
-
-def term_matches(text: str | None, term: str | None) -> bool:
-    """Match a profile term using its explicit lexical boundary mode."""
-
-    return term_occurrences(text, term) > 0
-
-
-def term_occurrences(text: str | None, term: str | None) -> int:
-    """Count non-overlapping, lexically valid occurrences of ``term``.
-
-    Word and phrase terms count token/span matches; no-space terms intentionally
-    use ordinary substring semantics.  Keeping the count beside ``term_matches``
-    prevents page scoring and link scoring from drifting apart.
-    """
-
-    normalized_term = normalize_text(term)
-    normalized_text = normalize_text(text)
-    if not normalized_term or not normalized_text:
-        return 0
-    return _term_occurrences_normalized(
-        normalized_text,
-        normalized_term,
-        lexical_words(normalized_text),
-    )
 
 
 def term_occurrence_counts(
@@ -312,8 +249,8 @@ def lexical_tokens(
     """Compact token stream used by readable-text density evidence.
 
     The default emits each full run plus bigrams. Callers that need a wider
-    feature range should use :func:`grapheme_ngrams` directly so the budget is
-    explicit.
+    feature range should build from :func:`compact_grapheme_runs` directly so
+    the budget is explicit.
     """
 
     if min_no_space_n < 1 or max_no_space_n < min_no_space_n:
@@ -348,12 +285,6 @@ def _ngrams_for_word(value: str, *, min_n: int, max_n: int) -> Iterator[str]:
 
 def _cluster_is_no_space(cluster: str) -> bool:
     return any(is_no_space_char(char) for char in cluster)
-
-
-def has_no_space_grapheme(value: str | None) -> bool:
-    """Whether a value contains at least one grapheme from a no-space script."""
-
-    return any(_cluster_is_no_space(cluster) for cluster in grapheme_clusters(value))
 
 
 def _cluster_has_word_content(cluster: str) -> bool:
@@ -443,15 +374,11 @@ __all__ = [
     "any_terms_match",
     "compact_grapheme_runs",
     "grapheme_clusters",
-    "grapheme_ngrams",
-    "has_no_space_grapheme",
     "lexical_tokens",
     "lexical_words",
     "normalize_text",
     "term_match_mode",
-    "term_matches",
     "term_occurrence_counts",
-    "term_occurrences",
     "word_phrases",
     "word_tokens",
 ]

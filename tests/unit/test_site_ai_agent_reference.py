@@ -38,26 +38,8 @@ _MODEL_HIDDEN_RUNTIME_FILES = (
 )
 
 _HOST_ONLY_ORACLE_FILES = (
-    "src/webarchiver/site_ai/acceptance_source_set.py",
-    "src/webarchiver/site_ai/acceptance_source_snapshot.py",
-    "src/webarchiver/site_ai/admitted_run_receipt.py",
     "src/webarchiver/site_ai/authoring_audit_contract.py",
-    "src/webarchiver/site_ai/candidate_review_isolation.py",
-    "src/webarchiver/site_ai/disposable_acceptance.py",
-    "src/webarchiver/site_ai/failed_draft_review.py",
-    "src/webarchiver/site_ai/host_validation_qualification.py",
     "src/webarchiver/site_ai/knowledge_review.py",
-    "src/webarchiver/site_ai/production_acceptance_oracle.py",
-    "src/webarchiver/site_ai/production_disposable_acceptance.py",
-    "src/webarchiver/site_ai/production_disposable_fixture.py",
-    "src/webarchiver/site_ai/production_disposable_guardian.py",
-    "src/webarchiver/site_ai/production_trial_readback.py",
-    "src/webarchiver/site_ai/production_trial_evidence.py",
-    "src/webarchiver/site_ai/refused_draft_review.py",
-    "src/webarchiver/site_ai/report_bound_knowledge_inspection.py",
-    "src/webarchiver/site_ai/report_bound_validation_feedback.py",
-    "src/webarchiver/site_ai/resolver_boundary.py",
-    "src/webarchiver/site_ai/safe_report_projection.py",
 )
 _HOST_ONLY_ORACLE_SENTINEL = (
     "PIXIV マリア様がみてる 127.0.0.1:20171 "
@@ -130,12 +112,6 @@ def _fake_source(tmp_path: Path) -> Path:
         "src/webarchiver/site_ai/router_runtime.py": (
             "class RouterExecutor:\n" "    pass\n"
         ),
-        "src/webarchiver/site_ai/trial_evidence_manifest.py": (
-            "class TrialEvidenceManifest:\n"
-            "    pass\n\n"
-            "def parse_trial_evidence_manifest(value, *, entry_count=None):\n"
-            "    return value\n"
-        ),
         "src/webarchiver/site_ai/tool_catalog.py": (
             "TOOL_MARKER = 'NeedleLiteral'\n"
             "def site_ai_tool_definitions():\n"
@@ -163,21 +139,18 @@ def _fake_source(tmp_path: Path) -> Path:
 def _excluded_residue(source: Path) -> None:
     files = {
         ".git/HEAD": "prior-commit",
-        ".artifacts/site-ai-codex-eval/prior.json": "prior-answer",
+        ".artifacts/site-ai-real-generation/prior.json": "prior-answer",
         ".env": "TOKEN=private",
         "AGENTS.md": "injected root instruction",
         "config/topic-profile.json": "target-topic-private",
         "docs/script-runtime-capabilities.md": "legacy capability contract",
         "docs/script-runtime.md": "legacy runtime contract",
-        "scripts/benchmark_site_ai_codex.py": "target-topic-private",
         "scripts/dev_live_smoke.py": "private-site-answer",
-        "scripts/project_site_ai_report.py": "safe report oracle",
         "scripts/site_packages/knowledge/index.md": "prior-global-note",
         "tests/unit/test_private.py": "private-proxy-endpoint",
         "src/webarchiver/AGENTS.override.md": "injected nested instruction",
         "src/webarchiver/__pycache__/core.pyc": "runtime residue",
         "src/webarchiver/g2_benchmarks/url_wpt.py": "private-proxy-endpoint",
-        "src/webarchiver/site_ai/codec_benchmark.py": "evaluation answer",
         **{
             relative: f"HOST_CONTROL = 'hidden-host-control:{index}'\n"
             for index, relative in enumerate(_MODEL_HIDDEN_RUNTIME_FILES)
@@ -185,21 +158,7 @@ def _excluded_residue(source: Path) -> None:
         "src/webarchiver/site_ai/authoring_audit_contract.py": (
             "host-only authoring budget audit"
         ),
-        "src/webarchiver/site_ai/admitted_run_receipt.py": (
-            "real-generation report admission oracle"
-        ),
-        "src/webarchiver/site_ai/candidate_review_isolation.py": "report acceptance oracle",
-        "src/webarchiver/site_ai/failed_draft_review.py": "failed draft read oracle",
         "src/webarchiver/site_ai/knowledge_review.py": "knowledge promotion oracle",
-        "src/webarchiver/site_ai/refused_draft_review.py": "refused draft read oracle",
-        "src/webarchiver/site_ai/report_bound_knowledge_inspection.py": (
-            "report-bound knowledge oracle"
-        ),
-        "src/webarchiver/site_ai/report_bound_validation_feedback.py": (
-            "report-bound validation feedback oracle"
-        ),
-        "src/webarchiver/site_ai/safe_report_projection.py": "safe report oracle",
-        "scripts/inspect_site_ai_report_knowledge.py": "report knowledge oracle",
         "src/webarchiver/application/generated_benchmarks.py": "evaluation answer",
         "frontend/src/test/apiClient.test.ts": "evaluation answer",
         "frontend/src/App.test.tsx": "evaluation answer",
@@ -223,7 +182,7 @@ def _build_fake_snapshot(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]
 def test_production_snapshot_is_positive_scoped_stable_and_manifested(
     tmp_path: Path,
 ) -> None:
-    assert REFERENCE_PROFILE == "webarchiver-site-ai-production-source-snapshot-v55"
+    assert REFERENCE_PROFILE == "webarchiver-site-ai-production-source-snapshot-v62"
     source = _fake_source(tmp_path)
     _excluded_residue(source)
 
@@ -254,7 +213,6 @@ def test_production_snapshot_is_positive_scoped_stable_and_manifested(
         "src/webarchiver/site_ai/lifecycle_executor.py",
         "src/webarchiver/site_ai/router_runtime.py",
         "src/webarchiver/site_ai/tool_catalog.py",
-        "src/webarchiver/site_ai/trial_evidence_manifest.py",
         "src/webarchiver/untracked_runtime.py",
     } <= paths
     assert set(_MODEL_HIDDEN_RUNTIME_FILES) <= paths
@@ -414,16 +372,12 @@ def test_real_working_tree_snapshot_contains_current_production_code_only(
     assert "src/webarchiver/site_ai/lifecycle_contract.py" in paths
     assert "src/webarchiver/site_ai/lifecycle_executor.py" in paths
     assert "src/webarchiver/site_ai/router_runtime.py" in paths
-    assert "src/webarchiver/site_ai/trial_evidence_manifest.py" in paths
     assert set(_MODEL_HIDDEN_RUNTIME_FILES) <= paths
     assert set(_HOST_ONLY_ORACLE_FILES).isdisjoint(paths)
     assert "src/webarchiver/site_ai/review_assets.py" in paths
     assert "docs/requirements-and-framework.md" in paths
     assert "docs/site-ai-package-storage-simplification-plan.md" in paths
-    assert "scripts/benchmark_site_ai_codex.py" not in paths
     assert "scripts/dev_live_smoke.py" not in paths
-    assert "scripts/inspect_site_ai_report_knowledge.py" not in paths
-    assert "scripts/project_site_ai_report.py" not in paths
     assert "docs/script-runtime.md" not in paths
     assert "docs/script-runtime-capabilities.md" not in paths
     assert "config/topic-profile.json" not in paths
@@ -495,11 +449,7 @@ def test_real_working_tree_snapshot_contains_current_production_code_only(
 
 @pytest.mark.parametrize(
     "relative",
-    (
-        *_HOST_ONLY_ORACLE_FILES,
-        "scripts/inspect_site_ai_report_knowledge.py",
-        "scripts/project_site_ai_report.py",
-    ),
+    _HOST_ONLY_ORACLE_FILES,
 )
 def test_host_only_review_and_authoring_audit_sources_are_outside_the_snapshot_profile(
     relative: str,

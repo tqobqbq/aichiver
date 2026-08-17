@@ -300,6 +300,19 @@ def test_low_frequency_evidence_and_reference_listing_use_meta_disclosure() -> N
         assert optional_tool not in BUILD_DIRECT_TOOL_NAMES
 
 
+def test_archive_identity_tools_accept_zero_codec_values() -> None:
+    definitions = _definitions()
+    artifact_schema = definitions["fetch_artifact_content"]["parameters"]
+    capture_schema = definitions["fetch_capture_summary"]["parameters"]
+
+    assert artifact_schema["properties"]["artifact_id"]["minimum"] == 0
+    assert capture_schema["properties"]["capture_id"]["minimum"] == 0
+    assert not list(
+        Draft202012Validator(artifact_schema).iter_errors({"artifact_id": 0})
+    )
+    assert not list(Draft202012Validator(capture_schema).iter_errors({"capture_id": 0}))
+
+
 def test_codec_catalog_rejects_untrimmed_names_and_advertises_uniqueness() -> None:
     definitions = _definitions()
     scan = definitions["scan_page_codec_relations"]["parameters"]
@@ -402,51 +415,34 @@ def test_guide_schema_lists_only_real_fresh_topics() -> None:
 
 def test_tool_hint_is_compact_and_mentions_empty_validation_call() -> None:
     hint = autonomous_tool_prompt_hint("codex")
-    assert "validate_candidate({})" in hint
-    assert "tools.mcp__webarchiver__<name>" in hint
-    assert "ALL_TOOLS" in hint
-    assert 'read {"path":"P","symbol":"S"}' in hint
-    assert "continue a live response_handle only with fetch_live_url" in hint
-    assert (
-        "fetch_artifact_content accepts only an integer artifact_id returned by stored apex evidence"
-        in hint
-    )
-    assert (
-        "Start with list_draft_files({}), list_fetch_routes({}) and inspect_apex_evidence({})"
-        in hint
-    )
-    assert hint.index("list_draft_files({})") < hint.index("inspect_apex_evidence({})")
+    assert len(hint) <= 900
     for phrase in (
-        "Default to no guide/reference read",
-        "Name one concrete gap blocking authoring/validation",
-        "Only if it leaves a named production-interface question unresolved",
-        "Stop when enough to author/validate",
-        "never browse for completeness or reread injected/broad sources",
-        "Approved knowledge follows the same gap-first rule",
+        "validate_candidate({})",
+        "tools.mcp__webarchiver__<name>",
+        "ALL_TOOLS",
+        "Start with list_draft_files({}), list_fetch_routes({}) and inspect_apex_evidence({})",
         "representative current evidence for each distinct code-supplied entry shape",
         "write the smallest complete tree",
-        "After the first tree",
-        "one named completeness invariant",
-        "return to patching",
+        "Default to no guide/reference read",
+        "one named blocker",
+        "matching guide topic",
+        "one exact production symbol",
+        "Stop when enough to author or validate",
+        "Reuse live response_handle values",
+        "prefer body_queries",
+        "integer artifact_id returned by stored apex evidence",
+        "approved knowledge only for a named reusable gap",
+        "do not spend a response only planning",
     ):
         assert phrase in hint
     assert hint.index("representative current evidence") < hint.index(
         "write the smallest complete tree"
     )
     assert hint.index("write the smallest complete tree") < hint.index(
-        "After the first tree"
+        "Default to no guide/reference read"
     )
     assert "Guide topics:" not in hint
-    assert (
-        ", ".join(
-            _definitions()["read_generation_guide"]["parameters"]["properties"][
-                "topic"
-            ]["enum"]
-        )
-        not in hint
-    )
     assert "authoring_stage_notice" not in hint
-    assert "targeted reread and corrected patch" not in hint
     assert "validate_draft" not in hint
 
     claude = autonomous_tool_prompt_hint("claude")
@@ -454,17 +450,20 @@ def test_tool_hint_is_compact_and_mentions_empty_validation_call() -> None:
     assert "inside `exec`" not in claude
 
     revision = autonomous_tool_prompt_hint("codex", revision=True)
-    assert "draft already contains a candidate" in revision
-    assert "read only implicated content by path, line, or Python symbol" in revision
-    assert "Use patch_draft_files for localized edits" in revision
-    assert "each old fragment must match once" in revision
-    assert "next_body_offset as body_offset" in revision
-    assert (
-        "Do not repeat apex, route, notes, guide, reference, or live-evidence reads"
-        in revision
-    )
-    for current_hint in (hint, revision):
-        assert "prefer body_queries" in current_hint.casefold()
+    assert len(revision) <= 850
+    for phrase in (
+        "draft already contains a candidate",
+        "read only implicated content by path, line or Python symbol",
+        "patch_draft_files for localized CAS edits",
+        "current digest and exact unique old text",
+        "write_draft_files only for creation or full replacement",
+        "one unresolved platform-code gap",
+        "next_body_offset as body_offset",
+        "prefer body_queries",
+        "Do not repeat apex, route, notes, guide, reference or live-evidence reads",
+        "return to patching and validation",
+    ):
+        assert phrase in revision
 
 
 def test_draft_read_description_forbids_duplicate_paths() -> None:
@@ -483,7 +482,10 @@ def test_live_fetch_is_explicit_zero_persistence_authoring_evidence() -> None:
     assert "bounded in-memory observation" in description
     assert "does not archive" in description
     assert "not router fetch behavior" in description
-    assert "cross-apex URL is allowed only as an exact host-supplied entry URL" in description
+    assert (
+        "cross-apex URL is allowed only as an exact host-supplied entry URL"
+        in description
+    )
     assert "exact URL observed in" in description
     assert "successfully fetched response in the current capability" in description
     assert "necessary to inspect that same target content" in description

@@ -446,7 +446,13 @@ class _RoleConnection:
         return self.cursor_value
 
 
-def _safe_role_row() -> tuple[object, ...]:
+def _safe_role_row(
+    *,
+    data_inherit: bool = True,
+    safe_owner_membership: bool = True,
+    only_owner_membership: bool = True,
+    safe_executable_function_surface: bool = True,
+) -> tuple[object, ...]:
     return (
         "site_ai_data",
         "webarchiver_owner",
@@ -457,43 +463,68 @@ def _safe_role_row() -> tuple[object, ...]:
         False,
         False,
         True,
+        data_inherit,
         False,
         False,
         False,
         False,
         False,
-        True,
-        True,
-        True,
+        safe_owner_membership,
+        only_owner_membership,
+        safe_executable_function_surface,
     )
 
 
 def test_data_login_and_common_owner_role_are_strictly_verified() -> None:
     safe = _RoleConnection(_safe_role_row())
     _verify_data_role(safe, owner_role="webarchiver_owner")
-    statement = safe.cursor_value.statement
+    statement = " ".join(safe.cursor_value.statement.split())
     assert "current_user" in statement
     assert "session_user" in statement
-    assert "pg_auth_members" in statement
+    assert "login.rolinherit" in statement
+    assert "pg_catalog.pg_auth_members" in statement
     assert "membership.roleid = owner.oid" in statement
-    assert "p.prosecdef" in statement
-    assert "has_function_privilege" in statement
+    assert "membership.admin_option IS FALSE" in statement
+    assert "membership.inherit_option IS TRUE" in statement
+    assert "membership.set_option IS TRUE" in statement
+    assert "function_proc.prosecdef IS FALSE" in statement
+    assert "pg_catalog.has_function_privilege" in statement
+    assert (
+        "extension_membership.classid = "
+        "'pg_catalog.pg_proc'::pg_catalog.regclass"
+    ) in statement
+    assert (
+        "extension_membership.refclassid = "
+        "'pg_catalog.pg_extension'::pg_catalog.regclass"
+    ) in statement
+    assert "extension_membership.deptype = 'e'" in statement
+    assert "installed_extension.extname = 'plpgsql'" in statement
+    assert "'pg_catalog', 'information_schema'" in statement
+    assert "function_namespace.nspname = 'public'" in statement
+    assert "function_proc.proname = 'webarchiver_project_second'" in statement
 
-    dangerous = list(_safe_role_row())
-    dangerous[15] = False
-    dangerous_membership = _RoleConnection(tuple(dangerous))
+
+@pytest.mark.parametrize(
+    "role_row",
+    (
+        _safe_role_row(data_inherit=False),
+        _safe_role_row(safe_owner_membership=False),
+        _safe_role_row(only_owner_membership=False),
+        _safe_role_row(safe_executable_function_surface=False),
+    ),
+    ids=(
+        "login-noinherit",
+        "owner-membership-options-or-count",
+        "additional-membership",
+        "unsafe-executable-function",
+    ),
+)
+def test_data_role_verification_rejects_each_catalog_proof_failure(
+    role_row: tuple[object, ...],
+) -> None:
     with pytest.raises(DatabaseBrokerError, match="forbidden privileges"):
         _verify_data_role(
-            dangerous_membership,
-            owner_role="webarchiver_owner",
-        )
-
-    dangerous = list(_safe_role_row())
-    dangerous[16] = False
-    security_definer = _RoleConnection(tuple(dangerous))
-    with pytest.raises(DatabaseBrokerError, match="forbidden privileges"):
-        _verify_data_role(
-            security_definer,
+            _RoleConnection(role_row),
             owner_role="webarchiver_owner",
         )
 
@@ -724,13 +755,11 @@ def test_database_client_accepts_disclosed_sql_keyword_and_legacy_alias(
     ]
 
 
-def test_database_client_rejects_missing_or_duplicate_sql_argument() -> None:
+def test_database_client_requires_sql_argument() -> None:
     client = object.__new__(DatabaseClient)
 
     with pytest.raises(TypeError, match="required"):
         client.execute()
-    with pytest.raises(TypeError, match="more than once"):
-        client.execute("SELECT 1", statement="SELECT 2")
 
 
 class _StartupControlCursor:

@@ -10,15 +10,18 @@ from pathlib import Path
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import ArtifactFile
-from webarchiver.integer_limits import (
-    checked_nonnegative_signed_int64_sum,
-    validate_positive_signed_int64,
+from webarchiver.artifact_locator import (
+    ARTIFACT_OFFSET_LIMIT,
+    EMPTY_ARTIFACT_FILE_ID,
 )
+from webarchiver.db.models import ArtifactFile
+from webarchiver.integer_limits import checked_nonnegative_signed_int64_sum
 from webarchiver.storage.artifacts import StoredArtifact
 
 
 DEFAULT_ARTIFACT_PACKFILE_MAX_BYTES = 10 * 1024 * 1024 * 1024
+EMPTY_ARTIFACT_PACKFILE_BYTE = b"\0"
+EMPTY_ARTIFACT_PACKFILE_WRITTEN_BYTES = len(EMPTY_ARTIFACT_PACKFILE_BYTE)
 _PACK_KEY_RE = re.compile(r"^artifact-pack://(?P<file_id>\d+)/(?P<offset>\d+)/(?P<size>\d+)$")
 _PENDING_PACK_SYNCS_INFO_KEY = "webarchiver.local_artifact_pending_pack_syncs"
 _DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -350,10 +353,7 @@ def _discard_pending_packfiles_after_root_transaction(session: Session, transact
 
 class LocalArtifactStorage:
     def __init__(self, root: str, *, packfile_max_bytes: int = DEFAULT_ARTIFACT_PACKFILE_MAX_BYTES) -> None:
-        self.packfile_max_bytes = validate_positive_signed_int64(
-            packfile_max_bytes,
-            label="packfile_max_bytes",
-        )
+        self.packfile_max_bytes = _validate_packfile_max_bytes(packfile_max_bytes)
         self.root = _absolute_path(root)
         opened_root = _open_directory(self.root, create=True)
         self._root_identity = opened_root.identity
@@ -373,6 +373,119 @@ class LocalArtifactStorage:
         finally:
             _close_directory(pack_root)
             _close_directory(opened_root)
+
+    def initialize_empty_artifact_packfile(
+        self,
+        *,
+        committed_written_bytes: int | None,
+    ) -> str:
+        """Create or verify the durable one-byte packfile for Artifact ``0``.
+
+        A ``None`` committed length is allowed only while neither bootstrap
+        metadata row exists.  In that state a zero-length file can be the
+        result of a process dying between ``O_EXCL`` and its first write, so
+        filling that file is an idempotent continuation.  Once metadata exists,
+        the committed length is supplied and this method is verification-only:
+        file 0 may contain ordinary payload after byte 0 and is never recreated
+        or overwritten.
+        """
+
+        if committed_written_bytes is not None:
+            return self.verify_empty_artifact_packfile(
+                committed_written_bytes=committed_written_bytes
+            )
+        opened = self._open_packfile(
+            EMPTY_ARTIFACT_FILE_ID,
+            writable=True,
+            create_if_missing=True,
+        )
+
+        storage_root: _OpenedDirectory | None = None
+        pack_root: _OpenedDirectory | None = None
+        try:
+            physical_size = int(os.fstat(opened.descriptor).st_size)
+            if physical_size == 0:
+                _pwrite_all(
+                    opened.descriptor,
+                    EMPTY_ARTIFACT_PACKFILE_BYTE,
+                    offset=0,
+                )
+            elif physical_size != EMPTY_ARTIFACT_PACKFILE_WRITTEN_BYTES:
+                raise RuntimeError(
+                    "empty Artifact packfile must be exactly one byte: "
+                    f"path={opened.path}, size={physical_size}"
+                )
+
+            _verify_empty_artifact_packfile_descriptor(
+                opened,
+                committed_written_bytes=EMPTY_ARTIFACT_PACKFILE_WRITTEN_BYTES,
+                require_exact_size=True,
+            )
+            os.fsync(opened.descriptor)
+
+            storage_root = _open_directory(opened.root_path, create=False)
+            if storage_root.identity != opened.root_identity:
+                raise RuntimeError(
+                    f"artifact storage root identity changed: {storage_root.path}"
+                )
+            pack_root, _created = _open_child_directory(
+                storage_root,
+                "packfiles",
+                create=False,
+            )
+            if pack_root.identity != opened.pack_root_identity:
+                raise RuntimeError(
+                    f"artifact packfile directory identity changed: {pack_root.path}"
+                )
+            linked = os.stat(
+                opened.name,
+                dir_fd=pack_root.descriptor,
+                follow_symlinks=False,
+            )
+            if (
+                not stat.S_ISREG(linked.st_mode)
+                or _file_identity(linked) != opened.identity
+            ):
+                raise RuntimeError(
+                    f"empty Artifact packfile identity changed: {opened.path}"
+                )
+            # The method is called only during explicit bootstrap.  Always
+            # syncing both directory entries keeps retries simple and proves
+            # the filesystem side durable before the database transaction.
+            _fsync_directory(pack_root)
+            _fsync_directory(storage_root)
+        finally:
+            _close_directory(pack_root)
+            _close_directory(storage_root)
+            os.close(opened.descriptor)
+        return packfile_storage_key(file_id=0, offset=0, size_bytes=0)
+
+    def verify_empty_artifact_packfile(
+        self,
+        *,
+        committed_written_bytes: int,
+    ) -> str:
+        """Read-only proof that the canonical file-0 sentinel is intact."""
+
+        committed_written_bytes = _validate_committed_written_bytes(
+            committed_written_bytes
+        )
+        try:
+            opened = self._open_packfile(
+                EMPTY_ARTIFACT_FILE_ID,
+                writable=False,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("empty Artifact packfile is missing") from exc
+        try:
+            _verify_empty_artifact_packfile_descriptor(
+                opened,
+                committed_written_bytes=committed_written_bytes,
+                require_exact_size=False,
+            )
+        finally:
+            os.close(opened.descriptor)
+        return packfile_storage_key(file_id=0, offset=0, size_bytes=0)
 
     def put_bytes(
         self,
@@ -462,8 +575,8 @@ class LocalArtifactStorage:
 
         if not isinstance(data, bytes):
             raise TypeError("data must be bytes")
-        if isinstance(file_id, bool) or not isinstance(file_id, int) or file_id <= 0:
-            raise ValueError("file_id must be a positive integer")
+        if isinstance(file_id, bool) or not isinstance(file_id, int) or file_id < 0:
+            raise ValueError("file_id must be a non-negative integer")
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
         required_end = checked_nonnegative_signed_int64_sum(
@@ -549,28 +662,7 @@ class LocalArtifactStorage:
             raise FileNotFoundError(key)
         return data
 
-    def get_bytes_prefix(self, key: str, max_bytes: int) -> bytes:
-        """Read at most ``max_bytes`` from one logical artifact range."""
-
-        if (
-            isinstance(max_bytes, bool)
-            or not isinstance(max_bytes, int)
-            or max_bytes < 0
-        ):
-            raise ValueError("max_bytes must be a non-negative integer")
-        location = parse_packfile_storage_key(key)
-        requested = min(location.size_bytes, max_bytes)
-        opened = self._open_packfile(location.file_id, writable=False)
-        try:
-            data = os.pread(opened.descriptor, requested, location.offset)
-        finally:
-            os.close(opened.descriptor)
-        if len(data) != requested:
-            raise FileNotFoundError(key)
-        return data
-
     def list_keys(self, prefix: str | None = None) -> list[str]:
-        _ = prefix
         return [entry.path for entry in self.list_packfile_entries()]
 
     def list_packfile_entries(self) -> list[LocalPackfileEntry]:
@@ -611,19 +703,6 @@ class LocalArtifactStorage:
             _close_directory(pack_root)
             _close_directory(root)
 
-    def list_keys_page(self, *, prefix: str | None = None, limit: int = 100, cursor: str | None = None) -> dict[str, object]:
-        if limit <= 0:
-            raise ValueError("limit must be positive")
-        keys = self.list_keys(prefix=prefix)
-        start = _parse_cursor(cursor)
-        page_keys = keys[start : start + limit]
-        next_offset = start + len(page_keys)
-        return {
-            "keys": page_keys,
-            "next_cursor": str(next_offset) if next_offset < len(keys) else None,
-            "has_more": next_offset < len(keys),
-        }
-
     def delete_key(self, key: str) -> None:
         parse_packfile_storage_key(key)
         raise NotImplementedError(
@@ -648,22 +727,8 @@ class LocalArtifactStorage:
             },
             "listing": {
                 "live_listing_supported": True,
-                "paged_listing_supported": True,
                 "live_listing_scale": "development-only",
             },
-        }
-
-    def object_lock_metadata(self, key: str) -> dict[str, object]:
-        _ = key
-        return {
-            "profile": "artifact-storage-object-lock-object-metadata-v1",
-            "backend": "local-packfile",
-            "object_lock_supported": False,
-            "verification_status": "unsupported_backend",
-            "object_lock_status": "unknown_or_unsupported",
-            "retention_mode": None,
-            "legal_hold_status": None,
-            "error_kind": "no_native_object_lock",
         }
 
     def _open_storage_root(self) -> _OpenedDirectory:
@@ -710,7 +775,7 @@ class LocalArtifactStorage:
         try:
             pack_root, pack_root_created = self._open_pack_root(
                 root,
-                create=writable,
+                create=writable and create_if_missing,
             )
             flags = _PACKFILE_WRITE_FLAGS if writable else _PACKFILE_READ_FLAGS
             created = False
@@ -770,6 +835,12 @@ class LocalArtifactStorage:
         *,
         size_bytes: int,
     ) -> tuple[ArtifactFile, bool]:
+        # The project Session keeps autoflush disabled and objects alive across
+        # commits.  Flush our own pending advance before re-reading the locked
+        # row, then force the lock query to replace any identity-map snapshot
+        # that predates another writer's committed append.  Omitting either
+        # half can reuse an old offset and overwrite durable packfile bytes.
+        db.flush()
         remaining_limit = self.packfile_max_bytes - size_bytes
         row = (
             db.execute(
@@ -777,6 +848,7 @@ class LocalArtifactStorage:
                 .order_by(ArtifactFile.id.desc())
                 .with_for_update(skip_locked=True)
                 .limit(1)
+                .execution_options(populate_existing=True)
             ).scalar_one_or_none()
             if remaining_limit >= 0
             else None
@@ -795,8 +867,8 @@ class LocalArtifactStorage:
         return self.root / "packfiles"
 
     def _packfile_path(self, file_id: int) -> Path:
-        if file_id <= 0:
-            raise ValueError("file_id must be positive")
+        if isinstance(file_id, bool) or not isinstance(file_id, int) or file_id < 0:
+            raise ValueError("file_id must be a non-negative integer")
         return self._packfile_root() / f"{file_id:020d}.pack"
 
 
@@ -811,6 +883,37 @@ def _pwrite_all(descriptor: int, data: bytes, *, offset: int) -> None:
                 f"expected={len(view)}, written={written}"
             )
         written += count
+
+
+def _verify_empty_artifact_packfile_descriptor(
+    opened: _OpenedPackfile,
+    *,
+    committed_written_bytes: int,
+    require_exact_size: bool,
+) -> None:
+    metadata = os.fstat(opened.descriptor)
+    physical_size = int(metadata.st_size)
+    invalid_size = (
+        physical_size != committed_written_bytes
+        if require_exact_size
+        else physical_size < committed_written_bytes
+    )
+    if invalid_size:
+        raise RuntimeError(
+            "empty Artifact packfile is shorter than committed metadata: "
+            f"path={opened.path}, committed={committed_written_bytes}, "
+            f"physical={physical_size}"
+        )
+    if os.pread(opened.descriptor, 1, 0) != EMPTY_ARTIFACT_PACKFILE_BYTE:
+        raise RuntimeError(
+            f"empty Artifact packfile has invalid contents: {opened.path}"
+        )
+
+
+def _validate_committed_written_bytes(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("committed_written_bytes must be an integer >= 1")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -830,18 +933,17 @@ def parse_packfile_storage_key(key: str) -> PackfileLocation:
         raise ValueError("artifact storage key must use artifact-pack://file_id/offset/size_bytes")
     values = tuple(int(match.group(name)) for name in ("file_id", "offset", "size"))
     file_id, offset, size_bytes = values
-    if file_id <= 0 or offset < 0 or size_bytes < 0:
+    if file_id < 0 or offset < 0 or size_bytes < 0:
         raise ValueError("invalid artifact packfile location")
     return PackfileLocation(file_id=file_id, offset=offset, size_bytes=size_bytes)
 
 
-def _parse_cursor(cursor: str | None) -> int:
-    if cursor is None or cursor == "":
-        return 0
-    try:
-        offset = int(cursor)
-    except ValueError as exc:
-        raise ValueError("cursor must be a non-negative integer offset") from exc
-    if offset < 0:
-        raise ValueError("cursor must be a non-negative integer offset")
-    return offset
+def _validate_packfile_max_bytes(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("packfile_max_bytes must be an integer")
+    if not 1 <= value < ARTIFACT_OFFSET_LIMIT:
+        raise ValueError(
+            "packfile_max_bytes must be in "
+            f"1..{ARTIFACT_OFFSET_LIMIT - 1}"
+        )
+    return value

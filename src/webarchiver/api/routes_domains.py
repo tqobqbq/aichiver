@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.failures import raise_http_failure
 from webarchiver.api.keyset import (
     CursorError,
     cursor_http_error,
@@ -14,10 +15,13 @@ from webarchiver.api.keyset import (
     decode_cursor,
     encode_cursor,
 )
+from webarchiver.capture_identity import capture_finished_at, capture_id_wire
 from webarchiver.db.enums import ApexDomainStatus
-from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, GetUrl, PostCapture, PostUrl
-from webarchiver.scheduler.url_identity import public_suffix_identity_profile
-from webarchiver.time import unix_seconds
+from webarchiver.db.models import ApexDomain
+from webarchiver.replay.capture_lookup import (
+    ReplayGraphError,
+    domain_capture_selections,
+)
 
 router = APIRouter(prefix="/api/domains", tags=["domains"])
 
@@ -44,11 +48,16 @@ def list_apex_domains(
         key = decode_cursor(cursor, "apex-domains", filters=filters) if cursor else None
         after = (
             cursor_text(key, "hostname", maximum=255),
-            cursor_int(key, "id", minimum=1),
+            cursor_int(
+                key,
+                "id",
+                minimum=-(1 << 31),
+                maximum=(1 << 31) - 1,
+            ),
         ) if key is not None else None
     except CursorError as exc:
         raise cursor_http_error(exc) from exc
-    query = db.query(ApexDomain).filter(ApexDomain.is_deleted.is_(False))
+    query = db.query(ApexDomain)
     if query_text:
         query = query.filter(ApexDomain.apex_hostname.ilike(f"%{query_text}%"))
     if status_filter is not None:
@@ -92,11 +101,6 @@ def list_apex_domains(
     }
 
 
-@router.get("/public-suffix/identity-profile")
-def domain_public_suffix_identity_profile() -> dict[str, object]:
-    return public_suffix_identity_profile()
-
-
 @router.post("/{apex_domain_id}/status")
 def update_domain_status(
     apex_domain_id: int,
@@ -125,7 +129,7 @@ def list_domain_captures(
 ) -> dict[str, object]:
     apex = (
         db.query(ApexDomain)
-        .filter(ApexDomain.id == apex_domain_id, ApexDomain.is_deleted.is_(False))
+        .filter(ApexDomain.id == apex_domain_id)
         .one_or_none()
     )
     if apex is None:
@@ -140,32 +144,43 @@ def list_domain_captures(
     except CursorError as exc:
         raise cursor_http_error(exc) from exc
 
-    candidates: list[tuple[tuple[int, int, int], str, object, object]] = []
-    for source, capture_model, url_model, kind_order in (
-        ("get", GetCapture, GetUrl, 1),
-        ("post", PostCapture, PostUrl, 0),
-    ):
-        rows = _domain_capture_rows(
-            db,
-            capture_model=capture_model,
-            url_model=url_model,
-            apex_domain_id=apex_domain_id,
-            max_id=positions.get(source),
-            limit=limit,
-        )
-        if source not in positions:
-            positions[source] = int(rows[0][0].id) if rows else 0
-        candidates.extend(
-            (
-                (_domain_capture_key(capture, kind_order), source, capture, url)
-                for capture, url in rows
+    candidates: list[tuple[tuple[int, int, int], str, object]] = []
+    try:
+        for source, kind_order in (("get", 1), ("post", 0)):
+            selections = domain_capture_selections(
+                db,
+                capture_kind=source,
+                apex_domain_id=apex_domain_id,
+                max_capture_id=positions.get(source),
+                limit=limit + 1,
             )
+            if source not in positions:
+                positions[source] = (
+                    int(selections[0].capture.id) if selections else 0
+                )
+            candidates.extend(
+                (
+                    _domain_capture_key(selection.capture, kind_order),
+                    source,
+                    selection,
+                )
+                for selection in selections
+            )
+    except ReplayGraphError:
+        raise_http_failure(
+            503,
+            error_kind="storage_error",
+            reason="capture_graph_invalid",
+            next_action="inspect_logs",
         )
     candidates.sort(key=lambda candidate: candidate[0], reverse=True)
     page = candidates[:limit]
     next_positions = dict(positions)
-    for _key, source, capture, _url in page:
-        next_positions[source] = min(next_positions[source], int(capture.id) - 1)
+    for _key, source, selection in page:
+        next_positions[source] = min(
+            next_positions[source],
+            int(selection.capture.id) - 1,
+        )
 
     has_more = len(candidates) > limit
     return {
@@ -181,15 +196,8 @@ def list_domain_captures(
             "site_ai_package_waiting": apex.site_ai_package_waiting,
         },
         "items": [
-            {
-                "kind": source,
-                "id": capture.id,
-                "final_url": capture.final_url_override or url.original_url,
-                "http_status": capture.http_status,
-                "occurred_at": unix_seconds(capture.finished_at),
-                "captured_at": unix_seconds(capture.finished_at),
-            }
-            for _, source, capture, url in page
+            _domain_capture_item(source, selection)
+            for _, source, selection in page
         ],
         "has_more": has_more,
         "next_cursor": (
@@ -216,30 +224,18 @@ def _parse_apex_domain_status(value: object) -> ApexDomainStatus:
         raise HTTPException(status_code=400, detail="invalid status") from exc
 
 
-def _domain_capture_rows(
-    db: Session,
-    *,
-    capture_model,
-    url_model,
-    apex_domain_id: int,
-    max_id: int | None,
-    limit: int,
-) -> list[tuple[object, object]]:
-    query = (
-        db.query(capture_model, url_model)
-        .join(url_model, capture_model.url_id == url_model.id)
-        .join(FullDomain, url_model.full_domain_id == FullDomain.id)
-        .filter(
-            FullDomain.apex_domain_id == apex_domain_id,
-            FullDomain.is_deleted.is_(False),
-            url_model.is_deleted.is_(False),
-            capture_model.is_deleted.is_(False),
-        )
-    )
-    if max_id is not None:
-        query = query.filter(capture_model.id <= max_id)
-    return query.order_by(capture_model.id.desc()).limit(limit + 1).all()
-
-
 def _domain_capture_key(row: object, kind_order: int) -> tuple[int, int, int]:
-    return datetime_cursor_value(row.finished_at), kind_order, int(row.id)
+    return datetime_cursor_value(capture_finished_at(int(row.id))), kind_order, int(row.id)
+
+
+def _domain_capture_item(source: str, selection: object) -> dict[str, object]:
+    capture = selection.capture
+    capture_second = int(selection.capture_second)
+    return {
+        "kind": source,
+        "id": capture_id_wire(int(capture.id)),
+        "final_url": capture.final_url_override or selection.original_url,
+        "http_status": capture.http_status,
+        "occurred_at": capture_second,
+        "captured_at": capture_second,
+    }

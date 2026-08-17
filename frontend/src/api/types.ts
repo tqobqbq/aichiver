@@ -2,8 +2,20 @@
 // Fields the UI does not read are omitted; unknown extras are tolerated at runtime.
 
 export type StatusTone = 'ok' | 'warn' | 'bad' | 'info';
+export type CaptureId = string;
+export type HumanSubjectId = number | CaptureId;
 
-export interface ReadinessSummary {
+const CANONICAL_CAPTURE_ID = /^(?:0|[1-9][0-9]*)$/;
+
+/** Validate a Capture ID from an untyped JSON/form boundary without numeric coercion. */
+export const captureIdFromWire = (value: unknown): CaptureId => {
+  if (typeof value !== 'string' || !CANONICAL_CAPTURE_ID.test(value)) {
+    throw new TypeError('Capture ID must be a canonical non-negative decimal string');
+  }
+  return value;
+};
+
+interface ReadinessSummary {
   status?: string;
   reasons?: string[];
 }
@@ -29,9 +41,7 @@ export interface ReadinessPayload {
   };
 }
 
-export interface OverviewPayload { recent?: Record<string, unknown> }
-
-export interface OperatorRuntimeItem {
+interface OperatorRuntimeItem {
   primary?: string;
   secondary?: string;
   status?: string;
@@ -56,12 +66,12 @@ export interface OperatorPayload {
       failed?: number;
     };
     runtime_queue?: {
-      round_number?: number;
-      watermark?: number;
       scan_id?: number;
+      volatile_cursor?: number;
+      persisted_cursor?: number;
       queue_size?: number;
-      selected_count?: number;
-      unflushed_outcomes?: number;
+      in_flight_count?: number;
+      settled_since_flush?: number;
     };
   };
   site_ai?: {
@@ -76,61 +86,20 @@ export interface FrontierSummaryPayload {
   suppressed_count?: number;
   total_count?: number;
   sweep?: {
-    round_number?: number;
+    persisted_cursor?: number;
   };
-}
-
-export interface CaptureItem {
-  kind: string;
-  id: number;
-  http_status?: number | null;
-  final_url?: string | null;
-  captured_at?: number | null;
-}
-
-export interface CapturesPayload {
-  items?: CaptureItem[];
 }
 
 export interface CaptureExecuteResult {
   url?: string;
   status?: string;
   reason?: string;
-  error_kind?: string;
   next_action?: string;
   capture_kind?: string | null;
-  capture_id?: number | null;
-  package_id?: number | null;
-  result?: Record<string, unknown>;
+  capture_id?: CaptureId | null;
 }
 
-export interface FrontierRunResult {
-  url?: string;
-  status?: string;
-  reason?: string;
-  error_kind?: string;
-  next_action?: string;
-  capture_kind?: string | null;
-  capture_id?: number | null;
-  package_id?: number | null;
-  result?: Record<string, unknown>;
-}
-
-export interface SearchResultItem {
-  capture_kind: string;
-  capture_id: number;
-  final_url?: string | null;
-  original_url?: string | null;
-  snippet?: string | null;
-  http_status?: number | null;
-  captured_at?: number | null;
-}
-
-export interface SearchPayload {
-  items?: SearchResultItem[];
-}
-
-export interface TableInfo {
+interface TableInfo {
   name: string;
   label?: string;
   exists?: boolean;
@@ -152,47 +121,45 @@ export interface TableRowsPayload {
 export interface ArchiveUrlItem { kind: 'get' | 'post'; id: number; url: string; request_content_type_code?: number }
 export interface ArchiveUrlsPayload { items?: ArchiveUrlItem[]; has_more?: boolean; next_cursor?: string | null }
 export interface ArchiveCaptureItem {
-  kind: 'get' | 'post'; id: number; url_id: number; http_status?: number | null;
-  final_url?: string | null; started_at?: number | null; finished_at?: number | null;
-  replay_url?: string | null;
+  kind: 'get' | 'post'; id: CaptureId; http_status?: number | null;
+  final_url?: string | null; finished_at?: number | null;
   request_content_type?: string | null; request_body_digest?: string | null; request_body_size?: number | null;
 }
 export interface ArchiveHistoryPayload {
-  url: string; identities?: { get_url_ids?: number[]; post_url_ids?: number[] }; items?: ArchiveCaptureItem[];
+  items?: ArchiveCaptureItem[];
   has_more?: boolean; next_cursor?: string | null; timemap_url?: string;
 }
 
 export interface FrontierItem {
   id: number; url: string; topic_score?: number; uncertainty_score?: number; priority_score?: number;
   suppression_reason?: string | null; last_error_kind?: string | null; consecutive_failures?: number;
-  last_attempted_at?: number | null; last_success_at?: number | null;
 }
-export interface FrontierPagePayload { profile?: string; source?: string; ordering?: string; items?: FrontierItem[]; has_more?: boolean; next_cursor?: number | null }
+export interface FrontierPagePayload { items?: FrontierItem[]; has_more?: boolean; next_cursor?: number | null }
 export interface DomainItem {
-  id: number; apex_hostname: string; status?: string; crawl_count?: number; success_count?: number; failure_count?: number;
+  id: number; apex_hostname: string; status?: string; success_count?: number; failure_count?: number;
   site_ai_package_id: number; pending_site_ai_package_id: number | null; site_ai_package_waiting: boolean;
 }
 export interface DomainsPayload { items?: DomainItem[]; has_more?: boolean; next_cursor?: string | null }
 export interface DomainCaptureItem {
-  kind: 'get' | 'post'; id: number; final_url?: string | null; http_status?: number | null;
+  kind: 'get' | 'post'; id: CaptureId; final_url?: string | null; http_status?: number | null;
   occurred_at?: number | null; captured_at?: number | null;
 }
-export interface DomainCapturesPayload { domain?: DomainItem; items?: DomainCaptureItem[]; has_more?: boolean; next_cursor?: string | null }
+export interface DomainCapturesPayload { items?: DomainCaptureItem[]; has_more?: boolean; next_cursor?: string | null }
 export interface CrawlPlanItem {
-  id: number; apex_domain_id: number; entrypoint?: string; interval_seconds?: number; status?: string;
-  next_run_at?: number | null; last_run_at?: number | null; consecutive_failures?: number; last_error?: string | null;
+  id: number; entrypoint?: string; interval_seconds?: number; status?: string;
+  next_run_at?: number | null; consecutive_failures?: number; last_error?: string | null;
 }
 export interface CrawlPlansPayload { items?: CrawlPlanItem[]; has_more?: boolean; next_cursor?: number | null }
 export interface ExecutionItem {
-  kind: 'get' | 'post'; id: number; package_id?: number | null; occurred_at?: number | null;
-  final_url?: string | null; captured_at?: number | null; capture_kind?: string;
-  capture_id?: number | null;
+  kind: 'get' | 'post'; id: CaptureId; package_id?: number | null; occurred_at?: number | null;
+  final_url?: string | null; captured_at?: number | null;
 }
 export interface ExecutionsPayload { items?: ExecutionItem[]; has_more?: boolean; next_cursor?: string | null }
 
-export interface HumanLabelSpec { kind: string; label: string; subjects: string[]; vocabulary: string[] }
+interface HumanLabelSpec { kind: string; subjects: string[]; vocabulary: string[] }
 export interface HumanLabelSpecs { items?: HumanLabelSpec[] }
-export interface HumanLabelQueue { kind: string; subject_kind: string; vocabulary?: string[]; items?: Array<Record<string, unknown>>; has_more?: boolean; next_cursor?: number | null }
+export interface HumanLabelQueueItem extends Record<string, unknown> { id: HumanSubjectId }
+export interface HumanLabelQueue { vocabulary?: string[]; items?: HumanLabelQueueItem[]; has_more?: boolean; next_cursor?: HumanSubjectId | null }
 
 export interface SettingItem {
   key: string; type: 'bool' | 'int' | 'float'; description: string; category: string;
@@ -200,22 +167,20 @@ export interface SettingItem {
   default_value: boolean | number; override_value?: boolean | number | null; active_value: boolean | number;
   pending_value?: boolean | number | null; restart_targets?: string[]; updated_at?: number | null;
 }
-export interface ReadOnlySetting { key: string; value?: unknown; configured?: boolean; apply_mode?: 'restart-required' }
+interface ReadOnlySetting { key: string; value?: unknown; apply_mode?: 'restart-required' }
 export interface SettingsPayload { editable?: SettingItem[]; read_only?: ReadOnlySetting[] }
-export interface TableStat { name: string; exists: boolean; row_count?: number | null; estimated: boolean; column_count: number; index_count?: number; table_bytes?: number | null; index_bytes?: number | null; total_bytes?: number | null; analyzed_at?: number | null }
+interface TableStat { name: string; exists: boolean; row_count?: number | null; estimated: boolean; column_count: number; index_count?: number; table_bytes?: number | null; index_bytes?: number | null; total_bytes?: number | null; analyzed_at?: number | null }
 export interface TableStatsPayload { items?: TableStat[]; extra_tables?: string[]; count_strategy?: string }
-export interface TableSchemaPayload { table: string; columns?: Array<{ name: string; type: string; nullable: boolean; primary_key: boolean; masked: boolean; sortable: boolean; filterable: boolean }> }
+export interface TableSchemaPayload { columns?: Array<{ name: string; type: string; primary_key: boolean; sortable: boolean; filterable: boolean }> }
 
 export interface CaptureDetail {
-  id?: number; kind?: 'get' | 'post' | string; final_url?: string | null; http_status?: number | null;
+  id?: CaptureId; kind?: 'get' | 'post' | string; final_url?: string | null; http_status?: number | null;
   captured_at?: number | null;
-  artifact_id?: number | null; response_artifact_id?: number | null; request_body_id?: number | null;
-  request_artifact_id?: number | null; request_content_type_code?: number | null; content_type_code?: number | null;
   [key: string]: unknown;
 }
 
 export interface HumanLabelRecord {
-  id: number; kind?: string; subject_kind?: string; subject_id?: number; url_id?: number; label?: string;
+  id: number; label?: string;
   note?: string | null; reviewer?: string | null; evidence?: Record<string, unknown> | null; created_at?: number | null;
 }
 export interface HumanLabelHistoryPayload {
@@ -223,13 +188,10 @@ export interface HumanLabelHistoryPayload {
 }
 
 export interface TopicReviewItem extends Record<string, unknown> {
-  url_id: number; url?: string; topic_hit_score?: number; topic_uncertainty_score?: number;
-  priority_score?: number; review_reason?: string;
+  url_id: number; url?: string; review_reason?: string;
 }
 export interface TopicReviewQueuePayload { items?: TopicReviewItem[]; has_more?: boolean; next_cursor?: string | null }
-export interface TopicLabelHistoryPayload extends HumanLabelHistoryPayload {
-  subject?: { url_id: number; url?: string; is_deleted?: boolean };
-}
+export type TopicLabelHistoryPayload = HumanLabelHistoryPayload;
 
 export interface SiteAiFileItem {
   path: string;
@@ -258,7 +220,7 @@ export interface SiteAiFilePayload extends SiteAiFileItem {
 
 export type SiteAiPackageStatus = 'active' | 'updating';
 export type SiteAiStartOperation = 'select' | 'repair';
-export type SiteAiWorkflowOperation = SiteAiStartOperation | 'create' | 'reuse' | 'change' | 'delete';
+type SiteAiWorkflowOperation = SiteAiStartOperation | 'create' | 'reuse' | 'change' | 'delete';
 export type SiteAiJobState =
   | 'generating'
   | 'validating'
@@ -272,12 +234,11 @@ export type SiteAiJobState =
   | 'fencing'
   | 'draining';
 export type SiteAiReviewAction = 'modify' | 'reject' | 'accept';
-export type SiteAiJobAction = SiteAiReviewAction | 'cancel';
+type SiteAiJobAction = SiteAiReviewAction | 'cancel';
 
 export interface SiteAiPackageSummary {
   id: number;
   status: SiteAiPackageStatus;
-  created_at?: number | null;
   updated_at?: number | null;
   current_binding_count: number;
   pending_binding_count: number;
@@ -289,7 +250,7 @@ export interface SiteAiPackagesPayload {
   next_cursor?: string | null;
 }
 
-export interface SiteAiJobReview {
+interface SiteAiJobReview {
   candidate_digest: string;
   reviewed_epoch: number;
   matches_candidate: boolean;
@@ -308,7 +269,6 @@ export interface SiteAiJob {
   review_instruction?: string | null;
   candidate_digest?: string | null;
   claim_epoch: number;
-  created_at?: number | null;
   updated_at?: number | null;
   allowed_actions: SiteAiJobAction[];
   review?: SiteAiJobReview | null;
@@ -334,4 +294,4 @@ export interface SiteAiStartJobRequest {
   instruction?: string;
 }
 
-export interface SiteAiJobReceipt { job_id: number; state: SiteAiJobState }
+export interface SiteAiJobReceipt { job_id: number }

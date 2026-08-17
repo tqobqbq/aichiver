@@ -9,21 +9,15 @@ from webarchiver.candidate_discovery.config import (
     FastFeedbackProbabilities,
     cached_url_filter_policy,
 )
-from webarchiver.candidate_discovery.types import FastFeedbackClass
 
 
-_FIELDS = frozenset(item.value for item in FastFeedbackClass)
+_FIELDS = frozenset({"existing_unfetched", "new", "existing_fetched"})
 
 
 @dataclass(frozen=True, slots=True)
 class FastFeedbackProbabilitySnapshot:
-    """One immutable generation read exactly once by a page-level choice."""
-
     generation: int
     probabilities: FastFeedbackProbabilities
-
-    def probability_for(self, target_class: FastFeedbackClass) -> float:
-        return float(getattr(self.probabilities, target_class.value))
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -36,7 +30,7 @@ class FastFeedbackProbabilitySnapshot:
 
 
 class FastFeedbackProbabilityController:
-    """Atomically replaces the three runtime gates without rebuilding models."""
+    """Atomically replace the runtime probability configuration."""
 
     def __init__(self, probabilities: FastFeedbackProbabilities) -> None:
         self._lock = RLock()
@@ -61,23 +55,6 @@ class FastFeedbackProbabilityController:
             )
             return self._snapshot
 
-    def replace(self, probabilities: FastFeedbackProbabilities) -> FastFeedbackProbabilitySnapshot:
-        with self._lock:
-            self._snapshot = FastFeedbackProbabilitySnapshot(
-                self._snapshot.generation + 1,
-                probabilities,
-            )
-            return self._snapshot
-
-
-def static_probability_snapshot(
-    probabilities: FastFeedbackProbabilities,
-) -> FastFeedbackProbabilitySnapshot:
-    """Generation zero denotes an explicitly injected, non-runtime policy."""
-
-    return FastFeedbackProbabilitySnapshot(0, probabilities)
-
-
 def _probability(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a number")
@@ -96,5 +73,4 @@ __all__ = [
     "FastFeedbackProbabilityController",
     "FastFeedbackProbabilitySnapshot",
     "RUNTIME_FAST_FEEDBACK_PROBABILITIES",
-    "static_probability_snapshot",
 ]

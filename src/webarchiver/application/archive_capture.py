@@ -2,19 +2,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import time
 from typing import Callable
 
 from sqlalchemy.orm import Session
 
 from webarchiver.capture.base import CaptureResult, validate_http_status
+from webarchiver.capture_identity import capture_id_seed
 from webarchiver.capture.global_politeness import canonical_apex_hostname
 from webarchiver.capture.network_policy import require_public_http_url
 from webarchiver.capture.politeness import RateLimitDeferred, apex_throttle
-from webarchiver.capture.persistence import CapturePersistenceError, capture_is_persisted
+from webarchiver.capture.persistence import (
+    CapturePersistenceError,
+    CaptureWriteIntent,
+    CaptureWriteReceipt,
+    capture_write_is_persisted,
+    insert_capture,
+    record_get_capture_summary,
+)
 from webarchiver.capture.request_cost import request_cost_for_url
 from webarchiver.capture.requests_capture import request_url
 from webarchiver.db.codebooks import content_type_codes
-from webarchiver.db.models import GetCapture, PostCapture
 from webarchiver.db.session import fail_closed_savepoint
 from webarchiver.request_identity import (
     normalize_http_body_identity,
@@ -28,7 +36,6 @@ from webarchiver.storage.shared import (
     store_artifact,
 )
 from webarchiver.url_identity import canonical_wire_url
-
 
 _DEFAULT_POST_CONTENT_TYPE = "application/octet-stream"
 _DEFAULT_RESPONSE_CONTENT_TYPE = "application/octet-stream"
@@ -52,7 +59,9 @@ class ArchiveCaptureRequest:
         if method not in {"get", "post"}:
             raise ValueError("archive capture method must be get or post")
         if method == "get" and (body or content_type is not None):
-            raise ValueError("GET archive capture cannot have a request body or Content-Type")
+            raise ValueError(
+                "GET archive capture cannot have a request body or Content-Type"
+            )
         if method == "post" and content_type is None:
             content_type = _DEFAULT_POST_CONTENT_TYPE
         object.__setattr__(self, "url", url)
@@ -72,6 +81,7 @@ class ArchiveCaptureResult:
     content_type: str
     final_url: str
     finished_at: datetime
+    persistence_receipt: CaptureWriteReceipt
 
     def as_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -91,6 +101,8 @@ class ArchiveCaptureResult:
 
 
 ArchiveTransport = Callable[[ArchiveCaptureRequest, ExecutionFence], CaptureResult]
+MonotonicNanoseconds = Callable[[], int]
+UtcClock = Callable[[], datetime]
 
 
 class ArchiveCaptureService:
@@ -101,8 +113,16 @@ class ArchiveCaptureService:
     is then written under one fail-closed savepoint.
     """
 
-    def __init__(self, *, transport: ArchiveTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        transport: ArchiveTransport | None = None,
+        monotonic_ns: MonotonicNanoseconds | None = None,
+        utc_now: UtcClock | None = None,
+    ) -> None:
         self._transport = transport or _fetch_archive_response
+        self._monotonic_ns = monotonic_ns or time.monotonic_ns
+        self._utc_now = utc_now or _utc_now
 
     def capture(
         self,
@@ -116,30 +136,36 @@ class ArchiveCaptureService:
         if not isinstance(request, ArchiveCaptureRequest):
             raise TypeError("request must be an ArchiveCaptureRequest")
 
-        started_at = datetime.now(UTC)
         try:
             execution_scope.assert_active()
         except BaseException as failure:
             execution_scope.quarantine(failure)
             raise
+        started_ns = _monotonic_reading(self._monotonic_ns())
         response = self._transport(request, execution_scope)
+        finished_ns = _monotonic_reading(self._monotonic_ns())
+        finished_at = self._utc_now()
+        seed = capture_id_seed(finished_at, finished_ns - started_ns)
         if not isinstance(response, CaptureResult):
             raise TypeError("archive transport must return CaptureResult")
+        try:
+            execution_scope.assert_active()
+        except BaseException as failure:
+            execution_scope.quarantine(failure)
+            raise
         http_status = validate_http_status(response.status_code)
+        proxy_endpoint_id = _proxy_endpoint_id(response)
         final_url = str(response.final_url or response.request_url or request.url)
         require_public_http_url(final_url)
         final_url = canonical_wire_url(final_url)
         multipart_boundary = get_settings().multipart_boundary
         response_identity = normalize_http_body_identity(
-            str(response.content_type or "").strip()
-            or _DEFAULT_RESPONSE_CONTENT_TYPE,
+            str(response.content_type or "").strip() or _DEFAULT_RESPONSE_CONTENT_TYPE,
             _response_bytes(response),
             fixed_boundary=multipart_boundary,
         )
         response_bytes = response_identity.body
         response_content_type = response_identity.content_type
-        finished_at = datetime.now(UTC)
-
         with fail_closed_savepoint(db):
             if request.method == "post":
                 assert request.content_type is not None
@@ -168,55 +194,55 @@ class ArchiveCaptureService:
                 response_bytes,
                 response_content_type,
             )
-            common: dict[str, object] = {
-                "url_id": int(url_row.id),
-                "proxy_endpoint_id": _proxy_endpoint_id(response),
-                "http_status": http_status,
-                "content_type_code": content_type_codes.get_or_create(
+            intent = CaptureWriteIntent(
+                capture_kind=request.method,
+                url_id=int(url_row.id),
+                response_artifact_id=int(response_artifact.id),
+                request_artifact_id=request_artifact_id,
+                proxy_endpoint_id=proxy_endpoint_id,
+                http_status=http_status,
+                content_type_code=content_type_codes.get_or_create(
                     db,
                     response_content_type,
                 ),
-                "final_url_override": (
-                    final_url
-                    if final_url != str(url_row.original_url)
-                    else None
+                final_url_override=(
+                    final_url if final_url != canonical_wire_url(request.url) else None
                 ),
-                "started_at": started_at,
-                "finished_at": finished_at,
-            }
-            if request.method == "post":
-                capture = PostCapture(
-                    request_artifact_id=request_artifact_id,
-                    response_artifact_id=int(response_artifact.id),
-                    **common,
-                )
-            else:
-                capture = GetCapture(
-                    artifact_id=int(response_artifact.id),
-                    **common,
-                )
-            db.add(capture)
-            db.flush()
-            if not capture_is_persisted(
+            )
+            inserted = insert_capture(db, seed=seed, intent=intent)
+            if not capture_write_is_persisted(
                 db,
-                capture_kind=request.method,
-                capture_id=int(capture.id),
+                result=inserted,
+                intent=intent,
                 expected_url=request.url,
             ):
                 raise CapturePersistenceError(
-                    f"archive capture graph is incomplete: {request.method}:{capture.id}"
+                    "archive capture graph is incomplete: "
+                    f"{request.method}:{inserted.capture_id}"
+                )
+            if request.method == "get":
+                record_get_capture_summary(
+                    db,
+                    url_id=int(url_row.id),
+                    capture_id=inserted.capture_id,
+                    http_status=http_status,
                 )
 
         return ArchiveCaptureResult(
             capture_kind=request.method,
-            capture_id=int(capture.id),
+            capture_id=inserted.capture_id,
             url_id=int(url_row.id),
             artifact_id=int(response_artifact.id),
             request_artifact_id=request_artifact_id,
             http_status=http_status,
             content_type=response_content_type,
             final_url=final_url,
-            finished_at=finished_at,
+            finished_at=inserted.finished_at,
+            persistence_receipt=CaptureWriteReceipt(
+                result=inserted,
+                intent=intent,
+                expected_url=request.url,
+            ),
         )
 
 
@@ -253,7 +279,27 @@ def _response_bytes(response: CaptureResult) -> bytes:
 def _proxy_endpoint_id(response: CaptureResult) -> int | None:
     metadata = response.metadata if isinstance(response.metadata, dict) else {}
     value = metadata.get("proxy_endpoint_id")
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not -32_768 <= value <= 32_767
+    ):
+        raise ValueError(
+            "Capture proxy_endpoint_id must fit PostgreSQL SMALLINT"
+        )
+    return value
+
+
+def _monotonic_reading(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise RuntimeError("capture monotonic clock returned an invalid reading")
+    return value
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 __all__ = [

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import inspect
 import json
-from datetime import UTC, datetime
 from pathlib import Path
 import socket
 import struct
@@ -11,6 +10,7 @@ import time
 
 import pytest
 
+from webarchiver.capture_identity import capture_finished_at, capture_id_seed
 from webarchiver.site_ai import invocation_child
 from webarchiver.site_ai.db_broker import BackendTerminationUnknown
 from webarchiver.site_ai.helper_rpc import (
@@ -427,9 +427,7 @@ def test_host_command_slice_rejects_second_network_attempt_before_backend(
     assert evidence.attempted_network_calls == 2
     assert evidence.successful_network_calls == 1
     assert evidence.network_urls == ("https://example.test/one",)
-    assert [call[1]["url"] for call in backend.calls] == [
-        "https://example.test/one"
-    ]
+    assert [call[1]["url"] for call in backend.calls] == ["https://example.test/one"]
     helper.close()
     assert broker.prove_settled(timeout=1.0).committable is True
 
@@ -1002,19 +1000,23 @@ def test_platform_helper_enforces_one_call_one_effect(monkeypatch) -> None:
 
         def store_artifact(self, data: bytes, content_type: str | None) -> int:
             effects.append(("store_artifact", (data, content_type)))
-            return 12
+            return 0
 
         def archive_capture(self, request, response):
             effects.append(("archive_capture", (request, response)))
+            capture_id = capture_id_seed(
+                request.finished_at,
+                request.elapsed_ns,
+            ).capture_id
             return {
                 "capture_kind": request.method.lower(),
-                "capture_id": 13,
+                "capture_id": capture_id,
                 "url_id": 14,
                 "artifact_id": 15,
                 "http_status": response.status_code,
                 "content_type": response.content_type,
                 "final_url": response.final_url,
-                "finished_at": datetime.now(UTC),
+                "finished_at": capture_finished_at(capture_id),
             }
 
     class Browser:
@@ -1158,10 +1160,12 @@ def test_platform_helper_enforces_one_call_one_effect(monkeypatch) -> None:
             timeout=1.0,
             max_response_bytes=10_000,
         )
-        == 12
+        == 0
     )
     assert effects == [("store_artifact", (b"exact", "text/plain"))]
-    assert backend.take_host_effect().response_body == b"exact"
+    artifact_effect = backend.take_host_effect()
+    assert artifact_effect.artifact_id == 0
+    assert artifact_effect.response_body == b"exact"
 
     effects.clear()
     archive = backend.invoke(
@@ -1178,19 +1182,17 @@ def test_platform_helper_enforces_one_call_one_effect(monkeypatch) -> None:
         max_response_bytes=10_000,
     )
     assert archive["capture_kind"] == "get"
-    assert archive["capture_id"] == 13
+    assert isinstance(archive["capture_id"], int)
     assert archive["artifact_id"] == 15
     assert [effect[0] for effect in effects] == ["http", "archive_capture"]
     request = effects[1][1][0]
     assert request.headers == {"Referer": "https://example.test/"}
     assert request_timeouts[-1] == 0.25
     archive_effect = backend.take_host_effect()
-    assert archive_effect.capture_id == 13
+    assert archive_effect.capture_id == archive["capture_id"]
     assert archive_effect.artifact_id == 15
     assert archive_effect.response_body == b"http"
-    assert archive_effect.request_headers == (
-        ("Referer", "https://example.test/"),
-    )
+    assert archive_effect.request_headers == (("Referer", "https://example.test/"),)
 
 
 def test_platform_http_follows_each_hop_with_one_fence_and_rate_limit(

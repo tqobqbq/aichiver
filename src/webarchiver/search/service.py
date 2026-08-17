@@ -4,10 +4,11 @@ import re
 
 from sqlalchemy.orm import Session
 
-from webarchiver.time import unix_seconds
-
-from webarchiver.db.models import GetCapture, GetUrl, PostCapture, PostUrl
+from webarchiver.capture_identity import capture_finished_at, capture_id_wire, parse_capture_id_wire
+from webarchiver.db.models import GetUrlState
+from webarchiver.replay import capture_lookup
 from webarchiver.search.query import SearchFilters
+from webarchiver.time import unix_seconds
 
 _SEARCH_SNIPPET_CONTEXT_BEFORE = 60
 _SEARCH_SNIPPET_CONTEXT_AFTER = 100
@@ -27,14 +28,19 @@ def _value_text(value: object) -> str | None:
     return str(enum_value)
 
 
-def _search_fields(*, row: object, url_row: GetUrl | PostUrl | None) -> list[tuple[str, str]]:
-    final_url = getattr(row, "final_url_override", None) or getattr(url_row, "original_url", None)
+def _search_fields(
+    *,
+    row: object,
+    original_url: str,
+    url_state: GetUrlState | None,
+) -> list[tuple[str, str]]:
+    final_url = getattr(row, "final_url_override", None) or original_url
     fields = [
         ("final_url", _value_text(final_url)),
         ("http_status", _value_text(getattr(row, "http_status", None))),
-        ("original_url", _value_text(getattr(url_row, "original_url", None)) if url_row else None),
-        ("last_http_status", _value_text(getattr(url_row, "last_http_status", None)) if url_row else None),
-        ("last_error_kind", _value_text(getattr(url_row, "last_error_kind", None)) if url_row else None),
+        ("original_url", original_url),
+        ("last_http_status", _value_text(getattr(url_state, "last_http_status", None))),
+        ("last_error_kind", _value_text(getattr(url_state, "last_error_kind", None))),
     ]
     return [(name, value) for name, value in fields if value]
 
@@ -89,11 +95,11 @@ def _rank_diagnostics(field_names: list[str]) -> dict[str, object]:
 
 def _result_sort_key(item: dict) -> tuple[int, str, int, str]:
     rank = item.get("rank", 0)
-    capture_id = item.get("capture_id", -1)
+    capture_id = item.get("capture_id", "")
     return (
         rank if isinstance(rank, int) else 0,
         str(item.get("captured_at") or ""),
-        capture_id if isinstance(capture_id, int) else -1,
+        parse_capture_id_wire(capture_id) if isinstance(capture_id, str) else -1,
         str(item.get("capture_kind") or ""),
     )
 
@@ -177,42 +183,70 @@ def search_captures(
     topic: str | None = None,
     deduplicate: bool = False,
 ) -> list[dict]:
-    _ = topic, deduplicate
     needle = query_text.casefold().strip()
     filters = filters or SearchFilters()
-    get_rows = (
-        db.query(GetCapture, GetUrl)
-        .join(GetUrl, GetUrl.id == GetCapture.url_id)
-        .filter(GetCapture.is_deleted.is_(False), GetUrl.is_deleted.is_(False))
-        .order_by(GetCapture.finished_at.desc(), GetCapture.id.desc())
-        .limit(200)
-        .all()
+    selections: list[capture_lookup.ReplaySelection] = []
+    if filters.capture_kind in {None, "get"}:
+        selections.extend(
+            capture_lookup.recent_capture_selections(
+                db,
+                capture_kind="get",
+                limit=200,
+            )
+        )
+    if filters.capture_kind in {None, "post"}:
+        selections.extend(
+            capture_lookup.recent_capture_selections(
+                db,
+                capture_kind="post",
+                limit=200,
+            )
+        )
+    get_url_ids = {
+        int(selection.url.id)
+        for selection in selections
+        if selection.kind == "get"
+    }
+    states = (
+        {
+            int(state.url_id): state
+            for state in db.query(GetUrlState)
+            .filter(GetUrlState.url_id.in_(get_url_ids))
+            .populate_existing()
+            .all()
+        }
+        if get_url_ids
+        else {}
     )
-    post_rows = (
-        db.query(PostCapture, PostUrl)
-        .join(PostUrl, PostUrl.id == PostCapture.url_id)
-        .filter(PostCapture.is_deleted.is_(False), PostUrl.is_deleted.is_(False))
-        .order_by(PostCapture.finished_at.desc(), PostCapture.id.desc())
-        .limit(200)
-        .all()
-    )
-    rows_with_kind = [(capture, url, "get") for capture, url in get_rows]
-    rows_with_kind.extend((capture, url, "post") for capture, url in post_rows)
     items: list[dict] = []
     query_terms = _query_terms(needle)
-    for row, url_row, kind in rows_with_kind:
-        if not _matches_row_filters(row, kind=kind, url_row=url_row, filters=filters):
+    for selection in selections:
+        row = selection.capture
+        url_row = selection.url
+        original_url = selection.original_url
+        kind = selection.kind
+        url_state = states.get(int(url_row.id)) if kind == "get" else None
+        if not _matches_row_filters(
+            row,
+            kind=kind,
+            original_url=original_url,
+            filters=filters,
+        ):
             continue
-        fields = _search_fields(row=row, url_row=url_row)
+        fields = _search_fields(
+            row=row,
+            original_url=original_url,
+            url_state=url_state,
+        )
         matches = _matched_fields(fields, needle)
         if needle and not matches:
             continue
         matched_field_names = [name for name, _value in matches]
         rank_diagnostics = _rank_diagnostics(matched_field_names)
-        final_url = row.final_url_override or url_row.original_url
+        final_url = row.final_url_override or original_url
         if kind == "get":
-            last_http_status = url_row.last_http_status
-            last_error_kind = url_row.last_error_kind
+            last_http_status = getattr(url_state, "last_http_status", None)
+            last_error_kind = getattr(url_state, "last_error_kind", None)
         elif kind == "post":
             last_http_status = None
             last_error_kind = None
@@ -221,12 +255,12 @@ def search_captures(
         snippet_source = matches[0][1] if matches else final_url
         items.append(
             {
-                "capture_id": row.id,
+                "capture_id": capture_id_wire(int(row.id)),
                 "capture_kind": kind,
-                "captured_at": unix_seconds(row.finished_at),
+                "captured_at": unix_seconds(capture_finished_at(int(row.id))),
                 "final_url": final_url,
                 "http_status": row.http_status,
-                "original_url": url_row.original_url if url_row else None,
+                "original_url": original_url,
                 "last_http_status": last_http_status,
                 "last_error_kind": last_error_kind,
                 "matched_fields": matched_field_names,
@@ -248,7 +282,7 @@ def _matches_row_filters(
     row: object,
     *,
     kind: str,
-    url_row: GetUrl | PostUrl | None,
+    original_url: str,
     filters: SearchFilters,
 ) -> bool:
     if filters.capture_kind and kind != filters.capture_kind:
@@ -260,7 +294,7 @@ def _matches_row_filters(
             value
             for value in [
                 _value_text(getattr(row, "final_url_override", None)),
-                _value_text(getattr(url_row, "original_url", None)) if url_row else None,
+                original_url,
             ]
             if value
         ).lower()

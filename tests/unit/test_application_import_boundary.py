@@ -41,9 +41,12 @@ def test_archive_write_and_capture_read_boundaries_are_explicit() -> None:
     archive_route = _read("src/webarchiver/api/routes_archive.py")
     captures_route = _read("src/webarchiver/api/routes_captures.py")
 
-    assert "ArchiveCaptureService" in archive_route
+    assert "ArchiveService" in archive_route
+    assert "service.capture_url(" in archive_route
+    assert "ArchiveCaptureService" not in archive_route
     assert 'prefix="/api/archive"' in archive_route
-    assert '@router.post("/captures"' in archive_route
+    assert "@router.post(" in archive_route
+    assert '"/captures",' in archive_route
     assert 'prefix="/api/captures"' in captures_route
     assert "ArchiveCaptureService" not in captures_route
     assert "execute_with_script" not in archive_route + captures_route
@@ -55,7 +58,6 @@ def test_api_runtime_has_no_script_registry_or_legacy_review_services() -> None:
     assert "class SiteAiRuntimeManager" in source
     assert "archive_service = ArchiveService" not in source
     assert "FrontierRunner()" not in source
-    assert "search_service = SearchService" in source
     assert "topic_review_service = TopicReviewService" in source
     for removed_name in (
         "generated_script_file_service",
@@ -118,6 +120,8 @@ def test_application_modules_do_not_import_removed_root_orchestration() -> None:
             assert forbidden_import not in source
 
 
-def test_ai_package_does_not_depend_on_site_ai_orchestration() -> None:
+def test_ai_package_depends_only_on_reviewed_site_ai_substrate() -> None:
+    reviewed_substrate = "webarchiver.site_ai.authoring_process_resources"
     for path in (ROOT / "src/webarchiver/ai").rglob("*.py"):
-        assert "webarchiver.site_ai" not in path.read_text(encoding="utf-8")
+        source = path.read_text(encoding="utf-8").replace(reviewed_substrate, "")
+        assert "webarchiver.site_ai" not in source

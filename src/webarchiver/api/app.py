@@ -12,7 +12,10 @@ from webarchiver.api.background_maintenance import (
     build_default_background_maintenance_service,
     maintenance_lifespan,
 )
-from webarchiver.api.routes_archive import router as archive_router
+from webarchiver.api.routes_archive import (
+    archive_commit_outcome_unknown_response,
+    router as archive_router,
+)
 from webarchiver.api.routes_captures import router as captures_router
 from webarchiver.api.routes_crawl_plans import router as crawl_plans_router
 from webarchiver.api.routes_domains import router as domains_router
@@ -20,15 +23,14 @@ from webarchiver.api.routes_executions import router as executions_router
 from webarchiver.api.routes_frontier import router as frontier_router
 from webarchiver.api.routes_human_labels import router as human_labels_router
 from webarchiver.api.routes_overview import router as overview_router
-from webarchiver.api.routes_plugin import router as plugin_router
 from webarchiver.api.routes_replay import render_router, router as replay_router
 from webarchiver.api.routes_readiness import router as readiness_router
-from webarchiver.api.routes_search import router as search_router
 from webarchiver.api.routes_settings import router as settings_router
 from webarchiver.api.routes_site_ai import router as site_ai_router
 from webarchiver.api.routes_topic_review import router as topic_review_router
 from webarchiver.api.routes_tables import router as tables_router
 from webarchiver.api.runtime import SiteAiRuntimeManager
+from webarchiver.application.archive_service import ArchiveCommitOutcomeUnknown
 from webarchiver.settings import get_settings
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
@@ -88,6 +90,10 @@ def create_app(
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.state.site_ai_runtime = runtime
     app.state.background_maintenance_service = background_maintenance_service
+    app.add_exception_handler(
+        ArchiveCommitOutcomeUnknown,
+        archive_commit_outcome_unknown_response,
+    )
 
     @app.middleware("http")
     async def isolate_replay_origin(request, call_next):
@@ -137,14 +143,12 @@ def create_app(
     app.include_router(crawl_plans_router)
     app.include_router(frontier_router)
     app.include_router(human_labels_router)
-    app.include_router(search_router)
     app.include_router(settings_router)
     app.include_router(site_ai_router)
     app.include_router(topic_review_router)
     app.include_router(tables_router)
     app.include_router(replay_router)
     app.include_router(render_router)
-    app.include_router(plugin_router)
     app.include_router(readiness_router)
 
     @app.get("/{spa_path:path}", response_class=HTMLResponse, include_in_schema=False)
@@ -169,13 +173,6 @@ def _request_uses_origin(request, configured_origin: str) -> bool:
         (request.url.hostname or "").casefold(),
         actual_port,
     ) == (expected.scheme.casefold(), (expected.hostname or "").casefold(), expected_port)
-
-
-def _background_maintenance_has_current_error(snapshot: dict[str, object]) -> bool:
-    return any(
-        isinstance(task_snapshot, dict) and bool(task_snapshot.get("last_error"))
-        for task_snapshot in snapshot.values()
-    )
 
 
 def _inactive_background_maintenance_snapshot() -> dict[str, object]:

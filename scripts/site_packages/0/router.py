@@ -12,4 +12,3 @@ from typing import Any
 
 def run(ctx: Any, request: Any) -> None:
     del ctx, request
-    return None

@@ -53,7 +53,7 @@ review-dashboard 或旧 package governance API。
 - `model_frontier.py` 保存 domain、GET/POST URL、sweep 与 apex-owned crawl plan；
 - `model_captures.py` 只保存显式 archive capture、request body 和 Artifact 关系；
 - `model_console.py` 保存 runtime settings、未完成 `llm_jobs` 和当前仍在使用的 human-label 事实；
-- `bootstrap.py` seed codebook 和 active package `0`；
+- `bootstrap.py` seed codebook、active package `0`，并与 storage backend 一起建立/验证 ArtifactFile 0、空 Artifact 0 和 1-byte NUL packfile 0；
 - `schema_status.py` 比较唯一 baseline、metadata 与实际 PostgreSQL schema。
 
 不存在 crawler/script registry、逐 trial event、统一 record view、package manifest/version 或旧 schema

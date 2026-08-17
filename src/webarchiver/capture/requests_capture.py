@@ -20,15 +20,10 @@ from httpcore import (
 )
 
 from webarchiver.capture.base import CaptureResult
-from webarchiver.capture.proxy_context import (
-    current_capture_cookies,
-    current_capture_proxy,
-    current_capture_user_agent,
-)
+from webarchiver.capture.proxy_context import current_capture_proxy
 from webarchiver.http_content_type import normalize_request_content_type_header
 from webarchiver.capture.network_policy import (
     NetworkTargetBlocked,
-    PublicHttpTarget,
     resolve_public_http_target,
 )
 from webarchiver.settings import get_settings
@@ -534,8 +529,6 @@ def request_url(
         # to one exact public DNS answer.  Redirects reuse this transport but
         # still create independently validated connections per origin.
         client_kwargs["transport"] = _PinnedDirectTransport()
-    if cookies is None:
-        cookies = current_capture_cookies()
     if cookies is not None:
         client_kwargs["cookies"] = cookies
 
@@ -548,9 +541,8 @@ def request_url(
         raise TypeError("headers must be a mapping")
     raw_header_names = tuple(headers)
 
-    agent = user_agent or current_capture_user_agent()
-    if agent and not _has_header(headers, "user-agent"):
-        headers["User-Agent"] = agent
+    if user_agent and not _has_header(headers, "user-agent"):
+        headers["User-Agent"] = user_agent
     if normalized_method == "POST":
         if "content" in request_kwargs:
             raise TypeError("use request_body instead of content for POST capture")

@@ -24,6 +24,59 @@ def _limits(wall_seconds: int) -> LifecycleLimits:
     )
 
 
+@pytest.mark.parametrize("job_id", (-(1 << 31), -1, 0, (1 << 31) - 1))
+def test_candidate_store_accepts_full_signed_job_identity_range(
+    tmp_path: Path,
+    job_id: int,
+) -> None:
+    store = CandidateStore(tmp_path / "candidates")
+    scope = CandidateScope(job_id=job_id, claim_epoch=1)
+
+    work = store.create_workspace(scope, package_id=-1)
+
+    assert str(job_id) in work.parts
+    assert store.job_ids() == (job_id,)
+    assert store.package_hint(job_id) == -1
+
+
+@pytest.mark.parametrize("package_id", (-(1 << 31), -1, 1, (1 << 31) - 1))
+def test_candidate_store_accepts_full_nonzero_package_identity_range(
+    tmp_path: Path,
+    package_id: int,
+) -> None:
+    store = CandidateStore(tmp_path / "candidates")
+    scope = CandidateScope(job_id=0, claim_epoch=1)
+
+    store.create_workspace(scope, package_id=package_id)
+
+    assert store.package_hint(0) == package_id
+
+
+@pytest.mark.parametrize("job_id", (True, 0.0, "0", -(1 << 31) - 1, 1 << 31))
+def test_candidate_scope_rejects_non_signed_job_identity(
+    job_id: object,
+) -> None:
+    with pytest.raises(CandidateStoreError, match="job_id"):
+        CandidateScope(job_id=job_id, claim_epoch=1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    (0, True, 1.0, "1", -(1 << 31) - 1, 1 << 31),
+)
+def test_candidate_store_rejects_invalid_nondefault_package_identity(
+    tmp_path: Path,
+    package_id: object,
+) -> None:
+    store = CandidateStore(tmp_path / "candidates")
+
+    with pytest.raises(CandidateStoreError, match="package_id"):
+        store.create_workspace(
+            CandidateScope(job_id=0, claim_epoch=1),
+            package_id=package_id,  # type: ignore[arg-type]
+        )
+
+
 def test_new_candidate_workspace_has_an_empty_creation_base(tmp_path: Path) -> None:
     store = CandidateStore(tmp_path / "candidates")
     scope = CandidateScope(job_id=1, claim_epoch=1)

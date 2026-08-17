@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import re
 
-_SENSITIVE_CONFIG_FIELDS = {"secret_key"}
+_SENSITIVE_CONFIG_FIELDS = {
+    "capsolver_api_key",
+    "credential_encryption_key",
+    "secret_key",
+    "twocaptcha_api_key",
+}
 _SECRET_VALUE_PATTERN = re.compile(
     "(" + "sk" + r"-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})"
 )
@@ -57,23 +62,9 @@ def _close_session(session: object | None) -> None:
         close()
 
 
-def _commit_session(session: object | None) -> None:
-    commit = getattr(session, "commit", None)
-    if callable(commit):
-        commit()
-
-
-def _rollback_session(session: object | None) -> None:
-    rollback = getattr(session, "rollback", None)
-    if callable(rollback):
-        rollback()
-
-
 __all__ = [
     "_close_session",
-    "_commit_session",
     "_public_settings_payload",
     "_redact_secret_values",
-    "_rollback_session",
     "_sanitize_public_payload",
 ]

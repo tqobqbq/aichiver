@@ -5,18 +5,14 @@ interface PanelProps {
   title: string;
   pill?: string;
   pillTone?: StatusTone | null;
-  headingActions?: ReactNode;
-  wide?: boolean;
-  className?: string;
   children: ReactNode;
 }
 
-export const Panel = ({ title, pill, pillTone, headingActions, wide = true, className, children }: PanelProps) => (
-  <article className={['panel', wide ? 'wide' : '', className ?? ''].filter(Boolean).join(' ')}>
+export const Panel = ({ title, pill, pillTone, children }: PanelProps) => (
+  <article className="panel">
     <div className="section-heading">
       <h2>{title}</h2>
       <div className="heading-actions">
-        {headingActions}
         {pill !== undefined ? <span className={`pill ${pillTone ?? ''}`.trim()}>{pill}</span> : null}
       </div>
     </div>
@@ -57,7 +53,7 @@ interface ListProps<T> {
   renderItem: (item: T, index: number) => ReactNode;
 }
 
-export const List = <T,>({ items, emptyLabel, loading = false, className, renderItem }: ListProps<T>) => (
+const List = <T,>({ items, emptyLabel, loading = false, className, renderItem }: ListProps<T>) => (
   <ul className={['list', className ?? ''].filter(Boolean).join(' ')}>
     {loading ? (
       <li className="empty" aria-busy="true">

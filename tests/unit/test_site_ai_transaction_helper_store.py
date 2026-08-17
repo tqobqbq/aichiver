@@ -8,6 +8,8 @@ from webarchiver.artifact_identity import (
     artifact_advisory_lock_key,
     artifact_content_key,
 )
+from webarchiver.artifact_locator import pack_artifact_id
+from webarchiver.capture_identity import capture_id_seed
 from webarchiver.site_ai.db_broker import PlatformResult
 from webarchiver.integer_limits import SIGNED_INT64_MAX
 from webarchiver.site_ai.platform_helpers import ArchiveRequest, FetchResult
@@ -44,6 +46,14 @@ class _Storage:
 
 def _result(columns: tuple[str, ...], *rows: tuple[object, ...]) -> PlatformResult:
     return PlatformResult(columns=columns, rows=rows)
+
+
+def _summary_update_result(url_id: int) -> PlatformResult:
+    return PlatformResult(
+        columns=("url_id",),
+        rows=((url_id,),),
+        rowcount=1,
+    )
 
 
 def _store(
@@ -108,7 +118,7 @@ def test_artifact_range_overflow_is_rejected_before_physical_write() -> None:
     store = _store(
         [
             _result(("locked",), (None,)),
-            _result(("id", "is_deleted")),
+            _result(("id",)),
             _result(("id", "written_bytes"), (7, SIGNED_INT64_MAX)),
             _result(("id", "written_bytes"), (8, SIGNED_INT64_MAX)),
         ],
@@ -116,7 +126,7 @@ def test_artifact_range_overflow_is_rejected_before_physical_write() -> None:
         storage,
     )
 
-    with pytest.raises(ValueError, match="artifact byte range end exceeds"):
+    with pytest.raises(ValueError, match="artifact offset must be in"):
         store.store_artifact(b"x", None)
 
     assert not any(event[0] == "write" for event in events)
@@ -129,16 +139,16 @@ def test_artifact_allocation_checks_only_latest_pack_capacity_in_application() -
     store = _store(
         [
             _result(("locked",), (None,)),
-            _result(("id", "is_deleted")),
+            _result(("id",)),
             _result(("id", "written_bytes"), (7, 1024)),
             _result(("id", "written_bytes"), (8, 0)),
-            _result(("id",), (9,)),
+            _result(("id",), (pack_artifact_id(8, 0),)),
         ],
         events,
         storage,
     )
 
-    assert store.store_artifact(body, None) == 9
+    assert store.store_artifact(body, None) == pack_artifact_id(8, 0)
 
     allocation_event = next(
         event
@@ -160,11 +170,11 @@ def test_submit_url_uses_only_transaction_helper_sql_and_keeps_storage_lazy() ->
     store = _store(
         [
             _result(
-                ("id", "seen_http", "seen_https", "is_deleted"),
-                (1, False, True, False),
+                ("id", "seen_http", "seen_https"),
+                (1, False, True),
             ),
-            _result(("id", "is_deleted"), (2, False)),
-            _result(("id", "path", "is_deleted"), (4, "/a?x=1", False)),
+            _result(("id",), (2,)),
+            _result(("id", "path"), (4, "/a?x=1")),
         ],
         events,
         storage,
@@ -175,11 +185,44 @@ def test_submit_url_uses_only_transaction_helper_sql_and_keeps_storage_lazy() ->
     sql = [event[1] for event in events if event[0] == "sql"]
     assert len(sql) == 3
     assert all("public." in statement for statement in sql)
-    assert any("public.get_urls" in statement for statement in sql)
+    get_url_lookup = next(
+        statement for statement in sql if "public.get_urls AS urls" in statement
+    )
+    assert "JOIN public.get_url_states AS states" in get_url_lookup
     assert not any(
         "captures" in statement or "artifacts" in statement for statement in sql
     )
     assert not any(event[0] == "write" for event in events)
+
+
+def test_submit_url_fails_closed_when_existing_identity_has_no_state() -> None:
+    events: list[object] = []
+    store = _store(
+        [
+            _result(("id", "seen_http", "seen_https"), (1, False, True)),
+            _result(("id",), (2,)),
+            _result(("id", "path")),
+            _result(("id", "path")),
+            _result(("id", "path")),
+        ],
+        events,
+        _Storage(events),
+    )
+
+    with pytest.raises(RuntimeError, match="missing its 1:1 state row"):
+        store.submit_url("https://forum.example.com/corrupt")
+
+    get_url_sql = [
+        event[1]
+        for event in events
+        if event[0] == "sql" and "public.get_urls" in event[1]
+    ]
+    assert len(get_url_sql) == 3
+    assert "INSERT INTO public.get_url_states" in get_url_sql[1]
+    assert all(
+        "JOIN public.get_url_states AS states" in statement
+        for statement in (get_url_sql[0], get_url_sql[2])
+    )
 
 
 def test_ensure_crawl_plan_inserts_host_bound_periodic_plan() -> None:
@@ -241,7 +284,6 @@ def test_ensure_crawl_plan_conflict_selects_existing_without_rearming() -> None:
 @pytest.mark.parametrize(
     ("row", "message"),
     [
-        ((0, 17, "scan", 3600), "identifier"),
         ((31, 18, "scan", 3600), "apex identity"),
         ((31, 17, "other", 3600), "entrypoint identity"),
         ((31, 17, "scan", None), "stored crawl plan interval_seconds"),
@@ -319,7 +361,7 @@ def test_child_ensure_crawl_plan_sends_only_public_arguments_and_checks_id() -> 
     ]
 
 
-@pytest.mark.parametrize("value", [True, 0, None, "73"])
+@pytest.mark.parametrize("value", [True, None, "73"])
 def test_child_ensure_crawl_plan_rejects_invalid_return(value: object) -> None:
     class Helper:
         def call(self, method, parameters):
@@ -336,6 +378,38 @@ def test_child_ensure_crawl_plan_rejects_invalid_return(value: object) -> None:
         context.ensure_crawl_plan("scan", 3600)
 
 
+def test_child_ensure_crawl_plan_accepts_zero_database_identity() -> None:
+    class Helper:
+        def call(self, method, parameters):
+            return 0
+
+    context = invocation_child.InvocationContext(
+        object(),  # type: ignore[arg-type]
+        Helper(),  # type: ignore[arg-type]
+        apex_domain_id=17,
+        apex_hostname="example.test",
+    )
+
+    assert context.ensure_crawl_plan("scan", 3600) == 0
+
+
+def test_child_store_artifact_accepts_zero_locator_identity() -> None:
+    class Helper:
+        def call(self, method, parameters):
+            assert method == "store_artifact"
+            assert parameters == {"data": b"", "content_type": None}
+            return 0
+
+    context = invocation_child.InvocationContext(
+        object(),  # type: ignore[arg-type]
+        Helper(),  # type: ignore[arg-type]
+        apex_domain_id=17,
+        apex_hostname="example.test",
+    )
+
+    assert context.store_artifact(b"") == 0
+
+
 def test_standalone_artifact_reuses_packed_content_key_without_reading_bytes() -> None:
     events: list[object] = []
     storage = _Storage(events)
@@ -343,22 +417,22 @@ def test_standalone_artifact_reuses_packed_content_key_without_reading_bytes() -
     store = _store(
         [
             _result(("locked",), (None,)),
-            _result(("id", "is_deleted")),
+            _result(("id",)),
             _result(("id", "written_bytes")),
             _result(("id", "written_bytes"), (7, 0)),
-            _result(("id",), (9,)),
+            _result(("id",), (pack_artifact_id(7, 0),)),
             _result(("locked",), (None,)),
             _result(
-                ("id", "is_deleted"),
-                (9, False),
+                ("id",),
+                (pack_artifact_id(7, 0),),
             ),
         ],
         events,
         storage,
     )
 
-    assert store.store_artifact(body, "text/plain") == 9
-    assert store.store_artifact(body, "application/octet-stream") == 9
+    assert store.store_artifact(body, "text/plain") == pack_artifact_id(7, 0)
+    assert store.store_artifact(body, "application/octet-stream") == pack_artifact_id(7, 0)
 
     expected_content_key = artifact_content_key(body)
     write_index = next(
@@ -371,11 +445,13 @@ def test_standalone_artifact_reuses_packed_content_key_without_reading_bytes() -
     )
     metadata_sql = events[metadata_index][1]
     metadata_parameters = events[metadata_index][2]
-    assert 'file_id, "offset", content_key' in metadata_sql
+    assert "id, content_key" in metadata_sql
+    assert "file_id" not in metadata_sql.split("INSERT INTO public.artifacts", 1)[1].split("SELECT", 1)[0]
     assert "size_bytes" not in metadata_sql
     assert "content_hash" not in metadata_sql
     assert "CAST(%(content_key)s AS uuid)" in metadata_sql
     assert metadata_parameters["content_key"] == str(expected_content_key)
+    assert metadata_parameters["artifact_id"] == pack_artifact_id(7, 0)
     assert isinstance(metadata_parameters["content_key"], str)
     existing_event = next(
         event
@@ -408,66 +484,65 @@ def test_standalone_artifact_reuses_packed_content_key_without_reading_bytes() -
     )
 
 
-def test_site_ai_empty_artifact_can_share_start_offset_with_following_payload() -> None:
+def test_site_ai_empty_artifact_seed_avoids_allocation_and_following_payload_starts_at_one() -> None:
     events: list[object] = []
     storage = _Storage(events)
     payload = b"nonempty"
-    artifact_columns = ("id", "is_deleted")
+    artifact_columns = ("id",)
     store = _store(
         [
             _result(("locked",), (None,)),
-            _result(artifact_columns),
-            _result(("id", "written_bytes")),
-            _result(("id", "written_bytes"), (7, 0)),
-            _result(("id",), (9,)),
+            _result(artifact_columns, (0,)),
             _result(("locked",), (None,)),
             _result(artifact_columns),
-            _result(("id", "written_bytes"), (7, 0)),
-            _result(("id",), (10,)),
+            _result(("id", "written_bytes"), (0, 1)),
+            _result(("id",), (pack_artifact_id(0, 1),)),
         ],
         events,
         storage,
     )
 
-    assert store.store_artifact(b"", None) == 9
-    assert store.store_artifact(payload, None) == 10
-    assert ("write", 7, 0, b"") in events
-    assert ("write", 7, 0, payload) in events
+    assert store.store_artifact(b"", None) == 0
+    assert store.store_artifact(payload, None) == pack_artifact_id(0, 1)
+    assert not any(event[0] == "write" and event[-1] == b"" for event in events)
+    assert ("write", 0, 1, payload) in events
     metadata_parameters = [
         event[2]
         for event in events
         if event[0] == "sql" and "WITH claimed AS" in event[1]
     ]
-    assert [parameters["offset"] for parameters in metadata_parameters] == [0, 0]
+    assert [parameters["offset"] for parameters in metadata_parameters] == [1]
     assert [parameters["new_end"] for parameters in metadata_parameters] == [
-        0,
-        len(payload),
+        1 + len(payload),
     ]
 
 
 def test_get_archive_writes_one_explicit_capture_graph() -> None:
     events: list[object] = []
     storage = _Storage(events)
-    started = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-    finished = datetime(2026, 1, 2, 3, 4, 6, tzinfo=UTC)
+    finished = datetime(2026, 8, 2, 3, 4, 6, tzinfo=UTC)
+    elapsed_ns = 1_000_000_000
+    capture_id = capture_id_seed(finished, elapsed_ns).capture_id
     store = _store(
         [
             _result(
-                ("id", "seen_http", "seen_https", "is_deleted"),
-                (1, False, True, False),
+                ("id", "seen_http", "seen_https"),
+                (1, False, True),
             ),
-            _result(("id", "is_deleted"), (2, False)),
+            _result(("id",), (2,)),
             _result(
-                ("id", "path", "is_deleted"),
+                ("id", "path"),
             ),
-            _result(("id", "path", "is_deleted"), (4, "/archive", False)),
+            _result(("id", "path"), (4, "/archive")),
             _result(("locked",), (None,)),
-            _result(("id", "is_deleted")),
+            _result(("id",)),
             _result(("id", "written_bytes")),
-            _result(("id", "written_bytes"), (7, 0)),
-            _result(("id",), (8,)),
+            _result(("id", "written_bytes"), (0, 1)),
+            _result(("id",), (pack_artifact_id(0, 1),)),
             _result(("id",), (9,)),
-            _result(("id", "finished_at"), (10, finished)),
+            _result(("id",), (capture_id,)),
+            _result(("id",), (capture_id,)),
+            _summary_update_result(4),
         ],
         events,
         storage,
@@ -479,7 +554,7 @@ def test_get_archive_writes_one_explicit_capture_graph() -> None:
             "GET",
             b"",
             None,
-            started_at=started,
+            elapsed_ns=elapsed_ns,
             finished_at=finished,
         ),
         FetchResult(
@@ -493,9 +568,9 @@ def test_get_archive_writes_one_explicit_capture_graph() -> None:
 
     assert value == {
         "capture_kind": "get",
-        "capture_id": 10,
+        "capture_id": capture_id,
         "url_id": 4,
-        "artifact_id": 8,
+        "artifact_id": pack_artifact_id(0, 1),
         "http_status": 200,
         "content_type": 'text/html; charset="UTF-8"',
         "final_url": "https://example.com/archive",
@@ -507,6 +582,7 @@ def test_get_archive_writes_one_explicit_capture_graph() -> None:
         if event[0] == "sql" and "INSERT INTO public.get_urls" in event[1]
     )
     assert "first_seen_at" not in get_url_sql
+    assert "INSERT INTO public.get_url_states" in get_url_sql
     assert (
         sum(
             event[0] == "sql" and "INSERT INTO public.get_captures" in event[1]
@@ -517,13 +593,122 @@ def test_get_archive_writes_one_explicit_capture_graph() -> None:
     assert not any(
         event[0] == "sql" and "post_captures" in event[1] for event in events
     )
+    graph_sql = next(
+        event[1]
+        for event in events
+        if event[0] == "sql" and "FROM public.get_captures AS c" in event[1]
+    )
+    assert "JOIN public.artifact_files AS response_file" in graph_sql
+    assert "response.id >= 0" in graph_sql
+    assert "response_file.id = (response.id >> 40)" in graph_sql
+    assert f"response_file.written_bytes >= (response.id & {(1 << 40) - 1})" in graph_sql
+    assert "get_byte(uuid_send(response.content_key), 4)::bigint" in graph_sql
+    summary_event = next(
+        event
+        for event in events
+        if event[0] == "sql" and "UPDATE ONLY public.get_url_states" in event[1]
+    )
+    assert summary_event[1].count(
+        "last_capture_id IS NULL OR last_capture_id < %(capture_id)s"
+    ) == 2
+    assert "ELSE last_capture_id" in summary_event[1]
+    assert "ELSE last_http_status" in summary_event[1]
+    assert summary_event[2] == {
+        "url_id": 4,
+        "capture_id": capture_id,
+        "http_status": 200,
+    }
+    graph_index = next(
+        index
+        for index, event in enumerate(events)
+        if event[0] == "sql" and "FROM public.get_captures AS c" in event[1]
+    )
+    assert graph_index < events.index(summary_event)
+
+
+@pytest.mark.parametrize("rowcount", (None, 0, 2))
+def test_get_capture_summary_fails_closed_on_abnormal_update_count(
+    rowcount: int | None,
+) -> None:
+    events: list[object] = []
+    result = PlatformResult(
+        columns=("url_id",),
+        rows=((4,),) if rowcount else (),
+        rowcount=rowcount,
+    )
+    store = _store([result], events, _Storage(events))
+
+    with pytest.raises(RuntimeError, match="state row is missing or ambiguous"):
+        store._record_get_capture_summary(
+            url_id=4,
+            capture_id=17,
+            http_status=204,
+        )
+
+    assert len(events) == 1
+
+
+def test_get_archive_pk_conflict_retries_only_the_duration_tick() -> None:
+    events: list[object] = []
+    storage = _Storage(events)
+    finished = datetime(2026, 8, 2, 3, 4, 6, tzinfo=UTC)
+    elapsed_ns = 1_000_000_000
+    seed = capture_id_seed(finished, elapsed_ns)
+    next_capture_id = seed.capture_id + 1
+    store = _store(
+        [
+            _result(("id", "seen_http", "seen_https"), (1, False, True)),
+            _result(("id",), (2,)),
+            _result(("id", "path"), (4, "/archive")),
+            _result(("locked",), (None,)),
+            _result(("id",), (8,)),
+            _result(("id",), (9,)),
+            _result(("id",)),
+            _result(("id",), (next_capture_id,)),
+            _result(("id",), (next_capture_id,)),
+            _summary_update_result(4),
+        ],
+        events,
+        storage,
+    )
+
+    value = store.archive_capture(
+        ArchiveRequest(
+            "https://example.com/archive",
+            "GET",
+            b"",
+            None,
+            elapsed_ns=elapsed_ns,
+            finished_at=finished,
+        ),
+        FetchResult(
+            b"body",
+            200,
+            "text/plain",
+            "https://example.com/archive",
+            {},
+        ),
+    )
+
+    assert value["capture_id"] == next_capture_id
+    inserts = [
+        event
+        for event in events
+        if event[0] == "sql" and "INSERT INTO public.get_captures" in event[1]
+    ]
+    assert [event[2]["capture_id"] for event in inserts] == [
+        seed.capture_id,
+        next_capture_id,
+    ]
+    assert all("ON CONFLICT (id) DO NOTHING" in event[1] for event in inserts)
 
 
 def test_get_archive_normalizes_incomplete_multipart_before_storage() -> None:
     events: list[object] = []
     storage = _Storage(events)
-    started = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-    finished = datetime(2026, 1, 2, 3, 4, 6, tzinfo=UTC)
+    finished = datetime(2026, 8, 2, 3, 4, 6, tzinfo=UTC)
+    elapsed_ns = 1_000_000_000
+    capture_id = capture_id_seed(finished, elapsed_ns).capture_id
     source = (
         b"--stream\r\n" b"Content-Type: image/jpeg\r\n" b"\r\n" b"partial JPEG payload"
     )
@@ -536,19 +721,21 @@ def test_get_archive_normalizes_incomplete_multipart_before_storage() -> None:
     store = _store(
         [
             _result(
-                ("id", "seen_http", "seen_https", "is_deleted"),
-                (1, False, True, False),
+                ("id", "seen_http", "seen_https"),
+                (1, False, True),
             ),
-            _result(("id", "is_deleted"), (2, False)),
-            _result(("id", "path", "is_deleted")),
-            _result(("id", "path", "is_deleted"), (4, "/stream", False)),
+            _result(("id",), (2,)),
+            _result(("id", "path")),
+            _result(("id", "path"), (4, "/stream")),
             _result(("locked",), (None,)),
-            _result(("id", "is_deleted")),
+            _result(("id",)),
             _result(("id", "written_bytes")),
-            _result(("id", "written_bytes"), (7, 0)),
-            _result(("id",), (8,)),
+            _result(("id", "written_bytes"), (0, 1)),
+            _result(("id",), (pack_artifact_id(0, 1),)),
             _result(("id",), (9,)),
-            _result(("id", "finished_at"), (10, finished)),
+            _result(("id",), (capture_id,)),
+            _result(("id",), (capture_id,)),
+            _summary_update_result(4),
         ],
         events,
         storage,
@@ -560,7 +747,7 @@ def test_get_archive_normalizes_incomplete_multipart_before_storage() -> None:
             "GET",
             b"",
             None,
-            started_at=started,
+            elapsed_ns=elapsed_ns,
             finished_at=finished,
         ),
         FetchResult(
@@ -573,7 +760,7 @@ def test_get_archive_normalizes_incomplete_multipart_before_storage() -> None:
     )
 
     assert value["content_type"] == "multipart/x-mixed-replace; boundary"
-    assert ("write", 7, 0, expected) in events
+    assert ("write", 0, 1, expected) in events
     content_type_sql = [
         event
         for event in events
@@ -601,29 +788,31 @@ def test_post_archive_links_the_normalized_request_artifact_directly() -> None:
         + response_source_boundary
         + b"--"
     )
-    started = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-    finished = datetime(2026, 1, 2, 3, 4, 6, tzinfo=UTC)
-    artifact_columns = ("id", "is_deleted")
+    finished = datetime(2026, 8, 2, 3, 4, 6, tzinfo=UTC)
+    elapsed_ns = 1_000_000_000
+    capture_id = capture_id_seed(finished, elapsed_ns).capture_id
+    artifact_columns = ("id",)
     store = _store(
         [
             _result(("id",), (1,)),
             _result(
-                ("id", "seen_http", "seen_https", "is_deleted"),
-                (2, False, True, False),
+                ("id", "seen_http", "seen_https"),
+                (2, False, True),
             ),
-            _result(("id", "is_deleted"), (3, False)),
-            _result(("id", "path", "is_deleted"), (4, "/submit", False)),
+            _result(("id",), (3,)),
+            _result(("id", "path"), (4, "/submit")),
             _result(("locked",), (None,)),
             _result(
                 artifact_columns,
-                (11, False),
+                (11,),
             ),
             _result(("locked",), (None,)),
             _result(
                 artifact_columns,
-                (12, False),
+                (12,),
             ),
-            _result(("id", "finished_at"), (13, finished)),
+            _result(("id",), (capture_id,)),
+            _result(("id",), (capture_id,)),
         ],
         events,
         storage,
@@ -635,7 +824,7 @@ def test_post_archive_links_the_normalized_request_artifact_directly() -> None:
             "POST",
             request_body,
             "application/x-boundary-stream; boundary=RequestSourceBoundary",
-            started_at=started,
+            elapsed_ns=elapsed_ns,
             finished_at=finished,
         ),
         FetchResult(
@@ -647,7 +836,7 @@ def test_post_archive_links_the_normalized_request_artifact_directly() -> None:
         ),
     )
 
-    assert value["capture_id"] == 13
+    assert value["capture_id"] == capture_id
     assert value["request_artifact_id"] == 11
     assert value["response_artifact_id"] == 12
     assert value["content_type"] == "application/x-boundary-stream; boundary"
@@ -668,7 +857,9 @@ def test_post_archive_links_the_normalized_request_artifact_directly() -> None:
     content_type_parameters = [
         event[2]
         for event in events
-        if event[0] == "sql" and "content_type_codes" in event[1]
+        if event[0] == "sql"
+        and "content_type_codes" in event[1]
+        and event[2] == {"name": "application/x-boundary-stream; boundary"}
     ]
     assert content_type_parameters == [
         {"name": "application/x-boundary-stream; boundary"}
@@ -686,3 +877,16 @@ def test_post_archive_links_the_normalized_request_artifact_directly() -> None:
     assert "trigger_type" not in insert_sql
     assert " status" not in insert_sql
     assert not any(event[0] == "write" for event in events)
+    graph_sql = next(
+        event[1]
+        for event in events
+        if event[0] == "sql" and "FROM public.post_captures AS c" in event[1]
+    )
+    assert "JOIN public.artifact_files AS request_file" in graph_sql
+    assert "JOIN public.artifact_files AS response_file" in graph_sql
+    assert "get_byte(uuid_send(request.content_key), 4)::bigint" in graph_sql
+    assert "get_byte(uuid_send(response.content_key), 4)::bigint" in graph_sql
+    assert not any(
+        event[0] == "sql" and "UPDATE ONLY public.get_url_states" in event[1]
+        for event in events
+    )

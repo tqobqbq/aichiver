@@ -156,11 +156,6 @@ class MiningReport:
     outcomes: tuple[TermMiningOutcome, ...]
     outcome_reason_counts: tuple[tuple[str, int], ...]
 
-    def outcome_for(self, term: str) -> TermMiningOutcome | None:
-        key = normalize_text(term)
-        return next((outcome for outcome in self.outcomes if outcome.term == key), None)
-
-
 @dataclass(slots=True)
 class _Candidate:
     kind: CandidateKind
@@ -401,15 +396,6 @@ def mine_term_report(
         outcomes=ordered_outcomes,
         outcome_reason_counts=tuple(sorted(reasons.items())),
     )
-
-
-def mine_terms(
-    documents: list[MinedDocument],
-    params: TermMiningParameters,
-) -> list[MinedTerm]:
-    """Return the bounded review-queue projection of :func:`mine_term_report`."""
-
-    return list(mine_term_report(documents, params).selected_terms)
 
 
 def _first_pass(
@@ -841,6 +827,5 @@ __all__ = [
     "TermMiningOutcome",
     "TermMiningParameters",
     "mine_term_report",
-    "mine_terms",
     "weighted_log_odds_z",
 ]

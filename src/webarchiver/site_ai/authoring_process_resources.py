@@ -16,16 +16,16 @@ import stat
 import time
 from uuid import uuid4
 
+from webarchiver.integer_limits import validate_nonzero_signed_int32
 
-AUTHORING_CGROUP_ROOT_ENV = "WEBARCHIVER_SITE_AI_DELEGATED_CGROUP_ROOT"
 
-_MAX_PACKAGE_ID = (1 << 63) - 1
+
 _RUNTIME_PARENT_RE = re.compile(r"invocation-[0-9a-f]{32}").fullmatch
 _AUTHORING_ID_RE = re.compile(
-    r"p(?P<package>[1-9][0-9]*)-(?P<nonce>[0-9a-f]{32})"
+    r"p(?P<package>-?[1-9][0-9]*)-(?P<nonce>[0-9a-f]{32})"
 ).fullmatch
 _AUTHORING_PARENT_RE = re.compile(
-    r"authoring-p(?P<package>[1-9][0-9]*)-(?P<nonce>[0-9a-f]{32})"
+    r"authoring-p(?P<package>-?[1-9][0-9]*)-(?P<nonce>[0-9a-f]{32})"
 ).fullmatch
 _AUTHORING_LEAF_RE = re.compile(
     r"(?P<kind>guard|model)-(?P<worker>[0-9a-f]{32})"
@@ -149,12 +149,6 @@ class AuthoringProcessResources:
     @property
     def model_path(self) -> Path:
         return self._model_path
-
-    @property
-    def leaf_path(self) -> Path:
-        """Compatibility alias: the host initially attaches the guardian."""
-
-        return self._guard_path
 
     def attach(self, pid: int) -> None:
         """Attach and read back the host guardian before launch-gate GO."""
@@ -314,18 +308,6 @@ def is_runtime_invocation_cgroup_name(name: object) -> bool:
     return isinstance(name, str) and _RUNTIME_PARENT_RE(name) is not None
 
 
-def configured_authoring_cgroup_root(
-    env: dict[str, str] | os._Environ[str] | None = None,
-) -> Path:
-    source = os.environ if env is None else env
-    raw = str(source.get(AUTHORING_CGROUP_ROOT_ENV, "")).strip()
-    if not raw:
-        raise AuthoringProcessResourceError(
-            "authoring delegated cgroup root is required"
-        )
-    return _anchored_root(raw)
-
-
 def cleanup_deadline(seconds: float = 5.0) -> float:
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         raise ValueError("authoring cleanup seconds must be finite and positive")
@@ -396,11 +378,7 @@ def _is_cgroup2_mount_subtree(path: Path) -> bool:
 
 
 def _package_id(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("authoring package id must be a positive integer")
-    if value <= 0 or value > _MAX_PACKAGE_ID:
-        raise ValueError("authoring package id must be a positive integer")
-    return value
+    return validate_nonzero_signed_int32(value, label="authoring package id")
 
 
 def _package_from_invocation_id(value: object) -> int:
@@ -752,12 +730,10 @@ def _remove_partial_empty_tree(created: list[Path]) -> None:
 
 
 __all__ = [
-    "AUTHORING_CGROUP_ROOT_ENV",
     "AuthoringProcessResourceError",
     "AuthoringProcessResources",
     "authoring_cgroup_package_id",
     "cleanup_deadline",
-    "configured_authoring_cgroup_root",
     "is_runtime_invocation_cgroup_name",
     "settle_all_authoring_cgroups",
     "settle_package_authoring_cgroups",

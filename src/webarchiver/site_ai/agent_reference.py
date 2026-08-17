@@ -34,7 +34,7 @@ from webarchiver.site_ai.path_safety import (
     resolve_under,
 )
 
-REFERENCE_PROFILE = "webarchiver-site-ai-production-source-snapshot-v55"
+REFERENCE_PROFILE = "webarchiver-site-ai-production-source-snapshot-v62"
 REFERENCE_MANIFEST_VERSION = 1
 REFERENCE_MANIFEST_FILE = "SOURCE_SNAPSHOT.json"
 REFERENCE_README_FILE = "AGENT_REFERENCE.md"
@@ -82,26 +82,8 @@ _SOURCE_EXCLUDED_FILES = frozenset(
         # interfaces and can reveal acceptance or generation-control internals.
         # authoring_tool_contract.py remains because the pinned MCP runtime
         # imports it before serving any model tool request.
-        "src/webarchiver/site_ai/acceptance_source_set.py",
-        "src/webarchiver/site_ai/acceptance_source_snapshot.py",
-        "src/webarchiver/site_ai/admitted_run_receipt.py",
         "src/webarchiver/site_ai/authoring_audit_contract.py",
-        "src/webarchiver/site_ai/candidate_review_isolation.py",
-        "src/webarchiver/site_ai/disposable_acceptance.py",
-        "src/webarchiver/site_ai/failed_draft_review.py",
-        "src/webarchiver/site_ai/host_validation_qualification.py",
         "src/webarchiver/site_ai/knowledge_review.py",
-        "src/webarchiver/site_ai/production_acceptance_oracle.py",
-        "src/webarchiver/site_ai/production_disposable_acceptance.py",
-        "src/webarchiver/site_ai/production_disposable_fixture.py",
-        "src/webarchiver/site_ai/production_disposable_guardian.py",
-        "src/webarchiver/site_ai/production_trial_readback.py",
-        "src/webarchiver/site_ai/production_trial_evidence.py",
-        "src/webarchiver/site_ai/refused_draft_review.py",
-        "src/webarchiver/site_ai/report_bound_knowledge_inspection.py",
-        "src/webarchiver/site_ai/report_bound_validation_feedback.py",
-        "src/webarchiver/site_ai/resolver_boundary.py",
-        "src/webarchiver/site_ai/safe_report_projection.py",
     }
 )
 # These host-control modules remain in the signed source tree because the
@@ -145,7 +127,6 @@ _REQUIRED_SOURCE_FILES = frozenset(
         "src/webarchiver/site_ai/lifecycle_executor.py",
         "src/webarchiver/site_ai/router_runtime.py",
         "src/webarchiver/site_ai/tool_catalog.py",
-        "src/webarchiver/site_ai/trial_evidence_manifest.py",
     }
 )
 _SOURCE_TEXT_SUFFIXES = frozenset(

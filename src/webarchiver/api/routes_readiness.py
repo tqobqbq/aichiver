@@ -4,8 +4,8 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.application.artifact_storage_health import build_artifact_storage_health
 from webarchiver.application.readiness import build_readiness_snapshot
-from webarchiver.application.storage_lifecycle import build_artifact_storage_health
 from webarchiver.settings import get_settings
 from webarchiver.site_ai.preflight import build_site_ai_agent_preflight
 

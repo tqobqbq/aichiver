@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, api, replayRenderHref } from '../api/client';
+import { api, replayRenderHref } from '../api/client';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -11,7 +11,7 @@ describe('api client', () => {
   });
 
   it('sends JSON bodies with content-type on POST', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }),
     );
 
@@ -28,7 +28,7 @@ describe('api client', () => {
     expect(new Headers(init?.headers).get('content-type')).toBe('application/json');
   });
 
-  it('surfaces FastAPI error detail in thrown ApiError', async () => {
+  it('surfaces FastAPI error detail in thrown errors', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ detail: 'no eligible frontier URL' }), {
         status: 409,
@@ -38,9 +38,9 @@ describe('api client', () => {
     );
 
     const error = await api.frontierRunNext(null).catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(ApiError);
-    expect((error as ApiError).status).toBe(409);
-    expect((error as ApiError).message).toContain('no eligible frontier URL');
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ status: 409 });
+    expect((error as Error).message).toContain('no eligible frontier URL');
   });
 
   it('renders structured failure envelopes as concise operator errors', async () => {
@@ -52,9 +52,9 @@ describe('api client', () => {
       }),
     );
 
-    const error = await api.captureDetail('get', 99).catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(ApiError);
-    expect((error as ApiError).message).toContain('capture_not_found (not_found) Next: fix_request');
+    const error = await api.captureDetail('get', '99').catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('capture_not_found (not_found) Next: fix_request');
   });
 
   it('prefers displayable English messages while preserving the machine reason', async () => {
@@ -67,8 +67,8 @@ describe('api client', () => {
     );
 
     const error = await api.domains('bad-cursor').catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(ApiError);
-    expect((error as ApiError).message).toContain('Reload this list. [invalid_cursor]');
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('Reload this list. [invalid_cursor]');
   });
 
   it('encodes query and path params', async () => {
@@ -78,17 +78,48 @@ describe('api client', () => {
         new Response('{"items": []}', { status: 200, headers: { 'content-type': 'application/json' } }),
       );
 
-    await api.search('a b&c');
     await api.tableRows('get_captures', { limit: 50 });
     await api.siteAiJobDiff(7, 'a'.repeat(64), 128, 4096);
     await api.siteAiCandidateFile(7, 'a'.repeat(64), 'nested/a b.bin', 64, 1024);
 
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/search?q=a%20b%26c');
-    expect(fetchMock.mock.calls[1][0]).toBe('/api/tables/get_captures?limit=50');
-    expect(fetchMock.mock.calls[2][0]).toBe(`/api/site-ai/jobs/7/candidate/diff?candidate_digest=${'a'.repeat(64)}&offset=128&limit=4096`);
-    expect(fetchMock.mock.calls[3][0]).toBe(`/api/site-ai/jobs/7/candidate/files/nested/a%20b.bin?candidate_digest=${'a'.repeat(64)}&offset=64&limit=1024`);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/tables/get_captures?limit=50');
+    expect(fetchMock.mock.calls[1][0]).toBe(`/api/site-ai/jobs/7/candidate/diff?candidate_digest=${'a'.repeat(64)}&offset=128&limit=4096`);
+    expect(fetchMock.mock.calls[2][0]).toBe(`/api/site-ai/jobs/7/candidate/files/nested/a%20b.bin?candidate_digest=${'a'.repeat(64)}&offset=64&limit=1024`);
+    expect(fetchMock.mock.calls[1][1]?.cache).toBe('no-store');
     expect(fetchMock.mock.calls[2][1]?.cache).toBe('no-store');
-    expect(fetchMock.mock.calls[3][1]?.cache).toBe('no-store');
+  });
+
+  it('preserves Capture IDs beyond the JavaScript safe-integer range', async () => {
+    const captureId = '9007199254740993';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      const payload = url === '/api/archive/captures'
+        ? { capture_kind: 'get', capture_id: captureId }
+        : url === `/api/captures/get/${captureId}`
+          ? { kind: 'get', id: captureId }
+          : {};
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    const capture = await api.captureExecute('https://example.com/', null);
+    const detail = await api.captureDetail('get', capture.capture_id!);
+    await api.executionTrace('post', captureId);
+    await api.humanLabelHistory('capture_quality', 'get_capture', captureId);
+    await api.humanLabel({
+      kind: 'capture_quality',
+      subject_kind: 'get_capture',
+      subject_id: captureId,
+      label: 'good',
+    });
+
+    expect(capture.capture_id).toBe(captureId);
+    expect(detail.id).toBe(captureId);
+    expect(fetchMock.mock.calls[1][0]).toBe(`/api/captures/get/${captureId}`);
+    expect(fetchMock.mock.calls[2][0]).toBe(`/api/executions/trace/post/${captureId}`);
+    expect(fetchMock.mock.calls[3][0]).toBe(
+      `/api/human-labels/history?kind=capture_quality&subject_kind=get_capture&subject_id=${captureId}`,
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[4][1]?.body)).subject_id).toBe(captureId);
   });
 
   it('carries opaque cursors for every operator list contract', async () => {

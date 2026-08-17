@@ -30,7 +30,10 @@ from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
-from webarchiver.integer_limits import SIGNED_INT32_MAX
+from webarchiver.integer_limits import (
+    SIGNED_INT32_MAX,
+    validate_signed_int32,
+)
 from webarchiver.route_packages.gates import (
     ExecutionGateQuarantine,
     GateBackend,
@@ -108,12 +111,10 @@ class DeleteTicket:
     package_id: int
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.job_id, bool)
-            or not isinstance(self.job_id, int)
-            or self.job_id <= 0
-        ):
-            raise WorkflowInvariantError("delete job id must be positive")
+        try:
+            validate_signed_int32(self.job_id, label="delete job id")
+        except ValueError as exc:
+            raise WorkflowInvariantError(str(exc)) from exc
         require_package_id(self.package_id)
 
 
@@ -133,12 +134,13 @@ class ApexReplacement:
     package_id: int
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.apex_domain_id, bool)
-            or not isinstance(self.apex_domain_id, int)
-            or self.apex_domain_id <= 0
-        ):
-            raise WorkflowInvariantError("replacement apex id must be positive")
+        try:
+            validate_signed_int32(
+                self.apex_domain_id,
+                label="replacement apex id",
+            )
+        except ValueError as exc:
+            raise WorkflowInvariantError(str(exc)) from exc
         require_package_id(self.package_id, allow_default=True)
 
 
@@ -515,9 +517,7 @@ class PackageDeleteStore:
                 "package references are already coordinated by another deletion"
             )
         jobs = self._target_jobs(package_id, lock=True)
-        if [int(row.id) for row in jobs] != [
-            int(row.id) for row in preliminary_jobs
-        ]:
+        if [int(row.id) for row in jobs] != [int(row.id) for row in preliminary_jobs]:
             raise WorkflowConflict("package writer changed during delete fencing")
 
         took_over = False
@@ -533,10 +533,7 @@ class PackageDeleteStore:
                     row.review_instruction,
                     package_id,
                 )
-                if (
-                    requested_intent is not None
-                    and requested != stored_intent
-                ):
+                if requested_intent is not None and requested != stored_intent:
                     if row.state != STATE_FENCING:
                         raise WorkflowConflict(
                             "replacement choices differ from the durable delete intent"
@@ -632,8 +629,7 @@ class PackageDeleteStore:
                 )
                 .order_by(self.models.job.id)
                 .execution_options(populate_existing=True)
-            )
-            .scalars()
+            ).scalars()
         )
         if len(rows) > 1:
             raise WorkflowInvariantError("package has multiple delete coordinators")
@@ -725,10 +721,7 @@ class PackageDeleteStore:
             raise WorkflowInvariantError(
                 "replacement mapping contains an apex not currently bound to target"
             )
-        desired = {
-            apex_id: requested.get(apex_id, 0)
-            for apex_id in current_ids
-        }
+        desired = {apex_id: requested.get(apex_id, 0) for apex_id in current_ids}
         package_ids = {ticket.package_id, *desired.values()}
 
         packages = {
@@ -763,9 +756,7 @@ class PackageDeleteStore:
             locked_requested != requested
             or int(row.claim_epoch) != preliminary.claim_epoch
         ):
-            raise WorkflowConflict(
-                "replacement intent changed during delete planning"
-            )
+            raise WorkflowConflict("replacement intent changed during delete planning")
 
         conflicts = self._conflicting_job_rows(ticket, locked_ids, lock=True)
         if conflicts:
@@ -1057,9 +1048,7 @@ class PackageDeleteStore:
         if apex_ids:
             predicates.append(self.models.job.apex_domain_id.in_(apex_ids))
         if related_packages:
-            predicates.append(
-                self.models.job.target_package_id.in_(related_packages)
-            )
+            predicates.append(self.models.job.target_package_id.in_(related_packages))
         if not predicates:
             return ()
         statement = select(self.models.job.id).where(

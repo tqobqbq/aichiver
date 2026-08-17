@@ -230,6 +230,8 @@ def test_static_semantics_does_not_guess_open_runtime_api_flows(
 @pytest.mark.parametrize(
     "condition",
     (
+        "ctx.apex_domain_id == 0",
+        "-1 == ctx.apex_domain_id",
         "ctx.apex_domain_id == 123",
         "+77 != ctx.apex_domain_id",
     ),
@@ -249,8 +251,7 @@ def test_static_semantics_rejects_literal_apex_domain_identity(
     assert str(raised.value) == (
         "rule=literal_apex_domain_identity path=semantic.py line=2"
     )
-    assert "123" not in str(raised.value)
-    assert "77" not in str(raised.value)
+    assert condition not in str(raised.value)
 
 
 def test_static_semantics_allows_runtime_apex_identity_comparisons(
@@ -693,8 +694,10 @@ def consume(terminal):
     parse_package_contract(PackageTree.capture(root))
 
 
+@pytest.mark.parametrize("literal_plan_id", (-(1 << 31), -1, 0, (1 << 31) - 1))
 def test_static_semantics_rejects_literal_id_in_exact_scheduler_request(
     tmp_path: Path,
+    literal_plan_id: int,
 ) -> None:
     root = _package(
         tmp_path / "candidate",
@@ -703,12 +706,12 @@ def build_request(apex_domain_id):
     return {
         "kind": "plan",
         "entrypoint": "private-entrypoint",
-        "plan_id": 987654321,
+        "plan_id": __LITERAL_PLAN_ID__,
         "apex_domain_id": apex_domain_id,
         "apex_hostname": "private-hostname",
         "budget": {"max_fetches": 1},
     }
-""",
+""".replace("__LITERAL_PLAN_ID__", str(literal_plan_id)),
     )
 
     with pytest.raises(LifecycleContractError) as raised:
@@ -717,7 +720,7 @@ def build_request(apex_domain_id):
     assert str(raised.value) == (
         "rule=literal_plan_id_in_scheduler_request " "path=semantic.py line=5"
     )
-    assert "987654321" not in str(raised.value)
+    assert str(literal_plan_id) not in str(raised.value)
     assert "private-entrypoint" not in str(raised.value)
     assert "private-hostname" not in str(raised.value)
     assert str(root) not in str(raised.value)

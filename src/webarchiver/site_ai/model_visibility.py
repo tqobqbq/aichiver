@@ -199,7 +199,7 @@ _HOST_PATH_RE = re.compile(r"""(?ix)
     """)
 _PRIOR_EVALUATION_RE = re.compile(r"""(?ix)
     (?:
-        [./\\](?:webarchiver-site-ai-runtime|site-ai-codex-eval)(?:[/\\]|\b)|
+        [./\\]webarchiver-site-ai-runtime(?:[/\\]|\b)|
         \.webarchiver-site-ai-runtime(?:[/\\]|\b)|
         \bevaluation[_-]?id\b\s*(?:=|:)\s*["']?[a-z0-9_.-]{4,}|
         \bwa-siteai-[a-z0-9_.-]{8,}
@@ -1696,16 +1696,6 @@ def _proven_contextvar_names(value: object) -> frozenset[str]:
     return frozenset(proven - rebound)
 
 
-def _proven_contextvar_reset_assignment_count(value: object) -> int:
-    """Count reset handles whose receiver is a uniquely bound ContextVar."""
-
-    return sum(
-        _python_contextvar_reset_assignment_count(source)
-        for text in _iter_text_leaves(value)
-        for source in _python_source_units(text)
-    )
-
-
 def _iter_text_leaves(value: object) -> Iterable[str]:
     yield from _iter_text_leaves_bounded(value, json_depth=0)
 
@@ -1805,34 +1795,6 @@ def _parse_python(source: str) -> ast.Module:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         return ast.parse(source)
-
-
-def _python_contextvar_reset_assignment_count(source: str) -> int:
-    tree = _parse_python(source)
-    contextvars, _rebound = _python_contextvar_bindings(source)
-    count = 0
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-            continue
-        assigned_value = node.value
-        if not (
-            isinstance(assigned_value, ast.Call)
-            and isinstance(assigned_value.func, ast.Attribute)
-            and assigned_value.func.attr == "set"
-            and isinstance(assigned_value.func.value, ast.Name)
-            and assigned_value.func.value.id in contextvars
-        ):
-            continue
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        if not any(_credential_assignment_target(target) for target in targets):
-            continue
-        segment = ast.get_source_segment(source, node)
-        if not isinstance(segment, str):
-            continue
-        matches = list(_CREDENTIAL_ASSIGNMENT_RE.finditer(segment))
-        if any(not _credential_assignment_is_model_safe(match) for match in matches):
-            count += 1
-    return count
 
 
 def _python_contextvar_bindings(source: str) -> tuple[set[str], set[str]]:

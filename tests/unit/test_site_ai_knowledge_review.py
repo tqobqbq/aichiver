@@ -6,10 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from scripts import benchmark_site_ai_real_generation as benchmark
 from scripts import review_site_ai_candidate_knowledge as review_cli
 from webarchiver.site_ai import knowledge_review, review_assets
-
 
 _CANDIDATE_SCOPE_ID = "job-test"
 
@@ -33,10 +31,101 @@ def _seed_candidate(
     digest = review_assets.candidate_knowledge_snapshot(
         apex_domain_id=apex_id,
         candidate_scope_id=_CANDIDATE_SCOPE_ID,
-    )[
-        candidate_path
-    ]
+    )[candidate_path]
     return candidate_path, digest, baseline
+
+
+@pytest.mark.parametrize(
+    "apex_id",
+    (-(1 << 31), -1, 0, (1 << 31) - 1),
+)
+def test_candidate_review_round_trips_signed_int32_apex_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    apex_id: int,
+) -> None:
+    scripts_root = tmp_path / "scripts"
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
+    candidate_path, _candidate_sha256, baseline = _seed_candidate(
+        scripts_root,
+        apex_id=apex_id,
+    )
+    destination = tmp_path / "snapshot"
+
+    summary = knowledge_review.capture_candidate_review_snapshot(
+        destination,
+        apex_domain_id=apex_id,
+        candidate_scope_id=_CANDIDATE_SCOPE_ID,
+        candidate_baseline=baseline,
+    )
+    snapshot = knowledge_review.load_candidate_review_snapshot(
+        destination / "manifest.json",
+        expected_snapshot_sha256=str(summary["snapshot_sha256"]),
+    )
+
+    assert snapshot.apex_domain_id == apex_id
+    assert snapshot.topics[0].candidate_path == candidate_path
+    assert (
+        scripts_root
+        / "site_packages"
+        / "knowledge"
+        / "candidate"
+        / f"apex-{apex_id}"
+        / "scope-job-test"
+    ).is_dir()
+
+
+@pytest.mark.parametrize(
+    "apex_id",
+    (-(1 << 31) - 1, 1 << 31, True, 0.0, "0", None),
+)
+def test_candidate_knowledge_rejects_values_outside_signed_int32_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    apex_id: object,
+) -> None:
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
+
+    with pytest.raises(
+        ValueError,
+        match=r"apex_domain_id must be an integer in -2147483648\.\.2147483647",
+    ):
+        review_assets.capture_candidate_knowledge_baseline(
+            apex_domain_id=apex_id,  # type: ignore[arg-type]
+            candidate_scope_id=_CANDIDATE_SCOPE_ID,
+        )
+
+
+def test_review_snapshot_loader_rejects_out_of_range_apex_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
+    baseline = review_assets.capture_candidate_knowledge_baseline(
+        apex_domain_id=0,
+        candidate_scope_id=_CANDIDATE_SCOPE_ID,
+    )
+    destination = tmp_path / "snapshot"
+    knowledge_review.capture_candidate_review_snapshot(
+        destination,
+        apex_domain_id=0,
+        candidate_scope_id=_CANDIDATE_SCOPE_ID,
+        candidate_baseline=baseline,
+    )
+    manifest_path = destination / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["apex_domain_id"] = 1 << 31
+    payload = json.dumps(manifest).encode("utf-8")
+    manifest_path.write_bytes(payload)
+
+    with pytest.raises(
+        ValueError,
+        match=r"apex_domain_id must be an integer in -2147483648\.\.2147483647",
+    ):
+        knowledge_review.load_candidate_review_snapshot(
+            manifest_path,
+            expected_snapshot_sha256=hashlib.sha256(payload).hexdigest(),
+        )
 
 
 def test_review_snapshot_survives_fresh_candidate_reset(
@@ -71,19 +160,25 @@ def test_review_snapshot_survives_fresh_candidate_reset(
     )
     manifest_payload = (destination / "manifest.json").read_text(encoding="utf-8")
     manifest = json.loads(manifest_payload)
-    assert review_assets.remove_candidate_knowledge_scope(
-        apex_domain_id=11,
-        candidate_scope_id=_CANDIDATE_SCOPE_ID,
-    ) is True
+    assert (
+        review_assets.remove_candidate_knowledge_scope(
+            apex_domain_id=11,
+            candidate_scope_id=_CANDIDATE_SCOPE_ID,
+        )
+        is True
+    )
     snapshot = knowledge_review.load_candidate_review_snapshot(
         destination / "manifest.json",
         expected_snapshot_sha256=str(summary["snapshot_sha256"]),
     )
 
-    assert review_assets.candidate_knowledge_snapshot(
-        apex_domain_id=11,
-        candidate_scope_id=_CANDIDATE_SCOPE_ID,
-    ) == {}
+    assert (
+        review_assets.candidate_knowledge_snapshot(
+            apex_domain_id=11,
+            candidate_scope_id=_CANDIDATE_SCOPE_ID,
+        )
+        == {}
+    )
     assert set(
         review_assets.candidate_knowledge_snapshot(
             apex_domain_id=11,
@@ -299,7 +394,9 @@ def test_capture_self_validation_refuses_unmanifested_topic_before_publish(
             extra = path.parent / "topics" / "principles" / "unmanifested.md"
             original_write(extra, b"unmanifested")
 
-    monkeypatch.setattr(knowledge_review, "_write_new_file", write_with_unmanifested_topic)
+    monkeypatch.setattr(
+        knowledge_review, "_write_new_file", write_with_unmanifested_topic
+    )
 
     with pytest.raises(ValueError, match="unmanifested topic files"):
         knowledge_review.capture_candidate_review_snapshot(
@@ -317,9 +414,7 @@ def test_review_snapshot_digest_and_topic_bytes_are_both_cas_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
-    _candidate_path, _candidate_sha256, baseline = _seed_candidate(
-        tmp_path / "scripts"
-    )
+    _candidate_path, _candidate_sha256, baseline = _seed_candidate(tmp_path / "scripts")
     destination = tmp_path / "snapshot"
     summary = knowledge_review.capture_candidate_review_snapshot(
         destination,
@@ -349,9 +444,7 @@ def test_legacy_v2_review_snapshot_remains_loadable_for_manual_promotion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(review_assets, "scripts_root", lambda: tmp_path / "scripts")
-    candidate_path, candidate_sha256, baseline = _seed_candidate(
-        tmp_path / "scripts"
-    )
+    candidate_path, candidate_sha256, baseline = _seed_candidate(tmp_path / "scripts")
     destination = tmp_path / "legacy-snapshot"
     summary = knowledge_review.capture_candidate_review_snapshot(
         destination,
@@ -480,10 +573,13 @@ def test_snapshot_promotion_requires_review_attestation_and_all_cas_states(
     )
     snapshot_sha256 = str(summary["snapshot_sha256"])
     manifest = destination / "manifest.json"
-    assert review_assets.remove_candidate_knowledge_scope(
-        apex_domain_id=11,
-        candidate_scope_id=_CANDIDATE_SCOPE_ID,
-    ) is True
+    assert (
+        review_assets.remove_candidate_knowledge_scope(
+            apex_domain_id=11,
+            candidate_scope_id=_CANDIDATE_SCOPE_ID,
+        )
+        is True
+    )
     kwargs = {
         "expected_snapshot_sha256": snapshot_sha256,
         "candidate_path": candidate_path,
@@ -530,9 +626,12 @@ def test_snapshot_promotion_requires_review_attestation_and_all_cas_states(
     assert receipt["status"] == "promoted"
     assert receipt["candidate_sha256"] == candidate_sha256
     assert receipt["previous_approved_sha256"] == "absent"
-    assert review_assets.read_global_knowledge(
-        "site-types/forums/incremental.md"
-    )["content"] == kwargs["reviewed_content"]
+    assert (
+        review_assets.read_global_knowledge("site-types/forums/incremental.md")[
+            "content"
+        ]
+        == kwargs["reviewed_content"]
+    )
     with pytest.raises(ValueError, match="approved knowledge topic changed"):
         knowledge_review.promote_candidate_review_snapshot(
             manifest,
@@ -574,9 +673,10 @@ def test_snapshot_promotion_fails_closed_when_digest_scan_exceeds_work_budget(
             reviewed_generic_attestation=True,
         )
 
-    assert review_assets.approved_knowledge_sha256(
-        "site-types/forums/incremental.md"
-    ) == "absent"
+    assert (
+        review_assets.approved_knowledge_sha256("site-types/forums/incremental.md")
+        == "absent"
+    )
 
 
 def test_inspect_reports_the_approved_target_cas_without_promoting(
@@ -606,21 +706,23 @@ def test_inspect_reports_the_approved_target_cas_without_promoting(
 
     assert inspected["status"] == "ready"
     assert inspected["topics"][0]["candidate_path"] == candidate_path
-    assert inspected["topics"][0]["expected_approved_sha256"] == hashlib.sha256(
-        approved_content.encode("utf-8")
-    ).hexdigest()
-    assert review_assets.read_global_knowledge(
-        "site-types/forums/incremental.md"
-    )["content"] == approved_content
+    assert (
+        inspected["topics"][0]["expected_approved_sha256"]
+        == hashlib.sha256(approved_content.encode("utf-8")).hexdigest()
+    )
+    assert (
+        review_assets.read_global_knowledge("site-types/forums/incremental.md")[
+            "content"
+        ]
+        == approved_content
+    )
 
     replacement = "Replacement generic guidance with an explicit checkpoint."
     receipt = knowledge_review.promote_candidate_review_snapshot(
         destination / "manifest.json",
         expected_snapshot_sha256=str(summary["snapshot_sha256"]),
         candidate_path=candidate_path,
-        expected_candidate_sha256=str(
-            inspected["topics"][0]["candidate_sha256"]
-        ),
+        expected_candidate_sha256=str(inspected["topics"][0]["candidate_sha256"]),
         approved_path="site-types/forums/incremental.md",
         reviewed_content=replacement,
         expected_approved_sha256=str(
@@ -628,9 +730,10 @@ def test_inspect_reports_the_approved_target_cas_without_promoting(
         ),
         reviewed_generic_attestation=True,
     )
-    assert receipt["approved_sha256"] == hashlib.sha256(
-        replacement.encode("utf-8")
-    ).hexdigest()
+    assert (
+        receipt["approved_sha256"]
+        == hashlib.sha256(replacement.encode("utf-8")).hexdigest()
+    )
 
 
 def test_reviewed_approved_cas_refuses_symlink_targets(
@@ -641,13 +744,7 @@ def test_reviewed_approved_cas_refuses_symlink_targets(
     monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
     outside = tmp_path / "outside.md"
     outside.write_text("must remain untouched", encoding="utf-8")
-    target = (
-        scripts_root
-        / "site_packages"
-        / "knowledge"
-        / "principles"
-        / "linked.md"
-    )
+    target = scripts_root / "site_packages" / "knowledge" / "principles" / "linked.md"
     target.parent.mkdir(parents=True)
     target.symlink_to(outside)
 
@@ -694,7 +791,7 @@ def test_reviewed_approved_cas_refuses_symlinked_storage_ancestors(
     assert list(outside.rglob("*")) == []
 
 
-def test_review_cli_promotes_a_reviewed_file_and_writes_a_receipt(
+def test_review_cli_promotes_a_reviewed_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -710,7 +807,9 @@ def test_review_cli_promotes_a_reviewed_file_and_writes_a_receipt(
         candidate_baseline=baseline,
     )
     reviewed = tmp_path / "reviewed.md"
-    reviewed.write_text("Verify ordering before stopping discovery.\n", encoding="utf-8")
+    reviewed.write_text(
+        "Verify ordering before stopping discovery.\n", encoding="utf-8"
+    )
 
     exit_code = review_cli.main(
         [
@@ -736,114 +835,8 @@ def test_review_cli_promotes_a_reviewed_file_and_writes_a_receipt(
 
     assert exit_code == 0
     assert output["status"] == "promoted"
-    assert Path(output["receipt"]).is_file()
-    assert json.loads(Path(output["receipt"]).read_text(encoding="utf-8"))[
-        "approved_sha256"
-    ] == output["approved_sha256"]
-
-
-def test_real_round_review_section_is_host_only_and_points_to_durable_manifest(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    scripts_root = tmp_path / "scripts"
-    monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
-    review_assets.seal_candidate_knowledge_invocation_baseline(
-        apex_domain_id=7,
-        candidate_scope_id=_CANDIDATE_SCOPE_ID,
+    assert len(output["approved_sha256"]) == 64
+    assert (
+        review_assets.approved_knowledge_sha256("site-types/forums/incremental.md")
+        == output["approved_sha256"]
     )
-    _seed_candidate(scripts_root, apex_id=7)
-    paths = benchmark.RoundPaths(
-        root=tmp_path / "temp",
-        package_store=tmp_path / "temp" / "packages",
-        agent_runs=tmp_path / "temp" / "agent-runs",
-        invocation_state=tmp_path / "temp" / "invocations",
-        artifacts=tmp_path / "temp" / "artifacts",
-        report_dir=tmp_path / "reports" / "r77",
-    )
-    paths.report_dir.mkdir(parents=True)
-
-    section = benchmark._candidate_knowledge_review_snapshot(
-        paths,
-        apex_domain_id=7,
-        candidate_scope_id=_CANDIDATE_SCOPE_ID,
-    )
-
-    assert section["status"] == "ready"
-    assert section["manifest"] == "candidate-knowledge-review/manifest.json"
-    assert section["automatic_promotion"] is False
-    assert (paths.report_dir / str(section["manifest"])).is_file()
-    serialized_section = json.dumps(section, ensure_ascii=False)
-    assert benchmark.TARGET_APEX not in serialized_section
-    assert benchmark.TARGET_SUBJECT not in serialized_section
-    assert benchmark.PROXY_URL not in serialized_section
-
-
-def test_real_round_global_note_gate_includes_distinctive_hostname_labels(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(benchmark, "REPO_ROOT", tmp_path)
-    approved = tmp_path / "scripts" / "site_packages" / "knowledge" / "principles"
-    approved.mkdir(parents=True)
-    (approved / "site-specific.md").write_text(
-        "Use Pixiv's current response shape.",
-        encoding="utf-8",
-    )
-
-    assert "pixiv" in benchmark._target_knowledge_forbidden_terms()
-    result = benchmark._approved_knowledge_preflight()
-    assert result["status"] == "failed"
-    assert result["forbidden_hits"] == ["principles/site-specific.md"]
-
-
-def test_real_round_global_note_gate_scans_paths_and_only_skips_candidate_root(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(benchmark, "REPO_ROOT", tmp_path)
-    root = tmp_path / "scripts" / "site_packages" / "knowledge"
-    path_leak = root / "principles" / "pixiv.md"
-    nested_candidate = root / "principles" / "candidate" / "leak.md"
-    private_candidate = root / "candidate" / "apex-1" / "principles" / "note.md"
-    for path, content in (
-        (path_leak, "Reusable generic text."),
-        (nested_candidate, "Use Pixiv response evidence."),
-        (private_candidate, "Pixiv private candidate evidence."),
-    ):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-
-    result = benchmark._approved_knowledge_preflight()
-
-    assert result["status"] == "failed"
-    assert result["files"] == 2
-    assert result["forbidden_hits"] == [
-        "principles/candidate/leak.md",
-        "principles/pixiv.md",
-    ]
-
-
-def test_real_round_global_note_gate_can_bind_the_exact_runtime_snapshot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    scripts_root = tmp_path / "scripts"
-    monkeypatch.setattr(review_assets, "scripts_root", lambda: scripts_root)
-    review_assets.ensure_global_knowledge(
-        [("principles/stable.md", "Generic round-start guidance.")]
-    )
-    snapshot = review_assets.capture_approved_knowledge_snapshot()
-    review_assets.write_reviewed_global_knowledge(
-        "principles/stable.md",
-        "Use Pixiv response evidence.",
-        expected_approved_sha256=review_assets.approved_knowledge_sha256(
-            "principles/stable.md"
-        ),
-    )
-
-    bound = benchmark._approved_knowledge_preflight(snapshot=snapshot)
-
-    assert bound["status"] == "ready"
-    assert bound["aggregate_sha256"] == snapshot.sha256
-    assert bound["runtime_binding"] == "not_constructed"

@@ -6,11 +6,14 @@ import time
 
 import pytest
 
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.route_packages.gates import (
     GLOBAL_EXECUTION_GATE,
+    DataTransactionFence,
     ExecutionGateQuarantine,
     GateBackendError,
     GateKey,
+    GateMode,
     InProcessGateBackend,
 )
 from webarchiver.route_packages.routing import (
@@ -206,6 +209,81 @@ def test_default_package_zero_is_a_real_current_target_not_a_fallback() -> None:
 
     package_gate_events = [event for event in backend.events if "package_generation" in event]
     assert package_gate_events == ["gate:package_generation:0"]
+
+
+@pytest.mark.parametrize(
+    ("apex_id", "package_id"),
+    (
+        (SIGNED_INT32_MIN, SIGNED_INT32_MIN),
+        (-1, -1),
+        (SIGNED_INT32_MAX, SIGNED_INT32_MAX),
+    ),
+)
+def test_route_accepts_complete_signed_database_identities(
+    apex_id: int,
+    package_id: int,
+) -> None:
+    backend = _RecordingBackend()
+    state = _state(apex_id=apex_id, current=package_id)
+    reader = _Reader([state, state])
+
+    with _controller(reader, backend).selection_scope() as selection:
+        with selection.admit(apex_id) as admission:
+            assert admission.decision is RouteDecision.RUN
+            assert admission.package_id == package_id
+
+    assert f"gate:package_generation:{package_id}" in backend.events
+
+
+def test_route_accepts_negative_pending_package_but_not_default_zero() -> None:
+    negative = _state(pending=SIGNED_INT32_MIN, waiting=True)
+    zero = _state(pending=0, waiting=True)
+
+    with _controller(_Reader([negative])).selection_scope() as selection:
+        admission = selection.admit(negative.apex_id)
+        assert admission.reason is RouteReason.APEX_WAITING
+
+    with _controller(_Reader([zero])).selection_scope() as selection:
+        admission = selection.admit(zero.apex_id)
+        assert admission.reason is RouteReason.INVALID_STATE
+
+
+@pytest.mark.parametrize(
+    "apex_id",
+    (True, SIGNED_INT32_MIN - 1, SIGNED_INT32_MAX + 1),
+)
+def test_route_rejects_non_database_apex_identity(apex_id: object) -> None:
+    with _controller(_Reader([])).selection_scope() as selection:
+        with pytest.raises(ValueError, match="apex_id"):
+            selection.admit(apex_id)  # type: ignore[arg-type]
+
+
+def test_gate_keys_and_fence_sorting_cover_the_signed_int32_namespace() -> None:
+    package_ids = (SIGNED_INT32_MIN, -1, 0, 1, SIGNED_INT32_MAX)
+
+    assert tuple(GateKey.package_generation(value).package_id for value in package_ids) == (
+        package_ids
+    )
+    fence = DataTransactionFence.package_write(reversed(package_ids))
+    assert fence.package_modes == tuple(
+        (package_id, GateMode.EXCLUSIVE) for package_id in package_ids
+    )
+
+    for package_id in (SIGNED_INT32_MIN, -1, 1, SIGNED_INT32_MAX):
+        assert DataTransactionFence.activation(package_id).package_modes == (
+            (package_id, GateMode.EXCLUSIVE),
+        )
+    with pytest.raises(ValueError, match="activation package id"):
+        DataTransactionFence.activation(0)
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    (True, SIGNED_INT32_MIN - 1, SIGNED_INT32_MAX + 1),
+)
+def test_gate_key_rejects_non_database_package_identity(package_id: object) -> None:
+    with pytest.raises(ValueError, match="package id"):
+        GateKey.package_generation(package_id)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

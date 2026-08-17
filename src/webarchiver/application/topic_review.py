@@ -7,7 +7,14 @@ from sqlalchemy.orm import Session
 
 from webarchiver.application.topic_term_mining import mine_topic_terms_from_content
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.db.models import GetUrl, TopicPageLabelRecord, TopicTermCandidate
+from webarchiver.db.models import (
+    ApexDomain,
+    FullDomain,
+    GetUrl,
+    GetUrlState,
+    TopicPageLabelRecord,
+    TopicTermCandidate,
+)
 from webarchiver.application.topic_review_payloads import (
     LABEL_STUDIO_IMPORT_PROFILE,
     is_reviewable_url,
@@ -26,6 +33,7 @@ from webarchiver.application.topic_review_payloads import (
 )
 from webarchiver.scoring.term_mining import TermMiningParameters
 from webarchiver.time import unix_microseconds, unix_seconds
+from webarchiver.url_identity import reconstruct_persisted_url
 
 
 class TopicReviewService:
@@ -37,53 +45,71 @@ class TopicReviewService:
         after: tuple[int, int, int, int] | None = None,
     ) -> dict[str, object]:
         query = (
-            db.query(GetUrl, TopicPageLabelRecord)
+            db.query(
+                GetUrl,
+                GetUrlState,
+                FullDomain,
+                ApexDomain,
+            )
+            .join(GetUrlState, GetUrlState.url_id == GetUrl.id)
+            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
             .outerjoin(TopicPageLabelRecord, TopicPageLabelRecord.url_id == GetUrl.id)
             .filter(
-                GetUrl.is_deleted.is_(False),
                 TopicPageLabelRecord.id.is_(None),
-                GetUrl.suppression_reason.is_(None),
+                GetUrlState.suppression_reason.is_(None),
             )
         )
         if after is not None:
             topic_score, uncertainty, priority, url_id = after
             query = query.filter(
                 sa.or_(
-                    GetUrl.topic_score < topic_score,
-                    sa.and_(GetUrl.topic_score == topic_score, GetUrl.uncertainty < uncertainty),
+                    GetUrlState.topic_score < topic_score,
                     sa.and_(
-                        GetUrl.topic_score == topic_score,
-                        GetUrl.uncertainty == uncertainty,
-                        GetUrl.score < priority,
+                        GetUrlState.topic_score == topic_score,
+                        GetUrlState.uncertainty < uncertainty,
                     ),
                     sa.and_(
-                        GetUrl.topic_score == topic_score,
-                        GetUrl.uncertainty == uncertainty,
-                        GetUrl.score == priority,
+                        GetUrlState.topic_score == topic_score,
+                        GetUrlState.uncertainty == uncertainty,
+                        GetUrlState.score < priority,
+                    ),
+                    sa.and_(
+                        GetUrlState.topic_score == topic_score,
+                        GetUrlState.uncertainty == uncertainty,
+                        GetUrlState.score == priority,
                         GetUrl.id > url_id,
                     ),
                 )
             )
         rows = (
             query.order_by(
-                GetUrl.topic_score.desc(),
-                GetUrl.uncertainty.desc(),
-                GetUrl.score.desc(),
+                GetUrlState.topic_score.desc(),
+                GetUrlState.uncertainty.desc(),
+                GetUrlState.score.desc(),
                 GetUrl.id.asc(),
             )
             .limit(limit + 1)
             .all()
         )
         page = rows[:limit]
-        items = [serialize_review_candidate(url) for url, label in page if label is None and is_reviewable_url(url)]
+        items = [
+            serialize_review_candidate(
+                url,
+                state,
+                original_url=_original_url(url, full_domain, apex),
+            )
+            for url, state, full_domain, apex in page
+            if is_reviewable_url(state)
+        ]
         next_cursor = None
         if len(rows) > limit and page:
-            last = page[-1][0]
+            last_url, last_state = page[-1][:2]
             next_cursor = {
-                "topic_score": int(last.topic_score),
-                "uncertainty": int(last.uncertainty),
-                "priority": int(last.score),
-                "url_id": int(last.id),
+                "topic_score": int(last_state.topic_score),
+                "uncertainty": int(last_state.uncertainty),
+                "priority": int(last_state.score),
+                "url_id": int(last_url.id),
             }
         return {
             "items": items,
@@ -220,8 +246,8 @@ class TopicReviewService:
         evidence: dict | None,
     ) -> TopicPageLabelRecord:
         row = TopicPageLabelRecord(url_id=url_id, label=label, reviewer=reviewer, evidence_json=evidence)
-        db.add(row)
         self._apply_page_label_to_url(db, url_id=url_id, label=label)
+        db.add(row)
         db.commit()
         return row
 
@@ -233,9 +259,16 @@ class TopicReviewService:
         before: tuple[datetime, int] | None,
         limit: int,
     ) -> dict[str, object]:
-        url = db.query(GetUrl).filter(GetUrl.id == url_id).one_or_none()
-        if url is None:
+        identity = (
+            db.query(GetUrl, FullDomain, ApexDomain)
+            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
+            .filter(GetUrl.id == url_id)
+            .one_or_none()
+        )
+        if identity is None:
             raise LookupError("Topic review URL not found.")
+        url, full_domain, apex = identity
         query = db.query(TopicPageLabelRecord).filter(TopicPageLabelRecord.url_id == url_id)
         latest = query.order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc()).first()
         if before is not None:
@@ -261,8 +294,7 @@ class TopicReviewService:
         return {
             "subject": {
                 "url_id": url.id,
-                "url": url.original_url,
-                "is_deleted": bool(url.is_deleted),
+                "url": _original_url(url, full_domain, apex),
             },
             "items": [self._page_label(row) for row in page],
             "latest": self._page_label(latest) if latest is not None else None,
@@ -277,14 +309,30 @@ class TopicReviewService:
         limit: int = 100,
     ) -> list[dict[str, object]]:
         rows = (
-            db.query(TopicPageLabelRecord, GetUrl)
+            db.query(
+                TopicPageLabelRecord,
+                GetUrl,
+                GetUrlState,
+                FullDomain,
+                ApexDomain,
+            )
             .join(GetUrl, GetUrl.id == TopicPageLabelRecord.url_id)
-            .filter(GetUrl.is_deleted.is_(False))
+            .join(GetUrlState, GetUrlState.url_id == GetUrl.id)
+            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
             .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
             .limit(limit)
             .all()
         )
-        return [serialize_training_example(label, url) for label, url in rows]
+        return [
+            serialize_training_example(
+                label,
+                url,
+                state,
+                original_url=_original_url(url, full_domain, apex),
+            )
+            for label, url, state, full_domain, apex in rows
+        ]
 
     def create_training_dataset_snapshot(
         self,
@@ -299,21 +347,25 @@ class TopicReviewService:
         }
 
     def _apply_page_label_to_url(self, db: Session, *, url_id: int, label: TopicPageLabel) -> None:
-        url = db.query(GetUrl).filter(GetUrl.id == url_id).one_or_none()
-        if url is None:
-            return
+        state = (
+            db.query(GetUrlState)
+            .filter(GetUrlState.url_id == url_id)
+            .one_or_none()
+        )
+        if state is None:
+            raise RuntimeError("persisted GET URL is missing its 1:1 state row")
         if label == TopicPageLabel.IRRELEVANT:
-            url.suppression_reason = "review-irrelevant"
+            state.suppression_reason = "review-irrelevant"
             return
-        url.suppression_reason = None
+        state.suppression_reason = None
         if label == TopicPageLabel.STRONG:
-            url.score = 100
-            url.topic_score = 100
-            url.uncertainty = 0
+            state.score = 100
+            state.topic_score = 100
+            state.uncertainty = 0
         elif label == TopicPageLabel.WEAK:
-            url.score = min(int(url.score or 0), 40)
-            url.topic_score = min(int(url.topic_score or 0), 40)
-            url.uncertainty = max(int(url.uncertainty or 0), 60)
+            state.score = min(int(state.score or 0), 40)
+            state.topic_score = min(int(state.topic_score or 0), 40)
+            state.uncertainty = max(int(state.uncertainty or 0), 60)
 
     @staticmethod
     def _page_label(row: TopicPageLabelRecord) -> dict[str, object]:
@@ -325,3 +377,12 @@ class TopicReviewService:
             "evidence": row.evidence_json,
             "created_at": unix_seconds(row.created_at),
         }
+
+
+def _original_url(url: GetUrl, full_domain: FullDomain, apex: ApexDomain) -> str:
+    return reconstruct_persisted_url(
+        apex_hostname=str(apex.apex_hostname),
+        subdomain=full_domain.subdomain,
+        is_https=bool(url.is_https),
+        path=str(url.path),
+    )

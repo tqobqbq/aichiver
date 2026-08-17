@@ -12,6 +12,7 @@ from webarchiver.cli.operator_commands import (
     run_ai_response_cache_clear,
     run_ai_response_cache_maintenance,
     run_background_maintenance,
+    run_database_status,
     run_generate_multipart_boundary,
     run_generate_secret_key,
     run_print_config,
@@ -85,6 +86,7 @@ def main() -> None:
 _DATABASE_ONLY_COMMANDS = frozenset(
     {
         "productization-gate",
+        "database-status",
         "schema-drift-check",
         "reset-local-schema",
         "readiness-snapshot",
@@ -112,10 +114,26 @@ def _run_database_command(args: object, parser: object) -> None:
         require_reset_local_schema_confirmation(args)
     with build_project_database_runtime() as database_runtime:
         if command == "reset-local-schema":
-            with database_runtime.maintenance_scope() as _scope:
+            with database_runtime.maintenance_scope(
+                recover_on_success=bool(getattr(args, "bootstrap")),
+            ) as _scope:
                 run_reset_local_schema(
                     args,
                     archive_service=ArchiveService(),
+                )
+            return
+
+        if command == "bootstrap":
+            archive_service = ArchiveService()
+            runtime = SimpleNamespace(
+                execution=database_runtime.execution,
+                archive_service=archive_service,
+            )
+            with database_runtime.maintenance_scope() as scope:
+                run_bootstrap(
+                    runtime=runtime,
+                    session_factory=SessionLocal,
+                    execution_scope=scope,
                 )
             return
 
@@ -129,6 +147,7 @@ def _run_database_command(args: object, parser: object) -> None:
         )
         direct_handlers: dict[str, Callable[[], None]] = {
             "productization-gate": run_productization_gate,
+            "database-status": run_database_status,
             "schema-drift-check": run_schema_drift_check,
             "readiness-snapshot": run_readiness_snapshot,
             "storage-audit": lambda: run_storage_audit(args),
@@ -141,10 +160,6 @@ def _run_database_command(args: object, parser: object) -> None:
             return
 
         workflow_handlers: dict[str, Callable[[], None]] = {
-            "bootstrap": lambda: run_bootstrap(
-                runtime=simple_runtime,
-                session_factory=SessionLocal,
-            ),
             "archive-url": lambda: run_archive_url(
                 args,
                 runtime=simple_runtime,

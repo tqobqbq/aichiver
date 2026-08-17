@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import json
 from typing import Protocol
 
+from webarchiver.integer_limits import validate_signed_int32
 from webarchiver.route_packages.execution_context import ExecutionFence
 from webarchiver.site_ai.db_broker import PlatformResult, SqlParameters
 from webarchiver.site_ai.lifecycle_contract import ResolvedPackageContract
@@ -102,12 +103,7 @@ class RouterExecutor:
         on_plan_budget_exhausted: RouterSettlement | None = None,
         plan_budget: PlanInvocationBudget | None = None,
     ) -> RouterExecutionResult:
-        if (
-            isinstance(package_id, bool)
-            or not isinstance(package_id, int)
-            or package_id < 0
-        ):
-            raise ValueError("package_id must be a non-negative integer")
+        package_id = validate_signed_int32(package_id, label="package_id")
         if not isinstance(contract, ResolvedPackageContract):
             raise TypeError("router execution requires a resolved package contract")
         if not isinstance(request, Mapping):
@@ -227,19 +223,24 @@ def _bind_request_identity(
     bound = dict(request)
     if apex_domain_id is None:
         return bound
+    try:
+        apex_domain_id = validate_signed_int32(
+            apex_domain_id,
+            label="router apex_domain_id",
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "router apex_domain_id must be a PostgreSQL INTEGER"
+        ) from exc
     if (
-        isinstance(apex_domain_id, bool)
-        or not isinstance(apex_domain_id, int)
-        or apex_domain_id <= 0
+        type(context.apex_domain_id) is not int
+        or context.apex_domain_id != apex_domain_id
     ):
-        raise ValueError("router apex_domain_id must be a positive integer")
-    if context.apex_domain_id != apex_domain_id:
         raise RuntimeError("router context lacks host-bound apex identity")
     if "apex_domain_id" in bound:
         requested_id = bound["apex_domain_id"]
         if (
-            isinstance(requested_id, bool)
-            or not isinstance(requested_id, int)
+            type(requested_id) is not int
             or requested_id != apex_domain_id
         ):
             raise ValueError("router request apex identity does not match admission")

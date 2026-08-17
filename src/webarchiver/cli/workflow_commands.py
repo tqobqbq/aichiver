@@ -118,21 +118,34 @@ def _project_db(
     """Open one project Session only after acquiring the global shared gate."""
 
     with runtime.execution.execution_scope() as scope:
-        if not scope.can_execute:
-            decision = getattr(scope.decision, "value", scope.decision)
-            reason = getattr(scope.reason, "value", scope.reason)
-            raise WorkflowExecutionUnavailable(
-                f"project database execution unavailable: {decision or 'unknown'}"
-                f" ({reason or 'unknown'})"
-            )
-        _assert_scope_active(scope)
-        with bind_execution_scope(scope):
-            db = session_factory()
-            try:
-                yield _ProjectDbFrame(db=db, global_scope=scope)
-                _assert_scope_active(scope)
-            finally:
-                _close_session(db)
+        with _project_db_for_active_scope(scope, session_factory) as frame:
+            yield frame
+
+
+@contextmanager
+def _project_db_for_active_scope(
+    scope: GlobalExecutionScope,
+    session_factory: SessionFactory,
+) -> Iterator[_ProjectDbFrame]:
+    """Open a Session beneath one already-acquired shared or maintenance scope."""
+
+    if not scope.can_execute:
+        decision_value = getattr(scope, "decision", None)
+        reason_value = getattr(scope, "reason", None)
+        decision = getattr(decision_value, "value", decision_value)
+        reason = getattr(reason_value, "value", reason_value)
+        raise WorkflowExecutionUnavailable(
+            f"project database execution unavailable: {decision or 'unknown'}"
+            f" ({reason or 'unknown'})"
+        )
+    _assert_scope_active(scope)
+    with bind_execution_scope(scope):
+        db = session_factory()
+        try:
+            yield _ProjectDbFrame(db=db, global_scope=scope)
+            _assert_scope_active(scope)
+        finally:
+            _close_session(db)
 
 
 def _commit(frame: _ProjectDbFrame) -> None:
@@ -146,8 +159,14 @@ def run_bootstrap(
     *,
     runtime: _ProjectCommandRuntime,
     session_factory: SessionFactory,
+    execution_scope: GlobalExecutionScope | None = None,
 ) -> None:
-    with _project_db(runtime, session_factory) as frame:
+    boundary = (
+        _project_db(runtime, session_factory)
+        if execution_scope is None
+        else _project_db_for_active_scope(execution_scope, session_factory)
+    )
+    with boundary as frame:
         result = runtime.archive_service.bootstrap(frame.db)
     print(json.dumps(result, indent=2, sort_keys=True))
 
@@ -207,7 +226,7 @@ def run_replay_capture(
 
 
 _RESET_URLS_SQL = (
-    "UPDATE get_urls SET score=0, topic_score=0, uncertainty=100, "
+    "UPDATE get_url_states SET score=0, topic_score=0, uncertainty=100, "
     "suppression_reason=NULL, last_attempted_at=NULL, "
     "last_success_at=NULL, last_capture_id=NULL, last_http_status=NULL, "
     "last_error_kind=NULL, consecutive_failures=0"
@@ -227,9 +246,7 @@ def run_seed_topic(
         with _project_db(runtime, session_factory) as frame:
             frame.db.execute(sa_text(_RESET_URLS_SQL))
             _commit(frame)
-        print(
-            f"# reset get_urls frontier columns before seeding topic={profile.canonical_name!r}"
-        )
+        print(f"# reset get_url_states before seeding topic={profile.canonical_name!r}")
     seeded: list[dict[str, object]] = []
     for seed in profile.seed_urls:
         with _project_db(runtime, session_factory) as frame:
@@ -505,10 +522,7 @@ def run_topic_summary(
         db = frame.db
         urls_count = db.execute(sa_text("SELECT count(*) FROM get_urls")).scalar() or 0
         captures_count = (
-            db.execute(
-                sa_text("SELECT count(*) FROM get_captures WHERE is_deleted=false")
-            ).scalar()
-            or 0
+            db.execute(sa_text("SELECT count(*) FROM get_captures")).scalar() or 0
         )
         attempt_rows = db.execute(
             sa_text(
@@ -517,12 +531,13 @@ def run_topic_summary(
                 "WHEN last_error_kind IS NOT NULL THEN 'failed' "
                 "WHEN last_success_at IS NOT NULL THEN 'fetched' "
                 "ELSE 'pending' END AS bucket, count(*) "
-                "FROM get_urls GROUP BY bucket ORDER BY count(*) DESC"
+                "FROM get_url_states GROUP BY bucket ORDER BY count(*) DESC"
             )
         ).all()
         score_rows = db.execute(
             sa_text(
-                "SELECT (topic_score / 10) * 10 AS bucket, count(*) FROM get_urls GROUP BY bucket ORDER BY bucket DESC"
+                "SELECT (topic_score / 10) * 10 AS bucket, count(*) "
+                "FROM get_url_states GROUP BY bucket ORDER BY bucket DESC"
             )
         ).all()
         domain_rows = db.execute(
@@ -635,8 +650,9 @@ def run_topic(
         totals = frame.db.execute(
             sa_text(
                 "SELECT (SELECT count(*) FROM get_urls) urls, "
-                "(SELECT count(*) FROM get_urls WHERE last_success_at IS NOT NULL) fetched_urls, "
-                "(SELECT count(*) FROM get_captures WHERE is_deleted=false) captures"
+                "(SELECT count(*) FROM get_url_states "
+                "WHERE last_success_at IS NOT NULL) fetched_urls, "
+                "(SELECT count(*) FROM get_captures) captures"
             )
         ).one()
     print(

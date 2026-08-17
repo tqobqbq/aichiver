@@ -25,9 +25,9 @@ from webarchiver.site_ai.package_durability import (
 from webarchiver.site_ai.package_layout import (
     PackageLayout,
     PackageLayoutError,
+    nondefault_package_id,
     normalize_object_id,
     package_id,
-    positive_package_id,
 )
 from webarchiver.site_ai.package_repository import (
     PackageRepository,
@@ -41,9 +41,9 @@ _RELEASE_MANIFEST = "release.json"
 _COMPLETE_MARKER = "COMPLETE"
 _METADATA_MAX_BYTES = 64 * 1024
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
-_STAGING_NAME_RE = re.compile(r"(?P<package>[1-9][0-9]*)-[0-9a-f]{32}\Z")
+_STAGING_NAME_RE = re.compile(r"(?P<package>-?[1-9][0-9]*)-[0-9a-f]{32}\Z")
 _POINTER_TEMP_RE = re.compile(
-    r"\.(?P<package>[1-9][0-9]*)\.json\.[0-9a-f]{32}\.tmp\Z"
+    r"\.(?P<package>-?[1-9][0-9]*)\.json\.[0-9a-f]{32}\.tmp\Z"
 )
 
 
@@ -101,7 +101,7 @@ class PackageReleaseStore:
         commit_oid: object,
         expected_digest: object,
     ) -> PackageRelease:
-        package = positive_package_id(package_id)
+        package = nondefault_package_id(package_id)
         commit = _object_id(commit_oid, label="release commit")
         digest = _sha256(expected_digest, label="expected release digest")
         self.repository.ensure()
@@ -207,7 +207,7 @@ class PackageReleaseStore:
         commit_oid: object,
         expected_digest: object | None = None,
     ) -> PackageRelease:
-        package = positive_package_id(package_id)
+        package = nondefault_package_id(package_id)
         commit = _object_id(commit_oid, label="release commit")
         root = self.layout.release(package, commit)
         _require_plain_directory(root, label="runtime release")
@@ -387,7 +387,7 @@ class PackageReleaseStore:
         *,
         expected_commit: object,
     ) -> bool:
-        package = positive_package_id(package_id_value)
+        package = nondefault_package_id(package_id_value)
         expected = _object_id(expected_commit, label="expected runtime commit")
         with self._pointer_lock(package):
             observed = self._read_pointer_or_none(package)
@@ -401,14 +401,14 @@ class PackageReleaseStore:
             return True
 
     def pointer_commit(self, package_id_value: object) -> str | None:
-        package = positive_package_id(package_id_value)
+        package = nondefault_package_id(package_id_value)
         observed = self._read_pointer_or_none(package)
         return None if observed is None else str(observed["commit_oid"])
 
     def release_commits(self, package_id_value: object) -> tuple[str, ...]:
         """List immutable releases without trusting directory entry names."""
 
-        package = positive_package_id(package_id_value)
+        package = nondefault_package_id(package_id_value)
         root = self.layout.package_releases(package)
         if not root.exists() and not root.is_symlink():
             return ()
@@ -437,7 +437,7 @@ class PackageReleaseStore:
         except OSError as exc:
             raise PackageReleaseError("runtime storage cannot be listed") from exc
         for root in release_roots:
-            package = positive_package_id(root.name)
+            package = nondefault_package_id(root.name)
             _require_plain_directory(root, label="package release directory")
             packages.add(package)
         for pointer in pointers:
@@ -445,7 +445,7 @@ class PackageReleaseStore:
                 continue
             if pointer.suffix != ".json":
                 raise PackageReleaseError("runtime pointer filename is invalid")
-            package = positive_package_id(pointer.stem)
+            package = nondefault_package_id(pointer.stem)
             try:
                 metadata = pointer.lstat()
             except OSError as exc:
@@ -460,12 +460,12 @@ class PackageReleaseStore:
 
         staged, pointers = self._transient_entries()
         packages = {
-            positive_package_id(match.group("package"))
+            nondefault_package_id(match.group("package"))
             for path in staged
             if (match := _STAGING_NAME_RE.fullmatch(path.name)) is not None
         }
         packages.update(
-            positive_package_id(match.group("package"))
+            nondefault_package_id(match.group("package"))
             for path in pointers
             if (match := _POINTER_TEMP_RE.fullmatch(path.name)) is not None
         )
@@ -483,7 +483,7 @@ class PackageReleaseStore:
         unreachable crash artifact.
         """
 
-        package_id = positive_package_id(package_id_value)
+        package_id = nondefault_package_id(package_id_value)
         staged, pointers = self._transient_entries()
 
         removed_staging: list[str] = []
@@ -491,7 +491,7 @@ class PackageReleaseStore:
             match = _STAGING_NAME_RE.fullmatch(path.name)
             if match is None:
                 raise PackageReleaseError("runtime staging name is invalid")
-            package = positive_package_id(match.group("package"))
+            package = nondefault_package_id(match.group("package"))
             if package != package_id:
                 continue
             with self._pointer_lock(package):
@@ -507,7 +507,7 @@ class PackageReleaseStore:
             match = _POINTER_TEMP_RE.fullmatch(path.name)
             if match is None:
                 continue
-            package = positive_package_id(match.group("package"))
+            package = nondefault_package_id(match.group("package"))
             if package != package_id:
                 continue
             with self._pointer_lock(package):
@@ -551,7 +551,7 @@ class PackageReleaseStore:
     ) -> bool:
         """Delete an immutable release only when no runtime pointer names it."""
 
-        package = positive_package_id(package_id_value)
+        package = nondefault_package_id(package_id_value)
         commit = _object_id(commit_oid, label="release commit")
         with self._pointer_lock(package):
             observed = self._read_pointer_or_none(package)
@@ -570,7 +570,7 @@ class PackageReleaseStore:
     def discard_package(self, package_id_value: object) -> bool:
         """Remove all runtime material for a never-activated deleted package."""
 
-        package = positive_package_id(package_id_value)
+        package = nondefault_package_id(package_id_value)
         with self._pointer_lock(package):
             if self._read_pointer_or_none(package) is not None:
                 raise RuntimePointerConflict(

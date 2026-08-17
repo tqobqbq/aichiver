@@ -1,17 +1,11 @@
 from __future__ import annotations
 
-from importlib import import_module
-from typing import Callable, Iterable
-
-import pytest
+from typing import Iterable
 
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract
-from webarchiver.site_ai.template_tree.model import Template
+from webarchiver.site_ai.template_tree.induce import induce
 from webarchiver.site_ai.template_tree.plan import compile_codec_html
-
-
-Inducer = Callable[[Iterable[str]], list[Template]]
 
 
 def _article(index: int) -> str:
@@ -58,25 +52,13 @@ REPRESENTATIVE_ORDERS = (
 )
 
 
-def _inducers() -> tuple[Inducer, Inducer]:
-    module = import_module("webarchiver.site_ai.template_tree.induce")
-    legacy = getattr(module, "induce_legacy", None)
-    if not callable(legacy):
-        pytest.fail("expected induce_legacy(samples) as the production-switch oracle")
-    return module.induce, legacy
+def _codec_list(pages: Iterable[str]) -> list[str]:
+    return [to_codec_html(template) for template in induce(iter(pages))]
 
 
-def _codec_list(inducer: Inducer, pages: Iterable[str]) -> list[str]:
-    return [to_codec_html(template) for template in inducer(iter(pages))]
-
-
-def test_default_inducer_unifies_legacy_clusters_into_one_template() -> None:
-    induce, induce_legacy = _inducers()
-
-    legacy = induce_legacy(iter(PAGES))
+def test_default_inducer_unifies_distinct_families_into_one_template() -> None:
     default = induce(iter(PAGES))
 
-    assert sorted(template.sample_count for template in legacy) == [3, 3]
     assert len(default) == 1
     assert default[0].sample_count == len(PAGES)
     oneofs = [hole for hole in default[0].holes() if hole.kind == "oneof"]
@@ -85,16 +67,14 @@ def test_default_inducer_unifies_legacy_clusters_into_one_template() -> None:
 
 
 def test_default_inducer_candidate_list_is_stable_across_insertion_orders() -> None:
-    induce, _induce_legacy = _inducers()
-    expected = _codec_list(induce, PAGES)
+    expected = _codec_list(PAGES)
 
     assert len(expected) == 1
     for order in REPRESENTATIVE_ORDERS:
-        assert _codec_list(induce, (PAGES[index] for index in order)) == expected
+        assert _codec_list(PAGES[index] for index in order) == expected
 
 
 def test_default_inducer_routes_each_family_through_one_distinct_form() -> None:
-    induce, _induce_legacy = _inducers()
     [template] = induce(iter(PAGES))
     [oneof] = [hole for hole in template.holes() if hole.kind == "oneof"]
     plan = compile_codec_html(to_codec_html(template), cache=False)

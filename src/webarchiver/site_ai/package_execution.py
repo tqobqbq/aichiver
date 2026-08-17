@@ -191,7 +191,7 @@ class SqlAlchemyRouteStateReader:
     def read(self, apex_id: int) -> RouteState[ExecutableRuntimeSnapshot]:
         with self._session_factory() as db:
             apex = db.get(ApexDomain, apex_id)
-            if apex is None or apex.is_deleted:
+            if apex is None:
                 raise LookupError(f"apex does not exist: {apex_id}")
             package_id = int(apex.site_ai_package_id)
             pending_package_id = (

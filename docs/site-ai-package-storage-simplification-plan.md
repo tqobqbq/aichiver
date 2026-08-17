@@ -83,8 +83,8 @@ scripts/site_packages/0/
 site_ai_packages
   id          INTEGER PRIMARY KEY
   is_active   BOOLEAN NOT NULL DEFAULT false
-  created_at  TIMESTAMPTZ NOT NULL
-  updated_at  TIMESTAMPTZ NOT NULL
+  created_at  INTEGER NOT NULL  # ProjectSecond
+  updated_at  INTEGER NOT NULL  # ProjectSecond
 ```
 
 wire/API只暴露两个由`is_active`派生的生命周期值：
@@ -605,17 +605,19 @@ global execution gate 冲突不适用本节：它发生在选择项之前，按�
 
 因此“waiting/updating 取消并推进”不适用于数据库本身不可用。
 
-GET sweep 使用唯一的短生命周期协调表 `sweep_completions`，每行只有 `url_id`；当前轮次号只存于
-singleton `sweep_state`，成功/失败/取消由 URL 结算事实或其缺省表达，marker 不重复保存 round 或
-outcome。它不是 attempt history或URL state machine。可靠取消只提交该URL的marker，不修改 `get_urls`
-的 attempt/success/failure字段；RUN success 把 package authored effects、URL success摘要和marker放在
-同一个 invocation transaction；普通package失败回滚 authored transaction后，由平台把URL failure摘要
-和marker放在同一个平台transaction。
+GET sweep 的唯一持久协调行是
+`sweep_state(id=1, cursor, sweep_started_at ProjectSecond)`；数据库不保存 completion marker、round number、
+逐 URL claim 或 outcome。scan position、固定 tail、FIFO、in-flight 集合和安全完成前缀只存在于单
+coordinator 进程内。可靠取消不修改 URL 的 attempt/success/failure 字段；RUN success 把 package authored
+effects 与 URL success 摘要放在同一个 invocation transaction，普通 package 失败回滚 authored
+transaction 后，由平台单独提交 URL failure 摘要。
 
-进程内只缓存“marker已提交”的通知。cursor flush必须重新验证marker存在，只越过连续完成前缀，并在
-同一个transaction写`sweep_state.cursor`和删除已消费marker。任一 COMMIT/gate/DB结果不确定时不把通知
-当成完成、不推进cursor；若 invocation COMMIT 实际已经成功，下一次poll或重启从marker恢复并消费，
-不得再次运行package。多worker乱序完成时，较后的marker保留到所有更早已选项均可靠结算。
+只有对应 transaction outcome 已可靠确定，coordinator 才把该选择从 queue/in-flight 结算；多 worker
+乱序完成时，volatile cursor 不能越过更早的未结算项。cursor 默认累计约 1,024 次结算或约 30 秒才用短
+transaction flush，barrier、rollover 和正常 shutdown 也会尽力 flush。COMMIT/gate/DB 结果不确定时不
+结算、不推进。crash 后从持久 cursor 重扫，并以 `last_attempted_at >= sweep_started_at` 跳过本 sweep 已
+提交的 attempt；落盘水位滞后会造成有界重复，没有 attempt 时间的取消项也可能再次经过 gate。该简化
+契约明确不提供 exactly-once 恢复。
 
 ### 10.4 更新 drain
 
@@ -719,7 +721,7 @@ fresh 主线已经实现，不再维护分阶段的未来实施顺序。当前 d
 | Invocation 资源 | `db_broker_resources.py`、`invocation_supervisor.py`、`platform_helpers.py` 和 `playwright_browser.py` 使用单一父 cgroup 汇总 package/DB/HTTP/browser memory/PID，leaf 负责 worker 结算；browser 按冻结后的 package scratch 剩余额度创建 tmpfs |
 | Workflow 与恢复 | `workflow_store.py`、`workflow_runner.py`、`review_workflow.py`、`delete_workflow.py` 和 reconciler 实现 current/pending/waiting、审核 CAS、恢复与删除 saga |
 | 生产组合 | `api/runtime.py` 的生产组合共享 execution、validation、activation、workflow/reconciler、delete、frontier、plan、archive 和 console 边界；startup quarantine 在 poisoned 初始化后保持 fail closed |
-| 路由与 cursor | route package gate、ProjectSession/fence 和 sweep completion marker 实现 RUN/CANCELLED/MAINTENANCE/INDETERMINATE 及对应 cursor settlement |
+| 路由与 cursor | route package gate、ProjectSession/fence 和进程内安全完成前缀实现 RUN/CANCELLED/MAINTENANCE/INDETERMINATE 及对应 cursor settlement；数据库只持久 singleton cursor/start |
 | 零默认持久化 | routed fetch 默认不写内容；frontier、Artifact、archive capture 和 `ctx.db` 只在 package 显式调用时产生 durable effect |
 
 上述是代码和聚焦测试层面的 as-built 事实，不是 production-ready 声明。交付前仍需取得并记录以下证据：

@@ -1,13 +1,10 @@
 import type {
   CaptureExecuteResult,
   CaptureDetail,
-  CapturesPayload,
-  FrontierRunResult,
+  CaptureId,
   FrontierSummaryPayload,
   OperatorPayload,
-  OverviewPayload,
   ReadinessPayload,
-  SearchPayload,
   SiteAiDiffPayload,
   SiteAiFilePayload,
   SiteAiFilesPayload,
@@ -30,6 +27,7 @@ import type {
   HumanLabelQueue,
   HumanLabelSpecs,
   HumanLabelHistoryPayload,
+  HumanSubjectId,
   SettingsPayload,
   TableSchemaPayload,
   TableStatsPayload,
@@ -38,7 +36,7 @@ import type {
   TopicReviewQueuePayload,
 } from './types';
 
-export class ApiError extends Error {
+class ApiError extends Error {
   readonly status: number;
 
   constructor(status: number, statusText: string, detail: string) {
@@ -73,7 +71,7 @@ const parseErrorDetail = (raw: string): string => {
   return raw;
 };
 
-export const request = async <T>(url: string, init?: RequestInit): Promise<T> => {
+const request = async <T>(url: string, init?: RequestInit): Promise<T> => {
   const response = await fetch(url, {
     ...init,
     headers: {
@@ -114,11 +112,8 @@ export const replayRenderHref = (timestamp: number, originalUrl: string): string
 
 export const api = {
   readiness: () => getJson<ReadinessPayload>('/api/readiness'),
-  overview: () => getJson<OverviewPayload>('/api/overview'),
   operator: () => getJson<OperatorPayload>('/api/overview/operator'),
   frontierSummary: () => getJson<FrontierSummaryPayload>('/api/frontier/summary'),
-  captures: () => getJson<CapturesPayload>('/api/captures'),
-  search: (query: string) => getJson<SearchPayload>(`/api/search?q=${encodeURIComponent(query)}`),
   tables: () => getJson<TablesPayload>('/api/tables'),
   tableRows: (name: string, options: { limit?: number; cursor?: string | null; sortBy?: string; sortDir?: string; filterColumn?: string; filterOp?: string; filterValue?: string } = {}) =>
     getJson<TableRowsPayload>(`/api/tables/${encodeURIComponent(name)}${queryString({
@@ -137,7 +132,7 @@ export const api = {
     getJson<ArchiveUrlsPayload>(`/api/archive/urls${queryString(options)}`),
   archiveHistory: (options: Record<string, string | number | null | undefined>) =>
     getJson<ArchiveHistoryPayload>(`/api/archive/history${queryString(options)}`),
-  captureDetail: (kind: string, id: number) => getJson<CaptureDetail>(`/api/captures/${kind}/${id}`),
+  captureDetail: (kind: string, id: CaptureId) => getJson<CaptureDetail>(`/api/captures/${kind}/${id}`),
 
   captureExecute: (url: string, proxyUrl: string | null, request?: { method: 'get' | 'post'; body?: string; contentType?: string }) =>
     postJson<CaptureExecuteResult>('/api/archive/captures', {
@@ -147,7 +142,7 @@ export const api = {
       ...(request?.method === 'post' ? { body: request.body ?? '', content_type: request.contentType ?? 'application/json' } : {}),
     }),
   frontierRunNext: (proxyUrl: string | null) =>
-    postJson<FrontierRunResult>('/api/frontier/run-next', { proxy_url: proxyUrl }),
+    postJson<CaptureExecuteResult>('/api/frontier/run-next', { proxy_url: proxyUrl }),
   frontierPage: (afterId?: number | null, limit = 50) =>
     getJson<FrontierPagePayload>(`/api/frontier/page${queryString({ after_url_id: afterId, limit })}`),
   frontierRetry: (id: number) => postJson(`/api/frontier/${id}/retry`),
@@ -159,15 +154,15 @@ export const api = {
   domainStatus: (id: number, status: string) => postJson(`/api/domains/${id}/status`, { status }),
   executions: (cursor?: string | null, limit = 40) =>
     getJson<ExecutionsPayload>(`/api/executions/recent${queryString({ cursor, limit })}`),
-  executionTrace: (kind: string, id: number) => getJson<Record<string, unknown>>(`/api/executions/trace/${kind}/${id}`),
+  executionTrace: (kind: string, id: CaptureId) => getJson<Record<string, unknown>>(`/api/executions/trace/${kind}/${id}`),
   crawlPlans: (afterId?: number | null, limit = 50) => getJson<CrawlPlansPayload>(`/api/crawl-plans${queryString({ after_id: afterId, limit })}`),
   crawlPlanStatus: (id: number, status: 'active' | 'paused') => postJson(`/api/crawl-plans/${id}/status`, { status }),
 
   humanLabelSpecs: () => getJson<HumanLabelSpecs>('/api/human-labels/specs'),
-  humanLabelQueue: (kind: string, subjectKind: string, afterId?: number | null) =>
+  humanLabelQueue: (kind: string, subjectKind: string, afterId?: HumanSubjectId | null) =>
     getJson<HumanLabelQueue>(`/api/human-labels/queue${queryString({ kind, subject_kind: subjectKind, after_id: afterId })}`),
   humanLabel: (payload: Record<string, unknown>) => postJson('/api/human-labels', payload),
-  humanLabelHistory: (kind: string, subjectKind: string, subjectId: number, beforeId?: number | null) =>
+  humanLabelHistory: (kind: string, subjectKind: string, subjectId: HumanSubjectId, beforeId?: number | null) =>
     getJson<HumanLabelHistoryPayload>(`/api/human-labels/history${queryString({ kind, subject_kind: subjectKind, subject_id: subjectId, before_id: beforeId })}`),
   topicReviewQueue: (cursor?: string | null, limit = 25) =>
     getJson<TopicReviewQueuePayload>(`/api/topic-review/queue${queryString({ cursor, limit })}`),

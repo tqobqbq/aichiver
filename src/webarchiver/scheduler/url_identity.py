@@ -4,13 +4,9 @@ import hashlib
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import tldextract
+
 from webarchiver.settings import get_settings
-
-try:  # pragma: no cover - import guard exercised via integration
-    import tldextract as _tldextract
-except ImportError:  # pragma: no cover - allow project to import without dep
-    _tldextract = None  # type: ignore[assignment]
-
 
 _PSL_EXTRACTOR = None
 _SURT_TRACKING_QUERY_KEYS = {
@@ -61,16 +57,13 @@ def _public_suffix_extractor():
     treated as distinct registered domains for scheduling and storage. When
     ``WEBARCHIVER_PUBLIC_SUFFIX_LIST_PATH`` points at a local snapshot, that
     file is used as the only suffix source. When ``WEBARCHIVER_TLDEXTRACT_OFFLINE``
-    is truthy or ``tldextract`` is not importable, runtime network refreshes are
-    suppressed so that frontier scheduling stays deterministic and never blocks
-    on PSL fetch.
+    is truthy, runtime network refreshes are suppressed so that frontier
+    scheduling stays deterministic and never blocks on PSL fetch.
     """
 
     global _PSL_EXTRACTOR
     if _PSL_EXTRACTOR is not None:
         return _PSL_EXTRACTOR
-    if _tldextract is None:
-        return None
     offline = _tldextract_offline()
     snapshot_path = _configured_psl_snapshot_path()
     snapshot_available = _psl_snapshot_available(snapshot_path)
@@ -81,7 +74,7 @@ def _public_suffix_extractor():
         suffix_urls = ()
     elif not offline:
         suffix_urls = ("https://publicsuffix.org/list/public_suffix_list.dat",)
-    _PSL_EXTRACTOR = _tldextract.TLDExtract(
+    _PSL_EXTRACTOR = tldextract.TLDExtract(
         include_psl_private_domains=True,
         suffix_list_urls=suffix_urls,
         fallback_to_snapshot=not snapshot_available,
@@ -108,12 +101,7 @@ def registered_domain(url: str) -> str:
     candidate = _normalize_url_for_extract(url)
     if not candidate:
         return ""
-    extractor = _public_suffix_extractor()
-    if extractor is None:
-        # Library missing: degrade gracefully to the bare hostname.
-        host = urlsplit(candidate).hostname or ""
-        return host.lower()
-    result = extractor(candidate)
+    result = _public_suffix_extractor()(candidate)
     apex = (result.top_domain_under_public_suffix or "").lower()
     return apex
 
@@ -129,13 +117,7 @@ def apex_components(url: str) -> tuple[str, str | None]:
     candidate = _normalize_url_for_extract(url)
     if not candidate:
         return "", None
-    extractor = _public_suffix_extractor()
-    if extractor is None:
-        host = (urlsplit(candidate).hostname or "").lower()
-        if not host:
-            return "", None
-        return host, None
-    result = extractor(candidate)
+    result = _public_suffix_extractor()(candidate)
     apex = (result.top_domain_under_public_suffix or "").lower()
     subdomain = (result.subdomain or "").lower() or None
     return apex, subdomain
@@ -149,8 +131,6 @@ def public_suffix_identity_profile(sample_urls: list[str] | None = None) -> dict
         "https://blog.bar.github.io/post",
         "https://192.168.1.1/",
     ]
-    extractor = _public_suffix_extractor()
-    extractor_available = extractor is not None
     offline = _tldextract_offline()
     snapshot_path = _configured_psl_snapshot_path()
     snapshot_digest_prefix = _psl_snapshot_digest_prefix(snapshot_path)
@@ -161,15 +141,13 @@ def public_suffix_identity_profile(sample_urls: list[str] | None = None) -> dict
     for url in urls[:sample_limit]:
         candidate = _normalize_url_for_extract(url)
         host = (urlsplit(candidate).hostname or "").lower() if candidate else ""
-        apex = registered_domain(url)
-        fallback_apex = host if host and not apex else apex
-        component_apex, subdomain = apex_components(url)
+        apex, subdomain = apex_components(url)
         sample_profiles.append(
             {
                 "input_url_present": bool(str(url or "").strip()),
                 "host": host,
                 "registered_domain": apex,
-                "apex_domain_for_storage": component_apex or fallback_apex,
+                "apex_domain_for_storage": apex or host,
                 "subdomain": subdomain,
                 "fallback_to_bare_hostname": bool(host and not apex),
             }
@@ -188,11 +166,10 @@ def public_suffix_identity_profile(sample_urls: list[str] | None = None) -> dict
     return {
         "profile": "tldextract-inspired-public-suffix-identity-profile-v1",
         "source": "scheduler.url_identity.public_suffix_identity_profile",
-        "extractor": "tldextract" if extractor_available else "bare-hostname-fallback",
-        "extractor_available": extractor_available,
-        "include_psl_private_domains": extractor_available,
-        "suffix_list_source": "configured_local_snapshot" if snapshot_available else "configured_local_snapshot_unavailable_fallback" if snapshot_configured else "runtime_publicsuffix_org_refresh_allowed" if extractor_available and not offline else "offline_or_packaged_snapshot_only",
-        "offline_mode": offline or snapshot_configured or not extractor_available,
+        "extractor": "tldextract",
+        "include_psl_private_domains": True,
+        "suffix_list_source": "configured_local_snapshot" if snapshot_available else "configured_local_snapshot_unavailable_fallback" if snapshot_configured else "runtime_publicsuffix_org_refresh_allowed" if not offline else "offline_or_packaged_snapshot_only",
+        "offline_mode": offline or snapshot_configured,
         "configured_snapshot_path_present": snapshot_configured,
         "configured_snapshot_digest_prefix": snapshot_digest_prefix,
         "configured_snapshot_available": snapshot_available,
@@ -250,15 +227,11 @@ def surt_canonical_key(url: str) -> str:
     return f"{host_key}){suffix}" if host_key else suffix
 
 
-def canonical_frontier_hash(canonical_key: str) -> str:
-    return hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()
-
-
 def frontier_url_seen_filter_key(url: str, *, shard_count: int = 1024) -> dict[str, object]:
     if isinstance(shard_count, bool) or shard_count < 1:
         raise ValueError("shard_count must be >= 1")
     canonical_key = canonical_frontier_key(url)
-    canonical_hash = canonical_frontier_hash(canonical_key)
+    canonical_hash = hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()
     canonical_hash_prefix = canonical_hash[:16]
     shard_id = int(canonical_hash_prefix, 16) % shard_count
     return {
@@ -278,33 +251,6 @@ def frontier_url_seen_filter_key(url: str, *, shard_count: int = 1024) -> dict[s
             "not_runtime_membership_check",
             "false_positive_possible",
             "not_content_seen_fingerprint",
-        ],
-    }
-
-
-def mercator_host_locality_key(url: str, *, prefix_bits: int = 64) -> dict[str, object]:
-    if prefix_bits < 4 or prefix_bits > 128 or prefix_bits % 4 != 0:
-        raise ValueError("prefix_bits must be a multiple of 4 between 4 and 128")
-
-    canonical_key = canonical_frontier_key(url)
-    parts = urlsplit(canonical_key)
-    host = parts.hostname or ""
-    prefix_chars = prefix_bits // 4
-    host_hash_prefix = hashlib.sha256(host.encode("utf-8")).hexdigest()[:prefix_chars]
-    canonical_hash = canonical_frontier_hash(canonical_key)
-    locality_key = f"{host_hash_prefix}{canonical_hash[prefix_chars:]}"
-    return {
-        "profile": "mercator-inspired-host-locality-url-key-v1",
-        "source": "scheduler.url_identity.mercator_host_locality_key",
-        "canonicalization_source": "scheduler.url_identity.canonical_frontier_key",
-        "host_hash_prefix_bits": prefix_bits,
-        "host_hash_prefix": host_hash_prefix,
-        "locality_key": locality_key,
-        "hash_algorithm": "sha256",
-        "limitations": [
-            "not_url_seen_store",
-            "not_content_seen_fingerprint",
-            "diagnostic_identity_only",
         ],
     }
 

@@ -7,10 +7,9 @@ from webarchiver.api.deps import db_session
 from webarchiver.application.readiness import build_readiness_snapshot
 from webarchiver.db.models import (
     ApexDomain,
-    GetCapture,
     GetUrl,
+    GetUrlState,
     LlmJob,
-    PostCapture,
     SiteAiPackage,
 )
 from webarchiver.time import unix_seconds
@@ -26,66 +25,6 @@ _RUNTIME_SURFACE_KEYS = (
 )
 _RUNTIME_BAD_STATUSES = {"error", "not_configured", "not_ready", "unsupported"}
 _RUNTIME_WARN_STATUSES = {"degraded", "needs_attention", "needs_review", "unknown", "warning"}
-
-
-@router.get("")
-def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
-    packages = db.query(SiteAiPackage).all()
-    recent_packages = db.query(SiteAiPackage).order_by(SiteAiPackage.id.desc()).limit(10).all()
-    recent_domains = db.query(ApexDomain).order_by(ApexDomain.id.desc()).limit(10).all()
-    recent_frontier = (
-        db.query(GetUrl)
-        .filter(GetUrl.is_deleted.is_(False), GetUrl.suppression_reason.is_(None))
-        .order_by(GetUrl.id.desc())
-        .limit(10)
-        .all()
-    )
-    governance = {
-        "active_package_count": sum(1 for row in packages if row.is_active),
-        "updating_package_count": sum(1 for row in packages if not row.is_active),
-        "waiting_apex_count": db.query(ApexDomain).filter(ApexDomain.site_ai_package_waiting.is_(True)).count(),
-        "unfinished_job_count": db.query(LlmJob).count(),
-    }
-    return {
-        "counts": {
-            "site_ai_packages": len(packages),
-            "unfinished_site_ai_jobs": db.query(LlmJob).count(),
-            "apex_domains": db.query(ApexDomain).count(),
-            "frontier_items": db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).count(),
-            "get_captures": db.query(GetCapture).count(),
-            "post_captures": db.query(PostCapture).count(),
-        },
-        "recent": {
-            "packages": [
-                {
-                    "id": row.id,
-                    "status": _site_ai_package_status(row),
-                }
-                for row in recent_packages
-            ],
-            "domains": [
-                {
-                    "id": row.id,
-                    "apex_hostname": row.apex_hostname,
-                    "success_count": row.success_count,
-                    "failure_count": row.failure_count,
-                }
-                for row in recent_domains
-            ],
-            "frontier": [
-                {
-                    "id": row.id,
-                    "url_id": row.id,
-                    "url": row.original_url,
-                    "topic_score": row.topic_score,
-                    "last_error_kind": row.last_error_kind,
-                    "consecutive_failures": row.consecutive_failures,
-                }
-                for row in recent_frontier
-            ],
-        },
-        "governance": governance,
-    }
 
 
 @router.get("/operator")
@@ -255,15 +194,15 @@ def _join_detail(*parts: object) -> str:
 
 
 def _frontier_queue_summary(db: Session) -> dict[str, object]:
-    total = db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).count()
+    total = db.query(GetUrl).count()
     suppressed = (
-        db.query(GetUrl)
-        .filter(GetUrl.is_deleted.is_(False), GetUrl.suppression_reason.is_not(None))
+        db.query(GetUrlState)
+        .filter(GetUrlState.suppression_reason.is_not(None))
         .count()
     )
     failed = (
-        db.query(GetUrl)
-        .filter(GetUrl.is_deleted.is_(False), GetUrl.last_error_kind.is_not(None))
+        db.query(GetUrlState)
+        .filter(GetUrlState.last_error_kind.is_not(None))
         .count()
     )
     return {

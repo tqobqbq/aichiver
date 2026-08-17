@@ -8,9 +8,14 @@ import re
 import stat
 from threading import Lock
 
+from webarchiver.integer_limits import (
+    validate_nonzero_signed_int32,
+    validate_signed_int32,
+)
 from webarchiver.paths import DEFAULT_PROJECT_ROOT, scripts_root, site_packages_root_in
 
 _JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_NEGATIVE_JOB_ID_RE = re.compile(r"-[1-9][0-9]*\Z")
 _OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 
 
@@ -151,7 +156,7 @@ class PackageLayout:
         return self.candidates / normalize_job_id(job_id)
 
     def accepted_ref(self, package_id: object) -> str:
-        return f"refs/packages/{positive_package_id(package_id)}/accepted"
+        return f"refs/packages/{nondefault_package_id(package_id)}/accepted"
 
     def publishing_ref(
         self,
@@ -162,26 +167,26 @@ class PackageLayout:
         if kind not in {"base", "candidate"}:
             raise PackageLayoutError("publishing ref kind must be base or candidate")
         return (
-            f"refs/packages/{positive_package_id(package_id)}/publishing/"
+            f"refs/packages/{nondefault_package_id(package_id)}/publishing/"
             f"{normalize_job_id(job_id)}/{kind}"
         )
 
     def package_releases(self, package_id: object) -> Path:
-        return self.releases / str(positive_package_id(package_id))
+        return self.releases / str(nondefault_package_id(package_id))
 
     def release(self, package_id: object, commit_oid: object) -> Path:
         return self.package_releases(package_id) / normalize_object_id(commit_oid)
 
     def staged_release(self, package_id: object, token: object) -> Path:
         return self.release_staging / (
-            f"{positive_package_id(package_id)}-{normalize_job_id(token)}"
+            f"{nondefault_package_id(package_id)}-{normalize_job_id(token)}"
         )
 
     def pointer(self, package_id: object) -> Path:
-        return self.pointers / f"{positive_package_id(package_id)}.json"
+        return self.pointers / f"{nondefault_package_id(package_id)}.json"
 
     def pointer_lock(self, package_id: object) -> Path:
-        return self.pointer_locks / f"{positive_package_id(package_id)}.lock"
+        return self.pointer_locks / f"{nondefault_package_id(package_id)}.lock"
 
 
 def default_package_layout() -> PackageLayout:
@@ -197,28 +202,44 @@ def default_package_layout() -> PackageLayout:
 
 def package_id(value: object) -> int:
     if isinstance(value, bool):
-        raise PackageLayoutError("package_id must be a non-negative integer")
+        raise PackageLayoutError("package_id must be a canonical signed integer")
     try:
         parsed = int(value)
     except (TypeError, ValueError) as exc:
-        raise PackageLayoutError("package_id must be a non-negative integer") from exc
-    if parsed < 0 or str(parsed) != str(value).strip():
+        raise PackageLayoutError(
+            "package_id must be a canonical signed integer"
+        ) from exc
+    if str(parsed) != str(value):
         raise PackageLayoutError("package_id must use canonical decimal spelling")
-    return parsed
+    try:
+        return validate_signed_int32(parsed, label="package_id")
+    except ValueError as exc:
+        raise PackageLayoutError(str(exc)) from exc
 
 
-def positive_package_id(value: object) -> int:
+def nondefault_package_id(value: object) -> int:
     parsed = package_id(value)
-    if parsed == 0:
+    try:
+        return validate_nonzero_signed_int32(parsed, label="non-default package_id")
+    except ValueError as exc:
         raise PackageLayoutError(
             "package 0 is not managed by the non-zero package store"
-        )
-    return parsed
+        ) from exc
 
 
 def normalize_job_id(value: object) -> str:
     text = str(value) if isinstance(value, str) else ""
-    if not _JOB_ID_RE.fullmatch(text) or ".." in text or text.endswith((".", ".lock")):
+    if _NEGATIVE_JOB_ID_RE.fullmatch(text):
+        try:
+            validate_signed_int32(int(text), label="job_id")
+        except ValueError as exc:
+            raise PackageLayoutError(str(exc)) from exc
+        return text
+    if (
+        not _JOB_ID_RE.fullmatch(text)
+        or ".." in text
+        or text.endswith((".", ".lock"))
+    ):
         raise PackageLayoutError("job_id must be a safe canonical path/ref segment")
     return text
 
@@ -342,6 +363,6 @@ __all__ = [
     "default_package_layout",
     "normalize_job_id",
     "normalize_object_id",
+    "nondefault_package_id",
     "package_id",
-    "positive_package_id",
 ]

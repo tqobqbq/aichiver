@@ -8,7 +8,34 @@ untracked文件，不只看 `HEAD`。产品目标以 `requirements-and-framework
 
 ### Schema 与模型
 
-- `migrations/versions/0001_fresh_schema.py` 是唯一 baseline/head；不存在旧 revision upgrade链。
+- PostgreSQL 18 是唯一受支持的数据库基线；migration、bootstrap和schema readiness拒绝更低版本。
+- `migrations/versions/0001_fresh_schema.py` 是唯一 baseline/head；不存在旧 revision upgrade链，Capture表
+  保持不分区，也没有分库分表或global-index兼容层。
+- 持久时间点已统一为32位ProjectSecond INTEGER；数据库不保存平台`TIMESTAMPTZ`时间列。Capture非负BIGINT
+  主键使用`[0 sign][31-bit finished ProjectSecond][8-bit slot=0][24-bit 10ms duration]`，冲突只递增
+  duration tick，不使用BIGSERIAL/sequence。
+- GET/POST URL的`path_digest`已统一为完整XXH3-128 UUID，命中后复核原始`path`；proxy身份与Capture
+  引用使用SMALLINT。
+- GET frontier已拆为冷身份`get_urls`和一对一热状态`get_url_states`；scheduler显式join，attempt/scoring
+  更新不再重写包含完整path的身份tuple；`last_error_kind`以nullable SMALLINT codebook
+  保存，API仍输出稳定字符串。
+- Artifact ID以`(file_id << 40) | offset`打包23/40位永久locator，无Identity/sequence与
+  `artifacts.file_id/offset`分列。一次性initializer创建ArtifactFile 0、空Artifact 0与以NUL开头的
+  1-byte pack 0；仅在剩余soft-limit容量足够时file 0才从offset 1继续普通追加，否则按普通规则
+  rollover到file 1/offset 0。未来relocation/repack需重新设计。
+- `get_urls.id`、`post_urls.id`使用PostgreSQL Identity `CACHE 1024`，其他低速/较窄
+  sequence保持`CACHE 1`；Artifact/Capture ID不使用sequence。
+- GET/POST Capture、Artifact → ArtifactFile、`get_urls.full_domain_id`、`get_url_states.url_id`、
+  `post_urls.full_domain_id/request_content_type_code`关系刻意移除外键；正式writer和replay graph verifier
+  检查URL/domain、Artifact packed locator/file range、Content-Type、proxy和Capture ID并fail closed。
+- 平台通用`is_deleted`、默认软删除过滤和revive语义已退出metadata与运行代码。
+- GET sweep只持久`sweep_state.cursor + sweep_started_at`；completion marker、durable round number、queue、
+  in-flight和round tail不持久化。cursor按安全完成前缀低频刷盘，重启按本轮attempt时间过滤。
+- ordinary nearest replay已改为复合索引上的左右两个`LIMIT 1` probe，候选/graph阶段单SQL往返且最多两行；
+  不再为nearest物化完整URL历史，也不承诺同秒最小Capture ID。
+- 公开JSON中的Capture/Artifact identity为canonical nonnegative decimal string（`"0"`合法，`"00"`非法）；
+  数据库/Python内部仍用整数，
+  前端不经`Number`/`parseInt`转换超过`2^53-1`的ID。
 - `site_ai_packages` 只保留 ID、`updating/active`状态和时间；bootstrap seed active package `0`。
 - apex current默认 `0`、NOT NULL，并有 pending/waiting；current/pending都有 RESTRICT FK和索引。
 - crawl plan身份改为 apex+logical entrypoint。
@@ -84,6 +111,11 @@ write和control CAS同事务commit、stale CAS rollback、COMMIT ack loss、part
 absence。它需要显式设置 `WEBARCHIVER_TEST_POSTGRES_URL`；未配置导致的skip不是证据，而且test-only
 no-cgroup controller不能证明真实cgroup/bubblewrap。交付仍须在真实PostgreSQL和目标Linux executor上运行。
 
+fresh persistence cutover另有真实PostgreSQL 18测试覆盖ProjectSecond codec、Capture并发主键冲突、无FK
+悬空graph和nearest索引probe；100k-row PG18 CI benchmark已经记录heap/index/WAL/HOT、digest、sequence、
+TOAST合成样本和nearest的相对结果。它仍不是production-like容量证明；交付尚需10M/超`shared_buffers`、
+真实TOAST分布、长时间autovacuum、freeze/REINDEX与恢复证据。不能把理论TB估算或CI快档写成容量保证。
+
 ### 历史语义防回归扫描
 
 旧 governance、record、trial、materialization、promotion、loader、worker和API实现已经不属于fresh主线，
@@ -96,6 +128,8 @@ no-cgroup controller不能证明真实cgroup/bubblewrap。交付仍须在真实P
 - child-owned DB connection/commit；
 - 自动source capture、统一record或强制package provenance；
 - 旧generated-script/script-trial/review-dashboard HTTP面。
+- PG15/旧主版本兼容、平台`TIMESTAMPTZ`列、SHA-256 URL path、BIGSERIAL Capture、通用软删除、
+  sweep completion marker/durable round、ordinary nearest全量历史扫描或Capture分区。
 
 纯template-tree/codec算法和benchmark可以保留，但必须明确是可选库/历史测量，不是package契约。
 

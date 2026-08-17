@@ -1,4 +1,4 @@
-"""Dataset-backed benchmarks for the G2 topic-frontier pipeline."""
+"""Dataset-backed readable-text and frontier-identity benchmarks."""
 
 from webarchiver.g2_benchmarks.readable_text_benchmark import (
     DragnetDocument,

@@ -20,13 +20,12 @@ import { OverviewPage } from './pages/OverviewPage';
 import { ReviewPage } from './pages/ReviewPage';
 import { SiteAiPage } from './pages/SiteAiPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { RenderPreviewProvider } from './lib/renderPreview';
 import { navigate, SpaLink, usePathname } from './lib/navigation';
 import { useTheme } from './lib/theme';
 
 const AUTO_REFRESH_MS = 30_000;
 const NAV_ITEMS = [
-  { path: '/overview', label: 'Overview', icon: Gauge, queries: ['readiness', 'operator', 'overview', 'executions', 'frontier-summary'] },
+  { path: '/overview', label: 'Overview', icon: Gauge, queries: ['readiness', 'operator', 'executions', 'frontier-summary'] },
   { path: '/archive', label: 'Archive', icon: Archive, queries: ['archive'] },
   { path: '/crawl', label: 'Crawl', icon: Bot, queries: ['frontier', 'domains', 'executions', 'crawl-plans'] },
   { path: '/site-ai', label: 'Site AI', icon: Braces, queries: ['site-ai', 'domains'] },
@@ -110,8 +109,4 @@ const RoutedApp = () => {
   return <AppShell pathname={route}>{PAGES[route]}</AppShell>;
 };
 
-export const App = () => (
-  <RenderPreviewProvider>
-    <RoutedApp />
-  </RenderPreviewProvider>
-);
+export const App = () => <RoutedApp />;

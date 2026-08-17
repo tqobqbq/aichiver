@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable
 
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract
-from webarchiver.site_ai.template_tree.induce import induce, induce_legacy
+from webarchiver.site_ai.template_tree.induce import induce
 from webarchiver.site_ai.template_tree.model import Template
 from webarchiver.site_ai.template_tree.plan import compile_codec_html
 from webarchiver.site_ai.template_tree.render import render
@@ -84,20 +84,16 @@ def _maximal(inducer: Callable[[Iterable[str]], list[Template]], pages: list[str
     )[1]
 
 
-def test_synthetic_maximality_oracle_matches_legacy_without_over_holing() -> None:
+def test_synthetic_maximality_oracle_preserves_structure_without_over_holing() -> None:
     pages = [
         _page(index, promo=index % 2 == 0, item_count=1 + index % 3)
         for index in range(6)
     ]
-    implementations = {
-        "default": induce,
-        "legacy": induce_legacy,
-    }
+    implementations = {"current": induce}
     templates = {name: _maximal(inducer, pages) for name, inducer in implementations.items()}
     codecs = {name: to_codec_html(template) for name, template in templates.items()}
 
-    assert codecs["default"] == codecs["legacy"]
-    assert codecs["default"].split("</script>\n", 1)[1] == _EXPECTED_BODY
+    assert codecs["current"].split("</script>\n", 1)[1] == _EXPECTED_BODY
     assert all(
         to_codec_html(_maximal(inducer, list(reversed(pages)))) == codecs[name]
         for name, inducer in implementations.items()

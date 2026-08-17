@@ -34,6 +34,7 @@ _LEASE_ACTIVE = "active"
 _LEASE_RELEASING = "releasing"
 _LEASE_RELEASED = "released"
 _LEASE_UNCERTAIN = "uncertain"
+_MISSING_DRIVER_CONNECTION = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -520,7 +521,7 @@ class PostgresAdvisoryGateBackend:
             connection = self._connect()
             if connection is None:
                 raise TypeError("gate connection factory returned None")
-            setattr(connection, "autocommit", True)
+            _enable_control_autocommit(connection)
             return connection
         except BaseException as exc:
             discard_error = _discard(connection) if connection is not None else None
@@ -572,6 +573,31 @@ class PostgresAdvisoryGateBackend:
                 (),
             )
             return True
+
+
+def _enable_control_autocommit(connection: object) -> None:
+    """Enable durable control writes on the physical DB-API connection."""
+
+    # SQLAlchemy ``Engine.raw_connection()`` returns a ``ConnectionFairy``.
+    # Assigning an arbitrary attribute on that wrapper does not update the
+    # psycopg connection, so latch writes would remain in a transaction and be
+    # rolled back when the lease closed. Direct DB-API factories do not have
+    # ``driver_connection`` and are already the physical target.
+    driver_connection = getattr(
+        connection,
+        "driver_connection",
+        _MISSING_DRIVER_CONNECTION,
+    )
+    if driver_connection is None:
+        raise RuntimeError("control connection has no physical driver handle")
+    target = (
+        connection
+        if driver_connection is _MISSING_DRIVER_CONNECTION
+        else driver_connection
+    )
+    setattr(target, "autocommit", True)
+    if getattr(target, "autocommit", None) is not True:
+        raise RuntimeError("control connection did not enable autocommit")
 
 
 def data_transaction_fence_statements(

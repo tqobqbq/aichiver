@@ -12,6 +12,8 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.pool import NullPool
 
 from webarchiver.route_packages.gates import GLOBAL_EXECUTION_GATE, GateBackendError
 from webarchiver.route_packages.postgres_gates import (
@@ -211,6 +213,39 @@ def test_private_latch_bootstrap_poison_and_cross_backend_recovery(
     recovery.release()
     assert recovered_epoch > 2
     assert first.latch_snapshot().poisoned is False
+
+
+def test_sqlalchemy_raw_connection_persists_latch_transitions(
+    gate_roles: _GateRoles,
+) -> None:
+    engine = create_engine(
+        "postgresql+psycopg://",
+        creator=lambda: psycopg.connect(gate_roles.control_url),
+        poolclass=NullPool,
+    )
+    backend = PostgresAdvisoryGateBackend.from_engine(
+        engine,
+        role_policy=gate_roles.policy,
+    )
+    observer = gate_roles.backend()
+    lease = None
+    try:
+        lease = backend.acquire_bootstrap_exclusive(timeout=2)
+        assert lease is not None
+        poisoned = observer.latch_snapshot()
+        assert poisoned.poisoned is True
+        assert poisoned.epoch == lease.latch_epoch
+
+        recovered_epoch = lease.recover_latch()
+        lease.release()
+        recovered = observer.latch_snapshot()
+        assert recovered.poisoned is False
+        assert recovered.epoch == recovered_epoch
+        assert recovered.epoch > poisoned.epoch
+    finally:
+        if lease is not None and not lease.released:
+            lease.release()
+        engine.dispose()
 
 
 def test_project_roles_cannot_reach_private_latch_but_keep_project_ddl(

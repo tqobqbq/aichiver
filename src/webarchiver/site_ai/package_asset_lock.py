@@ -12,7 +12,7 @@ import stat
 from threading import get_ident, local
 from typing import Protocol, runtime_checkable
 
-from webarchiver.site_ai.package_layout import PackageLayout, positive_package_id
+from webarchiver.site_ai.package_layout import PackageLayout, nondefault_package_id
 
 
 class PackageAssetLockError(RuntimeError):
@@ -240,7 +240,7 @@ def package_asset_lock(
 ) -> Iterator[PackageAssetLease]:
     """Exclusively lock one package, reusing an outer lock in this thread."""
 
-    package = positive_package_id(package_id)
+    package = nondefault_package_id(package_id)
     layout.ensure_directories()
     root = layout.pointer_locks
     path = layout.pointer_lock(package)

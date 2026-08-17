@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.site_ai.agent_codex import (
     prepare_site_ai_codex_home as _real_prepare_site_ai_codex_home,
 )
@@ -560,7 +561,8 @@ def test_codex_permission_preflight_matches_read_only_supervisor(
         assert argv[1] == "sandbox"
         assert "authoring_lock_guard" not in "\n".join(argv)
         assert isinstance(handoff, AuthoringProcessHandoff)
-        assert handoff.package_id >= 1_000_000_000
+        assert SIGNED_INT32_MIN <= handoff.package_id <= SIGNED_INT32_MAX
+        assert handoff.package_id != 0
         with handoff.open() as child_lease:
             child_lease.validate()
             assert len(child_lease.pass_fds) == 1

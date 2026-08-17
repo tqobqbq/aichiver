@@ -8,7 +8,6 @@ from webarchiver.application.frontier_feedback import (
     shaped_training_reward,
     training_reward,
 )
-from webarchiver.extract.readable_text import page_quality_evidence
 
 
 def test_training_reward_bands_unchanged() -> None:
@@ -90,18 +89,3 @@ def test_shaped_reward_genuine_article_keeps_full_reward() -> None:
     )
     assert reward == 1.0
 
-
-def test_page_quality_evidence_is_compact_subset() -> None:
-    signal = {
-        "is_probably_readable": True,
-        "template_noise_ratio": 0.25,
-        "content_block_count": 7,
-        "unrelated_diagnostic": {"must_not_escape": True},
-    }
-    evidence = page_quality_evidence(signal)
-    assert evidence == {
-        "profile": "readable-page-quality-v1",
-        "is_probably_readable": True,
-        "template_noise_ratio": 0.25,
-        "content_block_count": 7,
-    }

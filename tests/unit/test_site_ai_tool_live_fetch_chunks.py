@@ -31,7 +31,6 @@ def test_endpoint_availability_accepts_enum_and_string_dead_health(
     health: ProxyHealth | str,
 ) -> None:
     row = SimpleNamespace(
-        is_deleted=False,
         enabled=True,
         health=health,
         cooldown_until=None,

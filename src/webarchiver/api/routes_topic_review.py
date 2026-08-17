@@ -183,9 +183,19 @@ def _review_cursor(key: dict[str, object]) -> tuple[int, int, int, int]:
         cursor_int(key, "topic_score"),
         cursor_int(key, "uncertainty"),
         cursor_int(key, "priority"),
-        cursor_int(key, "url_id", minimum=1),
+        cursor_int(
+            key,
+            "url_id",
+            minimum=-(1 << 31),
+            maximum=(1 << 31) - 1,
+        ),
     )
 
 
 def _history_cursor(key: dict[str, object]) -> tuple[datetime, int]:
-    return cursor_datetime(key, "created_us"), cursor_int(key, "id", minimum=1)
+    return cursor_datetime(key, "created_us"), cursor_int(
+        key,
+        "id",
+        minimum=-(1 << 31),
+        maximum=(1 << 31) - 1,
+    )

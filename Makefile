@@ -1,4 +1,4 @@
-.PHONY: test test-integration productize migrate bootstrap provision-site-ai-role readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-provision-site-ai-role local-setup local-readiness local-schema-drift-check local-reset-schema local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture frontend-install frontend-build frontend-dev frontend-test
+.PHONY: test test-integration productize migrate bootstrap readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-setup local-readiness local-schema-drift-check local-reset-schema local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture frontend-install frontend-build frontend-dev frontend-test
 
 # Helper: source local .env.local before running a webarchiver subcommand.
 # Usage:  make archive-url URL='http://example.com'
@@ -19,9 +19,6 @@ migrate:
 bootstrap:
 	python3 -m webarchiver.main bootstrap
 
-provision-site-ai-role:
-	python3 -m webarchiver.main provision-site-ai-role
-
 readiness:
 	python3 -m webarchiver.main readiness-snapshot
 
@@ -38,7 +35,7 @@ secret:
 	python3 -m webarchiver.main generate-secret-key
 
 local-db-status:
-	pg_isready -h localhost -p 5432 -U webarchiver -d webarchiver
+	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main database-status
 
 local-install:
 	python3 -m pip install -e .[dev]
@@ -48,9 +45,6 @@ local-migrate:
 
 local-bootstrap:
 	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main bootstrap
-
-local-provision-site-ai-role:
-	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main provision-site-ai-role
 
 local-setup: local-db-status local-migrate local-bootstrap
 

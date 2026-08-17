@@ -188,8 +188,6 @@ def _is_public_address(address: IPv4Address | IPv6Address) -> bool:
 
 
 def decide_network_route(url: str, *, resource_type: str, method: str) -> NetworkRouteDecision:
-    _ = resource_type
-    _ = method
     parts = urlsplit(url)
     if parts.scheme not in {"http", "https"}:
         return NetworkRouteDecision(NetworkRouteAction.PASS_THROUGH, "non_http")

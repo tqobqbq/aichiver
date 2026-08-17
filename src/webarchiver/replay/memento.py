@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from urllib.parse import quote
 
+from webarchiver.capture_identity import capture_finished_at, capture_id_wire
 from webarchiver.url_identity import replay_url
 from webarchiver.scheduler.url_identity import surt_canonical_key
 from webarchiver.settings import get_settings
@@ -73,7 +73,7 @@ def timemap_entry(
 ) -> dict[str, object]:
     return {
         "capture_kind": "get",
-        "capture_id": capture_id,
+        "capture_id": capture_id_wire(capture_id),
         "timestamp": capture_second,
         "memento_url": replay_url(get_settings().app_origin, capture_second, original_url),
     }
@@ -104,22 +104,6 @@ def timemap_urls(original_url: str) -> dict[str, str]:
     }
 
 
-def cdxj_lookup_key_evidence(url: str, *, capture_second: int) -> dict[str, object]:
-    urlkey = cdxj_urlkey(url)
-    timestamp = cdxj_timestamp(capture_second)
-    return {
-        "profile": "cdxj-format-key-v1",
-        "source": "replay.memento.cdxj_lookup_key_evidence",
-        "lookup_scope": "format_adapter_only",
-        "urlkey": urlkey,
-        "timestamp": timestamp,
-        "lookup_key": f"{urlkey} {timestamp}",
-        "urlkey_hash_prefix": hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16],
-        "runtime_lookup_source": "get_captures",
-        "limitations": ["diagnostic_format_only", "not_runtime_identity", "not_archive_record_locator"],
-    }
-
-
 def cdxj_urlkey(url: str) -> str:
     return surt_canonical_key(url)
 
@@ -139,10 +123,13 @@ def http_datetime(timestamp: int) -> str:
 
 
 def _capture_datetime(capture: object) -> datetime | None:
-    value = _value(capture, "finished_at")
-    if not isinstance(value, datetime):
+    capture_id = _value(capture, "id")
+    if isinstance(capture_id, bool) or not isinstance(capture_id, int):
         return None
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    try:
+        return capture_finished_at(capture_id)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _value(capture: object, field: str) -> object:
@@ -169,7 +156,6 @@ def _memento_link_header(original_url: str) -> str:
 
 
 __all__ = [
-    "cdxj_lookup_key_evidence",
     "cdxj_timestamp",
     "cdxj_urlkey",
     "http_datetime",

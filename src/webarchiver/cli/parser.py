@@ -44,6 +44,10 @@ def build_parser() -> argparse.ArgumentParser:
     ai_response_cache_clear_parser.add_argument("--cache-dir", default=None)
     ai_response_cache_clear_parser.add_argument("--i-understand-cache-loss", action="store_true")
     subparsers.add_parser("productization-gate", help="Run the productization release gate checks")
+    subparsers.add_parser(
+        "database-status",
+        help="Verify the configured project database and role boundary",
+    )
     subparsers.add_parser("schema-drift-check", help="Compare the configured database schema to ORM metadata")
     reset_schema_parser = subparsers.add_parser(
         "reset-local-schema",
@@ -67,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("readiness-snapshot", help="Print readiness snapshot from the configured database")
     subparsers.add_parser(
         "bootstrap",
-        help="Seed required codebooks and the default package after Alembic upgrade",
+        help="Seed the required default package after Alembic upgrade",
     )
     archive_url_parser = subparsers.add_parser(
         "archive-url",
@@ -107,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     seed_topic_parser.add_argument(
         "--reset",
         action="store_true",
-        help="Reset get_urls frontier columns (scores/attempt stamps) before seeding",
+        help="Reset GET URL frontier state (scores/attempt stamps) before seeding",
     )
     frontier_loop_parser = subparsers.add_parser(
         "frontier-loop",
@@ -198,7 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_topic_parser.add_argument(
         "--reset",
         action="store_true",
-        help="Reset get_urls frontier columns (scores/attempt stamps) before seeding",
+        help="Reset GET URL frontier state (scores/attempt stamps) before seeding",
     )
     run_topic_parser.add_argument(
         "--no-seed",

@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session, sessionmaker
 import webarchiver.artifact_identity as artifact_identity
 import webarchiver.storage.local_backend as local_backend
 import webarchiver.storage.shared as shared_storage
+from webarchiver.artifact_locator import ARTIFACT_OFFSET_LIMIT, pack_artifact_id
+from webarchiver.db.bootstrap import bootstrap_database
 from webarchiver.db.models import Artifact, ArtifactFile
 from webarchiver.integer_limits import SIGNED_INT64_MAX
 from webarchiver.storage.local_backend import (
@@ -29,7 +31,10 @@ def _session_factory(postgres_database_engine: Engine):
     return build
 
 
-@pytest.mark.parametrize("packfile_max_bytes", [0, True, SIGNED_INT64_MAX + 1])
+@pytest.mark.parametrize(
+    "packfile_max_bytes",
+    [0, True, ARTIFACT_OFFSET_LIMIT, ARTIFACT_OFFSET_LIMIT + 1],
+)
 def test_local_artifact_storage_rejects_unpersistable_packfile_capacity(
     tmp_path: Path,
     packfile_max_bytes: object,
@@ -43,6 +48,91 @@ def test_local_artifact_storage_rejects_unpersistable_packfile_capacity(
         )
 
     assert root.exists() is False
+
+
+def test_empty_artifact_packfile_initialization_is_durable_and_idempotent(
+    tmp_path: Path,
+) -> None:
+    storage = LocalArtifactStorage(str(tmp_path / "storage"))
+
+    key = storage.initialize_empty_artifact_packfile(
+        committed_written_bytes=None,
+    )
+    packfile = storage.root / "packfiles" / "00000000000000000000.pack"
+
+    assert key == "artifact-pack://0/0/0"
+    assert packfile.read_bytes() == b"\0"
+    assert (
+        storage.initialize_empty_artifact_packfile(committed_written_bytes=1)
+        == key
+    )
+    assert storage.verify_empty_artifact_packfile(committed_written_bytes=1) == key
+
+
+def test_empty_artifact_packfile_verifier_accepts_normal_payload_after_byte_zero(
+    tmp_path: Path,
+) -> None:
+    storage = LocalArtifactStorage(str(tmp_path / "storage"))
+    storage.initialize_empty_artifact_packfile(committed_written_bytes=None)
+    packfile = storage.root / "packfiles" / "00000000000000000000.pack"
+    packfile.write_bytes(b"\0ordinary payload")
+
+    assert storage.verify_empty_artifact_packfile(
+        committed_written_bytes=1
+    ) == "artifact-pack://0/0/0"
+    assert storage.verify_empty_artifact_packfile(
+        committed_written_bytes=len(b"\0ordinary payload")
+    ) == "artifact-pack://0/0/0"
+
+
+def test_committed_empty_artifact_packfile_is_never_repaired(
+    tmp_path: Path,
+) -> None:
+    storage = LocalArtifactStorage(str(tmp_path / "storage"))
+    storage.initialize_empty_artifact_packfile(committed_written_bytes=None)
+    packfile = storage.root / "packfiles" / "00000000000000000000.pack"
+    packfile.write_bytes(b"x")
+
+    with pytest.raises(RuntimeError, match="invalid contents"):
+        storage.initialize_empty_artifact_packfile(committed_written_bytes=1)
+
+    assert packfile.read_bytes() == b"x"
+
+
+def test_empty_artifact_packfile_rejects_committed_length_truncation(
+    tmp_path: Path,
+) -> None:
+    storage = LocalArtifactStorage(str(tmp_path / "storage"))
+    storage.initialize_empty_artifact_packfile(committed_written_bytes=None)
+    packfile = storage.root / "packfiles" / "00000000000000000000.pack"
+
+    with pytest.raises(RuntimeError, match="shorter than committed metadata"):
+        storage.verify_empty_artifact_packfile(committed_written_bytes=2)
+
+    assert packfile.read_bytes() == b"\0"
+
+
+def test_interrupted_empty_artifact_packfile_can_resume_before_metadata(
+    tmp_path: Path,
+) -> None:
+    storage = LocalArtifactStorage(str(tmp_path / "storage"))
+    packfile = storage.root / "packfiles" / "00000000000000000000.pack"
+    packfile.parent.mkdir()
+    packfile.touch()
+
+    storage.initialize_empty_artifact_packfile(committed_written_bytes=None)
+
+    assert packfile.read_bytes() == b"\0"
+
+
+def test_packfile_location_accepts_zero_file_id() -> None:
+    key = packfile_storage_key(file_id=0, offset=0, size_bytes=0)
+
+    assert parse_packfile_storage_key(key) == local_backend.PackfileLocation(
+        file_id=0,
+        offset=0,
+        size_bytes=0,
+    )
 
 
 def test_allocated_write_rejects_signed_int64_overflow_before_open(
@@ -152,25 +242,61 @@ def test_local_artifact_storage_appends_and_reads_packfile_bytes(
     assert storage.get_bytes(second.storage_key) == b"beta"
 
 
-def test_local_artifact_storage_reads_only_the_requested_artifact_prefix(
+def test_packfile_allocator_flushes_its_pending_offset_before_locked_refresh(
     tmp_path,
-    _session_factory,
+    postgres_database_engine: Engine,
 ) -> None:
     storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
-    factory = _session_factory()
+    factory = sessionmaker(
+        bind=postgres_database_engine,
+        future=True,
+        autoflush=False,
+        expire_on_commit=False,
+    )
 
     with factory() as db:
+        bootstrap_database(db, storage=storage)
         first = storage.put_bytes(b"alpha", db=db)
         second = storage.put_bytes(b"beta", db=db)
         db.commit()
 
-    assert storage.get_bytes_prefix(first.storage_key, 3) == b"alp"
-    assert storage.get_bytes_prefix(first.storage_key, 100) == b"alpha"
-    assert storage.get_bytes_prefix(second.storage_key, 2) == b"be"
-    assert storage.get_bytes_prefix(second.storage_key, 0) == b""
+    assert first.storage_key == "artifact-pack://0/1/5"
+    assert second.storage_key == "artifact-pack://0/6/4"
+    assert (
+        storage.root / "packfiles" / "00000000000000000000.pack"
+    ).read_bytes() == b"\0alphabeta"
 
-    with pytest.raises(ValueError, match="non-negative"):
-        storage.get_bytes_prefix(first.storage_key, -1)
+
+def test_packfile_allocator_refreshes_stale_identity_map_after_external_append(
+    tmp_path,
+    postgres_database_engine: Engine,
+) -> None:
+    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
+    factory = sessionmaker(
+        bind=postgres_database_engine,
+        future=True,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+
+    with factory() as stale_session:
+        bootstrap_database(stale_session, storage=storage)
+        cached_file = stale_session.get(ArtifactFile, 0)
+        assert cached_file is not None and cached_file.written_bytes == 1
+
+        with factory() as external_session:
+            first = storage.put_bytes(b"alpha", db=external_session)
+            external_session.commit()
+
+        assert cached_file.written_bytes == 1
+        second = storage.put_bytes(b"beta", db=stale_session)
+        stale_session.commit()
+
+    assert first.storage_key == "artifact-pack://0/1/5"
+    assert second.storage_key == "artifact-pack://0/6/4"
+    assert (
+        storage.root / "packfiles" / "00000000000000000000.pack"
+    ).read_bytes() == b"\0alphabeta"
 
 
 def test_local_artifact_storage_refuses_missing_nonempty_packfile(
@@ -655,7 +781,7 @@ def test_content_addressed_artifact_reuse_keeps_one_content_key_row_and_one_pack
     assert len(synced_packfiles) == 1
 
 
-def test_empty_artifact_can_share_its_start_offset_with_following_payload(
+def test_empty_artifact_sentinel_reserves_byte_zero_before_following_payload(
     tmp_path,
     monkeypatch,
     _session_factory,
@@ -666,6 +792,7 @@ def test_empty_artifact_can_share_its_start_offset_with_following_payload(
     payload = b"bytes after the empty artifact"
 
     with factory() as db:
+        bootstrap_database(db, storage=storage)
         empty = shared_storage.store_artifact(
             db,
             b"",
@@ -678,14 +805,15 @@ def test_empty_artifact_can_share_its_start_offset_with_following_payload(
         )
         db.commit()
 
-        assert empty.id != nonempty.id
+        assert empty.id == 0
+        assert nonempty.id == pack_artifact_id(0, 1)
         assert empty.file_id == nonempty.file_id
         assert (empty.offset, empty.size_bytes) == (0, 0)
-        assert (nonempty.offset, nonempty.size_bytes) == (0, len(payload))
+        assert (nonempty.offset, nonempty.size_bytes) == (1, len(payload))
         assert db.query(Artifact).count() == 2
-        assert db.query(ArtifactFile).one().written_bytes == len(payload)
+        assert db.query(ArtifactFile).one().written_bytes == 1 + len(payload)
 
-    assert Path(storage.list_keys()[0]).read_bytes() == payload
+    assert Path(storage.list_keys()[0]).read_bytes() == b"\0" + payload
 
 
 @pytest.mark.parametrize("damage", ["missing", "truncated", "same_length_wrong"])
@@ -839,28 +967,6 @@ def test_local_artifact_storage_allows_single_payload_to_exceed_packfile_limit(
     assert stored.storage_key == "artifact-pack://1/0/6"
     assert followup.storage_key == "artifact-pack://2/0/2"
     assert storage.get_bytes(stored.storage_key) == b"larger"
-
-
-def test_local_artifact_storage_lists_packfiles_with_cursor(
-    tmp_path,
-    _session_factory,
-) -> None:
-    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1)
-    factory = _session_factory()
-
-    with factory() as db:
-        storage.put_bytes(b"a", db=db)
-        storage.put_bytes(b"b", db=db)
-        storage.put_bytes(b"c", db=db)
-        db.commit()
-
-    first = storage.list_keys_page(limit=2)
-    second = storage.list_keys_page(limit=2, cursor=first["next_cursor"])
-
-    assert first["has_more"] is True
-    assert len(first["keys"]) == 2
-    assert second["has_more"] is False
-    assert len(second["keys"]) == 1
 
 
 def test_packfile_storage_key_parser_round_trips() -> None:

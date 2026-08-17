@@ -12,6 +12,22 @@ from webarchiver.site_ai.tools import SiteAiToolContext, build_site_ai_tool_exec
 _DEFAULT_CANDIDATE_SCOPE_ID = "job-test"
 
 
+@pytest.mark.parametrize(
+    "content",
+    (
+        "apex_id=-2147483648 was inspected",
+        "package_id=-1 was selected",
+        "job id: -7 completed",
+    ),
+)
+def test_candidate_noise_detects_signed_run_specific_identifiers(
+    content: str,
+) -> None:
+    assert "run_specific_identifier" in review_assets.candidate_knowledge_noise_issues(
+        content
+    )
+
+
 def test_default_knowledge_index_matches_checked_in_human_promotion_policy(
     tmp_path,
     monkeypatch,

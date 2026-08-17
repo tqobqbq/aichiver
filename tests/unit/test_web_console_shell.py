@@ -78,13 +78,11 @@ def test_frontend_sources_target_operational_apis() -> None:
     source = _frontend_source_text()
 
     assert "/api/readiness" in source
-    assert "/api/overview" in source
     assert "/api/overview/operator" in source
     assert "/api/frontier/summary" in source
     assert "/api/captures" in source
     assert "/api/archive/captures" in source
     assert "/api/frontier/run-next" in source
-    assert "/api/search" in source
     assert "/api/tables" in source
     assert "/api/archive/history" in source
     assert "/render/" in source

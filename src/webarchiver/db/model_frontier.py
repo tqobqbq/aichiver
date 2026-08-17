@@ -1,36 +1,43 @@
 from __future__ import annotations
 
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import (
     Boolean,
-    DateTime,
+    CheckConstraint,
     ForeignKey,
+    Identity,
     Index,
-    LargeBinary,
     String,
     Text,
     UniqueConstraint,
-    func,
     text,
 )
+from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
-from webarchiver.db.enums import CrawlPlanStatus, TopicPageLabel, TopicTermStatus
+from webarchiver.db.enums import (
+    CrawlPlanStatus,
+    GetUrlErrorKind,
+    TopicPageLabel,
+    TopicTermStatus,
+)
 from webarchiver.db.model_base import (
     Base,
     JSONB,
+    PROJECT_SECOND_NOW_SQL,
+    ProjectSecond,
     SignedInt16,
     SignedInt16Enum,
     SignedInt32,
     SignedInt64,
 )
+from webarchiver.db.sequence_policy import HIGH_THROUGHPUT_SEQUENCE_CACHE
 
 
 class GetUrl(Base):
-    """One archivable GET resource. Scheduling is sweep-based: a row is due
-    when `last_attempted_at` predates the current round; there is no state
-    machine and no claim lease (single crawl process per database)."""
+    """Immutable identity of one archivable GET resource."""
 
     __tablename__ = "get_urls"
     __table_args__ = (
@@ -42,30 +49,73 @@ class GetUrl(Base):
         ),
     )
 
+    id: Mapped[int] = mapped_column(
+        SignedInt32,
+        Identity(cache=HIGH_THROUGHPUT_SEQUENCE_CACHE),
+        primary_key=True,
+    )
+    full_domain_id: Mapped[int] = mapped_column(SignedInt32)
+    is_https: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    path_digest: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        nullable=False,
+    )
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class GetUrlState(Base):
+    """Narrow mutable scheduling and scoring state for exactly one GET URL."""
+
+    __tablename__ = "get_url_states"
+    __table_args__ = (
+        CheckConstraint(
+            "last_error_kind BETWEEN 0 AND 20",
+            name="ck_get_url_states_last_error_kind_code",
+        ),
+    )
+
     last_capture_id: Mapped[int | None] = mapped_column(SignedInt64, nullable=True)
     last_attempted_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        ProjectSecond, nullable=True
     )
     last_success_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        ProjectSecond, nullable=True
     )
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
-    full_domain_id: Mapped[int] = mapped_column(
+    url_id: Mapped[int] = mapped_column(
         SignedInt32,
-        ForeignKey("full_domains.id"),
+        primary_key=True,
+        autoincrement=False,
     )
-    score: Mapped[int] = mapped_column(SignedInt16, default=0, nullable=False)
-    topic_score: Mapped[int] = mapped_column(SignedInt16, default=0, nullable=False)
-    uncertainty: Mapped[int] = mapped_column(SignedInt16, default=100, nullable=False)
-    consecutive_failures: Mapped[int] = mapped_column(SignedInt16, default=0, nullable=False)
+    score: Mapped[int] = mapped_column(
+        SignedInt16,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    topic_score: Mapped[int] = mapped_column(
+        SignedInt16,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    uncertainty: Mapped[int] = mapped_column(
+        SignedInt16,
+        default=100,
+        server_default=text("100"),
+        nullable=False,
+    )
+    consecutive_failures: Mapped[int] = mapped_column(
+        SignedInt16,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
     last_http_status: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
-    is_https: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    path_digest: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
-    path: Mapped[str] = mapped_column(Text, nullable=False)
-    original_url: Mapped[str] = mapped_column(Text, nullable=False)
+    last_error_kind: Mapped[GetUrlErrorKind | None] = mapped_column(
+        SignedInt16Enum(GetUrlErrorKind),
+        nullable=True,
+    )
     suppression_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    last_error_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class PostUrl(Base):
@@ -84,20 +134,19 @@ class PostUrl(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
-    full_domain_id: Mapped[int] = mapped_column(
+    id: Mapped[int] = mapped_column(
         SignedInt32,
-        ForeignKey("full_domains.id"),
+        Identity(cache=HIGH_THROUGHPUT_SEQUENCE_CACHE),
+        primary_key=True,
     )
-    request_content_type_code: Mapped[int] = mapped_column(
-        SignedInt32,
-        ForeignKey("content_type_codes.id"),
-    )
+    full_domain_id: Mapped[int] = mapped_column(SignedInt32)
+    request_content_type_code: Mapped[int] = mapped_column(SignedInt32)
     is_https: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    path_digest: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
+    path_digest: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        nullable=False,
+    )
     path: Mapped[str] = mapped_column(Text, nullable=False)
-    original_url: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class SweepState(Base):
@@ -106,31 +155,29 @@ class SweepState(Base):
     from here and the round predicate filters already-attempted rows."""
 
     __tablename__ = "sweep_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_sweep_state_singleton"),
+        CheckConstraint(
+            "cursor >= 0",
+            name="ck_sweep_state_cursor_non_negative",
+        ),
+        CheckConstraint(
+            "sweep_started_at >= 0",
+            name="ck_sweep_state_started_project_second",
+        ),
+    )
 
     sweep_started_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        ProjectSecond,
+        nullable=True,
     )
     cursor: Mapped[int] = mapped_column(SignedInt32, default=0, nullable=False)
-    round_number: Mapped[int] = mapped_column(SignedInt32, default=1, nullable=False)
     id: Mapped[int] = mapped_column(
         SignedInt16,
         primary_key=True,
         autoincrement=False,
         default=1,
     )
-
-
-class SweepCompletion(Base):
-    """Short-lived proof that one selected URL settled in one sweep round."""
-
-    __tablename__ = "sweep_completions"
-
-    url_id: Mapped[int] = mapped_column(
-        SignedInt32,
-        primary_key=True,
-        autoincrement=False,
-    )
-
 
 class CrawlPlan(Base):
     """One logical active-crawl entrypoint owned by an apex.
@@ -142,23 +189,28 @@ class CrawlPlan(Base):
     fixed-tail id round, at the accepted cost that sparse-due scans and the
     earliest-wakeup query may inspect many active rows.
     It passes ``entrypoint`` to the apex's current package under a slice budget.
-    The platform knows only exception semantics: a normal return reschedules
-    (or completes a one-shot), ``BudgetExhausted`` continues next tick, any
-    other exception counts toward ``degraded`` — the repair signal. Plan
-    failures never freeze the apex; the plan's own cursor lives in its
+    Plan failures never freeze the apex; the plan's own cursor lives in its
     package's custom tables.
     """
 
     __tablename__ = "crawl_plans"
     __table_args__ = (
         UniqueConstraint("apex_domain_id", "entrypoint", name="uq_crawl_plans_entry"),
+        CheckConstraint(
+            "next_run_at >= 0",
+            name="ck_crawl_plans_next_run_project_second",
+        ),
+        CheckConstraint(
+            "last_run_at >= 0",
+            name="ck_crawl_plans_last_run_project_second",
+        ),
     )
 
     next_run_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
+        ProjectSecond(deadline=True), nullable=False
     )  # earliest eligible start
     last_run_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        ProjectSecond, nullable=True
     )
     id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
     apex_domain_id: Mapped[int] = mapped_column(
@@ -198,16 +250,21 @@ class FullDomain(Base):
         SignedInt32,
         ForeignKey("apex_domains.id"),
     )
-    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     subdomain: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class TopicPageLabelRecord(Base):
     __tablename__ = "topic_page_labels"
+    __table_args__ = (
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_topic_page_labels_created_at_project_second",
+        ),
+    )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
@@ -241,11 +298,15 @@ class TopicTermCandidate(Base):
     __tablename__ = "topic_term_candidates"
     __table_args__ = (
         UniqueConstraint("term", name="uq_topic_term_candidates_term"),
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_topic_term_candidates_created_at_project_second",
+        ),
     )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)

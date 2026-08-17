@@ -3,21 +3,11 @@ from __future__ import annotations
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs
 
 import pytest
-from sqlalchemy import Engine
-from sqlalchemy.orm import sessionmaker
 
-from webarchiver.capture.escalation import CaptureRequest
-from webarchiver.capture.escalation.credentials import store_credential
-from webarchiver.capture.escalation.orchestrator import CaptureOrchestrator
-from webarchiver.capture.escalation.session import ApexSessionStore
 from webarchiver.capture.playwright_capture import capture_with_playwright
 from webarchiver.capture.requests_capture import fetch_url
-from webarchiver.db.bootstrap import bootstrap_database
-from webarchiver.settings import Settings
-from webarchiver.storage.shared import get_or_create_apex_domain
 
 
 pytestmark = [pytest.mark.integration, pytest.mark.live_network]
@@ -40,21 +30,6 @@ def local_site() -> str:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-
-
-@pytest.fixture
-def db(postgres_database_engine: Engine):
-    Session = sessionmaker(bind=postgres_database_engine, future=True)
-    session = Session()
-    bootstrap_database(session)
-    try:
-        yield session
-    finally:
-        session.close()
-
-
-def _fetch_request(request: CaptureRequest | str):
-    return fetch_url(request.url if isinstance(request, CaptureRequest) else request)
 
 
 def test_requests_capture_fetches_local_static_site(local_site: str) -> None:
@@ -80,63 +55,6 @@ def test_playwright_capture_renders_local_static_site(monkeypatch, local_site: s
     assert result.metadata["transport"] == "playwright"
     assert "rendered by playwright" in (result.html or "")
     assert any(request["url"] == f"{local_site}/app" for request in result.metadata["network_requests"])
-
-
-def test_escalation_smoke_tags_simulated_cloudflare(db, local_site: str) -> None:
-    orchestrator = CaptureOrchestrator(
-        settings=Settings(default_request_timeout_seconds=2, default_playwright_timeout_seconds=2),
-        browser_transport=_fetch_request,
-    )
-
-    result = orchestrator.capture(
-        CaptureRequest(f"{local_site}/cloudflare"),
-        requests_transport=_fetch_request,
-        db=db,
-    )
-
-    assert result.metadata["escalation"] == {"outcome": "challenge", "challenge_kind": "cloudflare"}
-
-
-def test_escalation_smoke_tags_simulated_captcha(db, local_site: str) -> None:
-    orchestrator = CaptureOrchestrator(
-        settings=Settings(default_request_timeout_seconds=2, default_playwright_timeout_seconds=2),
-        browser_transport=_fetch_request,
-    )
-
-    result = orchestrator.capture(
-        CaptureRequest(f"{local_site}/captcha"),
-        requests_transport=_fetch_request,
-        db=db,
-    )
-
-    assert result.metadata["escalation"] == {"outcome": "challenge", "challenge_kind": "recaptcha"}
-
-
-def test_escalation_smoke_logs_in_to_local_form(db, local_site: str) -> None:
-    private_url = f"{local_site}/private"
-    apex = get_or_create_apex_domain(db, private_url)
-    db.flush()
-    store_credential(
-        db,
-        apex_domain_id=apex.id,
-        login_url=f"{local_site}/login",
-        username="alice",
-        secret="secret",
-        success_markers=["Logout"],
-    )
-    orchestrator = CaptureOrchestrator(settings=Settings(default_request_timeout_seconds=2))
-
-    result = orchestrator.capture(
-        CaptureRequest(private_url),
-        requests_transport=_fetch_request,
-        db=db,
-    )
-
-    assert result.status_code == 200
-    assert "private content" in (result.html or "")
-    state = ApexSessionStore(db).load(apex.id)
-    assert state.auth_state == "logged_in"
-    assert "sid" in {cookie["name"] for cookie in state.cookies["cookies"]}
 
 
 def test_requests_capture_fetches_configured_external_url() -> None:
@@ -182,45 +100,8 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 document.querySelector("#status").textContent = "rendered by playwright";
                 </script></body></html>""",
             )
-        elif self.path == "/cloudflare":
-            self._send(
-                503,
-                "<html><title>Just a moment...</title><div id='challenge-platform'></div></html>",
-                {"cf-mitigated": "challenge"},
-            )
-        elif self.path == "/captcha":
-            self._send(200, '<html><body><form><div class="g-recaptcha" data-sitekey="local"></div></form></body></html>')
-        elif self.path == "/private":
-            cookie = self.headers.get("Cookie", "")
-            if "sid=ok" in cookie:
-                self._send(200, "<html><body>private content</body></html>")
-            else:
-                self._send(
-                    200,
-                    '<html><body><form><input name="username"><input type="password" name="password"></form></body></html>',
-                )
-        elif self.path == "/login":
-            self._send(
-                200,
-                """<html><body><form method="post">
-                <input type="hidden" name="csrf" value="token">
-                <input name="username"><input type="password" name="password">
-                <button type="submit">Sign in</button></form></body></html>""",
-                {"Set-Cookie": "login_form=1; Path=/"},
-            )
         else:
             self._send(404, "not found", {"content-type": "text/plain"})
-
-    def do_POST(self) -> None:
-        if self.path != "/login":
-            self._send(404, "not found", {"content-type": "text/plain"})
-            return
-        length = int(self.headers.get("Content-Length") or "0")
-        fields = parse_qs(self.rfile.read(length).decode("utf-8"))
-        if fields.get("username") == ["alice"] and fields.get("password") == ["secret"] and fields.get("csrf") == ["token"]:
-            self._send(200, "<html><body>Logout</body></html>", {"Set-Cookie": "sid=ok; Path=/"})
-        else:
-            self._send(403, "forbidden", {"content-type": "text/plain"})
 
     def log_message(self, format: str, *args: object) -> None:
         return

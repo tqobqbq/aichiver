@@ -1,4 +1,3 @@
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -7,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from webarchiver.artifact_identity import artifact_content_hash, artifact_content_key
+from webarchiver.capture_identity import pack_capture_id
 from webarchiver.api.app import create_app
 from webarchiver.api.deps import db_session
 from webarchiver.api.routes_replay import render_router, router
@@ -15,6 +15,10 @@ from webarchiver.request_identity import (
     DEFAULT_MULTIPART_BOUNDARY,
     render_http_content_type,
 )
+from webarchiver.time import PROJECT_EPOCH_UTC, encode_project_second, unix_seconds
+
+
+EPOCH_UNIX_SECOND = unix_seconds(PROJECT_EPOCH_UTC)
 
 
 def _client(*, replay_origin: bool = False) -> TestClient:
@@ -33,10 +37,14 @@ def _client(*, replay_origin: bool = False) -> TestClient:
 def _selection(*, kind: str = "get", capture_second: int = 100, status: int = 200) -> ReplaySelection:
     payload = b"stored"
     content_key = artifact_content_key(payload)
+    capture_id = pack_capture_id(
+        encode_project_second(PROJECT_EPOCH_UTC) + capture_second,
+        0,
+        1,
+    )
     capture = SimpleNamespace(
-        id=7,
+        id=capture_id,
         final_url_override=None,
-        finished_at=datetime.fromtimestamp(capture_second, tz=UTC),
         http_status=status,
         content_type_code=None,
     )
@@ -50,10 +58,12 @@ def _selection(*, kind: str = "get", capture_second: int = 100, status: int = 20
     return ReplaySelection(
         kind=kind,
         capture=capture,
+        url=SimpleNamespace(id=3),
         artifact=artifact,
         original_url="https://example.com/page",
-        capture_second=capture_second,
-        candidate_count=3,
+        capture_second=EPOCH_UNIX_SECOND + capture_second,
+        response_content_type="application/octet-stream",
+        probe_candidate_count=2,
     )
 
 
@@ -97,10 +107,10 @@ def test_replay_origin_get_selects_by_target_time_and_rewrites_html() -> None:
         )
 
     assert response.status_code == 203
-    assert "http://replay.localhost:8000/render/95/https://example.com/logo.png" in response.text
+    assert f"http://replay.localhost:8000/render/{EPOCH_UNIX_SECOND + 95}/https://example.com/logo.png" in response.text
     assert "data-webarchiver-replay-runtime" in response.text
-    assert response.headers["x-archive-candidate-count"] == "3"
-    assert response.headers["x-archive-capture-timestamp"] == "95"
+    assert response.headers["x-archive-candidate-count"] == "2"
+    assert response.headers["x-archive-capture-timestamp"] == str(EPOCH_UNIX_SECOND + 95)
     assert "connect-src 'self'" in response.headers["content-security-policy"]
     assert "frame-ancestors http://localhost:8000 http://replay.localhost:8000" in response.headers[
         "content-security-policy"
@@ -123,7 +133,7 @@ def test_child_resource_uses_selected_parent_capture_second() -> None:
         )
 
     assert response.status_code == 200
-    assert "http://replay.localhost:8000/render/91/https://example.com/image.png" in response.text
+    assert f"http://replay.localhost:8000/render/{EPOCH_UNIX_SECOND + 91}/https://example.com/image.png" in response.text
 
 
 @pytest.mark.parametrize(
@@ -396,3 +406,4 @@ def test_timegate_accepts_unix_timestamp_and_redirects_to_wayback_path() -> None
 def test_removed_urlkey_coverage_endpoint_is_not_routed() -> None:
     response = _client().get("/api/replay/urlkey-index-coverage-profile")
     assert response.status_code == 404
+

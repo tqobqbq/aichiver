@@ -12,7 +12,6 @@ from webarchiver.db.session import (
     build_session_factory,
     fail_closed_savepoint,
     release_savepoint,
-    rollback_only_savepoint,
 )
 from webarchiver.db.roles import set_dbapi_owner_role
 from webarchiver.route_packages.execution_context import (
@@ -399,24 +398,6 @@ def test_fail_closed_savepoint_releases_successful_body() -> None:
         events.append("body")
 
     assert events == ["opened", "body", "released"]
-
-
-def test_rollback_only_savepoint_discards_successful_body() -> None:
-    events: list[str] = []
-
-    class Savepoint:
-        def rollback(self) -> None:
-            events.append("rolled back")
-
-    class Database:
-        def begin_nested(self) -> Savepoint:
-            events.append("opened")
-            return Savepoint()
-
-    with rollback_only_savepoint(Database()):  # type: ignore[arg-type]
-        events.append("body")
-
-    assert events == ["opened", "body", "rolled back"]
 
 
 def test_uncertain_savepoint_release_aborts_the_root_until_explicit_rollback() -> None:

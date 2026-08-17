@@ -9,6 +9,10 @@ from enum import StrEnum
 from threading import Condition
 from typing import Generic, Protocol, Self, TypeVar
 
+from webarchiver.integer_limits import (
+    validate_nonzero_signed_int32,
+    validate_signed_int32,
+)
 from webarchiver.route_packages.execution_context import bind_execution_scope
 from webarchiver.route_packages.gates import (
     GLOBAL_EXECUTION_GATE,
@@ -734,8 +738,7 @@ class RouteSelectionScope(
                 self._condition.notify_all()
 
     def _admit(self, apex_id: int) -> RouteAdmission[RuntimeSnapshotT_co]:
-        if not isinstance(apex_id, int) or isinstance(apex_id, bool) or apex_id < 0:
-            raise ValueError("apex_id must be a non-negative integer")
+        apex_id = validate_signed_int32(apex_id, label="apex_id")
         first = self._read_state(apex_id)
         if isinstance(first, RouteAdmission):
             return first
@@ -1033,16 +1036,10 @@ def _state_error(
         or state.apex_id != expected_apex_id
     ):
         return RouteReason.INVALID_STATE
-    if (
-        not isinstance(state.current_package_id, int)
-        or isinstance(state.current_package_id, bool)
-        or state.current_package_id < 0
-    ):
+    if not _is_signed_int32(state.current_package_id):
         return RouteReason.INVALID_STATE
     if state.pending_package_id is not None and (
-        not isinstance(state.pending_package_id, int)
-        or isinstance(state.pending_package_id, bool)
-        or state.pending_package_id < 0
+        not _is_nonzero_signed_int32(state.pending_package_id)
     ):
         return RouteReason.INVALID_STATE
     if not isinstance(state.waiting, bool):
@@ -1058,6 +1055,22 @@ def _state_error(
     if (state.runtime_revision is None) != (state.runtime_snapshot is None):
         return RouteReason.INVALID_STATE
     return None
+
+
+def _is_signed_int32(value: object) -> bool:
+    try:
+        validate_signed_int32(value, label="database identity")
+    except ValueError:
+        return False
+    return True
+
+
+def _is_nonzero_signed_int32(value: object) -> bool:
+    try:
+        validate_nonzero_signed_int32(value, label="database identity")
+    except ValueError:
+        return False
+    return True
 
 
 def _cancellation_reason(state: RouteState[object]) -> RouteReason | None:

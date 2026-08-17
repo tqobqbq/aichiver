@@ -5,7 +5,14 @@ from collections import Counter
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import TopicPageLabelRecord, GetUrl
+from webarchiver.db.models import (
+    ApexDomain,
+    FullDomain,
+    GetUrl,
+    GetUrlState,
+    TopicPageLabelRecord,
+)
+from webarchiver.url_identity import reconstruct_persisted_url
 
 
 def select_candidates(
@@ -21,26 +28,43 @@ def select_candidates(
     bounded_limit = min(limit, 1000)
     bounded_pool_limit = min(max(candidate_pool_limit, bounded_limit), 10_000)
     rows = (
-        db.query(GetUrl)
+        db.query(GetUrl, GetUrlState, FullDomain, ApexDomain)
+        .join(GetUrlState, GetUrlState.url_id == GetUrl.id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
         .filter(
-            GetUrl.is_deleted.is_(False),
-            GetUrl.suppression_reason.is_(None),
+            GetUrlState.suppression_reason.is_(None),
         )
         .order_by(
-            GetUrl.uncertainty.desc(),
-            GetUrl.topic_score.desc(),
-            GetUrl.score.desc(),
+            GetUrlState.uncertainty.desc(),
+            GetUrlState.topic_score.desc(),
+            GetUrlState.score.desc(),
             GetUrl.id.asc(),
         )
         .limit(bounded_pool_limit)
         .all()
     )
-    labeled_url_ids = _labeled_url_ids(db, rows)
+    labeled_url_ids = _labeled_url_ids(
+        db,
+        [url for url, _state, _domain, _apex in rows],
+    )
     candidates = [
         candidate
-        for url in rows
+        for url, state, full_domain, apex in rows
         if url.id not in labeled_url_ids
-        and (candidate := _candidate(url)) is not None
+        and (
+            candidate := _candidate(
+                url,
+                state,
+                original_url=reconstruct_persisted_url(
+                    apex_hostname=str(apex.apex_hostname),
+                    subdomain=full_domain.subdomain,
+                    is_https=bool(url.is_https),
+                    path=str(url.path),
+                ),
+            )
+        )
+        is not None
     ]
     candidates.sort(key=lambda item: (-int(item["review_priority"]), int(item["url_id"])))
     selected = candidates[:bounded_limit]
@@ -85,14 +109,18 @@ def _labeled_url_ids(db: Session, rows: list[GetUrl]) -> set[int]:
     return {int(label.url_id) for label in labels if isinstance(getattr(label, "url_id", None), int)}
 
 
-def _candidate(url: GetUrl) -> dict[str, object] | None:
-    topic_score = _bounded_int(url.topic_score, minimum=0, maximum=100)
-    uncertainty_score = _bounded_int(url.uncertainty, minimum=0, maximum=100)
-    priority_score = _bounded_int(url.score, minimum=0, maximum=100)
+def _candidate(
+    url: GetUrl,
+    state: GetUrlState,
+    *,
+    original_url: str,
+) -> dict[str, object] | None:
+    topic_score = _bounded_int(state.topic_score, minimum=0, maximum=100)
+    uncertainty_score = _bounded_int(state.uncertainty, minimum=0, maximum=100)
+    priority_score = _bounded_int(state.score, minimum=0, maximum=100)
     boundary_bonus = max(0, 40 - abs(topic_score - 50))
     if uncertainty_score < 70 and boundary_bonus < 30:
         return None
-    original_url = str(url.original_url or "")
     return {
         "url_id": int(url.id),
         "topic_score": topic_score,

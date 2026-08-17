@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.route_packages.execution_context import bind_execution_scope
 from webarchiver.db.models import (
     ApexDomain,
@@ -62,7 +63,7 @@ from webarchiver.site_ai.workflow_state import (
     STATE_VALIDATING,
     JobSnapshot,
 )
-from webarchiver.storage.shared import path_digest
+from webarchiver.url_identity import path_digest
 
 GLOBAL_LIMITS = {
     "validation": {"wall_seconds": 10},
@@ -165,11 +166,12 @@ def _job(
     apex_id: int,
     target_package_id: int | None,
     operation: str,
+    job_id: int = 91,
     instruction: str | None = None,
     claim_epoch: int = 4,
 ) -> JobSnapshot:
     return JobSnapshot(
-        job_id=91,
+        job_id=job_id,
         apex_domain_id=apex_id,
         target_package_id=target_package_id,
         operation=operation,
@@ -219,7 +221,6 @@ def harness(
                 site_ai_package_id=0,
                 pending_site_ai_package_id=None,
                 site_ai_package_waiting=True,
-                is_deleted=False,
             )
         )
         db.commit()
@@ -293,7 +294,6 @@ def test_target_catalog_excludes_every_package_with_an_unfinished_writer(
                 apex_hostname="writer.example",
                 site_ai_package_id=2,
                 site_ai_package_waiting=True,
-                is_deleted=False,
             )
         )
         db.flush()
@@ -355,10 +355,10 @@ def test_target_catalog_excludes_every_package_with_an_unfinished_writer(
     assert "package 0 is intentionally unavailable" in prompt
 
 
-def test_target_selection_returns_only_a_verified_catalog_package(
+def test_target_selection_returns_a_verified_negative_catalog_package(
     harness: SimpleNamespace,
 ) -> None:
-    tree = harness.publish(7, "selected")
+    tree = harness.publish(-7, "selected")
 
     def choose(**kwargs: object) -> SimpleNamespace:
         workspace = Path(kwargs["workspace"])
@@ -368,14 +368,14 @@ def test_target_selection_returns_only_a_verified_catalog_package(
                 "current_bindings": 0,
                 "digest": tree.digest,
                 "files": 2,
-                "package_id": 7,
-                "source": "packages/7/",
+                "package_id": -7,
+                "source": "packages/-7/",
                 "source_bytes": sum(len(entry.data) for entry in tree.entries),
             }
         ]
         return SimpleNamespace(
             choice="reuse",
-            package_id=7,
+            package_id=-7,
             metrics={"turn_count": 1},
         )
 
@@ -385,7 +385,7 @@ def test_target_selection_returns_only_a_verified_catalog_package(
     )
 
     assert decision.kind is TargetKind.EXISTING
-    assert decision.package_id == 7
+    assert decision.package_id == -7
     assert generator.last_selection_metrics == {
         "job_id": 91,
         "claim_epoch": 4,
@@ -534,11 +534,12 @@ def test_adapter_conversation_binds_job_workspace_and_distinct_invocations(
 
 def _authoring_inputs_for_identity(
     *,
+    apex_id: int = 10,
     hostname: str = "target.example",
     context: object | None = None,
 ) -> object:
     return adapter_module._AuthoringInputs(
-        apex=SimpleNamespace(id=10, apex_hostname=hostname),
+        apex=SimpleNamespace(id=apex_id, apex_hostname=hostname),
         model_context=(
             {
                 "entry_urls": [
@@ -551,6 +552,159 @@ def _authoring_inputs_for_identity(
             else context
         ),
         sensitive_audit_values={},
+    )
+
+
+@pytest.mark.parametrize(
+    "apex_id",
+    (-(1 << 31), -1, 0, (1 << 31) - 1),
+)
+def test_authoring_identity_accepts_signed_int32_apex_ids(apex_id: int) -> None:
+    job = _job(
+        apex_id=apex_id,
+        target_package_id=7,
+        operation=OP_REUSE,
+    )
+
+    digest = adapter_module._authoring_conversation_identity_sha256(
+        job,
+        _authoring_inputs_for_identity(apex_id=apex_id),  # type: ignore[arg-type]
+    )
+
+    assert len(digest) == 64
+
+
+@pytest.mark.parametrize(
+    "job_id",
+    (SIGNED_INT32_MIN, -1, 0, SIGNED_INT32_MAX),
+)
+def test_authoring_identity_accepts_signed_int32_job_ids(job_id: int) -> None:
+    job = _job(
+        apex_id=10,
+        target_package_id=7,
+        operation=OP_REUSE,
+        job_id=job_id,
+    )
+
+    digest = adapter_module._authoring_conversation_identity_sha256(
+        job,
+        _authoring_inputs_for_identity(),  # type: ignore[arg-type]
+    )
+
+    assert len(digest) == 64
+
+
+@pytest.mark.parametrize(
+    "job_id",
+    (True, SIGNED_INT32_MIN - 1, SIGNED_INT32_MAX + 1),
+)
+def test_authoring_identity_rejects_non_signed_int32_job_ids(
+    job_id: object,
+) -> None:
+    job = _job(
+        apex_id=10,
+        target_package_id=7,
+        operation=OP_REUSE,
+        job_id=job_id,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(
+        AgentWorkflowAdapterError,
+        match="generation authoring identity is invalid",
+    ):
+        adapter_module._authoring_conversation_identity_sha256(
+            job,
+            _authoring_inputs_for_identity(),  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    (SIGNED_INT32_MIN, -1, 1, SIGNED_INT32_MAX),
+)
+def test_authoring_identity_accepts_nondefault_signed_package_ids(
+    package_id: int,
+) -> None:
+    job = _job(
+        apex_id=10,
+        target_package_id=package_id,
+        operation=OP_REUSE,
+    )
+
+    digest = adapter_module._authoring_conversation_identity_sha256(
+        job,
+        _authoring_inputs_for_identity(),  # type: ignore[arg-type]
+    )
+
+    assert len(digest) == 64
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    (True, 0, SIGNED_INT32_MIN - 1, SIGNED_INT32_MAX + 1),
+)
+def test_authoring_identity_rejects_default_or_non_database_package_id(
+    package_id: object,
+) -> None:
+    job = _job(
+        apex_id=10,
+        target_package_id=package_id,  # type: ignore[arg-type]
+        operation=OP_REUSE,
+    )
+
+    with pytest.raises(
+        AgentWorkflowAdapterError,
+        match="generation authoring identity is invalid",
+    ):
+        adapter_module._authoring_conversation_identity_sha256(
+            job,
+            _authoring_inputs_for_identity(),  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "apex_id",
+    (-(1 << 31) - 1, 1 << 31, True),
+)
+def test_authoring_identity_rejects_non_signed_int32_apex_ids(
+    apex_id: object,
+) -> None:
+    job = _job(
+        apex_id=apex_id,  # type: ignore[arg-type]
+        target_package_id=7,
+        operation=OP_REUSE,
+    )
+
+    with pytest.raises(
+        AgentWorkflowAdapterError,
+        match="generation authoring identity is invalid",
+    ):
+        adapter_module._authoring_conversation_identity_sha256(
+            job,
+            _authoring_inputs_for_identity(
+                apex_id=apex_id,  # type: ignore[arg-type]
+            ),
+        )
+
+
+@pytest.mark.parametrize("apex_id", (-1, 0))
+def test_candidate_baseline_lookup_does_not_treat_apex_id_as_absent(
+    harness: SimpleNamespace,
+    apex_id: int,
+) -> None:
+    generator = harness.adapter()
+    baseline = review_assets.capture_candidate_knowledge_baseline(
+        apex_domain_id=apex_id,
+        candidate_scope_id="job-test",
+    )
+    generator._candidate_knowledge_review_baselines[(apex_id, "job-test")] = baseline
+
+    assert (
+        generator.candidate_knowledge_review_baseline(
+            apex_domain_id=apex_id,
+            candidate_scope_id="job-test",
+        )
+        is baseline
     )
 
 
@@ -852,12 +1006,10 @@ def test_generation_keeps_database_and_proxy_values_in_host_audit_only(
                     id=20,
                     apex_domain_id=10,
                     subdomain=None,
-                    is_deleted=False,
                 ),
                 ProxyEndpoint(
                     id=22,
                     proxy_url=proxy_url,
-                    is_deleted=False,
                 ),
             )
         )
@@ -869,8 +1021,6 @@ def test_generation_keeps_database_and_proxy_values_in_host_audit_only(
                 is_https=True,
                 path="/entry",
                 path_digest=path_digest("/entry"),
-                original_url="https://target.example/entry",
-                is_deleted=False,
             )
         )
         db.commit()

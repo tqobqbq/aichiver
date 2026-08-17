@@ -12,3 +12,5 @@ frontend/node_modules/
 *.tsbuildinfo
 src/webarchiver/web/dist/
 build/
+# Local-only experiment workspace.
+/local_experiments/

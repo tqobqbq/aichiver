@@ -66,23 +66,6 @@ class ProxySelection:
     retry_at: datetime | None = None
 
 
-def proxy_endpoint_cache_info() -> dict[str, object]:
-    with _LOCK:
-        return {
-            "profile": "webarchiver-proxy-endpoint-cache-v1",
-            "scope": "single_process_memory",
-            "ttl_seconds": _TTL_SECONDS,
-            "cached_entries": len(_CACHE),
-        }
-
-
-def clear_proxy_endpoint_cache() -> None:
-    global _CACHE_EXPIRES_AT
-    with _LOCK:
-        _CACHE.clear()
-        _CACHE_EXPIRES_AT = 0.0
-
-
 class ProxyPool:
     def __init__(self, db: Session, settings: Settings | None = None) -> None:
         self.db = db
@@ -128,21 +111,6 @@ class ProxyPool:
         if not available:
             return None
         return self._pin(state, self._best(available), now)
-
-    def cooldown_retry_at(self, *, now: datetime | None = None) -> datetime | None:
-        """Return the earliest retry time when every configured route is cooling.
-
-        ``None`` means the pool is disabled, has no active endpoints, or has an
-        endpoint available now.  Callers can therefore distinguish temporary
-        pool exhaustion from the intentional direct-fetch cases without
-        learning endpoint material or clearing process-local cooldown state.
-        """
-
-        if not self.settings.proxy_pool_enabled:
-            return None
-        now = _as_utc(now or datetime.now(UTC))
-        assert now is not None
-        return self._cooldown_retry_at(self._candidates(), now)
 
     def report_success(self, proxy_id: int | None, *, now: datetime | None = None) -> None:
         row = self._row(proxy_id)
@@ -218,7 +186,6 @@ class ProxyPool:
             self.db.query(ProxyEndpoint)
             .filter(
                 ProxyEndpoint.enabled.is_(True),
-                ProxyEndpoint.is_deleted.is_(False),
                 ProxyEndpoint.health != ProxyHealth.DEAD,
             )
             .all()
@@ -296,7 +263,7 @@ def build_proxy_pool_status(db: Session, settings: Settings | None = None, *, no
     settings = settings or get_settings()
     now = _as_utc(now or datetime.now(UTC))
     assert now is not None
-    base = db.query(ProxyEndpoint).filter(ProxyEndpoint.is_deleted.is_(False))
+    base = db.query(ProxyEndpoint)
     total_count = base.count()
     enabled_count = base.filter(ProxyEndpoint.enabled.is_(True)).count()
     dead_count = base.filter(ProxyEndpoint.health == ProxyHealth.DEAD).count()

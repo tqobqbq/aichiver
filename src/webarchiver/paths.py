@@ -17,10 +17,6 @@ def site_packages_root_in(scripts_root: Path | str) -> Path:
     return Path(scripts_root) / SITE_PACKAGES_DIRNAME
 
 
-def site_package_dir_in(scripts_root: Path | str, script_id: int) -> Path:
-    return site_packages_root_in(scripts_root) / str(script_id)
-
-
 def scripts_root() -> Path:
     from webarchiver.settings import get_settings
 

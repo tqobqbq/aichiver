@@ -7,20 +7,24 @@ from collections import Counter
 from sqlalchemy.orm import Session
 
 from webarchiver.ai.cli_runtime import build_sandbox_provider_status
-from webarchiver.application.storage_lifecycle import build_artifact_storage_health
+from webarchiver.artifact_locator import artifact_id_wire
+from webarchiver.application.artifact_storage_health import build_artifact_storage_health
 from webarchiver.capture.escalation.adapters import solver_statuses
 from webarchiver.capture.escalation.credentials import build_credential_encryption_status
 from webarchiver.capture.escalation.proxy_pool import build_proxy_pool_status
+from webarchiver.db.bootstrap import require_empty_artifact
 from webarchiver.db.models import (
     ApexDomain,
     GetCapture,
     GetUrl,
+    GetUrlState,
     LlmJob,
     PostCapture,
     SiteAiPackage,
 )
 from webarchiver.db.schema_status import build_schema_status
 from webarchiver.settings import DEFAULT_SECRET_KEY, Settings, get_settings
+from webarchiver.storage.local_backend import LocalArtifactStorage
 
 _PLACEHOLDER_SECRET_KEYS = {
     DEFAULT_SECRET_KEY,
@@ -39,6 +43,7 @@ def _compute_readiness_summary(
     local_readiness_mode: bool = False,
 ) -> dict[str, object]:
     required_check_names = (
+        "artifact_bootstrap_ready",
         "scheduler_frontier_available",
         "site_ai_package_registry_available",
         "site_ai_routing_state_visible",
@@ -52,6 +57,7 @@ def _compute_readiness_summary(
         checks[check_name]
 
     critical_missing_messages = {
+        "artifact_bootstrap_ready": "empty Artifact bootstrap is incomplete",
         "scheduler_frontier_available": "frontier is unavailable",
         "site_ai_package_registry_available": "Site-AI package registry is unavailable",
         "site_ai_routing_state_visible": "Site-AI routing state is unavailable",
@@ -124,10 +130,7 @@ def build_ai_provider_status() -> dict[str, object]:
 
 
 def _build_search_readiness(db: Session) -> dict[str, object]:
-    capture_count = (
-        db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).count()
-        + db.query(PostCapture).filter(PostCapture.is_deleted.is_(False)).count()
-    )
+    capture_count = db.query(GetCapture).count() + db.query(PostCapture).count()
     return {
         "capture_count": capture_count,
         "metadata_search_visible": True,
@@ -157,25 +160,29 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     ai_provider = build_ai_provider_status()
     solver_adapters = solver_statuses(settings)
     sandbox_provider = build_sandbox_provider_status()
+    artifact_bootstrap = _safe_artifact_bootstrap(db, settings)
     storage = _safe_storage_health(db)
     proxy_pool = build_proxy_pool_status(db, settings)
     credential_encryption = build_credential_encryption_status(db, settings)
     operator_surfaces = _operator_surfaces()
 
-    frontier_total = db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).count()
+    frontier_total = db.query(GetUrl).count()
+    frontier_state_total = db.query(GetUrlState).count()
     suppression_counts = Counter(
         reason
         for (reason,) in (
-            db.query(GetUrl.suppression_reason)
-            .filter(GetUrl.is_deleted.is_(False), GetUrl.suppression_reason.is_not(None))
+            db.query(GetUrlState.suppression_reason)
+            .filter(GetUrlState.suppression_reason.is_not(None))
             .all()
         )
     )
     scheduler = {
         "frontier_item_count": frontier_total,
+        "frontier_state_count": frontier_state_total,
+        "missing_state_count": max(0, frontier_total - frontier_state_total),
         "eligible_count": frontier_total - sum(suppression_counts.values()),
         "suppression_counts": dict(suppression_counts),
-        "available": True,
+        "available": frontier_total == frontier_state_total,
     }
 
     active_package_count = (
@@ -190,11 +197,14 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     )
     invalid_package_status_count = 0
     waiting_apex_count = db.query(ApexDomain).filter(
-        ApexDomain.is_deleted.is_(False),
         ApexDomain.site_ai_package_waiting.is_(True),
     ).count()
     unfinished_job_count = db.query(LlmJob).count()
-    default_package = db.get(SiteAiPackage, 0)
+    default_package = db.get(
+        SiteAiPackage,
+        0,
+        populate_existing=True,
+    )
     governance = {
         "active_package_count": active_package_count,
         "updating_package_count": updating_package_count,
@@ -207,6 +217,7 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     }
     search = _build_search_readiness(db)
     checks = {
+        "artifact_bootstrap_ready": artifact_bootstrap["status"] == "ready",
         "scheduler_frontier_available": scheduler["available"],
         "site_ai_package_registry_available": (
             governance["default_package_active"]
@@ -231,6 +242,7 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "ai_provider": ai_provider,
         "solver_adapters": solver_adapters,
         "sandbox_provider": sandbox_provider,
+        "artifact_bootstrap": artifact_bootstrap,
         "storage": storage,
         "proxy_pool": proxy_pool,
         "credential_encryption": credential_encryption,
@@ -262,6 +274,32 @@ def _safe_storage_health(db: Session) -> dict[str, object]:
             "error_kind": type(exc).__name__,
             "message": str(exc)[:300],
         }
+
+
+def _safe_artifact_bootstrap(
+    db: Session,
+    settings: Settings,
+) -> dict[str, object]:
+    try:
+        storage = LocalArtifactStorage(
+            settings.local_artifact_root,
+            packfile_max_bytes=settings.local_artifact_packfile_max_bytes,
+        )
+        artifact_file, artifact = require_empty_artifact(db, storage=storage)
+    except Exception as exc:  # noqa: BLE001 - readiness must stay diagnostic.
+        return {
+            "profile": "webarchiver-empty-artifact-bootstrap-v1",
+            "status": "error",
+            "error_kind": type(exc).__name__,
+            "message": str(exc)[:300],
+        }
+    return {
+        "profile": "webarchiver-empty-artifact-bootstrap-v1",
+        "status": "ready",
+        "artifact_file_id": int(artifact_file.id),
+        "artifact_id": artifact_id_wire(int(artifact.id)),
+        "written_bytes": int(artifact_file.written_bytes),
+    }
 
 
 def _operator_surfaces() -> dict[str, object]:

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.failures import raise_http_failure
 from webarchiver.api.keyset import (
     CursorError,
     cursor_http_error,
@@ -12,8 +13,21 @@ from webarchiver.api.keyset import (
     datetime_cursor_value,
     encode_cursor,
 )
-from webarchiver.db.models import GetCapture, GetUrl, PostCapture, PostUrl
-from webarchiver.time import unix_seconds
+from webarchiver.capture_identity import (
+    capture_finished_at,
+    capture_id_wire,
+    parse_capture_id_wire,
+)
+from webarchiver.db.models import (
+    GetCapture,
+    PostCapture,
+)
+from webarchiver.replay.capture_lookup import (
+    ReplayGraphError,
+    ReplaySelection,
+    capture_selection,
+    capture_selections,
+)
 
 router = APIRouter(prefix="/api/executions", tags=["executions"])
 
@@ -35,16 +49,35 @@ def recent_executions(
 
     candidates: list[tuple[tuple[int, int, int], str, dict[str, object]]] = []
     sources = (
-        ("get", GetCapture, GetUrl, _EXECUTION_KIND_GET),
-        ("post", PostCapture, PostUrl, _EXECUTION_KIND_POST),
+        ("get", GetCapture, _EXECUTION_KIND_GET),
+        ("post", PostCapture, _EXECUTION_KIND_POST),
     )
-    for source, model, url_model, kind in sources:
-        rows = _execution_rows(db, model, url_model, positions.get(source), limit)
-        if source not in positions:
-            positions[source] = int(rows[0][0].id) if rows else 0
-        for row, url in rows:
-            item = _capture_item(row, url=url, kind=source)
-            candidates.append((_execution_key(row, kind), source, item))
+    try:
+        for source, model, kind in sources:
+            selections = _execution_selections(
+                db,
+                capture_kind=source,
+                model=model,
+                max_id=positions.get(source),
+                limit=limit,
+            )
+            if source not in positions:
+                positions[source] = (
+                    int(selections[0].capture.id) if selections else 0
+                )
+            for selection in selections:
+                item = _capture_item(selection)
+                candidates.append(
+                    (_execution_key(selection.capture, kind), source, item)
+                )
+    except ReplayGraphError as exc:
+        raise_http_failure(
+            503,
+            error_kind="storage_error",
+            reason="capture_graph_invalid",
+            next_action="inspect_logs",
+            exc=exc,
+        )
     candidates.sort(key=lambda candidate: candidate[0], reverse=True)
     page = candidates[:limit]
     next_positions = dict(positions)
@@ -68,79 +101,94 @@ _EXECUTION_KIND_GET = 2
 _EXECUTION_SOURCES = ("get", "post")
 
 
-def _execution_rows(db: Session, model, url_model, max_id: int | None, limit: int) -> list[tuple[object, object]]:
-    query = (
-        db.query(model, url_model)
-        .join(url_model, url_model.id == model.url_id)
-        .filter(model.is_deleted.is_(False), url_model.is_deleted.is_(False))
-    )
+def _execution_selections(
+    db: Session,
+    *,
+    capture_kind: str,
+    model,
+    max_id: int | None,
+    limit: int,
+) -> list[ReplaySelection]:
+    query = db.query(model).options(load_only(model.id))
     if max_id is not None:
         query = query.filter(model.id <= max_id)
-    return query.order_by(model.id.desc()).limit(limit + 1).all()
+    capture_ids = [
+        int(row.id)
+        for row in query.order_by(model.id.desc()).limit(limit + 1).all()
+    ]
+    try:
+        return capture_selections(
+            db,
+            capture_kind=capture_kind,
+            capture_ids=capture_ids,
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ReplayGraphError(
+            f"recent {capture_kind} Capture identity is invalid"
+        ) from exc
 
 
 def _execution_key(row: object, kind: int) -> tuple[int, int, int]:
-    return datetime_cursor_value(row.finished_at), kind, int(row.id)
+    return datetime_cursor_value(capture_finished_at(int(row.id))), kind, int(row.id)
 
 
-def _capture_item(row: object, *, url: object, kind: str) -> dict[str, object]:
+def _capture_item(selection: ReplaySelection) -> dict[str, object]:
+    row = selection.capture
     return {
-        "kind": kind,
-        "id": row.id,
-        "final_url": row.final_url_override or url.original_url,
-        "occurred_at": unix_seconds(row.finished_at),
-        "captured_at": unix_seconds(row.finished_at),
-    }
-
-
-@router.get("/frontier-trace")
-def frontier_trace(db: Session = Depends(db_session)) -> dict[str, list]:
-    rows = (
-        db.query(GetUrl)
-        .filter(GetUrl.is_deleted.is_(False), GetUrl.last_attempted_at.is_not(None))
-        .order_by(GetUrl.last_attempted_at.desc())
-        .limit(50)
-        .all()
-    )
-    return {
-        "items": [
-            {
-                "id": row.id,
-                "url_id": row.id,
-                "url": row.original_url,
-                "last_attempted_at": unix_seconds(row.last_attempted_at),
-                "last_error_kind": row.last_error_kind,
-                "last_capture_id": row.last_capture_id,
-                "consecutive_failures": row.consecutive_failures,
-                "suppression_reason": row.suppression_reason,
-            }
-            for row in rows
-        ]
+        "kind": selection.kind,
+        "id": capture_id_wire(int(row.id)),
+        "final_url": row.final_url_override or selection.original_url,
+        "occurred_at": selection.capture_second,
+        "captured_at": selection.capture_second,
     }
 
 
 @router.get("/trace/{capture_kind}/{capture_id}")
-def execution_trace(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
-    if capture_kind == "get":
-        capture = db.query(GetCapture).filter(GetCapture.id == capture_id).one_or_none()
-        url_model = GetUrl
-    elif capture_kind == "post":
-        capture = db.query(PostCapture).filter(PostCapture.id == capture_id).one_or_none()
-        url_model = PostUrl
-    else:
-        capture = None
-        url_model = None
-    url = db.get(url_model, capture.url_id) if capture is not None and url_model is not None else None
+def execution_trace(capture_kind: str, capture_id: str, db: Session = Depends(db_session)) -> dict[str, object]:
+    if capture_kind not in {"get", "post"}:
+        raise_http_failure(
+            400,
+            error_kind="validation_error",
+            reason="unsupported_capture_kind",
+            next_action="fix_request",
+        )
+    try:
+        parsed_capture_id = parse_capture_id_wire(capture_id)
+        selection = capture_selection(
+            db,
+            capture_kind=capture_kind,
+            capture_id=parsed_capture_id,
+        )
+    except ReplayGraphError as exc:
+        raise_http_failure(
+            503,
+            error_kind="storage_error",
+            reason="capture_graph_invalid",
+            next_action="inspect_logs",
+            exc=exc,
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise_http_failure(
+            400,
+            error_kind="validation_error",
+            reason="invalid_capture_id",
+            next_action="fix_request",
+            exc=exc,
+        )
+    if selection is None:
+        raise_http_failure(
+            404,
+            error_kind="not_found",
+            reason="capture_not_found",
+            next_action="fix_request",
+        )
+    capture = selection.capture
     return {
         "capture": {
-            "id": capture.id if capture else None,
+            "id": capture_id_wire(int(capture.id)),
             "kind": capture_kind,
-            "final_url": (
-                capture.final_url_override or url.original_url
-                if capture is not None and url is not None
-                else None
-            ),
-            "http_status": capture.http_status if capture else None,
+            "final_url": capture.final_url_override or selection.original_url,
+            "http_status": capture.http_status,
         },
         "frontier_children": [],
     }

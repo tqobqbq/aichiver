@@ -14,6 +14,7 @@ import time
 import pytest
 
 from webarchiver.ai.cli_runtime import run_process_tree
+from webarchiver.integer_limits import SIGNED_INT32_MIN
 from webarchiver.site_ai.package_asset_lock import (
     PackageAssetLockError,
     package_asset_lock,
@@ -171,6 +172,16 @@ def test_package_asset_lock_is_reentrant_in_one_thread(tmp_path: Path) -> None:
 
     with package_asset_lock(layout, 1):
         pass
+
+
+def test_package_asset_lock_accepts_negative_signed_int32_identity(
+    tmp_path: Path,
+) -> None:
+    layout = _layout(tmp_path)
+
+    with package_asset_lock(layout, SIGNED_INT32_MIN) as lease:
+        assert lease.package_id == SIGNED_INT32_MIN
+        assert lease.path.name == f"{SIGNED_INT32_MIN}.lock"
 
 
 def test_child_handoff_is_explicit_validated_and_closeable(tmp_path: Path) -> None:

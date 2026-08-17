@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from webarchiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from webarchiver.site_ai.agent_lease import (
     ControlEnvelope,
     FolderRequest,
@@ -110,9 +111,12 @@ def test_lease_rejects_skipping_the_active_build() -> None:
         _lease().transition(LeaseState.APPROVED)
 
 
-@pytest.mark.parametrize("package_id", [0, -1, True])
+@pytest.mark.parametrize(
+    "package_id",
+    [0, True, 1.0, "1", SIGNED_INT32_MIN - 1, SIGNED_INT32_MAX + 1],
+)
 def test_lease_rejects_invalid_package_identity(package_id) -> None:
-    with pytest.raises(ValueError, match="positive integer"):
+    with pytest.raises(ValueError, match="target_package_id"):
         Lease(
             lease_id="lease",
             run_id="run",
@@ -122,6 +126,24 @@ def test_lease_rejects_invalid_package_identity(package_id) -> None:
             draft_root="/draft",
             target_package_id=package_id,
         )
+
+
+@pytest.mark.parametrize(
+    "package_id",
+    [SIGNED_INT32_MIN, -1, 1, SIGNED_INT32_MAX],
+)
+def test_lease_accepts_every_nondefault_signed_package_id(package_id: int) -> None:
+    lease = Lease(
+        lease_id="lease",
+        run_id="run",
+        apex_domain_id=1,
+        apex_hostname="example.test",
+        folder_key="target",
+        draft_root="/draft",
+        target_package_id=package_id,
+    )
+
+    assert lease.target_package_id == package_id
 
 
 def test_control_envelope_accepts_only_strict_terminal_actions() -> None:
@@ -166,7 +188,8 @@ def test_control_envelope_accepts_only_strict_terminal_actions() -> None:
     [
         {"choice": "create"},
         {"choice": "create", "target_package_id": 0},
-        {"choice": "reuse", "target_package_id": -1},
+        {"choice": "reuse", "target_package_id": SIGNED_INT32_MIN - 1},
+        {"choice": "reuse", "target_package_id": SIGNED_INT32_MAX + 1},
         {"choice": "repair", "target_package_id": True},
         {"choice": "repair", "target_package_id": "1"},
         {"choice": "existing", "target_package_id": 1},
@@ -180,8 +203,9 @@ def test_folder_request_rejects_invalid_package_target(payload) -> None:
 
 def test_folder_request_accepts_each_host_owned_target_kind() -> None:
     for choice in ("create", "reuse", "repair"):
-        request = FolderRequest(choice=choice, target_package_id=7)
-        assert request.target_package_id == 7
+        for package_id in (SIGNED_INT32_MIN, -1, 1, SIGNED_INT32_MAX):
+            request = FolderRequest(choice=choice, target_package_id=package_id)
+            assert request.target_package_id == package_id
 
 
 def test_control_envelope_schema_is_compact_terminal_wire() -> None:
@@ -424,8 +448,13 @@ def test_supervisor_resume_uses_persisted_session_and_existing_lease(
         first_calls.append(kwargs)
         return AgentTurnResult(envelope=_finish(), session_id="persisted")
 
-    first = _supervisor(tmp_path, first_turn, run_id="resume")
-    first.grant(FolderRequest(choice="create", target_package_id=7))
+    first = _supervisor(
+        tmp_path,
+        first_turn,
+        run_id="resume",
+        target_package_id=-7,
+    )
+    first.grant(FolderRequest(choice="create", target_package_id=-7))
     first.build(prompt="initial")
 
     resumed_calls: list[dict[str, object]] = []
@@ -434,9 +463,15 @@ def test_supervisor_resume_uses_persisted_session_and_existing_lease(
         resumed_calls.append(kwargs)
         return AgentTurnResult(envelope=_finish(), session_id="persisted")
 
-    restored = _supervisor(tmp_path, resumed_turn, run_id="resume")
+    restored = _supervisor(
+        tmp_path,
+        resumed_turn,
+        run_id="resume",
+        target_package_id=-7,
+    )
     assert restored.lease is not None
     assert restored.lease.state is LeaseState.ACTIVE
+    assert restored.lease.target_package_id == -7
     restored.build(prompt="fix validation", resume=True)
 
     assert resumed_calls[0]["resume_session"] == "persisted"

@@ -296,36 +296,9 @@ _checkpoint_lock = RLock()
 _loaded = False
 
 
-def predict_expected_reward(x: Iterable[int]) -> float:
-    _ensure_loaded()
-    return MODEL.predict(x)
-
-
 def predict_reward(x: Iterable[int]) -> ModelPrediction:
     _ensure_loaded()
     return MODEL.predict_with_confidence(x)
-
-
-def update_expected_reward(
-    x: Iterable[int],
-    reward: float,
-    *,
-    served_expected_reward: float | None = None,
-    served_confidence: float | None = None,
-) -> float:
-    """Train once and pair the outcome with the prediction served earlier."""
-    _ensure_loaded()
-    with _checkpoint_lock:
-        prediction, update_count = MODEL._update_with_count(x, reward)
-        CALIBRATION_TELEMETRY.observe_update(
-            expected_reward=served_expected_reward,
-            confidence=served_confidence,
-            reward=reward,
-            model_update_count=update_count,
-        )
-        if update_count % _settings().frontier_model_save_every_updates == 0:
-            save_model()
-        return prediction
 
 
 def save_model() -> None:
@@ -342,11 +315,6 @@ def save_model() -> None:
             model_update_count=model_update_count,
             model_digest=model_digest,
         )
-
-
-def calibration_report() -> dict[str, object]:
-    _ensure_loaded()
-    return CALIBRATION_TELEMETRY.report()
 
 
 def _ensure_loaded() -> None:

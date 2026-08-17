@@ -18,14 +18,12 @@ from sqlalchemy.orm import Session
 from webarchiver.application.topic_review_payloads import normalize_term_key
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 from webarchiver.db.models import (
-    Artifact,
-    GetCapture,
-    GetUrl,
+    GetUrlState,
     TopicPageLabelRecord,
     TopicTermCandidate,
 )
 from webarchiver.extract.readable_text import readable_text_preview
-from webarchiver.scoring.lexical import normalize_text
+from webarchiver.scoring.lexical import any_terms_match, normalize_text
 from webarchiver.scoring.term_mining import (
     MinedDocument,
     MinedTerm,
@@ -33,17 +31,25 @@ from webarchiver.scoring.term_mining import (
     TermMiningParameters,
     mine_term_report,
 )
-from webarchiver.scoring.topic_page_scorer import TOPIC_PAGE_SCORER_VERSION, score_topic_page
-from webarchiver.scoring.topic_profile import TopicProfile, load_topic_profile, with_approved_terms
-from webarchiver.scoring.topic_terms import any_term_matches
+from webarchiver.scoring.topic_page_scorer import (
+    TOPIC_PAGE_SCORER_VERSION,
+    score_topic_page,
+)
+from webarchiver.scoring.topic_profile import (
+    TopicProfile,
+    load_topic_profile,
+    with_approved_terms,
+)
+from webarchiver.replay import capture_lookup
+from webarchiver.replay.capture_lookup import ReplayGraphError, ReplaySelection
 from webarchiver.settings import get_settings
-
 
 _USEFUL_ARTIFACT_PROFILE = "webarchiver.site-ai-useful-artifact-v1"
 _EVIDENCE_PROFILE = "content-term-mining-v5"
 _LEXICAL_VERSION = "shared-lexical-v1"
 _MATCHER_VERSION = "topic-matcher-v2"
 _CANDIDATE_GENERATOR_VERSION = "contrastive-miner-v5"
+_MAX_PER_CORPUS_LIMIT = 2_000
 
 _RUN_FIELDS = (
     "run_id",
@@ -103,7 +109,11 @@ def mine_topic_terms_from_content(
     *,
     parameters: TermMiningParameters | None = None,
     per_corpus_limit: int = 2000,
-    text_loader: Callable[[Session, int], str | None] | None = None,
+    text_loader: Callable[
+        [Session, int, ReplaySelection, bytes],
+        str | None,
+    ]
+    | None = None,
 ) -> dict[str, object]:
     """Run one deterministic content-mining pass and upsert review candidates."""
 
@@ -111,12 +121,13 @@ def mine_topic_terms_from_content(
     loader = text_loader or _load_capture_text
     profile = _runtime_profile(db)
     snapshot = _lexicon_snapshot(profile)
-    per_corpus_limit = max(1, int(per_corpus_limit))
+    per_corpus_limit = max(
+        1,
+        min(int(per_corpus_limit), _MAX_PER_CORPUS_LIMIT),
+    )
     existing = _existing_terms(db)
     pending_terms = [
-        row.term
-        for row in existing.values()
-        if row.status == TopicTermStatus.PENDING
+        row.term for row in existing.values() if row.status == TopicTermStatus.PENDING
     ]
 
     scanned: dict[str, int] = {
@@ -129,18 +140,25 @@ def mine_topic_terms_from_content(
         "grey_band": 0,
     }
     capture_rows = _capture_rows(db, limit=per_corpus_limit * 4)
-    labels = _latest_page_labels(db, [int(row.id) for row in capture_rows])
+    verified_captures = _verified_capture_map(db, capture_rows)
+    labels = _latest_page_labels(db, [int(row.url_id) for row in capture_rows])
     documents: list[MinedDocument] = []
     input_ids: list[tuple[int, int]] = []
     corpus_manifest: list[tuple[str, str, str, int, int]] = []
-    for url_row in capture_rows:
-        capture_id = url_row.last_capture_id
-        if not capture_id:
+    for url_state in capture_rows:
+        capture_id = url_state.last_capture_id
+        if capture_id is None:
             scanned["unreadable"] += 1
             continue
-        url_id = int(url_row.id)
+        url_id = int(url_state.url_id)
         capture_id = int(capture_id)
-        text = loader(db, capture_id)
+        selection = verified_captures[capture_id]
+        text = _verified_capture_text(
+            db,
+            url_id=url_id,
+            selection=selection,
+            loader=loader,
+        )
         if not text:
             scanned["unreadable"] += 1
             continue
@@ -187,7 +205,6 @@ def mine_topic_terms_from_content(
             )
         )
 
-    input_ids.sort()
     corpus_manifest.sort()
     report = mine_term_report(documents, params, tracked_terms=pending_terms)
     profile_terms = _profile_terms(profile)
@@ -276,7 +293,9 @@ def _capture_rows(db: Session, *, limit: int):
     seen_labeled_ids: set[int] = set()
     for (url_id,) in (
         db.query(TopicPageLabelRecord.url_id)
-        .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+        .order_by(
+            TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc()
+        )
         .limit(limit)
         .all()
     ):
@@ -288,29 +307,70 @@ def _capture_rows(db: Session, *, limit: int):
     labeled_rows = []
     if labeled_ids:
         by_id = {
-            int(row.id): row
-            for row in db.query(GetUrl)
+            int(row.url_id): row
+            for row in db.query(GetUrlState)
             .filter(
-                GetUrl.id.in_(labeled_ids),
-                GetUrl.is_deleted.is_(False),
-                GetUrl.last_capture_id.isnot(None),
+                GetUrlState.url_id.in_(labeled_ids),
+                GetUrlState.last_capture_id.isnot(None),
             )
             .all()
         }
         labeled_rows = [by_id[url_id] for url_id in labeled_ids if url_id in by_id]
 
     recent_rows = (
-        db.query(GetUrl)
+        db.query(GetUrlState)
         .filter(
-            GetUrl.is_deleted.is_(False),
-            GetUrl.last_capture_id.isnot(None),
+            GetUrlState.last_capture_id.isnot(None),
         )
-        .order_by(GetUrl.id.desc())
+        .order_by(GetUrlState.url_id.desc())
         .limit(limit)
         .all()
     )
-    seen = {int(row.id) for row in labeled_rows}
-    return [*labeled_rows, *(row for row in recent_rows if int(row.id) not in seen)]
+    seen = {int(row.url_id) for row in labeled_rows}
+    return [
+        *labeled_rows,
+        *(row for row in recent_rows if int(row.url_id) not in seen),
+    ]
+
+
+def _verified_capture_map(
+    db: Session,
+    rows: list[GetUrlState],
+) -> dict[int, ReplaySelection]:
+    capture_ids = list(
+        dict.fromkeys(
+            int(row.last_capture_id)
+            for row in rows
+            if row.last_capture_id is not None
+        )
+    )
+    verified: dict[int, ReplaySelection] = {}
+    batch_size = capture_lookup.MAX_CAPTURE_SELECTION_BATCH_SIZE
+    for offset in range(0, len(capture_ids), batch_size):
+        batch = capture_ids[offset : offset + batch_size]
+        for selection in capture_lookup.capture_selections(
+            db,
+            capture_kind="get",
+            capture_ids=batch,
+        ):
+            verified[int(selection.capture.id)] = selection
+    return verified
+
+
+def _verified_capture_text(
+    db: Session,
+    *,
+    url_id: int,
+    selection: ReplaySelection,
+    loader: Callable[[Session, int, ReplaySelection, bytes], str | None],
+) -> str | None:
+    capture_id = int(selection.capture.id)
+    if int(selection.capture.url_id) != url_id:
+        raise ReplayGraphError(
+            f"GET capture {capture_id} does not belong to URL {url_id}"
+        )
+    raw = capture_lookup.read_selection_bytes(selection)
+    return loader(db, url_id, selection, raw)
 
 
 def _latest_page_labels(
@@ -322,7 +382,9 @@ def _latest_page_labels(
     rows = (
         db.query(TopicPageLabelRecord)
         .filter(TopicPageLabelRecord.url_id.in_(url_ids))
-        .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+        .order_by(
+            TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc()
+        )
         .all()
     )
     latest: dict[int, TopicPageLabel] = {}
@@ -351,13 +413,10 @@ def _corpus_bucket(
         *profile.aliases,
         *profile.transliterations,
     )
-    if (
-        page_score >= max(
-            params.bootstrap_positive_threshold,
-            params.background_threshold + 1,
-        )
-        and any_term_matches(text, primary_terms)
-    ):
+    if page_score >= max(
+        params.bootstrap_positive_threshold,
+        params.background_threshold + 1,
+    ) and any_terms_match(text, primary_terms):
         return "positive", "bootstrap_primary"
     if page_score < params.background_threshold:
         return "background", "rule_background"
@@ -378,9 +437,9 @@ def _lexicon_snapshot(profile: TopicProfile) -> LexiconSnapshot:
     approved = tuple(
         sorted(
             {
-                normalize_term_key(term)
+                normalized
                 for term in profile.approved_terms
-                if normalize_term_key(term)
+                if (normalized := normalize_term_key(term))
             }
         )
     )
@@ -390,7 +449,9 @@ def _lexicon_snapshot(profile: TopicProfile) -> LexiconSnapshot:
         "transliterations": tuple(
             sorted(normalize_text(term) for term in profile.transliterations)
         ),
-        "negative_terms": tuple(sorted(normalize_text(term) for term in profile.negative_terms)),
+        "negative_terms": tuple(
+            sorted(normalize_text(term) for term in profile.negative_terms)
+        ),
         "approved_terms": approved,
         "normalization_version": _LEXICAL_VERSION,
         "matcher_version": _MATCHER_VERSION,
@@ -426,19 +487,12 @@ def _stability_contract_digest(
     )
 
 
-def _load_capture_text(db: Session, capture_id: int) -> str | None:
-    capture = db.query(GetCapture).filter(GetCapture.id == capture_id).one_or_none()
-    if capture is None or capture.artifact_id is None:
-        return None
-    artifact = db.query(Artifact).filter(Artifact.id == capture.artifact_id).one_or_none()
-    if artifact is None:
-        return None
-    from webarchiver.storage.factory import build_artifact_storage
-
-    try:
-        raw = build_artifact_storage().get_bytes(artifact.storage_path)
-    except Exception:
-        return None
+def _load_capture_text(
+    _db: Session,
+    _url_id: int,
+    _selection: ReplaySelection,
+    raw: bytes,
+) -> str | None:
     return _readable_text_from_artifact_bytes(raw)
 
 
@@ -450,7 +504,10 @@ def _readable_text_from_artifact_bytes(raw: bytes) -> str | None:
             payload = json.loads(stripped)
         except ValueError:
             payload = None
-        if isinstance(payload, dict) and payload.get("profile") == _USEFUL_ARTIFACT_PROFILE:
+        if (
+            isinstance(payload, dict)
+            and payload.get("profile") == _USEFUL_ARTIFACT_PROFILE
+        ):
             useful = payload.get("useful_text")
             return useful if isinstance(useful, str) and useful else None
     preview = readable_text_preview(text)
@@ -462,13 +519,14 @@ def _decode_artifact_bytes(raw: bytes) -> str:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         match = from_bytes(raw).best()
-        return str(match) if match is not None else raw.decode("utf-8", errors="replace")
+        return (
+            str(match) if match is not None else raw.decode("utf-8", errors="replace")
+        )
 
 
 def _existing_terms(db: Session) -> dict[str, TopicTermCandidate]:
     return {
-        normalize_term_key(row.term): row
-        for row in db.query(TopicTermCandidate).all()
+        normalize_term_key(row.term): row for row in db.query(TopicTermCandidate).all()
     }
 
 
@@ -486,16 +544,13 @@ def _upsert_candidates(
     existing = _existing_terms(db)
     current = {normalize_term_key(term.term): term for term in terms}
     outcomes = {
-        normalize_term_key(outcome.term): outcome
-        for outcome in report.outcomes
+        normalize_term_key(outcome.term): outcome for outcome in report.outcomes
     }
     created = 0
     updated = 0
     keys = set(current)
     keys.update(
-        key
-        for key, row in existing.items()
-        if row.status == TopicTermStatus.PENDING
+        key for key, row in existing.items() if row.status == TopicTermStatus.PENDING
     )
     for key in sorted(keys):
         outcome = outcomes.get(key)
@@ -534,8 +589,7 @@ def _upsert_candidates(
             and item.get("window_sample")
         ]
         overlaps = [
-            _sample_overlap(window_sample, sample)
-            for sample in previous_samples
+            _sample_overlap(window_sample, sample) for sample in previous_samples
         ]
         max_overlap = max(overlaps, default=0.0)
         independent = not overlaps or max_overlap <= 0.8
@@ -556,7 +610,6 @@ def _upsert_candidates(
         }
         if evidence is not None:
             run.update(_term_evidence_fields(evidence))
-            run["fixed_fold_stable"] = evidence.fixed_fold_stable
         fixed_fold_fallback = bool(
             overlaps
             and not independent
@@ -574,10 +627,7 @@ def _upsert_candidates(
             and item.get("qualified")
             and item.get("independent")
         ]
-        scores = [
-            float(item.get("log_odds_z", 0.0))
-            for item in qualified_runs[-2:]
-        ]
+        scores = [float(item.get("log_odds_z", 0.0)) for item in qualified_runs[-2:]]
         log_odds_stable = (
             len(scores) == 2
             and min(scores) > 0.0
@@ -614,9 +664,7 @@ def _upsert_candidates(
             "stability_basis": (
                 "fixed_folds"
                 if fixed_fold_fallback and not log_odds_stable
-                else "independent_windows"
-                if log_odds_stable
-                else None
+                else "independent_windows" if log_odds_stable else None
             ),
             "review_ready": review_ready,
         }
@@ -676,7 +724,9 @@ def _latest_qualified_run(
     return None
 
 
-def _window_sample(input_ids: list[tuple[int, int]], *, limit: int = 32) -> tuple[str, ...]:
+def _window_sample(
+    input_ids: list[tuple[int, int]], *, limit: int = 32
+) -> tuple[str, ...]:
     values = sorted(
         hashlib.sha256(f"{url_id}:{capture_id}".encode("ascii")).hexdigest()[:16]
         for url_id, capture_id in input_ids
@@ -685,11 +735,15 @@ def _window_sample(input_ids: list[tuple[int, int]], *, limit: int = 32) -> tupl
 
 
 def _sample_overlap(left: object, right: object) -> float:
-    left_set = {str(value) for value in left} if isinstance(left, (list, tuple)) else set()
-    right_set = {str(value) for value in right} if isinstance(right, (list, tuple)) else set()
+    left_set = (
+        {str(value) for value in left} if isinstance(left, (list, tuple)) else set()
+    )
+    right_set = (
+        {str(value) for value in right} if isinstance(right, (list, tuple)) else set()
+    )
     if not left_set and not right_set:
         return 1.0
-    return len(left_set & right_set) / max(1, len(left_set | right_set))
+    return len(left_set & right_set) / len(left_set | right_set)
 
 
 def _profile_terms(profile: TopicProfile) -> set[str]:

@@ -1,20 +1,46 @@
 from __future__ import annotations
 
-from webarchiver.application.topic_active_learning import select_candidates, topic_score_bucket
+from webarchiver.application.topic_active_learning import (
+    select_candidates,
+    topic_score_bucket,
+)
 from webarchiver.db.enums import TopicPageLabel
-from webarchiver.db.models import GetUrl, TopicPageLabelRecord
-from webarchiver.storage.shared import path_digest
+from webarchiver.db.models import (
+    ApexDomain,
+    FullDomain,
+    GetUrl,
+    GetUrlState,
+    TopicPageLabelRecord,
+)
+from webarchiver.url_identity import path_digest
 
 
 def test_select_candidates_filters_labeled_urls_and_keeps_payload_compact() -> None:
-    uncertain = _url(1, "https://example.com/uncertain", topic_score=49, uncertainty=92, score=49)
-    boundary = _url(2, "https://example.com/boundary", topic_score=60, uncertainty=40, score=80)
-    labeled = _url(3, "https://example.com/labeled", topic_score=80, uncertainty=90, score=80)
-    confident = _url(4, "https://example.com/confident", topic_score=95, uncertainty=10, score=90)
+    uncertain, uncertain_state = _url(
+        1, "https://example.com/uncertain", topic_score=49, uncertainty=92, score=49
+    )
+    boundary, boundary_state = _url(
+        2, "https://example.com/boundary", topic_score=60, uncertainty=40, score=80
+    )
+    labeled, labeled_state = _url(
+        3, "https://example.com/labeled", topic_score=80, uncertainty=90, score=80
+    )
+    confident, confident_state = _url(
+        4, "https://example.com/confident", topic_score=95, uncertainty=10, score=90
+    )
+    domain = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    apex = ApexDomain(id=1, apex_hostname="example.com")
     db = _Db(
         {
-            (GetUrl,): [uncertain, boundary, labeled, confident],
-            (TopicPageLabelRecord,): [TopicPageLabelRecord(url_id=3, label=TopicPageLabel.STRONG)],
+            (GetUrl, GetUrlState, FullDomain, ApexDomain): [
+                (uncertain, uncertain_state, domain, apex),
+                (boundary, boundary_state, domain, apex),
+                (labeled, labeled_state, domain, apex),
+                (confident, confident_state, domain, apex),
+            ],
+            (TopicPageLabelRecord,): [
+                TopicPageLabelRecord(url_id=3, label=TopicPageLabel.STRONG)
+            ],
         }
     )
 
@@ -26,7 +52,10 @@ def test_select_candidates_filters_labeled_urls_and_keeps_payload_compact() -> N
     assert [item["url_id"] for item in result["items"]] == [1, 2]
     assert result["reason_counts"] == {"uncertain_topic_score": 2}
     assert "https://" not in str(result)
-    assert db.queries == [(GetUrl,), (TopicPageLabelRecord,)]
+    assert db.queries == [
+        (GetUrl, GetUrlState, FullDomain, ApexDomain),
+        (TopicPageLabelRecord,),
+    ]
 
 
 def test_topic_score_bucket_is_stable() -> None:
@@ -39,19 +68,28 @@ def test_topic_score_bucket_is_stable() -> None:
     ]
 
 
-def _url(url_id: int, original_url: str, *, topic_score: int, uncertainty: int, score: int) -> GetUrl:
-    return GetUrl(
+def _url(
+    url_id: int,
+    original_url: str,
+    *,
+    topic_score: int,
+    uncertainty: int,
+    score: int,
+) -> tuple[GetUrl, GetUrlState]:
+    url = GetUrl(
         id=url_id,
-        original_url=original_url,
         is_https=True,
         full_domain_id=1,
-        path="/",
-        path_digest=path_digest("/"),
-        is_deleted=False,
+        path=original_url.removeprefix("https://example.com"),
+        path_digest=path_digest(original_url.removeprefix("https://example.com")),
+    )
+    state = GetUrlState(
+        url_id=url_id,
         score=score,
         topic_score=topic_score,
         uncertainty=uncertainty,
     )
+    return url, state
 
 
 class _Query:

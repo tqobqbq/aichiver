@@ -1,6 +1,6 @@
 import type { InfiniteData } from '@tanstack/react-query';
 
-export interface CursorPage<T, C = string | number | null> {
+interface CursorPage<T, C = string | number | null> {
   items?: T[];
   has_more?: boolean;
   next_cursor?: C | null;

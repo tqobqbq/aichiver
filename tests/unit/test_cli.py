@@ -149,6 +149,14 @@ def test_parser_includes_schema_drift_check_command() -> None:
     assert args.command == "schema-drift-check"
 
 
+def test_parser_includes_database_status_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["database-status"])
+
+    assert args.command == "database-status"
+
+
 def test_parser_includes_reset_local_schema_command() -> None:
     parser = build_parser()
 
@@ -376,6 +384,9 @@ def test_main_print_config_redacts_sensitive_values(capsys) -> None:
             "postgresql+psycopg://site_ai_control:control-secret@localhost/db"
         ),
         secret_key="super-secret-key",
+        credential_encryption_key="credential-encryption-secret",
+        twocaptcha_api_key="two-captcha-secret",
+        capsolver_api_key="capsolver-secret",
     )
 
     with patch.object(sys, "argv", ["webarchiver", "print-config"]), patch(
@@ -390,11 +401,17 @@ def test_main_print_config_redacts_sensitive_values(capsys) -> None:
     assert payload["site_ai_data_database_url"] == "[REDACTED]"
     assert payload["site_ai_backend_control_database_url"] == "[REDACTED]"
     assert payload["secret_key"] == "[REDACTED]"
+    assert payload["credential_encryption_key"] == "[REDACTED]"
+    assert payload["twocaptcha_api_key"] == "[REDACTED]"
+    assert payload["capsolver_api_key"] == "[REDACTED]"
     assert payload["host"] == "0.0.0.0"
     assert "db-secret" not in output
     assert "data-secret" not in output
     assert "control-secret" not in output
     assert "super-secret-key" not in output
+    assert "credential-encryption-secret" not in output
+    assert "two-captcha-secret" not in output
+    assert "capsolver-secret" not in output
 
 
 def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> None:
@@ -554,6 +571,40 @@ def test_main_schema_drift_check_prints_status_and_closes_session(capsys) -> Non
     assert json.loads(capsys.readouterr().out) == payload
 
 
+def test_main_database_status_prints_sanitized_identity_and_closes_session(
+    capsys,
+) -> None:
+    db = MagicMock()
+    db.execute.return_value.mappings.return_value.one.return_value = {
+        "database_name": "webarchiver",
+        "session_role": "webarchiver_app",
+        "current_role": "webarchiver_owner",
+        "schema_name": "public",
+        "postgresql_version": "18.6",
+        "postgresql_version_num": 180006,
+    }
+    session_factory = MagicMock(return_value=db)
+
+    with patch.object(sys, "argv", ["webarchiver", "database-status"]), patch(
+        "webarchiver.cli.operator_commands.SessionLocal",
+        session_factory,
+    ):
+        main()
+
+    session_factory.assert_called_once_with()
+    db.execute.assert_called_once()
+    db.close.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "ready",
+        "database": "webarchiver",
+        "session_role": "webarchiver_app",
+        "current_role": "webarchiver_owner",
+        "schema": "public",
+        "postgresql_version": "18.6",
+        "postgresql_version_num": 180006,
+    }
+
+
 def test_main_reset_local_schema_requires_confirmation(capsys) -> None:
     with patch.object(sys, "argv", ["webarchiver", "reset-local-schema"]):
         try:
@@ -605,7 +656,9 @@ def test_main_reset_local_schema_runs_reset_and_optional_bootstrap(capsys) -> No
         main()
 
     runtime_manager.assert_not_called()
-    database_runtime.maintenance_scope.assert_called_once_with()
+    database_runtime.maintenance_scope.assert_called_once_with(
+        recover_on_success=True
+    )
     reset.assert_called_once_with(
         reset_connection,
         execution_scope=execution_scope,
@@ -616,6 +669,52 @@ def test_main_reset_local_schema_runs_reset_and_optional_bootstrap(capsys) -> No
     assert json.loads(capsys.readouterr().out) == {
         "schema": schema_payload,
         "bootstrap": {"default_package_id": 0},
+    }
+
+
+def test_main_reset_without_bootstrap_leaves_execution_latch_closed(capsys) -> None:
+    reset_db = MagicMock()
+    reset_connection = object()
+    reset_db.get_bind.return_value.connect.return_value.__enter__.return_value = (
+        reset_connection
+    )
+    session_factory = MagicMock(return_value=reset_db)
+    database_runtime = MagicMock()
+    database_runtime.__enter__.return_value = database_runtime
+    execution_scope = SimpleNamespace(
+        assert_active=MagicMock(),
+        quarantine=MagicMock(),
+    )
+    archive_service = MagicMock()
+
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "reset-local-schema", "--i-understand-data-loss"],
+    ), patch(
+        "webarchiver.cli.operator_commands.SessionLocal",
+        session_factory,
+    ), patch(
+        "webarchiver.cli.operator_commands.reset_schema",
+        return_value={"status": "ready"},
+    ), patch(
+        "webarchiver.main.build_project_database_runtime",
+        return_value=database_runtime,
+    ), patch(
+        "webarchiver.application.archive_service.ArchiveService",
+        return_value=archive_service,
+    ), patch(
+        "webarchiver.cli.operator_commands.current_execution_scope",
+        return_value=execution_scope,
+    ):
+        main()
+
+    database_runtime.maintenance_scope.assert_called_once_with(
+        recover_on_success=False
+    )
+    archive_service.bootstrap.assert_not_called()
+    assert json.loads(capsys.readouterr().out) == {
+        "schema": {"status": "ready"}
     }
 
 
@@ -1076,7 +1175,7 @@ def test_main_bootstrap_runs_archive_service_and_closes_session(capsys) -> None:
     )
     database_runtime = MagicMock()
     database_runtime.__enter__.return_value = database_runtime
-    database_runtime.execution.execution_scope.return_value.__enter__.return_value = scope
+    database_runtime.maintenance_scope.return_value.__enter__.return_value = scope
 
     with patch.object(sys, "argv", ["webarchiver", "bootstrap"]), patch(
         "webarchiver.db.session.SessionLocal",
@@ -1091,6 +1190,7 @@ def test_main_bootstrap_runs_archive_service_and_closes_session(capsys) -> None:
         main()
 
     runtime_manager.assert_not_called()
+    database_runtime.maintenance_scope.assert_called_once_with()
     session_factory.assert_called_once_with()
     archive_service.bootstrap.assert_called_once_with(db)
     db.close.assert_called_once_with()

@@ -127,7 +127,17 @@ class ProjectDatabaseRuntime:
         self,
         *,
         timeout: float | None = None,
+        recover_on_success: bool = True,
     ) -> Iterator[_ExclusiveProjectScope]:
+        """Close writer admission for maintenance and optionally reopen it.
+
+        Schema reset without project bootstrap deliberately sets
+        ``recover_on_success=False``.  The exclusive lease is then released,
+        but the durable latch stays poisoned until a later successful bootstrap.
+        """
+
+        if not isinstance(recover_on_success, bool):
+            raise TypeError("recover_on_success must be a boolean")
         try:
             lease = self.gate_backend.acquire_bootstrap_exclusive(
                 timeout=timeout,
@@ -142,7 +152,8 @@ class ProjectDatabaseRuntime:
                     try:
                         yield scope
                         scope.assert_active()
-                        lease.recover_latch()
+                        if recover_on_success:
+                            lease.recover_latch()
                     except BaseException as failure:
                         scope.quarantine(failure)
                         raise

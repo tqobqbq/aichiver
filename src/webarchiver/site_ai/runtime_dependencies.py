@@ -25,15 +25,24 @@ from webarchiver.application.runtime_settings import (
     apply_runtime_overrides,
     clear_overlay_cache,
 )
+from webarchiver.db.bootstrap import (
+    ArtifactBootstrapStorage,
+    require_empty_artifact,
+)
 from webarchiver.db.model_site_ai import ApexDomain, ProxyEndpoint
 from webarchiver.db.enums import ProxyHealth
-from webarchiver.db.session import SessionLocal, engine
+from webarchiver.db.session import (
+    SessionLocal,
+    bind_data_transaction_fence,
+    engine,
+)
 from webarchiver.db.postgres_target import canonical_postgres_target
 from webarchiver.paths import DEFAULT_PROJECT_ROOT
 from webarchiver.route_packages.execution_context import bind_execution_scope
 from webarchiver.route_packages.gates import (
     DataTransactionFence,
     ExecutionGateQuarantine,
+    GateLease,
 )
 from webarchiver.route_packages.postgres_gates import (
     ControlPlaneRolePolicy,
@@ -75,9 +84,11 @@ from webarchiver.site_ai.runtime_limits import DatabaseLifecycleLimitsProvider
 from webarchiver.site_ai.transaction_helper_store import (
     build_transaction_helper_store,
 )
+from webarchiver.storage.local_backend import LocalArtifactStorage
 
 SessionFactory = Callable[..., Session]
 PhysicalConnectionFactory = Callable[[], object]
+ArtifactBootstrapStorageFactory = Callable[[], ArtifactBootstrapStorage]
 
 
 class ProductionRuntimeDependencyError(RuntimeError):
@@ -148,6 +159,11 @@ def build_production_runtime_dependencies() -> dict[str, Any]:
             control_connect=control_connect,
             isolation=isolation,
             data_role=_database_role(data_url),
+            session_factory=SessionLocal,
+            artifact_storage_factory=lambda: LocalArtifactStorage(
+                settings.local_artifact_root,
+                packfile_max_bytes=settings.local_artifact_packfile_max_bytes,
+            ),
         )
         return _build_guarded_dependencies(
             data_url=data_url,
@@ -272,7 +288,6 @@ def _runtime_http_proxy_url(settings: Settings) -> str | None:
             select(ProxyEndpoint.proxy_url)
             .where(
                 ProxyEndpoint.enabled.is_(True),
-                ProxyEndpoint.is_deleted.is_(False),
                 ProxyEndpoint.health != ProxyHealth.DEAD,
                 or_(
                     ProxyEndpoint.cooldown_until.is_(None),
@@ -293,8 +308,10 @@ def _recover_startup_boundary(
     control_connect: PhysicalConnectionFactory,
     isolation: LinuxIsolationConfig,
     data_role: str,
+    session_factory: SessionFactory,
+    artifact_storage_factory: ArtifactBootstrapStorageFactory,
 ) -> None:
-    """Open admission only after the previous execution boundary is empty."""
+    """Open admission only after execution cleanup and bootstrap proof."""
 
     lease = gate_backend.acquire_bootstrap_exclusive(
         timeout=isolation.cleanup_seconds,
@@ -314,6 +331,12 @@ def _recover_startup_boundary(
         state_parent = _state_root(isolation)
         for root in state_roots:
             _remove_recovered_state_root(root, expected_parent=state_parent)
+        _require_startup_artifact_sentinel(
+            lease=lease,
+            quarantine=quarantine,
+            session_factory=session_factory,
+            storage_factory=artifact_storage_factory,
+        )
         connection = control_connect()
         if connection is None:
             raise ProductionRuntimeDependencyError(
@@ -347,6 +370,51 @@ def _recover_startup_boundary(
     except BaseException as failure:
         quarantine.poison_and_hold(failure, lease)
         raise ProductionRuntimeQuarantined(quarantine) from None
+
+
+class _StartupArtifactValidationScope:
+    """Bind the bootstrap-exclusive lease to one read-only project Session."""
+
+    def __init__(self, lease: GateLease, quarantine: ExecutionGateQuarantine) -> None:
+        self._lease = lease
+        self._quarantine = quarantine
+
+    @property
+    def can_execute(self) -> bool:
+        return not self._quarantine.poisoned
+
+    def assert_active(self) -> None:
+        if self._quarantine.poisoned:
+            raise RuntimeError("startup Artifact validation is quarantined")
+        try:
+            self._lease.assert_held()
+        except BaseException as failure:
+            self.quarantine(failure)
+            raise
+
+    def quarantine(self, cause: BaseException | None = None) -> None:
+        self._quarantine.poison_and_hold(cause, self._lease)
+
+
+def _require_startup_artifact_sentinel(
+    *,
+    lease: GateLease,
+    quarantine: ExecutionGateQuarantine,
+    session_factory: SessionFactory,
+    storage_factory: ArtifactBootstrapStorageFactory,
+) -> None:
+    """Prove ArtifactFile 0, Artifact 0, and pack 0 before latch recovery."""
+
+    scope = _StartupArtifactValidationScope(lease, quarantine)
+    storage = storage_factory()
+    with bind_execution_scope(scope):
+        with bind_data_transaction_fence(DataTransactionFence.validation()):
+            with session_factory(execution_scope=scope) as db:
+                require_empty_artifact(db, storage=storage)
+                # End the validation transaction before the final independent
+                # data-fence probe opens ordinary writer admission.
+                db.rollback()
+                scope.assert_active()
 
 
 _MANAGED_STATE_NAME = re.compile(r"[0-9a-f]{32}").fullmatch
@@ -398,7 +466,7 @@ def _recover_startup_resources(
     cgroups: list[Path] = []
     for path in cgroup_root.iterdir():
         try:
-            metadata = path.lstat()
+            path.lstat()
         except OSError as exc:
             raise ProductionRuntimeDependencyError(
                 "execution cgroup root contains an unreadable entry"
@@ -632,9 +700,8 @@ def _preflight_execution_boundary(
     if not callable(limits):
         raise TypeError("runtime lifecycle limits provider must be callable")
     if apex_domain_id is not None and (
-        isinstance(apex_domain_id, bool)
-        or not isinstance(apex_domain_id, int)
-        or apex_domain_id <= 0
+        type(apex_domain_id) is not int
+        or not -(1 << 31) <= apex_domain_id <= (1 << 31) - 1
     ):
         raise ProductionRuntimeDependencyError(
             "Site-AI execution boundary preflight requires an active apex"
@@ -722,9 +789,7 @@ def _preflight_apex_domain_id(
             with bind_execution_scope(scope):
                 with session_factory(execution_scope=scope) as db:
                     value = db.execute(
-                        select(ApexDomain.id)
-                        .where(ApexDomain.is_deleted.is_(False))
-                        .order_by(ApexDomain.id)
+                        select(ApexDomain.id).order_by(ApexDomain.id)
                         .limit(1)
                     ).scalar_one_or_none()
                     scope.assert_active()
@@ -736,7 +801,7 @@ def _preflight_apex_domain_id(
         ) from None
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+    if type(value) is not int or not -(1 << 31) <= value <= (1 << 31) - 1:
         raise ProductionRuntimeDependencyError(
             "Site-AI preflight apex identity is invalid"
         )

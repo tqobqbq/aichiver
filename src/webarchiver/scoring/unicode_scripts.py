@@ -22,8 +22,4 @@ def is_no_space_char(char: str) -> bool:
     return any(start <= codepoint <= end for start, end in _NO_SPACE_RANGES)
 
 
-def is_no_space_run(value: str) -> bool:
-    return bool(value) and all(is_no_space_char(char) for char in value)
-
-
-__all__ = ["is_no_space_char", "is_no_space_run"]
+__all__ = ["is_no_space_char"]

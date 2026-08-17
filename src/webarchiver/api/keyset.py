@@ -70,12 +70,14 @@ def cursor_int(
     field: str,
     *,
     minimum: int | None = 0,
+    maximum: int | None = None,
 ) -> int:
     value = key.get(field)
     if (
         isinstance(value, bool)
         or not isinstance(value, int)
         or (minimum is not None and value < minimum)
+        or (maximum is not None and value > maximum)
     ):
         raise CursorError("The cursor has an invalid position. Reload the list from the first page.")
     return value

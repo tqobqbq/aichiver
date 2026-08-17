@@ -2,22 +2,18 @@ import { useMemo, useState, type FormEvent } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CirclePause, ExternalLink, Eye, Play, RefreshCcw, ShieldOff } from 'lucide-react';
 import { api, replayRenderHref } from '../api/client';
-import type { CaptureDetail, CaptureExecuteResult, CrawlPlanItem, DomainCaptureItem, DomainItem, ExecutionItem, FrontierItem, FrontierRunResult } from '../api/types';
+import type { CaptureDetail, CaptureExecuteResult, CaptureId, CrawlPlanItem, DomainCaptureItem, DomainItem, FrontierItem } from '../api/types';
 import { CursorLoadMore, JsonBlock, PageSection, QueryState, StatusBadge, formatUnix, toneFor } from '../components/Console';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '../lib/pagination';
 import { useToast } from '../lib/toast';
 
-type CaptureOutcome = (CaptureExecuteResult | FrontierRunResult) & { detail?: CaptureDetail };
+type CaptureOutcome = CaptureExecuteResult & { detail?: CaptureDetail };
 
-const hydrateCapture = async (result: CaptureExecuteResult | FrontierRunResult): Promise<CaptureOutcome> => {
+const hydrateCapture = async (result: CaptureExecuteResult): Promise<CaptureOutcome> => {
   if (result.capture_kind && result.capture_id !== null && result.capture_id !== undefined) {
     return { ...result, detail: await api.captureDetail(result.capture_kind, result.capture_id) };
   }
   return result;
-};
-
-const executionTraceTarget = (item: ExecutionItem): { kind: string; id: number } | null => {
-  return { kind: item.kind, id: item.id };
 };
 
 export const CrawlPage = () => {
@@ -30,7 +26,7 @@ export const CrawlPage = () => {
   const [proxy, setProxy] = useState('');
   const [captureResult, setCaptureResult] = useState<CaptureOutcome | null>(null);
   const [domainId, setDomainId] = useState<number | null>(null);
-  const [traceTarget, setTraceTarget] = useState<{ kind: string; id: number } | null>(null);
+  const [traceTarget, setTraceTarget] = useState<{ kind: string; id: CaptureId } | null>(null);
 
   const frontier = useInfiniteQuery({
     queryKey: ['frontier', 'page'],
@@ -143,7 +139,7 @@ export const CrawlPage = () => {
       </PageSection>
 
       <div className="two-column">
-        <PageSection title="Frontier" actions={frontierSummary.data ? <StatusBadge tone="info">Round {frontierSummary.data.sweep?.round_number ?? 'n/a'} · {frontierSummary.data.eligible_count ?? 0} eligible</StatusBadge> : frontierSummary.isError ? <StatusBadge tone="bad">Summary unavailable</StatusBadge> : undefined}>
+        <PageSection title="Frontier" actions={frontierSummary.data ? <StatusBadge tone="info">Cursor {frontierSummary.data.sweep?.persisted_cursor ?? 0} · {frontierSummary.data.eligible_count ?? 0} eligible</StatusBadge> : frontierSummary.isError ? <StatusBadge tone="bad">Summary unavailable</StatusBadge> : undefined}>
           <QueryState loading={frontier.isPending} error={!frontierItems.length ? frontier.error : null} staleError={frontierItems.length && !frontier.isFetchNextPageError ? frontier.error : null} empty={!frontierItems.length} emptyLabel="The frontier is empty" refreshing={frontier.isFetching && !frontier.isPending && !frontier.isFetchingNextPage} onRetry={() => void frontier.refetch()}>
             <div className="data-list dense">
               {frontierItems.map((item) => <div className="data-row" key={item.id}><div><strong>{item.url}</strong><small>Priority {item.priority_score ?? 0} · topic {item.topic_score ?? 0} · uncertainty {item.uncertainty_score ?? 0} · failures {item.consecutive_failures ?? 0}{item.last_error_kind ? ` · ${item.last_error_kind}` : ''}{item.suppression_reason ? ` · ${item.suppression_reason}` : ''}</small></div><div className="row-tools"><button className="icon-button secondary" type="button" title="Retry" aria-label={`Retry ${item.url}`} disabled={frontierAction.isPending} onClick={() => frontierAction.mutate({ id: item.id, action: 'retry' })}><RefreshCcw size={16} /></button><button className="icon-button secondary" type="button" title="Suppress" aria-label={`Suppress ${item.url}`} disabled={frontierAction.isPending} onClick={() => suppress(item.id)}><ShieldOff size={16} /></button></div></div>)}
@@ -174,8 +170,7 @@ export const CrawlPage = () => {
         <PageSection title="Executions">
           <QueryState loading={executions.isPending} error={!recent.length ? executions.error : null} staleError={recent.length && !executions.isFetchNextPageError ? executions.error : null} empty={!recent.length} emptyLabel="No recent executions" refreshing={executions.isFetching && !executions.isPending && !executions.isFetchingNextPage} onRetry={() => void executions.refetch()}>
             <div className="data-list dense">{recent.map((row) => {
-              const target = executionTraceTarget(row);
-              return <button className="data-row button-row-item" type="button" disabled={!target} key={`${row.kind}-${row.id}`} onClick={() => target && setTraceTarget(target)}><div><strong>{row.final_url ?? 'Unknown URL'}</strong><small>{formatUnix(row.occurred_at)} · {row.kind.toUpperCase()} #{row.id} · package {row.package_id ?? 'n/a'}</small></div></button>;
+              return <button className="data-row button-row-item" type="button" key={`${row.kind}-${row.id}`} onClick={() => setTraceTarget({ kind: row.kind, id: row.id })}><div><strong>{row.final_url ?? 'Unknown URL'}</strong><small>{formatUnix(row.occurred_at)} · {row.kind.toUpperCase()} #{row.id} · package {row.package_id ?? 'n/a'}</small></div></button>;
             })}</div>
             <CursorLoadMore hasMore={executions.hasNextPage} loading={executions.isFetchingNextPage} error={cursorLoadError(executions)} onLoad={() => void executions.fetchNextPage()} onRetry={() => void executions.fetchNextPage()} label="Older executions" />
           </QueryState>

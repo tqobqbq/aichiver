@@ -23,7 +23,8 @@ def test_archive_service_supports_explicit_dependency_injection() -> None:
 def test_application_archive_service_delegates_database_bootstrap() -> None:
     bootstrap_database_fn = MagicMock(return_value={"default_package_id": 0})
     db = MagicMock()
-    service = ArchiveService()
+    storage = MagicMock()
+    service = ArchiveService(artifact_storage_factory=lambda: storage)
 
     with patch(
         "webarchiver.application.archive_service.bootstrap_database",
@@ -31,7 +32,7 @@ def test_application_archive_service_delegates_database_bootstrap() -> None:
     ):
         result = service.bootstrap(db)
 
-    bootstrap_database_fn.assert_called_once_with(db)
+    bootstrap_database_fn.assert_called_once_with(db, storage=storage)
     assert result == {"default_package_id": 0}
 
 

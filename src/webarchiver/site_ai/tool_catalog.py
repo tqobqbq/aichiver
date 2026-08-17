@@ -145,30 +145,17 @@ def autonomous_tool_prompt_hint(
         )
     if revision:
         return (
-            f"TOOL MAP ({namespace}): direct names are "
-            + ", ".join(BUILD_DIRECT_PATH_TOOL_NAMES)
-            + ". Tool schemas are authoritative; do not scan ALL_TOOLS or another runtime registry. This draft already "
-            "contains a candidate: preserve proven work and begin with list_draft_files({}), then read only implicated "
-            "content by path, line, or Python symbol. Use patch_draft_files for localized edits: pass the current digest and ordered exact old/new "
-            "replacements; each old fragment must match once. Use write_draft_files only for creation or full replacement. "
-            "For a concrete platform-code gap, search one exact symbol or literal and read the returned top-level symbol; do not reread prompt, "
-            "schema, guide, requirements, or design sources. A fetch_live_url response_handle is session-only: continue it with returned "
-            "next_body_offset as body_offset and prefer body_queries for several exact literals. Do not repeat apex, route, notes, "
-            "guide, reference, or live-evidence reads unless one concrete unresolved gap requires them; do not spend a "
-            "response only planning."
+            f"TOOL MAP ({namespace}): schemas are authoritative; never scan ALL_TOOLS/runtime registries. This draft already contains a candidate. "
+            "Begin with list_draft_files({}); read only implicated content by path, line or Python symbol. Use patch_draft_files for localized CAS edits with the current digest and exact unique old text; use write_draft_files only for creation or full replacement. "
+            "For one unresolved platform-code gap, search one exact symbol/literal and read its top-level definition. Reuse a live response_handle with returned next_body_offset as body_offset and prefer body_queries for exact literals. "
+            "Do not repeat apex, route, notes, guide, reference or live-evidence reads without a named blocker; return to patching and validation, not planning."
         )
     return (
-        f"TOOL ROUTE ({namespace}): schemas are already injected and authoritative; never scan ALL_TOOLS/runtime registries. "
-        "Start with list_draft_files({}), list_fetch_routes({}) and inspect_apex_evidence({}). Batch representative current evidence for each distinct "
-        "code-supplied entry shape; once it supports an end-to-end design, write the smallest complete tree. Evidence guides design but never proves "
-        "completeness. Schemas name every direct tool. Default to no guide/reference read. Name one concrete gap blocking authoring/validation and read its matching "
-        "guide topic. Only if it leaves a named production-interface question unresolved, search one exact symbol/literal and "
-        'read {"path":"P","symbol":"S"}. Stop when enough to author/validate; never browse for completeness or reread injected/broad sources. '
-        "After the first tree, use live/guide/reference reads only for one named completeness invariant it cannot prove, then return to patching. "
-        "Approved knowledge follows the same gap-first rule: inspect its index and one matching topic only for a named reusable gap. "
-        "Prefer body_queries for exact literals and continue a live response_handle only with fetch_live_url. fetch_artifact_content accepts only "
-        "an integer artifact_id returned by stored apex evidence. Validate the complete tree with validate_candidate({}); do not spend a response "
-        "only planning."
+        f"TOOL ROUTE ({namespace}): schemas are injected and authoritative; never scan ALL_TOOLS/runtime registries. "
+        "Start with list_draft_files({}), list_fetch_routes({}) and inspect_apex_evidence({}). Batch representative current evidence for each distinct code-supplied entry shape, then write the smallest complete tree. "
+        "Default to no guide/reference read: for one named blocker read the matching guide topic, then one exact production symbol only if still unresolved. Stop when enough to author or validate. "
+        "Reuse live response_handle values, prefer body_queries for exact literals, and let fetch_artifact_content accept only an integer artifact_id returned by stored apex evidence. "
+        "Read approved knowledge only for a named reusable gap. Validate the complete tree with validate_candidate({}); do not spend a response only planning."
     )
 
 
@@ -581,7 +568,7 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "json_path or query over broad raw ranges. It never accepts a live response_handle; when apex evidence lists no "
             "artifact_id, do not call it.",
             {
-                "artifact_id": {"type": "integer", "minimum": 1},
+                "artifact_id": {"type": "integer", "minimum": 0},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
                 "max_bytes": {
                     "type": "integer",
@@ -618,7 +605,7 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         _tool(
             "fetch_capture_summary",
             "Return a bounded decoded summary for one explicit archive capture.",
-            {"capture_id": {"type": "integer", "minimum": 1}},
+            {"capture_id": {"type": "integer", "minimum": 0}},
             required=["capture_id"],
         ),
         _tool(
@@ -873,11 +860,7 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
                     ]
                 },
                 {"not": {"required": ["body_query", "body_queries"]}},
-                {
-                    "not": {
-                        "required": ["response_handle", "request_headers"]
-                    }
-                },
+                {"not": {"required": ["response_handle", "request_headers"]}},
             ],
         ),
     ]

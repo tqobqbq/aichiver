@@ -59,138 +59,6 @@ class _ScopeObservation:
     record: dict
 
 
-@dataclass(frozen=True, slots=True)
-class IdentityRelationScope:
-    """One identity relation that the runtime can evaluate in one record frame."""
-
-    root: Template
-    frame: Template
-    source: Hole
-    target: Hole
-
-
-def resolve_identity_relation_scope(
-    template: Template,
-    source: Hole,
-    target: Hole,
-    *,
-    target_must_be_stored: bool = True,
-) -> IdentityRelationScope:
-    """Resolve a requested source/target pair to the target's execution frame.
-
-    The derive DSL reads ``record.get(field)`` at the point where the target is
-    extracted.  Final stored addresses are therefore insufficient: a deep scope
-    extracts into a child record and merges it only after that scope completes.
-    This resolver mirrors that execution order and deliberately rejects any
-    relation that cannot be represented by the current bare-field derive DSL.
-    """
-
-    if source is target:
-        raise ValueError("identity relation source and target must differ")
-    target_frames: list[tuple[Template, list[_FieldCandidate]]] = []
-    for frame in _active_template_frames(template):
-        candidates = _relation_scope_candidates(frame)
-        if any(candidate.hole is target and candidate.can_derive for candidate in candidates):
-            target_frames.append((frame, candidates))
-    if len(target_frames) != 1:
-        raise ValueError(
-            "identity relation target must be an active ordinary atomic leaf"
-        )
-
-    frame, candidates = target_frames[0]
-    target_index = next(
-        index
-        for index, candidate in enumerate(candidates)
-        if candidate.hole is target and candidate.can_derive
-    )
-    source_indexes = [
-        index
-        for index, candidate in enumerate(candidates)
-        if candidate.hole is source
-    ]
-    if len(source_indexes) != 1 or source_indexes[0] >= target_index:
-        raise ValueError(
-            "identity relation source must be an earlier field in the target execution scope"
-        )
-    if not _stored_leaf(source):
-        raise ValueError(
-            "identity relation source must be an active stored ordinary atomic leaf"
-        )
-    if target_must_be_stored and not _stored_leaf(target):
-        raise ValueError(
-            "identity relation target must currently be a stored ordinary atomic leaf"
-        )
-
-    name_counts = Counter(candidate.hole.field for candidate in candidates)
-    ambiguous = sorted(
-        field
-        for field in {source.field, target.field}
-        if name_counts[field] != 1
-    )
-    if ambiguous:
-        raise ValueError(
-            "identity relation fields are ambiguous in the target execution scope: "
-            + ", ".join(ambiguous)
-        )
-    return IdentityRelationScope(
-        root=template,
-        frame=frame,
-        source=source,
-        target=target,
-    )
-
-
-def verify_exact_identity_relation(
-    relation: IdentityRelationScope,
-    extracted_rows: Sequence[dict],
-    sample_ids: Sequence[object],
-) -> int:
-    """Verify equality in every execution-frame occurrence of every sample.
-
-    Values are intentionally never included in errors: callers may expose the
-    message to an LLM, while capture IDs and occurrence indexes are sufficient
-    to select the next bounded diagnostic action.
-    """
-
-    if len(extracted_rows) != len(sample_ids):
-        raise ValueError("identity relation evidence is incomplete")
-    scopes: dict[int, tuple[Template, list[_ScopeObservation]]] = {}
-    for sample_index, record in enumerate(extracted_rows):
-        _collect_scope_records(relation.root, record, sample_index, scopes)
-    observations = scopes.get(id(relation.frame))
-    by_sample: dict[int, list[_ScopeObservation]] = defaultdict(list)
-    if observations is not None:
-        for observation in observations[1]:
-            by_sample[observation.sample_index].append(observation)
-
-    verified = 0
-    for sample_index, sample_id in enumerate(sample_ids):
-        current = by_sample.get(sample_index, [])
-        if not current:
-            raise ValueError(
-                f"identity relation target scope is absent from capture {sample_id}"
-            )
-        for occurrence, observation in enumerate(current, 1):
-            record = observation.record
-            if (
-                relation.source.field not in record
-                or relation.target.field not in record
-                or not _is_scalar(record.get(relation.source.field))
-                or not _is_scalar(record.get(relation.target.field))
-            ):
-                raise ValueError(
-                    "identity relation fields are absent or non-scalar in "
-                    f"capture {sample_id} occurrence {occurrence}"
-                )
-            if record[relation.source.field] != record[relation.target.field]:
-                raise ValueError(
-                    "identity relation is not exact in "
-                    f"capture {sample_id} occurrence {occurrence}"
-                )
-            verified += 1
-    return verified
-
-
 def collapse_exact_equal_fields(template: Template, html_samples: Iterable[str]) -> int:
     """Replace proven-redundant later stored leaves with identity derives.
 
@@ -272,29 +140,6 @@ def _collect_scope_records(
                 if name == form:
                     _collect_scope_records(arm, value, sample_index, scopes)
                     break
-
-
-def _active_template_frames(template: Template):
-    """Yield execution frames that can store/assert values at runtime."""
-
-    yield template
-    for hole in template.holes():
-        if hole.opaque:
-            continue
-        if hole.kind == "scope":
-            if (
-                hole.body is not None
-                and hole.extract
-                and hole.assert_depth == "deep"
-            ):
-                yield from _active_template_frames(hole.body)
-        elif hole.kind == "iter" and hole.item is not None:
-            yield from _active_template_frames(hole.item)
-        elif hole.kind == "opt" and hole.body is not None:
-            yield from _active_template_frames(hole.body)
-        elif hole.kind == "oneof":
-            for _name, arm in hole.arms or ():
-                yield from _active_template_frames(arm)
 
 
 def _relation_scope_candidates(template: Template) -> list[_FieldCandidate]:
@@ -422,10 +267,6 @@ def _ordinary_atomic_leaf(hole: Hole) -> bool:
     )
 
 
-def _stored_leaf(hole: Hole) -> bool:
-    return _ordinary_atomic_leaf(hole) and hole.stored
-
-
 def _is_scalar(value: object) -> bool:
     return value is not None and not isinstance(value, (dict, list, tuple, set))
 
@@ -440,10 +281,7 @@ def _rollback(changed: list[Hole]) -> None:
 
 
 __all__ = [
-    "IdentityRelationScope",
     "aligned_scalar_fields",
     "collapse_exact_equal_fields",
     "exact_equal_pairs",
-    "resolve_identity_relation_scope",
-    "verify_exact_identity_relation",
 ]

@@ -28,6 +28,7 @@ import pytest
 
 from webarchiver.route_packages.gates import DataTransactionFence
 from webarchiver.site_ai.db_broker import (
+    BackendTerminationUnknown,
     CommitOutcomeUnknown,
     DatabaseClient,
     TransactionState,
@@ -196,17 +197,31 @@ def postgres_broker() -> Iterator[_PostgresBroker]:
             owner_created = True
             cursor.execute(
                 sql.SQL(
-                    "CREATE ROLE {} LOGIN PASSWORD {} NOINHERIT NOSUPERUSER "
+                    "CREATE ROLE {} LOGIN PASSWORD {} INHERIT NOSUPERUSER "
                     "NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
                 ).format(sql.Identifier(role), sql.Literal(password))
             )
             role_created = True
             cursor.execute(
-                sql.SQL("GRANT {} TO {}").format(
+                sql.SQL(
+                    "GRANT {} TO {} "
+                    "WITH ADMIN FALSE, INHERIT TRUE, SET TRUE"
+                ).format(
                     sql.Identifier(owner_role),
                     sql.Identifier(role),
                 )
             )
+            cursor.execute(
+                "SELECT login.rolinherit, membership.admin_option, "
+                "membership.inherit_option, membership.set_option "
+                "FROM pg_roles AS login "
+                "JOIN pg_auth_members AS membership "
+                "  ON membership.member = login.oid "
+                "JOIN pg_roles AS owner ON owner.oid = membership.roleid "
+                "WHERE login.rolname = %s AND owner.rolname = %s",
+                (role, owner_role),
+            )
+            assert cursor.fetchall() == [(True, False, True, True)]
             cursor.execute(
                 sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(
                     sql.Identifier(schema),
@@ -306,6 +321,124 @@ def postgres_broker() -> Iterator[_PostgresBroker]:
                                 sql.Identifier(owner_role)
                             )
                         )
+        finally:
+            admin.close()
+
+
+def test_executable_security_invoker_wrapper_fails_role_verification(
+    postgres_broker: _PostgresBroker,
+) -> None:
+    function_name = f"unsafe_wrapper_{uuid4().hex}"
+    created = False
+    created_oid: int | None = None
+    transaction = postgres_broker.transaction()
+    admin = psycopg.connect(postgres_broker.admin_url, autocommit=True)
+    try:
+        with admin.cursor() as cursor:
+            cursor.execute(
+                sql.SQL(
+                    "CREATE FUNCTION {}.{}() RETURNS void "
+                    "LANGUAGE sql SECURITY INVOKER SET search_path = '' "
+                    "AS 'SELECT pg_catalog.pg_notify("
+                    "''webarchiver_broker_canary'', ''blocked'')'"
+                ).format(
+                    sql.Identifier(postgres_broker.schema),
+                    sql.Identifier(function_name),
+                )
+            )
+            created = True
+            cursor.execute(
+                "SELECT function_proc.oid "
+                "FROM pg_proc AS function_proc "
+                "JOIN pg_namespace AS function_namespace "
+                "  ON function_namespace.oid = function_proc.pronamespace "
+                "WHERE function_namespace.nspname = %s "
+                "  AND function_proc.proname = %s "
+                "  AND function_proc.pronargs = 0",
+                (postgres_broker.schema, function_name),
+            )
+            rows = cursor.fetchall()
+            assert len(rows) == 1
+            created_oid = rows[0][0]
+            assert isinstance(created_oid, int)
+            cursor.execute(
+                sql.SQL("ALTER FUNCTION {}.{}() OWNER TO {}").format(
+                    sql.Identifier(postgres_broker.schema),
+                    sql.Identifier(function_name),
+                    sql.Identifier(postgres_broker.owner_role),
+                )
+            )
+            cursor.execute(
+                sql.SQL("GRANT EXECUTE ON FUNCTION {}.{}() TO PUBLIC").format(
+                    sql.Identifier(postgres_broker.schema),
+                    sql.Identifier(function_name),
+                )
+            )
+            cursor.execute(
+                "SELECT function_proc.prosecdef, "
+                "has_function_privilege(%s, function_proc.oid, 'EXECUTE'), "
+                "has_function_privilege(%s, function_proc.oid, 'EXECUTE'), "
+                "NOT EXISTS ("
+                "  SELECT 1 FROM pg_depend AS dependency "
+                "  WHERE dependency.classid = 'pg_proc'::regclass "
+                "    AND dependency.objid = function_proc.oid "
+                "    AND dependency.objsubid = 0 "
+                "    AND dependency.refclassid = 'pg_extension'::regclass "
+                "    AND dependency.deptype = 'e'"
+                ") FROM pg_proc AS function_proc "
+                "WHERE function_proc.oid = %s",
+                (
+                    postgres_broker.role,
+                    postgres_broker.owner_role,
+                    created_oid,
+                ),
+            )
+            assert cursor.fetchone() == (False, True, True, True)
+
+        with pytest.raises(
+            BackendTerminationUnknown,
+            match="identity was never durably observed",
+        ):
+            with transaction:
+                pytest.fail("unsafe SECURITY INVOKER wrapper was accepted")
+
+        _assert_application_backend_absent(postgres_broker, transaction)
+        assert postgres_broker.controller.leases[-1].closed
+    finally:
+        try:
+            if created:
+                with admin.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT function_proc.oid "
+                        "FROM pg_proc AS function_proc "
+                        "JOIN pg_namespace AS function_namespace "
+                        "  ON function_namespace.oid = function_proc.pronamespace "
+                        "WHERE function_namespace.nspname = %s "
+                        "  AND function_proc.proname = %s "
+                        "  AND function_proc.pronargs = 0",
+                        (postgres_broker.schema, function_name),
+                    )
+                    rows = cursor.fetchall()
+                    if rows:
+                        assert len(rows) == 1
+                        assert created_oid is None or rows[0][0] == created_oid
+                        cursor.execute(
+                            sql.SQL("DROP FUNCTION {}.{}()").format(
+                                sql.Identifier(postgres_broker.schema),
+                                sql.Identifier(function_name),
+                            )
+                        )
+                    cursor.execute(
+                        "SELECT count(*) FROM pg_proc AS function_proc "
+                        "JOIN pg_namespace AS function_namespace "
+                        "  ON function_namespace.oid = "
+                        "     function_proc.pronamespace "
+                        "WHERE function_namespace.nspname = %s "
+                        "  AND function_proc.proname = %s "
+                        "  AND function_proc.pronargs = 0",
+                        (postgres_broker.schema, function_name),
+                    )
+                    assert cursor.fetchone() == (0,)
         finally:
             admin.close()
 
@@ -614,5 +747,18 @@ def _assert_backend_absent(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
             "WHERE pid = %s AND application_name = %s)",
             (identity.backend_pid, identity.application_name),
+        ).fetchone()[0]
+    assert present is False
+
+
+def _assert_application_backend_absent(
+    fixture: _PostgresBroker,
+    transaction: BrokeredTransaction,
+) -> None:
+    with psycopg.connect(fixture.admin_url) as connection:
+        present = connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+            "WHERE application_name = %s)",
+            (transaction.application_name,),
         ).fetchone()[0]
     assert present is False

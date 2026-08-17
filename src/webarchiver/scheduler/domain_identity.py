@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlsplit
 
 from webarchiver.scheduler.url_identity import (
     apex_components,
@@ -50,6 +50,6 @@ def _bare_hostname(url: str) -> str:
     # Only treat inputs with an explicit scheme or protocol-relative prefix as
     # URLs; arbitrary strings should not be coerced into hostnames.
     if "://" in candidate or candidate.startswith("//"):
-        host = urlparse(candidate).hostname or urlsplit(candidate).hostname
+        host = urlsplit(candidate).hostname
         return (host or "").strip().lower()
     return ""

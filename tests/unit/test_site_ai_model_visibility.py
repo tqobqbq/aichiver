@@ -492,7 +492,7 @@ def test_source_audit_allows_code_syntax_but_keeps_real_leaks_blocked() -> None:
     source = (
         'DATABASE_URL = "postgresql://disabled:disabled@127.0.0.1:1/db"\n'
         'password = "example"\n'
-        'marker = "site-ai-codex-eval"\n'
+        'marker = "webarchiver-site-ai-runtime"\n'
     )
 
     assert audit_model_visible_source_value(source)["passed"] is True

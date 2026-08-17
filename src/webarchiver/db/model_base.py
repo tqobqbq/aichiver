@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import BigInteger, Integer, SmallInteger
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.types import TypeDecorator
+
+from webarchiver.time import (
+    decode_project_second,
+    encode_deadline_project_second,
+    encode_project_second,
+)
+
+
+PROJECT_SECOND_NOW_SQL = "public.webarchiver_project_second(CURRENT_TIMESTAMP)"
 
 
 class Base(DeclarativeBase):
@@ -18,6 +27,56 @@ class Base(DeclarativeBase):
 SignedInt16 = SmallInteger
 SignedInt32 = Integer
 SignedInt64 = BigInteger
+
+
+class ProjectSecond(TypeDecorator[datetime]):
+    """Store an aware UTC datetime as a 32-bit ProjectSecond integer.
+
+    ORM-facing code continues to use ``datetime``.  ``deadline=True`` rounds
+    INSERT/UPDATE values up so an expiry or not-before bound cannot become
+    early; ordinary observed values are floored.  Integer values are only
+    accepted from PostgreSQL on reads, never as ORM assignment shortcuts.
+    """
+
+    impl = Integer
+    cache_ok = True
+
+    def __init__(self, deadline: bool = False) -> None:
+        if not isinstance(deadline, bool):
+            raise TypeError("deadline must be a boolean")
+        self.deadline = deadline
+        super().__init__()
+
+    @property
+    def python_type(self) -> type[datetime]:
+        return datetime
+
+    def process_bind_param(self, value: object, dialect: Any) -> int | None:
+        del dialect
+        if value is None:
+            return None
+        encoder = (
+            encode_deadline_project_second if self.deadline else encode_project_second
+        )
+        return encoder(cast(datetime, value))
+
+    def process_result_value(self, value: object, dialect: Any) -> datetime | None:
+        del dialect
+        if value is None:
+            return None
+        return decode_project_second(cast(int, value))
+
+    def coerce_compared_value(self, op: Any, value: Any) -> ProjectSecond:
+        """Floor comparison operands even when stored assignments are deadlines.
+
+        A deadline column rounds values up only when it is written.  Rounding
+        ``now`` up in ``deadline <= now`` would make the deadline appear to
+        expire as much as one second early, so expression bind parameters use
+        the ordinary observed-time codec.
+        """
+
+        del op, value
+        return ProjectSecond()
 
 
 class CodedStrEnum(str, Enum):

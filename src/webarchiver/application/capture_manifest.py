@@ -3,9 +3,15 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from webarchiver.artifact_identity import ARTIFACT_HASH_BYTES
+from webarchiver.artifact_locator import artifact_id_wire
 from webarchiver.application.capture_replay_interpretation import build_capture_replay_interpretation
-from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, GetUrl, PostCapture, PostUrl
-from webarchiver.http_content_type import normalize_persisted_content_type_identity
+from webarchiver.capture_identity import (
+    capture_duration,
+    capture_finished_at,
+    capture_id_wire,
+)
+from webarchiver.db.models import GetUrlState
+from webarchiver.replay import capture_lookup
 from webarchiver.replay.memento import memento_descriptor_for_capture
 from webarchiver.settings import get_settings
 from webarchiver.time import unix_seconds
@@ -17,78 +23,59 @@ REPLAY_QA_VERSION = "2026-07-29.1"
 
 
 def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -> dict[str, object] | None:
-    if capture_kind == "get":
-        capture = _capture_row(db, GetCapture, capture_id)
-        if capture is None:
-            return None
-        url = _url_row(db, GetUrl, capture.url_id)
-        artifacts = [
-            _artifact_manifest(
-                db,
-                role="response",
-                table="artifacts",
-                model=Artifact,
-                artifact_id=capture.artifact_id,
-            )
-        ]
-    elif capture_kind == "post":
-        capture = _capture_row(db, PostCapture, capture_id)
-        if capture is None:
-            return None
-        url = _url_row(db, PostUrl, capture.url_id)
-        artifacts = [
-            _artifact_manifest(
-                db,
-                role="request",
-                table="artifacts",
-                model=Artifact,
-                artifact_id=capture.request_artifact_id,
-            ),
-            _artifact_manifest(
-                db,
-                role="response",
-                table="artifacts",
-                model=Artifact,
-                artifact_id=capture.response_artifact_id,
-            ),
-        ]
-    else:
+    if capture_kind not in {"get", "post"}:
         return None
+    selection = capture_lookup.capture_selection(
+        db,
+        capture_kind=capture_kind,
+        capture_id=capture_id,
+    )
+    if selection is None:
+        return None
+    capture = selection.capture
+    url = selection.url
+    artifacts = []
+    if selection.request_artifact is not None:
+        artifacts.append(
+            _artifact_manifest(selection.request_artifact, role="request")
+        )
+    artifacts.append(_artifact_manifest(selection.artifact, role="response"))
 
-    present_artifacts = [artifact for artifact in artifacts if artifact is not None]
-    missing_artifacts = _missing_artifact_roles(artifacts)
+    missing_artifacts: list[str] = []
     capture_payload = _capture_manifest(
         capture,
         capture_kind=capture_kind,
-        url=url,
+        original_url=selection.original_url,
+        request_content_type_code=(
+            int(url.request_content_type_code) if capture_kind == "post" else None
+        ),
     )
-    response_content_type = _lookup_content_type_name(db, capture_payload.get("content_type_code"))
-    if response_content_type is not None:
-        capture_payload["content_type"] = response_content_type
-    request_content_type = _lookup_content_type_name(db, capture_payload.get("request_content_type_code"))
-    if request_content_type is not None:
-        capture_payload["request_content_type"] = request_content_type
-    topic_relevance = _topic_relevance_metadata(url)
+    capture_payload["content_type"] = selection.response_content_type
+    if selection.request_content_type is not None:
+        capture_payload["request_content_type"] = selection.request_content_type
+    topic_relevance = (
+        _topic_relevance_metadata(db, url) if capture_kind == "get" else None
+    )
     if topic_relevance is not None:
         capture_payload["topic_relevance"] = topic_relevance
-    capture_second = unix_seconds(capture.finished_at)
-    original_url = getattr(url, "original_url", None)
+    capture_second = selection.capture_second
+    original_url = selection.original_url
     render_url = (
         replay_url(get_settings().app_origin, capture_second, original_url)
-        if capture_kind == "get" and capture_second is not None and isinstance(original_url, str)
+        if capture_kind == "get"
         else None
     )
     replay_qa = _replay_qa(
         capture_kind=capture_kind,
         capture=capture_payload,
-        artifacts=present_artifacts,
+        artifacts=artifacts,
         missing_artifacts=missing_artifacts,
         render_url=render_url,
     )
     return {
         "manifest_version": MANIFEST_VERSION,
         "capture": capture_payload,
-        "artifacts": present_artifacts,
+        "artifacts": artifacts,
         "replay": {
             "render_url": render_url,
             "replay_ready": replay_qa["status"] == "passed",
@@ -96,7 +83,7 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
             "memento": memento_descriptor_for_capture(
                 capture,
                 capture_kind=capture_kind,
-                original_url=getattr(url, "original_url", None),
+                original_url=original_url,
             ),
         },
         "replay_qa": replay_qa,
@@ -116,7 +103,9 @@ def build_capture_debug_package(db: Session, *, capture_kind: str, capture_id: i
         "manifest": manifest,
         "files": [_debug_file_entry(artifact) for artifact in manifest["artifacts"]],
         "entrypoints": {
-            "manifest_url": f"/api/captures/{capture_kind}/{capture_id}/manifest",
+            "manifest_url": (
+                f"/api/captures/{capture_kind}/{capture_id_wire(capture_id)}/manifest"
+            ),
             "render_url": manifest["replay"]["render_url"],
         },
         "replay_ready": bool(manifest["replay"]["replay_ready"]),
@@ -125,66 +114,38 @@ def build_capture_debug_package(db: Session, *, capture_kind: str, capture_id: i
     }
 
 
-def build_capture_dependency_index(db: Session, *, capture_kind: str, capture_id: int) -> dict[str, object] | None:
-    manifest = build_capture_manifest(db, capture_kind=capture_kind, capture_id=capture_id)
-    if manifest is None:
+def _topic_relevance_metadata(
+    db: Session,
+    url: object | None,
+) -> dict[str, object] | None:
+    url_id = getattr(url, "id", None)
+    if isinstance(url_id, bool) or not isinstance(url_id, int):
         return None
-    capture = manifest["capture"]
-    if not isinstance(capture, dict):
-        return None
-    replay_interpretation = build_capture_replay_interpretation(db, manifest)
-    return {
-        "capture": {
-            "kind": capture["kind"],
-            "id": capture["id"],
-            "final_url": capture.get("final_url"),
-        },
-        "dependency_indexes": replay_interpretation["dependency_indexes"],
-        "dependency_index_failures": replay_interpretation["dependency_index_failures"],
-        "dependency_qa": replay_interpretation["dependency_qa"],
-    }
-
-
-def _capture_row(db: Session, model: type, capture_id: int) -> object | None:
-    return db.query(model).filter(model.id == capture_id, model.is_deleted.is_(False)).one_or_none()
-
-
-def _artifact_row(db: Session, model: type, artifact_id: int | None) -> object | None:
-    if artifact_id is None:
-        return None
-    return db.query(model).filter(model.id == artifact_id, model.is_deleted.is_(False)).one_or_none()
-
-
-def _url_row(db: Session, model: type, url_id: int) -> object | None:
-    return db.query(model).filter(model.id == url_id, model.is_deleted.is_(False)).one_or_none()
-
-
-def _topic_relevance_metadata(url: object | None) -> dict[str, object] | None:
-    if url is None or not hasattr(url, "topic_score"):
+    state = (
+        db.query(GetUrlState)
+        .filter(GetUrlState.url_id == url_id)
+        .populate_existing()
+        .one_or_none()
+    )
+    if state is None:
         return None
     return {
-        "topic_score": getattr(url, "topic_score", 0),
-        "uncertainty_score": getattr(url, "uncertainty", 100),
-        "priority_score": getattr(url, "score", 0),
-        "source": "get_urls",
+        "topic_score": state.topic_score,
+        "uncertainty_score": state.uncertainty,
+        "priority_score": state.score,
+        "source": "get_url_states",
     }
 
 
 def _artifact_manifest(
-    db: Session,
+    artifact: object,
     *,
     role: str,
-    table: str,
-    model: type,
-    artifact_id: int | None,
-) -> dict[str, object] | None:
-    artifact = _artifact_row(db, model, artifact_id)
-    if artifact is None:
-        return None
+) -> dict[str, object]:
     return {
         "role": role,
-        "table": table,
-        "id": artifact.id,
+        "table": "artifacts",
+        "id": artifact_id_wire(int(artifact.id)),
         "storage_path": artifact.storage_path,
         "content_hash": _content_hash_hex(artifact.content_hash),
         "size_bytes": artifact.size_bytes,
@@ -202,46 +163,32 @@ def _debug_file_entry(artifact: dict[str, object]) -> dict[str, object]:
     }
 
 
-def _lookup_content_type_name(db: Session, code_id: object) -> str | None:
-    if not isinstance(code_id, int):
-        return None
-    try:
-        row = db.query(ContentTypeCode).filter(ContentTypeCode.id == code_id).one_or_none()
-    except (StopIteration, AssertionError):
-        return None
-    if row is None:
-        return None
-    return normalize_persisted_content_type_identity(getattr(row, "name", None))
-
-
 def _capture_manifest(
     capture: object,
     *,
     capture_kind: str,
-    url: object | None,
+    original_url: str,
+    request_content_type_code: int | None,
 ) -> dict[str, object]:
-    original_url = url.original_url if url else None
+    finished_at = capture_finished_at(int(capture.id))
+    started_at = finished_at - capture_duration(int(capture.id))
     payload = {
-        "id": capture.id,
+        "id": capture_id_wire(int(capture.id)),
         "kind": capture_kind,
         "url_id": capture.url_id,
         "original_url": original_url,
         "final_url": capture.final_url_override or original_url,
         "http_status": capture.http_status,
         "content_type_code": capture.content_type_code,
-        "started_at": unix_seconds(capture.started_at),
-        "finished_at": unix_seconds(capture.finished_at),
+        "started_at": unix_seconds(started_at),
+        "finished_at": unix_seconds(finished_at),
     }
     if capture_kind == "post":
-        payload["request_artifact_id"] = capture.request_artifact_id
-        if url is not None:
-            payload["request_content_type_code"] = url.request_content_type_code
+        payload["request_artifact_id"] = artifact_id_wire(
+            int(capture.request_artifact_id)
+        )
+        payload["request_content_type_code"] = request_content_type_code
     return payload
-
-
-def _missing_artifact_roles(artifacts: list[dict[str, object] | None]) -> list[str]:
-    roles = ["response"] if len(artifacts) == 1 else ["request", "response"]
-    return [role for role, artifact in zip(roles, artifacts) if artifact is None]
 
 
 def _replay_qa(

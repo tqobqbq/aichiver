@@ -1,6 +1,9 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from webarchiver.api.routes_search import search
+from webarchiver.replay.capture_lookup import ReplayGraphError
 from webarchiver.search.query import SearchFilters
 
 
@@ -118,3 +121,14 @@ def test_search_route_plan_states_metadata_only_search() -> None:
     assert result["search_mode"] == "metadata_only"
     assert result["search_plan"]["query"]["mode"] == "metadata_terms"
     assert "content_body_search_disabled" in result["search_plan"]["limitations"]
+
+
+def test_search_route_reports_invalid_capture_graph() -> None:
+    with patch(
+        "webarchiver.api.routes_search.service.search_captures",
+        side_effect=ReplayGraphError("dangling Artifact"),
+    ), pytest.raises(Exception) as exc_info:
+        search("example", db=MagicMock())
+
+    assert getattr(exc_info.value, "status_code") == 503
+    assert getattr(exc_info.value, "detail")["reason"] == "capture_graph_invalid"

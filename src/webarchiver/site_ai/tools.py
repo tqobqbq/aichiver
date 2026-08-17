@@ -9,12 +9,12 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from webarchiver.application.failure_payloads import exception_error_kind
+from webarchiver.capture_identity import unpack_capture_id
 from webarchiver.route_packages.execution_context import ExecutionFence
 from webarchiver.site_ai.generation_guide import (
     canonical_generation_guide_topic,
     read_generation_guide,
 )
-from webarchiver.site_ai.induction_groups import induction_capture_groups
 from webarchiver.site_ai.lifecycle_contract import ResolvedPackageContract
 from webarchiver.site_ai.lifecycle_executor import ValidationResult
 from webarchiver.site_ai.live_fetch_provenance import LiveFetchProvenance
@@ -96,9 +96,6 @@ BUILD_PHASE_GUIDE_TOPICS = frozenset(
         "finish",
     }
 )
-SITE_AI_TOOL_PHASES = frozenset({"build"})
-
-
 _MODEL_ERROR_MESSAGE_MAX_CHARS = 300
 _MODEL_ERROR_CONTEXT_KEYS = frozenset(
     {
@@ -259,20 +256,6 @@ def write_capture_candidates(
     return _capture_candidates_from_samples(samples, limit=limit)
 
 
-def write_capture_evidence(
-    context: SiteAiToolContext | None,
-    *,
-    limit: int = 10,
-) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Load once and return compact candidates plus conservative groups."""
-
-    samples = _write_capture_samples(context, limit=limit)
-    return (
-        _capture_candidates_from_samples(samples, limit=limit),
-        _compact_capture_groups(induction_capture_groups(samples), limit=limit),
-    )
-
-
 def _capture_candidates_from_samples(
     samples: list[dict[str, object]],
     *,
@@ -284,9 +267,7 @@ def _capture_candidates_from_samples(
         capture_id = sample.get("capture_id")
         url = str(sample.get("url") or "")[:300]
         if (
-            not isinstance(capture_id, int)
-            or isinstance(capture_id, bool)
-            or capture_id <= 0
+            not _valid_capture_id(capture_id)
             or not url
             or url in seen_urls
         ):
@@ -298,43 +279,12 @@ def _capture_candidates_from_samples(
     return candidates
 
 
-def _compact_capture_groups(
-    groups: list[dict[str, object]],
-    *,
-    limit: int,
-) -> list[dict[str, object]]:
-    """Keep bootstrap group evidence small while retaining all member IDs."""
-
-    bounded = max(1, min(int(limit), 10))
-    compact: list[dict[str, object]] = []
-    for group in groups[:bounded]:
-        compact.append(
-            {
-                key: group[key]
-                for key in (
-                    "group_id",
-                    "route_pattern",
-                    "capture_ids",
-                    "capture_count",
-                    "ready_for_induction",
-                )
-                if key in group
-            }
-        )
-    return compact
-
-
-def write_capture_groups(
-    context: SiteAiToolContext | None,
-    *,
-    limit: int = 10,
-) -> list[dict[str, object]]:
-    """Return bounded route/DOM evidence groups without raw HTML."""
-
-    return _compact_capture_groups(
-        induction_capture_groups(_write_capture_samples(context, limit=limit)),
-        limit=limit,
-    )
+def _valid_capture_id(value: object) -> bool:
+    try:
+        unpack_capture_id(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
 
 
 def _write_capture_samples(
@@ -395,13 +345,6 @@ def _write_capture_samples(
 
 def _normalize_phase(phase: object) -> str:
     return "" if phase is None else str(phase).strip().lower()
-
-
-def require_site_ai_tool_phase(phase: object) -> str:
-    normalized = _normalize_phase(phase)
-    if normalized not in SITE_AI_TOOL_PHASES:
-        raise ValueError("site-AI MCP phase must be 'build'")
-    return normalized
 
 
 def tool_available_in_phase(name: str, phase: object) -> bool:
@@ -511,12 +454,6 @@ def _scrub_model_error_message(
     if not message:
         message = "tool execution failed; inspect the error category and arguments"
     return message[: max(1, int(max_chars))]
-
-
-def model_safe_error_message(value: object, *, max_chars: int = 500) -> str:
-    """Public value-safe diagnostic for host feedback crossing into a prompt."""
-
-    return _scrub_model_error_message(value, max_chars=max_chars)
 
 
 def _protect_http_urls(value: str) -> tuple[str, list[tuple[str, str]]]:
@@ -783,7 +720,6 @@ def _tool_model_visibility_forbidden_values(
 
             rows = list(
                 context.db.query(ProxyEndpoint.proxy_url)
-                .filter(ProxyEndpoint.is_deleted.is_(False))
                 .all()
             )
         except Exception:
@@ -1306,18 +1242,13 @@ def _candidate_issue(
 __all__ = [
     "BUILD_PHASE_GUIDE_TOPICS",
     "BUILD_PHASE_TOOL_NAMES",
-    "SITE_AI_TOOL_PHASES",
     "SiteAiToolContext",
     "ToolExecutor",
     "build_site_ai_tool_executor",
     "generation_guide_phase_error",
     "guide_topic_available_in_phase",
-    "model_safe_error_message",
     "phase_blocked_error",
-    "require_site_ai_tool_phase",
     "site_ai_tool_definitions",
     "tool_available_in_phase",
     "write_capture_candidates",
-    "write_capture_evidence",
-    "write_capture_groups",
 ]

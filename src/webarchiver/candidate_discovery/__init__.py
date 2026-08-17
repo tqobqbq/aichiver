@@ -1,1 +1,1 @@
-"""Candidate URL discovery, admission and scoring helpers."""
+"""Transient feedback policy and model-training state for the frontier."""

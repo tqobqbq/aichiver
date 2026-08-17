@@ -5,14 +5,12 @@ from datetime import datetime
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
-    DateTime,
     ForeignKey,
     Index,
     PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
-    func,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -21,6 +19,8 @@ from webarchiver.db.enums import ApexDomainStatus, ProxyHealth
 from webarchiver.db.model_base import (
     Base,
     JSONB,
+    PROJECT_SECOND_NOW_SQL,
+    ProjectSecond,
     SignedInt16,
     SignedInt16Enum,
     SignedInt32,
@@ -37,17 +37,25 @@ class ApexDomain(Base):
             "pending_site_ai_package_id",
             postgresql_where=text("pending_site_ai_package_id IS NOT NULL"),
         ),
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_apex_domains_created_at_project_second",
+        ),
+        CheckConstraint(
+            "updated_at >= 0",
+            name="ck_apex_domains_updated_at_project_second",
+        ),
     )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
+        onupdate=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
@@ -81,11 +89,6 @@ class ApexDomain(Base):
         server_default=text("false"),
         nullable=False,
     )
-    is_deleted: Mapped[bool] = mapped_column(
-        Boolean,
-        default=False,
-        nullable=False,
-    )
     apex_hostname: Mapped[str] = mapped_column(String(255))
     notes_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
@@ -100,16 +103,24 @@ class ApexRateLimitWindow(Base):
             "window_ends_at > window_started_at",
             name="ck_apex_rate_limit_window_order",
         ),
+        CheckConstraint(
+            "window_started_at >= 0",
+            name="ck_apex_rate_limit_window_started_project_second",
+        ),
+        CheckConstraint(
+            "window_ends_at >= 0",
+            name="ck_apex_rate_limit_window_ends_project_second",
+        ),
         PrimaryKeyConstraint("apex_hostname", "duration_ns"),
     )
 
     duration_ns: Mapped[int] = mapped_column(SignedInt64, primary_key=True)
     window_started_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        ProjectSecond,
         nullable=False,
     )
     window_ends_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        ProjectSecond(deadline=True),
         nullable=False,
     )
     used_cost: Mapped[int] = mapped_column(SignedInt32, nullable=False)
@@ -118,16 +129,26 @@ class ApexRateLimitWindow(Base):
 
 class SiteAiPackage(Base):
     __tablename__ = "site_ai_packages"
+    __table_args__ = (
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_site_ai_packages_created_at_project_second",
+        ),
+        CheckConstraint(
+            "updated_at >= 0",
+            name="ck_site_ai_packages_updated_at_project_second",
+        ),
+    )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
+        onupdate=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
@@ -141,31 +162,53 @@ class SiteAiPackage(Base):
 
 class ProxyEndpoint(Base):
     __tablename__ = "proxy_endpoints"
-    __table_args__ = (UniqueConstraint("proxy_url", name="uq_proxy_endpoints_url"),)
+    __table_args__ = (
+        UniqueConstraint("proxy_url", name="uq_proxy_endpoints_url"),
+        CheckConstraint(
+            "last_used_at >= 0",
+            name="ck_proxy_endpoints_last_used_project_second",
+        ),
+        CheckConstraint(
+            "last_failed_at >= 0",
+            name="ck_proxy_endpoints_last_failed_project_second",
+        ),
+        CheckConstraint(
+            "cooldown_until >= 0",
+            name="ck_proxy_endpoints_cooldown_project_second",
+        ),
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_proxy_endpoints_created_at_project_second",
+        ),
+        CheckConstraint(
+            "updated_at >= 0",
+            name="ck_proxy_endpoints_updated_at_project_second",
+        ),
+    )
 
     success_count: Mapped[int] = mapped_column(SignedInt64, default=0, nullable=False)
     failure_count: Mapped[int] = mapped_column(SignedInt64, default=0, nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        ProjectSecond, nullable=True
     )
     last_failed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        ProjectSecond, nullable=True
     )
     cooldown_until: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        ProjectSecond(deadline=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
+        onupdate=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    id: Mapped[int] = mapped_column(SignedInt16, primary_key=True)
     weight: Mapped[int] = mapped_column(SignedInt16, default=100, nullable=False)
     health: Mapped[ProxyHealth] = mapped_column(
         SignedInt16Enum(ProxyHealth),
@@ -174,33 +217,46 @@ class ProxyEndpoint(Base):
         nullable=False,
     )
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    is_deleted: Mapped[bool] = mapped_column(
-        Boolean,
-        default=False,
-        nullable=False,
-    )
     proxy_url: Mapped[str] = mapped_column(String(500), nullable=False)
     label: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
 class ApexSession(Base):
     __tablename__ = "apex_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "cookies_updated_at >= 0",
+            name="ck_apex_sessions_cookies_updated_project_second",
+        ),
+        CheckConstraint(
+            "last_login_at >= 0",
+            name="ck_apex_sessions_last_login_project_second",
+        ),
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_apex_sessions_created_at_project_second",
+        ),
+        CheckConstraint(
+            "updated_at >= 0",
+            name="ck_apex_sessions_updated_at_project_second",
+        ),
+    )
 
     cookies_updated_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        ProjectSecond, nullable=True
     )
     last_login_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        ProjectSecond, nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
+        onupdate=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     apex_domain_id: Mapped[int] = mapped_column(
@@ -209,7 +265,7 @@ class ApexSession(Base):
         primary_key=True,
     )
     sticky_proxy_id: Mapped[int | None] = mapped_column(
-        SignedInt32,
+        SignedInt16,
         ForeignKey("proxy_endpoints.id"),
         nullable=True,
     )
@@ -227,16 +283,26 @@ class ApexSession(Base):
 
 class ApexCredential(Base):
     __tablename__ = "apex_credentials"
+    __table_args__ = (
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_apex_credentials_created_at_project_second",
+        ),
+        CheckConstraint(
+            "updated_at >= 0",
+            name="ck_apex_credentials_updated_at_project_second",
+        ),
+    )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
+        onupdate=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     apex_domain_id: Mapped[int] = mapped_column(

@@ -569,8 +569,6 @@ def _endpoint_availability(
 ) -> tuple[bool, str]:
     if not pool_enabled:
         return False, "pool_disabled"
-    if bool(row.is_deleted):
-        return False, "deleted"
     if not bool(row.enabled):
         return False, "disabled"
     if row.health == ProxyHealth.DEAD:
@@ -586,7 +584,6 @@ def _proxy_rows(context: Any) -> list[Any]:
 
     return (
         context.db.query(ProxyEndpoint)
-        .filter(ProxyEndpoint.is_deleted.is_(False))
         .order_by(ProxyEndpoint.id.asc())
         .all()
     )
@@ -602,7 +599,6 @@ def _successful_route_observations(context: Any) -> dict[int | None, int]:
         .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
         .filter(
             FullDomain.apex_domain_id == int(context.apex_domain_id),
-            GetCapture.is_deleted.is_(False),
             GetCapture.http_status >= 200,
             GetCapture.http_status < 300,
         )

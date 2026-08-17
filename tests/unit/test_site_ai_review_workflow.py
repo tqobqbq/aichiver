@@ -614,10 +614,10 @@ def test_persisted_unknown_operation_or_state_fails_closed(db) -> None:
             (
                 operation,
                 {"target_package_id": target},
-                "target package id must be a positive integer",
+                "target package id",
             )
             for operation in (OP_CREATE, OP_REUSE, OP_CHANGE, OP_REPAIR)
-            for target in (0, -1)
+            for target in (0,)
         ),
         (
             OP_DELETE,
@@ -627,12 +627,7 @@ def test_persisted_unknown_operation_or_state_fails_closed(db) -> None:
         (
             OP_DELETE,
             {"target_package_id": 0},
-            "target package id must be a positive integer",
-        ),
-        (
-            OP_DELETE,
-            {"target_package_id": -1},
-            "target package id must be a positive integer",
+            "target package id",
         ),
     ),
 )
@@ -643,9 +638,6 @@ def test_store_rejects_noncanonical_operation_identity_shape(
     message: str,
 ) -> None:
     apex = _add_apex(db, current=1)
-    if changes.get("target_package_id") == -1:
-        db.add(SiteAiPackage(id=-1, is_active=True))
-        db.commit()
     state = STATE_FENCING if operation == OP_DELETE else STATE_GENERATING
     job_id = _persist_job(
         db,
@@ -657,6 +649,44 @@ def test_store_rejects_noncanonical_operation_identity_shape(
 
     with pytest.raises(WorkflowInvariantError, match=message):
         WorkflowStore(db).get_job(job_id)
+
+
+@pytest.mark.parametrize("job_id", (-(1 << 31), -1, 0, (1 << 31) - 1))
+def test_store_accepts_full_signed_job_identity_range(db, job_id: int) -> None:
+    apex = _add_apex(db)
+    db.add(
+        LlmJob(
+            id=job_id,
+            apex_domain_id=apex.id,
+            target_package_id=None,
+            operation=OP_SELECT,
+            state=STATE_GENERATING,
+            claim_epoch=0,
+        )
+    )
+    db.commit()
+
+    assert WorkflowStore(db).get_job(job_id).job_id == job_id
+
+
+@pytest.mark.parametrize("operation", (OP_CREATE, OP_DELETE))
+def test_store_accepts_negative_nondefault_package_identity(
+    db,
+    operation: str,
+) -> None:
+    db.add(SiteAiPackage(id=-1, is_active=True))
+    db.commit()
+    apex = _add_apex(db)
+    state = STATE_FENCING if operation == OP_DELETE else STATE_GENERATING
+    job_id = _persist_job(
+        db,
+        apex.id,
+        operation=operation,
+        state=state,
+        target_package_id=-1,
+    )
+
+    assert WorkflowStore(db).get_job(job_id).target_package_id == -1
 
 
 @pytest.mark.parametrize(
@@ -968,11 +998,14 @@ def test_review_actions_are_whitelisted_by_operation() -> None:
     expected = frozenset({ACTION_ACCEPT, ACTION_MODIFY, ACTION_REJECT})
 
     for operation in (OP_CREATE, OP_REUSE, OP_CHANGE, OP_REPAIR):
-        assert allowed_review_actions(
-            operation,
-            STATE_AWAITING_REVIEW,
-            digest,
-        ) == expected
+        assert (
+            allowed_review_actions(
+                operation,
+                STATE_AWAITING_REVIEW,
+                digest,
+            )
+            == expected
+        )
     for operation in (OP_SELECT, OP_DELETE, "corrupt"):
         assert not allowed_review_actions(
             operation,

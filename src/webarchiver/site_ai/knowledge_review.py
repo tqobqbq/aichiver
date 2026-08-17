@@ -22,6 +22,7 @@ from webarchiver.site_ai.review_assets import (
     approved_knowledge_sha256,
     candidate_knowledge_snapshot,
     read_global_knowledge,
+    require_candidate_knowledge_apex_domain_id,
     require_candidate_knowledge_baseline,
     write_reviewed_global_knowledge,
 )
@@ -100,7 +101,7 @@ def capture_candidate_review_snapshot(
     destination = Path(destination)
     if destination.exists() or destination.is_symlink():
         raise ValueError("candidate review snapshot destination already exists")
-    _positive_apex_id(apex_domain_id)
+    require_candidate_knowledge_apex_domain_id(apex_domain_id)
     baseline = require_candidate_knowledge_baseline(
         candidate_baseline,
         apex_domain_id=apex_domain_id,
@@ -284,7 +285,9 @@ def load_candidate_review_snapshot(
     captured_at = manifest.get("captured_at")
     if not isinstance(captured_at, str) or not captured_at.strip():
         raise ValueError("candidate review snapshot manifest is malformed")
-    apex_domain_id = _positive_apex_id(manifest.get("apex_domain_id"))
+    apex_domain_id = require_candidate_knowledge_apex_domain_id(
+        manifest.get("apex_domain_id")
+    )
     forbidden_literal_salt, forbidden_literal_digests = (
         _load_forbidden_literal_digests(
             manifest.get("review_forbidden_literal_digests")
@@ -671,16 +674,6 @@ def _topic_storage_path(candidate_path: str) -> str:
 def _suggested_approved_path(candidate_path: str) -> str:
     _topic_storage_path(candidate_path)
     return Path(*Path(candidate_path).parts[1:]).as_posix()
-
-
-def _positive_apex_id(value: object) -> int:
-    try:
-        normalized = int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as exc:
-        raise ValueError("candidate review snapshot requires a positive apex id") from exc
-    if isinstance(value, bool) or normalized <= 0:
-        raise ValueError("candidate review snapshot requires a positive apex id")
-    return normalized
 
 
 def _require_sha256(value: object, *, label: str) -> str:

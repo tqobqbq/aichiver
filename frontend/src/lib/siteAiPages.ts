@@ -5,12 +5,12 @@ import type {
   SiteAiFilesPayload,
 } from '../api/types';
 
-export interface PageMerge<T> {
+interface PageMerge<T> {
   value?: T;
   error: Error | null;
 }
 
-export interface SiteAiFileList {
+interface SiteAiFileList {
   treeDigest: string;
   items: SiteAiFileItem[];
   loaded: number;

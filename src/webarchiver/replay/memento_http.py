@@ -6,6 +6,7 @@ from email.utils import parsedate_to_datetime
 
 from sqlalchemy.orm import Session
 
+from webarchiver.capture_identity import parse_capture_id_wire
 from webarchiver.replay import memento_formats, memento_service
 
 
@@ -55,11 +56,20 @@ def decode_timemap_cursor(cursor: str | None) -> tuple[int, int] | None:
     if cursor is None or not cursor.strip():
         return None
     timestamp_text, separator, capture_id_text = cursor.strip().partition(":")
-    if not separator or not timestamp_text.isdecimal() or not capture_id_text.isdecimal():
+    if (
+        not separator
+        or not timestamp_text
+        or not timestamp_text.isascii()
+        or not timestamp_text.isdecimal()
+        or (len(timestamp_text) > 1 and timestamp_text.startswith("0"))
+    ):
         raise ValueError("invalid timemap cursor")
+    try:
+        capture_id = parse_capture_id_wire(capture_id_text)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid timemap cursor") from exc
     timestamp = int(timestamp_text)
-    capture_id = int(capture_id_text)
-    if timestamp < 0 or capture_id < 1:
+    if timestamp < 0:
         raise ValueError("invalid timemap cursor")
     return timestamp, capture_id
 

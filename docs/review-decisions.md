@@ -4,6 +4,17 @@
 流程以 `site-ai-package-storage-simplification-plan.md` 为准；实现状态见 `architecture.md` 与
 `current-state-and-architecture-debt.md`。
 
+## 2026-08-14 持久化密度决策
+
+已确认的 PG18、ProjectSecond/Capture ID、XXH3-128、Proxy SMALLINT、高频关系无 FK、无通用软删除、
+简化 Sweep、SQL nearest replay 和不分区决定，统一登记在
+docs/persistence-density-decisions.md；详细原子切换、测试、benchmark 和回滚见
+docs/persistence-density-execution-plan.md。epoch 已冻结为 `2026-08-01T00:00:00Z`；Capture 公开 JSON
+identity 使用 canonical nonnegative decimal string。Artifact ID 已冻结为 23-bit file ID + 40-bit
+offset 的永久 packed locator，并由一次性 initializer 建立 ArtifactFile 0、空 Artifact 0 和
+1-byte pack 0；Artifact 无 sequence，只有 GET/POST URL 保留 `CACHE 1024` Identity。fillfactor、
+全局 LZ4、BRIN 和固定 autovacuum 参数继续暂缓；实际执行/验收状态以执行记录为准。
+
 ## Fresh 项目原则
 
 - 项目尚未投入运行；只建立 fresh schema和新代码，不做 upgrade、backfill、downgrade、兼容读取、

@@ -5,14 +5,12 @@ from __future__ import annotations
 import json
 from typing import Mapping, Sequence
 
+from webarchiver.integer_limits import validate_signed_int32
 from webarchiver.site_ai.workflow_state import (
     MAX_REVIEW_INSTRUCTION_BYTES,
     WorkflowInvariantError,
     require_package_id,
 )
-
-_MAX_DATABASE_ID = (1 << 63) - 1
-
 
 def encode_replacement_intent(
     replacements: Mapping[int, int],
@@ -52,7 +50,7 @@ def decode_replacement_intent(
             apex_id = int(raw_apex_id)
         except (TypeError, ValueError) as exc:
             raise WorkflowInvariantError(
-                "replacement intent apex ids must be positive integers"
+                "replacement intent apex ids must be decimal integers"
             ) from exc
         if str(apex_id) != raw_apex_id:
             raise WorkflowInvariantError(
@@ -78,25 +76,19 @@ def _normalize_replacements(
         raise WorkflowInvariantError("replacement intent must be a mapping")
     normalized: dict[int, int] = {}
     for raw_apex_id, raw_package_id in replacements.items():
-        if (
-            isinstance(raw_apex_id, bool)
-            or not isinstance(raw_apex_id, int)
-            or raw_apex_id <= 0
-            or raw_apex_id > _MAX_DATABASE_ID
-        ):
-            raise WorkflowInvariantError(
-                "replacement apex id must be a positive database integer"
+        try:
+            apex_id = validate_signed_int32(
+                raw_apex_id,
+                label="replacement apex id",
             )
+        except ValueError as exc:
+            raise WorkflowInvariantError(str(exc)) from exc
         replacement = require_package_id(raw_package_id, allow_default=True)
-        if replacement > _MAX_DATABASE_ID:
-            raise WorkflowInvariantError(
-                "replacement package id exceeds the database integer range"
-            )
         if replacement == target_package_id:
             raise WorkflowInvariantError(
                 "delete replacement cannot be the target package"
             )
-        normalized[raw_apex_id] = replacement
+        normalized[apex_id] = replacement
     return normalized
 
 

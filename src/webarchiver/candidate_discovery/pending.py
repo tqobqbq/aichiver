@@ -9,7 +9,7 @@ from threading import RLock
 from typing import Iterable
 
 from webarchiver.candidate_discovery.config import UrlFilterPolicy, cached_url_filter_policy
-from webarchiver.candidate_discovery.types import SparseFeatureVector
+SparseFeatureVector = tuple[int, ...]
 
 
 @dataclass(slots=True)
@@ -59,12 +59,6 @@ class PendingTrainingFeatureCache:
             self._rows[url_id] = row
             return row
 
-    def attempt_id(self, url_id: int) -> int | None:
-        with self._lock:
-            self._evict_expired(datetime.now(UTC))
-            row = self._rows.get(url_id)
-            return row.attempt_id if row is not None else None
-
     def pop(self, url_id: int, *, attempt_id: int | None = None) -> PendingTrainingFeature | None:
         with self._lock:
             self._evict_expired(datetime.now(UTC))
@@ -78,11 +72,6 @@ class PendingTrainingFeatureCache:
             row = self._rows.get(url_id)
             if row is not None and (attempt_id is None or row.attempt_id == attempt_id):
                 self._rows.pop(url_id, None)
-
-    def size(self) -> int:
-        with self._lock:
-            self._evict_expired(datetime.now(UTC))
-            return len(self._rows)
 
     def clear(self) -> None:
         """Drop every volatile snapshot during a frontier reset."""

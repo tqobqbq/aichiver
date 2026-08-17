@@ -5,12 +5,11 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
-    DateTime,
+    CheckConstraint,
     ForeignKey,
     Index,
     String,
     Text,
-    func,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -24,6 +23,8 @@ from webarchiver.db.enums import (
 from webarchiver.db.model_base import (
     Base,
     JSONB,
+    PROJECT_SECOND_NOW_SQL,
+    ProjectSecond,
     SignedInt16Enum,
     SignedInt32,
     SignedInt64,
@@ -39,16 +40,26 @@ class RuntimeSetting(Base):
     """
 
     __tablename__ = "runtime_settings"
+    __table_args__ = (
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_runtime_settings_created_at_project_second",
+        ),
+        CheckConstraint(
+            "updated_at >= 0",
+            name="ck_runtime_settings_updated_at_project_second",
+        ),
+    )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
+        onupdate=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     key: Mapped[str] = mapped_column(String(120), primary_key=True)
@@ -66,21 +77,33 @@ class LlmJob(Base):
             "target_package_id",
             postgresql_where=text("target_package_id IS NOT NULL"),
         ),
+        CheckConstraint(
+            "claim_expires_at >= 0",
+            name="ck_llm_jobs_claim_expires_project_second",
+        ),
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_llm_jobs_created_at_project_second",
+        ),
+        CheckConstraint(
+            "updated_at >= 0",
+            name="ck_llm_jobs_updated_at_project_second",
+        ),
     )
 
     claim_expires_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
+        ProjectSecond(deadline=True),
         nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
+        onupdate=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
@@ -118,10 +141,16 @@ class HumanLabel(Base):
     """Append-only human judgment over one of the supported subject tables."""
 
     __tablename__ = "human_labels"
+    __table_args__ = (
+        CheckConstraint(
+            "created_at >= 0",
+            name="ck_human_labels_created_at_project_second",
+        ),
+    )
     subject_id: Mapped[int] = mapped_column(SignedInt64, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
+        ProjectSecond,
+        server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
     id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)

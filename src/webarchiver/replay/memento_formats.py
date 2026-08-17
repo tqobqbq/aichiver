@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 
+from webarchiver.capture_identity import parse_capture_id_wire
 from webarchiver.replay.memento import (
+    _link_uri,
     cdxj_timestamp,
     cdxj_urlkey,
     http_datetime,
@@ -53,7 +55,7 @@ def media_range_quality(media_range: str) -> float:
 def timegate_link_header(original_url: str, *, memento_url: str, timestamp: int) -> str:
     return ", ".join(
         [
-            f'<{link_uri(original_url)}>; rel="original"',
+            f'<{_link_uri(original_url)}>; rel="original"',
             *timemap_link_relations(original_url),
             f'<{memento_url}>; rel="memento"; datetime="{http_datetime(timestamp)}"',
         ]
@@ -63,7 +65,7 @@ def timegate_link_header(original_url: str, *, memento_url: str, timestamp: int)
 def timemap_link_format(original_url: str, mementos: list[dict[str, object]]) -> str:
     urls = timemap_urls(original_url)
     lines = [
-        f'<{link_uri(original_url)}>; rel="original"',
+        f'<{_link_uri(original_url)}>; rel="original"',
         f'<{timegate_url(original_url)}>; rel="timegate"',
         f'<{urls["link"]}>; rel="self"; type="application/link-format"',
     ]
@@ -75,15 +77,6 @@ def timemap_link_format(original_url: str, mementos: list[dict[str, object]]) ->
     return "\n".join(lines)
 
 
-def timemap_cursor_after(entry: dict[str, object], *, after: tuple[int, int] | None) -> bool:
-    value = timemap_cursor_value(entry)
-    return after is None or (value is not None and value > after)
-
-
-def timemap_entry_sort_key(entry: dict[str, object]) -> tuple[int, int]:
-    return timemap_cursor_value(entry) or (-1, -1)
-
-
 def timemap_next_cursor(mementos: list[dict[str, object]]) -> str | None:
     value = timemap_cursor_value(mementos[-1]) if mementos else None
     return f"{value[0]}:{value[1]}" if value is not None else None
@@ -92,9 +85,13 @@ def timemap_next_cursor(mementos: list[dict[str, object]]) -> str | None:
 def timemap_cursor_value(entry: dict[str, object]) -> tuple[int, int] | None:
     timestamp = entry.get("timestamp")
     capture_id = entry.get("capture_id")
-    if not isinstance(timestamp, int) or isinstance(timestamp, bool) or not isinstance(capture_id, int):
+    if not isinstance(timestamp, int) or isinstance(timestamp, bool):
         return None
-    return timestamp, capture_id
+    try:
+        parsed_capture_id = parse_capture_id_wire(capture_id)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return timestamp, parsed_capture_id
 
 
 def timemap_cdxj_format(original_url: str, mementos: list[tuple[dict[str, object], object]]) -> str:
@@ -138,21 +135,14 @@ def capture_status(capture: object) -> str:
     return str(value) if isinstance(value, int) else "0"
 
 
-def link_uri(value: str) -> str:
-    return value.strip().replace("\r", "").replace("\n", "").replace("<", "%3C").replace(">", "%3E")
-
-
 __all__ = [
     "capture_mime",
     "capture_status",
-    "link_uri",
     "media_range_quality",
     "resolve_timemap_format",
     "timegate_link_header",
     "timemap_cdxj_format",
-    "timemap_cursor_after",
     "timemap_cursor_value",
-    "timemap_entry_sort_key",
     "timemap_format_for_media_range",
     "timemap_link_format",
     "timemap_ndjson_format",

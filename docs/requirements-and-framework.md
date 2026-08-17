@@ -10,6 +10,61 @@
 - 代码与本文冲突时，应记录为实现债务或先向 owner 确认文档是否过时，不能静默按代码改写需求。
 - 审计以当前 dirty working tree 为事实基线，包括 staged、unstaged 和 untracked 文件，不能只看 `HEAD`。
 
+## Fresh persistence baseline 与部署边界
+
+2026-08-14 的持久化决策已经进入当前 working tree 的 ORM、唯一 fresh revision
+`0001_fresh_schema`、写入和读取路径。完整数据契约、容量口径和 benchmark 见
+`docs/persistence-density-decisions.md`，已执行命令与剩余 gate 见
+`docs/persistence-density-execution-plan.md`。隔离 PostgreSQL 18 的定向/全量测试、frontend test/build、
+本机 live `webarchiver` 的 exact backup、fresh reset、独立 storage-aware bootstrap、drift/readiness/gate
+和 DB sentinel + pack 0 三方核对均已通过；真实规模/长期运维 benchmark 仍按执行记录单列待办。
+
+- 数据库最低版本为 PostgreSQL 18，并跟随经过评审的 18.x 修复版本；版本 gate 在 migration 和
+  readiness 中 fail closed。两张 Capture 表是普通未分区表，本 baseline 不分库分表，也不依赖不存在的
+  PostgreSQL core global index。
+- 所有平台持久时间点统一为 `ProjectSecond INTEGER`：epoch 固定为
+  `2026-08-01T00:00:00Z`，合法范围 `0..2_147_483_647`，horizon 为
+  `2094-08-19T03:14:07Z`。普通观测向下取整，deadline 向上取整，负值和越界 fail closed。
+- Capture ID 是非负 `BIGINT`：`1` 个恒零符号位 + `31` bit finished ProjectSecond + `8` bit slot
+  （生产固定 `0`）+ `24` bit、每 tick `10ms` 的 duration。Capture 不取 sequence；PK 冲突只递增
+  duration tick，溢出不进位、不 wrap。单次 HTTP/Playwright fetch timeout 上限为 `165_600s`（46h），
+  不给 invocation/plan `max_seconds` 增加同一硬上限。
+- 两张 Capture 表、Artifact → ArtifactFile、`get_urls.full_domain_id`、`get_url_states.url_id`、
+  `post_urls.full_domain_id/request_content_type_code` 没有 FK；提交、reconciliation 和读取边界用 graph verifier
+  fail closed。Capture 不保存 `started_at`、`finished_at` 或通用软删除位，结束时间与近似 duration 从 ID
+  解码。`id=0` 合法。所有面向浏览器的公开 JSON Capture ID 必须是 canonical nonnegative
+  decimal string（`"0"` 合法，`"00"` 非法），不能作为会超过
+  `2^53-1` 的 JSON number。
+- `path_digest` 是完整持久 `path` UTF-8 bytes 的 XXH3-128，以原生 UUID 保存；命中后必须比较完整
+  `path`，不同时按摘要碰撞 fail closed。`original_url` 已删除，统一从 domain、scheme 与 `path` 重建。
+- GET frontier 已拆为冷身份 `get_urls` 和以 `url_id` 为 PK 的一对一热状态
+  `get_url_states`。后者保存评分、抑制和 attempt/success 摘要；身份创建与状态创建必须在同一事务完成。
+- `get_url_states.last_error_kind` 是 nullable `SMALLINT`，由稳定的 21-code `GetUrlErrorKind`
+  adapter 在 code `0..20` 与 wire string 间转换，数据库 CHECK 拒绝未知 code；code 只能追加，不能重排或
+  复用。`suppression_reason` 保持 `VARCHAR(120) NULL` 自由文本。
+- `proxy_endpoints.id` 及 Capture/session proxy 引用为 `SMALLINT`；sequence 自然从 1 生成时的当前
+  自动生成上限为 `32_767`，但不设通用 `id > 0` 数据契约。
+- Sweep 只持久 singleton `cursor + sweep_started_at ProjectSecond`；没有 completion 表、durable round、
+  claim lease 或优先队列。单 coordinator 只在较小 ID 全部结算后推进易失完成前缀，并批量落盘 cursor；
+  重启允许 cursor 滞后导致的有界重复。
+- ordinary nearest replay 在候选与 graph 的一个 SQL 往返中做左右各一个复合索引 `LIMIT 1` probe，最多
+  返回两条候选；相同秒距取较早秒，不承诺同秒最小 ID。Timemap 使用独立 `(url_id,id)` 升序 keyset、
+  `limit+1` 分页，不物化全历史。
+- Artifact ID 是永久物理 locator：`(file_id << 40) | offset`，使用 23-bit file ID + 40-bit
+  offset，无 Identity/sequence、无 `artifacts.file_id/offset` 分列。位置默认永久不变；未来
+  relocation/repack 需重新设计。packfile soft limit 必须严格小于 `2^40`，但 23-bit file
+  上限只是文档/运维契约，不增加数据库 CHECK 或常规 allocator 分支。
+- 一次性 initializer 创建 ArtifactFile 0、空 Artifact 0 和以 NUL 开头的 1-byte pack 0；
+  仅在剩余 soft-limit 容量足够时，file 0 才从 offset 1 继续普通追加；否则按普通 rollover 写入
+  file 1/offset 0。Artifact 0 `created_at` 记录 operational initialization time，但
+  ProjectSecond epoch 仍固定为 `2026-08-01T00:00:00Z`。
+- `get_urls.id`、`post_urls.id` 使用 PostgreSQL Identity `CACHE 1024`；其他普通或 Proxy
+  sequence 保持 `CACHE 1`，Artifact、Capture 与 SweepState 没有 sequence。
+- 公开 Artifact ID 与 Capture ID 一样使用 canonical nonnegative decimal string，不经 JavaScript
+  `number`。
+- benchmark 后仍不设置表级 fillfactor、不全局切换 LZ4、不默认增加 BRIN、不冻结表级 autovacuum 参数，
+  这些是明确暂缓项，不是隐藏默认值。
+
 ## 产品目标与范围
 
 WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取平台。系统应当：
@@ -26,7 +81,7 @@ WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取
 ## 全局硬约束
 
 - 数据正确性优先于吞吐量、兼容性和表面完整度。
-- 项目尚未开始运行；目标是直接建立 PostgreSQL 15+ fresh schema 和新代码，不设计旧库 upgrade、backfill、downgrade、双写、兼容读取或旧目录迁移；fresh baseline 本身也不提供反向删除整个 schema 的 `downgrade()`。
+- 项目尚未开始运行；目标是直接建立 PostgreSQL 18 fresh schema 和新代码，不设计旧库 upgrade、backfill、downgrade、双写、兼容读取或旧目录迁移；fresh baseline 本身也不提供反向删除整个 schema 的 `downgrade()`。
 - package 能力最大，平台主线最小：站点特化行为和内容存储属于 package，平台只保留最小身份、调度、发布、事务和进程资源协调。
 - 默认零内容持久化：一次网络抓取可以只在当前执行内存中存在并在执行结束后消失；成功不得以创建 URL、capture、Artifact、record 或 provenance 为前提。
 - 删除持久概念时不得增加同义替代表、影子索引、双写兼容层、逐文件注册表或逐 trial 历史表。
@@ -52,7 +107,7 @@ WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取
 - GET 与 POST 分表。`get_urls` 是显式提交后的 GET frontier 身份；`post_urls` 仅在显式登记或保存 POST archive capture 时作为无调度语义的 fire-once 端点身份。普通 fetch 不创建二者。
 - `get_urls` 身份为 `(full_domain_id, is_https, path_digest)`。
 - `post_urls` 身份为 `(full_domain_id, is_https, path_digest, request_content_type_code)`。
-- `is_https BOOLEAN` 直接承载 HTTP/HTTPS 二态，不为协议建 codebook。`path` 包含 query、不含 fragment；`path_digest` 是 canonical path+query 的 32-byte SHA-256，用于使唯一索引定长。命中后必须复核原始 `path`，摘要碰撞时 fail closed。HTTP method 由表名承载。
+- `is_https BOOLEAN` 直接承载 HTTP/HTTPS 二态，不为协议建 codebook。`path` 包含完整持久 request-target 身份、query 且不含 fragment；`path_digest` 是该 UTF-8 bytes 的完整 XXH3-128，以原生 UUID 保存。命中后必须复核原始 `path`，摘要碰撞时 fail closed。HTTP method 由表名承载。
 - 所有 URL 写入、查询、archive/replay 和公开链接都先使用唯一 `canonical_wire_url`：host 使用 IDNA A-label，默认端口和浏览器 dot-segment 按 canonical serializer 处理，非 ASCII path/query 以 UTF-8 percent-encoding 表示，并保留 `%2F`、`%23` 等 ASCII reserved escape 与 query 顺序。fresh 主线不生成或读取 Unicode 旧格式、解码后的 percent 变体或 `equivalent_persisted_urls` 候选；canonical identity 未命中就直接未命中。
 - POST body 不参与 URL 身份。只有显式保存 POST archive capture 时，请求字节才保存为 Artifact，并由 `post_captures.request_artifact_id` 直接引用；规范化的 request Content-Type 属于 POST URL 身份，响应 Artifact 和 response Content-Type 属于 capture。
 - POST 只能由 package 显式发起，平台不把它加入 GET frontier，也不自动重试；package 自己可以在代码中决定网络重试，但外部效果不保证 exactly-once。
@@ -62,7 +117,9 @@ WebArchiver 是面向论坛、博客和个人站点的 Python-first 归档抓取
 - GET 调度保持 id-watermark sweep：按 `get_urls.id` 升序扫描，以持久完成水位恢复，不改成持久优先队列。
 - `topic_score` 和在线模型只控制发现阶段的准入；已准入 URL 不按主题分重排。
 - fast-feedback lane 可以在普通 FIFO 前执行，但仍受同一准入、安全和平台 transport 限速门约束，且不改变持久 sweep 身份。
-- `get_urls` 保存 URL 身份、评分、抑制、最近 attempt/success 时间和最近抓取摘要；不增加冗余 seen 时间、持久执行状态机或 claim lease。
+- `get_urls` 只保存几乎不变的 URL 身份；一对一 `get_url_states` 保存评分、抑制、最近 attempt/success
+  时间和最近抓取摘要。创建身份与状态行必须同事务完成；两表都不增加冗余 seen 时间、持久执行状态机或
+  claim lease。
 - scheduler 必须先取得共享 execution lease，再选择或 claim 本轮待处理项。validation/publish 持有全局独占 execution gate 或共享 lease 暂时不可取得时属于系统维护：scheduler 不取项、不推进 cursor，API/render 返回维护结果；这不是某个 apex 的 waiting/updating 取消。
 - 取得共享 execution lease 后，请求只有在可靠确认 apex 不处于 waiting 且当前 package 为 `active` 时才能进入 package。否则直接取消，不延后、不重新排队；若请求来自 scheduler，则推进本轮调度 cursor，同步 API/render 则只返回取消结果。这种取消不计成功、失败或网络 attempt。
 - package publish/delete generation gate 冲突时必须重读数据库；只有可靠确认 waiting 或当前 package 非 active 后，才按取消语义推进 cursor。无法确认原因时 fail closed且不推进。
@@ -109,7 +166,7 @@ crawl_plans
 
 其他有界状态/类别列以 `SMALLINT` code 持久化，wire/API 仍使用稳定字符串；code 一旦发布不得重排或复用。不使用 PostgreSQL native enum，避免类型 DDL 与 schema 演进成本。二态使用 `BOOLEAN`；确有 unknown/pending 语义的三态使用 nullable `BOOLEAN`。
 
-最小 schema 仍必须保留承担正确性的唯一约束：`content_type_codes.name` 使用 `TEXT COLLATE "C"` 保证并发 codebook 映射唯一，`full_domains` 使用 PostgreSQL 15+ `UNIQUE NULLS NOT DISTINCT (apex_domain_id, subdomain)` 使 apex 自身的 NULL subdomain 也唯一，`topic_term_candidates.term` 唯一，GET/POST URL 使用上述定长 digest 身份键唯一。这些不是可由进程内缓存或先查后写替代的查询加速索引。
+最小 schema 仍必须保留承担正确性的唯一约束：`content_type_codes.name` 使用 `TEXT COLLATE "C"` 保证并发 codebook 映射唯一，`full_domains` 在 PostgreSQL 18 使用 `UNIQUE NULLS NOT DISTINCT (apex_domain_id, subdomain)` 使 apex 自身的 NULL subdomain 也唯一，`topic_term_candidates.term` 唯一，GET/POST URL 使用上述定长 digest 身份键唯一。这些不是可由进程内缓存或先查后写替代的查询加速索引。
 
 ## Package 文件、Git 与运行目录
 

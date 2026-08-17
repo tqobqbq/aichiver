@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from webarchiver.db.models import ApexDomain
+from webarchiver.integer_limits import validate_nonzero_signed_int32
 from webarchiver.site_ai.agent_claude import claude_agent_turn
 from webarchiver.site_ai.agent_codex import (
     cleanup_site_ai_codex_home,
@@ -79,14 +80,16 @@ _LOGGER = logging.getLogger(__name__)
 PackageOperation = Literal["create", "reuse", "repair"]
 CandidateValidator = Callable[[Path], Mapping[str, object]]
 
-_TARGET_SELECTION_RE = re.compile(r"(?:none|create|reuse:([1-9][0-9]{0,18}))\Z")
+_TARGET_SELECTION_RE = re.compile(
+    r"(?:none|create|reuse:(-?[1-9][0-9]{0,9}))\Z"
+)
 TARGET_SELECTION_OUTPUT_SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
         "action": {"type": "string", "enum": ["finish"]},
         "reason": {
             "type": "string",
-            "pattern": r"^(?:none|create|reuse:[1-9][0-9]{0,18})$",
+            "pattern": r"^(?:none|create|reuse:-?[1-9][0-9]{0,9})$",
             "maxLength": 32,
         },
         "payload_json": {"type": "string", "enum": ["{}"]},
@@ -231,7 +234,7 @@ class AgentGenerationConversation:
         reference_sha256: str | None,
         agent_turn: AgentTurn | None,
     ) -> None:
-        package_id = _positive_package_id(target_package_id)
+        package_id = _nondefault_package_id(target_package_id)
         candidate_workspace = Path(workspace).expanduser().resolve(strict=True)
         repository_root = Path(repo_root).expanduser().resolve(strict=True)
         self.provider = resolve_cli_provider_name()
@@ -316,7 +319,7 @@ class AgentGenerationConversation:
         )
         if (
             candidate_workspace != self.workspace
-            or _positive_package_id(target_package_id)
+            or _nondefault_package_id(target_package_id)
             != int(self.folder_key.removeprefix("package-"))
             or expected_run_root != self.run.root
             or str(run_id) != self.run.run_id
@@ -637,7 +640,7 @@ def run_agent_target_selection(
             package_id = None
         else:
             choice = "reuse"
-            package_id = _positive_package_id(match.group(1))
+            package_id = _nondefault_package_id(int(match.group(1)))
         return AgentTargetSelection(
             choice=choice,
             package_id=package_id,
@@ -696,18 +699,13 @@ def _copy_target_catalog(source: Path, destination: Path) -> None:
         ) from exc
 
 
-def _positive_package_id(value: object) -> int:
-    if isinstance(value, bool):
-        raise AgentGenerationError("target_package_id must be a positive integer")
+def _nondefault_package_id(value: object) -> int:
     try:
-        parsed = int(value)
-    except (TypeError, ValueError) as exc:
+        return validate_nonzero_signed_int32(value, label="target_package_id")
+    except ValueError as exc:
         raise AgentGenerationError(
-            "target_package_id must be a positive integer"
+            "target_package_id must be a nonzero PostgreSQL INTEGER"
         ) from exc
-    if parsed <= 0:
-        raise AgentGenerationError("target_package_id must be a positive integer")
-    return parsed
 
 
 def _optional_sha256(value: object, *, name: str) -> str | None:
@@ -887,7 +885,7 @@ def run_agent_generation(
     this function never trusts a digest or manifest supplied by the model.
     """
 
-    package_id = _positive_package_id(target_package_id)
+    package_id = _nondefault_package_id(target_package_id)
     tool_call_limit = _positive_tool_call_limit(authoring_tool_call_limit)
     uncached_token_limit = _positive_uncached_token_limit(
         authoring_uncached_token_limit

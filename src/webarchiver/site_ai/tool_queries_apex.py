@@ -9,10 +9,18 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from webarchiver.artifact_identity import ARTIFACT_HASH_BYTES
-from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, GetUrl
+from webarchiver.capture_identity import capture_duration, capture_finished_at
+from webarchiver.db.models import (
+    FullDomain,
+    GetCapture,
+    GetUrl,
+    GetUrlState,
+)
+from webarchiver.replay import capture_lookup
+from webarchiver.replay.capture_lookup import ReplaySelection
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.tool_queries_support import _bounded_int, _required_int
-
+from webarchiver.url_identity import reconstruct_persisted_url
 
 _SUMMARY_URL_LIMIT = 24
 _SUMMARY_MEDIA_LIMIT = 24
@@ -78,7 +86,7 @@ class _CaptureEvidenceParser(HTMLParser):
 
     @staticmethod
     def _append(values: list[str], value: str, limit: int = 120) -> None:
-        normalized = html_unescape(str(value or "")).strip().strip('"\'')
+        normalized = html_unescape(str(value or "")).strip().strip("\"'")
         if normalized and normalized not in values and len(values) < limit:
             values.append(normalized)
 
@@ -103,7 +111,15 @@ class _CaptureEvidenceParser(HTMLParser):
             self.canonical = values.get("href", "")[:500]
         if name == "form" and values.get("action"):
             self._append(self.form_actions, values["action"])
-        for attr in ("href", "src", "action", "poster", "data-src", "data-url", "data-href"):
+        for attr in (
+            "href",
+            "src",
+            "action",
+            "poster",
+            "data-src",
+            "data-url",
+            "data-href",
+        ):
             if values.get(attr):
                 if not (name == "script" and attr == "src"):
                     self._append(self.urls, values[attr])
@@ -243,7 +259,10 @@ def _compact_json_value(value: object) -> dict[str, object]:
         if not isinstance(item, str):
             return
         stripped = item.strip()
-        if stripped.startswith(("[", "{")) and len(stripped) <= _SUMMARY_NESTED_JSON_LIMIT:
+        if (
+            stripped.startswith(("[", "{"))
+            and len(stripped) <= _SUMMARY_NESTED_JSON_LIMIT
+        ):
             try:
                 nested = json.loads(stripped)
             except Exception:
@@ -282,9 +301,18 @@ def _compact_json_value(value: object) -> dict[str, object]:
     def schema_rank(descriptor: str) -> tuple[int, int, int, str]:
         semantic = len(semantic_tokens.findall(descriptor))
         noise = len(noise_tokens.findall(descriptor))
-        structural = 2 if descriptor.endswith(":array") else 1 if descriptor.endswith(":object") else 0
+        structural = (
+            2
+            if descriptor.endswith(":array")
+            else 1 if descriptor.endswith(":object") else 0
+        )
         depth = descriptor.count(".")
-        return (semantic * 5 + structural * 2 - noise * 4, depth, -len(descriptor), descriptor)
+        return (
+            semantic * 5 + structural * 2 - noise * 4,
+            depth,
+            -len(descriptor),
+            descriptor,
+        )
 
     schema_paths = sorted(schema_candidates, key=schema_rank, reverse=True)[
         :_SUMMARY_JSON_SCHEMA_LIMIT
@@ -305,7 +333,9 @@ def _compact_json_value(value: object) -> dict[str, object]:
                 re.I,
             )
         )
-        media = bool(re.search(r"\.(?:jpe?g|png|gif|webp|avif|svg)(?:$|[?#])", value, re.I))
+        media = bool(
+            re.search(r"\.(?:jpe?g|png|gif|webp|avif|svg)(?:$|[?#])", value, re.I)
+        )
         return (int(api) * 8 + int(entity) * 5 - int(media) * 3, -len(value), value)
 
     url_hints = sorted(url_candidates, key=url_rank, reverse=True)[
@@ -335,7 +365,7 @@ def _compact_json_value(value: object) -> dict[str, object]:
 
 
 def _normalize_summary_url(value: object, base_url: str) -> str | None:
-    raw = html_unescape(str(value or "")).strip().strip('"\'').replace("\\/", "/")
+    raw = html_unescape(str(value or "")).strip().strip("\"'").replace("\\/", "/")
     if not raw or raw.startswith(("#", "javascript:", "data:", "mailto:")):
         return None
     candidate = urljoin(base_url, raw)
@@ -397,9 +427,7 @@ def _capture_structure_summary(text: str, *, base_url: str) -> dict[str, object]
             continue
         raw_hints = compact_json.get("url_hints")
         normalized_hints = urls(
-            [str(value) for value in raw_hints]
-            if isinstance(raw_hints, list)
-            else [],
+            [str(value) for value in raw_hints] if isinstance(raw_hints, list) else [],
             _SUMMARY_JSON_URL_LIMIT,
         )
         if normalized_hints:
@@ -414,8 +442,7 @@ def _capture_structure_summary(text: str, *, base_url: str) -> dict[str, object]
     # even when the DOM has no corresponding href. Keep only public URLs and
     # never return values under credential-like keys.
     embedded_urls = [
-        match.group(0)
-        for match in re.finditer(r"https?://[^\"'\\\s<>]+", text)
+        match.group(0) for match in re.finditer(r"https?://[^\"'\\\s<>]+", text)
     ]
     for value in urls(embedded_urls, _SUMMARY_URL_LIMIT):
         if len(all_urls) >= _SUMMARY_URL_LIMIT:
@@ -452,7 +479,11 @@ def _capture_structure_summary(text: str, *, base_url: str) -> dict[str, object]
     return {
         "title": parser.title or None,
         "language": parser.language or None,
-        "canonical_url": _normalize_summary_url(parser.canonical, base_url) if parser.canonical else None,
+        "canonical_url": (
+            _normalize_summary_url(parser.canonical, base_url)
+            if parser.canonical
+            else None
+        ),
         "meta": compact_meta,
         "meta_aliases": meta_aliases,
         "links": all_urls,
@@ -485,9 +516,10 @@ def _query_apex_urls(context: Any, arguments: dict[str, object]) -> dict[str, ob
     limit = _bounded_int(arguments.get("limit"), default=25, minimum=1, maximum=100)
     offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
     rows = (
-        context.db.query(GetUrl)
+        context.db.query(GetUrl, GetUrlState, FullDomain)
+        .join(GetUrlState, GetUrlState.url_id == GetUrl.id)
         .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetUrl.is_deleted.is_(False))
+        .filter(FullDomain.apex_domain_id == context.apex_domain_id)
         .order_by(GetUrl.id.asc())
         .offset(offset)
         .limit(limit)
@@ -495,8 +527,9 @@ def _query_apex_urls(context: Any, arguments: dict[str, object]) -> dict[str, ob
     )
     total = (
         context.db.query(GetUrl)
+        .join(GetUrlState, GetUrlState.url_id == GetUrl.id)
         .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetUrl.is_deleted.is_(False))
+        .filter(FullDomain.apex_domain_id == context.apex_domain_id)
         .count()
     )
     return {
@@ -504,13 +537,13 @@ def _query_apex_urls(context: Any, arguments: dict[str, object]) -> dict[str, ob
         "items": [
             {
                 "url_id": row.id,
-                "url": row.original_url,
-                "last_http_status": row.last_http_status,
-                "last_error_kind": row.last_error_kind,
-                "consecutive_failures": row.consecutive_failures,
-                "has_success": row.last_success_at is not None,
+                "url": _persisted_url(context, row, full_domain),
+                "last_http_status": state.last_http_status,
+                "last_error_kind": state.last_error_kind,
+                "consecutive_failures": state.consecutive_failures,
+                "has_success": state.last_success_at is not None,
             }
-            for row in rows
+            for row, state, full_domain in rows
         ],
         "limit": limit,
         "offset": offset,
@@ -522,14 +555,14 @@ def _count_apex_evidence(context: Any) -> dict[str, object]:
     url_count = (
         context.db.query(GetUrl)
         .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetUrl.is_deleted.is_(False))
+        .filter(FullDomain.apex_domain_id == context.apex_domain_id)
         .count()
     )
     capture_count = (
         context.db.query(GetCapture)
         .join(GetUrl, GetUrl.id == GetCapture.url_id)
         .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetCapture.is_deleted.is_(False))
+        .filter(FullDomain.apex_domain_id == context.apex_domain_id)
         .count()
     )
     successful_capture_count = (
@@ -538,7 +571,6 @@ def _count_apex_evidence(context: Any) -> dict[str, object]:
         .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
         .filter(
             FullDomain.apex_domain_id == context.apex_domain_id,
-            GetCapture.is_deleted.is_(False),
             GetCapture.http_status >= 200,
             GetCapture.http_status < 300,
         )
@@ -556,38 +588,30 @@ def _count_apex_evidence(context: Any) -> dict[str, object]:
 def _query_captures(context: Any, arguments: dict[str, object]) -> dict[str, object]:
     limit = _bounded_int(arguments.get("limit"), default=10, minimum=1, maximum=50)
     offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
-    rows = (
-        context.db.query(GetCapture, GetUrl, ContentTypeCode.name)
-        .join(GetUrl, GetUrl.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
-        .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetCapture.is_deleted.is_(False))
-        .order_by(GetCapture.id.asc())
-        .offset(offset)
-        .limit(limit)
-        .all()
+    selections = _apex_capture_page(
+        context,
+        limit=limit,
+        offset=offset,
     )
     return {
         "status": "ok",
         "items": [
             {
-                "capture_id": capture.id,
-                "url": capture.final_url_override or url.original_url,
-                "http_status": capture.http_status,
-                "content_type": content_type,
+                "capture_id": selection.capture.id,
+                "url": selection.capture.final_url_override
+                or selection.original_url,
+                "http_status": selection.capture.http_status,
+                "content_type": selection.response_content_type,
                 "has_artifact": True,
                 "started_at": (
-                    capture.started_at.isoformat()
-                    if capture.started_at is not None
-                    else None
-                ),
-                "finished_at": (
-                    capture.finished_at.isoformat()
-                    if capture.finished_at is not None
-                    else None
-                ),
+                    capture_finished_at(int(selection.capture.id))
+                    - capture_duration(int(selection.capture.id))
+                ).isoformat(),
+                "finished_at": capture_finished_at(
+                    int(selection.capture.id)
+                ).isoformat(),
             }
-            for capture, url, content_type in rows
+            for selection in selections
         ],
         "limit": limit,
         "offset": offset,
@@ -597,81 +621,65 @@ def _query_captures(context: Any, arguments: dict[str, object]) -> dict[str, obj
 def _query_artifacts(context: Any, arguments: dict[str, object]) -> dict[str, object]:
     limit = _bounded_int(arguments.get("limit"), default=10, minimum=1, maximum=50)
     offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
-    rows = (
-        context.db.query(GetCapture, GetUrl, Artifact)
-        .join(GetUrl, GetUrl.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .join(Artifact, Artifact.id == GetCapture.artifact_id)
-        .filter(
-            FullDomain.apex_domain_id == context.apex_domain_id,
-            GetCapture.is_deleted.is_(False),
-            Artifact.is_deleted.is_(False),
-        )
-        .order_by(GetCapture.id.asc())
-        .offset(offset)
-        .limit(limit)
-        .all()
+    selections = _apex_capture_page(
+        context,
+        limit=limit,
+        offset=offset,
     )
     return {
         "status": "ok",
         "items": [
             {
                 "capture_kind": "get",
-                "capture_id": capture.id,
-                "url": capture.final_url_override or url.original_url,
-                "artifact_id": artifact.id,
-                "storage_path": artifact.storage_path,
-                "size_bytes": artifact.size_bytes,
-                "content_hash": _content_hash_hex(artifact.content_hash),
+                "capture_id": selection.capture.id,
+                "url": selection.capture.final_url_override
+                or selection.original_url,
+                "artifact_id": selection.artifact.id,
+                "storage_path": selection.artifact.storage_path,
+                "size_bytes": selection.artifact.size_bytes,
+                "content_hash": _content_hash_hex(selection.artifact.content_hash),
             }
-            for capture, url, artifact in rows
+            for selection in selections
         ],
         "limit": limit,
         "offset": offset,
     }
 
 
-def _fetch_capture_summary(context: Any, arguments: dict[str, object]) -> dict[str, object]:
+def _fetch_capture_summary(
+    context: Any, arguments: dict[str, object]
+) -> dict[str, object]:
     capture_id = _required_int(arguments.get("capture_id"), "capture_id")
-    row = (
-        context.db.query(GetCapture, GetUrl, ContentTypeCode.name)
-        .join(GetUrl, GetUrl.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
-        .filter(
-            FullDomain.apex_domain_id == context.apex_domain_id,
-            GetCapture.id == capture_id,
-            GetCapture.is_deleted.is_(False),
-        )
-        .one_or_none()
+    selection = capture_lookup.capture_selection(
+        context.db,
+        capture_kind="get",
+        capture_id=capture_id,
     )
-    if row is None:
+    if selection is None or not _selection_belongs_to_apex(context, selection):
         return {"status": "not_found", "capture_id": capture_id}
-    capture, url, content_type = row
+    if context.storage is None:
+        return {
+            "status": "unavailable",
+            "reason": "artifact_storage_not_configured",
+            "capture_id": capture_id,
+        }
+    capture = selection.capture
+    content_type = selection.response_content_type
+    original_url = selection.original_url
+    finished_at = capture_finished_at(int(capture.id))
     summary: dict[str, object] = {
         "status": "ok",
         "capture_id": capture.id,
-        "url": capture.final_url_override or url.original_url,
+        "url": capture.final_url_override or original_url,
         "http_status": capture.http_status,
         "content_type": content_type,
-        "started_at": (
-            capture.started_at.isoformat() if capture.started_at is not None else None
-        ),
-        "finished_at": (
-            capture.finished_at.isoformat()
-            if capture.finished_at is not None
-            else None
-        ),
+        "started_at": (finished_at - capture_duration(int(capture.id))).isoformat(),
+        "finished_at": finished_at.isoformat(),
     }
-    if context.storage is None:
-        summary["artifact_summary"] = {"available": False}
-        return summary
-    artifact = context.db.query(Artifact).filter(Artifact.id == capture.artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
-    if artifact is None:
-        summary["artifact_summary"] = {"available": False}
-        return summary
-    raw = context.storage.get_bytes(artifact.storage_path)
-    decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type or "text/html")
+    raw = capture_lookup.read_selection_bytes(selection)
+    decoded, decoded_ok, _ = _decode_with_charset_detection(
+        raw, content_type=content_type
+    )
     text = decoded if decoded_ok and decoded is not None else ""
     summary["artifact_summary"] = {
         "available": True,
@@ -680,10 +688,81 @@ def _fetch_capture_summary(context: Any, arguments: dict[str, object]) -> dict[s
         "preview": " ".join(text.split())[:400],
         "structure": _capture_structure_summary(
             text,
-            base_url=str(capture.final_url_override or url.original_url),
+            base_url=str(capture.final_url_override or original_url),
         ),
     }
     return summary
+
+
+def _apex_capture_page(
+    context: Any,
+    *,
+    limit: int,
+    offset: int,
+) -> list[ReplaySelection]:
+    capture_ids = [
+        int(capture_id)
+        for (capture_id,) in (
+            context.db.query(GetCapture.id)
+            .join(GetUrl, GetUrl.id == GetCapture.url_id)
+            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+            .filter(FullDomain.apex_domain_id == int(context.apex_domain_id))
+            .order_by(GetCapture.id.asc())
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
+    ]
+    if not capture_ids:
+        return []
+    selections = capture_lookup.capture_selections(
+        context.db,
+        capture_kind="get",
+        capture_ids=capture_ids,
+    )
+    full_domain_ids = {int(selection.url.full_domain_id) for selection in selections}
+    owned_full_domain_ids = {
+        int(full_domain_id)
+        for (full_domain_id,) in (
+            context.db.query(FullDomain.id)
+            .filter(
+                FullDomain.id.in_(full_domain_ids),
+                FullDomain.apex_domain_id == int(context.apex_domain_id),
+            )
+            .limit(limit)
+            .all()
+        )
+    }
+    if owned_full_domain_ids != full_domain_ids:
+        raise capture_lookup.ReplayGraphError(
+            "a Capture changed apex ownership during verification"
+        )
+    return selections
+
+
+def _selection_belongs_to_apex(
+    context: Any,
+    selection: ReplaySelection,
+) -> bool:
+    return (
+        context.db.query(FullDomain.id)
+        .filter(
+            FullDomain.id == int(selection.url.full_domain_id),
+            FullDomain.apex_domain_id == int(context.apex_domain_id),
+        )
+        .limit(1)
+        .first()
+        is not None
+    )
+
+
+def _persisted_url(context: Any, url: GetUrl, full_domain: FullDomain) -> str:
+    return reconstruct_persisted_url(
+        apex_hostname=str(context.apex_hostname),
+        subdomain=full_domain.subdomain,
+        is_https=bool(url.is_https),
+        path=str(url.path),
+    )
 
 
 def _read_notes(context: Any) -> dict[str, object]:
@@ -695,9 +774,7 @@ def _read_notes(context: Any) -> dict[str, object]:
         "status": "ok",
         "knowledge_index": read_global_knowledge(
             "index.md",
-            approved_snapshot=getattr(
-                context, "approved_knowledge_snapshot", None
-            ),
+            approved_snapshot=getattr(context, "approved_knowledge_snapshot", None),
         ),
     }
 
@@ -722,13 +799,9 @@ def _list_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, obj
         rows = list_global_knowledge(
             scope=scope,
             candidate_apex_domain_id=int(context.apex_domain_id),
-            candidate_scope_id=getattr(
-                context, "candidate_knowledge_scope_id", None
-            ),
+            candidate_scope_id=getattr(context, "candidate_knowledge_scope_id", None),
             prefix=prefix,
-            approved_snapshot=getattr(
-                context, "approved_knowledge_snapshot", None
-            ),
+            approved_snapshot=getattr(context, "approved_knowledge_snapshot", None),
         )
         visible_candidates = (
             current_session_candidate_paths(
@@ -773,16 +846,12 @@ def _read_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, obj
     path = str(arguments.get("path") or "index.md").strip()
     try:
         normalized_path = PurePosixPath(path).as_posix()
-        if (
-            PurePosixPath(normalized_path).parts[:1] == ("candidate",)
-            and normalized_path
-            not in current_session_candidate_paths(
-                apex_domain_id=int(context.apex_domain_id),
-                candidate_scope_id=getattr(
-                    context, "candidate_knowledge_scope_id", None
-                ),
-                baseline=getattr(context, "candidate_knowledge_baseline", None),
-            )
+        if PurePosixPath(normalized_path).parts[:1] == (
+            "candidate",
+        ) and normalized_path not in current_session_candidate_paths(
+            apex_domain_id=int(context.apex_domain_id),
+            candidate_scope_id=getattr(context, "candidate_knowledge_scope_id", None),
+            baseline=getattr(context, "candidate_knowledge_baseline", None),
         ):
             return {
                 "status": "error",
@@ -796,12 +865,8 @@ def _read_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, obj
             offset=offset,
             max_chars=max_chars,
             candidate_apex_domain_id=int(context.apex_domain_id),
-            candidate_scope_id=getattr(
-                context, "candidate_knowledge_scope_id", None
-            ),
-            approved_snapshot=getattr(
-                context, "approved_knowledge_snapshot", None
-            ),
+            candidate_scope_id=getattr(context, "candidate_knowledge_scope_id", None),
+            approved_snapshot=getattr(context, "approved_knowledge_snapshot", None),
         )
     except (TypeError, ValueError) as exc:
         return {
@@ -835,9 +900,7 @@ def _update_notes(context: Any, arguments: dict[str, object]) -> dict[str, objec
             relative,
             content,
             apex_domain_id=int(context.apex_domain_id),
-            candidate_scope_id=getattr(
-                context, "candidate_knowledge_scope_id", None
-            ),
+            candidate_scope_id=getattr(context, "candidate_knowledge_scope_id", None),
             forbidden_terms=_candidate_knowledge_forbidden_terms(context),
         )
     except CandidateKnowledgeNoiseError as exc:
@@ -897,7 +960,9 @@ _GENERIC_HOST_LABELS = frozenset(
 def _candidate_knowledge_forbidden_terms(context: Any) -> tuple[str, ...]:
     """Return current-site terms for leak checks without exposing them in errors."""
 
-    hostname = str(getattr(context, "apex_hostname", "") or "").strip().casefold().strip(".")
+    hostname = (
+        str(getattr(context, "apex_hostname", "") or "").strip().casefold().strip(".")
+    )
     terms = {hostname} if hostname else set()
     for label in hostname.split("."):
         normalized = label.strip()
@@ -911,7 +976,11 @@ def _candidate_knowledge_forbidden_terms(context: Any) -> tuple[str, ...]:
             from webarchiver.db.models import ApexDomain
 
             apex = getter(ApexDomain, int(context.apex_domain_id))
-            notes = apex.notes_json if apex is not None and isinstance(apex.notes_json, dict) else {}
+            notes = (
+                apex.notes_json
+                if apex is not None and isinstance(apex.notes_json, dict)
+                else {}
+            )
             subject = notes.get("site_ai_subject_term")
             if isinstance(subject, str) and subject.strip():
                 terms.add(subject.strip().casefold())

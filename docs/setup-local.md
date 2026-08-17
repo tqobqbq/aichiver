@@ -17,7 +17,7 @@ python3 -m playwright install chromium
 
 ```bash
 pg_isready -h localhost -p 5432
-PGPASSWORD=app-password psql -h localhost -U webarchiver_app -d webarchiver -c "select 1;"
+psql -W -h localhost -U webarchiver_app -d webarchiver -c "select 1;"
 ```
 
 fresh 部署使用一个共同的 `NOLOGIN` owner。应用和 Site-AI data 是不同的 LOGIN
@@ -26,25 +26,34 @@ fresh 部署使用一个共同的 `NOLOGIN` owner。应用和 Site-AI data 是�
 owner；它拥有独立的私有控制 schema，并获得观察和终止 Site-AI backend 所需的
 PostgreSQL 能力。app、data 和共同 owner 对该私有 schema 都没有权限。
 
-若角色和数据库尚不存在，由 PostgreSQL 管理员一次性创建（请替换密码）：
+若角色和数据库尚不存在，由 PostgreSQL 管理员一次性创建。角色 DDL 不应把密码
+literal 留在 shell history、进程参数或文档中：
 
 ```bash
 sudo -u postgres psql <<'SQL'
 CREATE ROLE webarchiver_owner
   NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-CREATE ROLE webarchiver_app LOGIN INHERIT PASSWORD 'app-password'
+CREATE ROLE webarchiver_app LOGIN INHERIT
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-CREATE ROLE webarchiver_site_ai_data LOGIN INHERIT PASSWORD 'data-password'
+CREATE ROLE webarchiver_site_ai_data LOGIN INHERIT
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-CREATE ROLE webarchiver_site_ai_control LOGIN INHERIT PASSWORD 'control-password'
+CREATE ROLE webarchiver_site_ai_control LOGIN INHERIT
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-GRANT webarchiver_owner TO webarchiver_app, webarchiver_site_ai_data;
+GRANT webarchiver_owner TO webarchiver_app, webarchiver_site_ai_data
+  WITH ADMIN FALSE, INHERIT TRUE, SET TRUE;
 GRANT pg_monitor, pg_signal_backend TO webarchiver_site_ai_control;
 CREATE DATABASE webarchiver OWNER webarchiver_owner;
 REVOKE ALL ON DATABASE webarchiver FROM PUBLIC;
 GRANT CONNECT ON DATABASE webarchiver
   TO webarchiver_app, webarchiver_site_ai_data, webarchiver_site_ai_control;
 SQL
+
+# 交互式为三个 LOGIN 设置各自独立的高熵、URL-safe 密码；输入不会回显。
+sudo -u postgres psql
+\password webarchiver_app
+\password webarchiver_site_ai_data
+\password webarchiver_site_ai_control
+\quit
 
 sudo -u postgres psql -d webarchiver <<'SQL'
 ALTER SCHEMA public OWNER TO webarchiver_owner;
@@ -78,7 +87,9 @@ SQL 手工把 `poisoned` 改回 `false`。
 
 ## 2. 配置 `.env.local`
 
-在仓库根目录创建 `.env.local`；不要改用 `.env`。Make 的本地目标会显式加载 `.env.local`，而 `.env` 可能被 `pydantic-settings` 自动带入测试进程。
+在仓库根目录创建 `.env.local` 并设置权限为 `0600`；不要改用 `.env`。Make
+的本地目标会显式加载 `.env.local`，而 `.env` 可能被 `pydantic-settings`
+自动带入测试进程。该文件已被 Git 忽略，不得提交或粘贴到日志中。
 
 最小配置：
 
@@ -125,6 +136,11 @@ make local-db-status
 make local-migrate
 make local-bootstrap
 ```
+
+`local-bootstrap` 是一次性、幂等且 storage-aware 的项目初始化：除了 codebook 与 active package
+`0`，还会建立并核对 ArtifactFile `0`、空 Artifact `0` 和 1-byte NUL packfile `0`。三个存储
+哨兵缺失或互相矛盾时 execution latch/readiness 会 fail closed；命令不会覆盖、截断或“修复”一个
+已经提交但损坏的 packfile。
 
 `local-migrate` 执行 `alembic upgrade head`；当前唯一 revision 和 head 都是
 `0001_fresh_schema`。项目尚未投入运行，因此只支持创建 fresh database；没有旧 revision
@@ -226,7 +242,7 @@ python3 -m webarchiver.main serve
 | target | 用途 |
 |---|---|
 | `make local-migrate` | 升级到 Alembic head |
-| `make local-bootstrap` | 初始化 codebook 和 active package `0` |
+| `make local-bootstrap` | 初始化 codebook、active package `0` 与 Artifact/File/packfile 零号哨兵 |
 | `make local-schema-drift-check` | 比较 revision、ORM metadata 和实际 schema |
 | `make local-readiness` | 输出数据库、AI、存储和治理 readiness |
 | `make local-run-topic ARGS="..."` | 运行 seed、frontier、Site-AI 集成入口 |

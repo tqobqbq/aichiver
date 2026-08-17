@@ -29,6 +29,8 @@ from typing import Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from webarchiver.artifact_locator import unpack_artifact_id
+from webarchiver.capture_identity import unpack_capture_id
 from webarchiver.route_packages.execution_context import ExecutionFence
 from webarchiver.site_ai.db_broker import (
     BackendTerminationUnknown,
@@ -357,16 +359,16 @@ def _validate_helper_backend_effect(effect: HelperBackendEffect) -> None:
         or not _valid_optional_http_status(effect.status_code)
         or not _valid_optional_effect_text(effect.content_type, maximum=1024)
         or (effect.response_body is not None and type(effect.response_body) is not bytes)
-        or not _valid_optional_positive_id(effect.artifact_id)
+        or not _valid_optional_artifact_id(effect.artifact_id)
         or (
             effect.capture_kind is not None
             and effect.capture_kind not in {"get", "post"}
         )
-        or not _valid_optional_positive_id(effect.capture_id)
-        or not _valid_optional_positive_id(effect.url_id)
-        or not _valid_optional_positive_id(effect.request_artifact_id)
-        or not _valid_optional_positive_id(effect.response_artifact_id)
-        or not _valid_optional_positive_id(effect.plan_id)
+        or not _valid_optional_capture_id(effect.capture_id)
+        or not _valid_optional_database_id(effect.url_id)
+        or not _valid_optional_artifact_id(effect.request_artifact_id)
+        or not _valid_optional_artifact_id(effect.response_artifact_id)
+        or not _valid_optional_database_id(effect.plan_id)
         or not _valid_optional_effect_text(effect.entrypoint, maximum=200)
         or (
             effect.interval_seconds is not None
@@ -376,13 +378,9 @@ def _validate_helper_backend_effect(effect: HelperBackendEffect) -> None:
             )
         )
         or (
-            effect.apex_domain_id is not None
-            and (
-                type(effect.apex_domain_id) is not int
-                or not 1 <= effect.apex_domain_id <= 2_147_483_647
-            )
+            not _valid_optional_database_id(effect.apex_domain_id)
         )
-        or not _valid_optional_positive_id(effect.submitted_url_id)
+        or not _valid_optional_database_id(effect.submitted_url_id)
         or (
             effect.persisted_finished_at is not None
             and (
@@ -520,10 +518,31 @@ def _validate_helper_backend_effect(effect: HelperBackendEffect) -> None:
         raise ValueError("helper backend effect is unavailable")
 
 
-def _valid_optional_positive_id(value: object) -> bool:
+def _valid_optional_database_id(value: object) -> bool:
     return value is None or (
-        type(value) is int and 1 <= value <= 9_223_372_036_854_775_807
+        type(value) is int
+        and -(1 << 31) <= value <= (1 << 31) - 1
     )
+
+
+def _valid_optional_capture_id(value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        unpack_capture_id(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
+
+
+def _valid_optional_artifact_id(value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        unpack_artifact_id(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
 
 
 def _valid_optional_http_status(value: object) -> bool:

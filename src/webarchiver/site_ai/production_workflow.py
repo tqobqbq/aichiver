@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 
 from webarchiver.db.enums import LlmOperation, LlmState
+from webarchiver.integer_limits import (
+    validate_nonzero_signed_int32,
+    validate_signed_int32,
+)
 from webarchiver.site_ai.db_broker import PlatformResult
 from webarchiver.site_ai.db_broker_transaction import BrokeredTransaction
 from webarchiver.site_ai.workflow_state import (
@@ -23,6 +28,7 @@ from webarchiver.site_ai.workflow_state import (
     require_job_snapshot,
 )
 from webarchiver.site_ai.workflow_store import ActivationObservation
+from webarchiver.time import decode_project_second, encode_project_second
 
 
 class ProductionWorkflowConfigurationError(RuntimeError):
@@ -60,7 +66,6 @@ class PostgresWorkflowStore:
             or job.claim_epoch != token.epoch
             or observed.apex_pending_package_id != job.target_package_id
             or not observed.apex_waiting
-            or observed.apex_deleted
             or observed.package_status not in {PACKAGE_ACTIVE, PACKAGE_UPDATING}
         ):
             raise WorkflowConflict("validation fence is stale")
@@ -83,7 +88,6 @@ class PostgresWorkflowStore:
             or job.claim_epoch != token.epoch
             or observed.apex_pending_package_id != job.target_package_id
             or not observed.apex_waiting
-            or observed.apex_deleted
             or observed.package_status != PACKAGE_UPDATING
         ):
             raise WorkflowConflict("publication fence is stale")
@@ -105,12 +109,10 @@ class PostgresWorkflowStore:
                 "FROM ONLY public.llm_jobs WHERE id = %s",
                 (token.job_id,),
             ),
-            missing=WorkflowNotFound(
-                f"Site-AI job {token.job_id} does not exist"
-            ),
+            missing=WorkflowNotFound(f"Site-AI job {token.job_id} does not exist"),
         )
-        apex_id = _positive_id(preliminary[0], label="publication apex")
-        package_id = _positive_id(preliminary[1], label="publication package")
+        apex_id = _apex_domain_id(preliminary[0], label="publication apex")
+        package_id = _nonzero_id(preliminary[1], label="publication package")
 
         package_row = _one(
             self._transaction.control_execute(
@@ -123,7 +125,7 @@ class PostgresWorkflowStore:
         apex_row = _one(
             self._transaction.control_execute(
                 "SELECT site_ai_package_id, pending_site_ai_package_id, "
-                "site_ai_package_waiting, is_deleted "
+                "site_ai_package_waiting "
                 "FROM ONLY public.apex_domains WHERE id = %s FOR UPDATE",
                 (apex_id,),
             ),
@@ -137,36 +139,29 @@ class PostgresWorkflowStore:
                 "WHERE id = %s FOR UPDATE",
                 (token.job_id,),
             ),
-            missing=WorkflowNotFound(
-                f"Site-AI job {token.job_id} does not exist"
-            ),
+            missing=WorkflowNotFound(f"Site-AI job {token.job_id} does not exist"),
         )
         job = _job_snapshot(job_row)
-        current = _nonnegative_id(apex_row[0], label="current package")
+        current = _signed_id(apex_row[0], label="current package")
         pending = (
             None
             if apex_row[1] is None
-            else _positive_id(apex_row[1], label="pending package")
+            else _nonzero_id(apex_row[1], label="pending package")
         )
         waiting = apex_row[2] is True
-        deleted = apex_row[3] is True
         if package_row[0] is True:
             package_status = PACKAGE_ACTIVE
         elif package_row[0] is False:
             package_status = PACKAGE_UPDATING
         else:
             raise WorkflowInvariantError("publication package active flag is invalid")
-        if (
-            job.apex_domain_id != apex_id
-            or job.target_package_id != package_id
-        ):
+        if job.apex_domain_id != apex_id or job.target_package_id != package_id:
             raise WorkflowConflict("workflow coordination target changed")
         return _LockedCoordination(
             job=job,
             apex_current_package_id=current,
             apex_pending_package_id=pending,
             apex_waiting=waiting,
-            apex_deleted=deleted,
             package_status=package_status,
         )
 
@@ -184,19 +179,20 @@ class PostgresWorkflowStore:
         job = observed.job
         if job.apex_domain_id is None or job.target_package_id is None:
             raise WorkflowInvariantError("publication target is missing")
-        expected_current = _nonnegative_id(
+        expected_current = _signed_id(
             expected_current_package_id,
             label="expected current package",
         )
         if observed.apex_current_package_id != expected_current:
             raise WorkflowConflict("apex current binding changed")
+        updated_at = encode_project_second(datetime.now(UTC))
 
         _changed_one(
             self._transaction.control_execute(
                 "UPDATE ONLY public.site_ai_packages SET is_active = true, "
-                "updated_at = CURRENT_TIMESTAMP "
+                "updated_at = %s "
                 "WHERE id = %s AND is_active = false RETURNING id",
-                (job.target_package_id,),
+                (updated_at, job.target_package_id),
             ),
             message="publishing package fence changed",
         )
@@ -205,13 +201,14 @@ class PostgresWorkflowStore:
                 "UPDATE ONLY public.apex_domains SET site_ai_package_id = %s, "
                 "pending_site_ai_package_id = NULL, "
                 "site_ai_package_waiting = false, "
-                "updated_at = CURRENT_TIMESTAMP "
-                "WHERE id = %s AND is_deleted = false "
+                "updated_at = %s "
+                "WHERE id = %s "
                 "AND site_ai_package_id = %s "
                 "AND pending_site_ai_package_id = %s "
                 "AND site_ai_package_waiting = true RETURNING id",
                 (
                     job.target_package_id,
+                    updated_at,
                     job.apex_domain_id,
                     expected_current,
                     job.target_package_id,
@@ -222,13 +219,14 @@ class PostgresWorkflowStore:
         _changed_one(
             self._transaction.control_execute(
                 "UPDATE ONLY public.llm_jobs SET state = %s, "
-                "updated_at = CURRENT_TIMESTAMP "
+                "updated_at = %s "
                 "WHERE id = %s AND state = %s "
                 "AND candidate_digest = %s AND claim_owner = %s "
                 "AND claim_epoch = %s AND apex_domain_id = %s "
                 "AND target_package_id = %s AND operation = %s RETURNING id",
                 (
                     STATE_ACTIVATED.code,
+                    updated_at,
                     token.job_id,
                     STATE_PUBLISHING.code,
                     expected_digest,
@@ -250,7 +248,6 @@ class _LockedCoordination:
     apex_current_package_id: int
     apex_pending_package_id: int | None
     apex_waiting: bool
-    apex_deleted: bool
     package_status: str
 
 
@@ -279,25 +276,44 @@ def _job_snapshot(row: tuple[object, ...]) -> JobSnapshot:
         ) from exc
     return require_job_snapshot(
         JobSnapshot(
-            job_id=_positive_id(row[0], label="job id"),
-            apex_domain_id=_positive_id(row[1], label="job apex"),
-            target_package_id=_positive_id(row[2], label="job package"),
+            job_id=_signed_id(row[0], label="job id"),
+            apex_domain_id=_apex_domain_id(row[1], label="job apex"),
+            target_package_id=_nonzero_id(row[2], label="job package"),
             operation=operation,
             state=state,
             review_instruction=None if row[5] is None else str(row[5]),
             candidate_digest=None if row[6] is None else str(row[6]),
             claim_owner=None if row[7] is None else str(row[7]),
             claim_epoch=_nonnegative_id(row[8], label="claim epoch"),
-            claim_expires_at=row[9],  # type: ignore[arg-type]
+            claim_expires_at=(
+                None
+                if row[9] is None
+                else decode_project_second(
+                    _nonnegative_id(row[9], label="claim expiry")
+                )
+            ),
         )
     )
 
 
-def _positive_id(value: object, *, label: str) -> int:
-    parsed = _nonnegative_id(value, label=label)
-    if parsed == 0:
-        raise WorkflowInvariantError(f"{label} must be positive")
-    return parsed
+def _signed_id(value: object, *, label: str) -> int:
+    try:
+        return validate_signed_int32(value, label=label)
+    except ValueError as exc:
+        raise WorkflowInvariantError(str(exc)) from exc
+
+
+def _nonzero_id(value: object, *, label: str) -> int:
+    try:
+        return validate_nonzero_signed_int32(value, label=label)
+    except ValueError as exc:
+        raise WorkflowInvariantError(str(exc)) from exc
+
+
+def _apex_domain_id(value: object, *, label: str) -> int:
+    if type(value) is not int or not -(1 << 31) <= value <= (1 << 31) - 1:
+        raise WorkflowInvariantError(f"{label} is invalid")
+    return value
 
 
 def _nonnegative_id(value: object, *, label: str) -> int:

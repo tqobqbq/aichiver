@@ -3,11 +3,15 @@ from __future__ import annotations
 import ipaddress
 import re
 from urllib.parse import SplitResult, quote, unquote_to_bytes, urlsplit, urlunsplit
+from uuid import UUID
 
 import idna
+import xxhash
 
 
 _HTTP_SCHEMES = {"http", "https"}
+_DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443}
+_NON_DEFAULT_PORT_PATH_PREFIX = "@port="
 _PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
 _FORBIDDEN_DOMAIN_CHARACTERS = frozenset("\x00\t\n\r #%/:<>?@[\\]^|")
 
@@ -24,12 +28,86 @@ def canonical_wire_url(value: str) -> str:
     host = _canonical_host(parts.hostname or "")
     netloc = f"[{host}]" if ":" in host else host
     if parts.port is not None:
-        default_port = 80 if parts.scheme.lower() == "http" else 443
+        default_port = _DEFAULT_PORT_BY_SCHEME[parts.scheme.lower()]
         if parts.port != default_port:
             netloc = f"{netloc}:{parts.port}"
     path = _wire_component(_normalize_special_url_path(parts.path or "/"))
     query = _wire_component(parts.query)
     return urlunsplit((parts.scheme.lower(), netloc, path, query, ""))
+
+
+def persisted_url_identity(value: str) -> tuple[str, str, str]:
+    """Return ``(scheme, hostname, persisted request target)`` for ``value``.
+
+    The request-target identity includes the query string.  A non-default
+    origin port is encoded in a prefix outside the path-abempty namespace, so
+    it cannot collide with a path on the scheme's default port.
+    """
+
+    canonical = canonical_wire_url(value)
+    parts = _validated_url(canonical)
+    hostname = parts.hostname
+    if hostname is None:  # guarded by _validated_url; keeps typing exact
+        raise ValueError("original URL must include a hostname")
+    return parts.scheme.lower(), hostname, _identity_path(parts)
+
+
+def path_digest(path: str) -> UUID:
+    """Return the full XXH3-128 digest in PostgreSQL's native UUID container.
+
+    UUID is solely a fixed-width 16-byte container.  Version and variant bits
+    are deliberately not rewritten.
+    """
+
+    if not isinstance(path, str):
+        raise TypeError("URL identity path must be text")
+    return UUID(bytes=xxhash.xxh3_128_digest(path.encode("utf-8")))
+
+
+def reconstruct_persisted_url(
+    *,
+    apex_hostname: str,
+    subdomain: str | None,
+    is_https: bool,
+    path: str,
+) -> str:
+    """Reconstruct one canonical URL from its persisted identity columns.
+
+    Stored components are required to already be canonical.  This makes the
+    helper an exact inverse of persistence and fails closed on corrupt or
+    ambiguous rows instead of silently inventing a different URL.
+    """
+
+    if not isinstance(apex_hostname, str) or not apex_hostname:
+        raise ValueError("persisted apex hostname must be non-empty text")
+    if subdomain is not None and (
+        not isinstance(subdomain, str) or not subdomain
+    ):
+        raise ValueError("persisted subdomain must be non-empty text or None")
+    if not isinstance(is_https, bool):
+        raise TypeError("persisted is_https must be bool")
+    if not isinstance(path, str):
+        raise TypeError("persisted URL path must be text")
+
+    if ":" in apex_hostname and subdomain is not None:
+        raise ValueError("persisted IPv6 hostname cannot have a subdomain")
+    hostname = apex_hostname if subdomain is None else f"{subdomain}.{apex_hostname}"
+    if _canonical_host(hostname) != hostname:
+        raise ValueError("persisted hostname components are not canonical")
+
+    scheme = "https" if is_https else "http"
+    request_target, port = _decode_identity_path(path, scheme=scheme)
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path_part, separator, query = request_target.partition("?")
+    candidate = urlunsplit(
+        (scheme, netloc, path_part, query if separator else "", "")
+    )
+    canonical = canonical_wire_url(candidate)
+    if persisted_url_identity(canonical) != (scheme, hostname, path):
+        raise ValueError("persisted URL components do not form a canonical identity")
+    return canonical
 
 
 def replay_url(origin: str, timestamp: int, original_url: str) -> str:
@@ -67,10 +145,12 @@ def embedded_original_url(raw_path: bytes, query_string: bytes, *, timestamp_tex
 
 
 def _validated_url(value: str) -> SplitResult:
-    if not isinstance(value, str) or not value or value != value.strip():
+    if not isinstance(value, str) or not value:
         raise ValueError("original URL must be a non-empty absolute URL")
     if any(ord(character) < 32 or ord(character) == 127 for character in value):
         raise ValueError("original URL must not contain control characters")
+    if value != value.strip():
+        raise ValueError("original URL must be a non-empty absolute URL")
     if "\\" in value:
         raise ValueError("original URL must not contain backslashes")
     _validate_percent_escapes(value)
@@ -110,9 +190,17 @@ def _canonical_host(host: str) -> str:
         raise ValueError("original URL contains an invalid percent-encoded hostname") from exc
     if any(character in _FORBIDDEN_DOMAIN_CHARACTERS for character in decoded):
         raise ValueError("original URL contains a forbidden hostname character")
+    # A single DNS root marker is semantically redundant and is folded away.
+    # Every other empty label is ambiguous and rejected.  This invariant is
+    # what makes apex + subdomain reconstruction lossless without persisting a
+    # separate trailing-dot flag.
+    if decoded.endswith("."):
+        decoded = decoded[:-1]
+    if not decoded or any(not label for label in decoded.split(".")):
+        raise ValueError("original URL contains an empty hostname label")
     try:
         return ".".join(
-            idna.encode(label, uts46=True, std3_rules=True).decode("ascii").lower() if label else ""
+            idna.encode(label, uts46=True, std3_rules=True).decode("ascii").lower()
             for label in decoded.split(".")
         )
     except idna.IDNAError as exc:
@@ -125,6 +213,38 @@ def _wire_component(value: str) -> str:
 
 def _wire_fragment(value: str) -> str:
     return quote(value, safe="/?:@-._~!$&'()*+,;=%[]#")
+
+
+def _identity_path(parts: SplitResult) -> str:
+    path = parts.path or "/"
+    request_target = f"{path}?{parts.query}" if parts.query else path
+    port = parts.port
+    if port is None or port == _DEFAULT_PORT_BY_SCHEME[parts.scheme.lower()]:
+        return request_target
+    return f"{_NON_DEFAULT_PORT_PATH_PREFIX}{port}:{request_target}"
+
+
+def _decode_identity_path(path: str, *, scheme: str) -> tuple[str, int | None]:
+    request_target = path
+    port: int | None = None
+    if path.startswith(_NON_DEFAULT_PORT_PATH_PREFIX):
+        encoded_port, separator, request_target = path[
+            len(_NON_DEFAULT_PORT_PATH_PREFIX) :
+        ].partition(":")
+        if (
+            not separator
+            or not encoded_port.isascii()
+            or not encoded_port.isdecimal()
+            or (len(encoded_port) > 1 and encoded_port.startswith("0"))
+        ):
+            raise ValueError("persisted URL contains an invalid port sentinel")
+        port = int(encoded_port)
+        if not 1 <= port <= 65535 or port == _DEFAULT_PORT_BY_SCHEME[scheme]:
+            raise ValueError("persisted URL contains an invalid non-default port")
+    if not request_target.startswith("/") or "#" in request_target:
+        raise ValueError("persisted URL request target is invalid")
+    _validate_percent_escapes(request_target)
+    return request_target, port
 
 
 def _normalize_special_url_path(path: str) -> str:
@@ -162,5 +282,8 @@ __all__ = [
     "canonical_wire_url",
     "embedded_original_url",
     "parse_unix_second",
+    "path_digest",
+    "persisted_url_identity",
+    "reconstruct_persisted_url",
     "replay_url",
 ]

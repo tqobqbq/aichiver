@@ -189,6 +189,29 @@ def test_project_session_is_bound_inside_an_active_global_scope(capsys) -> None:
     assert '"default_package_id": 0' in capsys.readouterr().out
 
 
+def test_bootstrap_uses_an_already_acquired_maintenance_scope(capsys) -> None:
+    from webarchiver.cli.workflow_commands import run_bootstrap
+
+    events: list[object] = []
+    scope = _Scope(events)
+    runtime = _runtime(events, scope=scope)
+
+    run_bootstrap(
+        runtime=runtime,
+        session_factory=_session_factory(events, scope),
+        execution_scope=scope,
+    )
+
+    assert events == [
+        "scope.assert_active",
+        "db.create",
+        ("archive.bootstrap", ANY),
+        "scope.assert_active",
+        "db.close",
+    ]
+    assert '"default_package_id": 0' in capsys.readouterr().out
+
+
 def test_cli_owned_commit_revalidates_the_global_scope(
     monkeypatch: pytest.MonkeyPatch,
     capsys,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from html.parser import HTMLParser
 
-from webarchiver.scoring.text_tokens import text_tokens
+from webarchiver.scoring.lexical import lexical_tokens
 
 
 READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
@@ -30,25 +30,6 @@ def readable_text_preview(value: str) -> str:
     # An HTML document with no readable nodes is an empty extraction. Returning
     # the raw markup here leaks tags/scripts into topic scoring and term mining.
     return text
-
-
-def page_quality_evidence(readability_signal_result: object) -> dict[str, object] | None:
-    """Compact page-quality subset of a readability_signal, carried on the
-    capture result so frontier reward shaping (graft P2) can discount noisy
-    or unreadable term-stuffed pages without re-parsing HTML."""
-    if not isinstance(readability_signal_result, dict):
-        return None
-    evidence: dict[str, object] = {"profile": "readable-page-quality-v1"}
-    readable = readability_signal_result.get("is_probably_readable")
-    if isinstance(readable, bool):
-        evidence["is_probably_readable"] = readable
-    ratio = readability_signal_result.get("template_noise_ratio")
-    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
-        evidence["template_noise_ratio"] = float(ratio)
-    block_count = readability_signal_result.get("content_block_count")
-    if isinstance(block_count, int) and not isinstance(block_count, bool):
-        evidence["content_block_count"] = block_count
-    return evidence if len(evidence) > 1 else None
 
 
 def readability_signal(value: str) -> dict[str, object]:
@@ -370,7 +351,7 @@ def _rounded_average(values: list[int]) -> float:
 
 
 def _readable_tokens(text: str) -> list[str]:
-    return text_tokens(text)
+    return lexical_tokens(text)
 
 
 def _has_surrogate_code_point(text: str) -> bool:

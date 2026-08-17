@@ -16,6 +16,11 @@ from enum import StrEnum
 from threading import Condition, Lock
 from typing import Callable, Mapping, Protocol, Self
 
+from webarchiver.integer_limits import (
+    validate_nonzero_signed_int32,
+    validate_signed_int32,
+)
+
 
 class GateMode(StrEnum):
     SHARED = "shared"
@@ -65,13 +70,10 @@ class GateKey:
             if self.package_id is not None:
                 raise ValueError("the global execution gate has no package id")
             return
-        if (
-            not isinstance(self.package_id, int)
-            or isinstance(self.package_id, bool)
-            or self.package_id < 0
-            or self.package_id > (1 << 63) - 1
-        ):
-            raise ValueError("a package generation gate requires a non-negative package id")
+        validate_signed_int32(
+            self.package_id,
+            label="package generation gate package id",
+        )
 
     @classmethod
     def global_execution(cls) -> Self:
@@ -101,7 +103,7 @@ class DataTransactionFence:
     def __post_init__(self) -> None:
         if not isinstance(self.global_mode, GateMode):
             raise TypeError("data transaction global mode must be a GateMode")
-        previous = -1
+        previous: int | None = None
         for item in self.package_modes:
             if not isinstance(item, tuple) or len(item) != 2:
                 raise TypeError("data transaction package fences must be pairs")
@@ -109,7 +111,7 @@ class DataTransactionFence:
             GateKey.package_generation(package_id)
             if not isinstance(mode, GateMode):
                 raise TypeError("data transaction package mode must be a GateMode")
-            if package_id <= previous:
+            if previous is not None and package_id <= previous:
                 raise ValueError(
                     "data transaction package fences must be unique and ordered"
                 )
@@ -140,7 +142,10 @@ class DataTransactionFence:
 
     @classmethod
     def activation(cls, package_id: int) -> Self:
-        GateKey.package_generation(package_id)
+        validate_nonzero_signed_int32(
+            package_id,
+            label="activation package id",
+        )
         return cls(GateMode.EXCLUSIVE, ((package_id, GateMode.EXCLUSIVE),))
 
     @classmethod

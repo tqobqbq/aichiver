@@ -490,12 +490,12 @@ def test_pinned_proxy_transport_blocks_private_rebinding_before_proxy(monkeypatc
         transport.handle_request(httpx.Request("GET", "https://origin.example/"))
 
 
-def test_request_url_posts_body_content_type_and_preserves_shared_http_context(monkeypatch) -> None:
+def test_request_url_posts_body_content_type_and_uses_request_options(monkeypatch) -> None:
     from webarchiver.capture import requests_capture
 
     captured: dict[str, object] = {}
-    ambient_cookies = httpx.Cookies()
-    ambient_cookies.set("seed", "1", domain="example.com", path="/")
+    cookies = httpx.Cookies()
+    cookies.set("seed", "1", domain="example.com", path="/")
 
     class FakeResponse:
         url = "https://example.com/final"
@@ -522,8 +522,6 @@ def test_request_url_posts_body_content_type_and_preserves_shared_http_context(m
 
     monkeypatch.setattr(requests_capture, "get_settings", lambda: SimpleNamespace(default_request_timeout_seconds=17))
     monkeypatch.setattr(requests_capture, "current_capture_proxy", lambda: "http://proxy.test:8080")
-    monkeypatch.setattr(requests_capture, "current_capture_cookies", lambda: ambient_cookies)
-    monkeypatch.setattr(requests_capture, "current_capture_user_agent", lambda: "Ambient Agent")
     monkeypatch.setattr(requests_capture.httpx, "Client", FakeClient)
 
     result = requests_capture.request_url(
@@ -531,6 +529,8 @@ def test_request_url_posts_body_content_type_and_preserves_shared_http_context(m
         method="post",
         request_body=b"a=1",
         request_content_type="application/x-www-form-urlencoded",
+        cookies=cookies,
+        user_agent="Explicit Agent",
         params={"page": "2"},
     )
 
@@ -539,7 +539,7 @@ def test_request_url_posts_body_content_type_and_preserves_shared_http_context(m
         "trust_env": True,
         "follow_redirects": False,
         "proxy": "http://proxy.test:8080",
-        "cookies": ambient_cookies,
+        "cookies": cookies,
     }
     method, url, request_kwargs = captured["request"]
     assert method == "POST"
@@ -548,7 +548,7 @@ def test_request_url_posts_body_content_type_and_preserves_shared_http_context(m
     assert request_kwargs["params"] == {"page": "2"}
     assert request_kwargs["headers"] == {
         "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "Ambient Agent",
+        "User-Agent": "Explicit Agent",
     }
     assert captured["closed"] is True
     assert result.status_code == 201

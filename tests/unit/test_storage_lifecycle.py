@@ -8,11 +8,9 @@ import pytest
 from sqlalchemy import Engine, event
 from sqlalchemy.orm import Session
 
-from webarchiver.application.storage_lifecycle import (
-    audit_artifact_storage,
-    build_artifact_storage_health,
-    cleanup_orphan_artifacts,
-)
+from webarchiver.application.artifact_storage_cleanup import cleanup_orphan_artifacts
+from webarchiver.application.artifact_storage_health import build_artifact_storage_health
+from webarchiver.application.artifact_storage_inventory import audit_artifact_storage
 from webarchiver.db.models import Artifact, ArtifactFile
 from webarchiver.storage.local_backend import LocalArtifactStorage
 
@@ -132,12 +130,10 @@ def test_build_artifact_storage_health_reports_counts_without_payload_reads() ->
             SimpleNamespace(
                 storage_path="get-artifacts/kept.html",
                 size_bytes=10,
-                is_deleted=False,
             ),
             SimpleNamespace(
                 storage_path="get-artifacts/missing.html",
                 size_bytes=20,
-                is_deleted=False,
             ),
         ],
         post_rows=[],

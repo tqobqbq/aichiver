@@ -57,7 +57,6 @@ _DATABASE_ERROR_MESSAGES = {
 _PLAN_BUDGET_HELPER_ERROR = "plan_budget_exhausted"
 _PLAN_BUDGET_CONTROL_ERROR = "PlanBudgetExhausted"
 _PLAN_BUDGET_MESSAGE = "plan invocation budget is exhausted"
-_SQL_ARGUMENT_UNSET = object()
 _DATABASE_ERROR_ORIGIN = "ctx.db.execute"
 _DATABASE_DIAGNOSTIC_INTEGER_MAX = 2_147_483_647
 _DATABASE_ERROR_KINDS = frozenset(
@@ -292,12 +291,9 @@ class DatabaseClient:
 
     def execute(
         self,
-        sql=_SQL_ARGUMENT_UNSET,
+        sql,
         parameters=None,
-        *,
-        statement=_SQL_ARGUMENT_UNSET,
     ):
-        sql = _resolve_sql_argument(sql, statement)
         with self.__lock:
             self._send(
                 {
@@ -339,29 +335,17 @@ class DatabaseClient:
 
     def scalar(
         self,
-        sql=_SQL_ARGUMENT_UNSET,
+        sql,
         parameters=None,
-        *,
-        statement=_SQL_ARGUMENT_UNSET,
     ):
-        return self.execute(
-            sql=sql,
-            parameters=parameters,
-            statement=statement,
-        ).scalar()
+        return self.execute(sql=sql, parameters=parameters).scalar()
 
     def scalars(
         self,
-        sql=_SQL_ARGUMENT_UNSET,
+        sql,
         parameters=None,
-        *,
-        statement=_SQL_ARGUMENT_UNSET,
     ):
-        return self.execute(
-            sql=sql,
-            parameters=parameters,
-            statement=statement,
-        ).scalars()
+        return self.execute(sql=sql, parameters=parameters).scalars()
 
     def close(self):
         with self.__lock:
@@ -406,18 +390,6 @@ class DatabaseClient:
                 reason_code=reason_code,
                 database_context=database_context,
             )
-
-
-def _resolve_sql_argument(sql, statement):
-    """Prefer the public ``sql=`` name while retaining the legacy alias."""
-
-    if sql is _SQL_ARGUMENT_UNSET:
-        if statement is _SQL_ARGUMENT_UNSET:
-            raise TypeError("ctx.db SQL is required")
-        return statement
-    if statement is not _SQL_ARGUMENT_UNSET:
-        raise TypeError("ctx.db SQL was provided more than once")
-    return sql
 
 
 @dataclass(frozen=True, slots=True)
@@ -643,7 +615,7 @@ class InvocationContext:
 
     def submit_url(self, url):
         value = self.__helper.call("submit_url", {"url": url})
-        return _positive_identifier(value, "submit_url")
+        return _database_identifier(value, "submit_url")
 
     def ensure_crawl_plan(self, entrypoint, interval_seconds):
         if (
@@ -671,7 +643,7 @@ class InvocationContext:
                 "interval_seconds": interval_seconds,
             },
         )
-        return _positive_identifier(value, "ensure_crawl_plan")
+        return _database_identifier(value, "ensure_crawl_plan")
 
     def store_artifact(self, data, content_type=None):
         if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -682,7 +654,7 @@ class InvocationContext:
             "store_artifact",
             {"data": bytes(data), "content_type": content_type},
         )
-        return _positive_identifier(value, "store_artifact")
+        return _artifact_identifier(value, "store_artifact")
 
     def archive_capture(
         self,
@@ -742,9 +714,23 @@ def _timeout(value):
     return float(value)
 
 
-def _positive_identifier(value, helper):
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+def _database_identifier(value, helper):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not -(1 << 31) <= value <= (1 << 31) - 1
+    ):
         raise RuntimeError(f"{helper} returned an invalid identifier")
+    return value
+
+
+def _artifact_identifier(value, helper):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value <= (1 << 63) - 1
+    ):
+        raise RuntimeError(f"{helper} returned an invalid Artifact identifier")
     return value
 
 
@@ -757,9 +743,8 @@ def _apex_identity(
     if apex_domain_id is None and apex_hostname is None:
         return None, None
     if (
-        isinstance(apex_domain_id, bool)
-        or not isinstance(apex_domain_id, int)
-        or apex_domain_id <= 0
+        type(apex_domain_id) is not int
+        or not -(1 << 31) <= apex_domain_id <= (1 << 31) - 1
     ):
         raise RuntimeError("invocation apex identity is invalid")
     if (
@@ -772,7 +757,7 @@ def _apex_identity(
         )
     ):
         raise RuntimeError("invocation apex identity is invalid")
-    return int(apex_domain_id), apex_hostname
+    return apex_domain_id, apex_hostname
 
 
 def _parse_configuration(
@@ -1118,9 +1103,7 @@ def _printable_exception_message(value):
     if not isinstance(value, str):
         return None
     normalized = " ".join(value.split())
-    cleaned = "".join(
-        character for character in normalized if character.isprintable()
-    )
+    cleaned = "".join(character for character in normalized if character.isprintable())
     if not cleaned:
         return None
     return cleaned[:_EXCEPTION_MESSAGE_CHARS]

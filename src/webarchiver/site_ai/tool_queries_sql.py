@@ -6,27 +6,23 @@ from html.parser import HTMLParser
 import re
 from typing import Any
 
-from sqlalchemy import inspect, text
-
 from webarchiver.artifact_identity import ARTIFACT_HASH_BYTES
+from webarchiver.capture_identity import unpack_capture_id
 from webarchiver.db.models import (
     ApexDomain,
     Artifact,
-    ContentTypeCode,
     FullDomain,
     GetCapture,
     GetUrl,
     PostCapture,
     PostUrl,
 )
+from webarchiver.replay import capture_lookup
+from webarchiver.replay.capture_lookup import ReplaySelection
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.tool_queries_apex import _query_apex_urls, _query_artifacts, _query_captures
 from webarchiver.site_ai.tool_queries_support import (
-    SCRIPT_TABLE_RE,
-    _allowed_filter_value,
     _bounded_int,
-    _json_compact,
-    _quote_ident,
     _required_int,
 )
 
@@ -38,6 +34,8 @@ _ARTIFACT_SEARCH_MAX_MATCHES = 20
 _ARTIFACT_SEARCH_DEFAULT_CONTEXT = 240
 _ARTIFACT_SEARCH_MAX_CONTEXT = 1_000
 _ARTIFACT_SEARCH_MAX_QUERY_CHARS = 200
+_SIGNED_INT32_MIN = -(1 << 31)
+_SIGNED_INT32_MAX = (1 << 31) - 1
 _JSON_PROJECTION_MAX_PATH_CHARS = 500
 _JSON_PROJECTION_DEFAULT_MATCHES = 8
 _JSON_PROJECTION_MAX_MATCHES = 20
@@ -70,81 +68,6 @@ def _query_system_table(context: Any, arguments: dict[str, object]) -> dict[str,
     if table == "artifacts":
         return _query_artifacts(context, arguments)
     return {"status": "error", "error": "unsupported_system_table", "table": table}
-
-
-def _query_table(context: Any, arguments: dict[str, object]) -> dict[str, object]:
-    table = str(arguments.get("table") or "").strip()
-    if not SCRIPT_TABLE_RE.fullmatch(table):
-        return {"status": "error", "error": "invalid_table_name", "table": table}
-    connection = context.db.connection()
-    if connection is None:
-        return {"status": "error", "error": "database_bind_unavailable"}
-    inspector = inspect(connection)
-    if table not in set(inspector.get_table_names()):
-        return {"status": "error", "error": "unknown_table", "table": table}
-    available_columns = {str(item["name"]) for item in inspector.get_columns(table)}
-    requested_columns = arguments.get("columns")
-    if isinstance(requested_columns, list) and requested_columns:
-        columns = [str(item) for item in requested_columns]
-    else:
-        columns = sorted(available_columns)
-    invalid_columns = [col for col in columns if col not in available_columns or not SCRIPT_TABLE_RE.fullmatch(col)]
-    if invalid_columns:
-        return {"status": "error", "error": "invalid_columns", "columns": invalid_columns[:10]}
-
-    where_payload = arguments.get("where") if isinstance(arguments.get("where"), dict) else {}
-    where = {str(key): value for key, value in dict(where_payload or {}).items()}
-    invalid_where = [col for col in where if col not in available_columns or not SCRIPT_TABLE_RE.fullmatch(col)]
-    if invalid_where:
-        return {"status": "error", "error": "invalid_where_columns", "columns": invalid_where[:10]}
-
-    order_by = str(arguments.get("order_by") or "").strip()
-    order_clause = ""
-    if order_by:
-        direction = "DESC" if order_by.startswith("-") else "ASC"
-        order_column = order_by[1:] if order_by.startswith("-") else order_by
-        if order_column not in available_columns or not SCRIPT_TABLE_RE.fullmatch(order_column):
-            return {"status": "error", "error": "invalid_order_by", "order_by": order_by}
-        order_clause = f" ORDER BY {_quote_ident(order_column)} {direction}"
-
-    clauses: list[str] = []
-    params: dict[str, object] = {}
-    for index, (column, value) in enumerate(where.items()):
-        if not _allowed_filter_value(value):
-            return {"status": "error", "error": "unsupported_filter_value", "column": column}
-        if value is None:
-            clauses.append(f"{_quote_ident(column)} IS NULL")
-            continue
-        param = f"p{index}"
-        clauses.append(f"{_quote_ident(column)} = :{param}")
-        params[param] = value
-    where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-    limit = _bounded_int(arguments.get("limit"), default=50, minimum=1, maximum=200)
-    offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
-    params.update({"limit": limit, "offset": offset})
-    sql = (
-        f"SELECT {', '.join(_quote_ident(col) for col in columns)} FROM {_quote_ident(table)}"
-        f"{where_clause}{order_clause} LIMIT :limit OFFSET :offset"
-    )
-    rows = context.db.execute(text(sql), params).mappings().all()
-    return {
-        "status": "ok",
-        "table": table,
-        "columns": columns,
-        "items": [_json_compact(dict(row)) for row in rows],
-        "limit": limit,
-        "offset": offset,
-    }
-
-
-def _query_script_table(context: Any, arguments: dict[str, object]) -> dict[str, object]:
-    table = str(arguments.get("table") or "").strip()
-    if table not in context.script_table_names or not SCRIPT_TABLE_RE.fullmatch(table):
-        return {"status": "error", "error": "script_table_not_declared", "table": table}
-    limit = _bounded_int(arguments.get("limit"), default=25, minimum=1, maximum=100)
-    offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
-    rows = context.db.execute(text(f'SELECT * FROM "{table}" LIMIT :limit OFFSET :offset'), {"limit": limit, "offset": offset}).mappings().all()
-    return {"status": "ok", "table": table, "items": [_json_compact(dict(row)) for row in rows], "limit": limit, "offset": offset}
 
 
 class _JsonProjectionScriptParser(HTMLParser):
@@ -502,19 +425,25 @@ def _project_artifact_json(
 
 def _fetch_artifact_content(context: Any, arguments: dict[str, object]) -> dict[str, object]:
     artifact_id = _required_int(arguments.get("artifact_id"), "artifact_id")
-    if context.storage is None:
-        return {"status": "unavailable", "reason": "artifact_storage_not_configured", "artifact_id": artifact_id}
-    artifact = context.db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
-    if artifact is None or not _artifact_belongs_to_context(context, artifact_id):
+    selection = _verified_artifact_selection(context, artifact_id)
+    if selection is None:
         # Keep inaccessible IDs indistinguishable from missing rows.  In
         # particular, an Artifact may be a POST request body, belong to a
         # different apex, or have no capture provenance at all.
         return {"status": "not_found", "artifact_id": artifact_id}
-    try:
-        raw = context.storage.get_bytes(artifact.storage_path)
-    except FileNotFoundError:
-        return {"status": "not_found", "artifact_id": artifact_id, "storage_path": artifact.storage_path}
-    content_type = str(arguments.get("content_type") or _infer_artifact_content_type(context, artifact_id) or "text/html")
+    if context.storage is None:
+        return {
+            "status": "unavailable",
+            "reason": "artifact_storage_not_configured",
+            "artifact_id": artifact_id,
+        }
+    artifact = selection.artifact
+    raw = capture_lookup.read_selection_bytes(selection)
+    content_type = str(
+        arguments.get("content_type")
+        or selection.response_content_type
+        or "text/html"
+    )
     json_path_value = arguments.get("json_path")
     query_value = arguments.get("query")
     if json_path_value is not None and query_value is not None:
@@ -649,70 +578,167 @@ def _artifact_belongs_to_context(context: Any, artifact_id: int) -> bool:
     intentionally have no accepted path.
     """
 
-    apex_id = int(getattr(context, "apex_domain_id", 0) or 0)
-    if apex_id <= 0:
-        return False
+    return _verified_artifact_selection(context, artifact_id) is not None
 
-    # A normal capture must be connected to the current apex through its URL
-    # and full-domain rows.  This is the authoritative ownership check.
-    get_owned = (
-        context.db.query(GetCapture.id)
-        .join(GetUrl, GetUrl.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .filter(
-            FullDomain.apex_domain_id == apex_id,
-            GetCapture.artifact_id == artifact_id,
-            GetCapture.is_deleted.is_(False),
+
+def _verified_artifact_selection(
+    context: Any,
+    artifact_id: int,
+) -> ReplaySelection | None:
+    """Return one graph-verified response-artifact provenance edge."""
+
+    apex_id = getattr(context, "apex_domain_id", None)
+    if (
+        type(apex_id) is not int
+        or not _SIGNED_INT32_MIN <= apex_id <= _SIGNED_INT32_MAX
+    ):
+        return None
+
+    owned_get_ids = [
+        int(capture_id)
+        for (capture_id,) in (
+            context.db.query(GetCapture.id)
+            .join(GetUrl, GetUrl.id == GetCapture.url_id)
+            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+            .filter(
+                FullDomain.apex_domain_id == apex_id,
+                GetCapture.artifact_id == artifact_id,
+            )
+            .order_by(GetCapture.id.desc())
+            .limit(1)
+            .all()
         )
-        .first()
-    )
-    if get_owned is not None:
-        return True
-
-    post_owned = (
-        context.db.query(PostCapture.id)
-        .join(PostUrl, PostUrl.id == PostCapture.url_id)
-        .join(FullDomain, FullDomain.id == PostUrl.full_domain_id)
-        .filter(
-            FullDomain.apex_domain_id == apex_id,
-            PostCapture.response_artifact_id == artifact_id,
-            PostCapture.is_deleted.is_(False),
+    ]
+    owned_post_ids = [
+        int(capture_id)
+        for (capture_id,) in (
+            context.db.query(PostCapture.id)
+            .join(PostUrl, PostUrl.id == PostCapture.url_id)
+            .join(FullDomain, FullDomain.id == PostUrl.full_domain_id)
+            .filter(
+                FullDomain.apex_domain_id == apex_id,
+                PostCapture.response_artifact_id == artifact_id,
+            )
+            .order_by(PostCapture.id.desc())
+            .limit(1)
+            .all()
         )
-        .first()
+    ]
+    owned = _response_capture_selections(
+        context,
+        get_ids=owned_get_ids,
+        post_ids=owned_post_ids,
     )
-    if post_owned is not None:
-        return True
+    if owned:
+        _require_apex_owned_selections(context, owned, apex_id=apex_id)
+        if any(int(selection.artifact.id) != artifact_id for selection in owned):
+            raise capture_lookup.ReplayGraphError(
+                "a Capture changed Artifact identity during verification"
+            )
+        return owned[0]
 
-    # Cross-origin live exploration is the one intentional exception to the
-    # URL->apex join above.  The host records the capture ID after creating the
-    # row; require that exact host-issued ID plus the immutable capture/artifact
-    # relation so a random note value cannot authorize an artifact. Every
-    # capture row is a completed manual archive in the fresh schema.
     apex = (
         context.db.query(ApexDomain)
-        .filter(ApexDomain.id == apex_id, ApexDomain.is_deleted.is_(False))
+        .filter(ApexDomain.id == apex_id)
+        .limit(1)
         .one_or_none()
     )
-    if apex is None:
-        return False
-    raw_ids = (apex.notes_json or {}).get("site_ai_live_capture_ids", [])
-    live_ids = {
-        int(item)
-        for item in raw_ids
-        if isinstance(item, int) and not isinstance(item, bool) and int(item) > 0
-    }
+    notes = apex.notes_json if apex is not None else None
+    raw_ids = notes.get("site_ai_live_capture_ids", []) if isinstance(notes, dict) else []
+    live_ids = sorted(
+        {
+            int(item)
+            for item in raw_ids
+            if _valid_capture_id(item)
+        },
+        reverse=True,
+    )[: capture_lookup.MAX_CAPTURE_SELECTION_BATCH_SIZE]
     if not live_ids:
-        return False
-    live_owned = (
-        context.db.query(GetCapture.id)
-        .filter(
-            GetCapture.id.in_(sorted(live_ids)),
-            GetCapture.artifact_id == artifact_id,
-            GetCapture.is_deleted.is_(False),
+        return None
+    matched_live_ids = [
+        int(capture_id)
+        for (capture_id,) in (
+            context.db.query(GetCapture.id)
+            .filter(
+                GetCapture.id.in_(live_ids),
+                GetCapture.artifact_id == artifact_id,
+            )
+            .order_by(GetCapture.id.desc())
+            .limit(1)
+            .all()
         )
-        .first()
+    ]
+    live = _response_capture_selections(
+        context,
+        get_ids=matched_live_ids,
+        post_ids=[],
     )
-    return live_owned is not None
+    if any(int(selection.artifact.id) != artifact_id for selection in live):
+        raise capture_lookup.ReplayGraphError(
+            "a live Capture changed Artifact identity during verification"
+        )
+    return live[0] if live else None
+
+
+def _valid_capture_id(value: object) -> bool:
+    try:
+        unpack_capture_id(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
+
+
+def _response_capture_selections(
+    context: Any,
+    *,
+    get_ids: list[int],
+    post_ids: list[int],
+) -> list[ReplaySelection]:
+    return [
+        *(
+            capture_lookup.capture_selections(
+                context.db,
+                capture_kind="get",
+                capture_ids=get_ids,
+            )
+            if get_ids
+            else []
+        ),
+        *(
+            capture_lookup.capture_selections(
+                context.db,
+                capture_kind="post",
+                capture_ids=post_ids,
+            )
+            if post_ids
+            else []
+        ),
+    ]
+
+
+def _require_apex_owned_selections(
+    context: Any,
+    selections: list[ReplaySelection],
+    *,
+    apex_id: int,
+) -> None:
+    full_domain_ids = {int(selection.url.full_domain_id) for selection in selections}
+    owned_full_domain_ids = {
+        int(full_domain_id)
+        for (full_domain_id,) in (
+            context.db.query(FullDomain.id)
+            .filter(
+                FullDomain.id.in_(full_domain_ids),
+                FullDomain.apex_domain_id == apex_id,
+            )
+            .limit(len(full_domain_ids))
+            .all()
+        )
+    }
+    if owned_full_domain_ids != full_domain_ids:
+        raise capture_lookup.ReplayGraphError(
+            "a Capture changed apex ownership during verification"
+        )
 
 
 def _search_artifact_content(
@@ -778,33 +804,8 @@ def _search_artifact_content(
 
 
 def _infer_artifact_content_type(context: Any, artifact_id: int) -> str | None:
-    get_row = (
-        context.db.query(ContentTypeCode.name)
-        .join(GetCapture, GetCapture.content_type_code == ContentTypeCode.id)
-        .filter(GetCapture.artifact_id == artifact_id)
-        .order_by(GetCapture.id.desc())
-        .first()
-    )
-    if get_row is not None and get_row[0]:
-        return str(get_row[0])
-    post_response = (
-        context.db.query(ContentTypeCode.name)
-        .join(PostCapture, PostCapture.content_type_code == ContentTypeCode.id)
-        .filter(PostCapture.response_artifact_id == artifact_id)
-        .order_by(PostCapture.id.desc())
-        .first()
-    )
-    if post_response is not None and post_response[0]:
-        return str(post_response[0])
-    post_request = (
-        context.db.query(ContentTypeCode.name)
-        .join(PostUrl, PostUrl.request_content_type_code == ContentTypeCode.id)
-        .join(PostCapture, PostCapture.url_id == PostUrl.id)
-        .filter(PostCapture.request_artifact_id == artifact_id)
-        .order_by(PostCapture.id.desc())
-        .first()
-    )
-    return str(post_request[0]) if post_request is not None and post_request[0] else None
+    selection = _verified_artifact_selection(context, artifact_id)
+    return selection.response_content_type if selection is not None else None
 
 
 def _content_hash_hex(value: object) -> str:

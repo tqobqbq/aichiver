@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the G2 URL normalization benchmark against WPT URL test data."""
+"""Benchmark persisted frontier URL identity against WPT URL test data."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import os
 import sys
 from pathlib import Path
 
-from webarchiver.candidate_discovery.config import load_url_filter_policy
 from webarchiver.g2_benchmarks.url_wpt import (
     WPT_URLTESTDATA_URL,
     download_wpt_dataset,
@@ -21,7 +20,7 @@ from webarchiver.g2_benchmarks.url_wpt import (
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Benchmark G2 URL normalization/canonical identity against "
+            "Benchmark frontier canonical identity against "
             "WHATWG Web Platform Tests."
         )
     )
@@ -35,11 +34,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--proxy",
         default=None,
         help="HTTP(S) proxy for download (for example http://127.0.0.1:10808).",
-    )
-    parser.add_argument(
-        "--policy",
-        default=None,
-        help="URL filter policy JSON (defaults to config/url-filter-policy.json).",
     )
     parser.add_argument("--max-cases", type=int, default=None)
     parser.add_argument("--failure-examples", type=int, default=20)
@@ -61,7 +55,6 @@ def main(argv: list[str] | None = None) -> int:
             dataset = download_wpt_dataset(url=args.download_url, proxy=proxy)
         report = run_url_wpt_benchmark(
             dataset,
-            policy=load_url_filter_policy(args.policy),
             max_cases=args.max_cases,
             failure_examples=args.failure_examples,
         )
@@ -80,12 +73,8 @@ def main(argv: list[str] | None = None) -> int:
         "status": report["status"],
         "cases": report["case_count"],
         "scored": metrics["records_scored"],
-        "normalization_exact_rate_parser_cohort": metrics["normalization_exact_rate_parser_cohort"],
-        "canonical_key_exact_rate_parser_cohort": metrics["canonical_key_exact_rate_parser_cohort"],
-        "canonical_key_raw_exact_rate_parser_cohort": metrics["canonical_key_raw_exact_rate_parser_cohort"],
+        "canonical_key_exact_rate_http_success": metrics["canonical_key_exact_rate_http_success"],
         "wpt_failure_acceptance_rate": metrics["wpt_failure_acceptance_rate"],
-        "policy_rejection_rate_http_success": metrics["policy_rejection_rate_http_success"],
-        "improvement_count": len(report["improvements"]),
         "output": str(output),
     }
     print(json.dumps(summary, ensure_ascii=True, indent=2, sort_keys=True))

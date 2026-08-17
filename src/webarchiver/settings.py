@@ -8,7 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
-from webarchiver.integer_limits import SIGNED_INT16_MAX, SIGNED_INT64_MAX
+from webarchiver.artifact_locator import ARTIFACT_OFFSET_LIMIT
+from webarchiver.capture_identity import CAPTURE_TIMEOUT_MAX_SECONDS
+from webarchiver.integer_limits import SIGNED_INT16_MAX
 from webarchiver.paths import (
     DEFAULT_LOCAL_ARTIFACT_ROOT,
     DEFAULT_PROJECT_ROOT,
@@ -55,7 +57,9 @@ class Settings(BaseSettings):
     app_origin: str = "http://localhost:8000"
     replay_origin: str = "http://replay.localhost:8000"
 
-    database_url: str = "postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver"
+    database_url: str = (
+        "postgresql+psycopg://webarchiver_app:change-me@localhost:5432/webarchiver"
+    )
     database_owner_role: str = "webarchiver_owner"
 
     secret_key: str = Field(default=DEFAULT_SECRET_KEY, min_length=8)
@@ -65,8 +69,8 @@ class Settings(BaseSettings):
     local_artifact_root: str = str(DEFAULT_LOCAL_ARTIFACT_ROOT)
     local_artifact_packfile_max_bytes: int = Field(
         default=10 * 1024 * 1024 * 1024,
-        gt=0,
-        le=SIGNED_INT64_MAX,
+        ge=1,
+        lt=ARTIFACT_OFFSET_LIMIT,
     )
     # Stable zero-config fallback for tests/local use. A deployment generates
     # and pins its own value before its first boundary-bearing capture.
@@ -93,8 +97,18 @@ class Settings(BaseSettings):
     plan_failure_retry_seconds: float = Field(default=3600.0, gt=0)
     plan_degraded_after: int = Field(default=5, gt=0, le=SIGNED_INT16_MAX)
     plan_workers: int = Field(default=1, ge=0)
-    default_request_timeout_seconds: float = 20.0
-    default_playwright_timeout_seconds: float = 30.0
+    default_request_timeout_seconds: float = Field(
+        default=20.0,
+        gt=0,
+        le=CAPTURE_TIMEOUT_MAX_SECONDS,
+        allow_inf_nan=False,
+    )
+    default_playwright_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=CAPTURE_TIMEOUT_MAX_SECONDS,
+        allow_inf_nan=False,
+    )
 
     # Site-AI invocation defaults. Packages may override these values through
     # lifecycle.py LIMITS; deliberately none has a platform maximum.

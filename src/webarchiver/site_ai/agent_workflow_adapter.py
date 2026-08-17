@@ -36,6 +36,10 @@ from webarchiver.db.models import (
     ProxyEndpoint,
     SiteAiPackage,
 )
+from webarchiver.integer_limits import (
+    validate_nonzero_signed_int32,
+    validate_signed_int32,
+)
 from webarchiver.site_ai.agent_generation import (
     AgentGenerationConversation,
     AgentTargetSelection,
@@ -82,6 +86,7 @@ from webarchiver.site_ai.review_assets import (
     capture_candidate_knowledge_baseline,
     ensure_global_knowledge,
     load_candidate_knowledge_invocation_baseline,
+    require_candidate_knowledge_apex_domain_id,
     require_candidate_knowledge_scope_id,
     seal_candidate_knowledge_invocation_baseline,
 )
@@ -98,6 +103,7 @@ from webarchiver.site_ai.workflow_state import (
     OP_REUSE,
     JobSnapshot,
 )
+from webarchiver.url_identity import reconstruct_persisted_url
 
 
 class AgentWorkflowAdapterError(RuntimeError):
@@ -213,14 +219,19 @@ def _authoring_conversation_identity_sha256(
 ) -> str:
     """Bind one CLI thread to immutable, host-owned target model input."""
 
-    positive_job_facts = (
-        job.job_id,
-        job.claim_epoch,
-        job.apex_domain_id,
-        job.target_package_id,
-    )
-    if any(type(value) is not int or value <= 0 for value in positive_job_facts):
+    if type(job.claim_epoch) is not int or job.claim_epoch <= 0:
         raise AgentWorkflowAdapterError("generation authoring identity is invalid")
+    try:
+        validate_signed_int32(job.job_id, label="generation job id")
+        require_candidate_knowledge_apex_domain_id(job.apex_domain_id)
+        validate_nonzero_signed_int32(
+            job.target_package_id,
+            label="generation target package id",
+        )
+    except ValueError as exc:
+        raise AgentWorkflowAdapterError(
+            "generation authoring identity is invalid"
+        ) from exc
     if type(job.operation) is not type(OP_CREATE) or job.operation not in {
         OP_CREATE,
         OP_REUSE,
@@ -570,18 +581,6 @@ class AgentWorkflowGenerator:
 
         return self._last_audited_candidate_generation
 
-    def _sealed_generation_failure(self, invocation_index: int) -> object:
-        """Return one opaque host seal for an exact invocation ordinal."""
-
-        if (
-            type(invocation_index) is not int
-            or invocation_index <= 0
-            or invocation_index > len(self.__generation_failure_history)
-        ):
-            return None
-        projection = self.__generation_failure_history[invocation_index - 1]
-        return projection
-
     def candidate_knowledge_review_baseline(
         self,
         *,
@@ -590,11 +589,10 @@ class AgentWorkflowGenerator:
     ) -> CandidateKnowledgeBaseline | None:
         """Return the sealed baseline for the latest fresh invocation in a scope."""
 
-        if type(apex_domain_id) is not int or apex_domain_id <= 0:
-            raise ValueError("candidate knowledge baseline requires a positive apex id")
+        normalized_apex_id = require_candidate_knowledge_apex_domain_id(apex_domain_id)
         scope_id = require_candidate_knowledge_scope_id(candidate_scope_id)
         return self._candidate_knowledge_review_baselines.get(
-            (apex_domain_id, scope_id)
+            (normalized_apex_id, scope_id)
         )
 
     @contextmanager
@@ -614,6 +612,15 @@ class AgentWorkflowGenerator:
             raise AgentWorkflowAdapterError(
                 "generation conversation requires a claimed target job"
             )
+        try:
+            validate_nonzero_signed_int32(
+                job.target_package_id,
+                label="generation target package id",
+            )
+        except ValueError as exc:
+            raise AgentWorkflowAdapterError(
+                "generation conversation requires a claimed target job"
+            ) from exc
         scope = _AdapterGenerationConversation(
             job_id=job.job_id,
             claim_epoch=job.claim_epoch,
@@ -1239,7 +1246,7 @@ class AgentWorkflowGenerator:
     ) -> tuple[str, tuple[_CatalogPackage, ...]]:
         with self._sessions() as db:
             apex = db.get(ApexDomain, apex_domain_id)
-            if apex is None or bool(apex.is_deleted):
+            if apex is None:
                 raise AgentWorkflowAdapterError("target-selection apex is unavailable")
             busy_package_ids = select(LlmJob.target_package_id).where(
                 LlmJob.target_package_id.is_not(None)
@@ -1247,7 +1254,7 @@ class AgentWorkflowGenerator:
             rows = (
                 db.query(SiteAiPackage.id)
                 .filter(
-                    SiteAiPackage.id > 0,
+                    SiteAiPackage.id != 0,
                     SiteAiPackage.is_active.is_(True),
                     SiteAiPackage.id.not_in(busy_package_ids),
                 )
@@ -1265,8 +1272,7 @@ class AgentWorkflowGenerator:
                     func.count(ApexDomain.id),
                 )
                 .filter(
-                    ApexDomain.is_deleted.is_(False),
-                    ApexDomain.site_ai_package_id.in_(package_ids or (-1,)),
+                    ApexDomain.site_ai_package_id.in_(package_ids),
                 )
                 .group_by(ApexDomain.site_ai_package_id)
                 .all()
@@ -1355,23 +1361,25 @@ class AgentWorkflowGenerator:
     ) -> _AuthoringInputs:
         with self._sessions() as db:
             apex = db.get(ApexDomain, apex_domain_id)
-            if apex is None or bool(apex.is_deleted):
+            if apex is None:
                 raise AgentWorkflowAdapterError("generation apex is unavailable")
             urls = [
-                str(row[0])
-                for row in (
-                    db.query(GetUrl.original_url)
+                reconstruct_persisted_url(
+                    apex_hostname=str(apex.apex_hostname),
+                    subdomain=full_domain.subdomain,
+                    is_https=bool(url.is_https),
+                    path=str(url.path),
+                )
+                for url, full_domain in (
+                    db.query(GetUrl, FullDomain)
                     .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
                     .filter(
                         FullDomain.apex_domain_id == apex_domain_id,
-                        FullDomain.is_deleted.is_(False),
-                        GetUrl.is_deleted.is_(False),
                     )
                     .order_by(GetUrl.id.asc())
                     .limit(10)
                     .all()
                 )
-                if isinstance(row[0], str) and row[0]
             ]
             proxies = [
                 str(row[0])

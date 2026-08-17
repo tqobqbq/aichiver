@@ -239,16 +239,6 @@ class ActivePlanScheduler:
             return self._has_active_plans
 
     @property
-    def next_run_at(self) -> datetime | None:
-        with self._lock:
-            return self._next_run_at
-
-    @property
-    def in_flight_count(self) -> int:
-        with self._lock:
-            return sum(state.claimed for state in self._states.values())
-
-    @property
     def retry_count(self) -> int:
         with self._lock:
             return len(self._retry)

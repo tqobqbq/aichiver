@@ -1300,7 +1300,7 @@ def test_parse_codex_jsonl_telemetry_flags_command_paths_without_retaining_them(
                     "item": {
                         "id": "unsafe",
                         "type": "command_execution",
-                        "command": "cat ../.artifacts/site-ai-codex-eval/prior.json",
+                        "command": "cat ../.artifacts/site-ai-real-generation/prior.json",
                     },
                 }
             ),
