@@ -1,19 +1,12 @@
-"""No-op lifecycle hooks for the default Site-AI package."""
-
-from __future__ import annotations
-
-from typing import Any
+"""Package 0 lifecycle hooks."""
 
 
-LIMITS: dict[str, dict[str, float | int]] = {
-    "validation": {},
-    "runtime": {},
-}
-
-
-def prepare(ctx: Any) -> None:
+def prepare(ctx) -> None:
     del ctx
 
 
-def trial(ctx: Any) -> None:
+def trial(ctx) -> None:
     del ctx
+
+
+__all__ = ["prepare", "trial"]

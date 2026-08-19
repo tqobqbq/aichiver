@@ -3,7 +3,7 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "webarchiver"
+name = "aichiver"
 version = "0.1.0"
 description = "Python-first archival crawler for forums, blogs, and personal sites."
 readme = "README.md"
@@ -43,7 +43,7 @@ playwright = [
 ]
 
 [project.scripts]
-webarchiver = "webarchiver.main:main"
+aichiver = "aichiver.main:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -54,8 +54,8 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
-addopts = "-q -p no:nengo -m 'not integration'"
+addopts = "-q -p no:nengo --strict-markers --import-mode=importlib -m 'not integration'"
 markers = [
   "integration: tests that require external services or credentials",
-  "live_network: opt-in live transport smoke tests gated by WEBARCHIVER_LIVE_SMOKE",
+  "live_network: opt-in live transport smoke tests gated by AICHIVER_LIVE_SMOKE",
 ]

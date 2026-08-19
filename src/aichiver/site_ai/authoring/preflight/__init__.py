@@ -1,0 +1,1 @@
+"""Authoring host preflight checks."""

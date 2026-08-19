@@ -2,11 +2,18 @@
 
 ## 文档状态
 
-本文记录 2026-08-17 已确认的目标设计，并在同一文档给出完整实施方案。本文描述的是**目标架构**，不是
-当前工作树已经完成或已经成为仓库最高权威合同的事实；阶段 0 必须先把这些选择同步到 requirements、architecture
-和相关 ADR，之后才能据此实施。当前代码仍以 `router.py:run(ctx, request)`、
-`lifecycle.py:prepare(ctx)` 和 `lifecycle.py:trial(ctx)` 为固定入口；后续实施要把正常 URL 执行切换到本文定义的
-`router.route(ctx, url) → handler.process_url(ctx, request)`。
+本文记录 2026-08-18 已确认的设计、实施范围和剩余验证项。当前工作树已按 fresh baseline 落地阶段 0-7 的
+核心运行面：正常 URL 执行使用 `router.route(ctx, url) → handler.process_url(ctx, request)`，六种 operation
+共用 disposable `TrustedPackageWorker`，SDK、direct adapters、纯 ID frontier、package-owned periodic/frontend、
+Package 0、fresh schema、authoring 契约和现行权威文档已同步。requirements、architecture、persistence 和
+repository structure 仍按仓库声明的权威顺序约束实现，本文提供 Site-AI 的细化设计与 recovery matrix。
+
+当前验证证据包括：PostgreSQL 18.6 上使用 `NOLOGIN owner + app LOGIN/SET ROLE` 的全新数据库完成唯一 Alembic revision、
+幂等 bootstrap、schema drift 和 readiness；非 integration Python 套件 `4430 passed`；按目标库/管理库契约拆分执行的 integration
+`15 passed`（其中 2 个为 opt-in 本地 live smoke）；operator console `40 passed` 且 production build 成功；源码 pyflakes、
+compileall、局部 Black 和 `git diff --check` 通过。未配置的两个外部 live URL、真实 React/Vite package artifact
+authoring/activation、真实 LLM、目标集群 stop-new/drain/mixed-tree 证明、
+长期多进程故障注入和目标部署角色审计仍未完成，因此本文不把 fresh implementation baseline 表述为 production guarantee。
 
 本文只约束具有平台特殊语义的入口和公共 SDK。除这些入口外，LLM 和人工编写者可以自由增加任意 Python、
 前端、模板、解析、数据库、测试和资源文件。本文不建立逐文件注册表、编号 crawler、统一业务 manifest 或
@@ -16,14 +23,19 @@
 其他兼容入口，也不为不存在的线上数据设计 backfill、双栈切流和 downgrade；所有 runtime、Package 0、模板、
 prompt、validation 和测试必须在同一次目标版本中切到新契约。
 
-## 零、现状、上一版草案与最终方案的对应关系
+实施状态补充：本文中的 `FeatureVector(X)`、`ProcessUrlResult.page_reward(Y)` 和 runtime-private worker result
+属于代码重排方案 WP-06 的 dormant contract；真正生成、传输和消费 X/Y，并恢复 fast-feedback lane，属于 WP-07
+另行批准后才接通的可选新功能。当前 runtime 的 `ProcessUrlResult` 仍只有
+`outcome/reason_code/retry_after_seconds`，frontier 仍只有 pure-ID durable lane；本次 `aichiver` 改名不包含 X/Y 接线。
 
-这里必须区分三件事：当前工作树的实现、本文上一版曾提出但现已放弃的设计，以及本文最终目标。否则“旧方案”和
-“新方案”容易指向不同对象。
+## 零、实施前基线、上一版草案与最终方案的对应关系
 
-| 主题 | 当前工作树 | 上一版草案 | 本文最终目标 |
+这里区分三件事：本轮实施前的工作树、本文上一版曾提出但现已放弃的设计，以及当前已经落地的最终方案。否则历史
+说明中的“旧方案”和“新方案”容易指向不同对象。
+
+| 主题 | 实施前基线（历史） | 上一版草案 | 已落地 fresh baseline |
 | --- | --- | --- | --- |
-| Frontier 选择 | 单 coordinator 按 GET URL ID 升序 sweep，另有 process-local fast lane | score/topic/uncertainty 多 lane、durable generation、每 URL lease | **只保留 GET URL ID 升序 sweep；删除 fast lane 和所有评分重排** |
+| Frontier 选择 | 单 coordinator 按 GET URL ID 升序 sweep，另有未闭合 X/Y、known-COMMIT 和训练语义的 process-local fast lane 半成品 | score/topic/uncertainty 多 lane、durable generation、每 URL lease | **当前只保留 GET URL ID 升序 durable lane；旧 fast lane 和所有评分重排均已删除。WP-07 可选恢复的是重新定义的 bounded probabilistic fast-feedback lane，不复用旧实现** |
 | URL claim/recovery | queue、fixed tail、in-flight 在 coordinator 内存；DB 只存 sweep cursor/start time 和 URL attempt facts | 每 URL durable lease/operation ID/terminal fact | **继续不建 per-URL durable lease 或通用 operation history；用 sweep cursor/start time + processing facts 恢复** |
 | Package DB | child 只经 host DB broker 使用宿主代持事务，不拿 DSN/native connection | worker 直接使用应用 DSN/session | **保留上一版 direct DB：fully trusted worker 取得应用 DSN；标准 `ctx.db` 仍绑定 runner 根事务** |
 | Package 网络 | child 无直接 egress，`ctx.http/browser` 通过 host helper 联网 | worker 可直接联网并访问本机服务 | **保留上一版 direct network：不设置 package 网络安全边界** |
@@ -31,9 +43,12 @@ prompt、validation 和测试必须在同一次目标版本中切到新契约。
 
 ### 1. “纯 ID sweep 是唯一选择策略”具体表示什么
 
-GET URL 首次持久化时取得单调分配的整数 ID。Frontier 只按 `get_urls.id ASC` 扫描，不把 `score`、`topic_score`、
-`uncertainty`、apex、package、最近成功时间或其他可变字段放进排序键，也不提供 fast-feedback lane。硬条件仍会先排除
-suppressed URL、暂停/禁止 apex 和当前不应运行的 package，但所有通过硬条件的 URL 只有 ID 顺序这一种选择次序。
+GET URL 首次持久化时取得单调分配的整数 ID。当前 baseline 的 frontier 只有 durable lane，并只按
+`get_urls.id ASC` 扫描；它不把 `score`、`topic_score`、`uncertainty`、apex、package、最近成功时间或其他可变字段
+放进排序键。硬条件仍会先排除 suppressed URL、暂停/禁止 apex 和当前不应运行的 package，但所有通过硬条件的 URL
+在 durable lane 内只有 ID 顺序这一种选择次序。只有 WP-07 获批后，才额外建立与 fixed-tail/FIFO 分离的、有界且可丢失的
+probabilistic fast-feedback lane；它不改写 durable cursor、fixed tail 或 `id ASC` 相对顺序。
+fast lane 采用有界 burst：默认连续 8 个 fast selection 后，只要普通 queue 非空就先处理一个普通 item。
 
 三个评分字段仍可由 discovery/learning 写入，供人工查看、离线学习、报表或 source hook 在调用 `submit_many` **之前**
 自行决定是否提交；URL 一旦进入 GET URL 表，标准 frontier 不再根据评分提前、延后或跳过它。这样牺牲了“高相关 URL
@@ -49,6 +64,10 @@ suppressed URL、暂停/禁止 apex 和当前不应运行的 package，但所有
 系统只允许一个 active `FrontierCoordinator`；它通过一个 PostgreSQL session advisory leadership lock 防止多 coordinator
 同时选 URL。它在内存中维护待派发 ID、fixed tail、in-flight ID 和已结算连续前缀。多个 disposable worker 可以并发执行，
 但 worker 不自行从数据库抢 URL，也不在 `get_url_states` 写 lease owner/expiry/operation ID。
+
+该 leadership 实际是 frontier/periodic 共用的 coordinator leadership：`frontier-loop`、`periodic-run` 和 `run-topic`
+在一个专用 PostgreSQL session 上竞争同一把锁，并在每次选择和 recovery 前确认仍持有。API runtime 不取得该锁，也不提供
+`POST /api/frontier/run-next`；它只暴露查询和 retry/suppress/plan 配置等管理入口。
 
 数据库只保留：
 
@@ -116,7 +135,7 @@ URL/plan 和 package snapshot，执行 package Python，访问网络和数据库
 - 直接访问公网、本机服务、环境变量、普通宿主文件和 archive storage；
 - 创建 subprocess、线程和额外数据库连接；
 - 直接读写 URL/frontier/package/plan/frontend 等平台表，并发送 PostgreSQL `NOTIFY`；
-- 使用公共 SDK，也可以绕过 SDK 直接调用内部 `webarchiver` 实现或第三方库。
+- 使用公共 SDK，也可以绕过 SDK 直接调用内部 `aichiver` 实现或第三方库。
 
 平台不再声称能够强制 package 使用 `can_admit_url`、统一 transaction、资源 budget、只读 render context 或 typed helper。
 这些仍是标准 API 契约和默认实现，但拥有完整权限的 package 可以绕过。接受 package 就等同于信任该代码拥有应用服务
@@ -172,7 +191,8 @@ FrontierCoordinator 在专用 PostgreSQL session 持有 leadership advisory lock
 → package hooks 直接联网、写 DB、归档和发现 URL
 → runner 校验 ProcessUrlResult，并以 processing baseline 做 settlement CAS
 → package 的标准 DB effects 与 completed/skipped settlement 同一 root transaction COMMIT
-→ worker 通过有界 control pipe 返回最终 result，然后无条件退出
+→ worker 通过有界 control pipe 返回 runtime-private operation result，然后无条件退出；WP-07 获批后该私有结果可在公开
+  ProcessUrlResult 之外附带本次 committed inserted-feature items
 → coordinator 结算内存 in-flight 项并只推进连续安全 cursor 前缀
 ```
 
@@ -255,7 +275,7 @@ transaction COMMIT。
 “删除协调锁”的范围内。
 
 所有 package 使用唯一模块 namespace，例如
-`webarchiver_dynamic_packages.p{package_id}.r{revision_digest}`，避免不同 package 的 `router`、相对 import 和 globals 在
+`aichiver_dynamic_packages.p{package_id}.r{revision_digest}`，避免不同 package 的 `router`、相对 import 和 globals 在
 `sys.modules` 冲突。同一 snapshot 在本 operation 内可以缓存；operation 结束后整个 worker 退出，不存在跨 operation 的
 revision cache。
 
@@ -611,8 +631,8 @@ package 具有完整数据库权限，这只是标准 runner 的数据流契约�
 
 ### 3. `ProcessUrlResult`
 
-主流程不需要也不解析 hook runner state、抓取响应、发现列表、capture、机器学习分数或任意 report。它只需要三个
-正常控制结果：
+主流程不需要也不解析 hook runner state、抓取响应、完整发现列表、capture 或任意 report。它需要三个正常控制结果；
+learning activation 另外使用目标页面最终的 `page_reward`（Y）：
 
 ```text
 completed
@@ -628,19 +648,33 @@ HTTP/capture 报告。
 
 ```python
 @dataclass(frozen=True, slots=True)
+class FeatureVector:
+    indices: tuple[int, ...]
+
+@dataclass(frozen=True, slots=True)
 class ProcessUrlResult:
     outcome: Literal["completed", "skipped", "deferred"]
+    page_reward: float | None = None
     reason_code: str | None = None
     retry_after_seconds: int | None = None
 
     @classmethod
-    def completed(cls): ...
+    def completed(
+        cls,
+        *,
+        page_reward: float | None = None,
+    ) -> ProcessUrlResult: ...
 
     @classmethod
-    def skipped(cls, reason_code: str): ...
+    def skipped(cls, reason_code: str) -> ProcessUrlResult: ...
 
     @classmethod
-    def deferred(cls, reason_code: str, *, retry_after_seconds: int): ...
+    def deferred(
+        cls,
+        reason_code: str,
+        *,
+        retry_after_seconds: int,
+    ) -> ProcessUrlResult: ...
 
     def __post_init__(self): ...  # 校验合法字段组合，不只依赖 Literal 类型提示
 ```
@@ -658,6 +692,9 @@ class ProcessUrlResult:
   正常 ID 顺序重新执行；coordinator crash 会丢失等待时间并可能提前重复，这是无 durable lease/claim 的已接受语义；
 - 异常：root transaction rollback 后，用独立短 transaction 和原 baseline CAS 写 processing failure；
 - `reason_code` 必须匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`；`completed` 要求它为 `None`，`skipped/deferred` 要求它非空；
+- `page_reward` 必须是 finite `0..1`；没有有效页面 reward 时为 `None`，且 `skipped/deferred` 必须为 `None`；
+- `FeatureVector.indices` 只包含严格递增、去重且位于 `0 <= index < HASH_DIM` 的 exact `int`，拒绝 `bool`，有明确数量和
+  编码字节上限，不含原始 DOM、无限文本或自由形状 `dict`；
 - `retry_after_seconds` 只允许且必须在 `deferred` 中出现，拒绝 `bool`，第一版范围为 `1..86400`；`completed/skipped` 要求
   它为 `None`，其他字段组合在 worker 内立即报 contract error；
 - COMMIT acknowledgment 不确定：按第二章重读 URL processing/suppression facts，不按 exit code 或 operation ID 臆测。
@@ -678,16 +715,24 @@ capture:    last_complete_get_capture_id（以及现有 capture graph）
 或其他 URL 的 capture 不写该列，只通过现有 capture graph 和 `CaptureRef(kind, id)` 定位。任何公开 API 都把该列物化为
 `CaptureRef(kind="get", id=...)`，绝不从裸数值猜 namespace。
 
-这组 fetch 字段不是 transport audit log。只有默认 fetch hook 在 package root transaction 内暂存 observation，并且整个
-operation 的根事务成功 COMMIT 后，它才成为 durable fact；网络请求之后若有 hook 异常、`deferred`、cancellation 或根事务
-rollback，本次真实网络观察不会留下这些字段。package 绕过标准 hook 直接使用网络也不会自动写它们。API/CLI/UI 必须把
-它们标成“最近一次已提交的标准 fetch 观察”，不得显示成“所有真实 fetch 的最后一次尝试/成功”。`completed` 只证明
-package 的处理单元正常返回；archive adapter 成功才产生 capture fact。因此 no-fetch、只读数据库或只提交 discovery 的
-handler 可以诚实 completed/skipped，而不会被 UI 统计成 fetched。
+这组 fetch 字段不是 transport audit log。只有默认 fetch hook 对本次 selected frontier URL 发出的 canonical GET 才在 package
+root transaction 内暂存 observation，并且整个 operation 的根事务成功 COMMIT 后，它才成为 durable fact；hook 改成 POST
+或另一个网络 URL 时仍正常执行请求，但不会把它冒充成本次 frontier GET observation。网络请求之后若有 hook 异常、
+`deferred`、cancellation 或根事务 rollback，本次真实网络观察也不会留下这些字段。package 绕过标准 hook 直接使用网络同样
+不会自动写它们。API/CLI/UI 必须把它们标成“最近一次已提交的标准 fetch 观察”，不得显示成“所有真实 fetch 的最后一次
+尝试/成功”。`completed` 只证明 package 的处理单元正常返回；archive adapter 成功才产生 capture fact。因此 no-fetch、
+只读数据库或只提交 discovery 的 handler 可以诚实 completed/skipped，而不会被 UI 统计成 fetched。
 
-机器学习字段在发现候选时由 hook 通过 `ctx.urls.submit_many` 写入，在线 observation 以后通过显式
-`ctx.learning.observe` 写入。当前主流程没有必须由 `process_url` 返回的训练分数。将来若确有新的主流程消费者，必须先
-同步修改 SDK 类型、runner codec、settlement、文档和测试，不能让主流程猜测自由形状的 dict。
+机器学习的 X 在发现候选时由 hook 压成有界 `FeatureVector`，放入对应的
+`UrlCandidate(..., feature_vector=X)`，batch 仍调用现有 `ctx.urls.submit_many(candidates)`。`DirectUrls` 只把本次
+`inserted + X` 汇入 runtime-private worker result；公开 `ProcessUrlResult` 只有
+`outcome/page_reward/reason_code/retry_after_seconds`，不承载、也不能伪造 URL insertion 事实。当前 source
+operation known COMMIT 后，parent learning service 才校验 X，并按 `topic-learning-policy` 的配置概率决定是否把 URL + X 放进独立的 bounded
+fast-feedback lane。这个 lane 只在 WP-07 获批后存在，不向 durable fixed-tail queue 直接插入新 ID；所有 inserted URL
+无论是否抽中、lane 是否满或进程是否重启，都仍留在数据库并由普通 `get_urls.id ASC` durable lane 执行。fast item 被选择时，
+`url_id + X` 从 fast queue 一起转入 shared in-flight selection，保留到结算；默认每 8 个 fast selection 后为非空普通 queue
+让出一次。目标页处理后的 Y 由 `ProcessUrlResult.page_reward` 返回。rollback、COMMIT acknowledgment unknown、lane 满或重启只丢快速反馈和训练
+机会。上述字段必须同步进入 SDK 类型、private worker codec、settlement、文档和测试，主流程不猜测自由形状 dict。
 
 No-fetch handler 可以先调用：
 
@@ -1025,7 +1070,7 @@ Cloudflare/challenge 页面只是中间结果时，默认 archive 保存后续�
 
 ### 8. 学习与评分
 
-第一版不要求 `process_url` 返回机器学习分数。主流程当前真正需要的只是 completed/skipped/deferred 三态与异常结算。
+`process_url` 返回 completed/skipped/deferred 控制状态，并可返回固定、可选、finite `0..1` 的 `page_reward`（Y）。
 
 发现时 URL state 需要的字段包括：
 
@@ -1035,13 +1080,21 @@ topic_score
 uncertainty
 ```
 
-这些字段由 discovery/learning hook 通过 `ctx.urls.submit/submit_many` 写入。以后重新启用在线训练时，优先增加：
+这些字段仍由 discovery 写入 URL state；训练所需 X 放入对应的候选：
 
 ```python
-ctx.learning.observe(...)
+ctx.urls.submit_many([
+    UrlCandidate(url=url, feature_vector=X),
+    # 每个 URL 有自己的可选 X
+])
 ```
 
-由 learning hook 显式调用，而不是让主流程猜测 `process_url` 返回 dict 中的训练数据。
+host `DirectUrls` 只为 `inserted + X` 生成 runtime-private worker result。WP-07 获批后，source operation known COMMIT
+才允许 parent learning service 校验/评估 X，并按配置概率把 URL + X 放进与 durable queue 分离的 bounded
+fast-feedback lane；existing/duplicate 不重复加入，未抽中、lane 满或重启后的 URL 仍由普通 `get_urls.id ASC` durable
+lane 执行。fast-feedback URL 完成后，主流程只在目标 operation known COMMIT 且 X/Y 都存在时调用注入的
+`learning.record(X, Y)`。缺 X、缺 Y、deferred、rollback 或 commit unknown 均不训练。learning service 内部负责模型加载、
+预测、calibration、训练和 checkpoint；execution 只调用窄 learning port，不直接 import 或调用全局模型。
 
 ## 六、脚本可调用的丰富 Context 接口
 
@@ -1163,9 +1216,11 @@ SDK 不做 `max`、平均、首次值优先等隐藏合并，采用何种观测�
 
 #### Frontier 不消费评分：纯 ID sweep 的完整协议
 
-`score/topic_score/uncertainty` 是 URL metadata，不是 queue key。标准 frontier 对已提交 URL 不设 topic threshold、
-exploit/exploration lane、fairness lane、priority budget 或 fast lane；唯一顺序是 `get_urls.id ASC`。想阻止低相关候选进入
-backlog，source package 必须在 `submit_many` 前作出决定；一旦写入 GET URL 表，评分更新不会改变它在 sweep 中的位置。
+`score/topic_score/uncertainty` 是 URL metadata，不是 durable queue key。当前 baseline 的标准 durable frontier 对已提交
+URL 不设 topic threshold、exploit/exploration lane、fairness lane 或 priority budget；唯一顺序是 `get_urls.id ASC`。
+想阻止低相关候选进入 backlog，source package 必须在 `submit_many` 前作出决定；一旦写入 GET URL 表，评分更新不会改变
+它在 durable sweep 中的位置。WP-07 可选 fast-feedback lane 只消费 committed `inserted + X` 并按概率准入，既不读取这些
+持久化 score 字段作为 durable 排序键，也不改变 durable sweep。
 
 第一版只持久化以下调度/处理事实：
 
@@ -1396,7 +1451,7 @@ fully trusted package 仍能 direct SQL 绕过，Web 遇到 registration/manifes
 - 登录凭据和加密 session store；
 - 验证码 solver；
 - renderer provenance；
-- 强制在线模型训练 API。
+- 面向 package、可绕过 learning service 的强制在线模型训练 API。
 
 普通 package 仍可以在当前 invocation 使用 HTTP response 中的 headers/cookies，并自行通过业务表实现它需要的逻辑；
 这些 headers/cookies 默认不进入 capture。
@@ -1582,10 +1637,11 @@ package-wide，即使当前 operation 有 apex context 也不隐式继承；需�
 
 periodic invocation 可以用标准 `ctx.periodic` 修改任何 plan，包括当前 plan，但 helper 在 task 运行期间只把 mutation 暂存
 在 operation-local overlay；同一 task 通过 helper 读取时能看到 overlay。正常返回后，runner 根据最终 overlay 计算当前
-plan 的 delete/disable/update/next-run 结果，并与其他 plan mutation 一起按 plan ID 升序写入；每行用读取到的
-`schedule_version` 做 CAS。这样不需要任务执行前长持当前 plan row lock，也避免两个标准 task 因各自先锁自己、再改对方
-形成 A↔B 死锁。任一 CAS 冲突使整个 root transaction rollback；package 直接 SQL 不经过 overlay，仍可造成普通数据库
-冲突/死锁，这是 fully trusted 模型的已接受范围。
+plan 的 delete/disable/update/next-run 结果。settlement 只在写入阶段按 package ID 升序取得 transaction-scoped advisory
+lock，再把已有 plan 按 plan ID 升序写入、尚无 ID 的 registration 按稳定 ownership/identity 顺序插入；每个已有行都用
+读取到的 `schedule_version` 做 CAS。这样不需要任务执行前长持当前 plan row lock，也避免两个标准 task 因各自先锁自己、
+再改对方形成 A↔B 死锁。任一 CAS 或 registration identity 冲突使整个 root transaction rollback；package 直接 SQL 不
+经过 overlay，仍可造成普通数据库冲突/死锁，这是 fully trusted 模型的已接受范围。
 
 ### 3. Registry 与执行 Context
 
@@ -1903,10 +1959,10 @@ registered name 和 revision 只是 locator，不是权限凭证。
 ### 1. 目标目录
 
 公共实现采用独立顶层 Python package，为 package 提供稳定、易懂的默认 API。它是 ergonomics layer，不用于隐藏内部
-`webarchiver` 或限制权限：
+`aichiver` 或限制权限：
 
 ```text
-src/webarchiver_site_package_sdk/
+src/aichiver_site_package_sdk/
 ├── __init__.py
 ├── base.py
 ├── hooks.py
@@ -1932,13 +1988,13 @@ src/site_package_sdk/__init__.py
 ```
 
 它不是临时 compatibility re-export：项目 packaging 必须同时安装 `site_package_sdk` 与内部实现
-`webarchiver_site_package_sdk`，因此 clean worker interpreter 可直接按标准 import machinery 执行
+`aichiver_site_package_sdk`，因此 clean worker interpreter 可直接按标准 import machinery 执行
 `import site_package_sdk`，不修改 `sys.path`、不注册 import hook，也不依赖 `scripts/site_packages/sdk.py` 的文件名猜 alias。
 
 示例：
 
 ```python
-from webarchiver_site_package_sdk import (
+from aichiver_site_package_sdk import (
     ArchiveReadResult,
     CaptureRef,
     DefaultSiteScript,
@@ -1999,7 +2055,7 @@ from site_package_sdk import (
 
 trusted worker 使用应用的普通 Python environment，不进入 mount/PID/network/user namespace，也不使用 `python -I`、seccomp、
 cgroup security policy、独立 UID/GID、只读 SDK mount、import allowlist 或 direct-egress proxy。`site_package_sdk` 作为正常
-安装的永久 facade 可 import；`webarchiver_site_package_sdk`、内部 `webarchiver`、标准库和已安装第三方库同样可 import。
+安装的永久 facade 可 import；`aichiver_site_package_sdk`、内部 `aichiver`、标准库和已安装第三方库同样可 import。
 
 worker 的服务账号可以读取 source repository 中的全部 package 源码，包括 Package 0、所有 accepted revisions、candidate/
 validation trees、模板和共享 SDK，而不只看到当前 source package。标准 resolver 必须按 operation 分流：live
@@ -2013,8 +2069,8 @@ manifest/source identity 加载。validation/activation 两种 lifecycle resolve
 为了让正常动态加载可预测，registry 为每个 package/revision 建立唯一 namespace：
 
 ```text
-webarchiver_dynamic_packages.p{package_id}.r{revision_digest}
-webarchiver_dynamic_candidates.c{candidate_id}.r{tree_digest}
+aichiver_dynamic_packages.p{package_id}.r{revision_digest}
+aichiver_dynamic_candidates.c{candidate_id}.r{tree_digest}
 ```
 
 package 内相对 import 在对应 namespace 中解析；同一 pinned snapshot 可在一个 operation worker 内缓存，operation 结束后
@@ -2158,9 +2214,10 @@ Renderer provenance 指记录“某次 render 使用了哪个 package 代码版�
 本轮是 fresh clean-slate 重构，新模块创建时直接放入最终层级；不先在旧扁平目录增加实现、再做第二次搬迁：
 
 ```text
-src/webarchiver/site_ai/
+src/aichiver/site_ai/
 ├── runtime/
 │   ├── worker.py
+│   ├── composition.py
 │   ├── dispatch.py
 │   ├── package_registry.py
 │   ├── operations.py
@@ -2176,6 +2233,7 @@ src/webarchiver/site_ai/
 ├── authoring/
 │   ├── prompts.py
 │   ├── generation.py
+│   ├── guide.py
 │   ├── reference.py
 │   └── templates.py
 ├── workflow/
@@ -2192,7 +2250,7 @@ src/webarchiver/site_ai/
 公共 package SDK 单独位于：
 
 ```text
-src/webarchiver_site_package_sdk/
+src/aichiver_site_package_sdk/
 src/site_package_sdk/                 # 永久 public facade
 ```
 
@@ -2201,8 +2259,9 @@ src/site_package_sdk/                 # 永久 public facade
 
 ## 十五、详尽执行方案
 
-本项目未投产，以下阶段是实现依赖顺序，不是线上兼容迁移。目标分支允许在中间提交暂时不完整，但合入目标版本前必须
-一次性删除旧入口并通过全部完成门；不建设 v1/v2 双栈。
+本项目未投产，以下阶段是实现依赖顺序，不是线上兼容迁移。阶段 0-7 的核心代码面已经落地；`[x]` 只表示当前源码、
+文档或自动化测试能够证明该条目，不代表阶段 8 的生产证据已经取得。一个条目的剩余验收若依赖集群部署、目标
+PostgreSQL 角色权限、真实 build/LLM 或未完成目录归并，就继续保留 `[ ]`；不建设 v1/v2 双栈。
 
 ### 阶段 0：先同步 ADR/Requirements，并冻结最终契约
 
@@ -2222,48 +2281,53 @@ operation matrix：
 跨 apex admission 不是 operation：它是 `process_url`/periodic/action 可调用的进程内 `ctx.urls.submit_many`，在调用者根
 transaction 中直接加载 target package、执行 `route + can_admit_url` 并写 URL/frontier。
 
-- [ ] 先更新 requirements、architecture/runtime、storage 和相关 ADR，使纯 ID sweep、operation-specific recovery、
+- [x] 先更新 requirements、architecture/runtime、storage 和相关 ADR，使纯 ID sweep、operation-specific recovery、
   disposable worker、direct DSN/network 与 fully trusted 风险成为唯一书面合同；
-- [ ] 冻结 `ProcessUrlResult` 三态、processing / committed-standard-fetch-observation / capture 分离、typed `FetchRequest`、immutable state identity、
+- [x] 冻结当前 `ProcessUrlResult` 三态、processing / committed-standard-fetch-observation / capture 分离、typed `FetchRequest`、immutable state identity、
   archive-normalized bytes、HTTP-ready Content-Type 和 render graph pre-validation；
-- [ ] 冻结每种 operation 的 COMMIT/rollback/unknown 矩阵；明确不建 `operation_runs`、per-URL/per-plan lease、frontier
+- [ ] WP-06 获批后冻结 dormant `FeatureVector`、可选 `page_reward` 和 private inserted-feature worker result contract；
+  WP-07 另行获批后才生成/传输/消费 X/Y，并恢复新的 bounded probabilistic fast-feedback lane；这些都不是当前三态实现的
+  已完成项；
+- [x] 冻结每种 operation 的 COMMIT/rollback/unknown 矩阵；明确不建 `operation_runs`、per-URL/per-plan lease、frontier
   generation 或 current accepted revision row；
-- [ ] 列出最终必须删除的 `router.run`、`invoke_router`、`RouterExecutor`、旧 plan-router evidence、旧顶层 helper/alias、
-  sandbox/broker/receipt/target child、fast lane 和对应配置/测试；开发中可以分提交替换，目标版本不能双栈；
-- [ ] 文件影响表覆盖 frontier、validation、Package 0、plan scheduler、render API、frontend、authoring 和 schema readiness；
-- [ ] 冻结 apex 换绑、package inactive/update/delete 时 periodic/frontend registration 的状态转换；
-- [ ] 明确静态 frontend 文件服务不执行 package Python，只有 action 进入 executor；
-- [ ] 明确共享 SDK 不 pin；应用/SDK/Package 0 deploy 以集群级 stop-new + drain/terminate barrier 原子换代，Package 0 从
-  immutable deployment snapshot 加载，不允许两套 Package 0/SDK rolling 混跑；旧 package 默认行为允许随共享 SDK 静默改变。
+- [x] 列出最终必须删除的 `router.run`、`invoke_router`、`RouterExecutor`、旧 plan-router evidence、旧顶层 helper/alias、
+  sandbox/broker/receipt/target child、历史半成品 fast lane 和对应配置/测试；开发中可以分提交替换，目标版本不能双栈；
+- [x] 文件影响表覆盖 frontier、validation、Package 0、plan scheduler、render API、frontend、authoring 和 schema readiness；
+- [x] 冻结 apex 换绑、package inactive/update/delete 时 periodic/frontend registration 的状态转换；
+- [x] 明确静态 frontend 文件服务不执行 package Python，只有 action 进入 executor；
+- [x] 明确共享 SDK 不 pin；旧 package 默认行为允许随共享 SDK 静默改变；
+- [ ] 应用/SDK/Package 0 deploy 以集群级 stop-new + drain/terminate barrier 原子换代，Package 0 从 immutable deployment
+  snapshot 加载，并在目标集群证明不会两套 Package 0/SDK mixed-tree rolling 混跑。
 
 完成门：类型、worker 数据流、result codec、事务结算和 recovery 规则不存在“实现时再猜”的空项；文档不再把 context
 shape、普通 timeout 或 accepted tree ownership 描述成安全权限。
 
 ### 阶段 1：先建立 Fresh Schema、权威 facts 与 recovery primitives
 
-- [ ] fresh schema/ORM/readiness 一次加入 package-owned `crawl_plans`、`url_blacklist_rules`、processing / committed standard
+- [x] fresh schema/ORM/readiness 一次加入 package-owned `crawl_plans`、`url_blacklist_rules`、processing / committed standard
   fetch observation 分离字段、无歧义的 `last_complete_get_capture_id`、
   `get_url_states.score_version INTEGER NOT NULL DEFAULT 0`、
   `crawl_plans.schedule_version DEFAULT 0`/`last_settlement_token DEFAULT NULL`、current frontend registration、immutable frontend manifest/tombstone 与独立 mutable
   `FrontendReleaseRetention(package_revision, superseded_until)`；
-- [ ] 保留 `sweep_state.cursor/sweep_started_at`，删除 process-local fast-lane 行为、配置和通知路径；不增加 frontier
-  generation、lease、operation marker、budget state 或 `operation_runs`；
-- [ ] `crawl_plans` 采用 `(package_id, apex_id-or-NULL, task_name)` identity，并以 PostgreSQL `UNIQUE NULLS NOT DISTINCT`
+- [x] 保留 `sweep_state.cursor/sweep_started_at`，删除历史半成品 process-local fast-lane 行为、配置和通知路径；当前
+  baseline 不增加 frontier generation、lease、operation marker、budget state 或 `operation_runs`。WP-07 若获批，只恢复
+  与 durable cursor/fixed tail 分离的 bounded probabilistic fast-feedback lane；
+- [x] `crawl_plans` 采用 `(package_id, apex_id-or-NULL, task_name)` identity，并以 PostgreSQL `UNIQUE NULLS NOT DISTINCT`
   让 package-wide 的 NULL 正确参与唯一性；apex 只是 owner package 可选的 execution context，apex rebind 不改变 owner 或
   自动删除 plan；
-- [ ] 复用 `PackageReleaseStore.current()` pointer 双读、accepted Git ref/digest 校验和 immutable release tree；不增加 current
+- [x] 复用 `PackageReleaseStore.current()` pointer 双读、accepted Git ref/digest 校验和 immutable release tree；不增加 current
   revision DB row；同时建立 sealed candidate、frozen activation 与 manifest-addressed action resolver，不把 lifecycle/action
   退化为 current resolver；
-- [ ] frozen activation envelope 固定 job/package/expected commit/reviewed digest/expected predecessor；建立 workflow/ref/pointer/
+- [x] frozen activation envelope 固定 job/package/expected commit/reviewed digest/expected predecessor；建立 workflow/ref/pointer/
   exact release readback matrix，覆盖 pre-commit 重派、pointer roll-forward、DONE 只清理和分叉/不可读 fail closed；
-- [ ] 建立 URL processing + nullable suppression baseline CAS、failure control settlement、sweep singleton CAS、periodic
+- [x] 建立 URL processing + nullable suppression baseline CAS、failure control settlement、sweep singleton CAS、periodic
   schedule/token CAS 和各自 COMMIT readback helper；nullable baseline 用 `IS NOT DISTINCT FROM`，terminal rowcount 为 0 时
   整个标准根事务 rollback，不建立通用 recovery 表；
-- [ ] 保留 archive backend 的“正文先写并 fsync，metadata 后 COMMIT，rollback 可留无引用尾部”耐久协议；
-- [ ] URL settlement 使用 `max(ProjectSecond(clock_timestamp()), selected_sweep_started_at)`；rollover 与 `cursor=0` 在同一
+- [x] 保留 archive backend 的“正文先写并 fsync，metadata 后 COMMIT，rollback 可留无引用尾部”耐久协议；
+- [x] URL settlement 使用 `max(ProjectSecond(clock_timestamp()), selected_sweep_started_at)`；rollover 与 `cursor=0` 在同一
   transaction 使用 `max(ProjectSecond(clock_timestamp()), checked_add(old_sweep_started_at, 1 second))`，checked overflow
   保持 singleton 原值并 fail closed；其他时间事实同样不使用 worker wall clock 或 SQL timestamp column；
-- [ ] accepted Python source、materialized browser tree，以及历史 Package 0 source/browser deployment snapshot 都不在线物理
+- [x] accepted Python source、materialized browser tree，以及历史 Package 0 source/browser deployment snapshot 都不在线物理
   GC；显式删除只撤销 pointer/DB reachability，bytes 只在全部节点停止并取得离线全局 barrier 后清理。
 
 完成门：fresh DB 可直接 bootstrap；schema 中不存在被放弃的 generation/lease/operation/revision-row 设计；URL 和 periodic
@@ -2271,158 +2335,174 @@ shape、普通 timeout 或 accepted tree ownership 描述成安全权限。
 
 ### 阶段 2：建立公共 SDK、Direct Context 与 Disposable Worker
 
-- [ ] 在最终目录建立 `TrustedPackageWorker` launcher、operation dispatcher、direct session factory 和 operation-specific
+- [x] 在最终目录建立 `TrustedPackageWorker` launcher、operation dispatcher、direct session factory 和 operation-specific
   settlement；每个进程严格一个 operation，control pipe 只传 envelope/最终 result；
-- [ ] 建立 operation-local `PackageRegistry`，为 accepted `(package_id, revision_digest)` 和 candidate
+- [x] 建立 operation-local `PackageRegistry`，为 accepted `(package_id, revision_digest)` 和 candidate
   `(candidate_id, tree_digest)` 使用不同 namespace；验证 pointer 并发变化只会得到旧/新完整 snapshot 或显式 conflict；
-- [ ] worker 能读取 Package 0、全部 accepted/candidate trees、共享 SDK 和内部 `webarchiver`；live current、sealed
+- [x] worker 能读取 Package 0、全部 accepted/candidate trees、共享 SDK 和内部 `aichiver`；live current、sealed
   candidate、frozen reviewed activation 和 manifest-addressed action 四路 resolver 各自校验并 pin exact snapshot；
-- [ ] `activation_prepare` 独立调用 `prepare`，其标准 effects 与 activation CAS 同一 COMMIT；validation 在一个 worker/root
+- [x] `activation_prepare` 独立调用 `prepare`，其标准 effects 与 activation CAS 同一 COMMIT；validation 在一个 worker/root
   transaction 内依次调用 `prepare → trial` 并确认 rollback 后才返回，丢失 result 时按同一 candidate digest 从 `prepare`
   整段重跑，不从 `trial` 续跑；两者的 HTTP、文件、subprocess 和额外连接 effects 都不会被 rollback；
-- [ ] 建立公共 SDK、正常安装的永久 `src/site_package_sdk/__init__.py` facade 和显式类型；clean interpreter 不靠
+- [x] 建立公共 SDK、正常安装的永久 `src/site_package_sdk/__init__.py` facade 和显式类型；clean interpreter 不靠
   `sys.path` 修改/import hook 就能 import，`ProcessUrlResult` constructors/`__post_init__` 做运行时校验，hook state 不离开
   worker；删除含混的 `scripts/site_packages/sdk.py` bridge；
-- [ ] `ctx.db` 是 root transaction-bound direct session；`ctx.http/browser/archive/urls/periodic/frontend` 是进程内 adapter，
+- [x] `ctx.db` 是 root transaction-bound direct session；`ctx.http/browser/archive/urls/periodic/frontend` 是进程内 adapter，
   不通过 host RPC，package 也可以直接使用底层库/连接；标准 `frontend.register/unregister` 只暴露在 lifecycle prepare
   context，process/periodic/render/frontend-action context 不暴露该 registration helper；
-- [ ] `UrlScoreState`/`update_scores` 实现 exact `score_version` CAS 与 checked increment；版本等于 `2^31-1` 时零 mutation、
+- [x] `UrlScoreState`/`update_scores` 实现 exact `score_version` CAS 与 checked increment；版本等于 `2^31-1` 时零 mutation、
   不回绕，并抛 non-retryable `UrlStateAccessError`；
-- [ ] 删除 sandbox process protocol、helper/broker RPC、isolated mount、`python -I`、独立 UID/GID、namespace/seccomp/
+- [x] 删除 package runtime 的 sandbox process protocol、helper/broker RPC、isolated mount、`python -I`、独立 UID/GID、namespace/seccomp/
   cgroup、direct-egress proxy 和内部 import block；worker 直接取得应用 DSN、网络、archive、环境、文件和 subprocess 权限；
-- [ ] worker/package 直接使用应用服务数据库角色，对该角色可见的全部 schema/table/sequence/function 拥有完整
-  DML/DDL/ownership 权限；不创建 package 专用低权限 role，删除 authored-SQL allowlist 和只允许 typed helper 写平台表
-  的假设；
-- [ ] final result 在 worker reap 前保持 provisional；runner 受控 `os._exit`，supervisor 在 cleanup deadline 后 kill/reap 已知
+- [x] worker/package 直接使用应用服务 session，不创建 package 专用低权限 role，并删除 authored-SQL allowlist 和“只允许
+  typed helper 写平台表”的假设；
+- [ ] 在目标 PostgreSQL 验证该应用角色对所需 schema/table/sequence/function 的完整 DML/DDL/ownership 权限；
+- [x] final result 在 worker reap 前保持 provisional；runner 受控 `os._exit`，supervisor 在 cleanup deadline 后 kill/reap 已知
   process group，只有随后才返回 result/释放 slot；fixture 覆盖 `atexit`、non-daemon thread、半帧和无法退出，另明确
   detached process/外部 effects 不会被该边界回收；
-- [ ] Package 0 从 source-digest-addressed immutable deployment snapshot 加载；应用/SDK/Package 0 deploy 统一 drain，不在
-  operation 中途混读 live tree；历史 Package 0 source/browser snapshot 同样只允许离线全局 GC；
-- [ ] activation 不 drain 已 pin predecessor 的 worker；新 source dispatch 在 updating 时停止，但 `prepare` DDL/data
-  mutation 必须与 predecessor 在途代码 online-compatible，破坏性 migration 只走离线全局 barrier；updating 明确阻止新
-  process/render/periodic source dispatch、尚未 pin 的 cross-apex target 与 current static/action admission。
+- [x] Package 0 从 source-digest-addressed operation-local deployment snapshot 加载，不在 operation 中途混读 live tree；
+- [ ] 应用/SDK/Package 0 deploy 统一 drain，历史 Package 0 source/browser snapshot 只离线 GC，并在目标集群证明不会 mixed-tree；
+- [x] activation 不 drain 已 pin predecessor 的 worker；updating 阻止新 process/render/periodic source dispatch、尚未 pin 的
+  cross-apex target 与 current static/action admission；
+- [ ] `prepare` DDL/data mutation 与 predecessor 在途代码 online-compatible；破坏性 migration 只走离线全局 barrier，并由
+  目标部署并发验证和审核证明。
+
+状态说明：direct application session、Package 0 的 operation-local immutable snapshot 和 updating admission 已有实现与
+聚焦测试；数据库角色的实际 ownership/DDL 权限、集群级 SDK/Package 0 换代、在途 predecessor 与 migration 的部署证明
+仍未勾选。
 
 完成门：六种 operation 都能通过同一 launcher 启动独立进程；package 可直接访问全部源码、内部 import、DB、网络、archive
 和 process；代码中不存在仍被 runtime 调用的 sandbox/broker 路径，也不存在常驻 interpreter 跨 operation cache。
 
 ### 阶段 3：完成默认 Pipeline、跨 Apex Discovery 与 Package 0
 
-- [ ] 实现独立且每实例复制的 default hooks：build request、fetch、postprocess、decode/parse、discovery、archive、learning；
-- [ ] hook 返回 exact `UrlProcessState`，或以 `ProcessUrlResult.skipped/deferred` 显式短路；`completed`、`None` 和其他对象
+- [x] 实现独立且每实例复制的 default hooks：build request、fetch、postprocess、decode/parse、discovery、archive、learning；
+- [x] hook 返回 exact `UrlProcessState`，或以 `ProcessUrlResult.skipped/deferred` 显式短路；`completed`、`None` 和其他对象
   在 hook 层非法，只有父类在 hook chain 正常耗尽后返回 `ProcessUrlResult.completed()`；
-- [ ] discovery 以 response `final_url` 和有效 `<base>` 解析链接，完成来源上下文评分；
-- [ ] `ctx.urls.submit_many` 按目标 apex 分组，现有 apex 解析 current active package，未知 apex 使用 Package 0；
-- [ ] 每个 target package 都由当前 worker 的 PackageRegistry 在 revision-specific namespace 中加载，直接执行 route +
+- [x] discovery 以 response `final_url` 和有效 `<base>` 解析链接；来源上下文评分由 package hook 在 submit 前显式决定；
+- [x] `ctx.urls.submit_many` 批量解析目标 apex，现有 apex 解析 current active package，未知 apex 使用 Package 0；
+- [x] 每个 target package 都由当前 worker 的 PackageRegistry 在 revision-specific namespace 中加载，直接执行 route +
   `can_admit_url`，只提交明确 `True`；source==target 与 source!=target 走相同函数，不创建 operation/child/lease；
-- [ ] `submit_many` 按稳定 canonical 顺序只读查找 target apex/binding；未知 apex 先以 `apex_domain_id=None` 和 Package 0
+- [x] `submit_many` 按稳定 canonical 顺序只读查找 target apex/binding；未知 apex 先以 `apex_domain_id=None` 和 Package 0
   完成 admission，只有明确 `True` 后才用 `INSERT ... ON CONFLICT` 创建/重读唯一 apex row，`False` 不留 provisional row；
   已读取的 custom binding 再由 `PackageReleaseStore.current()` 双读并在 operation 内 pin immutable snapshot；Package 0 则
   pin immutable deployment snapshot。不建 current revision
   DB row，不取得 canonical-apex/package-revision 协调锁，也不持锁到 root COMMIT；并发创建/rebind 后本次保留读取时 decision，
   后续读取才使用新 binding；
-- [ ] target route/admission 异常使调用者 root transaction 按明确 policy 回滚/失败，不把不确定结果静默当作 reject；
-- [ ] archive hook 保存 postprocess 后 `state.response`；Cloudflare/challenge 升级 fetch 使用新 response，正文修复使用
-  `with_content`；
-- [ ] 默认 fetch hook 只在调用者 root transaction 暂存 standard fetch observation；只有根事务 COMMIT 才持久化，fetch 后
-  `deferred`、后续异常、取消或 rollback 不留本次 observation，package 直接联网不自动记录；
-- [ ] Package 0 提供 default/no-fetch 对象和 exact/host/path_prefix/glob 持久规则；
-- [ ] blacklist 只承诺 Package 0 对直接输入 URL 的 route/admission 行为，不宣称 redirect/subresource 的网络层阻断。
+- [x] target route/admission 异常使调用者 root transaction 按明确 policy 回滚/失败，不把不确定结果静默当作 reject；
+- [x] archive hook 保存 postprocess 后 `state.response`；custom Cloudflare/challenge 升级 hook 可用 `replace_response` 选择新
+  response，正文修复使用 `with_content`；
+- [x] 默认 fetch hook 只为 selected frontier URL 的 canonical GET 在调用者 root transaction 暂存 standard fetch
+  observation；POST/其他 URL、直接联网不记录，且只有根事务 COMMIT 才持久化，fetch 后 `deferred`、后续异常、取消或
+  rollback 不留本次 observation；
+- [x] Package 0 提供 default/no-fetch 对象和 exact/host/path_prefix/glob 持久规则；
+- [x] blacklist 只承诺 Package 0 对直接输入 URL 的 route/admission 行为，不宣称 redirect/subresource 的网络层阻断。
 
 完成门：一个来源页面可在同一 worker 中发现另一个 apex，由另一个 active package 决定准入并直接写入 durable frontier；
 Package 0 默认允许持续递归扩散。测试同时证明 standard helper 遵守 route/admission，也明确 direct SQL 能在信任模型下绕过。
 
 ### 阶段 4：接入 Frontier 与 Package Render
 
-- [ ] coordinator envelope 只携带选中的 URL ID、selected `sweep_started_at`、旧
+- [x] coordinator envelope 只携带选中的 URL ID、selected `sweep_started_at`、旧
   `last_processing_attempted_at`/`suppression_reason` nullable baseline 和 trace identity；worker 重读 URL/apex/package rows，
   pin source snapshot，构造 `ProcessUrlRequest` 并调用 `operation=process_url`；
-- [ ] 只实现 `get_urls.id ASC` 这一种 frontier 选择次序；`score/topic_score/uncertainty` 不参与已入表 URL 的排序、阈值或
-  调度；
-- [ ] 单 active coordinator 以 session advisory leadership lock 运行；durable state 只有
+- [x] 当前 baseline 只实现 `get_urls.id ASC` durable lane；`score/topic_score/uncertainty` 不参与该 lane 中已入表 URL 的
+  排序、阈值或相对次序。WP-07 的可选 fast-feedback lane 尚未实现；
+- [x] `frontier-loop`、`periodic-run` 和 `run-topic` 的单 active coordinator 共用唯一 session advisory leadership lock；API
+  runtime 不取得 leadership，也不暴露手动 run-next；durable state 只有
   `sweep_state.cursor/sweep_started_at` 与 processing/suppression facts，fixed tail、FIFO queue、in-flight、defer-not-before
   和连续安全前缀都留在内存；不建 generation、lane/budget、per-URL lease、operation ID 或 terminal marker；
-- [ ] `completed` 写 processing attempted/success；`skipped` 写 attempted、清本次 error/连续失败但不写 success，跨 sweep
+- [x] `completed` 写 processing attempted/success；`skipped` 写 attempted、清本次 error/连续失败但不写 success，跨 sweep
   持续跳过时同事务写 suppression；`deferred` rollback 且不写 processing fact；异常在 root rollback 后按旧 baseline 用独立
   短事务 CAS 写 failure；completed/skipped/failure 同一 settlement 的时间都复用
   `max(ProjectSecond(clock_timestamp()), selected_sweep_started_at)`；
-- [ ] package 标准 DB effects、completed/skipped processing baseline CAS 与可选 suppression 在同一 root transaction 提交；
+- [x] package 标准 DB effects、completed/skipped processing baseline CAS 与可选 suppression 在同一 root transaction 提交；
   nullable baseline 用 `IS NOT DISTINCT FROM`，CAS rowcount 为 0 则 rollback，不写通用 operation terminal fact；
-- [ ] rollover 原子执行 `cursor=0` 与 checked monotonic start CAS；数据库时钟回拨仍取 old start + 1，`ProjectSecond`
+- [x] rollover 原子执行 `cursor=0` 与 checked monotonic start CAS；数据库时钟回拨仍取 old start + 1，`ProjectSecond`
   overflow 时两字段保持旧值并停止新 sweep；
-- [ ] main flow 不读取 hook state、capture、discovery、ML score 或 report；
-- [ ] API 输入使用 URL + `CaptureRef`，按 exact kind+ID+requested URL 验证 binding；
-- [ ] render 只接受显式 `RenderResult`，使用当前 active package；标准 `RenderContext`/transaction 是 API-level
+- [x] main flow 不读取 hook state、capture、discovery、ML score 或 report；
+- [x] API 输入使用 URL + `CaptureRef`，按 exact kind+ID+requested URL 验证 binding；
+- [x] render 只接受显式 `RenderResult`，使用当前 active package；标准 `RenderContext`/transaction 是 API-level
   read-only/rollback-only convention，不宣称阻止 package 另开连接或联网；
-- [ ] default render 逐字节读取 archive-normalized body，使用物化后的非空 HTTP-ready Content-Type 并固定返回 200；capture
+- [x] default render 逐字节读取 archive-normalized body，使用物化后的非空 HTTP-ready Content-Type 并固定返回 200；capture
   status/final URL 只由 platform replay 解释；
-- [ ] platform replay 保留独立路径，回放显式保存的 response 表示，不回源；
-- [ ] process COMMIT acknowledgment unknown 时重读 processing/suppression：attempted 达到 selected sweep start 才算本轮
+- [x] platform replay 保留独立路径，回放显式保存的 response 表示，不回源；
+- [x] process COMMIT acknowledgment unknown 时重读 processing/suppression：attempted 达到 selected sweep start 才算本轮
   结算，非空 suppression 算本轮排除；未变或只变成更早 sweep 的 eligible baseline 时刷新 baseline 重派，数据库不可读
   则阻塞该 cursor 前缀继续查询；不从 exit code、operation ID、terminal row 或 lease 臆测 outcome；
-- [ ] rollover 前确认本 coordinator 已知的 cancelled/losing worker 已退出或连接关闭；更早 sweep 的迟到 worker 不能被当前
+- [x] rollover 前确认本 coordinator 已知的 cancelled/losing worker 已退出或连接关闭；更早 sweep 的迟到 worker 不能被当前
   sweep readback 错认成 settlement。
 
 完成门：Package 0 的普通 URL 完成 fetch → postprocess → cross-apex admission → submit → archive → replay/render 全链路。
 
 ### 阶段 5：接入 Package-owned Periodic Task
 
-- [ ] `periodic.py:TASKS` 按稳定 name 解析，不经过 router；
-- [ ] 实现 register/update/unregister/enable/disable；typed helper 从当前 operation 填 package ID，apex 显式可选且不要求
+- [x] `periodic.py:TASKS` 按稳定 name 解析，不经过 router；
+- [x] 实现 register/update/unregister/enable/disable；typed helper 从当前 operation 填 package ID，apex 显式可选且不要求
   当前绑定 owner package；
-- [ ] package-wide task 可通过 `ctx.for_apex` 取得便利 identity view，也可以直接使用底层 DB/network/archive；
-- [ ] periodic invocation 可修改当前或其他 plan；当前 plan 的 delete/disable/update 按第九章 final-row semantics 结算；
-- [ ] 单 coordinator 按 due plan ID 选择并登记进程内 reservation；worker 重读 selection baseline、pin package snapshot，
+- [x] package-wide task 可通过 `ctx.for_apex` 取得便利 identity view，也可以直接使用底层 DB/network/archive；
+- [x] periodic invocation 可修改当前或其他 plan；当前 plan 的 delete/disable/update 按第九章 final-row semantics 结算；
+- [x] 持有 frontier/periodic 共用 coordinator leadership 的单 coordinator 按 due plan ID 选择并登记进程内 reservation；
+  worker 重读 selection baseline、pin package snapshot，
   以 `schedule_version` CAS 和随机 `last_settlement_token` 提交/读回结算；不建 per-plan durable lease；
-- [ ] task effects 与成功排期结算同事务；外部 effect 明确为 at-least-once/retry-safe，而非 exactly-once；
-- [ ] task 异常先 rollback root transaction，再以 selection `schedule_version` 在独立短 transaction 写 failure、下一排期、
+- [x] task effects 与成功排期结算同事务；外部 effect 明确为 at-least-once/retry-safe，而非 exactly-once；
+- [x] task 异常先 rollback root transaction，再以 selection `schedule_version` 在独立短 transaction 写 failure、下一排期、
   version+1 和 token；staged mutations 不重放，ACK unknown 仍按 token/version/row read back；
-- [ ] package 删除、apex 删除、apex 换绑、disable/unregister、activation rollback 和 package inactive 的 lifecycle 闭合；
+- [x] package 删除、apex 删除、apex 换绑、disable/unregister、activation rollback 和 package inactive 的 lifecycle 闭合；
   delete COMMIT 只停止新 admission/cascade owner rows，已 pin operation 可结束，periodic/activation terminal CAS 不得复活
   已删除 owner；
-- [ ] 删除固定 16 项、自动执行全部 task、必须联网和恰好一次成功请求等旧验证。
+- [x] 删除固定 16 项、自动执行全部 task、必须联网和恰好一次成功请求等旧验证。
 
 完成门：同一 package 的 package-wide 与多个 apex-specific task 可共存，LLM 可选择是否指定 apex，调度器不从 apex
 反推 owner。
 
 ### 阶段 6：接入 Package Frontend 与 Action
 
-- [ ] current registration 绑定 package/name/static root；accepted source identity + frozen registration identity 通过长度前缀
+- [x] current registration 绑定 package/name/static root；accepted source identity + frozen registration identity 通过长度前缀
   SHA-256 唯一映射到 immutable manifest/no-frontend tombstone，`materialized_digest` 独立且不参与 token；
-- [ ] `FrontendReleaseRetention(package_revision, superseded_until)` 独立可变；current 无 retention row，supersede upsert
+- [x] `FrontendReleaseRetention(package_revision, superseded_until)` 独立可变；current 无 retention row，supersede upsert
   predecessor、重新激活同 token 删除 target retention，package delete cascade 两表；
-- [ ] current URL 用 DB registration/package state + release pointer 双采样 combined resolver，重定向到 revision-addressed static
+- [x] current URL 用 DB registration/package state + release pointer 双采样 combined resolver，重定向到 revision-addressed static
   URL；superseded static release 仅在未过期 retention 内可读，stale action 返回 409，失效 locator 返回 410；
-- [ ] 静态服务防 path traversal/symlink 逃逸，处理 SPA fallback、index/cache 与 hash asset 缓存；
-- [ ] React/Vite build 使用 `__SITE_AI_FRONTEND_BASE__/`；activation 依序冻结 reviewed source/final registration、推导 token、
-  exact substitution、fsync/原子发布 browser tree，再把 immutable manifest、predecessor/target retention 与 activation CAS
-  同一 transaction COMMIT；existing token 只接受 exact identity/digest readback；
-- [ ] candidate validation 拒绝 unrevisioned absolute asset/base；materialized release 拒绝残留 placeholder；action 拒绝
+- [x] 静态服务防 path traversal/symlink 逃逸，处理 SPA fallback、index/cache 与 hash asset 缓存；
+- [ ] 用真实 React/Vite build 证明 `__SITE_AI_FRONTEND_BASE__/` 产出 browser-ready artifact；
+- [x] activation 依序冻结 reviewed source/final registration、推导 token、exact substitution、fsync/原子发布 browser tree，
+  再把 immutable manifest、predecessor/target retention 与 activation CAS 同一 transaction COMMIT；existing token 只接受
+  exact identity/digest readback；
+- [x] candidate validation 拒绝 unrevisioned absolute asset/base；materialized release 拒绝残留 placeholder；action 拒绝
   非法 JSON-body status；candidate/materialization 同时拒绝顶层 `_rev`/`_action` 保留路径，不做 escaping；
-- [ ] browser-ready build artifact 进入 candidate diff/人工审核/accepted release，请求期不运行 npm install/build；
-- [ ] action 通过统一 trusted worker `frontend_action` operation 和标准 root transaction，不经过 router；
-- [ ] action 只接受严格 JSON `FrontendActionRequest/Result`；Web 层从 path/manifest 绑定 revision、限制 status/body 并提供
+- [ ] browser-ready build artifact 真实进入 candidate diff/人工审核/accepted release；
+- [x] 请求期只读取 accepted immutable browser release，不运行 npm install/build；
+- [x] action 通过统一 trusted worker `frontend_action` operation 和标准 root transaction，不经过 router；
+- [x] action 只接受严格 JSON `FrontendActionRequest/Result`；Web 层从 path/manifest 绑定 revision、限制 status/body 并提供
   HTTP response headers；worker 在 package code 前重复 combined resolver，以第二次 DB tuple read 作为 currentness admission
   线性化点并 pin manifest exact source；之后的 activation 不取消已开始 action，worker/action 内仍拥有完整服务权限；
-- [ ] registration 删除、package 删除/失活/更新和同名冲突有确定 lifecycle；delete 前已通过 currentness admission 的 action
+- [x] registration 删除、package 删除/失活/更新和同名冲突有确定 lifecycle；delete 前已通过 currentness admission 的 action
   可按 pinned source 完成，delete 后的新请求 410；
-- [ ] accepted source/browser bytes 均不在线 `rmtree`；grace expiry/显式删除只撤销 DB reachability，物理清理必须离线全局
+- [x] accepted source/browser bytes 均不在线 `rmtree`；grace expiry/显式删除只撤销 DB reachability，物理清理必须离线全局
   barrier；
-- [ ] 同源控制台权限取舍、部署认证前提、CSP/connect/form/frame policy 写入安全文档。
+- [x] 同源控制台权限取舍、部署认证前提、CSP/connect/form/frame policy 写入安全文档。
+
+状态说明：revision token、placeholder materialization、manifest/retention/currentness、静态路由和 action runtime 已由源码与
+contract tests 覆盖；真实 React/Vite browser-ready artifact 的 authoring/review/activation 链路留在阶段 8。
 
 完成门：静态页面使用 revision-addressed snapshot；action 只在其 revision 仍为 current 时执行，否则明确要求 reload；
 action 可通过 typed helper 动态控制 periodic task。
 
 ### 阶段 7：同步 Authoring、模板、目录与文档
 
-- [ ] minimal/standard/full 模板只使用最终 SDK、route、result、CaptureRef、periodic 和 frontend 契约；
-- [ ] prompt、generation guide、clean-room reference、tool catalog 和 validation 删除所有旧 run/plan evidence 说明；
-- [ ] 清楚解释来源/目标 apex/package、同 worker cross-apex admission、postprocessed capture 与 API-level render
+- [x] minimal/standard/full 模板只使用最终 SDK、route、result、CaptureRef、periodic 和 frontend 契约；
+- [x] prompt、generation guide、clean-room reference、tool catalog 和 validation 删除所有旧 run/plan evidence 说明；
+- [x] 清楚解释来源/目标 apex/package、同 worker cross-apex admission、postprocessed capture 与 API-level render
   read-only convention；
 - [ ] LLM 可以继承、替换单个 hook、完全自写 handler 或增加任意普通文件；
 - [ ] LLM 自己决定 task 数量、可选 apex、frontend 和业务合理性；平台只做普通 contract/shape 测试，不把它描述成对
   trusted code 的安全验证；
-- [ ] 新实现直接进入第十四章最终目录，旧模块和 import 直接删除；
-- [ ] 同步 requirements、architecture、script runtime/authoring、security、repository structure、G1/G2 和存储文档。
+- [x] 新实现直接进入第十四章最终目录，旧模块和 import 直接删除；
+- [x] 同步 requirements、architecture、script runtime/authoring、security、repository structure、G1/G2 和存储文档。
+
+状态说明：模板、prompt、reference 和 authoring contract 已同步，runtime/extensions/authoring/workflow/source 已进入
+第十四章目标层级，旧物理模块和 import 已删除；“LLM 可以/会选择”的能力仍需 Real Flow 证明。
 
 完成门：仓库搜索不到旧固定入口、helper alias、apex-owned plan、host capability broker、runtime sandbox 或裸 capture ID
 render 契约。
@@ -2431,10 +2511,13 @@ render 契约。
 
 #### Unit / Contract
 
+以下 X/Y、private worker result 和 fast-feedback 项只在选择实施 WP-06/WP-07 时成为完成门；未选择该可选分支时，完成门是
+证明当前三态公开结果和 pure-ID durable baseline 未被提前接线。
+
 - [ ] 每个 handler 的 `HookChain` 独立，稳定 ID 的增删/替换、首次执行冻结、state replacement identity 校验及非法
   hook/process/render 返回均有覆盖；
-- [ ] `ProcessUrlResult` 三态字段组合严格校验：`None` 不是成功，completed/skipped 按规定结算，deferred rollback、零
-  processing mutation 且只产生可丢失的进程内 not-before；
+- [ ] `ProcessUrlResult` 三态与可选 `page_reward` 字段组合严格校验：`None` 不是成功，completed/skipped 按规定结算，
+  deferred rollback、零 processing mutation 且只产生可丢失的进程内 not-before；
 - [ ] standard fetch observation 在根事务 completed/skipped COMMIT 时随事务持久化；fetch 后 deferred、后续 hook 异常、
   cancellation/rollback 保持旧 observation，direct http/browser/custom client 不自动记录，API/CLI/UI 使用 committed-
   observation 标签而非 transport-audit 文案；
@@ -2442,12 +2525,16 @@ render 契约。
   `last_complete_get_capture_id`，多 capture 取最大 matching complete GET，POST 不写该列，公开时物化 typed GET ref；
 - [ ] `ProcessUrlRequest`/`ArchiveReadResult` 字段和 lifecycle `None` 返回经过严格 codec 验证；
 - [ ] final URL + `<base>`、canonicalization、fragment、重复、digest collision 与 batch ordering；
-- [ ] 已存在 URL 不被 submit 默认评分覆盖；canonical duplicate 是 first-item-wins + typed duplicate outcome；
+- [ ] runtime-private worker result 只包含本次 `inserted + X`，并只在 source known COMMIT 后参与 WP-07 的概率
+  fast-feedback admission；它不直接写 durable fixed-tail queue。已存在 URL 不被 submit 默认评分或 X 覆盖，canonical
+  duplicate 是 first-item-wins + typed duplicate outcome；
 - [ ] 显式 score update 是 project-bound version/CAS 精确赋值，只以 typed conflict exception 重算重试；
 - [ ] `score_version=2^31-1` 时 update 零 mutation、不回绕并抛 non-retryable `UrlStateAccessError`；低于上限的成功 CAS
   checked +1，stale version 只抛携带 current state 的 `UrlScoreConflict`；
-- [ ] `score/topic_score/uncertainty` 只是 metadata/source-hook 输入；更新它们不改变已入表 URL 的 ID 顺序，schema/config
-  中不存在 threshold、lane、fairness、budget 或 fast-lane 选择入口；
+- [ ] `score/topic_score/uncertainty` 只是 metadata/source-hook 输入；更新它们不改变 durable lane 中已入表 URL 的 ID
+  顺序，durable selector 的 schema/config 不存在 score threshold、fairness 或 priority budget。若执行 WP-07，独立
+  fast-feedback lane 只有明确的概率、条数、字节和连续 burst 上限；覆盖 `p=0`、`p=1`，并证明持续 fast 输入不会让
+  普通 backlog 饥饿，lane 故障或丢失不影响 durable URL；
 - [ ] process-local fixed tail、FIFO/in-flight 乱序完成、连续安全 cursor、singleton rollover CAS、sequence-cache 迟交低 ID、
   新高 ID、cancellation、cursor flush 前后 crash 与 COMMIT acknowledgment unknown 均不让 cursor 越过真正 pending item；
   旧 sweep worker 跨 rollover 到达 CAS 时不能被新 sweep 错认，允许有界重复并证明迟交 URL 最终可见；
@@ -2513,7 +2600,7 @@ render 契约。
 
 #### Trusted Runtime / Queue / Recovery
 
-- [ ] worker 能读取 Package 0、全部 accepted/candidate package source、共享 SDK、内部 `webarchiver`、环境/普通文件和
+- [ ] worker 能读取 Package 0、全部 accepted/candidate package source、共享 SDK、内部 `aichiver`、环境/普通文件和
   archive storage；
 - [ ] package 可直接使用应用 DSN、完整 DB 权限、公网/本机网络、线程/subprocess 和 durable frontier/`pg_notify`；
 - [ ] source/target package 在同一 worker 中加载并调用，不存在 target child、RPC、broker 或 admission quota；
@@ -2555,7 +2642,7 @@ render 契约。
    在同一 worker/root transaction 内调用 `prepare → trial` 并确认 rollback，重派时从头执行。activation updating 阻止新
    process/render/periodic source、unresolved target 与 current static/action admission，但已 pin source/target/static tree 或
    admitted action 可完成，`prepare` 必须与 predecessor 在途代码 online-compatible；
-3. worker/package 能读取全部 package source 和内部 `webarchiver`，并拥有应用服务账号的完整 DB、网络、archive、文件、
+3. worker/package 能读取全部 package source 和内部 `aichiver`，并拥有应用服务账号的完整 DB、网络、archive、文件、
    process 与 durable frontier facts 权限；不存在 Python runtime sandbox、broker 或 capability security claim；
 4. router 只按 URL 返回当前 worker 内 handler，periodic/frontend 不经过 router；
 5. 默认 discovery 以 final URL/`<base>` 解析；当前 worker 以本次读取的 target apex binding 为 admission snapshot，
@@ -2564,12 +2651,15 @@ render 契约。
    `route + can_admit_url`、写 URL/frontier。未知 apex 先以 `apex_domain_id=None` 让 Package 0 admission，True 后才
    `INSERT ... ON CONFLICT`，False 不建 row；已 pin package 不受 activation 影响，尚未首次解析的 target 可在 activation
    完成后看到新 snapshot。并发 rebind 只影响后续读取；不建 current revision DB row 或跨事务协调锁；
-6. 默认递归 discovery 可以跨 apex 持续扩散；主题相关性由 source hook 在 submit 前决定或写作 metadata，URL 入表后
-   frontier 不再消费 score/topic_score/uncertainty，只按 `get_urls.id ASC` 选择；显式 score update 使用不回绕的
+6. 默认递归 discovery 可以跨 apex 持续扩散；主题相关性由 source hook 在 submit 前决定或写作 metadata。当前 baseline 的
+   durable frontier 不消费 score/topic_score/uncertainty，只按 `get_urls.id ASC` 选择；WP-07 若获批，另以 committed
+   `inserted + X` 按概率进入独立 bounded fast-feedback lane，但不改变 durable lane。显式 score update 使用不回绕的
    `score_version` CAS，不做 last-write-wins；达到 `2^31-1` 时零 mutation 并抛 non-retryable typed error；
-7. `process_url` 只返回显式 `completed/skipped/deferred`；hook state、report、capture 和 ML score 不跨主流程，`None` 不会
-   被当成成功。completed 不伪称平台已证明 fetch/capture 成功，deferred rollback 且不写 processing facts；`last_fetch_*`
-   只表示随根事务提交的 standard fetch observation，rollback/direct network 可以无记录，UI 不把它称为 transport audit；
+7. `process_url` 公开结果只有显式 `outcome/page_reward/reason_code/retry_after_seconds`；outcome 仍固定为
+   `completed/skipped/deferred`，`page_reward` 仅在 WP-07 learning activation 中作为可选 Y 使用。hook state、report、capture
+   和 insertion facts 不跨该公开结果，`None` 不会被当成成功。completed 不伪称平台已证明 fetch/capture 成功，deferred
+   rollback 且不写 processing facts；`last_fetch_*` 只表示随根事务提交的 standard fetch observation，rollback/direct
+   network 可以无记录，UI 不把它称为 transport audit；
 8. 默认 archive 保存 postprocess 后选择的 response；Cloudflare/challenge 是中间页时保存取得并修复后的内容页；
 9. `FetchedResponse` 和 archive adapter 是 worker 内普通直接对象，不提供 host-verified provenance；capture 继续只保存现有
    request identity、archive-normalized body/Content-Type identity、status/final URL，不持久化任意 headers/cookies；

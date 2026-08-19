@@ -1,256 +1,227 @@
-# WebArchiver 架构
+# Aichiver 架构
 
-本文描述当前 dirty working tree。产品要求以 `docs/requirements-and-framework.md` 为准，Site-AI
-详细流程以 `docs/site-ai-package-storage-simplification-plan.md` 为准，数据库事实以 ORM metadata
-和唯一 Alembic baseline 为准。
+本文描述 fresh dirty working tree 的 as-built 运行架构。产品约束以 `docs/requirements-and-framework.md` 为准，Site-AI 的
+逐项设计和 recovery matrix 以 `docs/site-ai-package-sdk-design-and-execution-plan.md` 为准。
 
-## 当前状态
+实施状态：当前 fresh runtime 只有按 `get_urls.id ASC` 扫描的普通 frontier，没有 fast-feedback lane，也没有
+production X/Y predict、training 或 checkpoint 接线。下文标为 WP-06/WP-07 的 learning activation 是另行批准后才实施的
+可选未来方案，不是本次 package/目录改名或当前 baseline 已有能力。
 
-| 领域 | 当前实现 | 仍需端到端证明 |
-|---|---|---|
-| Schema | PostgreSQL 18 是唯一数据库基线，`0001_fresh_schema` 是唯一 baseline；旧 script/trial/record-view 表不在 metadata 中；storage-aware bootstrap 创建并验证 ArtifactFile 0、空 Artifact 0、1-byte NUL pack 0 与 active package `0`，缺损时 readiness fail closed；live fresh bootstrap/drift/gate 已通过 | TB 级恢复、freeze/REINDEX 与长期 autovacuum 运维证明 |
-| Package source | 非零 package 共用独立 bare Git；每包使用 `refs/packages/<id>/accepted`；candidate 在 Git 外按 job+digest 固定；release 是可校验、可重建的只读导出 | 多节点备份/恢复和每个发布 crash 边界的集成验证 |
-| Workflow | current/pending/waiting、`updating/active`、job claim epoch、modify/reject/accept、delete/recovery CAS 已有 fresh 实现；runner、reconciler 和 delete coordinator 已进入生产组合 | 应用 lifespan 长期运行、COMMIT 不确定、SIGKILL 和多进程恢复矩阵 |
-| Validation/runtime | 固定 `router.py:run` 与 `lifecycle.py:prepare/trial/LIMITS`；validation 严格一次 `prepare → trial → rollback`；正式接受只运行 `prepare`；每 invocation 新物理 DB connection 并关闭；package child 使用无 egress network namespace，联网只经宿主 helper | Linux cgroup v2、bubblewrap、network namespace、scratch quota、helper/broker 总资源边界在目标部署环境中的验证 |
-| Routing | global/package gate、current 双读、waiting/updating 取消、maintenance/indeterminate 与 cursor 语义已接入生产 runtime；ProjectSession/fence 持有 lease 到 settlement | 真实 PostgreSQL、多进程和长期运行下覆盖所有入口的故障注入证明 |
-| 内容持久化 | 普通 routed fetch 默认不写 capture、Artifact、record 或 provenance；archive capture 是显式写入口 | 全运行面零隐式持久化回归和真实对象存储故障注入 |
+## 总体边界
 
-上述“已有实现”指代码边界和聚焦测试已经存在，不等于 hostile-code sandbox 或 production
-readiness 已经得到证明。无法建立要求的执行边界时必须 fail closed，不能回退到宿主进程直接执行。
-
-## 三条产品主线
-
-1. **显式网页归档**：将被明确选择的 GET/POST 响应及其 URL、request body 和 Artifact 关系原子保存，
-   只依赖这些持久事实离线回放。
-2. **GET frontier**：按 `get_urls.id` 进行 id-watermark sweep；主题分数只影响发现准入，不把已准入
-   URL 改排成持久优先队列。
-3. **Site-AI package**：由 package 自己实现站点抓取、发现、持久化和返回逻辑，平台只协调身份、
-   调度、审核、事务、发布和执行资源。
-
-浏览器扩展、WARC/WACZ、统一 record backend 和旧 generated-script 控制面都不是当前运行面。
-
-## Fresh 数据与路由
-
-`site_ai_packages` 是唯一 package 注册表。一行只保存稳定 ID、`updating/active` 状态和时间；不保存
-apex、manifest、文件、trial 次数、审核历史、Git OID 或版本。
-
-每个 apex 保存：
+平台只负责 HTTP/API、数据库事实、发布/workflow、frontier/plan coordinator、operation supervisor 和结果编码。
+package 负责站点业务：抓取、解析、发现、业务表、显式归档、render、periodic task 和可选 frontend。
 
 ```text
-site_ai_package_id          current，NOT NULL，默认 0
-pending_site_ai_package_id  尚未激活的下一 binding
-site_ai_package_waiting     当前是否有未完成 workflow/delete 结算
+HTTP/API
+  ├─ URL/capture graph validation ──┐
+  ├─ current package/revision read ──┤
+  └─ scheduler selection             │
+                                     v
+                          TrustedPackageWorker
+                                     │ one frozen operation
+           ┌─────────────────────────┼─────────────────────────┐
+           v                         v                         v
+      route -> handler          periodic.TASKS          frontend.handle
+           │                         │                         │
+           └──────────── direct context / root transaction ─────┘
+                                     │
+                         typed result + settlement CAS
 ```
 
-路由只读取 current。取得 global shared execution lease 后，平台必须可靠确认 apex 不 waiting、current
-package 为 active 且 immutable snapshot 有效，再取得并持续持有 package shared lease。waiting/updating
-使 scheduler 请求直接取消并推进 cursor，但不写 attempt/result；维护 gate 或数据库结果不确定时不取项、
-不运行也不推进。
+worker 拥有应用 DSN、网络、文件和 process 权限。它不是 broker、sandbox 或 capability boundary；一次 operation 一个
+disposable process 只用于状态清理、超时和 result/reap 生命周期。
 
-GET sweep 的唯一持久协调行是 `sweep_state(id=1, cursor, sweep_started_at)`。scan position、固定 tail、FIFO、
-fast lane、in-flight 集合和完成前缀都只存在于单 coordinator 进程内；没有 completion marker 或 durable
-round number。只有 queue 与 in-flight 之前的安全前缀才能推进内存 cursor，默认累计约 1,024 次结算或
-经过约 30 秒才刷入 singleton，barrier、rollover 和正常 shutdown 也会尝试 flush。
+## 四平面组合与依赖方向
 
-重启从持久 cursor 之后重扫，并用 `last_attempted_at < sweep_started_at` 只选择本 sweep 尚未提交 attempt
-的 URL。cursor 落盘可以滞后但不能领先未结算项，因此 crash 可能带来有界重复；没有 attempt 时间的取消项
-也可能再次经过 gate。rollover 只原子写 `cursor=0` 和严格递增的数据库 ProjectSecond，不恢复易失 tail。
+API 进程在 `src/aichiver/composition/api.py` 中组合四个独立 lifecycle slot。它们在同进程共享一次构造的 package
+layout、accepted source store 和 frontend repository；execution 与 governance 各持一个指向其唯一入口的无状态 worker
+supervisor。facade 不暴露这些底层对象，也不允许 route handler 把 runtime 当 service locator 使用。
 
-`crawl_plans` 以 `(apex_domain_id, entrypoint)` 唯一。`entrypoint` 只是传给 `router.run` 的逻辑字符串，
-不推导 Python 文件或 package 版本。package 更新和 apex 换 binding 都不自动重置 cursor。
+| 平面 | 所有能力 | 明确不拥有 |
+|---|---|---|
+| execution | accepted/current snapshot、process/render/periodic/frontend、frontier runner、显式 archive | candidate、publication、review、provider、model |
+| governance | candidate/source/release 治理、validation/activation、workflow/reconciler、review/delete/console | LLM transport、online frontier state、learning model |
+| authoring | provider、agent、MCP、tools、generation、visibility audit、host preflight | activation publication、accepted execution、learning |
+| learning | 当前仅 disabled facade；`predict` 返回 neutral，`record` 是可观测 no-op | model/checkpoint、fast-feedback lane、Site-AI workflow |
 
-URL 数据面只有 `canonical_wire_url` 一种持久身份。archive、frontier、API search、replay 和 Memento 都先
-使用同一 serializer，再按该精确 identity 读写；不聚合 Unicode 旧行、解码后的 percent 变体或其他
-`equivalent_persisted_urls` 候选。fresh 项目没有需要兼容读取的旧 URL representation。
+依赖方向为 composition → 各平面；application 只依赖 operation executor、recovery probe、leadership 等窄 protocol。
+execution operation graph 只能解析 accepted/current source；candidate validation 和 activation publication 由独立 governance
+operation graph 注入。`dispatch.py` 只解码并调用显式 services factory；普通 `TrustedPackageWorker` 默认指向
+`runtime/execution_entrypoint.py`，governance composition 显式创建指向 `runtime/governance_entrypoint.py` 的 worker。
+execution child 因而不能通过统一入口导入 `CandidateStore` 或 governance writer。
 
-GET frontier 已按写入温度拆成两张一对一表：`get_urls` 只保存几乎不变的 domain/scheme/path digest/path
-身份，`get_url_states(url_id)` 保存评分、抑制、attempt/success 和最近结果摘要。创建 GET identity 时同事务
-建立 state 行；scheduler 明确 join state，不在每轮更新时重写包含完整 path 的身份 tuple。`last_error_kind`
-通过冻结的 codebook 以 nullable `SMALLINT` 保存，边界仍读写稳定的字符串 wire value。
+authoring preflight 不 ready 时 authoring slot 明确 unavailable，governance 仍以 unavailable generator 启动并保留事实查询、
+审核、删除和 reconciler 能力。WP-06、WP-07、WP-16B 未获批准，因此 learning slot 固定 disabled；这不会改变普通
+`get_urls.id ASC` execution。
 
-## Fresh 持久化基线
+## Fresh 数据与身份
 
-数据库启动、migration 和 schema readiness 都拒绝 PostgreSQL 18 以下版本。当前只有一个 fresh baseline，
-不维护旧库 upgrade/backfill/兼容读取；两张 Capture 表保持不分区，也没有分库分表或跨分区 global index
-依赖。
+PostgreSQL 18、`0001_fresh_schema` 和 bootstrap sentinel 是唯一基线。平台时间使用 ProjectSecond；capture 与 Artifact
+identity 可能超过 JavaScript safe integer，因此 browser-facing JSON 使用 canonical decimal strings。
 
-平台持久时间点统一存为 32 位 `ProjectSecond`：从冻结的 `2026-08-01T00:00:00Z` 起计算整秒，ORM 边界再
-解码为 aware UTC `datetime`。平台 baseline 表不以 `TIMESTAMPTZ` 保存时间点。Capture 非负 `BIGINT` 主键使用同一
-时间编码，布局为 `[0 sign][31-bit finished second][8-bit slot=0][24-bit duration]`，duration 单位为
-10 ms。writer 由 UTC 完成时间与 monotonic elapsed 产生首个候选，主键冲突时只令 duration tick 加一后重试；
-不预查、不 carry/wrap，也不使用 sequence。HTTP/Playwright 单次 fetch timeout 的已实现上限是 165,600 秒；
-duration 是近似测量值并可能因冲突递增，不能当成精确诊断时长。
+GET/POST capture 是两个 namespace。所有 SDK、API、render 和 archive read 接口传递：
 
-Capture 和 packed Artifact ID 都可超过 JavaScript 的精确整数上限。数据库与 Python 内部
-继续使用整数，所有面向浏览器的公开 JSON Capture/Artifact identity 统一输出 canonical
-nonnegative decimal string；`"0"` 合法而 `"00"` 非法。GET/POST Capture 同值时仍以
-`(capture_kind, capture_id)` 区分。
+```python
+CaptureRef(kind="get" | "post", id=int)
+```
 
-`get_urls.id` 和 `post_urls.id` 使用 PostgreSQL Identity `CACHE 1024`；低速或较窄 ID
-sequence 保持 `CACHE 1`。Artifact ID 不取 sequence，而是永久物理 locator：
-`(file_id << 40) | offset`，其中 file/offset 占 23/40 bit。一次性 initializer 显式建立
-ArtifactFile 0、空 Artifact 0 和以 NUL 开头的 1-byte pack 0；ArtifactFile 的普通 sequence 仍自然
-从 1 开始。只有剩余 soft-limit 容量足够时，file 0 才从 offset 1 继续作为普通 packfile；否则首个
-非空 payload 按普通 rollover 写入 file 1/offset 0。cache 只降低取号 WAL/争用，允许
-crash gap；调度和 API 从不把 ID 连续性当成行数或完成证明。
+URL 只使用 canonical wire identity。`get_urls` 是冷身份，`get_url_states` 是一对一热状态；processing/suppression、
+score/version 和 committed standard fetch observation 都在 state 中。graph verifier 在无 FK 的 capture/artifact 关系上
+执行完整绑定检查，并在不一致时 fail closed。
 
-GET/POST URL 的 `path_digest` 是完整 XXH3-128，以原生 UUID 定长保存；摘要命中后仍比较原始持久 `path`。
-Capture 的 proxy 身份与引用使用 `SMALLINT`。平台通用软删除列、默认过滤和 revive 路径已删除；Site-AI
-package 的治理删除是另一套显式 workflow，不是通用 row soft-delete。
+## Package source 与发布
 
-Capture 外键、Artifact → ArtifactFile 外键以及 `get_urls.full_domain_id`、`get_url_states.url_id`、
-`post_urls.full_domain_id/request_content_type_code` 外键刻意移除，以减少高频写入 probe。正式
-writer 在提交前验证 URL/domain/path digest、Artifact packed locator/ArtifactFile range、Content-Type、
-proxy、status/override 和 Capture ID；replay 以 outer join 保留悬空候选并 fail closed，不能静默退到
-更远 Capture。Artifact 位置默认永久不变；未来 relocation/repack 必须重新设计间接层。
+`site_ai_packages` 是唯一 package 注册表，package `0` 随应用 deployment snapshot；非零 package 的 source truth 是
+独立 bare Git 的 `refs/packages/<id>/accepted`。candidate 位于 Git 外，按 job+tree digest sealed；accepted tree 导出为
+immutable runtime release，Web/worker 不能从可写 candidate 旁路加载。
 
-普通 nearest replay 不物化一个 URL 的完整历史。范围内 target 在候选/graph SQL 的一个往返中对复合索引
-做左右两个 `ORDER BY ... LIMIT 1` probe，最多取两条，再按完成秒绝对距离选择，等距取较早秒；不承诺同秒
-选择哪个 Capture ID。epoch 前、horizon 后和 latest 分支各只做一个边界 probe。Timemap 使用独立的
-`(url_id, id)` keyset/`limit+1` 查询。lookup profile 只取 count/min/max 聚合、验证 first/latest 边界，并按需
-复用有界 nearest；temporal coverage 只验证 cursor predecessor 和当前 keyset page 加一条 lookahead。两者都
-不会在单次请求中物化完整历史；完整 timeline 只能由调用方显式逐页读取。
+package 行只保存 ID、active 状态和时间。apex 保存 current/pending/waiting binding。workflow 以 state+digest+review epoch
+CAS 串行化 modify/reject/accept；activation pin frozen reviewed source、predecessor 和 registration，不能在运行中改读
+latest candidate。
 
-## Package source、Git 与 release
-
-平台固定文件契约只有：
+固定 source contract：
 
 ```python
 # router.py
-def run(ctx, request):
-    ...
+def route(ctx, url: str): ...
 
 # lifecycle.py
-LIMITS = {"validation": {...}, "runtime": {...}}
-
-def prepare(ctx) -> None:
-    ...
-
-def trial(ctx) -> None:
-    ...
+def prepare(ctx) -> None: ...
+def trial(ctx) -> None: ...
 ```
 
-其余文件完全属于 package，可任意命名、组合、修改和删除。codec、crawler、parser、template 与 fixture
-没有平台身份，不存在 manifest、编号文件、codec 配对或追加不修改规则。
+`route` 返回 handler；handler 的 `can_admit_url/process_url/render` 使用 SDK typed request/result。`periodic.py:TASKS` 和
+`frontend.py:handle` 是可选 package-owned入口，不经过 router。package 内部任意文件、导入和业务表都不进入平台逐文件 registry。
 
-默认 package `scripts/site_packages/0/` 跟随主项目 Git，不进入 Site-AI workflow。所有非零 package
-共用一个独立 bare Git；每包 accepted ref 形成自己的线性历史。只有人工接受产生 commit；整个 tree
-不变时省略空 commit，`lifecycle.py` 的真实变化也会 commit。
+## Operation 数据流
 
-candidate 目录按 job 隔离，并由完整 tree digest 固定。静态检查、动态验证、人工 diff 和最终 commit
-必须面对同一 digest。accepted ref 是源码真相；runtime release 是只读、带 complete marker 的可重建
-导出，pointer 不得指向未完成 release。
+### 运行角色与 Leadership
 
-## Workflow、验证与人工审核
+API runtime 负责 HTTP 查询、管理 mutation、render/frontend action 和 workflow 请求，不取得 coordinator leadership，也不提供
+`POST /api/frontier/run-next`。需要选择 frontier URL 或 due periodic plan 的进程必须以 coordinator runtime 启动。
 
-LLM 可选择不创建、复用或修改已有非零 active package、创建新 package，或者修复已知错误 package。
-`llm_jobs` 只保存未完成工作的最小协调字段；候选正文在数据库外，workflow 完成后 job 删除。
+`frontier-loop`、`periodic-run` 和 `run-topic` 共用唯一的 PostgreSQL session advisory lock；锁由一个专用 session 持有，
+三个命令在同一数据库上互斥。Frontier 与 periodic 在每次选择及 recovery 前都重新确认该 session 仍持锁；连接或锁状态不确定
+就停止新 dispatch。runtime shutdown 只释放并关闭这份 leadership 一次。
 
-每个新 digest 的动态验证只有一次平台编排：
+### Process URL
 
-```text
-取得 global exclusive execution gate并重验 job/digest/claim
-→ BEGIN
-→ prepare(ctx)
-→ trial(ctx)
-→ 关闭 ctx/helper/broker ingress
-→ 终止并等待 invocation 清空、确认无未结算 RPC
-→ ROLLBACK
-→ 释放 gate
-→ 等待人工审核
-```
+1. 持有共享 coordinator leadership 的 CLI runtime 按 `get_urls.id ASC` 选择 URL，并冻结
+   sweep/processing/suppression baseline。
+2. worker 在 root transaction 中重读 URL、apex、current package 和 source snapshot。
+3. `router.route(ctx, url).process_url(ctx, ProcessUrlRequest(...))` 执行；cross-apex discovery 在同一 worker 中再次 route target
+   package 并调用 `can_admit_url`。
+4. exact `ProcessUrlResult` 决定结算：completed/skipped 与 processing CAS COMMIT；deferred ROLLBACK；异常 rollback 后独立
+   failure CAS。
+5. coordinator 只按 durable facts 推进内存安全前缀并低频 CAS flush singleton sweep row。
 
-没有 code-supplied entry URL 时，`trial` 可以为空；存在入口时，候选必须至少通过平台 helper 成功请求一个
-真实入口，并自行用该响应解析、显式持久化和验证一个有用结果。冻结宿主硬门只证明真实目标请求，语义结果仍
-须由 trial 断言并在人审时复核。fixture、mock、合成 URL 或吞掉错误都不满足。平台不规定 LLM 的修改/重试
-次数；candidate 变化后必须从头验证。人工审核期间没有长事务，也不持有全局 gate。
+当前没有 per-URL lease、generation、operation history、fast lane、priority queue 或 durable in-flight row，也没有
+production learning。score/topic/uncertainty 不参与已入表 URL 的选择。
 
-人工动作只有 modify、reject、accept。modify 保留 waiting并让 LLM 按最新有界意见继续；reject 按
-create/change/repair/recovery 分支删除新行或恢复原状态；accept 固定 digest、发布 accepted source，
-正式只执行 `prepare`，再以 CAS 激活 package 和 apex binding。COMMIT 结果不确定时保留可恢复协调态，
-重读数据库判定，不能声称已经 rollback。
+### 可选 Learning Activation（WP-06/WP-07，尚未实现）
 
-durable `reviewed.json` 同时绑定 digest、effective limits 和产生该审核轮的 `reviewed_epoch`；该值等于 job
-进入审核时的 `claim_epoch`。API/UI 展示 job `claim_epoch`，动作请求以 `expected_review_epoch` 回传。
-modify/reject/accept 都 CAS state + digest + epoch，`activation_failed` modify CAS state + epoch，因此旧请求即使
-遇到新一轮相同 digest 也不能形成 ABA 命中。
+WP-06 只增加 dormant typed contract：有界不可变的 `FeatureVector(indices=...)`、`UrlCandidate.feature_vector` 和仅允许
+`completed` 携带的 finite `0..1` `ProcessUrlResult.page_reward`（Y）；默认 discovery 不生成 X，默认结果仍令 Y 为 `None`。
+WP-07 获批后才接通下面的数据流。
 
-## 生产组合与数据库边界
+source worker 在根事务中由 `DirectUrls` 私下收集本次真正 `inserted` 的 URL + `FeatureVector(X)`；existing、duplicate 和
+rejected 不形成 fast-feedback 项，也不覆盖已有 X。dispatcher 在 source COMMIT 前完成有界编码校验，只有 known COMMIT
+后才通过 runtime-private worker result 把 inserted URL + X 交给 parent。parent learning service 执行 predict，并按
+`topic-learning-policy` 配置的 `0..1` 概率抽样；抽中的 `url_id + X` 进入独立、bounded、process-local fast-feedback lane。
 
-`ProductionSiteAiRuntime` 组合 execution、validation、activation、workflow/reconciler、delete、frontier、
-plan、archive 和 console 所需的共享 gate、repository 与 transaction 边界。API lifespan 在开放流量前先
-通过同一数据库 gate 加载 runtime-settings overlay，再构造依赖并执行一次 recovery reconciliation；启动过程
-一旦进入 poisoned 状态，同一进程会持续保持 quarantine，不会用进程内重试把未知结果降格成可服务状态。
+fast-feedback lane 优先于普通 FIFO，但默认每连续 8 个 fast selection 后，只要普通 queue 非空就先选择一个普通 item，
+防止普通 backlog 饥饿；它不改写普通 fixed tail、durable cursor 或 `get_urls.id ASC` 相对顺序。两条 lane 共用 hard gate、
+URL 去重、in-flight、settlement/recovery 和 rollover barrier；失效、重复、已在途或队列已满的项只丢失快速反馈机会。
+fast 项被选择时，`url_id + X` 一起转入共享 in-flight selection 并保留到结果判定结束，不另建 pending store。普通 DB scan
+始终按 ID 升序，fast lane 丢失或 learning degraded 时仍能完成普通抓取。
 
-正常执行通过 ProjectSession/fence 在 COMMIT 前复核准入条件，并把 global/package shared lease 保持到
-invocation cleanup 和 transaction settlement 完成。waiting/updating 是已确定的取消；维护 gate、数据库读取
-失败或 COMMIT outcome unknown 是 fail-closed/indeterminate，不能猜测 package、执行 package 或臆测推进 cursor。
+fast-feedback 目标的 `process_url` 在页面评分有效时返回 `page_reward(Y)`。只有结果为 `completed`、目标根事务 known COMMIT
+且该 fast selection 保留 X、结果有 Y 时，execution 才调用注入的 `learning.record(X, Y)`；`skipped`、`deferred`、异常、rollback、
+COMMIT unknown 或缺 X/Y 都不训练。原始 DOM、X、lane membership 和 sample ledger 都不持久化，也不建立独立 pending
+feature store。checkpoint 仍是两个文件分别原子 replace：先保存模型，再保存以 model digest/update count 绑定的
+calibration；两次 replace 之间崩溃时保留有效模型并重置不匹配的 calibration，不声称 bundle-level atomicity。
 
-fresh PostgreSQL 使用一个共同的 `NOLOGIN` owner role 持有项目 schema/objects。平台 app login 与 broker
-data login 都是 owner 的 `INHERIT` member；受信任宿主连接在 migration、bootstrap 和 package SQL 前显式
-`SET ROLE` 到共同 owner，因此平台与 package 新建对象具有相同 owner。role/login 凭据只存在于平台和
-broker 进程，package child 只看到 `ctx.db` RPC；broker 拒绝 `SET ROLE`、`RESET ROLE` 和其他 session/role
-控制，不能把共同 ownership 误解为向 child 下发数据库身份。backend-control login 不继承 owner，只持有
-观察和终止 Site-AI backend 所需的最小 PostgreSQL 能力。startup preflight 使用真实 data credential 验证
-角色/owner、DDL/DML rollback 和通过 `PUBLIC`、membership、扩展或 `SECURITY DEFINER` 暴露的函数面；
-只验证角色属性或 SQL parser 不足以开放执行边界。
+### Render
 
-production broker 每次 invocation 都在 spawned process 中新建一条独占 physical psycopg connection。
-transaction 结算后无论成功或失败都关闭 connection，并确认对应 PostgreSQL backend 已消失；当前没有
-data connection 回池路径。未来若引入复用，完整 session reset 与 reset 失败即关闭必须先成为硬门。
+Web 先验证 canonical requested URL 与 `CaptureRef` 完整 graph/binding，再启动 worker。worker pin current source，调用
+`route(ctx, url).render(render_ctx, url, capture)`，返回 `RenderResult`；标准 render context 是 rollback-only/read-only
+convention，Web 负责 HTTP headers 和编码。render 默认 `Cache-Control: no-store`，未命中不回源。
 
-## Invocation 与事务边界
+### Validation 与 activation
 
-`site_ai/lifecycle_executor.py` 和 `site_ai/router_runtime.py` 只负责顺序与 settlement 语义；effectful
-边界通过 supervisor、transaction scope、context factory 和 gate 注入。package 不应在宿主进程 import。
+validation 在一个 worker/root transaction 中执行 `prepare → trial → ROLLBACK`。activation 从 frozen reviewed release 启动
+worker，只执行 `prepare`；prepare effects、frontend manifest/registration、package/apex/job CAS 同一 COMMIT。
+外部网络、文件、subprocess、额外 connection 和 sequence effect 不随 rollback 撤销。
 
-当前 Linux executor 位于 `site_ai/invocation_supervisor.py`、`invocation_child.py` 和 `db_broker.py`，并在
-child hello 时自检关键隔离事实：
+workflow runner 只依赖 `PackageGenerator` 和 validation/activation operation executor protocol。concrete agent generator 由
+authoring composition 提供；candidate resolver、publication lineage、activation admission 和 settlement 属于 governance
+operation runtime，不进入 accepted execution runtime。
 
-- package 进程只得到只读 snapshot、独立 scratch、RPC endpoint 和无项目凭据的 `ctx.db` client；
-- package 进程位于无宿主/公网 egress 的独立 network namespace；只读挂载目录中的 pathname Unix RPC socket 可用，普通 INET socket 无 route，raw socket 因零 capability 不可用，子进程继承同一边界；
-- 平台持有 PostgreSQL transaction；package 不能自行 commit/rollback或另建项目 DB connection；
-- broker 允许任意项目表的事务内 DDL/DML，但拒绝 transaction/session/role/cluster/server-file 管理；
-- cgroup v2 约束总 memory/PID，monotonic deadline 约束总时间，result/log/RPC/scratch 使用 effective limits；
-- hook 返回后先封闭所有 ingress、终止并等待整个 invocation 清空，再 rollback 或 commit；
-- broker process 新建并独占 physical DB connection，结算后总是关闭并证明 backend 已退出。
+### Periodic
 
-上述代码实现和 hello 自检仍不是目标部署主机的端到端证据。当前文档不声称所有部署主机已具备
-delegated cgroup、bubblewrap、独立 UID/GID、network/mount/PID namespace 或 quota scratch；缺一项时 Site-AI
-执行应不可用，而不是降低隔离级别。
+`crawl_plans` 是 package-owned durable fact，identity 为 `(site_ai_package_id, apex_domain_id-or-NULL, task_name)`。
+持有同一 coordinator leadership 的调度器按 due plan ID 选择、在内存 reservation 中运行，并用 `schedule_version` + settlement token CAS 结算。它从
+`periodic.TASKS[task_name]` 直接加载 code；apex 只是可选 context，不决定 owner。package inactive/updating 时不 dispatch，
+但 plan 不被隐式删除。
 
-三个入口只能通过 `ctx.http`、`ctx.browser` 或 `ctx.archive_capture` 出站，实际连接由宿主 helper worker
-执行。宿主 transport 可配置 `direct`、`pool:auto` 或 opaque route；runtime child 不按调用选择 route，也看不到
-proxy 坐标。`direct` 表示宿主 helper 直连，不表示 package namespace 有 egress。任意项目表读取加获准的
-helper 请求仍意味着 candidate 与 package 是 trusted code；人工审核是发布门，不是防外传安全边界。
+periodic task 通过 `ctx.periodic` 发出的全部 mutation 在 operation-local overlay 中折叠。成功 settlement 才取得短事务级
+package advisory lock，按 plan ID CAS 已有行并以稳定 identity 顺序插入新行；任一冲突回滚 task effects 和全部排期变更。
 
-PlanRunner 为 scheduler invocation 创建 host-only budget。四种联网/归档 helper 在 dispatch 前预扣
-`max_fetches`，包括随后失败的 attempt；耗尽状态不能被候选捕获后清除。`max_seconds` 使用宿主 monotonic
-deadline，并收紧 package/helper 工作时间。边界清理成功的单纯预算耗尽按 plan continuation 结算，不能记作
-普通成功或 package failure。
+### Frontend
 
-## 持久化与回放
+`prepare` 最多注册一个 frontend root/name/static root。authoring/build 产物进入 candidate/review，activation 物化为
+immutable browser release + manifest/tombstone。普通 URL 重定向到 revision URL；action 用 strict JSON
+`FrontendActionRequest/Result` 在 trusted worker 中执行，不经过 router。stale revision 返回 409，已撤销/过期 manifest 返回
+410；COMMIT unknown 返回 indeterminate，不自动重试。
 
-普通 `router.run` 的 response、解析结果和返回值默认只在本次执行内存中。成功不要求创建 URL、capture、
-Artifact、record 或 package provenance。durable effect 只能来自 package 明确调用：
+## 准入与治理
 
-- `submit_url`：提交 GET frontier 身份；
-- archive-capture API：原子保存明确的 GET/POST archive capture；
-- `store_artifact`：保存指定 bytes；
-- `ctx.db`：执行 package 明确给出的 SQL。
+运行准入直接读取 apex status/waiting、package active state、source/manifest currentness 和 scheduler facts；这些检查不是
+package 权限边界。waiting/updating/inactive 会停止新的相关 dispatch 或 current admission；leadership、数据库读取或 COMMIT
+结果不确定时停止取项或按 operation-specific durable facts 恢复，不能凭内存假设推进 cursor。已经 pin
+source/capture/manifest 的 operation 可按各自规则完成。
 
-公开 `/render/{unix_seconds}/{original_url:path}` 只读取显式 archive capture，未命中不回源。普通 routed
-fetch 没有历史查询、统一 review、重提取或通用 replay 承诺。
+删除 package 先建立 target fence、停止新 admission、处理 current/pending apex 和 package-owned plans/frontend reachability，
+再完成 durable cleanup。它不自动迁移或删除 package 业务表；source/browser bytes 只在离线全局 barrier 后 GC。
 
-## 目录与规范入口
+## 安全含义
 
-- HTTP 组合：`src/webarchiver/api/app.py`、`api/runtime.py`、`api/routes_site_ai.py`
-- 路由 gate：`src/webarchiver/route_packages/{gates,postgres_gates,routing,execution_context}.py`
-- lifecycle/runtime：`src/webarchiver/site_ai/{lifecycle_contract,lifecycle_executor,router_runtime}.py`
-- execution boundary：`src/webarchiver/site_ai/{invocation_supervisor,invocation_child,db_broker}.py`
-- source/release：`src/webarchiver/site_ai/{package_tree,package_repository,package_releases}.py`
-- workflow/review/delete：`src/webarchiver/site_ai/{workflow_state,workflow_store,workflow_runner,review_workflow,delete_workflow}.py`
-- 显式归档：`src/webarchiver/application/archive_capture.py`
+worker 的 process boundary 不是安全 sandbox。package 可以读取 application service data、另开连接、访问公网、写平台表和
+创建脱离已知 process tree 的子进程。安全措施集中在：可信发布流程、operator review、日志/模型最小化、浏览器 origin/CSP、
+graph/type/CAS 正确性和数据库未知状态 fail closed。
 
-当前实现差距见 `docs/current-state-and-architecture-debt.md`；mounted HTTP 真相见
-`docs/api-route-inventory.md`。
+## Readiness 与降级
+
+`/health` 是进程 liveness；`/api/readiness` 同时返回平台 execution readiness、四个 runtime slot 和 authoring preflight。
+四个 slot 各有 `new/building/ready/stopping/stopped/unavailable` lifecycle 事实，并通过 `available/ready/degraded/disabled`
+表达能力状态：
+
+- 数据库 schema、storage、frontier/package facts 组成 execution readiness，不运行 provider preflight；
+- execution slot 可在没有 Codex/Claude、MCP 或可用 authoring cgroup 时保持 ready；
+- governance reconciler 的错误只让 governance degraded，不把成功的 execution transaction 改判失败；
+- authoring 只有 preflight ready 才暴露 generator；不可用时 generation 请求明确失败；
+- learning 始终报告 disabled，直到单独批准并实现 activation，不以“degraded”暗示模型已接线。
+
+Overview 使用相同 payload 分四区展示 Execution、Learning、Governance、Authoring，不再合并成一个 Site-AI ready。
+
+## 代码归属与剩余证明
+
+核心组合位于：
+
+- `src/aichiver/composition/api.py`：API 进程的四平面 lifecycle root；
+- `src/aichiver/composition/execution.py`、`learning.py`、`governance.py`、`authoring.py`：彼此独立的 runtime composition roots；
+- `src/aichiver/composition/coordinator.py`：唯一取得 execution leadership 的 CLI composition；
+- `src/aichiver/site_ai/runtime/protocol/`：operation、result、codec、failure kind 和 services contract 的唯一 owner；
+- `src/aichiver/site_ai/runtime/worker.py`、`dispatch.py`：process supervisor 与纯 dispatch；
+- `src/aichiver/site_ai/runtime/execution_entrypoint.py`、`governance_entrypoint.py`：accepted execution 默认 target 与显式治理 target；
+- `src/aichiver/site_ai/runtime/production.py`、`governance.py`、`operation_graph.py`：accepted execution、治理 operation 和共享 direct graph；
+- `src/aichiver/site_ai/runtime/context/`：base/factory、HTTP/browser 与 transaction-bound adapters；
+- `src/aichiver/site_ai/runtime/settlement/`、`recovery.py`、`frontend/`、`render.py`；
+- `src/aichiver/site_ai/source/`、`workflow/`、`authoring/`：source truth、治理状态机和 LLM transport；
+- `src/aichiver/application/execution/frontier/runner.py`、`pool.py` 和 `src/aichiver/application/execution/periodic/`；
+- `src/aichiver/application/archive/`、`platform/`：显式 archive/replay use case 与 bootstrap/readiness/overview；
+- `src/aichiver/api/routes/package_render.py`、`routes/frontend.py` 和 Site-AI workflow routes。
+
+仍需真实 PostgreSQL、多进程并发、worker crash、COMMIT ack loss、frontend stale revision 和目标部署长期运行证明；文档不把
+聚焦 unit test 或本地模拟升级为 production guarantee。

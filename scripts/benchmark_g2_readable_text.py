@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from webarchiver.g2_benchmarks.readable_text_benchmark import (
+from aichiver.g2_benchmarks.readable_text_benchmark import (
     DEFAULT_SEED,
     run_readable_text_benchmark,
 )

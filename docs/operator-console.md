@@ -8,19 +8,20 @@
 先运行 `make frontend-build`，再启动 API。控制台位于 `APP_ORIGIN`，可直接打开以下七个稳定路径；
 刷新、前进和后退不会丢失页面。系统没有用户、角色或管理员层，只应部署在可信网络。
 
-严格回放需要两个不同 origin：
+浏览器隔离需要三个彼此不同的 origin：
 
 - `APP_ORIGIN` 提供控制台和可分享的 replay wrapper；
-- `REPLAY_ORIGIN` 只提供 iframe 内的存档 payload，不挂载控制台 API。
+- `REPLAY_ORIGIN` 只提供 iframe 内的存档 payload，不挂载控制台 API；
+- `PACKAGE_RENDER_ORIGIN` 只提供 package render namespace，不挂载控制台或 replay API。
 
-两个 origin 可以指向同一个 ASGI 进程和数据库。浏览器必须能解析并通过 HTTPS 访问这两个名称；反向
-代理必须原样保留 Host、scheme、raw path 和 query。
+三个 origin 可以指向同一个 ASGI 进程和数据库，但不能合并为相同的 scheme/host/port。浏览器必须能解析并通过 HTTPS
+访问这三个名称；反向代理必须原样保留 Host、scheme、raw path 和 query。
 
 ## 七个页面
 
 | Path | 页面 | 日常用途 |
 |---|---|---|
-| `/overview` | Overview | readiness、schema、worker、存储、frontier、Site-AI 和近期执行摘要 |
+| `/overview` | Overview | execution、disabled learning、governance、authoring 四平面 readiness，以及存储、frontier 和近期执行摘要 |
 | `/archive` | Archive | 搜索 URL 身份、遍历完整 GET/POST 历史、查看 dossier、生成回放链接 |
 | `/crawl` | Crawl | 手工 GET/POST、frontier retry/suppress、domain、crawl plan 和 execution trace |
 | `/site-ai` | Site AI | apex current/pending/waiting、unfinished jobs、candidate diff/files、人工审核和 accepted package files |
@@ -30,6 +31,14 @@
 
 每页有独立 loading、empty、error、stale 和 retry 状态。顶栏 Auto refresh 只刷新当前页面的数据；手动
 刷新也不会使其他页面的 query 失效。
+
+Overview 不再用一个 Site-AI 状态覆盖全部能力。Execution 同时显示 runtime 与数据库/存储硬门；Learning 当前固定显示
+disabled；Governance 独立显示 workflow/reconciler 和 package facts；Authoring 独立显示 runtime、preflight 与 provider。
+authoring unavailable 不应被解释为 accepted package 无法 render/process。
+
+API 进程不是 coordinator，不取得 coordinator leadership，也不提供单步派发 URL 的 HTTP 入口。Frontier 与 periodic
+执行由单独的 CLI coordinator 进程负责；`frontier-loop`、`periodic-run` 和 `run-topic` 竞争同一个 PostgreSQL session
+advisory lock，所以同一数据库一次只能运行其中一个。控制台仍可读取队列，并执行 retry、suppress 和 plan 配置等管理操作。
 
 ## Archive 与离线回放
 
@@ -63,13 +72,13 @@ boundary 规范化算法以 `docs/persistence-principles.md` 为准；对 operat
 无 marker 的正文保持原样，回放也只在 marker 存在时恢复项目固定 boundary。
 
 HTML、CSS、module URL 和常见动态浏览器请求会被改写到 REPLAY origin，CSP 对遗漏面 fail closed。未抓取
-资源显示本地缺失或失败，绝不会回源。外层 wrapper 与 payload origin 不同是该保证的一部分，不要把
-两个 origin 合并。
+资源显示本地缺失或失败，绝不会回源。外层 wrapper 与 payload origin 不同是该保证的一部分；package render
+也必须留在第三个 origin，三个 origin 不能合并。
 
 ## Crawl
 
 Manual Capture 支持 GET 与 POST。POST 需要显式 Content-Type 和 request body；结果会显示 capture 或
-结构化失败原因。Frontier 列表支持稳定 cursor、run-next、retry 和带人工原因的 suppress。Domain、
+结构化失败原因。它是一次显式 archive capture，不从 frontier 选项。Frontier 列表支持稳定 cursor、retry 和带人工原因的 suppress。Domain、
 Crawl Plans 和 Executions 各自分页；选中执行事实后可查看 capture trace。
 
 Frontier 状态同时显示 persisted cursor 和 volatile cursor。后者是当前进程已经安全结算的前缀，可以暂时
@@ -94,8 +103,8 @@ Site AI 页面以 apex 为入口，明确显示：
 Start workflow 可以让 LLM 决定生成或复用，也可以针对已有非零 package 发起 change/repair。package `0`
 不进入 Site-AI 修改或删除。模型只写 Git 外 candidate，不能覆盖 accepted ref 或 runtime release。
 
-只有完整 validation 成功并固定 digest 的 job 进入人工审核。页面显示同一 digest 的 diff、candidate files、
-validation summary 和 effective limits。人工动作只有：
+只有完整 validation 成功并固定 digest 的 job 进入人工审核。页面显示同一 digest 的 diff、candidate files
+和 validation summary。人工动作只有：
 
 - Request changes：提交最新修改意见，保持 waiting，LLM 修改后重新完整验证；
 - Reject：按 create/change/repair/recovery 分支删除新行或恢复/保持 package 状态；
@@ -104,17 +113,17 @@ validation summary 和 effective limits。人工动作只有：
 
 页面把当前 job `claim_epoch` 作为 review epoch；审核请求同时携带 expected candidate digest 和
 `expected_review_epoch`，`activation_failed` 修改虽无 digest 也必须携带 epoch。过时请求返回冲突；即使
-新审核轮生成相同 digest，旧 epoch 也不能命中。人工等待期间没有长数据库 transaction或全局执行 gate。
-package files只读，任何修改都必须经过新 candidate、validation和人工 accept。
+新审核轮生成相同 digest，旧 epoch 也不能命中。人工等待期间不持有数据库 transaction 或跨 operation 的
+运行时锁。package files只读，任何修改都必须经过新 candidate、validation和人工 accept。
 
-这些写命令不复用 API request 的外层 `ProjectSession` 或 global lease；workflow command 自己建立最短所需
-的 gated DB scope。repair、cancel或其他同时修改 package asset 的路径先取得 asset lock，再在锁内 fresh
-读取并 CAS，避免 `global → asset` 与发布路径的 `asset → global` 形成反向锁序。
+审核、修改和取消命令以 job state、candidate digest 和 review epoch 做 CAS，每次只打开完成一次协调
+读取或写入所需的短 session/transaction。涉及 Git、candidate 或 release 的路径由 per-package asset lock
+串行化，并在锁内重新读取 durable facts；模型运行和人工等待不占用数据库 transaction。
 
 Delete 对非零 package 建立可恢复 fence并为引用 apex选择 replacement；它不删除任何业务表。若部署中的
 delete coordinator尚未通过 readiness/集成验证，UI/API应明确失败，不能退化成直接删除 package row。
-删除请求的首个 fencing 事务是纯 DB 例外：它先提交 durable intent，不等待可能被旧 authoring child
-长时间持有的 asset lock；真正清理 Git/candidate/runtime 时才取得 asset并重新复核 delete fence。
+删除请求的首个 fencing 事务只提交 durable intent，不等待可能由正在运行的 authoring process 持有的
+asset lock；真正清理 Git/candidate/runtime 时才取得 asset lock 并重新复核 delete fence。
 
 ## Data 与 Review
 
@@ -137,24 +146,19 @@ Quality、Search Relevance 和 Link Importance 写入 `human_labels`。通用标
 
 - `default_request_timeout_seconds`、`default_playwright_timeout_seconds`；
 - `max_link_candidates_per_page`、`frontier_model_save_every_updates`；
-- `escalation_enabled`、`escalation_max_tiers`、`proxy_pool_enabled`、`proxy_cooldown_seconds`；
-- 两组`site_ai_validation_*` / `site_ai_runtime_*` invocation defaults。
+- `escalation_enabled`、`escalation_max_tiers`、`proxy_pool_enabled`、`proxy_cooldown_seconds`。
 
 两个 fetch timeout 的当前校验上限均为 165,600 秒（46 小时）；这是允许的配置上限，不是默认值，也不会
-扩大 Site-AI invocation/plan 自己的总 wall-time budget。
-
-Site-AI 的 validation/runtime 全局 defaults也从 Settings 编辑。两组都包含 `wall_seconds`、
-`memory_bytes`、`pids`、`scratch_bytes`、`result_bytes`、`log_bytes` 和 `rpc_bytes`；package
-`lifecycle.py.LIMITS` 可逐项覆盖。它们没有全局硬上限，但最终值必须有限且为正。
+扩大 package operation 的执行预算。
 
 以下参数修改后保持 pending，必须重启对应进程/组件：
 
 - `crawl_workers`：crawl pool；
-- `plan_workers`：plan pool；
+- `periodic_workers`：periodic task pool；
 - `sweep_min_round_interval_seconds`：sweep runner。
 
-连接串、密钥、artifact 路径、multipart boundary、host/port 和隔离配置只读且按需遮蔽，必须通过环境配置
-并重启。固定 boundary 不写入 Content-Type codebook；codebook 只记录末尾裸 marker。但固定值存在于规范化
+连接串、密钥、artifact 路径、multipart boundary、host/port 和 authoring cgroup/run 配置只读且按需遮蔽，
+必须通过环境配置并重启。固定 boundary 不写入 Content-Type codebook；codebook 只记录末尾裸 marker。但固定值存在于规范化
 Artifact bytes，改变它仍会改变所有带 boundary 参数的持久请求和响应 Artifact 身份，不能在已有数据上
 随意更换。
 
@@ -171,11 +175,11 @@ make local-readiness
 常见问题：
 
 - 根页面提示 frontend 未构建：运行 `make frontend-build` 后重启服务；
-- replay wrapper 打开但 iframe 失败：核对两个 origin、DNS/TLS、Host 转发和 raw request-target 保留；
+- replay wrapper 打开但 iframe 失败：核对 `APP_ORIGIN`/`REPLAY_ORIGIN`、DNS/TLS、Host 转发和 raw request-target 保留；
 - archived resource 为 404：确认该 URL/capture/artifact 已持久化；系统不会用 live site 兜底；
 - 设置显示 pending：按行内 restart target 重启对应服务；
 - 审核返回 409：candidate digest或job state已变化，刷新job后重新决定；
-- Site-AI job 长时间不推进：检查workflow runner/reconciler与数据库、Git/release和execution gate状态；
+- Site-AI job 长时间不推进：检查workflow runner/reconciler、数据库、Git/release、job claim/epoch和trusted worker结果；
 - 表行数与预期略有差异：统计页显示 planner estimate，数据分页结果才是实际行事实。
 
 当前挂载的精确 HTTP 面见 `docs/api-route-inventory.md`。

@@ -25,11 +25,11 @@
 以下决定已经确定，不应在实现中等待重新讨论：
 
 - 没有固定trial次数或trial URL配额；LLM决定是否继续修改；
-- 不设全局硬上限，使用可编辑全局默认+package LIMITS override；
+- operation 的普通 deadline/frame 限制由应用配置管理；package 不提供 limits override；
 - 不要求manifest、编号crawler/codec配对、逐文件append-only或package版本行；
 - 不做旧库迁移/兼容/回填/降级；
-- package可通过 `ctx.db`操作任意项目表、通过平台helper请求公网目标并启动子进程；出站只经宿主
-  helper（无egress network namespace，详见`docs/script-runtime.md`）；
+- package可通过应用DSN、`ctx.db`或native client操作任意项目表、访问网络并启动子进程；standard context
+  是direct convenience，不是权限边界（详见`docs/script-runtime.md`）；
 - 普通fetch默认零内容持久化；
 - 人工审核必须保留；
 - package删除不自动清理业务表。

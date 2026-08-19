@@ -14,11 +14,11 @@ for value in (str(SOURCE_ROOT), str(REPO_ROOT)):
     if value not in sys.path:
         sys.path.insert(0, value)
 
-from webarchiver.site_ai.knowledge_review import (  # noqa: E402
+from aichiver.site_ai.authoring.review.knowledge import (  # noqa: E402
     inspect_candidate_review_snapshot,
     promote_candidate_review_snapshot,
 )
-from webarchiver.site_ai.review_assets import (  # noqa: E402
+from aichiver.site_ai.authoring.review.budgets import (  # noqa: E402
     CANDIDATE_KNOWLEDGE_MAX_TOPIC_BYTES,
 )
 

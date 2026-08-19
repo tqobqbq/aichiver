@@ -1,6 +1,6 @@
 # 浏览器扩展边界
 
-浏览器扩展已经删除，不是当前产品运行面或一期承诺。`extension/`、human handoff 路由和相关 token 设置均不存在；`routes_plugin.py` 只报告能力状态，不提供 browser ingest。
+浏览器扩展已经删除，不是当前产品运行面或一期承诺。`extension/`、human handoff 路由、能力状态占位路由和相关 token 设置均不存在，也不提供 browser ingest。
 
 当前稳定事实：
 

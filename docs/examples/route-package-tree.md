@@ -1,6 +1,6 @@
 # Fresh Site-AI Package Tree Example
 
-平台只要求 `router.py` 与 `lifecycle.py`。下面是一个合法 package 示例，不是额外命名约束：
+平台只要求 `router.py` 与 `lifecycle.py`；下面是一个可包含所有可选 surface 的例子，不是文件注册表：
 
 ```text
 package-42/
@@ -10,52 +10,50 @@ package-42/
 │   ├── __init__.py
 │   ├── listing.py
 │   └── article.py
-├── templates/
-│   └── article.html
-└── fixtures/
-    └── article.json
+├── periodic.py
+├── jobs/
+│   └── refresh.py
+├── frontend.py
+└── frontend/
+    └── dist/
+        ├── index.html
+        └── assets/...
 ```
 
-`router.py` 导出 `run(ctx, request)`；`lifecycle.py` 导出 `LIMITS`、`prepare(ctx)` 和 `trial(ctx)`。
-`handlers`、`templates`、`fixtures` 的名称和关系完全由 package 决定，也可以不存在。
+`router.py` 导出 `route(ctx, url)` 并返回带 `can_admit_url/process_url/render` 的 handler；`lifecycle.py` 导出
+`prepare(ctx)` 和 `trial(ctx)`。`periodic.py:TASKS` 与 `frontend.py:handle` 都可省略。handler、jobs 和 frontend 内部文件完全
+由 package 决定，也可一个文件实现全部逻辑。
 
-以下组织同样合法：
+不存在 `manifest.json`、编号 crawler、同号 codec、逐文件 append-only 或 request/action dispatcher。
 
-- 一个 Python 文件实现全部逻辑；
-- 多层 package模块和任意普通资源文件；
-- 自选的codec/template格式；
-- crawler与codec数量不同、无绑定，或完全不用codec；
-- 后续 accepted candidate删除、重命名或改写任何内部文件。
-
-不存在 `manifest.json`、编号 `N.py`、同号 `N.codec.html`、逐文件append-only、`plans.py:func`注册或
-逐文件数据库状态。logical crawl-plan `entrypoint`只作为request数据传给router。
-
-## 默认 package 0
+## 默认 Package 0
 
 ```text
 scripts/site_packages/0/
 ├── router.py
-└── lifecycle.py
+├── lifecycle.py
+├── default_site.py
+└── no_fetch_site.py
 ```
 
-`0/`跟随主项目 Git并由fresh bootstrap创建对应active DB row。Site-AI workflow/API不修改或删除它。
+Package 0 跟随主项目 immutable deployment snapshot，提供默认持续发现和 blacklist-driven no-fetch route。Site-AI workflow/API
+不修改或删除它。
 
-## 非零 package source 与 runtime
-
-非零 source truth不在主项目工作树：
+## 非零 Source 与 Runtime
 
 ```text
 shared bare Git
 └── refs/packages/42/accepted
 
 candidate root
-└── <job-id>/...                    # Git 外，digest 固定
+└── <job-id>/...                         # Git 外，tree digest sealed
 
 runtime releases
-└── 42/
-    ├── releases/<immutable-id>/... # complete、只读、可从 ref 重建
-    └── current                     # 只指向 complete release
+└── 42/releases/<immutable-source-id>/... # complete、只读、可从 accepted ref 重建
+
+browser releases
+└── <package-revision>/...                # materialized immutable static tree
 ```
 
-数据库不保存commit OID或package路径。accepted ref表示代码已人工接受；只有package状态为active且
-runtime snapshot有效时才可路由。runtime directory是可重建export，不可反向当成源码或绕过审核修改。
+数据库不把 current source revision复制成第二个 truth。worker 按 operation 的 live/candidate/frozen activation/manifest resolver
+pin exact snapshot；冲突或不可读时 fail closed。accepted source/browser bytes 只在离线全局 barrier 后物理 GC。

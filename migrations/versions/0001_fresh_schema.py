@@ -1,4 +1,4 @@
-"""Create the one frozen WebArchiver baseline.
+"""Create the one frozen Aichiver baseline.
 
 The project has no deployed predecessor schema. This revision is therefore a
 complete, explicit PostgreSQL 18+ snapshot: there are no compatibility,
@@ -19,32 +19,30 @@ _SIGNED_INT_32 = sa.Integer()
 _SIGNED_INT_64 = sa.BigInteger()
 _JSONB = postgresql.JSONB()
 _HIGH_THROUGHPUT_SEQUENCE_CACHE = 1024
-_PROJECT_SECOND_NOW = sa.text(
-    "public.webarchiver_project_second(CURRENT_TIMESTAMP)"
-)
+_PROJECT_SECOND_NOW = sa.text("public.aichiver_project_second(CURRENT_TIMESTAMP)")
 
 _REQUIRE_POSTGRESQL_18_SQL = """
-DO $webarchiver_postgresql_version$
+DO $aichiver_postgresql_version$
 BEGIN
     IF current_setting('server_version_num')::integer < 180000 THEN
         RAISE EXCEPTION
-            'WebArchiver requires PostgreSQL 18 or newer (found %)',
+            'Aichiver requires PostgreSQL 18 or newer (found %)',
             current_setting('server_version')
             USING ERRCODE = '0A000';
     END IF;
 END;
-$webarchiver_postgresql_version$
+$aichiver_postgresql_version$
 """
 
 _CREATE_PROJECT_SECOND_FUNCTION_SQL = """
-CREATE OR REPLACE FUNCTION public.webarchiver_project_second(value timestamptz)
+CREATE OR REPLACE FUNCTION public.aichiver_project_second(value timestamptz)
 RETURNS integer
 LANGUAGE plpgsql
 IMMUTABLE
 STRICT
 PARALLEL SAFE
 SET search_path = ''
-AS $webarchiver_project_second$
+AS $aichiver_project_second$
 DECLARE
     encoded numeric;
 BEGIN
@@ -61,12 +59,53 @@ BEGIN
     END IF;
     RETURN encoded::integer;
 END;
-$webarchiver_project_second$
+$aichiver_project_second$
+"""
+
+_REQUIRE_CONTROL_SCHEMA_SQL = """
+DO $aichiver_control_schema$
+DECLARE
+    schema_owner oid;
+    expected_owner oid;
+BEGIN
+    SELECT nspowner INTO schema_owner
+    FROM pg_namespace
+    WHERE nspname = 'aichiver_control';
+
+    SELECT oid INTO expected_owner
+    FROM pg_roles
+    WHERE rolname = current_user;
+
+    IF schema_owner IS DISTINCT FROM expected_owner THEN
+        RAISE EXCEPTION
+            'aichiver_control must be owned by the migration owner role';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_namespace n,
+             LATERAL aclexplode(
+                 COALESCE(n.nspacl, acldefault('n', n.nspowner))
+             ) acl
+        WHERE n.nspname = 'aichiver_control'
+          AND acl.grantee <> n.nspowner
+    ) THEN
+        RAISE EXCEPTION
+            'aichiver_control must not grant access to another role';
+    END IF;
+END;
+$aichiver_control_schema$;
 """
 
 
 def upgrade() -> None:
     op.execute(_REQUIRE_POSTGRESQL_18_SQL)
+    # The execution latch is initialized by bootstrap, but its private schema
+    # is part of the fresh deployment shape and is owned by the common project
+    # owner selected by migrations/env.py.
+    op.execute("CREATE SCHEMA IF NOT EXISTS aichiver_control")
+    op.execute("REVOKE ALL ON SCHEMA aichiver_control FROM PUBLIC")
+    op.execute(_REQUIRE_CONTROL_SCHEMA_SQL)
     # Scratch-schema builders may install the primitive before Alembic; the
     # frozen definition remains idempotent in that case.
     op.execute(_CREATE_PROJECT_SECOND_FUNCTION_SQL)
@@ -254,6 +293,132 @@ def upgrade() -> None:
             name="ck_site_ai_packages_updated_at_project_second",
         ),
         sa.PrimaryKeyConstraint("id"),
+    )
+
+    op.create_table(
+        "url_blacklist_rules",
+        sa.Column(
+            "created_at",
+            _SIGNED_INT_32,
+            server_default=_PROJECT_SECOND_NOW,
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            _SIGNED_INT_32,
+            server_default=_PROJECT_SECOND_NOW,
+            nullable=False,
+        ),
+        sa.Column("id", _SIGNED_INT_32, nullable=False),
+        sa.Column(
+            "enabled",
+            sa.Boolean(),
+            server_default=sa.text("true"),
+            nullable=False,
+        ),
+        sa.Column("kind", sa.String(32), nullable=False),
+        sa.Column("pattern", sa.Text(), nullable=False),
+        sa.CheckConstraint(
+            "kind::text = ANY (ARRAY["
+            "'exact'::text, "
+            "'host'::text, "
+            "'path_prefix'::text, "
+            "'glob'::text"
+            "])",
+            name="ck_url_blacklist_rules_kind",
+        ),
+        sa.CheckConstraint(
+            "created_at >= 0",
+            name="ck_url_blacklist_rules_created_at_project_second",
+        ),
+        sa.CheckConstraint(
+            "updated_at >= 0",
+            name="ck_url_blacklist_rules_updated_at_project_second",
+        ),
+        sa.PrimaryKeyConstraint("id"),
+    )
+
+    op.create_table(
+        "site_ai_frontend_registrations",
+        sa.Column(
+            "created_at",
+            _SIGNED_INT_32,
+            server_default=_PROJECT_SECOND_NOW,
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            _SIGNED_INT_32,
+            server_default=_PROJECT_SECOND_NOW,
+            nullable=False,
+        ),
+        sa.Column("package_id", _SIGNED_INT_32, autoincrement=False, nullable=False),
+        sa.Column("registered_name", sa.String(120), nullable=False),
+        sa.Column("static_root", sa.String(500), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["package_id"],
+            ["site_ai_packages.id"],
+            ondelete="CASCADE",
+        ),
+        sa.PrimaryKeyConstraint("package_id"),
+        sa.UniqueConstraint(
+            "registered_name",
+            name="uq_site_ai_frontend_registrations_name",
+        ),
+        sa.CheckConstraint(
+            "created_at >= 0",
+            name="ck_site_ai_frontend_registrations_created_at_project_second",
+        ),
+        sa.CheckConstraint(
+            "updated_at >= 0",
+            name="ck_site_ai_frontend_registrations_updated_at_project_second",
+        ),
+    )
+
+    op.create_table(
+        "site_ai_frontend_release_manifests",
+        sa.Column("package_id", _SIGNED_INT_32, nullable=False),
+        sa.Column("package_revision", sa.String(43), nullable=False),
+        sa.Column("source_commit_oid", sa.String(64), nullable=True),
+        sa.Column("source_digest", sa.String(64), nullable=False),
+        sa.Column("registered_name", sa.String(120), nullable=True),
+        sa.Column("static_root", sa.String(500), nullable=True),
+        sa.Column("materialized_digest", sa.String(64), nullable=True),
+        sa.CheckConstraint(
+            "(registered_name IS NULL AND static_root IS NULL "
+            "AND materialized_digest IS NULL) OR "
+            "(registered_name IS NOT NULL AND static_root IS NOT NULL "
+            "AND materialized_digest IS NOT NULL)",
+            name="ck_site_ai_frontend_release_manifest_shape",
+        ),
+        sa.ForeignKeyConstraint(
+            ["package_id"],
+            ["site_ai_packages.id"],
+            ondelete="CASCADE",
+        ),
+        sa.PrimaryKeyConstraint("package_revision"),
+    )
+    op.create_index(
+        "ix_site_ai_frontend_release_manifests_package_id",
+        "site_ai_frontend_release_manifests",
+        ["package_id"],
+        unique=False,
+    )
+
+    op.create_table(
+        "site_ai_frontend_release_retentions",
+        sa.Column("superseded_until", _SIGNED_INT_32, nullable=False),
+        sa.Column("package_revision", sa.String(43), nullable=False),
+        sa.CheckConstraint(
+            "superseded_until >= 0",
+            name="ck_site_ai_frontend_release_retention_project_second",
+        ),
+        sa.ForeignKeyConstraint(
+            ["package_revision"],
+            ["site_ai_frontend_release_manifests.package_revision"],
+            ondelete="CASCADE",
+        ),
+        sa.PrimaryKeyConstraint("package_revision"),
     )
 
     op.create_table(
@@ -478,18 +643,54 @@ def upgrade() -> None:
         "crawl_plans",
         sa.Column("next_run_at", _SIGNED_INT_32, nullable=False),
         sa.Column("last_run_at", _SIGNED_INT_32, nullable=True),
-        sa.Column("id", _SIGNED_INT_32, nullable=False),
-        sa.Column("apex_domain_id", _SIGNED_INT_32, nullable=False),
-        sa.Column("interval_seconds", _SIGNED_INT_32, nullable=True),
         sa.Column(
-            "status",
-            _SIGNED_INT_16,
+            "created_at",
+            _SIGNED_INT_32,
+            server_default=_PROJECT_SECOND_NOW,
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            _SIGNED_INT_32,
+            server_default=_PROJECT_SECOND_NOW,
+            nullable=False,
+        ),
+        sa.Column("id", _SIGNED_INT_32, nullable=False),
+        sa.Column("site_ai_package_id", _SIGNED_INT_32, nullable=False),
+        sa.Column("apex_domain_id", _SIGNED_INT_32, nullable=True),
+        sa.Column("interval_seconds", _SIGNED_INT_32, nullable=False),
+        sa.Column(
+            "schedule_version",
+            _SIGNED_INT_32,
             server_default=sa.text("0"),
             nullable=False,
         ),
+        sa.Column(
+            "last_settlement_token",
+            postgresql.UUID(as_uuid=True),
+            nullable=True,
+        ),
         sa.Column("consecutive_failures", _SIGNED_INT_16, nullable=False),
-        sa.Column("entrypoint", sa.String(200), nullable=False),
+        sa.Column(
+            "enabled",
+            sa.Boolean(),
+            server_default=sa.text("true"),
+            nullable=False,
+        ),
+        sa.Column("task_name", sa.String(200), nullable=False),
         sa.Column("last_error", sa.String(500), nullable=True),
+        sa.CheckConstraint(
+            "interval_seconds > 0",
+            name="ck_crawl_plans_interval_positive",
+        ),
+        sa.CheckConstraint(
+            "schedule_version >= 0",
+            name="ck_crawl_plans_schedule_version_non_negative",
+        ),
+        sa.CheckConstraint(
+            "consecutive_failures >= 0",
+            name="ck_crawl_plans_failures_non_negative",
+        ),
         sa.CheckConstraint(
             "next_run_at >= 0",
             name="ck_crawl_plans_next_run_project_second",
@@ -498,16 +699,31 @@ def upgrade() -> None:
             "last_run_at >= 0",
             name="ck_crawl_plans_last_run_project_second",
         ),
+        sa.CheckConstraint(
+            "created_at >= 0",
+            name="ck_crawl_plans_created_at_project_second",
+        ),
+        sa.CheckConstraint(
+            "updated_at >= 0",
+            name="ck_crawl_plans_updated_at_project_second",
+        ),
         sa.ForeignKeyConstraint(
             ["apex_domain_id"],
             ["apex_domains.id"],
-            ondelete="RESTRICT",
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(
+            ["site_ai_package_id"],
+            ["site_ai_packages.id"],
+            ondelete="CASCADE",
         ),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
+            "site_ai_package_id",
             "apex_domain_id",
-            "entrypoint",
-            name="uq_crawl_plans_entry",
+            "task_name",
+            name="uq_crawl_plans_package_apex_task",
+            postgresql_nulls_not_distinct=True,
         ),
     )
 
@@ -555,6 +771,11 @@ def upgrade() -> None:
         sa.Column("review_instruction", sa.Text(), nullable=True),
         sa.Column("candidate_digest", sa.String(64), nullable=True),
         sa.Column("claim_owner", sa.String(120), nullable=True),
+        sa.Column(
+            "activation_expected_current_package_id",
+            _SIGNED_INT_32,
+            nullable=True,
+        ),
         sa.CheckConstraint(
             "claim_expires_at >= 0",
             name="ck_llm_jobs_claim_expires_project_second",
@@ -566,6 +787,11 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "updated_at >= 0",
             name="ck_llm_jobs_updated_at_project_second",
+        ),
+        sa.CheckConstraint(
+            "((state = ANY (ARRAY[3, 4])) = "
+            "(activation_expected_current_package_id IS NOT NULL))",
+            name="ck_llm_jobs_activation_journal_shape",
         ),
         sa.ForeignKeyConstraint(
             ["apex_domain_id"],
@@ -616,13 +842,21 @@ def upgrade() -> None:
 
     op.create_table(
         "get_url_states",
-        sa.Column("last_capture_id", _SIGNED_INT_64, nullable=True),
-        sa.Column("last_attempted_at", _SIGNED_INT_32, nullable=True),
-        sa.Column("last_success_at", _SIGNED_INT_32, nullable=True),
+        sa.Column("last_complete_get_capture_id", _SIGNED_INT_64, nullable=True),
+        sa.Column("last_processing_attempted_at", _SIGNED_INT_32, nullable=True),
+        sa.Column("last_processing_success_at", _SIGNED_INT_32, nullable=True),
+        sa.Column("last_fetch_attempted_at", _SIGNED_INT_32, nullable=True),
+        sa.Column("last_fetch_success_at", _SIGNED_INT_32, nullable=True),
         sa.Column(
             "url_id",
             _SIGNED_INT_32,
             autoincrement=False,
+            nullable=False,
+        ),
+        sa.Column(
+            "score_version",
+            _SIGNED_INT_32,
+            server_default=sa.text("0"),
             nullable=False,
         ),
         sa.Column(
@@ -644,17 +878,30 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column(
-            "consecutive_failures",
+            "processing_consecutive_failures",
             _SIGNED_INT_16,
             server_default=sa.text("0"),
             nullable=False,
         ),
         sa.Column("last_http_status", _SIGNED_INT_16, nullable=True),
-        sa.Column("last_error_kind", _SIGNED_INT_16, nullable=True),
+        sa.Column("last_processing_error_kind", _SIGNED_INT_16, nullable=True),
+        sa.Column("last_fetch_error_kind", _SIGNED_INT_16, nullable=True),
         sa.Column("suppression_reason", sa.String(120), nullable=True),
         sa.CheckConstraint(
-            "last_error_kind BETWEEN 0 AND 20",
-            name="ck_get_url_states_last_error_kind_code",
+            "last_processing_error_kind BETWEEN 0 AND 20",
+            name="ck_get_url_states_processing_error_kind_code",
+        ),
+        sa.CheckConstraint(
+            "last_fetch_error_kind BETWEEN 0 AND 20",
+            name="ck_get_url_states_fetch_error_kind_code",
+        ),
+        sa.CheckConstraint(
+            "processing_consecutive_failures >= 0",
+            name="ck_get_url_states_processing_failures_non_negative",
+        ),
+        sa.CheckConstraint(
+            "score_version >= 0",
+            name="ck_get_url_states_score_version_non_negative",
         ),
         sa.PrimaryKeyConstraint("url_id"),
     )

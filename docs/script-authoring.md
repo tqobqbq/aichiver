@@ -1,210 +1,303 @@
 # Site-AI Package 编写指南
 
-Site-AI 的作者单位是完整 package，不是单个 crawler script。平台只固定 `router.py` 和
-`lifecycle.py`；crawler、codec、parser、template、fixture、SQL 和测试都只是可选内部实现。
+Site-AI 的作者单位是一个完整、fully trusted Python package。平台固定 route/lifecycle 入口和 typed SDK，业务模块、
+parser、template、SQL、测试、periodic task 和 frontend 由作者自行组织。
 
-## 最小 package
+## 最小 Package
 
 ```text
-my-package/
+my_package/
 ├── router.py
-└── lifecycle.py
+├── lifecycle.py
+└── site.py
+```
+
+```python
+# site.py
+from site_package_sdk import DefaultSiteScript
+
+SITE = DefaultSiteScript()
 ```
 
 ```python
 # router.py
-def run(ctx, request):
-    return None
+from .site import SITE
+
+def route(ctx, url: str):
+    del ctx, url
+    return SITE
 ```
 
 ```python
 # lifecycle.py
-LIMITS = {
-    "validation": {},
-    "runtime": {},
-}
-
 def prepare(ctx) -> None:
-    pass
+    del ctx
 
 def trial(ctx) -> None:
-    pass
+    del ctx
 ```
 
-三个函数必须是同步函数并使用精确参数；正常返回表示成功，抛出异常表示失败。没有 code-supplied entry
-URL 时，空 `trial` 是合法实现；存在入口时，候选 `trial` 必须至少通过 `ctx.http`、`ctx.browser` 或
-`ctx.archive_capture` 成功请求一个真实入口，并基于该响应自行解析、显式持久化和验证一个有用结果。冻结宿主
-只证明真实目标请求，语义结果仍须由 trial 断言并在人审时复核。fixture、mock、合成 URL 或吞掉错误都不满足；
-无法可靠验证时应拒绝候选。
+三个函数必须同步。`route` 返回 handler；`prepare`、`trial` 必须返回 exact `None`。不要创建 manifest、package-level
+limits mapping、编号 crawler、同号 codec 或旧入口 adapter。
 
-除这两个固定文件外，可以自由增加、修改、重命名、组合和删除文件。不要创建：
+## Authoring 目标与既有证据
 
-- package manifest 或逐文件 registry；
-- 编号文件与同号 codec 配对；
-- “只追加不修改”的文件规则；
-- package ID、apex ID 或 hostname 的源码常量；
-- 为旧 script/trial API 保留的 adapter。
+真实生成流程只向 LLM 的通用 Prompt 追加 `apex_domain_id`、`apex_domain` 和从当前
+`topic_profile_path` 文件加载的主题词；不会把入口 URL 列表复制到 Prompt，也不会把主题词临时塞进 apex notes。
+入口 URL 必须先走正式 archive capture 路径，形成 ApexDomain、FullDomain、GetUrl/GetUrlState、GetCapture 和 Artifact
+等真实持久事实，然后由 authoring 工具读取。
 
-## Router 设计
+归档 Artifact 保存的是响应 body 的字节表示，Capture 行另外保存 URL、状态码、Content-Type、时间和 Artifact 关联。
+它不是完整 HTTP packet/wire dump：不会把 headers、传输分块或压缩 framing 当作 body 一起保存；如果 package 在归档前
+postprocess 了响应，保存的是被选中的后处理 body 字节。
 
-`request` 是有界 JSON object。调度计划会把 logical `entrypoint` 放入 request，但平台不会把它解释成
-文件名或函数名。一个清楚的 package 可以在 router 内做普通分派：
+目标 authoring 数据面不把 Artifact body 穿过 MCP 或 JSON。模型拥有全库 SQL 访问；一个 convenience view 可高效
+返回 URL、Capture、Content-Type、状态码、时间以及 Artifact locator，但它不是权限边界，模型也可直接查询其他表：
+
+```text
+artifact_file
+artifact_offset
+artifact_size_bytes
+```
+
+模型 namespace 中的文件名固定为 `/evidence/packfiles/{file_id:020d}.pack`。LLM 可以自行用 `os.pread`、流式 Python、
+`mmap`、`dd` 或其他程序读取任意区间，不创建逐 Artifact 副本，不把任意 bytes base64 编码进 transcript，也不假设
+packfile 或 Artifact 能整体进入内存。fresh 与共享生产存储都直接只读暴露完整原 packfile；模型可读取其他 Apex、
+POST request body、无引用 tail 和任意相邻区间。只读用于防误修改，不用于隐藏数据。
+
+Authoring surface 收敛为少量 CLI、普通文件和阶段终态：
+
+- `site-ai sql` 查询当前 apex 的只读证据视图并获得 locator；
+- `site-ai fetch` 提供受代理池控制的非持久 live byte stream；
+- 模型用普通本地程序处理 bytes，用普通文件工具编写 candidate；
+- generation guide、SDK、hooks、示例、reference source 和 approved knowledge 通过阶段化只读文件按需披露；
+- `generate/skip/submit/refuse` 优先由当前阶段的严格最终 JSON 表达，只有实验能证明价值时才保留单一 workflow MCP。
+
+Prompt 只准确说明目标、契约、真实事实、工具能力和安全边界，不规定模型必须先用哪个工具、何时才能 live fetch，或最多
+读取几个 guide、源码符号和知识主题。探索阶段不提前注入完整脚本契约；LLM 决定生成后，宿主在同一 conversation 中再
+开放 `AUTHORING.md`、candidate、SDK、hooks、示例和净化生产源码。LLM 根据目标自行选择证据和调用顺序，并从证据
+推断实体、稳定身份、关系、分页、更新时间、媒体保真度和是否值得配置主动 periodic discovery。
+
+这里的净化只防止评测污染：不复制前轮 candidate、模型输出、评测报告、失败分析、历史日志、目标站点特异调试答案、
+私有验收代码、Git 历史和 `local_experiments/`。当前生产候选版本的正式源码、通用文档、批准知识、完整数据库、完整
+packfile、网络和系统工具都属于上线后真实能力，应正常向当轮模型开放。
+
+## Router 与 Handler
+
+Router 只根据 canonical absolute URL 选择对象：
 
 ```python
-from handlers import archive_topic, refresh_index
+from .handlers.article import ARTICLE
+from .handlers.default import DEFAULT
 
-
-def run(ctx, request):
-    match request.get("entrypoint", "default"):
-        case "refresh-index":
-            return refresh_index(ctx, request)
-        case _:
-            return archive_topic(ctx, request)
+def route(ctx, url: str):
+    del ctx
+    return ARTICLE if "/articles/" in url else DEFAULT
 ```
 
-返回值只能是 `None`、有效 JSON value 或 `bytes`，并受 `result_bytes` 约束。返回本身不会持久化。
+handler 必须提供：
 
-## `prepare`
+```python
+def can_admit_url(self, url: str) -> bool: ...
+def process_url(self, ctx, request: ProcessUrlRequest) -> ProcessUrlResult: ...
+def render(self, ctx, url: str, capture: CaptureRef) -> RenderResult: ...
+```
 
-`prepare` 是每个 accepted candidate 的安装/变更 hook，适合：
+`can_admit_url` 必须返回 exact `bool`。`process_url` 只能返回 `ProcessUrlResult.completed()`、
+`skipped(reason_code)` 或 `deferred(reason_code, retry_after_seconds=...)`；`None` 不是成功。`render` 必须返回
+`RenderResult`。
 
-- 创建、修改或删除表；
-- 转换数据；
-- 建立 package 运行前必须存在的数据库事实；
-- 执行确实属于该次激活的外部准备。
+`DefaultSiteScript` 提供可复制的默认 admission、process hooks 和 render pipeline。每个实例持有自己的 hook chain，作者可以：
 
-validation 会运行它后 rollback；正式接受会再次运行它并尝试 commit；故障和 COMMIT 不确定还可能导致
-重试。因此 `prepare` 应尽量可安全重入，不要假设“平台只会调用一次”。数据库 transaction 不能撤销
-网络、外部服务、对象存储或 sequence 取号。
+- 替换一个 stable hook；
+- 添加或删除 hook；
+- 替换默认 fetch/discovery/archive/render pipeline；
+- 完全自写一个 duck-typed handler。
 
-## `trial`
+平台不要求继承。
 
-LLM/作者自己决定 trial 的价值。它可以：
+## Process URL 与默认 Pipeline
 
-- 检查 prepare 刚创建或转换的数据；
-- 抓取零个、一个或多个页面；
-- 直接调用 package 内部函数；
-- 写表以验证逻辑（最终与 prepare 一起 rollback）；
-- 什么也不做。
+worker 传入不可变 `ProcessUrlRequest`：
 
-最后一项只适用于没有 code-supplied entry URL 的目标；有入口的目标必须遵守上面的真实目标验证规则。
+```python
+ProcessUrlRequest(
+    url="https://example.test/articles/1",
+    url_id=42,
+    apex_domain_id=7,
+    apex_hostname="example.test",
+)
+```
 
-不要把平台当成 fixed retry runner。一次 candidate 验证只调用一次 `prepare` 和一次 `trial`；若失败，
-LLM 决定如何修改和何时再次提交新 digest。
+identity 由平台重读数据库后构造，不要从 package 目录、全局变量或可写 payload 推断。默认 pipeline 依次 build fetch request、
+fetch、postprocess、decode/parse、discover、archive 和 learn。`UrlProcessState.request` 与 `.url` 只读；替换 response 应调用
+`state.replace_response(...)`，让派生 text/document 一起失效。
 
-## 数据库
+hook 返回 exact `UrlProcessState` 继续，或返回 `ProcessUrlResult.skipped/deferred` 提前结束。正常耗尽 hook chain 时由
+`DefaultSiteScript` 返回 completed；单个 hook 不返回 completed。
 
-通过 `ctx.db` 执行 SQL：
+## Direct Context 与事务
+
+package 使用普通应用运行环境，可以 import 内部 `aichiver`、第三方库和其他 package source，也可以直接使用数据库 DSN、
+网络、文件、线程和 subprocess。标准 helper 只是推荐路径：
+
+```python
+ctx.db.execute("INSERT INTO article_index(url, title) VALUES (:url, :title)", params)
+ctx.http.get(url, headers=..., timeout_seconds=...)
+ctx.http.post(url, body=b"...", content_type="application/json")
+ctx.browser.fetch(url)
+ctx.archive.store_response(response)
+ctx.urls.submit(candidate)
+ctx.urls.submit_many(candidates)
+ctx.store_artifact(data, content_type=...)
+```
+
+`ctx.db` 绑定当前 root transaction，string SQL 由 SQLAlchemy `text()` 解释，因此 named parameter 使用 `:name`。它不暴露
+commit/rollback convenience，但 package 可以另开 connection；这种额外 connection 不参与 root settlement。
+
+completed/skipped 的标准 DB/helper effects 与 processing CAS 同一 COMMIT；deferred 和异常 rollback root transaction。
+HTTP、文件、subprocess、sequence 和额外 connection effects 不会随 rollback 撤销。编写 hook 时按可能重派和至少一次外部
+effect 设计。
+
+## Fetch、发现与 URL State
+
+`ctx.http/browser` 返回 typed `FetchedResponse`，包含 request identity、body、status、content type、final URL、headers 和
+cookies。它是普通 Python object，不提供不可伪造 provenance。postprocess 可用 `response.with_content(...)` 产生修订对象。
+
+默认 discovery 从 postprocessed `final_url` 和有效 HTML `<base>` 解析相对链接，构造：
+
+```python
+from site_package_sdk import UrlCandidate
+
+UrlCandidate(
+    url=absolute_url,
+    score=0,
+    topic_score=0,
+    uncertainty=100,
+)
+```
+
+`ctx.urls.submit_many` 会 canonicalize、first-item-wins 去重，并在同一 worker 中让每个 target apex 的 current package 执行
+`route + can_admit_url`。未知 apex 先由 Package 0 决策，明确允许后才创建 identity。现有 URL 也经过 admission，且不会被
+候选默认分数覆盖。
+
+score 更新使用 typed state/version CAS：
+
+```python
+state = ctx.urls.get_states([url_id])[0]
+try:
+    state = ctx.urls.update_scores(
+        url_id,
+        expected_score_version=state.score_version,
+        score=10,
+        topic_score=8,
+        uncertainty=20,
+    )
+except UrlScoreConflict as conflict:
+    state = conflict.current
+```
+
+当前 process URL 的 suppress/unsuppress 会随 terminal settlement 一起提交；其他 URL 直接在当前 root transaction 更新。
+
+## Archive 与 Render
+
+只有显式调用才保存 capture：
+
+```python
+capture = ctx.archive.store_response(response)  # CaptureRef(kind, id)
+saved = ctx.archive.read(url=request.url, capture=capture)
+```
+
+GET 与 POST capture ID 可以数值相同，必须始终携带 `kind`。浏览器 JSON 使用：
+
+```json
+{"kind":"get","id":"9007199254740993"}
+```
+
+不要把 capture ID 转成 JavaScript number，也不要从裸整数猜 kind。
+
+render 读取已经由 Web 层验证与 URL 绑定的 capture：
+
+```python
+from site_package_sdk import RenderResult
+
+def render(self, ctx, url, capture):
+    archived = ctx.archive.read(url=url, capture=capture)
+    return RenderResult(
+        body=archived.body,
+        media_type=archived.content_type,
+        status_code=200,
+    )
+```
+
+标准 `RenderContext` 是只读/rollback-only convention。render code 仍处在 fully trusted worker 中；不要把这个 API shape
+描述为权限保证。
+
+## Lifecycle
+
+`prepare` 用于幂等安装/更新 package-owned 数据、periodic schedule 和 frontend registration。validation 与 activation 都可能
+重派它，因此不能假设只运行一次。
+
+`trial` 自主检查当前 candidate，可以调用 handler、fetch、archive、DB 或普通内部函数。validation 在同一 worker/root
+transaction 中执行 `prepare -> trial -> rollback`；外部 effect 仍真实发生。静态检查和 dynamic validation 都不是安全审核。
+
+## Periodic Task
+
+任务是 package-owned，可选 apex 只是 execution context：
+
+```python
+# jobs/refresh.py
+def refresh(ctx) -> None:
+    response = ctx.http.get("https://example.test/feed")
+    # parse, submit URLs, persist business state...
+
+# periodic.py
+from .jobs.refresh import refresh
+TASKS = {"refresh": refresh}
+
+# lifecycle.py
+def prepare(ctx) -> None:
+    ctx.periodic.register("refresh", 3600)
+```
+
+一个 package 可有任意合理数量的 task。`ctx.periodic.register(..., apex_id=...)` 可显式绑定一个 apex context；不传表示
+package-wide。apex rebind 不改变 task owner。task 不经过 router，返回 exact `None`，并应容忍外部 effects 至少一次。
+
+## Package Frontend
+
+`prepare` 最多注册一个 frontend root：
 
 ```python
 def prepare(ctx) -> None:
-    ctx.db.execute(
-        """
-        CREATE TABLE IF NOT EXISTS article_index (
-            url TEXT PRIMARY KEY,
-            title TEXT NOT NULL
-        )
-        """
+    ctx.frontend.register(name="example", static_root="frontend/dist")
+```
+
+build 必须在 authoring 阶段完成，产物进入 candidate diff/review。Vite/SPA asset base 使用
+`__SITE_AI_FRONTEND_BASE__/`，activation 会为 exact revision 替换并物化 immutable browser tree。不要写 unrevisioned
+`/assets/...` 或 `/frontend/{name}/...` 绝对 asset path。顶层 `_rev`、`_action` 是保留路径。
+
+可选 action：
+
+```python
+from site_package_sdk import FrontendActionRequest, FrontendActionResult
+
+def handle(ctx, request: FrontendActionRequest) -> FrontendActionResult:
+    return FrontendActionResult(
+        payload={"action": request.action, "received": request.payload},
+        status_code=200,
     )
-
-
-def trial(ctx) -> None:
-    ctx.db.execute(
-        "INSERT INTO article_index(url, title) VALUES (%(url)s, %(title)s) "
-        "ON CONFLICT (url) DO UPDATE SET title = EXCLUDED.title",
-        {"url": "https://example.test/", "title": "Example"},
-    )
-    assert ctx.db.scalar(
-        "SELECT title FROM article_index WHERE url = %(url)s",
-        {"url": "https://example.test/"},
-    ) == "Example"
 ```
 
-`ctx.db` 使用 psycopg 参数语法：sequence 对应 `%s`，mapping 对应 `%(name)s`。不要使用
-SQLAlchemy 的 `:name` 占位符。
+action 不经过 router，payload/result 都是严格 JSON。package frontend 与 operator console 同源，因而拥有同源 browser 权限；
+只能为可信运维页面提供 accepted code。
 
-package 可以访问任意项目表；平台不区分公共表、当前 package 表或其他 package 表。这是 trusted-code
-模型，不是租户隔离。仍必须遵守平台 transaction 边界：package 不得到 DSN/connection，不可自行
-commit/rollback，也不可执行 role/cluster/server-file 等管理命令。
+## 文件、审核与更新
 
-SQL 语义由 PostgreSQL 决定。需要 transaction 外操作的 `VACUUM`、`CREATE DATABASE`、
-`CREATE INDEX CONCURRENTLY` 等不会由平台另开连接迁就，应失败并由作者改写设计。
+- package tree 不接受逃逸 symlink、嵌入 `.git` 或运行 cache；
+- 所有 relative import 和资源必须位于 candidate tree；
+- source 任意变化都会改变 digest，使旧 validation/review proof 失效；
+- 只有 accept 写 accepted Git history；runtime 从 immutable release 加载；
+- 多个 apex 共享同一 package ID 时，更新会影响全部共享 apex；只想分开演进时创建新 package；
+- 不创建未使用的 periodic/frontend feature，保持最小但完整的 tree。
 
-## 抓取与显式持久化
-
-平台 helper fetch 默认只返回内存 response：
-
-```python
-response = ctx.http.get("https://example.test/")
-rendered = ctx.browser.fetch("https://example.test/app")
-```
-
-package 和它启动的子进程都位于无宿主/公网 egress 的独立 network namespace。自建网络库使用的普通
-INET socket 没有 route，raw socket 因零 capability 不可用；`prepare`、`trial` 和 `router.run` 需要出站时
-只能调用 `ctx.http`、`ctx.browser` 或 `ctx.archive_capture`，实际连接由宿主 helper 执行。
-
-宿主 transport 可配置 `direct`、`pool:auto` 或 opaque route；`direct` 表示宿主 helper 直连，不是 package
-直连。当前 runtime API 不提供逐调用 route 选择，也不会暴露代理坐标。authoring 阶段 live-fetch 工具的
-opaque route 选择属于生成工具边界，不能复制成 package 内的 proxy 配置。
-
-只有明确调用才产生 durable effect：
-
-```python
-ctx.submit_url(discovered_url)
-artifact_id = ctx.store_artifact(response.body, response.content_type)
-capture = ctx.archive_capture(url, method="GET")
-ctx.db.execute("INSERT INTO my_table ...", params)
-```
-
-普通 fetch 不自动创建 domain/URL、capture、request body、Artifact、record 或 package provenance。
-package 可以保存完整 response、少量字段或什么都不保存。
-
-计划请求中的 `request["budget"]` 是宿主预算的只读视图；package 必须把它视为 immutable ceiling，复制或
-修改本地 mapping 也不能改变宿主计数。宿主在 dispatch 每个
-`ctx.http.get/post`、`ctx.browser.fetch` 或 `ctx.archive_capture` 前预扣一个 `max_fetches` attempt，失败也
-消费；捕获预算异常不能形成普通成功。`max_seconds` 是宿主 monotonic deadline，不只是作者代码里的计时器。
-实现增量 checkpoint 和公平调度时，应把这两项视为不可突破的 ceiling。
-
-公开回放只适用于 `archive_capture` 明确保存的对象。package 自建业务表不会自动获得平台通用 replay、
-按 URL 查询、历史重提取或统一 review。
-
-## LIMITS
-
-`LIMITS` 必须是可静态解析的字面 mapping，只有 `validation` 和 `runtime` 两个 phase；每个 phase 可覆盖：
-
-```python
-LIMITS = {
-    "validation": {
-        "wall_seconds": 180.0,
-        "memory_bytes": 536_870_912,
-        "pids": 32,
-        "scratch_bytes": 268_435_456,
-        "result_bytes": 1_048_576,
-        "log_bytes": 1_048_576,
-        "rpc_bytes": 8_388_608,
-    },
-    "runtime": {
-        "wall_seconds": 60.0,
-    },
-}
-```
-
-省略项继承可由前端修改的全局默认。值必须类型正确、有限且大于零，未知 key fail closed。平台没有
-隐藏全局硬上限；作者也应避免无意义的极大值，并在审核时解释真正需要的资源。
-
-## 文件与依赖
-
-- package snapshot 不接受越出目录的 symlink、嵌入 `.git` 或运行缓存；
-- runtime package tree 只读；需要临时文件使用 `ctx.scratch`；
-- 不依赖宿主可写文件、主项目 source tree、bare Git、其他 package source 或宿主凭据；
-- Python import 必须能从 package snapshot 与被明确提供的 runtime 环境解析；
-- package source 任何变化都会改变 digest并使旧 validation 失效。
-
-## 审核与更新
-
-package ID 原地更新。若多个 apex 共享同一 ID，改变其 runtime 代码会影响全部共享 apex；只想改变一部分
-apex 时应创建新 package 并只切换这些 apex。
-
-生成和人工 modify 不 commit。validation 成功后，人工可以 request changes、reject 或 accept；只有 accept
-才写 accepted Git history并进入正式 `prepare`。即使复用已有 package 且 runtime tree 不变，也仍运行完整
-validation、人工审核和正式 prepare。
+可直接从 `scripts/site_packages/_templates/{minimal,standard,full}/` 选择起点。模板是示例，不增加平台文件约束。

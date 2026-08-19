@@ -1,4 +1,4 @@
-# G4：`webarchiver run-topic`
+# G4：`aichiver run-topic`
 
 `run-topic` 是本机批处理组合入口，不是daemon，也不建立逐轮运行历史。它可以组合seed、有限frontier
 loop和Site-AI workflow触发；每个阶段仍必须遵守自己的transaction、gate和持久化边界。
@@ -17,20 +17,26 @@ schema check必须显示`expected_revision=0001_fresh_schema`和`status=ready`�
 当前命令参数以：
 
 ```bash
-python3 -m webarchiver.main run-topic --help
+python3 -m aichiver.main run-topic --help
 ```
 
 为准。历史文档中的extractor、script ID、固定trial次数或旧package状态不能作为参数契约。
 
+## Coordinator Leadership
+
+`run-topic`使用coordinator runtime，并在一个专用PostgreSQL session上取得全局唯一的coordinator advisory lock。
+`frontier-loop`和`periodic-run`使用同一把锁，因此三个命令不能针对同一数据库并行运行。API runtime不取得该锁，也不提供
+手动run-next HTTP入口；命令在每次frontier/periodic选择和recovery前确认锁仍持有，无法确认时停止dispatch。
+
 ## Seed 与 Frontier
 
 Seed负责把明确选择的GET URL提交到frontier。是否同时做显式archive capture必须由当前命令/API明确
-选择；普通router fetch不能因为是seed而自动保存response。
+选择；普通handler fetch不能因为是seed而自动保存response。
 
 Frontier按`get_urls.id`执行id-watermark sweep：
 
 - topic score只参与发现准入，不重新排序已准入URL；
-- fast-feedback lane可以先执行，但属于同一完成屏障；
+- 没有评分lane或持久优先队列；
 - 成功/失败attempt与完成水位可靠结算后才推进cursor；
 - waiting/updating取消推进cursor但不记attempt/result；
 - global maintenance、DB读取/结算失败或COMMIT不确定不运行也不推进；

@@ -4,6 +4,9 @@
 收口已经实施；第 19 节功能发布门与 live reset/bootstrap 均于 2026-08-15 通过。第 18.2 节的
 真实规模/长期运维 benchmark 仍是独立待办，不冒充本轮功能验收。
 
+本文记录的已实施 Sweep 是 pure-ID fresh runtime；它没有 fast-feedback lane 或 production training。代码重排方案
+WP-06/WP-07 中的 X/Y contract、概率 fast-feedback 和 checkpoint 接线是可选未来 activation，不属于本文已完成发布门。
+
 最终契约见 [persistence-density-decisions.md](persistence-density-decisions.md)。
 
 ## 1. 交付边界
@@ -13,7 +16,7 @@
 - `migrations/versions/0001_fresh_schema.py` 是唯一 baseline；
 - 不提供从 `0099_final_schema` 的 Alembic upgrade、backfill、dual-read、dual-write 或 downgrade；
 - 隔离测试数据库可以 create/drop/reset；未明确授权时不得 reset live DSN；
-- PostgreSQL 系统升级与 WebArchiver schema reset 是两件事：两者均已完成并分别验收，schema 是直接
+- PostgreSQL 系统升级与 Aichiver schema reset 是两件事：两者均已完成并分别验收，schema 是直接
   fresh rebuild，不是 legacy upgrade。
 
 上一阶段 as-built 已包含：PG18 gate、ProjectSecond、compact Capture ID、XXH3-128、无通用软删除、Proxy
@@ -36,7 +39,7 @@ timeout、序列策略和 graph verifier。
 | 4. URL identity | 已实施并定向验证 | XXH3-128 UUID、path 复核、`original_url` 删除与 URL 重建 |
 | 5. Capture writer | 已实施并定向验证 | 无 sequence、单次 INSERT 正常路径、graph verifier、unknown outcome |
 | 6. 删除/Proxy/FK（上阶段） | 已实施并定向验证 | 无通用软删除；Proxy SMALLINT；Capture FK 删除 |
-| 7. Sweep | 已实施并定向验证 | singleton cursor/start；lazy flush；无 marker/round/lease |
+| 7. Sweep | 已实施并定向验证 | pure-ID singleton cursor/start；lazy flush；无 fast lane、marker/round/lease |
 | 8. Replay/Timemap | 已实施并定向验证 | nearest 双 probe 单 graph SQL；Timemap ID keyset `limit+1` |
 | 9. hot/cold 与 error code | 已实施并 CI benchmark | `get_url_states` 采用；21-code SMALLINT CHECK |
 | 10. sequence/物理参数（上阶段） | 已按 benchmark 决策完成 | 当时三个 Identity `CACHE 1024`；fillfactor/LZ4/BRIN/autovacuum 有意暂缓 |
@@ -67,7 +70,7 @@ PG18 实时版本为 `18.6 (Ubuntu 18.6-1.pgdg24.04+2)`，checksums on。迁移�
 fresh-baseline 前生成：
 
 ```text
-/var/backups/postgresql/webarchiver-pre-fresh-baseline-2026-08-14.dump
+/var/backups/postgresql/aichiver-pre-fresh-baseline-2026-08-14.dump
 SHA-256 bc5ee96683465a50ae4689b6d35406126400f07597c43158461a51b0ba406287
 ```
 
@@ -86,18 +89,18 @@ packed Artifact live reset 前又以 PostgreSQL superuser 生成一份包含 `pu
 的 exact whole-database custom dump：
 
 ```text
-/var/backups/postgresql/webarchiver-pre-packed-artifact-reset-2026-08-15.dump
+/var/backups/postgresql/aichiver-pre-packed-artifact-reset-2026-08-15.dump
 size 68,191 bytes
 SHA-256 1d479748838138e81203343adad2e2c7225ca14f3a948a6b3bab1012c40f60f5
 ```
 
-TOC 明确包含 `webarchiver_control.execution_gate` 的 TABLE/TABLE DATA、旧 `artifacts`/
+TOC 明确包含 `aichiver_control.execution_gate` 的 TABLE/TABLE DATA、旧 `artifacts`/
 `artifact_files` 和 `artifacts_id_seq`。该 dump 以 `--exit-on-error` 恢复到隔离库，核对 23 张
 public 表、latch `1/false/5`、旧 Artifact 五列、sequence 与行数后删除隔离库。旧 131-byte
 orphan file 1 未删除，而是移动到：
 
 ```text
-/var/backups/postgresql/webarchiver-packfiles-pre-packed-reset-2026-08-15/00000000000000000001.pack
+/var/backups/postgresql/aichiver-packfiles-pre-packed-reset-2026-08-15/00000000000000000001.pack
 SHA-256 36497946efaec1999ab040509875916b6887e663954e0f1b9206d2f384f04a80
 ```
 
@@ -108,14 +111,14 @@ reset/bootstrap。以下是 Artifact locator 本轮改造前的历史 gate 结�
 
 - `server_version_num=180006`，即 PostgreSQL 18.6；
 - database、`public` schema、23 张 public table 及其 sequence/function 均归
-  `webarchiver_owner`，owner drift 为零；
+  `aichiver_owner`，owner drift 为零；
 - `alembic_version.version_num=0001_fresh_schema`，唯一 revision 与唯一 head 一致；
 - Capture PK 为 BIGINT（当时仍有正数契约，本轮已明确取消），无 `started_at/finished_at/is_deleted`
   和 Capture FK，两个 Capture 表均为普通
   未分区表；Proxy 引用为 SMALLINT；
 - `get_urls/get_url_states/sweep_state` 新组合存在，URL digest 为 UUID，ProjectSecond 列为 INTEGER；
 - `(url_id,id)` nearest 索引、URL identity 索引和三条 `CACHE 1024` sequence 均与 frozen baseline 一致；
-- `webarchiver_control.execution_gate` 保留在私有 schema，最终 `poisoned=false`、epoch 已增长，且没有遗留
+- `aichiver_control.execution_gate` 保留在私有 schema，最终 `poisoned=false`、epoch 已增长，且没有遗留
   advisory lock。
 
 旧 `0099_final_schema` 没有 upgrade、stamp 或兼容读取路径；只能从已验证备份恢复到隔离环境。
@@ -229,12 +232,26 @@ ContentType 使用窄标量投影，避免旧 Session 值掩盖破损 graph，�
 ## 8. Sweep 执行结果
 
 持久状态缩为 `sweep_state(id=1,cursor,sweep_started_at)`。默认 batch 100；完成前缀每 1,024 settled item
-或 30 秒 lazy flush。scan position、fixed tail、FIFO、selected set 和 fast-lane claims 都是进程内状态，
-没有持久 marker/round/lease。
+或 30 秒 lazy flush。scan position、fixed tail、普通 FIFO、selected set 和 in-flight 都是进程内状态；当前 runtime
+没有 fast-feedback lane 或 production learning，也没有持久 marker/round/lease。
 
-cursor 只能落后，不能越过未结算选项；重启依据 `GetUrlState.last_attempted_at` 跳过本轮已提交 attempt。
+cursor 只能落后，不能越过未结算选项；重启依据 `GetUrlState.last_processing_attempted_at` 跳过本轮已提交 attempt。
 换轮事务写 cursor 0 与严格更大的 DB ProjectSecond；时钟未前进时事务外短等待。一个数据库只允许一个
 coordinator；多 coordinator 不在本次契约内。
+
+只有 WP-06/WP-07 另行批准后，才可增加独立、bounded、process-local fast-feedback lane：source operation known COMMIT
+后，runtime-private worker result 把本次真正 `inserted` 的 URL + `FeatureVector(X)` 交给 parent learning service；predict
+后按 `topic-learning-policy` 的 `0..1` 概率抽样，命中项才进入 fast lane。该概率不是 hard URL safety policy。fast lane
+优先于普通 FIFO，但默认每连续 8 个 fast selection 后为非空普通 queue 让出一次。它必须和普通 lane 共用 hard gate、
+URL 去重、in-flight、settlement/recovery 与 rollover barrier；fast 项被选择时 `url_id + X` 一起进入共享 in-flight
+selection，并保留到结果判定结束。普通 DB scan 和 durable cursor 始终按 `get_urls.id ASC`，不增加 lane、sample 或 claim
+数据库表。
+
+fast-feedback 目标 `process_url` 只在 `completed` 时可返回 finite `0..1` 的 `page_reward(Y)`；目标事务 known COMMIT 且
+X/Y 都存在时才调用 `learning.record(X, Y)`。原始 DOM、X、lane membership、served prediction/confidence 和 sample ledger
+均不持久化；队列满、rollback、COMMIT unknown、重启或 learning degraded 只丢快速训练机会。checkpoint 也不进入数据库：
+先原子 replace 模型文件，再原子 replace 以 model digest/update count 绑定的 calibration 文件；两次 replace 之间崩溃时
+保留有效模型并重置不匹配 calibration，不提供 bundle-level atomicity 或 exactly-once 训练。
 
 ## 9. Replay 与 Timemap 执行结果
 
@@ -353,12 +370,12 @@ autovacuum 或 BRIN。这些选项保持数据库默认或不存在，而不是�
 
 | 命令/检查 | 结果 | 证据边界 |
 |---|---|---|
-| `rtk proxy pytest -q tests/unit/test_db_models.py` | 27 passed | ORM/migration结构与不分区静态契约 |
-| `rtk proxy pytest -q tests/unit/test_schema_status.py` | 13 passed | 真实 PG18 隔离随机 test DB；含 reentrant reset/function/width/error-code drift；不是 live reset |
+| `rtk proxy pytest -q tests/integration/db/test_models.py` | 27 passed | ORM/migration结构与不分区静态契约 |
+| `rtk proxy pytest -q tests/integration/db/test_schema_status.py` | 13 passed | 真实 PG18 隔离随机 test DB；含 reentrant reset/function/width/error-code drift；不是 live reset |
 | Capture/ProjectSecond/config 定向 pytest 组 | 122 passed, 2 deselected | 默认选择；两个 integration marker 不计通过 |
-| `pytest -q -m integration tests/integration/test_capture_id_persistence.py` | 2 passed | 真实 PostgreSQL Capture persistence integration |
+| `pytest -q -m integration tests/integration/capture/test_id_persistence.py` | 2 passed | 真实 PostgreSQL Capture persistence integration |
 | replay/archive/domain/search/artifact/human-label/smoke 定向组 | 129 passed | public-wire 最终 patch 前的 subsystem 记录；最终覆盖由下方全量回归给出 |
-| `tests/unit/test_capture_id_public_wire.py` 与相关后端 wire 回归 | passed，含 9 项新增 | 公开字段、path/query/filter/body 与 OpenAPI；纯后端，不含真实 PG |
+| `tests/unit/api/routes/test_capture_id_public_wire.py` 与相关后端 wire 回归 | passed，含 9 项新增 | 公开字段、path/query/filter/body 与 OpenAPI；纯后端，不含真实 PG |
 | `rtk make test` | 5,981 collected；exit 0 | 最终全量 unit suite；Public Capture wire 聚合回归包含在内 |
 | disposable PG18 integration suite | 18 passed，8 skipped | 7 项是需显式授权的 live-network smoke；1 项缺 Playwright Firefox binary，均已审计 |
 | live app DSN schema/readiness integration | 2 passed | 使用正式 app credential 验证实时 schema/readiness |
@@ -378,12 +395,12 @@ Capture/ProjectSecond 默认选择的精确命令为：
 
 ```text
 rtk python3 -m pytest -q \
-  tests/unit/test_capture_identity.py \
-  tests/unit/test_time.py \
-  tests/unit/test_project_second_postgres.py \
-  tests/unit/test_config_validation.py \
-  tests/unit/test_runtime_settings.py \
-  tests/integration/test_capture_id_persistence.py
+  tests/unit/capture/test_identity.py \
+  tests/unit/foundations/test_time.py \
+  tests/integration/db/test_project_second.py \
+  tests/unit/application/platform/test_config_validation.py \
+  tests/integration/application/platform/test_runtime_settings.py \
+  tests/integration/capture/test_id_persistence.py
 ```
 
 ## 16. 最终回归与尚待规模验证
@@ -406,7 +423,7 @@ Artifact 三方哨兵验收，精确新结果见第 19.6 节。integration 的 8
 
 用户确认 live 开发数据可丢失后，实际执行顺序为：
 
-1. 再次核对目标为 PG18.6/5432 的 `webarchiver`、零普通连接、零 advisory lock，并复核两份备份 SHA；
+1. 再次核对目标为 PG18.6/5432 的 `aichiver`、零普通连接、零 advisory lock，并复核两份备份 SHA；
 2. provision 共同 `NOLOGIN` owner、独立 app/data/control LOGIN、私有 control schema/latch 和 `0600`
    `.env.local`，凭据未写入提交或命令输出；
 3. 在全局 exclusive advisory lease 与 data transaction fence 下执行显式 `local-reset-schema`；
@@ -416,7 +433,7 @@ Artifact 三方哨兵验收，精确新结果见第 19.6 节。integration 的 8
    再次执行 fresh reset，证明 durable latch 从 `false → true → false` 且 epoch 严格增长。
 
 Artifact packed locator 本轮又在同样的显式授权下执行了一次独立、可审计的发布序列：精确核对
-`webarchiver/public`、0 普通连接、0 advisory lock、0 prepared transaction 和新 whole-database dump；
+`aichiver/public`、0 普通连接、0 advisory lock、0 prepared transaction 和新 whole-database dump；
 先不带 bootstrap reset，证明 latch `false/5 → true/6` 且三个哨兵/pack 0 均不存在、readiness 因
 maintenance 拒绝；随后单独 bootstrap，证明 ArtifactFile/Artifact/package 都为 0、latch 重开为
 `false/7`。再次运行 bootstrap 只使维护 epoch 到 9，Artifact 0 `created_at`、三行、sequence 状态、
@@ -441,7 +458,7 @@ Artifact ID 就是物理位置，所以现有 Artifact 不得就地 relocation/r
 - [x] XXH3-128 UUID、完整 path 复核与 `original_url` 重建；
 - [x] ORM/migration 平台时间点使用 ProjectSecond；
 - [x] `get_urls/get_url_states` 热冷拆分与 21-code error adapter；
-- [x] Sweep marker/round 删除、lazy safe cursor；
+- [x] 当前 pure-ID Sweep 的 fast lane/marker/round 删除、lazy safe cursor；
 - [x] nearest 有界双 probe、graph fail closed、Timemap keyset；
 - [x] Capture 表未分区；
 - [x] 上一阶段 Identity `CACHE 1024` 用于 artifacts/get_urls/post_urls；本轮删除 Artifact sequence；
@@ -454,7 +471,7 @@ Artifact ID 就是物理位置，所以现有 Artifact 不得就地 relocation/r
 - [x] live app DSN schema/readiness integration：2 passed；
 - [x] frontend 最终 7 files/36 tests 与 TypeScript/Vite production build 通过；
 - [x] live local readiness/productization gate 与 reset 后 schema/catalog 核对通过；
-- [x] 用户授权并完成 live `webarchiver` fresh reset/bootstrap；
+- [x] 用户授权并完成 live `aichiver` fresh reset/bootstrap；
 - [x] 新 custom dump restore drill（26 表、10 行、旧 revision，隔离库已清理）；
 - [x] data-role membership/function-surface proof、恶意 wrapper canary 与 live credential proof 通过；
 - [x] benchmark CI JSON 的最终路径与 SHA 已固化；

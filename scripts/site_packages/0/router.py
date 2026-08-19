@@ -1,14 +1,17 @@
-"""Default Site-AI package.
+"""Package 0 URL routing.
 
-Package ``0`` deliberately has no site-specific behaviour.  It is maintained
-with the application source and is never published through the Site-AI
-workflow.
+Package 0 is deployed with the application and provides the recursive default
+crawler plus the persistent no-fetch policy.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from .default_site import DEFAULT_SITE
+from .no_fetch_site import NO_FETCH_SITE
 
 
-def run(ctx: Any, request: Any) -> None:
-    del ctx, request
+def route(ctx, url: str):
+    return NO_FETCH_SITE if ctx.url_blacklist.matches(url) else DEFAULT_SITE
+
+
+__all__ = ["route"]

@@ -1,0 +1,179 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { siteAiApi, siteAiKeys } from '../api';
+import type { SiteAiReviewAction } from '../types';
+import {
+  isCompleteSiteAiDiff,
+  mergeSiteAiDiffPages,
+  mergeSiteAiFileLists,
+  mergeSiteAiFilePages,
+} from '../pages';
+import { ACTIVE_JOB_STATES } from './JobList';
+import { FileBrowser } from './FileBrowser';
+import { CursorLoadMore, QueryState, formatBytes } from '@/shared/components/Console';
+import { Panel } from '@/shared/components/Panel';
+import { cursorLoadError } from '@/shared/lib/pagination';
+import { humanizeStatus, statusTone } from '@/shared/lib/status';
+import { useToast } from '@/shared/lib/toast';
+
+const RECEIPT_TITLES: Record<SiteAiReviewAction, string> = {
+  modify: 'Modification queued',
+  reject: 'Rejection queued',
+  accept: 'Acceptance queued',
+};
+
+export const JobReview = ({
+  jobId,
+  onJobSelected,
+}: {
+  jobId: number | null;
+  onJobSelected: (jobId: number) => void;
+}) => {
+  const queryClient = useQueryClient();
+  const { pushError, pushToast } = useToast();
+  const [reviewInstruction, setReviewInstruction] = useState('');
+  const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const job = useQuery({
+    queryKey: siteAiKeys.job(jobId),
+    queryFn: () => siteAiApi.job(jobId as number),
+    enabled: jobId !== null,
+    refetchInterval: (query) => {
+      const state = query.state.data?.state;
+      return state !== undefined && ACTIVE_JOB_STATES.has(state) ? 2500 : false;
+    },
+  });
+  const currentJob = job.data?.job_id === jobId ? job.data : null;
+  const candidateDigest = currentJob?.candidate_digest ?? null;
+  const jobDiff = useInfiniteQuery({
+    queryKey: siteAiKeys.diff(jobId, candidateDigest),
+    queryFn: ({ pageParam }) => siteAiApi.jobDiff(jobId as number, candidateDigest as string, pageParam),
+    initialPageParam: 0,
+    getNextPageParam: (page) => page.has_more && page.next_offset !== null
+      ? page.next_offset
+      : undefined,
+    enabled: jobId !== null && candidateDigest !== null,
+  });
+  const diffContent = useMemo(
+    () => mergeSiteAiDiffPages(jobDiff.data?.pages, candidateDigest ?? ''),
+    [candidateDigest, jobDiff.data],
+  );
+  const candidateFiles = useInfiniteQuery({
+    queryKey: siteAiKeys.candidateFiles(jobId, candidateDigest),
+    queryFn: ({ pageParam }) => siteAiApi.candidateFiles(
+      jobId as number,
+      candidateDigest as string,
+      pageParam,
+    ),
+    initialPageParam: 0,
+    getNextPageParam: (page) => page.has_more && page.next_offset !== null
+      ? page.next_offset
+      : undefined,
+    enabled: jobId !== null && candidateDigest !== null,
+  });
+  const fileList = useMemo(
+    () => mergeSiteAiFileLists(candidateFiles.data?.pages, candidateDigest ?? undefined),
+    [candidateDigest, candidateFiles.data],
+  );
+  const fileItems = fileList.value?.items ?? [];
+  useEffect(() => {
+    if (fileItems.length && !fileItems.some((item) => item.path === selectedFile)) {
+      setSelectedFile(fileItems[0].path);
+    }
+    if (!fileItems.length) setSelectedFile(null);
+  }, [fileItems, selectedFile]);
+  const candidateFile = useInfiniteQuery({
+    queryKey: siteAiKeys.candidateFile(jobId, candidateDigest, selectedFile),
+    queryFn: ({ pageParam }) => siteAiApi.candidateFile(
+      jobId as number,
+      candidateDigest as string,
+      selectedFile as string,
+      pageParam,
+    ),
+    initialPageParam: 0,
+    getNextPageParam: (page) => page.has_more && page.next_offset !== null
+      ? page.next_offset
+      : undefined,
+    enabled: jobId !== null && candidateDigest !== null && selectedFile !== null,
+  });
+  const fileContent = useMemo(
+    () => mergeSiteAiFilePages(candidateFile.data?.pages, candidateDigest ?? undefined),
+    [candidateDigest, candidateFile.data],
+  );
+
+  const refresh = () => queryClient.invalidateQueries({ queryKey: siteAiKeys.all });
+  const reviewJob = useMutation({
+    mutationFn: ({ action }: { action: SiteAiReviewAction }) => {
+      if (!currentJob) throw new Error('Select a job');
+      if (action === 'modify' && !reviewInstruction.trim()) {
+        throw new Error('Modification instruction is required');
+      }
+      const digest = currentJob.state === 'activation_failed' && action === 'modify'
+        ? null
+        : currentJob.candidate_digest ?? null;
+      return siteAiApi.reviewJob(
+        currentJob.job_id,
+        action,
+        digest,
+        currentJob.claim_epoch,
+        action === 'modify' ? reviewInstruction.trim() : undefined,
+      );
+    },
+    onSuccess: (receipt, variables) => {
+      setReviewInstruction('');
+      onJobSelected(receipt.job_id);
+      pushToast({
+        kind: 'success',
+        title: `${RECEIPT_TITLES[variables.action]} for workflow #${receipt.job_id}`,
+      });
+      void refresh();
+    },
+    onError: (error) => pushError('Review action failed', error),
+  });
+  const cancelJob = useMutation({
+    mutationFn: () => {
+      if (!currentJob) throw new Error('Select a job');
+      return siteAiApi.cancelJob(currentJob.job_id);
+    },
+    onSuccess: (receipt) => {
+      pushToast({ kind: 'success', title: `Workflow #${receipt.job_id} is canceling` });
+      void refresh();
+    },
+    onError: (error) => pushError('Cancel failed', error),
+  });
+  const allowed = new Set(currentJob?.allowed_actions ?? []);
+
+  return (
+    <Panel
+      title={currentJob ? `Workflow #${currentJob.job_id}` : 'Human review'}
+      pill={currentJob ? humanizeStatus(currentJob.state) : 'No selection'}
+      pillTone={statusTone(currentJob?.state)}
+    >
+      {jobId === null ? (
+        <div className="state">Select an unfinished job</div>
+      ) : (
+        <QueryState
+          loading={job.isPending}
+          error={!currentJob ? job.error : null}
+          staleError={currentJob ? job.error : null}
+          onRetry={() => void job.refetch()}
+        >
+          {currentJob ? (
+            <>
+              <dl className="kv-grid"><dt>Operation</dt><dd>{currentJob.operation}</dd><dt>Apex</dt><dd>{currentJob.apex_domain_id ?? 'package-wide'}</dd><dt>Target</dt><dd>{currentJob.target_package_id ?? 'not selected'}</dd><dt>Digest</dt><dd><code>{currentJob.candidate_digest ?? 'not validated'}</code></dd><dt>Latest instruction</dt><dd>{currentJob.review_instruction ?? 'none'}</dd></dl>
+              {currentJob.review ? <dl className="kv-grid"><dt>Reviewed proof</dt><dd><code>{currentJob.review.candidate_digest}</code> · epoch {currentJob.review.reviewed_epoch} · {currentJob.review.matches_candidate ? 'bound to candidate' : 'superseded'}</dd></dl> : null}
+              {candidateDigest ? <details className="detail-section" open><summary>Candidate diff</summary><QueryState loading={jobDiff.isPending} error={diffContent.error ?? (!jobDiff.data ? jobDiff.error : null)} onRetry={() => void jobDiff.refetch()}><div className="package-file-heading"><span>{formatBytes(diffContent.value?.content_bytes)} / {formatBytes(diffContent.value?.total_bytes)} · sha256 {diffContent.value?.sha256.slice(0, 12) ?? '…'}</span></div><pre className="diff-block">{diffContent.value?.content ?? ''}</pre><CursorLoadMore hasMore={jobDiff.hasNextPage} loading={jobDiff.isFetchingNextPage} error={cursorLoadError(jobDiff)} onLoad={() => void jobDiff.fetchNextPage()} onRetry={() => void jobDiff.fetchNextPage()} label="Load next diff range" /></QueryState></details> : null}
+              {candidateDigest ? <QueryState loading={candidateFiles.isPending} error={fileList.error ?? (!candidateFiles.data ? candidateFiles.error : null)} empty={fileList.value?.total === 0} emptyLabel="Candidate has no files" onRetry={() => void candidateFiles.refetch()}><div className="package-file-heading"><h3>Candidate files</h3><span>{fileList.value?.loaded ?? 0} / {fileList.value?.total ?? 0} · tree {fileList.value?.treeDigest.slice(0, 12) ?? '…'}</span></div><FileBrowser items={fileItems} selected={selectedFile} onSelect={setSelectedFile} content={fileContent.value} loading={candidateFile.isPending} hasMoreItems={candidateFiles.hasNextPage} loadingMoreItems={candidateFiles.isFetchingNextPage} itemsError={cursorLoadError(candidateFiles)} onMoreItems={() => void candidateFiles.fetchNextPage()} hasMoreContent={candidateFile.hasNextPage} loadingMoreContent={candidateFile.isFetchingNextPage} contentError={fileContent.error ?? candidateFile.error} onMoreContent={() => void candidateFile.fetchNextPage()} onRetryContent={() => void candidateFile.refetch()} /></QueryState> : null}
+              <div className="site-ai-review-actions">
+                {allowed.has('modify') ? <label className="field grow"><span>Modification instruction</span><input value={reviewInstruction} onChange={(event) => setReviewInstruction(event.target.value)} /></label> : null}
+                {allowed.has('modify') ? <button type="button" disabled={reviewJob.isPending || !reviewInstruction.trim()} onClick={() => reviewJob.mutate({ action: 'modify' })}>Request changes</button> : null}
+                {allowed.has('reject') ? <button className="secondary" type="button" disabled={reviewJob.isPending} onClick={() => window.confirm('Reject this candidate?') && reviewJob.mutate({ action: 'reject' })}>Reject</button> : null}
+                {allowed.has('accept') ? <button type="button" disabled={reviewJob.isPending || !isCompleteSiteAiDiff(diffContent.value) || Boolean(diffContent.error || jobDiff.error)} onClick={() => window.confirm('Accept this candidate and begin publication?') && reviewJob.mutate({ action: 'accept' })}>Accept</button> : null}
+                {allowed.has('cancel') ? <button className="secondary" type="button" disabled={cancelJob.isPending} onClick={() => cancelJob.mutate()}>Cancel</button> : null}
+              </div>
+            </>
+          ) : null}
+        </QueryState>
+      )}
+    </Panel>
+  );
+};

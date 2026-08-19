@@ -1,0 +1,10 @@
+{
+  "version": "topic-learning-policy-v1",
+  "admit_threshold": 60,
+  "admit_floor": 20,
+  "probabilistic_admit_per_page": 2,
+  "asset_cost_penalty": 10,
+  "ml_priority_scale": 40.0,
+  "fast_feedback_probability": 0.0
+}
+

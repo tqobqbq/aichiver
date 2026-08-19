@@ -6,12 +6,12 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 from sqlalchemy.engine import make_url
 
-from webarchiver.db.models import Base
-from webarchiver.db.roles import (
+from aichiver.db.models import Base
+from aichiver.db.roles import (
     quoted_database_role,
     set_sqlalchemy_owner_role,
 )
-from webarchiver.settings import get_settings
+from aichiver.settings import get_settings
 
 config = context.config
 settings = get_settings()

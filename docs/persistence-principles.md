@@ -6,7 +6,7 @@
 
 PostgreSQL 只保存最小身份、关系、调度和当前协调事实，以及 package 明确选择写入的数据。Artifact/object
 storage 只保存 package 明确提交的 bytes 或显式 archive capture。一次普通 Site-AI fetch、解析结果和
-`router.run` 返回默认只存在于当前 invocation 内存。
+`ProcessUrlResult`、`RenderResult` 和 handler 返回默认只存在于当前 operation 内存。
 
 ## 平台必要事实
 
@@ -16,7 +16,7 @@ storage 只保存 package 明确提交的 bytes 或显式 archive capture。一�
 - `post_urls`：显式登记或 POST archive capture 所需的 fire-once endpoint 身份；
 - `sweep_state`：GET id-watermark 完成水位与本 sweep 的 ProjectSecond 起点；不保留
   `sweep_completions` 或 durable round number；
-- `crawl_plans`：`apex_domain_id + logical entrypoint` 的 schedule/cursor 事实；
+- `crawl_plans`：`site_ai_package_id + apex_domain_id-or-NULL + task_name` 的 package-owned schedule 事实；
 - `site_ai_packages`：稳定 package ID、紧凑的 `is_active` 状态和时间；
 - `llm_jobs`：当前未完成 workflow/delete 的最小 state、target、latest instruction、digest和 claim fencing；
 - `runtime_settings`：有类型的非秘密运行默认/override；
@@ -142,16 +142,20 @@ relocation/repack。一次性初始化建立 ArtifactFile 0、空 Artifact 0 与
 
 | 行为 | 默认 durable effect |
 |---|---|
-| `ctx.http` / `ctx.browser` fetch | 无内容写入；仅 helper 限速/资源协调事实 |
-| package 自建网络 client/socket | 普通 INET socket 无宿主/公网 route，raw socket因零capability不可用；本身不创建内容事实 |
-| `router.run` 返回 | 无 |
+| `ctx.http` / `ctx.browser` 直接 fetch | fetch 调用本身无 durable effect |
+| package 自建网络 client/socket | 允许直接使用；本身不会自动创建内容事实 |
+| handler/process 返回 | 无 |
 | 日志/异常 | 仅有界运行诊断，不可装载响应正文绕过本原则 |
 
-只有 package 主动调用才写：
+默认 `fetch_url_hook` 只把 selected frontier URL 的 canonical GET 作为 standard fetch observation 暂存在当前 root
+transaction；POST 或改写到其他 URL 的请求不冒充该 observation。只有该 transaction 随 completed/skipped settlement
+COMMIT 后，它才成为 URL state fact。response body 仍不会因此自动持久化。
+
+除上述 standard observation 外，只有 package 主动调用以下 API 才写入内容或新的 URL/capture facts：
 
 | 调用 | durable effect |
 |---|---|
-| `submit_url` | GET frontier identity/discovery；不保存当前 response |
+| `ctx.urls.submit/submit_many` | GET frontier identity/discovery；不保存当前 response |
 | `store_artifact` | 指定 bytes 和 Artifact metadata；不创建 capture/record |
 | archive-capture API | 明确请求的 replayable URL/body/capture/Artifact graph |
 | `ctx.db` | package 明确给出的 transaction 内 SQL |
@@ -161,13 +165,14 @@ relocation/repack。一次性初始化建立 ArtifactFile 0、空 Artifact 0 与
 
 ## Transaction 与外部效果
 
-Validation 中 `prepare` 和 `trial` 共用一个 PostgreSQL transaction，结束时始终 rollback。普通 runtime
-和正式 prepare只有在返回、边界校验、ingress关闭、进程/RPC清空都成功后才尝试 COMMIT。
+Validation 中 `prepare` 和 `trial` 共用一个 root transaction，结束时始终 rollback。Process、periodic、frontend action
+和正式 prepare 只有在 typed return、operation-specific CAS 与 root COMMIT 明确成功后才算成功；worker result 在已知
+process tree 退出并 reap 前仍是 provisional。
 
 Rollback 不能撤销：
 
 - 网络和外部服务请求；
-- 通过平台 helper 触发的外部服务/对象存储写入；
+- 通过标准 adapter 或 package 自建 client 触发的外部服务/对象存储写入；
 - PostgreSQL sequence 的 `nextval/setval` 或 identity取号；
 - 已经产生但平台不知道结果的外部 effect。
 
@@ -176,7 +181,7 @@ COMMIT 回包不确定不能记成 rollback；相关 workflow/runtime 返回 ind
 
 ## 易失或可重建状态
 
-- GET sweep 的进程内 queue、in-flight、fast-feedback lane、fixed tail 和安全完成前缀；
+- GET sweep 的进程内 queue、in-flight、fixed tail 和安全完成前缀；
 - 候选发现的 source-target edge、anchor/DOM诊断和概率拒绝；
 - 普通网络 response、package返回、render中间结果和 agent transcript；
 - candidate workspace；由未完成 job + digest协调，不作为数据库 blob；
@@ -189,7 +194,9 @@ runtime directory不能替代 ref成为源码真相。
 
 ## 删除与数据归属
 
-删除 package只结算治理引用、运行 frame、runtime和Git ref，不自动删除、迁移或归档任何业务表/数据。
+删除 package只结算治理引用、package-owned plan/frontend rows、workflow job、runtime pointer和Git ref，
+不自动删除、迁移或归档任何业务表/数据。
+已不可达的 immutable source/browser bytes 只允许在离线全局 barrier 后物理清理。
 平台不保存“表属于哪个 package”的元数据，因此也不能安全猜测清理范围。业务数据清理由明确 SQL、
 accepted `prepare` 或独立人工操作完成。
 

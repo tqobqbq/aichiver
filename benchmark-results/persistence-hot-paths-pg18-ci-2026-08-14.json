@@ -2022,11 +2022,11 @@
     "random_table_names_validated": true,
     "scratch_database": "wa_bench_aac033d352284fed95f2d51bfb8088ee",
     "scratch_database_dropped": true,
-    "scratch_owner": "webarchiver"
+    "scratch_owner": "aichiver"
   },
-  "schema": "webarchiver.persistence-hot-paths/v1",
+  "schema": "aichiver.persistence-hot-paths/v1",
   "server": {
-    "benchmark_owner": "webarchiver",
+    "benchmark_owner": "aichiver",
     "other_client_backends_at_start": 1,
     "scratch_database": "wa_bench_aac033d352284fed95f2d51bfb8088ee",
     "settings": {

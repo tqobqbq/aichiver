@@ -9,7 +9,7 @@ import os
 import sys
 from pathlib import Path
 
-from webarchiver.g2_benchmarks.url_wpt import (
+from aichiver.g2_benchmarks.url_wpt import (
     WPT_URLTESTDATA_URL,
     download_wpt_dataset,
     load_wpt_dataset,

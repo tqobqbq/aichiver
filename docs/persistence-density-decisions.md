@@ -20,7 +20,7 @@ Artifact packed locator、零号哨兵与高频外键/冗余 CHECK 收缩均已�
 | 旧集群 | PostgreSQL 16，`16/main`，端口 5433，down；仍保留作人工回退材料 |
 | PostgreSQL 18 core global index | 不存在；本项目也不依赖该能力 |
 | Capture 物理表 | 普通未分区表，不是 partitioned table |
-| 本机 live `webarchiver` | `0001_fresh_schema`；fresh reset/bootstrap 与实时 drift/catalog 核对已通过 |
+| 本机 live `aichiver` | `0001_fresh_schema`；fresh reset/bootstrap 与实时 drift/catalog 核对已通过 |
 
 旧 `0099_final_schema` 没有被 upgrade、stamp 或伪装成 `0001`；它只保留在已校验备份与隔离 restore
 drill 中。live 数据库现在直接使用新 baseline 的 BIGINT Capture identity、ProjectSecond、无通用软删除
@@ -30,19 +30,19 @@ drill 中。live 数据库现在直接使用新 baseline 的 BIGINT Capture iden
 
 fresh-baseline 切换前新增了一个 PG18 custom-format 备份：
 
-- `/var/backups/postgresql/webarchiver-pre-fresh-baseline-2026-08-14.dump`
+- `/var/backups/postgresql/aichiver-pre-fresh-baseline-2026-08-14.dump`
   - SHA-256：`bc5ee96683465a50ae4689b6d35406126400f07597c43158461a51b0ba406287`
   - `pg_restore --list` 可读；archive 来源和工具版本均为 PostgreSQL 18.6；隔离 restore drill 已恢复
     26 张旧表、10 行与 `0099_final_schema`，逐表读取后清理临时库。
 
 packed Artifact live reset 前另生成完整数据库备份（包含私有 control schema）：
 
-- `/var/backups/postgresql/webarchiver-pre-packed-artifact-reset-2026-08-15.dump`
+- `/var/backups/postgresql/aichiver-pre-packed-artifact-reset-2026-08-15.dump`
   - SHA-256：`1d479748838138e81203343adad2e2c7225ca14f3a948a6b3bab1012c40f60f5`
   - `pg_restore --list` 与隔离 restore drill 通过；恢复出的 23 张 public 表、control latch、旧 Artifact
     五列/sequence 和行数均核对后删除临时库。
 - 旧 131-byte orphan file 1 可恢复地保存在
-  `/var/backups/postgresql/webarchiver-packfiles-pre-packed-reset-2026-08-15/`，SHA-256 为
+  `/var/backups/postgresql/aichiver-packfiles-pre-packed-reset-2026-08-15/`，SHA-256 为
   `36497946efaec1999ab040509875916b6887e663954e0f1b9206d2f384f04a80`。
 
 PG16 → PG18 系统升级前的主 SQL 备份仍保留：
@@ -52,7 +52,7 @@ PG16 → PG18 系统升级前的主 SQL 备份仍保留：
 - `/var/backups/postgresql/pre-pg18-2026-08-14.sql`
 - `/var/backups/postgresql/pg16-config-2026-08-14.tar.gz`
 
-本轮不删除 PG16 集群或备份，也没有对 live WebArchiver 数据库执行 restore 或集群切换。经用户明确
+本轮不删除 PG16 集群或备份，也没有对 live Aichiver 数据库执行 restore 或集群切换。经用户明确
 授权的 destructive 操作只有 fresh reset/bootstrap；已完成的 restore drill 仅作用于隔离临时库。
 
 ## 2. 最终选择总表
@@ -111,7 +111,7 @@ PostgreSQL 的 `SMALLINT`、`INTEGER` 和 `BIGINT` 都是有符号类型。项�
 | NULL | 只表示缺失，不与 0 混用 |
 | 负值/越界 | fail closed，不截断、不 wrap |
 
-Python `encode_project_second`、SQL `public.webarchiver_project_second(timestamptz)`、数据库默认值和
+Python `encode_project_second`、SQL `public.aichiver_project_second(timestamptz)`、数据库默认值和
 Capture ID 高位共享同一 epoch 与边界。换算不经过 binary-float Unix timestamp。
 一次性项目初始化器只记录 operational initialization time；它不生成、改写或替代
 `PROJECT_EPOCH_UTC`。固定 epoch 仍为持久格式的一部分，不受部署时间、数据库 reset 或

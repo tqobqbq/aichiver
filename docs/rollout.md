@@ -40,19 +40,21 @@ change/repair/delete。
 候选位于 Git 外的 job workspace。完整 tree digest 固定静态检查、rollback validation、人工 diff/files
 和最终 commit。任何字节、路径、file mode 增删都会清旧 digest并要求完整重验。
 
-一次 validation 只执行：
+一次 validation 在同一个一次性 trusted worker 和 root transaction 中执行：
 
 ```text
-prepare(ctx) → trial(ctx) → cleanup → ROLLBACK
+pin sealed candidate → prepare(ctx) → frontend candidate validation → trial(ctx) → ROLLBACK
 ```
 
-平台不设置 retry count。candidate hook 失败、worker crash或人工 modify 后，LLM 决定是否继续；每个新
-digest 从头验证。只有验证成功并 sealed digest 的 job 能进入 `awaiting_review`。durable `reviewed.json`
+无 frontend 时中间步骤为空；无论成功或失败都不提交 candidate 的数据库效果。平台不设置 retry count。candidate hook
+失败、worker crash或人工 modify 后，LLM 决定是否继续；每个新 digest 从 `prepare` 开始完整验证。只有验证成功并 sealed
+digest 的 job 能进入 `awaiting_review`。durable `reviewed.json`
 还绑定产生该审核轮的 `reviewed_epoch`，其值等于 job 当前 `claim_epoch`；digest 相同不代表审核轮相同。
 LLM 主动停止时按 none/create/change/repair 分支结算，不伪造成 reject review。
 
 第一次实际改变 `lifecycle.py` 以外的文件时，已有 package 进入 `updating`，引用它的所有新 request
-取消；只改变 `lifecycle.py` 时可在审核期间保持旧 snapshot active，但接受发布前仍短暂 fencing/drain。
+取消；只改变 `lifecycle.py` 时可在审核期间保持旧 snapshot active，但接受发布在改变 accepted ref/runtime
+pointer 前仍须先进入 `updating`。该 fence 只停止新准入，不排空或取消已 pin 的 operation。
 
 ## 人工动作
 
@@ -76,21 +78,31 @@ reconciler 续跑，不用孤立文件猜测结果。
 
 ### Accept
 
-Accept 以 state + expected digest + expected review epoch 锁定本轮 proof。只有这一步产生 accepted commit：
+Accept 以 state + expected digest + expected review epoch 锁定本轮 proof，并冻结包含 job/package、reviewed
+digest、expected predecessor 和 expected-old CAS 的 activation identity。只有这一步产生
+accepted commit：
 
-1. 以同 package 上一个 accepted commit 为 parent，CAS 更新 `refs/packages/<id>/accepted`；
-2. 整个 tree 相同则不创建空 commit；任何真实变化（包括仅 `lifecycle.py`）都会 commit；
-3. 导出、校验并完成新的 immutable release；
-4. 在 global+package exclusive gate内正式只运行 `prepare`；
-5. 清空 invocation 后，以旧值 CAS 激活 package/binding/job并 COMMIT；
-6. 确认 COMMIT 后完成 recovery ref/release清理并删除 finished job。
+1. 先把 job 切到 publishing，把 package 置为 `updating`；在此之后才允许改变 accepted ref/runtime
+   pointer；
+2. 以同 package 上一个 accepted commit 为 parent 准备 commit；整个 tree 相同则不创建空
+   commit，任何真实变化（包括仅 `lifecycle.py`）都会 commit；
+3. 导出并校验 exact immutable source release，再以 expected predecessor CAS 推进 accepted ref 和
+   runtime pointer，形成完整 frozen activation envelope；
+4. `activation_prepare` 只按 frozen envelope pin reviewed release，在一个 root transaction 中运行 `prepare`；
+5. 如果注册 frontend，以冻结的 source + registration identity 生成 revision，先将替换过 exact base
+   placeholder 的 browser tree fsync 并原子发布；
+6. 把 `prepare` effects、periodic/frontend registration、immutable manifest 或 tombstone、retention 和
+   package/apex/job activation CAS 在该 root transaction 中一次 COMMIT；
+7. 只有 COMMIT 明确成功或 durable readback 证明已提交后，才清理 candidate/recovery refs 并删除
+   finished job。
 
 API/UI 以 job `claim_epoch` 展示 review epoch，并在动作请求中回传 `expected_review_epoch`。新审核轮即使
 再次得到相同 digest，旧 epoch 的 modify/reject/accept 也必须 conflict，不能形成 ABA 命中。
 
-Git/ref/export 失败时不运行正式 prepare。正式 transaction 在 COMMIT 前失败会 rollback，current不变，
-pending/waiting和 updating recovery state保留。COMMIT 回包不确定时重读 package/job/apex 判定，不能盲目
-重跑 prepare或宣称 rollback。
+Git/ref/export 失败时不运行正式 prepare。正式 transaction 在 COMMIT 前失败会 rollback，DB current
+不变，pending/waiting 和 updating recovery state 保留；先行 durable 但不可达的 source/browser tree 留给精确
+identity readback 复用或离线 GC。COMMIT 回包不确定时重读 workflow/ref/pointer/DB facts 判定，不能
+盲目重跑 prepare 或宣称 rollback。
 
 ## Package Git
 
@@ -105,38 +117,52 @@ pending/waiting和 updating recovery state保留。COMMIT 回包不确定时重�
 accepted ref 表示人工接受，不单独证明正式 prepare 已激活。只有 package `active` 且 runtime snapshot
 有效，路由才准入。
 
-## 更新期间的路由
+## 更新期间的准入
 
-更新先关闭新 package frame，再等待旧 frame完成；超时终止整个旧 invocation。frame清零前不得切换
-runtime pointer。新 request 可靠确认 waiting/updating 后直接取消，不等待、不 fallback 到 package `0`，
-也不尝试 pending。
+`updating` 是新 operation 的 admission fence，不是 revision drain/lease。它禁止以该 package 为 source 的新
+process/render/periodic、尚未首次解析的 cross-apex target 以及 current static/action。新请求显式
+取消或失败，不等待、不 fallback 到 package `0`，也不尝试 pending。只有已冻结的本轮
+`activation_prepare` 可以按 exact envelope 继续；它不通过 current live resolver 重新选择 target。
 
-Scheduler 取消会推进本轮 cursor，但不写 network attempt、success/failure或结果；同步 API/render只返回
-取消。global maintenance或数据库/COMMIT结果不确定时不推进。
+已在一次 operation 内 pin predecessor source/target 的 worker、已 pin manifest/browser tree 的 static request，以及已通过
+currentness admission 的 frontend action 继续使用原 snapshot 完成；activation 不取消它们，也不把它们
+切换到新 code。因此新 `prepare` 中的 DDL/data mutation 必须与 predecessor 在途代码 online-compatible。
+破坏性 schema/data migration 只能停止所有 app/coordinator/worker 节点，取得离线全局 barrier 后执行。
+
+Scheduler 在 fence 后的未准入 URL 会按取消分支推进本轮 cursor，但不写 network attempt、
+success/failure 或结果；已准入 operation 按它 pin 的 snapshot 正常结算。global maintenance 或数据库/
+COMMIT 结果不确定时不推进。
 
 ## 删除非零 package
 
 删除是可恢复 saga，不是直接 `DELETE`：
 
-1. 在第一个短 transaction 中锁 target，创建/接管 target-scoped delete job，并立即把 target置 `updating`；
-2. fence 后禁止新 workflow/reuse/binding选择 target；
+1. 在第一个短 transaction 中锁 target，创建/接管 target-scoped delete job，并立即把 target 置
+   `updating`；
+2. fence 后禁止新 workflow/reuse/binding 选择 target，但不取消已 pin operation；
 3. 结算全部 current/pending冲突；仅 pending引用 target 的候选 binding 被取消；
 4. 为每个 current引用选择 active replacement（默认 `0`），写入各 apex pending并保持 waiting；
-5. 关闭新 frame并排空旧 frame；
-6. 最终 transaction 复查完整引用集合和 replacement active，原子切 current、清 pending/waiting、删除 job
-   和 package row；
-7. COMMIT 后清 runtime/ref/candidate，失败由 orphan cleanup重试。
+5. 最终 transaction 复查完整引用集合和 replacement active，原子切 current、清 pending/waiting、cascade
+   package-owned periodic/frontend rows，并删除 job 和 package row；
+6. 该 COMMIT 是截断新 source/target/static/action/periodic/activation admission 的线性化点。已 pin source/
+   target/static tree 或已通过 action currentness admission 的 operation 允许结束；terminal owner/job CAS 失败时
+   它的标准根事务必须 rollback，不得复活 package；
+7. COMMIT 后只撤销 runtime pointer/DB reachability 并清理未发布的私有 candidate。曾经 accepted 的
+   source/browser bytes 在线保留，只能在全部节点停止并取得离线全局 barrier 后物理 GC。
 
 `ON DELETE RESTRICT` 是遗漏引用的最后保护。COMMIT 不确定时先重读 DB。删除永不自动 drop、迁移或
 猜测 package 使用过的业务表，也不复用 package ID。
 
 ## 恢复不变量
 
-任何 crash 后，只允许收敛到：
+ref/pointer 可能在 DB activation COMMIT 前已按 frozen envelope 前进，因此 recovery 必须同时重读
+workflow/ref/pointer/DB，不能只看 package status 或某个文件。任何 crash 后，只允许收敛到：
 
-- 旧 current + 可恢复的 updating/pending/waiting；或
-- 新 current + active package + 完整 runtime snapshot。
+- DB 仍是 predecessor current，package 保持 updating/pending/waiting，并保留可分类的 frozen activation
+  journal；或
+- target current + active package + 完整且 identity 自洽的 source/frontend snapshot。
 
-不得运行半发布 snapshot、从 pending路由、把未知 COMMIT 当失败重做或在已知坏包上清除 updating fence。
+不得运行半发布 snapshot、从 pending 路由、把未知 COMMIT 当失败重做、删除已 pin operation
+仍在使用的 immutable bytes，或在已知坏包上清除 updating fence。
 实现是否达到这些不变量必须用真实 PostgreSQL、Git/FS crash injection 和 production gate integration test
 证明；文档本身不构成证明。

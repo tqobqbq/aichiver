@@ -9,7 +9,7 @@ Within this optional format, `codec.html` is one serialized representation for a
 configuration block:
 
 ```html
-<script type="application/webarchiver+codec">
+<script type="application/aichiver+codec">
 { "codec_version": 1, "holes": {} }
 </script>
 ```
@@ -109,5 +109,5 @@ append-only filename or binding policy.
 
 `codec.html` is not a free-form template language. When used, it carries a deterministic
 render/extract plan, hole metadata, and fixed page structure. Site-specific behavior
-remains ordinary package code behind `router.py:run`; the platform neither discovers nor
+remains ordinary package code behind `router.route(ctx, url)` and its returned handler; the platform neither discovers nor
 binds codec files. The format contains no package or apex identity.

@@ -10,7 +10,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: path.resolve(__dirname, '../src/webarchiver/web/dist'),
+    outDir: path.resolve(__dirname, '../src/aichiver/web/dist'),
     emptyOutDir: true,
   },
   server: {
@@ -24,6 +24,6 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
-    setupFiles: ['./src/test/setup.ts'],
+    setupFiles: ['./src/shared/test/setup.ts'],
   },
 });

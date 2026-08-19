@@ -1,145 +1,74 @@
 # 当前状态与架构债务
 
-本文回答“当前 dirty working tree 已实现什么，还必须证明或清理什么”。基线包括 staged、unstaged和
-untracked文件，不只看 `HEAD`。产品目标以 `requirements-and-framework.md` 和
-`site-ai-package-storage-simplification-plan.md` 为准。
+本文以当前 dirty working tree 为基线，区分已经落地的 as-built 结构与仍未取得的运行证据。目标合同以
+`docs/requirements-and-framework.md` 与 `docs/site-ai-package-sdk-design-and-execution-plan.md` 为准；目录 owner 以
+`docs/repository-structure.md` 为准。
 
-## 已建立的 fresh 核心
+## 已建立的运行边界
 
-### Schema 与模型
+- `0001_fresh_schema` 是唯一 PostgreSQL 18 baseline；ProjectSecond、typed capture/Artifact identity、URL cold/hot split、
+  package-owned `crawl_plans`、frontend manifest/retention 和 blacklist facts 已进入 fresh model/migration。
+- public `site_package_sdk` 与 host adapter `aichiver_site_package_sdk` 定义 typed request/result、`CaptureRef`、URL state CAS、
+  default hooks 和 context protocol；public facade 不依赖平台 runtime/application/db internals。
+- `router.route(ctx, url) -> handler`、`lifecycle.prepare/trial`、`periodic.py:TASKS` 和 `frontend.py:handle` 是唯一固定
+  package contract。旧 dispatcher、manifest、编号 crawler、兼容 adapter 和双入口不存在。
+- `src/aichiver/site_ai/runtime/` 已拆为 protocol、dispatch/worker、execution/governance operation graph、context、settlement、
+  recovery、render 和 frontend owner。dispatch 必须取得显式 services factory；默认 execution target 与显式 governance target
+  是两个入口，execution child 不导入 candidate/publication graph。
+- execution graph 只能读取 accepted/current snapshot；candidate resolver、validation、activation settlement 和 publication
+  只存在于 governance graph。application frontier/periodic/workflow 依赖窄 operation/recovery protocol，不构造 concrete worker。
+- API lifespan 由 execution、learning、governance、authoring 四个独立 runtime slot 组成。authoring preflight/provider 不可用
+  不会拖垮 accepted-package execution；governance 仍可提供事实查询、审核、删除和恢复，并让 generation 明确 unavailable。
+- learning slot 当前固定为 `DisabledLearningRuntime`：不加载 model/checkpoint，不调用 production predict/update，不创建
+  fast-feedback lane。WP-06、WP-07、WP-16B 未获批准；普通 frontier 继续按 `get_urls.id ASC`。
 
-- PostgreSQL 18 是唯一受支持的数据库基线；migration、bootstrap和schema readiness拒绝更低版本。
-- `migrations/versions/0001_fresh_schema.py` 是唯一 baseline/head；不存在旧 revision upgrade链，Capture表
-  保持不分区，也没有分库分表或global-index兼容层。
-- 持久时间点已统一为32位ProjectSecond INTEGER；数据库不保存平台`TIMESTAMPTZ`时间列。Capture非负BIGINT
-  主键使用`[0 sign][31-bit finished ProjectSecond][8-bit slot=0][24-bit 10ms duration]`，冲突只递增
-  duration tick，不使用BIGSERIAL/sequence。
-- GET/POST URL的`path_digest`已统一为完整XXH3-128 UUID，命中后复核原始`path`；proxy身份与Capture
-  引用使用SMALLINT。
-- GET frontier已拆为冷身份`get_urls`和一对一热状态`get_url_states`；scheduler显式join，attempt/scoring
-  更新不再重写包含完整path的身份tuple；`last_error_kind`以nullable SMALLINT codebook
-  保存，API仍输出稳定字符串。
-- Artifact ID以`(file_id << 40) | offset`打包23/40位永久locator，无Identity/sequence与
-  `artifacts.file_id/offset`分列。一次性initializer创建ArtifactFile 0、空Artifact 0与以NUL开头的
-  1-byte pack 0；仅在剩余soft-limit容量足够时file 0才从offset 1继续普通追加，否则按普通规则
-  rollover到file 1/offset 0。未来relocation/repack需重新设计。
-- `get_urls.id`、`post_urls.id`使用PostgreSQL Identity `CACHE 1024`，其他低速/较窄
-  sequence保持`CACHE 1`；Artifact/Capture ID不使用sequence。
-- GET/POST Capture、Artifact → ArtifactFile、`get_urls.full_domain_id`、`get_url_states.url_id`、
-  `post_urls.full_domain_id/request_content_type_code`关系刻意移除外键；正式writer和replay graph verifier
-  检查URL/domain、Artifact packed locator/file range、Content-Type、proxy和Capture ID并fail closed。
-- 平台通用`is_deleted`、默认软删除过滤和revive语义已退出metadata与运行代码。
-- GET sweep只持久`sweep_state.cursor + sweep_started_at`；completion marker、durable round number、queue、
-  in-flight和round tail不持久化。cursor按安全完成前缀低频刷盘，重启按本轮attempt时间过滤。
-- ordinary nearest replay已改为复合索引上的左右两个`LIMIT 1` probe，候选/graph阶段单SQL往返且最多两行；
-  不再为nearest物化完整URL历史，也不承诺同秒最小Capture ID。
-- 公开JSON中的Capture/Artifact identity为canonical nonnegative decimal string（`"0"`合法，`"00"`非法）；
-  数据库/Python内部仍用整数，
-  前端不经`Number`/`parseInt`转换超过`2^53-1`的ID。
-- `site_ai_packages` 只保留 ID、`updating/active`状态和时间；bootstrap seed active package `0`。
-- apex current默认 `0`、NOT NULL，并有 pending/waiting；current/pending都有 RESTRICT FK和索引。
-- crawl plan身份改为 apex+logical entrypoint。
-- unfinished `llm_jobs` 使用 fresh operation/state、claim owner/expiry和单调 claim epoch。
-- 逐文件 registry、逐 trial event和统一 record-view表已退出 fresh metadata。
+## 已建立的 ownership
 
-### Package source 与 workflow
+- `composition/` 是唯一 concrete wiring 层；`application/` 已按 archive、artifact storage、domains、execution、learning、
+  platform 和 review 分组。显式 archive、replay worker 编排和 database bootstrap 是三个窄 service。
+- API 使用 feature routes：archive、Site-AI、tables、learning topic review、通用 human labels 各有明确 owner；pagination、
+  route inventory 和 background maintenance 使用职责名，不保留扁平旧模块。
+- DB ORM 位于 `db/models/`，schema drift/reset 位于 `db/schema_status/`；migration、bootstrap 和 metadata 使用同一规范入口。
+- capture persistence、requests transport、politeness contract/backend/factory，以及 replay lookup/rewriter 都已拆为职责 package；
+  execution gate、admission 和 PostgreSQL fence 统一位于 `execution_gates/`。
+- `site_ai/package/`、`source/`、`workflow/`、`authoring/`、`runtime/` 各自拥有 primitives、source truth、治理状态机、
+  LLM transport 和 accepted execution；`site_ai` 根目录没有业务实现池。
+- operator console 采用 `app/ + features/ + shared/`，feature API/types/tests co-locate；后端已建立 owner 目录和独立
+  `tests/contract/`，所有 PostgreSQL fixture 消费者已归入 integration，WP-17 的大测试拆分和路径审计已完成。
+- 旧 module path、re-export shim、兼容 alias 和 package-root 内部 import 由 contract test 拒绝；结构迁移不为 fresh 项目
+  保留历史负担。
 
-- package tree/digest、非零共享 bare Git、每包 accepted CAS ref、线性历史和无空 commit已实现。
-- immutable release具备 complete marker、只读 export、原子 pointer和fsync恢复构件。
-- candidate按 job+digest隔离并可sealed；审核读取的diff/files来自固定 candidate。
-- durable reviewed proof以`reviewed_epoch`绑定产生它的job `claim_epoch`；API/UI回传epoch，modify/reject/accept
-  使用state+digest+epoch CAS，activation_failed modify使用state+epoch CAS，阻止同digest跨审核轮ABA。
-- current/pending/waiting workflow、none/create/reuse/change/repair、claim fencing、modify/reject/accept CAS和
-  cancel epoch fencing已有独立实现。
-- delete workflow已有target fence、冲突结算、replacement和drain/finalize saga构件，HTTP入口已接入；
-  runner、reconciler和delete coordinator已经由production runtime统一组合。
+这些事实表示结构和聚焦合同已经存在，不等于 production readiness，也不替代 WP-18 最终验证记录。
 
-### Lifecycle、路由与零持久化
+## 仍需取得的证据
 
-- 静态 package检查不import candidate，固定同步签名并解析validation/runtime LIMITS。
-- validation编排严格一次prepare→trial，共用transaction/scratch并始终rollback；没有 code-supplied entry URL 时空 trial 合法，
-  有入口时冻结验证要求至少一次真实 helper 请求，解析/持久化语义仍由候选断言和人工审核负责。
-- 正式接受编排只执行prepare，cleanup发生在activation CAS/COMMIT之前，并区分COMMIT不确定。
-- 路由gate已有RUN/CANCELLED/MAINTENANCE/INDETERMINATE、global-before-selection、current双读、package
-  shared lease和cursor settlement语义。
-- `ProductionSiteAiRuntime` 已组合execution、validation、activation、workflow/reconciler、delete、frontier、
-  plan、archive和console边界；ProjectSession/fence在COMMIT前复核并把lease持有到settlement。
-- production broker每invocation新建一条spawned-process-owned physical PostgreSQL connection，结算后关闭并
-  验证backend消失，不把data connection归还连接池。
-- 普通router fetch与返回默认不写内容；`archive_capture.py`提供显式archive graph写入。
-- fresh Site-AI API和前端工作区已提供package/job、current/pending/waiting、candidate diff/files和review动作。
+### PostgreSQL 与并发
 
-这些结论表示代码和聚焦测试存在，不等于真实PostgreSQL、目标Linux主机和多进程crash条件已经完成验证。
+- unknown-apex admission、same canonical URL insert、score CAS、processing/suppression terminal CAS；
+- coordinator leadership、cursor flush/rollover、out-of-order completion 和 COMMIT acknowledgment loss readback；
+- periodic version/token、delete/update fence、frontend manifest/readback/retention 和 activation frozen-source crash matrix；
+- fresh migration、bootstrap、schema drift、owner/role 与 reset 后重新初始化。
 
-## 必须完成或证明的工作
+PostgreSQL integration test 因环境未配置而 skip 时只能记为“未取得证据”，不能写成通过。
 
-### Production execution boundary
+### Worker、provider 与 browser
 
-`invocation_supervisor.py`、`invocation_child.py` 和 `db_broker.py` 已实现 Linux/cgroup/bubblewrap/RPC边界，
-child hello也会验证关键隔离事实；但交付前仍必须用目标环境端到端证明：
+- 真实 spawn 下的 partial frame、timeout、失联、process-group reap、callback/root cleanup 和 recovery；
+- 真实 Codex/Claude provider 的 preflight、generation、validation feedback、人工审核、activation 与 accepted execution；
+- revision placeholder/materialized digest、traversal/symlink、SPA fallback、Origin/CSRF、409/410/503 与 package render/replay
+  的 desktop/mobile browser flow。Chromium 与 Firefox 的 replay network-isolation integration 已通过，但这不替代完整 browser flow。
 
-- delegated cgroup v2 memory/PID、`cgroup.kill`和`populated=0`；
-- 独立UID/GID、mount/PID namespace、只读snapshot、quota scratch和干净environment/fd；
-- child没有项目DSN，无法绕过broker；
-- broker语句边界、有界流/backpressure、late RPC fencing和每invocation独占session；
-- rollback/COMMIT之后physical connection总是关闭且对应backend确实消失；
-- result/log/RPC/scratch/browser/helper全部使用冻结的effective limits；
-- package打印、double-fork、timeout、OOM和helper hang均不会留下进程/RPC或提前commit。
-
-在这些条件没有被目标主机证明前，readiness必须fail closed；不能使用host-process或普通process-group
-fallback并把它称为等价隔离。
-
-### 生产组合与跨进程验证
-
-生产runtime已经统一组合API、GET frontier、crawl plan、render、workflow runner、reconciler、delete coordinator
-和orphan cleanup所需边界。剩余工作是证明组合在真实部署形态下没有旁路，而不是再建立一套平行接线：
-
-- 用真实PostgreSQL和多worker验证所有直接执行入口都经过同一routing gate，global/package shared lease持续到
-  invocation cleanup和transaction settlement；
-- 故障注入验证scheduler始终区分maintenance（不取项/不推进）、waiting/updating cancellation（推进cursor但
-  不计attempt）和DB/COMMIT indeterminate（不推进）；
-- 对startup overlay、poisoned quarantine、workflow/reconciler/delete长期循环和进程重启进行集成验证；
-- 最终扫描确认运行路径只加载immutable release，没有直接从可写 `scripts/site_packages/<id>`执行的旁路。
-
-### Crash recovery 与 PostgreSQL integration test
-
-需要在commit、accepted ref CAS、export、complete marker、pointer swap、正式prepare、DB COMMIT、job cleanup
-和delete每个边界注入crash。可接受终态只有旧current+可恢复updating，或新current+active完整snapshot。
-
-`tests/integration/test_site_ai_process_broker_postgres.py` 已覆盖prepare/trial DDL/DML互见与rollback、package
-write和control CAS同事务commit、stale CAS rollback、COMMIT ack loss、partial frame、worker crash及backend
-absence。它需要显式设置 `WEBARCHIVER_TEST_POSTGRES_URL`；未配置导致的skip不是证据，而且test-only
-no-cgroup controller不能证明真实cgroup/bubblewrap。交付仍须在真实PostgreSQL和目标Linux executor上运行。
-
-fresh persistence cutover另有真实PostgreSQL 18测试覆盖ProjectSecond codec、Capture并发主键冲突、无FK
-悬空graph和nearest索引probe；100k-row PG18 CI benchmark已经记录heap/index/WAL/HOT、digest、sequence、
-TOAST合成样本和nearest的相对结果。它仍不是production-like容量证明；交付尚需10M/超`shared_buffers`、
-真实TOAST分布、长时间autovacuum、freeze/REINDEX与恢复证据。不能把理论TB估算或CI快档写成容量保证。
-
-### 历史语义防回归扫描
-
-旧 governance、record、trial、materialization、promotion、loader、worker和API实现已经不属于fresh主线，
-不再把“可能仍存在一套旧模块”列为已知架构事实。交付前仍须以源码、mounted route、前端和测试的负向
-扫描证明没有恢复下列语义；命中历史文档或明确的negative assertion不等于运行时依赖：
-
-- package多状态或固定trial成功次数；
-- manifest/编号crawler/codec配对；
-- 候选隔离数据库schema/独立受限角色/候选record promotion；
-- child-owned DB connection/commit；
-- 自动source capture、统一record或强制package provenance；
-- 旧generated-script/script-trial/review-dashboard HTTP面。
-- PG15/旧主版本兼容、平台`TIMESTAMPTZ`列、SHA-256 URL path、BIGSERIAL Capture、通用软删除、
-  sweep completion marker/durable round、ordinary nearest全量历史扫描或Capture分区。
-
-纯template-tree/codec算法和benchmark可以保留，但必须明确是可选库/历史测量，不是package契约。
+provider、browser 或 live-network smoke 未配置产生的 skip 同样只是未取得证据。disposable process 是清理与结算边界，
+不是 hostile-code protection。
 
 ### 最终验证
 
-- Python collect-only和全量unit/integration测试；
-- fresh PostgreSQL bootstrap/schema drift；
-- frontend test/build/audit；
-- Git/release crash injection和routing cursor故障矩阵；
-- `git diff --check`；
-- 对现行源码/文档执行legacy术语和旧mounted route扫描。
-
-任何一项未完成都应诚实报告，不以文档措辞将其升级为production-ready能力。
+- WP-17/18 的结构门已完成：严格收集规则统一为 `--strict-markers --import-mode=importlib`，PG fixture 只由
+  `tests/integration/conftest.py` 拥有，混合 PG/non-PG 测试文件为零；
+- 最终执行证据记录在 `docs/code-file-relayout-execution-log.md`：strict collect 共 `4615` 项，其中 `4038` 个 non-integration；
+  `4038` 个 non-integration 和 `91` 个 contract 全部通过，
+  frontend 40 个测试和 production build 通过；
+- integration 的 Chromium/Firefox replay network-isolation 2 个用例通过；其余 575 个因隔离 PostgreSQL test database
+  不可用、fresh-schema URL 未配置、provider/cgroup 或 live opt-in 缺失而 skip，均只记为“未取得证据”；
+- fresh PostgreSQL migration/bootstrap/drift/owner、真实 provider/browser/live flow 仍是环境证据缺口，不伪装成通过；
+- learning activation 未获批准，因此最终门不要求 X/Y、training 或 checkpoint flow，也不得把 dormant code 描述为已启用。

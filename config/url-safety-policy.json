@@ -1,0 +1,54 @@
+{
+  "version": "url-safety-policy-v1",
+  "allowed_schemes": ["http", "https"],
+  "auth_path_tokens": [
+    "/login",
+    "/logout",
+    "/signin",
+    "/signup",
+    "/account",
+    "/auth",
+    "/session"
+  ],
+  "utility_path_tokens": [
+    "/feed",
+    "/rss",
+    "/api/",
+    "/xmlrpc",
+    "/wp-admin"
+  ],
+  "trap_path_tokens": [
+    "/calendar",
+    "/print"
+  ],
+  "tracking_query_keys": [
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "fbclid",
+    "gclid",
+    "dclid",
+    "yclid",
+    "mc_cid",
+    "mc_eid",
+    "msclkid",
+    "spm",
+    "ref"
+  ],
+  "session_query_keys": [
+    "sid",
+    "session",
+    "sessionid",
+    "phpsessid",
+    "jsessionid"
+  ],
+  "max_url_length": 2048,
+  "max_query_length": 200,
+  "query_trap_total_value_threshold": 8,
+  "query_trap_repeated_value_threshold": 4,
+  "max_repeated_path_segment": 3,
+  "page_admit_safety_limit": 300
+}
+

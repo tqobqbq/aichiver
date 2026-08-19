@@ -5,12 +5,12 @@ __pycache__/
 .venv/
 .env
 .env.local
-src/webarchiver.egg-info/
+src/aichiver.egg-info/
 scripts/generated/*.py
 !scripts/generated/__init__.py
 frontend/node_modules/
 *.tsbuildinfo
-src/webarchiver/web/dist/
+src/aichiver/web/dist/
 build/
 # Local-only experiment workspace.
 /local_experiments/

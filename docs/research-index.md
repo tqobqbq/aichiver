@@ -8,7 +8,7 @@
 - 可选 template-tree codec 算法：`docs/template-tree-codec-contract-reference.md`
 - 脚本与主动计划：`docs/script-authoring.md`、`docs/script-runtime.md`
 - Site-AI validation、审核与发布：`docs/architecture.md`、`docs/security.md`、`docs/rollout.md`
-- Site-AI package-only 与零强制持久化目标：`docs/site-ai-package-storage-simplification-plan.md`
+- Site-AI SDK、trusted runtime 与零强制持久化目标：`docs/site-ai-package-sdk-design-and-execution-plan.md`
 - 真正未实现或待决定事项：`docs/open-questions.md`
 
 ## 已移除的实验链
@@ -27,5 +27,3 @@
 
 - `docs/g2-dataset-benchmark.md`
 - `docs/g2-readable-text-benchmark.md`
-
-`docs/2026-07-28-site-ai-real-generation-current-log.md` 是保留的历史真实评测日志，不是产品约束。

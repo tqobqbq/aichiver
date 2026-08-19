@@ -26,7 +26,7 @@ POST archive需要明确body和Content-Type：
 }
 ```
 
-控制台 Archive/Crawl页面或package `ctx.archive_capture(...)` 使用同一显式语义。mounted operator写入口
+控制台 Archive/Crawl页面或 package `ctx.archive.capture(...)` 使用同一显式语义。mounted operator写入口
 是`POST /api/archive/captures`；普通router没有隐式capture适配层。
 
 ## 写入边界
@@ -54,20 +54,20 @@ Artifact按单列UUID `content_key`（40-bit size + 88-bit hash）复用，命�
 ## 与 Site-AI runtime 的关系
 
 ```text
-router.run / prepare / trial
-  ├─ ctx.http / ctx.browser                → host-helper fetch, memory only
-  ├─ ctx.submit_url                       → GET frontier only
+router.route → handler.process_url / lifecycle.prepare / lifecycle.trial
+  ├─ ctx.http / ctx.browser                → direct in-process fetch, memory only
+  ├─ ctx.urls.submit                       → GET frontier only
   ├─ ctx.store_artifact                   → explicit bytes only
   ├─ ctx.db                               → explicit SQL only
-  └─ ctx.archive_capture                  → G1 replayable graph
+  └─ ctx.archive.capture/store_response   → G1 replayable graph
 ```
 
-package ID、candidate digest或router返回值不会自动进入capture。Validation调用archive API可能产生受当前
+package ID、candidate digest或handler返回值不会自动进入capture。Validation调用archive API可能产生受当前
 transaction控制的项目数据库写入，但网络/外部效果仍不可rollback；正式持久成功必须等待transaction
 settlement明确完成。
 
-图中的联网能力都由宿主helper执行；package无egress的网络边界与`direct` route语义见
-`docs/script-runtime.md`与`docs/security.md`。
+图中的 direct networking、root transaction 和 `CaptureRef` 语义见 `docs/script-runtime.md` 与
+`docs/security.md`。worker 是 fully trusted；context adapter 不构成网络或数据库权限边界。
 
 ## 回放
 
@@ -96,7 +96,7 @@ Python内部继续使用整数。
 
 ## CLI 与验证
 
-本机CLI的精确命令以`python3 -m webarchiver.main --help`和当前parser为准；不要从历史script ID、trial
+本机CLI的精确命令以`python3 -m aichiver.main --help`和当前parser为准；不要从历史script ID、trial
 endpoint或render hook推断API。HTTP mounted真相见`docs/api-route-inventory.md`。
 
 核心integration应证明：

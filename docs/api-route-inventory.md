@@ -10,16 +10,13 @@
 | GET | /api/archive/urls | archive | stable | search_url_identities |
 | GET | /api/captures/{capture_kind}/{capture_id} | captures | stable | get_capture |
 | GET | /api/crawl-plans | crawl-plans | stable | list_crawl_plans |
-| POST | /api/crawl-plans/{plan_id}/status | crawl-plans | stable | update_crawl_plan_status |
+| PATCH | /api/crawl-plans/{plan_id} | crawl-plans | stable | update_crawl_plan |
 | GET | /api/domains | domains | stable | list_apex_domains |
 | GET | /api/domains/{apex_domain_id}/captures | domains | stable | list_domain_captures |
 | POST | /api/domains/{apex_domain_id}/status | domains | stable | update_domain_status |
 | GET | /api/executions/recent | executions | stable | recent_executions |
 | GET | /api/executions/trace/{capture_kind}/{capture_id} | executions | stable | execution_trace |
-| GET | /api/frontier/fast-feedback-policy | frontier | stable | fast_feedback_policy |
-| PATCH | /api/frontier/fast-feedback-policy | frontier | stable | update_fast_feedback_policy |
 | GET | /api/frontier/page | frontier | stable | frontier_page |
-| POST | /api/frontier/run-next | frontier | stable | run_next_frontier |
 | GET | /api/frontier/summary | frontier | stable | frontier_summary |
 | POST | /api/frontier/{frontier_id}/retry | frontier | stable | retry_frontier |
 | POST | /api/frontier/{frontier_id}/suppress | frontier | stable | suppress_frontier |
@@ -33,6 +30,7 @@
 | GET | /api/readiness/storage | readiness | operator | get_storage_health |
 | GET | /api/replay/timegate | replay | stable | replay_timegate |
 | GET | /api/replay/timemap | replay | stable | replay_timemap |
+| GET | /api/search | search | stable | search |
 | GET | /api/settings | settings | stable | list_runtime_settings |
 | DELETE | /api/settings/{key} | settings | stable | delete_runtime_setting |
 | PUT | /api/settings/{key} | settings | stable | set_runtime_setting |
@@ -66,8 +64,15 @@
 | POST | /api/topic-review/training-examples/snapshot | topic-review | stable | snapshot_training_examples |
 | GET | /docs |  | stable | swagger_ui_html |
 | GET | /docs/oauth2-redirect |  | stable | swagger_ui_redirect |
+| GET | /frontend/{name} | site-ai-frontend | stable | current_frontend_root_without_slash |
+| GET | /frontend/{name}/ | site-ai-frontend | stable | current_frontend_root |
+| GET | /frontend/{name}/_rev/{package_revision} | site-ai-frontend | stable | revision_frontend_root_without_slash |
+| POST | /frontend/{name}/_rev/{package_revision}/_action | site-ai-frontend | stable | frontend_action |
+| GET | /frontend/{name}/_rev/{package_revision}/{asset_path:path} | site-ai-frontend | stable | revision_frontend_asset |
+| GET | /frontend/{name}/{asset_path:path} | site-ai-frontend | stable | current_frontend_path |
 | GET | /health |  | stable | health |
 | GET | /openapi.json |  | stable | openapi |
+| GET | /package-render/{capture_kind}/{capture_id} | site-ai-render | stable | render_package_capture |
 | GET | /redoc |  | stable | redoc_html |
 | GET, POST | /render/{timestamp_text}/{original_url:path} | replay | stable | render_archive |
 | GET | /{spa_path:path} |  | stable | spa_fallback |
