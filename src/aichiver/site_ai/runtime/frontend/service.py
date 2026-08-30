@@ -7,11 +7,11 @@ from uuid import uuid4
 from sqlalchemy.orm import Session
 from site_package_sdk import FrontendActionRequest, FrontendActionResult
 
-from aichiver.site_ai.package.layout import default_package_layout
 from aichiver.site_ai.runtime.frontend.models import (
     CurrentSourceResolver,
     FrontendAsset,
     FrontendCurrentUnavailable,
+    FrontendIntegrityError,
     FrontendManifest,
     FrontendNotFound,
     FrontendReleaseGone,
@@ -21,7 +21,10 @@ from aichiver.site_ai.runtime.frontend.models import (
     ResolvedFrontendRelease,
 )
 from aichiver.site_ai.runtime.frontend.repository import FrontendReleaseRepository
-from aichiver.site_ai.runtime.frontend.resolver import FrontendCurrentnessResolver
+from aichiver.site_ai.runtime.frontend.resolver import (
+    FrontendCurrentnessResolver,
+    resolve_deployment_frontend,
+)
 from aichiver.site_ai.runtime.frontend.storage import FrontendReleaseStorage
 from aichiver.site_ai.runtime.protocol.codec import (
     decode_operation_result,
@@ -32,7 +35,6 @@ from aichiver.site_ai.runtime.protocol.contracts import (
     OperationKind,
 )
 from aichiver.site_ai.runtime.protocol.operations import OperationEnvelope
-from aichiver.site_ai.runtime.snapshots import CurrentPackageSnapshots
 from aichiver.site_ai.runtime.worker import (
     TrustedPackageWorker,
     WorkerCrashed,
@@ -40,8 +42,6 @@ from aichiver.site_ai.runtime.worker import (
     WorkerProtocolError,
     WorkerTimedOut,
 )
-from aichiver.site_ai.source.accepted import AcceptedSourceReader
-from aichiver.site_ai.source.current import CurrentReleaseReader
 
 
 class FrontendActionError(FrontendRuntimeError):
@@ -112,8 +112,10 @@ class FrontendRuntime:
         worker: FrontendWorker | None = None,
         resolver_attempts: int = 3,
     ) -> None:
-        if not callable(getattr(releases, "current", None)):
-            raise TypeError("releases must define current(package_id)")
+        if not callable(getattr(releases, "resolve", None)):
+            raise TypeError(
+                "releases must define resolve(package_id, current_commit_oid)"
+            )
         if type(storage) is not FrontendReleaseStorage:
             raise TypeError("storage must be FrontendReleaseStorage")
         self.releases = releases
@@ -121,6 +123,7 @@ class FrontendRuntime:
         self.repository = repository or FrontendReleaseRepository()
         self.worker = worker or TrustedPackageWorker()
         self.resolver_attempts = resolver_attempts
+        self.deployment_frontend = resolve_deployment_frontend(releases)
 
     def resolver(self, session: Session) -> FrontendCurrentnessResolver:
         return FrontendCurrentnessResolver(
@@ -128,6 +131,7 @@ class FrontendRuntime:
             self.releases,
             self.repository,
             attempts=self.resolver_attempts,
+            deployment_frontend=self.deployment_frontend,
         )
 
     def resolve_current(
@@ -136,7 +140,9 @@ class FrontendRuntime:
         name: str,
     ) -> ResolvedFrontendRelease:
         try:
-            return self.resolver(session).current(name)
+            resolved = self.resolver(session).current(name)
+            self._materialize_deployment(resolved.manifest)
+            return resolved
         except FrontendRuntimeError as exc:
             raise _translate_frontend_lookup_error(exc) from exc
 
@@ -147,7 +153,9 @@ class FrontendRuntime:
         package_revision: str,
     ) -> FrontendManifest:
         try:
-            return self.resolver(session).static(name, package_revision)
+            manifest = self.resolver(session).static(name, package_revision)
+            self._materialize_deployment(manifest)
+            return manifest
         except FrontendRuntimeError as exc:
             raise _translate_frontend_lookup_error(exc) from exc
 
@@ -169,6 +177,25 @@ class FrontendRuntime:
             raise FrontendAssetNotFoundError(str(exc)) from exc
         except FrontendRuntimeError as exc:
             raise _translate_frontend_lookup_error(exc) from exc
+
+    def _materialize_deployment(self, manifest: FrontendManifest) -> None:
+        if manifest.package_id != 0:
+            return
+        deployment = self.deployment_frontend
+        if (
+            deployment is None
+            or deployment.manifest.identity != manifest.identity
+            or manifest.registration is None
+        ):
+            raise FrontendIntegrityError(
+                "application deployment frontend identity changed"
+            )
+        self.storage.materialize(
+            package_id=manifest.package_id,
+            source_root=deployment.source.source,
+            registration=manifest.registration,
+            package_revision=manifest.package_revision,
+        )
 
     def run_action(
         self,
@@ -210,18 +237,6 @@ class FrontendRuntime:
             raise FrontendActionOutcomeIndeterminate(str(exc)) from exc
 
 
-def build_default_frontend_runtime() -> FrontendRuntime:
-    layout = default_package_layout()
-    releases = CurrentReleaseReader(layout, AcceptedSourceReader(layout))
-    storage = FrontendReleaseStorage(
-        layout.state_root / "runtime" / "frontend" / "releases"
-    )
-    return FrontendRuntime(
-        releases=CurrentPackageSnapshots(releases),
-        storage=storage,
-    )
-
-
 __all__ = [
     "FrontendActionError",
     "FrontendActionFailed",
@@ -234,5 +249,4 @@ __all__ = [
     "FrontendRuntime",
     "FrontendUnavailableError",
     "FrontendWorker",
-    "build_default_frontend_runtime",
 ]

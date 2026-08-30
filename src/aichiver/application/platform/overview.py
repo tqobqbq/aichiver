@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from aichiver.db.models import ApexDomain, GetUrl, GetUrlState, SiteAiPackage
-from aichiver.time import unix_seconds
 
 
 def frontier_queue_summary(db: Session) -> dict[str, object]:
-    total = db.query(GetUrl).count()
-    suppressed = (
-        db.query(GetUrlState)
-        .filter(GetUrlState.suppression_reason.is_not(None))
-        .count()
+    total, suppressed, failed = (
+        db.query(
+            func.count(GetUrl.id),
+            func.count(GetUrlState.url_id).filter(
+                GetUrlState.suppression_reason.is_not(None)
+            ),
+            func.count(GetUrlState.url_id).filter(
+                GetUrlState.last_processing_error_kind.is_not(None)
+            ),
+        )
+        .select_from(GetUrl)
+        .outerjoin(GetUrlState, GetUrlState.url_id == GetUrl.id)
+        .one()
     )
-    failed = (
-        db.query(GetUrlState)
-        .filter(GetUrlState.last_processing_error_kind.is_not(None))
-        .count()
-    )
+    total = int(total or 0)
+    suppressed = int(suppressed or 0)
+    failed = int(failed or 0)
     return {
         "total": total,
         "eligible": total - suppressed,
@@ -29,31 +35,61 @@ def frontier_queue_summary(db: Session) -> dict[str, object]:
 
 
 def site_ai_operator_summary(db: Session) -> dict[str, object]:
-    rows = db.query(SiteAiPackage).order_by(SiteAiPackage.id.desc()).limit(12).all()
-    status_counts: dict[str, int] = {}
-    for row in rows:
-        status = site_ai_package_status(row)
-        status_counts[status] = status_counts.get(status, 0) + 1
+    rows = (
+        db.query(
+            SiteAiPackage,
+            func.count(ApexDomain.id)
+            .filter(ApexDomain.site_ai_package_id == SiteAiPackage.id)
+            .label("current_binding_count"),
+            func.count(ApexDomain.id)
+            .filter(ApexDomain.pending_site_ai_package_id == SiteAiPackage.id)
+            .label("pending_binding_count"),
+            func.count().over().label("package_count"),
+            func.count()
+            .filter(SiteAiPackage.is_active.is_(True))
+            .over()
+            .label("active_package_count"),
+            func.count()
+            .filter(SiteAiPackage.is_active.is_(False))
+            .over()
+            .label("updating_package_count"),
+        )
+        .outerjoin(
+            ApexDomain,
+            or_(
+                ApexDomain.site_ai_package_id == SiteAiPackage.id,
+                ApexDomain.pending_site_ai_package_id == SiteAiPackage.id,
+            ),
+        )
+        .group_by(SiteAiPackage.id)
+        .order_by(SiteAiPackage.id.desc())
+        .limit(8)
+        .all()
+    )
+    if rows:
+        total = int(rows[0][3] or 0)
+        status_counts = {
+            status: count
+            for status, count in (
+                ("active", int(rows[0][4] or 0)),
+                ("updating", int(rows[0][5] or 0)),
+            )
+            if count
+        }
+    else:
+        total = 0
+        status_counts = {}
     return {
-        "total": len(rows),
-        "status_counts": dict(sorted(status_counts.items())),
+        "total": total,
+        "status_counts": status_counts,
         "packages": [
             {
-                "id": row.id,
-                "status": site_ai_package_status(row),
-                "current_binding_count": (
-                    db.query(ApexDomain)
-                    .filter(ApexDomain.site_ai_package_id == row.id)
-                    .count()
-                ),
-                "pending_binding_count": (
-                    db.query(ApexDomain)
-                    .filter(ApexDomain.pending_site_ai_package_id == row.id)
-                    .count()
-                ),
-                "updated_at": unix_seconds(row.updated_at),
+                "id": package.id,
+                "status": site_ai_package_status(package),
+                "current_binding_count": int(current_count or 0),
+                "pending_binding_count": int(pending_count or 0),
             }
-            for row in rows[:8]
+            for package, current_count, pending_count, *_counts in rows
         ],
     }
 

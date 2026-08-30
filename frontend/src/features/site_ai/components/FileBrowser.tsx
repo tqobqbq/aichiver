@@ -47,7 +47,7 @@ export const FileBrowser = ({
           <FileCode2 size={15} />
           <span>{item.path}</span>
           <small>
-            {item.type} · {formatBytes(item.size)}{item.executable ? ' · executable' : ''}
+            {formatBytes(item.size)}{item.executable ? ' · executable' : ''}
           </small>
         </button>
       ))}
@@ -72,8 +72,8 @@ export const FileBrowser = ({
         <div>
           <strong>{content?.path ?? selected}</strong>
           <small>
-            {content?.encoding ?? '…'} · {formatBytes(content?.content_bytes)} / {formatBytes(content?.size)}
-            {content?.executable ? ' · executable' : ''} · sha256 {content?.sha256.slice(0, 12) ?? '…'}
+            {content?.type ?? '…'} · {content?.encoding ?? '…'} · {formatBytes(content?.content_bytes)} / {formatBytes(content?.size)}
+            {content?.executable ? ' · executable' : ''}
           </small>
         </div>
         <pre className="code-block">{content?.content ?? ''}</pre>

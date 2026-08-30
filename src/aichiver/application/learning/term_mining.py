@@ -13,12 +13,14 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 from charset_normalizer import from_bytes
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from aichiver.application.learning.label_authority import authoritative_page_label
 from aichiver.application.learning.review_payloads import normalize_term_key
 from aichiver.db.enums import TopicPageLabel, TopicTermStatus
 from aichiver.db.models import (
-    GetUrlState,
+    GetCapture,
     TopicPageLabelRecord,
     TopicTermCandidate,
 )
@@ -50,6 +52,12 @@ _LEXICAL_VERSION = "shared-lexical-v1"
 _MATCHER_VERSION = "topic-matcher-v2"
 _CANDIDATE_GENERATOR_VERSION = "contrastive-miner-v5"
 _MAX_PER_CORPUS_LIMIT = 2_000
+
+@dataclass(frozen=True, slots=True)
+class _CaptureEvidence:
+    url_id: int
+    capture_id: int
+
 
 _RUN_FIELDS = (
     "run_id",
@@ -119,7 +127,7 @@ def mine_topic_terms_from_content(
 
     params = parameters or TermMiningParameters()
     loader = text_loader or _load_capture_text
-    profile = _runtime_profile(db)
+    profile = runtime_topic_profile(db)
     snapshot = _lexicon_snapshot(profile)
     per_corpus_limit = max(
         1,
@@ -141,17 +149,16 @@ def mine_topic_terms_from_content(
     }
     capture_rows = _capture_rows(db, limit=per_corpus_limit * 4)
     verified_captures = _verified_capture_map(db, capture_rows)
-    labels = _latest_page_labels(db, [int(row.url_id) for row in capture_rows])
+    labels = _authoritative_page_labels(
+        db,
+        [row.url_id for row in capture_rows],
+    )
     documents: list[MinedDocument] = []
     input_ids: list[tuple[int, int]] = []
     corpus_manifest: list[tuple[str, str, str, int, int]] = []
-    for url_state in capture_rows:
-        capture_id = url_state.last_complete_get_capture_id
-        if capture_id is None:
-            scanned["unreadable"] += 1
-            continue
-        url_id = int(url_state.url_id)
-        capture_id = int(capture_id)
+    for evidence in capture_rows:
+        url_id = evidence.url_id
+        capture_id = evidence.capture_id
         selection = verified_captures[capture_id]
         text = _verified_capture_text(
             db,
@@ -288,7 +295,15 @@ def mine_topic_terms_from_content(
     return result
 
 
-def _capture_rows(db: Session, *, limit: int):
+def _capture_rows(db: Session, *, limit: int) -> list[_CaptureEvidence]:
+    latest = (
+        select(
+            GetCapture.url_id.label("url_id"),
+            func.max(GetCapture.id).label("capture_id"),
+        )
+        .group_by(GetCapture.url_id)
+        .subquery("latest_get_captures")
+    )
     labeled_ids: list[int] = []
     seen_labeled_ids: set[int] = set()
     for (url_id,) in (
@@ -304,46 +319,36 @@ def _capture_rows(db: Session, *, limit: int):
             labeled_ids.append(value)
             seen_labeled_ids.add(value)
 
-    labeled_rows = []
+    labeled_by_id: dict[int, _CaptureEvidence] = {}
     if labeled_ids:
-        by_id = {
-            int(row.url_id): row
-            for row in db.query(GetUrlState)
-            .filter(
-                GetUrlState.url_id.in_(labeled_ids),
-                GetUrlState.last_complete_get_capture_id.isnot(None),
+        for url_id, capture_id in db.execute(
+            select(latest.c.url_id, latest.c.capture_id).where(
+                latest.c.url_id.in_(labeled_ids)
             )
-            .all()
-        }
-        labeled_rows = [by_id[url_id] for url_id in labeled_ids if url_id in by_id]
-
-    recent_rows = (
-        db.query(GetUrlState)
-        .filter(
-            GetUrlState.last_complete_get_capture_id.isnot(None),
-        )
-        .order_by(GetUrlState.url_id.desc())
-        .limit(limit)
-        .all()
-    )
-    seen = {int(row.url_id) for row in labeled_rows}
-    return [
-        *labeled_rows,
-        *(row for row in recent_rows if int(row.url_id) not in seen),
+        ):
+            labeled_by_id[int(url_id)] = _CaptureEvidence(
+                int(url_id), int(capture_id)
+            )
+    labeled_rows = [
+        labeled_by_id[url_id] for url_id in labeled_ids if url_id in labeled_by_id
     ]
+    recent_rows = [
+        _CaptureEvidence(int(url_id), int(capture_id))
+        for url_id, capture_id in db.execute(
+            select(latest.c.url_id, latest.c.capture_id)
+            .order_by(latest.c.url_id.desc())
+            .limit(limit)
+        )
+    ]
+    seen = {row.url_id for row in labeled_rows}
+    return [*labeled_rows, *(row for row in recent_rows if row.url_id not in seen)]
 
 
 def _verified_capture_map(
     db: Session,
-    rows: list[GetUrlState],
+    rows: list[_CaptureEvidence],
 ) -> dict[int, ReplaySelection]:
-    capture_ids = list(
-        dict.fromkeys(
-            int(row.last_complete_get_capture_id)
-            for row in rows
-            if row.last_complete_get_capture_id is not None
-        )
-    )
+    capture_ids = list(dict.fromkeys(row.capture_id for row in rows))
     verified: dict[int, ReplaySelection] = {}
     batch_size = capture_lookup.MAX_CAPTURE_SELECTION_BATCH_SIZE
     for offset in range(0, len(capture_ids), batch_size):
@@ -373,7 +378,7 @@ def _verified_capture_text(
     return loader(db, url_id, selection, raw)
 
 
-def _latest_page_labels(
+def _authoritative_page_labels(
     db: Session,
     url_ids: list[int],
 ) -> dict[int, TopicPageLabel]:
@@ -387,10 +392,14 @@ def _latest_page_labels(
         )
         .all()
     )
-    latest: dict[int, TopicPageLabel] = {}
+    grouped: dict[int, list[TopicPageLabelRecord]] = {}
     for row in rows:
-        latest.setdefault(int(row.url_id), row.label)
-    return latest
+        grouped.setdefault(int(row.url_id), []).append(row)
+    return {
+        url_id: selected.label
+        for url_id, group in grouped.items()
+        if (selected := authoritative_page_label(group)) is not None
+    }
 
 
 def _corpus_bucket(
@@ -423,7 +432,7 @@ def _corpus_bucket(
     return None, "grey_band"
 
 
-def _runtime_profile(db: Session) -> TopicProfile:
+def runtime_topic_profile(db: Session) -> TopicProfile:
     profile = load_topic_profile(get_settings())
     approved = (
         db.query(TopicTermCandidate)
@@ -497,7 +506,7 @@ def _load_capture_text(
 
 
 def _readable_text_from_artifact_bytes(raw: bytes) -> str | None:
-    text = _decode_artifact_bytes(raw)
+    text = decode_artifact_document(raw)
     stripped = text.lstrip()
     if stripped.startswith("{"):
         try:
@@ -514,7 +523,7 @@ def _readable_text_from_artifact_bytes(raw: bytes) -> str | None:
     return preview or None
 
 
-def _decode_artifact_bytes(raw: bytes) -> str:
+def decode_artifact_document(raw: bytes) -> str:
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:

@@ -35,13 +35,10 @@ def test_package_status_filter_is_the_fresh_two_state_vocabulary(api) -> None:
     )
 
 
-def test_default_package_browser_reads_immutable_deployment(api) -> None:
+def test_default_package_browser_reads_application_deployment_source(api) -> None:
     client, _db, console = api
-    snapshot = console.releases.current(0)
-    deployed_router = (snapshot.source / "router.py").read_text()
-    (console.layout.default_package_root / "router.py").write_text(
-        "def route(ctx, url):\n    raise RuntimeError('mutable')\n"
-    )
+    deployed_router = "def route(ctx, url):\n    raise RuntimeError('deployed')\n"
+    (console.layout.default_package_root / "router.py").write_text(deployed_router)
 
     files = client.get("/api/site-ai/packages/0/files")
     router = client.get("/api/site-ai/packages/0/files/router.py")
@@ -51,6 +48,7 @@ def test_default_package_browser_reads_immutable_deployment(api) -> None:
         "lifecycle.py",
         "router.py",
     ]
+    assert files.json()["current_commit_oid"] is None
     assert router.status_code == 200
     assert router.json()["encoding"] == "utf-8"
     assert router.json()["content"] == deployed_router

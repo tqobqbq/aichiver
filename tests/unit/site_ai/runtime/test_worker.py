@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from site_package_sdk import RenderResult
+from site_package_sdk import ProcessUrlResult, RenderResult
 from aichiver.site_ai.runtime.limits import (
     DEFAULT_RENDER_RESULT_MAX_BYTES,
     DEFAULT_WORKER_RESULT_MAX_BYTES,
@@ -15,6 +15,10 @@ from aichiver.site_ai.runtime.limits import (
     worker_result_max_bytes_for_render,
 )
 from aichiver.site_ai.runtime.protocol.codec import encode_operation_result
+from aichiver.site_ai.runtime.private_result import (
+    PrivateProcessResult,
+    encode_private_process_result,
+)
 from aichiver.site_ai.runtime.validation import (
     PackageReturnContractError,
     require_render_result,
@@ -44,6 +48,19 @@ def test_worker_runs_one_operation_in_a_distinct_process() -> None:
     assert first["pid"] != second["pid"]
 
 
+def test_worker_decodes_host_private_process_receipt_before_delivery() -> None:
+    public = encode_operation_result(ProcessUrlResult.completed(page_reward=0.5))
+    result = _worker("return_envelope").execute(
+        encode_private_process_result(public, known_commit=True)
+    )
+
+    assert type(result) is PrivateProcessResult
+    assert result.public_result == public
+    assert result.known_commit is True
+    assert result.discoveries == ()
+    assert result.summaries == ()
+
+
 def test_worker_returns_typed_remote_failure() -> None:
     with pytest.raises(WorkerExecutionError) as raised:
         _worker("fail_operation").execute({})
@@ -54,6 +71,19 @@ def test_worker_returns_typed_remote_failure() -> None:
 def test_worker_rejects_exit_without_a_complete_frame() -> None:
     with pytest.raises(WorkerCrashed):
         _worker("exit_without_result").execute({})
+
+
+@pytest.mark.parametrize(
+    "target",
+    ("return_then_exit_nonzero", "return_then_signal", "return_then_hang"),
+)
+def test_worker_rejects_provisional_frame_after_abnormal_exit(target: str) -> None:
+    with pytest.raises(WorkerCrashed, match="exited after its result"):
+        _worker(
+            target,
+            worker_exit_grace_seconds=0.05,
+            cleanup_grace_seconds=0.05,
+        ).execute({"value": "provisional"})
 
 
 def test_worker_timeout_terminates_and_reaps() -> None:
@@ -114,7 +144,7 @@ def test_default_worker_target_is_the_execution_entrypoint() -> None:
     worker = TrustedPackageWorker(timeout_seconds=5)
 
     assert worker.target == (
-        "aichiver.site_ai.runtime.execution_entrypoint:"
+        "aichiver.composition.execution_worker_entrypoint:"
         "dispatch_execution_envelope"
     )
     with pytest.raises(WorkerExecutionError):

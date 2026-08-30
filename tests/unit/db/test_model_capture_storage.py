@@ -27,7 +27,6 @@ def test_archive_capture_rows_store_only_finalized_capture_facts() -> None:
         "artifact_id",
         "url_id",
         "content_type_code",
-        "proxy_endpoint_id",
         "http_status",
         "final_url_override",
     ]
@@ -38,7 +37,6 @@ def test_archive_capture_rows_store_only_finalized_capture_facts() -> None:
         "response_artifact_id",
         "url_id",
         "content_type_code",
-        "proxy_endpoint_id",
         "http_status",
         "final_url_override",
     ]
@@ -60,22 +58,20 @@ def test_fresh_schema_keeps_only_query_backed_archive_indexes() -> None:
     assert index_columns("artifacts") == set()
     assert index_columns("get_urls") == set()
     assert index_columns("post_urls") == set()
-    assert index_columns("get_captures") == {
-        ("url_id", "id"),
-        ("artifact_id", "id"),
-    }
+    assert index_columns("get_captures") == {("url_id", "id")}
     assert index_columns("post_captures") == {
         ("url_id", "id"),
         ("request_artifact_id", "url_id", "id"),
-        ("response_artifact_id", "id"),
     }
     assert ("subdomain",) not in index_columns("full_domains")
-    assert index_columns("topic_term_candidates") == set()
+    assert index_columns("topic_term_candidates") == {
+        ("is_approved", "term", "id"),
+    }
 
 
 def test_artifact_identity_uses_one_native_fixed_width_uuid() -> None:
     table = Base.metadata.tables["artifacts"]
-    assert list(table.c.keys()) == ["id", "created_at", "content_key"]
+    assert list(table.c.keys()) == ["id", "content_key"]
     assert {"file_id", "offset", "size_bytes", "content_hash"}.isdisjoint(
         table.c.keys()
     )

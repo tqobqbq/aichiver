@@ -78,6 +78,9 @@ def test_site_ai_workflow_store_and_runner_have_one_canonical_layout() -> None:
         "store.py",
         "transitions.py",
     }
+    store_init = parse_python(store_root / "__init__.py")
+    assert len(store_init.body) == 1
+    assert ast.get_docstring(store_init) is not None
 
     assert (runner_root / "facade.py").exists() is False
     assert {path.name for path in runner_root.glob("*.py")} == {
@@ -104,54 +107,36 @@ def test_site_ai_package_primitives_have_one_canonical_home() -> None:
         "errors.py",
         "layout.py",
         "path_safety.py",
-        "tree.py",
     }
 
 
 def test_site_ai_source_stores_have_one_canonical_owned_layout() -> None:
     expected_layouts = {
-        "candidates": {
-            "__init__.py",
-            "files.py",
-            "lock.py",
-            "maintenance.py",
-            "metadata.py",
-            "models.py",
-            "publication.py",
-            "reviews.py",
-            "store.py",
-            "workspace.py",
-        },
-        "releases": {
-            "__init__.py",
-            "files.py",
-            "materialization.py",
-            "models.py",
-            "pointers.py",
-            "store.py",
-        },
         "repository": {
             "__init__.py",
+            "commits.py",
             "errors.py",
+            "exports.py",
             "lock.py",
             "maintenance.py",
             "models.py",
+            "oid.py",
             "process.py",
-            "publication.py",
             "refs.py",
             "store.py",
-            "trees.py",
         },
     }
     source_root = ROOT / "src/aichiver/site_ai/source"
     assert {path.name for path in source_root.glob("*.py")} == {
         "__init__.py",
-        "accepted.py",
         "contracts.py",
         "current.py",
-        "errors.py",
-        "release_integrity.py",
+        "exports.py",
+        "workspaces.py",
     }
+    assert (source_root / "errors.py").exists() is False
+    assert (source_root / "candidates").exists() is False
+    assert (source_root / "releases").exists() is False
 
     edges = import_edges()
     for package, expected_files in expected_layouts.items():
@@ -169,13 +154,3 @@ def test_site_ai_source_stores_have_one_canonical_owned_layout() -> None:
             module for module in leaf_modules if store_module in edges[module]
         )
         assert store_back_edges == []
-
-    release_init = parse_python(source_root / "releases/__init__.py")
-    imports = [node for node in release_init.body if isinstance(node, ast.ImportFrom)]
-    assert len(imports) == 1
-    assert imports[0].level == 1
-    assert imports[0].module == "store"
-    assert {alias.name for alias in imports[0].names} == {
-        "PackageRelease",
-        "PackageReleaseStore",
-    }

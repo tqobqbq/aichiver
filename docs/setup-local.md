@@ -54,14 +54,19 @@ AICHIVER_PACKAGE_RENDER_ORIGIN=http://package-render.localhost:8000
 APP、replay 和 package-render 必须是三个不同 origin。反向代理必须保留 Host、scheme、raw path 和 query，不能解码或合并
 嵌入 URL 的 `%2F`、`%23` 和 `//`。
 
-Site-AI authoring CLI 默认使用 Codex；这只影响离线生成器：
+Site-AI authoring generation plane 默认使用 Codex CLI；该选择同时影响 CLI/API 触发的生成与 authoring preflight，但不影响
+DB-current/Package 0 execution：
 
 ```ini
-AICHIVER_LLM_CLI_PROVIDER=codex
 AICHIVER_LLM_CLI_SANDBOX_PROVIDER=none
 ```
 
-不要把 CLI token、`CODEX_HOME`、provider 私有配置或 package worker DSN 写入 prompt、candidate、review payload 或日志。
+不要把CLI token、`CODEX_HOME`或provider私有配置无意义地复制进prompt、candidate、review payload或日志。Authoring invocation
+直接把正式项目数据库的应用 DSN 以`AICHIVER_DATABASE_URL`交给受信模型，同时以`DATABASE_URL`提供同一连接的
+libpq URL（例如`psql --dbname "$DATABASE_URL"`），并通过
+`AICHIVER_ARTIFACT_PACKFILE_ROOT`、`AICHIVER_SOURCE_PATHS_JSON`和`AICHIVER_CANDIDATE_ROOT`提供原packfile根、当前源码输入与
+普通candidate目录；真实network/proxy和shell/Python同样直接可用。无需配置authoring专用role、round-local数据库或自定义
+Site-AI MCP；DSN仍不应进入candidate源码、review payload或普通日志。
 
 ## 3. 初始化 Fresh Database
 
@@ -97,12 +102,42 @@ make local-readiness
 make local-gate
 ```
 
-operator console 源码位于 `frontend/`，构建产物位于 `src/aichiver/web/dist`。package frontend 在 authoring 阶段自行构建，
-产物留在 package candidate 中，activation 再物化 revision-addressed browser release。
+PostgreSQL integration tests只使用一个显式管理入口`AICHIVER_TEST_POSTGRES_URL`。它必须属于专用的
+`LOGIN CREATEDB CREATEROLE`测试角色；fixture只创建并删除由该角色拥有、名称严格匹配
+`wa_test_<32位十六进制>`的隔离数据库。owner-role与execution-gate测试还会创建并回收严格命名的临时roles，因此需要
+`CREATEROLE`。不要复用默认`NOCREATEDB NOCREATEROLE`的应用账号，也不要把应用数据库本身当作测试数据库：
 
-真实 PostgreSQL 与 live network tests 必须显式提供对应环境变量；未配置产生的 skip 不是交付证据。readiness 分别返回
-execution 的 schema/storage/frontier 硬门，以及 execution、disabled learning、governance、authoring 四个 runtime slot；
+```sql
+CREATE ROLE aichiver_test LOGIN CREATEDB CREATEROLE
+  NOSUPERUSER NOREPLICATION NOBYPASSRLS;
+CREATE DATABASE aichiver_test OWNER aichiver_test;
+REVOKE ALL ON DATABASE aichiver_test FROM PUBLIC;
+```
+
+用交互式`\password aichiver_test`设置密码，然后在未提交的`.env.local`中加入：
+
+```ini
+AICHIVER_TEST_POSTGRES_URL=postgresql+psycopg://aichiver_test:change-me@localhost:5432/aichiver_test
+```
+
+```bash
+make test-integration
+```
+
+schema migration/readiness与其余数据库 integration test共用这一个入口，不再需要第二个测试 DSN。缺失 URL、连接失败或
+缺少上述数据库/角色管理权限都会令显式 integration run 失败，不会以 skip 冒充通过。
+
+operator console 源码位于 `frontend/`，构建产物位于 `src/aichiver/web/dist`。package frontend 在 authoring 阶段自行构建，
+产物留在package candidate中，并由source根可选strict`frontend.json`声明`name/static_root`；activation从exact revision纯解析该
+descriptor，再确定性物化revision-addressed browser bytes。descriptor缺失表示不注册frontend。
+
+真实 PostgreSQL 与 live network tests 必须显式提供对应环境变量；live network测试的skip不是交付证据。readiness 分别返回
+execution 的revision/bootstrap/frontier/current-source light硬门，以及 execution、configured-disabled learning、governance、authoring 四个 API
+runtime slot；coordinator-only model/RPC/lane 不被 API readiness 穿透查询，当前 policy 也仍为 disabled。
 authoring preflight/provider 失败不会把 execution 判为 unavailable。它不检查不存在的 runtime permission boundary。
+
+`make local-readiness`和HTTP高频状态使用light采样，不扫描完整schema catalog，也不做storage deep probe；
+`make local-gate`/`productization-gate`才运行deep schema与storage诊断，并复用同一次deep采样。
 
 ## 5. 启动
 

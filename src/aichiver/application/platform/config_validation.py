@@ -5,13 +5,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from aichiver.execution_gates.url_policy import (
-    URL_SAFETY_POLICY_FIELDS,
-    load_url_safety_policy,
-)
 from aichiver.learning.discovery.policy import (
-    TOPIC_LEARNING_POLICY_FIELDS,
+    PolicyError,
     load_topic_learning_policy,
+    topic_learning_policy_from_json,
 )
 from aichiver.learning.topic.profile import load_topic_profile
 from aichiver.settings import Settings, get_settings
@@ -23,41 +20,13 @@ _TOPIC_REQUIRED_LISTS = (
     "approved_terms",
 )
 _TOPIC_SEED_URL_FIELDS = frozenset({"url", "source", "priority", "language"})
-_URL_SAFETY_REQUIRED_LISTS = (
-    "allowed_schemes",
-    "auth_path_tokens",
-    "utility_path_tokens",
-    "trap_path_tokens",
-    "tracking_query_keys",
-    "session_query_keys",
-)
-_URL_SAFETY_POSITIVE_INTS = (
-    "max_url_length",
-    "max_query_length",
-    "query_trap_total_value_threshold",
-    "query_trap_repeated_value_threshold",
-    "max_repeated_path_segment",
-    "page_admit_safety_limit",
-)
-_TOPIC_LEARNING_POSITIVE_INTS = ("admit_threshold",)
-_TOPIC_LEARNING_NONNEGATIVE_INTS = (
-    "admit_floor",
-    "probabilistic_admit_per_page",
-    "asset_cost_penalty",
-)
-
-
 def validate_config(
     settings: Settings | None = None,
     *,
-    url_safety_policy_path: str | Path | None = None,
     topic_learning_policy_path: str | Path | None = None,
 ) -> dict[str, object]:
     settings = settings or get_settings()
     topic_path = Path(settings.topic_profile_path)
-    url_safety_path = Path(
-        url_safety_policy_path or "config/url-safety-policy.json"
-    )
     topic_learning_path = Path(
         topic_learning_policy_path or "config/topic-learning-policy.json"
     )
@@ -68,16 +37,6 @@ def validate_config(
         errors.extend(_validate_topic_payload(topic_payload))
         if not any(error["scope"] == "topic_profile" for error in errors):
             load_topic_profile(settings)
-
-    url_safety_payload = _read_object(
-        url_safety_path,
-        "url_safety_policy",
-        errors,
-    )
-    if url_safety_payload is not None:
-        errors.extend(_validate_url_safety_payload(url_safety_payload))
-        if not any(error["scope"] == "url_safety_policy" for error in errors):
-            load_url_safety_policy(url_safety_path)
 
     topic_learning_payload = _read_object(
         topic_learning_path,
@@ -95,7 +54,6 @@ def validate_config(
         "status": "valid" if not errors else "invalid",
         "single_active_topic_profile": True,
         "topic_profile_path": str(topic_path),
-        "url_safety_policy_path": str(url_safety_path),
         "topic_learning_policy_path": str(topic_learning_path),
         "errors": errors,
     }
@@ -161,125 +119,28 @@ def _validate_seed_urls(value: object) -> list[dict[str, str]]:
     return errors
 
 
-def _validate_url_safety_payload(
-    payload: dict[str, Any],
-) -> list[dict[str, str]]:
-    errors: list[dict[str, str]] = []
-    unknown = sorted(set(payload) - URL_SAFETY_POLICY_FIELDS)
-    if unknown:
-        errors.append(
-            {
-                "scope": "url_safety_policy",
-                "field": "$",
-                "message": "unknown fields: " + ", ".join(unknown),
-            }
-        )
-    version = payload.get("version")
-    if not isinstance(version, str) or not version.strip():
-        errors.append(
-            {
-                "scope": "url_safety_policy",
-                "field": "version",
-                "message": "must be a non-empty string",
-            }
-        )
-    for key in _URL_SAFETY_REQUIRED_LISTS:
-        if not _is_string_list(payload.get(key)):
-            errors.append(
-                {
-                    "scope": "url_safety_policy",
-                    "field": key,
-                    "message": "must be a list of strings",
-                }
-            )
-    allowed_schemes = payload.get("allowed_schemes")
-    if isinstance(allowed_schemes, list) and set(allowed_schemes) - {"http", "https"}:
-        errors.append(
-            {
-                "scope": "url_safety_policy",
-                "field": "allowed_schemes",
-                "message": "only http/https are allowed",
-            }
-        )
-    for key in _URL_SAFETY_POSITIVE_INTS:
-        if not _is_positive_int(payload.get(key)):
-            errors.append(
-                {
-                    "scope": "url_safety_policy",
-                    "field": key,
-                    "message": "must be a positive integer",
-                }
-            )
-    return errors
-
 
 def _validate_topic_learning_payload(
     payload: dict[str, Any],
 ) -> list[dict[str, str]]:
-    errors: list[dict[str, str]] = []
-    unknown = sorted(set(payload) - TOPIC_LEARNING_POLICY_FIELDS)
-    if unknown:
-        errors.append(
+    try:
+        topic_learning_policy_from_json(payload)
+    except PolicyError as exc:
+        message = str(exc)
+        field = message.split(" ", 1)[0]
+        roots = {"version", "mode", "value", "admission", "fast_feedback", "sweep"}
+        if field not in roots and not field.startswith(
+            ("value.", "admission.", "fast_feedback.", "sweep.")
+        ):
+            field = "$"
+        return [
             {
                 "scope": "topic_learning_policy",
-                "field": "$",
-                "message": "unknown fields: " + ", ".join(unknown),
+                "field": field,
+                "message": message,
             }
-        )
-    version = payload.get("version")
-    if not isinstance(version, str) or not version.strip():
-        errors.append(
-            {
-                "scope": "topic_learning_policy",
-                "field": "version",
-                "message": "must be a non-empty string",
-            }
-        )
-    for key in _TOPIC_LEARNING_POSITIVE_INTS:
-        if not _is_positive_int(payload.get(key)):
-            errors.append(
-                {
-                    "scope": "topic_learning_policy",
-                    "field": key,
-                    "message": "must be a positive integer",
-                }
-            )
-    for key in _TOPIC_LEARNING_NONNEGATIVE_INTS:
-        if not _is_nonnegative_int(payload.get(key)):
-            errors.append(
-                {
-                    "scope": "topic_learning_policy",
-                    "field": key,
-                    "message": "must be a non-negative integer",
-                }
-            )
-    if not _is_nonnegative_number(payload.get("ml_priority_scale")):
-        errors.append(
-            {
-                "scope": "topic_learning_policy",
-                "field": "ml_priority_scale",
-                "message": "must be a non-negative number",
-            }
-        )
-    if not _is_probability(payload.get("fast_feedback_probability")):
-        errors.append(
-            {
-                "scope": "topic_learning_policy",
-                "field": "fast_feedback_probability",
-                "message": "must be a number in [0, 1]",
-            }
-        )
-    admit_threshold = payload.get("admit_threshold")
-    admit_floor = payload.get("admit_floor")
-    if _is_positive_int(admit_threshold) and _is_nonnegative_int(admit_floor) and admit_floor >= admit_threshold:
-        errors.append(
-            {
-                "scope": "topic_learning_policy",
-                "field": "admit_floor",
-                "message": "must be lower than admit_threshold",
-            }
-        )
-    return errors
+        ]
+    return []
 
 
 def _is_string_list(value: object) -> bool:
@@ -289,23 +150,3 @@ def _is_string_list(value: object) -> bool:
 def _is_http_url(value: str) -> bool:
     parsed = urlparse(value)
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
-
-
-def _is_positive_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _is_nonnegative_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
-def _is_nonnegative_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
-
-
-def _is_probability(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and 0 <= value <= 1
-    )

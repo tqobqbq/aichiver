@@ -1,10 +1,38 @@
 {
-  "version": "topic-learning-policy-v1",
-  "admit_threshold": 60,
-  "admit_floor": 20,
-  "probabilistic_admit_per_page": 2,
-  "asset_cost_penalty": 10,
-  "ml_priority_scale": 40.0,
-  "fast_feedback_probability": 0.0
+  "version": "topic-learning-policy-v2",
+  "mode": "disabled",
+  "value": {
+    "aggregate_top_k": 8,
+    "aggregate_power": 4.0,
+    "aggregate_saturation": 1.6094379124341003,
+    "lower_bound_expansion_floor": 0.8,
+    "weak_expansion_scale": 0.2,
+    "weak_expansion_min_weight": 0.05
+  },
+  "admission": {
+    "threshold": 0.6,
+    "floor": 0.2,
+    "cold_exploration": 0.9,
+    "mature_exploration": 0.02
+  },
+  "fast_feedback": {
+    "uniform_exploration_probability": 0.1,
+    "capacity": 256,
+    "max_burst": 8
+  },
+  "sweep": {
+    "urgency_max": 1000000,
+    "threshold_initial": 1000000,
+    "threshold_min": 1,
+    "target_fraction": 0.1,
+    "adapt_rate": 0.25,
+    "deadband": 0.05,
+    "min_change_factor": 0.8,
+    "max_change_factor": 1.25,
+    "interest_floor": 0.05,
+    "uncertainty_weight": 0.5,
+    "base_interval_seconds": 86400.0,
+    "completion_exponent": 0.5,
+    "urgency_scale": 1000000.0
+  }
 }
-

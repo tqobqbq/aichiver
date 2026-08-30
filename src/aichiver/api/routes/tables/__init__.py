@@ -1,1 +1,0 @@
-"""Table browsing HTTP adapters."""

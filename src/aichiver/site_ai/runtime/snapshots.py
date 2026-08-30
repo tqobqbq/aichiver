@@ -14,7 +14,16 @@ from aichiver.site_ai.runtime.protocol.operations import (
     ValidationOperation,
 )
 from aichiver.site_ai.source.contracts import RuntimeSnapshot
-from aichiver.site_ai.source.current import CurrentReleaseReader
+
+
+class CurrentSnapshotReader(Protocol):
+    def current(self, package_id: object) -> RuntimeSnapshot: ...
+
+    def resolve(
+        self,
+        package_id: object,
+        current_commit_oid: object | None,
+    ) -> RuntimeSnapshot: ...
 
 
 class FrontendActionResolver(Protocol):
@@ -31,14 +40,28 @@ class CurrentPackageSnapshots:
 
     def __init__(
         self,
-        reader: CurrentReleaseReader,
+        reader: CurrentSnapshotReader,
     ) -> None:
-        if type(reader) is not CurrentReleaseReader:
-            raise TypeError("reader must be CurrentReleaseReader")
+        if not callable(getattr(reader, "current", None)) or not callable(
+            getattr(reader, "resolve", None)
+        ):
+            raise TypeError("reader must define current() and resolve()")
         self.__reader = reader
 
     def current(self, package_id: object) -> RuntimeSnapshot:
         snapshot = self.__reader.current(package_id)
+        if type(snapshot) is not RuntimeSnapshot:
+            raise PackageSnapshotError(
+                "current package reader returned the wrong snapshot type"
+            )
+        return snapshot
+
+    def resolve(
+        self,
+        package_id: object,
+        current_commit_oid: object | None,
+    ) -> RuntimeSnapshot:
+        snapshot = self.__reader.resolve(package_id, current_commit_oid)
         if type(snapshot) is not RuntimeSnapshot:
             raise PackageSnapshotError(
                 "current package reader returned the wrong snapshot type"
@@ -76,6 +99,7 @@ class ExecutionSnapshotResolver:
 
 
 __all__ = [
+    "CurrentSnapshotReader",
     "CurrentPackageSnapshots",
     "ExecutionSnapshotResolver",
     "FrontendActionResolver",

@@ -72,7 +72,7 @@ def encode_operation(operation: Operation) -> tuple[_OperationKind, dict[str, ob
         return kind, {
             "job_id": operation.job_id,
             "candidate_id": operation.candidate_id,
-            "tree_digest": operation.tree_digest,
+            "candidate_commit_oid": operation.candidate_commit_oid,
         }
     if type(operation) is ActivationPrepareOperation:
         return kind, {
@@ -81,9 +81,10 @@ def encode_operation(operation: Operation) -> tuple[_OperationKind, dict[str, ob
             "expected_claim_owner": operation.expected_claim_owner,
             "expected_claim_epoch": operation.expected_claim_epoch,
             "expected_current_package_id": operation.expected_current_package_id,
-            "expected_commit": operation.expected_commit,
-            "reviewed_digest": operation.reviewed_digest,
-            "expected_pointer_predecessor": operation.expected_pointer_predecessor,
+            "candidate_commit_oid": operation.candidate_commit_oid,
+            "expected_current_commit_oid": operation.expected_current_commit_oid,
+            "frontend_registered_name": operation.frontend_registered_name,
+            "frontend_static_root": operation.frontend_static_root,
         }
     if type(operation) is PeriodicOperation:
         selection = operation.selection
@@ -108,11 +109,9 @@ def encode_operation(operation: Operation) -> tuple[_OperationKind, dict[str, ob
         return kind, {
             "package_id": operation.package_id,
             "package_revision": operation.package_revision,
-            "source_commit_oid": operation.source_commit_oid,
-            "source_digest": operation.source_digest,
+            "source_revision": operation.source_revision,
             "registered_name": operation.registered_name,
             "static_root": operation.static_root,
-            "materialized_digest": operation.materialized_digest,
             "action": operation.request.action,
             "payload": _normalize_json(
                 operation.request.payload,
@@ -160,17 +159,17 @@ def decode_operation(kind: object, payload: object) -> Operation:
     if kind == "validation":
         value = _exact_dict(
             payload,
-            {"job_id", "candidate_id", "tree_digest"},
+            {"job_id", "candidate_id", "candidate_commit_oid"},
             "validation payload",
         )
         return ValidationOperation(
             job_id=_text(value["job_id"], "job_id", minimum_bytes=1, maximum_bytes=128),
             candidate_id=_signed_int32(value["candidate_id"], "candidate_id"),
-            tree_digest=_text(
-                value["tree_digest"],
-                "tree_digest",
-                minimum_bytes=64,
-                maximum_bytes=64,
+            candidate_commit_oid=_text(
+                value["candidate_commit_oid"],
+                "candidate_commit_oid",
+                minimum_bytes=1,
+                maximum_bytes=128,
             ),
         )
     if kind == "activation_prepare":
@@ -182,9 +181,10 @@ def decode_operation(kind: object, payload: object) -> Operation:
                 "expected_claim_owner",
                 "expected_claim_epoch",
                 "expected_current_package_id",
-                "expected_commit",
-                "reviewed_digest",
-                "expected_pointer_predecessor",
+                "candidate_commit_oid",
+                "expected_current_commit_oid",
+                "frontend_registered_name",
+                "frontend_static_root",
             },
             "activation_prepare payload",
         )
@@ -205,22 +205,26 @@ def decode_operation(kind: object, payload: object) -> Operation:
                 value["expected_current_package_id"],
                 "expected_current_package_id",
             ),
-            expected_commit=_text(
-                value["expected_commit"],
-                "expected_commit",
-                minimum_bytes=40,
-                maximum_bytes=64,
+            candidate_commit_oid=_text(
+                value["candidate_commit_oid"],
+                "candidate_commit_oid",
+                minimum_bytes=1,
+                maximum_bytes=128,
             ),
-            reviewed_digest=_text(
-                value["reviewed_digest"],
-                "reviewed_digest",
-                minimum_bytes=64,
-                maximum_bytes=64,
+            expected_current_commit_oid=_optional_text(
+                value["expected_current_commit_oid"],
+                "expected_current_commit_oid",
+                maximum_bytes=128,
             ),
-            expected_pointer_predecessor=_optional_text(
-                value["expected_pointer_predecessor"],
-                "expected_pointer_predecessor",
-                maximum_bytes=64,
+            frontend_registered_name=_optional_text(
+                value["frontend_registered_name"],
+                "frontend_registered_name",
+                maximum_bytes=120,
+            ),
+            frontend_static_root=_optional_text(
+                value["frontend_static_root"],
+                "frontend_static_root",
+                maximum_bytes=500,
             ),
         )
     if kind == "periodic":
@@ -283,11 +287,9 @@ def decode_operation(kind: object, payload: object) -> Operation:
             {
                 "package_id",
                 "package_revision",
-                "source_commit_oid",
-                "source_digest",
+                "source_revision",
                 "registered_name",
                 "static_root",
-                "materialized_digest",
                 "action",
                 "payload",
             },
@@ -301,14 +303,11 @@ def decode_operation(kind: object, payload: object) -> Operation:
                 minimum_bytes=1,
                 maximum_bytes=43,
             ),
-            source_commit_oid=_optional_text(
-                value["source_commit_oid"], "source_commit_oid", maximum_bytes=64
-            ),
-            source_digest=_text(
-                value["source_digest"],
-                "source_digest",
-                minimum_bytes=64,
-                maximum_bytes=64,
+            source_revision=_text(
+                value["source_revision"],
+                "source_revision",
+                minimum_bytes=1,
+                maximum_bytes=128,
             ),
             registered_name=_text(
                 value["registered_name"],
@@ -321,12 +320,6 @@ def decode_operation(kind: object, payload: object) -> Operation:
                 "static_root",
                 minimum_bytes=1,
                 maximum_bytes=500,
-            ),
-            materialized_digest=_text(
-                value["materialized_digest"],
-                "materialized_digest",
-                minimum_bytes=64,
-                maximum_bytes=64,
             ),
             request=FrontendActionRequest(
                 action=_text(
@@ -350,7 +343,10 @@ def _encode_operation_result_payload(
 ) -> dict[str, object]:
     if kind == "process_url" and type(result) is ProcessUrlResult:
         if result.outcome == "completed":
-            return {"outcome": "completed"}
+            return {
+                "outcome": "completed",
+                "page_reward": result.page_reward,
+            }
         if result.outcome == "skipped":
             return {"outcome": "skipped", "reason_code": result.reason_code}
         return {
@@ -390,8 +386,22 @@ def _decode_operation_result_payload(
             raise _OperationCodecError("process_url result must be an object")
         outcome = value.get("outcome")
         if outcome == "completed":
-            _exact_dict(value, {"outcome"}, "process_url result")
-            return ProcessUrlResult.completed()
+            item = _exact_dict(
+                value,
+                {"outcome", "page_reward"},
+                "process_url result",
+            )
+            reward = item["page_reward"]
+            if reward is None:
+                return ProcessUrlResult.completed()
+            if isinstance(reward, bool) or not isinstance(reward, (int, float)):
+                raise _OperationCodecError("page_reward must be numeric or null")
+            try:
+                return ProcessUrlResult.completed(page_reward=float(reward))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise _OperationCodecError(
+                    "page_reward must be finite and in 0..1"
+                ) from exc
         if outcome == "skipped":
             item = _exact_dict(value, {"outcome", "reason_code"}, "process_url result")
             return ProcessUrlResult.skipped(

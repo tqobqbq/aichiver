@@ -14,6 +14,8 @@ def test_python_tests_use_one_importlib_collection_rule() -> None:
     support_modules = {
         "tests/contract/import_graph.py",
         "tests/contract/repository_structure_support.py",
+        "tests/helpers/learning_rpc_targets.py",
+        "tests/helpers/postgres_learning_worker.py",
         "tests/helpers/process_targets.py",
         "tests/unit/db/schema_support.py",
         "tests/unit/execution_gates/support.py",

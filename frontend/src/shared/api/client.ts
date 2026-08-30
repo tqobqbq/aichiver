@@ -43,7 +43,7 @@ const parseErrorDetail = (raw: string): string => {
   return raw;
 };
 
-export const request = async <T>(url: string, init?: RequestInit): Promise<T> => {
+const request = async <T>(url: string, init?: RequestInit): Promise<T> => {
   const response = await fetch(url, {
     ...init,
     headers: {
@@ -66,11 +66,8 @@ export const getJson = <T>(url: string): Promise<T> => request<T>(url);
 export const getNoStoreJson = <T>(url: string): Promise<T> => request<T>(url, { cache: 'no-store' });
 export const postJson = <T>(url: string, payload: unknown = {}): Promise<T> =>
   request<T>(url, { method: 'POST', body: JSON.stringify(payload) });
-export const putJson = <T>(url: string, payload: unknown): Promise<T> =>
-  request<T>(url, { method: 'PUT', body: JSON.stringify(payload) });
 export const patchJson = <T>(url: string, payload: unknown): Promise<T> =>
   request<T>(url, { method: 'PATCH', body: JSON.stringify(payload) });
-export const deleteJson = <T>(url: string): Promise<T> => request<T>(url, { method: 'DELETE' });
 
 export const queryString = (
   values: Record<string, string | number | null | undefined>,

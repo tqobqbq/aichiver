@@ -4,11 +4,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from aichiver.api.deps import db_session
-from aichiver.api.routes.archive.schemas import (
-    capture_graph_http_error,
+from aichiver.api.pagination import (
+    CursorError,
+    cursor_http_error,
+    cursor_int,
     decode_cursor,
     encode_cursor,
 )
+from aichiver.api.routes.archive.schemas import capture_graph_http_error
 from aichiver.application.archive import queries as archive_queries
 from aichiver.replay.capture_lookup import (
     ReplayGraphError,
@@ -18,6 +21,7 @@ from aichiver.replay.capture_lookup import (
 
 
 router = APIRouter()
+_CURSOR_SCOPE = "archive-url-identities"
 
 
 @router.get("/urls")
@@ -36,7 +40,25 @@ def search_url_identities(
             status_code=400,
             detail="capture_kind must be all, get, or post",
         )
-    positions = decode_cursor(cursor) if cursor else {"get": 0, "post": 0}
+    search = q.strip()
+    filters = {
+        "search": search,
+        "capture_kind": capture_kind,
+        "http_status": http_status,
+        "from_second": from_second,
+        "to_second": to_second,
+    }
+    try:
+        if cursor:
+            key = decode_cursor(cursor, _CURSOR_SCOPE, filters=filters)
+            positions = {
+                "get": cursor_int(key, "get"),
+                "post": cursor_int(key, "post"),
+            }
+        else:
+            positions = {"get": 0, "post": 0}
+    except CursorError as exc:
+        raise cursor_http_error(exc) from exc
     candidates: list[archive_queries.UrlIdentityCandidate] = []
     try:
         if capture_kind in {"all", "get"}:
@@ -44,8 +66,8 @@ def search_url_identities(
                 archive_queries.url_identity_candidates(
                     db,
                     kind="get",
-                    after_id=int(positions.get("get", 0)),
-                    search=q.strip(),
+                    after_id=positions["get"],
+                    search=search,
                     http_status=http_status,
                     from_second=from_second,
                     to_second=to_second,
@@ -57,8 +79,8 @@ def search_url_identities(
                 archive_queries.url_identity_candidates(
                     db,
                     kind="post",
-                    after_id=int(positions.get("post", 0)),
-                    search=q.strip(),
+                    after_id=positions["post"],
+                    search=search,
                     http_status=http_status,
                     from_second=from_second,
                     to_second=to_second,
@@ -80,7 +102,9 @@ def search_url_identities(
         ],
         "has_more": len(candidates) > limit,
         "next_cursor": (
-            encode_cursor(next_positions) if len(candidates) > limit else None
+            encode_cursor(_CURSOR_SCOPE, next_positions, filters=filters)
+            if len(candidates) > limit
+            else None
         ),
     }
 
@@ -122,12 +146,20 @@ def _verified_url_candidate_selections(
                 selections,
                 strict=True,
             ):
-                capture_id = _integer_id(candidate.capture_id, "Capture id")
+                capture_id = archive_queries.validate_archive_integer_id(
+                    candidate.capture_id,
+                    "Capture id",
+                )
                 archive_queries.validate_archive_selection(
                     selection,
                     kind=kind,
                     capture_id=capture_id,
-                    url_ids={_integer_id(candidate.url_id, "URL id")},
+                    url_ids={
+                        archive_queries.validate_archive_integer_id(
+                            candidate.url_id,
+                            "URL id",
+                        )
+                    },
                     original_url=candidate.original_url,
                 )
                 key = kind, capture_id
@@ -137,12 +169,5 @@ def _verified_url_candidate_selections(
         return verified
     except (ReplayGraphError, TypeError, ValueError, OverflowError) as exc:
         raise capture_graph_http_error(exc) from exc
-
-
-def _integer_id(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ReplayGraphError(f"{label} must be an integer")
-    return value
-
 
 __all__ = ["router", "search_url_identities"]

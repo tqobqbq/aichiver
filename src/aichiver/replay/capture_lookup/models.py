@@ -46,7 +46,6 @@ class _ReplayGraph:
     response_written_bytes: int | None
     response_content_type_id: int | None
     response_content_type_name: str | None
-    proxy_id: int | None
     request_artifact: Artifact | None = None
     request_file_id: int | None = None
     request_written_bytes: int | None = None

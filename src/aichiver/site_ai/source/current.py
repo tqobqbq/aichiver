@@ -1,113 +1,92 @@
-"""Read-only current package release resolution for execution."""
+"""DB-authoritative current package revision resolution."""
 
 from __future__ import annotations
 
-from typing import Protocol
+from collections.abc import Callable
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from aichiver.db.models import SiteAiPackage
 from aichiver.site_ai.package.layout import PackageLayout, package_id
 from aichiver.site_ai.source.contracts import (
-    AcceptedSource,
     PackageReleaseError,
-    RuntimePointerConflict,
     RuntimeSnapshot,
+    require_source_revision,
 )
-from aichiver.site_ai.source.release_integrity import (
-    git_tree_oid,
-    read_default_pointer,
-    read_runtime_pointer,
-    verify_default_deployment,
-    verify_release_files,
-)
-
-
-class AcceptedSourceResolver(Protocol):
-    def accepted(self, package_id: object) -> AcceptedSource | None: ...
+from aichiver.site_ai.source.exports import CommitExportStore
 
 
 class CurrentReleaseReader:
-    """Resolve a stable current frame without exposing publication methods."""
-
-    __slots__ = ("__accepted", "__layout")
+    """Resolve Package 0 from deployment source and other packages from DB+Git."""
 
     def __init__(
         self,
         layout: PackageLayout,
-        accepted: AcceptedSourceResolver,
+        exports: CommitExportStore,
+        session_factory: Callable[[], Session],
+        *,
+        application_deployment_revision: str,
     ) -> None:
-        if not isinstance(layout, PackageLayout):
-            raise TypeError("layout must be PackageLayout")
-        if not callable(getattr(accepted, "accepted", None)):
-            raise TypeError("accepted must define accepted(package_id)")
-        self.__layout = layout
-        self.__accepted = accepted
+        if exports.layout is not layout:
+            raise ValueError("current reader and export store layouts differ")
+        if not callable(session_factory):
+            raise TypeError("session_factory must be callable")
+        revision = require_source_revision(application_deployment_revision)
+        self._layout = layout
+        self._exports = exports
+        self._session_factory = session_factory
+        self._application_deployment_revision = revision
 
     def current(self, package_id_value: object) -> RuntimeSnapshot:
         package = package_id(package_id_value)
         if package == 0:
-            return self.__current_default()
+            return self.resolve(0, None)
 
-        first_bytes, pointer = read_runtime_pointer(self.__layout, package)
-        commit = str(pointer["commit_oid"])
-        accepted = self.__accepted.accepted(package)
-        if accepted is None or accepted.commit_oid != commit:
-            raise PackageReleaseError("runtime pointer differs from accepted Git ref")
-        verified = verify_release_files(
-            self.__layout,
+        session = self._session_factory()
+        try:
+            row = session.execute(
+                select(
+                    SiteAiPackage.is_active,
+                    SiteAiPackage.current_commit_oid,
+                ).where(SiteAiPackage.id == package)
+            ).one_or_none()
+        finally:
+            session.close()
+        if row is None or row.is_active is not True or row.current_commit_oid is None:
+            raise PackageReleaseError("package has no active current revision")
+        return self.resolve(package, row.current_commit_oid)
+
+    def resolve(
+        self,
+        package_id_value: object,
+        current_commit_oid: object | None,
+    ) -> RuntimeSnapshot:
+        """Resolve an already-read DB revision without a second database query."""
+
+        package = package_id(package_id_value)
+        if package == 0:
+            if current_commit_oid is not None:
+                raise PackageReleaseError("Package 0 must not have a Git revision")
+            source = self._layout.default_package_root
+            if not source.is_dir() or source.is_symlink():
+                raise PackageReleaseError("Package 0 deployment source is unavailable")
+            return RuntimeSnapshot(
+                package_id=0,
+                source=source,
+                revision=self._application_deployment_revision,
+            )
+        if current_commit_oid is None:
+            raise PackageReleaseError("non-default package has no current revision")
+        exported = self._exports.materialize(
             package_id=package,
-            commit_oid=commit,
-            expected_digest=pointer["candidate_digest"],
+            commit_oid=current_commit_oid,
         )
-        snapshot = verified.snapshot
-        if (
-            snapshot.tree_oid != accepted.tree_oid
-            or git_tree_oid(
-                verified.tree,
-                object_id_length=len(accepted.tree_oid),
-            )
-            != accepted.tree_oid
-        ):
-            raise PackageReleaseError("runtime release source differs from accepted Git")
-        if not _pointer_matches_snapshot(pointer, snapshot):
-            raise PackageReleaseError("runtime pointer metadata is inconsistent")
-        try:
-            second_bytes, _second = read_runtime_pointer(self.__layout, package)
-        except FileNotFoundError:
-            raise RuntimePointerConflict(
-                "runtime pointer disappeared while opening a frame"
-            ) from None
-        if second_bytes != first_bytes or self.__accepted.accepted(package) != accepted:
-            raise RuntimePointerConflict("runtime pointer changed while opening a frame")
-        return snapshot
-
-    def __current_default(self) -> RuntimeSnapshot:
-        first_bytes, pointer = read_default_pointer(self.__layout)
-        snapshot = verify_default_deployment(
-            self.__layout,
-            pointer["source_digest"],
+        return RuntimeSnapshot(
+            package_id=package,
+            source=exported.source,
+            revision=exported.revision,
         )
-        try:
-            second_bytes, _second = read_default_pointer(self.__layout)
-        except FileNotFoundError:
-            raise RuntimePointerConflict(
-                "Package 0 deployment pointer disappeared while opening a frame"
-            ) from None
-        if second_bytes != first_bytes:
-            raise RuntimePointerConflict(
-                "Package 0 deployment pointer changed while opening a frame"
-            )
-        return snapshot
 
 
-def _pointer_matches_snapshot(
-    pointer: dict[str, object],
-    snapshot: RuntimeSnapshot,
-) -> bool:
-    return (
-        pointer.get("package_id") == snapshot.package_id
-        and pointer.get("commit_oid") == snapshot.commit_oid
-        and pointer.get("tree_oid") == snapshot.tree_oid
-        and pointer.get("candidate_digest") == snapshot.digest
-    )
-
-
-__all__ = ["AcceptedSourceResolver", "CurrentReleaseReader"]
+__all__ = ["CurrentReleaseReader"]

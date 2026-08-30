@@ -213,35 +213,6 @@ def test_project_second_deadline_comparisons_floor_rhs_parameters(
     assert bind.type.process_bind_param(bind.value, None) == 0
 
 
-def test_project_second_deadline_sql_assignment_and_comparison_boundaries() -> None:
-    instant = PROJECT_EPOCH_UTC + timedelta(microseconds=1)
-    metadata = sa.MetaData()
-    deadlines = sa.Table(
-        "deadlines",
-        metadata,
-        sa.Column("id", sa.Integer, primary_key=True),
-        sa.Column("expires_at", ProjectSecond(deadline=True), nullable=False),
-    )
-    engine = sa.create_engine("sqlite://")
-    metadata.create_all(engine)
-
-    with engine.begin() as connection:
-        connection.execute(deadlines.insert().values(id=1, expires_at=instant))
-        stored = connection.scalar(
-            sa.select(sa.cast(deadlines.c.expires_at, sa.Integer))
-        )
-        expired = connection.scalar(
-            sa.select(sa.func.count()).where(deadlines.c.expires_at <= instant)
-        )
-        still_pending = connection.scalar(
-            sa.select(sa.func.count()).where(deadlines.c.expires_at > instant)
-        )
-
-    assert stored == 1
-    assert expired == 0
-    assert still_pending == 1
-
-
 def test_project_second_deadline_type_copy_and_cache_key_preserve_rounding() -> None:
     observed = ProjectSecond()
     deadline = ProjectSecond(deadline=True)

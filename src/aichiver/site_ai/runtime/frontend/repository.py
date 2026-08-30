@@ -1,4 +1,4 @@
-"""Persistence of immutable frontend manifests and retention state."""
+"""Persistence of frontend registration, immutable manifests, and retention."""
 
 from __future__ import annotations
 
@@ -10,9 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from aichiver.db.models import (
-    FrontendRegistration,
     FrontendReleaseManifest as FrontendReleaseManifestRow,
-    FrontendReleaseRetention,
     SiteAiPackage,
 )
 from aichiver.integer_limits import validate_signed_int32
@@ -41,19 +39,18 @@ class FrontendReleaseRepository:
         name: str,
     ) -> PackageFrontendState | None:
         _session(session)
-        frontend_name(name)
+        normalized = frontend_name(name)
         row = session.execute(
             select(
                 SiteAiPackage.id,
                 SiteAiPackage.is_active,
-                FrontendRegistration.registered_name,
-                FrontendRegistration.static_root,
+                SiteAiPackage.current_commit_oid,
+                SiteAiPackage.frontend_registered_name,
+                SiteAiPackage.frontend_static_root,
+            ).where(
+                SiteAiPackage.id != 0,
+                SiteAiPackage.frontend_registered_name == normalized,
             )
-            .join(
-                FrontendRegistration,
-                FrontendRegistration.package_id == SiteAiPackage.id,
-            )
-            .where(FrontendRegistration.registered_name == name)
         ).one_or_none()
         return None if row is None else _package_state(row)
 
@@ -64,18 +61,16 @@ class FrontendReleaseRepository:
     ) -> PackageFrontendState | None:
         _session(session)
         package = validate_signed_int32(package_id, label="package_id")
+        if package == 0:
+            return None
         row = session.execute(
             select(
                 SiteAiPackage.id,
                 SiteAiPackage.is_active,
-                FrontendRegistration.registered_name,
-                FrontendRegistration.static_root,
-            )
-            .outerjoin(
-                FrontendRegistration,
-                FrontendRegistration.package_id == SiteAiPackage.id,
-            )
-            .where(SiteAiPackage.id == package)
+                SiteAiPackage.current_commit_oid,
+                SiteAiPackage.frontend_registered_name,
+                SiteAiPackage.frontend_static_root,
+            ).where(SiteAiPackage.id == package)
         ).one_or_none()
         return None if row is None else _package_state(row)
 
@@ -90,33 +85,24 @@ class FrontendReleaseRepository:
             select(
                 FrontendReleaseManifestRow.package_id,
                 FrontendReleaseManifestRow.package_revision,
-                FrontendReleaseManifestRow.source_commit_oid,
-                FrontendReleaseManifestRow.source_digest,
+                FrontendReleaseManifestRow.source_revision,
                 FrontendReleaseManifestRow.registered_name,
                 FrontendReleaseManifestRow.static_root,
-                FrontendReleaseManifestRow.materialized_digest,
-                FrontendReleaseRetention.superseded_until,
-            )
-            .outerjoin(
-                FrontendReleaseRetention,
-                FrontendReleaseRetention.package_revision
-                == FrontendReleaseManifestRow.package_revision,
-            )
-            .where(FrontendReleaseManifestRow.package_revision == revision)
+                FrontendReleaseManifestRow.superseded_until,
+            ).where(FrontendReleaseManifestRow.package_revision == revision)
         ).one_or_none()
         if row is None:
             return None
-        manifest = _manifest(row[:7])
-        deadline = row[7]
+        manifest = _manifest(row[:5])
+        deadline = row[5]
         if deadline is None:
-            state = RetentionState.UNRETAINED
-        else:
-            deadline = _aware_utc(deadline)
-            state = (
-                RetentionState.RETAINED
-                if deadline > _aware_utc(self._clock(session))
-                else RetentionState.EXPIRED
-            )
+            return LocatedFrontendManifest(manifest, RetentionState.UNRETAINED, None)
+        deadline = _aware_utc(deadline)
+        state = (
+            RetentionState.RETAINED
+            if deadline > _aware_utc(self._clock(session))
+            else RetentionState.EXPIRED
+        )
         return LocatedFrontendManifest(manifest, state, deadline)
 
     def store_manifest(
@@ -132,11 +118,10 @@ class FrontendReleaseRepository:
             row = FrontendReleaseManifestRow(
                 package_id=manifest.package_id,
                 package_revision=manifest.package_revision,
-                source_commit_oid=manifest.source_commit_oid,
-                source_digest=manifest.source_digest,
+                source_revision=manifest.source_revision,
                 registered_name=manifest.registered_name,
                 static_root=manifest.static_root,
-                materialized_digest=manifest.materialized_digest,
+                superseded_until=None,
             )
             try:
                 with session.begin_nested():
@@ -164,37 +149,25 @@ class FrontendReleaseRepository:
         predecessor_revision: str | None,
         superseded_until: datetime,
     ) -> FrontendManifest:
-        """Stage immutable identity and mutable retention without committing."""
+        """Stage immutable identity and predecessor retention without committing."""
 
         self._lock_package(session, manifest.package_id)
         stored = self.store_manifest(session, manifest)
-        session.execute(
-            delete(FrontendReleaseRetention).where(
-                FrontendReleaseRetention.package_revision
-                == stored.package_revision
-            )
-        )
+        current = session.get(FrontendReleaseManifestRow, stored.package_revision)
+        if current is None:
+            raise FrontendIntegrityError("stored frontend manifest disappeared")
+        current.superseded_until = None
         if predecessor_revision is None:
             return stored
         predecessor = frontend_revision(predecessor_revision)
         if predecessor == stored.package_revision:
             return stored
-        previous = self.locate(session, predecessor)
-        if previous is None or previous.manifest.package_id != stored.package_id:
+        previous = session.get(FrontendReleaseManifestRow, predecessor)
+        if previous is None or int(previous.package_id) != stored.package_id:
             raise FrontendIntegrityError(
                 "frontend predecessor does not belong to the target package"
             )
-        deadline = _aware_utc(superseded_until)
-        retention = session.get(FrontendReleaseRetention, predecessor)
-        if retention is None:
-            session.add(
-                FrontendReleaseRetention(
-                    package_revision=predecessor,
-                    superseded_until=deadline,
-                )
-            )
-        else:
-            retention.superseded_until = deadline
+        previous.superseded_until = _aware_utc(superseded_until)
         return stored
 
     def prune_expired(
@@ -203,7 +176,7 @@ class FrontendReleaseRepository:
         *,
         now: datetime | None = None,
     ) -> int:
-        """Revoke DB reachability only; browser bytes remain for offline GC."""
+        """Revoke expired DB reachability; browser bytes remain for offline GC."""
 
         _session(session)
         cutoff = _aware_utc(now if now is not None else self._clock(session))
@@ -211,17 +184,12 @@ class FrontendReleaseRepository:
             session.execute(
                 select(
                     FrontendReleaseManifestRow.package_id,
-                    FrontendReleaseRetention.package_revision,
+                    FrontendReleaseManifestRow.package_revision,
                 )
-                .join(
-                    FrontendReleaseManifestRow,
-                    FrontendReleaseManifestRow.package_revision
-                    == FrontendReleaseRetention.package_revision,
-                )
-                .where(FrontendReleaseRetention.superseded_until <= cutoff)
+                .where(FrontendReleaseManifestRow.superseded_until <= cutoff)
                 .order_by(
                     FrontendReleaseManifestRow.package_id.asc(),
-                    FrontendReleaseRetention.package_revision.asc(),
+                    FrontendReleaseManifestRow.package_revision.asc(),
                 )
             ).all()
         )
@@ -230,28 +198,17 @@ class FrontendReleaseRepository:
         package_ids = tuple(sorted({int(row.package_id) for row in candidates}))
         for package_id in package_ids:
             self._lock_package(session, package_id, required=False)
-
-        candidate_revisions = tuple(
-            str(row.package_revision) for row in candidates
-        )
         revisions = tuple(
             session.scalars(
-                select(FrontendReleaseRetention.package_revision)
-                .join(
-                    FrontendReleaseManifestRow,
-                    FrontendReleaseManifestRow.package_revision
-                    == FrontendReleaseRetention.package_revision,
-                )
+                select(FrontendReleaseManifestRow.package_revision)
                 .where(
-                    FrontendReleaseRetention.package_revision.in_(
-                        candidate_revisions
+                    FrontendReleaseManifestRow.package_revision.in_(
+                        tuple(str(row.package_revision) for row in candidates)
                     ),
-                    FrontendReleaseRetention.superseded_until <= cutoff,
+                    FrontendReleaseManifestRow.superseded_until <= cutoff,
                     FrontendReleaseManifestRow.package_id.in_(package_ids),
                 )
-                .order_by(
-                    FrontendReleaseRetention.package_revision.asc()
-                )
+                .order_by(FrontendReleaseManifestRow.package_revision.asc())
             )
         )
         if not revisions:
@@ -262,6 +219,31 @@ class FrontendReleaseRepository:
             )
         )
         return len(revisions)
+
+    def cache_reachability(self, session: Session) -> dict[int, frozenset[str]]:
+        """Project every DB-reachable nonzero-package browser revision."""
+
+        _session(session)
+        rows = session.execute(
+            select(
+                FrontendReleaseManifestRow.package_id,
+                FrontendReleaseManifestRow.package_revision,
+            ).order_by(
+                FrontendReleaseManifestRow.package_id.asc(),
+                FrontendReleaseManifestRow.package_revision.asc(),
+            )
+        ).all()
+        reachable: dict[int, set[str]] = {}
+        for raw_package_id, raw_revision in rows:
+            package_id = validate_signed_int32(
+                raw_package_id,
+                label="frontend manifest package_id",
+            )
+            reachable.setdefault(package_id, set()).add(frontend_revision(raw_revision))
+        return {
+            package_id: frozenset(revisions)
+            for package_id, revisions in reachable.items()
+        }
 
     @staticmethod
     def _lock_package(
@@ -289,8 +271,9 @@ def _package_state(row: object) -> PackageFrontendState:
     return PackageFrontendState(
         package_id=int(values[0]),
         is_active=values[1],
-        registered_name=values[2],
-        static_root=values[3],
+        current_commit_oid=values[2],
+        registered_name=values[3],
+        static_root=values[4],
     )
 
 
@@ -299,11 +282,9 @@ def _manifest(values: object) -> FrontendManifest:
     return FrontendManifest(
         package_id=int(row[0]),
         package_revision=row[1],
-        source_commit_oid=row[2],
-        source_digest=row[3],
-        registered_name=row[4],
-        static_root=row[5],
-        materialized_digest=row[6],
+        source_revision=row[2],
+        registered_name=row[3],
+        static_root=row[4],
     )
 
 

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import pytest
 
-from aichiver.api.routes.site_ai.schemas import DeletePackageRequest, StartJobRequest
+from aichiver.api.routes.site_ai.schemas import (
+    DeletePackageRequest,
+    PromoteKnowledgeRequest,
+    StartJobRequest,
+)
 
 
 @pytest.mark.parametrize(
@@ -96,3 +100,68 @@ def test_delete_replacement_map_rejects_non_signed_int32_apex_values(
 ) -> None:
     with pytest.raises(ValueError):
         DeletePackageRequest.model_validate({"replacements": {apex_domain_id: 0}})
+
+
+def _valid_knowledge_promotion() -> dict[str, object]:
+    return {
+        "apex_domain_id": 1,
+        "candidate_commit_oid": "opaque/non-hex-commit",
+        "review_epoch": 3,
+        "manifest_sha256": "a" * 64,
+        "candidate_path": "principles/candidate.md",
+        "candidate_sha256": "b" * 64,
+        "approved_path": "approved.md",
+        "reviewed_content": "reviewed knowledge",
+        "expected_approved_sha256": None,
+        "reviewed_generic_attestation": True,
+    }
+
+
+@pytest.mark.parametrize("candidate_commit_oid", ["opaque/non-hex-commit", "x" * 128])
+def test_knowledge_promotion_accepts_a_normalized_opaque_commit_oid(
+    candidate_commit_oid: str,
+) -> None:
+    payload = _valid_knowledge_promotion()
+    payload["candidate_commit_oid"] = candidate_commit_oid
+    request = PromoteKnowledgeRequest.model_validate(payload)
+
+    assert request.candidate_commit_oid == candidate_commit_oid
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("candidate_commit_oid", "x" * 129),
+        ("candidate_commit_oid", " padded"),
+        ("candidate_commit_oid", "opaque\x00commit"),
+        ("review_epoch", True),
+        ("review_epoch", 1 << 63),
+        ("manifest_sha256", "A" * 64),
+        ("candidate_sha256", "a" * 63),
+        ("reviewed_generic_attestation", False),
+        ("reviewed_content", "🙂" * 2049),
+    ],
+)
+def test_knowledge_promotion_rejects_invalid_wire_values(
+    field: str,
+    value: object,
+) -> None:
+    payload = _valid_knowledge_promotion()
+    payload[field] = value
+
+    with pytest.raises(ValueError):
+        PromoteKnowledgeRequest.model_validate(payload)
+
+
+def test_knowledge_promotion_requires_the_approved_cas_field_and_forbids_extras() -> (
+    None
+):
+    missing = _valid_knowledge_promotion()
+    missing.pop("expected_approved_sha256")
+    extra = _valid_knowledge_promotion()
+    extra["automatic_promotion"] = True
+
+    with pytest.raises(ValueError):
+        PromoteKnowledgeRequest.model_validate(missing)
+    with pytest.raises(ValueError):
+        PromoteKnowledgeRequest.model_validate(extra)

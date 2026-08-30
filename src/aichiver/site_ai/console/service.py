@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from functools import wraps
+import os
+from pathlib import Path
+import shutil
+import tempfile
 from typing import ParamSpec, Protocol, TypeVar
 
 from sqlalchemy.orm import Session
 
 import aichiver.site_ai.console.payloads as payloads
 import aichiver.site_ai.console.queries as queries
+from aichiver.db.models.console import LlmJob
+from aichiver.site_ai.authoring.review.proposals import (
+    KnowledgePromotionRequest,
+    KnowledgeProposalConflict,
+    KnowledgeProposalStore,
+)
 from aichiver.site_ai.console.errors import (
     ConsoleConflict,
     ConsoleError,
@@ -18,14 +29,15 @@ from aichiver.site_ai.console.errors import (
     ConsoleSnapshotUnavailable,
 )
 from aichiver.site_ai.package.layout import PackageLayout, default_package_layout
-from aichiver.site_ai.package.tree import PackageTree, PackageTreeError
-from aichiver.site_ai.source.candidates.models import CandidateStoreError
-from aichiver.site_ai.source.candidates.store import CandidateStore
 from aichiver.site_ai.source.contracts import PackageReleaseError
-from aichiver.site_ai.source.releases.store import PackageReleaseStore
+from aichiver.site_ai.source.exports import CommitExportStore
 from aichiver.site_ai.source.repository.errors import PackageRepositoryError
 from aichiver.site_ai.source.repository.store import PackageRepository
 from aichiver.site_ai.workflow.delete.store import PackageDeleteStore
+from aichiver.site_ai.workflow.proposals import (
+    KnowledgeProposalError,
+    KnowledgeProposalIdentity,
+)
 from aichiver.site_ai.workflow.review import ReviewResult
 from aichiver.site_ai.workflow.state import (
     ACTION_ACCEPT,
@@ -43,36 +55,23 @@ from aichiver.site_ai.workflow.state import (
 )
 from aichiver.site_ai.workflow.store.store import WorkflowStore
 
-
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _SnapshotRule = tuple[tuple[type[Exception], ...], str]
 _SNAPSHOT_ERRORS = (
-    CandidateStoreError,
     PackageReleaseError,
     PackageRepositoryError,
-    PackageTreeError,
 )
 
-_CANDIDATE_SNAPSHOT: _SnapshotRule = ((CandidateStoreError,), "candidate")
-_CANDIDATE_BROWSER_SNAPSHOT: _SnapshotRule = (
-    (CandidateStoreError, PackageTreeError),
-    "candidate",
-)
+_CANDIDATE_SNAPSHOT: _SnapshotRule = ((PackageRepositoryError,), "candidate")
 _CANDIDATE_DIFF_SNAPSHOT: _SnapshotRule = (
     _SNAPSHOT_ERRORS,
     "candidate diff",
 )
 _PACKAGE_SNAPSHOT: _SnapshotRule = (
-    (PackageReleaseError, PackageRepositoryError, PackageTreeError),
+    (PackageReleaseError, PackageRepositoryError),
     "package",
 )
-_PACKAGE_PUBLICATION_SNAPSHOT: _SnapshotRule = (
-    (PackageRepositoryError,),
-    "package publication base",
-)
-
-
 def _console_boundary(
     *snapshot_rules: _SnapshotRule,
 ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
@@ -85,8 +84,14 @@ def _console_boundary(
                 raise
             except (WorkflowNotFound, LookupError) as exc:
                 raise ConsoleNotFound(str(exc)) from exc
-            except (WorkflowConflict, WorkflowInvariantError) as exc:
+            except (
+                KnowledgeProposalConflict,
+                WorkflowConflict,
+                WorkflowInvariantError,
+            ) as exc:
                 raise ConsoleConflict(str(exc)) from exc
+            except KnowledgeProposalError as exc:
+                raise ConsoleInvalidRequest(str(exc)) from exc
             except _SNAPSHOT_ERRORS as exc:
                 for error_types, kind in snapshot_rules:
                     if isinstance(exc, error_types):
@@ -105,7 +110,7 @@ class WorkflowCommands(Protocol):
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ) -> ReviewResult: ...
 
@@ -114,7 +119,7 @@ class WorkflowCommands(Protocol):
         job_id: int,
         *,
         instruction: str,
-        expected_digest: str | None,
+        expected_commit_oid: str | None,
         expected_review_epoch: int,
     ) -> ReviewResult: ...
 
@@ -122,7 +127,7 @@ class WorkflowCommands(Protocol):
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ) -> ReviewResult: ...
 
@@ -135,25 +140,24 @@ class SiteAiConsoleService:
     def __init__(
         self,
         *,
+        knowledge_proposals: KnowledgeProposalStore,
         layout: PackageLayout | None = None,
         repository: PackageRepository | None = None,
-        releases: PackageReleaseStore | None = None,
-        candidates: CandidateStore | None = None,
+        exports: CommitExportStore | None = None,
         command_provider: Callable[[], WorkflowCommands] | None = None,
     ) -> None:
         self.layout = layout or default_package_layout()
         self.repository = repository or PackageRepository(self.layout)
         if self.repository.layout != self.layout:
             raise ValueError("console repository and layout must agree")
-        self.releases = releases or PackageReleaseStore(
-            self.layout,
-            self.repository,
-        )
-        if self.releases.repository is not self.repository:
-            raise ValueError("console releases and repository must agree")
-        self.candidates = candidates or CandidateStore(self.layout.candidates)
-        if self.candidates.root != self.layout.candidates:
-            raise ValueError("console candidates and layout must agree")
+        self.exports = exports or CommitExportStore(self.layout, self.repository)
+        if self.exports.repository is not self.repository:
+            raise ValueError("console exports and repository must agree")
+        if not isinstance(knowledge_proposals, KnowledgeProposalStore):
+            raise TypeError("knowledge_proposals must be KnowledgeProposalStore")
+        if knowledge_proposals.root != self.layout.knowledge_proposals:
+            raise ValueError("console knowledge proposals and layout must agree")
+        self.knowledge_proposals = knowledge_proposals
         self._command_provider = command_provider
 
     @_console_boundary()
@@ -184,9 +188,7 @@ class SiteAiConsoleService:
             ],
             has_more=result.has_more,
             next_id=(
-                int(result.rows[-1].row.id)
-                if result.has_more and result.rows
-                else None
+                int(result.rows[-1].row.id) if result.has_more and result.rows else None
             ),
         )
 
@@ -199,7 +201,7 @@ class SiteAiConsoleService:
             pending_count=record.pending_count,
         )
 
-    @_console_boundary(_CANDIDATE_SNAPSHOT)
+    @_console_boundary()
     def list_jobs(
         self,
         db: Session,
@@ -209,30 +211,109 @@ class SiteAiConsoleService:
     ) -> payloads.Page:
         result = queries.list_job_rows(db, before_id=before_id, limit=limit)
         return payloads.Page(
-            items=[
-                payloads.job_payload(
-                    row,
-                    review=self.candidates.reviewed(int(row.id)),
-                )
-                for row in result.rows
-            ],
+            items=[payloads.job_payload(row) for row in result.rows],
             has_more=result.has_more,
             next_id=(
-                int(result.rows[-1].id)
-                if result.has_more and result.rows
-                else None
+                int(result.rows[-1].id) if result.has_more and result.rows else None
             ),
         )
 
-    @_console_boundary(_CANDIDATE_SNAPSHOT)
+    @_console_boundary()
     def job(self, db: Session, job_id: int) -> dict[str, object]:
         row = queries.require_job(db, job_id)
-        return payloads.job_payload(
-            row,
-            review=self.candidates.reviewed(int(row.id)),
+        return payloads.job_payload(row)
+
+    @_console_boundary()
+    def inspect_knowledge_proposal(
+        self,
+        db: Session,
+        *,
+        job_id: int,
+        apex_domain_id: int,
+        candidate_commit_oid: str,
+        review_epoch: int,
+        expected_manifest_sha256: str | None,
+    ) -> dict[str, object]:
+        identity = KnowledgeProposalIdentity(
+            job_id=job_id,
+            apex_domain_id=apex_domain_id,
+            candidate_commit_oid=candidate_commit_oid,
+            review_epoch=review_epoch,
+        )
+        return self._knowledge_review_operation(
+            db,
+            lambda workflow: self.knowledge_proposals.inspect(
+                workflow,
+                identity,
+                expected_manifest_sha256=expected_manifest_sha256,
+            ),
         )
 
-    @_console_boundary(_PACKAGE_PUBLICATION_SNAPSHOT)
+    @_console_boundary()
+    def promote_knowledge_proposal(
+        self,
+        db: Session,
+        *,
+        job_id: int,
+        apex_domain_id: int,
+        candidate_commit_oid: str,
+        review_epoch: int,
+        manifest_sha256: str,
+        candidate_path: str,
+        candidate_sha256: str,
+        approved_path: str,
+        reviewed_content: str,
+        expected_approved_sha256: str | None,
+        reviewed_generic_attestation: bool,
+    ) -> dict[str, object]:
+        identity = KnowledgeProposalIdentity(
+            job_id=job_id,
+            apex_domain_id=apex_domain_id,
+            candidate_commit_oid=candidate_commit_oid,
+            review_epoch=review_epoch,
+        )
+        if reviewed_generic_attestation is not True:
+            raise KnowledgeProposalError(
+                "generic knowledge review attestation is required"
+            )
+        promotion = KnowledgePromotionRequest(
+            identity=identity,
+            manifest_sha256=manifest_sha256,
+            candidate_path=candidate_path,
+            candidate_sha256=candidate_sha256,
+            approved_path=approved_path,
+            reviewed_content=reviewed_content,
+            expected_approved_sha256=expected_approved_sha256,
+            reviewed_generic_attestation=True,
+        )
+        return self._knowledge_review_operation(
+            db,
+            lambda workflow: self.knowledge_proposals.promote(
+                workflow,
+                promotion,
+            ),
+        )
+
+    def _knowledge_review_operation(
+        self,
+        db: Session,
+        operation: Callable[[WorkflowStore], dict[str, object]],
+    ) -> dict[str, object]:
+        workflow_store = WorkflowStore(db)
+        try:
+            try:
+                result = operation(workflow_store)
+            except KnowledgeProposalConflict:
+                raise
+            except (KnowledgeProposalError, OSError) as exc:
+                raise ConsoleSnapshotUnavailable("knowledge proposal") from exc
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        return result
+
+    @_console_boundary()
     def start_job(
         self,
         db: Session,
@@ -261,11 +342,6 @@ class SiteAiConsoleService:
                     target_package_id,
                     instruction=instruction,
                 )
-                # The rollback proof must exist before the coordination commit.
-                self.repository.retain_publication_base(
-                    target_package_id,
-                    str(job.job_id),
-                )
             else:
                 raise WorkflowInvariantError(
                     f"unknown workflow operation: {operation!r}"
@@ -282,7 +358,7 @@ class SiteAiConsoleService:
         *,
         job_id: int,
         action: str,
-        expected_digest: str | None,
+        expected_commit_oid: str | None,
         expected_review_epoch: int,
         instruction: str | None,
     ) -> dict[str, object]:
@@ -291,29 +367,34 @@ class SiteAiConsoleService:
                 "instruction is only valid for the modify action"
             )
         commands = self._commands()
+        expected = (
+            None
+            if expected_commit_oid is None
+            else self.repository.require_commit(expected_commit_oid)
+        )
         if action == ACTION_MODIFY:
             if instruction is None:
                 raise WorkflowInvariantError("modify requires an instruction")
             result = commands.modify(
                 job_id,
                 instruction=instruction,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected,
                 expected_review_epoch=expected_review_epoch,
             )
         elif action == ACTION_REJECT:
-            if expected_digest is None:
-                raise WorkflowInvariantError("reject requires the candidate digest")
+            if expected is None:
+                raise WorkflowInvariantError("reject requires the candidate commit")
             result = commands.reject(
                 job_id,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected,
                 expected_review_epoch=expected_review_epoch,
             )
         elif action == ACTION_ACCEPT:
-            if expected_digest is None:
-                raise WorkflowInvariantError("accept requires the candidate digest")
+            if expected is None:
+                raise WorkflowInvariantError("accept requires the candidate commit")
             result = commands.accept(
                 job_id,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected,
                 expected_review_epoch=expected_review_epoch,
             )
         else:
@@ -361,9 +442,10 @@ class SiteAiConsoleService:
         offset: int,
         limit: int,
     ) -> dict[str, object]:
-        queries.require_package(db, package_id)
-        return payloads.file_list_payload(
-            self._package_tree(package_id),
+        source, current_commit_oid = self._package_source(db, package_id)
+        return payloads.package_file_list_payload(
+            source,
+            current_commit_oid,
             offset=offset,
             limit=limit,
         )
@@ -379,53 +461,61 @@ class SiteAiConsoleService:
         limit: int,
     ) -> dict[str, object]:
         normalized_path = payloads.normalize_relative_path(relative_path)
-        queries.require_package(db, package_id)
-        return payloads.file_payload(
-            self._package_tree(package_id),
+        source, current_commit_oid = self._package_source(db, package_id)
+        return payloads.package_file_payload(
+            source,
+            current_commit_oid,
             normalized_path,
             offset=offset,
             limit=limit,
         )
 
-    @_console_boundary(_CANDIDATE_BROWSER_SNAPSHOT)
+    @_console_boundary(_CANDIDATE_SNAPSHOT)
     def candidate_files(
         self,
         db: Session,
         *,
         job_id: int,
-        expected_digest: str,
+        expected_commit_oid: str,
         offset: int,
         limit: int,
     ) -> dict[str, object]:
-        tree = self._candidate_tree(
+        with self._candidate_source(
             db,
             job_id,
-            expected_digest=expected_digest,
-        )
-        return payloads.file_list_payload(tree, offset=offset, limit=limit)
+            expected_commit_oid=expected_commit_oid,
+        ) as (commit_oid, source, _row):
+            return payloads.candidate_file_list_payload(
+                source,
+                commit_oid,
+                offset=offset,
+                limit=limit,
+            )
 
-    @_console_boundary(_CANDIDATE_BROWSER_SNAPSHOT)
+    @_console_boundary(_CANDIDATE_SNAPSHOT)
     def candidate_file(
         self,
         db: Session,
         *,
         job_id: int,
         relative_path: str,
-        expected_digest: str,
+        expected_commit_oid: str,
         offset: int,
         limit: int,
     ) -> dict[str, object]:
         normalized_path = payloads.normalize_relative_path(relative_path)
-        return payloads.file_payload(
-            self._candidate_tree(
-                db,
-                job_id,
-                expected_digest=expected_digest,
-            ),
-            normalized_path,
-            offset=offset,
-            limit=limit,
-        )
+        with self._candidate_source(
+            db,
+            job_id,
+            expected_commit_oid=expected_commit_oid,
+        ) as (commit_oid, source, _row):
+            return payloads.candidate_file_payload(
+                source,
+                commit_oid,
+                normalized_path,
+                offset=offset,
+                limit=limit,
+            )
 
     @_console_boundary(_CANDIDATE_DIFF_SNAPSHOT)
     def candidate_diff(
@@ -433,48 +523,96 @@ class SiteAiConsoleService:
         db: Session,
         *,
         job_id: int,
-        expected_digest: str,
+        expected_commit_oid: str,
         offset: int,
         limit: int,
     ) -> dict[str, object]:
-        row = queries.require_job(db, job_id)
-        candidate = self._candidate_tree(
+        with self._candidate_source(
             db,
             job_id,
-            expected_digest=expected_digest,
-        )
-        base = (
-            PackageTree.from_entries(())
-            if row.operation == OP_CREATE or row.target_package_id is None
-            else self._package_tree(int(row.target_package_id))
-        )
-        return payloads.candidate_diff_payload(
-            base,
-            candidate,
-            offset=offset,
-            limit=limit,
-        )
+            expected_commit_oid=expected_commit_oid,
+        ) as (commit_oid, candidate, row):
+            if row.operation == OP_CREATE or row.target_package_id is None:
+                base = None
+                base_commit_oid = None
+            else:
+                base, base_commit_oid = self._package_source(
+                    db,
+                    int(row.target_package_id),
+                )
+            return payloads.candidate_diff_payload(
+                base,
+                candidate,
+                candidate_commit_oid=commit_oid,
+                base_commit_oid=base_commit_oid,
+                offset=offset,
+                limit=limit,
+            )
 
-    def _candidate_tree(
+    @contextmanager
+    def _candidate_source(
         self,
         db: Session,
         job_id: int,
         *,
-        expected_digest: str,
-    ) -> PackageTree:
+        expected_commit_oid: str,
+    ) -> Iterator[tuple[str, Path, LlmJob]]:
         row = queries.require_job(db, job_id)
-        if row.candidate_digest is None:
+        if row.candidate_commit_oid is None:
             raise WorkflowConflict("candidate is no longer current; reload the review")
-        digest = str(row.candidate_digest)
-        if expected_digest != digest:
-            raise WorkflowConflict("candidate digest changed; reload the review")
-        return self.candidates.tree(self.candidates.find(int(row.id), digest))
+        commit = self.repository.require_commit(row.candidate_commit_oid)
+        claim_epoch = int(row.claim_epoch)
+        if expected_commit_oid != commit:
+            raise WorkflowConflict("candidate commit changed; reload the review")
+        if self.repository.candidate_commit(str(row.id), claim_epoch) != commit:
+            raise WorkflowConflict(
+                "candidate commit ref is not coordinated with the job"
+            )
+        temporary = Path(tempfile.mkdtemp(prefix="aichiver-console-candidate-"))
+        try:
+            exported = self.repository.export_commit(commit, temporary / "source")
+            yield commit, exported.source, row
+            db.refresh(row)
+            if (
+                row.candidate_commit_oid != commit
+                or int(row.claim_epoch) != claim_epoch
+            ):
+                raise WorkflowConflict("candidate commit changed; reload the review")
+        finally:
+            _remove_export(temporary)
 
-    def _package_tree(self, package_id: int) -> PackageTree:
-        snapshot = self.releases.current(package_id)
-        tree = PackageTree.capture(snapshot.source)
-        tree.require_digest(snapshot.digest)
-        return tree
+    def _package_source(
+        self,
+        db: Session,
+        package_id: int,
+    ) -> tuple[Path, str | None]:
+        row = queries.require_package(db, package_id)
+        current = row.current_commit_oid
+        if package_id == 0:
+            if current is not None:
+                raise WorkflowInvariantError("Package 0 must not have a current commit")
+            source = self.layout.default_package_root
+            if not source.is_dir() or source.is_symlink():
+                raise PackageReleaseError("Package 0 deployment source is unavailable")
+            return source, None
+        if current is None:
+            raise WorkflowConflict("package has no current commit")
+        exported = self.exports.materialize(
+            package_id=package_id,
+            commit_oid=current,
+        )
+        return exported.source, exported.revision
+
+
+def _remove_export(root: Path) -> None:
+    if not root.is_dir() or root.is_symlink():
+        return
+    try:
+        for directory, _names, _files in os.walk(root):
+            os.chmod(directory, 0o700)
+        shutil.rmtree(root)
+    except OSError as exc:
+        raise PackageRepositoryError("candidate review export cleanup failed") from exc
 
 
 __all__ = ["SiteAiConsoleService", "WorkflowCommands"]

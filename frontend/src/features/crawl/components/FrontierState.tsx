@@ -2,13 +2,15 @@ import { useMemo, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Eye, RefreshCcw, ShieldOff } from 'lucide-react';
 import { crawlApi, crawlKeys } from '../api';
-import type { DomainCaptureItem, DomainItem, FrontierItem } from '../types';
-import type { TraceTarget } from './ManualCapture';
-import { CursorLoadMore, PageSection, QueryState, StatusBadge, formatUnix, toneFor } from '@/shared/components/Console';
+import type { DomainCaptureItem, FrontierItem } from '../types';
+import { domainKeys, domainsApi, type DomainItem } from '@/shared/api/domains';
+import { frontierApi, frontierKeys } from '@/shared/api/frontier';
+import { CursorLoadMore, PageSection, QueryState, StatusBadge, toneFor } from '@/shared/components/Console';
+import { formatTimestamp } from '@/shared/lib/format';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
 import { useToast } from '@/shared/lib/toast';
 
-export const FrontierState = ({ onInspect }: { onInspect: (target: TraceTarget) => void }) => {
+export const FrontierState = () => {
   const queryClient = useQueryClient();
   const { pushError, pushToast } = useToast();
   const [domainId, setDomainId] = useState<number | null>(null);
@@ -19,12 +21,12 @@ export const FrontierState = ({ onInspect }: { onInspect: (target: TraceTarget) 
     getNextPageParam: cursorFromPage,
   });
   const frontierSummary = useQuery({
-    queryKey: crawlKeys.frontierSummary,
-    queryFn: crawlApi.frontierSummary,
+    queryKey: frontierKeys.summary,
+    queryFn: frontierApi.summary,
   });
   const domains = useInfiniteQuery({
-    queryKey: crawlKeys.domains,
-    queryFn: ({ pageParam }) => crawlApi.domains(pageParam),
+    queryKey: domainKeys.all,
+    queryFn: ({ pageParam }) => domainsApi.list(pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: cursorFromPage,
   });
@@ -65,7 +67,7 @@ export const FrontierState = ({ onInspect }: { onInspect: (target: TraceTarget) 
           ? 'Frontier item queued again'
           : 'Frontier item suppressed',
       });
-      void queryClient.invalidateQueries({ queryKey: crawlKeys.frontier });
+      void queryClient.invalidateQueries({ queryKey: frontierKeys.all });
     },
     onError: (error) => pushError('Frontier update failed', error),
   });
@@ -74,7 +76,7 @@ export const FrontierState = ({ onInspect }: { onInspect: (target: TraceTarget) 
       crawlApi.updateDomainStatus(id, status),
     onSuccess: () => {
       pushToast({ kind: 'success', title: 'Domain status updated' });
-      void queryClient.invalidateQueries({ queryKey: crawlKeys.domains });
+      void queryClient.invalidateQueries({ queryKey: domainKeys.all });
     },
     onError: (error) => pushError('Domain update failed', error),
   });
@@ -99,11 +101,11 @@ export const FrontierState = ({ onInspect }: { onInspect: (target: TraceTarget) 
       <PageSection title="Domains">
         <QueryState loading={domains.isPending} error={!domainItems.length ? domains.error : null} staleError={domainItems.length && !domains.isFetchNextPageError ? domains.error : null} empty={!domainItems.length} emptyLabel="No domains have been discovered" refreshing={domains.isFetching && !domains.isPending && !domains.isFetchingNextPage} onRetry={() => void domains.refetch()}>
           <div className="data-list dense">
-            {domainItems.map((item) => <div className={`data-row ${domainId === item.id ? 'selected' : ''}`} key={item.id}><div><strong>{item.apex_hostname}</strong><small>{item.success_count ?? 0} success · {item.failure_count ?? 0} failed · package #{item.site_ai_package_id}{item.site_ai_package_waiting ? ` · waiting for #${item.pending_site_ai_package_id ?? '?'}` : ''}</small></div><div className="row-tools"><StatusBadge tone={item.site_ai_package_waiting ? 'warn' : toneFor(item.status)}>{item.site_ai_package_waiting ? 'waiting' : (item.status ?? 'unknown')}</StatusBadge><select aria-label={`Status for ${item.apex_hostname}`} value={item.status} disabled={domainStatus.isPending} onChange={(event) => domainStatus.mutate({ id: item.id, status: event.target.value })}><option value="active">Active</option><option value="paused">Paused</option><option value="banned">Banned</option></select><button className="icon-button secondary" type="button" title="View domain captures" aria-label={`View captures for ${item.apex_hostname}`} onClick={() => setDomainId(item.id)}><Eye size={16} /></button></div></div>)}
+            {domainItems.map((item) => <div className={`data-row ${domainId === item.id ? 'selected' : ''}`} key={item.id}><div><strong>{item.apex_hostname}</strong><small>Package #{item.site_ai_package_id}{item.site_ai_package_waiting ? ` · waiting for #${item.pending_site_ai_package_id ?? '?'}` : ''}</small></div><div className="row-tools"><StatusBadge tone={item.site_ai_package_waiting ? 'warn' : toneFor(item.status)}>{item.site_ai_package_waiting ? 'waiting' : (item.status ?? 'unknown')}</StatusBadge><select aria-label={`Status for ${item.apex_hostname}`} value={item.status} disabled={domainStatus.isPending} onChange={(event) => domainStatus.mutate({ id: item.id, status: event.target.value })}><option value="active">Active</option><option value="paused">Paused</option><option value="banned">Banned</option></select><button className="icon-button secondary" type="button" title="View domain captures" aria-label={`View captures for ${item.apex_hostname}`} onClick={() => setDomainId(item.id)}><Eye size={16} /></button></div></div>)}
           </div>
           <CursorLoadMore hasMore={domains.hasNextPage} loading={domains.isFetchingNextPage} error={cursorLoadError(domains)} onLoad={() => void domains.fetchNextPage()} onRetry={() => void domains.fetchNextPage()} label="More domains" />
         </QueryState>
-        {domainId ? <QueryState loading={domainCaptures.isPending} error={!captureItems.length ? domainCaptures.error : null} staleError={captureItems.length && !domainCaptures.isFetchNextPageError ? domainCaptures.error : null} empty={!captureItems.length} emptyLabel="No captures for this domain" refreshing={domainCaptures.isFetching && !domainCaptures.isPending && !domainCaptures.isFetchingNextPage} onRetry={() => void domainCaptures.refetch()}><div className="data-list dense inset-list">{captureItems.map((row) => <div className="data-row" key={`${row.kind}:${row.id}`}><div><strong>{row.final_url ?? 'Unknown URL'}</strong><small>{row.kind.toUpperCase()} #{row.id} · {formatUnix(row.captured_at ?? row.occurred_at)} · HTTP {row.http_status ?? 'n/a'}</small></div><button className="icon-button secondary" type="button" title="View execution trace" aria-label={`View ${row.kind} capture ${row.id}`} onClick={() => onInspect({ kind: row.kind, id: row.id })}><Eye size={16} /></button></div>)}</div><CursorLoadMore hasMore={domainCaptures.hasNextPage} loading={domainCaptures.isFetchingNextPage} error={cursorLoadError(domainCaptures)} onLoad={() => void domainCaptures.fetchNextPage()} onRetry={() => void domainCaptures.fetchNextPage()} label="Older domain captures" /></QueryState> : null}
+        {domainId ? <QueryState loading={domainCaptures.isPending} error={!captureItems.length ? domainCaptures.error : null} staleError={captureItems.length && !domainCaptures.isFetchNextPageError ? domainCaptures.error : null} empty={!captureItems.length} emptyLabel="No captures for this domain" refreshing={domainCaptures.isFetching && !domainCaptures.isPending && !domainCaptures.isFetchingNextPage} onRetry={() => void domainCaptures.refetch()}><div className="data-list dense inset-list">{captureItems.map((row) => <div className="data-row" key={`${row.kind}:${row.id}`}><div><strong>{row.final_url ?? 'Unknown URL'}</strong><small>{row.kind.toUpperCase()} #{row.id} · {formatTimestamp(row.captured_at ?? row.occurred_at)} · HTTP {row.http_status ?? 'n/a'}</small></div></div>)}</div><CursorLoadMore hasMore={domainCaptures.hasNextPage} loading={domainCaptures.isFetchingNextPage} error={cursorLoadError(domainCaptures)} onLoad={() => void domainCaptures.fetchNextPage()} onRetry={() => void domainCaptures.fetchNextPage()} label="Older domain captures" /></QueryState> : null}
       </PageSection>
     </div>
   );

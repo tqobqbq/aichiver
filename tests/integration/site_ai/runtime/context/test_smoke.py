@@ -6,11 +6,15 @@ from site_package_sdk import UrlCandidate
 
 from aichiver.db.models import SiteAiPackage
 
-from aichiver.site_ai.extensions.blacklist import DirectUrlBlacklist
+from aichiver.site_ai.extensions.blacklist import ApexBlacklist
 
 from aichiver.site_ai.runtime.context.urls import (
     DirectUrls,
     TargetApexIdentity,
+)
+from aichiver.site_ai.runtime.learning_rpc.proxy import (
+    UNAVAILABLE_FAST_FEEDBACK_LEASES,
+    UNAVAILABLE_LEARNING,
 )
 
 from aichiver.url_identity import canonical_wire_url
@@ -48,6 +52,8 @@ def _direct_urls(
             db,
             packages=registry,
             target_context_factory=lambda identity: identity,
+            learning=UNAVAILABLE_LEARNING,
+            feedback_leases=UNAVAILABLE_FAST_FEEDBACK_LEASES,
             current_url_id=current_url_id,
         ),
         registry,
@@ -56,7 +62,14 @@ def _direct_urls(
 
 def _seed_default_package(db: Session, *other_ids: int) -> None:
     db.add_all(
-        SiteAiPackage(id=package_id, is_active=True) for package_id in (0, *other_ids)
+        SiteAiPackage(
+            id=package_id,
+            is_active=True,
+            current_commit_oid=(
+                None if package_id == 0 else f"package-{package_id}-commit"
+            ),
+        )
+        for package_id in (0, *other_ids)
     )
     db.flush()
 
@@ -71,6 +84,7 @@ def test_direct_adapters_postgresql_smoke(postgres_session: Session) -> None:
             "https://postgres.example/path",
             score=3,
             topic_score=4,
+            one_hop_score=0,
             uncertainty=5,
         )
     )
@@ -81,10 +95,11 @@ def test_direct_adapters_postgresql_smoke(postgres_session: Session) -> None:
         expected_score_version=0,
         score=6,
         topic_score=7,
+        one_hop_score=None,
         uncertainty=8,
     )
+    assert state.one_hop_score is None
     assert state.score_version == 1
 
-    blacklist = DirectUrlBlacklist(db)
-    blacklist.add(kind="host", pattern="postgres.example")
-    assert blacklist.matches("https://sub.postgres.example/blocked") is True
+    blacklist = ApexBlacklist(("postgres.com",))
+    assert blacklist.matches("https://sub.postgres.com/blocked") is True

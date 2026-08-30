@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import random
 import re
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -12,23 +14,63 @@ from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from site_package_sdk import (
+    DiscoverySubmissionResult,
+    FeatureVector,
+    HtmlLinkReference,
+    LearningDecisionPolicy,
+    LearningLineageSnapshot,
+    LearningPrediction,
     UrlCandidate,
     UrlScoreConflict,
     UrlScoreState,
     UrlStateAccessError,
     UrlSubmissionResult,
 )
+from aichiver.admission import (
+    assess_admission_values,
+    sample_admission_probability,
+)
 from aichiver.db.concurrency import add_or_get_on_conflict
 from aichiver.db.enums import ApexDomainStatus
-from aichiver.db.models import ApexDomain, GetUrl, GetUrlState, SiteAiPackage
+from aichiver.db.models import (
+    ApexDomain,
+    FullDomain,
+    GetUrl,
+    GetUrlState,
+    SiteAiPackage,
+)
 from aichiver.integer_limits import (
     SIGNED_INT16_MAX,
     SIGNED_INT16_MIN,
     SIGNED_INT32_MAX,
     validate_signed_int32,
 )
+from aichiver.link_value import top_dominance, url_value
+from aichiver.fixed_point import unit_to_url_score
 from aichiver.scheduler.domain_identity import extract_domain_parts
+from aichiver.site_ai.extensions.discovery_feedback import (
+    MAX_DISCOVERY_FEEDBACK_SUMMARIES,
+    MAX_SELECTED_DISCOVERY_FEEDBACKS,
+    DiscoveryFeedbackSummary,
+    SelectedDiscoveryFeedback,
+)
+from aichiver.site_ai.extensions.fast_feedback import (
+    MAX_FAST_FEEDBACK_LANE_CAPACITY,
+    MAX_FROZEN_CHILD_VALUES,
+    FastFeedbackCandidate,
+    FastFeedbackChoice,
+    FastFeedbackHistory,
+    RandomSource,
+    select_fast_feedback,
+)
 from aichiver.site_ai.extensions.frontier import SuppressionChange
+from aichiver.page_reward import (
+    AuthoritativePageRewardResolver,
+    PageRewardObservation,
+)
+from aichiver.site_ai.runtime.learning_rpc.contracts import (
+    LEARNING_RPC_BATCH_MAX_ITEMS,
+)
 from aichiver.site_ai.runtime.package_registry import (
     PackageContractError,
     PackageSnapshotError,
@@ -38,6 +80,7 @@ from aichiver.url_identity import (
     canonical_wire_url,
     path_digest,
     persisted_url_identity,
+    reconstruct_persisted_url,
 )
 
 MAX_URL_SUBMISSION_BATCH_SIZE = 1_024
@@ -100,6 +143,13 @@ class _ApexBinding:
     package_id: int
 
 
+@dataclass(frozen=True, slots=True)
+class _HistoryObservation:
+    history: FastFeedbackHistory
+    url_id: int | None
+    suppressed: bool = False
+
+
 class DirectUrls:
     """Public ``ctx.urls`` implementation bound to one root transaction."""
 
@@ -109,8 +159,12 @@ class DirectUrls:
         *,
         packages: PackageUrlRegistry,
         target_context_factory: TargetContextFactory,
+        learning: object,
+        feedback_leases: object,
         current_url_id: int | None = None,
+        page_reward_resolver: AuthoritativePageRewardResolver | None = None,
         notify_channel: str = FRONTIER_NOTIFY_CHANNEL,
+        rng: RandomSource | None = None,
     ) -> None:
         if not isinstance(session, Session):
             raise TypeError("direct URL adapter requires a SQLAlchemy Session")
@@ -118,19 +172,53 @@ class DirectUrls:
             raise TypeError("direct URL adapter requires a package registry")
         if not callable(target_context_factory):
             raise TypeError("target_context_factory must be callable")
+        if learning is None:
+            raise TypeError("direct URL adapter requires operation learning")
+        for name in ("predict_page", "predict_links_batch", "status_lineage"):
+            if not callable(getattr(learning, name, None)):
+                raise TypeError(f"operation learning must define {name}()")
+        for name in ("reserve", "cancel"):
+            if not callable(getattr(feedback_leases, name, None)):
+                raise TypeError(f"feedback lease port must define {name}()")
+        if learning is feedback_leases:
+            raise TypeError(
+                "package learning and host-private feedback leases must be isolated"
+            )
         if current_url_id is not None:
             validate_signed_int32(current_url_id, label="current_url_id")
+        if page_reward_resolver is not None and not callable(
+            getattr(
+                page_reward_resolver,
+                "resolve_authoritative_page_rewards",
+                None,
+            )
+        ):
+            raise TypeError("page_reward_resolver does not implement its port")
         if (
             not isinstance(notify_channel, str)
             or _NOTIFY_CHANNEL_RE.fullmatch(notify_channel) is None
         ):
             raise ValueError("notify_channel is not a valid PostgreSQL channel")
+        if rng is not None and (
+            not callable(getattr(rng, "random", None))
+            or not callable(getattr(rng, "randrange", None))
+        ):
+            raise TypeError("rng must provide random() and randrange(stop)")
         self._session = session
         self._packages = packages
         self._target_context_factory = target_context_factory
+        self._learning = learning
+        self._feedback_leases = feedback_leases
         self._current_url_id = current_url_id
+        self._page_reward_resolver = page_reward_resolver
         self._notify_channel = notify_channel
         self._suppression_change = SuppressionChange.unchanged()
+        self._rng: RandomSource = random.Random() if rng is None else rng
+        self._selected_feedback: deque[SelectedDiscoveryFeedback] = deque()
+        self._discovery_summaries: deque[DiscoveryFeedbackSummary] = deque()
+        self._discovery_summaries_complete = True
+        self._page_reward_staged = False
+        self._page_reward_observation: PageRewardObservation | None = None
 
     @property
     def suppression_change(self) -> SuppressionChange:
@@ -148,9 +236,359 @@ class DirectUrls:
         prepared = _prepare_candidates(candidates)
         if not prepared:
             return []
-
-        self._session.flush()
         unique = [item for item in prepared if item.duplicate_of is None]
+        accepted = self._target_admission(unique)
+        return self._persist_results(prepared, accepted)
+
+    def submit_discovered_html(
+        self,
+        links: Iterable[HtmlLinkReference],
+        *,
+        source_page_score: int | None = None,
+    ) -> DiscoverySubmissionResult:
+        """Run the complete default HTML discovery decision in one transaction."""
+
+        try:
+            return self._submit_discovered_html(
+                links,
+                source_page_score=source_page_score,
+            )
+        except BaseException:
+            # A trusted script may catch a helper failure and still complete its
+            # operation.  Such a call can never contribute page-level expansion
+            # gold, and later calls must not publish sidecars either.
+            self._discovery_summaries_complete = False
+            raise
+
+    def _submit_discovered_html(
+        self,
+        links: Iterable[HtmlLinkReference],
+        *,
+        source_page_score: int | None,
+    ) -> DiscoverySubmissionResult:
+
+        learning = self._learning
+        _source_page_score(source_page_score)
+        references = _html_link_references(links)
+        snapshot = _learning_status(learning)
+        policy = None if snapshot is None else snapshot.decision_policy
+        updates = policy is not None and policy.updates
+        sidecars_enabled = (
+            updates
+            and self._discovery_summaries_complete
+            and len(self._discovery_summaries)
+            < MAX_DISCOVERY_FEEDBACK_SUMMARIES
+        )
+        if updates and not sidecars_enabled:
+            self._discovery_summaries_complete = False
+        prepared = _prepare_candidates(UrlCandidate(item.url) for item in references)
+        if not prepared:
+            result = DiscoverySubmissionResult(())
+            if sidecars_enabled:
+                self._discovery_summaries.append(
+                    DiscoveryFeedbackSummary.from_authoritative_observations(
+                        eligible_child_count=0,
+                        authoritative_children=(),
+                    )
+                )
+            return result
+        _validate_discovery_result_size(prepared)
+
+        indexed_unique = [
+            (index, item)
+            for index, item in enumerate(prepared)
+            if item.duplicate_of is None
+        ]
+        unique = [item for _index, item in indexed_unique]
+        target_accepted = self._target_admission(unique)
+        target_items = [
+            (index, item)
+            for index, item in indexed_unique
+            if target_accepted[item.canonical_url]
+        ]
+        if policy is None or not policy.predicts:
+            submissions = self._persist_results(prepared, target_accepted)
+            return DiscoverySubmissionResult(tuple(submissions))
+
+        features = {
+            item.canonical_url: references[index].features
+            for index, item in indexed_unique
+        }
+        histories = self._read_histories(
+            [item for _index, item in target_items]
+        )
+        feedback_items = [
+            (index, item)
+            for index, item in target_items
+            if not histories[item.canonical_url].suppressed
+        ]
+        feedback_url_ids: list[int] = []
+        for _index, item in feedback_items:
+            url_id = histories[item.canonical_url].url_id
+            if url_id is not None:
+                feedback_url_ids.append(url_id)
+        feedback_observations = (
+            self._resolve_authoritative_page_rewards(tuple(feedback_url_ids))
+            if sidecars_enabled
+            else tuple(None for _url_id in feedback_url_ids)
+        )
+        observations_by_url = {
+            url_id: observation
+            for url_id, observation in zip(
+                feedback_url_ids,
+                feedback_observations,
+                strict=True,
+            )
+            if observation is not None
+        }
+        discovery_summary: DiscoveryFeedbackSummary | None = None
+        if sidecars_enabled:
+            authoritative_children: list[tuple[float, float]] = []
+            for _index, item in feedback_items:
+                url_id = histories[item.canonical_url].url_id
+                observation = observations_by_url.get(url_id)
+                if observation is not None:
+                    authoritative_children.append(
+                        (observation.value, observation.trust)
+                    )
+            discovery_summary = (
+                DiscoveryFeedbackSummary.from_authoritative_observations(
+                    eligible_child_count=len(feedback_items),
+                    authoritative_children=tuple(authoritative_children),
+                )
+            )
+        predictions, valid_batch = _predict_links(
+            learning,
+            tuple(features[item.canonical_url] for _index, item in target_items),
+        )
+        prediction_by_url = {
+            item.canonical_url: prediction
+            for (_index, item), prediction in zip(target_items, predictions, strict=True)
+        }
+        scored = _project_candidates(
+            prepared,
+            prediction_by_url,
+            expansion_active=policy.uses_expansion_value,
+        )
+
+        if policy.changes_admission:
+            ordinary = {item.canonical_url: False for item in unique}
+            for _index, item in target_items:
+                direct, expansion = prediction_by_url[item.canonical_url]
+                total, trust = _prediction_total(
+                    direct,
+                    expansion,
+                    expansion_active=policy.uses_expansion_value,
+                )
+                if total is None or trust is None:
+                    assessment = assess_admission_values(
+                        threshold=policy.admission_threshold,
+                        floor=policy.admission_floor,
+                        cold_exploration=policy.cold_exploration,
+                        mature_exploration=policy.mature_exploration,
+                        learning_available=False,
+                    )
+                else:
+                    assessment = assess_admission_values(
+                        threshold=policy.admission_threshold,
+                        floor=policy.admission_floor,
+                        cold_exploration=policy.cold_exploration,
+                        mature_exploration=policy.mature_exploration,
+                        learning_available=True,
+                        predicted_total=total,
+                        trust=trust,
+                        exploration_bonus=policy.cold_exploration,
+                    )
+                ordinary[item.canonical_url] = sample_admission_probability(
+                    assessment,
+                    draw=self._rng.random,
+                )
+        else:
+            ordinary = dict(target_accepted)
+
+        reserved_choice = (
+            self._select_fast_feedback(
+                policy=policy,
+                target_items=target_items,
+                histories=histories,
+                predictions=prediction_by_url,
+                valid_batch=valid_batch,
+            )
+            if sidecars_enabled
+            else None
+        )
+        try:
+            choice = None if reserved_choice is None else reserved_choice[0]
+            reservation_token = (
+                None if reserved_choice is None else reserved_choice[1]
+            )
+            final_admission = dict(ordinary)
+            if choice is not None:
+                final_admission[
+                    prepared[choice.candidate_index].canonical_url
+                ] = True
+            submissions = self._persist_results(scored, final_admission)
+            if choice is None:
+                result = DiscoverySubmissionResult(tuple(submissions))
+                if discovery_summary is not None:
+                    self._discovery_summaries.append(discovery_summary)
+                return result
+
+            selected_index = choice.candidate_index
+            selected = submissions[selected_index]
+            if selected.url_id is None:
+                raise UrlStateAccessError(
+                    "selected discovery URL has no persisted identity"
+                )
+            selected_item = prepared[selected_index]
+            selected_predictions = prediction_by_url[selected_item.canonical_url]
+            assert reservation_token is not None
+            feedback = _selected_feedback(
+                url_id=selected.url_id,
+                submission_index=selected_index,
+                choice=choice,
+                features=features[selected_item.canonical_url],
+                selected_predictions=selected_predictions,
+                canonical_targets=tuple(
+                    item.canonical_url for _index, item in feedback_items
+                ),
+                predictions=tuple(
+                    prediction_by_url[item.canonical_url][0]
+                    for _index, item in feedback_items
+                ),
+                selected_prediction_index=next(
+                    position
+                    for position, (_index, item) in enumerate(feedback_items)
+                    if item.canonical_url == selected_item.canonical_url
+                ),
+                authoritative_observations=tuple(
+                    (
+                        observations_by_url.get(
+                            histories[item.canonical_url].url_id
+                        )
+                    )
+                    for _index, item in feedback_items
+                ),
+                top_k=policy.aggregate_top_k,
+                power=policy.aggregate_power,
+                reservation_token=reservation_token,
+            )
+            result = DiscoverySubmissionResult(
+                tuple(submissions),
+                selected_index=selected_index,
+            )
+            self._publish_discovery_sidecars(discovery_summary, feedback)
+            reserved_choice = None
+            return result
+        finally:
+            if reserved_choice is not None:
+                _cancel_fast_feedback(self._feedback_leases, reserved_choice[1])
+
+    def _publish_discovery_sidecars(
+        self,
+        summary: DiscoveryFeedbackSummary | None,
+        feedback: SelectedDiscoveryFeedback,
+    ) -> None:
+        if summary is not None:
+            self._discovery_summaries.append(summary)
+        try:
+            self._selected_feedback.append(feedback)
+        except BaseException:
+            if summary is not None:
+                published = self._discovery_summaries.pop()
+                if published is not summary:
+                    raise AssertionError(
+                        "discovery sidecar publication lost call ordering"
+                    )
+            raise
+
+    def take_selected_feedbacks(self) -> tuple[SelectedDiscoveryFeedback, ...]:
+        """Drain every private choice produced by this operation exactly once."""
+
+        drained = tuple(self._selected_feedback)
+        self._selected_feedback.clear()
+        return drained
+
+    def take_discovery_summaries(self) -> tuple[DiscoveryFeedbackSummary, ...]:
+        """Drain every complete-helper evidence summary exactly once."""
+
+        drained = tuple(self._discovery_summaries)
+        self._discovery_summaries.clear()
+        return drained
+
+    @property
+    def discovery_summaries_complete(self) -> bool:
+        return self._discovery_summaries_complete
+
+    def stage_page_reward_observation(
+        self,
+        page_prediction: LearningPrediction,
+    ) -> PageRewardObservation | None:
+        """Stage one content-valid authoritative or trust-weighted soft D."""
+
+        if type(page_prediction) is not LearningPrediction:
+            raise TypeError("page_prediction must be LearningPrediction")
+        if self._page_reward_staged:
+            raise UrlStateAccessError("page reward observation is already staged")
+        authoritative: PageRewardObservation | None = None
+        if self._current_url_id is not None:
+            authoritative = self._resolve_authoritative_page_rewards(
+                (self._current_url_id,)
+            )[0]
+        observation = authoritative or PageRewardObservation.from_page_prediction(
+            page_prediction
+        )
+        self._page_reward_staged = True
+        self._page_reward_observation = observation
+        return observation
+
+    def take_page_reward_observation(
+        self,
+        *,
+        public_page_reward: float | None = None,
+    ) -> PageRewardObservation | None:
+        """Drain host-staged D; public package reward is never its authority."""
+
+        del public_page_reward
+        observation = self._page_reward_observation
+        self._page_reward_observation = None
+        return observation
+
+    def _resolve_authoritative_page_rewards(
+        self,
+        url_ids: tuple[int, ...],
+    ) -> tuple[PageRewardObservation | None, ...]:
+        if not url_ids:
+            return ()
+        resolver = self._page_reward_resolver
+        if resolver is None:
+            return tuple(None for _url_id in url_ids)
+        try:
+            returned = resolver.resolve_authoritative_page_rewards(url_ids)
+            if type(returned) is not tuple or len(returned) != len(url_ids):
+                raise TypeError(
+                    "page reward resolver must return an aligned exact tuple"
+                )
+            for observation in returned:
+                if observation is not None and (
+                    type(observation) is not PageRewardObservation
+                    or not observation.authoritative
+                ):
+                    raise TypeError(
+                        "page reward resolver returned a non-authoritative observation"
+                    )
+            return returned
+        except Exception:
+            # Authority is optional learning evidence.  Resolver I/O failures
+            # and malformed implementations both degrade to no labels; neither
+            # may turn a valid package operation into an execution failure.
+            return tuple(None for _url_id in url_ids)
+
+    def _target_admission(
+        self,
+        unique: list[_PreparedCandidate],
+    ) -> dict[str, bool]:
+        self._session.flush()
         bindings = self._read_apex_bindings({item.apex_hostname for item in unique})
         accepted: dict[str, bool] = {}
         for item in unique:
@@ -179,7 +617,14 @@ class DirectUrls:
             if type(decision) is not bool:
                 raise PackageContractError("can_admit_url must return an exact bool")
             accepted[item.canonical_url] = decision
+        return accepted
 
+    def _persist_results(
+        self,
+        prepared: list[_PreparedCandidate],
+        accepted: dict[str, bool],
+    ) -> list[UrlSubmissionResult]:
+        unique = [item for item in prepared if item.duplicate_of is None]
         persisted: dict[str, tuple[int, bool]] = {}
         inserted_any = False
         for item in sorted(unique, key=_persistence_lock_order):
@@ -233,6 +678,7 @@ class DirectUrls:
                 GetUrlState.url_id,
                 GetUrlState.score,
                 GetUrlState.topic_score,
+                GetUrlState.one_hop_score,
                 GetUrlState.uncertainty,
                 GetUrlState.score_version,
             ).where(GetUrlState.url_id.in_(set(normalized)))
@@ -250,6 +696,7 @@ class DirectUrls:
         expected_score_version: int,
         score: int,
         topic_score: int,
+        one_hop_score: int | None,
         uncertainty: int,
     ) -> UrlScoreState:
         normalized_id = _state_id(url_id)
@@ -257,6 +704,10 @@ class DirectUrls:
         values = {
             "score": _score(score, label="score"),
             "topic_score": _score(topic_score, label="topic_score"),
+            "one_hop_score": _optional_score(
+                one_hop_score,
+                label="one_hop_score",
+            ),
             "uncertainty": _score(uncertainty, label="uncertainty"),
         }
         self._session.flush()
@@ -275,6 +726,7 @@ class DirectUrls:
                 GetUrlState.url_id,
                 GetUrlState.score,
                 GetUrlState.topic_score,
+                GetUrlState.one_hop_score,
                 GetUrlState.uncertainty,
                 GetUrlState.score_version,
             )
@@ -288,6 +740,7 @@ class DirectUrls:
                 GetUrlState.url_id,
                 GetUrlState.score,
                 GetUrlState.topic_score,
+                GetUrlState.one_hop_score,
                 GetUrlState.uncertainty,
                 GetUrlState.score_version,
             ).where(GetUrlState.url_id == normalized_id)
@@ -321,6 +774,128 @@ class DirectUrls:
             self._suppression_change = SuppressionChange.unsuppress()
             return
         self._set_suppression(normalized_id, None)
+
+    def _read_histories(
+        self,
+        items: list[_PreparedCandidate],
+    ) -> dict[str, _HistoryObservation]:
+        observations = {
+            item.canonical_url: _HistoryObservation(FastFeedbackHistory.NEW, None)
+            for item in items
+        }
+        if not observations:
+            return observations
+
+        self._session.flush()
+        requested = set(observations)
+        identity_parts = [persisted_url_identity(url) for url in requested]
+        rows = self._session.execute(
+            select(
+                ApexDomain.apex_hostname.label("history_apex"),
+                FullDomain.subdomain.label("history_subdomain"),
+                GetUrl.is_https.label("history_is_https"),
+                GetUrl.path.label("history_path"),
+                GetUrl.id.label("history_url_id"),
+                GetUrlState.url_id.label("history_state_url_id"),
+                GetUrlState.processing_completed_count.label(
+                    "history_completed_count"
+                ),
+                GetUrlState.suppression_reason.label("history_suppression"),
+            )
+            .select_from(GetUrl)
+            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
+            .outerjoin(GetUrlState, GetUrlState.url_id == GetUrl.id)
+            .where(
+                ApexDomain.apex_hostname.in_(
+                    {item.apex_hostname for item in items}
+                ),
+                GetUrl.path.in_({path for _scheme, _hostname, path in identity_parts}),
+            )
+        ).all()
+        for row in rows:
+            canonical = reconstruct_persisted_url(
+                apex_hostname=str(row.history_apex),
+                subdomain=(
+                    None
+                    if row.history_subdomain is None
+                    else str(row.history_subdomain)
+                ),
+                is_https=bool(row.history_is_https),
+                path=str(row.history_path),
+            )
+            if canonical not in requested:
+                continue
+            if row.history_state_url_id is None:
+                raise UrlStateAccessError(
+                    f"persisted GET URL {int(row.history_url_id)} is missing its state row"
+                )
+            observations[canonical] = _HistoryObservation(
+                history=(
+                    FastFeedbackHistory.EXISTING_UNFETCHED
+                    if int(row.history_completed_count) == 0
+                    else FastFeedbackHistory.EXISTING_FETCHED
+                ),
+                url_id=int(row.history_url_id),
+                suppressed=row.history_suppression is not None,
+            )
+        return observations
+
+    def _select_fast_feedback(
+        self,
+        *,
+        policy: LearningDecisionPolicy,
+        target_items: list[tuple[int, _PreparedCandidate]],
+        histories: dict[str, _HistoryObservation],
+        predictions: dict[
+            str,
+            tuple[LearningPrediction, LearningPrediction],
+        ],
+        valid_batch: bool,
+    ) -> tuple[FastFeedbackChoice, int] | None:
+        if not policy.updates or not target_items or not valid_batch:
+            return None
+        feedback_capacity = min(
+            policy.feedback_capacity,
+            MAX_FAST_FEEDBACK_LANE_CAPACITY,
+            MAX_SELECTED_DISCOVERY_FEEDBACKS,
+        )
+        if len(self._selected_feedback) >= feedback_capacity:
+            return None
+        direct_predictions = [
+            predictions[item.canonical_url][0] for _index, item in target_items
+        ]
+        if (
+            any(not prediction.available for prediction in direct_predictions)
+            or not _consistent_direct_contract(direct_predictions)
+        ):
+            return None
+        candidates = [
+            FastFeedbackCandidate(index, history.history)
+            for index, item in target_items
+            if not (history := histories[item.canonical_url]).suppressed
+        ]
+        if not candidates:
+            return None
+        reservation_token = _reserve_fast_feedback(self._feedback_leases)
+        if reservation_token is None:
+            return None
+        try:
+            choice = select_fast_feedback(
+                candidates,
+                uniform_exploration_probability=(
+                    policy.uniform_exploration_probability
+                ),
+                lane_available=True,
+                rng=self._rng,
+            )
+        except BaseException:
+            _cancel_fast_feedback(self._feedback_leases, reservation_token)
+            raise
+        if choice is None:
+            _cancel_fast_feedback(self._feedback_leases, reservation_token)
+            return None
+        return choice, reservation_token
 
     def _read_apex_bindings(
         self,
@@ -402,6 +977,7 @@ class DirectUrls:
                     url_id=url_id,
                     score=item.candidate.score,
                     topic_score=item.candidate.topic_score,
+                    one_hop_score=item.candidate.one_hop_score,
                     uncertainty=item.candidate.uncertainty,
                     score_version=0,
                 )
@@ -423,6 +999,325 @@ class DirectUrls:
         )
         if result.rowcount != 1:
             raise UrlStateAccessError(f"URL state {url_id} does not exist")
+
+
+def _html_link_references(
+    links: Iterable[HtmlLinkReference],
+) -> tuple[HtmlLinkReference, ...]:
+    try:
+        iterator = iter(links)
+    except TypeError as exc:
+        raise TypeError("links must be an iterable of HtmlLinkReference") from exc
+    result: list[HtmlLinkReference] = []
+    for index, item in enumerate(iterator):
+        if index >= MAX_URL_SUBMISSION_BATCH_SIZE:
+            raise ValueError(
+                f"HTML discovery batch exceeds {MAX_URL_SUBMISSION_BATCH_SIZE} items"
+            )
+        if type(item) is not HtmlLinkReference:
+            raise TypeError("HTML discovery items must be HtmlLinkReference")
+        result.append(item)
+    return tuple(result)
+
+
+def _validate_discovery_result_size(prepared: list[_PreparedCandidate]) -> None:
+    encoded = sum(len(item.canonical_url.encode("utf-8")) for item in prepared)
+    if encoded > DiscoverySubmissionResult.MAX_CANONICAL_URL_BYTES:
+        raise ValueError(
+            "HTML discovery canonical URLs exceed "
+            f"{DiscoverySubmissionResult.MAX_CANONICAL_URL_BYTES} bytes"
+        )
+
+
+def _source_page_score(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("source_page_score must be an integer or None")
+    if not 0 <= value <= 100:
+        raise ValueError("source_page_score must be in 0..100")
+    return value
+
+
+def _predict_links(
+    learning: object,
+    features: tuple[FeatureVector, ...],
+) -> tuple[
+    list[tuple[LearningPrediction, LearningPrediction]],
+    bool,
+]:
+    if not features:
+        return [], True
+    unavailable = [
+        (LearningPrediction.unavailable(), LearningPrediction.unavailable())
+        for _item in features
+    ]
+    predict = getattr(learning, "predict_links_batch", None)
+    if not callable(predict):
+        return unavailable, False
+    predictions: list[tuple[LearningPrediction, LearningPrediction]] = []
+    for offset in range(0, len(features), LEARNING_RPC_BATCH_MAX_ITEMS):
+        batch = features[offset : offset + LEARNING_RPC_BATCH_MAX_ITEMS]
+        try:
+            returned = predict(batch)
+        except Exception:
+            return unavailable, False
+        if type(returned) is not list or len(returned) != len(batch):
+            return unavailable, False
+        for pair in returned:
+            if (
+                type(pair) is not tuple
+                or len(pair) != 2
+                or type(pair[0]) is not LearningPrediction
+                or type(pair[1]) is not LearningPrediction
+            ):
+                return unavailable, False
+            predictions.append(pair)
+    return predictions, True
+
+
+def _prediction_total(
+    direct: LearningPrediction,
+    expansion: LearningPrediction,
+    *,
+    expansion_active: bool,
+) -> tuple[float | None, float | None]:
+    if not direct.available:
+        return None, None
+    direct_value = float(direct.expected_value)  # guarded by available
+    if expansion_active and expansion.available:
+        expansion_value = float(expansion.expected_value)
+        return (
+            url_value(direct_value, expansion_value),
+            min(direct.trust, expansion.trust),
+        )
+    return direct_value, direct.trust
+
+
+def _project_candidates(
+    prepared: list[_PreparedCandidate],
+    predictions: dict[str, tuple[LearningPrediction, LearningPrediction]],
+    *,
+    expansion_active: bool,
+) -> list[_PreparedCandidate]:
+    projected: list[_PreparedCandidate] = []
+    for item in prepared:
+        pair = predictions.get(item.canonical_url)
+        if pair is None or not pair[0].available:
+            projected.append(item)
+            continue
+        direct, expansion = pair
+        total, trust = _prediction_total(
+            direct,
+            expansion,
+            expansion_active=expansion_active,
+        )
+        if total is None or trust is None:
+            projected.append(item)
+            continue
+        candidate = UrlCandidate(
+            item.canonical_url,
+            score=unit_to_url_score(total),
+            topic_score=unit_to_url_score(float(direct.expected_value)),
+            one_hop_score=(
+                unit_to_url_score(float(expansion.expected_value))
+                if expansion.available
+                else None
+            ),
+            uncertainty=unit_to_url_score(1.0 - trust),
+        )
+        projected.append(replace(item, candidate=candidate))
+    return projected
+
+
+def _consistent_direct_contract(
+    predictions: list[LearningPrediction],
+) -> bool:
+    if not predictions or any(not item.available for item in predictions):
+        return False
+    first = predictions[0]
+    expected = (
+        first.model_lineage,
+        first.feature_schema_version,
+        first.calibration_contract,
+        first.served_update_counter,
+    )
+    return all(
+        (
+            item.model_lineage,
+            item.feature_schema_version,
+            item.calibration_contract,
+            item.served_update_counter,
+        )
+        == expected
+        for item in predictions[1:]
+    )
+
+
+def _learning_status(learning: object) -> LearningLineageSnapshot | None:
+    status = getattr(learning, "status_lineage", None)
+    if not callable(status):
+        return None
+    try:
+        snapshot = status()
+        return snapshot if type(snapshot) is LearningLineageSnapshot else None
+    except Exception:
+        return None
+
+
+def _reserve_fast_feedback(feedback_leases: object) -> int | None:
+    reserve = getattr(feedback_leases, "reserve", None)
+    if not callable(reserve):
+        return None
+    try:
+        token = reserve()
+    except Exception:
+        return None
+    if token is None:
+        return None
+    if type(token) is not int or not 1 <= token <= 2**63 - 1:
+        return None
+    return token
+
+
+def _cancel_fast_feedback(
+    feedback_leases: object,
+    reservation_token: int,
+) -> None:
+    cancel = getattr(feedback_leases, "cancel", None)
+    if not callable(cancel):
+        return
+    try:
+        cancel(reservation_token)
+    except Exception:
+        # The parent owns operation-scoped leases and releases any remainder
+        # when the RPC channel closes.  Cancellation here is best effort so it
+        # never masks the original helper or persistence failure.
+        pass
+
+
+def _selected_feedback(
+    *,
+    url_id: int,
+    submission_index: int,
+    choice: FastFeedbackChoice,
+    features: FeatureVector,
+    selected_predictions: tuple[LearningPrediction, LearningPrediction],
+    canonical_targets: tuple[str, ...],
+    predictions: tuple[LearningPrediction, ...],
+    selected_prediction_index: int,
+    authoritative_observations: tuple[PageRewardObservation | None, ...],
+    top_k: int,
+    power: float,
+    reservation_token: int,
+) -> SelectedDiscoveryFeedback:
+    if type(canonical_targets) is not tuple or len(canonical_targets) != len(
+        predictions
+    ):
+        raise ValueError("canonical targets must align with predictions")
+    if any(not isinstance(target, str) or not target for target in canonical_targets):
+        raise ValueError("canonical targets must be non-empty text")
+    if len(authoritative_observations) != len(predictions):
+        raise ValueError("authoritative observations must align with predictions")
+    if not 0 <= selected_prediction_index < len(predictions):
+        raise ValueError("selected prediction index is outside the snapshot")
+    values = tuple(float(item.expected_value) for item in predictions)
+    ranked = sorted(
+        range(len(values)),
+        key=lambda index: (-values[index], canonical_targets[index]),
+    )
+    selected_dominance = top_dominance(
+        values,
+        selected_prediction_index,
+        top_k=top_k,
+        power=power,
+    )
+
+    non_selected_observations = tuple(
+        observation
+        for index, observation in enumerate(authoritative_observations)
+        if index != selected_prediction_index and observation is not None
+    )
+    exact_after_selected = len(non_selected_observations) == len(values) - 1
+    if exact_after_selected:
+        # All non-selected D values are authoritative.  The selected slot plus
+        # the strongest K of those values is a sufficient exact aggregate
+        # frame even when the eligible child set is larger than K+1.
+        non_selected_ranked = sorted(
+            (
+                index
+                for index in range(len(values))
+                if index != selected_prediction_index
+            ),
+            key=lambda index: (
+                -authoritative_observations[index].value,  # type: ignore[union-attr]
+                canonical_targets[index],
+            ),
+        )
+        retained = [
+            selected_prediction_index,
+            *non_selected_ranked[:top_k],
+        ]
+        frozen = tuple(
+            (
+                values[index]
+                if index == selected_prediction_index
+                else authoritative_observations[index].value  # type: ignore[union-attr]
+            )
+            for index in retained
+        )
+        grounded = tuple(sorted(frozen[1:], reverse=True))
+    else:
+        # Any selected y may fall below the current cutoff.  Retaining the
+        # selected slot plus the K strongest non-selected request-time q values
+        # is both sufficient and minimal for weak corrected Top-K.  Partial
+        # authoritative D observations remain separate lower-bound evidence;
+        # mixing them into this model-completed snapshot would bias the target.
+        non_selected_ranked = sorted(
+            (
+                index
+                for index in range(len(values))
+                if index != selected_prediction_index
+            ),
+            key=lambda index: (-values[index], canonical_targets[index]),
+        )
+        retained = [
+            selected_prediction_index,
+            *non_selected_ranked[:top_k],
+        ]
+        frozen = tuple(values[index] for index in retained)
+        grounded = tuple(
+            sorted(
+                (
+                    observation.value
+                    for observation in non_selected_observations
+                ),
+                reverse=True,
+            )[:MAX_FROZEN_CHILD_VALUES]
+        )
+    selected_frozen_index = retained.index(selected_prediction_index)
+    existing_exact_trust = (
+        min(observation.trust for observation in non_selected_observations)
+        if exact_after_selected and non_selected_observations
+        else (1.0 if exact_after_selected else None)
+    )
+    return SelectedDiscoveryFeedback(
+        url_id=url_id,
+        submission_index=submission_index,
+        history=choice.history,
+        selection_branch=choice.branch,
+        features=features,
+        direct_prediction=selected_predictions[0],
+        expansion_prediction=selected_predictions[1],
+        frozen_child_values=frozen,
+        grounded_child_values=grounded,
+        selected_frozen_index=selected_frozen_index,
+        selected_was_prediction_top1=(selected_prediction_index == ranked[0]),
+        top_dominance=selected_dominance,
+        exact_after_selected=exact_after_selected,
+        existing_exact_trust=existing_exact_trust,
+        reservation_token=reservation_token,
+    )
 
 
 def _prepare_candidates(
@@ -504,6 +1399,10 @@ def _score(value: object, *, label: str) -> int:
     return value
 
 
+def _optional_score(value: object, *, label: str) -> int | None:
+    return None if value is None else _score(value, label=label)
+
+
 def _score_version(value: object) -> int:
     if (
         isinstance(value, bool)
@@ -522,6 +1421,10 @@ def _score_state(row: object) -> UrlScoreState:
             url_id=int(getattr(row, "url_id")),
             score=int(getattr(row, "score")),
             topic_score=int(getattr(row, "topic_score")),
+            one_hop_score=_optional_score(
+                getattr(row, "one_hop_score"),
+                label="one_hop_score",
+            ),
             uncertainty=int(getattr(row, "uncertainty")),
             score_version=int(getattr(row, "score_version")),
         )

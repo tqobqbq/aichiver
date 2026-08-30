@@ -14,14 +14,12 @@ from aichiver.site_ai.workflow.state import (
     OP_DELETE,
     OP_REUSE,
     OP_SELECT,
-    STATE_ABORTING,
-    STATE_ACTIVATION_FAILED,
     STATE_DRAINING,
     STATE_FENCING,
     STATE_GENERATING,
     WorkflowConflict,
 )
-from aichiver.site_ai.workflow.store import WorkflowStore
+from aichiver.site_ai.workflow.store.store import WorkflowStore
 
 
 NOW = datetime(2026, 8, 5, tzinfo=UTC)
@@ -73,9 +71,21 @@ def database(postgres_database_engine, postgres_session_factory):
 
 def _seed(database: _Database, *, include_b: bool = False) -> int:
     with database.sessions.begin() as db:
-        db.add(SiteAiPackage(id=PACKAGE_A, is_active=True))
+        db.add(
+            SiteAiPackage(
+                id=PACKAGE_A,
+                is_active=True,
+                current_commit_oid="package-a-commit",
+            )
+        )
         if include_b:
-            db.add(SiteAiPackage(id=PACKAGE_B, is_active=True))
+            db.add(
+                SiteAiPackage(
+                    id=PACKAGE_B,
+                    is_active=True,
+                    current_commit_oid="package-b-commit",
+                )
+            )
         db.flush()
         apex = ApexDomain(
             apex_hostname="race.example",
@@ -108,7 +118,7 @@ def _coordination_state(db) -> tuple[tuple[tuple[object, ...], ...], ...]:
             row.operation,
             row.state,
             row.review_instruction,
-            row.candidate_digest,
+            row.candidate_commit_oid,
             row.claim_owner,
             int(row.claim_epoch),
             row.claim_expires_at,
@@ -223,7 +233,7 @@ def test_committed_delete_fence_wins_race_with_null_target_workflow(database) ->
         assert db.query(LlmJob).count() == 1
 
 
-def test_activation_failed_reuse_is_deleted_before_its_current_package(database) -> None:
+def test_aborting_reuse_is_deleted_before_its_current_package(database) -> None:
     apex_id = _seed(database, include_b=True)
     with database.sessions.begin() as db:
         store = WorkflowStore(db)
@@ -234,11 +244,6 @@ def test_activation_failed_reuse_is_deleted_before_its_current_package(database)
         store.request_abort(lease.token)
 
     assert selected.operation == OP_REUSE
-    with database.sessions.begin() as db:
-        store = WorkflowStore(db)
-        abort = _claim(store, opened.job_id, state=STATE_ABORTING)
-        failed = store.settle_abort_after_accepted_advance(abort.token)
-    assert failed.state == STATE_ACTIVATION_FAILED
 
     before_a_delete = _committed_state(database)
     with pytest.raises(WorkflowConflict):

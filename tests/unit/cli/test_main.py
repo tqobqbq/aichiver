@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import sys
 
 from types import SimpleNamespace
 
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from aichiver.main import main
 
@@ -16,10 +17,6 @@ from aichiver.settings import Settings
 def test_main_print_config_redacts_sensitive_values(capsys) -> None:
     settings = Settings(
         database_url="postgresql+psycopg://main:db-secret@localhost/db",
-        secret_key="super-secret-key",
-        credential_encryption_key="credential-encryption-secret",
-        twocaptcha_api_key="two-captcha-secret",
-        capsolver_api_key="capsolver-secret",
     )
 
     with (
@@ -34,16 +31,8 @@ def test_main_print_config_redacts_sensitive_values(capsys) -> None:
     output = capsys.readouterr().out
     payload = json.loads(output)
     assert payload["database_url"] == "[REDACTED]"
-    assert payload["secret_key"] == "[REDACTED]"
-    assert payload["credential_encryption_key"] == "[REDACTED]"
-    assert payload["twocaptcha_api_key"] == "[REDACTED]"
-    assert payload["capsolver_api_key"] == "[REDACTED]"
     assert payload["host"] == "0.0.0.0"
     assert "db-secret" not in output
-    assert "super-secret-key" not in output
-    assert "credential-encryption-secret" not in output
-    assert "two-captcha-secret" not in output
-    assert "capsolver-secret" not in output
 
 
 def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> None:
@@ -273,10 +262,22 @@ def test_main_database_status_prints_sanitized_identity_and_closes_session(
             "aichiver.cli.operator_commands.SessionLocal",
             session_factory,
         ),
+        patch(
+            "aichiver.application.archive.service.ArchiveService",
+        ) as archive_service,
+        patch(
+            "aichiver.application.archive.replay.ArchiveReplayService",
+        ) as archive_replay_service,
+        patch(
+            "aichiver.application.platform.bootstrap.DatabaseBootstrapService",
+        ) as database_bootstrap_service,
     ):
         main()
 
     session_factory.assert_called_once_with()
+    archive_service.assert_not_called()
+    archive_replay_service.assert_not_called()
+    database_bootstrap_service.assert_not_called()
     db.execute.assert_called_once()
     db.close.assert_called_once_with()
     assert json.loads(capsys.readouterr().out) == {
@@ -383,7 +384,6 @@ def test_main_reset_without_bootstrap_leaves_execution_latch_closed(capsys) -> N
         assert_active=MagicMock(),
         quarantine=MagicMock(),
     )
-    bootstrap_service = MagicMock()
 
     with (
         patch.object(
@@ -405,8 +405,7 @@ def test_main_reset_without_bootstrap_leaves_execution_latch_closed(capsys) -> N
         ),
         patch(
             "aichiver.application.platform.bootstrap.DatabaseBootstrapService",
-            return_value=bootstrap_service,
-        ),
+        ) as database_bootstrap_service,
         patch(
             "aichiver.cli.operator_commands.current_execution_scope",
             return_value=execution_scope,
@@ -415,7 +414,7 @@ def test_main_reset_without_bootstrap_leaves_execution_latch_closed(capsys) -> N
         main()
 
     database_runtime.maintenance_scope.assert_called_once_with(recover_on_success=False)
-    bootstrap_service.bootstrap.assert_not_called()
+    database_bootstrap_service.assert_not_called()
     assert json.loads(capsys.readouterr().out) == {"schema": {"status": "ready"}}
 
 
@@ -423,7 +422,7 @@ def test_main_ai_provider_smoke_prints_sanitized_smoke_result(capsys) -> None:
     smoke_result = {
         "status": "ok",
         "stage": "version",
-        "provider": "claude",
+        "provider": "codex",
         "model": "gpt-5.5",
         "summary_present": True,
     }
@@ -437,7 +436,7 @@ def test_main_ai_provider_smoke_prints_sanitized_smoke_result(capsys) -> None:
     ):
         main()
 
-    build_smoke.assert_called_once_with(mode="version")
+    build_smoke.assert_called_once_with()
     output = capsys.readouterr().out
     assert '"stage": "version"' in output
     assert "api_key" not in output
@@ -465,7 +464,7 @@ def test_main_ai_provider_smoke_exits_nonzero_on_error(capsys) -> None:
         else:
             raise AssertionError("expected SystemExit")
 
-    build_smoke.assert_called_once_with(mode="version")
+    build_smoke.assert_called_once_with()
     output = capsys.readouterr().out
     assert '"status": "error"' in output
     assert "insufficient_quota" in output
@@ -490,89 +489,6 @@ def test_main_productization_gate_prints_gate_and_exits_zero_when_ready(capsys) 
 
     build_gate.assert_called_once_with()
     assert json.loads(capsys.readouterr().out) == gate
-
-
-def test_main_ai_response_cache_maintenance_prints_profile(capsys) -> None:
-    expected = {
-        "profile": "aichiver-ai-provider-local-json-response-cache-maintenance-v1",
-        "deleted_entry_count": 2,
-    }
-
-    with (
-        patch.object(
-            sys,
-            "argv",
-            [
-                "aichiver",
-                "ai-response-cache-maintenance",
-                "--cache-dir",
-                "/tmp/cache",
-                "--ttl-seconds",
-                "60",
-                "--max-entry-bytes",
-                "4096",
-                "--limit",
-                "5",
-                "--apply",
-            ],
-        ),
-        patch(
-            "aichiver.cli.operator_commands.ai_response_cache_maintenance_profile",
-            return_value=expected,
-        ) as maintenance,
-    ):
-        main()
-
-    maintenance.assert_called_once_with(
-        cache_dir="/tmp/cache",
-        ttl_seconds=60,
-        max_entry_bytes=4096,
-        limit=5,
-        apply=True,
-    )
-    assert json.loads(capsys.readouterr().out) == expected
-
-
-def test_main_ai_response_cache_clear_requires_confirmation(capsys) -> None:
-    with patch.object(sys, "argv", ["aichiver", "ai-response-cache-clear"]):
-        try:
-            main()
-        except SystemExit as exc:
-            assert exc.code == 2
-        else:
-            raise AssertionError("expected SystemExit")
-
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["error_kind"] == "ConfirmationRequired"
-
-
-def test_main_ai_response_cache_clear_prints_profile(capsys) -> None:
-    expected = {
-        "profile": "aichiver-ai-provider-local-json-response-cache-clear-v1",
-        "deleted_entry_count": 2,
-    }
-
-    with (
-        patch.object(
-            sys,
-            "argv",
-            [
-                "aichiver",
-                "ai-response-cache-clear",
-                "--cache-dir",
-                "/tmp/cache",
-                "--i-understand-cache-loss",
-            ],
-        ),
-        patch(
-            "aichiver.cli.operator_commands.ai_response_cache_clear_profile",
-            return_value=expected,
-        ) as clear,
-    ):
-        main()
-
-    clear.assert_called_once_with(cache_dir="/tmp/cache")
-    assert json.loads(capsys.readouterr().out) == expected
 
 
 def test_main_productization_gate_exits_nonzero_when_gate_not_ready(capsys) -> None:
@@ -703,8 +619,11 @@ def test_main_storage_health_prints_report_and_closes_session(capsys) -> None:
 
 def test_main_site_ai_agent_preflight_prints_report(capsys) -> None:
     report = {"profile": "aichiver-site-ai-agent-preflight-v1", "status": "ready"}
+    capabilities = object()
     settings = SimpleNamespace(
-        database_url="postgresql+psycopg://aichiver@localhost/archive"
+        database_url="postgresql+psycopg://aichiver@localhost/archive",
+        local_artifact_root="/var/lib/aichiver/artifacts",
+        site_ai_authoring_cgroup_root="/sys/fs/cgroup/aichiver",
     )
 
     with (
@@ -714,13 +633,25 @@ def test_main_site_ai_agent_preflight_prints_report(capsys) -> None:
             return_value=report,
         ) as preflight,
         patch(
+            "aichiver.cli.operator_commands.project_direct_authoring_capabilities",
+            return_value=capabilities,
+        ) as direct_capabilities,
+        patch(
             "aichiver.cli.operator_commands.get_settings",
             return_value=settings,
         ),
     ):
         main()
 
-    preflight.assert_called_once_with(settings.database_url)
+    direct_capabilities.assert_called_once_with(
+        application_dsn=settings.database_url,
+        local_artifact_root=settings.local_artifact_root,
+        project_root=Path(__file__).resolve().parents[3],
+    )
+    preflight.assert_called_once_with(
+        capabilities,
+        authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
+    )
     assert json.loads(capsys.readouterr().out) == report
 
 
@@ -729,8 +660,11 @@ def test_main_site_ai_agent_preflight_exits_nonzero_when_not_ready(capsys) -> No
         "profile": "aichiver-site-ai-agent-preflight-v1",
         "status": "not_ready",
     }
+    capabilities = object()
     settings = SimpleNamespace(
-        database_url="postgresql+psycopg://aichiver@localhost/archive"
+        database_url="postgresql+psycopg://aichiver@localhost/archive",
+        local_artifact_root="/var/lib/aichiver/artifacts",
+        site_ai_authoring_cgroup_root="/sys/fs/cgroup/aichiver",
     )
 
     with (
@@ -739,6 +673,10 @@ def test_main_site_ai_agent_preflight_exits_nonzero_when_not_ready(capsys) -> No
             "aichiver.cli.operator_commands.build_site_ai_agent_preflight",
             return_value=report,
         ) as preflight,
+        patch(
+            "aichiver.cli.operator_commands.project_direct_authoring_capabilities",
+            return_value=capabilities,
+        ),
         patch(
             "aichiver.cli.operator_commands.get_settings",
             return_value=settings,
@@ -751,7 +689,10 @@ def test_main_site_ai_agent_preflight_exits_nonzero_when_not_ready(capsys) -> No
         else:
             raise AssertionError("expected SystemExit")
 
-    preflight.assert_called_once_with(settings.database_url)
+    preflight.assert_called_once_with(
+        capabilities,
+        authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
+    )
     assert json.loads(capsys.readouterr().out) == report
 
 
@@ -796,7 +737,6 @@ def test_main_frontier_loop_runs_single_threaded_iteration_and_closes_session(
             "aichiver.composition.coordinator.build_coordinator_runtime",
             return_value=runtime,
         ) as runtime_builder,
-        patch("aichiver.learning.model.ftrl.save_model"),
     ):
         main()
 
@@ -813,42 +753,3 @@ def test_main_frontier_loop_runs_single_threaded_iteration_and_closes_session(
         "status_counts": {"captured": 1},
         "stop_reason": "max_iterations",
     }
-
-
-def test_main_background_maintenance_daemon_prints_summary(capsys) -> None:
-    payload = {
-        "profile": "background-maintenance-daemon-run-v1",
-        "status": "stopped_after_max_run_seconds",
-    }
-
-    frontier_runner = object()
-    runtime = SimpleNamespace(
-        frontier_runner=frontier_runner,
-        close=MagicMock(),
-    )
-
-    with (
-        patch.object(
-            sys,
-            "argv",
-            ["aichiver", "background-maintenance-daemon", "--max-run-seconds", "0"],
-        ),
-        patch(
-            "aichiver.composition.execution_bootstrap.build_execution_runtime",
-            return_value=runtime,
-        ) as runtime_builder,
-        patch("aichiver.main.run_background_maintenance") as run_background,
-    ):
-        run_background.side_effect = lambda *_args, **_kwargs: print(
-            json.dumps(payload)
-        )
-        main()
-
-    runtime_builder.assert_called_once_with()
-    runtime.close.assert_called_once_with()
-    run_background.assert_called_once_with(
-        ANY,
-        ANY,
-        frontier_runner=frontier_runner,
-    )
-    assert json.loads(capsys.readouterr().out) == payload

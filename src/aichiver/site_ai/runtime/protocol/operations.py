@@ -11,14 +11,16 @@ from typing import TypeAlias
 from site_package_sdk import CaptureRef, FrontendActionRequest
 
 from aichiver.site_ai.extensions.frontier import FrontierSelection
+from aichiver.site_ai.extensions.frontend import (
+    FrontendRegistrationIdentity,
+    FrontendReleaseError,
+)
 from aichiver.site_ai.extensions.periodic import PeriodicSelection
 from aichiver.site_ai.runtime.protocol.contracts import (
     OperationKind as _OperationKind,
     _canonical_url,
-    _digest,
     _job_id,
     _nullable_text,
-    _object_id,
     _signed_int32,
     _stable_name,
     _text,
@@ -56,12 +58,12 @@ class RenderOperation:
 class ValidationOperation:
     job_id: str
     candidate_id: int
-    tree_digest: str
+    candidate_commit_oid: str
 
     def __post_init__(self) -> None:
         _job_id(self.job_id)
         _signed_int32(self.candidate_id, "candidate_id")
-        _digest(self.tree_digest, "tree_digest")
+        _revision(self.candidate_commit_oid, "candidate_commit_oid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,9 +73,10 @@ class ActivationPrepareOperation:
     expected_claim_owner: str
     expected_claim_epoch: int
     expected_current_package_id: int
-    expected_commit: str
-    reviewed_digest: str
-    expected_pointer_predecessor: str | None
+    candidate_commit_oid: str
+    expected_current_commit_oid: str | None
+    frontend_registered_name: str | None
+    frontend_static_root: str | None
 
     def __post_init__(self) -> None:
         _job_id(self.job_id)
@@ -92,15 +95,33 @@ class ActivationPrepareOperation:
             self.expected_current_package_id,
             "expected_current_package_id",
         )
-        _object_id(self.expected_commit, "expected_commit")
-        _digest(self.reviewed_digest, "reviewed_digest")
-        if self.expected_pointer_predecessor is not None:
-            _object_id(
-                self.expected_pointer_predecessor,
-                "expected_pointer_predecessor",
+        _revision(self.candidate_commit_oid, "candidate_commit_oid")
+        if self.expected_current_commit_oid is not None:
+            _revision(
+                self.expected_current_commit_oid,
+                "expected_current_commit_oid",
             )
-            if len(self.expected_pointer_predecessor) != len(self.expected_commit):
-                raise ValueError("activation Git object IDs must use one format")
+        registration = (self.frontend_registered_name, self.frontend_static_root)
+        if registration == (None, None):
+            return
+        if None in registration:
+            raise ValueError("activation frontend registration must be an exact pair")
+        try:
+            FrontendRegistrationIdentity(
+                self.frontend_registered_name,  # type: ignore[arg-type]
+                self.frontend_static_root,  # type: ignore[arg-type]
+            )
+        except (FrontendReleaseError, TypeError) as exc:
+            raise ValueError("activation frontend registration is invalid") from exc
+
+    @property
+    def frontend_registration(self) -> FrontendRegistrationIdentity | None:
+        if self.frontend_registered_name is None:
+            return None
+        return FrontendRegistrationIdentity(
+            self.frontend_registered_name,
+            self.frontend_static_root,  # type: ignore[arg-type]
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,11 +142,9 @@ class PeriodicOperation:
 class FrontendActionOperation:
     package_id: int
     package_revision: str
-    source_commit_oid: str | None
-    source_digest: str
+    source_revision: str
     registered_name: str
     static_root: str
-    materialized_digest: str
     request: FrontendActionRequest
 
     def __post_init__(self) -> None:
@@ -148,9 +167,7 @@ class FrontendActionOperation:
             != revision
         ):
             raise ValueError("package_revision must be canonical base64url SHA-256")
-        if self.source_commit_oid is not None:
-            _object_id(self.source_commit_oid, "source_commit_oid")
-        _digest(self.source_digest, "source_digest")
+        _revision(self.source_revision, "source_revision")
         _stable_name(self.registered_name, "registered_name", maximum_bytes=120)
         root = _text(
             self.static_root,
@@ -166,7 +183,6 @@ class FrontendActionOperation:
             or any(part in {"", ".", ".."} for part in root_path.parts)
         ):
             raise ValueError("static_root must be a canonical relative POSIX path")
-        _digest(self.materialized_digest, "materialized_digest")
         if type(self.request) is not FrontendActionRequest:
             raise TypeError("request must be FrontendActionRequest")
 
@@ -215,6 +231,15 @@ def operation_kind(operation: Operation) -> _OperationKind:
     if type(operation) is FrontendActionOperation:
         return _OperationKind.FRONTEND_ACTION
     raise TypeError("unsupported operation type")
+
+
+def _revision(value: object, label: str) -> str:
+    """Validate wire text only; the Git repository owns OID normalization."""
+
+    revision = _text(value, label, minimum_bytes=1, maximum_bytes=128)
+    if revision != revision.strip():
+        raise ValueError(f"{label} must be normalized text")
+    return revision
 
 
 __all__ = [

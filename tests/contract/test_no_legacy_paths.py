@@ -33,6 +33,7 @@ FORBIDDEN_MODULE_PATHS = (
     "aichiver.site_ai." + "workflow_state",
     "aichiver.site_ai.runtime." + "direct_",
     "aichiver.site_ai.runtime." + "production_entrypoint",
+    "aichiver.capture." + "escalation",
 )
 
 
@@ -53,8 +54,6 @@ def test_production_tests_and_scripts_have_no_legacy_module_paths() -> None:
 
 def test_active_docs_have_no_legacy_module_paths() -> None:
     migration_history = {
-        ROOT / "docs/code-file-relayout-plan.md",
-        ROOT / "docs/code-file-relayout-execution-plan.md",
         ROOT / "docs/code-file-relayout-execution-log.md",
     }
     documents = (ROOT / "README.md", *(ROOT / "docs").rglob("*.md"))

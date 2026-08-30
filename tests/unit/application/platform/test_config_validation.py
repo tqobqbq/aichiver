@@ -8,58 +8,53 @@ import pytest
 from aichiver.application.platform.config_validation import validate_config
 from aichiver.artifact_locator import ARTIFACT_OFFSET_LIMIT
 from aichiver.capture_identity import CAPTURE_TIMEOUT_MAX_SECONDS
-from aichiver.execution_gates.url_policy import load_url_safety_policy
-from aichiver.integer_limits import SIGNED_INT16_MAX
 from aichiver.learning.discovery.policy import load_topic_learning_policy
 from aichiver.settings import Settings
 
 
-@pytest.mark.parametrize(
-    "field_name",
-    ("default_request_timeout_seconds", "default_playwright_timeout_seconds"),
-)
-def test_single_capture_timeouts_round_trip_at_compact_id_limit(
-    field_name: str,
+def test_application_deployment_revision_is_required(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AICHIVER_APPLICATION_DEPLOYMENT_REVISION", raising=False)
+
+    with pytest.raises(ValueError, match="application_deployment_revision"):
+        Settings(_env_file=None)
+
+
+def test_capture_timeout_round_trips_at_compact_id_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = Settings(
         _env_file=None,
-        **{field_name: CAPTURE_TIMEOUT_MAX_SECONDS},
+        default_request_timeout_seconds=CAPTURE_TIMEOUT_MAX_SECONDS,
     )
-    assert getattr(settings, field_name) == CAPTURE_TIMEOUT_MAX_SECONDS
+    assert settings.default_request_timeout_seconds == CAPTURE_TIMEOUT_MAX_SECONDS
 
-    with pytest.raises(ValueError, match=field_name):
+    with pytest.raises(ValueError, match="default_request_timeout_seconds"):
         Settings(
             _env_file=None,
-            **{field_name: CAPTURE_TIMEOUT_MAX_SECONDS + 1},
+            default_request_timeout_seconds=CAPTURE_TIMEOUT_MAX_SECONDS + 1,
         )
 
     monkeypatch.setenv(
-        f"AICHIVER_{field_name.upper()}",
+        "AICHIVER_DEFAULT_REQUEST_TIMEOUT_SECONDS",
         str(CAPTURE_TIMEOUT_MAX_SECONDS),
     )
-    assert getattr(Settings(_env_file=None), field_name) == CAPTURE_TIMEOUT_MAX_SECONDS
-
-
-@pytest.mark.parametrize(
-    "field_name",
-    ("database_url",),
-)
-def test_database_urls_reject_non_postgresql_backends_without_leaking_dsn(
-    field_name: str,
-) -> None:
-    secret_user = "url-validation-secret-user"
-    secret_password = "url-validation-secret-password"
-    rejected_url = (
-        f"mysql+pymysql://{secret_user}:{secret_password}@localhost/archive"
+    assert (
+        Settings(_env_file=None).default_request_timeout_seconds
+        == CAPTURE_TIMEOUT_MAX_SECONDS
     )
 
-    with pytest.raises(ValueError, match="must use the PostgreSQL backend") as raised:
-        Settings(_env_file=None, **{field_name: rejected_url})
 
-    rendered_error = str(raised.value)
-    assert secret_user not in rendered_error
-    assert secret_password not in rendered_error
+def test_non_behavioral_settings_are_not_configuration_surface() -> None:
+    removed = {
+        "debug",
+        "default_playwright_timeout_seconds",
+        "plan_degraded_after",
+        "plan_failure_retry_seconds",
+    }
+
+    assert removed.isdisjoint(Settings.model_fields)
 
 
 @pytest.mark.parametrize(
@@ -71,7 +66,7 @@ def test_database_urls_reject_malformed_values_without_leaking_input(
 ) -> None:
     secret_marker = "malformed-url-secret-marker"
 
-    with pytest.raises(ValueError, match="valid PostgreSQL SQLAlchemy URL") as raised:
+    with pytest.raises(ValueError, match="valid SQLAlchemy URL") as raised:
         Settings(_env_file=None, **{field_name: secret_marker})
 
     assert secret_marker not in str(raised.value)
@@ -86,42 +81,36 @@ def test_database_owner_role_is_one_safe_postgres_identifier(role: str) -> None:
         Settings(_env_file=None, database_owner_role=role)
 
 
-def test_persisted_integer_configuration_matches_database_widths() -> None:
+def test_artifact_packfile_limit_matches_locator_width() -> None:
     settings = Settings(
         _env_file=None,
         local_artifact_packfile_max_bytes=ARTIFACT_OFFSET_LIMIT - 1,
-        plan_degraded_after=SIGNED_INT16_MAX,
     )
 
     assert settings.local_artifact_packfile_max_bytes == ARTIFACT_OFFSET_LIMIT - 1
-    assert settings.plan_degraded_after == SIGNED_INT16_MAX
     with pytest.raises(ValueError, match="local_artifact_packfile_max_bytes"):
         Settings(
             _env_file=None,
             local_artifact_packfile_max_bytes=ARTIFACT_OFFSET_LIMIT,
         )
-    with pytest.raises(ValueError, match="plan_degraded_after"):
-        Settings(_env_file=None, plan_degraded_after=SIGNED_INT16_MAX + 1)
 
 
 def test_validate_config_accepts_single_active_topic_profile(tmp_path) -> None:
-    topic_path, url_safety_path, topic_learning_path = _write_valid_config(tmp_path)
+    topic_path, topic_learning_path = _write_valid_config(tmp_path)
 
     result = validate_config(
         Settings(_env_file=None, topic_profile_path=str(topic_path)),
-        url_safety_policy_path=url_safety_path,
         topic_learning_policy_path=topic_learning_path,
     )
 
     assert result["status"] == "valid"
     assert result["single_active_topic_profile"] is True
-    assert result["url_safety_policy_path"] == str(url_safety_path)
     assert result["topic_learning_policy_path"] == str(topic_learning_path)
     assert result["errors"] == []
 
 
 def test_validate_config_rejects_profile_registry_and_bad_seed_url(tmp_path) -> None:
-    topic_path, url_safety_path, topic_learning_path = _write_valid_config(tmp_path)
+    topic_path, topic_learning_path = _write_valid_config(tmp_path)
     topic_payload = _valid_topic_payload()
     topic_payload["profiles"] = [{"canonical_name": "second"}]
     topic_payload["seed_urls"] = [{"url": "ftp://example.com/file"}]
@@ -129,7 +118,6 @@ def test_validate_config_rejects_profile_registry_and_bad_seed_url(tmp_path) -> 
 
     result = validate_config(
         Settings(_env_file=None, topic_profile_path=str(topic_path)),
-        url_safety_policy_path=url_safety_path,
         topic_learning_policy_path=topic_learning_path,
     )
 
@@ -140,14 +128,13 @@ def test_validate_config_rejects_profile_registry_and_bad_seed_url(tmp_path) -> 
 
 
 def test_validate_config_rejects_legacy_string_seed_urls(tmp_path) -> None:
-    topic_path, url_safety_path, topic_learning_path = _write_valid_config(tmp_path)
+    topic_path, topic_learning_path = _write_valid_config(tmp_path)
     topic_payload = _valid_topic_payload()
     topic_payload["seed_urls"] = ["https://example.com/legacy"]
     topic_path.write_text(json.dumps(topic_payload), encoding="utf-8")
 
     result = validate_config(
         Settings(_env_file=None, topic_profile_path=str(topic_path)),
-        url_safety_policy_path=url_safety_path,
         topic_learning_policy_path=topic_learning_path,
     )
 
@@ -177,57 +164,62 @@ def _valid_topic_payload() -> dict[str, object]:
     }
 
 
-def _valid_url_safety_payload() -> dict[str, object]:
-    return {
-        "version": "url-safety-policy-v1",
-        "allowed_schemes": ["http", "https"],
-        "auth_path_tokens": ["/login"],
-        "utility_path_tokens": ["/feed"],
-        "trap_path_tokens": ["/calendar"],
-        "tracking_query_keys": ["utm_source"],
-        "session_query_keys": ["sid"],
-        "max_url_length": 2048,
-        "max_query_length": 200,
-        "query_trap_total_value_threshold": 8,
-        "query_trap_repeated_value_threshold": 4,
-        "max_repeated_path_segment": 3,
-        "page_admit_safety_limit": 300,
-    }
-
-
 def _valid_topic_learning_payload() -> dict[str, object]:
     return {
-        "version": "topic-learning-policy-v1",
-        "admit_threshold": 60,
-        "admit_floor": 20,
-        "probabilistic_admit_per_page": 2,
-        "asset_cost_penalty": 10,
-        "ml_priority_scale": 40.0,
-        "fast_feedback_probability": 0.0,
+        "version": "topic-learning-policy-v2",
+        "mode": "disabled",
+        "value": {
+            "aggregate_top_k": 8,
+            "aggregate_power": 4.0,
+            "aggregate_saturation": 1.6,
+            "lower_bound_expansion_floor": 0.8,
+            "weak_expansion_scale": 0.2,
+            "weak_expansion_min_weight": 0.05,
+        },
+        "admission": {
+            "threshold": 0.6,
+            "floor": 0.2,
+            "cold_exploration": 0.9,
+            "mature_exploration": 0.02,
+        },
+        "fast_feedback": {
+            "uniform_exploration_probability": 0.1,
+            "capacity": 256,
+            "max_burst": 8,
+        },
+        "sweep": {
+            "urgency_max": 1_000_000,
+            "threshold_initial": 1_000_000,
+            "threshold_min": 1,
+            "target_fraction": 0.1,
+            "adapt_rate": 0.25,
+            "deadband": 0.05,
+            "min_change_factor": 0.8,
+            "max_change_factor": 1.25,
+            "interest_floor": 0.05,
+            "uncertainty_weight": 0.5,
+            "base_interval_seconds": 86_400.0,
+            "completion_exponent": 0.5,
+            "urgency_scale": 1_000_000.0,
+        },
     }
 
 
 def _write_valid_config(tmp_path):
     topic_path = tmp_path / "topic-profile.json"
-    url_safety_path = tmp_path / "url-safety-policy.json"
     topic_learning_path = tmp_path / "topic-learning-policy.json"
     topic_path.write_text(json.dumps(_valid_topic_payload()), encoding="utf-8")
-    url_safety_path.write_text(
-        json.dumps(_valid_url_safety_payload()),
-        encoding="utf-8",
-    )
     topic_learning_path.write_text(
         json.dumps(_valid_topic_learning_payload()),
         encoding="utf-8",
     )
-    return topic_path, url_safety_path, topic_learning_path
+    return topic_path, topic_learning_path
 
 
 def _validate_written_config(tmp_path) -> dict[str, object]:
     topic_path = tmp_path / "topic-profile.json"
     return validate_config(
         Settings(_env_file=None, topic_profile_path=str(topic_path)),
-        url_safety_policy_path=tmp_path / "url-safety-policy.json",
         topic_learning_policy_path=tmp_path / "topic-learning-policy.json",
     )
 
@@ -235,7 +227,9 @@ def _validate_written_config(tmp_path) -> dict[str, object]:
 def test_validate_config_rejects_inverted_admission_band(tmp_path) -> None:
     _write_valid_config(tmp_path)
     payload = _valid_topic_learning_payload()
-    payload["admit_floor"] = 60
+    admission = dict(payload["admission"])
+    admission["floor"] = 0.6
+    payload["admission"] = admission
     (tmp_path / "topic-learning-policy.json").write_text(
         json.dumps(payload),
         encoding="utf-8",
@@ -246,27 +240,8 @@ def test_validate_config_rejects_inverted_admission_band(tmp_path) -> None:
     assert result["status"] == "invalid"
     assert {
         "scope": "topic_learning_policy",
-        "field": "admit_floor",
-        "message": "must be lower than admit_threshold",
-    } in result["errors"]
-
-
-def test_validate_config_rejects_removed_url_suffix_policy(tmp_path) -> None:
-    _write_valid_config(tmp_path)
-    payload = _valid_url_safety_payload()
-    payload["asset_suffixes"] = [".js"]
-    (tmp_path / "url-safety-policy.json").write_text(
-        json.dumps(payload),
-        encoding="utf-8",
-    )
-
-    result = _validate_written_config(tmp_path)
-
-    assert result["status"] == "invalid"
-    assert {
-        "scope": "url_safety_policy",
-        "field": "$",
-        "message": "unknown fields: asset_suffixes",
+        "field": "admission.floor",
+        "message": "admission.floor must be lower than admission.threshold",
     } in result["errors"]
 
 
@@ -288,22 +263,16 @@ def test_validate_config_rejects_removed_url_learning_policy_fields(tmp_path) ->
         "scope": "topic_learning_policy",
         "field": "$",
         "message": (
-            "unknown fields: asset_suffixes, pending_training_per_domain, "
+            "$ has unknown fields: asset_suffixes, pending_training_per_domain, "
             "search_query_keys"
         ),
     } in result["errors"]
 
 
-def test_validate_config_rejects_policy_fields_owned_by_the_other_plane(tmp_path) -> None:
+def test_validate_config_rejects_non_learning_policy_fields(tmp_path) -> None:
     _write_valid_config(tmp_path)
-    url_safety = _valid_url_safety_payload()
     topic_learning = _valid_topic_learning_payload()
-    url_safety["admit_threshold"] = topic_learning["admit_threshold"]
-    topic_learning["allowed_schemes"] = url_safety["allowed_schemes"]
-    (tmp_path / "url-safety-policy.json").write_text(
-        json.dumps(url_safety),
-        encoding="utf-8",
-    )
+    topic_learning["allowed_schemes"] = ["http", "https"]
     (tmp_path / "topic-learning-policy.json").write_text(
         json.dumps(topic_learning),
         encoding="utf-8",
@@ -313,18 +282,18 @@ def test_validate_config_rejects_policy_fields_owned_by_the_other_plane(tmp_path
 
     assert result["status"] == "invalid"
     assert {
-        (error["scope"], error["field"], error["message"])
-        for error in result["errors"]
-    } == {
-        ("url_safety_policy", "$", "unknown fields: admit_threshold"),
-        ("topic_learning_policy", "$", "unknown fields: allowed_schemes"),
-    }
+        "scope": "topic_learning_policy",
+        "field": "$",
+        "message": "$ has unknown fields: allowed_schemes",
+    } in result["errors"]
 
 
 def test_validate_config_rejects_invalid_fast_feedback_probability(tmp_path) -> None:
     _write_valid_config(tmp_path)
     payload = _valid_topic_learning_payload()
-    payload["fast_feedback_probability"] = 1.01
+    fast_feedback = dict(payload["fast_feedback"])
+    fast_feedback["uniform_exploration_probability"] = 1.01
+    payload["fast_feedback"] = fast_feedback
     (tmp_path / "topic-learning-policy.json").write_text(
         json.dumps(payload),
         encoding="utf-8",
@@ -335,22 +304,27 @@ def test_validate_config_rejects_invalid_fast_feedback_probability(tmp_path) -> 
     assert result["status"] == "invalid"
     assert {
         "scope": "topic_learning_policy",
-        "field": "fast_feedback_probability",
-        "message": "must be a number in [0, 1]",
+        "field": "fast_feedback.uniform_exploration_probability",
+        "message": (
+            "fast_feedback.uniform_exploration_probability must be in [0.0, 1.0]"
+        ),
     } in result["errors"]
 
 
-def test_default_split_policy_loaders_preserve_every_configured_value() -> None:
+def test_default_learning_policy_loader_preserves_every_configured_value() -> None:
     root = Path(__file__).resolve().parents[4]
-    url_safety_payload = json.loads(
-        (root / "config/url-safety-policy.json").read_text(encoding="utf-8")
-    )
     topic_learning_payload = json.loads(
         (root / "config/topic-learning-policy.json").read_text(encoding="utf-8")
     )
 
-    _assert_policy_mapping(load_url_safety_policy(), url_safety_payload)
-    _assert_policy_mapping(load_topic_learning_policy(), topic_learning_payload)
+    learning = load_topic_learning_policy()
+    assert learning.version == topic_learning_payload["version"]
+    assert learning.mode.value == topic_learning_payload["mode"]
+    for section in ("value", "admission", "fast_feedback", "sweep"):
+        _assert_policy_mapping(
+            getattr(learning, section),
+            topic_learning_payload[section],
+        )
 
 
 def _assert_policy_mapping(policy: object, payload: dict[str, object]) -> None:

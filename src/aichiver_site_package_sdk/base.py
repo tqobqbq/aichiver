@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .defaults.render import default_render_pipeline
+from .defaults.render import DefaultRenderPipeline
 from .hooks import HookChain, run_process_hooks
 from .pipelines.process_url import default_process_hooks
 from .results import CaptureRef, ProcessUrlResult, RenderResult
@@ -21,7 +21,7 @@ class DefaultSiteScript:
     def __init__(self) -> None:
         self.process_hooks: HookChain = default_process_hooks()
         self.url_admission = default_url_admission()
-        self.render_pipeline = default_render_pipeline()
+        self.render_pipeline = DefaultRenderPipeline()
 
     def can_admit_url(self, url: str) -> bool:
         result = self.url_admission.can_admit(url)
@@ -40,7 +40,7 @@ class DefaultSiteScript:
         control = run_process_hooks(self, ctx, state, self.process_hooks)
         if control is not None:
             return control
-        return ProcessUrlResult.completed()
+        return ProcessUrlResult.completed(page_reward=state.page_reward)
 
     def render(
         self,

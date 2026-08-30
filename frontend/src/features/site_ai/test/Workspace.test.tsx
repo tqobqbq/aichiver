@@ -3,15 +3,13 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { siteAiApi } from '@/features/site_ai/api';
+import { domainsApi, type DomainItem } from '@/shared/api/domains';
 import type {
-  DomainItem,
   SiteAiJob,
   SiteAiPackageSummary,
 } from '@/features/site_ai/types';
 import { ToastProvider } from '@/shared/lib/toast';
 import { SiteAiWorkspace } from '@/features/site_ai/Workspace';
-
-const digest = 'a'.repeat(64);
 
 const domain = (overrides: Partial<DomainItem> = {}): DomainItem => ({
   id: 1,
@@ -27,9 +25,9 @@ const packageSummary = (
 ): SiteAiPackageSummary => ({
   id: 0,
   status: 'active',
+  current_commit_oid: null,
   current_binding_count: 1,
   pending_binding_count: 0,
-  updated_at: 1,
   ...overrides,
 });
 
@@ -39,10 +37,10 @@ const job = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
   target_package_id: 1,
   operation: 'repair',
   state: 'activation_failed',
-  candidate_digest: null,
+  review_instruction: null,
+  candidate_commit_oid: null,
   claim_epoch: 2,
   allowed_actions: ['modify'],
-  updated_at: 1,
   ...overrides,
 });
 
@@ -57,7 +55,7 @@ const mockApi = ({
   packageDetails?: SiteAiPackageSummary[];
   jobs?: SiteAiJob[];
 } = {}) => {
-  vi.spyOn(siteAiApi, 'domains').mockResolvedValue({ items: domains, has_more: false, next_cursor: null });
+  vi.spyOn(domainsApi, 'list').mockResolvedValue({ items: domains, has_more: false, next_cursor: null });
   vi.spyOn(siteAiApi, 'packages').mockResolvedValue({ items: packages, has_more: false, next_cursor: null });
   vi.spyOn(siteAiApi, 'package').mockImplementation(async (packageId) => {
     const item = packageDetails.find((candidate) => candidate.id === packageId);
@@ -71,7 +69,7 @@ const mockApi = ({
     return item;
   });
   vi.spyOn(siteAiApi, 'packageFiles').mockResolvedValue({
-    tree_digest: digest,
+    current_commit_oid: null,
     items: [],
     offset: 0,
     total: 0,

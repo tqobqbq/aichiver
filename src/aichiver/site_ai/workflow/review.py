@@ -45,13 +45,15 @@ class ReviewWorkflow:
         job_id: int,
         *,
         instruction: str,
-        expected_digest: str | None,
+        expected_commit_oid: str | None,
         expected_review_epoch: int,
     ) -> ReviewResult:
         before = self.store.get_job(job_id)
         if before.state == STATE_ACTIVATION_FAILED:
-            if expected_digest is not None:
-                raise WorkflowConflict("activation_failed modification has no digest")
+            if expected_commit_oid is not None:
+                raise WorkflowConflict(
+                    "activation_failed modification has no candidate commit"
+                )
             after = self.store.request_activation_failed_modify(
                 job_id,
                 expected_review_epoch=expected_review_epoch,
@@ -59,13 +61,13 @@ class ReviewWorkflow:
                 max_instruction_bytes=self.max_instruction_bytes,
             )
         elif before.state == STATE_AWAITING_REVIEW:
-            if expected_digest is None:
+            if expected_commit_oid is None:
                 raise WorkflowConflict(
-                    "review modification requires the candidate digest"
+                    "review modification requires the candidate commit"
                 )
             after = self.store.request_review_modify(
                 job_id,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected_commit_oid,
                 expected_review_epoch=expected_review_epoch,
                 instruction=instruction,
                 max_instruction_bytes=self.max_instruction_bytes,
@@ -78,7 +80,7 @@ class ReviewWorkflow:
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ) -> ReviewResult:
         before = self.store.get_job(job_id)
@@ -86,7 +88,7 @@ class ReviewWorkflow:
             raise WorkflowConflict("job is not open for rejection")
         after = self.store.request_review_reject(
             job_id,
-            expected_digest=expected_digest,
+            expected_commit_oid=expected_commit_oid,
             expected_review_epoch=expected_review_epoch,
         )
         return ReviewResult(action=ACTION_REJECT, before=before, after=after)
@@ -95,7 +97,7 @@ class ReviewWorkflow:
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ) -> ReviewResult:
         before = self.store.get_job(job_id)
@@ -103,7 +105,7 @@ class ReviewWorkflow:
             raise WorkflowConflict("job is not open for acceptance")
         after = self.store.request_review_accept(
             job_id,
-            expected_digest=expected_digest,
+            expected_commit_oid=expected_commit_oid,
             expected_review_epoch=expected_review_epoch,
         )
         return ReviewResult(action=ACTION_ACCEPT, before=before, after=after)

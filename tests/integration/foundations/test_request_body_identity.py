@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
-
-from uuid import UUID
 
 import pytest
 
@@ -16,11 +16,7 @@ import aichiver.db.models as models
 
 import aichiver.storage.shared as shared_storage
 
-from aichiver.capture_identity import pack_capture_id
-
 from aichiver.http_content_type import normalize_content_type_header
-
-from aichiver.site_ai.authoring.tools.queries_sql import _infer_artifact_content_type
 
 from aichiver.url_identity import reconstruct_persisted_url
 
@@ -209,6 +205,35 @@ def test_get_or_create_helpers_recover_from_concurrent_unique_conflicts(
     assert recovered_post_url.id == post_url.id
 
 
+def test_concurrent_get_identity_creates_exactly_one_url_state_chain(
+    postgres_session_factory,
+) -> None:
+    target = "https://race.example.com/items?page=1"
+    workers = 8
+    start = Barrier(workers)
+
+    with postgres_session_factory.begin() as db:
+        db.add(models.SiteAiPackage(id=0, is_active=True))
+
+    def create() -> int:
+        with postgres_session_factory() as db:
+            start.wait(timeout=10)
+            row = shared_storage.get_or_create_url(db, target)
+            row_id = int(row.id)
+            db.commit()
+            return row_id
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        row_ids = tuple(pool.map(lambda _index: create(), range(workers)))
+
+    assert len(set(row_ids)) == 1
+    with postgres_session_factory() as db:
+        assert db.query(models.ApexDomain).count() == 1
+        assert db.query(models.FullDomain).count() == 1
+        assert db.query(models.GetUrl).count() == 1
+        assert db.query(models.GetUrlState).count() == 1
+
+
 def test_root_and_subdomain_full_domain_identity_is_unique_and_race_safe(
     request_identity_db,
     monkeypatch,
@@ -320,7 +345,6 @@ def test_get_and_post_url_identity_is_unique_at_the_database_level(
         models.GetUrl(
             full_domain_id=get_url.full_domain_id,
             is_https=get_url.is_https,
-            path_digest=get_url.path_digest,
             path=get_url.path,
         )
     )
@@ -332,7 +356,6 @@ def test_get_and_post_url_identity_is_unique_at_the_database_level(
         models.PostUrl(
             full_domain_id=post_url.full_domain_id,
             is_https=post_url.is_https,
-            path_digest=post_url.path_digest,
             path=post_url.path,
             request_content_type_code=post_url.request_content_type_code,
         )
@@ -358,45 +381,6 @@ def test_new_url_rows_use_the_shared_browser_wire_identity(request_identity_db) 
     assert get_url.id == same_get_url.id
     assert _reconstructed_url(db, get_url) == canonical_url
     assert _reconstructed_url(db, post_url) == canonical_url
-
-
-def test_request_artifact_content_type_is_not_exposed_as_response_evidence(
-    request_identity_db,
-) -> None:
-    db, _storage = request_identity_db
-    request_artifact = shared_storage.store_artifact(
-        db,
-        b'{"page": 1}',
-        "application/json",
-    )
-    response_artifact = shared_storage.store_artifact(db, b"ok", "text/plain")
-    post_url = shared_storage.get_or_create_post_url(
-        db,
-        "https://example.com/items",
-        request_content_type="application/json",
-    )
-    response_content_type_code = shared_storage.content_type_codes.get_or_create(
-        db,
-        "text/plain",
-    )
-    db.add(
-        models.PostCapture(
-            id=pack_capture_id(1, 0, 1),
-            url_id=post_url.id,
-            request_artifact_id=request_artifact.id,
-            response_artifact_id=response_artifact.id,
-            content_type_code=response_content_type_code,
-        )
-    )
-    db.flush()
-
-    assert (
-        _infer_artifact_content_type(
-            SimpleNamespace(db=db, apex_domain_id=0),
-            request_artifact.id,
-        )
-        is None
-    )
 
 
 def test_url_identity_distinguishes_non_default_ports_and_post_content_types(
@@ -514,13 +498,14 @@ def test_get_and_post_identity_lookups_are_one_join_and_verify_the_full_path(
     )
     db.commit()
 
-    statements: list[str] = []
+    statements: list[tuple[str, object]] = []
 
-    def record_statement(_connection, _cursor, statement, _parameters, _context, _many):
+    def record_statement(_connection, _cursor, statement, parameters, _context, _many):
         if statement.lstrip().upper().startswith("SELECT"):
-            statements.append(statement)
+            statements.append((statement, parameters))
 
     engine = db.get_bind()
+    db.connection().exec_driver_sql("SET LOCAL enable_seqscan = off")
     event.listen(engine, "before_cursor_execute", record_statement)
     try:
         found_get = shared_storage.find_get_url_by_identity(
@@ -542,24 +527,43 @@ def test_get_and_post_identity_lookups_are_one_join_and_verify_the_full_path(
     assert found_post is not None and found_post.id == post_url.id
     assert len(get_statements) == 1
     assert len(post_statements) == 1
-    for statement in (*get_statements, *post_statements):
+    for statement, _parameters in (*get_statements, *post_statements):
         assert "JOIN full_domains" in statement
         assert "JOIN apex_domains" in statement
-        assert "path_digest" in statement
+        assert ".path_digest =" in statement
         assert ".path =" in statement
-    assert "JOIN content_type_codes" in post_statements[0]
+    assert "JOIN content_type_codes" in post_statements[0][0]
+
+    get_sql, get_parameters = get_statements[0]
+    get_plan = "\n".join(
+        db.connection()
+        .exec_driver_sql(f"EXPLAIN (COSTS OFF) {get_sql}", get_parameters)
+        .scalars()
+        .all()
+    )
+    assert "uq_get_urls_identity" in get_plan
+    assert "Seq Scan on get_urls" not in get_plan
+
+    post_sql, post_parameters = post_statements[0]
+    post_plan = "\n".join(
+        db.connection()
+        .exec_driver_sql(f"EXPLAIN (COSTS OFF) {post_sql}", post_parameters)
+        .scalars()
+        .all()
+    )
+    assert "uq_post_urls_identity" in post_plan
+    assert "Seq Scan on post_urls" not in post_plan
 
 
-def test_digest_collision_never_matches_or_reuses_a_different_full_path(
+def test_digest_match_still_requires_the_exact_full_path(
     request_identity_db,
     monkeypatch,
 ) -> None:
     db, _storage = request_identity_db
-    forced_digest = UUID("00112233-4455-6677-8899-aabbccddeeff")
-    monkeypatch.setattr(shared_storage, "path_digest", lambda _path: forced_digest)
-
     first = shared_storage.get_or_create_url(db, "https://example.com/first")
     db.commit()
+    first_digest = shared_storage.path_digest("/first")
+    monkeypatch.setattr(shared_storage, "path_digest", lambda _path: first_digest)
 
     assert (
         shared_storage.find_get_url_by_identity(
@@ -568,10 +572,6 @@ def test_digest_collision_never_matches_or_reuses_a_different_full_path(
         )
         is None
     )
-    with pytest.raises(IntegrityError):
-        shared_storage.get_or_create_url(db, "https://example.com/second")
-    db.rollback()
-
     assert (
         shared_storage.find_get_url_by_identity(
             db,

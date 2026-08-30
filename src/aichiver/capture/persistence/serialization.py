@@ -16,7 +16,6 @@ def _capture_payload(capture: object, kind: str) -> dict[str, object]:
     fields = [
         "id",
         "url_id",
-        "proxy_endpoint_id",
         "http_status",
         "content_type_code",
         "final_url_override",
@@ -36,7 +35,6 @@ def _url_payload(
         "id",
         "full_domain_id",
         "is_https",
-        "path_digest",
         "path",
     ]
     content_type = None
@@ -76,7 +74,6 @@ def _artifact(
                 "offset",
                 "size_bytes",
                 "content_hash",
-                "created_at",
             ),
         ),
         "file": (

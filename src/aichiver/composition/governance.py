@@ -10,19 +10,21 @@ from time import monotonic
 from aichiver.composition.package_inputs import PackageCompositionInputs
 from aichiver.composition.status import RuntimeStatus, safe_error_kind
 from aichiver.site_ai.console.service import SiteAiConsoleService
-from aichiver.site_ai.authoring.review.assets import remove_candidate_knowledge_scope
-from aichiver.site_ai.authoring.process.resources import settle_package_authoring_cgroups
-from aichiver.site_ai.authoring.visibility.credentials import (
+from aichiver.site_ai.authoring.feedback_redaction import (
     redact_model_visible_credential_assignment_values,
 )
-from aichiver.site_ai.runtime.frontend import FrontendReleaseRepository
+from aichiver.site_ai.authoring.process.resources import settle_package_authoring_cgroups
+from aichiver.site_ai.runtime.frontend import (
+    FrontendReleaseRepository,
+    FrontendReleaseStorage,
+)
 from aichiver.site_ai.runtime.recovery import (
     activation_backend_terminated,
     validation_backend_terminated,
 )
-from aichiver.site_ai.runtime.worker import WorkerExecutionError
+from aichiver.site_ai.runtime.worker import TrustedPackageWorker, WorkerExecutionError
 from aichiver.site_ai.workflow.delete.assets import (
-    ReleaseSnapshotVerifier,
+    CurrentRevisionVerifier,
     StoredPackageDeleteAssets,
 )
 from aichiver.site_ai.workflow.delete.coordinator import PackageDeleteCoordinator
@@ -37,6 +39,12 @@ from aichiver.site_ai.workflow.runner import (
     WorkflowRunner,
 )
 from aichiver.site_ai.workflow.state import JobSnapshot
+from aichiver.site_ai.source.current import CurrentReleaseReader
+
+_GOVERNANCE_WORKER_TARGET = (
+    "aichiver.composition.governance_worker_entrypoint:"
+    "dispatch_governance_envelope"
+)
 
 
 class PackageGenerationUnavailable(RuntimeError):
@@ -67,6 +75,26 @@ class GovernanceConfig:
     reconcile_interval_seconds: float
     authoring_cgroup_root: str | Path | None
     authoring_cleanup_seconds: float
+    application_deployment_revision: str
+
+    def __post_init__(self) -> None:
+        revision = self.application_deployment_revision
+        if (
+            type(revision) is not str
+            or not revision
+            or revision != revision.strip()
+            or len(revision.encode("utf-8")) > 128
+        ):
+            raise ValueError(
+                "application_deployment_revision must be normalized non-empty "
+                "text of at most 128 bytes"
+            )
+
+
+def build_governance_worker() -> TrustedPackageWorker:
+    """Build a worker pinned to the governance operation profile."""
+
+    return TrustedPackageWorker(target=_GOVERNANCE_WORKER_TARGET)
 
 
 @dataclass(slots=True)
@@ -182,15 +210,19 @@ def compose_governance_runtime(
         backend_probe=activation_backend_terminated,
         failure_policy=_activation_failure_policy,
     )
+    frontend_storage = FrontendReleaseStorage(
+        inputs.layout.state_root / "runtime" / "frontend" / "releases"
+    )
     workflow = WorkflowRunner(
         session_scope=inputs.session_scope,
-        candidate_store=inputs.candidates,
+        workspaces=inputs.workspaces,
         repository=inputs.repository,
-        release_store=inputs.releases,
+        exports=inputs.exports,
+        frontend_storage=frontend_storage,
         generator=package_generator,
         validation=validation,
         activation=activation,
-        candidate_knowledge_cleanup=remove_candidate_knowledge_scope,
+        knowledge_proposals=inputs.knowledge_proposals,
         feedback_credential_redactor=(
             redact_model_visible_credential_assignment_values
         ),
@@ -199,11 +231,22 @@ def compose_governance_runtime(
     )
     delete_coordinator = PackageDeleteCoordinator(
         inputs.session_scope,
-        snapshots=ReleaseSnapshotVerifier(inputs.releases),
+        revisions=CurrentRevisionVerifier(
+            CurrentReleaseReader(
+                inputs.layout,
+                inputs.exports,
+                inputs.session_factory,
+                application_deployment_revision=(
+                    config.application_deployment_revision
+                ),
+            )
+        ),
         assets=StoredPackageDeleteAssets(
             repository=inputs.repository,
-            releases=inputs.releases,
-            candidates=inputs.candidates,
+            exports=inputs.exports,
+            frontend_storage=frontend_storage,
+            workspaces=inputs.workspaces,
+            knowledge_proposals=inputs.knowledge_proposals,
             authoring_cleanup=settle_authoring,
         ),
     )
@@ -232,8 +275,8 @@ def compose_governance_runtime(
     console = SiteAiConsoleService(
         layout=inputs.layout,
         repository=inputs.repository,
-        releases=inputs.releases,
-        candidates=inputs.candidates,
+        exports=inputs.exports,
+        knowledge_proposals=inputs.knowledge_proposals,
         command_provider=lambda: workflow,
     )
     return ProductionGovernanceRuntime(
@@ -251,7 +294,7 @@ def build_governance_runtime(
     generator: PackageGenerator | None = None,
     frontend_repository: FrontendReleaseRepository | None = None,
 ) -> ProductionGovernanceRuntime:
-    from aichiver.settings import authoring_settings
+    from aichiver.settings import authoring_settings, execution_settings
 
     settings = authoring_settings()
     return compose_governance_runtime(
@@ -270,6 +313,9 @@ def build_governance_runtime(
             authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
             authoring_cleanup_seconds=(
                 settings.site_ai_authoring_cleanup_seconds
+            ),
+            application_deployment_revision=(
+                execution_settings().application_deployment_revision
             ),
         ),
     )
@@ -305,6 +351,7 @@ __all__ = [
     "PackageGenerationUnavailable",
     "ProductionGovernanceRuntime",
     "UnavailablePackageGenerator",
+    "build_governance_worker",
     "build_governance_runtime",
     "compose_governance_runtime",
 ]

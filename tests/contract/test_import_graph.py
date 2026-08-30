@@ -11,13 +11,6 @@ from tests.contract.import_graph import (
 
 EXPECTED_SCC_DEBT: set[frozenset[str]] = set()
 
-_MCP_BROKER_ROOT = "aichiver.site_ai.authoring.tools.broker"
-_MCP_BROKER_SERVICE = f"{_MCP_BROKER_ROOT}.broker"
-_MCP_BROKER_TRANSPORT = f"{_MCP_BROKER_ROOT}.transport"
-_MCP_PROTOCOL = "aichiver.site_ai.authoring.mcp.protocol"
-_MCP_SERVER = "aichiver.site_ai.authoring.mcp.server"
-
-
 def test_static_import_scc_debt_is_exact_and_cannot_grow_silently() -> None:
     components = strongly_connected_components(import_edges())
     actual = {frozenset(component) for component in components if len(component) > 1}
@@ -67,6 +60,10 @@ def test_dynamic_import_targets_are_explicit_and_owned() -> None:
                 calls.append((module_name, argument))
 
     assert calls == [
+        (
+            "aichiver.site_ai.authoring.process.lock_guard",
+            "'aichiver.site_ai.authoring.process.resources'",
+        ),
         ("aichiver.site_ai.runtime.worker", "module_name"),
     ]
 
@@ -88,7 +85,7 @@ def test_dynamic_import_targets_are_explicit_and_owned() -> None:
     target_default = constructor.args.kw_defaults[target_index]
     assert target_default is not None
     assert ast.literal_eval(target_default) == (
-        "aichiver.site_ai.runtime.execution_entrypoint:"
+        "aichiver.composition.execution_worker_entrypoint:"
         "dispatch_execution_envelope"
     )
 
@@ -102,8 +99,7 @@ def test_execution_operation_graph_has_no_governance_capabilities() -> None:
     }
     forbidden_prefixes = (
         "aichiver.site_ai.runtime.governance",
-        "aichiver.site_ai.source.candidates",
-        "aichiver.site_ai.source.repository",
+        "aichiver.site_ai.source.workspaces",
     )
 
     violations = sorted(
@@ -134,9 +130,7 @@ def test_execution_child_transitively_cannot_reach_governance_writers() -> None:
     forbidden_prefixes = (
         "aichiver.site_ai.authoring",
         "aichiver.site_ai.runtime.governance",
-        "aichiver.site_ai.source.candidates",
-        "aichiver.site_ai.source.releases",
-        "aichiver.site_ai.source.repository",
+        "aichiver.site_ai.source.workspaces",
         "aichiver.site_ai.workflow",
     )
     assert sorted(
@@ -173,41 +167,3 @@ def test_runtime_operation_graphs_cannot_reach_workflow_implementation() -> None
             violations[root] = workflow_modules
 
     assert violations == {}
-
-
-def test_mcp_server_broker_dependency_direction_is_explicit() -> None:
-    edges = import_edges()
-
-    assert _MCP_PROTOCOL in edges[_MCP_BROKER_SERVICE]
-    assert _MCP_PROTOCOL in edges[_MCP_BROKER_TRANSPORT]
-    assert _MCP_SERVER not in edges[_MCP_BROKER_SERVICE]
-    assert _MCP_SERVER not in edges[_MCP_BROKER_TRANSPORT]
-    assert {_MCP_PROTOCOL, _MCP_BROKER_TRANSPORT} <= edges[_MCP_SERVER]
-    assert _MCP_SERVER not in edges[_MCP_PROTOCOL]
-    assert all(
-        not imported.startswith(f"{_MCP_BROKER_ROOT}.")
-        for imported in edges[_MCP_PROTOCOL]
-    )
-
-    server = source_modules()[_MCP_SERVER]
-    tree = ast.parse(server.path.read_text(encoding="utf-8"), filename=str(server.path))
-    nested_broker_imports = [
-        imported
-        for function in ast.walk(tree)
-        if isinstance(function, (ast.AsyncFunctionDef, ast.FunctionDef))
-        for imported in ast.walk(function)
-        if (
-            isinstance(imported, ast.ImportFrom)
-            and imported.module is not None
-            and imported.module.startswith(_MCP_BROKER_ROOT)
-        )
-        or (
-            isinstance(imported, ast.Import)
-            and any(
-                alias.name.startswith(_MCP_BROKER_ROOT)
-                for alias in imported.names
-            )
-        )
-    ]
-
-    assert nested_broker_imports == []

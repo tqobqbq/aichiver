@@ -50,14 +50,6 @@ SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT: int | None = None
 SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT_ENV = (
     "AICHIVER_SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT"
 )
-SITE_AI_CODEX_PROTOCOL_RECOVERY_LIMIT = 1
-SITE_AI_CODEX_INVALID_ENVELOPE_RECOVERY_LIMIT = 1
-# A required MCP process can fail before Codex creates a thread or invokes the
-# model.  Retry that transport-only startup once inside the same host-owned
-# broker capability; never retry after any provider/session/tool evidence.
-SITE_AI_CODEX_MCP_STARTUP_RETRY_LIMIT = 1
-
-
 def codex_config_value(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"

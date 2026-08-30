@@ -106,7 +106,6 @@ def _capture_matches_intent(capture: object, intent: CaptureWriteIntent) -> bool
         getattr(capture, "url_id", None) == intent.url_id
         and getattr(capture, response_field, None) == intent.response_artifact_id
         and getattr(capture, "content_type_code", None) == intent.content_type_code
-        and getattr(capture, "proxy_endpoint_id", None) == intent.proxy_endpoint_id
         and getattr(capture, "http_status", None) == intent.http_status
         and getattr(capture, "final_url_override", None) == intent.final_url_override
         and (

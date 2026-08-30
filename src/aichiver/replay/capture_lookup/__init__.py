@@ -23,7 +23,7 @@ from .selection import (
     response_content_type,
     response_status,
 )
-from .validation import capture_second, validate_capture_id
+from .validation import capture_second, validate_capture_id, validate_integer_id
 
 __all__ = [
     "MAX_CAPTURE_SELECTION_BATCH_SIZE",
@@ -45,4 +45,5 @@ __all__ = [
     "response_content_type",
     "response_status",
     "validate_capture_id",
+    "validate_integer_id",
 ]

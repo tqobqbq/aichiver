@@ -4,41 +4,28 @@ import os
 import shutil
 import subprocess
 
-from aichiver.site_ai.authoring.agents.claude import (
-    claude_workspace_write_status,
-    resolve_claude_binary,
-)
 from aichiver.site_ai.authoring.agents.codex.permissions import (
     SITE_AI_CODEX_PERMISSION_PROFILE,
 )
 from aichiver.site_ai.authoring.agents.codex.stream_budget import (
     site_ai_codex_stream_budget_status,
 )
-from aichiver.site_ai.authoring.generation.provider import resolve_cli_provider_name
+from aichiver.site_ai.authoring.generation.capabilities import (
+    DirectAuthoringCapabilities,
+)
 from aichiver.site_ai.authoring.preflight.codex import (
     _codex_permission_profile_status,
 )
 from aichiver.site_ai.authoring.preflight.host import (
     _host_authoring_cgroup_root,
 )
-from aichiver.site_ai.authoring.process.tree import run_process_tree
 
 
 def build_authoring_provider_status() -> dict[str, object]:
     """Report CLI transport availability without running authoring preflight."""
 
-    provider_name = resolve_cli_provider_name()
-    if provider_name not in {"codex", "claude"}:
-        return {
-            "status": "not_configured",
-            "transport": "cli",
-            "provider_name": provider_name,
-            "binary": None,
-            "binary_path": None,
-            "transport_available": False,
-            "reason": "unsupported_cli_provider",
-        }
-    binary = "claude" if provider_name == "claude" else "codex"
+    provider_name = "codex"
+    binary = "codex"
     binary_path = shutil.which(binary)
     return {
         "status": "configured" if binary_path else "not_configured",
@@ -52,18 +39,12 @@ def build_authoring_provider_status() -> dict[str, object]:
 
 def _provider_status(
     *,
+    direct_capabilities: DirectAuthoringCapabilities | None = None,
     runner=subprocess.run,
-    authoring_runner=run_process_tree,
     authoring_cgroup_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
-    provider_name = resolve_cli_provider_name()
-    if provider_name not in {"codex", "claude"}:
-        return {
-            "status": "not_ready",
-            "provider_name": provider_name,
-            "reason": "unsupported_cli_provider",
-        }
-    binary = resolve_claude_binary() if provider_name == "claude" else "codex"
+    provider_name = "codex"
+    binary = "codex"
     binary_path = shutil.which(binary)
     status: dict[str, object] = {
         "status": "ready" if binary_path else "not_ready",
@@ -72,12 +53,7 @@ def _provider_status(
         "binary": binary,
         "binary_path": binary_path,
     }
-    if provider_name == "claude" and binary_path:
-        write_boundary = claude_workspace_write_status()
-        status["workspace_write"] = write_boundary
-        status["status"] = "not_ready"
-        status["reason"] = str(write_boundary["reason"])
-    if provider_name == "codex" and binary_path:
+    if binary_path:
         stream_budget = site_ai_codex_stream_budget_status()
         reported_stream = dict(stream_budget)
         if stream_budget.get("enforcement_mode") == "telemetry_only":
@@ -100,8 +76,8 @@ def _provider_status(
         else:
             permission_profile = _codex_permission_profile_status(
                 binary_path,
+                direct_capabilities=direct_capabilities,
                 runner=runner,
-                authoring_runner=authoring_runner,
                 authoring_cgroup_root=cgroup_root,
             )
         status["permission_profile"] = permission_profile

@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi import FastAPI
 
 from aichiver.api.inventory import build_route_inventory, route_inventory_markdown
+from aichiver.composition.api_application import build_api_application
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -59,8 +60,10 @@ def test_route_inventory_markdown_renders_table() -> None:
     assert "| GET | /api/readiness | readiness | operator | readiness |" in markdown
 
 
-def test_committed_route_inventory_is_generated_from_mounted_routes() -> None:
-    inventory = (ROOT / "docs/api-route-inventory.md").read_text(encoding="utf-8")
+def test_committed_route_inventory_matches_all_mounted_routes() -> None:
+    committed = (ROOT / "docs/api-route-inventory.md").read_text(encoding="utf-8")
+    generated = route_inventory_markdown(
+        build_route_inventory(build_api_application())
+    )
 
-    assert "Generated from `app.routes`" in inventory
-    assert "| GET | /api/readiness | readiness | operator | get_readiness |" in inventory
+    assert committed == generated

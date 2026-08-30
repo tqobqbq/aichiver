@@ -10,7 +10,6 @@ from aichiver.execution_gates.admission import (
 from aichiver.execution_gates.gates import (
     GLOBAL_EXECUTION_GATE,
     GateKey,
-    InProcessGateBackend,
 )
 from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 
@@ -19,6 +18,7 @@ from tests.unit.execution_gates.support import (
     _RecordingBackend,
     _controller,
     _state,
+    InProcessGateBackend,
 )
 
 

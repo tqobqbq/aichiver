@@ -2,21 +2,42 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from unittest.mock import MagicMock
-
 import pytest
 
 import aichiver.storage.local_backend as local_backend
 
 from aichiver.artifact_locator import ARTIFACT_OFFSET_LIMIT
 
-from aichiver.integer_limits import SIGNED_INT64_MAX
-
+from aichiver.storage.factory import ArtifactStorageProvider
 from aichiver.storage.local_backend import (
     LocalArtifactStorage,
     packfile_storage_key,
     parse_packfile_storage_key,
 )
+
+
+class _ByteStorage:
+    def put_bytes(self, data: bytes, *, db: object) -> object:
+        del data, db
+        return object()
+
+    def get_bytes(self, key: str) -> bytes:
+        del key
+        return b""
+
+
+def test_artifact_storage_provider_builds_once_per_owner() -> None:
+    calls = 0
+
+    def build() -> _ByteStorage:
+        nonlocal calls
+        calls += 1
+        return _ByteStorage()
+
+    provider = ArtifactStorageProvider(build)
+
+    assert provider.get() is provider.get()
+    assert calls == 1
 
 
 @pytest.mark.parametrize(
@@ -122,24 +143,6 @@ def test_packfile_location_accepts_zero_file_id() -> None:
         offset=0,
         size_bytes=0,
     )
-
-
-def test_allocated_write_rejects_signed_int64_overflow_before_open(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    storage = LocalArtifactStorage(str(tmp_path / "storage"))
-    open_packfile = MagicMock()
-    monkeypatch.setattr(storage, "_open_packfile", open_packfile)
-
-    with pytest.raises(ValueError, match="artifact byte range end exceeds"):
-        storage.write_allocated_bytes(
-            b"x",
-            file_id=1,
-            offset=SIGNED_INT64_MAX,
-        )
-
-    open_packfile.assert_not_called()
 
 
 @pytest.mark.parametrize("broken", [False, True])

@@ -32,8 +32,6 @@ def hold_process_url_sweep_fence(
     _backend_fence_session(session, "process_url")
     if type(operation) is not ProcessUrlOperation:
         raise TypeError("operation must be ProcessUrlOperation")
-    if not _is_postgresql(session):
-        return
     session.execute(
         text("SELECT pg_advisory_xact_lock_shared(:class_id, :lock_id)"),
         {
@@ -57,8 +55,6 @@ def hold_process_url_rollover_fence(session: Session) -> None:
     """Wait until old process transactions drain and fence delayed workers."""
 
     _backend_fence_session(session, "frontier rollover")
-    if not _is_postgresql(session):
-        return
     session.execute(
         text("SELECT pg_advisory_xact_lock(:class_id, :lock_id)"),
         {
@@ -77,8 +73,6 @@ def hold_activation_backend_fence(
     _activation_session(session)
     if type(operation) is not ActivationPrepareOperation:
         raise TypeError("operation must be ActivationPrepareOperation")
-    if session.get_bind().dialect.name != "postgresql":
-        return
     session.execute(
         text("SELECT pg_advisory_lock(:class_id, :package_id)"),
         {
@@ -97,8 +91,6 @@ def activation_backend_terminated(
     _activation_session(session)
     if type(operation) is not ActivationPrepareOperation:
         raise TypeError("operation must be ActivationPrepareOperation")
-    if session.get_bind().dialect.name != "postgresql":
-        return True
     parameters = {
         "class_id": _ACTIVATION_BACKEND_LOCK_CLASS,
         "package_id": operation.package_id,
@@ -127,8 +119,6 @@ def hold_validation_backend_fence(
     _backend_fence_session(session, "validation")
     if type(operation) is not ValidationOperation:
         raise TypeError("operation must be ValidationOperation")
-    if session.get_bind().dialect.name != "postgresql":
-        return
     session.execute(
         text("SELECT pg_advisory_lock(:class_id, :candidate_id)"),
         {
@@ -147,8 +137,6 @@ def validation_backend_terminated(
     _backend_fence_session(session, "validation")
     if type(operation) is not ValidationOperation:
         raise TypeError("operation must be ValidationOperation")
-    if session.get_bind().dialect.name != "postgresql":
-        return True
     parameters = {
         "class_id": _VALIDATION_BACKEND_LOCK_CLASS,
         "candidate_id": operation.candidate_id,
@@ -192,11 +180,6 @@ def _backend_fence_session(value: object, operation: str) -> Session:
     if not isinstance(value, Session):
         raise TypeError(f"{operation} backend fence requires a SQLAlchemy Session")
     return value
-
-
-def _is_postgresql(session: Session) -> bool:
-    bind = session.bind
-    return bind is not None and bind.dialect.name == "postgresql"
 
 
 __all__ = [

@@ -119,6 +119,7 @@ class _ClaimHeartbeat:
 
 
 class _ClaimOperations:
+    @contextmanager
     def _target_claim(
         self,
         job_id: int,

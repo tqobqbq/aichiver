@@ -63,6 +63,7 @@ class DirectRouteContext:
     apex_hostname: str | None
     db: DatabaseSession
     url_blacklist: object
+    resources: Path
 
 
 @dataclass(slots=True)
@@ -70,6 +71,7 @@ class DirectProcessUrlContext(DirectRouteContext):
     http: object
     browser: object
     archive: object
+    learning: object
     urls: object
     periodic: object
     packages: object
@@ -78,12 +80,27 @@ class DirectProcessUrlContext(DirectRouteContext):
     _stage_fetch_observation: Callable[[FetchedResponse], None] | None = field(
         repr=False,
     )
+    _stage_fetch_failure: Callable[[str, BaseException], None] | None = field(
+        repr=False,
+    )
 
     def stage_fetch_observation(self, response: FetchedResponse) -> None:
         if type(response) is not FetchedResponse:
             raise TypeError("fetch observation must be FetchedResponse")
         if self._stage_fetch_observation is not None:
             self._stage_fetch_observation(response)
+
+    def stage_fetch_failure(
+        self,
+        requested_url: str,
+        failure: BaseException,
+    ) -> None:
+        if not isinstance(requested_url, str) or not requested_url:
+            raise ValueError("fetch failure requested_url must be non-empty text")
+        if not isinstance(failure, BaseException):
+            raise TypeError("fetch failure must be an exception")
+        if self._stage_fetch_failure is not None:
+            self._stage_fetch_failure(requested_url, failure)
 
 
 @dataclass(slots=True)
@@ -111,7 +128,7 @@ class DirectLifecycleTrialContext(DirectFrontendActionContext):
 
 @dataclass(slots=True)
 class DirectLifecyclePrepareContext(DirectLifecycleTrialContext):
-    frontend: object
+    pass
 
 
 @dataclass(slots=True)
@@ -125,26 +142,46 @@ class DirectContextDependencies:
     http: object
     browser: object
     archive: object
+    learning: object
     urls: object
     periodic: object
-    frontend: object
     url_blacklist: object
     packages: object
     store_artifact: Callable[..., object]
     scratch: Path
+    resources_factory: Callable[[int], Path]
     apex_resolver: Callable[[int], RouteIdentity]
     stage_fetch_observation: Callable[[FetchedResponse], None] | None = None
+    stage_fetch_failure: Callable[[str, BaseException], None] | None = None
     periodic_factory: Callable[[RouteIdentity], object] | None = None
-    frontend_factory: Callable[[RouteIdentity], object] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.session, Session):
             raise TypeError("direct context requires a SQLAlchemy Session")
-        if not callable(self.store_artifact) or not callable(self.apex_resolver):
+        if (
+            not callable(self.store_artifact)
+            or not callable(self.resources_factory)
+            or not callable(self.apex_resolver)
+        ):
             raise TypeError("direct context dependencies are incomplete")
+        for name in ("predict_page", "predict_links_batch", "status_lineage"):
+            if not callable(getattr(self.learning, name, None)):
+                raise TypeError(f"direct context learning must define {name}()")
+        for name in (
+            "reserve",
+            "cancel",
+            "reserve_fast_feedback",
+            "cancel_fast_feedback",
+            "commit_fast_feedback",
+        ):
+            if hasattr(self.learning, name):
+                raise TypeError(
+                    f"package-facing learning must not expose host-private {name}"
+                )
         for label, factory in (
+            ("stage_fetch_observation", self.stage_fetch_observation),
+            ("stage_fetch_failure", self.stage_fetch_failure),
             ("periodic_factory", self.periodic_factory),
-            ("frontend_factory", self.frontend_factory),
         ):
             if factory is not None and not callable(factory):
                 raise TypeError(f"{label} must be callable or None")

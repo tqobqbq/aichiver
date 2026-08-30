@@ -20,13 +20,8 @@ from aichiver.db.models import (
     FullDomain,
     GetUrl,
     PostUrl,
-    ProxyEndpoint,
 )
-from aichiver.url_identity import (
-    canonical_wire_url,
-    path_digest,
-    reconstruct_persisted_url,
-)
+from aichiver.url_identity import canonical_wire_url, reconstruct_persisted_url
 
 from .models import (
     DEFAULT_CAPTURE_LOCK_MAX_ROWS,
@@ -182,13 +177,6 @@ def _capture_fingerprints(
         | _references(post_urls.values(), "request_content_type_code"),
         lock=lock_for_settlement,
     )
-    proxies = _rows_by_id(
-        db,
-        ProxyEndpoint,
-        _references(captures.values(), "proxy_endpoint_id"),
-        lock=lock_for_settlement,
-    )
-
     fingerprints: dict[tuple[str, int], str] = {}
     for key in keys:
         capture = captures.get(key)
@@ -209,15 +197,7 @@ def _capture_fingerprints(
             if full_domain
             else None
         )
-        proxy_id = _identifier(getattr(capture, "proxy_endpoint_id", None))
-        proxy = proxies.get(proxy_id)
-        if not _capture_core_is_complete(
-            capture,
-            url,
-            full_domain,
-            apex,
-            proxy=proxy,
-        ):
+        if not _capture_core_is_complete(capture, url, full_domain, apex):
             continue
 
         response_id = _artifact_id_or_none(
@@ -280,7 +260,6 @@ def _capture_fingerprints(
                 _row(response_type, ("id", "name")) if response_type else None
             ),
             "request": request_payload,
-            "proxy": _row(proxy, ("id",)) if proxy is not None else None,
         }
         fingerprints[key] = hashlib.sha256(
             json.dumps(
@@ -335,8 +314,6 @@ def _capture_core_is_complete(
     url: object | None,
     full_domain: object | None,
     apex: object | None,
-    *,
-    proxy: object | None,
 ) -> bool:
     if any(row is None for row in (capture, url, full_domain, apex)):
         return False
@@ -349,20 +326,6 @@ def _capture_core_is_complete(
         return False
     if parts.generator_slot != CAPTURE_GENERATOR_SLOT:
         return False
-
-    raw_proxy_id = getattr(capture, "proxy_endpoint_id", None)
-    if raw_proxy_id is None:
-        if proxy is not None:
-            return False
-    else:
-        proxy_id = _identifier(raw_proxy_id)
-        if (
-            proxy_id is None
-            or not -32_768 <= proxy_id <= 32_767
-            or proxy is None
-            or _identifier(getattr(proxy, "id", None)) != proxy_id
-        ):
-            return False
 
     final_url_override = getattr(capture, "final_url_override", None)
     subdomain = getattr(full_domain, "subdomain", None)
@@ -386,9 +349,7 @@ def _capture_core_is_complete(
                 return False
     except (TypeError, ValueError, UnicodeError):
         return False
-    if not isinstance(path, str) or getattr(url, "path_digest", None) != path_digest(
-        path
-    ):
+    if not isinstance(path, str):
         return False
     status = getattr(capture, "http_status", None)
     return isinstance(getattr(url, "is_https", None), bool) and (

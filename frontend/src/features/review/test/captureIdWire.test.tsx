@@ -7,9 +7,6 @@ import { reviewApi } from '@/features/review/api';
 import { ToastProvider } from '@/shared/lib/toast';
 import { ReviewPage } from '@/features/review/Page';
 
-const firstCaptureId = '9007199254740992';
-const secondCaptureId = '9007199254740993';
-
 const renderReviewPage = () => {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -42,31 +39,28 @@ describe('Capture ID wire contract', () => {
     expect(captureIdFromWire('0')).toBe('0');
   });
 
-  it('allows signed URL IDs in history while Capture history stays non-negative', async () => {
-    vi.spyOn(reviewApi, 'specs').mockResolvedValue({
-      items: [{
-        kind: 'capture_quality',
-        label: 'Capture Quality',
-        subjects: ['get_capture'],
-        vocabulary: ['good', 'bad'],
-      }],
-    });
+  it('allows signed URL IDs in page-label history', async () => {
     vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({
-      items: [{ url_id: -1, url: 'https://example.com/signed' }],
-      has_more: false,
-      next_cursor: null,
-    });
-    vi.spyOn(reviewApi, 'queue').mockResolvedValue({
-      kind: 'capture_quality',
-      subject_kind: 'get_capture',
-      vocabulary: ['good', 'bad'],
-      items: [],
+      items: [{
+        url_id: -1,
+        url: 'https://example.com/signed',
+        observed_capture_id: null,
+        review_reason: 'frontier-candidate',
+        evidence_complete: false,
+        page_evidence: null,
+        page_direct_model: null,
+        current_projection: { d: 0, e1: null, v: 0 },
+      }],
       has_more: false,
       next_cursor: null,
     });
     const topicHistory = vi.spyOn(reviewApi, 'topicHistory').mockResolvedValue({
+      subject: { url_id: -1, url: 'https://example.com/signed' },
+      review_item: null,
       items: [],
+      authoritative: null,
       latest: null,
+      latest_append: null,
       has_more: false,
       next_cursor: null,
     });
@@ -79,61 +73,5 @@ describe('Capture ID wire contract', () => {
     await user.click(screen.getByRole('button', { name: 'Open history' }));
     await waitFor(() => expect(topicHistory).toHaveBeenCalledWith(-1, null));
 
-    await user.click(screen.getByRole('tab', { name: 'Capture Quality' }));
-    expect(screen.getByLabelText('Open existing subject by ID')).toHaveAttribute(
-      'pattern',
-      '[0-9]+',
-    );
-  });
-
-  it('keeps adjacent Capture IDs above 2^53 distinct through review selection and writes', async () => {
-    vi.spyOn(reviewApi, 'specs').mockResolvedValue({
-      items: [{
-        kind: 'capture_quality',
-        label: 'Capture Quality',
-        subjects: ['get_capture'],
-        vocabulary: ['good', 'bad'],
-      }],
-    });
-    vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
-    vi.spyOn(reviewApi, 'queue').mockResolvedValue({
-      kind: 'capture_quality',
-      subject_kind: 'get_capture',
-      vocabulary: ['good', 'bad'],
-      items: [
-        { id: firstCaptureId, url: 'https://example.com/first' },
-        { id: secondCaptureId, url: 'https://example.com/second' },
-      ],
-      has_more: false,
-      next_cursor: null,
-    });
-    const appendLabel = vi.spyOn(reviewApi, 'label').mockResolvedValue({});
-    const labelHistory = vi.spyOn(reviewApi, 'history').mockResolvedValue({
-      items: [],
-      latest: null,
-      has_more: false,
-      next_cursor: null,
-    });
-
-    renderReviewPage();
-    const user = userEvent.setup();
-    await user.click(await screen.findByRole('tab', { name: 'Capture Quality' }));
-
-    const selector = await screen.findByRole('combobox', { name: 'Review item' });
-    expect(screen.getByRole('option', { name: new RegExp(firstCaptureId) })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: new RegExp(secondCaptureId) })).toBeInTheDocument();
-    await user.selectOptions(selector, secondCaptureId);
-    await user.click(screen.getByRole('button', { name: 'good' }));
-
-    await waitFor(() => expect(appendLabel).toHaveBeenCalledWith(expect.objectContaining({
-      subject_kind: 'get_capture',
-      subject_id: secondCaptureId,
-    })));
-    await waitFor(() => expect(labelHistory).toHaveBeenCalledWith(
-      'capture_quality',
-      'get_capture',
-      secondCaptureId,
-      null,
-    ));
   });
 });

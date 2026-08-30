@@ -1,6 +1,6 @@
 import { getJson, queryString } from '@/shared/api/client';
-import { replayRenderHref, type CaptureId } from '@/shared/api/wire';
-import type { ArchiveHistoryPayload, ArchiveUrlsPayload, CaptureDetail } from './types';
+import type { CaptureId } from '@/shared/api/wire';
+import type { ArchiveHistoryPayload, ArchiveUrlsPayload } from './types';
 
 export const archiveKeys = {
   all: ['archive'] as const,
@@ -14,7 +14,4 @@ export const archiveApi = {
     getJson<ArchiveUrlsPayload>(`/api/archive/urls${queryString(options)}`),
   history: (options: Record<string, string | number | null | undefined>) =>
     getJson<ArchiveHistoryPayload>(`/api/archive/history${queryString(options)}`),
-  capture: (kind: string, id: CaptureId) =>
-    getJson<CaptureDetail>(`/api/captures/${kind}/${id}`),
-  replayHref: replayRenderHref,
 };

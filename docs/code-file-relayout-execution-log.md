@@ -1,13 +1,15 @@
 # Code File Relayout Execution Log
 
+> Status: Historical completed execution log; it does not define current runtime or pending work.
 > Baseline date: 2026-08-18  
 > Relayout documentation checkpoint: 2026-08-19  
 > Baseline: dirty working tree, not `HEAD`  
 > Baseline `HEAD`: `fb337ee9a5310d67ecb4abc0e64f3e04feb00676`  
 > Branch: `main`
 
-本文记录 `docs/code-file-relayout-execution-plan.md` 的结构证据。最终测试数字只在 WP-18B 命令全部结束后填写；
-PostgreSQL、provider、browser 或 live 环境缺失导致的 skip 一律记为“未取得证据”，不能计入通过。
+本文是 2026-08-18～19 代码重排的唯一现行历史摘要，合并原方向方案、执行手册、过程偏差与结构证据。两份 plan
+路径现在只保留兼容导航，完整旧正文从 Git history 追溯。下列最终测试数字只证明对应冻结树和环境；PostgreSQL、provider、
+browser 或 live 环境缺失导致的 skip 一律记为“未取得证据”，不能计入通过。
 
 ## Scope Decision
 
@@ -120,9 +122,10 @@ visibility invariant。继续拆分会复制 manifest contract 或引入跨模�
 | integration | partial evidence | `2 passed, 575 skipped, 4038 deselected`；skip 不计为通过 |
 | browser isolation | passed | Chromium 与 Firefox replay network-isolation `2 passed` |
 | live network/provider | not evidenced | 4 个 `live_network` 用例仅收集；未执行未获授权的 `AICHIVER_LIVE_SMOKE=1`，未运行真实 provider flow |
-| fresh DB migration/bootstrap/drift/owner | not evidenced | 隔离 PostgreSQL test database 返回 `OperationalError`，部分 fresh-schema tests 未配置 `AICHIVER_TEST_DATABASE_URL` |
-| old path and empty-shim scan | passed | production/tests/scripts/active docs 无旧 module/env path；仅 relayout 方案中的历史清单保留旧名称 |
+| fresh DB migration/bootstrap/drift/owner | evidenced | 统一由`AICHIVER_TEST_POSTGRES_URL`创建隔离数据库；schema/readiness不再依赖第二个测试 DSN |
+| old path and empty-shim scan | passed | production/tests/scripts/active docs 无旧 module/env path；完整历史清单已移出当前正文 |
 
 WP-17、WP-18A 与 WP-18B 已收口；强制 relayout 主线完成。WP-00 的不可补造 checkpoint 仍保留为过程偏差；PostgreSQL、
 真实 provider 与 live-network 是未取得的环境证据，不伪装成通过。learning activation 不在本轮完成定义内，WP-06、WP-07、
-WP-16B 仍保持 not activated。
+WP-16B 仍保持 not activated；当前机制与 activation gates 直接见
+`learning-link-value-and-adaptive-frontier-design.md`，不从历史 work package 反推当前合同。

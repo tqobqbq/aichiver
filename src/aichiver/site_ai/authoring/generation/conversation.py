@@ -11,55 +11,8 @@ from aichiver.site_ai.authoring.agents.run import AgentRun
 from aichiver.site_ai.authoring.agents.supervisor import AgentTurn
 
 import aichiver.site_ai.authoring.generation.provider as provider
-from .constraints import nondefault_package_id, optional_sha256
+from .constraints import nondefault_package_id
 from .errors import AgentGenerationError
-
-
-class _WorkflowWorkspaceRun(AgentRun):
-    """Keep AgentRun telemetry while the DB-claimed candidate is the draft."""
-
-    def __init__(
-        self,
-        run_root: str | Path,
-        run_id: str,
-        *,
-        repo_root: str | Path,
-        workspace: Path,
-        folder_key: str,
-    ) -> None:
-        super().__init__(run_root, run_id, repo_root=repo_root)
-        self._workspace = workspace
-        self._folder_key = folder_key
-
-    def _require_folder(self, folder_key: str) -> None:
-        if folder_key != self._folder_key:
-            raise AgentGenerationError(
-                "authoring folder differs from the workflow target"
-            )
-
-    def draft_root(self, folder_key: str) -> Path:
-        self._require_folder(folder_key)
-        return self._workspace
-
-    def create_draft(
-        self,
-        folder_key: str,
-        *,
-        source_dir: str | Path | None = None,
-    ) -> Path:
-        self._require_folder(folder_key)
-        if source_dir is not None:
-            raise AgentGenerationError(
-                "workflow candidate must be seeded before authoring starts"
-            )
-        if not self._workspace.is_dir() or self._workspace.is_symlink():
-            raise AgentGenerationError("workflow candidate workspace is unavailable")
-        return self._workspace
-
-    def discard_draft(self, folder_key: str) -> bool:
-        # CandidateStore owns deletion after the job's abort CAS settles.
-        self._require_folder(folder_key)
-        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,32 +41,22 @@ class AgentGenerationConversation:
         run_root: str | Path,
         run_id: str,
         repo_root: str | Path,
-        reference_root: str | Path,
-        reference_sha256: str | None,
         agent_turn: AgentTurn | None,
     ) -> None:
         package_id = nondefault_package_id(target_package_id)
         candidate_workspace = Path(workspace).expanduser().resolve(strict=True)
         repository_root = Path(repo_root).expanduser().resolve(strict=True)
-        self.provider = provider.resolve_cli_provider_name()
+        self.provider = "codex"
         self.workspace = candidate_workspace
+        self.target_package_id = package_id
         self.repo_root = repository_root
-        self.folder_key = f"package-{package_id}"
-        self.run = _WorkflowWorkspaceRun(
+        self.run = AgentRun(
             run_root,
             run_id,
             repo_root=repository_root,
-            workspace=candidate_workspace,
-            folder_key=self.folder_key,
         ).ensure_dirs()
-        self.reference_root = Path(reference_root).expanduser().resolve(strict=False)
-        self._reference_sha256 = optional_sha256(
-            reference_sha256,
-            name="agent reference snapshot SHA-256",
-        )
         self._provided_agent_turn = agent_turn
         self._agent_turn: AgentTurn | None = None
-        self._model_workspace: Path | None = None
         self._isolated_home: Path | None = None
         self._model: str | None = None
         self._reasoning_effort: str | None = None
@@ -135,18 +78,10 @@ class AgentGenerationConversation:
         return self._invocation_count
 
     @property
-    def reference_sha256(self) -> str | None:
-        return self._reference_sha256
-
-    @property
     def agent_turn(self) -> AgentTurn:
         if self._agent_turn is None:
             raise AgentGenerationError("generation conversation is not started")
         return self._agent_turn
-
-    @property
-    def model_workspace(self) -> Path | None:
-        return self._model_workspace
 
     def assert_binding(
         self,
@@ -156,8 +91,6 @@ class AgentGenerationConversation:
         run_root: str | Path,
         run_id: str,
         repo_root: str | Path,
-        reference_root: str | Path,
-        reference_sha256: str | None,
         agent_turn: AgentTurn | None,
     ) -> None:
         if self._closed or self._poisoned:
@@ -170,44 +103,17 @@ class AgentGenerationConversation:
                 "generation conversation binding is unavailable"
             ) from exc
         expected_run_root = (Path(run_root) / str(run_id)).resolve(strict=False)
-        requested_reference = Path(reference_root).expanduser().resolve(strict=False)
-        requested_sha256 = optional_sha256(
-            reference_sha256,
-            name="agent reference snapshot SHA-256",
-        )
         if (
             candidate_workspace != self.workspace
-            or nondefault_package_id(target_package_id)
-            != int(self.folder_key.removeprefix("package-"))
+            or nondefault_package_id(target_package_id) != self.target_package_id
             or expected_run_root != self.run.root
             or str(run_id) != self.run.run_id
             or repository_root != self.repo_root
-            or requested_reference != self.reference_root
             or agent_turn is not self._provided_agent_turn
         ):
             raise AgentGenerationError(
                 "generation invocation differs from its bound conversation"
             )
-        if requested_sha256 != self._reference_sha256:
-            raise AgentGenerationError(
-                "generation reference identity changed within the conversation"
-            )
-
-    def bind_reference_sha256(self, value: object) -> None:
-        digest = optional_sha256(
-            value,
-            name="validated agent reference snapshot SHA-256",
-        )
-        if digest is None:
-            raise AgentGenerationError(
-                "validated agent reference snapshot SHA-256 is missing"
-            )
-        if self._reference_sha256 is not None and digest != self._reference_sha256:
-            raise AgentGenerationError(
-                "generation reference identity changed within the conversation"
-            )
-        self._reference_sha256 = digest
-
     def begin_invocation(self) -> AgentGenerationInvocation:
         if self._closed or self._poisoned:
             raise AgentGenerationError("generation conversation is unavailable")
@@ -318,40 +224,31 @@ class AgentGenerationConversation:
             return
         agent_turn = self._provided_agent_turn
         if agent_turn is None:
-            if self.provider == "codex":
-                model, effort = provider.codex_model_identity()
-                self._model = model
-                self._reasoning_effort = effort
-                agent_turn = provider.resolve_agent_turn_for_run(
-                    self.provider,
-                    model_identity=(model, effort),
-                )
-                codex_home.scrub_stale_site_ai_codex_homes(self.run.root.parent)
-                runtime = codex_home.prepare_site_ai_codex_runtime()
-                self._isolated_home = runtime["codex_home"]
-                self._model_workspace = runtime["workspace"]
-                self.run.append_supervisor_event(
-                    {
-                        "event": "anonymous_codex_runtime",
-                        "session_root": str(runtime["session_root"]),
-                    }
-                )
-                agent_turn = partial(
-                    agent_turn,
-                    codex_home=self._isolated_home,
-                    anonymous_cli_runtime=True,
-                )
-            else:
-                agent_turn = provider.resolve_agent_turn_for_run(self.provider)
+            model, effort = provider.codex_model_identity()
+            self._model = model
+            self._reasoning_effort = effort
+            agent_turn = provider.resolve_agent_turn_for_run(
+                model_identity=(model, effort),
+            )
+            codex_home.scrub_stale_site_ai_codex_homes(self.run.root.parent)
+            runtime = codex_home.prepare_site_ai_codex_runtime()
+            self._isolated_home = runtime["codex_home"]
+            self.run.append_supervisor_event(
+                {
+                    "event": "anonymous_codex_runtime",
+                    "session_root": str(runtime["session_root"]),
+                    "candidate_workspace_direct": True,
+                }
+            )
+            agent_turn = partial(
+                agent_turn,
+                codex_home=self._isolated_home,
+                anonymous_cli_runtime=True,
+            )
         self._agent_turn = agent_turn
         self._started = True
 
     def _assert_runtime_identity(self) -> None:
-        if provider.resolve_cli_provider_name() != self.provider:
-            self._poisoned = True
-            raise AgentGenerationError(
-                "CLI provider changed within the generation conversation"
-            )
         if self._model is not None or self._reasoning_effort is not None:
             model, effort = provider.codex_model_identity()
             if model != self._model or effort != self._reasoning_effort:

@@ -9,13 +9,12 @@ import re
 import struct
 
 from aichiver.integer_limits import validate_signed_int32
-from aichiver.site_ai.package.tree import PackageTree
-
 FRONTEND_BASE_PLACEHOLDER = "__SITE_AI_FRONTEND_BASE__/"
-RESERVED_FRONTEND_SEGMENTS = frozenset({"_rev", "_action"})
+FRONTEND_RELEASE_READY_MARKER = ".aichiver-ready"
+RESERVED_FRONTEND_SEGMENTS = frozenset(
+    {"_rev", "_action", FRONTEND_RELEASE_READY_MARKER}
+)
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}\Z")
-_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
-_COMMIT_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _REVISION_RE = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 _TEXT_SUFFIXES = frozenset(
     {
@@ -59,35 +58,23 @@ class FrontendRegistrationIdentity:
 class MaterializedFrontend:
     package_revision: str
     root: Path
-    materialized_digest: str
 
     def __post_init__(self) -> None:
         _revision(self.package_revision)
         root = Path(self.root).resolve(strict=True)
         if not root.is_dir():
             raise FrontendReleaseError("materialized frontend root is not a directory")
-        _digest(self.materialized_digest, "materialized_digest")
         object.__setattr__(self, "root", root)
 
 
 def frontend_revision_token(
     *,
     package_id: int,
-    source_commit_oid: str | None,
-    source_digest: str,
+    source_revision: str,
     registration: FrontendRegistrationIdentity | None,
 ) -> str:
     package = validate_signed_int32(package_id, label="package_id")
-    digest = _digest(source_digest, "source_digest")
-    if source_commit_oid is None:
-        commit = b""
-    elif (
-        not isinstance(source_commit_oid, str)
-        or _COMMIT_RE.fullmatch(source_commit_oid) is None
-    ):
-        raise FrontendReleaseError("source_commit_oid must be a lowercase Git OID")
-    else:
-        commit = source_commit_oid.encode("ascii")
+    revision = _source_revision(source_revision)
     if registration is None:
         registration_frame = _frame(b"none")
     elif type(registration) is FrontendRegistrationIdentity:
@@ -102,10 +89,9 @@ def frontend_revision_token(
         raise TypeError("registration must be FrontendRegistrationIdentity or None")
     payload = b"".join(
         (
-            _frame(b"site-ai-frontend-revision-v1"),
+            _frame(b"site-ai-frontend-revision-v2"),
             _frame(str(package).encode("ascii")),
-            _frame(commit),
-            _frame(digest.encode("ascii")),
+            _frame(revision.encode("utf-8")),
             _frame(registration_frame),
         )
     )
@@ -146,11 +132,9 @@ def materialize_frontend(
             stream.flush()
             os.fsync(stream.fileno())
     _fsync_directories(target)
-    tree = PackageTree.capture(target)
     return MaterializedFrontend(
         package_revision=revision,
         root=target,
-        materialized_digest=tree.digest,
     )
 
 
@@ -312,9 +296,15 @@ def _fsync_directories(root: Path) -> None:
         os.close(descriptor)
 
 
-def _digest(value: object, label: str) -> str:
-    if not isinstance(value, str) or _DIGEST_RE.fullmatch(value) is None:
-        raise FrontendReleaseError(f"{label} must be lowercase SHA-256")
+def _source_revision(value: object) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise FrontendReleaseError("source_revision must be normalized text")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise FrontendReleaseError("source_revision must be valid UTF-8") from exc
+    if len(encoded) > 128 or any(character < " " for character in value):
+        raise FrontendReleaseError("source_revision is invalid")
     return value
 
 
@@ -326,6 +316,7 @@ def _revision(value: object) -> str:
 
 __all__ = [
     "FRONTEND_BASE_PLACEHOLDER",
+    "FRONTEND_RELEASE_READY_MARKER",
     "FrontendRegistrationIdentity",
     "FrontendReleaseError",
     "MaterializedFrontend",

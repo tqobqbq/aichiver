@@ -2,21 +2,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-
-def test_generate_secret_key_returns_urlsafe_secret() -> None:
-    from aichiver.cli.gate import generate_secret_key
-
-    secret = generate_secret_key()
-
-    assert len(secret) >= 32
-    assert "\n" not in secret
-    assert " " not in secret
-    assert secret not in {
-        "change-me-in-production",
-        "replace-with-at-least-32-random-characters",
-    }
+from unittest.mock import patch
 
 
 def test_generate_multipart_boundary_returns_high_entropy_token() -> None:
@@ -87,6 +75,32 @@ def test_productization_gate_reports_ready_execution_and_authoring_planes() -> N
             "reasons": ["Authoring provider diagnostics are ready"],
         },
     }
+
+
+def test_productization_gate_reuses_its_deep_schema_sample_for_readiness() -> None:
+    from aichiver.cli.gate import build_productization_gate
+
+    schema = {"status": "ready", "fingerprint": "one-sample"}
+    readiness = _ready_execution_snapshot()
+    with (
+        patch(
+            "aichiver.cli.gate._build_schema_status_for_gate",
+            return_value=schema,
+        ) as schema_audit,
+        patch(
+            "aichiver.cli.gate._build_execution_readiness_snapshot_for_gate",
+            return_value=readiness,
+        ) as readiness_audit,
+    ):
+        gate = build_productization_gate(
+            provider_status_fn=lambda: _ready_authoring_provider(),
+            smoke_fn=lambda: _ready_authoring_smoke(),
+        )
+
+    schema_audit.assert_called_once_with()
+    readiness_audit.assert_called_once_with(schema)
+    assert gate["schema"] == schema
+    assert gate["execution_readiness"] == readiness
 
 
 def test_authoring_smoke_failure_degrades_but_does_not_block_execution() -> None:
@@ -201,7 +215,6 @@ def test_provider_probe_exception_only_degrades_authoring_plane() -> None:
 def test_build_ai_provider_smoke_reports_cli_version(monkeypatch) -> None:
     from aichiver.cli.gate import build_ai_provider_smoke
 
-    monkeypatch.setenv("AICHIVER_LLM_CLI_PROVIDER", "codex")
     monkeypatch.setattr(
         "aichiver.cli.gate.shutil.which", lambda binary: "/usr/bin/codex"
     )
@@ -220,38 +233,12 @@ def test_build_ai_provider_smoke_reports_cli_version(monkeypatch) -> None:
 def test_build_ai_provider_smoke_reports_missing_binary(monkeypatch) -> None:
     from aichiver.cli.gate import build_ai_provider_smoke
 
-    monkeypatch.setenv("AICHIVER_LLM_CLI_PROVIDER", "claude")
     monkeypatch.setattr("aichiver.cli.gate.shutil.which", lambda binary: None)
     result = build_ai_provider_smoke()
     assert result["status"] == "error"
     assert result["stage"] == "which"
     assert result["summary_present"] is False
-    assert result["provider_status"]["binary"] == "claude"
-
-
-def test_build_ai_provider_smoke_reports_small_prompt_as_unsupported() -> None:
-    from aichiver.cli.gate import build_ai_provider_smoke
-
-    result = build_ai_provider_smoke(mode="small-prompt")
-
-    assert result["status"] == "error"
-    assert result["stage"] == "small_prompt"
-    assert result["error_kind"] == "UnsupportedProbe"
-    assert result["summary_present"] is False
-
-
-def test_build_ai_provider_smoke_can_run_site_ai_agent_preflight() -> None:
-    from aichiver.cli.gate import build_ai_provider_smoke
-
-    with patch(
-        "aichiver.cli.gate.build_site_ai_agent_preflight",
-        return_value={"status": "ready"},
-    ):
-        result = build_ai_provider_smoke(mode="site-ai-agent-preflight")
-
-    assert result["status"] == "ok"
-    assert result["stage"] == "site_ai_agent_preflight"
-    assert result["summary_present"] is True
+    assert result["provider_status"]["binary"] == "codex"
 
 
 def test_build_ai_provider_smoke_redacts_secret_shaped_failure_messages(

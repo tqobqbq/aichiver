@@ -58,28 +58,10 @@ def test_build_session_factory_uses_explicit_database_url() -> None:
         engine.dispose()
 
 
-@pytest.mark.parametrize(
-    "database_url",
-    (
-        "sqlite+pysqlite:///:memory:",
-        "mysql+pymysql://session-secret-user:session-secret-password@localhost/db",
-    ),
-)
-def test_build_session_factory_rejects_non_postgresql_backends_without_leaking_dsn(
-    database_url: str,
-) -> None:
-    with pytest.raises(ValueError, match="must use the PostgreSQL backend") as raised:
-        build_session_factory(database_url)
-
-    rendered_error = str(raised.value)
-    assert database_url not in rendered_error
-    assert "session-secret-password" not in rendered_error
-
-
 def test_build_session_factory_rejects_malformed_url_without_leaking_input() -> None:
     secret_marker = "malformed-session-url-secret"
 
-    with pytest.raises(ValueError, match="valid PostgreSQL SQLAlchemy URL") as raised:
+    with pytest.raises(ValueError, match="valid SQLAlchemy URL") as raised:
         build_session_factory(f"not a database URL {secret_marker}")
 
     assert secret_marker not in str(raised.value)
@@ -208,8 +190,6 @@ def test_project_session_acquires_root_data_fence_before_project_sql() -> None:
     )
 
     class Connection:
-        dialect = SimpleNamespace(name="postgresql")
-
         @staticmethod
         def exec_driver_sql(statement: str, parameters: object) -> None:
             events.append((statement, parameters))
@@ -239,8 +219,6 @@ def test_project_session_quarantines_failed_data_fence_acquisition() -> None:
     failure = OSError("xact fence unavailable")
 
     class Connection:
-        dialect = SimpleNamespace(name="postgresql")
-
         @staticmethod
         def exec_driver_sql(_statement: str, _parameters: object) -> None:
             raise failure
@@ -256,26 +234,6 @@ def test_project_session_quarantines_failed_data_fence_acquisition() -> None:
         db.close()
 
     assert scope.quarantined_by is failure
-
-
-def test_project_session_rejects_non_postgresql_connections() -> None:
-    scope = _ExecutionScope()
-    db = ProjectSession(execution_scope=scope)
-
-    class Connection:
-        dialect = SimpleNamespace(name="mysql")
-
-    try:
-        with pytest.raises(RuntimeError, match="requires a PostgreSQL connection"):
-            _acquire_project_data_transaction_fence(
-                db,
-                SimpleNamespace(nested=False),
-                Connection(),
-            )
-    finally:
-        db.close()
-
-    assert isinstance(scope.quarantined_by, RuntimeError)
 
 
 def test_project_session_quarantines_a_lost_precommit_lease() -> None:

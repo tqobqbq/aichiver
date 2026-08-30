@@ -21,11 +21,10 @@ router = APIRouter()
 @router.get("/jobs/{job_id}/candidate/diff")
 def candidate_diff(
     job_id: JobId,
-    candidate_digest: str = Query(
+    candidate_commit_oid: str = Query(
         ...,
-        min_length=64,
-        max_length=64,
-        pattern="^[0-9a-f]{64}$",
+        min_length=1,
+        max_length=128,
     ),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(
@@ -40,7 +39,7 @@ def candidate_diff(
         return service.candidate_diff(
             db,
             job_id=job_id,
-            expected_digest=candidate_digest,
+            expected_commit_oid=candidate_commit_oid,
             offset=offset,
             limit=limit,
         )
@@ -51,11 +50,10 @@ def candidate_diff(
 @router.get("/jobs/{job_id}/candidate/files")
 def list_candidate_files(
     job_id: JobId,
-    candidate_digest: str = Query(
+    candidate_commit_oid: str = Query(
         ...,
-        min_length=64,
-        max_length=64,
-        pattern="^[0-9a-f]{64}$",
+        min_length=1,
+        max_length=128,
     ),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=MAX_FILE_LIST_PAGE),
@@ -66,7 +64,7 @@ def list_candidate_files(
         return service.candidate_files(
             db,
             job_id=job_id,
-            expected_digest=candidate_digest,
+            expected_commit_oid=candidate_commit_oid,
             offset=offset,
             limit=limit,
         )
@@ -78,11 +76,10 @@ def list_candidate_files(
 def get_candidate_file(
     job_id: JobId,
     relative_path: str,
-    candidate_digest: str = Query(
+    candidate_commit_oid: str = Query(
         ...,
-        min_length=64,
-        max_length=64,
-        pattern="^[0-9a-f]{64}$",
+        min_length=1,
+        max_length=128,
     ),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(
@@ -98,7 +95,7 @@ def get_candidate_file(
             db,
             job_id=job_id,
             relative_path=relative_path,
-            expected_digest=candidate_digest,
+            expected_commit_oid=candidate_commit_oid,
             offset=offset,
             limit=limit,
         )

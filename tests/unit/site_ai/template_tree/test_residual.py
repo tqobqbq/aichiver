@@ -10,7 +10,6 @@ from aichiver.site_ai.template_tree.residual import (
     residual_round_trip_equal,
     validate_residual,
 )
-from aichiver.site_ai.template_tree.roundtrip import residual_for_page
 from aichiver.site_ai.template_tree.render import RenderedSpan
 import pytest
 
@@ -24,21 +23,6 @@ def _shop(i):
 
 def _tree():
     return induce([{"html": _shop(i)} for i in range(6)])[0]
-
-
-def test_residual_reconstructs_a_clean_page_byte_exact():
-    t = _tree()
-    page = _shop(99)
-    record, res = residual_for_page(t, page)
-    assert apply_residual(render(t, record), res) == page
-
-
-def test_residual_reconstructs_a_prettified_page_byte_exact():
-    t = _tree()                                         # induced from compact HTML
-    page = _shop(99).replace("><", ">\n  <")            # reindented deploy
-    record, res = residual_for_page(t, page)
-    assert apply_residual(render(t, record), res) == page
-    assert residual_bytes(res) > 0                      # the added whitespace lives in the residual
 
 
 def test_residual_bytes_counts_utf8_and_surrogateescape_bytes():
@@ -99,13 +83,6 @@ def test_derived_value_edge_source_spelling_is_declared_but_still_asserted():
     assert result.residual_breakdown["declared_bytes"] == 1
     assert result.residual_breakdown["unexplained_bytes"] == 0
     assert result.quality["has_unexplained_residual"] is False
-
-
-def test_residual_reconstructs_entity_bearing_text():
-    t = _tree()
-    page = _shop(5)                                     # footer has Tom &amp; Jerry (render double-escapes it)
-    record, res = residual_for_page(t, page)
-    assert apply_residual(render(t, record), res) == page
 
 
 def test_residual_reconstructs_varying_non_dom_tokens_and_attrs():

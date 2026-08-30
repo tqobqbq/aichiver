@@ -6,16 +6,18 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from aichiver.site_ai.runtime.context import (
+from aichiver.site_ai.runtime.context.base import (
     DatabaseSession,
-    DirectBrowserClient,
     DirectContextDependencies,
-    DirectContextFactory,
-    DirectHttpClient,
     RouteIdentity,
+)
+from aichiver.site_ai.runtime.context.browser import DirectBrowserClient
+from aichiver.site_ai.runtime.context.factory import DirectContextFactory
+from aichiver.site_ai.runtime.context.http import DirectHttpClient
+from aichiver.site_ai.runtime.learning_rpc.proxy import (
+    UNAVAILABLE_LEARNING,
 )
 
 
@@ -28,14 +30,17 @@ class _BytesSubclass(bytes):
 
 
 def test_database_facade_uses_root_session_without_transaction_controls() -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session:
+    class ScalarSession(Session):
+        def scalar(self, statement, params=None, **kwargs):
+            del statement, params, kwargs
+            return 7
+
+    with ScalarSession() as session:
         database = DatabaseSession(session)
         assert database.scalar("SELECT 7") == 7
         assert not hasattr(database, "commit")
         assert not hasattr(database, "rollback")
         assert not hasattr(database, "close")
-    engine.dispose()
 
 
 def test_direct_http_returns_typed_response_and_keeps_localhost_reachable() -> None:
@@ -230,7 +235,7 @@ def test_direct_http_response_cookies_keep_duplicate_name_scopes() -> None:
 
 
 def test_direct_browser_has_no_http_fallback_api() -> None:
-    with pytest.raises(TypeError, match="takes no arguments"):
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
         DirectBrowserClient(fallback_http=_Unused())  # type: ignore[call-arg]
 
 
@@ -260,11 +265,11 @@ def test_direct_browser_missing_chromium_capability_is_explicit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class PlaywrightManager:
-        def __enter__(self) -> object:
+        def start(self) -> object:
             return SimpleNamespace(chromium=None)
 
-        def __exit__(self, *exc_info: object) -> None:
-            del exc_info
+        def stop(self) -> None:
+            return None
 
     real_import = builtins.__import__
     fake_sync_api = SimpleNamespace(sync_playwright=PlaywrightManager)
@@ -286,29 +291,33 @@ def test_direct_browser_missing_chromium_capability_is_explicit(
         DirectBrowserClient().fetch("https://example.com/")
 
 
-def test_phase_contexts_only_offer_frontend_registration_during_prepare(
+def test_phase_contexts_do_not_offer_frontend_registration(
     tmp_path: Path,
 ) -> None:
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session:
+    with Session() as session:
         dependencies = DirectContextDependencies(
             session=session,
             http=_Unused(),
             browser=_Unused(),
             archive=_Unused(),
+            learning=UNAVAILABLE_LEARNING,
             urls=_Unused(),
             periodic=_Unused(),
-            frontend=_Unused(),
             url_blacklist=_Unused(),
             packages=_Unused(),
             store_artifact=lambda *args, **kwargs: None,
             scratch=tmp_path,
+            resources_factory=lambda package_id: (
+                tmp_path / f"resources-{package_id}"
+            ),
             apex_resolver=lambda apex_id: RouteIdentity(
                 package_id=99,
                 apex_domain_id=apex_id,
                 apex_hostname="target.example",
             ),
         )
+        for package_id in (-5, 99):
+            (tmp_path / f"resources-{package_id}").mkdir()
         factory = DirectContextFactory(dependencies)
         identity = RouteIdentity(
             package_id=-5,
@@ -316,21 +325,59 @@ def test_phase_contexts_only_offer_frontend_registration_during_prepare(
             apex_hostname="source.example",
         )
         prepare = factory.lifecycle_prepare(identity)
-        assert prepare.frontend is dependencies.frontend
-        for context in (
+        operation_contexts = (
+            prepare,
             factory.process(identity),
             factory.periodic(identity),
-            factory.render(identity),
             factory.frontend_action(RouteIdentity(-5, None, None)),
             factory.lifecycle_trial(identity),
-        ):
+        )
+        for context in operation_contexts:
             assert not hasattr(context, "frontend")
+            assert context.learning is dependencies.learning
+            assert context.resources == tmp_path / "resources--5"
+            assert not hasattr(context.learning, "reserve_fast_feedback")
+            assert not hasattr(context.learning, "cancel_fast_feedback")
+        render = factory.render(identity)
+        assert not hasattr(render, "frontend")
+        assert not hasattr(render, "learning")
+        assert render.resources == tmp_path / "resources--5"
 
         apex_view = factory.periodic(RouteIdentity(-5, None, None)).for_apex(7)
         assert apex_view.package_id == -5
         assert apex_view.apex_domain_id == 7
         assert apex_view.apex_hostname == "target.example"
-    engine.dispose()
+
+
+def test_context_resources_reject_a_replaced_symlink(tmp_path: Path) -> None:
+    resources = tmp_path / "resources"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    resources.symlink_to(outside, target_is_directory=True)
+    with Session() as session:
+        dependencies = DirectContextDependencies(
+            session=session,
+            http=_Unused(),
+            browser=_Unused(),
+            archive=_Unused(),
+            learning=UNAVAILABLE_LEARNING,
+            urls=_Unused(),
+            periodic=_Unused(),
+            url_blacklist=_Unused(),
+            packages=_Unused(),
+            store_artifact=lambda *args, **kwargs: None,
+            scratch=tmp_path,
+            resources_factory=lambda _package_id: resources,
+            apex_resolver=lambda apex_id: RouteIdentity(
+                package_id=9,
+                apex_domain_id=apex_id,
+                apex_hostname="target.example",
+            ),
+        )
+        factory = DirectContextFactory(dependencies)
+
+        with pytest.raises(ValueError, match="package resources"):
+            factory.route(RouteIdentity(9, None, None))
 
 
 def test_route_identity_represents_unknown_apex_before_admission() -> None:

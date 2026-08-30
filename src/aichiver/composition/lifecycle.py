@@ -207,17 +207,8 @@ async def _close_in_thread(runtime: object) -> None:
     await asyncio.to_thread(close)
 
 
-def close_runtime(runtime: object | None) -> None:
-    if runtime is None:
-        return
-    close = getattr(runtime, "close", None)
-    if callable(close):
-        close()
-
-
 __all__ = [
     "RuntimeLifecycle",
     "RuntimeUnavailable",
-    "close_runtime",
     "settle_cancelled_task",
 ]

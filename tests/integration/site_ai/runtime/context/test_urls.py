@@ -22,6 +22,10 @@ from aichiver.site_ai.runtime.context.urls import (
     DirectUrls,
     TargetApexIdentity,
 )
+from aichiver.site_ai.runtime.learning_rpc.proxy import (
+    UNAVAILABLE_FAST_FEEDBACK_LEASES,
+    UNAVAILABLE_LEARNING,
+)
 
 from aichiver.storage.shared import find_get_url_by_identity, get_or_create_url
 
@@ -60,6 +64,8 @@ def _direct_urls(
             db,
             packages=registry,
             target_context_factory=lambda identity: identity,
+            learning=UNAVAILABLE_LEARNING,
+            feedback_leases=UNAVAILABLE_FAST_FEEDBACK_LEASES,
             current_url_id=current_url_id,
         ),
         registry,
@@ -68,7 +74,14 @@ def _direct_urls(
 
 def _seed_default_package(db: Session, *other_ids: int) -> None:
     db.add_all(
-        SiteAiPackage(id=package_id, is_active=True) for package_id in (0, *other_ids)
+        SiteAiPackage(
+            id=package_id,
+            is_active=True,
+            current_commit_oid=(
+                None if package_id == 0 else f"package-{package_id}-commit"
+            ),
+        )
+        for package_id in (0, *other_ids)
     )
     db.flush()
 
@@ -273,6 +286,7 @@ def test_update_scores_postgresql_two_writers_have_one_cas_winner(
                     expected_score_version=0,
                     score=score,
                     topic_score=score + 1,
+                    one_hop_score=score + 3,
                     uncertainty=score + 2,
                 )
             except UrlScoreConflict as exc:
@@ -299,11 +313,13 @@ def test_update_scores_postgresql_two_writers_have_one_cas_winner(
         assert (
             persisted.score,
             persisted.topic_score,
+            persisted.one_hop_score,
             persisted.uncertainty,
             persisted.score_version,
         ) == (
             winner.score,
             winner.topic_score,
+            winner.one_hop_score,
             winner.uncertainty,
             1,
         )

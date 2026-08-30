@@ -11,6 +11,7 @@ from aichiver.api.lifecycle import (
     RuntimeBindingFactory,
     api_lifespan,
 )
+from aichiver.api.origin import request_uses_origin
 from aichiver.api.runtime import ApiRuntime
 from aichiver.api.routes.archive.routes import (
     archive_commit_outcome_unknown_response,
@@ -19,19 +20,14 @@ from aichiver.api.routes.archive.routes import (
 from aichiver.api.routes.captures import router as captures_router
 from aichiver.api.routes.crawl_plans import router as crawl_plans_router
 from aichiver.api.routes.domains import router as domains_router
-from aichiver.api.routes.executions import router as executions_router
 from aichiver.api.routes.frontend import router as package_frontend_router
 from aichiver.api.routes.frontier import router as frontier_router
-from aichiver.api.routes.review.human_labels import router as human_labels_router
 from aichiver.api.routes.overview import router as overview_router
 from aichiver.api.routes.package_render import router as package_render_router
 from aichiver.api.routes.replay import render_router, router as replay_router
 from aichiver.api.routes.readiness import router as readiness_router
-from aichiver.api.routes.search import router as search_router
-from aichiver.api.routes.settings import router as settings_router
 from aichiver.api.routes.site_ai import router as site_ai_router
 from aichiver.api.routes.learning.topic_review import router as topic_review_router
-from aichiver.api.routes.tables.routes import router as tables_router
 from aichiver.application.archive.service import ArchiveCommitOutcomeUnknown
 from aichiver.settings import get_settings
 
@@ -77,7 +73,6 @@ def create_app(
     app.state.runtime_manager = runtime_manager
     app.state.site_ai_frontend = None
     app.state.site_ai_package_render = None
-    app.state.background_maintenance_service = None
     app.add_exception_handler(
         ArchiveCommitOutcomeUnknown,
         archive_commit_outcome_unknown_response,
@@ -85,9 +80,9 @@ def create_app(
 
     @app.middleware("http")
     async def isolate_replay_origin(request, call_next):
-        if _request_uses_origin(request, settings.replay_origin) and not request.url.path.startswith("/render/"):
+        if request_uses_origin(request, settings.replay_origin) and not request.url.path.startswith("/render/"):
             return JSONResponse({"detail": "not found"}, status_code=404)
-        if _request_uses_origin(
+        if request_uses_origin(
             request,
             settings.package_render_origin,
         ) and not request.url.path.startswith("/package-render/"):
@@ -98,27 +93,14 @@ def create_app(
 
     @app.get("/health")
     def health() -> JSONResponse:
-        maintenance_service = app.state.background_maintenance_service
-        background_maintenance = (
-            maintenance_service.status_snapshot()
-            if maintenance_service is not None
-            else _inactive_background_maintenance_snapshot()
-        )
-        site_ai = runtime_manager.status_snapshot()
-        # Liveness is deliberately database-free. Component readiness is
-        # observable below and enforced by /api dependencies, but cannot turn
-        # the process-alive probe into a database probe.
-        status = "ok"
+        # Liveness is deliberately database-free. Detailed component readiness
+        # belongs to /api/readiness and cannot turn this process probe into a
+        # database or coordinator probe.
         return JSONResponse(
             {
-                "status": status,
+                "status": "ok",
                 "app": settings.app_name,
-                "runtime_slots": site_ai,
-                "background_maintenance": background_maintenance,
-                "operations_profile": _health_operations_profile(
-                    service_status=status,
-                    background_maintenance=background_maintenance,
-                ),
+                "runtime_slots": runtime_manager.status_snapshot(),
             }
         )
 
@@ -130,21 +112,16 @@ def create_app(
 
     app.include_router(archive_router)
     app.include_router(domains_router)
-    app.include_router(executions_router)
     app.include_router(package_frontend_router)
     app.include_router(overview_router)
     app.include_router(package_render_router)
     app.include_router(captures_router)
     app.include_router(crawl_plans_router)
     app.include_router(frontier_router)
-    app.include_router(human_labels_router)
-    app.include_router(settings_router)
     app.include_router(site_ai_router)
     app.include_router(topic_review_router)
-    app.include_router(tables_router)
     app.include_router(replay_router)
     app.include_router(render_router)
-    app.include_router(search_router)
     app.include_router(readiness_router)
 
     @app.get("/{spa_path:path}", response_class=HTMLResponse, include_in_schema=False)
@@ -156,118 +133,3 @@ def create_app(
             return DIST_INDEX.read_text(encoding="utf-8")
         return _FRONTEND_NOT_BUILT_PAGE
     return app
-
-
-def _request_uses_origin(request, configured_origin: str) -> bool:
-    from urllib.parse import urlsplit
-
-    expected = urlsplit(configured_origin)
-    actual_port = request.url.port or (443 if request.url.scheme == "https" else 80)
-    expected_port = expected.port or (443 if expected.scheme == "https" else 80)
-    return (
-        request.url.scheme.casefold(),
-        (request.url.hostname or "").casefold(),
-        actual_port,
-    ) == (expected.scheme.casefold(), (expected.hostname or "").casefold(), expected_port)
-
-
-def _inactive_background_maintenance_snapshot() -> dict[str, object]:
-    return {
-        "enabled": False,
-        "runtime_frontier_queue": {
-            "name": "runtime_frontier_queue",
-            "status": "disabled",
-            "tick_count": 0,
-            "error_count": 0,
-            "last_error": None,
-            "last_result": None,
-        },
-    }
-
-
-def _health_operations_profile(
-    *,
-    service_status: str,
-    background_maintenance: dict[str, object],
-) -> dict[str, object]:
-    task_status_counts: dict[str, int] = {}
-    error_type_counts: dict[str, int] = {}
-    advisory_lock_last_acquired_counts: dict[str, int] = {}
-    task_count = 0
-    current_error_task_count = 0
-    advisory_lock_enabled_task_count = 0
-    advisory_lock_skipped_total = 0
-    for task_snapshot in background_maintenance.values():
-        if not isinstance(task_snapshot, dict) or "status" not in task_snapshot:
-            continue
-        task_count += 1
-        task_status = _low_cardinality_status(task_snapshot.get("status"))
-        task_status_counts[task_status] = task_status_counts.get(task_status, 0) + 1
-        error_type = _low_cardinality_error_type(task_snapshot.get("last_error"))
-        if error_type is not None:
-            current_error_task_count += 1
-            error_type_counts[error_type] = error_type_counts.get(error_type, 0) + 1
-        advisory_lock = task_snapshot.get("advisory_lock")
-        if not isinstance(advisory_lock, dict):
-            continue
-        if advisory_lock.get("enabled") is True:
-            advisory_lock_enabled_task_count += 1
-        skipped_count = advisory_lock.get("skipped_count")
-        if isinstance(skipped_count, int) and not isinstance(skipped_count, bool) and skipped_count > 0:
-            advisory_lock_skipped_total += skipped_count
-        acquired_bucket = _advisory_lock_acquired_bucket(advisory_lock.get("last_acquired"))
-        if acquired_bucket is not None:
-            advisory_lock_last_acquired_counts[acquired_bucket] = (
-                advisory_lock_last_acquired_counts.get(acquired_bucket, 0) + 1
-            )
-
-    return {
-        "profile": "opentelemetry-prometheus-inspired-api-health-operations-profile-v1",
-        "source": "api.app.health",
-        "service_status": _low_cardinality_status(service_status),
-        "background_maintenance_enabled": background_maintenance.get("enabled") is True,
-        "task_count": task_count,
-        "task_status_counts": dict(sorted(task_status_counts.items())),
-        "current_error_task_count": current_error_task_count,
-        "error_type_counts": dict(sorted(error_type_counts.items())),
-        "advisory_lock_enabled_task_count": advisory_lock_enabled_task_count,
-        "advisory_lock_skipped_total": advisory_lock_skipped_total,
-        "advisory_lock_last_acquired_counts": dict(sorted(advisory_lock_last_acquired_counts.items())),
-        "limitations": [
-            "compact_health_profile_only",
-            "low_cardinality_fields_only",
-            "not_raw_error_text",
-            "not_raw_advisory_lock_keys",
-            "not_worker_identity",
-            "not_raw_urls",
-        ],
-    }
-
-
-def _low_cardinality_status(value: object) -> str:
-    if not isinstance(value, str):
-        return "unknown"
-    text = value.strip().lower()
-    return text if text in {"ok", "degraded", "active", "disabled", "unknown"} else "unknown"
-
-
-def _low_cardinality_error_type(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    prefix = text.split(":", 1)[0].strip()
-    if not prefix:
-        return "error"
-    if len(prefix) > 80 or not all(character.isalnum() or character in {"_", "."} for character in prefix):
-        return "error"
-    return prefix
-
-
-def _advisory_lock_acquired_bucket(value: object) -> str | None:
-    if value is True:
-        return "acquired"
-    if value is False:
-        return "busy"
-    return None

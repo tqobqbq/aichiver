@@ -20,6 +20,10 @@ def echo_envelope(envelope: dict[str, object]) -> dict[str, object]:
     return {"pid": os.getpid(), "value": envelope.get("value")}
 
 
+def return_envelope(envelope: dict[str, object]) -> dict[str, object]:
+    return envelope
+
+
 def fail_operation(envelope: dict[str, object]) -> object:
     del envelope
     raise ValueError("expected worker failure")
@@ -28,6 +32,44 @@ def fail_operation(envelope: dict[str, object]) -> object:
 def exit_without_result(envelope: dict[str, object]) -> object:
     del envelope
     os._exit(19)
+
+
+def return_then_exit_nonzero(envelope: dict[str, object]) -> dict[str, object]:
+    """Return a valid value, then make the worker wrapper exit nonzero."""
+
+    original_exit = os._exit
+
+    def force_nonzero(_status: int) -> None:
+        original_exit(7)
+
+    os._exit = force_nonzero
+    return {"value": envelope.get("value")}
+
+
+def return_then_signal(envelope: dict[str, object]) -> dict[str, object]:
+    """Return a valid value, then kill the worker while it is still provisional."""
+
+    original_exit = os._exit
+
+    def force_signal(_status: int) -> None:
+        os.kill(os.getpid(), signal.SIGKILL)
+        original_exit(99)  # pragma: no cover - SIGKILL cannot return.
+
+    os._exit = force_signal
+    return {"value": envelope.get("value")}
+
+
+def return_then_hang(envelope: dict[str, object]) -> dict[str, object]:
+    """Return a valid value, then hang in the worker wrapper's final exit."""
+
+    def hang_in_exit(_status: int) -> None:
+        marker = envelope.get("exit_marker")
+        if marker is not None:
+            Path(str(marker)).write_text("entered", encoding="ascii")
+        time.sleep(30)
+
+    os._exit = hang_in_exit
+    return {"value": envelope.get("value")}
 
 
 def sleep_operation(envelope: dict[str, object]) -> None:

@@ -1,4 +1,4 @@
-"""Transaction-bound periodic and frontend controls for trusted packages."""
+"""Transaction-bound periodic controls for trusted packages."""
 
 from __future__ import annotations
 
@@ -8,9 +8,8 @@ from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.orm import Session
 
 from aichiver.db.models.base import PROJECT_SECOND_NOW_SQL
-from aichiver.db.models import CrawlPlan, FrontendRegistration
+from aichiver.db.models import CrawlPlan
 from aichiver.integer_limits import SIGNED_INT32_MAX, validate_signed_int32
-from aichiver.site_ai.extensions.frontend import FrontendRegistrationIdentity
 from aichiver.site_ai.extensions.periodic import (
     PeriodicSelection,
     checked_next_schedule_version,
@@ -31,10 +30,6 @@ class PeriodicPlanNotFound(LookupError):
 
 class PeriodicPlanConflict(RuntimeError):
     """A plan changed after the helper read its schedule version."""
-
-
-class FrontendRegistrationConflict(RuntimeError):
-    """A frontend registration changed during a helper mutation."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -440,7 +435,6 @@ class DirectPeriodicControl:
             finished_at=database_now,
             interval_seconds=interval_seconds,
         )
-        timestamp = decode_project_second(database_now)
         row = (
             self._session.execute(
                 insert(CrawlPlan)
@@ -456,8 +450,6 @@ class DirectPeriodicControl:
                     last_run_at=None,
                     next_run_at=decode_project_second(next_run),
                     last_error=None,
-                    created_at=timestamp,
-                    updated_at=timestamp,
                 )
                 .returning(*_PLAN_COLUMNS)
             )
@@ -476,11 +468,9 @@ class DirectPeriodicControl:
         database_now: int | None = None,
     ) -> PeriodicPlanView:
         new_version = checked_next_schedule_version(current.schedule_version)
-        now = _database_now(self._session) if database_now is None else database_now
-        values: dict[str, object] = {
-            "schedule_version": new_version,
-            "updated_at": decode_project_second(now),
-        }
+        if database_now is not None:
+            validate_project_second(database_now)
+        values: dict[str, object] = {"schedule_version": new_version}
         if interval_seconds is not None:
             values["interval_seconds"] = interval_seconds
         if enabled is not None:
@@ -507,86 +497,6 @@ class DirectPeriodicControl:
         return _view_from_mapping(row)
 
 
-class DirectFrontendRegistration:
-    """Implement the lifecycle-prepare-only ``ctx.frontend`` helper."""
-
-    def __init__(self, session: Session, package_id: int) -> None:
-        if not isinstance(session, Session):
-            raise TypeError("frontend registration requires a SQLAlchemy Session")
-        self._session = session
-        self._package_id = validate_signed_int32(package_id, label="package_id")
-
-    def register(self, *, name: str, static_root: str) -> FrontendRegistrationIdentity:
-        identity = FrontendRegistrationIdentity(name=name, static_root=static_root)
-        self._session.flush()
-        current = self._session.execute(
-            select(
-                FrontendRegistration.registered_name,
-                FrontendRegistration.static_root,
-            ).where(FrontendRegistration.package_id == self._package_id)
-        ).one_or_none()
-        if current is not None and (
-            current.registered_name,
-            current.static_root,
-        ) == (identity.name, identity.static_root):
-            return identity
-
-        now = decode_project_second(_database_now(self._session))
-        if current is None:
-            self._session.execute(
-                insert(FrontendRegistration).values(
-                    package_id=self._package_id,
-                    registered_name=identity.name,
-                    static_root=identity.static_root,
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            return identity
-
-        result = self._session.execute(
-            update(FrontendRegistration)
-            .where(
-                FrontendRegistration.package_id == self._package_id,
-                FrontendRegistration.registered_name == current.registered_name,
-                FrontendRegistration.static_root == current.static_root,
-            )
-            .values(
-                registered_name=identity.name,
-                static_root=identity.static_root,
-                updated_at=now,
-            )
-            .execution_options(synchronize_session=False)
-        )
-        if result.rowcount != 1:
-            raise FrontendRegistrationConflict(
-                "frontend registration changed during update"
-            )
-        return identity
-
-    def unregister(self) -> None:
-        self._session.flush()
-        current = self._session.execute(
-            select(
-                FrontendRegistration.registered_name,
-                FrontendRegistration.static_root,
-            ).where(FrontendRegistration.package_id == self._package_id)
-        ).one_or_none()
-        if current is None:
-            return
-        result = self._session.execute(
-            delete(FrontendRegistration).where(
-                FrontendRegistration.package_id == self._package_id,
-                FrontendRegistration.registered_name == current.registered_name,
-                FrontendRegistration.static_root == current.static_root,
-            )
-        )
-        if result.rowcount != 1:
-            raise FrontendRegistrationConflict(
-                "frontend registration changed during unregister"
-            )
-
-
 _PLAN_COLUMNS = (
     CrawlPlan.id,
     CrawlPlan.site_ai_package_id,
@@ -607,8 +517,6 @@ def _database_now(session: Session) -> int:
 def acquire_periodic_mutation_lock(session: Session, package_id: int) -> None:
     """Take the short transaction lock used by typed periodic mutations."""
 
-    if session.get_bind().dialect.name != "postgresql":
-        return
     session.execute(
         text("SELECT pg_advisory_xact_lock(:class_id, :package_id)"),
         {
@@ -718,9 +626,7 @@ def _task_name(value: object) -> str:
 
 
 __all__ = [
-    "DirectFrontendRegistration",
     "DirectPeriodicControl",
-    "FrontendRegistrationConflict",
     "PeriodicMutationOverlay",
     "PeriodicPlanConflict",
     "PeriodicPlanMutation",

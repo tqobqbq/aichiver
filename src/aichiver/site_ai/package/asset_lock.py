@@ -242,8 +242,8 @@ def package_asset_lock(
 
     package = nondefault_package_id(package_id)
     layout.ensure_directories()
-    root = layout.pointer_locks
-    path = layout.pointer_lock(package)
+    root = layout.asset_locks
+    path = layout.asset_lock(package)
     held_locks = _thread_held_locks()
     held = held_locks.get(path)
     if held is not None:

@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import sqlalchemy as sa
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session
 
 from aichiver.capture_identity import (
     CAPTURE_GENERATOR_SLOT,
@@ -29,7 +29,7 @@ from aichiver.replay.capture_lookup import (
     ReplayGraphError,
     ReplaySelection,
     capture_selection,
-    capture_selections,
+    validate_integer_id,
 )
 from aichiver.scheduler.domain_identity import extract_domain_parts
 from aichiver.time import (
@@ -84,35 +84,6 @@ def post_urls_for_identity(db: Session, url: str) -> tuple[PostUrl, ...]:
         .all()
     )
     return tuple(rows)
-
-
-def recent_execution_selections(
-    db: Session,
-    *,
-    capture_kind: str,
-    max_id: int | None,
-    limit: int,
-) -> list[ReplaySelection]:
-    """Load and graph-verify one bounded branch of recent executions."""
-
-    model = GetCapture if capture_kind == "get" else PostCapture
-    query = db.query(model).options(load_only(model.id))
-    if max_id is not None:
-        query = query.filter(model.id <= max_id)
-    capture_ids = [
-        int(row.id)
-        for row in query.order_by(model.id.desc()).limit(limit + 1).all()
-    ]
-    try:
-        return capture_selections(
-            db,
-            capture_kind=capture_kind,
-            capture_ids=capture_ids,
-        )
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ReplayGraphError(
-            f"recent {capture_kind} Capture identity is invalid"
-        ) from exc
 
 
 def execution_selection(
@@ -187,23 +158,32 @@ def validate_archive_selection(
     else:
         raise ReplayGraphError("Capture verifier returned an unsupported kind")
 
-    actual_capture_id = _integer_id(selection.capture.id, "Capture id")
+    actual_capture_id = validate_archive_integer_id(
+        selection.capture.id,
+        "Capture id",
+    )
     if unpack_capture_id(actual_capture_id).generator_slot != CAPTURE_GENERATOR_SLOT:
         raise ReplayGraphError("Capture uses an unsupported generator slot")
     if actual_capture_id != capture_id:
         raise ReplayGraphError("Capture verifier returned a different identity")
-    capture_url_id = _integer_id(selection.capture.url_id, "Capture URL id")
-    selection_url_id = _integer_id(selection.url.id, "URL id")
+    capture_url_id = validate_archive_integer_id(
+        selection.capture.url_id,
+        "Capture URL id",
+    )
+    selection_url_id = validate_archive_integer_id(selection.url.id, "URL id")
     if capture_url_id != selection_url_id or selection_url_id not in url_ids:
         raise ReplayGraphError("Capture belongs to a different URL identity")
     if selection.original_url != original_url:
         raise ReplayGraphError("Capture belongs to a different URL identity")
 
 
-def _integer_id(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ReplayGraphError(f"{label} must be an integer")
-    return value
+def validate_archive_integer_id(value: object, label: str) -> int:
+    """Validate an archive graph identifier with the archive error contract."""
+
+    try:
+        return validate_integer_id(value, label)
+    except ValueError as exc:
+        raise ReplayGraphError(str(exc)) from exc
 
 
 def url_identity_candidates(
@@ -427,9 +407,9 @@ __all__ = [
     "history_capture_ids",
     "execution_selection",
     "post_urls_for_identity",
-    "recent_execution_selections",
     "url_component_search",
     "url_identity_candidate_statement",
     "url_identity_candidates",
+    "validate_archive_integer_id",
     "validate_archive_selection",
 ]

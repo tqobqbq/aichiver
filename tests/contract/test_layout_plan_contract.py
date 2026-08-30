@@ -3,8 +3,8 @@ from __future__ import annotations
 from tests.contract.repository_structure_support import ROOT
 
 
-def test_layout_plans_define_the_canonical_ownership_roots() -> None:
-    plan = (ROOT / "docs/code-file-relayout-plan.md").read_text(encoding="utf-8")
+def test_repository_structure_defines_the_canonical_ownership_roots() -> None:
+    structure = (ROOT / "docs/repository-structure.md").read_text(encoding="utf-8")
     for owner in (
         "api",
         "application",
@@ -17,4 +17,4 @@ def test_layout_plans_define_the_canonical_ownership_roots() -> None:
         "site_ai",
         "storage",
     ):
-        assert f"`{owner}" in plan or f"{owner}/" in plan
+        assert f"`{owner}" in structure or f"{owner}/" in structure

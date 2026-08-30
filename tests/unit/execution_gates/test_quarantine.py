@@ -15,7 +15,6 @@ from aichiver.execution_gates.gates import (
     ExecutionGateQuarantine,
     GateBackendError,
     GateKey,
-    InProcessGateBackend,
 )
 
 from tests.unit.execution_gates.support import (
@@ -23,6 +22,7 @@ from tests.unit.execution_gates.support import (
     _Reader,
     _controller,
     _state,
+    InProcessGateBackend,
 )
 
 

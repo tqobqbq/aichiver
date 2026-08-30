@@ -19,7 +19,13 @@ def test_paused_lower_id_plan_does_not_starve_active_apex_plan(
     postgres_session_factory,
 ) -> None:
     with postgres_session_factory.begin() as setup:
-        setup.add(SiteAiPackage(id=7, is_active=True))
+        setup.add(
+            SiteAiPackage(
+                id=7,
+                is_active=True,
+                current_commit_oid="package-7-commit",
+            )
+        )
         setup.flush()
         setup.add_all(
             (

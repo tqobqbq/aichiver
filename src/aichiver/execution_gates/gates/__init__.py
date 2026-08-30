@@ -5,7 +5,6 @@ from aichiver.execution_gates.gates.contracts import (
     GateBackendError,
     GateLease,
 )
-from aichiver.execution_gates.gates.memory import InProcessGateBackend
 from aichiver.execution_gates.gates.models import (
     DataTransactionFence,
     GLOBAL_EXECUTION_GATE,
@@ -31,5 +30,4 @@ __all__ = [
     "GateKind",
     "GateLease",
     "GateMode",
-    "InProcessGateBackend",
 ]

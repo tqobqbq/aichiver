@@ -30,7 +30,6 @@ def test_metadata_declares_only_the_two_reviewed_cached_identities() -> None:
         }
     )
     assert SEQUENCE_CACHE_BY_COLUMN["artifact_files.id"] == 1
-    assert SEQUENCE_CACHE_BY_COLUMN["proxy_endpoints.id"] == 1
     assert {
         "artifacts.id",
         "get_captures.id",

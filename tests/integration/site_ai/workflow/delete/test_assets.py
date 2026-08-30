@@ -7,22 +7,25 @@ from threading import Event
 
 import pytest
 
+from aichiver.site_ai.authoring.review.proposals import KnowledgeProposalStore
+from aichiver.site_ai.extensions.frontend import (
+    FRONTEND_BASE_PLACEHOLDER,
+    FrontendRegistrationIdentity,
+    frontend_revision_token,
+)
 from aichiver.site_ai.package.asset_lock import package_asset_lock
 from aichiver.site_ai.package.layout import PackageLayout
-from aichiver.site_ai.package.tree import (
-    REGULAR_FILE_MODE,
-    PackageTree,
-    PackageTreeEntry,
-)
-from aichiver.site_ai.source.candidates import CandidateScope, CandidateStore
-from aichiver.site_ai.source.releases import PackageReleaseStore
+from aichiver.site_ai.runtime.frontend.storage import FrontendReleaseStorage
+from aichiver.site_ai.source.exports import CommitExportStore
 from aichiver.site_ai.source.repository import PackageRepository
+from aichiver.site_ai.source.workspaces import CandidateWorkspaceStore
 from aichiver.site_ai.workflow.delete.assets import StoredPackageDeleteAssets
 from aichiver.site_ai.workflow.delete.models import (
     DeleteOutcomeIndeterminate,
     DeleteTicket,
 )
 from aichiver.site_ai.workflow.delete.store import PackageDeleteStore
+from aichiver.site_ai.workflow.proposals import KnowledgeProposalRound
 from aichiver.site_ai.workflow.state import STATE_FENCING, WorkflowConflict
 from tests.integration.site_ai.workflow.delete.support import (
     fence as _fence,
@@ -31,14 +34,17 @@ from tests.integration.site_ai.workflow.delete.support import (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _StoredAssetCase:
     layout: PackageLayout
     repository: PackageRepository
-    releases: PackageReleaseStore
-    candidates: CandidateStore
+    exports: CommitExportStore
+    frontend: FrontendReleaseStorage
+    workspace: Path
+    proposal_workspace: Path
     assets: StoredPackageDeleteAssets
     commit_oid: str
+    frontend_revision: str
 
 
 def _stored_asset_case(tmp_path: Path, ticket: DeleteTicket) -> _StoredAssetCase:
@@ -52,59 +58,97 @@ def _stored_asset_case(tmp_path: Path, ticket: DeleteTicket) -> _StoredAssetCase
     )
     repository = PackageRepository(layout)
     repository.ensure()
-    releases = PackageReleaseStore(layout, repository)
-    candidates = CandidateStore(layout.candidates)
-    scope = CandidateScope(ticket.job_id, 1)
-    candidates.fence_claim(
-        scope,
-        package_id=ticket.package_id,
-        retain_reviewed=False,
+    workspaces = CandidateWorkspaceStore(layout)
+    workspace = workspaces.prepare(
+        job_id=str(ticket.job_id),
+        claim_epoch=1,
+        source=None,
     )
-    workspace = candidates.create_workspace(
-        scope,
-        package_id=ticket.package_id,
+    workspace.joinpath("router.py").write_text(
+        "def route(ctx, url):\n    return None\n",
+        encoding="utf-8",
     )
-    workspace.joinpath("draft.py").write_text("candidate", encoding="utf-8")
-    tree = PackageTree.from_entries(
-        (
-            PackageTreeEntry(
-                path="router.py",
-                data=b"def route(ctx, url): return object()\n",
-                mode=REGULAR_FILE_MODE,
-            ),
-        )
+    static = workspace / "frontend" / "dist"
+    static.mkdir(parents=True)
+    static.joinpath("index.html").write_text(
+        f'<base href="{FRONTEND_BASE_PLACEHOLDER}">',
+        encoding="utf-8",
     )
-    prepared = repository.prepare_accepted(
+    commit = repository.commit_candidate(
         package_id=ticket.package_id,
         job_id=str(ticket.job_id),
-        candidate=tree,
-        expected_digest=tree.digest,
-        is_new_package=True,
+        claim_epoch=1,
+        expected_current=None,
+        base_commit=None,
+    ).commit_oid
+    repository.retain_revision(ticket.package_id, commit)
+
+    exports = CommitExportStore(layout, repository)
+    exported = exports.materialize(
+        package_id=ticket.package_id,
+        commit_oid=commit,
     )
-    release = releases.materialize_prepared(prepared)
-    repository.advance_accepted(prepared)
-    releases.activate(release, expected_current=None)
+    registration = FrontendRegistrationIdentity("console", "frontend/dist")
+    revision = frontend_revision_token(
+        package_id=ticket.package_id,
+        source_revision=commit,
+        registration=registration,
+    )
+    frontend = FrontendReleaseStorage(
+        layout.state_root / "runtime" / "frontend" / "releases"
+    )
+    frontend.materialize(
+        package_id=ticket.package_id,
+        source_root=exported.source,
+        registration=registration,
+        package_revision=revision,
+    )
+
+    knowledge = KnowledgeProposalStore(
+        layout.knowledge_proposals,
+        approved_root=project / "scripts" / "site_packages" / "knowledge",
+    )
+    proposal_workspace = knowledge.prepare(
+        KnowledgeProposalRound(
+            job_id=ticket.job_id,
+            apex_domain_id=1,
+            review_epoch=1,
+        )
+    )
+    proposal_workspace.joinpath("principles").mkdir()
+    proposal_workspace.joinpath("principles", "candidate.md").write_text(
+        "candidate knowledge\n",
+        encoding="utf-8",
+    )
     return _StoredAssetCase(
         layout=layout,
         repository=repository,
-        releases=releases,
-        candidates=candidates,
+        exports=exports,
+        frontend=frontend,
+        workspace=workspace,
+        proposal_workspace=proposal_workspace,
         assets=StoredPackageDeleteAssets(
             repository=repository,
-            releases=releases,
-            candidates=candidates,
+            exports=exports,
+            frontend_storage=frontend,
+            workspaces=workspaces,
+            knowledge_proposals=knowledge,
         ),
-        commit_oid=prepared.commit_oid,
+        commit_oid=commit,
+        frontend_revision=revision,
     )
 
 
-def test_concrete_asset_cleanup_removes_reachable_refs_and_pointer(
+def test_cleanup_preserves_current_assets_until_database_delete_commits(
     database,
     tmp_path: Path,
 ) -> None:
     _package(database, 1)
     ticket = _fence(database, 1).ticket
     case = _stored_asset_case(tmp_path, ticket)
+    resources = case.layout.ensure_package_resources(ticket.package_id)
+    state = resources / "state.bin"
+    state.write_bytes(b"package-owned-runtime-state")
 
     def require_fencing(observed: DeleteTicket) -> None:
         with database() as db:
@@ -118,10 +162,24 @@ def test_concrete_asset_cleanup_removes_reachable_refs_and_pointer(
         ticket,
         verify_ticket=require_fencing,
     )
-    assert case.repository.publishing_base(1, str(ticket.job_id)) is None
-    assert case.repository.publishing_candidate(1, str(ticket.job_id)) is None
-    assert not case.layout.candidate(str(ticket.job_id)).exists()
-    assert case.releases.pointer_commit(1) == case.commit_oid
+    assert case.repository.job_claim_refs(ticket.job_id) == ()
+    assert not case.workspace.exists()
+    assert not case.proposal_workspace.exists()
+    assert case.repository.revision_refs(1) == (
+        (
+            case.layout.revision_ref(1, case.commit_oid),
+            case.commit_oid,
+        ),
+    )
+    assert case.exports.locate(
+        package_id=1,
+        commit_oid=case.commit_oid,
+    ).source.is_dir()
+    assert case.frontend.locate(
+        1,
+        case.frontend_revision,
+    ).root.is_dir()
+    assert state.read_bytes() == b"package-owned-runtime-state"
 
     plan = _plan(database, ticket)
     with database.begin() as db:
@@ -138,10 +196,10 @@ def test_concrete_asset_cleanup_removes_reachable_refs_and_pointer(
         ticket,
         verify_ticket=require_committed,
     )
-    assert case.repository.accepted_commit(1) is None
-    assert case.releases.pointer_commit(1) is None
-    assert case.layout.package_releases(1).is_dir()
-    assert case.layout.release(1, case.commit_oid).is_dir()
+    assert case.repository.revision_refs(1) == ()
+    assert not case.layout.package_releases(1).exists()
+    assert not case.frontend.package_root(1).exists()
+    assert not resources.exists()
 
 
 def test_superseded_cleanup_rechecks_ticket_after_waiting_for_asset_lock(
@@ -179,11 +237,12 @@ def test_superseded_cleanup_rechecks_ticket_after_waiting_for_asset_lock(
             future.result(timeout=5)
 
     assert verified.is_set()
-    assert (
-        case.repository.publishing_candidate(1, str(ticket.job_id)) == case.commit_oid
-    )
-    assert case.layout.candidate(str(ticket.job_id)).is_dir()
-    assert case.releases.pointer_commit(1) == case.commit_oid
+    assert case.repository.job_claim_refs(ticket.job_id)
+    assert case.workspace.is_dir()
+    assert case.proposal_workspace.is_dir()
+    assert case.repository.revision_refs(1)
+    assert case.layout.package_releases(1).is_dir()
+    assert case.frontend.package_root(1).is_dir()
 
 
 def test_deleted_cleanup_rechecks_ticket_after_waiting_for_asset_lock(
@@ -226,10 +285,9 @@ def test_deleted_cleanup_rechecks_ticket_after_waiting_for_asset_lock(
             future.result(timeout=5)
 
     assert verified.is_set()
-    assert case.repository.accepted_commit(1) == case.commit_oid
-    assert (
-        case.repository.publishing_candidate(1, str(ticket.job_id)) == case.commit_oid
-    )
-    assert case.layout.candidate(str(ticket.job_id)).is_dir()
-    assert case.releases.pointer_commit(1) == case.commit_oid
+    assert case.repository.job_claim_refs(ticket.job_id)
+    assert case.workspace.is_dir()
+    assert case.proposal_workspace.is_dir()
+    assert case.repository.revision_refs(1)
     assert case.layout.package_releases(1).is_dir()
+    assert case.frontend.package_root(1).is_dir()

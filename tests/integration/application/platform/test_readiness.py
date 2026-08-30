@@ -19,16 +19,34 @@ from aichiver.settings import Settings
 
 class _Query:
     def __init__(
-        self, *, rows: list[object] | None = None, count_value: int = 0
+        self,
+        *,
+        rows: list[object] | None = None,
+        count_value: int = 0,
+        one_row: tuple[object, ...] | None = None,
     ) -> None:
         self.rows = rows or []
         self.count_value = count_value
+        self.one_row = one_row
 
     def filter(self, *_args: object) -> "_Query":
         return self
 
     def all(self) -> list[object]:
         return self.rows
+
+    def select_from(self, *_args: object) -> "_Query":
+        return self
+
+    def outerjoin(self, *_args: object) -> "_Query":
+        return self
+
+    def group_by(self, *_args: object) -> "_Query":
+        return self
+
+    def one(self) -> tuple[object, ...]:
+        assert self.one_row is not None
+        return self.one_row
 
     def count(self) -> int:
         return self.count_value
@@ -39,26 +57,20 @@ class _Db:
         self.package_query_count = 0
         self.frontier_state_count = frontier_state_count
 
-    def query(self, model: object) -> _Query:
+    def query(self, *models: object) -> _Query:
+        rendered = " ".join(str(model) for model in models)
+        if "count(get_urls.id)" in rendered:
+            return _Query(one_row=(5, self.frontier_state_count))
+        if "suppression_reason" in rendered:
+            return _Query(rows=[("search-results", 1)])
+        if "count(site_ai_packages.id)" in rendered:
+            return _Query(one_row=(2, 1, 0))
+        model = models[0]
         name = getattr(model, "__name__", "")
-        if name == "GetUrl":
-            return _Query(count_value=5)
-        if name == "GetUrlState":
-            return _Query(count_value=self.frontier_state_count)
-        if "suppression_reason" in str(model):
-            return _Query(rows=[("search-results",)])
         if name == "GetCapture":
             return _Query(count_value=2)
         if name == "PostCapture":
             return _Query(count_value=1)
-        if name == "SiteAiPackage":
-            self.package_query_count += 1
-            return _Query(
-                count_value={
-                    1: 2,
-                    2: 1,
-                }[self.package_query_count]
-            )
         if name == "ApexDomain":
             return _Query(count_value=1)
         if name == "LlmJob":
@@ -110,21 +122,6 @@ def _snapshot(
                 "artifact_id": "0",
                 "written_bytes": 1,
             },
-        ),
-        patch(
-            "aichiver.application.platform.readiness.solver_statuses",
-            return_value={
-                "selected": {"cloudflare": "flaresolverr", "captcha": None},
-                "by_kind": {"cloudflare": [{"status": "enabled"}]},
-            },
-        ),
-        patch(
-            "aichiver.application.platform.readiness.build_proxy_pool_status",
-            return_value={"status": "disabled"},
-        ),
-        patch(
-            "aichiver.application.platform.readiness.build_credential_encryption_status",
-            return_value={"status": "unused"},
         ),
     ):
         return build_readiness_snapshot(db, settings=settings)

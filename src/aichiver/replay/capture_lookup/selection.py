@@ -12,6 +12,7 @@ from aichiver.artifact_identity import artifact_content_key
 from aichiver.db.models import FullDomain, GetCapture, GetUrl, PostCapture, PostUrl
 from aichiver.request_identity import NormalizedRequestIdentity
 from aichiver.storage.factory import build_artifact_storage
+from aichiver.storage.artifacts import ArtifactByteStorage
 from aichiver.storage.shared import find_get_url_by_identity, find_post_url_by_identity
 from aichiver.url_identity import canonical_wire_url
 
@@ -29,9 +30,9 @@ from .models import (
 )
 from .queries import _candidate_ids, _exact_request_artifact
 from .validation import (
-    _integer_id,
     _validate_target_second,
     validate_capture_id,
+    validate_integer_id,
 )
 
 
@@ -158,7 +159,7 @@ def domain_capture_selections(
 ) -> list[ReplaySelection]:
     """Load one newest-first, graph-verified Capture page for an apex."""
 
-    _integer_id(apex_domain_id, "apex domain id")
+    validate_integer_id(apex_domain_id, "apex domain id")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("capture selection limit must be a positive integer")
     if max_capture_id is not None and (
@@ -263,9 +264,14 @@ def nearest_post_capture(
         else None
     )
 
-def read_selection_bytes(selection: ReplaySelection) -> bytes:
+def read_selection_bytes(
+    selection: ReplaySelection,
+    *,
+    storage: ArtifactByteStorage | None = None,
+) -> bytes:
     try:
-        payload = build_artifact_storage().get_bytes(selection.artifact.storage_path)
+        reader = build_artifact_storage() if storage is None else storage
+        payload = reader.get_bytes(selection.artifact.storage_path)
     except Exception as exc:
         raise ReplayStorageError(
             f"archived {selection.kind} capture {selection.capture.id} payload is unavailable"

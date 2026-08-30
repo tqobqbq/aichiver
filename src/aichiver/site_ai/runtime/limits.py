@@ -8,8 +8,16 @@ DEFAULT_RENDER_RESULT_MAX_BYTES = 64 * 1024 * 1024
 RENDER_RESULT_JSON_OVERHEAD_BYTES = 16 * 1024
 
 
-def _positive_limit(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+def require_positive_int(value: object, label: str) -> int:
+    if type(value) is not int:
+        raise TypeError(f"{label} must be an integer")
+    if value <= 0:
+        raise ValueError(f"{label} must be positive")
+    return value
+
+
+def require_positive_int32(value: object, label: str) -> int:
+    if type(value) is not int:
         raise TypeError(f"{label} must be an integer")
     if not 1 <= value <= 2**31 - 1:
         raise ValueError(f"{label} must be in 1..{2**31 - 1}")
@@ -17,7 +25,7 @@ def _positive_limit(value: object, label: str) -> int:
 
 
 def base64_encoded_size(raw_bytes: int) -> int:
-    maximum = _positive_limit(raw_bytes, "raw_bytes")
+    maximum = require_positive_int32(raw_bytes, "raw_bytes")
     return 4 * ((maximum + 2) // 3)
 
 
@@ -38,5 +46,7 @@ __all__ = [
     "DEFAULT_WORKER_RESULT_MAX_BYTES",
     "RENDER_RESULT_JSON_OVERHEAD_BYTES",
     "base64_encoded_size",
+    "require_positive_int",
+    "require_positive_int32",
     "worker_result_max_bytes_for_render",
 ]

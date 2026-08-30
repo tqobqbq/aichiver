@@ -7,6 +7,7 @@ from aichiver.db.models import Base
 from aichiver.db.schema_status.constraints import (
     _actual_foreign_key_signatures,
     _format_foreign_key_signature,
+    _normalize_check_expression,
 )
 
 from aichiver.db.schema_status.fingerprint import (
@@ -57,7 +58,7 @@ def test_metadata_fingerprint_source_includes_pk_order_and_server_defaults() -> 
         dialect=dialect,
     )
 
-    assert "primary_key=(apex_hostname, duration_ns)" in composite
+    assert "primary_key=(apex_hostname, duration_seconds)" in composite
     assert (
         "score:SMALLINT:nullable=False:primary_key=False:"
         "autoincrement=auto:default='0':identity=None"
@@ -66,19 +67,30 @@ def test_metadata_fingerprint_source_includes_pk_order_and_server_defaults() -> 
         "uncertainty:SMALLINT:nullable=False:primary_key=False:"
         "autoincrement=auto:default='100':identity=None"
     ) in get_state
+    assert (
+        "one_hop_score:SMALLINT:nullable=True:primary_key=False:"
+        "autoincrement=auto:default=None:identity=None"
+    ) in get_state
+    assert (
+        "processing_completed_count:INTEGER:nullable=False:primary_key=False:"
+        "autoincrement=auto:default='0':identity=None"
+    ) in get_state
     assert "foreign_keys=" in get_state
     assert (
         "ix_topic_page_labels_recent INDEX USING btree "
         "(created_at DESC NULLS FIRST OPCLASS <default>, "
         "id DESC NULLS FIRST OPCLASS <default>) STATE VALID READY LIVE"
     ) in topic_labels
+    assert "sample_weight:" not in topic_labels
+    assert "source_code:SMALLINT:" in topic_labels
+    assert "confidence:DOUBLE PRECISION:" in topic_labels
     assert "UNIQUE NULLS NOT DISTINCT (apex_domain_id, subdomain)" in full_domains
     assert _sequence_policy_fingerprint(
-        "proxy_endpoints.id",
+        "content_type_codes.id",
         1,
         dialect=dialect,
     ) == (
-        "proxy_endpoints.id:owner=database_owner:persistence=permanent:"
+        "content_type_codes.id:owner=database_owner:persistence=permanent:"
         "cache=1:type=smallint:min=1:max=32767"
     )
 
@@ -163,3 +175,53 @@ def test_default_normalization_ignores_catalog_cast_and_parenthesis_rendering(
     normalized: str,
 ) -> None:
     assert _normalize_default(rendered) == normalized
+
+
+@pytest.mark.parametrize(
+    ("declared", "reflected"),
+    (
+        (
+            "length(provider) BETWEEN 1 AND 64",
+            "length((provider)::text) >= 1 AND length((provider)::text) <= 64",
+        ),
+        (
+            "sample_weight > 0 AND sample_weight <= 1",
+            "sample_weight > (0)::double precision "
+            "AND sample_weight <= (1)::double precision",
+        ),
+        (
+            "source_kind IN ('human', 'llm')",
+            "(source_kind)::text = ANY "
+            "((ARRAY['human'::character varying, "
+            "'llm'::character varying])::text[])",
+        ),
+        (
+            "jsonb_array_length(reason_codes_json) BETWEEN 1 AND 16",
+            "jsonb_array_length(reason_codes_json) >= 1 AND "
+            "jsonb_array_length(reason_codes_json) <= 16",
+        ),
+        (
+            "jsonb_typeof(reason_codes_json) = 'array' AND "
+            "jsonb_array_length(reason_codes_json) BETWEEN 1 AND 16 AND "
+            "pg_column_size(reason_codes_json) <= 2048",
+            "jsonb_typeof(reason_codes_json) = 'array'::text AND "
+            "jsonb_array_length(reason_codes_json) >= 1 AND "
+            "jsonb_array_length(reason_codes_json) <= 16 AND "
+            "pg_column_size(reason_codes_json) <= 2048",
+        ),
+    ),
+)
+def test_check_normalization_ignores_postgresql_deparser_rewrites(
+    declared: str,
+    reflected: str,
+) -> None:
+    assert _normalize_check_expression(declared) == _normalize_check_expression(
+        reflected
+    )
+
+
+def test_check_normalization_preserves_business_bounds() -> None:
+    expected = _normalize_check_expression("length(provider) BETWEEN 1 AND 64")
+    drifted = _normalize_check_expression("length(provider) BETWEEN 1 AND 63")
+
+    assert expected != drifted

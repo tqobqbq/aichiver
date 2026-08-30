@@ -8,20 +8,13 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-import aichiver.site_ai.authoring.tools.broker as authoring_broker
 from aichiver.site_ai.authoring.agents.failures import (
     generation_failure_projection_payload,
 )
-from aichiver.site_ai.authoring.agents.run import AgentRun
 from aichiver.site_ai.authoring.agents.supervisor import SiteAiAgentSupervisor
-from aichiver.site_ai.authoring.audit import project_sealed_authoring_audit
 from aichiver.site_ai.authoring.generation.prompts import PROMPT_PROFILE
-from aichiver.site_ai.authoring.visibility.aggregate import (
-    merge_model_visibility_audits,
-)
 
 from .constraints import PackageOperation
-from .errors import AgentWorkflowAdapterError
 
 
 class GenerationMetricsRecorder:
@@ -52,10 +45,7 @@ class GenerationMetricsRecorder:
         self,
         raw_metrics: object,
         *,
-        broker: authoring_broker.AuthoringToolBroker,
         run_id: str,
-        expected_limit: int,
-        preserve_error: bool,
         usage_binding: str | None = None,
         invocation_index: int = 1,
         generation_failure: Mapping[str, str] | None = None,
@@ -67,55 +57,6 @@ class GenerationMetricsRecorder:
             metrics = dict(raw_metrics) if isinstance(raw_metrics, Mapping) else {}
         except BaseException:
             metrics = {}
-        try:
-            usage = broker.usage_snapshot()
-        except BaseException:
-            usage = {
-                "profile": "unavailable",
-                "usage_binding": usage_binding,
-                "state": "unavailable",
-                "limit": expected_limit,
-            }
-        try:
-            audit = broker.audit_snapshot()
-        except BaseException:
-            audit = {
-                "profile": "unavailable",
-                "usage_binding": usage_binding,
-                "state": "unavailable",
-                "events": [],
-            }
-        projection = project_sealed_authoring_audit(
-            audit,
-            sealed_usage=usage,
-            expected_binding=usage_binding,
-            expected_limit=expected_limit,
-        )
-        if projection is None:
-            projected_usage: dict[str, object] = {
-                "profile": "unavailable",
-                "usage_binding": usage_binding,
-                "state": "unavailable",
-                "limit": expected_limit,
-            }
-            projected_audit: dict[str, object] = {
-                "profile": "unavailable",
-                "usage_binding": usage_binding,
-                "state": "unavailable",
-                "events": [],
-            }
-        else:
-            raw_projected_usage = projection.get("usage")
-            raw_projected_audit = projection.get("audit")
-            if (
-                type(raw_projected_usage) is not dict
-                or type(raw_projected_audit) is not dict
-            ):
-                raise AgentWorkflowAdapterError(
-                    "authoring audit projector returned an invalid projection"
-                )
-            projected_usage = raw_projected_usage
-            projected_audit = raw_projected_audit
         raw_codex_turns = metrics.get("turn_count")
         codex_turns = (
             raw_codex_turns
@@ -130,8 +71,6 @@ class GenerationMetricsRecorder:
                 "generation_invocation_index": invocation_index,
                 "generation_invocations": 1,
                 "codex_turns": codex_turns,
-                "authoring_tool_usage": projected_usage,
-                "authoring_tool_audit": projected_audit,
             }
         )
         if generation_failure is None:
@@ -148,23 +87,6 @@ class GenerationMetricsRecorder:
 
         self.last = deepcopy(metrics)
         self.history.append(deepcopy(metrics))
-        audit_persisted = False
-        if projection is not None:
-            try:
-                AgentRun(
-                    self._run_root,
-                    run_id,
-                    repo_root=self._repo_root,
-                ).append_supervisor_event(
-                    {"event": "authoring_tool_audit", **projected_audit}
-                )
-                audit_persisted = True
-            except BaseException:
-                audit_persisted = False
-        if (projection is None or not audit_persisted) and not preserve_error:
-            raise AgentWorkflowAdapterError(
-                "generation authoring tool audit is unavailable"
-            )
 
 
 def complete_agent_generation_result(
@@ -173,49 +95,25 @@ def complete_agent_generation_result(
     outcome: Any,
     provider_name: str,
     operation: PackageOperation,
-    reference_snapshot: Mapping[str, object],
 ) -> dict[str, object]:
-    lease = outcome.lease
     if outcome.envelope.action == "refuse":
         result: dict[str, object] = {
             "status": "refused",
-            "target_package_id": lease.target_package_id,
+            "target_package_id": outcome.state.target_package_id,
             "operation": operation,
             "reason": outcome.envelope.reason,
-            "candidate_discarded": not Path(lease.draft_root).exists(),
             "agent": agent_metrics(provider_name, supervisor),
         }
     else:
         result = {
             "status": "candidate_ready",
-            "target_package_id": lease.target_package_id,
+            "target_package_id": outcome.state.target_package_id,
             "operation": operation,
-            "candidate_dir": lease.draft_root,
+            "candidate_dir": str(outcome.state.candidate_workspace),
             "validation": outcome.validation_report,
             "agent": agent_metrics(provider_name, supervisor),
         }
-    if reference_snapshot:
-        result["reference_snapshot"] = dict(reference_snapshot)
     return result
-
-
-def reference_snapshot_summary(
-    validation: object,
-) -> dict[str, object]:
-    if not isinstance(validation, Mapping):
-        return {}
-    return {
-        key: validation[key]
-        for key in (
-            "status",
-            "profile",
-            "file_count",
-            "content_file_count",
-            "sha256",
-            "manifest_sha256",
-        )
-        if key in validation
-    }
 
 
 def agent_metrics(
@@ -227,7 +125,6 @@ def agent_metrics(
     tools: Counter[str] = Counter()
     tool_errors: Counter[str] = Counter()
     events: Counter[str] = Counter()
-    visibility: list[dict[str, object]] = []
     stream_budgets: list[dict[str, object]] = []
     for turn in normalized:
         for source, counter in (
@@ -240,8 +137,6 @@ def agent_metrics(
                 for key, value in source.items():
                     if isinstance(value, int) and not isinstance(value, bool):
                         counter[str(key)] += value
-        if isinstance(turn.get("model_visible_leakage_audit"), dict):
-            visibility.append(turn["model_visible_leakage_audit"])
         if isinstance(turn.get("stream_budget"), dict):
             stream_budgets.append(turn["stream_budget"])
     budget_exhausted = any(
@@ -296,7 +191,6 @@ def agent_metrics(
         ),
         "tool_name_counts": dict(sorted(tools.items())),
         "tool_error_name_counts": dict(sorted(tool_errors.items())),
-        "model_visible_leakage_audit": merge_model_visibility_audits(*visibility),
         "usage": {
             **{key: int(usage[key]) for key in sorted(usage) if key != "total_tokens"},
             "total_tokens": int(usage["input_tokens"] + usage["output_tokens"]),
@@ -328,5 +222,4 @@ __all__ = [
     "GenerationMetricsRecorder",
     "agent_metrics",
     "complete_agent_generation_result",
-    "reference_snapshot_summary",
 ]

@@ -14,6 +14,7 @@ from aichiver.url_identity import canonical_wire_url
 
 from .direct_transport import _PinnedDirectTransport
 from .proxy_transport import _PinnedProxyTransport
+from .transport_pool import CaptureTransportPool
 
 _REDIRECT_URLS_MAX_ITEMS = 20
 
@@ -33,6 +34,7 @@ def request_url(
     initial_headers_only: bool = False,
     pin_direct_connections: bool = False,
     pin_proxy_target_connections: bool = False,
+    transport_pool: CaptureTransportPool | None = None,
     **request_kwargs: object,
 ) -> CaptureResult:
     """Capture a GET or POST with the shared httpx session behavior."""
@@ -46,6 +48,13 @@ def request_url(
         raise TypeError("pin_direct_connections must be a bool")
     if type(pin_proxy_target_connections) is not bool:
         raise TypeError("pin_proxy_target_connections must be a bool")
+    if type(trust_env) is not bool:
+        raise TypeError("trust_env must be a bool")
+    if transport_pool is not None and not isinstance(
+        transport_pool,
+        CaptureTransportPool,
+    ):
+        raise TypeError("transport_pool must be a CaptureTransportPool")
     if pin_direct_connections and pin_proxy_target_connections:
         raise ValueError("direct and proxy connection pinning are mutually exclusive")
     if initial_headers_only and normalized_method != "GET":
@@ -78,27 +87,12 @@ def request_url(
             if url_validator is not None:
                 url_validator(str(request.url))
 
-        client_kwargs["event_hooks"] = {
-            "request": [guard_request]
-        }
+        client_kwargs["event_hooks"] = {"request": [guard_request]}
     proxy_url = None if ignore_capture_proxy else proxy or current_capture_proxy()
     if pin_direct_connections and proxy_url is not None:
         raise ValueError("direct connection pinning is unavailable through a proxy")
     if pin_proxy_target_connections and proxy_url is None:
         raise ValueError("proxy target pinning requires an explicit proxy")
-    if proxy_url:
-        if pin_proxy_target_connections:
-            client_kwargs["transport"] = _PinnedProxyTransport(
-                proxy_url,
-                trust_env=trust_env,
-            )
-        else:
-            client_kwargs["proxy"] = proxy_url
-    elif pin_direct_connections:
-        # The custom backend validates and connects each newly created socket
-        # to one exact public DNS answer.  Redirects reuse this transport but
-        # still create independently validated connections per origin.
-        client_kwargs["transport"] = _PinnedDirectTransport()
     if cookies is not None:
         client_kwargs["cookies"] = cookies
 
@@ -122,6 +116,38 @@ def request_url(
         raise ValueError("GET capture cannot include a request body")
     elif request_content_type not in (None, "") or _has_header(headers, "content-type"):
         raise ValueError("GET capture cannot include a request content type")
+
+    borrowed_transport = (
+        None
+        if transport_pool is None
+        else transport_pool.borrow(
+            proxy_url=proxy_url,
+            pin_direct_connections=pin_direct_connections,
+            pin_proxy_target_connections=pin_proxy_target_connections,
+            trust_env=trust_env,
+        )
+    )
+    if proxy_url:
+        if pin_proxy_target_connections:
+            client_kwargs["transport"] = (
+                borrowed_transport
+                if borrowed_transport is not None
+                else _PinnedProxyTransport(
+                    proxy_url,
+                    trust_env=trust_env,
+                )
+            )
+        else:
+            client_kwargs["proxy"] = proxy_url
+    elif pin_direct_connections:
+        # The custom backend validates and connects each newly created socket
+        # to one exact public DNS answer. Redirects reuse this transport but
+        # still create independently validated connections per origin.
+        client_kwargs["transport"] = (
+            borrowed_transport
+            if borrowed_transport is not None
+            else _PinnedDirectTransport(trust_env=trust_env)
+        )
 
     with httpx.Client(**client_kwargs) as client:
         if normalized_method == "GET":
@@ -158,6 +184,7 @@ def request_url(
         metadata=metadata,
     )
 
+
 def fetch_url(
     url: str,
     *,
@@ -171,6 +198,7 @@ def fetch_url(
     initial_headers_only: bool = False,
     pin_direct_connections: bool = False,
     pin_proxy_target_connections: bool = False,
+    transport_pool: CaptureTransportPool | None = None,
 ) -> CaptureResult:
     """Capture one GET request with the shared httpx policy."""
 
@@ -190,7 +218,10 @@ def fetch_url(
         kwargs["pin_direct_connections"] = True
     if pin_proxy_target_connections:
         kwargs["pin_proxy_target_connections"] = True
+    if transport_pool is not None:
+        kwargs["transport_pool"] = transport_pool
     return request_url(url, **kwargs)
+
 
 def _canonical_redirect_urls(response: httpx.Response) -> list[str]:
     """Return only canonical targets that were actually followed."""
@@ -213,6 +244,7 @@ def _canonical_redirect_urls(response: httpx.Response) -> list[str]:
             urls.append(candidate)
     return urls
 
+
 def _normalize_post_content_type(
     headers: dict[str, str],
     request_content_type: object,
@@ -224,13 +256,10 @@ def _normalize_post_content_type(
             raise ValueError("invalid Content-Type for POST request")
 
     header_values = [
-        value
-        for name, value in headers.items()
-        if name.casefold() == "content-type"
+        value for name, value in headers.items() if name.casefold() == "content-type"
     ]
     normalized_headers = [
-        normalize_request_content_type_header(value)
-        for value in header_values
+        normalize_request_content_type_header(value) for value in header_values
     ]
     if any(value is None for value in normalized_headers):
         raise ValueError("invalid Content-Type header for POST request")
@@ -238,7 +267,11 @@ def _normalize_post_content_type(
     if len(distinct_headers) > 1:
         raise ValueError("conflicting Content-Type headers for POST request")
     header_content_type = next(iter(distinct_headers), None)
-    if explicit is not None and header_content_type is not None and explicit != header_content_type:
+    if (
+        explicit is not None
+        and header_content_type is not None
+        and explicit != header_content_type
+    ):
         raise ValueError("request_content_type conflicts with Content-Type header")
 
     normalized = {
@@ -251,9 +284,11 @@ def _normalize_post_content_type(
         normalized["Content-Type"] = effective
     return normalized
 
+
 def _has_header(headers: dict[str, str], name: str) -> bool:
     expected = name.casefold()
     return any(key.casefold() == expected for key in headers)
+
 
 def _is_textual_content_type(content_type: str | None) -> bool:
     media_type = (content_type or "").split(";", 1)[0].strip().casefold()
@@ -263,6 +298,7 @@ def _is_textual_content_type(content_type: str | None) -> bool:
         "application/xhtml+xml",
         "application/xml",
     }
+
 
 def cookie_jar_to_list(cookies: httpx.Cookies) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
@@ -276,7 +312,9 @@ def cookie_jar_to_list(cookies: httpx.Cookies) -> list[dict[str, object]]:
         }
         if cookie.expires:
             entry["expires"] = cookie.expires
-        if cookie.has_nonstandard_attr("HttpOnly") or cookie.has_nonstandard_attr("httponly"):
+        if cookie.has_nonstandard_attr("HttpOnly") or cookie.has_nonstandard_attr(
+            "httponly"
+        ):
             entry["httpOnly"] = True
         result.append(entry)
     return result

@@ -23,7 +23,7 @@ from aichiver.site_ai.runtime.context.controls import (
     PeriodicPlanView,
 )
 
-from aichiver.site_ai.runtime.settlement import OperationSelectionConflict
+from aichiver.site_ai.runtime.settlement.errors import OperationSelectionConflict
 
 from aichiver.site_ai.runtime.settlement.periodic import (
     apply_periodic_mutation_overlay,
@@ -82,7 +82,9 @@ def _plan_view(
 
 
 def test_periodic_cas_executes_against_postgres(postgres_session: Session) -> None:
-    postgres_session.add(SiteAiPackage(id=9, is_active=True))
+    postgres_session.add(
+        SiteAiPackage(id=9, is_active=True, current_commit_oid="package-9-commit")
+    )
     postgres_session.flush()
     postgres_session.add(
         CrawlPlan(
@@ -140,7 +142,9 @@ def test_periodic_cas_executes_against_postgres(postgres_session: Session) -> No
 def test_periodic_overlay_conflict_rolls_back_earlier_cas(
     postgres_session: Session,
 ) -> None:
-    postgres_session.add(SiteAiPackage(id=17, is_active=True))
+    postgres_session.add(
+        SiteAiPackage(id=17, is_active=True, current_commit_oid="package-17-commit")
+    )
     postgres_session.flush()
     postgres_session.add_all(
         (
@@ -227,7 +231,13 @@ def test_cross_mutating_periodic_transactions_do_not_deadlock(
     postgres_session_factory: sessionmaker[Session],
 ) -> None:
     with postgres_session_factory() as setup:
-        setup.add(SiteAiPackage(id=77, is_active=True))
+        setup.add(
+            SiteAiPackage(
+                id=77,
+                is_active=True,
+                current_commit_oid="package-77-commit",
+            )
+        )
         setup.flush()
         setup.add_all(
             (

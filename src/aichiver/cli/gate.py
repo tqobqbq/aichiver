@@ -1,50 +1,24 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-import os
-import secrets
 import shutil
 import subprocess
 
-from aichiver.application.platform.readiness import build_readiness_snapshot
+from aichiver.application.platform.readiness import build_deep_readiness_snapshot
 from aichiver.cli.output import _redact_secret_values, _sanitize_public_payload
 from aichiver.db.schema_status import build_schema_status
 from aichiver.db.session import SessionLocal
-from aichiver.settings import get_settings
-from aichiver.site_ai.authoring.preflight.report import build_site_ai_agent_preflight
 from aichiver.site_ai.authoring.preflight.providers import (
     build_authoring_provider_status,
 )
 
 
 def build_ai_provider_smoke(
-    *, mode: str = "version", runner: Callable[[], object] | None = None
+    *, runner: Callable[[], object] | None = None
 ) -> dict[str, object]:
-    """Smoke-check the local CLI agent (codex/claude) with an explicit probe mode."""
-    if mode == "site-ai-agent-preflight":
-        preflight = build_site_ai_agent_preflight(get_settings().database_url)
-        return {
-            "status": "ok" if preflight.get("status") == "ready" else "error",
-            "stage": "site_ai_agent_preflight",
-            "summary_present": preflight.get("status") == "ready",
-            "site_ai_agent_preflight": preflight,
-        }
-    if mode == "small-prompt":
-        return {
-            "status": "error",
-            "stage": "small_prompt",
-            "error_kind": "UnsupportedProbe",
-            "message": "small-prompt AI provider smoke is not implemented for the local CLI transport",
-            "summary_present": False,
-        }
-    if mode != "version":
-        raise ValueError(
-            "mode must be version, small-prompt, or site-ai-agent-preflight"
-        )
-    provider_name = (
-        os.environ.get("AICHIVER_LLM_CLI_PROVIDER") or "codex"
-    ).strip().lower() or "codex"
-    binary = "claude" if provider_name == "claude" else "codex"
+    """Smoke-check that the configured local CLI agent can report its version."""
+    provider_name = "codex"
+    binary = "codex"
     binary_path = shutil.which(binary)
     provider_status = {
         "transport": "cli",
@@ -100,9 +74,6 @@ def build_ai_provider_smoke(
     }
 
 
-def generate_secret_key() -> str:
-    return secrets.token_urlsafe(32)
-
 
 def build_productization_gate(
     *,
@@ -125,9 +96,10 @@ def build_productization_gate(
         schema_status = _diagnostic_error(exc)
     try:
         execution_readiness = (
-            execution_readiness_snapshot_fn
-            or _build_execution_readiness_snapshot_for_gate
-        )()
+            _build_execution_readiness_snapshot_for_gate(schema_status)
+            if execution_readiness_snapshot_fn is None
+            else execution_readiness_snapshot_fn()
+        )
     except Exception as exc:
         execution_readiness = _diagnostic_error(exc)
 
@@ -208,10 +180,12 @@ def _build_schema_status_for_gate() -> dict[str, object]:
         db.close()
 
 
-def _build_execution_readiness_snapshot_for_gate() -> dict[str, object]:
+def _build_execution_readiness_snapshot_for_gate(
+    db_schema: dict[str, object],
+) -> dict[str, object]:
     db = SessionLocal()
     try:
-        return build_readiness_snapshot(db)
+        return build_deep_readiness_snapshot(db, db_schema=db_schema)
     finally:
         db.close()
 
@@ -238,5 +212,4 @@ def _is_error_payload(payload: object) -> bool:
 __all__ = [
     "build_ai_provider_smoke",
     "build_productization_gate",
-    "generate_secret_key",
 ]

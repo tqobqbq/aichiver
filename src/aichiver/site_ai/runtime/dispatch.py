@@ -148,6 +148,14 @@ def _dispatch_process_url(
 
     if result.outcome == "deferred":
         rollback_root(services.session, "process_url")
+        deferred_settlement = _method(
+            services.settlements,
+            "record_deferred_fetch_failure",
+        )(operation)
+        require_none(
+            deferred_settlement,
+            "record_deferred_fetch_failure",
+        )
         return encoded
 
     try:

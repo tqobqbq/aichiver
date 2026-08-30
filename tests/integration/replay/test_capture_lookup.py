@@ -24,6 +24,8 @@ from aichiver.db.models import (
     SiteAiPackage,
 )
 from aichiver.replay import capture_lookup
+from aichiver.replay.capture_lookup import queries as capture_queries
+from aichiver.replay.capture_lookup import selection as capture_selection
 from aichiver.request_identity import NormalizedRequestIdentity
 from aichiver.storage.shared import get_or_create_post_url, get_or_create_url
 from aichiver.time import PROJECT_EPOCH_UTC, encode_project_second, unix_seconds
@@ -473,7 +475,6 @@ def test_equivalent_idna_and_unicode_inputs_share_one_identity(db: Session) -> N
 
 def test_post_lookup_requires_exact_content_type_and_request_content_key(
     db: Session,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     body = b'{"query":"alpha"}'
     response = b'{"result":1}'
@@ -504,8 +505,6 @@ def test_post_lookup_requires_exact_content_type_and_request_content_key(
             }[key]
         },
     )()
-    monkeypatch.setattr(capture_lookup, "build_artifact_storage", lambda: storage)
-
     selected = capture_lookup.nearest_post_capture(
         db,
         "https://example.com/search",
@@ -529,22 +528,16 @@ def test_post_lookup_requires_exact_content_type_and_request_content_key(
     assert selected.kind == "post"
     assert selected.capture.id == capture.id
     assert selected.request_artifact == request_artifact
-    assert capture_lookup.read_selection_bytes(selected) == response
+    assert capture_lookup.read_selection_bytes(selected, storage=storage) == response
     assert wrong_bytes is None
     assert wrong_type is None
 
 
 def test_request_content_key_lookup_does_not_read_packfile(
     db: Session,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     body = b"expected"
     artifact = _artifact(db, body, offset=100)
-    monkeypatch.setattr(
-        capture_lookup,
-        "build_artifact_storage",
-        lambda: pytest.fail("identity lookup must not read the packfile"),
-    )
 
     from aichiver.replay.capture_lookup.queries import _exact_request_artifact
 
@@ -577,7 +570,11 @@ def test_get_nearest_is_one_two_probe_sql_round_trip_with_replay_index(
         payload=b"probe",
     )
     url_row = capture_lookup.get_url_rows(db, "https://example.com/probe")[0]
-    monkeypatch.setattr(capture_lookup, "find_get_url_by_identity", lambda *_args: url_row)
+    monkeypatch.setattr(
+        capture_selection,
+        "find_get_url_by_identity",
+        lambda *_args: url_row,
+    )
     db.execute(text("SET LOCAL enable_seqscan = off"))
 
     with _captured_sql(db.get_bind()) as statements:
@@ -630,7 +627,11 @@ def test_get_timemap_page_pushes_keyset_and_limit_into_graph_sql(
     )
     url_row = capture_lookup.get_url_rows(db, "https://example.com/timemap-page")[0]
     first_id, second_id, third_id = int(first.id), int(second.id), int(third.id)
-    monkeypatch.setattr(capture_lookup, "find_get_url_by_identity", lambda *_args: url_row)
+    monkeypatch.setattr(
+        capture_queries,
+        "find_get_url_by_identity",
+        lambda *_args: url_row,
+    )
 
     with _captured_sql(db.get_bind()) as statements:
         page = capture_lookup.get_capture_record_page(
@@ -673,8 +674,16 @@ def test_post_nearest_has_request_url_id_indexable_shape(
     # Materialize these identities before statement counting; the replay call
     # itself must issue only the combined candidate/graph statement.
     _ = int(post_url.id), int(request_artifact.id)
-    monkeypatch.setattr(capture_lookup, "find_post_url_by_identity", lambda *_args: post_url)
-    monkeypatch.setattr(capture_lookup, "_exact_request_artifact", lambda *_args: request_artifact)
+    monkeypatch.setattr(
+        capture_selection,
+        "find_post_url_by_identity",
+        lambda *_args: post_url,
+    )
+    monkeypatch.setattr(
+        capture_selection,
+        "_exact_request_artifact",
+        lambda *_args: request_artifact,
+    )
     with _captured_sql(db.get_bind()) as statements:
         selected = capture_lookup.nearest_post_capture(
             db,

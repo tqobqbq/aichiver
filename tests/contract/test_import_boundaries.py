@@ -114,6 +114,8 @@ def _forbidden_work_package(
 
 
 def _owner(module: str) -> str | None:
+    if module.startswith("aichiver.site_ai.runtime.governance"):
+        return "governance"
     if module.startswith(
         (
             "aichiver.capture",
@@ -150,6 +152,8 @@ def _owner(module: str) -> str | None:
 
 
 def _plane(module: str) -> str | None:
+    if module.startswith("aichiver.site_ai.runtime.governance"):
+        return "governance"
     if module.startswith(
         (
             "aichiver.capture",

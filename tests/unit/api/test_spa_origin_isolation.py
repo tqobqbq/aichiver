@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from aichiver.composition.api_application import build_api_application
 
 
-class _Maintenance:
+class _Runtime:
     def __init__(self) -> None:
         self.started = 0
         self.stopped = 0
@@ -16,14 +16,17 @@ class _Maintenance:
     async def stop(self) -> None:
         self.stopped += 1
 
+    def require_execution(self) -> None:
+        return None
+
     def status_snapshot(self) -> dict[str, object]:
-        return {"enabled": False}
+        return {"execution": {"available": True, "ready": True}}
 
 
 def _app():
-    maintenance = _Maintenance()
-    app = build_api_application(background_maintenance_service=maintenance)
-    return app, maintenance
+    runtime = _Runtime()
+    app = build_api_application(runtime_manager=runtime)
+    return app, runtime
 
 
 def test_spa_routes_refresh_without_swallowing_api_or_render_paths() -> None:
@@ -51,11 +54,11 @@ def test_replay_origin_exposes_only_render_namespace() -> None:
         assert response.json() == {"detail": "not found"}
 
 
-def test_app_lifespan_starts_and_stops_background_maintenance() -> None:
-    app, maintenance = _app()
+def test_app_lifespan_starts_and_stops_runtime() -> None:
+    app, runtime = _app()
 
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
-        assert maintenance.started == 1
+        assert runtime.started == 1
 
-    assert maintenance.stopped == 1
+    assert runtime.stopped == 1

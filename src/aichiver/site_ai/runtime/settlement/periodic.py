@@ -205,8 +205,7 @@ def apply_periodic_settlement(
             " next_run_at = :new_next_run_at,"
             " consecutive_failures = :new_consecutive_failures,"
             " last_error = :last_error,"
-            " last_settlement_token = :new_settlement_token,"
-            " updated_at = public.aichiver_project_second(clock_timestamp())"
+            " last_settlement_token = :new_settlement_token"
             + predicate
         ),
         values,
@@ -237,7 +236,7 @@ def apply_periodic_mutation_overlay(
         raise TypeError("overlay must be a PeriodicMutationOverlay")
     if overlay.selection != settlement.selection:
         raise ValueError("overlay and settlement selections must match")
-    timestamp = validate_project_second(finished_at)
+    validate_project_second(finished_at)
 
     session.flush()
     package_ids = {settlement.selection.site_ai_package_id}
@@ -254,17 +253,13 @@ def apply_periodic_mutation_overlay(
         if plan_id == current_plan_id:
             apply_periodic_settlement(session, settlement)
             continue
-        _apply_existing_periodic_mutation(
-            session,
-            existing[plan_id],
-            updated_at=timestamp,
-        )
+        _apply_existing_periodic_mutation(session, existing[plan_id])
 
     new_mutations = (
         mutation for mutation in overlay.mutations if mutation.baseline is None
     )
     for mutation in sorted(new_mutations, key=_new_periodic_mutation_sort_key):
-        _insert_new_periodic_mutation(session, mutation, created_at=timestamp)
+        _insert_new_periodic_mutation(session, mutation)
 
 
 def require_periodic_binding(
@@ -326,8 +321,6 @@ def _periodic_snapshot(
 def _apply_existing_periodic_mutation(
     session: Session,
     mutation: PeriodicPlanMutation,
-    *,
-    updated_at: int,
 ) -> None:
     baseline = mutation.baseline
     if baseline is None or baseline.plan_id is None:
@@ -359,7 +352,6 @@ def _apply_existing_periodic_mutation(
             "enabled": final.enabled,
             "interval_seconds": final.interval_seconds,
             "next_run_at": final.next_run_at,
-            "updated_at": updated_at,
         }
     )
     result = session.execute(
@@ -368,8 +360,7 @@ def _apply_existing_periodic_mutation(
             " schedule_version = :new_schedule_version,"
             " enabled = :enabled,"
             " interval_seconds = :interval_seconds,"
-            " next_run_at = :next_run_at,"
-            " updated_at = :updated_at"
+            " next_run_at = :next_run_at"
             " WHERE id = :plan_id"
             " AND site_ai_package_id = :site_ai_package_id"
             " AND schedule_version = :schedule_version"
@@ -382,8 +373,6 @@ def _apply_existing_periodic_mutation(
 def _insert_new_periodic_mutation(
     session: Session,
     mutation: PeriodicPlanMutation,
-    *,
-    created_at: int,
 ) -> None:
     final = mutation.final
     if mutation.baseline is not None or final is None:
@@ -393,12 +382,11 @@ def _insert_new_periodic_mutation(
             "INSERT INTO crawl_plans ("
             " site_ai_package_id, apex_domain_id, task_name, interval_seconds,"
             " enabled, schedule_version, last_settlement_token,"
-            " consecutive_failures, last_run_at, next_run_at, last_error,"
-            " created_at, updated_at"
+            " consecutive_failures, last_run_at, next_run_at, last_error"
             ") VALUES ("
             " :site_ai_package_id, :apex_domain_id, :task_name,"
             " :interval_seconds, :enabled, 0, NULL, 0, NULL, :next_run_at,"
-            " NULL, :created_at, :created_at"
+            " NULL"
             ") ON CONFLICT DO NOTHING"
         ),
         {
@@ -408,7 +396,6 @@ def _insert_new_periodic_mutation(
             "interval_seconds": final.interval_seconds,
             "enabled": final.enabled,
             "next_run_at": final.next_run_at,
-            "created_at": created_at,
         },
     )
     require_one_row(result, "periodic helper insert")

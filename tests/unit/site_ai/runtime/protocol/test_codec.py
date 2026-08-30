@@ -56,7 +56,7 @@ def _operations():
         ValidationOperation(
             job_id="job-1",
             candidate_id=-7,
-            tree_digest="1" * 64,
+            candidate_commit_oid="1" * 40,
         ),
         ActivationPrepareOperation(
             job_id="job-2",
@@ -64,9 +64,10 @@ def _operations():
             expected_claim_owner="worker-1",
             expected_claim_epoch=3,
             expected_current_package_id=0,
-            expected_commit="2" * 40,
-            reviewed_digest="3" * 64,
-            expected_pointer_predecessor="4" * 40,
+            candidate_commit_oid="2" * 40,
+            expected_current_commit_oid="4" * 40,
+            frontend_registered_name="console",
+            frontend_static_root="frontend/dist",
         ),
         PeriodicOperation(
             PeriodicSelection(
@@ -86,11 +87,9 @@ def _operations():
         FrontendActionOperation(
             package_id=12,
             package_revision="eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg",
-            source_commit_oid="5" * 40,
-            source_digest="6" * 64,
+            source_revision="5" * 40,
             registered_name="console",
             static_root="frontend/dist",
-            materialized_digest="7" * 64,
             request=FrontendActionRequest("refresh", {"limit": 3}),
         ),
     )
@@ -132,7 +131,11 @@ def test_operation_envelope_wire_json_is_frozen() -> None:
             "version": 1,
             "operation": "validation",
             "trace_id": None,
-            "payload": {"job_id": "job-1", "candidate_id": -7, "tree_digest": "1" * 64},
+            "payload": {
+                "job_id": "job-1",
+                "candidate_id": -7,
+                "candidate_commit_oid": "1" * 40,
+            },
         },
         {
             "version": 1,
@@ -144,9 +147,10 @@ def test_operation_envelope_wire_json_is_frozen() -> None:
                 "expected_claim_owner": "worker-1",
                 "expected_claim_epoch": 3,
                 "expected_current_package_id": 0,
-                "expected_commit": "2" * 40,
-                "reviewed_digest": "3" * 64,
-                "expected_pointer_predecessor": "4" * 40,
+                "candidate_commit_oid": "2" * 40,
+                "expected_current_commit_oid": "4" * 40,
+                "frontend_registered_name": "console",
+                "frontend_static_root": "frontend/dist",
             },
         },
         {
@@ -174,11 +178,9 @@ def test_operation_envelope_wire_json_is_frozen() -> None:
             "payload": {
                 "package_id": 12,
                 "package_revision": "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg",
-                "source_commit_oid": "5" * 40,
-                "source_digest": "6" * 64,
+                "source_revision": "5" * 40,
                 "registered_name": "console",
                 "static_root": "frontend/dist",
-                "materialized_digest": "7" * 64,
                 "action": "refresh",
                 "payload": {"limit": 3},
             },
@@ -211,7 +213,16 @@ def test_operation_codec_rejects_extra_keys_bool_ids_and_noncanonical_values() -
 @pytest.mark.parametrize(
     ("result", "operation", "payload"),
     (
-        (ProcessUrlResult.completed(), "process_url", {"outcome": "completed"}),
+        (
+            ProcessUrlResult.completed(),
+            "process_url",
+            {"outcome": "completed", "page_reward": None},
+        ),
+        (
+            ProcessUrlResult.completed(page_reward=0.625),
+            "process_url",
+            {"outcome": "completed", "page_reward": 0.625},
+        ),
         (
             ProcessUrlResult.skipped("policy"),
             "process_url",
@@ -268,3 +279,12 @@ def test_result_codec_rejects_cross_operation_and_noncanonical_base64() -> None:
     encoded["payload"]["body_base64"] = "ZGF0YQ"
     with pytest.raises(OperationCodecError, match="base64"):
         decode_operation_result(encoded, expected_operation="render")
+
+
+@pytest.mark.parametrize("reward", (True, "0.5", float("nan"), -0.1, 1.1))
+def test_process_result_codec_rejects_invalid_page_reward(reward: object) -> None:
+    value = encode_operation_result(ProcessUrlResult.completed())
+    value["payload"]["page_reward"] = reward
+
+    with pytest.raises(OperationCodecError, match="page_reward"):
+        decode_operation_result(value, expected_operation="process_url")

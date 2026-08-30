@@ -13,7 +13,10 @@ from aichiver.artifact_identity import artifact_content_key
 from aichiver.artifact_locator import pack_artifact_id
 
 from aichiver.application.learning import term_mining as topic_term_mining_module
-
+from aichiver.application.learning.label_authority import (
+    PageLabelSource,
+    page_label_source_code,
+)
 from aichiver.application.learning.term_mining import (
     LexiconSnapshot,
     _upsert_candidates,
@@ -38,6 +41,10 @@ from aichiver.db.models import (
     TopicTermCandidate,
 )
 
+from aichiver.learning.topic.features import (
+    encode_page_feature_vector,
+    extract_page_features,
+)
 from aichiver.learning.topic.term_mining import (
     MinedTerm,
     MiningReport,
@@ -46,9 +53,8 @@ from aichiver.learning.topic.term_mining import (
     TermMiningParameters,
 )
 
-from aichiver.url_identity import path_digest
-
 from aichiver.time import PROJECT_EPOCH_UTC, encode_project_second
+from aichiver.url_identity import path_digest
 
 
 @pytest.fixture()
@@ -119,7 +125,6 @@ def _seed_url(db, *, host: str, path: str, topic_score: int, capture_id: int) ->
             GetUrlState(
                 url_id=row.id,
                 topic_score=topic_score,
-                last_complete_get_capture_id=stored_capture_id,
             ),
         ]
     )
@@ -136,6 +141,38 @@ def _loader(texts: dict[int, str]):
     return lambda _db, _url_id, selection, _raw: texts.get(
         int(selection.capture.id),
         texts.get(unpack_capture_id(int(selection.capture.id)).finished_project_second),
+    )
+
+
+_LABEL_FEATURE_VECTOR = extract_page_features(
+    "<main><p>Stable captured primary content provides enough immutable "
+    "evidence for an integration label.</p></main>"
+).vector
+_LABEL_FEATURE_BLOB = encode_page_feature_vector(_LABEL_FEATURE_VECTOR)
+
+
+def _page_label(
+    url_id: int,
+    label: TopicPageLabel,
+    *,
+    source: PageLabelSource = PageLabelSource.HUMAN,
+) -> TopicPageLabelRecord:
+    return TopicPageLabelRecord(
+        url_id=url_id,
+        label=label,
+        feature_blob=_LABEL_FEATURE_BLOB,
+        confidence=0.95,
+        source_code=page_label_source_code(source),
+        provider="integration-test" if source is PageLabelSource.HUMAN else "openai",
+        model=None if source is PageLabelSource.HUMAN else "gpt-test",
+        prompt_version="page-label-rubric-v1",
+        reason_codes_json=["integration_seed"],
+        evidence_json=[
+            {
+                "code": "primary_content",
+                "excerpt": "Bounded primary-content evidence.",
+            }
+        ],
     )
 
 
@@ -427,7 +464,7 @@ def test_mining_job_does_not_count_legacy_host_aware_run_history(db) -> None:
     assert all("host_count" not in run for run in row.evidence_json["runs"])
 
 
-def test_mining_job_uses_latest_human_labels_as_hard_corpus_assignments(db) -> None:
+def test_mining_job_uses_human_authority_over_newer_llm_labels(db) -> None:
     texts: dict[int, str] = {}
     strong_rows = []
     irrelevant_rows = []
@@ -452,9 +489,26 @@ def test_mining_job_uses_latest_human_labels_as_hard_corpus_assignments(db) -> N
         irrelevant_rows.append(row)
         texts[1100 + i] = f"unrelated human-labeled page{i}"
     for row in strong_rows:
-        db.add(TopicPageLabelRecord(url_id=row.id, label=TopicPageLabel.STRONG))
+        db.add(_page_label(row.id, TopicPageLabel.STRONG))
     for row in irrelevant_rows:
-        db.add(TopicPageLabelRecord(url_id=row.id, label=TopicPageLabel.IRRELEVANT))
+        db.add(_page_label(row.id, TopicPageLabel.IRRELEVANT))
+    db.flush()
+    for row in strong_rows:
+        db.add(
+            _page_label(
+                row.id,
+                TopicPageLabel.IRRELEVANT,
+                source=PageLabelSource.LLM,
+            )
+        )
+    for row in irrelevant_rows:
+        db.add(
+            _page_label(
+                row.id,
+                TopicPageLabel.STRONG,
+                source=PageLabelSource.LLM,
+            )
+        )
     db.commit()
 
     evidence = mine_topic_terms_from_content(
@@ -483,14 +537,8 @@ def test_identical_text_captures_keep_their_independent_human_labels(db) -> None
         for i in range(2)
     ]
     texts[1200] = texts[1201] = "the exact same normalized readable content"
-    db.add(
-        TopicPageLabelRecord(url_id=conflict_rows[0].id, label=TopicPageLabel.STRONG)
-    )
-    db.add(
-        TopicPageLabelRecord(
-            url_id=conflict_rows[1].id, label=TopicPageLabel.IRRELEVANT
-        )
-    )
+    db.add(_page_label(conflict_rows[0].id, TopicPageLabel.STRONG))
+    db.add(_page_label(conflict_rows[1].id, TopicPageLabel.IRRELEVANT))
     for i in range(3):
         positive = _seed_url(
             db,
@@ -508,10 +556,8 @@ def test_identical_text_captures_keep_their_independent_human_labels(db) -> None
         )
         texts[1210 + i] = f"rosarium human positive document {i}"
         texts[1220 + i] = f"checkout unrelated background document {i}"
-        db.add(TopicPageLabelRecord(url_id=positive.id, label=TopicPageLabel.STRONG))
-        db.add(
-            TopicPageLabelRecord(url_id=background.id, label=TopicPageLabel.IRRELEVANT)
-        )
+        db.add(_page_label(positive.id, TopicPageLabel.STRONG))
+        db.add(_page_label(background.id, TopicPageLabel.IRRELEVANT))
     db.commit()
 
     evidence = mine_topic_terms_from_content(
@@ -701,7 +747,7 @@ def test_run_identity_changes_when_same_capture_is_relabelled(db) -> None:
         )
         positive_rows.append(row)
         texts[1500 + index] = f"rosarium topic document {index}"
-        db.add(TopicPageLabelRecord(url_id=row.id, label=TopicPageLabel.STRONG))
+        db.add(_page_label(row.id, TopicPageLabel.STRONG))
     for index in range(4):
         row = _seed_url(
             db,
@@ -711,7 +757,7 @@ def test_run_identity_changes_when_same_capture_is_relabelled(db) -> None:
             capture_id=1510 + index,
         )
         texts[1510 + index] = f"checkout unrelated document {index}"
-        db.add(TopicPageLabelRecord(url_id=row.id, label=TopicPageLabel.IRRELEVANT))
+        db.add(_page_label(row.id, TopicPageLabel.IRRELEVANT))
     db.commit()
 
     first = mine_topic_terms_from_content(
@@ -719,12 +765,7 @@ def test_run_identity_changes_when_same_capture_is_relabelled(db) -> None:
         parameters=_PARAMS,
         text_loader=_loader(texts),
     )
-    db.add(
-        TopicPageLabelRecord(
-            url_id=positive_rows[0].id,
-            label=TopicPageLabel.IRRELEVANT,
-        )
-    )
+    db.add(_page_label(positive_rows[0].id, TopicPageLabel.IRRELEVANT))
     db.commit()
 
     second = mine_topic_terms_from_content(

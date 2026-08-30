@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
+import pytest
 from sqlalchemy.orm import Session
 
 from site_package_sdk import FetchedResponse
 
+from aichiver.db.enums import GetUrlErrorKind
+from aichiver.integer_limits import SIGNED_INT32_MAX
 from aichiver.site_ai.extensions.frontier import (
     FrontierSelection,
     ProcessingSettlementKind,
@@ -13,8 +14,14 @@ from aichiver.site_ai.extensions.frontier import (
     build_terminal_processing_settlement,
 )
 
+from aichiver.site_ai.runtime.settlement.errors import OperationSelectionConflict
+from aichiver.site_ai.runtime.settlement.models import (
+    FetchObservationBaseline,
+    StandardFetchFailureObservation,
+)
 from aichiver.site_ai.runtime.settlement.process_url import (
     apply_processing_settlement,
+    apply_standard_fetch_failure,
     apply_standard_fetch_observation,
 )
 
@@ -43,11 +50,6 @@ class _RecordingSession(Session):
         )
         return _Result(rowcount)
 
-    def get_bind(self, mapper=None, *, clause=None, bind=None, **kwargs):
-        del mapper, clause, bind, kwargs
-        return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
-
-
 def test_processing_settlement_uses_both_nullable_baselines() -> None:
     selection = FrontierSelection(7, 100, None, None)
     settlement = build_terminal_processing_settlement(
@@ -61,7 +63,27 @@ def test_processing_settlement_uses_both_nullable_baselines() -> None:
     assert session.flushed
     assert sql.count("IS NOT DISTINCT FROM") == 2
     assert "last_processing_success_at = :settlement_second" in sql
+    assert (
+        "WHEN processing_completed_count < :processing_completed_max"
+        in sql
+    )
     assert parameters["settlement_second"] == 100
+    assert parameters["processing_completed_max"] == SIGNED_INT32_MAX
+
+
+def test_skipped_processing_settlement_does_not_increment_completed_count() -> None:
+    settlement = build_terminal_processing_settlement(
+        FrontierSelection(7, 100, None, None),
+        outcome=ProcessingSettlementKind.SKIPPED,
+        database_now=100,
+    )
+    session = _RecordingSession()
+
+    apply_processing_settlement(session, settlement)
+
+    sql, parameters = session.statements[0]
+    assert "processing_completed_count =" not in sql
+    assert "processing_completed_max" not in parameters
 
 
 def test_processing_failure_maps_stable_error_and_saturates_counter() -> None:
@@ -97,10 +119,47 @@ def test_standard_fetch_observation_has_its_own_fact_fields() -> None:
         url_id=7,
         observed_at=100,
         response=_response("https://example.com/page", status_code=204),
+        baseline=FetchObservationBaseline(),
     )
     sql, parameters = session.statements[0]
     assert "last_fetch_attempted_at = :observed_at" in sql
     assert "last_fetch_success_at = :observed_at" in sql
     assert "last_fetch_error_kind = NULL" in sql
     assert "last_processing" not in sql
+    assert sql.count("IS NOT DISTINCT FROM") == 4
     assert parameters["http_status"] == 204
+
+
+def test_standard_fetch_failure_preserves_success_and_clears_status() -> None:
+    session = _RecordingSession()
+    apply_standard_fetch_failure(
+        session,
+        url_id=7,
+        observed_at=120,
+        failure=StandardFetchFailureObservation(GetUrlErrorKind.TIMEOUT),
+        baseline=FetchObservationBaseline(
+            last_fetch_attempted_at=100,
+            last_fetch_success_at=90,
+            last_http_status=200,
+            last_fetch_error_kind=None,
+        ),
+    )
+    sql, parameters = session.statements[0]
+    assert "last_fetch_attempted_at = :observed_at" in sql
+    assert "last_fetch_success_at =" not in sql
+    assert "last_http_status = NULL" in sql
+    assert "last_fetch_error_kind = :fetch_error_kind" in sql
+    assert parameters["fetch_error_kind"] == GetUrlErrorKind.TIMEOUT.code
+    assert parameters["expected_fetch_success_at"] == 90
+
+
+def test_standard_fetch_cas_rejects_a_stale_baseline() -> None:
+    session = _RecordingSession(rowcount=0)
+    with pytest.raises(OperationSelectionConflict):
+        apply_standard_fetch_failure(
+            session,
+            url_id=7,
+            observed_at=120,
+            failure=StandardFetchFailureObservation(GetUrlErrorKind.NETWORK_ERROR),
+            baseline=FetchObservationBaseline(),
+        )

@@ -55,7 +55,7 @@ def persisted_url_identity(value: str) -> tuple[str, str, str]:
 def path_digest(path: str) -> UUID:
     """Return the full XXH3-128 digest in PostgreSQL's native UUID container.
 
-    UUID is solely a fixed-width 16-byte container.  Version and variant bits
+    UUID is solely a fixed-width 16-byte container. Version and variant bits
     are deliberately not rewritten.
     """
 

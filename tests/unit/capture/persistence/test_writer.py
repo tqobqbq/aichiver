@@ -4,7 +4,6 @@ from datetime import timedelta
 from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -14,7 +13,6 @@ from aichiver.capture.persistence import (
     CaptureWriteIntent,
     CaptureWriteReceipt,
     insert_capture,
-    record_get_capture_summary,
 )
 from aichiver.capture_identity import (
     CAPTURE_DURATION_MAX,
@@ -43,25 +41,42 @@ def _intent() -> CaptureWriteIntent:
     )
 
 
-def test_insert_capture_has_one_round_trip_without_conflict() -> None:
+def test_insert_get_capture_locks_state_before_insert() -> None:
     db = MagicMock(spec=Session)
     seed = CaptureIdParts(17, 0, 42)
-    db.execute.return_value = _ScalarResult(seed.capture_id)
+    db.execute.side_effect = (_ScalarResult(2), _ScalarResult(seed.capture_id))
 
     result = insert_capture(db, seed=seed, intent=_intent())
 
     assert result == CaptureInsertResult(seed.capture_id, 17, 42, 0)
+    assert db.execute.call_count == 2
+    lock_statement, insert_statement = (call.args[0] for call in db.execute.call_args_list)
+    assert "FOR UPDATE" in str(lock_statement)
+    assert "get_url_states" in str(lock_statement)
+    assert "ON CONFLICT (id) DO NOTHING" in str(insert_statement)
+    assert insert_statement.compile().params["id"] == seed.capture_id
+
+
+def test_insert_get_capture_fails_closed_when_state_row_is_missing() -> None:
+    db = MagicMock(spec=Session)
+    db.execute.return_value = _ScalarResult(None)
+
+    with pytest.raises(CapturePersistenceError, match="state row is missing"):
+        insert_capture(db, seed=CaptureIdParts(17, 0, 42), intent=_intent())
+
     db.execute.assert_called_once()
-    statement = db.execute.call_args.args[0]
-    assert "ON CONFLICT (id) DO NOTHING" in str(statement)
-    assert statement.compile().params["id"] == seed.capture_id
+    assert "FOR UPDATE" in str(db.execute.call_args.args[0])
 
 
 def test_insert_capture_increments_only_duration_after_conflict() -> None:
     db = MagicMock(spec=Session)
     seed = CaptureIdParts(17, 0, 42)
     next_id = pack_capture_id(17, 0, 43)
-    db.execute.side_effect = (_ScalarResult(None), _ScalarResult(next_id))
+    db.execute.side_effect = (
+        _ScalarResult(2),
+        _ScalarResult(None),
+        _ScalarResult(next_id),
+    )
 
     result = insert_capture(db, seed=seed, intent=_intent())
 
@@ -69,26 +84,28 @@ def test_insert_capture_increments_only_duration_after_conflict() -> None:
     assert result.expected_finished_project_second == 17
     assert result.initial_duration_tick == 42
     assert result.collision_count == 1
-    first, second = (call.args[0] for call in db.execute.call_args_list)
-    assert first.compile().params["id"] == seed.capture_id
-    assert second.compile().params["id"] == next_id
+    first_insert, second_insert = (
+        call.args[0] for call in db.execute.call_args_list[1:]
+    )
+    assert first_insert.compile().params["id"] == seed.capture_id
+    assert second_insert.compile().params["id"] == next_id
 
 
 def test_insert_capture_never_swallows_a_non_pk_integrity_error() -> None:
     db = MagicMock(spec=Session)
     failure = IntegrityError("INSERT", {}, RuntimeError("check failed"))
-    db.execute.side_effect = failure
+    db.execute.side_effect = (_ScalarResult(2), failure)
 
     with pytest.raises(IntegrityError) as observed:
         insert_capture(db, seed=CaptureIdParts(17, 0, 42), intent=_intent())
 
     assert observed.value is failure
-    db.execute.assert_called_once()
+    assert db.execute.call_count == 2
 
 
 def test_insert_capture_fails_instead_of_carrying_duration_overflow() -> None:
     db = MagicMock(spec=Session)
-    db.execute.return_value = _ScalarResult(None)
+    db.execute.side_effect = (_ScalarResult(2), _ScalarResult(None))
 
     with pytest.raises(OverflowError, match="duration field is exhausted"):
         insert_capture(
@@ -97,49 +114,7 @@ def test_insert_capture_fails_instead_of_carrying_duration_overflow() -> None:
             intent=_intent(),
         )
 
-    db.execute.assert_called_once()
-
-
-def test_get_capture_summary_updates_only_the_complete_get_capture_id() -> None:
-    db = MagicMock(spec=Session)
-    db.execute.return_value.rowcount = 1
-
-    record_get_capture_summary(
-        db,
-        url_id=7,
-        capture_id=pack_capture_id(17, 0, 42),
-    )
-
-    db.execute.assert_called_once()
-    statement = db.execute.call_args.args[0]
-    compiled = statement.compile(dialect=postgresql.dialect())
-    sql = str(compiled)
-    assert sql.count("get_url_states.last_complete_get_capture_id IS NULL") == 1
-    assert sql.count("get_url_states.last_complete_get_capture_id <") == 1
-    assert "ELSE get_url_states.last_complete_get_capture_id END" in sql
-    assert "last_http_status" not in sql
-    assert 7 in compiled.params.values()
-    assert pack_capture_id(17, 0, 42) in compiled.params.values()
-
-
-@pytest.mark.parametrize("rowcount", (None, 0, 2))
-def test_get_capture_summary_fails_closed_unless_exactly_one_state_row_matches(
-    rowcount: int | None,
-) -> None:
-    db = MagicMock(spec=Session)
-    db.execute.return_value.rowcount = rowcount
-
-    with pytest.raises(
-        CapturePersistenceError,
-        match="state row is missing or ambiguous",
-    ):
-        record_get_capture_summary(
-            db,
-            url_id=7,
-            capture_id=pack_capture_id(17, 0, 42),
-        )
-
-    db.execute.assert_called_once()
+    assert db.execute.call_count == 2
 
 
 def test_result_proof_retains_expected_finish_second_and_measured_tick() -> None:

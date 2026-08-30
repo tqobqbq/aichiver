@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from typing import Literal
 
 from aichiver.capture.base import validate_http_status
@@ -22,6 +23,7 @@ class ProcessUrlResult:
     outcome: Literal["completed", "skipped", "deferred"]
     reason_code: str | None = None
     retry_after_seconds: int | None = None
+    page_reward: float | None = None
 
     def __post_init__(self) -> None:
         if self.outcome not in {"completed", "skipped", "deferred"}:
@@ -29,7 +31,19 @@ class ProcessUrlResult:
         if self.outcome == "completed":
             if self.reason_code is not None or self.retry_after_seconds is not None:
                 raise ValueError("completed must not include reason or retry fields")
+            reward = self.page_reward
+            if reward is not None:
+                if isinstance(reward, bool) or not isinstance(reward, (int, float)):
+                    raise TypeError("page_reward must be numeric or None")
+                normalized = float(reward)
+                if not math.isfinite(normalized):
+                    raise ValueError("page_reward must be finite")
+                if not 0.0 <= normalized <= 1.0:
+                    raise ValueError("page_reward must be in 0..1")
+                object.__setattr__(self, "page_reward", normalized)
             return
+        if self.page_reward is not None:
+            raise ValueError("only completed may include page_reward")
         require_reason_code(self.reason_code)
         if self.outcome == "skipped":
             if self.retry_after_seconds is not None:
@@ -43,8 +57,8 @@ class ProcessUrlResult:
         )
 
     @classmethod
-    def completed(cls) -> ProcessUrlResult:
-        return cls("completed")
+    def completed(cls, *, page_reward: float | None = None) -> ProcessUrlResult:
+        return cls("completed", page_reward=page_reward)
 
     @classmethod
     def skipped(cls, reason_code: str) -> ProcessUrlResult:
@@ -91,6 +105,18 @@ class CaptureRef:
         ):
             raise ValueError("capture JSON id must be a canonical decimal string")
         return cls(kind=value["kind"], id=int(raw_id))  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveStoreResult:
+    capture: CaptureRef
+    created: bool
+
+    def __post_init__(self) -> None:
+        if type(self.capture) is not CaptureRef:
+            raise TypeError("archive store capture must be CaptureRef")
+        if type(self.created) is not bool:
+            raise TypeError("archive store created must be bool")
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +221,7 @@ class FrontendActionResult:
 
 __all__ = [
     "ArchiveReadResult",
+    "ArchiveStoreResult",
     "CaptureRef",
     "FrontendActionRequest",
     "FrontendActionResult",

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -11,9 +10,6 @@ from aichiver.integer_limits import (
     validate_nonzero_signed_int32,
     validate_signed_int32,
 )
-from aichiver.site_ai.authoring.review.paths import (
-    require_candidate_knowledge_apex_domain_id,
-)
 from aichiver.site_ai.workflow.runner import GenerationRequest
 from aichiver.site_ai.workflow.state import (
     OP_CHANGE,
@@ -21,10 +17,8 @@ from aichiver.site_ai.workflow.state import (
     OP_REPAIR,
     OP_REUSE,
     JobSnapshot,
-)
-from aichiver.site_ai.package.tree import (
-    PackageTree,
-    SITE_AI_CANDIDATE_TREE_LIMITS,
+    WorkflowInvariantError,
+    require_commit_oid,
 )
 
 from .conversation import AgentGenerationConversation
@@ -56,7 +50,10 @@ def authoring_conversation_identity(
         raise AgentWorkflowAdapterError("generation authoring identity is invalid")
     try:
         validate_signed_int32(job.job_id, label="generation job id")
-        require_candidate_knowledge_apex_domain_id(job.apex_domain_id)
+        validate_signed_int32(
+            job.apex_domain_id,
+            label="generation apex domain id",
+        )
         validate_nonzero_signed_int32(
             job.target_package_id,
             label="generation target package id",
@@ -103,8 +100,6 @@ def authoring_conversation_identity(
         target_package_id=job.target_package_id,
     )
 
-
-
 @dataclass(slots=True)
 class WorkflowGenerationConversation:
     job_id: int
@@ -113,18 +108,14 @@ class WorkflowGenerationConversation:
     target_package_id: int
     operation: object
     run_id: str
-    initial_candidate_digest: str | None
+    knowledge_proposal_workspace: Path
     workspace: Path | None = None
     runtime: AgentGenerationConversation | None = None
-    last_candidate_digest: str | None = None
     authoring_identity: AuthoringConversationIdentity | None = None
     invocation_count: int = 0
     handoffs: list[object] = field(default_factory=list)
     poisoned: bool = False
     closed: bool = False
-
-    def __post_init__(self) -> None:
-        self.last_candidate_digest = self.initial_candidate_digest
 
     def bind_request(
         self,
@@ -176,52 +167,22 @@ class WorkflowGenerationConversation:
                 raise AgentWorkflowAdapterError(
                     "continued generation lacks bounded validation feedback"
                 )
-            if (
-                self.last_candidate_digest is None
-                or job.candidate_digest != self.last_candidate_digest
-            ):
-                self.poisoned = True
-                raise AgentWorkflowAdapterError(
-                    "validation revision candidate identity changed"
-                )
         if request.validation_feedback is not None:
-            if (
-                type(job.candidate_digest) is not str
-                or re.fullmatch(r"[0-9a-f]{64}", job.candidate_digest) is None
-                or job.candidate_digest != self.last_candidate_digest
-            ):
-                self.poisoned = True
-                raise AgentWorkflowAdapterError(
-                    "validation revision lacks its bound candidate digest"
-                )
             try:
-                observed_digest = PackageTree.capture(
-                    workspace,
-                    limits=SITE_AI_CANDIDATE_TREE_LIMITS,
-                ).digest
-            except (OSError, ValueError) as exc:
-                self.poisoned = True
-                raise AgentWorkflowAdapterError(
-                    "validation revision workspace cannot be attested"
-                ) from exc
-            if observed_digest != job.candidate_digest:
-                self.poisoned = True
-                raise AgentWorkflowAdapterError(
-                    "validation revision workspace differs from its bound candidate"
+                require_commit_oid(
+                    job.candidate_commit_oid,
+                    label="runner-persisted candidate commit OID",
                 )
+            except WorkflowInvariantError:
+                self.poisoned = True
+                raise AgentWorkflowAdapterError(
+                    "validation revision lacks its bound candidate commit"
+                ) from None
         self.invocation_count += 1
         usage_binding = (
             f"{self.run_id}-invocation-{self.invocation_count}-{uuid4().hex}"
         )
         return self.invocation_count, usage_binding
-
-    def complete_candidate(self, digest: str) -> None:
-        if self.closed or self.poisoned:
-            raise AgentWorkflowAdapterError("generation conversation is unavailable")
-        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-            self.poisoned = True
-            raise AgentWorkflowAdapterError("generation candidate digest is malformed")
-        self.last_candidate_digest = digest
 
     def close(self) -> None:
         self.closed = True

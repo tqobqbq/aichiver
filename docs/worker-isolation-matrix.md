@@ -5,7 +5,7 @@ Site-AI 的 worker 是 fully trusted disposable process。这个矩阵描述生�
 
 | Boundary | 当前契约 | 必须验证 |
 |---|---|---|
-| Source | accepted/candidate/activation/manifest resolver 各自 pin immutable snapshot | 一个 operation 不混读两个 digest；不可读或冲突 fail closed |
+| Source | DB-current/candidate/activation/manifest resolver 各自 pin exact commit/deployment revision | 一个 operation 不混读两个 revision；不可读或冲突 fail closed |
 | Envelope | `OperationEnvelope` 只含 typed operation 和可选 trace ID | 输入/输出严格 JSON、有界、无半帧成功 |
 | Process | 一个 worker 只处理一个 operation | result 交付前 worker 退出，已知 process group 被 reap；失联进入 recovery |
 | Database | worker 打开 direct root transaction；标准 `ctx.db` 绑定该 transaction | completed settlement 前连接保持有效；unknown 由 durable facts 重读 |

@@ -3,18 +3,12 @@
 from __future__ import annotations
 
 import os
-import selectors
 import signal
 import subprocess
 import time
 
-from aichiver.site_ai.package.tree import PackageTreeLimitExceeded
-
 from .errors import PackageRepositoryError, PackageRepositoryTimeout
 from .lock import current_repository_lock
-
-_GIT_READ_CHUNK_BYTES = 64 * 1024
-_GIT_STDERR_LIMIT_BYTES = 64 * 1024
 
 
 class _RepositoryProcessMixin:
@@ -29,6 +23,8 @@ class _RepositoryProcessMixin:
         *arguments: str,
         input_bytes: bytes | None = None,
         check: bool = True,
+        cwd: str | os.PathLike[str] | None = None,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         return self._run(
             "git",
@@ -36,143 +32,9 @@ class _RepositoryProcessMixin:
             *arguments,
             input_bytes=input_bytes,
             check=check,
+            cwd=cwd,
+            environment=environment,
         )
-
-    def _git_bounded_stdout(
-        self,
-        *arguments: str,
-        max_stdout_bytes: int,
-        tree_limit_on_stdout: bool,
-    ) -> subprocess.CompletedProcess[bytes]:
-        return self._run_bounded_stdout(
-            "git",
-            f"--git-dir={self.path}",
-            *arguments,
-            max_stdout_bytes=max_stdout_bytes,
-            tree_limit_on_stdout=tree_limit_on_stdout,
-        )
-
-    def _run_bounded_stdout(
-        self,
-        *arguments: str,
-        max_stdout_bytes: int,
-        tree_limit_on_stdout: bool,
-    ) -> subprocess.CompletedProcess[bytes]:
-        lock_descriptor = current_repository_lock(self.layout)
-        try:
-            process = subprocess.Popen(
-                list(arguments),
-                cwd=self.layout.state_root,
-                env=_git_environment(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-                pass_fds=(lock_descriptor,) if lock_descriptor is not None else (),
-            )
-        except OSError as exc:
-            raise PackageRepositoryError(f"could not execute Git: {exc}") from exc
-
-        assert process.stdout is not None
-        assert process.stderr is not None
-        selector = selectors.DefaultSelector()
-        stdout = bytearray()
-        stderr = bytearray()
-        try:
-            selector.register(process.stdout, selectors.EVENT_READ, "stdout")
-            selector.register(process.stderr, selectors.EVENT_READ, "stderr")
-            deadline = time.monotonic() + self.git_timeout_seconds
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise self._git_timeout(arguments)
-                ready = selector.select(remaining)
-                if not ready:
-                    continue
-                for key, _events in ready:
-                    if key.data == "stdout":
-                        target = stdout
-                        limit = max_stdout_bytes
-                    else:
-                        target = stderr
-                        limit = _GIT_STDERR_LIMIT_BYTES
-                    room = limit - len(target)
-                    try:
-                        chunk = os.read(
-                            key.fd,
-                            min(_GIT_READ_CHUNK_BYTES, room + 1),
-                        )
-                    except BlockingIOError:
-                        continue
-                    except OSError as exc:
-                        raise PackageRepositoryError(
-                            "Git package output could not be read"
-                        ) from exc
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        continue
-                    target.extend(chunk)
-                    if len(target) <= limit:
-                        continue
-                    if key.data == "stdout" and tree_limit_on_stdout:
-                        raise PackageTreeLimitExceeded()
-                    if key.data == "stdout":
-                        raise PackageRepositoryError(
-                            "Git package blob size is inconsistent"
-                        )
-                    raise PackageRepositoryError(
-                        "Git package diagnostics exceed the read limit"
-                    )
-
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise self._git_timeout(arguments)
-            try:
-                returncode = process.wait(timeout=remaining)
-            except subprocess.TimeoutExpired as exc:
-                raise self._git_timeout(arguments) from exc
-        except BaseException:
-            self._terminate_bounded_git_process(process)
-            raise
-        finally:
-            selector.close()
-            process.stdout.close()
-            process.stderr.close()
-
-        result = subprocess.CompletedProcess(
-            args=list(arguments),
-            returncode=returncode,
-            stdout=bytes(stdout),
-            stderr=bytes(stderr),
-        )
-        if result.returncode != 0:
-            raise PackageRepositoryError(_error_text(result))
-        return result
-
-    def _git_timeout(self, arguments: tuple[str, ...]) -> PackageRepositoryTimeout:
-        command = arguments[0] if arguments else "Git"
-        return PackageRepositoryTimeout(
-            f"{command} exceeded the {self.git_timeout_seconds:g}s Git deadline"
-        )
-
-    def _terminate_bounded_git_process(
-        self,
-        process: subprocess.Popen[bytes],
-    ) -> None:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError as exc:
-            raise PackageRepositoryError(
-                "bounded Git process could not be terminated"
-            ) from exc
-        try:
-            process.wait(timeout=min(1.0, self.git_timeout_seconds))
-        except subprocess.TimeoutExpired as exc:
-            raise PackageRepositoryError(
-                "bounded Git process could not be reaped"
-            ) from exc
 
     def _run_maintenance_process(
         self,
@@ -252,32 +114,47 @@ class _RepositoryProcessMixin:
         *arguments: str,
         input_bytes: bytes | None = None,
         check: bool = True,
+        cwd: str | os.PathLike[str] | None = None,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         lock_descriptor = current_repository_lock(self.layout)
         try:
-            result = subprocess.run(
+            process = subprocess.Popen(
                 list(arguments),
-                cwd=self.layout.state_root,
-                env=_git_environment(),
-                input=input_bytes,
-                capture_output=True,
-                check=False,
-                timeout=self.git_timeout_seconds,
+                cwd=self.layout.state_root if cwd is None else cwd,
+                env=_git_environment(environment),
+                stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
                 pass_fds=(lock_descriptor,) if lock_descriptor is not None else (),
             )
+        except OSError as exc:
+            raise PackageRepositoryError(f"could not execute Git: {exc}") from exc
+        try:
+            stdout, stderr = process.communicate(
+                input=input_bytes,
+                timeout=self.git_timeout_seconds,
+            )
         except subprocess.TimeoutExpired as exc:
+            self._terminate_process_group(process)
             command = arguments[0] if arguments else "Git"
             raise PackageRepositoryTimeout(
                 f"{command} exceeded the {self.git_timeout_seconds:g}s Git deadline"
             ) from exc
-        except OSError as exc:
-            raise PackageRepositoryError(f"could not execute Git: {exc}") from exc
+        self._require_process_group_gone(process.pid)
+        result = subprocess.CompletedProcess(
+            args=list(arguments),
+            returncode=process.returncode,
+            stdout=stdout,
+            stderr=stderr,
+        )
         if check and result.returncode != 0:
             raise PackageRepositoryError(_error_text(result))
         return result
 
 
-def _git_environment() -> dict[str, str]:
+def _git_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
     environment = os.environ.copy()
     for name in tuple(environment):
         # The repository is a local durability boundary, not a caller Git workspace.
@@ -297,6 +174,8 @@ def _git_environment() -> dict[str, str]:
             "TZ": "UTC",
         }
     )
+    if overrides:
+        environment.update(overrides)
     return environment
 
 

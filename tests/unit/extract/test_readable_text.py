@@ -1,5 +1,10 @@
 from aichiver.extract import readable_text
-from aichiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readable_text_preview
+from aichiver.extract.readable_text import (
+    READABLE_TEXT_EXTRACTION_DESCRIPTOR,
+    readable_text_and_signal,
+    readable_text_preview,
+    readability_signal,
+)
 
 
 def test_readable_text_preview_returns_plain_text_unchanged() -> None:
@@ -64,6 +69,20 @@ def test_readable_text_preview_uses_only_static_structural_exclusions() -> None:
     assert readable_text_preview(html) == (
         "hidden attribute text ARIA text CSS-hidden text body title text"
     )
+
+
+def test_combined_analysis_preserves_preview_and_signal_semantics() -> None:
+    html = (
+        "<html lang='en'><head><title>Example</title></head><body>"
+        "<nav>Navigation</nav><main><h1>Heading</h1>"
+        "<p>Useful article text with enough detail for readability.</p></main>"
+        "<footer>Footer</footer></body></html>"
+    )
+
+    preview, signal = readable_text_and_signal(html)
+
+    assert preview == readable_text_preview(html)
+    assert signal == readability_signal(html)
 
 
 def test_readability_signal_marks_article_like_html_as_probably_readable() -> None:

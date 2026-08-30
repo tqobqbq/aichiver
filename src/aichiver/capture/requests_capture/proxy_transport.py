@@ -15,6 +15,7 @@ from aichiver.capture.network_policy import (
 )
 
 from .response_stream import (
+    _NetworkCancellation,
     _OwnedCoreResponseStream,
     _SocketNetworkStream,
     _map_httpcore_exceptions,
@@ -40,6 +41,7 @@ class _PinnedServerNameSslContext:
     def __getattr__(self, name: str) -> object:
         return getattr(self._context, name)
 
+
 class _FixedLoopbackProxyNetworkBackend(httpcore.NetworkBackend):
     """Connect only to one already-parsed numeric loopback proxy endpoint."""
 
@@ -47,9 +49,11 @@ class _FixedLoopbackProxyNetworkBackend(httpcore.NetworkBackend):
         self,
         address: IPv4Address | IPv6Address,
         port: int,
+        cancellation: _NetworkCancellation | None = None,
     ) -> None:
         self._address = address
         self._port = port
+        self._cancellation = cancellation
 
     def connect_tcp(
         self,
@@ -72,7 +76,10 @@ class _FixedLoopbackProxyNetworkBackend(httpcore.NetworkBackend):
             else (requested.compressed, port, 0, 0)
         )
         sock = socket.socket(family, socket.SOCK_STREAM)
+        connected = False
         try:
+            if self._cancellation is not None:
+                self._cancellation.register(sock)
             if local_address is not None:
                 local = ip_address(local_address)
                 if local.version != requested.version:
@@ -89,13 +96,21 @@ class _FixedLoopbackProxyNetworkBackend(httpcore.NetworkBackend):
             if _numeric_peer_address(sock) != requested:
                 raise NetworkTargetBlocked("connection_pin_unavailable")
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            return _SocketNetworkStream(sock)
+            connected = True
+            return _SocketNetworkStream(
+                sock,
+                self._cancellation,
+                register=False,
+            )
         except NetworkTargetBlocked:
-            sock.close()
             raise
         except OSError as exc:
-            sock.close()
             _raise_core_connect_error(exc)
+        finally:
+            if not connected:
+                if self._cancellation is not None:
+                    self._cancellation.discard(sock)
+                sock.close()
 
     def connect_unix_socket(
         self,
@@ -103,6 +118,7 @@ class _FixedLoopbackProxyNetworkBackend(httpcore.NetworkBackend):
         **_kwargs: object,
     ) -> httpcore.NetworkStream:
         raise NetworkTargetBlocked("connection_pin_unavailable")
+
 
 class _PinnedProxyTransport(httpx.BaseTransport):
     """Pin each HTTP(S) target before a fixed loopback HTTP proxy sees it.
@@ -138,6 +154,7 @@ class _PinnedProxyTransport(httpx.BaseTransport):
             verify=True,
             trust_env=trust_env,
         )
+        self._cancellation = _NetworkCancellation()
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         target = resolve_pinned_public_http_target(str(request.url))
@@ -186,6 +203,7 @@ class _PinnedProxyTransport(httpx.BaseTransport):
             network_backend=_FixedLoopbackProxyNetworkBackend(
                 self._proxy_address,
                 self._proxy_port,
+                self._cancellation,
             ),
             retries=0,
         )
@@ -204,3 +222,6 @@ class _PinnedProxyTransport(httpx.BaseTransport):
 
     def close(self) -> None:
         return None
+
+    def cancel_active(self) -> None:
+        self._cancellation.cancel()

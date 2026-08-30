@@ -396,6 +396,8 @@ def authoring_lock_guard_argv(
         raise CliRuntimeConfigError("authoring lock guard is unavailable")
     return [
         sys.executable,
+        "-I",
+        "-S",
         "-B",
         os.fspath(guard),
         "--lock-fd",

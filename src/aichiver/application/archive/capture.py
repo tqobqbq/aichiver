@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import time
+from threading import RLock
 from typing import Callable
 
 from sqlalchemy.orm import Session
@@ -13,20 +14,16 @@ from aichiver.capture.network_policy import require_http_url_syntax
 from aichiver.capture.politeness.contracts import RateLimitDeferred
 from aichiver.capture.politeness.factory import apex_throttle
 from aichiver.capture.politeness.postgres import canonical_apex_hostname
-from aichiver.capture.proxy_context import (
-    current_capture_proxy,
-    current_capture_proxy_endpoint_id,
-)
+from aichiver.capture.proxy_context import current_capture_proxy
 from aichiver.capture.persistence import (
     CapturePersistenceError,
     CaptureWriteIntent,
     CaptureWriteReceipt,
     capture_write_is_persisted,
     insert_capture,
-    record_get_capture_summary,
 )
 from aichiver.capture.request_cost import request_cost_for_url
-from aichiver.capture.requests_capture import request_url
+from aichiver.capture.requests_capture import CaptureTransportPool, request_url
 from aichiver.db.codebooks import content_type_codes
 from aichiver.db.session import fail_closed_savepoint
 from aichiver.request_identity import (
@@ -40,6 +37,8 @@ from aichiver.storage.shared import (
     get_or_create_url,
     store_artifact,
 )
+from aichiver.storage.artifacts import ArtifactByteStorage
+from aichiver.storage.factory import ArtifactStorageProvider, build_artifact_storage
 from aichiver.url_identity import canonical_wire_url
 
 _DEFAULT_POST_CONTENT_TYPE = "application/octet-stream"
@@ -108,6 +107,7 @@ class ArchiveCaptureResult:
 ArchiveTransport = Callable[[ArchiveCaptureRequest, ExecutionFence], CaptureResult]
 MonotonicNanoseconds = Callable[[], int]
 UtcClock = Callable[[], datetime]
+ArtifactStorageFactory = Callable[[], ArtifactByteStorage]
 
 
 class ArchiveCaptureService:
@@ -124,10 +124,15 @@ class ArchiveCaptureService:
         transport: ArchiveTransport | None = None,
         monotonic_ns: MonotonicNanoseconds | None = None,
         utc_now: UtcClock | None = None,
+        artifact_storage: ArtifactStorageFactory = build_artifact_storage,
     ) -> None:
-        self._transport = transport or _fetch_archive_response
+        self._transport = transport
+        self._transport_pool = CaptureTransportPool() if transport is None else None
         self._monotonic_ns = monotonic_ns or time.monotonic_ns
         self._utc_now = utc_now or _utc_now
+        self._artifact_storage = ArtifactStorageProvider(artifact_storage)
+        self._closed = False
+        self._close_lock = RLock()
 
     def capture(
         self,
@@ -136,6 +141,9 @@ class ArchiveCaptureService:
         *,
         execution_scope: ExecutionFence,
     ) -> ArchiveCaptureResult:
+        with self._close_lock:
+            if self._closed:
+                raise RuntimeError("archive capture service is closed")
         if not isinstance(db, Session):
             raise TypeError("archive capture requires a SQLAlchemy Session")
         if not isinstance(request, ArchiveCaptureRequest):
@@ -147,7 +155,15 @@ class ArchiveCaptureService:
             execution_scope.quarantine(failure)
             raise
         started_ns = _monotonic_reading(self._monotonic_ns())
-        response = self._transport(request, execution_scope)
+        response = (
+            _fetch_archive_response(
+                request,
+                execution_scope,
+                transport_pool=self._transport_pool,
+            )
+            if self._transport is None
+            else self._transport(request, execution_scope)
+        )
         finished_ns = _monotonic_reading(self._monotonic_ns())
         finished_at = self._utc_now()
         seed = capture_id_seed(finished_at, finished_ns - started_ns)
@@ -159,7 +175,6 @@ class ArchiveCaptureService:
             execution_scope.quarantine(failure)
             raise
         http_status = validate_http_status(response.status_code)
-        proxy_endpoint_id = _proxy_endpoint_id(response)
         final_url = str(response.final_url or response.request_url or request.url)
         require_http_url_syntax(final_url)
         final_url = canonical_wire_url(final_url)
@@ -188,6 +203,7 @@ class ArchiveCaptureService:
                     db,
                     request_identity.body,
                     request_identity.content_type,
+                    storage=self._artifact_storage.get(),
                 )
                 request_artifact_id = int(request_artifact.id)
             else:
@@ -198,13 +214,13 @@ class ArchiveCaptureService:
                 db,
                 response_bytes,
                 response_content_type,
+                storage=self._artifact_storage.get(),
             )
             intent = CaptureWriteIntent(
                 capture_kind=request.method,
                 url_id=int(url_row.id),
                 response_artifact_id=int(response_artifact.id),
                 request_artifact_id=request_artifact_id,
-                proxy_endpoint_id=proxy_endpoint_id,
                 http_status=http_status,
                 content_type_code=content_type_codes.get_or_create(
                     db,
@@ -225,12 +241,6 @@ class ArchiveCaptureService:
                     "archive capture graph is incomplete: "
                     f"{request.method}:{inserted.capture_id}"
                 )
-            if request.method == "get":
-                record_get_capture_summary(
-                    db,
-                    url_id=int(url_row.id),
-                    capture_id=inserted.capture_id,
-                )
 
         return ArchiveCaptureResult(
             capture_kind=request.method,
@@ -249,10 +259,21 @@ class ArchiveCaptureService:
             ),
         )
 
+    def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            transport_pool = self._transport_pool
+        if transport_pool is not None:
+            transport_pool.close()
+
 
 def _fetch_archive_response(
     request: ArchiveCaptureRequest,
     execution_scope: ExecutionFence,
+    *,
+    transport_pool: CaptureTransportPool | None = None,
 ) -> CaptureResult:
     decision = apex_throttle().reserve(
         canonical_apex_hostname(request.url),
@@ -271,15 +292,8 @@ def _fetch_archive_response(
         url_validator=require_http_url_syntax,
         pin_direct_connections=proxy_url is None,
         pin_proxy_target_connections=proxy_url is not None,
+        transport_pool=transport_pool,
     )
-    proxy_endpoint_id = current_capture_proxy_endpoint_id()
-    if proxy_endpoint_id is not None:
-        metadata = dict(response.metadata)
-        existing = metadata.get("proxy_endpoint_id")
-        if existing not in {None, proxy_endpoint_id}:
-            raise ValueError("capture proxy endpoint identity changed")
-        metadata["proxy_endpoint_id"] = proxy_endpoint_id
-        response.metadata = metadata
     return response
 
 
@@ -291,22 +305,6 @@ def _response_bytes(response: CaptureResult) -> bytes:
     if response.html is not None:
         return response.html.encode("utf-8")
     return b""
-
-
-def _proxy_endpoint_id(response: CaptureResult) -> int | None:
-    metadata = response.metadata if isinstance(response.metadata, dict) else {}
-    value = metadata.get("proxy_endpoint_id")
-    if value is None:
-        return None
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not -32_768 <= value <= 32_767
-    ):
-        raise ValueError(
-            "Capture proxy_endpoint_id must fit PostgreSQL SMALLINT"
-        )
-    return value
 
 
 def _monotonic_reading(value: object) -> int:

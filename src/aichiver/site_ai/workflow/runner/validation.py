@@ -1,22 +1,22 @@
-"""Validation dispatch, recovery readback, and revision admission."""
+"""Exact-commit validation and rollback-outcome recovery."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 import re
 
+from aichiver.site_ai.workflow.proposals import (
+    KnowledgeProposalIdentity,
+    KnowledgeProposalRound,
+)
 from aichiver.site_ai.package.contract import (
     LifecycleContractError,
     LifecycleLoadError,
     MissingCandidateModule,
-    PackageContract,
-    parse_package_contract,
     validate_package_contract,
-    validate_package_imports,
 )
-from aichiver.site_ai.package.tree import PackageTree
+from aichiver.site_ai.runtime.ports import RemoteOperationFailure
 from aichiver.site_ai.runtime.protocol.codec import (
     decode_operation_result,
     encode_operation_envelope,
@@ -27,30 +27,19 @@ from aichiver.site_ai.runtime.protocol.operations import (
     ValidationOperation,
 )
 from aichiver.site_ai.runtime.protocol.results import ValidationRolledBack
-from aichiver.site_ai.runtime.ports import RemoteOperationFailure
+from aichiver.site_ai.workflow.runner.claims import _ClaimHeartbeat
+from aichiver.site_ai.workflow.runner.models import (
+    CredentialAssignmentRedactor,
+    PublicationRetry,
+    ValidationOutcomeUnknown,
+    WorkflowRunnerError,
+    _failure_type_names,
+    _visible_exception_link,
+)
 from aichiver.site_ai.workflow.runner.recovery import (
     ValidationReadback,
     ValidationRecoveryAction,
     classify_validation_recovery,
-)
-from aichiver.site_ai.source.candidates import (
-    CandidateReview,
-    CandidateScope,
-    CandidateStoreError,
-)
-from aichiver.site_ai.workflow.runner.claims import _ClaimHeartbeat
-from aichiver.site_ai.workflow.runner.models import (
-    CredentialAssignmentRedactor,
-    GeneratorDecisionError,
-    PublicationRetry,
-    ValidationOutcomeUnknown,
-    ValidationRevisionAdmission,
-    ValidationRevisionAdmissionRequest,
-    ValidationRevisionBudgetStop,
-    ValidationStateNoProgress,
-    WorkflowRunnerError,
-    _failure_type_names,
-    _visible_exception_link,
 )
 from aichiver.site_ai.workflow.state import (
     STATE_AWAITING_REVIEW,
@@ -62,173 +51,24 @@ from aichiver.site_ai.workflow.state import (
 
 
 class _ValidationOperations:
-    def _resume_interrupted_validation(
-        self,
-        job: JobSnapshot,
-        *,
-        token: ClaimToken,
-        scope: CandidateScope,
-        heartbeat: _ClaimHeartbeat,
-    ) -> tuple[JobSnapshot, PackageTree | None, str] | None:
-        """Revalidate the sealed digest before asking the model to regenerate."""
-
-        digest = job.candidate_digest
-        if digest is None:
-            raise WorkflowRunnerError(
-                "validating job lacks its fenced candidate digest"
-            )
-        tree: PackageTree | None = None
-        try:
-            seal = self.candidates.find(job.job_id, digest)
-            tree = self.candidates.tree(seal)
-            contract = validate_package_contract(tree)
-            already_validated = self._validate_candidate(
-                token,
-                contract,
-                apex_domain_id=int(job.apex_domain_id),
-                source=self.candidates.snapshot_path(seal),
-                heartbeat=heartbeat,
-            )
-        except ValidationOutcomeUnknown:
-            heartbeat.stop()
-            raise
-        except BaseException as exc:
-            policy = (
-                "retry"
-                if isinstance(exc, CandidateStoreError)
-                else self.validation.failure_policy(exc)
-            )
-            if policy == "retry":
-                heartbeat.stop()
-                self._write(lambda store: store.release_claim(token))
-                raise PublicationRetry(
-                    "interrupted candidate validation is unavailable",
-                    failure_type=type(exc).__name__,
-                    failure_types=_failure_type_names(exc),
-                ) from exc
-            if policy != "revise":
-                raise WorkflowRunnerError(
-                    f"invalid validation failure policy: {policy!r}"
-                ) from exc
-            feedback = _bounded_feedback(
-                exc,
-                credential_redactor=self._feedback_credential_redactor,
-            )
-            fingerprint = _validation_feedback_fingerprint(feedback)
-            failed_state = (digest, fingerprint)
-            consumed_fingerprints = self._consumed_validation_fingerprints.get(
-                job.job_id
-            )
-            if (
-                consumed_fingerprints is not None
-                and fingerprint in consumed_fingerprints
-            ):
-                heartbeat.stop()
-                self._write(lambda store: store.release_claim(token))
-                raise ValidationStateNoProgress(
-                    candidate_digest=digest,
-                    validation_fingerprint=fingerprint,
-                    validation_feedback=feedback,
-                    failure_types=_failure_type_names(exc),
-                    reason="same_validation_failure_after_candidate_delta",
-                ) from exc
-            consumed = self._consumed_validation_states.get(job.job_id)
-            if consumed is not None and failed_state in consumed:
-                heartbeat.stop()
-                self._write(lambda store: store.release_claim(token))
-                raise ValidationStateNoProgress(
-                    candidate_digest=digest,
-                    validation_fingerprint=fingerprint,
-                    validation_feedback=feedback,
-                    failure_types=_failure_type_names(exc),
-                    reason="exact_candidate_validation_state_cycle",
-                ) from exc
-            self._admit_validation_revision(
-                token=token,
-                heartbeat=heartbeat,
-                candidate_digest=digest,
-                validation_fingerprint=fingerprint,
-                validation_feedback=feedback,
-                failure_types=_failure_type_names(exc),
-            )
-            self.candidates.clear_reviewed(scope)
-            assert tree is not None
-            return job, tree, feedback
-
-        if already_validated:
-            self._consumed_validation_states.pop(job.job_id, None)
-            self._consumed_validation_fingerprints.pop(job.job_id, None)
-            return None
-        heartbeat.renew_now()
-        heartbeat.stop()
-        heartbeat.raise_if_failed()
-        self.candidates.mark_reviewed(
-            seal,
-            claim_scope=scope,
-        )
-        self._consumed_validation_states.pop(job.job_id, None)
-        self._consumed_validation_fingerprints.pop(job.job_id, None)
-        self._write(lambda store: store.mark_awaiting_review(token, digest))
-        return None
-
-    def _admit_validation_revision(
-        self,
-        *,
-        token: ClaimToken,
-        heartbeat: _ClaimHeartbeat,
-        candidate_digest: str,
-        validation_fingerprint: str,
-        validation_feedback: str,
-        failure_types: tuple[str, ...],
-    ) -> None:
-        """Ask an optional host policy before discarding the validating fence."""
-
-        try:
-            hook = getattr(self.generator, "admit_validation_revision", None)
-            if hook is None:
-                return
-            if not callable(hook):
-                raise GeneratorDecisionError(
-                    "generator validation revision admission hook is invalid"
-                )
-            decision = hook(
-                ValidationRevisionAdmissionRequest(
-                    candidate_digest=candidate_digest,
-                    validation_fingerprint=validation_fingerprint,
-                )
-            )
-            if decision is ValidationRevisionAdmission.PROCEED:
-                return
-            if decision is ValidationRevisionAdmission.STOP_WITH_CURRENT_CANDIDATE:
-                raise ValidationRevisionBudgetStop(
-                    candidate_digest=candidate_digest,
-                    validation_fingerprint=validation_fingerprint,
-                    validation_feedback=validation_feedback,
-                    failure_types=failure_types,
-                )
-            raise GeneratorDecisionError(
-                "generator validation revision admission decision is invalid"
-            )
-        except BaseException:
-            heartbeat.stop()
-            try:
-                self._write(lambda store: store.release_claim(token))
-            except BaseException:
-                # Preserve the admission/validation failure. A stale claim is
-                # lease-bounded and recovery can safely retake validating.
-                pass
-            raise
-
-    def _validate_candidate(
+    def _validate_candidate_commit(
         self,
         token: ClaimToken,
-        contract: PackageContract,
         *,
-        apex_domain_id: int,
-        source: Path,
+        commit_oid: str,
         heartbeat: _ClaimHeartbeat,
     ) -> bool:
-        """Validate exact sealed bytes; return true if another CAS finished it."""
+        """Validate the DB-fenced commit; return true if readback already finished."""
+
+        expected = self._read(lambda store: store.get_job(token.job_id))
+        if expected.target_package_id is None:
+            raise WorkflowRunnerError("validation target is missing")
+        commit = self.repository.require_commit(commit_oid)
+        exported = self.exports.materialize(
+            package_id=expected.target_package_id,
+            commit_oid=commit,
+        )
+        validate_package_contract(exported.source)
 
         heartbeat.renew_now()
         heartbeat.pause()
@@ -237,18 +77,15 @@ class _ValidationOperations:
             expected = self._write(
                 lambda store: store.assert_validation_fence(
                     token,
-                    expected_digest=contract.digest,
+                    expected_commit_oid=commit,
                 )
             )
             operation = ValidationOperation(
                 job_id=str(token.job_id),
                 candidate_id=token.job_id,
-                tree_digest=contract.digest,
+                candidate_commit_oid=commit,
             )
-            return self._dispatch_validation_with_recovery(
-                expected,
-                operation,
-            )
+            return self._dispatch_validation_with_recovery(expected, operation)
         finally:
             heartbeat.resume()
 
@@ -257,9 +94,7 @@ class _ValidationOperations:
         expected: JobSnapshot,
         operation: ValidationOperation,
     ) -> bool:
-        """Run exact validation, allowing one proven-safe full redispatch."""
-
-        retried_from_prepare = False
+        retried = False
         while True:
             try:
                 self._execute_validation(
@@ -273,23 +108,20 @@ class _ValidationOperations:
                     and exc.error_kind != "RollbackOutcomeUnknown"
                 ):
                     raise
-                # Once dispatch began, a malformed or missing result cannot
-                # prove that the validation root transaction rolled back.
                 action = self._recover_validation_unknown(
                     expected,
                     operation,
                     failure=exc,
                 )
-
             if action is ValidationRecoveryAction.VALIDATED:
                 return True
             if action is not ValidationRecoveryAction.RETRY_FROM_PREPARE:
                 raise AssertionError("validation recovery returned no terminal action")
-            if retried_from_prepare:
+            if retried:
                 raise ValidationOutcomeUnknown(
                     "validation rollback remained unknown after exact retry"
                 )
-            retried_from_prepare = True
+            retried = True
 
     def _execute_validation(
         self,
@@ -350,48 +182,37 @@ class _ValidationOperations:
     ) -> ValidationReadback:
         backend_terminated = self._validation_backend_terminated(operation)
         observed = self._read(lambda store: store.get_job(expected.job_id))
-        seal = self.candidates.find(
-            operation.candidate_id,
-            operation.tree_digest,
+        commit = self.repository.require_commit(operation.candidate_commit_oid)
+        ref_retained = any(
+            oid == commit
+            for _ref, oid in self.repository.job_claim_refs(expected.job_id)
         )
-        tree = self.candidates.tree(seal)
-        package_id = self.candidates.package_hint(operation.candidate_id)
-
-        frozen_identity = (
-            expected.state == STATE_VALIDATING
-            and str(expected.job_id) == operation.job_id
-            and expected.job_id == operation.candidate_id
-            and expected.candidate_digest == operation.tree_digest
-            and tree.digest == operation.tree_digest
-            and package_id == expected.target_package_id
-        )
-        common_identity = (
+        common = (
             observed.job_id == expected.job_id
             and observed.apex_domain_id == expected.apex_domain_id
             and observed.target_package_id == expected.target_package_id
             and observed.operation == expected.operation
-            and observed.candidate_digest == operation.tree_digest
+            and observed.candidate_commit_oid == commit
         )
         pending = (
-            common_identity
+            common
             and observed.state == STATE_VALIDATING
             and observed.claim_owner == expected.claim_owner
             and observed.claim_epoch == expected.claim_epoch
         )
         committed = (
-            common_identity
+            common
             and observed.state == STATE_AWAITING_REVIEW
             and observed.claim_owner is None
-            and observed.claim_epoch >= expected.claim_epoch
             and self._has_review_proof(observed)
         )
         return ValidationReadback(
             job_id=str(observed.job_id),
-            candidate_id=seal.job_id,
-            tree_digest=seal.digest,
+            candidate_id=operation.candidate_id,
+            candidate_commit_oid=commit,
             backend_terminated=backend_terminated,
             validation_committed=committed,
-            identity_consistent=frozen_identity and (pending or committed),
+            identity_consistent=ref_retained and (pending or committed),
         )
 
     def _validation_backend_terminated(
@@ -402,8 +223,6 @@ class _ValidationOperations:
             return self.validation.backend_probe(session, operation)
 
     def _run_review_revalidation(self, job_id: int) -> None:
-        """Recreate the durable proof from the exact sealed review."""
-
         with self._target_claim(
             job_id,
             states=(STATE_AWAITING_REVIEW,),
@@ -417,98 +236,91 @@ class _ValidationOperations:
         heartbeat: _ClaimHeartbeat,
     ) -> None:
         job = lease.job
-        if job.candidate_digest is None:
-            raise WorkflowRunnerError("review job lacks its candidate digest")
+        commit = job.candidate_commit_oid
+        if commit is None or job.apex_domain_id is None:
+            raise WorkflowRunnerError("review job lacks its candidate identity")
         token = lease.token
-        scope = CandidateScope(job_id=job.job_id, claim_epoch=token.epoch)
-        self._write(
+        bound = self.knowledge_proposals.bound_identity(job.job_id)
+        if (
+            bound is None
+            or bound.apex_domain_id != job.apex_domain_id
+            or bound.candidate_commit_oid != commit
+            or bound.review_epoch >= token.epoch
+        ):
+            raise WorkflowRunnerError(
+                "review revalidation lacks its exact knowledge proposal"
+            )
+        proposal_state = self.knowledge_proposals.has_bound(bound)
+        if proposal_state is None:
+            raise WorkflowRunnerError(
+                "review knowledge proposal binding is unavailable"
+            )
+        if proposal_state == "sealed":
+            self.knowledge_proposals.reopen(bound)
+
+        job = self._write(
             lambda store: store.resume_review_validation(
                 token,
-                expected_digest=job.candidate_digest,
+                expected_commit_oid=commit,
             )
         )
-        assert job.target_package_id is not None
-        self.candidates.fence_claim(
-            scope,
-            package_id=job.target_package_id,
-            retain_reviewed=True,
+        self.repository.retain_candidate(
+            job_id=job.job_id,
+            claim_epoch=token.epoch,
+            commit_oid=commit,
+            expected=None,
         )
+        proposal_round = KnowledgeProposalRound(
+            job_id=job.job_id,
+            apex_domain_id=job.apex_domain_id,
+            review_epoch=token.epoch,
+        )
+        target = KnowledgeProposalIdentity(
+            job_id=job.job_id,
+            apex_domain_id=job.apex_domain_id,
+            candidate_commit_oid=commit,
+            review_epoch=token.epoch,
+        )
+        adopted = self.knowledge_proposals.adopt_bound(
+            target,
+            before_epoch=token.epoch,
+        )
+        if adopted is None or adopted.state != "draft":
+            raise WorkflowRunnerError(
+                "review knowledge proposal could not enter revalidation"
+            )
         try:
-            seal = self.candidates.find(job.job_id, job.candidate_digest)
-            tree = self.candidates.tree(seal)
-            try:
-                self.candidates.reviewed(job.job_id)
-            except CandidateStoreError:
-                self.candidates.clear_reviewed(scope)
-            contract = validate_package_contract(tree)
-            already_validated = self._validate_candidate(
+            already_validated = self._validate_candidate_commit(
                 token,
-                contract,
-                apex_domain_id=int(job.apex_domain_id),
-                source=self.candidates.snapshot_path(seal),
+                commit_oid=commit,
                 heartbeat=heartbeat,
             )
         except ValidationOutcomeUnknown:
             heartbeat.stop()
             raise
-        except CandidateStoreError as exc:
-            heartbeat.stop()
-            self._release_claim_if_current(token)
-            raise PublicationRetry(
-                "review candidate validation is unavailable",
-                failure_type=type(exc).__name__,
-                failure_types=_failure_type_names(exc),
-            ) from exc
         except BaseException as exc:
             policy = self.validation.failure_policy(exc)
+            heartbeat.stop()
+            self._release_claim_if_current(token)
             if policy == "retry":
-                heartbeat.stop()
-                self._release_claim_if_current(token)
                 raise PublicationRetry(
                     "review revalidation infrastructure is unavailable",
                     failure_type=type(exc).__name__,
                     failure_types=_failure_type_names(exc),
                 ) from exc
             if policy == "revise":
-                # Keep the exact sealed digest fenced.  The next worker enters
-                # `_resume_interrupted_validation`, where the common revision
-                # admission policy runs before any model call.
-                self.candidates.clear_reviewed(scope)
-                heartbeat.stop()
-                self._release_claim_if_current(token)
                 return
             raise WorkflowRunnerError(
                 f"invalid validation failure policy: {policy!r}"
             ) from exc
-
         if already_validated:
             return
-        heartbeat.renew_now()
-        heartbeat.stop()
-        heartbeat.raise_if_failed()
-        self.candidates.mark_reviewed(
-            seal,
-            claim_scope=scope,
+        self._complete_validation(
+            token=token,
+            commit_oid=commit,
+            proposal_round=proposal_round,
+            heartbeat=heartbeat,
         )
-        self._write(
-            lambda store: store.mark_awaiting_review(
-                token,
-                job.candidate_digest,
-            )
-        )
-
-    def _resolved_review_contract(
-        self,
-        tree: PackageTree,
-        review: CandidateReview | None,
-    ) -> PackageContract:
-        if review is None:
-            raise CandidateStoreError("reviewed candidate proof is missing")
-        if review.digest != tree.digest:
-            raise CandidateStoreError("review proof belongs to another candidate")
-        package = parse_package_contract(tree)
-        validate_package_imports(package)
-        return package
 
 
 def _bounded_feedback(
@@ -562,11 +374,7 @@ def _bounded_feedback(
             MissingCandidateModule: "MissingCandidateModule",
         }
         code = fixed_codes.get(type(current), "ValidationFailure")
-        if type(current) in {
-            LifecycleContractError,
-            LifecycleLoadError,
-            MissingCandidateModule,
-        }:
+        if type(current) in fixed_codes:
             issue = lifecycle_feedback_issue(current) or "invalid_contract"
             diagnostics.append(validation_diagnostic_contract(code, issue))
         else:
@@ -593,16 +401,6 @@ def _scrub_single_round_message(
     *,
     credential_redactor: CredentialAssignmentRedactor,
 ) -> str | None:
-    """Remove infrastructure coordinates from this run's own symptom text.
-
-    The sandboxed invocation cannot observe prior rounds or host secrets, so
-    only defense-in-depth patterns are replaced: loopback endpoints (the proxy
-    pool lives behind one) and host-absolute path prefixes.  Credential-shaped
-    assignment values are redacted with the central model-visibility rule; an
-    ambiguous assignment drops the whole message rather than risk a partial
-    value crossing.
-    """
-
     scrubbed = _LOCAL_ENDPOINT_RE.sub("[local-endpoint]", text)
     scrubbed = _HOST_PATH_RE.sub("[host-path]", scrubbed)
     redacted, _count, ambiguous = credential_redactor(scrubbed)
@@ -612,33 +410,7 @@ def _scrub_single_round_message(
     return redacted or None
 
 
-def _no_op_validation_revision_feedback(
-    previous_feedback: str,
-    *,
-    limit: int = 4000,
-) -> str:
-    """Wrap already-safe validation feedback without reopening its exception."""
-
-    from aichiver.site_ai.workflow.feedback import (
-        ValidationFeedbackError,
-        dumps_summary,
-        fallback_summary,
-        loads_summary,
-        no_op_summary,
-    )
-
-    try:
-        previous = loads_summary(previous_feedback)
-        if "previous_failure" in previous:
-            raise ValidationFeedbackError("nested no-op feedback is invalid")
-    except (TypeError, ValueError, ValidationFeedbackError):
-        previous = fallback_summary()
-    return dumps_summary(no_op_summary(previous), limit=limit)
-
-
 def _validation_feedback_fingerprint(feedback: str) -> str:
-    """Hash only the already-scrubbed, bounded validation diagnostics."""
-
     from aichiver.site_ai.workflow.feedback import loads_summary
 
     decoded = loads_summary(feedback)
@@ -653,3 +425,6 @@ def _validation_feedback_fingerprint(feedback: str) -> str:
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+__all__ = []

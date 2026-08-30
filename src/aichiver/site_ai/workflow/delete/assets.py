@@ -1,13 +1,19 @@
-"""Filesystem and Git cleanup for the package-delete saga."""
+"""Idempotent filesystem and Git cleanup for the package-delete saga."""
 
 from __future__ import annotations
 
 from typing import Callable
 
 from aichiver.site_ai.package.asset_lock import package_asset_lock
-from aichiver.site_ai.source.candidates import CandidateStore
-from aichiver.site_ai.source.releases import PackageReleaseStore
+from aichiver.site_ai.runtime.frontend.storage import FrontendReleaseStorage
+from aichiver.site_ai.source.current import CurrentReleaseReader
+from aichiver.site_ai.source.exports import CommitExportStore
 from aichiver.site_ai.source.repository import PackageRepository
+from aichiver.site_ai.source.workspaces import CandidateWorkspaceStore
+from aichiver.site_ai.workflow.proposals import (
+    KnowledgeProposalPort,
+    require_knowledge_proposal_port,
+)
 
 from .models import (
     AuthoringCleanup,
@@ -17,32 +23,47 @@ from .models import (
 )
 
 
-class ReleaseSnapshotVerifier:
-    """Use the immutable runtime store as replacement snapshot authority."""
+class CurrentRevisionVerifier:
+    """Require an active replacement through the DB-authoritative reader."""
 
-    def __init__(self, releases: PackageReleaseStore) -> None:
-        self.releases = releases
+    def __init__(self, current: CurrentReleaseReader) -> None:
+        if not isinstance(current, CurrentReleaseReader):
+            raise TypeError("current must be CurrentReleaseReader")
+        self.current = current
 
     def require_available(self, package_id: int) -> None:
-        self.releases.current(package_id)
+        self.current.current(package_id)
 
 
 class StoredPackageDeleteAssets:
-    """Idempotent cleanup fenced by fresh durable ticket ownership."""
+    """Remove only assets rendered unreachable by a fresh durable ticket."""
 
     def __init__(
         self,
         *,
         repository: PackageRepository,
-        releases: PackageReleaseStore,
-        candidates: CandidateStore,
+        exports: CommitExportStore,
+        frontend_storage: FrontendReleaseStorage,
+        workspaces: CandidateWorkspaceStore,
+        knowledge_proposals: KnowledgeProposalPort,
         authoring_cleanup: AuthoringCleanup | None = None,
         authoring_cleanup_failed: Callable[[BaseException], None] | None = None,
     ) -> None:
-        if releases.repository.layout != repository.layout:
-            raise ValueError("repository and release store must share one backend")
-        if candidates.root != repository.layout.candidates:
-            raise ValueError("candidate and package stores must share one layout")
+        layout = repository.layout
+        if exports.layout is not layout or exports.repository is not repository:
+            raise ValueError("repository and exports must share one backend")
+        if not isinstance(frontend_storage, FrontendReleaseStorage):
+            raise TypeError("frontend_storage must be FrontendReleaseStorage")
+        if frontend_storage.root != (
+            layout.state_root / "runtime" / "frontend" / "releases"
+        ):
+            raise ValueError("frontend storage and repository must share one backend")
+        if workspaces.layout is not layout:
+            raise ValueError("workspaces and repository must share one layout")
+        knowledge_proposals = require_knowledge_proposal_port(
+            knowledge_proposals,
+            expected_root=layout.knowledge_proposals,
+        )
         if authoring_cleanup is not None and not callable(authoring_cleanup):
             raise TypeError("authoring cleanup must be callable or None")
         if authoring_cleanup_failed is not None and not callable(
@@ -50,8 +71,10 @@ class StoredPackageDeleteAssets:
         ):
             raise TypeError("authoring cleanup failure callback must be callable")
         self.repository = repository
-        self.releases = releases
-        self.candidates = candidates
+        self.exports = exports
+        self.frontend_storage = frontend_storage
+        self.workspaces = workspaces
+        self.knowledge_proposals = knowledge_proposals
         self.authoring_cleanup = authoring_cleanup
         self.authoring_cleanup_failed = authoring_cleanup_failed
 
@@ -61,21 +84,14 @@ class StoredPackageDeleteAssets:
         *,
         verify_ticket: DeleteTicketVerifier,
     ) -> None:
-        with package_asset_lock(
-            self.repository.layout,
-            ticket.package_id,
-        ) as lease:
+        with package_asset_lock(self.repository.layout, ticket.package_id) as lease:
             lease.validate()
             verify_ticket(ticket)
-            lease.validate()
             self._settle_authoring(ticket.package_id)
             lease.validate()
-            self.repository.ensure()
-            self.repository.delete_job_refs(ticket.package_id, str(ticket.job_id))
-            self.candidates.discard_job(
-                ticket.job_id,
-                expected_package_id=ticket.package_id,
-            )
+            self.repository.delete_job_claim_refs(ticket.job_id)
+            self.workspaces.discard_job(ticket.job_id)
+            self.knowledge_proposals.discard_job(ticket.job_id)
             lease.validate()
 
     def discard_deleted_package(
@@ -84,33 +100,19 @@ class StoredPackageDeleteAssets:
         *,
         verify_ticket: DeleteTicketVerifier,
     ) -> None:
-        with package_asset_lock(
-            self.repository.layout,
-            ticket.package_id,
-        ) as lease:
+        with package_asset_lock(self.repository.layout, ticket.package_id) as lease:
             lease.validate()
             verify_ticket(ticket)
-            lease.validate()
             self._settle_authoring(ticket.package_id)
             lease.validate()
-            self.repository.ensure()
-            pointer = self.releases.pointer_commit(ticket.package_id)
-            if pointer is not None:
-                self.releases.clear_pointer(
-                    ticket.package_id,
-                    expected_commit=pointer,
-                )
-            accepted = self.repository.accepted_commit(ticket.package_id)
-            if accepted is not None:
-                self.repository.delete_accepted(
-                    ticket.package_id,
-                    expected=accepted,
-                )
-            self.repository.delete_job_refs(ticket.package_id, str(ticket.job_id))
-            self.candidates.discard_job(
-                ticket.job_id,
-                expected_package_id=ticket.package_id,
-            )
+            self.repository.delete_job_claim_refs(ticket.job_id)
+            self.workspaces.discard_job(ticket.job_id)
+            self.knowledge_proposals.discard_job(ticket.job_id)
+            self.frontend_storage.discard_package(ticket.package_id)
+            self.exports.discard_package(ticket.package_id)
+            self.repository.layout.discard_package_resources(ticket.package_id)
+            for _ref, commit in self.repository.revision_refs(ticket.package_id):
+                self.repository.delete_revision(ticket.package_id, commit)
             lease.validate()
 
     def _settle_authoring(self, package_id: int) -> None:
@@ -128,4 +130,4 @@ class StoredPackageDeleteAssets:
             ) from failure
 
 
-__all__ = ["ReleaseSnapshotVerifier", "StoredPackageDeleteAssets"]
+__all__ = ["CurrentRevisionVerifier", "StoredPackageDeleteAssets"]

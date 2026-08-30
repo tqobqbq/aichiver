@@ -26,8 +26,6 @@ class OperationCodecError(ValueError):
     pass
 
 
-_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
-_OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _STABLE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 _PROJECT_SECOND_MAX = 2**31 - 1
 
@@ -127,20 +125,6 @@ def _nullable_text(value: object, label: str, *, maximum_bytes: int) -> str | No
     if value is None:
         return None
     return _text(value, label, minimum_bytes=0, maximum_bytes=maximum_bytes)
-
-
-def _digest(value: object, label: str) -> str:
-    text = _text(value, label, minimum_bytes=64, maximum_bytes=64)
-    if _DIGEST_RE.fullmatch(text) is None:
-        raise ValueError(f"{label} must be lowercase SHA-256")
-    return text
-
-
-def _object_id(value: object, label: str) -> str:
-    text = _text(value, label, minimum_bytes=40, maximum_bytes=64)
-    if _OBJECT_ID_RE.fullmatch(text) is None:
-        raise ValueError(f"{label} must be a full lowercase Git object ID")
-    return text
 
 
 def _stable_name(value: object, label: str, *, maximum_bytes: int) -> str:

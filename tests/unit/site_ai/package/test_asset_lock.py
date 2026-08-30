@@ -20,13 +20,6 @@ from aichiver.site_ai.package.asset_lock import (
     package_asset_lock,
 )
 from aichiver.site_ai.package.layout import PackageLayout
-from aichiver.site_ai.source.releases import PackageReleaseStore
-from aichiver.site_ai.source.repository import PackageRepository
-from aichiver.site_ai.package.tree import (
-    PackageTree,
-    PackageTreeEntry,
-    REGULAR_FILE_MODE,
-)
 
 
 def _layout(tmp_path: Path) -> PackageLayout:
@@ -168,7 +161,7 @@ def test_package_asset_lock_is_reentrant_in_one_thread(tmp_path: Path) -> None:
         with package_asset_lock(layout, 1) as inner:
             assert inner is outer
             assert inner.package_id == 1
-            assert inner.path == layout.pointer_lock(1)
+            assert inner.path == layout.asset_lock(1)
 
     with package_asset_lock(layout, 1):
         pass
@@ -412,7 +405,7 @@ def test_package_asset_lock_rejects_symlink_and_replaced_paths(
 ) -> None:
     layout = _layout(tmp_path)
     layout.ensure_directories()
-    path = layout.pointer_lock(3)
+    path = layout.asset_lock(3)
     outside = tmp_path / "outside.lock"
     outside.touch()
     path.symlink_to(outside)
@@ -428,40 +421,3 @@ def test_package_asset_lock_rejects_symlink_and_replaced_paths(
         with pytest.raises(PackageAssetLockError, match="path changed"):
             with package_asset_lock(layout, 3):
                 pass
-
-
-def test_release_operations_nest_under_the_package_asset_lock(
-    tmp_path: Path,
-) -> None:
-    layout = _layout(tmp_path)
-    repository = PackageRepository(layout)
-    repository.ensure()
-    releases = PackageReleaseStore(layout, repository)
-    tree = PackageTree.from_entries(
-        (
-            PackageTreeEntry(
-                path="router.py",
-                data=b"def route(ctx, url): return object()\n",
-                mode=REGULAR_FILE_MODE,
-            ),
-        )
-    )
-    prepared = repository.prepare_accepted(
-        package_id=4,
-        job_id="asset-lock",
-        candidate=tree,
-        expected_digest=tree.digest,
-        is_new_package=True,
-    )
-
-    with package_asset_lock(layout, 4):
-        release = releases.materialize_prepared(prepared)
-        repository.advance_accepted(prepared)
-        snapshot = releases.activate(release, expected_current=None)
-        assert snapshot.commit_oid == prepared.commit_oid
-        assert releases.clear_pointer(4, expected_commit=prepared.commit_oid)
-        assert release.source.is_dir()
-        assert not hasattr(releases, "discard_package")
-
-    assert layout.package_releases(4).is_dir()
-    assert release.source.is_dir()

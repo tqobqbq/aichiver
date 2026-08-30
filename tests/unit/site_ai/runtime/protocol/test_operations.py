@@ -33,8 +33,9 @@ def _operations() -> tuple[object, ...]:
             3,
             0,
             "2" * 40,
-            "3" * 64,
             "4" * 40,
+            None,
+            None,
         ),
         PeriodicOperation(
             PeriodicSelection(
@@ -55,10 +56,8 @@ def _operations() -> tuple[object, ...]:
             12,
             "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg",
             "5" * 40,
-            "6" * 64,
             "console",
             "frontend/dist",
-            "7" * 64,
             FrontendActionRequest("refresh", {"limit": 3}),
         ),
     )
@@ -90,10 +89,8 @@ def test_frontend_operation_rejects_noncanonical_static_root() -> None:
         FrontendActionOperation(
             values.package_id,
             values.package_revision,
-            values.source_commit_oid,
-            values.source_digest,
+            values.source_revision,
             values.registered_name,
             "frontend/../dist",
-            values.materialized_digest,
             values.request,
         )

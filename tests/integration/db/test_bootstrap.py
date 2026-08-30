@@ -15,21 +15,18 @@ from aichiver.db.bootstrap import (
     require_empty_artifact,
 )
 from aichiver.db.models import (
+    ApexBlacklistEntry,
     Artifact,
     ArtifactFile,
     ApexDomain,
     CrawlPlan,
-    FrontendRegistration,
     FrontendReleaseManifest,
-    FrontendReleaseRetention,
     LlmJob,
     SiteAiPackage,
-    UrlBlacklistRule,
 )
 from aichiver.storage.local_backend import LocalArtifactStorage
 from aichiver.storage.shared import store_artifact
 from aichiver.site_ai.workflow.state import OP_CREATE, STATE_PUBLISHING
-from aichiver.time import PROJECT_EPOCH_UTC
 
 
 @pytest.fixture
@@ -136,7 +133,6 @@ def test_bootstrap_seeds_required_rows_in_a_fresh_schema(
         assert artifact_file.written_bytes == 1
         assert empty_artifact.content_key.bytes[:5] == b"\0" * 5
         assert empty_artifact.size_bytes == 0
-        assert empty_artifact.created_at >= PROJECT_EPOCH_UTC
         assert empty_artifact.storage_path == "artifact-pack://0/0/0"
         assert (
             artifact_storage.root / "packfiles" / "00000000000000000000.pack"
@@ -518,7 +514,7 @@ def test_package_owned_plan_identity_and_job_claim_epoch_are_database_backed(
     db: Session,
 ) -> None:
     ensure_default_site_ai_package(db)
-    owner = SiteAiPackage(is_active=True)
+    owner = SiteAiPackage(is_active=True, current_commit_oid="a" * 40)
     first_apex = ApexDomain(apex_hostname="example.com")
     second_apex = ApexDomain(apex_hostname="example.net")
     db.add_all([owner, first_apex, second_apex])
@@ -596,7 +592,7 @@ def test_postgres_rejects_publishing_job_without_activation_journal(
             target_package_id=target.id,
             operation=OP_CREATE,
             state=STATE_PUBLISHING,
-            candidate_digest="a" * 64,
+            candidate_commit_oid="a" * 40,
             claim_epoch=1,
             activation_expected_current_package_id=None,
         )
@@ -615,10 +611,18 @@ def test_package_delete_cascades_plans_and_frontend_release_facts(
     db: Session,
 ) -> None:
     ensure_default_site_ai_package(db)
-    owner = SiteAiPackage(is_active=True)
+    owner = SiteAiPackage(
+        is_active=True,
+        current_commit_oid="a" * 40,
+        frontend_registered_name="cascade-ui",
+        frontend_static_root="frontend/dist",
+    )
     apex = ApexDomain(apex_hostname="cascade.example")
-    blacklist_rule = UrlBlacklistRule(kind="host", pattern="blocked.example")
-    db.add_all([owner, apex, blacklist_rule])
+    blocked_apex = ApexDomain(apex_hostname="blocked.com")
+    db.add_all([owner, apex, blocked_apex])
+    db.flush()
+    blacklist_entry = ApexBlacklistEntry(apex_domain_id=blocked_apex.id)
+    db.add(blacklist_entry)
     db.flush()
 
     revision = "r" * 43
@@ -629,30 +633,19 @@ def test_package_delete_cascades_plans_and_frontend_release_facts(
         interval_seconds=60,
         next_run_at=datetime.now(UTC),
     )
-    registration = FrontendRegistration(
-        package_id=owner.id,
-        registered_name="cascade-ui",
-        static_root="frontend/dist",
-    )
     manifest = FrontendReleaseManifest(
         package_id=owner.id,
         package_revision=revision,
-        source_commit_oid="a" * 40,
-        source_digest="b" * 64,
+        source_revision="a" * 40,
         registered_name="cascade-ui",
         static_root="frontend/dist",
-        materialized_digest="c" * 64,
-    )
-    retention = FrontendReleaseRetention(
-        package_revision=revision,
         superseded_until=datetime.now(UTC),
     )
-    db.add_all([plan, registration, manifest, retention])
+    db.add_all([plan, manifest])
     db.commit()
 
     owner_id = owner.id
     plan_id = plan.id
-    rule_id = blacklist_rule.id
     db.delete(owner)
     db.commit()
 
@@ -666,32 +659,9 @@ def test_package_delete_cascades_plans_and_frontend_release_facts(
     assert (
         db.scalar(
             select(func.count())
-            .select_from(FrontendRegistration)
-            .where(FrontendRegistration.package_id == owner_id)
-        )
-        == 0
-    )
-    assert (
-        db.scalar(
-            select(func.count())
             .select_from(FrontendReleaseManifest)
             .where(FrontendReleaseManifest.package_revision == revision)
         )
         == 0
     )
-    assert (
-        db.scalar(
-            select(func.count())
-            .select_from(FrontendReleaseRetention)
-            .where(FrontendReleaseRetention.package_revision == revision)
-        )
-        == 0
-    )
-    assert (
-        db.scalar(
-            select(func.count())
-            .select_from(UrlBlacklistRule)
-            .where(UrlBlacklistRule.id == rule_id)
-        )
-        == 1
-    )
+    assert db.get(ApexBlacklistEntry, blocked_apex.id) is not None

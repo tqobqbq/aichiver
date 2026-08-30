@@ -176,6 +176,25 @@ def test_render_codec_preview_renders_with_supplied_or_sample_record():
     assert sample["html"].strip()
 
 
+def test_render_codec_preview_preserves_an_explicit_empty_record():
+    codec = to_codec_html(
+        Template(
+            parts=[
+                '<h1 data-test="explicit-empty-record">',
+                Hole(field="title"),
+                "</h1>",
+            ],
+        )
+    )
+
+    defaulted = render_codec_preview(codec)
+    empty = render_codec_preview(codec, {})
+
+    assert defaulted["record"] == {"title": "title"}
+    assert empty["html"] == '<h1 data-test="explicit-empty-record"></h1>'
+    assert empty["record"] == {}
+
+
 def _relation_page(i):
     return (
         f'<html><body><main><b class="site">https://x{i}.example</b>'

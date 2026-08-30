@@ -8,6 +8,7 @@ from typing import Callable, Mapping, Protocol, Sequence
 
 from aichiver.integer_limits import validate_signed_int32
 from aichiver.site_ai.console.contracts import MAX_REVIEW_INSTRUCTION_BYTES
+from aichiver.strict_json import strict_json_loads
 from aichiver.site_ai.workflow.state import (
     JobSnapshot,
     WorkflowConflict,
@@ -147,8 +148,8 @@ class AuthoringCleanup(Protocol):
     def __call__(self, package_id: int) -> None: ...
 
 
-class PackageSnapshotVerifier(Protocol):
-    """Verify an active replacement has a usable immutable snapshot."""
+class ReplacementRevisionVerifier(Protocol):
+    """Verify that an active replacement's current revision is usable."""
 
     def require_available(self, package_id: int) -> None: ...
 
@@ -179,7 +180,7 @@ def decode_replacement_intent(
     if len(encoded.encode("utf-8")) > MAX_REVIEW_INSTRUCTION_BYTES:
         raise WorkflowInvariantError("delete replacement intent exceeds its byte limit")
     try:
-        raw = json.loads(encoded, object_pairs_hook=_unique_json_object)
+        raw = strict_json_loads(encoded)
     except (TypeError, ValueError) as exc:
         raise WorkflowInvariantError("delete replacement intent is invalid JSON") from exc
     if not isinstance(raw, dict):
@@ -247,15 +248,6 @@ def _normalize_replacements(
     return normalized
 
 
-def _unique_json_object(pairs: Sequence[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON object key")
-        result[key] = value
-    return result
-
-
 __all__ = [
     "ApexReplacement",
     "AuthoringCleanup",
@@ -272,7 +264,7 @@ __all__ = [
     "DeleteTicketVerifier",
     "PackageDeleteAssets",
     "PackageDeleteError",
-    "PackageSnapshotVerifier",
+    "ReplacementRevisionVerifier",
     "decode_replacement_intent",
     "encode_replacement_intent",
     "require_requested_plan_matches",

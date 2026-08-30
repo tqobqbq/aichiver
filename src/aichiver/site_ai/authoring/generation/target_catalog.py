@@ -1,8 +1,10 @@
-"""Bounded, read-only package catalog used by model target selection."""
+"""Bounded, read-only commit-export catalog for model target selection."""
 
 from __future__ import annotations
 
 import json
+import shutil
+import stat
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -12,11 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
-from aichiver.site_ai.package.tree import (
-    PackageTree,
-    SITE_AI_CANDIDATE_TREE_LIMITS,
-)
-from aichiver.site_ai.source.releases import PackageReleaseStore
+from aichiver.site_ai.source.exports import CommitExportStore
 from aichiver.site_ai.workflow.state import JobSnapshot
 
 from .errors import AgentWorkflowAdapterError, TargetCatalogLimitExceeded
@@ -53,20 +51,27 @@ class TargetCatalogLimits:
 
 
 @dataclass(frozen=True, slots=True)
+class CatalogFile:
+    path: str
+    source: Path
+    size: int
+    executable: bool
+
+
+@dataclass(frozen=True, slots=True)
 class CatalogPackage:
     package_id: int
-    digest: str
+    commit_oid: str
     current_bindings: int
-    files: int
+    files: tuple[CatalogFile, ...]
     source_bytes: int
-    tree: PackageTree
 
     def index_payload(self) -> dict[str, object]:
         return {
             "package_id": self.package_id,
-            "digest": self.digest,
+            "commit_oid": self.commit_oid,
             "current_bindings": self.current_bindings,
-            "files": self.files,
+            "files": len(self.files),
             "source_bytes": self.source_bytes,
             "source": f"packages/{self.package_id}/",
         }
@@ -83,11 +88,11 @@ class TargetCatalog:
         self,
         *,
         session_scope: SessionScope,
-        releases: PackageReleaseStore,
+        exports: CommitExportStore,
         limits: TargetCatalogLimits,
     ) -> None:
         self._sessions = session_scope
-        self._releases = releases
+        self._exports = exports
         self.limits = limits
 
     def snapshot(self, apex_domain_id: int) -> TargetCatalogSnapshot:
@@ -99,7 +104,7 @@ class TargetCatalog:
                 LlmJob.target_package_id.is_not(None)
             )
             rows = (
-                db.query(SiteAiPackage.id)
+                db.query(SiteAiPackage.id, SiteAiPackage.current_commit_oid)
                 .filter(
                     SiteAiPackage.id != 0,
                     SiteAiPackage.is_active.is_(True),
@@ -127,16 +132,14 @@ class TargetCatalog:
         packages: list[CatalogPackage] = []
         files = 0
         source_bytes = 0
-        for package_id in package_ids:
-            snapshot = self._releases.current(package_id)
-            tree = PackageTree.capture(
-                snapshot.source,
-                limits=SITE_AI_CANDIDATE_TREE_LIMITS,
+        for package_id, raw_commit_oid in rows:
+            export = self._exports.materialize(
+                package_id=package_id,
+                commit_oid=raw_commit_oid,
             )
-            tree.require_digest(snapshot.digest)
-            package_files = len(tree.entries)
-            package_bytes = sum(len(entry.data) for entry in tree.entries)
-            files += package_files
+            package_files = _snapshot_files(export.source)
+            package_bytes = sum(entry.size for entry in package_files)
+            files += len(package_files)
             source_bytes += package_bytes
             if files > self.limits.max_files:
                 raise TargetCatalogLimitExceeded(
@@ -149,11 +152,10 @@ class TargetCatalog:
             packages.append(
                 CatalogPackage(
                     package_id=package_id,
-                    digest=tree.digest,
+                    commit_oid=export.revision,
                     current_bindings=int(counts.get(package_id, 0)),
                     files=package_files,
                     source_bytes=package_bytes,
-                    tree=tree,
                 )
             )
         return TargetCatalogSnapshot(apex_hostname, tuple(packages))
@@ -170,7 +172,7 @@ class TargetCatalog:
         for package in snapshot.packages:
             destination = package_root / str(package.package_id)
             destination.mkdir(mode=0o700)
-            _materialize_read_only(package.tree, destination)
+            _materialize_read_only(package.files, destination)
         index = {
             "profile": "site-ai-target-catalog-v1",
             "job_id": job.job_id,
@@ -234,11 +236,41 @@ def make_catalog_writable(root: Path) -> None:
     root.chmod(mode | 0o300)
 
 
-def _materialize_read_only(tree: PackageTree, destination: Path) -> None:
-    for entry in tree.entries:
+def _snapshot_files(root: Path) -> tuple[CatalogFile, ...]:
+    if root.is_symlink() or not root.is_dir():
+        raise AgentWorkflowAdapterError("target catalog export is unavailable")
+    files: list[CatalogFile] = []
+    for path in sorted(root.rglob("*")):
+        metadata = path.lstat()
+        if stat.S_ISLNK(metadata.st_mode):
+            raise AgentWorkflowAdapterError("target catalog export contains a symlink")
+        if stat.S_ISDIR(metadata.st_mode):
+            continue
+        if not stat.S_ISREG(metadata.st_mode):
+            raise AgentWorkflowAdapterError(
+                "target catalog export contains a special file"
+            )
+        files.append(
+            CatalogFile(
+                path=path.relative_to(root).as_posix(),
+                source=path,
+                size=metadata.st_size,
+                executable=bool(metadata.st_mode & 0o111),
+            )
+        )
+    return tuple(files)
+
+
+def _materialize_read_only(
+    entries: tuple[CatalogFile, ...],
+    destination: Path,
+) -> None:
+    for entry in entries:
         target = destination.joinpath(*entry.path.split("/"))
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target.write_bytes(entry.data)
+        shutil.copyfile(entry.source, target)
+        if target.stat().st_size != entry.size:
+            raise AgentWorkflowAdapterError("target catalog export changed during copy")
         target.chmod(0o500 if entry.executable else 0o400)
     directories = [
         destination,

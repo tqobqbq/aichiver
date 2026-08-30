@@ -2,15 +2,16 @@
 .artifacts/
 *.pyc
 __pycache__/
+.pytest_cache/
 .venv/
 .env
 .env.local
-src/aichiver.egg-info/
+*.egg-info/
 scripts/generated/*.py
 !scripts/generated/__init__.py
 frontend/node_modules/
 *.tsbuildinfo
-src/aichiver/web/dist/
+dist/
 build/
 # Local-only experiment workspace.
 /local_experiments/

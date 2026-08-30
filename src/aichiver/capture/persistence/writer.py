@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import case, or_, update
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.orm import Session
 
@@ -18,8 +18,6 @@ from .models import (
     CaptureInsertResult,
     CapturePersistenceError,
     CaptureWriteIntent,
-    _required_capture_id,
-    _required_identifier,
 )
 
 
@@ -45,10 +43,20 @@ def insert_capture(
     if not isinstance(intent, CaptureWriteIntent):
         raise TypeError("intent must be CaptureWriteIntent")
 
+    if intent.capture_kind == "get":
+        state_id = db.execute(
+            select(GetUrlState.url_id)
+            .where(GetUrlState.url_id == intent.url_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if state_id is None:
+            raise CapturePersistenceError(
+                "GET Capture state row is missing: " f"url_id={intent.url_id}"
+            )
+
     model = _CAPTURE_MODELS[intent.capture_kind]
     values: dict[str, object] = {
         "url_id": intent.url_id,
-        "proxy_endpoint_id": intent.proxy_endpoint_id,
         "http_status": intent.http_status,
         "content_type_code": intent.content_type_code,
         "final_url_override": intent.final_url_override,
@@ -85,43 +93,3 @@ def insert_capture(
             )
         candidate = next_capture_id_parts(candidate)
         collisions += 1
-
-def record_get_capture_summary(
-    db: Session,
-    *,
-    url_id: int,
-    capture_id: int,
-) -> None:
-    """Atomically retain the greatest complete GET Capture for one URL.
-
-    HTTP observations are settled independently by the standard fetch hook.
-    Updating the row even when its value remains unchanged keeps the normal
-    and clock-regressed paths to one round trip while making a missing 1:1
-    state row unambiguous.
-    """
-
-    if not isinstance(db, Session):
-        raise TypeError("GET Capture summary requires a SQLAlchemy Session")
-    normalized_url_id = _required_identifier(url_id, "url_id")
-    normalized_capture_id = _required_capture_id(capture_id, "capture_id")
-
-    is_newer = or_(
-        GetUrlState.last_complete_get_capture_id.is_(None),
-        GetUrlState.last_complete_get_capture_id < normalized_capture_id,
-    )
-    statement = (
-        update(GetUrlState)
-        .where(GetUrlState.url_id == normalized_url_id)
-        .values(
-            last_complete_get_capture_id=case(
-                (is_newer, normalized_capture_id),
-                else_=GetUrlState.last_complete_get_capture_id,
-            ),
-        )
-        .execution_options(synchronize_session=False)
-    )
-    if db.execute(statement).rowcount != 1:
-        raise CapturePersistenceError(
-            "GET Capture summary state row is missing or ambiguous: "
-            f"url_id={normalized_url_id}"
-        )

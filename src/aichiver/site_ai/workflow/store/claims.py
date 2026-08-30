@@ -98,12 +98,15 @@ class _ClaimOperations:
         renewed = self._cas_claimed(
             token,
             expected_states=(STATE_PUBLISHING,),
-            expected_digest=current.candidate_digest,
+            expected_commit_oid=current.candidate_commit_oid,
             expected_operation=current.operation,
             expected_target=current.target_package_id,
             expected_apex=current.apex_domain_id,
-            expected_activation_current=(
+            expected_activation_current_package_id=(
                 current.activation_expected_current_package_id
+            ),
+            expected_activation_current_commit_oid=(
+                current.activation_expected_current_commit_oid
             ),
             values={"claim_expires_at": expires_at},
             message="publishing claim changed before exact recovery",
@@ -142,11 +145,12 @@ class _ClaimOperations:
         expected_states: tuple[str, ...] | None,
         values: dict[str, object],
         message: str,
-        expected_digest: str | None | object = ...,
+        expected_commit_oid: str | None | object = ...,
         expected_operation: str | object = ...,
         expected_target: int | None | object = ...,
         expected_apex: int | None | object = ...,
-        expected_activation_current: int | None | object = ...,
+        expected_activation_current_package_id: int | None | object = ...,
+        expected_activation_current_commit_oid: str | None | object = ...,
     ) -> JobSnapshot:
         job = self.models.job
         conditions = [
@@ -156,11 +160,11 @@ class _ClaimOperations:
         ]
         if expected_states is not None:
             conditions.append(job.state.in_(expected_states))
-        if expected_digest is not ...:
+        if expected_commit_oid is not ...:
             conditions.append(
-                job.candidate_digest.is_(None)
-                if expected_digest is None
-                else job.candidate_digest == expected_digest
+                job.candidate_commit_oid.is_(None)
+                if expected_commit_oid is None
+                else job.candidate_commit_oid == expected_commit_oid
             )
         if expected_operation is not ...:
             conditions.append(job.operation == expected_operation)
@@ -176,12 +180,19 @@ class _ClaimOperations:
                 if expected_apex is None
                 else job.apex_domain_id == expected_apex
             )
-        if expected_activation_current is not ...:
+        if expected_activation_current_package_id is not ...:
             conditions.append(
                 job.activation_expected_current_package_id.is_(None)
-                if expected_activation_current is None
+                if expected_activation_current_package_id is None
                 else job.activation_expected_current_package_id
-                == expected_activation_current
+                == expected_activation_current_package_id
+            )
+        if expected_activation_current_commit_oid is not ...:
+            conditions.append(
+                job.activation_expected_current_commit_oid.is_(None)
+                if expected_activation_current_commit_oid is None
+                else job.activation_expected_current_commit_oid
+                == expected_activation_current_commit_oid
             )
         return self._execute_job_cas(
             token.job_id,
@@ -195,7 +206,7 @@ class _ClaimOperations:
         job_id: int,
         *,
         expected_state: str,
-        expected_digest: str | None,
+        expected_commit_oid: str | None,
         expected_claim_epoch: int,
         values: dict[str, object],
         message: str,
@@ -210,9 +221,9 @@ class _ClaimOperations:
             job.claim_owner.is_(None),
             job.claim_epoch == epoch,
             (
-                job.candidate_digest.is_(None)
-                if expected_digest is None
-                else job.candidate_digest == expected_digest
+                job.candidate_commit_oid.is_(None)
+                if expected_commit_oid is None
+                else job.candidate_commit_oid == expected_commit_oid
             ),
         ]
         if expected_operation is not ...:

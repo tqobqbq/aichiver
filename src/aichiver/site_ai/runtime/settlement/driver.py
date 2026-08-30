@@ -18,11 +18,14 @@ from aichiver.site_ai.runtime.protocol.operations import (
 from aichiver.site_ai.runtime.settlement.activation import (
     settle_activation_prepare as apply_activation_prepare,
 )
+from aichiver.site_ai.runtime.settlement.errors import OperationSelectionConflict
 from aichiver.site_ai.runtime.settlement.frontend import load_render
 from aichiver.site_ai.runtime.settlement.models import (
+    FetchObservationBaseline,
     PeriodicBinding,
     ProcessUrlBinding,
     RenderBinding,
+    StandardFetchFailureObservation,
 )
 from aichiver.site_ai.runtime.settlement.periodic import (
     load_periodic,
@@ -31,8 +34,10 @@ from aichiver.site_ai.runtime.settlement.periodic import (
 )
 from aichiver.site_ai.runtime.settlement.process_url import (
     load_process_url,
+    record_deferred_fetch_failure,
     record_process_url_failure,
     settle_process_url,
+    validate_fetch_failure_observation,
     validate_fetch_observation,
 )
 from aichiver.site_ai.runtime.settlement.transactions import require_session
@@ -40,6 +45,14 @@ from aichiver.site_ai.runtime.settlement.transactions import require_session
 
 class SettlementDriver(Protocol):
     """Operation-specific database facts surrounding package execution."""
+
+    def stage_fetch_observation(self, response: FetchedResponse) -> None: ...
+
+    def stage_fetch_failure(
+        self,
+        requested_url: str,
+        failure: BaseException,
+    ) -> None: ...
 
     def load_process_url(self, operation: ProcessUrlOperation) -> ProcessUrlBinding: ...
 
@@ -53,6 +66,11 @@ class SettlementDriver(Protocol):
         self,
         operation: ProcessUrlOperation,
         failure: BaseException,
+    ) -> None: ...
+
+    def record_deferred_fetch_failure(
+        self,
+        operation: ProcessUrlOperation,
     ) -> None: ...
 
     def settle_activation_prepare(
@@ -107,12 +125,26 @@ class PostgresSettlementDriver:
         self._periodic_overlay = periodic_overlay
         self._process_binding: ProcessUrlBinding | None = None
         self._fetch_observation: FetchedResponse | None = None
+        self._fetch_failure: StandardFetchFailureObservation | None = None
 
     def stage_fetch_observation(self, response: FetchedResponse) -> None:
         self._fetch_observation = validate_fetch_observation(
             self._process_binding,
             response,
         )
+        self._fetch_failure = None
+
+    def stage_fetch_failure(
+        self,
+        requested_url: str,
+        failure: BaseException,
+    ) -> None:
+        self._fetch_failure = validate_fetch_failure_observation(
+            self._process_binding,
+            requested_url,
+            failure,
+        )
+        self._fetch_observation = None
 
     def load_process_url(self, operation: ProcessUrlOperation) -> ProcessUrlBinding:
         binding = load_process_url(self._session, operation)
@@ -130,6 +162,8 @@ class PostgresSettlementDriver:
             operation,
             result,
             self._fetch_observation,
+            self._fetch_failure,
+            self._fetch_baseline(),
         )
 
     def record_process_url_failure(
@@ -137,7 +171,38 @@ class PostgresSettlementDriver:
         operation: ProcessUrlOperation,
         failure: BaseException,
     ) -> None:
-        record_process_url_failure(self._session_factory, operation, failure)
+        fetch_failure = self._fetch_failure
+        record_process_url_failure(
+            self._session_factory,
+            operation,
+            failure,
+            fetch_failure=fetch_failure,
+            fetch_baseline=(
+                None if fetch_failure is None else self._fetch_baseline()
+            ),
+        )
+
+    def record_deferred_fetch_failure(
+        self,
+        operation: ProcessUrlOperation,
+    ) -> None:
+        fetch_failure = self._fetch_failure
+        if fetch_failure is None:
+            return
+        record_deferred_fetch_failure(
+            self._session_factory,
+            operation,
+            fetch_failure=fetch_failure,
+            fetch_baseline=self._fetch_baseline(),
+        )
+
+    def _fetch_baseline(self) -> FetchObservationBaseline:
+        binding = self._process_binding
+        if binding is None:
+            raise OperationSelectionConflict(
+                "process URL fetch baseline is unavailable before binding"
+            )
+        return binding.fetch_baseline
 
     def load_render(self, operation: RenderOperation) -> RenderBinding:
         return load_render(self._session, operation)

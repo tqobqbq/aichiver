@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from aichiver.api.deps import db_session
@@ -15,21 +15,10 @@ from aichiver.api.routes.captures import (
     router as captures_router,
 )
 from aichiver.api.routes.domains import _domain_capture_item
-from aichiver.api.routes.executions import (
-    _capture_item as _execution_capture_item,
-    router as executions_router,
-)
-from aichiver.api.routes.review.human_labels import router as human_labels_router
 from aichiver.api.routes.replay import router as replay_router
-from aichiver.api.routes.tables.filtering import _filter_expression
-from aichiver.application.archive.manifest import _capture_manifest
 from aichiver.application.domains.models import DomainCaptureView
-from aichiver.application.review.human_labels import HumanLabelService
 from aichiver.artifact_locator import pack_artifact_id
 from aichiver.capture_identity import pack_capture_id
-from aichiver.db.models import GetCapture
-from aichiver.replay.capture_lookup import ReplaySelection
-from aichiver.replay.memento import timemap_entry
 from aichiver.time import PROJECT_EPOCH_UTC, unix_seconds
 
 CAPTURE_ID = pack_capture_id(2_097_152, 0, 1)
@@ -42,11 +31,7 @@ ARTIFACT_ID_TEXT = "9007199254740993"
 def test_capture_route_parameters_are_openapi_strings() -> None:
     app = _wire_app()
     schema = app.openapi()
-    parameters = (
-        ("/api/captures/{capture_kind}/{capture_id}", "capture_id"),
-        ("/api/executions/trace/{capture_kind}/{capture_id}", "capture_id"),
-        ("/api/human-labels/history", "subject_id"),
-    )
+    parameters = (("/api/captures/{capture_kind}/{capture_id}", "capture_id"),)
 
     for path, name in parameters:
         operation = schema["paths"][path]["get"]
@@ -58,14 +43,7 @@ def test_capture_route_parameters_are_openapi_strings() -> None:
 
 @pytest.mark.parametrize(
     "path",
-    (
-        "/api/captures/get/09007199254740993",
-        "/api/executions/trace/get/+9007199254740993",
-        (
-            "/api/human-labels/history?kind=capture_quality"
-            "&subject_kind=get_capture&subject_id=9007199254740993.0"
-        ),
-    ),
+    ("/api/captures/get/09007199254740993",),
 )
 def test_capture_route_parameters_reject_noncanonical_decimal_strings(
     path: str,
@@ -75,24 +53,6 @@ def test_capture_route_parameters_reject_noncanonical_decimal_strings(
 
     assert response.status_code == 400
 
-
-def test_generic_capture_table_filter_strictly_parses_decimal_string() -> None:
-    expression = _filter_expression(
-        GetCapture.__table__.c.id,
-        "eq",
-        CAPTURE_ID_TEXT,
-        table_name="get_captures",
-    )
-
-    assert expression.right.value == CAPTURE_ID
-    with pytest.raises(HTTPException) as exc_info:
-        _filter_expression(
-            GetCapture.__table__.c.id,
-            "eq",
-            f"0{CAPTURE_ID_TEXT}",
-            table_name="get_captures",
-        )
-    assert exc_info.value.status_code == 400
 
 
 def test_capture_serializers_preserve_bigint_and_keep_other_scalars_numeric() -> None:
@@ -109,16 +69,6 @@ def test_capture_serializers_preserve_bigint_and_keep_other_scalars_numeric() ->
         path="/page",
         request_content_type_code=5,
     )
-    selection = ReplaySelection(
-        kind="get",
-        capture=capture,
-        url=url,
-        artifact=SimpleNamespace(),
-        original_url="https://example.com/page",
-        capture_second=CAPTURE_SECOND,
-        response_content_type="text/html",
-    )
-
     capture_payload = _capture_payload(
         capture,
         "get",
@@ -134,32 +84,8 @@ def test_capture_serializers_preserve_bigint_and_keep_other_scalars_numeric() ->
             capture_second=CAPTURE_SECOND,
         )
     )
-    execution_payload = _execution_capture_item(selection)
-    manifest_payload = _capture_manifest(
-        capture,
-        capture_kind="get",
-        original_url="https://example.com/page",
-        request_content_type_code=None,
-    )
-    label_payload = HumanLabelService._subject(
-        "get_capture",
-        selection,
-    )
-    timemap_payload = timemap_entry(
-        capture_id=CAPTURE_ID,
-        capture_second=CAPTURE_SECOND,
-        original_url="https://example.com/page",
-    )
-
-    for payload in (
-        capture_payload,
-        domain_payload,
-        execution_payload,
-        manifest_payload,
-        label_payload,
-    ):
+    for payload in (capture_payload, domain_payload):
         assert payload["id"] == CAPTURE_ID_TEXT
-    assert timemap_payload["capture_id"] == CAPTURE_ID_TEXT
     assert capture_payload["url_id"] == 7
     assert type(capture_payload["url_id"]) is int
     assert capture_payload["artifact_id"] == ARTIFACT_ID_TEXT
@@ -215,8 +141,6 @@ def test_archive_create_response_uses_lossless_id_strings_and_unix_second() -> N
 def _wire_app() -> FastAPI:
     app = FastAPI()
     app.include_router(captures_router)
-    app.include_router(executions_router)
-    app.include_router(human_labels_router)
     app.include_router(replay_router)
     app.dependency_overrides[db_session] = lambda: SimpleNamespace()
     return app

@@ -15,10 +15,25 @@ import aichiver.site_ai.package.layout as package_layout_module
 from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from aichiver.site_ai.package.layout import PackageLayout, PackageLayoutError
 from aichiver.site_ai.source.repository import (
+    PackageRepository,
     PackageRepositoryError,
     repository_operation_lock,
 )
-from tests.unit.site_ai.source.support import _store
+
+
+def _store(tmp_path: Path) -> tuple[PackageLayout, PackageRepository]:
+    project = tmp_path / "project"
+    default = project / "scripts" / "site_packages" / "0"
+    default.mkdir(parents=True)
+    layout = PackageLayout(
+        state_root=tmp_path / "package-state",
+        default_package_root=default,
+        project_root=project,
+    )
+    layout.ensure_directories()
+    repository = PackageRepository(layout)
+    repository.ensure()
+    return layout, repository
 
 
 def test_layout_resolves_parent_symlinks_before_enforcing_store_separation(
@@ -57,7 +72,7 @@ def test_layout_requires_default_package_to_belong_to_main_project(
 def test_package_ids_use_full_signed_int32_with_zero_reserved_for_default(
     tmp_path: Path,
 ) -> None:
-    layout, _repository, _releases = _store(tmp_path)
+    layout, _repository = _store(tmp_path)
 
     for value in (SIGNED_INT32_MIN, -1, 0, 1, SIGNED_INT32_MAX):
         assert package_layout_module.package_id(value) == value
@@ -65,25 +80,17 @@ def test_package_ids_use_full_signed_int32_with_zero_reserved_for_default(
         if value != 0:
             assert package_layout_module.nondefault_package_id(value) == value
 
-    assert layout.accepted_ref(SIGNED_INT32_MIN) == (
-        f"refs/packages/{SIGNED_INT32_MIN}/accepted"
-    )
     assert layout.package_releases(SIGNED_INT32_MIN).name == str(SIGNED_INT32_MIN)
-    assert layout.pointer(SIGNED_INT32_MIN).name == f"{SIGNED_INT32_MIN}.json"
-    assert layout.pointer_lock(SIGNED_INT32_MIN).name == f"{SIGNED_INT32_MIN}.lock"
+    assert layout.asset_lock(SIGNED_INT32_MIN).name == f"{SIGNED_INT32_MIN}.lock"
     assert layout.candidate(str(SIGNED_INT32_MIN)).name == str(SIGNED_INT32_MIN)
-    assert layout.publishing_ref(
-        SIGNED_INT32_MIN,
-        str(SIGNED_INT32_MIN),
-        "candidate",
-    ) == (
-        f"refs/packages/{SIGNED_INT32_MIN}/publishing/" f"{SIGNED_INT32_MIN}/candidate"
+    assert layout.revision_ref(SIGNED_INT32_MIN, "a" * 40) == (
+        f"refs/packages/{SIGNED_INT32_MIN}/revisions/{'a' * 40}"
     )
 
     with pytest.raises(PackageLayoutError, match="package 0"):
         package_layout_module.nondefault_package_id(0)
     with pytest.raises(PackageLayoutError, match="package 0"):
-        layout.accepted_ref(0)
+        layout.asset_lock(0)
     for invalid in (
         True,
         SIGNED_INT32_MIN - 1,
@@ -221,7 +228,7 @@ def test_repository_operation_lock_supports_shared_holders_and_rejects_symlink(
 def test_repository_operation_lock_rejects_replacement_during_use(
     tmp_path: Path,
 ) -> None:
-    layout, _repository, _releases = _store(tmp_path)
+    layout, _repository = _store(tmp_path)
 
     with pytest.raises(PackageRepositoryError, match=r"lock (?:path )?changed"):
         with repository_operation_lock(layout):
@@ -232,7 +239,7 @@ def test_repository_operation_lock_rejects_replacement_during_use(
 def test_git_child_retains_repository_lock_after_parent_sigkill(
     tmp_path: Path,
 ) -> None:
-    layout, _repository, _releases = _store(tmp_path)
+    layout, _repository = _store(tmp_path)
     child_pid_file = tmp_path / "orphan-git-child.pid"
     child_code = (
         "from pathlib import Path; import os, time; "

@@ -21,12 +21,14 @@ from aichiver.db.models import (
 
 from aichiver.site_ai.extensions.frontier import FrontierSelection
 
-from aichiver.site_ai.runtime.settlement import (
-    OperationSelectionConflict,
-    PostgresSettlementDriver,
-)
+from aichiver.site_ai.runtime.settlement.driver import PostgresSettlementDriver
+from aichiver.site_ai.runtime.settlement.errors import OperationSelectionConflict
 
 from aichiver.site_ai.runtime.context.urls import DirectUrls
+from aichiver.site_ai.runtime.learning_rpc.proxy import (
+    UNAVAILABLE_FAST_FEEDBACK_LEASES,
+    UNAVAILABLE_LEARNING,
+)
 
 from aichiver.site_ai.runtime.protocol.operations import (
     ProcessUrlOperation,
@@ -34,8 +36,8 @@ from aichiver.site_ai.runtime.protocol.operations import (
 )
 
 from aichiver.time import decode_project_second
-
 from aichiver.url_identity import path_digest
+
 
 
 class _Packages:
@@ -53,6 +55,9 @@ def _production_driver(
                 id=1,
                 cursor=0,
                 sweep_started_at=decode_project_second(1),
+                fixed_tail=33,
+                threshold_round=1_000_000,
+                urgency_policy_version="render-test-v1",
             ),
         )
     )
@@ -73,8 +78,8 @@ def _production_driver(
         id=33,
         full_domain_id=32,
         is_https=True,
-        path="/page",
         path_digest=path_digest("/page"),
+        path="/page",
     )
     session.add(url)
     session.flush()
@@ -84,6 +89,8 @@ def _production_driver(
         session,
         packages=_Packages(),
         target_context_factory=lambda _identity: object(),
+        learning=UNAVAILABLE_LEARNING,
+        feedback_leases=UNAVAILABLE_FAST_FEEDBACK_LEASES,
         current_url_id=33,
     )
     factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)

@@ -28,19 +28,4 @@ describe('crawl API', () => {
       run_now: true,
     });
   });
-
-  it('encodes opaque cursors and exact capture IDs', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"items": []}', { status: 200 }));
-    const captureId = '9007199254740993';
-
-    await crawlApi.domains('domain/cursor', 25);
-    await crawlApi.executions('execution/cursor', 30);
-    await crawlApi.executionTrace('post', captureId);
-
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      '/api/domains?cursor=domain%2Fcursor&limit=25',
-      '/api/executions/recent?cursor=execution%2Fcursor&limit=30',
-      `/api/executions/trace/post/${captureId}`,
-    ]);
-  });
 });

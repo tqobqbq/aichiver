@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from aichiver.db.concurrency import add_or_get_on_conflict
 from aichiver.db.models import ContentTypeCode
 from aichiver.http_content_type import normalize_persisted_content_type_identity
+from aichiver.integer_limits import SIGNED_INT16_MAX
 
 _PENDING_INFO_KEY = "aichiver_pending_codebook_cache"
 CONTENT_TYPE_CODEBOOK_CACHE_MAX_ENTRIES = 4_096
@@ -66,8 +67,11 @@ class BidirectionalCodebook:
         row = lookup()
         if row is None:
             row = add_or_get_on_conflict(db, self.model(name=normalized_name), lookup)
-        _stage_publish(db, self, normalized_name, row.id)
-        return row.id
+        code_id = int(row.id)
+        if not 1 <= code_id <= SIGNED_INT16_MAX:
+            raise OverflowError("content-type codebook exhausted PostgreSQL SMALLINT ids")
+        _stage_publish(db, self, normalized_name, code_id)
+        return code_id
 
     def name_for(self, db: Session, code_id: int) -> str | None:
         with _LOCK:

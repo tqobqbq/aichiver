@@ -67,6 +67,20 @@ def readability_signal(value: str) -> dict[str, object]:
     return signal
 
 
+def readable_text_and_signal(value: str) -> tuple[str, dict[str, object]]:
+    """Extract preview text and readability evidence in one HTML parse."""
+
+    if "<" not in value or ">" not in value:
+        return value, readability_signal(value)
+    parser = _ReadabilitySignalParser(collect_readable_text=True)
+    parser.feed(value)
+    parser.close()
+    signal = parser.signal()
+    if _has_surrogate_code_point(value):
+        signal["encoding_repair"] = "surrogateescape-preserved"
+    return parser.readable_text(), signal
+
+
 def _readability_score(text_length: int, content_block_count: int) -> int:
     if text_length <= 0 or content_block_count <= 0:
         return 0
@@ -129,10 +143,13 @@ class _ReadabilitySignalParser(HTMLParser):
     _CONTENT_BLOCK_TAGS = {"p", "li", "td", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6"}
     _PARAGRAPH_TAGS = {"p", "li", "td", "blockquote", "pre"}
 
-    def __init__(self) -> None:
+    def __init__(self, *, collect_readable_text: bool = False) -> None:
         super().__init__(convert_charrefs=True)
         self._text_parser = _ReadableHtmlTextParser(
             extra_skip_tags={"nav", "header", "footer", "aside"},
+        )
+        self._readable_text_parser = (
+            _ReadableHtmlTextParser() if collect_readable_text else None
         )
         self._skip_tags = self._text_parser._skip_tags
         self._skip_stack: list[str] = []
@@ -149,6 +166,8 @@ class _ReadabilitySignalParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs) -> None:
         self._text_parser.handle_starttag(tag, attrs)
+        if self._readable_text_parser is not None:
+            self._readable_text_parser.handle_starttag(tag, attrs)
         tag_name = tag.lower()
         if tag_name == "html":
             self._record_html_language(attrs)
@@ -172,6 +191,8 @@ class _ReadabilitySignalParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         self._text_parser.handle_endtag(tag)
+        if self._readable_text_parser is not None:
+            self._readable_text_parser.handle_endtag(tag)
         tag_name = tag.lower()
         if tag_name == "title":
             self._in_title = False
@@ -203,6 +224,8 @@ class _ReadabilitySignalParser(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         self._text_parser.handle_data(data)
+        if self._readable_text_parser is not None:
+            self._readable_text_parser.handle_data(data)
         if self._in_title:
             text = data.strip()
             if text:
@@ -250,6 +273,11 @@ class _ReadabilitySignalParser(HTMLParser):
         if derived_metadata:
             signal["derived_metadata"] = derived_metadata
         return signal
+
+    def readable_text(self) -> str:
+        if self._readable_text_parser is None:
+            raise RuntimeError("readable text collection was not requested")
+        return self._readable_text_parser.text()
 
     def _derived_metadata(self) -> dict[str, str]:
         metadata: dict[str, str] = {}

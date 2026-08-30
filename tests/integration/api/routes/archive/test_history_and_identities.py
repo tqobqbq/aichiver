@@ -30,8 +30,8 @@ from aichiver.db.models import (
 )
 
 from aichiver.time import PROJECT_EPOCH_UTC, unix_seconds
-
 from aichiver.url_identity import path_digest
+
 
 EPOCH_UNIX_SECOND = unix_seconds(PROJECT_EPOCH_UTC)
 

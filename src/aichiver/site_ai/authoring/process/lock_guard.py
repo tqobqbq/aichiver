@@ -14,14 +14,15 @@ import argparse
 from contextlib import suppress
 import ctypes
 import fcntl
+import importlib
 import os
+from pathlib import Path
 import select
 import signal
 import stat
 import sys
 import time
 from collections.abc import Sequence
-
 
 _PR_SET_CHILD_SUBREAPER = 36
 _TERMINATE_REQUESTED = False
@@ -230,10 +231,31 @@ def _monitor_model(child_pid: int, owner_fd: int) -> int:
 
 
 def _settle_model_cgroup(*, root: str, invocation_id: str, worker_id: str) -> None:
-    from aichiver.site_ai.authoring.process.resources import (
-        AuthoringProcessResources,
-        cleanup_deadline,
+    module_path = Path(__file__).resolve(strict=True)
+    expected_suffix = ("aichiver", "site_ai", "authoring", "process", "lock_guard.py")
+    if tuple(module_path.parts[-len(expected_suffix) :]) != expected_suffix:
+        raise OSError("authoring lock guard package binding is invalid")
+    package_root = module_path.parents[4]
+    expected_resources = package_root / (
+        "aichiver/site_ai/authoring/process/resources.py"
     )
+    package_root_text = os.fspath(package_root)
+    sys.path.insert(0, package_root_text)
+    try:
+        resources_module = importlib.import_module(
+            "aichiver.site_ai.authoring.process.resources"
+        )
+    finally:
+        if not sys.path or sys.path[0] != package_root_text:
+            raise OSError("authoring lock guard import path changed unexpectedly")
+        del sys.path[0]
+    origin = getattr(resources_module, "__file__", None)
+    if not isinstance(origin, str) or Path(origin).resolve(
+        strict=True
+    ) != expected_resources.resolve(strict=True):
+        raise OSError("authoring lock guard resource binding is invalid")
+    AuthoringProcessResources = resources_module.AuthoringProcessResources
+    cleanup_deadline = resources_module.cleanup_deadline
 
     resources = AuthoringProcessResources.open(
         root,

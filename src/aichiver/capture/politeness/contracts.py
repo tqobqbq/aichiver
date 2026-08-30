@@ -8,11 +8,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from aichiver.capture.contracts import RateLimitDecision
-from aichiver.integer_limits import (
-    SIGNED_INT64_MAX,
-    validate_positive_signed_int32,
-    validate_positive_signed_int64,
-)
+from aichiver.integer_limits import validate_positive_signed_int32
 from aichiver.execution_gates.context import ExecutionFence
 from aichiver.execution_gates.gates import DataTransactionFence
 
@@ -71,12 +67,8 @@ DEFAULT_RATE_LIMIT_MAX_WINDOWS_PER_POLICY = 16
 
 @dataclass(frozen=True, slots=True)
 class WindowSpec:
-    duration_ns: int
+    duration_seconds: int
     limit: int
-
-    @property
-    def duration_seconds(self) -> float:
-        return self.duration_ns / 1_000_000_000.0
 
 
 def normalize_windows(
@@ -107,30 +99,25 @@ def normalize_windows(
         if isinstance(duration, bool) or not isinstance(duration, (int, float)):
             raise TypeError("rate-limit duration must be a finite number")
         duration_float = float(duration)
-        if not math.isfinite(duration_float) or duration_float <= 0:
-            raise ValueError("rate-limit duration must be finite and > 0")
-        if duration_float > SIGNED_INT64_MAX / 1_000_000_000:
-            raise ValueError("rate-limit duration exceeds signed int64 nanoseconds")
+        if not math.isfinite(duration_float) or duration_float < 1:
+            raise ValueError("rate-limit duration must be finite and at least 1 second")
+        if not duration_float.is_integer():
+            raise ValueError("rate-limit duration must use whole seconds")
+        duration_seconds = validate_positive_signed_int32(
+            int(duration_float),
+            label="rate-limit duration in seconds",
+        )
         normalized_capacity = validate_positive_signed_int32(
             capacity,
             label="rate-limit capacity",
         )
-        duration_ns = round(duration_float * 1_000_000_000)
-        if duration_ns < 1:
-            raise ValueError("rate-limit duration is below monotonic clock precision")
-        if duration_ns > SIGNED_INT64_MAX:
-            raise ValueError("rate-limit duration exceeds signed int64 nanoseconds")
-        duration_ns = validate_positive_signed_int64(
-            duration_ns,
-            label="rate-limit duration in nanoseconds",
-        )
-        if duration_ns in seen_durations:
+        if duration_seconds in seen_durations:
             raise ValueError("rate-limit window durations must be unique")
-        seen_durations.add(duration_ns)
+        seen_durations.add(duration_seconds)
         normalized.append(
-            WindowSpec(duration_ns=duration_ns, limit=normalized_capacity)
+            WindowSpec(duration_seconds=duration_seconds, limit=normalized_capacity)
         )
-    normalized.sort(key=lambda spec: spec.duration_ns)
+    normalized.sort(key=lambda spec: spec.duration_seconds)
     return tuple(normalized)
 
 
@@ -156,11 +143,11 @@ def effective_window_specs(
     if windows is None:
         return defaults
     overrides = normalize_windows(windows, max_windows=max_windows)
-    merged = {spec.duration_ns: spec for spec in defaults}
+    merged = {spec.duration_seconds: spec for spec in defaults}
     for spec in overrides:
-        current = merged.get(spec.duration_ns)
+        current = merged.get(spec.duration_seconds)
         if current is None or spec.limit < current.limit:
-            merged[spec.duration_ns] = spec
+            merged[spec.duration_seconds] = spec
     if len(merged) > max_windows:
         raise ValueError(
             f"effective rate-limit policy may contain at most {max_windows} windows"

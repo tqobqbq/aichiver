@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypeAlias
@@ -22,6 +23,24 @@ _ForeignKeySignature: TypeAlias = tuple[
     bool,
     bool,
 ]
+
+_POSTGRESQL_IMPLICIT_CHECK_CAST_RE = re.compile(
+    r"::\s*(?:pg_catalog\.)?"
+    r"(?:character\s+varying(?:\s*\(\s*\d+\s*\))?|"
+    r"double\s+precision|text)"
+    r"(?:\s*\[\s*\])?",
+    re.IGNORECASE,
+)
+_BETWEEN_RE = re.compile(
+    r"(?P<expression>\b(?:[a-z_][a-z0-9_$]*\s+)?[a-z_][a-z0-9_$]*)"
+    r"\s+between\s+(?P<lower>[^\s]+)\s+and\s+(?P<upper>[^\s]+)",
+    re.IGNORECASE,
+)
+_IN_RE = re.compile(
+    r"(?P<expression>\b[a-z_][a-z0-9_$]*)\s+in\s+"
+    r"(?P<values>'(?:[^']|'')*'(?:\s*,\s*'(?:[^']|'')*')+)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,25 +341,26 @@ def _actual_check_signatures(
 
 def _normalize_check_expression(expression: object) -> str:
     normalized = " ".join(
-        str(expression)
+        _POSTGRESQL_IMPLICIT_CHECK_CAST_RE.sub("", str(expression))
         .lower()
         .replace('"', "")
         .replace("(", " ")
         .replace(")", " ")
         .split()
     )
-    parts = normalized.split()
-    if len(parts) == 5 and parts[1] == "between" and parts[3] == "and":
-        return normalized
-    if (
-        len(parts) == 7
-        and parts[1] == ">="
-        and parts[3] == "and"
-        and parts[4] == parts[0]
-        and parts[5] == "<="
-    ):
-        return f"{parts[0]} between {parts[2]} and {parts[6]}"
-    return normalized
+    normalized = _BETWEEN_RE.sub(
+        lambda match: (
+            f"{match.group('expression')} >= {match.group('lower')} and "
+            f"{match.group('expression')} <= {match.group('upper')}"
+        ),
+        normalized,
+    )
+    return _IN_RE.sub(
+        lambda match: (
+            f"{match.group('expression')} = any array[{match.group('values')}]"
+        ),
+        normalized,
+    )
 
 
 def _format_check_signature(signature: tuple[str | None, str]) -> str:

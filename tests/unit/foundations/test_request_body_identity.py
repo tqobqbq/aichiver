@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from sqlalchemy import ForeignKeyConstraint, Text, UniqueConstraint
-
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 
 import aichiver.db.models as models
@@ -47,15 +46,19 @@ def test_request_artifact_and_url_identity_schema_is_canonical_on_postgresql() -
     assert {
         str(foreign_key.target_fullname) for foreign_key in get_url_table.foreign_keys
     } == set()
-    get_url_unique_constraints = {
-        constraint.name: tuple(column.name for column in constraint.columns)
+    get_identity = next(
+        constraint
         for constraint in get_url_table.constraints
         if isinstance(constraint, UniqueConstraint)
-    }
-    assert get_url_unique_constraints == {
-        "uq_get_urls_identity": ("full_domain_id", "is_https", "path_digest"),
-    }
-    assert not [index for index in get_url_table.indexes if index.unique]
+    )
+    assert get_identity.name == "uq_get_urls_identity"
+    assert tuple(column.name for column in get_identity.columns) == (
+        "full_domain_id",
+        "is_https",
+        "path_digest",
+    )
+    assert isinstance(get_url_table.c.path_digest.type, PostgreSQLUUID)
+    assert get_url_table.c.path_digest.type.as_uuid is True
 
     post_url_table = models.Base.metadata.tables["post_urls"]
     assert set(post_url_table.c.keys()) == {
@@ -66,25 +69,24 @@ def test_request_artifact_and_url_identity_schema_is_canonical_on_postgresql() -
         "path",
         "request_content_type_code",
     }
-    assert isinstance(post_url_table.c.path_digest.type, PostgreSQLUUID)
-    assert post_url_table.c.path_digest.type.as_uuid is True
     assert post_url_table.c.request_content_type_code.nullable is False
     assert {
         str(foreign_key.target_fullname) for foreign_key in post_url_table.foreign_keys
     } == set()
-    post_url_unique_constraints = {
-        constraint.name: tuple(column.name for column in constraint.columns)
+    post_identity = next(
+        constraint
         for constraint in post_url_table.constraints
         if isinstance(constraint, UniqueConstraint)
-    }
-    assert post_url_unique_constraints == {
-        "uq_post_urls_identity": (
-            "full_domain_id",
-            "is_https",
-            "path_digest",
-            "request_content_type_code",
-        ),
-    }
+    )
+    assert post_identity.name == "uq_post_urls_identity"
+    assert tuple(column.name for column in post_identity.columns) == (
+        "full_domain_id",
+        "is_https",
+        "path_digest",
+        "request_content_type_code",
+    )
+    assert isinstance(post_url_table.c.path_digest.type, PostgreSQLUUID)
+    assert post_url_table.c.path_digest.type.as_uuid is True
 
     post_capture_table = models.Base.metadata.tables["post_captures"]
     assert post_capture_table.c.request_artifact_id.nullable is False

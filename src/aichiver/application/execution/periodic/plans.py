@@ -52,7 +52,6 @@ def update_crawl_plan(
 ) -> dict[str, object]:
     values: dict[str, object] = {
         "schedule_version": CrawlPlan.schedule_version + 1,
-        "updated_at": text(PROJECT_SECOND_NOW_SQL),
     }
     if enabled is not None:
         values["enabled"] = enabled
@@ -99,8 +98,6 @@ def _serialize(row: CrawlPlan) -> dict[str, object]:
         "last_run_at": unix_seconds(row.last_run_at),
         "consecutive_failures": row.consecutive_failures,
         "last_error": row.last_error,
-        "created_at": unix_seconds(row.created_at),
-        "updated_at": unix_seconds(row.updated_at),
     }
 
 

@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 import json
 import re
 
+from aichiver.strict_json import strict_json_loads
+
 STATUS = "failed"
 INVOCATION_KIND = "InvocationFailed"
 VALIDATION_KIND = "ValidationFailure"
@@ -13,7 +15,7 @@ NO_OP_KIND = "NoOpValidationRevision"
 INVOCATION_MESSAGE = "candidate execution failed"
 VALIDATION_MESSAGE = "candidate validation failed"
 NO_OP_MESSAGE = (
-    "validation revision produced no candidate digest delta; "
+    "validation revision produced no candidate commit change; "
     "change the implicated draft bytes, then validate immediately"
 )
 MAX_BYTES = 4000
@@ -156,23 +158,8 @@ def loads_summary(value: str, *, limit: int = MAX_BYTES) -> dict[str, object]:
     if encoded_size > limit:
         raise ValidationFeedbackError("validation feedback is invalid")
 
-    def reject_constant(_value: str) -> object:
-        raise ValidationFeedbackError("validation feedback is non-finite")
-
-    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        result: dict[str, object] = {}
-        for key, item in pairs:
-            if key in result:
-                raise ValidationFeedbackError("validation feedback has duplicate keys")
-            result[key] = item
-        return result
-
     try:
-        decoded = json.loads(
-            value,
-            parse_constant=reject_constant,
-            object_pairs_hook=unique_object,
-        )
+        decoded = strict_json_loads(value)
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValidationFeedbackError("validation feedback is invalid") from exc
     if type(decoded) is not dict:

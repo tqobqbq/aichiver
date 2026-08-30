@@ -64,10 +64,6 @@ def test_read_side_routes_delegate_orm_queries_to_application_owners() -> None:
         "src/aichiver/api/routes/overview.py": (
             "aichiver.application.platform.overview",
         ),
-        "src/aichiver/api/routes/tables/routes.py": (
-            "aichiver.application.platform",
-            "table_browser",
-        ),
         "src/aichiver/api/routes/captures.py": (
             "aichiver.application.archive",
             "queries",
@@ -216,9 +212,12 @@ def test_readiness_route_uses_the_runtime_authoring_facade() -> None:
     assert "get_settings" not in source
 
 
-def test_overview_status_grid_consumes_independent_runtime_slots() -> None:
-    source = _read("frontend/src/features/overview/StatusGrid.tsx")
+def test_overview_dashboard_consumes_one_aggregated_operator_payload() -> None:
+    api_source = _read("frontend/src/features/overview/api.ts")
+    dashboard_source = _read("frontend/src/features/overview/OperatorDashboard.tsx")
 
-    assert "runtime_slots" in source
-    assert "authoring_preflight" in source
-    assert "ai_provider" not in source
+    assert "'/api/overview/operator'" in api_source
+    assert "overviewApi.operator" in dashboard_source
+    assert "payload?.execution_readiness" in dashboard_source
+    assert "payload?.runtime" in dashboard_source
+    assert "payload?.site_ai" in dashboard_source

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import html
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from site_package_sdk import CaptureRef
 from aichiver.api.deps import db_session
+from aichiver.api.origin import canonical_origin, request_uses_origin
 from aichiver.application.archive import queries as archive_queries
 from aichiver.replay import capture_lookup
 from aichiver.request_identity import render_http_content_type
@@ -41,8 +42,8 @@ def render_package_capture(
     service: PackageRenderService = Depends(package_render_service),
 ) -> Response:
     settings = get_settings()
-    is_render_origin = _uses_origin(request, settings.package_render_origin)
-    is_app_origin = _uses_origin(request, settings.app_origin)
+    is_render_origin = request_uses_origin(request, settings.package_render_origin)
+    is_app_origin = request_uses_origin(request, settings.app_origin)
     if not is_render_origin and not is_app_origin:
         raise HTTPException(status_code=404, detail="not_found")
 
@@ -152,7 +153,7 @@ def _wrapper(url: str, capture: CaptureRef, settings: Settings) -> HTMLResponse:
         'sandbox="allow-scripts allow-forms allow-same-origin" '
         'referrerpolicy="no-referrer"></iframe></body></html>'
     )
-    package_origin = _origin(settings.package_render_origin)
+    package_origin = canonical_origin(settings.package_render_origin)
     return HTMLResponse(
         document,
         headers={
@@ -175,39 +176,12 @@ def _payload_headers(settings: Settings) -> dict[str, str]:
             "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob:; media-src 'self' data: blob:; "
             "connect-src 'self'; form-action 'self'; "
-            f"frame-ancestors {_origin(settings.app_origin)}"
+            f"frame-ancestors {canonical_origin(settings.app_origin)}"
         ),
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
         "Cross-Origin-Resource-Policy": "same-site",
     }
-
-
-def _uses_origin(request: Request, configured: str) -> bool:
-    expected = urlsplit(configured)
-    actual_port = request.url.port or (443 if request.url.scheme == "https" else 80)
-    expected_port = expected.port or (443 if expected.scheme == "https" else 80)
-    return (
-        request.url.scheme.casefold(),
-        (request.url.hostname or "").casefold(),
-        actual_port,
-    ) == (
-        expected.scheme.casefold(),
-        (expected.hostname or "").casefold(),
-        expected_port,
-    )
-
-
-def _origin(value: str) -> str:
-    parts = urlsplit(value)
-    port = parts.port
-    default = 443 if parts.scheme == "https" else 80
-    host = (
-        f"[{parts.hostname}]"
-        if parts.hostname and ":" in parts.hostname
-        else parts.hostname
-    )
-    return f"{parts.scheme}://{host}{f':{port}' if port is not None and port != default else ''}"
 
 
 __all__ = ["package_render_service", "router"]

@@ -2,7 +2,8 @@ import { useEffect, useMemo } from 'react';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { siteAiApi, siteAiKeys } from '../api';
 import type { SiteAiJob, SiteAiJobState } from '../types';
-import { CursorLoadMore, QueryState, formatUnix } from '@/shared/components/Console';
+import { domainKeys } from '@/shared/api/domains';
+import { CursorLoadMore, QueryState } from '@/shared/components/Console';
 import { Panel } from '@/shared/components/Panel';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
 import { humanizeStatus, statusTone } from '@/shared/lib/status';
@@ -50,7 +51,7 @@ export const JobList = ({
   useEffect(() => {
     if (jobs.dataUpdatedAt === 0) return;
     void Promise.all([
-      queryClient.invalidateQueries({ queryKey: siteAiKeys.domains, exact: true }),
+      queryClient.invalidateQueries({ queryKey: domainKeys.all, exact: true }),
       queryClient.invalidateQueries({ queryKey: siteAiKeys.packages }),
     ]);
   }, [jobs.dataUpdatedAt, queryClient]);
@@ -73,7 +74,7 @@ export const JobList = ({
             >
               <div>
                 <strong>#{row.job_id} · {row.operation}</strong>
-                <small>apex {row.apex_domain_id ?? 'n/a'} · package {row.target_package_id ?? 'undecided'} · {formatUnix(row.updated_at)}</small>
+                <small>apex {row.apex_domain_id ?? 'n/a'} · package {row.target_package_id ?? 'undecided'}</small>
               </div>
               <span className={`pill ${statusTone(row.state)}`}>{humanizeStatus(row.state)}</span>
             </button>

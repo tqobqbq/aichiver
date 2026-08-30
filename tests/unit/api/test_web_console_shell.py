@@ -78,16 +78,15 @@ def test_assets_mount_serves_bundles_on_demand(tmp_path: Path) -> None:
 def test_frontend_sources_target_operational_apis() -> None:
     source = _frontend_source_text()
 
-    assert "/api/readiness" in source
+    # Overview owns the operator snapshot; the console must not rebuild it from
+    # separate readiness/status requests.
+    assert "/api/readiness" not in source
     assert "/api/overview/operator" in source
     assert "/api/frontier/summary" in source
     assert "/api/captures" in source
     assert "/api/archive/captures" in source
-    assert "/api/tables" in source
     assert "/api/archive/history" in source
     assert "/render/" in source
-    assert "/api/settings" in source
-    assert "/api/human-labels" in source
     assert "/api/site-ai/packages" in source
     assert "/api/site-ai/jobs" in source
 
@@ -95,36 +94,26 @@ def test_frontend_sources_target_operational_apis() -> None:
 def test_frontend_sources_cover_console_surfaces() -> None:
     source = _frontend_source_text()
 
-    # Status + operator dashboards.
-    assert "Readiness" in source
-    assert "Execution" in source
-    assert "Learning" in source
-    assert "Governance" in source
-    assert "Authoring provider" in source
-    assert "Search metadata" in source
+    # The operator dashboard is backed by one intentionally compact payload.
+    assert "Execution readiness" in source
     assert "Site AI Packages" in source
     assert "Schema & Gate" in source
     assert "Runtime & Security" in source
     assert "Frontier Queue" in source
-    assert "Sweep Status" in source
-    # Crawl console, search, browsing, review surfaces.
+    # Crawl, archive search, and the two retained review surfaces.
     assert "Manual Capture" in source
     assert "Capture Timeline" in source
     assert "URL Search" in source
-    assert "Table Browser" in source
     assert "Archived Replay" in source
+    assert "Learning Status" in source
     assert "Unfinished jobs" in source
-    assert "Review Item" in source
     assert "Apex workflow" in source
     assert "Human review" in source
     assert "Package registry" in source
-    assert "Environment Configuration" in source
-    # Readiness payload fields the console must keep consuming.
-    assert "metadata_search_visible" in source
-    assert "content_search_enabled" in source
-    assert "active_package_count" in source
-    assert "updating_package_count" in source
-    assert "waiting_apex_count" in source
+    # Fields consumed from the consolidated operator payload.
+    assert "execution_readiness" in source
+    assert "current_binding_count" in source
+    assert "pending_binding_count" in source
 
 
 def test_frontend_does_not_call_removed_endpoints() -> None:
@@ -139,6 +128,11 @@ def test_frontend_does_not_call_removed_endpoints() -> None:
     assert "/api/site-ai/generate" not in source
     assert "operation: 'generate'" not in source
     assert "/api/frontier/run-next" not in source
+    assert "/api/executions" not in source
+    assert "/api/settings" not in source
+    assert "/api/tables" not in source
+    assert "/api/human-labels" not in source
+    assert "/api/search" not in source
 
 
 def test_no_authentication_surface_is_advertised() -> None:

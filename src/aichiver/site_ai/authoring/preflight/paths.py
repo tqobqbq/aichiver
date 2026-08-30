@@ -20,7 +20,7 @@ def _path_status() -> dict[str, object]:
     return {
         "repo_root": str(repo_root),
         "run_root": str(run_root),
-        "draft_root_outside_repo": outside,
+        "run_root_outside_repo": outside,
     }
 
 

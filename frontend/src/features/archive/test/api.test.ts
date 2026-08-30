@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { archiveApi } from '@/features/archive/api';
+import { captureApi } from '@/shared/api/capture';
+import { replayRenderHref } from '@/shared/api/wire';
 
 afterEach(() => vi.restoreAllMocks());
 
 describe('archive API', () => {
   it('preserves the raw URL in replay links', () => {
-    expect(archiveApi.replayHref(42, 'https://example.com/a?x=1')).toBe(
+    expect(replayRenderHref(42, 'https://example.com/a?x=1')).toBe(
       '/render/42/https://example.com/a?x=1',
     );
   });
@@ -16,7 +17,7 @@ describe('archive API', () => {
       new Response(JSON.stringify({ id: captureId }), { status: 200 }),
     );
 
-    const detail = await archiveApi.capture('get', captureId);
+    const detail = await captureApi.detail('get', captureId);
 
     expect(detail.id).toBe(captureId);
     expect(fetchMock.mock.calls[0][0]).toBe(`/api/captures/get/${captureId}`);

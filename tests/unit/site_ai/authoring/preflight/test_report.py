@@ -1,114 +1,105 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+from pathlib import Path
 
-from aichiver.site_ai.authoring.preflight.report import build_site_ai_agent_preflight
+from aichiver.site_ai.authoring.generation.capabilities import (
+    DirectAuthoringCapabilities,
+)
+from aichiver.site_ai.authoring.preflight import report
 
 
-def test_site_ai_agent_preflight_ready(monkeypatch, tmp_path) -> None:
-    repo = tmp_path / "repo"
-    reference = tmp_path / "reference"
-    run_root = tmp_path / ".aichiver-site-ai" / "runs"
-    repo.mkdir()
-    reference.mkdir()
-    reference_sha256 = "d" * 64
-    monkeypatch.setenv("AICHIVER_LLM_CLI_PROVIDER", "codex")
+def _capabilities(tmp_path: Path) -> DirectAuthoringCapabilities:
+    source = tmp_path / "source"
+    approved = tmp_path / "approved"
+    packfiles = tmp_path / "packfiles"
+    for path in (source, approved, packfiles):
+        path.mkdir()
+    return DirectAuthoringCapabilities(
+        application_dsn="postgresql://author:secret@db/aichiver",
+        artifact_packfile_root=packfiles,
+        approved_knowledge_root=approved,
+        source_read_paths=(source,),
+    )
+
+
+def _paths(monkeypatch) -> None:
     monkeypatch.setattr(
-        "aichiver.site_ai.authoring.preflight.providers.shutil.which",
-        lambda binary: f"/usr/bin/{binary}",
+        report,
+        "_path_status",
+        lambda: {"run_root_outside_repo": True},
     )
     monkeypatch.setattr(
-        "aichiver.site_ai.authoring.preflight.paths.agent_repo_root", lambda: str(repo)
+        report,
+        "_instruction_ancestry_status",
+        lambda: {"status": "ready"},
     )
+
+
+def test_site_ai_agent_preflight_requires_observed_direct_capabilities(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    capabilities = _capabilities(tmp_path)
+    _paths(monkeypatch)
     monkeypatch.setattr(
-        "aichiver.site_ai.authoring.preflight.paths.authoring_run_root",
-        lambda: str(run_root),
-    )
-    monkeypatch.setattr(
-        "aichiver.site_ai.authoring.preflight.providers._codex_permission_profile_status",
-        lambda _binary, **_kwargs: {
+        report,
+        "_provider_status",
+        lambda **_kwargs: {
             "status": "ready",
-            "profile": "aichiver_site_ai_isolated",
-            "checks": {"physical_boundary": True},
+            "permission_profile": {
+                "status": "ready",
+                "checks": {
+                    "direct_production_sql": True,
+                    "candidate_workspace_writable": True,
+                    "direct_network_enabled": True,
+                    "custom_mcp_servers_absent": True,
+                    "raw_packfile_path_available": True,
+                },
+            },
         },
     )
 
-    def runner(argv, **_kwargs):
-        if argv[-1] == "--show-toplevel":
-            return SimpleNamespace(returncode=0, stdout=str(repo), stderr="")
-        return SimpleNamespace(returncode=0, stdout="a" * 40, stderr="")
-
-    result = build_site_ai_agent_preflight(
-        "postgresql://site_ai_data:secret@db/aichiver",
-        agent_reference_root=reference,
-        agent_reference_sha256=reference_sha256,
-        runner=runner,
+    result = report.build_site_ai_agent_preflight(
+        capabilities,
         authoring_cgroup_root=tmp_path / "host-cgroup",
     )
 
     assert result["status"] == "ready"
-    assert result["checks"]["cli_provider_ready"] is True
-    assert result["checks"]["mcp_server_available"] is True
-    assert result["mcp"]["checks"] == {
-        "build_surface_exact": True,
-        "build_direct_schemas": True,
-        "unknown_context_phase_rejected": True,
-        "missing_context_phase_rejected": True,
-        "stdio_runtime_source_binding": True,
-        "stdio_initialize_and_tools_list": True,
-    }
-    assert result["mcp"]["stdio_restart"] == {
-        "attempts": 2,
-        "all_ready": True,
-    }
-    assert result["mcp"]["runtime_source"] == {
-        "pinned": True,
-        "sha256": reference_sha256,
-    }
-    assert result["checks"]["database_url_configured"] is True
-    assert result["checks"]["draft_root_outside_repo"] is True
-    assert "quota" not in result
-    assert "secret" not in str(result)
+    assert all(result["checks"].values())
+    assert result["database"]["configured"] is True
+    assert "secret" not in repr(result)
 
 
-def test_site_ai_agent_preflight_reports_missing_database_url(
-    monkeypatch, tmp_path
+def test_site_ai_agent_preflight_does_not_treat_dsn_presence_as_sql_proof(
+    monkeypatch,
+    tmp_path: Path,
 ) -> None:
-    repo = tmp_path / "repo"
-    run_root = tmp_path / ".aichiver-site-ai" / "runs"
-    repo.mkdir()
-    monkeypatch.setenv("AICHIVER_LLM_CLI_PROVIDER", "codex")
+    capabilities = _capabilities(tmp_path)
+    _paths(monkeypatch)
     monkeypatch.setattr(
-        "aichiver.site_ai.authoring.preflight.providers.shutil.which",
-        lambda _binary: "/usr/bin/codex",
-    )
-    monkeypatch.setattr(
-        "aichiver.site_ai.authoring.preflight.paths.agent_repo_root", lambda: str(repo)
-    )
-    monkeypatch.setattr(
-        "aichiver.site_ai.authoring.preflight.paths.authoring_run_root",
-        lambda: str(run_root),
-    )
-    monkeypatch.setattr(
-        "aichiver.site_ai.authoring.preflight.providers._codex_permission_profile_status",
-        lambda _binary, **_kwargs: {
-            "status": "ready",
-            "profile": "aichiver_site_ai_isolated",
-            "checks": {"physical_boundary": True},
+        report,
+        "_provider_status",
+        lambda **_kwargs: {
+            "status": "not_ready",
+            "permission_profile": {
+                "status": "not_ready",
+                "checks": {
+                    "direct_production_sql": False,
+                    "candidate_workspace_writable": True,
+                    "direct_network_enabled": True,
+                    "custom_mcp_servers_absent": True,
+                    "raw_packfile_path_available": True,
+                },
+            },
         },
     )
 
-    def runner(argv, **_kwargs):
-        if argv[-1] == "--show-toplevel":
-            return SimpleNamespace(returncode=0, stdout=str(repo), stderr="")
-        return SimpleNamespace(returncode=0, stdout="b" * 40, stderr="")
-
-    result = build_site_ai_agent_preflight(
-        None,
-        runner=runner,
+    result = report.build_site_ai_agent_preflight(
+        capabilities,
         authoring_cgroup_root=tmp_path / "host-cgroup",
     )
 
+    assert result["database"]["configured"] is True
+    assert result["checks"]["direct_production_sql"] is False
     assert result["status"] == "not_ready"
-    assert result["checks"]["database_url_configured"] is False
-    assert "AICHIVER_DATABASE_URL is not configured" in result["reasons"]
+    assert "application DSN is not usable inside Codex sandbox" in result["reasons"]

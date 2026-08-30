@@ -17,7 +17,7 @@ from aichiver.site_ai.workflow.delete.models import (
     DeleteReconcileReport,
     DeleteTicket,
     PackageDeleteAssets,
-    PackageSnapshotVerifier,
+    ReplacementRevisionVerifier,
     decode_replacement_intent,
     require_requested_plan_matches,
 )
@@ -42,12 +42,12 @@ class PackageDeleteCoordinator:
         self,
         session_factory: Callable[[], Session],
         *,
-        snapshots: PackageSnapshotVerifier,
+        revisions: ReplacementRevisionVerifier,
         assets: PackageDeleteAssets,
         models: WorkflowModels | None = None,
     ) -> None:
         self.session_factory = session_factory
-        self.snapshots = snapshots
+        self.revisions = revisions
         self.assets = assets
         self.models = models or default_workflow_models()
 
@@ -103,7 +103,7 @@ class PackageDeleteCoordinator:
             raise WorkflowInvariantError("delete coordinator state is invalid")
 
         for package_id in plan.replacement_package_ids:
-            self.snapshots.require_available(package_id)
+            self.revisions.require_available(package_id)
         try:
             with self._transaction() as store:
                 outcome = store.finalize(

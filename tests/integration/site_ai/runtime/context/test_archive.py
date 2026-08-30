@@ -34,7 +34,7 @@ from aichiver.settings import ExecutionSettings, Settings
 
 from aichiver.site_ai.runtime.context.archive import DirectArchive
 
-from aichiver.site_ai.runtime.context import archive as direct_archive_module
+import aichiver.site_ai.runtime.context.archive as direct_archive_module
 
 from aichiver.storage.factory import build_artifact_storage
 
@@ -133,7 +133,6 @@ def test_direct_archive_postgresql_get_graph_summary_and_transient_metadata(
             row.artifact_id,
             row.url_id,
             row.content_type_code,
-            row.proxy_endpoint_id,
             row.http_status,
             row.final_url_override,
         )
@@ -143,7 +142,6 @@ def test_direct_archive_postgresql_get_graph_summary_and_transient_metadata(
             captures[0].artifact_id,
             captures[0].url_id,
             captures[0].content_type_code,
-            None,
             206,
             "https://cdn.archive.example/final",
         )
@@ -157,7 +155,7 @@ def test_direct_archive_postgresql_get_graph_summary_and_transient_metadata(
     assert url_row is not None
     state = postgres_session.get(GetUrlState, int(url_row.id))
     assert state is not None
-    assert state.last_complete_get_capture_id == first.id
+    assert max(capture.id for capture in captures) == first.id
     assert state.last_http_status is None
 
     replayed = postgres_direct_archive.read(
@@ -266,13 +264,13 @@ def test_direct_archive_postgresql_late_failure_rolls_back_entire_savepoint(
     postgres_direct_archive: DirectArchive,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_summary(*_args, **_kwargs) -> None:
-        raise RuntimeError("forced summary failure")
+    def fail_graph_proof(*_args, **_kwargs) -> bool:
+        raise RuntimeError("forced graph proof failure")
 
     monkeypatch.setattr(
         direct_archive_module,
-        "record_get_capture_summary",
-        fail_summary,
+        "capture_write_is_persisted",
+        fail_graph_proof,
     )
     response = FetchedResponse(
         requested_url="https://rollback.example/article",
@@ -285,7 +283,7 @@ def test_direct_archive_postgresql_late_failure_rolls_back_entire_savepoint(
         final_url="https://rollback.example/article",
     )
 
-    with pytest.raises(RuntimeError, match="forced summary failure"):
+    with pytest.raises(RuntimeError, match="forced graph proof failure"):
         postgres_direct_archive.store_response(response)
 
     for model in (
@@ -301,7 +299,9 @@ def test_direct_archive_postgresql_late_failure_rolls_back_entire_savepoint(
         assert (
             postgres_session.scalar(sa.select(sa.func.count()).select_from(model)) == 0
         )
-    postgres_session.add(SiteAiPackage(id=1, is_active=True))
+    postgres_session.add(
+        SiteAiPackage(id=1, is_active=True, current_commit_oid="package-1-commit")
+    )
     postgres_session.flush()
     assert postgres_session.get(SiteAiPackage, 1) is not None
 

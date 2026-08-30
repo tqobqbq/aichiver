@@ -27,7 +27,7 @@ def build_schema_status(
 ) -> dict[str, object]:
     connection, close = _connection(bind, execution_scope=execution_scope)
     try:
-        server_version_num = _require_postgresql_connection(connection)
+        server_version_num = _postgresql_version_num(connection)
         server_version = str(
             connection.scalar(sa.text("SELECT current_setting('server_version')"))
         )
@@ -155,9 +155,7 @@ def build_schema_status(
             _close_connection(connection, execution_scope)
 
 
-def _require_postgresql_connection(connection: Connection) -> int:
-    if connection.dialect.name != "postgresql":
-        raise RuntimeError("schema inspection and reset require PostgreSQL")
+def _postgresql_version_num(connection: Connection) -> int:
     version = connection.dialect.server_version_info
     major = version[0] if version else 0
     minor = version[1] if version and len(version) > 1 else 0

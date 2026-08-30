@@ -43,6 +43,12 @@ def test_alembic_baseline_is_a_frozen_explicit_snapshot() -> None:
     assert "create_all" not in source
     assert "checkfirst" not in source
     assert "def downgrade" not in source
+    for write_only_column in (
+        "cookies_updated_at",
+        "last_failed_at",
+        "last_login_at",
+    ):
+        assert write_only_column not in source
 
 
 def test_alembic_baseline_exactly_matches_orm_table_fingerprints() -> None:
@@ -91,15 +97,18 @@ def test_alembic_fresh_baseline_compiles_as_postgresql_offline() -> None:
 
     assert completed.returncode == 0, completed.stderr
     assert "CREATE TABLE site_ai_packages" in completed.stdout
-    assert "CREATE TABLE url_blacklist_rules" in completed.stdout
-    assert "CREATE TABLE site_ai_frontend_registrations" in completed.stdout
+    assert "CREATE TABLE apex_blacklist" in completed.stdout
     assert "CREATE TABLE site_ai_frontend_release_manifests" in completed.stdout
-    assert "CREATE TABLE site_ai_frontend_release_retentions" in completed.stdout
+    assert "CREATE TABLE site_ai_frontend_registrations" not in completed.stdout
+    assert "CREATE TABLE site_ai_frontend_release_retentions" not in completed.stdout
     assert "pending_site_ai_package_id" in completed.stdout
-    assert "CREATE INDEX ix_get_captures_artifact_id_id" in completed.stdout
-    assert "CREATE INDEX ix_post_captures_response_artifact_id_id" in completed.stdout
+    assert "CREATE INDEX ix_get_captures_artifact_id_id" not in completed.stdout
+    assert "CREATE INDEX ix_post_captures_response_artifact_id_id" not in completed.stdout
     assert "CREATE INDEX ix_post_captures_url_id" in completed.stdout
     assert "evidence_json JSONB" in completed.stdout
+    assert "sample_weight" not in completed.stdout
+    assert "confidence DOUBLE PRECISION NOT NULL" in completed.stdout
+    assert "source_code SMALLINT NOT NULL" in completed.stdout
     assert "id SMALLSERIAL NOT NULL" in completed.stdout
     assert "SMALLINT NOT NULL" in completed.stdout
     assert "SERIAL NOT NULL" in completed.stdout
@@ -132,8 +141,20 @@ def test_alembic_fresh_baseline_compiles_as_postgresql_offline() -> None:
         "UNIQUE NULLS NOT DISTINCT (site_ai_package_id, apex_domain_id, task_name)"
         in completed.stdout
     )
-    assert "last_complete_get_capture_id BIGINT" in completed.stdout
+    assert "last_complete_get_capture_id" not in completed.stdout
+    assert "path_digest UUID NOT NULL" in completed.stdout
+    assert "UNIQUE (full_domain_id, is_https, path_digest)" in completed.stdout
+    assert (
+        "UNIQUE (full_domain_id, is_https, path_digest, request_content_type_code)"
+        in completed.stdout
+    )
+    assert "md5(path)" not in completed.stdout
     assert "score_version INTEGER DEFAULT 0 NOT NULL" in completed.stdout
+    assert "one_hop_score SMALLINT" in completed.stdout
+    assert "processing_completed_count INTEGER DEFAULT 0 NOT NULL" in completed.stdout
+    assert "fixed_tail INTEGER NOT NULL" in completed.stdout
+    assert "threshold_round INTEGER NOT NULL" in completed.stdout
+    assert "urgency_policy_version VARCHAR(64) NOT NULL" in completed.stdout
     assert "last_settlement_token UUID" in completed.stdout
     assert "crawler_scripts" not in completed.stdout
     assert "route_script_id" not in completed.stdout

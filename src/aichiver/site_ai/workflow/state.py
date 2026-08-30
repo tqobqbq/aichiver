@@ -22,10 +22,6 @@ from aichiver.site_ai.runtime.protocol.activation import (
     REVIEWABLE_OPERATIONS as _REVIEWABLE_OPERATIONS,
     activation_baseline_matches_operation as _activation_baseline_matches_operation,
 )
-from aichiver.site_ai.source.contracts import (
-    is_candidate_digest as _is_candidate_digest,
-    require_candidate_digest as _require_source_candidate_digest,
-)
 
 PACKAGE_UPDATING: Final = "updating"
 PACKAGE_ACTIVE: Final = "active"
@@ -138,7 +134,7 @@ ACTION_REJECT: Final = "reject"
 ACTION_ACCEPT: Final = "accept"
 REVIEW_ACTIONS: Final = frozenset({ACTION_MODIFY, ACTION_REJECT, ACTION_ACCEPT})
 
-_DIGEST_STATES: Final = frozenset(
+_CANDIDATE_STATES: Final = frozenset(
     {
         STATE_VALIDATING,
         STATE_AWAITING_REVIEW,
@@ -175,18 +171,19 @@ class JobSnapshot:
     operation: LlmOperation
     state: LlmState
     review_instruction: str | None
-    candidate_digest: str | None
+    candidate_commit_oid: str | None
     claim_owner: str | None
     claim_epoch: int
     claim_expires_at: datetime | None
     activation_expected_current_package_id: int | None = None
+    activation_expected_current_commit_oid: str | None = None
 
     @property
     def allowed_review_actions(self) -> frozenset[str]:
         return allowed_review_actions(
             self.operation,
             self.state,
-            self.candidate_digest,
+            self.candidate_commit_oid,
         )
 
 
@@ -238,7 +235,7 @@ def job_snapshot(row: object) -> JobSnapshot:
         operation=operation,
         state=state,
         review_instruction=getattr(row, "review_instruction"),
-        candidate_digest=getattr(row, "candidate_digest"),
+        candidate_commit_oid=getattr(row, "candidate_commit_oid"),
         claim_owner=getattr(row, "claim_owner"),
         claim_epoch=_nonnegative_int(
             getattr(row, "claim_epoch"),
@@ -248,6 +245,11 @@ def job_snapshot(row: object) -> JobSnapshot:
         activation_expected_current_package_id=getattr(
             row,
             "activation_expected_current_package_id",
+            None,
+        ),
+        activation_expected_current_commit_oid=getattr(
+            row,
+            "activation_expected_current_commit_oid",
             None,
         ),
     )
@@ -287,34 +289,58 @@ def require_job_snapshot(snapshot: JobSnapshot) -> JobSnapshot:
                 "draining delete workflow must be package-scoped"
             )
 
-    digest = snapshot.candidate_digest
-    if snapshot.state in _DIGEST_STATES:
-        _require_source_candidate_digest(digest)
-    elif digest is not None:
+    candidate_commit_oid = snapshot.candidate_commit_oid
+    if snapshot.state in _CANDIDATE_STATES:
+        require_commit_oid(candidate_commit_oid, label="candidate commit OID")
+    elif snapshot.state == STATE_GENERATING:
+        if candidate_commit_oid is not None:
+            require_commit_oid(
+                candidate_commit_oid,
+                label="candidate base commit OID",
+            )
+    elif candidate_commit_oid is not None:
         raise WorkflowInvariantError(
-            f"state {snapshot.state!r} must not retain a candidate digest"
+            f"state {snapshot.state!r} must not retain a candidate commit"
         )
 
-    activation_current = snapshot.activation_expected_current_package_id
+    activation_current_package_id = (
+        snapshot.activation_expected_current_package_id
+    )
+    activation_current_commit_oid = (
+        snapshot.activation_expected_current_commit_oid
+    )
     if snapshot.state in {STATE_PUBLISHING, STATE_ACTIVATED}:
-        if activation_current is None:
+        if activation_current_package_id is None:
             raise WorkflowInvariantError(
                 "publishing and activated jobs require a frozen activation baseline"
             )
         _signed_int32(
-            activation_current,
+            activation_current_package_id,
             label="activation expected current package id",
         )
         assert snapshot.target_package_id is not None
         if not _activation_baseline_matches_operation(
             snapshot.operation,
             snapshot.target_package_id,
-            activation_current,
+            activation_current_package_id,
         ):
             raise WorkflowInvariantError(
                 "frozen activation baseline does not match the operation"
             )
-    elif activation_current is not None:
+        if snapshot.operation == OP_CREATE:
+            if activation_current_commit_oid is not None:
+                raise WorkflowInvariantError(
+                    "create activation must have no target commit predecessor"
+                )
+        else:
+            require_commit_oid(
+                activation_current_commit_oid,
+                label="activation expected current commit OID",
+            )
+    elif (
+        activation_current_package_id is not None
+        or activation_current_commit_oid is not None
+    ):
         raise WorkflowInvariantError(
             "only publishing and activated jobs may retain an activation baseline"
         )
@@ -364,20 +390,20 @@ def require_job_snapshot(snapshot: JobSnapshot) -> JobSnapshot:
 def allowed_review_actions(
     operation: str | LlmOperation,
     state: str | LlmState,
-    candidate_digest: str | None,
+    candidate_commit_oid: str | None,
 ) -> frozenset[str]:
     """Return server-authoritative human actions for the current state."""
 
     if (
         operation in _REVIEWABLE_OPERATIONS
         and state == STATE_AWAITING_REVIEW
-        and _is_candidate_digest(candidate_digest)
+        and candidate_commit_oid is not None
     ):
         return REVIEW_ACTIONS
     if (
         operation in {*EXISTING_CHANGE_OPERATIONS, OP_REPAIR}
         and state == STATE_ACTIVATION_FAILED
-        and candidate_digest is None
+        and candidate_commit_oid is None
     ):
         return frozenset({ACTION_MODIFY})
     return frozenset()
@@ -492,6 +518,22 @@ def _nonnegative_int(value: object, *, label: str) -> int:
     return value
 
 
+def require_commit_oid(value: object, *, label: str = "commit OID") -> str:
+    """Validate only the persisted opaque-string shape.
+
+    Git object-format validation belongs exclusively to the package repository.
+    """
+
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or len(value) > 64
+    ):
+        raise WorkflowInvariantError(f"{label} must be non-empty opaque text")
+    return value
+
+
 __all__ = [
     "ACTION_ACCEPT",
     "ACTION_MODIFY",
@@ -535,6 +577,7 @@ __all__ = [
     "normalize_review_instruction",
     "require_job_state",
     "require_job_snapshot",
+    "require_commit_oid",
     "require_operation",
     "require_operation_state",
     "require_package_id",

@@ -2,22 +2,22 @@ from __future__ import annotations
 
 import html
 from time import perf_counter
-from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 
 from aichiver.api.deps import db_session
-from aichiver.replay import capture_lookup, memento_http
-from aichiver.replay.dependency_index import decide_replay_rewrite
-from aichiver.replay.memento import memento_headers_for_capture
+from aichiver.api.origin import canonical_origin, request_uses_origin
+from aichiver.api.request_body import read_bounded_request_body
+from aichiver.replay import capture_lookup
 from aichiver.replay.rewriter import (
     replay_worker_runtime_script,
     rewrite_replay_css,
     rewrite_replay_html,
     rewrite_replay_javascript,
 )
+from aichiver.replay.rewriter.decision import decide_replay_rewrite
 from aichiver.url_identity import (
     embedded_original_url,
     parse_unix_second,
@@ -32,58 +32,7 @@ from aichiver.settings import get_settings
 
 router = APIRouter(prefix="/api/replay", tags=["replay"])
 render_router = APIRouter(tags=["replay"])
-
-@router.get("/timemap", response_model=None)
-def replay_timemap(
-    url: str = Query(...),
-    timemap_format: str | None = Query(default=None, alias="format"),
-    limit: int = 1000,
-    cursor: str | None = None,
-    accept: str | None = Header(default=None, alias="Accept"),
-    db: Session = Depends(db_session),
-) -> object:
-    try:
-        result = memento_http.timemap_http_result(
-            db,
-            url=url,
-            timemap_format=timemap_format,
-            limit=limit,
-            cursor=cursor,
-            accept=accept,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except capture_lookup.ReplayStorageError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if result.is_payload:
-        return result.payload
-    return Response(content=result.content or "", media_type=result.media_type)
-
-
-@router.get("/timegate")
-def replay_timegate(
-    url: str = Query(...),
-    timestamp: int | None = Query(default=None, ge=0),
-    accept_datetime: str | None = Header(default=None, alias="Accept-Datetime"),
-    db: Session = Depends(db_session),
-) -> RedirectResponse:
-    try:
-        redirect = memento_http.timegate_redirect(
-            db,
-            url=url,
-            timestamp=timestamp,
-            accept_datetime=accept_datetime,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except capture_lookup.ReplayStorageError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if redirect is None:
-        raise HTTPException(status_code=404, detail="memento not found")
-    response = RedirectResponse(url=redirect.memento_url, status_code=302)
-    response.headers["Vary"] = "accept-datetime"
-    response.headers["Link"] = redirect.link_header
-    return response
+_REPLAY_POST_BODY_MAX_BYTES = 1 * 1024 * 1024
 
 
 @render_router.api_route("/render/{timestamp_text}/{original_url:path}", methods=["GET", "POST"])
@@ -105,7 +54,7 @@ async def render_archive(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     settings = get_settings()
-    if not _is_replay_origin(request, settings.replay_origin):
+    if not request_uses_origin(request, settings.replay_origin):
         if request.method != "GET":
             raise HTTPException(status_code=405, detail="the replay wrapper only accepts GET")
         return _wrapper_response(
@@ -130,7 +79,11 @@ async def render_archive(
         try:
             identity = normalize_http_body_identity(
                 content_type,
-                await request.body(),
+                await read_bounded_request_body(
+                    request,
+                    maximum=_REPLAY_POST_BODY_MAX_BYTES,
+                    too_large_detail="replay_post_body_too_large",
+                ),
                 fixed_boundary=settings.multipart_boundary,
             )
         except ValueError as exc:
@@ -213,7 +166,6 @@ def _payload_response(
             fixed_boundary=multipart_boundary,
         )
     headers = _payload_headers(
-        memento_headers_for_capture(selection.capture, original_url=original_url),
         app_origin=app_origin,
         replay_origin=replay_origin,
         lookup_ms=lookup_ms,
@@ -229,7 +181,7 @@ def _payload_response(
 
 
 def _wrapper_response(*, timestamp: int, original_url: str, app_origin: str, replay_origin: str) -> HTMLResponse:
-    if _origin(app_origin) == _origin(replay_origin):
+    if _configured_origin(app_origin) == _configured_origin(replay_origin):
         raise HTTPException(status_code=503, detail="APP_ORIGIN and REPLAY_ORIGIN must be different origins")
     payload_url = replay_url(replay_origin, timestamp, original_url)
     title = html.escape(f"Archived replay: {original_url}")
@@ -243,7 +195,7 @@ def _wrapper_response(*, timestamp: int, original_url: str, app_origin: str, rep
         "default-src 'none'; "
         "script-src 'unsafe-inline'; "
         "style-src 'unsafe-inline'; "
-        f"frame-src {_origin(replay_origin)}; "
+        f"frame-src {_configured_origin(replay_origin)}; "
         "base-uri 'none'; object-src 'none'"
     )
     return HTMLResponse(
@@ -258,7 +210,6 @@ def _wrapper_response(*, timestamp: int, original_url: str, app_origin: str, rep
 
 
 def _payload_headers(
-    extra: dict[str, str],
     *,
     app_origin: str,
     replay_origin: str,
@@ -274,7 +225,6 @@ def _payload_headers(
         "Server-Timing": f"archive_lookup;dur={lookup_ms:.3f}",
         "X-Archive-Candidate-Count": str(candidate_count),
         "X-Archive-Capture-Timestamp": str(capture_second),
-        **extra,
     }
 
 
@@ -306,23 +256,12 @@ def _is_javascript(content_type: str | None) -> bool:
     return media_type in {"application/javascript", "application/ecmascript", "text/javascript", "text/ecmascript"}
 
 
-def _is_replay_origin(request: Request, replay_origin: str) -> bool:
-    expected = urlsplit(replay_origin)
-    actual_port = request.url.port or (443 if request.url.scheme == "https" else 80)
-    expected_port = expected.port or (443 if expected.scheme == "https" else 80)
-    return (
-        request.url.scheme.casefold(),
-        (request.url.hostname or "").casefold(),
-        actual_port,
-    ) == (expected.scheme.casefold(), (expected.hostname or "").casefold(), expected_port)
-
-
 def _is_direct_document_navigation(request: Request) -> bool:
     return request.headers.get("sec-fetch-dest", "").casefold() == "document"
 
 
 def _payload_csp(*, app_origin: str, replay_origin: str) -> str:
-    ancestors = f"{_origin(app_origin)} {_origin(replay_origin)}"
+    ancestors = f"{_configured_origin(app_origin)} {_configured_origin(replay_origin)}"
     return (
         "default-src 'self' data: blob:; "
         "script-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; "
@@ -340,14 +279,14 @@ def _payload_csp(*, app_origin: str, replay_origin: str) -> str:
     )
 
 
-def _origin(value: str) -> str:
-    parts = urlsplit(value)
-    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.path not in {"", "/"} or parts.query or parts.fragment:
-        raise HTTPException(status_code=503, detail="invalid replay origin configuration")
-    port = parts.port
-    default = 80 if parts.scheme == "http" else 443
-    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
-    return f"{parts.scheme}://{host}{f':{port}' if port is not None and port != default else ''}"
+def _configured_origin(value: str) -> str:
+    try:
+        return canonical_origin(value)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="invalid replay origin configuration",
+        ) from exc
 
 
 __all__ = ["render_archive", "render_router", "router"]

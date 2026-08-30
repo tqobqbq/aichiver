@@ -91,7 +91,7 @@ def assert_codec(codec_html: str, html: str) -> dict:
 def render_codec_preview(codec_html: str, record: dict | None = None) -> dict:
     """Render a codec artifact with supplied or sample/default values for human/LLM review (§7.2)."""
     plan = compile_codec_html(codec_html)
-    preview_record = dict(record or _sample_record(plan.template))
+    preview_record = dict(_sample_record(plan.template) if record is None else record)
     return {
         "status": "ok",
         "html": render(plan, preview_record),

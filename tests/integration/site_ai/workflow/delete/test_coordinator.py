@@ -14,7 +14,7 @@ from aichiver.site_ai.workflow.delete.models import (
 )
 from aichiver.site_ai.workflow.delete.store import PackageDeleteStore
 from aichiver.site_ai.workflow.state import OP_DELETE, STATE_DRAINING, WorkflowConflict
-from aichiver.site_ai.workflow.store import WorkflowStore
+from aichiver.site_ai.workflow.store.store import WorkflowStore
 from tests.integration.site_ai.workflow.delete.support import (
     apex as _apex,
     database_state as _database_state,
@@ -51,20 +51,20 @@ class _Assets:
 
 
 @dataclass
-class _Snapshots:
+class _Revisions:
     events: list[object]
     available: bool = True
 
     def require_available(self, package_id: int) -> None:
-        self.events.append(("snapshot", package_id))
+        self.events.append(("revision", package_id))
         if not self.available:
-            raise RuntimeError("injected snapshot failure")
+            raise RuntimeError("injected revision failure")
 
 
-def _coordinator(database, events, *, assets=None, snapshots=None):
+def _coordinator(database, events, *, assets=None, revisions=None):
     return PackageDeleteCoordinator(
         database,
-        snapshots=snapshots or _Snapshots(events),
+        revisions=revisions or _Revisions(events),
         assets=assets or _Assets(events),
     )
 
@@ -82,7 +82,7 @@ def test_coordinator_resumes_durable_draining_intent_after_crash(database) -> No
     assert outcome.replacements == plan.replacements
     assert ("discard_workflow", 1, ticket.job_id) not in events
     assert events == [
-        ("snapshot", 2),
+        ("revision", 2),
         ("discard_package", 1, ticket.job_id),
     ]
     with database() as db:
@@ -116,18 +116,18 @@ def test_coordinator_recovers_explicit_fencing_intent_after_crash(database) -> N
         assert db.get(SiteAiPackage, 1) is None
 
 
-def test_snapshot_failure_leaves_complete_intent_for_retry(database) -> None:
+def test_revision_failure_leaves_complete_intent_for_retry(database) -> None:
     _package(database, 1)
     apex_id = _apex(database, "drain.example", current=1)
     events: list[object] = []
     coordinator = _coordinator(
         database,
         events,
-        snapshots=_Snapshots(events, available=False),
+        revisions=_Revisions(events, available=False),
     )
     ticket = coordinator.request(1).ticket
 
-    with pytest.raises(RuntimeError, match="injected snapshot failure"):
+    with pytest.raises(RuntimeError, match="injected revision failure"):
         coordinator.advance(ticket)
 
     with database() as db:
@@ -228,7 +228,10 @@ def test_new_reference_after_draining_rolls_back_final_delete(database) -> None:
 
 def test_delete_never_touches_business_tables_and_ids_are_not_reused(database) -> None:
     with database.begin() as db:
-        package = SiteAiPackage(is_active=True)
+        package = SiteAiPackage(
+            is_active=True,
+            current_commit_oid="business-package-commit",
+        )
         db.add(package)
         db.flush()
         package_id = int(package.id)
@@ -249,4 +252,3 @@ def test_delete_never_touches_business_tables_and_ids_are_not_reused(database) -
         db.add(replacement)
         db.flush()
         assert replacement.id > package_id
-

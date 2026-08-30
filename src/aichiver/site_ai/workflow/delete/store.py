@@ -183,6 +183,12 @@ class PackageDeleteStore:
                 old_operation = row.operation
                 old_state = row.state
                 old_epoch = int(row.claim_epoch)
+                old_commit_oid = row.candidate_commit_oid
+                candidate_condition = (
+                    self.models.job.candidate_commit_oid.is_(None)
+                    if old_commit_oid is None
+                    else self.models.job.candidate_commit_oid == old_commit_oid
+                )
                 result = self.db.execute(
                     update(self.models.job)
                     .where(
@@ -191,13 +197,15 @@ class PackageDeleteStore:
                         self.models.job.operation == old_operation,
                         self.models.job.state == old_state,
                         self.models.job.claim_epoch == old_epoch,
+                        candidate_condition,
                     )
                     .values(
                         operation=OP_DELETE,
                         state=STATE_FENCING,
                         review_instruction=initial_intent,
-                        candidate_digest=None,
+                        candidate_commit_oid=None,
                         activation_expected_current_package_id=None,
+                        activation_expected_current_commit_oid=None,
                         claim_owner=None,
                         claim_epoch=_next_claim_epoch(old_epoch),
                         claim_expires_at=None,
@@ -217,8 +225,9 @@ class PackageDeleteStore:
                 operation=OP_DELETE,
                 state=STATE_FENCING,
                 review_instruction=initial_intent,
-                candidate_digest=None,
+                candidate_commit_oid=None,
                 activation_expected_current_package_id=None,
+                activation_expected_current_commit_oid=None,
                 claim_owner=None,
                 # Epoch one is the first durable delete fence.  It also makes
                 # an accidentally retained epoch-zero worker stale.
@@ -465,11 +474,12 @@ class PackageDeleteStore:
                 self.models.job.state == STATE_FENCING,
                 self.models.job.claim_epoch == int(row.claim_epoch),
                 self.models.job.review_instruction == row.review_instruction,
+                self.models.job.candidate_commit_oid.is_(None),
             )
             .values(
                 state=STATE_DRAINING,
                 apex_domain_id=None,
-                candidate_digest=None,
+                candidate_commit_oid=None,
                 claim_owner=None,
                 claim_expires_at=None,
             )
@@ -527,7 +537,7 @@ class PackageDeleteStore:
         }
         if verified != set(expected.values()):
             raise WorkflowInvariantError(
-                "the complete replacement snapshot set was not verified"
+                "the complete replacement revision set was not verified"
             )
 
         package_ids = sorted({ticket.package_id, *verified})
@@ -748,4 +758,3 @@ def _next_claim_epoch(value: object) -> int:
 
 
 __all__ = ["PackageDeleteStore"]
-

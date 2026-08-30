@@ -45,7 +45,6 @@ class CaptureWriteIntent:
     response_artifact_id: int
     content_type_code: int
     request_artifact_id: int | None = None
-    proxy_endpoint_id: int | None = None
     http_status: int | None = None
     final_url_override: str | None = None
 
@@ -60,13 +59,6 @@ class CaptureWriteIntent:
             _required_artifact_id(self.request_artifact_id, "request_artifact_id")
         elif self.request_artifact_id is not None:
             raise ValueError("GET Capture cannot have request_artifact_id")
-        if self.proxy_endpoint_id is not None:
-            proxy_id = _required_identifier(
-                self.proxy_endpoint_id,
-                "proxy_endpoint_id",
-            )
-            if not -32_768 <= proxy_id <= 32_767:
-                raise ValueError("proxy_endpoint_id exceeds SMALLINT")
         if self.http_status is not None and (
             isinstance(self.http_status, bool)
             or not isinstance(self.http_status, int)

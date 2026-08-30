@@ -90,9 +90,16 @@ class SignedInt16Enum(TypeDecorator[CodedStrEnum]):
     impl = SmallInteger
     cache_ok = True
 
-    def __init__(self, enum_type: type[CodedStrEnum]) -> None:
+    def __init__(
+        self,
+        enum_type: type[CodedStrEnum],
+        *,
+        unknown_result: CodedStrEnum | None = None,
+    ) -> None:
         if not isinstance(enum_type, type) or not issubclass(enum_type, CodedStrEnum):
             raise TypeError("enum_type must derive from CodedStrEnum")
+        if unknown_result is not None and not isinstance(unknown_result, enum_type):
+            raise TypeError("unknown_result must belong to enum_type")
         members_by_code: dict[int, CodedStrEnum] = {}
         for member in enum_type:
             if member.code in members_by_code:
@@ -104,6 +111,7 @@ class SignedInt16Enum(TypeDecorator[CodedStrEnum]):
             raise ValueError("coded enum must declare at least one member")
         self.enum_type = enum_type
         self._members_by_code = members_by_code
+        self._unknown_result = unknown_result
         super().__init__()
 
     @property
@@ -124,6 +132,10 @@ class SignedInt16Enum(TypeDecorator[CodedStrEnum]):
             raise ValueError(
                 f"invalid {self.enum_type.__name__} wire value: {value!r}"
             ) from exc
+        if member is self._unknown_result:
+            raise ValueError(
+                f"invalid {self.enum_type.__name__} wire value: {value!r}"
+            )
         return member.code
 
     def process_result_value(
@@ -138,9 +150,9 @@ class SignedInt16Enum(TypeDecorator[CodedStrEnum]):
             raise ValueError(
                 f"invalid stored {self.enum_type.__name__} code: {value!r}"
             )
-        try:
-            return self._members_by_code[value]
-        except KeyError as exc:
-            raise ValueError(
-                f"unknown stored {self.enum_type.__name__} code: {value}"
-            ) from exc
+        member = self._members_by_code.get(value)
+        if member is not None:
+            return member
+        if self._unknown_result is not None:
+            return self._unknown_result
+        raise ValueError(f"unknown stored {self.enum_type.__name__} code: {value}")

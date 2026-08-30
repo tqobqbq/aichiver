@@ -1,4 +1,4 @@
-"""Package tree, layout, contract, locking, and durability primitives."""
+"""Package layout, contract, locking, and durability primitives."""
 
 from __future__ import annotations
 

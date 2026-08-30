@@ -6,6 +6,12 @@ from pathlib import Path
 from time import sleep
 from uuid import uuid4
 
+os.environ.setdefault("DISABLE_SQLALCHEMY_CEXT_RUNTIME", "1")
+os.environ.setdefault(
+    "AICHIVER_APPLICATION_DEPLOYMENT_REVISION",
+    "aichiver-test-deployment",
+)
+
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import URL, make_url
@@ -17,9 +23,6 @@ from aichiver.db.models import Base
 from aichiver.db.schema_status import PROJECT_SECOND_FUNCTION_SQL
 
 _INTEGRATION_ROOT = Path(__file__).resolve().parent
-_DEFAULT_TEST_POSTGRES_URL = (
-    "postgresql+psycopg://aichiver:aichiver@localhost:5432/aichiver"
-)
 _TEST_DATABASE_RE = re.compile(r"wa_test_[0-9a-f]{32}\Z")
 
 
@@ -41,36 +44,34 @@ def clear_codebook_caches() -> None:
 
 
 def _test_postgres_url() -> URL:
-    raw_url = (
-        os.environ.get("AICHIVER_TEST_DATABASE_URL", "").strip()
-        or os.environ.get("AICHIVER_TEST_POSTGRES_URL", "").strip()
-        or _DEFAULT_TEST_POSTGRES_URL
-    )
+    raw_url = os.environ.get("AICHIVER_TEST_POSTGRES_URL", "").strip()
+    if not raw_url:
+        pytest.fail(
+            "set AICHIVER_TEST_POSTGRES_URL for PostgreSQL integration",
+            pytrace=False,
+        )
     try:
         url = make_url(raw_url)
     except sa.exc.ArgumentError:
         pytest.fail(
-            "PostgreSQL test database URL is invalid; set "
-            "AICHIVER_TEST_DATABASE_URL",
-            pytrace=False,
-        )
-    if url.get_backend_name() != "postgresql":
-        pytest.fail(
-            "PostgreSQL tests require a PostgreSQL URL in "
-            "AICHIVER_TEST_DATABASE_URL",
+            "AICHIVER_TEST_POSTGRES_URL is not a valid database URL",
             pytrace=False,
         )
     return url.set(drivername="postgresql+psycopg")
 
 
+@pytest.fixture(scope="session")
+def postgres_admin_conninfo() -> str:
+    """Return the explicit role-test URL in psycopg/libpq form."""
+
+    return _test_postgres_url().set(drivername="postgresql").render_as_string(
+        hide_password=False
+    )
+
+
 @pytest.fixture()
 def postgres_database_name() -> str:
-    """Create one disposable, narrowly named PostgreSQL database per test.
-
-    A separate database is required because some production SQL intentionally
-    qualifies relations with ``public``. Tests therefore never redirect or
-    rebuild the ``public`` schema of the configured administrative database.
-    """
+    """Create one disposable, narrowly named PostgreSQL database per test."""
 
     database_name = f"wa_test_{uuid4().hex}"
     if _TEST_DATABASE_RE.fullmatch(database_name) is None:  # pragma: no cover
@@ -116,9 +117,10 @@ def postgres_database_name() -> str:
                         "isolated PostgreSQL test database has an unexpected owner"
                     )
         except SQLAlchemyError as exc:
-            pytest.skip(
+            pytest.fail(
                 "isolated PostgreSQL test database is unavailable at "
-                f"{display_url} ({type(exc).__name__})"
+                f"{display_url} ({type(exc).__name__})",
+                pytrace=False,
             )
 
         yield database_name
@@ -155,8 +157,10 @@ def postgres_database_name() -> str:
                                 "owner changed"
                             )
                         if int(row["connections"]) == 0:
-                            quoted_name = connection.dialect.identifier_preparer.quote(
-                                database_name
+                            quoted_name = (
+                                connection.dialect.identifier_preparer.quote(
+                                    database_name
+                                )
                             )
                             connection.execute(sa.text(f"DROP DATABASE {quoted_name}"))
                             break
@@ -186,9 +190,10 @@ def postgres_engine(postgres_database_name: str) -> sa.Engine:
                     sa.text("SELECT current_database()")
                 )
         except SQLAlchemyError as exc:
-            pytest.skip(
+            pytest.fail(
                 "could not connect to the isolated PostgreSQL test database "
-                f"({type(exc).__name__})"
+                f"({type(exc).__name__})",
+                pytrace=False,
             )
         if current_database != postgres_database_name:
             raise AssertionError(

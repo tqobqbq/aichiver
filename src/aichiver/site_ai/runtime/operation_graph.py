@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+import stat
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -13,7 +14,12 @@ from sqlalchemy.orm import Session
 
 from aichiver.db.enums import ApexDomainStatus
 from aichiver.db.models import ApexDomain, SiteAiPackage
-from aichiver.site_ai.extensions.blacklist import DirectUrlBlacklist
+from aichiver.page_reward import AuthoritativePageRewardResolver
+from aichiver.site_ai.package.layout import (
+    PackageLayout,
+    default_package_layout,
+    package_id,
+)
 from aichiver.site_ai.runtime.context.archive import DirectArchive
 from aichiver.site_ai.runtime.context.base import (
     DirectContextDependencies,
@@ -21,7 +27,6 @@ from aichiver.site_ai.runtime.context.base import (
 )
 from aichiver.site_ai.runtime.context.browser import DirectBrowserClient
 from aichiver.site_ai.runtime.context.controls import (
-    DirectFrontendRegistration,
     DirectPeriodicControl,
     PeriodicMutationOverlay,
 )
@@ -33,6 +38,14 @@ from aichiver.site_ai.runtime.frontend import (
     FrontendCurrentnessResolver,
     FrontendReleaseRepository,
 )
+from aichiver.site_ai.runtime.learning_rpc.proxy import (
+    FastFeedbackLeasePort,
+    LearningRpcProxy,
+    ReadOnlyLearningFacade,
+    UNAVAILABLE_FAST_FEEDBACK_LEASES,
+    UNAVAILABLE_LEARNING,
+    current_learning_proxy,
+)
 from aichiver.site_ai.runtime.package_registry import (
     LivePackageUnavailable,
     PackageRegistry,
@@ -43,6 +56,7 @@ from aichiver.site_ai.runtime.protocol.operations import (
     OperationEnvelope,
     PeriodicOperation,
     ProcessUrlOperation,
+    ValidationOperation,
 )
 from aichiver.site_ai.runtime.protocol.services import OperationServices
 from aichiver.site_ai.runtime.settlement.driver import SettlementDriver
@@ -52,7 +66,8 @@ from aichiver.site_ai.runtime.snapshots import (
 )
 from aichiver.site_ai.runtime.validation import ExactSnapshotResolver
 from aichiver.storage.shared import store_artifact
-
+from aichiver.storage.artifacts import ArtifactByteStorage
+from aichiver.storage.factory import ArtifactStorageProvider, build_artifact_storage
 
 SessionFactory = Callable[[], Session]
 SessionPreparer = Callable[[Session, OperationEnvelope], None]
@@ -74,7 +89,11 @@ def build_operation_service_graph(
     session_factory: SessionFactory,
     snapshot_resolver: SnapshotResolverFactory,
     settlement_driver: SettlementDriverFactory,
+    url_blacklist: object,
     prepare_session: SessionPreparer | None = None,
+    learning_proxy: LearningRpcProxy | None = None,
+    page_reward_resolver: AuthoritativePageRewardResolver | None = None,
+    resource_layout: PackageLayout | None = None,
 ) -> OperationServices:
     """Create one disposable graph without owning source-governance state."""
 
@@ -88,22 +107,61 @@ def build_operation_service_graph(
         raise TypeError("snapshot_resolver must be callable")
     if not callable(settlement_driver):
         raise TypeError("settlement_driver must be callable")
+    if not callable(getattr(url_blacklist, "matches", None)):
+        raise TypeError("url_blacklist must define matches()")
     if prepare_session is not None and not callable(prepare_session):
         raise TypeError("prepare_session must be callable or None")
+    if resource_layout is not None and type(resource_layout) is not PackageLayout:
+        raise TypeError("resource_layout must be PackageLayout or None")
+    if page_reward_resolver is not None and not callable(
+        getattr(
+            page_reward_resolver,
+            "resolve_authoritative_page_rewards",
+            None,
+        )
+    ):
+        raise TypeError("page_reward_resolver does not implement its port")
+    if learning_proxy is not None and type(learning_proxy) is not LearningRpcProxy:
+        raise TypeError("learning_proxy must be LearningRpcProxy or None")
+    raw_learning = (
+        current_learning_proxy() if learning_proxy is None else learning_proxy
+    )
+    if raw_learning is None:
+        operation_learning = UNAVAILABLE_LEARNING
+        feedback_leases = UNAVAILABLE_FAST_FEEDBACK_LEASES
+    else:
+        operation_learning = ReadOnlyLearningFacade(raw_learning)
+        feedback_leases = FastFeedbackLeasePort(raw_learning)
 
     session = session_factory()
     if not isinstance(session, Session):
         raise TypeError("session_factory must return a SQLAlchemy Session")
 
-    scratch = TemporaryDirectory(prefix="aichiver-site-ai-operation-")
+    scratch: TemporaryDirectory[str] | None = None
     http: DirectHttpClient | None = None
+    browser: DirectBrowserClient | None = None
+    storage = ArtifactStorageProvider(build_artifact_storage)
     try:
+        # Resource initialization is part of operation construction.  Keep it
+        # inside the cleanup boundary so an unsafe/missing state directory
+        # cannot strand the already-open root Session or validation scratch.
+        scratch = TemporaryDirectory(prefix="aichiver-site-ai-operation-")
+        validation_resources = Path(scratch.name) / "resources"
+        validation_resources.mkdir(mode=0o700)
+        package_layout = resource_layout
+        if type(envelope.request) is not ValidationOperation:
+            if package_layout is None:
+                package_layout = default_package_layout()
+            package_layout.ensure_directories()
         if prepare_session is not None:
             prepare_session(session, envelope)
         http = DirectHttpClient()
         browser = DirectBrowserClient()
-        archive = DirectArchive(session, http=http)
-        blacklist = DirectUrlBlacklist(session)
+        archive = DirectArchive(
+            session,
+            http=http,
+            artifact_storage=storage.get,
+        )
         registry = PackageRegistry(
             lambda package_id: _live_snapshot(
                 session,
@@ -144,7 +202,10 @@ def build_operation_service_graph(
             session,
             packages=registry,
             target_context_factory=target_context,
+            learning=operation_learning,
+            feedback_leases=feedback_leases,
             current_url_id=current_url_id,
+            page_reward_resolver=page_reward_resolver,
         )
 
         periodic_controls: dict[int, DirectPeriodicControl] = {}
@@ -165,15 +226,6 @@ def build_operation_service_graph(
                 periodic_controls[identity.package_id] = control
             return control
 
-        frontend_controls: dict[int, DirectFrontendRegistration] = {}
-
-        def frontend(identity: RouteIdentity) -> DirectFrontendRegistration:
-            control = frontend_controls.get(identity.package_id)
-            if control is None:
-                control = DirectFrontendRegistration(session, identity.package_id)
-                frontend_controls[identity.package_id] = control
-            return control
-
         def current_periodic_overlay() -> PeriodicMutationOverlay | None:
             if current_selection is None:
                 return None
@@ -189,27 +241,48 @@ def build_operation_service_graph(
             urls,
             current_periodic_overlay,
         )
+        def package_resources(selected_package_id: int) -> Path:
+            package = package_id(selected_package_id)
+            if type(envelope.request) is ValidationOperation:
+                root = validation_resources / str(package)
+                root.mkdir(mode=0o700, parents=False, exist_ok=True)
+                try:
+                    metadata = root.lstat()
+                except OSError as exc:
+                    raise RuntimeError("package resource root is unavailable") from exc
+                if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(
+                    metadata.st_mode
+                ):
+                    raise RuntimeError("package resource root is unavailable")
+                root.chmod(0o700)
+                return root
+            if package_layout is None:
+                raise RuntimeError("package resource layout is unavailable")
+            return package_layout.ensure_package_resources(package)
+
         contexts = DirectContextFactory(
             DirectContextDependencies(
                 session=session,
                 http=http,
                 browser=browser,
                 archive=archive,
+                learning=operation_learning,
                 urls=urls,
                 periodic=_UnboundControl(),
-                frontend=_UnboundControl(),
-                url_blacklist=blacklist,
+                url_blacklist=url_blacklist,
                 packages=packages,
                 store_artifact=lambda data, content_type=None: _store_artifact(
                     session,
                     data,
                     content_type,
+                    storage=storage.get(),
                 ),
                 scratch=Path(scratch.name),
+                resources_factory=package_resources,
                 apex_resolver=lambda apex_id: _resolve_apex(session, apex_id),
                 stage_fetch_observation=settlements.stage_fetch_observation,
+                stage_fetch_failure=settlements.stage_fetch_failure,
                 periodic_factory=periodic,
-                frontend_factory=frontend,
             )
         )
         contexts_cell["value"] = contexts
@@ -220,7 +293,11 @@ def build_operation_service_graph(
             FrontendReleaseRepository(),
         )
         snapshots = snapshot_resolver(session, frontend_resolver)
-        resources = _OperationResources(http=http, scratch=scratch)
+        resources = _OperationResources(
+            http=http,
+            browser=browser,
+            scratch=scratch,
+        )
         return OperationServices(
             session=session,
             registry=registry,
@@ -232,8 +309,9 @@ def build_operation_service_graph(
     except BaseException as failure:
         for label, cleanup in (
             ("Session close", session.close),
+            ("browser close", None if browser is None else browser.close),
             ("HTTP close", None if http is None else http.close),
-            ("scratch cleanup", scratch.cleanup),
+            ("scratch cleanup", None if scratch is None else scratch.cleanup),
         ):
             if cleanup is None:
                 continue
@@ -249,27 +327,35 @@ def _live_snapshot(
     current_packages: CurrentPackageSnapshots,
     package_id: int,
 ) -> PackageSnapshot:
-    active = session.scalar(
-        select(SiteAiPackage.is_active).where(SiteAiPackage.id == package_id)
-    )
-    if active is not True:
+    before = session.execute(
+        select(
+            SiteAiPackage.is_active,
+            SiteAiPackage.current_commit_oid,
+        ).where(SiteAiPackage.id == package_id)
+    ).one_or_none()
+    if before is None or before.is_active is not True:
         raise LivePackageUnavailable("live package is missing, inactive, or updating")
     observed = current_packages.current(package_id)
     if observed.package_id != package_id:
         raise PackageSnapshotError("live release resolver returned another package")
+    after = session.execute(
+        select(
+            SiteAiPackage.is_active,
+            SiteAiPackage.current_commit_oid,
+        ).where(SiteAiPackage.id == package_id)
+    ).one_or_none()
     if (
-        session.scalar(
-            select(SiteAiPackage.is_active).where(SiteAiPackage.id == package_id)
-        )
-        is not True
+        after is None
+        or after.is_active is not True
+        or after.current_commit_oid != before.current_commit_oid
+        or (package_id != 0 and observed.revision != after.current_commit_oid)
     ):
         raise LivePackageUnavailable("live package changed state while pinning")
     return PackageSnapshot(
         package_id=package_id,
         source=observed.source,
-        digest=observed.digest,
+        revision=observed.revision,
         kind="live",
-        commit_oid=observed.commit_oid,
     )
 
 
@@ -283,21 +369,23 @@ class _UnboundControl:
 @dataclass(slots=True)
 class _OperationResources:
     http: DirectHttpClient
+    browser: DirectBrowserClient
     scratch: TemporaryDirectory[str]
 
     def close(self) -> None:
         failure: BaseException | None = None
-        try:
-            self.http.close()
-        except BaseException as exc:
-            failure = exc
-        try:
-            self.scratch.cleanup()
-        except BaseException as exc:
-            if failure is None:
-                failure = exc
-            else:
-                failure.add_note(f"scratch cleanup also failed: {exc}")
+        for label, cleanup in (
+            ("browser", self.browser.close),
+            ("HTTP", self.http.close),
+            ("scratch", self.scratch.cleanup),
+        ):
+            try:
+                cleanup()
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+                else:
+                    failure.add_note(f"{label} cleanup also failed: {exc}")
         if failure is not None:
             raise failure
 
@@ -326,12 +414,19 @@ def _store_artifact(
     session: Session,
     data: object,
     content_type: object,
+    *,
+    storage: ArtifactByteStorage,
 ) -> int:
     if type(data) is not bytes:
         raise TypeError("artifact data must be bytes")
     if content_type is not None and not isinstance(content_type, str):
         raise TypeError("artifact content_type must be text or None")
-    artifact = store_artifact(session, data, content_type)
+    artifact = store_artifact(
+        session,
+        data,
+        content_type,
+        storage=storage,
+    )
     return int(artifact.id)
 
 

@@ -9,7 +9,6 @@ def test_execution_gates_have_one_canonical_layout() -> None:
         "__init__.py",
         "context.py",
         "models.py",
-        "url_policy.py",
     }
     assert {path.name for path in (route_root / "admission").glob("*.py")} == {
         "__init__.py",
@@ -20,7 +19,6 @@ def test_execution_gates_have_one_canonical_layout() -> None:
     assert {path.name for path in (route_root / "gates").glob("*.py")} == {
         "__init__.py",
         "contracts.py",
-        "memory.py",
         "models.py",
         "quarantine.py",
     }
@@ -36,8 +34,10 @@ def test_execution_gates_have_one_canonical_layout() -> None:
     for old_leaf in (
         "execution_context.py",
         "gates.py",
+        "gates/memory.py",
         "routing.py",
         "postgres_gates.py",
+        "url_policy.py",
     ):
         assert (route_root / old_leaf).exists() is False
 

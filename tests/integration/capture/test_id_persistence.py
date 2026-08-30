@@ -137,16 +137,15 @@ def test_real_postgres_collision_increments_only_duration_and_proves_graph(
 
     postgres_session.commit()
 
-    # Capture FKs are intentionally absent, so PostgreSQL accepts this missing
-    # proxy reference; the application graph proof must still reject it.
+    # Capture FKs are intentionally absent, so PostgreSQL accepts a missing
+    # Artifact reference; the application graph proof must still reject it.
     orphan_id = pack_capture_id(124, 0, 42)
     postgres_session.add(
         GetCapture(
             id=orphan_id,
-            artifact_id=first.artifact_id,
+            artifact_id=9_000_000_000_000_000_000,
             url_id=first.url_id,
             content_type_code=first.persistence_receipt.intent.content_type_code,
-            proxy_endpoint_id=32_767,
             http_status=200,
         )
     )

@@ -1,12 +1,12 @@
 import re
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[2]
 CORE_DOCS = (
     "README.md",
     "docs/requirements-and-framework.md",
     "docs/architecture.md",
+    "docs/site-ai-package-runtime-contract.md",
     "docs/persistence-principles.md",
     "docs/repository-structure.md",
     "docs/current-state-and-architecture-debt.md",
@@ -76,6 +76,9 @@ def test_repository_structure_matches_current_top_level_ownership() -> None:
         "src/aichiver/routes",
         "src/aichiver/web/static",
         "src/aichiver/web/templates",
+        "src/aichiver/capture/escalation",
+        "tests/unit/capture/escalation",
+        "tests/integration/capture/escalation",
     ):
         assert not (ROOT / removed).exists(), removed
 
@@ -121,7 +124,9 @@ def test_operational_docs_only_name_existing_test_files() -> None:
     assert missing == []
 
 
-def test_route_package_runtime_tree_example_documents_runtime_and_review_shapes() -> None:
+def test_route_package_runtime_tree_example_documents_runtime_and_review_shapes() -> (
+    None
+):
     route_tree = _read("docs/examples/route-package-tree.md")
 
     for identifier in (
@@ -130,15 +135,26 @@ def test_route_package_runtime_tree_example_documents_runtime_and_review_shapes(
         "route(ctx, url)",
         "can_admit_url/process_url/render",
         "periodic.py:TASKS",
+        "frontend.json",
+        '{"name":"example","static_root":"frontend/dist"}',
+        "缺失表示不注册",
+        "lifecycle没有动态register/unregister",
         "frontend.py:handle",
-        "refs/packages/42/accepted",
-        "candidate root",
-        "runtime releases",
-        "browser releases",
+        "refs/packages/<package_id>/revisions/<commit_oid>",
+        "llm_jobs.candidate_commit_oid",
+        "site_ai_packages.current_commit_oid",
+        "runtime/releases/<package_id>/<commit_oid>",
+        "frontend/<revision>",
     ):
         assert identifier in route_tree
 
-    assert "不存在 `manifest.json`" in route_tree
+    for legacy in (
+        "ctx.frontend",
+        "frontend_registered_name",
+        "frontend_static_root",
+        "refs/packages/42/accepted",
+    ):
+        assert legacy not in route_tree
 
 
 def test_template_tree_codec_reference_documents_stable_format_tokens() -> None:
@@ -154,20 +170,65 @@ def test_template_tree_codec_reference_documents_stable_format_tokens() -> None:
         assert identifier in reference
 
 
-def test_script_runtime_capabilities_reference_documents_current_policy() -> None:
-    reference = _read("docs/script-runtime-capabilities.md")
+def test_legacy_document_paths_are_redirects_not_parallel_contracts() -> None:
+    runtime_redirect = _read("docs/script-runtime-capabilities.md")
+    storage_redirect = _read("docs/site-ai-package-storage-simplification-plan.md")
+    package_redirect = _read("docs/site-ai-package-sdk-design-and-execution-plan.md")
+    layout_redirects = (
+        _read("docs/code-file-relayout-plan.md"),
+        _read("docs/code-file-relayout-execution-plan.md"),
+    )
+
+    assert "本文件不再独立维护运行契约" in runtime_redirect
+    assert "script-runtime.md" in runtime_redirect
+    assert "security.md" in runtime_redirect
+    assert "本路径只保留旧链接" in storage_redirect
+    assert "persistence-principles.md" in storage_redirect
+    assert "历史方案从 Git 追溯" in storage_redirect
+    assert "原 2026-08-18 混合设计/执行正文已拆分" in package_redirect
+    assert "site-ai-package-runtime-contract.md" in package_redirect
+    assert "site-ai-package-runtime-history.md" in package_redirect
+    for redirect in layout_redirects:
+        assert "code-file-relayout-execution-log.md" in redirect
+        assert "repository-structure.md" in redirect
+
+
+def test_current_package_runtime_contract_owns_recovery_and_links_learning_design() -> (
+    None
+):
+    contract = _read("docs/site-ai-package-runtime-contract.md")
 
     for identifier in (
-        "`router.route`",
-        "`lifecycle.prepare/trial`",
-        "`periodic.py:TASKS`",
-        "`frontend.py:handle`",
-        "`ctx.db`",
-        "应用 DSN",
-        "fully trusted",
-        "不是安全验证",
+        "Standard Fetch Facts",
+        "四个旧 fetch 字段",
+        "ID Frontier、Adaptive Gate 与 Recovery",
+        "schedule/version/token",
+        "Activation Recovery Matrix",
+        "public `FeatureVector/LearningPrediction`",
+        "host-private feedback codec",
+        "policy 为 `mode: disabled`",
+        "F0 与 Gate A–E 尚未评估",
+        "learning-link-value-and-adaptive-frontier-design.md",
     ):
-        assert identifier in reference
+        assert identifier in contract
+    for target_only in ("WP-06", "WP-07"):
+        assert target_only not in contract
+
+    assert not (ROOT / "docs/learning-activation-proposal.md").exists()
+
+    design = _read("docs/learning-link-value-and-adaptive-frontier-design.md")
+    for identifier in (
+        "机制代码已实施",
+        "mode: disabled",
+        "F0 与 Gate A–E 均未评估",
+        "HtmlLinkDirectModel",
+        "HtmlLinkExpansionModel",
+        "EXISTING_UNFETCHED",
+        "EXISTING_FETCHED",
+        "只选择最高非空历史类别",
+        "threshold_round",
+    ):
+        assert identifier in design
 
 
 def test_worker_isolation_matrix_documents_current_boundary() -> None:
@@ -200,8 +261,8 @@ def test_active_site_ai_docs_only_describe_the_fresh_package_contract() -> None:
         "README.md",
         "docs/requirements-and-framework.md",
         "docs/architecture.md",
+        "docs/site-ai-package-runtime-contract.md",
         "docs/script-runtime.md",
-        "docs/script-runtime-capabilities.md",
         "docs/script-authoring.md",
         "docs/security.md",
         "docs/repository-structure.md",
@@ -217,7 +278,6 @@ def test_active_site_ai_docs_only_describe_the_fresh_package_contract() -> None:
         "docs/review-decisions.md",
         "docs/open-questions.md",
         "docs/template-tree-codec-contract-reference.md",
-        "docs/site-ai-package-storage-simplification-plan.md",
         "docs/productization-readiness.md",
         "docs/operator-console.md",
         "docs/api-route-inventory.md",

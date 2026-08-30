@@ -5,7 +5,16 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import text
 
-from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
+from aichiver.db.models import (
+    ApexDomain,
+    FrontendReleaseManifest,
+    LlmJob,
+    SiteAiPackage,
+)
+from aichiver.site_ai.extensions.frontend import (
+    FrontendRegistrationIdentity,
+    frontend_revision_token,
+)
 from aichiver.site_ai.workflow.delete.models import DeleteConflictsRemain
 from aichiver.site_ai.workflow.delete.store import PackageDeleteStore
 from aichiver.site_ai.workflow.state import (
@@ -22,7 +31,7 @@ from aichiver.site_ai.workflow.state import (
     WorkflowConflict,
     WorkflowInvariantError,
 )
-from aichiver.site_ai.workflow.store import WorkflowStore
+from aichiver.site_ai.workflow.store.store import WorkflowStore
 from tests.integration.site_ai.workflow.delete.support import (
     NOW,
     apex as _apex,
@@ -191,11 +200,12 @@ def test_fence_takes_over_activated_writer_and_clears_activation_journal(
             target_package_id=1,
             operation=OP_REPAIR,
             state=STATE_ACTIVATED,
-            candidate_digest="a" * 64,
+            candidate_commit_oid="a" * 64,
             claim_owner="publisher",
             claim_epoch=7,
             claim_expires_at=NOW + timedelta(minutes=5),
             activation_expected_current_package_id=1,
+            activation_expected_current_commit_oid="package-1-commit",
         )
         db.add(job)
         db.flush()
@@ -209,8 +219,9 @@ def test_fence_takes_over_activated_writer_and_clears_activation_journal(
     assert fence.ticket.job_id == job_id
     assert fence.job.operation == OP_DELETE
     assert fence.job.state == STATE_FENCING
-    assert fence.job.candidate_digest is None
+    assert fence.job.candidate_commit_oid is None
     assert fence.job.activation_expected_current_package_id is None
+    assert fence.job.activation_expected_current_commit_oid is None
     assert fence.job.claim_owner is None
     assert fence.job.claim_expires_at is None
     assert fence.job.claim_epoch == token.epoch + 1
@@ -313,6 +324,50 @@ def test_default_replacement_is_durable_then_finalized_atomically(database) -> N
             assert apex.site_ai_package_id == 0
             assert apex.pending_site_ai_package_id is None
             assert apex.site_ai_package_waiting is False
+
+
+def test_finalize_atomically_removes_every_frontend_fact(database) -> None:
+    _package(database, 1)
+    apex_id = _apex(database, "frontend-delete.example", current=1)
+    registration = FrontendRegistrationIdentity("console", "frontend/dist")
+    source_revision = "package-1-commit"
+    revision = frontend_revision_token(
+        package_id=1,
+        source_revision=source_revision,
+        registration=registration,
+    )
+    with database.begin() as db:
+        package = db.get(SiteAiPackage, 1)
+        assert package is not None
+        package.frontend_registered_name = registration.name
+        package.frontend_static_root = registration.static_root
+        db.add(
+            FrontendReleaseManifest(
+                package_id=1,
+                package_revision=revision,
+                source_revision=source_revision,
+                registered_name=registration.name,
+                static_root=registration.static_root,
+                superseded_until=NOW + timedelta(minutes=5),
+            )
+        )
+
+    ticket = _fence(database, 1).ticket
+    plan = _plan(database, ticket)
+    with database.begin() as db:
+        PackageDeleteStore(db).finalize(
+            plan,
+            verified_replacement_package_ids=(0,),
+        )
+
+    with database() as db:
+        assert db.get(SiteAiPackage, 1) is None
+        assert db.get(LlmJob, ticket.job_id) is None
+        assert db.get(FrontendReleaseManifest, revision) is None
+        apex = db.get(ApexDomain, apex_id)
+        assert apex.site_ai_package_id == 0
+        assert apex.pending_site_ai_package_id is None
+        assert apex.site_ai_package_waiting is False
 
 
 def test_explicit_replacement_must_be_a_different_active_package(database) -> None:

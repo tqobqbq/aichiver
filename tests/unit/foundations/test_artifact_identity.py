@@ -11,6 +11,7 @@ from aichiver.artifact_identity import (
     MAX_ARTIFACT_SIZE_BYTES,
     artifact_advisory_lock_key,
     artifact_content_hash,
+    artifact_content_hash_hex,
     artifact_content_key,
     artifact_size_bytes,
     pack_artifact_content_key,
@@ -65,6 +66,19 @@ def test_packing_persisted_hash_prefix_is_idempotent() -> None:
         size_bytes=artifact_size_bytes(packed),
         content_hash=artifact_content_hash(packed),
     ) == packed
+
+
+@pytest.mark.parametrize("value_type", [bytes, bytearray, memoryview])
+def test_artifact_content_hash_hex_accepts_binary_buffers(value_type) -> None:
+    content_hash = bytes(range(ARTIFACT_HASH_BYTES))
+
+    assert artifact_content_hash_hex(value_type(content_hash)) == content_hash.hex()
+
+
+@pytest.mark.parametrize("value", [None, "00", b"", b"\x00" * 10, b"\x00" * 12])
+def test_artifact_content_hash_hex_rejects_invalid_values(value: object) -> None:
+    with pytest.raises(TypeError, match="content_hash"):
+        artifact_content_hash_hex(value)
 
 
 def test_content_key_uuid_order_is_size_then_hash() -> None:

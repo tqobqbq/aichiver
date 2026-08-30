@@ -77,12 +77,13 @@ def test_api_has_one_canonical_feature_owned_layout() -> None:
     assert {path.name for path in api_root.glob("*.py")} == {
         "__init__.py",
         "app.py",
-        "background.py",
         "deps.py",
         "failures.py",
         "inventory.py",
         "lifecycle.py",
+        "origin.py",
         "pagination.py",
+        "request_body.py",
         "runtime.py",
     }
     assert {path.name for path in routes_root.glob("*.py")} == {
@@ -90,15 +91,12 @@ def test_api_has_one_canonical_feature_owned_layout() -> None:
         "captures.py",
         "crawl_plans.py",
         "domains.py",
-        "executions.py",
         "frontend.py",
         "frontier.py",
         "overview.py",
         "package_render.py",
         "readiness.py",
         "replay.py",
-        "search.py",
-        "settings.py",
     }
     expected_packages = {
         "archive": {
@@ -109,7 +107,6 @@ def test_api_has_one_canonical_feature_owned_layout() -> None:
             "schemas.py",
         },
         "learning": {"__init__.py", "topic_review.py"},
-        "review": {"__init__.py", "human_labels.py"},
         "site_ai": {
             "__init__.py",
             "candidates.py",
@@ -119,22 +116,20 @@ def test_api_has_one_canonical_feature_owned_layout() -> None:
             "packages.py",
             "schemas.py",
         },
-        "tables": {
-            "__init__.py",
-            "filtering.py",
-            "routes.py",
-            "serialization.py",
-        },
     }
     for package, expected in expected_packages.items():
         assert {path.name for path in (routes_root / package).glob("*.py")} == expected
 
     for removed in (
         "background_maintenance.py",
+        "background.py",
         "keyset.py",
         "route_inventory.py",
         "routes/archive.py",
+        "routes/executions.py",
         "routes/human_labels.py",
+        "routes/search.py",
+        "routes/settings.py",
         "routes/site_ai.py",
         "routes/tables.py",
         "routes/topic_review.py",

@@ -101,9 +101,9 @@ These invariants apply only when package code chooses this codec implementation:
 - Format changes may be intentionally incompatible; do not retain obsolete
   compatibility branches that weaken validation or make bindings ambiguous.
 
-Package updates may freely replace, rename, split, merge, or delete codec files. Accepted
-Git history and candidate digest provide source review; the codec format does not impose an
-append-only filename or binding policy.
+Package updates may freely replace, rename, split, merge, or delete codec files. Exact Git
+candidate commits and the database-selected current commit provide source review and activation;
+the codec format does not impose an append-only filename or binding policy.
 
 ## Boundary
 

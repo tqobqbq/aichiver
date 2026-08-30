@@ -4,9 +4,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
-from aichiver.site_ai.source.contracts import CandidateContractError
 from aichiver.site_ai.workflow.state import (
     ClaimToken,
     OP_CHANGE,
@@ -15,6 +15,8 @@ from aichiver.site_ai.workflow.state import (
     OP_REPAIR,
     OP_REUSE,
     OP_SELECT,
+    PACKAGE_ACTIVE,
+    PACKAGE_UPDATING,
     STATE_ABORTING,
     STATE_ACTIVATED,
     STATE_ACTIVATION_FAILED,
@@ -29,16 +31,22 @@ from aichiver.site_ai.workflow.state import (
     WorkflowConflict,
     WorkflowInvariantError,
 )
-from aichiver.site_ai.workflow.store import WorkflowStore
+from aichiver.site_ai.workflow.store.store import WorkflowStore
 
-DIGEST_A = "a" * 64
-DIGEST_B = "b" * 64
+COMMIT_A = "commit-a"
+COMMIT_B = "commit-b"
 NOW = datetime(2026, 8, 4, tzinfo=UTC)
 
 
 def _add_apex(db, *, current: int = 0, hostname: str = "example.com") -> ApexDomain:
     if current and db.get(SiteAiPackage, current) is None:
-        db.add(SiteAiPackage(id=current, is_active=True))
+        db.add(
+            SiteAiPackage(
+                id=current,
+                is_active=True,
+                current_commit_oid=f"package-{current}-commit",
+            )
+        )
         db.flush()
     apex = ApexDomain(
         apex_hostname=hostname,
@@ -62,7 +70,7 @@ def _claim(store: WorkflowStore, job_id: int, owner: str = "worker-1"):
     )
 
 
-_DIGEST_STATES = frozenset(
+_CANDIDATE_STATES = frozenset(
     {
         STATE_VALIDATING,
         STATE_AWAITING_REVIEW,
@@ -89,7 +97,7 @@ def _persist_job(
         "operation": operation,
         "state": state,
         "review_instruction": "{}" if operation == OP_DELETE else None,
-        "candidate_digest": DIGEST_A if state in _DIGEST_STATES else None,
+        "candidate_commit_oid": COMMIT_A if state in _CANDIDATE_STATES else None,
         "claim_owner": None,
         "claim_epoch": 1,
         "claim_expires_at": None,
@@ -97,6 +105,12 @@ def _persist_job(
             (1 if operation in {OP_CHANGE, OP_REPAIR} else 0)
             if state in {STATE_PUBLISHING, STATE_ACTIVATED}
             else None
+        ),
+        "activation_expected_current_commit_oid": (
+            None
+            if operation == OP_CREATE
+            or state not in {STATE_PUBLISHING, STATE_ACTIVATED}
+            else "package-1-commit"
         ),
     }
     values.update(changes)
@@ -117,13 +131,12 @@ def _raw_job_values(db, job_id: int) -> tuple[object, ...]:
         row.operation,
         row.state,
         row.review_instruction,
-        row.candidate_digest,
+        row.candidate_commit_oid,
         row.claim_owner,
         row.claim_epoch,
         row.claim_expires_at,
         row.activation_expected_current_package_id,
-        row.created_at,
-        row.updated_at,
+        row.activation_expected_current_commit_oid,
     )
 
 
@@ -285,7 +298,13 @@ def test_store_accepts_negative_nondefault_package_identity(
     db,
     operation: str,
 ) -> None:
-    db.add(SiteAiPackage(id=-1, is_active=True))
+    db.add(
+        SiteAiPackage(
+            id=-1,
+            is_active=True,
+            current_commit_oid="negative-package-commit",
+        )
+    )
     db.commit()
     apex = _add_apex(db)
     state = STATE_FENCING if operation == OP_DELETE else STATE_GENERATING
@@ -310,11 +329,11 @@ def test_store_accepts_negative_nondefault_package_identity(
         STATE_REJECTING,
     ),
 )
-@pytest.mark.parametrize("digest", (None, "A" * 64, "a" * 63, "g" * 64))
-def test_store_requires_lowercase_sha256_in_every_digest_state(
+@pytest.mark.parametrize("commit_oid", (" padded", "padded "))
+def test_store_requires_a_normalized_opaque_commit_in_candidate_state(
     db,
     state: str,
-    digest: str | None,
+    commit_oid: str,
 ) -> None:
     apex = _add_apex(db, current=1)
     job_id = _persist_job(
@@ -322,20 +341,54 @@ def test_store_requires_lowercase_sha256_in_every_digest_state(
         apex.id,
         operation=OP_CREATE,
         state=state,
-        candidate_digest=digest,
+        candidate_commit_oid=commit_oid,
     )
 
     with pytest.raises(
-        CandidateContractError,
-        match="candidate digest must be lowercase SHA-256",
+        WorkflowInvariantError,
+        match="candidate commit OID must be non-empty opaque text",
     ):
         WorkflowStore(db).get_job(job_id)
+
+
+@pytest.mark.parametrize("commit_oid", (None, ""))
+def test_database_requires_a_nonempty_commit_in_candidate_states(
+    db,
+    commit_oid: str | None,
+) -> None:
+    apex = _add_apex(db, current=1)
+
+    with pytest.raises(
+        IntegrityError,
+        match="ck_llm_jobs_candidate_commit_shape",
+    ):
+        _persist_job(
+            db,
+            apex.id,
+            operation=OP_CREATE,
+            state=STATE_VALIDATING,
+            candidate_commit_oid=commit_oid,
+        )
+    db.rollback()
+
+
+@pytest.mark.parametrize("commit_oid", ("A" * 64, "g" * 40, "opaque"))
+def test_store_does_not_duplicate_git_oid_validation(db, commit_oid: str) -> None:
+    apex = _add_apex(db, current=1)
+    job_id = _persist_job(
+        db,
+        apex.id,
+        operation=OP_CREATE,
+        state=STATE_VALIDATING,
+        candidate_commit_oid=commit_oid,
+    )
+
+    assert WorkflowStore(db).get_job(job_id).candidate_commit_oid == commit_oid
 
 
 @pytest.mark.parametrize(
     ("operation", "state"),
     (
-        (OP_CREATE, STATE_GENERATING),
         (OP_REUSE, STATE_ACTIVATION_FAILED),
         (OP_SELECT, STATE_CANCELING),
         (OP_CREATE, STATE_ABORTING),
@@ -343,25 +396,37 @@ def test_store_requires_lowercase_sha256_in_every_digest_state(
         (OP_DELETE, STATE_DRAINING),
     ),
 )
-def test_store_forbids_digest_in_every_other_state(
+def test_database_forbids_candidate_commit_in_every_other_state(
     db,
     operation: str,
     state: str,
 ) -> None:
     apex = _add_apex(db, current=1)
+    with pytest.raises(
+        IntegrityError,
+        match="ck_llm_jobs_candidate_commit_shape",
+    ):
+        _persist_job(
+            db,
+            apex.id,
+            operation=operation,
+            state=state,
+            candidate_commit_oid=COMMIT_A,
+        )
+    db.rollback()
+
+
+def test_database_allows_a_candidate_base_while_generating(db) -> None:
+    apex = _add_apex(db, current=1)
     job_id = _persist_job(
         db,
         apex.id,
-        operation=operation,
-        state=state,
-        candidate_digest=DIGEST_A,
+        operation=OP_REUSE,
+        state=STATE_GENERATING,
+        candidate_commit_oid=COMMIT_A,
     )
 
-    with pytest.raises(
-        WorkflowInvariantError,
-        match=rf"state {state!r} must not retain a candidate digest",
-    ):
-        WorkflowStore(db).get_job(job_id)
+    assert WorkflowStore(db).get_job(job_id).candidate_commit_oid == COMMIT_A
 
 
 @pytest.mark.parametrize(
@@ -604,23 +669,63 @@ def test_claim_mutations_cannot_normalize_a_malformed_owner_expiry_pair(
     assert _raw_job_values(db, job_id) == before
 
 
-def test_validation_fence_binds_digest_to_current_claim_and_target(db) -> None:
+def test_validation_fence_binds_commit_to_current_claim_and_target(db) -> None:
     apex = _add_apex(db)
     store = WorkflowStore(db)
     opened = store.begin_apex_workflow(apex.id)
     db.commit()
     lease = _claim(store, opened.job_id)
     store.create_target(lease.token)
-    store.mark_validating(lease.token, DIGEST_A)
+    store.mark_validating(lease.token, COMMIT_A)
 
-    with pytest.raises(WorkflowConflict, match="digest changed"):
+    with pytest.raises(WorkflowConflict, match="commit changed"):
         store.assert_validation_fence(
             lease.token,
-            expected_digest=DIGEST_B,
+            expected_commit_oid=COMMIT_B,
         )
 
     fenced = store.assert_validation_fence(
         lease.token,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
     )
-    assert fenced.candidate_digest == DIGEST_A
+    assert fenced.candidate_commit_oid == COMMIT_A
+
+
+def test_package_coordination_carries_only_the_db_current_commit(db) -> None:
+    db.add_all(
+        (
+            SiteAiPackage(
+                id=11,
+                is_active=True,
+                current_commit_oid="active-current",
+            ),
+            SiteAiPackage(
+                id=12,
+                is_active=False,
+                current_commit_oid="updating-current",
+            ),
+            SiteAiPackage(
+                id=13,
+                is_active=False,
+                current_commit_oid=None,
+            ),
+        )
+    )
+    db.commit()
+    store = WorkflowStore(db)
+
+    coordination = {
+        item.package_id: item for item in store.list_package_coordination()
+    }
+
+    assert 0 not in coordination
+    assert db.get(SiteAiPackage, 0).current_commit_oid is None
+    assert coordination[11].status == PACKAGE_ACTIVE
+    assert coordination[11].current_commit_oid == "active-current"
+    assert coordination[12].status == PACKAGE_UPDATING
+    assert coordination[12].current_commit_oid == "updating-current"
+    assert coordination[13].status == PACKAGE_UPDATING
+    assert coordination[13].current_commit_oid is None
+    assert store.lock_package_coordination(11) == coordination[11]
+    assert store.lock_package_coordination(12) == coordination[12]
+    assert store.lock_package_coordination(13) == coordination[13]

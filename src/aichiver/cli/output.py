@@ -2,12 +2,6 @@ from __future__ import annotations
 
 import re
 
-_SENSITIVE_CONFIG_FIELDS = {
-    "capsolver_api_key",
-    "credential_encryption_key",
-    "secret_key",
-    "twocaptcha_api_key",
-}
 _SECRET_VALUE_PATTERN = re.compile(
     "(" + "sk" + r"-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})"
 )
@@ -50,20 +44,13 @@ def _public_settings_payload(settings: object) -> dict[str, object]:
     payload = settings.model_dump()
     return {
         key: "[REDACTED]"
-        if value is not None and (key in _SENSITIVE_CONFIG_FIELDS or key.endswith("database_url"))
+        if value is not None and key.endswith("database_url")
         else value
         for key, value in payload.items()
     }
 
 
-def _close_session(session: object | None) -> None:
-    close = getattr(session, "close", None)
-    if callable(close):
-        close()
-
-
 __all__ = [
-    "_close_session",
     "_public_settings_payload",
     "_redact_secret_values",
     "_sanitize_public_payload",

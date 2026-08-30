@@ -17,6 +17,7 @@ from aichiver.db.models import (
     GetUrlState,
     SiteAiPackage,
 )
+from aichiver.integer_limits import SIGNED_INT32_MAX
 from aichiver.site_ai.extensions.frontier import (
     FailureCountAction,
     ProcessingSettlement,
@@ -32,7 +33,11 @@ from aichiver.site_ai.runtime.settlement.errors import (
     OperationSelectionConflict,
     OperationSettlementError,
 )
-from aichiver.site_ai.runtime.settlement.models import ProcessUrlBinding
+from aichiver.site_ai.runtime.settlement.models import (
+    FetchObservationBaseline,
+    ProcessUrlBinding,
+    StandardFetchFailureObservation,
+)
 from aichiver.site_ai.runtime.settlement.transactions import (
     independent_session,
     read_database_project_second,
@@ -66,6 +71,28 @@ def validate_fetch_observation(
     return response
 
 
+def validate_fetch_failure_observation(
+    binding: ProcessUrlBinding | None,
+    requested_url: str,
+    failure: BaseException,
+) -> StandardFetchFailureObservation:
+    """Validate one default-hook failure for the selected canonical GET."""
+
+    if binding is None:
+        raise OperationSettlementError(
+            "fetch failure is only available after process URL binding"
+        )
+    if not isinstance(requested_url, str) or not requested_url:
+        raise ValueError("fetch failure requested_url must be non-empty text")
+    if not isinstance(failure, BaseException):
+        raise TypeError("fetch failure must be an exception")
+    if canonical_wire_url(requested_url) != binding.request.url:
+        raise OperationSettlementError(
+            "standard process fetch failure belongs to another URL"
+        )
+    return StandardFetchFailureObservation(GetUrlErrorKind(_failure_kind(failure)))
+
+
 def load_process_url(
     session: Session,
     operation: ProcessUrlOperation,
@@ -79,6 +106,10 @@ def load_process_url(
             GetUrl.is_https,
             GetUrl.path,
             GetUrlState.last_processing_attempted_at,
+            GetUrlState.last_fetch_attempted_at,
+            GetUrlState.last_fetch_success_at,
+            GetUrlState.last_http_status,
+            GetUrlState.last_fetch_error_kind,
             GetUrlState.suppression_reason,
             FullDomain.subdomain,
             ApexDomain.id,
@@ -127,6 +158,14 @@ def load_process_url(
             apex_domain_id=int(row.id),
             apex_hostname=str(row.apex_hostname),
         ),
+        fetch_baseline=FetchObservationBaseline(
+            last_fetch_attempted_at=_project_second_or_none(
+                row.last_fetch_attempted_at
+            ),
+            last_fetch_success_at=_project_second_or_none(row.last_fetch_success_at),
+            last_http_status=row.last_http_status,
+            last_fetch_error_kind=row.last_fetch_error_kind,
+        ),
     )
 
 
@@ -136,6 +175,8 @@ def settle_process_url(
     operation: ProcessUrlOperation,
     result: ProcessUrlResult,
     fetch_observation: FetchedResponse | None,
+    fetch_failure: StandardFetchFailureObservation | None,
+    fetch_baseline: FetchObservationBaseline,
 ) -> None:
     if type(operation) is not ProcessUrlOperation:
         raise TypeError("operation must be ProcessUrlOperation")
@@ -156,12 +197,23 @@ def settle_process_url(
         suppression=urls.suppression_change,
     )
     apply_processing_settlement(session, settlement)
+    if fetch_observation is not None and fetch_failure is not None:
+        raise ValueError("process settlement has conflicting fetch observations")
     if fetch_observation is not None:
         apply_standard_fetch_observation(
             session,
             url_id=operation.selection.url_id,
             observed_at=settlement.settlement_second,
             response=fetch_observation,
+            baseline=fetch_baseline,
+        )
+    elif fetch_failure is not None:
+        apply_standard_fetch_failure(
+            session,
+            url_id=operation.selection.url_id,
+            observed_at=settlement.settlement_second,
+            failure=fetch_failure,
+            baseline=fetch_baseline,
         )
 
 
@@ -169,6 +221,9 @@ def record_process_url_failure(
     session_factory: Callable[[], Session],
     operation: ProcessUrlOperation,
     failure: BaseException,
+    *,
+    fetch_failure: StandardFetchFailureObservation | None,
+    fetch_baseline: FetchObservationBaseline | None,
 ) -> None:
     if type(operation) is not ProcessUrlOperation:
         raise TypeError("operation must be ProcessUrlOperation")
@@ -180,6 +235,43 @@ def record_process_url_failure(
             error_kind=_failure_kind(failure),
         )
         apply_processing_settlement(session, settlement)
+        if fetch_failure is not None:
+            if fetch_baseline is None:
+                raise OperationSettlementError(
+                    "staged fetch failure has no selection baseline"
+                )
+            apply_standard_fetch_failure(
+                session,
+                url_id=operation.selection.url_id,
+                observed_at=settlement.settlement_second,
+                failure=fetch_failure,
+                baseline=fetch_baseline,
+            )
+        session.commit()
+
+
+def record_deferred_fetch_failure(
+    session_factory: Callable[[], Session],
+    operation: ProcessUrlOperation,
+    *,
+    fetch_failure: StandardFetchFailureObservation | None,
+    fetch_baseline: FetchObservationBaseline,
+) -> None:
+    """Persist a caught standard-fetch failure without a processing outcome."""
+
+    if type(operation) is not ProcessUrlOperation:
+        raise TypeError("operation must be ProcessUrlOperation")
+    if fetch_failure is None:
+        return
+    with independent_session(session_factory) as session:
+        hold_process_url_sweep_fence(session, operation)
+        apply_standard_fetch_failure(
+            session,
+            url_id=operation.selection.url_id,
+            observed_at=read_database_project_second(session),
+            failure=fetch_failure,
+            baseline=fetch_baseline,
+        )
         session.commit()
 
 
@@ -225,6 +317,14 @@ def apply_processing_settlement(
                 "processing_consecutive_failures = 0",
             )
         )
+        if settlement.kind is ProcessingSettlementKind.COMPLETED:
+            values["processing_completed_max"] = SIGNED_INT32_MAX
+            assignments.append(
+                "processing_completed_count = CASE"
+                " WHEN processing_completed_count < :processing_completed_max"
+                " THEN processing_completed_count + 1"
+                " ELSE processing_completed_count END"
+            )
     elif settlement.kind is ProcessingSettlementKind.FAILURE:
         if settlement.failure_count_action is not FailureCountAction.INCREMENT:
             raise ValueError("failure processing settlement must increment failures")
@@ -260,6 +360,7 @@ def apply_standard_fetch_observation(
     url_id: int,
     observed_at: int,
     response: FetchedResponse,
+    baseline: FetchObservationBaseline,
 ) -> None:
     """Persist one staged default-hook GET observation without committing."""
 
@@ -271,6 +372,14 @@ def apply_standard_fetch_observation(
         raise TypeError("response must be FetchedResponse")
     if response.request_method != "GET":
         raise ValueError("standard fetch observation must be a GET")
+    values = _fetch_baseline_values(baseline)
+    values.update(
+        {
+            "url_id": url_id,
+            "observed_at": timestamp,
+            "http_status": response.status_code,
+        }
+    )
     result = session.execute(
         text(
             "UPDATE get_url_states SET"
@@ -278,15 +387,73 @@ def apply_standard_fetch_observation(
             " last_fetch_success_at = :observed_at,"
             " last_http_status = :http_status,"
             " last_fetch_error_kind = NULL"
-            " WHERE url_id = :url_id"
+            " WHERE url_id = :url_id" + _FETCH_BASELINE_CAS
         ),
+        values,
+    )
+    require_one_row(result, "standard fetch observation")
+
+
+def apply_standard_fetch_failure(
+    session: Session,
+    *,
+    url_id: int,
+    observed_at: int,
+    failure: StandardFetchFailureObservation,
+    baseline: FetchObservationBaseline,
+) -> None:
+    """Persist one failed default-hook GET while preserving last success time."""
+
+    require_session(session)
+    if isinstance(url_id, bool) or not isinstance(url_id, int):
+        raise TypeError("url_id must be an integer")
+    timestamp = validate_project_second(observed_at)
+    if not isinstance(failure, StandardFetchFailureObservation):
+        raise TypeError("failure must be StandardFetchFailureObservation")
+    values = _fetch_baseline_values(baseline)
+    values.update(
         {
             "url_id": url_id,
             "observed_at": timestamp,
-            "http_status": response.status_code,
-        },
+            "fetch_error_kind": failure.error_kind.code,
+        }
     )
-    require_one_row(result, "standard fetch observation")
+    result = session.execute(
+        text(
+            "UPDATE get_url_states SET"
+            " last_fetch_attempted_at = :observed_at,"
+            " last_http_status = NULL,"
+            " last_fetch_error_kind = :fetch_error_kind"
+            " WHERE url_id = :url_id" + _FETCH_BASELINE_CAS
+        ),
+        values,
+    )
+    require_one_row(result, "standard fetch failure")
+
+
+_FETCH_BASELINE_CAS = (
+    " AND last_fetch_attempted_at IS NOT DISTINCT FROM :expected_fetch_attempted_at"
+    " AND last_fetch_success_at IS NOT DISTINCT FROM :expected_fetch_success_at"
+    " AND last_http_status IS NOT DISTINCT FROM :expected_http_status"
+    " AND last_fetch_error_kind IS NOT DISTINCT FROM :expected_fetch_error_kind"
+)
+
+
+def _fetch_baseline_values(
+    baseline: FetchObservationBaseline,
+) -> dict[str, object]:
+    if not isinstance(baseline, FetchObservationBaseline):
+        raise TypeError("baseline must be FetchObservationBaseline")
+    return {
+        "expected_fetch_attempted_at": baseline.last_fetch_attempted_at,
+        "expected_fetch_success_at": baseline.last_fetch_success_at,
+        "expected_http_status": baseline.last_http_status,
+        "expected_fetch_error_kind": (
+            None
+            if baseline.last_fetch_error_kind is None
+            else baseline.last_fetch_error_kind.code
+        ),
+    }
 
 
 def require_process_binding(
@@ -319,10 +486,13 @@ def _failure_kind(failure: BaseException) -> str:
 
 __all__ = [
     "apply_processing_settlement",
+    "apply_standard_fetch_failure",
     "apply_standard_fetch_observation",
     "load_process_url",
+    "record_deferred_fetch_failure",
     "record_process_url_failure",
     "require_process_binding",
     "settle_process_url",
+    "validate_fetch_failure_observation",
     "validate_fetch_observation",
 ]

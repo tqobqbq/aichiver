@@ -3,22 +3,11 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-import aichiver.composition.api_application as application_composition
+from aichiver.api.app import create_app
+from aichiver.application.learning.page_predictor import (
+    DurablePageModelPredictor,
+)
 from aichiver.composition.api_application import app, build_api_application
-
-
-class _FakeBackgroundMaintenanceService:
-    def __init__(self, snapshot):
-        self._snapshot = snapshot
-
-    async def start(self) -> None:
-        return None
-
-    async def stop(self) -> None:
-        return None
-
-    def status_snapshot(self):
-        return self._snapshot
 
 
 class _FakeRuntimeManager:
@@ -59,65 +48,39 @@ class _FakeRuntimeManager:
         }
 
 
-def _background_task_snapshot(
-    *, name: str, last_error: str | None = None
-) -> dict[str, object]:
-    return {
-        "name": name,
-        "status": "active",
-        "tick_count": 1,
-        "error_count": 1 if last_error else 0,
-        "last_error": last_error,
-        "advisory_lock": {
-            "enabled": False,
-            "skipped_count": 0,
-            "last_key": None,
-            "last_acquired": None,
-        },
-    }
+def test_disabled_api_composition_does_not_serve_stale_page_predictions() -> None:
+    application = build_api_application(runtime_manager=_FakeRuntimeManager())
+
+    assert application.state.topic_page_model_predictor is None
 
 
-def test_health_status_ok_when_background_probes_have_no_current_errors() -> None:
-    service = _FakeBackgroundMaintenanceService(
-        {
-            "enabled": True,
-            "runtime_frontier_queue": _background_task_snapshot(
-                name="runtime_frontier_queue"
-            ),
-        }
-    )
-    client = TestClient(
-        build_api_application(background_maintenance_service=service)
+def test_predicting_mode_api_composition_uses_a_durable_page_model_reader(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "aichiver.composition.api_application.load_topic_learning_policy",
+        lambda: SimpleNamespace(mode=SimpleNamespace(predicts=True)),
     )
 
-    response = client.get("/health")
+    application = build_api_application(runtime_manager=_FakeRuntimeManager())
 
-    assert response.status_code == 200
-    assert response.json()["status"] == "ok"
-
-
-def test_health_liveness_stays_ok_when_background_probe_has_an_error() -> None:
-    service = _FakeBackgroundMaintenanceService(
-        {
-            "enabled": True,
-            "runtime_frontier_queue": _background_task_snapshot(
-                name="runtime_frontier_queue", last_error="RuntimeError: failed"
-            ),
-        }
+    assert isinstance(
+        application.state.topic_page_model_predictor,
+        DurablePageModelPredictor,
     )
-    client = TestClient(
-        build_api_application(background_maintenance_service=service)
-    )
+
+
+def test_health_liveness_reports_runtime_slots() -> None:
+    runtime = _FakeRuntimeManager()
+    client = TestClient(build_api_application(runtime_manager=runtime))
 
     response = client.get("/health")
 
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"
-    assert (
-        payload["background_maintenance"]["runtime_frontier_queue"]["last_error"]
-        == "RuntimeError: failed"
-    )
+    assert payload["runtime_slots"] == runtime.status_snapshot()
+    assert "background_maintenance" not in payload
 
 
 @pytest.mark.parametrize(
@@ -148,11 +111,9 @@ def test_health_liveness_stays_ok_when_governance_is_not_ready(
     governance_status: dict[str, object],
 ) -> None:
     runtime = _FakeRuntimeManager(governance_status=governance_status)
-    service = _FakeBackgroundMaintenanceService({"enabled": False})
     client = TestClient(
         build_api_application(
             runtime_manager=runtime,
-            background_maintenance_service=service,
         )
     )
 
@@ -165,22 +126,18 @@ def test_health_liveness_stays_ok_when_governance_is_not_ready(
     assert payload["runtime_slots"]["governance"] == governance_status
 
 
-def test_lifespan_closes_runtime_when_post_start_setup_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_lifespan_closes_runtime_when_post_start_setup_fails() -> None:
     runtime = _FakeRuntimeManager()
 
-    def fail_setup(**_kwargs: object) -> object:
-        raise RuntimeError("maintenance setup failed")
+    def fail_setup(_runtime: object) -> object:
+        raise RuntimeError("runtime binding failed")
 
-    monkeypatch.setattr(
-        application_composition,
-        "build_default_background_maintenance_service",
-        fail_setup,
+    application = create_app(
+        runtime_manager=runtime,
+        runtime_binding_factory=fail_setup,
     )
-    application = build_api_application(runtime_manager=runtime)
 
-    with pytest.raises(RuntimeError, match="maintenance setup failed"):
+    with pytest.raises(RuntimeError, match="runtime binding failed"):
         with TestClient(application):
             pass
 

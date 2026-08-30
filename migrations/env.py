@@ -4,7 +4,6 @@ from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
-from sqlalchemy.engine import make_url
 
 from aichiver.db.models import Base
 from aichiver.db.roles import (
@@ -23,18 +22,7 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
-def _require_postgresql_url(database_url: str) -> None:
-    if make_url(database_url).get_backend_name() != "postgresql":
-        raise RuntimeError("database migrations require PostgreSQL")
-
-
-def _require_postgresql_connection(connection) -> None:
-    if connection.dialect.name != "postgresql":
-        raise RuntimeError("database migrations require PostgreSQL")
-
-
 def run_migrations_offline() -> None:
-    _require_postgresql_url(settings.database_url)
     context.configure(
         url=settings.database_url,
         target_metadata=target_metadata,
@@ -66,7 +54,6 @@ def run_migrations_online() -> None:
 
 
 def _run_migrations(connection) -> None:
-    _require_postgresql_connection(connection)
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
         # SET ROLE executes SQL, so it must be inside the transaction Alembic

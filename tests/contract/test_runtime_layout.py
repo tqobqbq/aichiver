@@ -31,15 +31,16 @@ def test_runtime_operation_graphs_have_distinct_owned_entrypoints() -> None:
     assert {path.name for path in runtime_root.glob("*.py")} == {
         "__init__.py",
         "dispatch.py",
-        "errors.py",
         "execution_entrypoint.py",
         "governance.py",
         "governance_entrypoint.py",
+        "governance_frontend.py",
         "governance_snapshots.py",
         "limits.py",
         "operation_graph.py",
         "package_registry.py",
         "ports.py",
+        "private_result.py",
         "production.py",
         "recovery.py",
         "render.py",
@@ -51,42 +52,28 @@ def test_runtime_operation_graphs_have_distinct_owned_entrypoints() -> None:
     edges = import_edges()
     execution_entrypoint = "aichiver.site_ai.runtime.execution_entrypoint"
     governance_entrypoint = "aichiver.site_ai.runtime.governance_entrypoint"
-    assert "aichiver.site_ai.runtime.production" in edges[execution_entrypoint]
+    assert "aichiver.site_ai.runtime.dispatch" in edges[execution_entrypoint]
     assert all(
         not target.startswith(
             (
                 "aichiver.site_ai.runtime.governance",
-                "aichiver.site_ai.source.candidates",
+                "aichiver.site_ai.source.workspaces",
                 "aichiver.site_ai.workflow",
                 "aichiver.site_ai.authoring",
             )
         )
         for target in edges[execution_entrypoint]
     )
-    assert {
-        "aichiver.site_ai.runtime.governance",
-        "aichiver.site_ai.source.candidates",
-    } <= edges[governance_entrypoint]
-
-    allowed_execution_source = {
-        "aichiver.site_ai.source.accepted",
-        "aichiver.site_ai.source.contracts",
-        "aichiver.site_ai.source.current",
-        "aichiver.site_ai.source.release_integrity",
+    assert edges[governance_entrypoint] == {
+        "aichiver.site_ai.runtime.dispatch",
     }
+
     execution_closure = transitive_imports(execution_entrypoint, edges)
-    assert {
-        module
-        for module in execution_closure
-        if module.startswith("aichiver.site_ai.source")
-    } == allowed_execution_source
     assert all(
         not module.startswith(
             (
                 "aichiver.site_ai.runtime.governance",
-                "aichiver.site_ai.source.candidates",
-                "aichiver.site_ai.source.releases",
-                "aichiver.site_ai.source.repository",
+                "aichiver.site_ai.source.workspaces",
                 "aichiver.site_ai.workflow",
                 "aichiver.site_ai.authoring",
             )
@@ -98,17 +85,17 @@ def test_runtime_operation_graphs_have_distinct_owned_entrypoints() -> None:
         "aichiver.composition.execution",
         edges,
     )
-    assert {
-        module
-        for module in composition_closure
-        if module.startswith("aichiver.site_ai.source")
-    } == allowed_execution_source
+    assert "aichiver.site_ai.source.workspaces" not in composition_closure
     assert {
         module
         for module in composition_closure
         if module.startswith("aichiver.composition")
-    } == {"aichiver.composition.status"}
+    } == {
+        "aichiver.composition.coordinator_learning",
+        "aichiver.composition.status",
+    }
     assert (runtime_root / "production_entrypoint.py").exists() is False
+    assert (runtime_root / "errors.py").exists() is False
 
 
 def test_runtime_protocol_has_one_canonical_owned_layout() -> None:
@@ -296,6 +283,9 @@ def test_runtime_context_has_one_canonical_owned_layout() -> None:
         "packages.py",
         "urls.py",
     }
+    context_init = parse_python(context_root / "__init__.py")
+    assert len(context_init.body) == 1
+    assert ast.get_docstring(context_init) is not None
 
     package_name = "aichiver.site_ai.runtime.context"
     edges = import_edges()
@@ -328,6 +318,9 @@ def test_runtime_settlement_has_one_canonical_owned_layout() -> None:
         "process_url.py",
         "transactions.py",
     }
+    settlement_init = parse_python(settlement_root / "__init__.py")
+    assert len(settlement_init.body) == 1
+    assert ast.get_docstring(settlement_init) is not None
 
     package_name = "aichiver.site_ai.runtime.settlement"
     edges = import_edges()
@@ -362,11 +355,14 @@ def test_runtime_settlement_has_one_canonical_owned_layout() -> None:
         },
         "process_url.py": {
             "apply_processing_settlement",
+            "apply_standard_fetch_failure",
             "apply_standard_fetch_observation",
             "load_process_url",
+            "record_deferred_fetch_failure",
             "record_process_url_failure",
             "require_process_binding",
             "settle_process_url",
+            "validate_fetch_failure_observation",
             "validate_fetch_observation",
         },
         "transactions.py": {

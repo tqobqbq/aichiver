@@ -100,13 +100,12 @@ def test_postgres_limiter_writes_exact_horizon_but_rejects_overflow(
     with engine.connect() as connection:
         row = connection.execute(
             sa.text(
-                "SELECT window_started_at, window_ends_at "
-                "FROM apex_rate_limit_windows "
+                "SELECT window_ends_at FROM apex_rate_limit_windows "
                 "WHERE apex_hostname = :hostname"
             ),
             {"hostname": exact_hostname},
         ).one()
-    assert tuple(row) == (PROJECT_SECOND_MAX - 1, PROJECT_SECOND_MAX)
+    assert tuple(row) == (PROJECT_SECOND_MAX,)
 
     monkeypatch.setattr(
         throttle,

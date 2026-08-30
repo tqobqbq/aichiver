@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from threading import RLock
+
 from sqlalchemy.orm import Session
 
 from aichiver.application.archive.capture import (
@@ -36,6 +38,8 @@ class ArchiveService:
         self.archive_capture = (
             ArchiveCaptureService() if archive_capture is None else archive_capture
         )
+        self._closed = False
+        self._close_lock = RLock()
 
     def capture_url(
         self,
@@ -43,7 +47,6 @@ class ArchiveService:
         url: str,
         *,
         proxy_url: str | None = None,
-        proxy_endpoint_id: int | None = None,
         request_method: str | None = None,
         request_body: object | None = None,
         request_content_type: str | None = None,
@@ -56,6 +59,10 @@ class ArchiveService:
         Frontier discovery is only performed by routed execution.
         """
 
+        with self._close_lock:
+            if self._closed:
+                raise RuntimeError("archive service is closed")
+
         method = str(request_method or ("post" if request_body is not None else "get"))
         body = _request_bytes(request_body)
         request = ArchiveCaptureRequest(
@@ -65,10 +72,7 @@ class ArchiveService:
             content_type=request_content_type,
         )
         try:
-            with use_capture_proxy(
-                proxy_url,
-                proxy_endpoint_id=proxy_endpoint_id,
-            ):
+            with use_capture_proxy(proxy_url):
                 result = self.archive_capture.capture(
                     db,
                     request,
@@ -106,6 +110,13 @@ class ArchiveService:
                 )
             raise indeterminate from failure
         return {"url": request.url, **result.as_dict()}
+
+    def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self.archive_capture.close()
+            self._closed = True
 
 
 def _request_bytes(value: object | None) -> bytes:

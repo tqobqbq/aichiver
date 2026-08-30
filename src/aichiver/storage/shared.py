@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection
 from contextlib import nullcontext
-from urllib.parse import urlsplit
 
 from sqlalchemy import text
 
@@ -25,20 +23,13 @@ from aichiver.db.models import (
 from aichiver.request_identity import normalize_request_content_type_identity
 from aichiver.scheduler.domain_identity import extract_domain_parts
 from aichiver.settings import get_settings
+from aichiver.storage.artifacts import ArtifactByteStorage
 from aichiver.storage.factory import build_artifact_storage
 from aichiver.url_identity import (
     canonical_wire_url,
     path_digest,
     persisted_url_identity,
 )
-
-
-def _mark_apex_seen_schemes(row: ApexDomain, schemes: Collection[str]) -> None:
-    normalized = {scheme.lower() for scheme in schemes if isinstance(scheme, str)}
-    if "http" in normalized:
-        row.seen_http = True
-    if "https" in normalized:
-        row.seen_https = True
 
 
 def get_or_create_apex_domain(db, url: str) -> ApexDomain | None:
@@ -55,23 +46,15 @@ def get_or_create_apex_domain(db, url: str) -> ApexDomain | None:
     row = lookup()
     if row is None:
         row = add_or_get_on_conflict(db, ApexDomain(apex_hostname=apex), lookup)
-    _mark_apex_seen_schemes(row, {(urlsplit(url).scheme or "").lower()})
     return row
 
 
-def get_or_create_full_domain(
-    db,
-    url: str,
-    *,
-    seen_schemes: Collection[str] | None = None,
-) -> FullDomain | None:
+def get_or_create_full_domain(db, url: str) -> FullDomain | None:
     url = canonical_wire_url(url)
     apex, subdomain = extract_domain_parts(url)
     if not apex:
         return None
     apex_row = get_or_create_apex_domain(db, url=url)
-    if seen_schemes is not None:
-        _mark_apex_seen_schemes(apex_row, seen_schemes)
 
     def lookup():
         return (
@@ -249,20 +232,15 @@ def get_or_create_post_url(db, url: str, *, request_content_type: str) -> PostUr
     return row
 
 
-def store_artifact(db, data: bytes, content_type: str | None) -> Artifact:
-    return _store_content_addressed_artifact(db, data=data)
-
-
-def _lock_artifact_content_key(db, content_key) -> None:
-    """Serialize same-content artifact insertion before packfile allocation."""
-
-    db.execute(
-        text("SELECT pg_advisory_xact_lock(:lock_key)"),
-        {"lock_key": artifact_advisory_lock_key(content_key)},
-    )
-
-
-def _store_content_addressed_artifact(db, *, data: bytes):
+def store_artifact(
+    db,
+    data: bytes,
+    content_type: str | None,
+    *,
+    storage: ArtifactByteStorage | None = None,
+) -> Artifact:
+    # Media type belongs to the referring Capture; Artifact identity is bytes-only.
+    del content_type
     content_key = artifact_content_key(data)
     _lock_artifact_content_key(db, content_key)
 
@@ -275,7 +253,7 @@ def _store_content_addressed_artifact(db, *, data: bytes):
     if existing:
         return existing
 
-    storage = build_artifact_storage()
+    storage = build_artifact_storage() if storage is None else storage
     stored = storage.put_bytes(data, db=db)
     candidate = Artifact(
         id=pack_artifact_id(
@@ -284,12 +262,16 @@ def _store_content_addressed_artifact(db, *, data: bytes):
         ),
         content_key=content_key,
     )
-    row = add_or_get_on_conflict(
-        db,
-        candidate,
-        lookup,
+    return add_or_get_on_conflict(db, candidate, lookup)
+
+
+def _lock_artifact_content_key(db, content_key) -> None:
+    """Serialize same-content artifact insertion before packfile allocation."""
+
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": artifact_advisory_lock_key(content_key)},
     )
-    return row
 
 
 def _is_html_content_type(content_type: str | None) -> bool:

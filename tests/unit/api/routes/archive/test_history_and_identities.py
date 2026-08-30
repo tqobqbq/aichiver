@@ -10,6 +10,8 @@ from aichiver.artifact_identity import artifact_content_hash, artifact_content_k
 
 from aichiver.artifact_locator import pack_artifact_id
 
+from aichiver.api.pagination import encode_cursor
+
 from aichiver.api.routes.archive import history as archive_history
 
 from aichiver.api.routes.archive import identities as archive_identities
@@ -26,7 +28,6 @@ from aichiver.replay.capture_lookup import ReplaySelection
 
 from aichiver.time import PROJECT_EPOCH_UTC, unix_seconds
 
-from aichiver.url_identity import path_digest
 
 EPOCH_UNIX_SECOND = unix_seconds(PROJECT_EPOCH_UTC)
 
@@ -36,7 +37,6 @@ def _pure_url_row(kind: str, *, url_id: int, path: str):
         "id": url_id,
         "full_domain_id": 1,
         "is_https": True,
-        "path_digest": path_digest(path),
         "path": path,
     }
     if kind == "get":
@@ -226,6 +226,43 @@ def test_archive_history_maps_invalid_or_foreign_capture_graphs_to_503(
     assert raised.value.detail == CAPTURE_GRAPH_UNAVAILABLE
 
 
+def test_archive_history_cursor_is_bound_to_url_and_filters(monkeypatch) -> None:
+    url = "https://example.com/page"
+    get_url = _pure_url_row("get", url_id=11, path="/page")
+    cursor = encode_cursor(
+        "archive-url-history",
+        {"second": EPOCH_UNIX_SECOND + 1_003, "kind": 0, "id": 1},
+        filters={
+            "url": url,
+            "capture_kind": "all",
+            "http_status": None,
+            "from_second": None,
+            "to_second": None,
+        },
+    )
+    monkeypatch.setattr(archive_history, "get_url_rows", lambda _db, _url: (get_url,))
+    monkeypatch.setattr(
+        archive_queries,
+        "post_urls_for_identity",
+        lambda _db, _url: (),
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        archive_history.url_capture_history(
+            url=url,
+            capture_kind="get",
+            http_status=None,
+            from_second=None,
+            to_second=None,
+            cursor=cursor,
+            limit=2,
+            db=object(),
+        )
+
+    assert raised.value.status_code == 400
+    assert raised.value.detail["reason"] == "invalid_cursor"
+
+
 def test_archive_history_rejects_incomplete_post_request_graph(
     monkeypatch,
 ) -> None:
@@ -373,6 +410,35 @@ def test_archive_url_search_batch_verifies_all_bounded_candidates(
         ("post", 2),
     ]
     assert payload["has_more"] is True
+
+
+def test_archive_url_search_cursor_is_bound_to_normalized_filters() -> None:
+    cursor = encode_cursor(
+        "archive-url-identities",
+        {"get": 7, "post": 9},
+        filters={
+            "search": "old query",
+            "capture_kind": "all",
+            "http_status": None,
+            "from_second": None,
+            "to_second": None,
+        },
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        archive_identities.search_url_identities(
+            q="new query",
+            capture_kind="all",
+            http_status=None,
+            from_second=None,
+            to_second=None,
+            cursor=cursor,
+            limit=2,
+            db=object(),
+        )
+
+    assert raised.value.status_code == 400
+    assert raised.value.detail["reason"] == "invalid_cursor"
 
 
 def test_archive_url_search_fails_closed_when_lookahead_graph_is_missing(

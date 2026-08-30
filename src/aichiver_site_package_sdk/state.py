@@ -3,9 +3,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal
+from typing import ClassVar, Literal
 
 from aichiver.capture.base import validate_http_status
+from aichiver.fixed_point import require_unit_interval
 from aichiver.http_content_type import (
     normalize_content_type_header,
     normalize_request_content_type_header,
@@ -19,6 +20,26 @@ from ._validation import (
     require_text,
 )
 from .results import CaptureRef
+
+
+def _optional_smallint(value: object, *, label: str) -> int | None:
+    if value is None:
+        return None
+    return require_int(value, label=label, minimum=-(2**15), maximum=2**15 - 1)
+
+
+def _optional_bounded_text(
+    value: object,
+    *,
+    label: str,
+    max_bytes: int,
+) -> str | None:
+    if value is None:
+        return None
+    normalized = require_text(value, label=label, max_bytes=max_bytes)
+    if normalized != normalized.strip():
+        raise ValueError(f"{label} must not have surrounding whitespace")
+    return normalized
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,10 +164,150 @@ class FetchedResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class FeatureVector:
+    """Canonical bounded sparse features shared by package and host code."""
+
+    DIMENSION: ClassVar[int] = 2**22
+    MAX_INDICES: ClassVar[int] = 4_096
+    MAX_BYTES: ClassVar[int] = 16 * 1_024
+
+    indices: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.indices) is not tuple:
+            raise TypeError("feature indices must be a tuple")
+        if len(self.indices) > self.MAX_INDICES:
+            raise ValueError(
+                f"feature vector exceeds {self.MAX_INDICES} indices"
+            )
+        if len(self.indices) * 4 > self.MAX_BYTES:
+            raise ValueError(f"feature vector exceeds {self.MAX_BYTES} bytes")
+        previous = -1
+        for index in self.indices:
+            require_int(
+                index,
+                label="feature index",
+                minimum=0,
+                maximum=self.DIMENSION - 1,
+            )
+            if index <= previous:
+                raise ValueError(
+                    "feature indices must be strictly increasing and unique"
+                )
+            previous = index
+
+
+@dataclass(frozen=True, slots=True)
+class HtmlLinkReference:
+    """One resolved HTML navigation target and its bounded local evidence."""
+
+    url: str
+    features: FeatureVector
+
+    def __post_init__(self) -> None:
+        require_absolute_http_url(self.url, label="HTML link URL")
+        if type(self.features) is not FeatureVector:
+            raise TypeError("HTML link features must be FeatureVector")
+
+
+@dataclass(frozen=True, slots=True)
+class LearningPrediction:
+    """One read-only model estimate, or an explicit unavailable result."""
+
+    MODEL_LINEAGE_MAX_BYTES: ClassVar[int] = 128
+    CALIBRATION_CONTRACT_MAX_BYTES: ClassVar[int] = 128
+
+    expected_value: float | None
+    model_confidence: float | None
+    trust: float
+    model_lineage: str | None
+    feature_schema_version: int | None
+    calibration_contract: str | None
+    served_update_counter: int | None
+
+    def __post_init__(self) -> None:
+        trust = require_unit_interval(self.trust, label="prediction trust")
+        object.__setattr__(self, "trust", trust)
+        value = self.expected_value
+        confidence = self.model_confidence
+        if value is not None:
+            object.__setattr__(
+                self,
+                "expected_value",
+                require_unit_interval(
+                    value,
+                    label="prediction expected_value",
+                ),
+            )
+        if confidence is not None:
+            confidence = require_unit_interval(
+                confidence,
+                label="prediction model_confidence",
+            )
+            object.__setattr__(self, "model_confidence", confidence)
+        lineage = _optional_bounded_text(
+            self.model_lineage,
+            label="model_lineage",
+            max_bytes=self.MODEL_LINEAGE_MAX_BYTES,
+        )
+        object.__setattr__(self, "model_lineage", lineage)
+        calibration = _optional_bounded_text(
+            self.calibration_contract,
+            label="calibration_contract",
+            max_bytes=self.CALIBRATION_CONTRACT_MAX_BYTES,
+        )
+        object.__setattr__(self, "calibration_contract", calibration)
+        schema = self.feature_schema_version
+        if schema is not None:
+            schema = require_int(
+                schema,
+                label="feature_schema_version",
+                minimum=0,
+                maximum=2**31 - 1,
+            )
+            object.__setattr__(self, "feature_schema_version", schema)
+        counter = self.served_update_counter
+        if counter is not None:
+            counter = require_int(
+                counter,
+                label="served_update_counter",
+                minimum=0,
+                maximum=2**63 - 1,
+            )
+            object.__setattr__(self, "served_update_counter", counter)
+
+        metadata = (confidence, lineage, schema, calibration, counter)
+        if value is None:
+            if trust != 0.0 or any(item is not None for item in metadata):
+                raise ValueError(
+                    "unavailable prediction requires trust=0 and no model metadata"
+                )
+        elif any(item is None for item in metadata):
+            raise ValueError("available prediction requires complete model metadata")
+
+    @classmethod
+    def unavailable(cls) -> LearningPrediction:
+        return cls(
+            expected_value=None,
+            model_confidence=None,
+            trust=0.0,
+            model_lineage=None,
+            feature_schema_version=None,
+            calibration_contract=None,
+            served_update_counter=None,
+        )
+
+    @property
+    def available(self) -> bool:
+        return self.expected_value is not None
+
+
+@dataclass(frozen=True, slots=True)
 class UrlCandidate:
     url: str
     score: int = 0
     topic_score: int = 0
+    one_hop_score: int | None = None
     uncertainty: int = 100
 
     def __post_init__(self) -> None:
@@ -157,6 +318,7 @@ class UrlCandidate:
             ("uncertainty", self.uncertainty),
         ):
             require_int(value, label=label, minimum=-(2**15), maximum=2**15 - 1)
+        _optional_smallint(self.one_hop_score, label="one_hop_score")
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +326,7 @@ class UrlScoreState:
     url_id: int
     score: int
     topic_score: int
+    one_hop_score: int | None
     uncertainty: int
     score_version: int
 
@@ -180,6 +343,7 @@ class UrlScoreState:
             ("uncertainty", self.uncertainty),
         ):
             require_int(value, label=label, minimum=-(2**15), maximum=2**15 - 1)
+        _optional_smallint(self.one_hop_score, label="one_hop_score")
         require_int(
             self.score_version,
             label="score_version",
@@ -256,6 +420,56 @@ class UrlSubmissionResult:
             raise ValueError("duplicate_of is only valid for duplicate outcomes")
 
 
+@dataclass(frozen=True, slots=True)
+class DiscoverySubmissionResult:
+    """Bounded results for one complete HTML discovery helper call."""
+
+    MAX_SUBMISSIONS: ClassVar[int] = 1_024
+    MAX_CANONICAL_URL_BYTES: ClassVar[int] = 1 * 1_024 * 1_024
+
+    submissions: tuple[UrlSubmissionResult, ...]
+    selected_index: int | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.submissions) is not tuple:
+            raise TypeError("discovery submissions must be a tuple")
+        if len(self.submissions) > self.MAX_SUBMISSIONS:
+            raise ValueError(
+                f"discovery result exceeds {self.MAX_SUBMISSIONS} submissions"
+            )
+        encoded_url_bytes = 0
+        for item in self.submissions:
+            if type(item) is not UrlSubmissionResult:
+                raise TypeError(
+                    "discovery submissions must be UrlSubmissionResult items"
+                )
+            encoded_url_bytes += len(item.canonical_url.encode("utf-8"))
+        if encoded_url_bytes > self.MAX_CANONICAL_URL_BYTES:
+            raise ValueError(
+                "discovery result canonical URLs exceed "
+                f"{self.MAX_CANONICAL_URL_BYTES} bytes"
+            )
+
+        selected = self.selected_index
+        if selected is None:
+            return
+        require_int(
+            selected,
+            label="selected_index",
+            minimum=0,
+            maximum=len(self.submissions) - 1,
+        )
+        if self.submissions[selected].outcome not in {"inserted", "existing"}:
+            raise ValueError(
+                "selected_index must identify an accepted URL submission"
+            )
+
+    @property
+    def selected(self) -> UrlSubmissionResult | None:
+        index = self.selected_index
+        return None if index is None else self.submissions[index]
+
+
 @dataclass(slots=True)
 class UrlProcessState:
     _request: ProcessUrlRequest
@@ -263,6 +477,9 @@ class UrlProcessState:
     response: FetchedResponse | None = None
     decoded_text: str | None = None
     document: object | None = None
+    page_features: FeatureVector | None = None
+    page_prediction: LearningPrediction | None = None
+    page_reward: float | None = None
     submission_results: list[UrlSubmissionResult] = field(default_factory=list)
     capture_refs: list[CaptureRef] = field(default_factory=list)
     metrics: dict[str, object] = field(default_factory=dict)
@@ -286,6 +503,9 @@ class UrlProcessState:
         self.response = response
         self.decoded_text = None
         self.document = None
+        self.page_features = None
+        self.page_prediction = None
+        self.page_reward = None
 
 
 def create_url_process_state(request: ProcessUrlRequest) -> UrlProcessState:
@@ -324,8 +544,12 @@ def _freeze_cookies(
 
 
 __all__ = [
+    "DiscoverySubmissionResult",
     "FetchRequest",
     "FetchedResponse",
+    "FeatureVector",
+    "HtmlLinkReference",
+    "LearningPrediction",
     "ProcessUrlRequest",
     "UrlCandidate",
     "UrlProcessState",

@@ -63,7 +63,7 @@ class ValidationStateNoProgress(WorkflowRunnerError):
     def __init__(
         self,
         *,
-        candidate_digest: str,
+        candidate_commit_oid: str,
         validation_fingerprint: str,
         validation_feedback: str,
         failure_types: tuple[str, ...],
@@ -91,7 +91,7 @@ class ValidationStateNoProgress(WorkflowRunnerError):
         else:  # pragma: no cover - guarded by the typed internal call sites
             raise ValueError("validation no-progress reason is invalid")
         super().__init__(message)
-        self.candidate_digest = candidate_digest
+        self.candidate_commit_oid = candidate_commit_oid
         self.validation_fingerprint = validation_fingerprint
         self.validation_feedback = validation_feedback
         self.failure_types = tuple(failure_types[:16])
@@ -99,48 +99,9 @@ class ValidationStateNoProgress(WorkflowRunnerError):
         self.revision_control = {
             "profile": "aichiver-validation-state-progress-v1",
             "fingerprint": validation_fingerprint,
-            "candidate_digest": candidate_digest,
+            "candidate_commit_oid": candidate_commit_oid,
             "decision": "stop_no_progress",
             "reason": reason,
-        }
-
-
-class NoOpValidationRevision(WorkflowRunnerError):
-    """A READY validation revision did not change the candidate bytes."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            "validation revision produced no candidate digest delta; "
-            "change the implicated draft bytes, then validate immediately"
-        )
-
-
-class ValidationRevisionBudgetStop(WorkflowRunnerError):
-    """A host admission policy preserved the sealed candidate without a model call."""
-
-    def __init__(
-        self,
-        *,
-        candidate_digest: str,
-        validation_fingerprint: str,
-        validation_feedback: str,
-        failure_types: tuple[str, ...],
-    ) -> None:
-        super().__init__(
-            "candidate revision was not started because the remaining host "
-            "budget cannot support a minimum viable model turn"
-        )
-        self.candidate_digest = candidate_digest
-        self.validation_fingerprint = validation_fingerprint
-        self.validation_feedback = validation_feedback
-        self.failure_types = tuple(failure_types[:16])
-        self.failure_type = self.failure_types[0] if self.failure_types else None
-        self.revision_control = {
-            "profile": "aichiver-validation-revision-admission-v1",
-            "fingerprint": validation_fingerprint,
-            "candidate_digest": candidate_digest,
-            "decision": "stop_without_model",
-            "reason": "minimum_viable_next_turn_unavailable",
         }
 
 
@@ -157,11 +118,6 @@ class TargetKind(str, Enum):
 class GenerationDisposition(str, Enum):
     READY = "ready"
     STOP = "stop"
-
-
-class ValidationRevisionAdmission(str, Enum):
-    PROCEED = "proceed"
-    STOP_WITH_CURRENT_CANDIDATE = "stop_with_current_candidate"
 
 
 def _failure_type_names(failure: BaseException) -> tuple[str, ...]:
@@ -224,14 +180,9 @@ class TargetDecision:
 class GenerationRequest:
     job: JobSnapshot
     workspace: Path
+    knowledge_proposal_workspace: Path
     validation_feedback: str | None
     authoring_handoff: AuthoringProcessHandoff
-
-
-@dataclass(frozen=True, slots=True)
-class ValidationRevisionAdmissionRequest:
-    candidate_digest: str
-    validation_fingerprint: str
 
 
 class PackageGenerator(Protocol):
@@ -301,10 +252,9 @@ class StorageReconcileReport:
     scanned_packages: tuple[int, ...]
     orphan_updating_packages: tuple[int, ...]
     removed_orphan_refs: tuple[tuple[int, str], ...]
-    removed_orphan_releases: tuple[tuple[int, str], ...]
-    removed_orphan_runtime_packages: tuple[int, ...]
-    removed_orphan_candidate_jobs: tuple[int, ...]
-    repaired_runtime_pointers: tuple[int, ...]
+    removed_orphan_exports: tuple[tuple[int, str], ...]
+    removed_orphan_workspaces: tuple[int, ...]
+    restored_current_exports: tuple[tuple[int, str], ...]
     failures: tuple[StorageReconcileFailure, ...]
 
 
@@ -332,17 +282,6 @@ class ReconcileCycleReport:
             *self.workflows.failures,
             *self.storage.failures,
         )
-
-
-class ReviewAssetCleanup(Protocol):
-    """Remove unapproved review assets for one terminal workflow."""
-
-    def __call__(
-        self,
-        *,
-        apex_domain_id: int,
-        candidate_scope_id: str,
-    ) -> bool: ...
 
 
 class CredentialAssignmentRedactor(Protocol):

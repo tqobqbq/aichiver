@@ -1,11 +1,6 @@
 import type { ReactNode } from 'react';
 import { AlertCircle, Inbox, LoaderCircle, RefreshCw } from 'lucide-react';
 
-export const formatUnix = (value: unknown): string => {
-  if (typeof value !== 'number') return 'Not recorded';
-  return new Date(value * 1000).toLocaleString();
-};
-
 export const formatBytes = (value: unknown): string => {
   if (typeof value !== 'number') return 'Unknown';
   if (value < 1024) return `${value} B`;

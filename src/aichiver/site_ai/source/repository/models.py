@@ -5,39 +5,26 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-
-
-class AcceptedRefState(str, Enum):
-    """Relationship between an existing package's activation base and ref."""
-
-    UNCHANGED = "unchanged"
-    ADVANCED = "advanced"
-    UNKNOWN = "unknown"
+from pathlib import Path
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedPackageCommit:
+class CandidateCommit:
+    """One claim-scoped candidate revision retained by its current job ref."""
+
     package_id: int
     job_id: str
-    digest: str
-    tree_oid: str
+    claim_epoch: int
     commit_oid: str
-    expected_accepted: str | None
-    runtime_predecessor_oid: str | None
-    base_oid: str | None
-    accepted_ref: str
-    candidate_ref: str
-    base_ref: str
     created_commit: bool
-    is_new_package: bool
 
 
 @dataclass(frozen=True, slots=True)
-class PublishingRefs:
-    package_id: int
-    job_id: str
-    base_oid: str | None
-    candidate_oid: str | None
+class CommitExport:
+    """Exact files exported from one immutable Git commit."""
+
+    commit_oid: str
+    source: Path
 
 
 class GitMaintenanceStatus(str, Enum):
@@ -54,9 +41,8 @@ class GitMaintenanceReport:
 
 
 __all__ = [
-    "AcceptedRefState",
+    "CandidateCommit",
+    "CommitExport",
     "GitMaintenanceReport",
     "GitMaintenanceStatus",
-    "PreparedPackageCommit",
-    "PublishingRefs",
 ]

@@ -23,8 +23,6 @@ def quoted_database_role(value: object) -> str:
 def set_sqlalchemy_owner_role(connection: Any, owner_role: str) -> None:
     """Make objects created through an application connection share one owner."""
 
-    if connection.dialect.name != "postgresql":
-        raise RuntimeError("database owner role setup requires PostgreSQL")
     connection.exec_driver_sql(f"SET ROLE {quoted_database_role(owner_role)}")
 
 

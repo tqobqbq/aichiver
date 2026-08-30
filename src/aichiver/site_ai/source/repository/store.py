@@ -14,27 +14,26 @@ from .errors import (
 )
 from .lock import RepositoryOperationLock, repository_operation_lock
 from .maintenance import _RepositoryMaintenanceMixin
+from .commits import _RepositoryCommitsMixin
+from .exports import _RepositoryExportsMixin
 from .models import (
-    AcceptedRefState,
+    CandidateCommit,
+    CommitExport,
     GitMaintenanceReport,
     GitMaintenanceStatus,
-    PreparedPackageCommit,
-    PublishingRefs,
 )
 from .process import _RepositoryProcessMixin
-from .publication import _RepositoryPublicationMixin
 from .refs import _RepositoryRefsMixin
-from .trees import _RepositoryTreesMixin
 
 
 class PackageRepository(
-    _RepositoryPublicationMixin,
+    _RepositoryCommitsMixin,
+    _RepositoryExportsMixin,
     _RepositoryMaintenanceMixin,
-    _RepositoryTreesMixin,
     _RepositoryRefsMixin,
     _RepositoryProcessMixin,
 ):
-    """One shared bare Git repository with an independent ref per package."""
+    """One bare object store for claim commits and immutable revision refs."""
 
     def __init__(
         self,
@@ -59,15 +58,14 @@ class PackageRepository(
 
 
 __all__ = [
-    "AcceptedRefState",
+    "CandidateCommit",
+    "CommitExport",
     "GitMaintenanceReport",
     "GitMaintenanceStatus",
     "PackageRefConflict",
     "PackageRepository",
     "PackageRepositoryError",
     "PackageRepositoryTimeout",
-    "PreparedPackageCommit",
-    "PublishingRefs",
     "RepositoryOperationLock",
     "repository_operation_lock",
 ]

@@ -1,4 +1,4 @@
-"""Workflow command facade and deterministic stage routing."""
+"""Workflow command facade and deterministic commit-native stage routing."""
 
 from __future__ import annotations
 
@@ -7,9 +7,16 @@ from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import Any
 
-from aichiver.site_ai.source.candidates import CandidateStore, CandidateStoreError
-from aichiver.site_ai.source.releases import PackageReleaseStore
-from aichiver.site_ai.source.repository import AcceptedRefState, PackageRepository
+from aichiver.site_ai.workflow.proposals import (
+    KnowledgeProposalError,
+    KnowledgeProposalIdentity,
+    KnowledgeProposalPort,
+    require_knowledge_proposal_port,
+)
+from aichiver.site_ai.runtime.frontend import FrontendReleaseStorage
+from aichiver.site_ai.source.exports import CommitExportStore
+from aichiver.site_ai.source.repository import PackageRepository
+from aichiver.site_ai.source.workspaces import CandidateWorkspaceStore
 from aichiver.site_ai.workflow.review import ReviewResult, ReviewWorkflow
 from aichiver.site_ai.workflow.runner.claims import _ClaimOperations
 from aichiver.site_ai.workflow.runner.cleanup import _CleanupOperations
@@ -20,10 +27,8 @@ from aichiver.site_ai.workflow.runner.models import (
     CoordinationCommitOutcomeUnknown,
     CredentialAssignmentRedactor,
     PackageGenerator,
-    PublicationOutcomeUnknown,
     ReconcileFailure,
     ReconcileReport,
-    ReviewAssetCleanup,
     SessionScope,
     StoreFactory,
     ValidationRuntime,
@@ -57,15 +62,17 @@ class WorkflowRunner(
     _CleanupOperations,
     _ClaimOperations,
 ):
-    """One deterministic worker plus review commands and saga recovery."""
+    """Advance one workflow with DB claims and commit-addressed source."""
 
     def __init__(
         self,
         *,
         session_scope: SessionScope,
-        candidate_store: CandidateStore,
+        workspaces: CandidateWorkspaceStore,
         repository: PackageRepository,
-        release_store: PackageReleaseStore,
+        exports: CommitExportStore,
+        frontend_storage: FrontendReleaseStorage,
+        knowledge_proposals: KnowledgeProposalPort,
         generator: PackageGenerator,
         validation: ValidationRuntime,
         activation: ActivationRuntime,
@@ -74,7 +81,6 @@ class WorkflowRunner(
         clock: Clock = lambda: datetime.now(UTC),
         claim_ttl: timedelta = timedelta(minutes=5),
         claim_renew_interval: timedelta | None = None,
-        candidate_knowledge_cleanup: ReviewAssetCleanup,
         feedback_credential_redactor: CredentialAssignmentRedactor,
     ) -> None:
         normalized_owner = owner.strip() if isinstance(owner, str) else ""
@@ -85,16 +91,25 @@ class WorkflowRunner(
         renew_interval = claim_renew_interval or claim_ttl / 3
         if renew_interval <= timedelta(0) or renew_interval >= claim_ttl:
             raise ValueError("claim renewal interval must be positive and below TTL")
-        if release_store.repository is not repository:
-            raise ValueError("release store and runner must share a repository")
-        if not callable(candidate_knowledge_cleanup):
-            raise TypeError("candidate_knowledge_cleanup must be callable")
+        layout = repository.layout
+        if workspaces.layout is not layout:
+            raise ValueError("candidate workspaces and repository must share a layout")
+        if exports.layout is not layout or exports.repository is not repository:
+            raise ValueError("commit exports and repository must share a layout")
+        if not isinstance(frontend_storage, FrontendReleaseStorage):
+            raise TypeError("frontend_storage must be FrontendReleaseStorage")
+        knowledge_proposals = require_knowledge_proposal_port(
+            knowledge_proposals,
+            expected_root=layout.knowledge_proposals,
+        )
         if not callable(feedback_credential_redactor):
             raise TypeError("feedback_credential_redactor must be callable")
         self.session_scope = session_scope
-        self.candidates = candidate_store
+        self.workspaces = workspaces
         self.repository = repository
-        self.releases = release_store
+        self.exports = exports
+        self.frontend_storage = frontend_storage
+        self.knowledge_proposals = knowledge_proposals
         self.generator = generator
         self.validation = validation
         self.activation = activation
@@ -103,105 +118,77 @@ class WorkflowRunner(
         self.clock = clock
         self.claim_ttl = claim_ttl
         self.claim_renew_interval = renew_interval
-        self._candidate_knowledge_cleanup = candidate_knowledge_cleanup
         self._feedback_credential_redactor = feedback_credential_redactor
         self._coordination_lock = RLock()
-        # A successful changed-candidate model turn consumes both the exact
-        # content/failure state and its normalized failure identity. Reproducing
-        # that failure on different bytes is not semantic validation progress.
-        self._consumed_validation_states: dict[
-            int,
-            set[tuple[str, str]],
-        ] = {}
-        self._consumed_validation_fingerprints: dict[int, set[str]] = {}
-
-    # -- Human commands -------------------------------------------------------
 
     def accept(
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ) -> ReviewResult:
         self._ensure_review_proof(
             job_id,
-            expected_digest,
+            expected_commit_oid,
             expected_review_epoch,
         )
-        result = self._write(
+        return self._write(
             lambda store: ReviewWorkflow(store).accept(
                 job_id,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected_commit_oid,
                 expected_review_epoch=expected_review_epoch,
             )
         )
-        return result
 
     def modify(
         self,
         job_id: int,
         *,
         instruction: str,
-        expected_digest: str | None,
+        expected_commit_oid: str | None,
         expected_review_epoch: int,
     ) -> ReviewResult:
-        if expected_digest is not None:
+        if expected_commit_oid is not None:
             self._ensure_review_proof(
                 job_id,
-                expected_digest,
+                expected_commit_oid,
                 expected_review_epoch,
             )
         result = self._write(
             lambda store: ReviewWorkflow(store).modify(
                 job_id,
                 instruction=instruction,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected_commit_oid,
                 expected_review_epoch=expected_review_epoch,
             )
         )
+        self.knowledge_proposals.discard_job(job_id)
         return result
 
     def reject(
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ) -> ReviewResult:
-        job = self._ensure_review_proof(
+        self._ensure_review_proof(
             job_id,
-            expected_digest,
+            expected_commit_oid,
             expected_review_epoch,
         )
-        status = self._accepted_ref_status(job)
-        if status is AcceptedRefState.UNKNOWN:
-            self._write(
-                lambda store: store.fence_indeterminate_review(
-                    job_id,
-                    expected_digest=expected_digest,
-                    expected_review_epoch=expected_review_epoch,
-                )
-            )
-            raise PublicationOutcomeUnknown(
-                "accepted-ref state is indeterminate; review remains fenced"
-            )
         result = self._write(
             lambda store: ReviewWorkflow(store).reject(
                 job_id,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected_commit_oid,
                 expected_review_epoch=expected_review_epoch,
             )
         )
         return result
 
     def cancel(self, job_id: int) -> JobSnapshot:
-        # The durable state/epoch CAS immediately invalidates every worker and
-        # review command.  Candidate fencing belongs to `_run_cleanup`, where
-        # it is serialized by the target package asset lock.
         return self._write(lambda store: store.request_user_cancel(job_id))
-
-    # -- Worker dispatch ------------------------------------------------------
 
     def run_once(self, job_id: int) -> bool:
         """Advance one job; return false only for a legitimate waiting state."""
@@ -218,33 +205,19 @@ class WorkflowRunner(
                 job_id,
                 states=(STATE_ACTIVATED,),
             ) as (lease, heartbeat, _asset_lease):
-                self._write(
-                    lambda store: store.assert_asset_fence(
-                        lease.token,
-                        expected_state=STATE_ACTIVATED,
-                    )
-                )
                 self._finish_activation(lease.token, heartbeat=heartbeat)
             return True
         if job.state in {STATE_CANCELING, STATE_ABORTING, STATE_REJECTING}:
             self._run_cleanup(job_id, job.state)
             return True
         if job.state == STATE_ACTIVATION_FAILED:
-            self._protect_activation_failed(job)
             return False
         if job.state == STATE_AWAITING_REVIEW:
-            assert job.candidate_digest is not None
-            try:
-                seal = self.candidates.find(job.job_id, job.candidate_digest)
-                self.candidates.tree(seal)
-            except CandidateStoreError:
-                pass
             if self._has_review_proof(job):
                 return False
             self._run_review_revalidation(job.job_id)
             return True
         if job.state in {STATE_FENCING, STATE_DRAINING}:
-            # The package-delete coordinator owns these states.
             return False
         raise WorkflowRunnerError(f"unsupported workflow state: {job.state!r}")
 
@@ -259,7 +232,6 @@ class WorkflowRunner(
                 if self.run_once(job.job_id):
                     progressed.append(job.job_id)
             except (WorkflowConflict, WorkflowNotFound):
-                # Another valid worker or reviewer won the CAS.
                 continue
             except BaseException as exc:
                 failures.append(ReconcileFailure(job.job_id, exc))
@@ -268,6 +240,51 @@ class WorkflowRunner(
             progressed=tuple(progressed),
             failures=tuple(failures),
         )
+
+    def _ensure_review_proof(
+        self,
+        job_id: int,
+        expected_commit_oid: str,
+        expected_review_epoch: int,
+    ) -> JobSnapshot:
+        commit = self.repository.require_commit(expected_commit_oid)
+        job = self._read(
+            lambda store: store.assert_review_fence(
+                job_id,
+                expected_commit_oid=commit,
+                expected_review_epoch=expected_review_epoch,
+            )
+        )
+        if not self._has_review_proof(job):
+            raise WorkflowConflict("review proof is unavailable")
+        return job
+
+    def _has_review_proof(self, job: JobSnapshot) -> bool:
+        commit = job.candidate_commit_oid
+        if (
+            job.state != STATE_AWAITING_REVIEW
+            or commit is None
+            or job.apex_domain_id is None
+            or job.claim_epoch <= 0
+        ):
+            return False
+        try:
+            if (
+                self.repository.candidate_commit(job.job_id, job.claim_epoch)
+                != commit
+            ):
+                return False
+            self.knowledge_proposals.load(
+                KnowledgeProposalIdentity(
+                    job_id=job.job_id,
+                    apex_domain_id=job.apex_domain_id,
+                    candidate_commit_oid=commit,
+                    review_epoch=job.claim_epoch,
+                )
+            )
+        except (KnowledgeProposalError, OSError, ValueError):
+            return False
+        return True
 
     def _read(self, operation: Callable[[WorkflowStore], Any]) -> Any:
         with self._coordination_lock:
@@ -284,11 +301,11 @@ class WorkflowRunner(
                     session.commit()
                     return result
             except BaseException as exc:
-                # Operation/CAS failures happen before commit_started.  Once
-                # commit() begins, neither a driver exception nor a context
-                # cleanup exception proves that the transaction aborted.
                 if commit_started:
                     raise CoordinationCommitOutcomeUnknown(
                         "coordination COMMIT outcome must be reconciled"
                     ) from exc
                 raise
+
+
+__all__ = ["WorkflowRunner"]

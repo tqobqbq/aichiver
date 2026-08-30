@@ -6,13 +6,11 @@ import pytest
 
 from aichiver.site_ai.package.contract import (
     LifecycleContractError,
-    LifecycleLoadError,
     MissingCandidateModule,
     load_package_contract,
     parse_package_contract,
     validate_package_contract,
 )
-from aichiver.site_ai.package.tree import PackageTree
 
 
 def _package(
@@ -47,7 +45,7 @@ def test_static_contract_compiles_without_executing_candidate(tmp_path: Path) ->
         extra={"support.py": "VALUE = 1\n"},
     )
 
-    contract = parse_package_contract(PackageTree.capture(root))
+    contract = parse_package_contract(root)
 
     assert contract.python_files == ("lifecycle.py", "router.py", "support.py")
     assert not marker.exists()
@@ -84,7 +82,7 @@ def test_static_contract_requires_only_exact_fixed_entry_shapes(
     root = _package(tmp_path / "candidate", **values)
 
     with pytest.raises(LifecycleContractError, match=message):
-        parse_package_contract(PackageTree.capture(root))
+        parse_package_contract(root)
 
 
 def test_static_contract_checks_relative_and_runtime_imports(tmp_path: Path) -> None:
@@ -110,7 +108,7 @@ def test_static_contract_checks_relative_and_runtime_imports(tmp_path: Path) -> 
         ),
     )
     with pytest.raises(MissingCandidateModule, match="missing"):
-        parse_package_contract(PackageTree.capture(missing_relative))
+        parse_package_contract(missing_relative)
 
     missing_runtime = _package(
         tmp_path / "missing-runtime",
@@ -120,9 +118,9 @@ def test_static_contract_checks_relative_and_runtime_imports(tmp_path: Path) -> 
             "def trial(ctx):\n    pass\n"
         ),
     )
-    contract = parse_package_contract(PackageTree.capture(missing_runtime))
+    contract = parse_package_contract(missing_runtime)
     with pytest.raises(MissingCandidateModule, match="definitely_missing"):
-        validate_package_contract(contract.tree)
+        validate_package_contract(contract.root)
 
 
 def test_static_contract_does_not_apply_sql_or_business_policy(tmp_path: Path) -> None:
@@ -139,7 +137,7 @@ def test_static_contract_does_not_apply_sql_or_business_policy(tmp_path: Path) -
         ),
     )
 
-    parse_package_contract(PackageTree.capture(root))
+    parse_package_contract(root)
 
 
 def test_dynamic_load_runs_trusted_top_level_and_relative_imports(
@@ -157,9 +155,9 @@ def test_dynamic_load_runs_trusted_top_level_and_relative_imports(
         ),
         extra={"support.py": "VALUE = 'loaded'\n"},
     )
-    contract = parse_package_contract(PackageTree.capture(root))
+    contract = parse_package_contract(root)
 
-    with load_package_contract(contract, root) as loaded:
+    with load_package_contract(contract) as loaded:
         events: list[tuple[str, str]] = []
         assert loaded.prepare(events) is None
         assert loaded.trial(events) is None
@@ -169,14 +167,15 @@ def test_dynamic_load_runs_trusted_top_level_and_relative_imports(
     assert events == [("prepare", "loaded"), ("trial", "loaded")]
 
 
-def test_dynamic_load_rejects_materialization_change(tmp_path: Path) -> None:
+def test_contract_and_dynamic_load_share_one_export_root(tmp_path: Path) -> None:
     root = _package(tmp_path / "candidate")
-    contract = parse_package_contract(PackageTree.capture(root))
-    (root / "new.py").write_text("VALUE = 1\n", encoding="utf-8")
+    contract = parse_package_contract(root)
 
-    with pytest.raises(LifecycleLoadError, match="digest"):
-        with load_package_contract(contract, root):
-            pass
+    assert contract.root == root.absolute()
+    assert contract.paths == ("lifecycle.py", "router.py")
+    assert not hasattr(contract, "digest")
+    with load_package_contract(contract):
+        pass
 
 
 def test_arbitrary_lifecycle_metadata_has_no_contract_meaning(tmp_path: Path) -> None:
@@ -191,4 +190,46 @@ def test_arbitrary_lifecycle_metadata_has_no_contract_meaning(tmp_path: Path) ->
 
     contract = validate_package_contract(root)
 
-    assert contract.digest == PackageTree.capture(root).digest
+    assert contract.root == root.absolute()
+    assert contract.python_files == ("lifecycle.py", "router.py")
+    assert contract.frontend_registration is None
+
+
+def test_frontend_registration_is_declarative_commit_content(tmp_path: Path) -> None:
+    root = _package(
+        tmp_path / "candidate",
+        extra={
+            "frontend.json": '{"name":"console","static_root":"browser"}\n',
+            "browser/index.html": "<main>ready</main>\n",
+        },
+    )
+
+    contract = validate_package_contract(root)
+
+    assert contract.frontend_registration is not None
+    assert contract.frontend_registration.name == "console"
+    assert contract.frontend_registration.static_root == "browser"
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        '{"name":"console","static_root":"browser","extra":true}',
+        '{"name":"console","name":"other","static_root":"browser"}',
+        '{"name":"console","static_root":"../browser"}',
+    ],
+)
+def test_frontend_manifest_rejects_noncanonical_shapes(
+    tmp_path: Path,
+    manifest: str,
+) -> None:
+    root = _package(
+        tmp_path / "candidate",
+        extra={
+            "frontend.json": manifest,
+            "browser/index.html": "ready\n",
+        },
+    )
+
+    with pytest.raises(LifecycleContractError, match="frontend.json"):
+        validate_package_contract(root)

@@ -1,2 +1,1 @@
-"""Online learning models and checkpoint formats."""
-
+"""Online learning model implementations."""

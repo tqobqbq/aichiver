@@ -2,18 +2,89 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import importlib.abc
+import importlib.machinery
 import importlib.util
 from pathlib import Path
-import re
 import sys
-from types import ModuleType
+from types import CodeType, ModuleType
 from typing import Literal
 
 from aichiver.integer_limits import validate_signed_int32
 from aichiver.url_identity import canonical_wire_url
 
-_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 SnapshotKind = Literal["live", "candidate", "activation", "frontend_action"]
+_DYNAMIC_FINDER_MARKER = "aichiver-no-bytecode-package-finder-v1"
+
+
+class _NoBytecodeSourceLoader(importlib.machinery.SourceFileLoader):
+    """Load immutable snapshot source without attempting a cache write."""
+
+    def get_code(self, fullname: str) -> CodeType:
+        source_path = self.get_filename(fullname)
+        return self.source_to_code(self.get_data(source_path), source_path)
+
+    def set_data(
+        self,
+        path: str,
+        data: bytes,
+        *,
+        _mode: int = 0o666,
+    ) -> None:
+        del path, data, _mode
+
+
+class _DynamicPackageFinder(importlib.abc.MetaPathFinder):
+    """Own imports below registered snapshot namespaces."""
+
+    marker = _DYNAMIC_FINDER_MARKER
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: object = None,
+        target: ModuleType | None = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        del path, target
+        parts = fullname.split(".")
+        for length in range(len(parts) - 1, 0, -1):
+            namespace = ".".join(parts[:length])
+            owner = sys.modules.get(namespace)
+            source = getattr(owner, "__site_ai_snapshot_source__", None)
+            if not isinstance(source, str):
+                continue
+            root = Path(source)
+            relative = parts[length:]
+            module_path = root.joinpath(*relative).with_suffix(".py")
+            package_path = root.joinpath(*relative, "__init__.py")
+            if module_path.is_file() and not module_path.is_symlink():
+                loader = _NoBytecodeSourceLoader(fullname, str(module_path))
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    module_path,
+                    loader=loader,
+                )
+            if package_path.is_file() and not package_path.is_symlink():
+                loader = _NoBytecodeSourceLoader(fullname, str(package_path))
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    package_path,
+                    loader=loader,
+                    submodule_search_locations=[str(package_path.parent)],
+                )
+            raise ModuleNotFoundError(
+                f"snapshot module is missing or not a plain file: {fullname}"
+            )
+        return None
+
+
+def _install_dynamic_finder() -> None:
+    if any(
+        getattr(finder, "marker", None) == _DYNAMIC_FINDER_MARKER
+        for finder in sys.meta_path
+    ):
+        return
+    sys.meta_path.insert(0, _DynamicPackageFinder())
 
 
 class PackageSnapshotError(RuntimeError):
@@ -32,9 +103,8 @@ class PackageContractError(PackageSnapshotError):
 class PackageSnapshot:
     package_id: int
     source: Path
-    digest: str
+    revision: str
     kind: SnapshotKind = "live"
-    commit_oid: str | None = None
     candidate_id: int | None = None
 
     def __post_init__(self) -> None:
@@ -42,10 +112,13 @@ class PackageSnapshot:
         source = Path(self.source).resolve(strict=True)
         if not source.is_dir():
             raise PackageSnapshotError("package snapshot source must be a directory")
-        if _DIGEST_RE.fullmatch(self.digest) is None:
-            raise PackageSnapshotError(
-                "package snapshot digest must be lowercase SHA-256"
-            )
+        if (
+            not isinstance(self.revision, str)
+            or not self.revision
+            or self.revision != self.revision.strip()
+            or len(self.revision.encode("utf-8")) > 128
+        ):
+            raise PackageSnapshotError("package snapshot revision is invalid")
         if self.kind not in {"live", "candidate", "activation", "frontend_action"}:
             raise PackageSnapshotError("unsupported package snapshot kind")
         if self.kind == "candidate" and self.candidate_id is None:
@@ -60,8 +133,7 @@ class PackageSnapshot:
             self.kind,
             self.package_id,
             self.candidate_id,
-            self.commit_oid,
-            self.digest,
+            self.revision,
         )
 
     @property
@@ -69,7 +141,7 @@ class PackageSnapshot:
         namespace_owner: object = (
             self.candidate_id if self.kind == "candidate" else self.package_id
         )
-        return (self.kind == "candidate", namespace_owner, self.digest, self.source)
+        return (self.kind == "candidate", namespace_owner, self.revision, self.source)
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +230,7 @@ class PackageRegistry:
 
 
 def _namespace(snapshot: PackageSnapshot) -> str:
-    revision = snapshot.digest
+    revision = snapshot.revision.encode("utf-8").hex()
     if snapshot.kind == "candidate":
         candidate = _signed_segment(snapshot.candidate_id)
         return f"aichiver_dynamic_candidates.c{candidate}.r{revision}"
@@ -173,6 +245,7 @@ def _signed_segment(value: int | None) -> str:
 
 
 def _install_namespace(namespace: str, snapshot: PackageSnapshot) -> None:
+    _install_dynamic_finder()
     parts = namespace.split(".")
     for index in range(1, len(parts) + 1):
         name = ".".join(parts[:index])
@@ -193,6 +266,7 @@ def _install_namespace(namespace: str, snapshot: PackageSnapshot) -> None:
         )
         if index == len(parts):
             module.__site_ai_snapshot_identity__ = snapshot.module_identity
+            module.__site_ai_snapshot_source__ = str(snapshot.source)
         sys.modules[name] = module
 
 
@@ -221,7 +295,8 @@ def _load_module(namespace: str, path: Path, stem: str) -> ModuleType:
     cached = sys.modules.get(name)
     if cached is not None:
         return cached
-    spec = importlib.util.spec_from_file_location(name, path)
+    loader = _NoBytecodeSourceLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
     if spec is None or spec.loader is None:
         raise PackageSnapshotError(f"cannot load package module: {stem}")
     module = importlib.util.module_from_spec(spec)

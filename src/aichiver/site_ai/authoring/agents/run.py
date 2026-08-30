@@ -1,36 +1,27 @@
-"""Per-run on-disk workspace + realpath-guarded draft folders for the agent.
+"""Host-only audit and resumable-session storage for one authoring run.
 
 Layout (``Settings.site_ai_authoring_run_root``)::
 
     runs/<run_id>/
       input/     evidence.json  prompt.md  control_schema.json
       sessions/  <provider>.json          # persisted CLI session ids, for resume
-      drafts/<folder_key>/                # the ONLY writable area granted to the agent
       output/    final.json  events.jsonl
       audit/     leases.jsonl
 
-The draft folder is the agent's single writable mount; everything else (the repo)
-is read-only. All draft writes go through :meth:`AgentRun.create_draft`, which
-``realpath``-guards against symlink escape so a draft can never resolve outside the
-run's ``drafts`` directory.
+The workflow-owned candidate workspace is intentionally outside this object.
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 from aichiver.site_ai.package.path_safety import (
     PathSafetyError,
-    assert_no_symlinks,
-    copytree_no_symlinks,
     require_outside,
-    resolve_under,
-    tree_size_bytes,
 )
 
-_SUBDIRS = ("input", "sessions", "drafts", "output", "audit")
+_SUBDIRS = ("input", "sessions", "output", "audit")
 
 
 class AgentRunError(PathSafetyError):
@@ -84,9 +75,6 @@ class AgentRun:
             missing_ok=True
         )
 
-    def append_audit(self, event: dict[str, object]) -> None:
-        self._append_jsonl("leases.jsonl", event)
-
     def append_supervisor_event(self, event: dict[str, object]) -> None:
         self._append_jsonl("supervisor_events.jsonl", event)
 
@@ -112,71 +100,6 @@ class AgentRun:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event, ensure_ascii=False) + "\n")
-
-    def latest_lease_event(self) -> dict[str, object] | None:
-        path = self.root / "audit" / "leases.jsonl"
-        if not path.exists():
-            return None
-        latest: dict[str, object] | None = None
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(event, dict):
-                latest = event
-        return latest
-
-    # -- draft folders -------------------------------------------------------------
-    def draft_root(self, folder_key: str) -> Path:
-        drafts = (self.root / "drafts").resolve(strict=False)
-        try:
-            return resolve_under(drafts, _safe_segment(folder_key), label="draft path")
-        except PathSafetyError as exc:
-            raise AgentRunError(str(exc)) from exc
-
-    def create_draft(self, folder_key: str, *, source_dir: str | Path | None = None) -> Path:
-        draft = self.draft_root(folder_key)
-        if draft.exists():
-            raise AgentRunError(f"draft already exists: {folder_key}")
-        if source_dir is None:
-            draft.mkdir(parents=True, exist_ok=True)
-            return draft
-        source = Path(source_dir).resolve(strict=False)
-        if not source.is_dir():
-            raise AgentRunError(f"draft source is not a directory: {source}")
-        try:
-            copytree_no_symlinks(source, draft)
-        except PathSafetyError as exc:
-            raise AgentRunError(str(exc)) from exc
-        return draft
-
-    def discard_draft(self, folder_key: str) -> bool:
-        draft = self.draft_root(folder_key)
-        if not draft.exists():
-            return False
-        shutil.rmtree(draft)
-        return True
-
-    def draft_size_bytes(self, folder_key: str) -> int:
-        try:
-            return tree_size_bytes(self.draft_root(folder_key))
-        except PathSafetyError as exc:
-            raise AgentRunError(str(exc)) from exc
-
-    def assert_draft_tree_safe(self, folder_key: str) -> None:
-        try:
-            assert_no_symlinks(self.draft_root(folder_key), label="draft")
-        except PathSafetyError as exc:
-            raise AgentRunError(str(exc)) from exc
-
-    def assert_draft_within_limit(self, folder_key: str, max_bytes: int | None) -> None:
-        self.assert_draft_tree_safe(folder_key)
-        if max_bytes is None:
-            return
-        size = self.draft_size_bytes(folder_key)
-        if size > max_bytes:
-            raise AgentRunError(f"draft {folder_key} exceeds size limit: {size}>{max_bytes}")
 
     def _write(self, path: Path, content: str) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)

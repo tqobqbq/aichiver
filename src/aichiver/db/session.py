@@ -19,7 +19,7 @@ from aichiver.execution_gates.gates.postgres import (
     acquire_sqlalchemy_data_transaction_fence,
 )
 from aichiver.db.roles import set_dbapi_owner_role
-from aichiver.settings import get_settings, parse_postgresql_database_url
+from aichiver.settings import get_settings, parse_database_url
 
 
 _ABORTED_ROOT_TRANSACTION_INFO_KEY = "aichiver_aborted_root_transaction"
@@ -227,10 +227,6 @@ def _acquire_project_data_transaction_fence(
     except BaseException as failure:
         _quarantine_session(session, failure)
         raise
-    if connection.dialect.name != "postgresql":
-        failure = RuntimeError("project Session requires a PostgreSQL connection")
-        _quarantine_session(session, failure)
-        raise failure
     fence = session.info.get(_DATA_TRANSACTION_FENCE_INFO_KEY)
     if not isinstance(fence, DataTransactionFence):
         failure = RuntimeError("project Session lost its data transaction fence")
@@ -259,15 +255,12 @@ def build_session_factory(
     require_execution_gate: bool = False,
     owner_role: str | None = None,
 ) -> tuple[Engine, sessionmaker[Session]]:
-    explicit_url = parse_postgresql_database_url(database_url)
+    explicit_url = parse_database_url(database_url)
     explicit_engine = create_engine(
         explicit_url,
         future=True,
         connect_args={"target_session_attrs": "read-write"},
     )
-    if explicit_engine.dialect.name != "postgresql":
-        explicit_engine.dispose()
-        raise RuntimeError("database engine must use the PostgreSQL dialect")
     if owner_role is not None:
         event.listen(
             explicit_engine,

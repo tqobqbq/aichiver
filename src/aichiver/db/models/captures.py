@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
@@ -19,8 +18,6 @@ from aichiver.artifact_identity import (
 from aichiver.artifact_locator import artifact_file_id, artifact_offset
 from aichiver.db.models.base import (
     Base,
-    PROJECT_SECOND_NOW_SQL,
-    ProjectSecond,
     SignedInt16,
     SignedInt32,
     SignedInt64,
@@ -44,11 +41,6 @@ class Artifact(Base):
         SignedInt64,
         primary_key=True,
         autoincrement=False,
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        ProjectSecond,
-        server_default=text(PROJECT_SECOND_NOW_SQL),
-        nullable=False,
     )
     content_key: Mapped[UUID] = mapped_column(
         PostgreSQLUUID(as_uuid=True),
@@ -78,10 +70,7 @@ class Artifact(Base):
 
 class GetCapture(Base):
     __tablename__ = "get_captures"
-    __table_args__ = (
-        Index("ix_get_captures_artifact_id_id", "artifact_id", "id"),
-        Index("ix_get_captures_url_id", "url_id", "id"),
-    )
+    __table_args__ = (Index("ix_get_captures_url_id", "url_id", "id"),)
 
     id: Mapped[int] = mapped_column(
         SignedInt64,
@@ -96,14 +85,7 @@ class GetCapture(Base):
         SignedInt32,
         nullable=False,
     )
-    content_type_code: Mapped[int] = mapped_column(
-        SignedInt32,
-        nullable=False,
-    )
-    proxy_endpoint_id: Mapped[int | None] = mapped_column(
-        SignedInt16,
-        nullable=True,
-    )
+    content_type_code: Mapped[int] = mapped_column(SignedInt16, nullable=False)
     http_status: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
     final_url_override: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -118,11 +100,6 @@ class PostCapture(Base):
             "ix_post_captures_request_artifact_url",
             "request_artifact_id",
             "url_id",
-            "id",
-        ),
-        Index(
-            "ix_post_captures_response_artifact_id_id",
-            "response_artifact_id",
             "id",
         ),
     )
@@ -144,13 +121,6 @@ class PostCapture(Base):
         SignedInt32,
         nullable=False,
     )
-    content_type_code: Mapped[int] = mapped_column(
-        SignedInt32,
-        nullable=False,
-    )
-    proxy_endpoint_id: Mapped[int | None] = mapped_column(
-        SignedInt16,
-        nullable=True,
-    )
+    content_type_code: Mapped[int] = mapped_column(SignedInt16, nullable=False)
     http_status: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
     final_url_override: Mapped[str | None] = mapped_column(Text, nullable=True)

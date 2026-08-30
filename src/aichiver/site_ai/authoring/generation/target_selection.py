@@ -30,15 +30,14 @@ _TARGET_SELECTION_RE = re.compile(
 TARGET_SELECTION_OUTPUT_SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
-        "action": {"type": "string", "enum": ["finish"]},
+        "action": {"type": "string", "enum": ["generate", "skip"]},
         "reason": {
             "type": "string",
             "pattern": r"^(?:none|create|reuse:-?[1-9][0-9]{0,9})$",
             "maxLength": 32,
         },
-        "payload_json": {"type": "string", "enum": ["{}"]},
     },
-    "required": ["action", "reason", "payload_json"],
+    "required": ["action", "reason"],
     "additionalProperties": False,
 }
 
@@ -55,7 +54,6 @@ def run_agent_target_selection(
     workspace: str | Path,
     prompt: str,
     agent_turn: AgentTurn | None = None,
-    provider: str | None = None,
 ) -> AgentTargetSelection:
     """Ask the CLI model for one strict, bounded package target decision.
 
@@ -80,41 +78,37 @@ def run_agent_target_selection(
     if not isinstance(prompt, str) or not prompt.strip():
         raise AgentGenerationError("target selection prompt is required")
 
-    provider_name = generation_provider.resolve_cli_provider_name(provider)
     isolated_home: Path | None = None
     model_workspace = catalog
     try:
         if agent_turn is None:
-            agent_turn = generation_provider.resolve_agent_turn_for_run(provider_name)
-            if provider_name == "codex":
-                runtime = codex_home.prepare_site_ai_codex_runtime()
-                isolated_home = runtime["codex_home"]
-                model_workspace = runtime["workspace"]
-                _copy_target_catalog(catalog, model_workspace)
-                agent_turn = partial(
-                    agent_turn,
-                    codex_home=isolated_home,
-                    anonymous_cli_runtime=True,
-                )
+            agent_turn = generation_provider.resolve_agent_turn_for_run()
+            runtime = codex_home.prepare_site_ai_codex_runtime()
+            isolated_home = runtime["codex_home"]
+            model_workspace = runtime["workspace"]
+            _copy_target_catalog(catalog, model_workspace)
+            agent_turn = partial(
+                agent_turn,
+                codex_home=isolated_home,
+                anonymous_cli_runtime=True,
+            )
         result = agent_turn(
-            phase="build",
+            phase="discovery",
             sandbox="read-only",
             cwd=model_workspace,
             resume_session=None,
             prompt=prompt,
             output_schema=TARGET_SELECTION_OUTPUT_SCHEMA,
-            add_dirs=None,
-            mcp_env={},
+            read_paths=None,
+            authoring_env=None,
+            network_enabled=False,
             timeout=generation_provider.autonomous_session_timeout_seconds(),
         )
         envelope = result.envelope
         raw = str(envelope.reason)
         match = _TARGET_SELECTION_RE.fullmatch(raw)
-        if (
-            envelope.action != "finish"
-            or envelope.payload_json != "{}"
-            or match is None
-        ):
+        expected_action = "skip" if raw == "none" else "generate"
+        if envelope.action != expected_action or match is None:
             raise AgentGenerationError(
                 "target selector returned an invalid bounded decision"
             )

@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from aichiver.site_ai.source.contracts import CandidateContractError
 from aichiver.site_ai.workflow.state import (
     JOB_STATES,
     OPERATIONS,
@@ -35,7 +34,7 @@ from aichiver.site_ai.workflow.state import (
     require_job_snapshot,
 )
 
-DIGEST = "a" * 64
+COMMIT_OID = "opaque-commit"
 EXPIRY = datetime(2030, 1, 1, tzinfo=UTC)
 
 VALID_OPERATION_STATES = {
@@ -89,7 +88,7 @@ VALID_PAIRS = tuple(
 MISMATCHED_PAIRS = tuple(
     sorted(set(product(OPERATIONS, JOB_STATES)).difference(VALID_PAIRS))
 )
-DIGEST_STATES = frozenset(
+CANDIDATE_STATES = frozenset(
     {
         STATE_VALIDATING,
         STATE_AWAITING_REVIEW,
@@ -108,7 +107,9 @@ def _snapshot(operation: str, state: str) -> JobSnapshot:
         operation=operation,
         state=state,
         review_instruction="{}" if operation == OP_DELETE else None,
-        candidate_digest=DIGEST if state in DIGEST_STATES else None,
+        candidate_commit_oid=(
+            COMMIT_OID if state in CANDIDATE_STATES else None
+        ),
         claim_owner=None,
         claim_epoch=1,
         claim_expires_at=None,
@@ -116,6 +117,12 @@ def _snapshot(operation: str, state: str) -> JobSnapshot:
             (3 if operation in {OP_CHANGE, OP_REPAIR} else 0)
             if state in {STATE_PUBLISHING, STATE_ACTIVATED}
             else None
+        ),
+        activation_expected_current_commit_oid=(
+            None
+            if operation == OP_CREATE
+            or state not in {STATE_PUBLISHING, STATE_ACTIVATED}
+            else "predecessor-commit"
         ),
     )
 
@@ -128,12 +135,15 @@ def _as_row(snapshot: JobSnapshot) -> SimpleNamespace:
         operation=snapshot.operation,
         state=snapshot.state,
         review_instruction=snapshot.review_instruction,
-        candidate_digest=snapshot.candidate_digest,
+        candidate_commit_oid=snapshot.candidate_commit_oid,
         claim_owner=snapshot.claim_owner,
         claim_epoch=snapshot.claim_epoch,
         claim_expires_at=snapshot.claim_expires_at,
         activation_expected_current_package_id=(
             snapshot.activation_expected_current_package_id
+        ),
+        activation_expected_current_commit_oid=(
+            snapshot.activation_expected_current_commit_oid
         ),
     )
 
@@ -206,6 +216,52 @@ def test_pre_activation_states_reject_an_activation_baseline(
             replace(
                 _snapshot(OP_CHANGE, STATE_AWAITING_REVIEW),
                 activation_expected_current_package_id=0,
+            )
+        )
+
+
+def test_pre_activation_states_reject_a_commit_baseline(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+) -> None:
+    with pytest.raises(WorkflowInvariantError, match="only publishing and activated"):
+        boundary(
+            replace(
+                _snapshot(OP_CHANGE, STATE_AWAITING_REVIEW),
+                activation_expected_current_commit_oid="predecessor-commit",
+            )
+        )
+
+
+@pytest.mark.parametrize("state", (STATE_PUBLISHING, STATE_ACTIVATED))
+def test_existing_package_activation_requires_a_commit_predecessor(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+    state: str,
+) -> None:
+    with pytest.raises(
+        WorkflowInvariantError,
+        match="activation expected current commit OID",
+    ):
+        boundary(
+            replace(
+                _snapshot(OP_CHANGE, state),
+                activation_expected_current_commit_oid=None,
+            )
+        )
+
+
+@pytest.mark.parametrize("state", (STATE_PUBLISHING, STATE_ACTIVATED))
+def test_create_activation_has_no_target_commit_predecessor(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+    state: str,
+) -> None:
+    with pytest.raises(
+        WorkflowInvariantError,
+        match="create activation must have no target commit predecessor",
+    ):
+        boundary(
+            replace(
+                _snapshot(OP_CREATE, state),
+                activation_expected_current_commit_oid="unexpected-commit",
             )
         )
 
@@ -300,42 +356,74 @@ def test_draining_delete_must_be_package_scoped(
 
 @pytest.mark.parametrize(
     ("operation", "state"),
-    tuple(pair for pair in VALID_PAIRS if pair[1] in DIGEST_STATES),
+    tuple(pair for pair in VALID_PAIRS if pair[1] in CANDIDATE_STATES),
 )
-def test_digest_states_require_a_digest(
+def test_candidate_states_require_a_commit(
     boundary: Callable[[JobSnapshot], JobSnapshot],
     operation: str,
     state: str,
 ) -> None:
-    with pytest.raises(CandidateContractError):
-        boundary(replace(_snapshot(operation, state), candidate_digest=None))
+    with pytest.raises(WorkflowInvariantError, match="candidate commit OID"):
+        boundary(replace(_snapshot(operation, state), candidate_commit_oid=None))
 
 
 @pytest.mark.parametrize(
     ("operation", "state"),
-    tuple(pair for pair in VALID_PAIRS if pair[1] not in DIGEST_STATES),
+    tuple(
+        pair
+        for pair in VALID_PAIRS
+        if pair[1] not in CANDIDATE_STATES
+        and pair[1] != STATE_GENERATING
+    ),
 )
-def test_other_states_forbid_a_digest(
+def test_other_states_forbid_a_candidate_commit(
     boundary: Callable[[JobSnapshot], JobSnapshot],
     operation: str,
     state: str,
 ) -> None:
     with pytest.raises(WorkflowInvariantError):
-        boundary(replace(_snapshot(operation, state), candidate_digest=DIGEST))
+        boundary(
+            replace(_snapshot(operation, state), candidate_commit_oid=COMMIT_OID)
+        )
 
 
-@pytest.mark.parametrize("digest", ("", "A" * 64, "a" * 63, 7))
-def test_required_digest_must_be_lowercase_sha256(
+@pytest.mark.parametrize("operation", tuple(OPERATIONS - {OP_DELETE}))
+def test_generating_may_retain_a_base_commit_for_resume(
     boundary: Callable[[JobSnapshot], JobSnapshot],
-    digest: object,
+    operation: str,
 ) -> None:
-    with pytest.raises(CandidateContractError):
+    snapshot = replace(
+        _snapshot(operation, STATE_GENERATING),
+        candidate_commit_oid=COMMIT_OID,
+    )
+    assert boundary(snapshot) == snapshot
+
+
+@pytest.mark.parametrize("commit_oid", ("", " padded", "padded ", "x" * 65, 7))
+def test_required_commit_has_only_an_opaque_persistence_shape(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+    commit_oid: object,
+) -> None:
+    with pytest.raises(WorkflowInvariantError, match="non-empty opaque text"):
         boundary(
             replace(
                 _snapshot(OP_CREATE, STATE_VALIDATING),
-                candidate_digest=digest,  # type: ignore[arg-type]
+                candidate_commit_oid=commit_oid,  # type: ignore[arg-type]
             )
         )
+
+
+@pytest.mark.parametrize("commit_oid", ("A" * 64, "g" * 40, "opaque"))
+def test_commit_identity_is_not_revalidated_as_a_git_oid(
+    boundary: Callable[[JobSnapshot], JobSnapshot],
+    commit_oid: str,
+) -> None:
+    snapshot = replace(
+        _snapshot(OP_CREATE, STATE_VALIDATING),
+        candidate_commit_oid=commit_oid,
+    )
+
+    assert boundary(snapshot) == snapshot
 
 
 @pytest.mark.parametrize("operation", (OP_SELECT, OP_REPAIR))

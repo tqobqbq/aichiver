@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock, RLock
 
+from aichiver.learning.model._persistence import (
+    atomic_json_write as _atomic_json_write,
+    exact_int_or_none as _exact_int_or_none,
+)
+from aichiver.learning.model.schemas import ExtractorFeatureSchema
 
-FORMAT_VERSION = 2
+
+FORMAT_VERSION = 3
 DEFAULT_BIN_COUNT = 10
 DIRECTION_THRESHOLD = 0.5
 
@@ -171,10 +175,11 @@ class CalibrationTelemetry:
         self,
         path: str | Path,
         *,
-        feature_schema_version: int,
+        feature_schema: ExtractorFeatureSchema,
         model_update_count: int,
         model_digest: str,
     ) -> None:
+        schema = _feature_schema(feature_schema)
         checkpoint_count = _required_nonnegative_int(
             model_update_count,
             name="model_update_count",
@@ -184,7 +189,9 @@ class CalibrationTelemetry:
             with self._lock:
                 payload = {
                     "format_version": FORMAT_VERSION,
-                    "feature_schema_version": int(feature_schema_version),
+                    "feature_schema_contract": schema.contract,
+                    "feature_schema_version": schema.version,
+                    "feature_schema_digest": schema.digest,
                     "model_update_count": checkpoint_count,
                     "model_digest": _required_digest(model_digest),
                     "bin_count": self._bin_count,
@@ -201,20 +208,21 @@ class CalibrationTelemetry:
         self,
         path: str | Path,
         *,
-        feature_schema_version: int,
+        feature_schema: ExtractorFeatureSchema,
         model_update_count: int,
         model_digest: str,
     ) -> bool:
+        schema = _feature_schema(feature_schema)
         try:
             payload = json.loads(Path(path).read_text(encoding="utf-8"))
             state = _decode_payload(
                 payload,
-                feature_schema_version=feature_schema_version,
+                feature_schema=schema,
                 model_update_count=model_update_count,
                 model_digest=model_digest,
                 bin_count=self._bin_count,
             )
-        except (OSError, UnicodeError, TypeError, ValueError):
+        except (OSError, UnicodeError, TypeError, ValueError, RecursionError):
             state = None
         if state is None:
             self.reset()
@@ -231,21 +239,19 @@ class CalibrationTelemetry:
         return True
 
 
-def calibration_sidecar_path(model_path: str | Path) -> Path:
-    return Path(f"{Path(model_path)}.calibration.json")
-
-
 def _decode_payload(
     payload: object,
     *,
-    feature_schema_version: int,
+    feature_schema: ExtractorFeatureSchema,
     model_update_count: int,
     model_digest: str,
     bin_count: int,
 ) -> tuple[int, int, int, int, _MetricAccumulator, _MetricAccumulator] | None:
     if not isinstance(payload, dict) or set(payload) != {
         "format_version",
+        "feature_schema_contract",
         "feature_schema_version",
+        "feature_schema_digest",
         "model_update_count",
         "model_digest",
         "bin_count",
@@ -258,11 +264,15 @@ def _decode_payload(
     }:
         return None
     if (
-        _exact_int(payload.get("format_version")) != FORMAT_VERSION
-        or _exact_int(payload.get("feature_schema_version")) != feature_schema_version
-        or _exact_int(payload.get("model_update_count")) != model_update_count
+        _exact_int_or_none(payload.get("format_version")) != FORMAT_VERSION
+        or payload.get("feature_schema_contract") != feature_schema.contract
+        or _exact_int_or_none(payload.get("feature_schema_version"))
+        != feature_schema.version
+        or payload.get("feature_schema_digest") != feature_schema.digest
+        or _exact_int_or_none(payload.get("model_update_count"))
+        != model_update_count
         or payload.get("model_digest") != _required_digest(model_digest)
-        or _exact_int(payload.get("bin_count")) != bin_count
+        or _exact_int_or_none(payload.get("bin_count")) != bin_count
     ):
         return None
     total = _nonnegative_int(payload.get("total_updates"))
@@ -391,29 +401,6 @@ def _decode_metric(
     return _MetricBin(count, values[0], values[1], values[2], values[3])
 
 
-def _atomic_json_write(target: Path, payload: dict[str, object]) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, tmp_name = tempfile.mkstemp(
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp_name, target)
-    except BaseException:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-
-
 def _expected_calibration_error(accumulator: _MetricAccumulator) -> float:
     if accumulator.count <= 0:
         return 0.0
@@ -464,14 +451,16 @@ def _required_digest(value: object) -> str:
     return value
 
 
+def _feature_schema(value: object) -> ExtractorFeatureSchema:
+    if type(value) is not ExtractorFeatureSchema:
+        raise TypeError("feature_schema must be an ExtractorFeatureSchema")
+    return value
+
+
 def _nonnegative_int(value: object) -> int | None:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         return None
     return value
-
-
-def _exact_int(value: object) -> int | None:
-    return value if type(value) is int else None
 
 
 def _finite_nonnegative(value: object) -> float | None:
@@ -495,5 +484,4 @@ def _close(left: float, right: float) -> bool:
 
 __all__ = [
     "CalibrationTelemetry",
-    "calibration_sidecar_path",
 ]

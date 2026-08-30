@@ -1,37 +1,47 @@
 from __future__ import annotations
 
-import os
-from types import SimpleNamespace
 import pytest
-from sqlalchemy import create_engine
+import sqlalchemy as sa
 from sqlalchemy.orm import sessionmaker
 
 from aichiver.application.platform.readiness import build_readiness_snapshot
-from aichiver.db.schema_status import FINAL_SCHEMA_REVISION, build_schema_status
-from aichiver.settings import Settings
+from aichiver.db.bootstrap import bootstrap_database
+from aichiver.db.schema_status import (
+    FINAL_SCHEMA_REVISION,
+    reset_schema,
+)
+from aichiver.settings import Settings, get_settings
+from aichiver.storage.local_backend import LocalArtifactStorage
 
 pytestmark = pytest.mark.integration
 
 
-def _database_url() -> str:
-    url = os.environ.get("AICHIVER_TEST_DATABASE_URL", "").strip()
-    if not url:
-        pytest.skip("AICHIVER_TEST_DATABASE_URL is not configured")
-    return url
+class _ExecutionFence:
+    def assert_active(self) -> None:
+        pass
+
+    def quarantine(self, _cause: BaseException | None = None) -> None:
+        pass
 
 
-def test_postgres_schema_status_matches_final_schema_revision() -> None:
-    engine = create_engine(_database_url(), future=True)
-    try:
-        status = build_schema_status(
-            engine,
-            execution_scope=SimpleNamespace(
-                assert_active=lambda: None,
-                quarantine=lambda _cause=None: None,
-            ),
+def _reset(engine: sa.Engine) -> dict[str, object]:
+    with engine.connect() as connection:
+        settings = get_settings()
+        previous_owner_role = settings.database_owner_role
+        settings.database_owner_role = str(
+            connection.scalar(sa.text("SELECT current_user"))
         )
-    finally:
-        engine.dispose()
+        connection.rollback()
+        try:
+            return reset_schema(connection, execution_scope=_ExecutionFence())
+        finally:
+            settings.database_owner_role = previous_owner_role
+
+
+def test_postgres_schema_status_matches_final_schema_revision(
+    postgres_engine: sa.Engine,
+) -> None:
+    status = _reset(postgres_engine)
 
     assert status["status"] == "ready"
     assert status["current_revision"] == FINAL_SCHEMA_REVISION
@@ -44,22 +54,25 @@ def test_postgres_schema_status_matches_final_schema_revision() -> None:
     assert status["extra_check_constraints"] == {}
 
 
-def test_postgres_readiness_snapshot_reports_schema_fingerprint() -> None:
-    engine = create_engine(_database_url(), future=True)
-    Session = sessionmaker(bind=engine, future=True)
-    db = Session()
-    try:
+def test_postgres_readiness_snapshot_reports_schema_fingerprint(
+    postgres_engine: sa.Engine,
+    tmp_path,
+) -> None:
+    status = _reset(postgres_engine)
+    artifact_root = tmp_path / "artifacts"
+    Session = sessionmaker(bind=postgres_engine, future=True)
+    with Session() as db:
+        bootstrap_database(db, storage=LocalArtifactStorage(str(artifact_root)))
         snapshot = build_readiness_snapshot(
             db,
             settings=Settings(
-                database_url=_database_url(),
-                secret_key="x" * 40,
-                local_readiness_mode=True,
+                database_url=postgres_engine.url.render_as_string(
+                    hide_password=False
+                ),
+                local_artifact_root=str(artifact_root),
             ),
+            db_schema=status,
         )
-    finally:
-        db.close()
-        engine.dispose()
 
     assert snapshot["db_schema"]["status"] == "ready"
     assert snapshot["db_schema"]["fingerprint"]

@@ -8,8 +8,6 @@ from sqlalchemy import Engine, event
 
 from sqlalchemy.orm import Session
 
-from aichiver.application.artifact_storage.cleanup import cleanup_orphan_artifacts
-
 from aichiver.application.artifact_storage.health import build_artifact_storage_health
 
 from aichiver.application.artifact_storage.inventory import audit_artifact_storage
@@ -395,95 +393,6 @@ def test_local_pack_inventory_rejects_prefix_instead_of_guessing(
                 storage=storage,
                 prefix="artifact-pack://1/",
             )
-        with pytest.raises(ValueError, match="prefix filtering is unsupported"):
-            cleanup_orphan_artifacts(
-                db,
-                storage=storage,
-                prefix="artifact-pack://1/",
-            )
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_cleanup_local_packfile_orphan_remains_fail_closed(
-    tmp_path,
-    postgres_database_engine: Engine,
-) -> None:
-    engine, db = _local_pack_db(postgres_database_engine)
-    storage = LocalArtifactStorage(str(tmp_path))
-    pack_path = _write_packfile(tmp_path, 9, b"rollback orphan")
-    try:
-        result = cleanup_orphan_artifacts(db, storage=storage, limit=10)
-
-        assert result["cleanup_status"] == "unsupported_for_packfile_backend"
-        assert result["cleanup_candidate_pack_paths"] == [str(pack_path)]
-        assert result["cleanup_candidate_pack_paths_count"] == 1
-        assert result["cleanup_candidate_pack_paths_truncated"] is False
-        assert {
-            "referenced_count",
-            "stored_count",
-            "orphan_count",
-            "orphan_keys",
-            "deleted_count",
-            "deleted_keys",
-            "cleanup_candidate_count",
-            "cleanup_blocked_keys",
-        }.isdisjoint(result)
-        assert pack_path.read_bytes() == b"rollback orphan"
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_cleanup_local_packfile_is_unsupported_with_no_candidates(
-    tmp_path,
-    postgres_database_engine: Engine,
-) -> None:
-    engine, db = _local_pack_db(postgres_database_engine)
-    storage = LocalArtifactStorage(str(tmp_path))
-    try:
-        result = cleanup_orphan_artifacts(db, storage=storage, limit=10)
-
-        assert result["cleanup_status"] == "unsupported_for_packfile_backend"
-        assert result["cleanup_fail_closed"] is True
-        assert result["cleanup_candidate_pack_paths_count"] == 0
-        assert result["cleanup_candidate_pack_paths"] == []
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_cleanup_local_packfile_only_reports_physical_orphan_as_candidate(
-    tmp_path,
-    postgres_database_engine: Engine,
-) -> None:
-    engine, db = _local_pack_db(postgres_database_engine)
-    storage = LocalArtifactStorage(str(tmp_path))
-    first_metadata_path = _write_packfile(tmp_path, 1, b"live")
-    second_metadata_path = _write_packfile(tmp_path, 2, b"dead")
-    orphan_path = _write_packfile(tmp_path, 3, b"orphan")
-    try:
-        db.add_all(
-            [
-                ArtifactFile(id=1, written_bytes=4),
-                ArtifactFile(id=2, written_bytes=4),
-            ]
-        )
-        db.commit()
-
-        result = cleanup_orphan_artifacts(db, storage=storage, limit=10)
-
-        assert result["cleanup_status"] == "unsupported_for_packfile_backend"
-        assert result["physical_orphan_pack_paths_count"] == 1
-        assert result["physical_orphan_pack_paths"] == [str(orphan_path)]
-        assert result["cleanup_candidate_pack_paths_count"] == 1
-        assert result["cleanup_candidate_pack_paths"] == [str(orphan_path)]
-        assert str(first_metadata_path) not in result["cleanup_candidate_pack_paths"]
-        assert str(second_metadata_path) not in result["cleanup_candidate_pack_paths"]
-        assert first_metadata_path.read_bytes() == b"live"
-        assert second_metadata_path.read_bytes() == b"dead"
-        assert orphan_path.read_bytes() == b"orphan"
     finally:
         db.close()
         engine.dispose()

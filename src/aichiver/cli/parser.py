@@ -25,30 +25,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     route_inventory_parser.add_argument("--output", default=None)
     subparsers.add_parser("ai-provider-status", help="Print sanitized AI provider configuration status")
-    ai_provider_smoke_parser = subparsers.add_parser(
+    subparsers.add_parser(
         "ai-provider-smoke",
-        help="Run an explicit AI provider probe",
+        help="Check that the configured AI provider CLI reports its version",
     )
-    ai_provider_smoke_parser.add_argument(
-        "--mode",
-        choices=("version", "small-prompt", "site-ai-agent-preflight"),
-        default="version",
-    )
-    ai_response_cache_parser = subparsers.add_parser(
-        "ai-response-cache-maintenance",
-        help="Inspect and optionally remove invalid local JSON AI response cache entries",
-    )
-    ai_response_cache_parser.add_argument("--cache-dir", default=None)
-    ai_response_cache_parser.add_argument("--ttl-seconds", type=int, default=None)
-    ai_response_cache_parser.add_argument("--max-entry-bytes", type=int, default=None)
-    ai_response_cache_parser.add_argument("--limit", type=int, default=100)
-    ai_response_cache_parser.add_argument("--apply", action="store_true")
-    ai_response_cache_clear_parser = subparsers.add_parser(
-        "ai-response-cache-clear",
-        help="Delete local JSON AI response cache entries after explicit confirmation",
-    )
-    ai_response_cache_clear_parser.add_argument("--cache-dir", default=None)
-    ai_response_cache_clear_parser.add_argument("--i-understand-cache-loss", action="store_true")
     subparsers.add_parser("productization-gate", help="Run the productization release gate checks")
     subparsers.add_parser(
         "database-status",
@@ -69,7 +49,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run bootstrap after recreating the schema",
     )
-    subparsers.add_parser("generate-secret-key", help="Generate a AICHIVER_SECRET_KEY value")
     subparsers.add_parser(
         "generate-multipart-boundary",
         help="Generate a fixed AICHIVER_MULTIPART_BOUNDARY value",
@@ -209,28 +188,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip the seed-topic phase (assume urls already seeded)",
     )
-    background_maintenance_parser = subparsers.add_parser(
-        "background-maintenance-daemon",
-        help="Run the background maintenance loops outside the API server",
-    )
-    background_maintenance_parser.add_argument(
-        "--max-run-seconds",
-        type=float,
-        default=None,
-        help="Stop after this many seconds; intended for smoke tests",
-    )
-    background_maintenance_parser.add_argument(
-        "--respect-enabled-env",
-        action="store_true",
-        help="Do not force-enable maintenance when AICHIVER_BACKGROUND_MAINTENANCE_ENABLED is unset",
-    )
     storage_audit_parser = subparsers.add_parser(
         "storage-audit",
-        help="Audit artifact storage references and optionally delete orphaned objects",
+        help="Report artifact storage reference and integrity diagnostics without deleting objects",
     )
     storage_audit_parser.add_argument("--prefix", default=None)
     storage_audit_parser.add_argument("--limit", type=int, default=100)
-    storage_audit_parser.add_argument("--delete", action="store_true")
     storage_health_parser = subparsers.add_parser(
         "storage-health",
         help="Print a bounded artifact storage health snapshot",
@@ -238,6 +201,6 @@ def build_parser() -> argparse.ArgumentParser:
     storage_health_parser.add_argument("--prefix", default=None)
     subparsers.add_parser(
         "site-ai-agent-preflight",
-        help="Check CLI-agent, MCP, draft-root, git, and quota prerequisites for site-AI generation",
+        help="Check Codex CLI and direct SQL, workspace, network, packfile, and host-isolation prerequisites for site-AI generation",
     )
     return parser

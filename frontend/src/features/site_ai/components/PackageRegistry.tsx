@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { siteAiApi, siteAiKeys } from '../api';
 import type { SiteAiPackageSummary } from '../types';
-import { mergeSiteAiFileLists, mergeSiteAiFilePages } from '../pages';
+import { mergeSiteAiPackageFileLists, mergeSiteAiPackageFilePages } from '../pages';
 import { FileBrowser } from './FileBrowser';
-import { CursorLoadMore, QueryState, formatUnix } from '@/shared/components/Console';
+import { CursorLoadMore, QueryState } from '@/shared/components/Console';
 import { Panel } from '@/shared/components/Panel';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
 import { statusTone } from '@/shared/lib/status';
@@ -28,9 +28,11 @@ export const PackageRegistry = ({ onJobStarted }: { onJobStarted: (jobId: number
   useEffect(() => {
     if (packageId === null && packageItems.length) setPackageId(packageItems[0].id);
   }, [packageId, packageItems]);
+  const selectedPackage = packageItems.find((item) => item.id === packageId);
+  const currentCommitOid = selectedPackage?.current_commit_oid;
 
   const packageFiles = useInfiniteQuery({
-    queryKey: siteAiKeys.packageFiles(packageId),
+    queryKey: siteAiKeys.packageFiles(packageId, currentCommitOid ?? null),
     queryFn: ({ pageParam }) => siteAiApi.packageFiles(packageId as number, pageParam),
     initialPageParam: 0,
     getNextPageParam: (page) => page.has_more && page.next_offset !== null
@@ -39,8 +41,8 @@ export const PackageRegistry = ({ onJobStarted }: { onJobStarted: (jobId: number
     enabled: packageId !== null,
   });
   const fileList = useMemo(
-    () => mergeSiteAiFileLists(packageFiles.data?.pages),
-    [packageFiles.data],
+    () => mergeSiteAiPackageFileLists(packageFiles.data?.pages, currentCommitOid),
+    [currentCommitOid, packageFiles.data],
   );
   const fileItems = fileList.value?.items ?? [];
   useEffect(() => {
@@ -50,7 +52,7 @@ export const PackageRegistry = ({ onJobStarted }: { onJobStarted: (jobId: number
     if (!fileItems.length) setSelectedFile(null);
   }, [fileItems, selectedFile]);
   const packageFile = useInfiniteQuery({
-    queryKey: siteAiKeys.packageFile(packageId, selectedFile),
+    queryKey: siteAiKeys.packageFile(packageId, currentCommitOid ?? null, selectedFile),
     queryFn: ({ pageParam }) => siteAiApi.packageFile(
       packageId as number,
       selectedFile as string,
@@ -63,8 +65,8 @@ export const PackageRegistry = ({ onJobStarted }: { onJobStarted: (jobId: number
     enabled: packageId !== null && selectedFile !== null,
   });
   const fileContent = useMemo(
-    () => mergeSiteAiFilePages(packageFile.data?.pages),
-    [packageFile.data],
+    () => mergeSiteAiPackageFilePages(packageFile.data?.pages, currentCommitOid),
+    [currentCommitOid, packageFile.data],
   );
   const deletePackage = useMutation({
     mutationFn: (id: number) => siteAiApi.deletePackage(id),
@@ -95,14 +97,14 @@ export const PackageRegistry = ({ onJobStarted }: { onJobStarted: (jobId: number
               >
                 <div>
                   <strong>package #{row.id}{row.id === 0 ? ' · default' : ''}</strong>
-                  <small>{row.current_binding_count} current · {row.pending_binding_count} pending · {formatUnix(row.updated_at)}</small>
+                  <small>{row.current_binding_count} current · {row.pending_binding_count} pending</small>
                 </div>
                 <span className={`pill ${statusTone(row.status)}`}>{row.status}</span>
               </button>
             ))}
           </div>
           <div>
-            <QueryState loading={packageFiles.isPending} error={fileList.error ?? (!packageFiles.data ? packageFiles.error : null)} empty={fileList.value?.total === 0} emptyLabel="No package files" onRetry={() => void packageFiles.refetch()}><div className="package-file-heading"><span>{fileList.value?.loaded ?? 0} / {fileList.value?.total ?? 0} · tree {fileList.value?.treeDigest.slice(0, 12) ?? '…'}</span></div><FileBrowser items={fileItems} selected={selectedFile} onSelect={setSelectedFile} content={fileContent.value} loading={packageFile.isPending} hasMoreItems={packageFiles.hasNextPage} loadingMoreItems={packageFiles.isFetchingNextPage} itemsError={cursorLoadError(packageFiles)} onMoreItems={() => void packageFiles.fetchNextPage()} hasMoreContent={packageFile.hasNextPage} loadingMoreContent={packageFile.isFetchingNextPage} contentError={fileContent.error ?? packageFile.error} onMoreContent={() => void packageFile.fetchNextPage()} onRetryContent={() => void packageFile.refetch()} /></QueryState>
+            <QueryState loading={packageFiles.isPending} error={fileList.error ?? (!packageFiles.data ? packageFiles.error : null)} empty={fileList.value?.total === 0} emptyLabel="No package files" onRetry={() => void packageFiles.refetch()}><div className="package-file-heading"><span>{fileList.value?.loaded ?? 0} / {fileList.value?.total ?? 0} · {fileList.value?.commitOid ? `commit ${fileList.value.commitOid.slice(0, 12)}` : 'application deployment'}</span></div><FileBrowser items={fileItems} selected={selectedFile} onSelect={setSelectedFile} content={fileContent.value} loading={packageFile.isPending} hasMoreItems={packageFiles.hasNextPage} loadingMoreItems={packageFiles.isFetchingNextPage} itemsError={cursorLoadError(packageFiles)} onMoreItems={() => void packageFiles.fetchNextPage()} hasMoreContent={packageFile.hasNextPage} loadingMoreContent={packageFile.isFetchingNextPage} contentError={fileContent.error ?? packageFile.error} onMoreContent={() => void packageFile.fetchNextPage()} onRetryContent={() => void packageFile.refetch()} /></QueryState>
             {packageId !== null && packageId !== 0 ? <button className="secondary site-ai-delete" type="button" disabled={deletePackage.isPending} onClick={() => window.confirm(`Delete package #${packageId} and route its apexes to package 0?`) && deletePackage.mutate(packageId)}>Delete package</button> : null}
           </div>
         </div>

@@ -29,17 +29,28 @@ FAILURE_KINDS = frozenset(
 )
 
 _CLASS_ERROR_KIND_MAP = {
+    "ConnectError": "network_error",
     "ConnectionError": "network_error",
+    "ConnectTimeout": "timeout",
     "FileNotFoundError": "not_found",
     "KeyError": "validation_error",
     "LookupError": "not_found",
+    "NetworkError": "network_error",
     "PermissionError": "permission_denied",
+    "PoolTimeout": "timeout",
+    "ProxyError": "network_error",
+    "ReadError": "network_error",
+    "ReadTimeout": "timeout",
+    "RemoteProtocolError": "network_error",
     "RuntimeError": "runtime_error",
     "ScriptNotFoundError": "not_found",
     "SitePackageError": "site_ai_runtime_error",
     "SitePackageRuntimeError": "site_ai_runtime_error",
     "TimeoutError": "timeout",
+    "TimeoutException": "timeout",
     "ValueError": "validation_error",
+    "WriteError": "network_error",
+    "WriteTimeout": "timeout",
 }
 
 

@@ -8,10 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from aichiver.application.platform.failures import (
-    is_non_durable_platform_failure,
-)
-
 from aichiver.capture.politeness.contracts import (
     DEFAULT_RATE_LIMIT_WINDOWS,
     RateLimitDeferred,
@@ -62,21 +58,18 @@ def test_capacity_is_bounded_by_signed_int32_storage() -> None:
         normalize_windows(((30.0, SIGNED_INT32_MAX + 1),))
 
 
-@pytest.mark.parametrize("duration", [10_000_000_000.0, 1e308])
-def test_rate_limit_duration_must_fit_signed_int64_nanoseconds(
+@pytest.mark.parametrize("duration", [SIGNED_INT32_MAX + 1, 1e308])
+def test_rate_limit_duration_must_fit_signed_int32_seconds(
     duration: float,
 ) -> None:
-    with pytest.raises(
-        ValueError,
-        match="rate-limit duration exceeds signed int64 nanoseconds",
-    ):
+    with pytest.raises(ValueError, match="rate-limit duration in seconds"):
         normalize_windows(((duration, 1),))
 
 
-def test_rate_limit_duration_accepts_large_signed_int64_value() -> None:
-    specs = normalize_windows(((9_000_000_000.0, 1),))
+def test_rate_limit_duration_accepts_signed_int32_max_seconds() -> None:
+    specs = normalize_windows(((SIGNED_INT32_MAX, 1),))
 
-    assert specs[0].duration_ns == 9_000_000_000_000_000_000
+    assert specs[0].duration_seconds == SIGNED_INT32_MAX
 
 
 def test_canonical_apex_hostname_is_shared_by_subdomains() -> None:
@@ -88,12 +81,8 @@ def test_database_decision_denial_has_no_window_updates() -> None:
     now = datetime(2026, 7, 29, tzinfo=UTC)
     specs = normalize_windows(((10.0, 1), (100.0, 2)))
     rows = {
-        10_000_000_000: (now - timedelta(seconds=20), now, 1),
-        100_000_000_000: (
-            now - timedelta(seconds=10),
-            now + timedelta(seconds=90),
-            2,
-        ),
+        10: (now, 1),
+        100: (now + timedelta(seconds=90), 2),
     }
 
     decision, updates = _database_decision(
@@ -124,26 +113,19 @@ def test_database_decision_success_upserts_every_effective_window() -> None:
 
     assert decision.allowed and decision.reserved
     assert [window.count for window in decision.windows] == [1, 1]
-    assert {int(update["duration_ns"]) for update in updates} == {
-        10_000_000_000,
-        100_000_000_000,
-    }
+    assert {int(update["duration_seconds"]) for update in updates} == {10, 100}
 
 
 def test_database_decision_never_writes_used_cost_above_signed_int32() -> None:
     now = datetime(2026, 8, 9, tzinfo=UTC)
-    duration_ns = 60_000_000_000
+    duration_seconds = 60
     specs = normalize_windows(((60.0, SIGNED_INT32_MAX),))
-    active_window = (
-        now - timedelta(seconds=1),
-        now + timedelta(seconds=59),
-        SIGNED_INT32_MAX - 1,
-    )
+    active_window = (now + timedelta(seconds=59), SIGNED_INT32_MAX - 1)
 
     accepted, updates = _database_decision(
         "example.com",
         specs,
-        {duration_ns: active_window},
+        {duration_seconds: active_window},
         now=now,
         cost=1,
     )
@@ -151,9 +133,8 @@ def test_database_decision_never_writes_used_cost_above_signed_int32() -> None:
         "example.com",
         specs,
         {
-            duration_ns: (
+            duration_seconds: (
                 active_window[0],
-                active_window[1],
                 SIGNED_INT32_MAX,
             )
         },
@@ -173,7 +154,7 @@ def test_postgres_rate_limit_duration_is_at_least_one_second(
 ) -> None:
     engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
 
-    with pytest.raises(ValueError, match="at least one second"):
+    with pytest.raises(ValueError, match="at least 1 second"):
         PostgresApexThrottle(
             engine=engine,  # type: ignore[arg-type]
             windows=((duration, 1),),
@@ -186,7 +167,7 @@ def test_postgres_rate_limit_duration_is_a_whole_second_multiple(
 ) -> None:
     engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
 
-    with pytest.raises(ValueError, match="whole-second multiple"):
+    with pytest.raises(ValueError, match="whole seconds"):
         PostgresApexThrottle(
             engine=engine,  # type: ignore[arg-type]
             windows=((duration, 1),),
@@ -214,7 +195,7 @@ def test_postgres_rate_limit_override_uses_the_same_second_precision() -> None:
         windows=(),
     )
 
-    with pytest.raises(ValueError, match="whole-second multiple"):
+    with pytest.raises(ValueError, match="whole seconds"):
         throttle.reserve("example.com", ((1.5, 1),))
 
 
@@ -258,11 +239,6 @@ def test_default_apex_throttle_uses_postgres_backend(monkeypatch) -> None:
     assert isinstance(throttle, PostgresApexThrottle)
     assert throttle.engine is engine
 
-
-def test_rate_limit_unavailable_is_a_non_durable_platform_failure() -> None:
-    assert is_non_durable_platform_failure(
-        RateLimitUnavailable("global admission could not be settled")
-    )
 
 
 def test_rate_limit_deferred_round_trips_through_pickle_with_sent_count() -> None:

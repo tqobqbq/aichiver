@@ -1,1 +1,1 @@
-"""Candidate review projections and immutable review assets."""
+"""Candidate review projections and knowledge proposal storage."""

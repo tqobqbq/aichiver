@@ -27,10 +27,4 @@ class DefaultRenderPipeline:
             media_type=saved.content_type,
             status_code=200,
         )
-
-
-def default_render_pipeline() -> DefaultRenderPipeline:
-    return DefaultRenderPipeline()
-
-
-__all__ = ["DefaultRenderPipeline", "default_render_pipeline"]
+__all__ = ["DefaultRenderPipeline"]

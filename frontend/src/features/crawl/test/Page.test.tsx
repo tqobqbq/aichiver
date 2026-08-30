@@ -3,6 +3,8 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { crawlApi } from '@/features/crawl/api';
+import { domainsApi } from '@/shared/api/domains';
+import { frontierApi } from '@/shared/api/frontier';
 import { ToastProvider } from '@/shared/lib/toast';
 import { CrawlPage } from '@/features/crawl/Page';
 
@@ -28,11 +30,10 @@ afterEach(() => {
 
 describe('crawl plans', () => {
   it('renders package-owned tasks and toggles them with schedule-version CAS', async () => {
-    vi.spyOn(crawlApi, 'frontierPage').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
-    vi.spyOn(crawlApi, 'frontierSummary').mockResolvedValue({});
-    vi.spyOn(crawlApi, 'domains').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
-    vi.spyOn(crawlApi, 'executions').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
-    vi.spyOn(crawlApi, 'plans').mockResolvedValue({
+      vi.spyOn(crawlApi, 'frontierPage').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
+      vi.spyOn(frontierApi, 'summary').mockResolvedValue({});
+      vi.spyOn(domainsApi, 'list').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
+      vi.spyOn(crawlApi, 'plans').mockResolvedValue({
       items: [{
         id: 19,
         site_ai_package_id: 31,
@@ -41,13 +42,9 @@ describe('crawl plans', () => {
         interval_seconds: 900,
         enabled: true,
         schedule_version: 7,
-        last_settlement_token: null,
         next_run_at: null,
-        last_run_at: null,
         consecutive_failures: 0,
         last_error: null,
-        created_at: 1,
-        updated_at: 1,
       }],
       has_more: false,
       next_cursor: null,
@@ -60,13 +57,9 @@ describe('crawl plans', () => {
       interval_seconds: 900,
       enabled: false,
       schedule_version: 8,
-      last_settlement_token: null,
       next_run_at: null,
-      last_run_at: null,
       consecutive_failures: 0,
       last_error: null,
-      created_at: 1,
-      updated_at: 1,
     });
 
     renderCrawlPage();

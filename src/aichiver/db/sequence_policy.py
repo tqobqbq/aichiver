@@ -15,14 +15,11 @@ SEQUENCE_CACHE_BY_COLUMN = {
     "crawl_plans.id": DEFAULT_SEQUENCE_CACHE,
     "full_domains.id": DEFAULT_SEQUENCE_CACHE,
     "get_urls.id": HIGH_THROUGHPUT_SEQUENCE_CACHE,
-    "human_labels.id": DEFAULT_SEQUENCE_CACHE,
     "llm_jobs.id": DEFAULT_SEQUENCE_CACHE,
     "post_urls.id": HIGH_THROUGHPUT_SEQUENCE_CACHE,
-    "proxy_endpoints.id": DEFAULT_SEQUENCE_CACHE,
     "site_ai_packages.id": DEFAULT_SEQUENCE_CACHE,
     "topic_page_labels.id": DEFAULT_SEQUENCE_CACHE,
     "topic_term_candidates.id": DEFAULT_SEQUENCE_CACHE,
-    "url_blacklist_rules.id": DEFAULT_SEQUENCE_CACHE,
 }
 
 CACHED_IDENTITY_COLUMNS = frozenset(
@@ -38,6 +35,7 @@ EXPLICIT_ID_COLUMNS_WITHOUT_SEQUENCE = frozenset(
         "get_url_states.url_id",
         "post_captures.id",
         "sweep_state.id",
+        "topic_keyword_matcher_state.id",
     }
 )
 

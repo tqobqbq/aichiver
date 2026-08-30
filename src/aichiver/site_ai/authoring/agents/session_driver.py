@@ -8,32 +8,31 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 from aichiver.site_ai.authoring.agents.failures import (
     AutonomousSessionDeadlineExceeded,
-    model_visible_leakage_failed,
 )
-from aichiver.site_ai.authoring.agents.lease import (
-    ControlEnvelope,
-    FolderRequest,
-    Lease,
-)
-from aichiver.site_ai.authoring.agents.supervisor import SiteAiAgentSupervisor
-from aichiver.site_ai.authoring.tools.catalog import VALIDATION_REVISION_POLICY
-from aichiver.site_ai.authoring.tools.contracts import (
+from aichiver.site_ai.authoring.agents.budget import (
     site_ai_generation_time_only_enabled,
 )
+from aichiver.site_ai.authoring.agents.terminal import (
+    ControlEnvelope,
+)
+from aichiver.site_ai.authoring.agents.supervisor import (
+    AuthoringSessionState,
+    SiteAiAgentSupervisor,
+)
 
-
-FinishValidator = Callable[[Lease, ControlEnvelope], dict[str, object]]
+SubmitValidator = Callable[[Path, ControlEnvelope], dict[str, object]]
 
 
 @dataclass(frozen=True, slots=True)
 class SessionOutcome:
     envelope: ControlEnvelope
-    lease: Lease
+    state: AuthoringSessionState
     validation_report: dict[str, object] | None = None
-    decision: str = "finished"
+    decision: str = "submitted"
 
 
 def _positive_timeout(value: float | None, *, name: str) -> float | None:
@@ -50,16 +49,11 @@ def _positive_timeout(value: float | None, *, name: str) -> float | None:
     return parsed
 
 
-def _lease_summary(lease: Lease) -> dict[str, object]:
+def _state_summary(state: AuthoringSessionState) -> dict[str, object]:
     return {
-        "lease_id": lease.lease_id,
-        "folder_key": lease.folder_key,
-        "target_package_id": lease.target_package_id,
-        "draft_root": lease.draft_root,
-        "state": lease.state.value,
-        "apex_hostname": lease.apex_hostname,
-        "created_at": lease.created_at.isoformat(),
-        "revoked_at": lease.revoked_at.isoformat() if lease.revoked_at else None,
+        "target_package_id": state.target_package_id,
+        "candidate_workspace": str(state.candidate_workspace),
+        "status": state.status.value,
     }
 
 
@@ -80,7 +74,7 @@ def _finalize_session(
         json.dumps(
             {
                 "decision": outcome.decision,
-                "lease": _lease_summary(outcome.lease),
+                "state": _state_summary(outcome.state),
                 "validation_report": outcome.validation_report,
             },
             ensure_ascii=False,
@@ -131,12 +125,11 @@ def _bounded_validation_payload(exc: Exception) -> dict[str, object]:
 
 def _validation_retry_prompt(exc: Exception) -> str:
     return (
-        "The host independently rejected the current candidate. Continue the same authoring session. "
-        + VALIDATION_REVISION_POLICY
-        + " Use the host-owned stage to choose the initial area and apply the smallest justified patch_draft_files CAS, then validate_candidate({}). "
-        + "Do not reopen apex/routes, notes/knowledge, guides/reference unless the bounded evidence requires it. "
-        + "Trace candidate-owned state and provenance locally; if current code cannot prove a required parse/type/cardinality/identity shape, repair that shape before retrying. "
-        + " Stop with action=refuse if the bounded repair is unreliable. Validation report: "
+        "The host independently rejected the current candidate. Continue the same authoring session in the writable candidate directory. "
+        "Use ordinary file, shell, SQL, packfile, and network tools only as needed to repair the reported cause. "
+        "Preserve proven work and never weaken validation, skip required work, or falsely mark partial work complete. "
+        "Return action=submit only when the complete candidate is ready for another host validation; return action=refuse if a reliable repair is impossible. "
+        "Current bounded validation report: "
         + json.dumps(
             _bounded_validation_payload(exc),
             ensure_ascii=False,
@@ -168,9 +161,8 @@ def drive_autonomous_session(
     supervisor: SiteAiAgentSupervisor,
     *,
     prompt: str,
-    target: FolderRequest,
     context: Mapping[str, object] | None = None,
-    validate_finish: FinishValidator | None = None,
+    validate_submit: SubmitValidator | None = None,
     session_timeout_seconds: float | None = None,
     initial_resume: bool = False,
     _clock: Callable[[], float] = time.monotonic,
@@ -236,8 +228,8 @@ def drive_autonomous_session(
                 "provider_turn"
                 if stage in {"build_initial", "build_resume"}
                 else (
-                    "finish_validation"
-                    if stage == "finish_validation"
+                    "submit_validation"
+                    if stage == "submit_validation"
                     else "post_generation"
                 )
             ),
@@ -280,7 +272,7 @@ def drive_autonomous_session(
             "timeout_seconds": timeout,
         }
     )
-    lease = supervisor.grant(target)
+    state = supervisor.state
     next_prompt = prompt
     resume = initial_resume
     validation_revision = bool(
@@ -310,16 +302,9 @@ def drive_autonomous_session(
                 )
             except Exception as exc:
                 if deadline is not None and _clock() >= deadline:
-                    raw_metrics = getattr(exc, "metrics", None)
-                    deadline_error(
-                        exc,
-                        preserve_cause=(
-                            isinstance(raw_metrics, Mapping)
-                            and model_visible_leakage_failed(raw_metrics)
-                        ),
-                    )
+                    deadline_error(exc)
                 raise
-            stage = "finish_validation"
+            stage = "submit_validation"
             remaining_timeout()
             if envelope.action == "refuse":
                 stage = "refuse"
@@ -328,16 +313,16 @@ def drive_autonomous_session(
                     supervisor,
                     SessionOutcome(
                         envelope=envelope,
-                        lease=refused,
+                        state=refused,
                         decision="refused",
                     ),
                 )
                 supervisor._set_autonomous_session_budget(budget("refused"))
                 return outcome
             report = None
-            if validate_finish is not None:
+            if validate_submit is not None:
                 try:
-                    report = validate_finish(lease, envelope)
+                    report = validate_submit(state.candidate_workspace, envelope)
                 except Exception as exc:
                     _persist_validation_failure(supervisor, exc)
                     if not time_only and deadline is not None and _clock() >= deadline:
@@ -345,40 +330,40 @@ def drive_autonomous_session(
                     next_prompt = _validation_retry_prompt(exc)
                     validation_revision = True
                     resume = True
-                    supervisor._clear_finish_validation_failure()
+                    supervisor._clear_submit_validation_failure()
                     continue
                 supervisor.run.write_output(
                     "validation.json",
                     json.dumps(report, ensure_ascii=False, indent=2),
                 )
-            stage = "finish"
+            stage = "submit"
             remaining_timeout()
-            finished = supervisor.finish()
+            submitted = supervisor.submit()
             outcome = _finalize_session(
                 supervisor,
                 SessionOutcome(
                     envelope=envelope,
-                    lease=finished,
+                    state=submitted,
                     validation_report=report,
                 ),
             )
-            supervisor._set_autonomous_session_budget(budget("finished"))
+            supervisor._set_autonomous_session_budget(budget("submitted"))
             return outcome
     except AutonomousSessionDeadlineExceeded:
-        supervisor._revoke_active_lease("autonomous_session_deadline_exceeded")
+        supervisor.fail("autonomous_session_deadline_exceeded")
         raise
     except Exception:
         if supervisor.autonomous_session_budget.get("deadline_exceeded") is not True:
             supervisor._set_autonomous_session_budget(budget("error"))
-            if stage == "finish_validation":
+            if stage == "submit_validation":
                 supervisor._record_generation_failure(
-                    phase="finish_validation",
+                    phase="submit_validation",
                     action="host_integrity_error",
                 )
-            elif stage in {"finish", "refuse"}:
+            elif stage in {"submit", "refuse"}:
                 supervisor._record_generation_failure(
                     phase="post_generation",
                     action="host_integrity_error",
                 )
-        supervisor._revoke_active_lease("autonomous_session_failed")
+        supervisor.fail("autonomous_session_failed")
         raise

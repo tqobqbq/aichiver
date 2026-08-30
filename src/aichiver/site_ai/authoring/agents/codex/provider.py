@@ -12,15 +12,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from aichiver.runtime_safety import (
-    SQLALCHEMY_CEXT_RUNTIME_DISABLED,
-    SQLALCHEMY_CEXT_RUNTIME_ENV,
-)
 import aichiver.site_ai.authoring.agents.codex.errors as errors
 from aichiver.site_ai.authoring.agents.codex.private_storage import (
     atomic_private_write,
 )
-from aichiver.site_ai.authoring.mcp.runtime import BROKER_SOCKET_ENV, BROKER_TOKEN_ENV
 from aichiver.site_ai.authoring.process.runtime import CliRuntimeConfigError
 
 _CODEX_SHELL_VISIBLE_ENV_NAMES = frozenset(
@@ -33,6 +28,18 @@ _CODEX_SHELL_VISIBLE_ENV_NAMES = frozenset(
         "TERM",
         "COLORTERM",
         "NO_COLOR",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONPYCACHEPREFIX",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "BLACK_CACHE_DIR",
+        "MYPY_CACHE_DIR",
+        "RUFF_CACHE_DIR",
+        "PIP_CACHE_DIR",
+        "UV_CACHE_DIR",
+        "PRE_COMMIT_HOME",
         "TMPDIR",
         "TMP",
         "TEMP",
@@ -46,6 +53,7 @@ _SITE_AI_CODEX_CORE_ENV_NAMES = frozenset(
         "LC_CTYPE",
         "LC_MESSAGES",
         "NO_COLOR",
+        "PYTHONDONTWRITEBYTECODE",
         "TERM",
         "TZ",
     }
@@ -65,7 +73,7 @@ _SITE_AI_CODEX_TRANSPORT_ENV_NAMES = frozenset(
         "no_proxy",
     }
 )
-_SITE_AI_CODEX_MCP_IMPLICIT_ENV_NAMES = frozenset(
+_SITE_AI_CODEX_IMPLICIT_ENV_NAMES = frozenset(
     {
         "HOME",
         "LOGNAME",
@@ -104,7 +112,7 @@ _SITE_AI_CODEX_PROVIDER_RESERVED_ENV_NAMES = frozenset(
         *_CODEX_SHELL_VISIBLE_ENV_NAMES,
         *_SITE_AI_CODEX_CORE_ENV_NAMES,
         *_SITE_AI_CODEX_TRANSPORT_ENV_NAMES,
-        *_SITE_AI_CODEX_MCP_IMPLICIT_ENV_NAMES,
+        *_SITE_AI_CODEX_IMPLICIT_ENV_NAMES,
         *_SITE_AI_CODEX_CA_ENV_NAMES,
     }
 )
@@ -125,6 +133,7 @@ def codex_shell_environment_exclusions(
     env: Mapping[str, str] | None = None,
     *,
     extra: Mapping[str, object] | list[str] | tuple[str, ...] | set[str] = (),
+    visible: Mapping[str, object] | list[str] | tuple[str, ...] | set[str] = (),
 ) -> tuple[str, ...]:
     """Return environment names hidden from model-owned shell commands."""
 
@@ -135,6 +144,9 @@ def codex_shell_environment_exclusions(
         if str(name).strip() and str(name).strip() not in _CODEX_SHELL_VISIBLE_ENV_NAMES
     }
     names.update(str(name).strip() for name in extra if str(name).strip())
+    names.difference_update(
+        str(name).strip() for name in visible if str(name).strip()
+    )
     return tuple(sorted(names))
 
 
@@ -182,6 +194,10 @@ def site_ai_codex_allowlisted_env(
     env["PATH"] = str(source.get("PATH") or os.defpath)
     env["HOME"] = str(home)
     env["CODEX_HOME"] = str(codex_home)
+    # Model-owned Python is free to import and test source, but bytecode is
+    # never useful authoring output. Pin this instead of inheriting a caller
+    # value so imports cannot mutate read-only references or dirty candidate/.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     if explicit_env:
         for raw_name, raw_value in explicit_env.items():
             name = str(raw_name).strip()
@@ -739,40 +755,36 @@ def build_site_ai_codex_subprocess_env(
     codex_home: str | os.PathLike[str],
     home: str | os.PathLike[str],
     base_env: Mapping[str, str] | None = None,
-    mcp_env: Mapping[str, str] | None = None,
+    authoring_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build the one production/preflight Codex child environment."""
+    """Build the production Codex environment with direct app capabilities."""
 
     resolved_codex_home = Path(codex_home).expanduser().resolve(strict=False)
     resolved_home = Path(home).expanduser().resolve(strict=False)
-    explicit_mcp: dict[str, str] = {}
-    if mcp_env is not None:
-        expected = {
-            BROKER_SOCKET_ENV,
-            BROKER_TOKEN_ENV,
-            SQLALCHEMY_CEXT_RUNTIME_ENV,
-            "PYTHONPATH",
-        }
-        if set(mcp_env) != expected:
-            raise errors.CodexAgentTurnError(
-                "site-AI Codex MCP subprocess environment is invalid"
-            )
-        explicit_mcp = {str(name): str(value) for name, value in mcp_env.items()}
-        if (
-            any(not value or "\x00" in value for value in explicit_mcp.values())
-            or explicit_mcp[SQLALCHEMY_CEXT_RUNTIME_ENV]
-            != SQLALCHEMY_CEXT_RUNTIME_DISABLED
-        ):
-            raise errors.CodexAgentTurnError(
-                "site-AI Codex MCP subprocess environment is invalid"
-            )
+    explicit_authoring: dict[str, str] = {}
+    if authoring_env is not None:
+        for raw_name, raw_value in authoring_env.items():
+            name = str(raw_name).strip()
+            value = str(raw_value)
+            if (
+                not name
+                or name in {"CODEX_HOME", "HOME", "PATH"}
+                or "\x00" in name
+                or "=" in name
+                or not value
+                or "\x00" in value
+            ):
+                raise errors.CodexAgentTurnError(
+                    "site-AI direct authoring environment is invalid"
+                )
+            explicit_authoring[name] = value
     try:
         return site_ai_codex_allowlisted_env(
             home=str(resolved_home),
             codex_home=str(resolved_codex_home),
             base_env=base_env,
             extra_env_names=_selected_codex_provider_env_names(resolved_codex_home),
-            explicit_env=explicit_mcp,
+            explicit_env=explicit_authoring,
         )
     except CliRuntimeConfigError as exc:
         raise errors.CodexAgentTurnError(

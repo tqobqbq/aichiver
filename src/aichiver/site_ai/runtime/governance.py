@@ -1,4 +1,4 @@
-"""Validation, activation, and publication operation composition."""
+"""Validation and DB-authoritative activation operation composition."""
 
 from __future__ import annotations
 
@@ -14,28 +14,27 @@ from sqlalchemy.orm import Session
 from aichiver.db.enums import LlmState
 from aichiver.db.models import (
     ApexDomain,
-    FrontendRegistration,
     FrontendReleaseManifest as FrontendReleaseManifestRow,
-    FrontendReleaseRetention,
     LlmJob,
     SiteAiPackage,
 )
 from aichiver.db.session import DirectSessionLocal
 from aichiver.site_ai.extensions.frontend import (
-    FrontendRegistrationIdentity,
     frontend_revision_token,
     materialize_frontend,
 )
+from aichiver.site_ai.package.contract import parse_package_contract
 from aichiver.site_ai.package.layout import PackageLayout
 from aichiver.site_ai.runtime.context.controls import PeriodicMutationOverlay
 from aichiver.site_ai.runtime.context.urls import DirectUrls
 from aichiver.site_ai.runtime.frontend import (
-    FrontendManifest,
     FrontendReleaseRepository,
     FrontendReleaseStorage,
 )
-from aichiver.site_ai.runtime.governance_snapshots import (
-    GovernanceSnapshotResolver,
+from aichiver.site_ai.runtime.governance_snapshots import GovernanceSnapshotResolver
+from aichiver.site_ai.runtime.governance_frontend import (
+    activation_frontend_manifest,
+    require_prepared_frontend,
 )
 from aichiver.site_ai.runtime.operation_graph import (
     SessionFactory,
@@ -59,49 +58,47 @@ from aichiver.site_ai.runtime.recovery import (
     hold_activation_backend_fence,
     hold_validation_backend_fence,
 )
-from aichiver.site_ai.runtime.snapshots import CurrentPackageSnapshots
 from aichiver.site_ai.runtime.settlement.driver import (
     PostgresSettlementDriver,
     SettlementDriver,
 )
-from aichiver.site_ai.source.accepted import AcceptedSourceReader
-from aichiver.site_ai.source.candidates import CandidateStore
+from aichiver.site_ai.runtime.snapshots import CurrentPackageSnapshots
 from aichiver.site_ai.source.current import CurrentReleaseReader
-from aichiver.site_ai.source.releases import PackageReleaseStore
+from aichiver.site_ai.source.exports import CommitExportStore
 from aichiver.site_ai.source.repository import PackageRepository
+from aichiver.site_ai.workflow.state import ClaimToken
+from aichiver.site_ai.workflow.store.store import WorkflowStore
 
 
-_GOVERNANCE_OPERATIONS = {
-    ValidationOperation,
-    ActivationPrepareOperation,
-}
+_GOVERNANCE_OPERATIONS = {ValidationOperation, ActivationPrepareOperation}
 ActivationSettler = Callable[[Session, ActivationPrepareOperation], None]
 
 
 @dataclass(frozen=True, slots=True)
 class ProductionGovernanceOperationRuntime:
-    """Governance owner for candidate validation and activation publication."""
+    """Governance worker bound only to Git commits, exports, and workflow DB."""
 
     layout: PackageLayout
     repository: PackageRepository
-    releases: PackageReleaseStore
-    candidates: CandidateStore
+    exports: CommitExportStore
+    application_deployment_revision: str
+    url_blacklist: object
     session_factory: SessionFactory = DirectSessionLocal
     activation_settler: ActivationSettler | None = None
     _current_packages: CurrentPackageSnapshots = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.repository.layout != self.layout:
+        if self.repository.layout is not self.layout:
             raise ValueError("package repository and layout differ")
         if (
-            self.releases.layout != self.layout
-            or self.releases.repository is not self.repository
+            self.exports.layout is not self.layout
+            or self.exports.repository is not self.repository
         ):
-            raise ValueError("package release store and repository differ")
-        if self.candidates.root != self.layout.candidates:
-            raise ValueError("candidate store and package layout differ")
+            raise ValueError("package export store and repository differ")
         if not callable(self.session_factory):
             raise TypeError("session_factory must be callable")
+        if not callable(getattr(self.url_blacklist, "matches", None)):
+            raise TypeError("url_blacklist must define matches()")
         if self.activation_settler is not None and not callable(
             self.activation_settler
         ):
@@ -112,7 +109,11 @@ class ProductionGovernanceOperationRuntime:
             CurrentPackageSnapshots(
                 CurrentReleaseReader(
                     self.layout,
-                    AcceptedSourceReader(self.layout),
+                    self.exports,
+                    self.session_factory,
+                    application_deployment_revision=(
+                        self.application_deployment_revision
+                    ),
                 )
             ),
         )
@@ -128,9 +129,12 @@ class ProductionGovernanceOperationRuntime:
             session_factory=self.session_factory,
             prepare_session=self._prepare_session,
             snapshot_resolver=lambda session, frontend: GovernanceSnapshotResolver(
-                candidates=self.candidates,
-                releases=self.releases,
+                repository=self.repository,
+                exports=self.exports,
                 frontend=frontend,
+                validation_admission=lambda operation: (
+                    self._require_validation_admission(session, operation)
+                ),
                 activation_admission=lambda operation: (
                     self._require_activation_admission(session, operation)
                 ),
@@ -139,6 +143,8 @@ class ProductionGovernanceOperationRuntime:
                 ),
             ),
             settlement_driver=self._settlement_driver,
+            url_blacklist=self.url_blacklist,
+            resource_layout=self.layout,
         )
 
     def _settlement_driver(
@@ -165,107 +171,64 @@ class ProductionGovernanceOperationRuntime:
         elif type(envelope.request) is ValidationOperation:
             hold_validation_backend_fence(session, envelope.request)
 
-    def _settle_activation(
+    def _require_validation_admission(
         self,
         session: Session,
-        operation: ActivationPrepareOperation,
-    ) -> None:
-        """Publish browser identity and atomically activate the frozen job."""
-
-        job_id = _activation_job_id(operation)
-        self._require_activation_publication(operation)
-
-        preliminary = session.get(LlmJob, job_id)
+        operation: ValidationOperation,
+    ) -> int:
+        job_id = _operation_job_id(operation.job_id, operation="validation")
+        row = session.execute(
+            select(
+                LlmJob.state,
+                LlmJob.target_package_id,
+                LlmJob.candidate_commit_oid,
+            ).where(LlmJob.id == job_id)
+        ).one_or_none()
         if (
-            preliminary is None
-            or preliminary.apex_domain_id is None
-            or preliminary.target_package_id is None
+            row is None
+            or job_id != operation.candidate_id
+            or row.state != LlmState.VALIDATING
+            or row.target_package_id is None
+            or row.candidate_commit_oid != operation.candidate_commit_oid
         ):
-            raise RuntimeError("activation job no longer owns a target")
-
-        package = session.execute(
-            select(SiteAiPackage)
-            .where(SiteAiPackage.id == preliminary.target_package_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        ).scalar_one_or_none()
-        apex = session.execute(
-            select(ApexDomain)
-            .where(ApexDomain.id == preliminary.apex_domain_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        ).scalar_one_or_none()
-        job = session.execute(
-            select(LlmJob)
-            .where(LlmJob.id == job_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        ).scalar_one_or_none()
-        if package is None or apex is None or job is None:
-            raise RuntimeError("activation coordination row disappeared")
-        if (
-            job.state != LlmState.PUBLISHING
-            or job.operation not in REVIEWABLE_OPERATIONS
-            or job.target_package_id != operation.package_id
-            or job.candidate_digest != operation.reviewed_digest
-            or job.activation_expected_current_package_id
-            != operation.expected_current_package_id
-            or not activation_baseline_matches_operation(
-                job.operation,
-                job.target_package_id,
-                operation.expected_current_package_id,
-            )
-            or job.apex_domain_id != apex.id
-            or job.claim_owner != operation.expected_claim_owner
-            or job.claim_epoch != operation.expected_claim_epoch
-            or package.id != operation.package_id
-            or package.is_active is not False
-            or apex.site_ai_package_id != operation.expected_current_package_id
-            or apex.pending_site_ai_package_id != operation.package_id
-            or apex.site_ai_package_waiting is not True
-        ):
-            raise RuntimeError("activation coordination baseline changed")
-
-        self._publish_frontend(session, operation)
-        package.is_active = True
-        apex.site_ai_package_id = operation.package_id
-        apex.pending_site_ai_package_id = None
-        apex.site_ai_package_waiting = False
-        job.state = LlmState.ACTIVATED
-        session.flush()
+            raise PackageSnapshotError("validation candidate is no longer current")
+        return int(row.target_package_id)
 
     def _require_activation_admission(
         self,
         session: Session,
         operation: ActivationPrepareOperation,
     ) -> None:
-        """Linearize package-code admission against workflow/delete state."""
+        """Admit candidate code only while the exact DB baseline is publishing."""
 
-        job_id = _activation_job_id(operation)
+        job_id = _operation_job_id(operation.job_id, operation="activation")
         baseline = session.execute(
             select(
                 LlmJob.state.label("job_state"),
                 LlmJob.operation.label("job_operation"),
                 LlmJob.target_package_id.label("job_package_id"),
-                LlmJob.candidate_digest.label("job_candidate_digest"),
+                LlmJob.candidate_commit_oid.label("job_candidate_commit_oid"),
                 LlmJob.activation_expected_current_package_id.label(
-                    "job_activation_expected_current_package_id"
+                    "job_expected_current_package_id"
+                ),
+                LlmJob.activation_expected_current_commit_oid.label(
+                    "job_expected_current_commit_oid"
                 ),
                 LlmJob.apex_domain_id.label("job_apex_id"),
                 LlmJob.claim_owner.label("job_claim_owner"),
                 LlmJob.claim_epoch.label("job_claim_epoch"),
                 SiteAiPackage.id.label("package_id"),
                 SiteAiPackage.is_active.label("package_is_active"),
+                SiteAiPackage.current_commit_oid.label("package_current_commit_oid"),
                 ApexDomain.id.label("apex_id"),
                 ApexDomain.site_ai_package_id.label("apex_current_package_id"),
-                ApexDomain.pending_site_ai_package_id.label("apex_pending_package_id"),
+                ApexDomain.pending_site_ai_package_id.label(
+                    "apex_pending_package_id"
+                ),
                 ApexDomain.site_ai_package_waiting.label("apex_waiting"),
             )
             .select_from(LlmJob)
-            .join(
-                SiteAiPackage,
-                SiteAiPackage.id == LlmJob.target_package_id,
-            )
+            .join(SiteAiPackage, SiteAiPackage.id == LlmJob.target_package_id)
             .join(ApexDomain, ApexDomain.id == LlmJob.apex_domain_id)
             .where(LlmJob.id == job_id)
         ).one_or_none()
@@ -274,9 +237,11 @@ class ProductionGovernanceOperationRuntime:
             or baseline.job_state != LlmState.PUBLISHING
             or baseline.job_operation not in REVIEWABLE_OPERATIONS
             or baseline.job_package_id != operation.package_id
-            or baseline.job_candidate_digest != operation.reviewed_digest
-            or baseline.job_activation_expected_current_package_id
+            or baseline.job_candidate_commit_oid != operation.candidate_commit_oid
+            or baseline.job_expected_current_package_id
             != operation.expected_current_package_id
+            or baseline.job_expected_current_commit_oid
+            != operation.expected_current_commit_oid
             or not activation_baseline_matches_operation(
                 baseline.job_operation,
                 baseline.job_package_id,
@@ -287,7 +252,10 @@ class ProductionGovernanceOperationRuntime:
             or baseline.job_claim_epoch != operation.expected_claim_epoch
             or baseline.package_id != operation.package_id
             or baseline.package_is_active is not False
-            or baseline.apex_current_package_id != operation.expected_current_package_id
+            or baseline.package_current_commit_oid
+            != operation.expected_current_commit_oid
+            or baseline.apex_current_package_id
+            != operation.expected_current_package_id
             or baseline.apex_pending_package_id != operation.package_id
             or baseline.apex_waiting is not True
         ):
@@ -295,47 +263,43 @@ class ProductionGovernanceOperationRuntime:
                 "activation coordination baseline changed before package execution"
             )
 
+    def _settle_activation(
+        self,
+        session: Session,
+        operation: ActivationPrepareOperation,
+    ) -> None:
+        """Publish frontend identity and cut current commit in one root transaction."""
+
+        self._require_activation_publication(operation)
+        self._publish_frontend(session, operation)
+        WorkflowStore(session).settle_activation(
+            ClaimToken(
+                job_id=_operation_job_id(operation.job_id, operation="activation"),
+                owner=operation.expected_claim_owner,
+                epoch=operation.expected_claim_epoch,
+            ),
+            target_commit_oid=operation.candidate_commit_oid,
+            expected_current_package_id=operation.expected_current_package_id,
+            expected_current_commit_oid=operation.expected_current_commit_oid,
+        )
+
     def _require_activation_publication(
         self,
         operation: ActivationPrepareOperation,
     ) -> None:
-        """Re-sample frozen publication storage immediately before DB CAS."""
+        """Re-sample immutable Git/export preparation immediately before DB CAS."""
 
-        expected = operation.expected_commit
-        first = (
-            self.repository.publishing_candidate(
-                operation.package_id,
-                operation.job_id,
-            ),
-            self.repository.accepted_commit(operation.package_id),
-            self.releases.pointer_commit(operation.package_id),
-        )
-        if first != (expected, expected, expected):
-            raise RuntimeError("activation publication is not at the frozen target")
-
-        predecessor = operation.expected_pointer_predecessor
-        if expected != predecessor:
-            expected_parents = () if predecessor is None else (predecessor,)
-            if self.repository.commit_parents(expected) != expected_parents:
-                raise RuntimeError("activation publication ancestry changed")
-
-        release = self.releases.verify_release(
+        commit = self.repository.require_commit(operation.candidate_commit_oid)
+        ref = self.layout.revision_ref(operation.package_id, commit)
+        if self.repository.read_ref(ref, require_commit=True) != commit:
+            raise RuntimeError("activation revision is not retained")
+        release = self.exports.locate(
             package_id=operation.package_id,
-            commit_oid=expected,
-            expected_digest=operation.reviewed_digest,
+            commit_oid=commit,
         )
         if (
-            release.commit_oid != expected
-            or release.digest != operation.reviewed_digest
-            or (
-                self.repository.publishing_candidate(
-                    operation.package_id,
-                    operation.job_id,
-                ),
-                self.repository.accepted_commit(operation.package_id),
-                self.releases.pointer_commit(operation.package_id),
-            )
-            != first
+            release.revision != commit
+            or self.repository.read_ref(ref, require_commit=True) != commit
         ):
             raise RuntimeError("activation publication changed before settlement")
 
@@ -344,58 +308,17 @@ class ProductionGovernanceOperationRuntime:
         session: Session,
         operation: ActivationPrepareOperation,
     ) -> None:
-        registration_row = session.get(FrontendRegistration, operation.package_id)
-        registration = (
-            None
-            if registration_row is None
-            else FrontendRegistrationIdentity(
-                str(registration_row.registered_name),
-                str(registration_row.static_root),
-            )
+        manifest = activation_frontend_manifest(operation)
+        storage = FrontendReleaseStorage(
+            self.layout.state_root / "runtime" / "frontend" / "releases"
         )
-        revision = frontend_revision_token(
-            package_id=operation.package_id,
-            source_commit_oid=operation.expected_commit,
-            source_digest=operation.reviewed_digest,
-            registration=registration,
-        )
-        materialized_digest: str | None = None
-        if registration is not None:
-            release = self.releases.verify_release(
-                package_id=operation.package_id,
-                commit_oid=operation.expected_commit,
-                expected_digest=operation.reviewed_digest,
-            )
-            storage = FrontendReleaseStorage(
-                self.layout.state_root / "runtime" / "frontend" / "releases"
-            )
-            materialized = storage.materialize(
-                source_root=release.source,
-                registration=registration,
-                package_revision=revision,
-            )
-            materialized_digest = materialized.materialized_digest
-
-        manifest = FrontendManifest(
-            package_id=operation.package_id,
-            package_revision=revision,
-            source_commit_oid=operation.expected_commit,
-            source_digest=operation.reviewed_digest,
-            registered_name=(None if registration is None else registration.name),
-            static_root=(None if registration is None else registration.static_root),
-            materialized_digest=materialized_digest,
-        )
+        require_prepared_frontend(storage, manifest)
+        _settle_frontend_registration(session, operation)
         current_rows = tuple(
             session.scalars(
-                select(FrontendReleaseManifestRow.package_revision)
-                .outerjoin(
-                    FrontendReleaseRetention,
-                    FrontendReleaseRetention.package_revision
-                    == FrontendReleaseManifestRow.package_revision,
-                )
-                .where(
+                select(FrontendReleaseManifestRow.package_revision).where(
                     FrontendReleaseManifestRow.package_id == operation.package_id,
-                    FrontendReleaseRetention.package_revision.is_(None),
+                    FrontendReleaseManifestRow.superseded_until.is_(None),
                 )
             )
         )
@@ -415,15 +338,17 @@ class ProductionGovernanceOperationRuntime:
         )
 
 
-def _activation_job_id(operation: ActivationPrepareOperation) -> int:
+def _operation_job_id(value: str, *, operation: str) -> int:
     try:
-        job_id = int(operation.job_id)
+        job_id = int(value)
     except ValueError as exc:
         raise PackageSnapshotError(
-            "activation job ID is not a database identity"
+            f"{operation} job ID is not a database identity"
         ) from exc
-    if str(job_id) != operation.job_id:
-        raise PackageSnapshotError("activation job ID is not canonical")
+    if str(job_id) != value:
+        raise PackageSnapshotError(
+            f"{operation} job ID is not canonical"
+        )
     return job_id
 
 
@@ -431,18 +356,13 @@ def _validate_candidate_frontend(
     session: Session,
     snapshot: PackageSnapshot,
 ) -> None:
-    session.flush()
-    row = session.get(FrontendRegistration, snapshot.package_id)
-    if row is None:
+    del session
+    registration = parse_package_contract(snapshot.source).frontend_registration
+    if registration is None:
         return
-    registration = FrontendRegistrationIdentity(
-        str(row.registered_name),
-        str(row.static_root),
-    )
     revision = frontend_revision_token(
         package_id=snapshot.package_id,
-        source_commit_oid=None,
-        source_digest=snapshot.digest,
+        source_revision=snapshot.revision,
         registration=registration,
     )
     with TemporaryDirectory(prefix="aichiver-site-ai-frontend-validation-") as root:
@@ -454,6 +374,22 @@ def _validate_candidate_frontend(
         )
 
 
-__all__ = [
-    "ProductionGovernanceOperationRuntime",
-]
+def _settle_frontend_registration(
+    session: Session,
+    operation: ActivationPrepareOperation,
+) -> None:
+    """Project the commit's declarative registration into current DB state."""
+
+    package = session.get(SiteAiPackage, operation.package_id)
+    if package is None:
+        raise RuntimeError("frontend target package disappeared")
+    registration = operation.frontend_registration
+    package.frontend_registered_name = (
+        None if registration is None else registration.name
+    )
+    package.frontend_static_root = (
+        None if registration is None else registration.static_root
+    )
+
+
+__all__ = ["ProductionGovernanceOperationRuntime"]

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
+import stat
 from typing import Any
 
 from aichiver.site_ai.runtime.context.base import (
@@ -33,6 +35,7 @@ class DirectContextFactory:
             apex_hostname=identity.apex_hostname,
             db=self._db,
             url_blacklist=self.dependencies.url_blacklist,
+            resources=self._resources(identity.package_id),
         )
 
     def process(self, identity: RouteIdentity) -> DirectProcessUrlContext:
@@ -69,7 +72,6 @@ class DirectContextFactory:
         return DirectLifecyclePrepareContext(
             **self._process_values(identity),
             _for_apex=self._periodic_for_apex(identity.package_id),
-            frontend=self._frontend(identity),
         )
 
     def render(self, identity: RouteIdentity) -> DirectRenderContext:
@@ -80,6 +82,7 @@ class DirectContextFactory:
             apex_hostname=route.apex_hostname,
             db=route.db,
             url_blacklist=route.url_blacklist,
+            resources=route.resources,
             archive=self.dependencies.archive,
         )
 
@@ -93,21 +96,34 @@ class DirectContextFactory:
             "http": self.dependencies.http,
             "browser": self.dependencies.browser,
             "archive": self.dependencies.archive,
+            "learning": self.dependencies.learning,
             "urls": self.dependencies.urls,
             "periodic": self._periodic(identity),
             "packages": self.dependencies.packages,
             "store_artifact": self.dependencies.store_artifact,
             "scratch": self.dependencies.scratch,
+            "resources": self._resources(identity.package_id),
             "_stage_fetch_observation": self.dependencies.stage_fetch_observation,
+            "_stage_fetch_failure": self.dependencies.stage_fetch_failure,
         }
+
+    def _resources(self, package_id: int) -> Path:
+        # Keep the lexical package-owned state path.  Resolving it would silently
+        # bless a replaced symlink and make a package write outside its own root.
+        resources = Path(
+            self.dependencies.resources_factory(package_id)
+        ).expanduser().absolute()
+        try:
+            metadata = resources.lstat()
+        except OSError as exc:
+            raise ValueError("package resources must be an existing directory") from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise ValueError("package resources must be an existing directory")
+        return resources
 
     def _periodic(self, identity: RouteIdentity) -> object:
         factory = self.dependencies.periodic_factory
         return self.dependencies.periodic if factory is None else factory(identity)
-
-    def _frontend(self, identity: RouteIdentity) -> object:
-        factory = self.dependencies.frontend_factory
-        return self.dependencies.frontend if factory is None else factory(identity)
 
     def _periodic_for_apex(
         self,

@@ -8,6 +8,7 @@ def test_capture_and_replay_large_modules_have_owned_subpackages() -> None:
         "capture/persistence": {
             "__init__.py",
             "graph.py",
+            "latest.py",
             "models.py",
             "readback.py",
             "serialization.py",
@@ -19,6 +20,7 @@ def test_capture_and_replay_large_modules_have_owned_subpackages() -> None:
             "facade.py",
             "proxy_transport.py",
             "response_stream.py",
+            "transport_pool.py",
         },
         "replay/capture_lookup": {
             "__init__.py",
@@ -31,6 +33,7 @@ def test_capture_and_replay_large_modules_have_owned_subpackages() -> None:
         "replay/rewriter": {
             "__init__.py",
             "css.py",
+            "decision.py",
             "html.py",
             "javascript.py",
             "runtime.py",

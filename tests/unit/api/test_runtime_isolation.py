@@ -72,7 +72,7 @@ def test_non_generation_review_remains_available_without_authoring() -> None:
             json={
                 "action": "reject",
                 "expected_review_epoch": 2,
-                "expected_candidate_digest": "a" * 64,
+                "expected_candidate_commit_oid": "a" * 40,
             },
         )
 
@@ -89,7 +89,7 @@ def test_modify_review_reports_authoring_unavailable() -> None:
             json={
                 "action": "modify",
                 "expected_review_epoch": 2,
-                "expected_candidate_digest": "a" * 64,
+                "expected_candidate_commit_oid": "a" * 40,
                 "instruction": "revise",
             },
         )

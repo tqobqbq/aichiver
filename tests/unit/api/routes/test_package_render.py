@@ -356,7 +356,6 @@ def test_package_render_origin_exposes_only_its_route_namespace(
     monkeypatch.setattr(routes_package_render, "get_settings", lambda: settings)
     service = PackageRenderService(_Worker(RenderResult.html("unused")))
     app = build_api_application(
-        background_maintenance_service=MagicMock(),
         runtime_manager=MagicMock(),
         site_ai_frontend=MagicMock(),
         site_ai_package_render=service,

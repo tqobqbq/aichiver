@@ -17,6 +17,7 @@ depends_on = None
 _SIGNED_INT_16 = sa.SmallInteger()
 _SIGNED_INT_32 = sa.Integer()
 _SIGNED_INT_64 = sa.BigInteger()
+_FLOAT_64 = postgresql.DOUBLE_PRECISION()
 _JSONB = postgresql.JSONB()
 _HIGH_THROUGHPUT_SEQUENCE_CACHE = 1024
 _PROJECT_SECOND_NOW = sa.text("public.aichiver_project_second(CURRENT_TIMESTAMP)")
@@ -114,28 +115,11 @@ def upgrade() -> None:
     # 2-byte, boolean, then varlena. Constraint/index key order is independent.
     op.create_table(
         "apex_rate_limit_windows",
-        sa.Column("duration_ns", _SIGNED_INT_64, nullable=False),
-        sa.Column("window_started_at", _SIGNED_INT_32, nullable=False),
+        sa.Column("duration_seconds", _SIGNED_INT_32, nullable=False),
         sa.Column("window_ends_at", _SIGNED_INT_32, nullable=False),
         sa.Column("used_cost", _SIGNED_INT_32, nullable=False),
         sa.Column("apex_hostname", sa.String(255), nullable=False),
-        sa.CheckConstraint(
-            "duration_ns > 0",
-            name="ck_apex_rate_limit_duration_positive",
-        ),
-        sa.CheckConstraint(
-            "window_ends_at > window_started_at",
-            name="ck_apex_rate_limit_window_order",
-        ),
-        sa.CheckConstraint(
-            "window_started_at >= 0",
-            name="ck_apex_rate_limit_window_started_project_second",
-        ),
-        sa.CheckConstraint(
-            "window_ends_at >= 0",
-            name="ck_apex_rate_limit_window_ends_project_second",
-        ),
-        sa.PrimaryKeyConstraint("apex_hostname", "duration_ns"),
+        sa.PrimaryKeyConstraint("apex_hostname", "duration_seconds"),
     )
 
     op.create_table(
@@ -147,136 +131,14 @@ def upgrade() -> None:
 
     op.create_table(
         "content_type_codes",
-        sa.Column("id", _SIGNED_INT_32, nullable=False),
+        sa.Column("id", _SIGNED_INT_16, nullable=False),
         sa.Column("name", sa.Text(collation="C"), nullable=False),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("name", name="uq_content_type_codes_name"),
     )
 
     op.create_table(
-        "human_labels",
-        sa.Column("subject_id", _SIGNED_INT_64, nullable=False),
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column("id", _SIGNED_INT_32, nullable=False),
-        sa.Column("subject_kind", _SIGNED_INT_16, nullable=False),
-        sa.Column("judgment", _SIGNED_INT_16, nullable=False),
-        sa.Column("note", sa.Text(), nullable=True),
-        sa.Column("reviewer", sa.String(120), nullable=True),
-        sa.Column("evidence_json", _JSONB, nullable=True),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_human_labels_created_at_project_second",
-        ),
-        sa.PrimaryKeyConstraint("id"),
-    )
-    op.create_index(
-        "ix_human_labels_subject_judgment_history",
-        "human_labels",
-        ["subject_kind", "judgment", "subject_id", sa.text("id DESC")],
-        unique=False,
-    )
-
-    op.create_table(
-        "proxy_endpoints",
-        sa.Column("success_count", _SIGNED_INT_64, nullable=False),
-        sa.Column("failure_count", _SIGNED_INT_64, nullable=False),
-        sa.Column("last_used_at", _SIGNED_INT_32, nullable=True),
-        sa.Column("last_failed_at", _SIGNED_INT_32, nullable=True),
-        sa.Column("cooldown_until", _SIGNED_INT_32, nullable=True),
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column("id", _SIGNED_INT_16, nullable=False),
-        sa.Column("weight", _SIGNED_INT_16, nullable=False),
-        sa.Column(
-            "health",
-            _SIGNED_INT_16,
-            server_default=sa.text("0"),
-            nullable=False,
-        ),
-        sa.Column("enabled", sa.Boolean(), nullable=False),
-        sa.Column("proxy_url", sa.String(500), nullable=False),
-        sa.Column("label", sa.String(120), nullable=True),
-        sa.CheckConstraint(
-            "last_used_at >= 0",
-            name="ck_proxy_endpoints_last_used_project_second",
-        ),
-        sa.CheckConstraint(
-            "last_failed_at >= 0",
-            name="ck_proxy_endpoints_last_failed_project_second",
-        ),
-        sa.CheckConstraint(
-            "cooldown_until >= 0",
-            name="ck_proxy_endpoints_cooldown_project_second",
-        ),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_proxy_endpoints_created_at_project_second",
-        ),
-        sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_proxy_endpoints_updated_at_project_second",
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("proxy_url", name="uq_proxy_endpoints_url"),
-    )
-
-    op.create_table(
-        "runtime_settings",
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column("key", sa.String(120), nullable=False),
-        sa.Column("value_json", _JSONB, nullable=False),
-        sa.Column("updated_by", sa.String(120), nullable=True),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_runtime_settings_created_at_project_second",
-        ),
-        sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_runtime_settings_updated_at_project_second",
-        ),
-        sa.PrimaryKeyConstraint("key"),
-    )
-
-    op.create_table(
         "site_ai_packages",
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
         sa.Column("id", _SIGNED_INT_32, nullable=False),
         sa.Column(
             "is_active",
@@ -284,111 +146,40 @@ def upgrade() -> None:
             server_default=sa.text("false"),
             nullable=False,
         ),
+        sa.Column("current_commit_oid", sa.String(64), nullable=True),
+        sa.Column("frontend_registered_name", sa.String(120), nullable=True),
+        sa.Column("frontend_static_root", sa.String(500), nullable=True),
         sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_site_ai_packages_created_at_project_second",
+            "(current_commit_oid IS NULL OR current_commit_oid <> '') AND "
+            "((id = 0 AND current_commit_oid IS NULL) OR "
+            "(id <> 0 AND (NOT is_active OR current_commit_oid IS NOT NULL)))",
+            name="ck_site_ai_packages_current_commit",
         ),
         sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_site_ai_packages_updated_at_project_second",
+            "(frontend_registered_name IS NULL) = (frontend_static_root IS NULL)",
+            name="ck_site_ai_packages_frontend_shape",
         ),
         sa.PrimaryKeyConstraint("id"),
     )
-
-    op.create_table(
-        "url_blacklist_rules",
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column("id", _SIGNED_INT_32, nullable=False),
-        sa.Column(
-            "enabled",
-            sa.Boolean(),
-            server_default=sa.text("true"),
-            nullable=False,
-        ),
-        sa.Column("kind", sa.String(32), nullable=False),
-        sa.Column("pattern", sa.Text(), nullable=False),
-        sa.CheckConstraint(
-            "kind::text = ANY (ARRAY["
-            "'exact'::text, "
-            "'host'::text, "
-            "'path_prefix'::text, "
-            "'glob'::text"
-            "])",
-            name="ck_url_blacklist_rules_kind",
-        ),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_url_blacklist_rules_created_at_project_second",
-        ),
-        sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_url_blacklist_rules_updated_at_project_second",
-        ),
-        sa.PrimaryKeyConstraint("id"),
-    )
-
-    op.create_table(
-        "site_ai_frontend_registrations",
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column("package_id", _SIGNED_INT_32, autoincrement=False, nullable=False),
-        sa.Column("registered_name", sa.String(120), nullable=False),
-        sa.Column("static_root", sa.String(500), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["package_id"],
-            ["site_ai_packages.id"],
-            ondelete="CASCADE",
-        ),
-        sa.PrimaryKeyConstraint("package_id"),
-        sa.UniqueConstraint(
-            "registered_name",
-            name="uq_site_ai_frontend_registrations_name",
-        ),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_site_ai_frontend_registrations_created_at_project_second",
-        ),
-        sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_site_ai_frontend_registrations_updated_at_project_second",
-        ),
+    op.create_index(
+        "uq_site_ai_packages_frontend_name",
+        "site_ai_packages",
+        ["frontend_registered_name"],
+        unique=True,
+        postgresql_where=sa.text("frontend_registered_name IS NOT NULL"),
     )
 
     op.create_table(
         "site_ai_frontend_release_manifests",
         sa.Column("package_id", _SIGNED_INT_32, nullable=False),
         sa.Column("package_revision", sa.String(43), nullable=False),
-        sa.Column("source_commit_oid", sa.String(64), nullable=True),
-        sa.Column("source_digest", sa.String(64), nullable=False),
+        sa.Column("source_revision", sa.String(128), nullable=False),
         sa.Column("registered_name", sa.String(120), nullable=True),
         sa.Column("static_root", sa.String(500), nullable=True),
-        sa.Column("materialized_digest", sa.String(64), nullable=True),
+        sa.Column("superseded_until", _SIGNED_INT_32, nullable=True),
         sa.CheckConstraint(
-            "(registered_name IS NULL AND static_root IS NULL "
-            "AND materialized_digest IS NULL) OR "
-            "(registered_name IS NOT NULL AND static_root IS NOT NULL "
-            "AND materialized_digest IS NOT NULL)",
+            "(registered_name IS NULL AND static_root IS NULL) OR "
+            "(registered_name IS NOT NULL AND static_root IS NOT NULL)",
             name="ck_site_ai_frontend_release_manifest_shape",
         ),
         sa.ForeignKeyConstraint(
@@ -406,26 +197,13 @@ def upgrade() -> None:
     )
 
     op.create_table(
-        "site_ai_frontend_release_retentions",
-        sa.Column("superseded_until", _SIGNED_INT_32, nullable=False),
-        sa.Column("package_revision", sa.String(43), nullable=False),
-        sa.CheckConstraint(
-            "superseded_until >= 0",
-            name="ck_site_ai_frontend_release_retention_project_second",
-        ),
-        sa.ForeignKeyConstraint(
-            ["package_revision"],
-            ["site_ai_frontend_release_manifests.package_revision"],
-            ondelete="CASCADE",
-        ),
-        sa.PrimaryKeyConstraint("package_revision"),
-    )
-
-    op.create_table(
         "sweep_state",
-        sa.Column("sweep_started_at", _SIGNED_INT_32, nullable=True),
-        sa.Column("cursor", _SIGNED_INT_32, nullable=False),
         sa.Column("id", _SIGNED_INT_16, autoincrement=False, nullable=False),
+        sa.Column("cursor", _SIGNED_INT_32, nullable=False),
+        sa.Column("sweep_started_at", _SIGNED_INT_32, nullable=False),
+        sa.Column("fixed_tail", _SIGNED_INT_32, nullable=False),
+        sa.Column("threshold_round", _SIGNED_INT_32, nullable=False),
+        sa.Column("urgency_policy_version", sa.String(64), nullable=False),
         sa.CheckConstraint("id = 1", name="ck_sweep_state_singleton"),
         sa.CheckConstraint(
             "cursor >= 0",
@@ -435,47 +213,67 @@ def upgrade() -> None:
             "sweep_started_at >= 0",
             name="ck_sweep_state_started_project_second",
         ),
+        sa.CheckConstraint(
+            "fixed_tail >= 0",
+            name="ck_sweep_state_fixed_tail_non_negative",
+        ),
+        sa.CheckConstraint(
+            "cursor <= fixed_tail",
+            name="ck_sweep_state_cursor_within_fixed_tail",
+        ),
+        sa.CheckConstraint(
+            "threshold_round BETWEEN 0 AND 1000000",
+            name="ck_sweep_state_threshold_range",
+        ),
+        sa.CheckConstraint(
+            "length(urgency_policy_version) BETWEEN 1 AND 64",
+            name="ck_sweep_state_policy_version_length",
+        ),
         sa.PrimaryKeyConstraint("id"),
     )
 
     op.create_table(
         "topic_term_candidates",
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
         sa.Column("id", _SIGNED_INT_32, nullable=False),
         sa.Column("is_approved", sa.Boolean(), nullable=True),
         sa.Column("term", sa.String(255), nullable=False),
         sa.Column("evidence_json", _JSONB, nullable=True),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_topic_term_candidates_created_at_project_second",
-        ),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("term", name="uq_topic_term_candidates_term"),
+    )
+    op.create_index(
+        "ix_topic_term_candidates_approval_term",
+        "topic_term_candidates",
+        ["is_approved", "term", "id"],
+        unique=False,
+    )
+
+    op.create_table(
+        "topic_keyword_matcher_state",
+        sa.Column(
+            "generation",
+            _SIGNED_INT_64,
+            server_default=sa.text("0"),
+            nullable=False,
+        ),
+        sa.Column("id", _SIGNED_INT_16, autoincrement=False, nullable=False),
+        sa.CheckConstraint(
+            "id = 1",
+            name="ck_topic_keyword_matcher_state_singleton",
+        ),
+        sa.CheckConstraint(
+            "generation >= 0",
+            name="ck_topic_keyword_matcher_state_generation_non_negative",
+        ),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    op.execute(
+        "INSERT INTO topic_keyword_matcher_state (id, generation) VALUES (1, 0)"
     )
 
     op.create_table(
         "apex_domains",
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
         sa.Column("id", _SIGNED_INT_32, nullable=False),
-        sa.Column("crawl_count", _SIGNED_INT_32, nullable=False),
-        sa.Column("success_count", _SIGNED_INT_32, nullable=False),
-        sa.Column("failure_count", _SIGNED_INT_32, nullable=False),
         sa.Column(
             "site_ai_package_id",
             _SIGNED_INT_32,
@@ -489,8 +287,6 @@ def upgrade() -> None:
             server_default=sa.text("0"),
             nullable=False,
         ),
-        sa.Column("seen_http", sa.Boolean(), nullable=False),
-        sa.Column("seen_https", sa.Boolean(), nullable=False),
         sa.Column(
             "site_ai_package_waiting",
             sa.Boolean(),
@@ -498,15 +294,6 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("apex_hostname", sa.String(255), nullable=False),
-        sa.Column("notes_json", _JSONB, nullable=True),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_apex_domains_created_at_project_second",
-        ),
-        sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_apex_domains_updated_at_project_second",
-        ),
         sa.ForeignKeyConstraint(
             ["site_ai_package_id"],
             ["site_ai_packages.id"],
@@ -535,14 +322,19 @@ def upgrade() -> None:
     )
 
     op.create_table(
+        "apex_blacklist",
+        sa.Column("apex_domain_id", _SIGNED_INT_32, autoincrement=False, nullable=False),
+        sa.ForeignKeyConstraint(
+            ["apex_domain_id"],
+            ["apex_domains.id"],
+            ondelete="CASCADE",
+        ),
+        sa.PrimaryKeyConstraint("apex_domain_id"),
+    )
+
+    op.create_table(
         "artifacts",
         sa.Column("id", _SIGNED_INT_64, autoincrement=False, nullable=False),
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
         sa.Column("content_key", postgresql.UUID(as_uuid=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
@@ -551,110 +343,9 @@ def upgrade() -> None:
         ),
     )
     op.create_table(
-        "apex_credentials",
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column("apex_domain_id", _SIGNED_INT_32, nullable=False),
-        sa.Column(
-            "browser_login",
-            sa.Boolean(),
-            server_default=sa.text("false"),
-            nullable=False,
-        ),
-        sa.Column("login_url", sa.Text(), nullable=False),
-        sa.Column("username_field", sa.String(120), nullable=True),
-        sa.Column("password_field", sa.String(120), nullable=True),
-        sa.Column("extra_fields_json", _JSONB, nullable=True),
-        sa.Column("username_enc", sa.Text(), nullable=False),
-        sa.Column("secret_enc", sa.Text(), nullable=False),
-        sa.Column("success_markers_json", _JSONB, nullable=True),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_apex_credentials_created_at_project_second",
-        ),
-        sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_apex_credentials_updated_at_project_second",
-        ),
-        sa.ForeignKeyConstraint(["apex_domain_id"], ["apex_domains.id"]),
-        sa.PrimaryKeyConstraint("apex_domain_id"),
-    )
-
-    op.create_table(
-        "apex_sessions",
-        sa.Column("cookies_updated_at", _SIGNED_INT_32, nullable=True),
-        sa.Column("last_login_at", _SIGNED_INT_32, nullable=True),
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column("apex_domain_id", _SIGNED_INT_32, nullable=False),
-        sa.Column("sticky_proxy_id", _SIGNED_INT_16, nullable=True),
-        sa.Column("login_succeeded", sa.Boolean(), nullable=True),
-        sa.Column(
-            "browser_floor",
-            sa.Boolean(),
-            server_default=sa.text("false"),
-            nullable=False,
-        ),
-        sa.Column("cookies_json", _JSONB, nullable=True),
-        sa.Column("flags_json", _JSONB, nullable=True),
-        sa.Column("user_agent", sa.Text(), nullable=True),
-        sa.CheckConstraint(
-            "cookies_updated_at >= 0",
-            name="ck_apex_sessions_cookies_updated_project_second",
-        ),
-        sa.CheckConstraint(
-            "last_login_at >= 0",
-            name="ck_apex_sessions_last_login_project_second",
-        ),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_apex_sessions_created_at_project_second",
-        ),
-        sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_apex_sessions_updated_at_project_second",
-        ),
-        sa.ForeignKeyConstraint(["apex_domain_id"], ["apex_domains.id"]),
-        sa.ForeignKeyConstraint(["sticky_proxy_id"], ["proxy_endpoints.id"]),
-        sa.PrimaryKeyConstraint("apex_domain_id"),
-    )
-
-    op.create_table(
         "crawl_plans",
         sa.Column("next_run_at", _SIGNED_INT_32, nullable=False),
         sa.Column("last_run_at", _SIGNED_INT_32, nullable=True),
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
         sa.Column("id", _SIGNED_INT_32, nullable=False),
         sa.Column("site_ai_package_id", _SIGNED_INT_32, nullable=False),
         sa.Column("apex_domain_id", _SIGNED_INT_32, nullable=True),
@@ -690,22 +381,6 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "consecutive_failures >= 0",
             name="ck_crawl_plans_failures_non_negative",
-        ),
-        sa.CheckConstraint(
-            "next_run_at >= 0",
-            name="ck_crawl_plans_next_run_project_second",
-        ),
-        sa.CheckConstraint(
-            "last_run_at >= 0",
-            name="ck_crawl_plans_last_run_project_second",
-        ),
-        sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_crawl_plans_created_at_project_second",
-        ),
-        sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_crawl_plans_updated_at_project_second",
         ),
         sa.ForeignKeyConstraint(
             ["apex_domain_id"],
@@ -745,18 +420,6 @@ def upgrade() -> None:
     op.create_table(
         "llm_jobs",
         sa.Column("claim_expires_at", _SIGNED_INT_32, nullable=True),
-        sa.Column(
-            "created_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            _SIGNED_INT_32,
-            server_default=_PROJECT_SECOND_NOW,
-            nullable=False,
-        ),
         sa.Column("id", _SIGNED_INT_32, nullable=False),
         sa.Column("apex_domain_id", _SIGNED_INT_32, nullable=True),
         sa.Column("target_package_id", _SIGNED_INT_32, nullable=True),
@@ -769,11 +432,16 @@ def upgrade() -> None:
         sa.Column("operation", _SIGNED_INT_16, nullable=False),
         sa.Column("state", _SIGNED_INT_16, nullable=False),
         sa.Column("review_instruction", sa.Text(), nullable=True),
-        sa.Column("candidate_digest", sa.String(64), nullable=True),
+        sa.Column("candidate_commit_oid", sa.String(64), nullable=True),
         sa.Column("claim_owner", sa.String(120), nullable=True),
         sa.Column(
             "activation_expected_current_package_id",
             _SIGNED_INT_32,
+            nullable=True,
+        ),
+        sa.Column(
+            "activation_expected_current_commit_oid",
+            sa.String(64),
             nullable=True,
         ),
         sa.CheckConstraint(
@@ -781,16 +449,24 @@ def upgrade() -> None:
             name="ck_llm_jobs_claim_expires_project_second",
         ),
         sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_llm_jobs_created_at_project_second",
-        ),
-        sa.CheckConstraint(
-            "updated_at >= 0",
-            name="ck_llm_jobs_updated_at_project_second",
+            "(state = 0 OR "
+            "((state = ANY (ARRAY[1, 2, 3, 4, 8])) = "
+            "(candidate_commit_oid IS NOT NULL))) AND "
+            "(candidate_commit_oid IS NULL OR candidate_commit_oid <> '')",
+            name="ck_llm_jobs_candidate_commit_shape",
         ),
         sa.CheckConstraint(
             "((state = ANY (ARRAY[3, 4])) = "
-            "(activation_expected_current_package_id IS NOT NULL))",
+            "(activation_expected_current_package_id IS NOT NULL)) AND "
+            "((state = ANY (ARRAY[3, 4])) OR "
+            "activation_expected_current_commit_oid IS NULL) AND "
+            "((NOT (state = ANY (ARRAY[3, 4]))) OR "
+            "((operation = 1 AND "
+            "activation_expected_current_commit_oid IS NULL) OR "
+            "(operation = ANY (ARRAY[2, 3, 4]) AND "
+            "activation_expected_current_commit_oid IS NOT NULL))) AND "
+            "(activation_expected_current_commit_oid IS NULL OR "
+            "activation_expected_current_commit_oid <> '')",
             name="ck_llm_jobs_activation_journal_shape",
         ),
         sa.ForeignKeyConstraint(
@@ -842,7 +518,6 @@ def upgrade() -> None:
 
     op.create_table(
         "get_url_states",
-        sa.Column("last_complete_get_capture_id", _SIGNED_INT_64, nullable=True),
         sa.Column("last_processing_attempted_at", _SIGNED_INT_32, nullable=True),
         sa.Column("last_processing_success_at", _SIGNED_INT_32, nullable=True),
         sa.Column("last_fetch_attempted_at", _SIGNED_INT_32, nullable=True),
@@ -871,10 +546,17 @@ def upgrade() -> None:
             server_default=sa.text("0"),
             nullable=False,
         ),
+        sa.Column("one_hop_score", _SIGNED_INT_16, nullable=True),
         sa.Column(
             "uncertainty",
             _SIGNED_INT_16,
             server_default=sa.text("100"),
+            nullable=False,
+        ),
+        sa.Column(
+            "processing_completed_count",
+            _SIGNED_INT_32,
+            server_default=sa.text("0"),
             nullable=False,
         ),
         sa.Column(
@@ -887,22 +569,6 @@ def upgrade() -> None:
         sa.Column("last_processing_error_kind", _SIGNED_INT_16, nullable=True),
         sa.Column("last_fetch_error_kind", _SIGNED_INT_16, nullable=True),
         sa.Column("suppression_reason", sa.String(120), nullable=True),
-        sa.CheckConstraint(
-            "last_processing_error_kind BETWEEN 0 AND 20",
-            name="ck_get_url_states_processing_error_kind_code",
-        ),
-        sa.CheckConstraint(
-            "last_fetch_error_kind BETWEEN 0 AND 20",
-            name="ck_get_url_states_fetch_error_kind_code",
-        ),
-        sa.CheckConstraint(
-            "processing_consecutive_failures >= 0",
-            name="ck_get_url_states_processing_failures_non_negative",
-        ),
-        sa.CheckConstraint(
-            "score_version >= 0",
-            name="ck_get_url_states_score_version_non_negative",
-        ),
         sa.PrimaryKeyConstraint("url_id"),
     )
 
@@ -915,7 +581,7 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("full_domain_id", _SIGNED_INT_32, nullable=False),
-        sa.Column("request_content_type_code", _SIGNED_INT_32, nullable=False),
+        sa.Column("request_content_type_code", _SIGNED_INT_16, nullable=False),
         sa.Column("is_https", sa.Boolean(), nullable=False),
         sa.Column("path_digest", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("path", sa.Text(), nullable=False),
@@ -934,17 +600,10 @@ def upgrade() -> None:
         sa.Column("id", _SIGNED_INT_64, autoincrement=False, nullable=False),
         sa.Column("artifact_id", _SIGNED_INT_64, nullable=False),
         sa.Column("url_id", _SIGNED_INT_32, nullable=False),
-        sa.Column("content_type_code", _SIGNED_INT_32, nullable=False),
-        sa.Column("proxy_endpoint_id", _SIGNED_INT_16, nullable=True),
+        sa.Column("content_type_code", _SIGNED_INT_16, nullable=False),
         sa.Column("http_status", _SIGNED_INT_16, nullable=True),
         sa.Column("final_url_override", sa.Text(), nullable=True),
         sa.PrimaryKeyConstraint("id"),
-    )
-    op.create_index(
-        "ix_get_captures_artifact_id_id",
-        "get_captures",
-        ["artifact_id", "id"],
-        unique=False,
     )
     op.create_index(
         "ix_get_captures_url_id",
@@ -959,8 +618,7 @@ def upgrade() -> None:
         sa.Column("request_artifact_id", _SIGNED_INT_64, nullable=False),
         sa.Column("response_artifact_id", _SIGNED_INT_64, nullable=False),
         sa.Column("url_id", _SIGNED_INT_32, nullable=False),
-        sa.Column("content_type_code", _SIGNED_INT_32, nullable=False),
-        sa.Column("proxy_endpoint_id", _SIGNED_INT_16, nullable=True),
+        sa.Column("content_type_code", _SIGNED_INT_16, nullable=False),
         sa.Column("http_status", _SIGNED_INT_16, nullable=True),
         sa.Column("final_url_override", sa.Text(), nullable=True),
         sa.PrimaryKeyConstraint("id"),
@@ -977,12 +635,6 @@ def upgrade() -> None:
         ["request_artifact_id", "url_id", "id"],
         unique=False,
     )
-    op.create_index(
-        "ix_post_captures_response_artifact_id_id",
-        "post_captures",
-        ["response_artifact_id", "id"],
-        unique=False,
-    )
     op.create_table(
         "topic_page_labels",
         sa.Column(
@@ -994,11 +646,46 @@ def upgrade() -> None:
         sa.Column("id", _SIGNED_INT_32, nullable=False),
         sa.Column("url_id", _SIGNED_INT_32, nullable=False),
         sa.Column("label", _SIGNED_INT_16, nullable=False),
-        sa.Column("reviewer", sa.String(120), nullable=True),
-        sa.Column("evidence_json", _JSONB, nullable=True),
+        sa.Column("feature_blob", sa.LargeBinary(), nullable=False),
+        sa.Column("confidence", _FLOAT_64, nullable=False),
+        sa.Column("source_code", _SIGNED_INT_16, nullable=False),
+        sa.Column("provider", sa.String(64), nullable=False),
+        sa.Column("model", sa.String(120), nullable=True),
+        sa.Column("prompt_version", sa.String(80), nullable=False),
+        sa.Column("reason_codes_json", _JSONB, nullable=False),
+        sa.Column("evidence_json", _JSONB, nullable=False),
         sa.CheckConstraint(
-            "created_at >= 0",
-            name="ck_topic_page_labels_created_at_project_second",
+            "octet_length(feature_blob) BETWEEN 18 AND 16402",
+            name="ck_topic_page_labels_feature_blob_size",
+        ),
+        sa.CheckConstraint(
+            "confidence > 0 AND confidence <= 1",
+            name="ck_topic_page_labels_confidence",
+        ),
+        sa.CheckConstraint(
+            "length(provider) BETWEEN 1 AND 64",
+            name="ck_topic_page_labels_provider_length",
+        ),
+        sa.CheckConstraint(
+            "(source_code = 2 AND model IS NULL) OR "
+            "(source_code = 1 AND length(model) BETWEEN 1 AND 120)",
+            name="ck_topic_page_labels_model_provenance",
+        ),
+        sa.CheckConstraint(
+            "length(prompt_version) BETWEEN 1 AND 80",
+            name="ck_topic_page_labels_prompt_version_length",
+        ),
+        sa.CheckConstraint(
+            "jsonb_typeof(reason_codes_json) = 'array' AND "
+            "jsonb_array_length(reason_codes_json) BETWEEN 1 AND 16 AND "
+            "pg_column_size(reason_codes_json) <= 2048",
+            name="ck_topic_page_labels_reason_codes",
+        ),
+        sa.CheckConstraint(
+            "jsonb_typeof(evidence_json) = 'array' AND "
+            "jsonb_array_length(evidence_json) <= 16 AND "
+            "pg_column_size(evidence_json) <= 8192",
+            name="ck_topic_page_labels_evidence",
         ),
         sa.ForeignKeyConstraint(["url_id"], ["get_urls.id"]),
         sa.PrimaryKeyConstraint("id"),
@@ -1013,5 +700,16 @@ def upgrade() -> None:
         "ix_topic_page_labels_recent",
         "topic_page_labels",
         [sa.text("created_at DESC"), sa.text("id DESC")],
+        unique=False,
+    )
+    op.create_index(
+        "ix_topic_page_labels_url_authority",
+        "topic_page_labels",
+        [
+            "url_id",
+            sa.text("source_code DESC"),
+            sa.text("created_at DESC"),
+            sa.text("id DESC"),
+        ],
         unique=False,
     )

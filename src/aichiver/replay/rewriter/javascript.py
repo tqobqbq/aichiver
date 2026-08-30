@@ -44,10 +44,19 @@ def rewrite_replay_javascript(
             replacements[(string_token.start, string_token.end)] = _javascript_string(mapped, string_token.value[0])
     if not replacements:
         return source
-    output = source
-    for (start, end), replacement in sorted(replacements.items(), reverse=True):
-        output = output[:start] + replacement + output[end:]
-    return output
+    ordered = sorted(replacements.items())
+    parts: list[str] = []
+    cursor = 0
+    for (start, end), replacement in ordered:
+        if start < cursor:
+            output = source
+            for (fallback_start, fallback_end), fallback in reversed(ordered):
+                output = output[:fallback_start] + fallback + output[fallback_end:]
+            return output
+        parts.extend((source[cursor:start], replacement))
+        cursor = end
+    parts.append(source[cursor:])
+    return "".join(parts)
 
 @dataclass(frozen=True, slots=True)
 class _JavaScriptToken:

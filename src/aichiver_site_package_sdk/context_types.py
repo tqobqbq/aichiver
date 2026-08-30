@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Protocol
 
-from .results import ArchiveReadResult, CaptureRef
+from .learning import LearningLineageSnapshot
+from .results import ArchiveReadResult, ArchiveStoreResult, CaptureRef
 from .state import (
+    DiscoverySubmissionResult,
     FetchedResponse,
+    FeatureVector,
+    HtmlLinkReference,
+    LearningPrediction,
     UrlCandidate,
     UrlScoreState,
     UrlSubmissionResult,
@@ -20,15 +26,13 @@ class DatabaseQuery(Protocol):
 
 class UrlBlacklistMatcher(Protocol):
     def matches(self, url: str) -> bool: ...
-    def list(self) -> object: ...
-    def add(self, *, kind: str, pattern: str) -> object: ...
-    def remove(self, rule_id: int) -> bool: ...
 
 
 class PackageContext(Protocol):
     package_id: int
     url_blacklist: UrlBlacklistMatcher
     db: DatabaseQuery
+    resources: Path
 
 
 class RouteContext(PackageContext, Protocol):
@@ -41,6 +45,12 @@ class Urls(Protocol):
     def submit_many(
         self, candidates: Iterable[UrlCandidate]
     ) -> list[UrlSubmissionResult]: ...
+    def submit_discovered_html(
+        self,
+        links: Iterable[HtmlLinkReference],
+        *,
+        source_page_score: int | None = None,
+    ) -> DiscoverySubmissionResult: ...
     def get_states(self, url_ids: Iterable[int]) -> list[UrlScoreState]: ...
     def update_scores(
         self,
@@ -49,6 +59,7 @@ class Urls(Protocol):
         expected_score_version: int,
         score: int,
         topic_score: int,
+        one_hop_score: int | None,
         uncertainty: int,
     ) -> UrlScoreState: ...
     def suppress(self, url_id: int, reason: str) -> None: ...
@@ -57,6 +68,10 @@ class Urls(Protocol):
 
 class Archive(Protocol):
     def store_response(self, response: FetchedResponse) -> CaptureRef: ...
+    def store_response_if_changed(
+        self,
+        response: FetchedResponse,
+    ) -> ArchiveStoreResult: ...
     def capture(self, url: str, **kwargs: object) -> CaptureRef: ...
     def read(self, *, url: str, capture: CaptureRef) -> ArchiveReadResult: ...
 
@@ -68,6 +83,17 @@ class HttpClient(Protocol):
 
 class BrowserClient(Protocol):
     def fetch(self, url: str, **kwargs: object) -> FetchedResponse: ...
+
+
+class Learning(Protocol):
+    """Read-only prediction surface; mutable model controls stay host-private."""
+
+    def predict_page(self, features: FeatureVector) -> LearningPrediction: ...
+    def predict_links_batch(
+        self,
+        features: Iterable[FeatureVector],
+    ) -> list[tuple[LearningPrediction, LearningPrediction]]: ...
+    def status_lineage(self) -> LearningLineageSnapshot: ...
 
 
 class PeriodicControl(Protocol):
@@ -87,11 +113,6 @@ class PeriodicControl(Protocol):
         run_now: bool = True,
     ) -> object: ...
     def disable(self, name: str, *, apex_id: int | None = None) -> object: ...
-
-
-class FrontendRegistration(Protocol):
-    def register(self, *, name: str, static_root: str) -> object: ...
-    def unregister(self) -> None: ...
 
 
 class RouterModule(Protocol):
@@ -126,6 +147,7 @@ class PackageOperationContext(PackageContext, Protocol):
     archive: Archive
     browser: BrowserClient
     http: HttpClient
+    learning: Learning
     packages: PackageRegistry
     periodic: PeriodicControl
     urls: Urls
@@ -153,7 +175,7 @@ class LifecycleTrialContext(PackageOperationContext, ApexContextFactory, Protoco
 
 
 class LifecyclePrepareContext(LifecycleTrialContext, Protocol):
-    frontend: FrontendRegistration
+    pass
 
 
 __all__ = [
@@ -163,10 +185,10 @@ __all__ = [
     "BrowserClient",
     "DatabaseQuery",
     "FrontendActionContext",
-    "FrontendRegistration",
     "HttpClient",
     "LifecyclePrepareContext",
     "LifecycleTrialContext",
+    "Learning",
     "PackageContext",
     "PackageOperationContext",
     "PackageRegistry",

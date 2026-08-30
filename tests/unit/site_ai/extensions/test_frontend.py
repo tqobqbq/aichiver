@@ -24,16 +24,14 @@ def _frame(value: bytes) -> bytes:
 def test_revision_token_uses_the_frozen_length_prefixed_codec() -> None:
     registration = FrontendRegistrationIdentity("console", "frontend/dist")
     commit = "a" * 40
-    digest = "b" * 64
     nested = b"".join(
         (_frame(b"frontend"), _frame(b"console"), _frame(b"frontend/dist"))
     )
     payload = b"".join(
         (
-            _frame(b"site-ai-frontend-revision-v1"),
+            _frame(b"site-ai-frontend-revision-v2"),
             _frame(b"-7"),
             _frame(commit.encode()),
-            _frame(digest.encode()),
             _frame(nested),
         )
     )
@@ -43,8 +41,7 @@ def test_revision_token_uses_the_frozen_length_prefixed_codec() -> None:
     assert (
         frontend_revision_token(
             package_id=-7,
-            source_commit_oid=commit,
-            source_digest=digest,
+            source_revision=commit,
             registration=registration,
         )
         == expected
@@ -55,8 +52,7 @@ def test_revision_token_uses_the_frozen_length_prefixed_codec() -> None:
 def test_tombstone_revision_has_a_distinct_identity() -> None:
     common = {
         "package_id": 0,
-        "source_commit_oid": None,
-        "source_digest": "c" * 64,
+        "source_revision": "deployment-2026-08-24",
     }
     assert frontend_revision_token(
         **common, registration=None
@@ -79,8 +75,7 @@ def test_materialization_substitutes_exact_base_and_supports_spa(
     registration = FrontendRegistrationIdentity("console", "frontend")
     revision = frontend_revision_token(
         package_id=1,
-        source_commit_oid="d" * 40,
-        source_digest="e" * 64,
+        source_revision="d" * 40,
         registration=registration,
     )
     release = materialize_frontend(

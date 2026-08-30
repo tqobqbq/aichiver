@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 import aichiver.composition.api as api_composition
-import aichiver.composition.package_inputs as package_inputs_composition
 from aichiver.composition.api import compose_api_runtime_manager
 from aichiver.composition.package_inputs import compose_package_storage_inputs
 from aichiver.composition.governance import UnavailablePackageGenerator
@@ -15,7 +14,7 @@ from aichiver.composition.learning import DisabledLearningRuntime
 from aichiver.composition.lifecycle import RuntimeUnavailable
 from aichiver.composition.status import RuntimeStatus
 from aichiver.site_ai.package.layout import PackageLayout
-from aichiver.site_ai.source.releases import PackageReleaseStore
+from aichiver.site_ai.source.exports import CommitExportStore
 from aichiver.site_ai.source.repository import PackageRepository
 from aichiver.settings import Settings
 
@@ -167,7 +166,6 @@ def test_authoring_failure_is_isolated_from_execution_and_governance() -> None:
     asyncio.run(manager.start())
 
     assert manager.require_execution() is execution
-    assert manager.require_learning() is learning
     assert manager.require_governance() is governance
     with pytest.raises(RuntimeUnavailable):
         manager.require_authoring()
@@ -237,7 +235,6 @@ def test_learning_degradation_does_not_change_execution_readiness() -> None:
     assert snapshot["learning"]["ready"] is False
     assert snapshot["learning"]["degraded"] is True
     assert manager.require_execution() is execution
-    assert manager.require_learning() is learning
     asyncio.run(manager.stop())
 
 
@@ -296,14 +293,15 @@ def test_default_api_composition_builds_shared_resources_once(
         session_factory=object(),
         layout=object(),
         repository=object(),
-        releases=object(),
+        exports=object(),
     )
     inputs = SimpleNamespace(
         session_factory=package_storage.session_factory,
         layout=package_storage.layout,
         repository=package_storage.repository,
-        releases=package_storage.releases,
-        candidates=object(),
+        exports=package_storage.exports,
+        workspaces=object(),
+        knowledge_proposals=object(),
     )
     execution_worker = object()
     governance_worker = object()
@@ -323,14 +321,12 @@ def test_default_api_composition_builds_shared_resources_once(
         calls["inputs"] += 1
         return inputs
 
-    def build_worker(*, target: str | None = None) -> object:
+    def build_execution_worker() -> object:
         calls["worker"] += 1
-        if target is None:
-            return execution_worker
-        assert target == (
-            "aichiver.site_ai.runtime.governance_entrypoint:"
-            "dispatch_governance_envelope"
-        )
+        return execution_worker
+
+    def build_governance_worker() -> object:
+        calls["worker"] += 1
         return governance_worker
 
     def build_frontend_repository() -> object:
@@ -338,10 +334,10 @@ def test_default_api_composition_builds_shared_resources_once(
         return frontend_repository
 
     def bootstrap_execution_package_sources(**kwargs: object) -> object:
-        assert kwargs == {
-            "layout": package_storage.layout,
-            "releases": package_storage.releases,
-        }
+        assert kwargs["layout"] is package_storage.layout
+        assert kwargs["releases"] is package_storage.exports
+        assert kwargs["session_factory"] is package_storage.session_factory
+        assert isinstance(kwargs["application_deployment_revision"], str)
         return SimpleNamespace(
             layout=package_storage.layout,
             current_packages=current_packages,
@@ -370,7 +366,16 @@ def test_default_api_composition_builds_shared_resources_once(
         build_storage,
     )
     monkeypatch.setattr(api_composition, "build_package_inputs", build_inputs)
-    monkeypatch.setattr(api_composition, "TrustedPackageWorker", build_worker)
+    monkeypatch.setattr(
+        api_composition,
+        "build_execution_worker",
+        build_execution_worker,
+    )
+    monkeypatch.setattr(
+        api_composition,
+        "build_governance_worker",
+        build_governance_worker,
+    )
     monkeypatch.setattr(
         api_composition,
         "FrontendReleaseRepository",
@@ -440,13 +445,14 @@ def test_default_api_execution_does_not_initialize_candidate_storage(
         session_factory=lambda: None,  # type: ignore[arg-type]
         layout=layout,
         repository=repository,
-        releases=PackageReleaseStore(layout, repository),
+        exports=CommitExportStore(layout, repository),
     )
     execution = _execution_runtime()
     candidate_attempts = 0
 
-    def fail_candidate_storage(_store: object) -> None:
+    def fail_candidate_storage(*, storage: object) -> None:
         nonlocal candidate_attempts
+        assert storage is not None
         candidate_attempts += 1
         raise RuntimeError("candidate storage is unavailable")
 
@@ -460,11 +466,7 @@ def test_default_api_execution_does_not_initialize_candidate_storage(
         "compose_execution_runtime",
         lambda **_kwargs: execution,
     )
-    monkeypatch.setattr(
-        package_inputs_composition.CandidateStore,
-        "ensure",
-        fail_candidate_storage,
-    )
+    monkeypatch.setattr(api_composition, "build_package_inputs", fail_candidate_storage)
     monkeypatch.setattr(
         "aichiver.settings.get_settings",
         lambda: Settings(_env_file=None, sweep_min_round_interval_seconds=0.0),

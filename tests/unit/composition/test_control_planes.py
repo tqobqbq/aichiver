@@ -21,15 +21,20 @@ from aichiver.composition.governance import (
     compose_governance_runtime,
 )
 from aichiver.composition.learning import DisabledLearningRuntime
-from aichiver.composition.package_inputs import compose_package_inputs
+from aichiver.composition.package_inputs import (
+    build_package_inputs,
+    compose_package_storage_inputs,
+)
 from aichiver.site_ai.authoring.generation.target_catalog import TargetCatalogLimits
+from aichiver.site_ai.authoring.generation.capabilities import (
+    DirectAuthoringCapabilities,
+)
 from aichiver.site_ai.package.layout import PackageLayout
 from aichiver.site_ai.runtime.recovery import (
     activation_backend_terminated,
     validation_backend_terminated,
 )
-from aichiver.site_ai.source.candidates import CandidateStore
-from aichiver.site_ai.source.releases import PackageReleaseStore
+from aichiver.site_ai.source.exports import CommitExportStore
 from aichiver.site_ai.source.repository import PackageRepository
 from aichiver.site_ai.runtime.worker import WorkerCrashed, WorkerExecutionError
 
@@ -69,8 +74,7 @@ def _inputs(tmp_path: Path):
         project_root=project,
     )
     repository = PackageRepository(layout)
-    releases = PackageReleaseStore(layout, repository)
-    candidates = CandidateStore(layout.candidates)
+    exports = CommitExportStore(layout, repository)
     sessions: list[_Session] = []
 
     def session_factory():
@@ -78,15 +82,26 @@ def _inputs(tmp_path: Path):
         sessions.append(session)
         return session
 
-    return (
-        compose_package_inputs(
-            session_factory=session_factory,  # type: ignore[arg-type]
-            layout=layout,
-            repository=repository,
-            releases=releases,
-            candidates=candidates,
-        ),
-        sessions,
+    storage = compose_package_storage_inputs(
+        session_factory=session_factory,  # type: ignore[arg-type]
+        layout=layout,
+        repository=repository,
+        exports=exports,
+    )
+    return build_package_inputs(storage=storage), sessions
+
+
+def _authoring_capabilities(tmp_path: Path) -> DirectAuthoringCapabilities:
+    source = tmp_path / "authoring-source"
+    approved = tmp_path / "authoring-approved"
+    packfiles = tmp_path / "authoring-packfiles"
+    for path in (source, approved, packfiles):
+        path.mkdir(exist_ok=True)
+    return DirectAuthoringCapabilities(
+        application_dsn="postgresql://author@database.invalid/aichiver",
+        artifact_packfile_root=packfiles,
+        approved_knowledge_root=approved,
+        source_read_paths=(source,),
     )
 
 
@@ -96,8 +111,9 @@ def test_package_inputs_hold_one_explicit_store_and_session_graph(
     inputs, sessions = _inputs(tmp_path)
 
     assert inputs.repository.layout is inputs.layout
-    assert inputs.releases.repository is inputs.repository
-    assert inputs.candidates.root == inputs.layout.candidates
+    assert inputs.exports.repository is inputs.repository
+    assert inputs.workspaces.layout is inputs.layout
+    assert inputs.knowledge_proposals.root == inputs.layout.knowledge_proposals
     with inputs.session_scope() as session:
         assert session is sessions[-1]
     assert sessions[-1].closed == 1
@@ -119,6 +135,7 @@ def test_governance_uses_injected_generator_worker_and_shared_stores(
             reconcile_interval_seconds=1,
             authoring_cgroup_root=tmp_path / "cgroup",
             authoring_cleanup_seconds=1,
+            application_deployment_revision="test-deployment",
         ),
     )
 
@@ -134,14 +151,19 @@ def test_governance_uses_injected_generator_worker_and_shared_stores(
         is activation_backend_terminated
     )
     assert runtime.workflow.repository is inputs.repository
-    assert runtime.workflow.releases is inputs.releases
-    assert runtime.workflow.candidates is inputs.candidates
+    assert runtime.workflow.exports is inputs.exports
+    assert runtime.workflow.workspaces is inputs.workspaces
+    assert runtime.workflow.knowledge_proposals is inputs.knowledge_proposals
     assert runtime.console.repository is inputs.repository
-    assert runtime.console.releases is inputs.releases
-    assert runtime.console.candidates is inputs.candidates
+    assert runtime.console.exports is inputs.exports
+    assert runtime.console.knowledge_proposals is inputs.knowledge_proposals
     assert runtime.delete_coordinator.assets.repository is inputs.repository
-    assert runtime.delete_coordinator.assets.releases is inputs.releases
-    assert runtime.delete_coordinator.assets.candidates is inputs.candidates
+    assert runtime.delete_coordinator.assets.exports is inputs.exports
+    assert runtime.delete_coordinator.assets.workspaces is inputs.workspaces
+    assert (
+        runtime.delete_coordinator.assets.knowledge_proposals
+        is inputs.knowledge_proposals
+    )
     assert runtime.console._command_provider() is runtime.workflow
     assert runtime.reconciler.runner is runtime.workflow
     assert runtime.status_snapshot().ready is True
@@ -171,6 +193,7 @@ def test_governance_defaults_to_an_explicit_unavailable_generator(
             reconcile_interval_seconds=1,
             authoring_cgroup_root=None,
             authoring_cleanup_seconds=1,
+            application_deployment_revision="test-deployment",
         ),
     )
 
@@ -192,6 +215,7 @@ def test_governance_starts_and_stops_its_reconciler_once(tmp_path: Path) -> None
             reconcile_interval_seconds=1,
             authoring_cgroup_root=None,
             authoring_cleanup_seconds=1,
+            application_deployment_revision="test-deployment",
         ),
     )
     events: list[str] = []
@@ -234,6 +258,7 @@ def test_authoring_constructs_only_the_injected_generator_from_shared_inputs(
         authoring_cgroup_root=tmp_path / "cgroup",
         repo_root=tmp_path / "repository",
         catalog_limits=TargetCatalogLimits(),
+        capabilities=_authoring_capabilities(tmp_path),
     )
     runtime = compose_authoring_runtime(
         inputs=inputs,
@@ -249,8 +274,8 @@ def test_authoring_constructs_only_the_injected_generator_from_shared_inputs(
 
     assert runtime.generator is generator
     assert captured["session_scope"] is inputs.session_scope
-    assert captured["repository"] is inputs.repository
-    assert captured["releases"] is inputs.releases
+    assert captured["exports"] is inputs.exports
+    assert captured["direct_capabilities"] is config.capabilities
     assert captured["selection_root"] == config.selection_root
     assert captured["run_root"] == config.run_root
     assert captured["authoring_cgroup_root"] == config.authoring_cgroup_root
@@ -289,6 +314,7 @@ def test_authoring_status_and_receipt_follow_failed_preflight(
             authoring_cgroup_root=tmp_path / "cgroup",
             repo_root=tmp_path / "repository",
             catalog_limits=TargetCatalogLimits(),
+            capabilities=_authoring_capabilities(tmp_path),
         ),
         generator_factory=generator_factory,
         preflight_receipt=receipt,
@@ -324,33 +350,30 @@ def test_default_authoring_build_records_the_real_preflight_receipt(
 ) -> None:
     inputs, _sessions = _inputs(tmp_path)
     receipt = {
-        "profile": "aichiver-site-ai-agent-preflight-v1",
+        "profile": "aichiver-site-ai-direct-preflight-v1",
         "status": "not_ready",
-        "reasons": ["MCP unavailable"],
+        "reasons": ["Codex unavailable"],
     }
+    capabilities = _authoring_capabilities(tmp_path)
     settings = SimpleNamespace(
         database_url="postgresql+psycopg://aichiver@localhost/archive",
-        topic_profile_path=str(tmp_path / "topic-profile.json"),
-        scripts_root=str(tmp_path / "scripts"),
+        local_artifact_root=str(tmp_path / "artifacts"),
         site_ai_authoring_run_root=str(tmp_path / "runs"),
         site_ai_authoring_cgroup_root=str(tmp_path / "cgroup"),
-        site_ai_worker_owner="site-ai-workflow",
-        site_ai_authoring_cleanup_seconds=10.0,
-        site_ai_workflow_reconcile_interval_seconds=1.0,
-        site_ai_workflow_claim_ttl_seconds=300.0,
         site_ai_target_catalog_max_packages=10,
         site_ai_target_catalog_max_files=20,
         site_ai_target_catalog_max_source_bytes=30,
         site_ai_target_catalog_max_index_bytes=40,
-        proxy_pool_enabled=False,
-        proxy_cooldown_seconds=300.0,
     )
     preflight_call: dict[str, object] = {}
     composition_call: dict[str, object] = {}
     built_runtime = object()
 
-    def build_preflight(database_url: str, **kwargs: object) -> dict[str, object]:
-        preflight_call["database_url"] = database_url
+    def build_preflight(
+        direct_capabilities: DirectAuthoringCapabilities,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        preflight_call["capabilities"] = direct_capabilities
         preflight_call.update(kwargs)
         return receipt
 
@@ -358,7 +381,12 @@ def test_default_authoring_build_records_the_real_preflight_receipt(
         composition_call.update(kwargs)
         return built_runtime
 
-    monkeypatch.setattr("aichiver.settings.get_settings", lambda: settings)
+    monkeypatch.setattr("aichiver.settings.authoring_settings", lambda: settings)
+    monkeypatch.setattr(
+        authoring_composition,
+        "project_direct_authoring_capabilities",
+        lambda **_kwargs: capabilities,
+    )
     monkeypatch.setattr(
         "aichiver.site_ai.authoring.preflight.report.build_site_ai_agent_preflight",
         build_preflight,
@@ -369,38 +397,23 @@ def test_default_authoring_build_records_the_real_preflight_receipt(
         compose_runtime,
     )
 
-    result = authoring_composition.build_authoring_runtime(
-        inputs=inputs,
-        agent_reference_root=tmp_path / "reference",
-        agent_reference_sha256="a" * 64,
-        approved_knowledge_snapshot={"digest": "approved"},
-    )
+    result = authoring_composition.build_authoring_runtime(inputs=inputs)
 
     assert result is built_runtime
     assert preflight_call == {
-        "database_url": settings.database_url,
-        "agent_reference_root": tmp_path / "reference",
-        "agent_reference_sha256": "a" * 64,
+        "capabilities": capabilities,
         "authoring_cgroup_root": settings.site_ai_authoring_cgroup_root,
     }
     assert composition_call["inputs"] is inputs
     assert composition_call["preflight_receipt"] is receipt
     config = composition_call["config"]
     assert isinstance(config, AuthoringConfig)
-    assert config.approved_knowledge_snapshot == {"digest": "approved"}
+    assert config.capabilities is capabilities
 
 
-def test_disabled_learning_is_neutral_observable_and_model_free() -> None:
+def test_disabled_learning_is_status_only_and_model_free() -> None:
     runtime = DisabledLearningRuntime()
 
-    assert runtime.predict(object()) is None
-    runtime.record(object(), 0.75)
-    assert runtime.observation_snapshot() == {
-        "profile": "disabled-learning-runtime-v1",
-        "disabled": True,
-        "prediction_calls": 1,
-        "record_calls": 1,
-    }
     status = runtime.status_snapshot()
     assert status.available is True
     assert status.ready is False
@@ -409,8 +422,6 @@ def test_disabled_learning_is_neutral_observable_and_model_free() -> None:
     runtime.close()
     runtime.close()
     assert runtime.status_snapshot().state == "stopped"
-    with pytest.raises(RuntimeError, match="closed"):
-        runtime.predict(object())
 
 
 def test_governance_and_disabled_learning_do_not_import_optional_implementations() -> (

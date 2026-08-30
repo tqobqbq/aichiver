@@ -6,12 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from aichiver.site_ai.authoring.review.proposals import KnowledgeProposalStore
 from aichiver.site_ai.console.errors import ConsoleInvalidRequest
 from aichiver.site_ai.console.service import SiteAiConsoleService
 
 from aichiver.site_ai.package.layout import PackageLayout
-
-from aichiver.site_ai.source.releases import PackageReleaseStore
 
 from aichiver.site_ai.source.repository import PackageRepository
 
@@ -32,9 +31,12 @@ def test_package_browser_rejects_noncanonical_paths_before_snapshot(
     )
     repository = PackageRepository(layout)
     console = SiteAiConsoleService(
+        knowledge_proposals=KnowledgeProposalStore(
+            layout.knowledge_proposals,
+            approved_root=tmp_path / "approved-knowledge",
+        ),
         layout=layout,
         repository=repository,
-        releases=PackageReleaseStore(layout, repository),
     )
     db = SimpleNamespace(get=lambda *_args: object())
 

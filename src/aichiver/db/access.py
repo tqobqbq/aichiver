@@ -50,10 +50,6 @@ class ProjectExecution(Protocol):
     def execution_scope(self) -> GlobalExecutionScope: ...
 
 
-class ProjectDatabaseConfigurationError(RuntimeError):
-    """The cross-process project database boundary cannot be constructed."""
-
-
 class _ExclusiveProjectScope:
     """A minimal exclusive scope used only by explicit schema maintenance."""
 
@@ -182,11 +178,6 @@ def build_project_database_runtime(
         poolclass=NullPool,
         connect_args={"target_session_attrs": "read-write"},
     )
-    if control_engine.dialect.name != "postgresql":
-        control_engine.dispose()
-        raise ProjectDatabaseConfigurationError(
-            "project database execution gates require PostgreSQL"
-        )
     event.listen(
         control_engine,
         "connect",
@@ -252,7 +243,6 @@ def project_session_scope(
 
 
 __all__ = [
-    "ProjectDatabaseConfigurationError",
     "ProjectDatabaseRuntime",
     "ProjectDatabaseUnavailable",
     "ProjectExecution",

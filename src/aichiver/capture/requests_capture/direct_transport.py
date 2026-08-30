@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 from ipaddress import ip_address
+import time
 
 import httpcore
 import httpx
@@ -15,6 +16,7 @@ from aichiver.capture.network_policy import (
 
 from .response_stream import (
     _CoreResponseStream,
+    _NetworkCancellation,
     _SocketNetworkStream,
     _map_httpcore_exceptions,
     _numeric_peer_address,
@@ -32,6 +34,9 @@ class _PinnedDirectNetworkBackend(httpcore.NetworkBackend):
     stream is returned.
     """
 
+    def __init__(self, cancellation: _NetworkCancellation | None = None) -> None:
+        self._cancellation = cancellation
+
     def connect_tcp(
         self,
         host: str,
@@ -45,6 +50,7 @@ class _PinnedDirectNetworkBackend(httpcore.NetworkBackend):
             raise NetworkTargetBlocked("non_public_target")
         options = tuple(socket_options or ())
         last_error: OSError | None = None
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         for address in target.addresses:
             family = socket.AF_INET if address.version == 4 else socket.AF_INET6
             sockaddr: tuple[object, ...] = (
@@ -53,7 +59,10 @@ class _PinnedDirectNetworkBackend(httpcore.NetworkBackend):
                 else (address.compressed, port, 0, 0)
             )
             sock = socket.socket(family, socket.SOCK_STREAM)
+            connected = False
             try:
+                if self._cancellation is not None:
+                    self._cancellation.register(sock)
                 if local_address is not None:
                     local = ip_address(local_address)
                     if local.version != address.version:
@@ -65,30 +74,51 @@ class _PinnedDirectNetworkBackend(httpcore.NetworkBackend):
                     )
                 for option in options:
                     sock.setsockopt(*option)
-                sock.settimeout(timeout)
+                remaining = (
+                    None if deadline is None else max(0.0, deadline - time.monotonic())
+                )
+                if remaining == 0.0:
+                    raise socket.timeout("HTTP connect deadline elapsed")
+                sock.settimeout(remaining)
                 sock.connect(sockaddr)
                 peer = _numeric_peer_address(sock)
                 if peer != address:
                     raise NetworkTargetBlocked("non_public_target")
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                return _SocketNetworkStream(sock)
+                connected = True
+                return _SocketNetworkStream(
+                    sock,
+                    self._cancellation,
+                    register=False,
+                )
             except NetworkTargetBlocked:
-                sock.close()
                 raise
             except OSError as exc:
                 last_error = exc
-                sock.close()
+            finally:
+                if not connected:
+                    if self._cancellation is not None:
+                        self._cancellation.discard(sock)
+                    sock.close()
         if last_error is not None:
             _raise_core_connect_error(last_error)
         raise NetworkTargetBlocked("dns_resolution_failed")
 
-    def connect_unix_socket(self, *_args: object, **_kwargs: object) -> httpcore.NetworkStream:
+    def connect_unix_socket(
+        self, *_args: object, **_kwargs: object
+    ) -> httpcore.NetworkStream:
         raise NetworkTargetBlocked("non_public_target")
 
+
 class _PinnedDirectTransport(httpx.BaseTransport):
-    def __init__(self) -> None:
+    def __init__(self, *, trust_env: bool = True) -> None:
+        self._cancellation = _NetworkCancellation()
         self._pool = httpcore.ConnectionPool(
-            network_backend=_PinnedDirectNetworkBackend(),
+            ssl_context=httpx.create_ssl_context(
+                verify=True,
+                trust_env=trust_env,
+            ),
+            network_backend=_PinnedDirectNetworkBackend(self._cancellation),
             retries=0,
         )
 
@@ -116,6 +146,10 @@ class _PinnedDirectTransport(httpx.BaseTransport):
 
     def close(self) -> None:
         self._pool.close()
+
+    def cancel_active(self) -> None:
+        self._cancellation.cancel()
+
 
 def _origin_url(host: str, port: int) -> str:
     bracketed = f"[{host}]" if ":" in host else host

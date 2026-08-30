@@ -9,12 +9,8 @@ import uvicorn
 from aichiver.cli.operator_commands import (
     run_ai_provider_smoke,
     run_ai_provider_status,
-    run_ai_response_cache_clear,
-    run_ai_response_cache_maintenance,
-    run_background_maintenance,
     run_database_status,
     run_generate_multipart_boundary,
-    run_generate_secret_key,
     run_print_config,
     run_productization_gate,
     require_reset_local_schema_confirmation,
@@ -42,7 +38,6 @@ from aichiver.cli.parser import build_parser
 from aichiver.db.access import (
     build_project_database_runtime,
     project_execution_scope,
-    project_session_scope,
 )
 from aichiver.settings import get_settings
 
@@ -57,12 +52,7 @@ def main() -> None:
         "validate-config": lambda: run_validate_config(settings),
         "route-inventory": lambda: run_route_inventory(args),
         "ai-provider-status": run_ai_provider_status,
-        "ai-provider-smoke": lambda: run_ai_provider_smoke(args),
-        "ai-response-cache-maintenance": lambda: run_ai_response_cache_maintenance(
-            args
-        ),
-        "ai-response-cache-clear": lambda: run_ai_response_cache_clear(args),
-        "generate-secret-key": run_generate_secret_key,
+        "ai-provider-smoke": run_ai_provider_smoke,
         "generate-multipart-boundary": run_generate_multipart_boundary,
         "site-ai-agent-preflight": run_site_ai_agent_preflight,
     }
@@ -107,10 +97,6 @@ _DATABASE_ONLY_COMMANDS = frozenset(
 def _run_database_command(args: object, parser: object) -> None:
     """Run schema-independent commands without Git/cgroup/reconciler setup."""
 
-    from aichiver.application.archive.service import ArchiveService
-    from aichiver.application.archive.replay import ArchiveReplayService
-    from aichiver.application.platform.bootstrap import DatabaseBootstrapService
-    from aichiver.application.platform.runtime_settings import apply_runtime_overrides
     from aichiver.db.session import SessionLocal
 
     command = getattr(args, "command", None)
@@ -118,16 +104,27 @@ def _run_database_command(args: object, parser: object) -> None:
         require_reset_local_schema_confirmation(args)
     with build_project_database_runtime() as database_runtime:
         if command == "reset-local-schema":
+            bootstrap_service = None
+            if bool(getattr(args, "bootstrap")):
+                from aichiver.application.platform.bootstrap import (
+                    DatabaseBootstrapService,
+                )
+
+                bootstrap_service = DatabaseBootstrapService()
             with database_runtime.maintenance_scope(
                 recover_on_success=bool(getattr(args, "bootstrap")),
-            ) as _scope:
+            ):
                 run_reset_local_schema(
                     args,
-                    bootstrap_service=DatabaseBootstrapService(),
+                    bootstrap_service=bootstrap_service,
                 )
             return
 
         if command == "bootstrap":
+            from aichiver.application.platform.bootstrap import (
+                DatabaseBootstrapService,
+            )
+
             bootstrap_service = DatabaseBootstrapService()
             runtime = SimpleNamespace(
                 execution_scope=database_runtime.execution.execution_scope,
@@ -141,16 +138,6 @@ def _run_database_command(args: object, parser: object) -> None:
                 )
             return
 
-        if command in {"archive-url", "seed-topic"}:
-            with project_session_scope(database_runtime.execution) as (db, _scope):
-                apply_runtime_overrides(db, activate_restart_required=True)
-
-        simple_runtime = SimpleNamespace(
-            execution_scope=database_runtime.execution.execution_scope,
-            archive_service=ArchiveService(),
-            archive_replay_service=ArchiveReplayService(),
-            database_bootstrap_service=DatabaseBootstrapService(),
-        )
         direct_handlers: dict[str, Callable[[], None]] = {
             "productization-gate": run_productization_gate,
             "database-status": run_database_status,
@@ -164,6 +151,19 @@ def _run_database_command(args: object, parser: object) -> None:
             with project_execution_scope(database_runtime.execution):
                 direct()
             return
+
+        runtime_services: dict[str, object] = {
+            "execution_scope": database_runtime.execution.execution_scope,
+        }
+        if command in {"archive-url", "seed-topic"}:
+            from aichiver.application.archive.service import ArchiveService
+
+            runtime_services["archive_service"] = ArchiveService()
+        if command in {"archive-url", "replay-capture"}:
+            from aichiver.application.archive.replay import ArchiveReplayService
+
+            runtime_services["archive_replay_service"] = ArchiveReplayService()
+        simple_runtime = SimpleNamespace(**runtime_services)
 
         workflow_handlers: dict[str, Callable[[], None]] = {
             "archive-url": lambda: run_archive_url(
@@ -220,14 +220,6 @@ def _dispatch_runtime_command(args: object, parser: object, runtime: object) -> 
     from aichiver.db.session import DirectSessionLocal
 
     command = getattr(args, "command", None)
-    if command == "background-maintenance-daemon":
-        run_background_maintenance(
-            args,
-            parser,
-            frontier_runner=runtime.frontier_runner,
-        )
-        return
-
     workflow_handlers: dict[str, Callable[[], None]] = {
         "frontier-loop": lambda: run_frontier_loop(
             args,

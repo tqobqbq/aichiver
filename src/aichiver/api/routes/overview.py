@@ -11,12 +11,7 @@ from aichiver.application.platform.overview import (
 from aichiver.application.platform.readiness import build_readiness_snapshot
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
-_RUNTIME_SURFACE_KEYS = (
-    "solver_adapters",
-    "storage",
-    "proxy_pool",
-    "credential_encryption",
-)
+_RUNTIME_SURFACE_KEYS = ("storage",)
 _RUNTIME_BAD_STATUSES = {"error", "not_configured", "not_ready", "unsupported"}
 _RUNTIME_WARN_STATUSES = {
     "degraded",
@@ -34,10 +29,7 @@ def operator_dashboard(db: Session = Depends(db_session)) -> dict[str, object]:
         "schema": _operator_schema(readiness),
         "execution_readiness": _operator_execution_readiness(readiness),
         "runtime": _operator_runtime(readiness),
-        "frontier": {
-            "queue": frontier_queue_summary(db),
-            "runtime_queue": {},
-        },
+        "frontier": {"queue": frontier_queue_summary(db)},
         "site_ai": site_ai_operator_summary(db),
     }
 
@@ -50,7 +42,7 @@ def _operator_schema(readiness: dict[str, object]) -> dict[str, object]:
         "status": schema.get("status") or "unknown",
         "revision": schema.get("current_revision"),
         "expected_revision": schema.get("expected_revision"),
-        "fingerprint": schema.get("metadata_fingerprint"),
+        "fingerprint": schema.get("fingerprint"),
         "reasons": list(schema.get("reasons") or []),
     }
 
@@ -74,20 +66,24 @@ def _operator_execution_readiness(readiness: dict[str, object]) -> dict[str, obj
 
 def _operator_runtime(readiness: dict[str, object]) -> dict[str, object]:
     if not any(isinstance(readiness.get(key), dict) for key in _RUNTIME_SURFACE_KEYS):
-        items = [
-            _runtime_item(
-                "Runtime checks",
-                "unknown",
-                "schema readiness stopped runtime probes",
-            )
-        ]
+        configuration = _dict(readiness.get("runtime_configuration"))
+        if configuration:
+            items = [
+                _storage_bootstrap_item(
+                    _dict(readiness.get("artifact_bootstrap")),
+                    configuration,
+                ),
+            ]
+        else:
+            items = [
+                _runtime_item(
+                    "Runtime checks",
+                    "unknown",
+                    "schema readiness stopped runtime probes",
+                )
+            ]
         return {"status": _runtime_rollup_status(items), "items": items}
-    items = [
-        _solver_runtime_item(_dict(readiness.get("solver_adapters"))),
-        _proxy_runtime_item(_dict(readiness.get("proxy_pool"))),
-        _credential_runtime_item(_dict(readiness.get("credential_encryption"))),
-        _storage_runtime_item(_dict(readiness.get("storage"))),
-    ]
+    items = [_storage_runtime_item(_dict(readiness.get("storage")))]
     return {"status": _runtime_rollup_status(items), "items": items}
 
 
@@ -99,53 +95,6 @@ def _runtime_item(
         "status": str(status or "unknown"),
         "secondary": secondary or "status unavailable",
     }
-
-
-def _solver_runtime_item(solvers: dict[str, object]) -> dict[str, str]:
-    plugins = solvers.get("plugins") if isinstance(solvers.get("plugins"), list) else []
-    selected = (
-        solvers.get("selected") if isinstance(solvers.get("selected"), dict) else {}
-    )
-    configured_count = sum(
-        1 for plugin in plugins if isinstance(plugin, dict) and plugin.get("configured")
-    )
-    enabled_count = sum(
-        1 for plugin in plugins if isinstance(plugin, dict) and plugin.get("enabled")
-    )
-    status = "ready" if enabled_count else "disabled" if plugins else "unknown"
-    return _runtime_item(
-        "Solver adapters",
-        status,
-        _join_detail(
-            f"cloudflare {selected.get('cloudflare') or 'off'}",
-            f"captcha {selected.get('captcha') or 'off'}",
-            f"{configured_count} configured",
-        ),
-    )
-
-
-def _proxy_runtime_item(proxy_pool: dict[str, object]) -> dict[str, str]:
-    return _runtime_item(
-        "Proxy pool",
-        proxy_pool.get("status"),
-        _join_detail(
-            f"{proxy_pool.get('available_count', 0)} available",
-            f"{proxy_pool.get('enabled_count', 0)} enabled",
-            f"{proxy_pool.get('total_count', 0)} total",
-            proxy_pool.get("reason"),
-        ),
-    )
-
-
-def _credential_runtime_item(credential: dict[str, object]) -> dict[str, str]:
-    return _runtime_item(
-        "Credential encryption",
-        credential.get("status"),
-        _join_detail(
-            f"{credential.get('active_credential_count', 0)} stored",
-            credential.get("key_source") or credential.get("reason"),
-        ),
-    )
 
 
 def _storage_runtime_item(storage: dict[str, object]) -> dict[str, str]:
@@ -170,6 +119,26 @@ def _storage_runtime_item(storage: dict[str, object]) -> dict[str, str]:
             f"{storage.get('stored_key_count', 0)} stored",
             f"{storage.get('orphan_count', 0)} orphan",
             f"{storage.get('missing_reference_count', 0)} missing",
+        ),
+    )
+
+
+def _storage_bootstrap_item(
+    bootstrap: dict[str, object],
+    configuration: dict[str, object],
+) -> dict[str, str]:
+    status = bootstrap.get("status")
+    return _runtime_item(
+        "Artifact storage",
+        status,
+        _join_detail(
+            configuration.get("artifact_storage_backend"),
+            (
+                "empty Artifact bootstrap verified"
+                if status == "ready"
+                else bootstrap.get("message") or "bootstrap unavailable"
+            ),
+            "pack inventory requires a deep audit",
         ),
     )
 

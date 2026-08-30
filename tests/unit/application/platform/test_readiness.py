@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 from types import SimpleNamespace
 
 from unittest.mock import patch
@@ -7,7 +8,9 @@ from unittest.mock import patch
 from sqlalchemy.orm import Session
 
 from aichiver.application.platform.readiness import (
+    _build_db_schema_status,
     _safe_artifact_bootstrap,
+    build_deep_readiness_snapshot,
     build_readiness_snapshot,
 )
 
@@ -16,18 +19,54 @@ from aichiver.artifact_locator import pack_artifact_id
 from aichiver.settings import Settings
 
 
+class _ScalarRows:
+    def __init__(self, rows: list[str]) -> None:
+        self.rows = rows
+
+    def scalars(self) -> list[str]:
+        return self.rows
+
+
+class _RevisionConnection:
+    def __init__(self, rows: list[str]) -> None:
+        self.rows = rows
+        self.statements: list[str] = []
+
+    def execute(self, statement: object) -> _ScalarRows:
+        self.statements.append(str(statement))
+        return _ScalarRows(self.rows)
+
+
 class _Query:
     def __init__(
-        self, *, rows: list[object] | None = None, count_value: int = 0
+        self,
+        *,
+        rows: list[object] | None = None,
+        count_value: int = 0,
+        one_row: tuple[object, ...] | None = None,
     ) -> None:
         self.rows = rows or []
         self.count_value = count_value
+        self.one_row = one_row
 
     def filter(self, *_args: object) -> "_Query":
         return self
 
     def all(self) -> list[object]:
         return self.rows
+
+    def select_from(self, *_args: object) -> "_Query":
+        return self
+
+    def outerjoin(self, *_args: object) -> "_Query":
+        return self
+
+    def group_by(self, *_args: object) -> "_Query":
+        return self
+
+    def one(self) -> tuple[object, ...]:
+        assert self.one_row is not None
+        return self.one_row
 
     def count(self) -> int:
         return self.count_value
@@ -38,26 +77,20 @@ class _Db:
         self.package_query_count = 0
         self.frontier_state_count = frontier_state_count
 
-    def query(self, model: object) -> _Query:
+    def query(self, *models: object) -> _Query:
+        rendered = " ".join(str(model) for model in models)
+        if "count(get_urls.id)" in rendered:
+            return _Query(one_row=(5, self.frontier_state_count))
+        if "suppression_reason" in rendered:
+            return _Query(rows=[("search-results", 1)])
+        if "count(site_ai_packages.id)" in rendered:
+            return _Query(one_row=(2, 1, 0))
+        model = models[0]
         name = getattr(model, "__name__", "")
-        if name == "GetUrl":
-            return _Query(count_value=5)
-        if name == "GetUrlState":
-            return _Query(count_value=self.frontier_state_count)
-        if "suppression_reason" in str(model):
-            return _Query(rows=[("search-results",)])
         if name == "GetCapture":
             return _Query(count_value=2)
         if name == "PostCapture":
             return _Query(count_value=1)
-        if name == "SiteAiPackage":
-            self.package_query_count += 1
-            return _Query(
-                count_value={
-                    1: 2,
-                    2: 1,
-                }[self.package_query_count]
-            )
         if name == "ApexDomain":
             return _Query(count_value=1)
         if name == "LlmJob":
@@ -81,6 +114,7 @@ def _snapshot(
     db: _Db | Session,
     *,
     artifact_bootstrap_status: str = "ready",
+    deep: bool = False,
 ) -> dict[str, object]:
     settings = Settings(
         secret_key="x" * 40,
@@ -99,7 +133,7 @@ def _snapshot(
                 "profile": "aichiver-artifact-storage-health-v1",
                 "status": "healthy",
             },
-        ),
+        ) as storage_audit,
         patch(
             "aichiver.application.platform.readiness._safe_artifact_bootstrap",
             return_value={
@@ -110,23 +144,14 @@ def _snapshot(
                 "written_bytes": 1,
             },
         ),
-        patch(
-            "aichiver.application.platform.readiness.solver_statuses",
-            return_value={
-                "selected": {"cloudflare": "flaresolverr", "captcha": None},
-                "by_kind": {"cloudflare": [{"status": "enabled"}]},
-            },
-        ),
-        patch(
-            "aichiver.application.platform.readiness.build_proxy_pool_status",
-            return_value={"status": "disabled"},
-        ),
-        patch(
-            "aichiver.application.platform.readiness.build_credential_encryption_status",
-            return_value={"status": "unused"},
-        ),
     ):
-        return build_readiness_snapshot(db, settings=settings)
+        builder = build_deep_readiness_snapshot if deep else build_readiness_snapshot
+        result = builder(db, settings=settings)
+    if deep:
+        storage_audit.assert_called_once_with(db)
+    else:
+        storage_audit.assert_not_called()
+    return result
 
 
 def test_empty_artifact_readiness_uses_lossless_artifact_wire_id() -> None:
@@ -153,6 +178,40 @@ def test_empty_artifact_readiness_uses_lossless_artifact_wire_id() -> None:
     assert payload["artifact_id"] == str(artifact_id)
 
 
+def test_light_schema_readiness_reads_only_the_alembic_revision() -> None:
+    connection = _RevisionConnection(["0001_fresh_schema"])
+    db = SimpleNamespace(connection=lambda: connection)
+
+    with patch(
+        "aichiver.application.platform.readiness.build_schema_status",
+        side_effect=AssertionError("light readiness ran a deep schema audit"),
+    ):
+        result = _build_db_schema_status(db)  # type: ignore[arg-type]
+
+    assert result is not None
+    assert result["status"] == "ready"
+    assert result["audit_level"] == "light"
+    assert result["fingerprint"]
+    assert connection.statements == [
+        "SELECT version_num FROM alembic_version ORDER BY version_num"
+    ]
+
+
+def test_deep_schema_readiness_delegates_to_the_full_audit() -> None:
+    connection = object()
+    db = SimpleNamespace(connection=lambda: connection)
+    expected = {"status": "ready", "audit_level": "deep"}
+
+    with patch(
+        "aichiver.application.platform.readiness.build_schema_status",
+        return_value=expected,
+    ) as audit:
+        result = _build_db_schema_status(db, deep=True)  # type: ignore[arg-type]
+
+    audit.assert_called_once_with(connection)
+    assert result is expected
+
+
 def test_readiness_snapshot_reports_fresh_routing_and_frontier_state() -> None:
     result = _snapshot(_Db())
 
@@ -167,36 +226,58 @@ def test_readiness_snapshot_reports_fresh_routing_and_frontier_state() -> None:
     assert result["governance"] == {
         "active_package_count": 2,
         "updating_package_count": 1,
-        "invalid_package_status_count": 0,
+        "active_package_missing_commit_count": 0,
         "waiting_apex_count": 1,
         "unfinished_job_count": 3,
         "default_package_active": True,
     }
-    assert result["search"]["capture_count"] == 3
-    assert result["search"]["content_search_enabled"] is False
-    assert "no_persisted_search_document_index" in result["search"]["limitations"]
-    assert result["storage"]["status"] == "healthy"
     assert result["artifact_bootstrap"]["status"] == "ready"
-    assert result["proxy_pool"]["status"] == "disabled"
-    assert result["credential_encryption"]["status"] == "unused"
-    assert result["solver_adapters"]["selected"] == {
-        "cloudflare": "flaresolverr",
-        "captcha": None,
+    assert result["audit_level"] == "light"
+    assert "storage" not in result
+    assert "proxy_pool" not in result
+    assert result["runtime_configuration"] == {
+        "artifact_storage_backend": "LocalArtifactStorage",
     }
     assert result["execution_readiness"]["profile"] == (
-        "aichiver-execution-readiness-v1"
+        "aichiver-execution-readiness-v2"
     )
     assert result["execution_readiness"]["plane"] == "execution"
     assert result["execution_readiness"]["status"] == "ready"
-    assert result["operator_surfaces"]["route_inventory"]["source"] == "app.routes"
+    assert "search" not in result
+    assert "credential_encryption" not in result
+    assert "solver_adapters" not in result
+    assert "operator_surfaces" not in result
 
 
-def test_readiness_never_probes_or_reports_authoring_dependencies() -> None:
-    with patch(
-        "aichiver.site_ai.authoring.preflight.providers.build_authoring_provider_status",
-        side_effect=AssertionError("provider probe must remain authoring-owned"),
-    ):
-        result = _snapshot(_Db())
+def test_explicit_deep_readiness_adds_schema_and_storage_audits() -> None:
+    result = _snapshot(_Db(), deep=True)
+
+    assert result["audit_level"] == "deep"
+    assert result["storage"]["status"] == "healthy"
+    assert (
+        result["execution_readiness"]["checks"]["artifact_storage_integrity_ready"]
+        is True
+    )
+
+
+def test_readiness_never_probes_or_reports_authoring_dependencies(
+    monkeypatch,
+) -> None:
+    real_import = builtins.__import__
+
+    def forbid_authoring_import(
+        name: str,
+        globals: object = None,
+        locals: object = None,
+        fromlist: object = (),
+        level: int = 0,
+    ) -> object:
+        if name.startswith("aichiver.site_ai.authoring"):
+            raise AssertionError("readiness imported an authoring dependency")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", forbid_authoring_import)
+    result = _snapshot(_Db())
 
     assert result["execution_readiness"]["status"] == "ready"
     assert "ai_provider" not in result

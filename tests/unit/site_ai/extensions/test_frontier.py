@@ -6,6 +6,8 @@ from aichiver.site_ai.extensions.frontier import (
     FailureCountAction,
     FrontierCandidate,
     FrontierCoordinatorState,
+    FrontierRoundStats,
+    FrontierSweepPolicy,
     FrontierSelection,
     ProcessingReadback,
     ProcessingRecoveryAction,
@@ -23,6 +25,28 @@ from aichiver.site_ai.extensions.frontier import (
     processing_baseline_matches,
 )
 from aichiver.time import PROJECT_SECOND_MAX
+
+
+_POLICY_VERSION = "test-sweep-v1"
+
+
+def _frontier(
+    *,
+    durable_cursor: int,
+    sweep_started_at: int,
+    fixed_tail: int,
+    threshold_round: int = 10,
+    urgency_policy_version: str = _POLICY_VERSION,
+    recovered_round: bool = False,
+) -> FrontierCoordinatorState:
+    return FrontierCoordinatorState(
+        durable_cursor=durable_cursor,
+        sweep_started_at=sweep_started_at,
+        fixed_tail=fixed_tail,
+        threshold_round=threshold_round,
+        urgency_policy_version=urgency_policy_version,
+        recovered_round=recovered_round,
+    )
 
 
 def _candidate(
@@ -50,7 +74,7 @@ def _selection(
 
 
 def test_fifo_selection_freezes_sweep_and_both_nullable_baselines() -> None:
-    frontier = FrontierCoordinatorState(
+    frontier = _frontier(
         durable_cursor=0,
         sweep_started_at=100,
         fixed_tail=10,
@@ -88,7 +112,7 @@ def test_fifo_selection_freezes_sweep_and_both_nullable_baselines() -> None:
 
 
 def test_out_of_order_completion_advances_only_the_contiguous_safe_prefix() -> None:
-    frontier = FrontierCoordinatorState(
+    frontier = _frontier(
         durable_cursor=0,
         sweep_started_at=100,
         fixed_tail=10,
@@ -121,7 +145,7 @@ def test_out_of_order_completion_advances_only_the_contiguous_safe_prefix() -> N
 
 
 def test_requeued_workers_cannot_change_id_order() -> None:
-    frontier = FrontierCoordinatorState(
+    frontier = _frontier(
         durable_cursor=0,
         sweep_started_at=10,
         fixed_tail=3,
@@ -144,7 +168,7 @@ def test_requeued_workers_cannot_change_id_order() -> None:
 
 
 def test_invalid_refreshed_requeue_cannot_drop_an_in_flight_url() -> None:
-    frontier = FrontierCoordinatorState(
+    frontier = _frontier(
         durable_cursor=0,
         sweep_started_at=10,
         fixed_tail=2,
@@ -169,7 +193,7 @@ def test_invalid_refreshed_requeue_cannot_drop_an_in_flight_url() -> None:
 
 
 def test_deferred_not_before_is_lossable_process_state_across_sweeps() -> None:
-    frontier = FrontierCoordinatorState(
+    frontier = _frontier(
         durable_cursor=0,
         sweep_started_at=10,
         fixed_tail=2,
@@ -199,12 +223,20 @@ def test_deferred_not_before_is_lossable_process_state_across_sweeps() -> None:
     rollover = build_sweep_rollover(
         expected_cursor=2,
         expected_sweep_started_at=10,
+        expected_fixed_tail=2,
+        expected_threshold_round=10,
+        expected_urgency_policy_version=_POLICY_VERSION,
         database_now=4,
+        new_fixed_tail=2,
+        new_threshold_round=11,
+        new_urgency_policy_version="test-sweep-v2",
     )
     assert rollover.new_sweep_started_at == 11
     frontier.start_next_sweep(
         sweep_started_at=rollover.new_sweep_started_at,
-        fixed_tail=2,
+        fixed_tail=rollover.new_fixed_tail,
+        threshold_round=rollover.new_threshold_round,
+        urgency_policy_version=rollover.new_urgency_policy_version,
     )
 
     # The unchanged durable URL row is seen, but its local deadline excludes it
@@ -219,7 +251,12 @@ def test_deferred_not_before_is_lossable_process_state_across_sweeps() -> None:
     )
     assert frontier.safe_cursor == 2
     frontier.acknowledge_cursor_persisted(2, sweep_started_at=11)
-    frontier.start_next_sweep(sweep_started_at=12, fixed_tail=2)
+    frontier.start_next_sweep(
+        sweep_started_at=12,
+        fixed_tail=2,
+        threshold_round=12,
+        urgency_policy_version="test-sweep-v3",
+    )
 
     assert (
         frontier.observe_scan(
@@ -236,7 +273,7 @@ def test_deferred_not_before_is_lossable_process_state_across_sweeps() -> None:
 
 
 def test_scan_window_rejects_every_non_id_sweep_input() -> None:
-    frontier = FrontierCoordinatorState(
+    frontier = _frontier(
         durable_cursor=0,
         sweep_started_at=10,
         fixed_tail=5,
@@ -405,7 +442,13 @@ def test_rollover_is_checked_monotonic_and_has_closed_readback() -> None:
     rollover = build_sweep_rollover(
         expected_cursor=9,
         expected_sweep_started_at=100,
+        expected_fixed_tail=9,
+        expected_threshold_round=10,
+        expected_urgency_policy_version=_POLICY_VERSION,
         database_now=50,
+        new_fixed_tail=12,
+        new_threshold_round=20,
+        new_urgency_policy_version="test-sweep-v2",
     )
     assert classify_rollover_readback(rollover, None) is (
         RolloverRecoveryAction.BLOCKED
@@ -413,28 +456,28 @@ def test_rollover_is_checked_monotonic_and_has_closed_readback() -> None:
     assert (
         classify_rollover_readback(
             rollover,
-            SweepStateReadback(9, 100),
+            SweepStateReadback(9, 100, 9, 10, _POLICY_VERSION),
         )
         is RolloverRecoveryAction.RETRY
     )
     assert (
         classify_rollover_readback(
             rollover,
-            SweepStateReadback(0, 101),
+            SweepStateReadback(0, 101, 12, 20, "test-sweep-v2"),
         )
         is RolloverRecoveryAction.COMMITTED
     )
     assert (
         classify_rollover_readback(
             rollover,
-            SweepStateReadback(3, 100),
+            SweepStateReadback(3, 100, 9, 10, _POLICY_VERSION),
         )
         is RolloverRecoveryAction.CONFLICT
     )
 
 
 def test_rollover_requires_the_safe_cursor_to_be_durably_flushed() -> None:
-    frontier = FrontierCoordinatorState(
+    frontier = _frontier(
         durable_cursor=0,
         sweep_started_at=10,
         fixed_tail=1,
@@ -450,11 +493,21 @@ def test_rollover_requires_the_safe_cursor_to_be_durably_flushed() -> None:
     assert frontier.safe_cursor == 1
     assert frontier.can_rollover is False
     with pytest.raises(RuntimeError, match="tail is flushed"):
-        frontier.start_next_sweep(sweep_started_at=11, fixed_tail=1)
+        frontier.start_next_sweep(
+            sweep_started_at=11,
+            fixed_tail=1,
+            threshold_round=10,
+            urgency_policy_version=_POLICY_VERSION,
+        )
 
     frontier.acknowledge_cursor_persisted(1, sweep_started_at=10)
     assert frontier.can_rollover is True
-    frontier.start_next_sweep(sweep_started_at=11, fixed_tail=2)
+    frontier.start_next_sweep(
+        sweep_started_at=11,
+        fixed_tail=2,
+        threshold_round=20,
+        urgency_policy_version="test-sweep-v2",
+    )
     assert frontier.sweep_started_at == 11
     assert frontier.fixed_tail == 2
     assert frontier.scan_cursor == 0
@@ -463,14 +516,19 @@ def test_rollover_requires_the_safe_cursor_to_be_durably_flushed() -> None:
 
 
 def test_cursor_acknowledgement_is_bound_to_its_sweep() -> None:
-    frontier = FrontierCoordinatorState(
+    frontier = _frontier(
         durable_cursor=0,
         sweep_started_at=10,
         fixed_tail=1,
     )
     frontier.observe_scan((), scanned_through=1, now_monotonic=0)
     frontier.acknowledge_cursor_persisted(1, sweep_started_at=10)
-    frontier.start_next_sweep(sweep_started_at=11, fixed_tail=1)
+    frontier.start_next_sweep(
+        sweep_started_at=11,
+        fixed_tail=1,
+        threshold_round=10,
+        urgency_policy_version=_POLICY_VERSION,
+    )
     frontier.observe_scan((), scanned_through=1, now_monotonic=0)
 
     with pytest.raises(RuntimeError, match="another sweep"):
@@ -479,3 +537,203 @@ def test_cursor_acknowledgement_is_bound_to_its_sweep() -> None:
     assert frontier.durable_cursor == 0
     frontier.acknowledge_cursor_persisted(1, sweep_started_at=11)
     assert frontier.durable_cursor == 1
+
+
+def test_soft_skips_advance_the_safe_prefix_and_only_gate_hits_are_selected() -> None:
+    frontier = _frontier(
+        durable_cursor=0,
+        sweep_started_at=100,
+        fixed_tail=5,
+    )
+
+    assert (
+        frontier.observe_scan(
+            (_candidate(2), _candidate(4)),
+            scanned_through=5,
+            considered_count=5,
+            now_monotonic=0,
+        )
+        == 2
+    )
+    assert frontier.queue_ids == (2, 4)
+    assert frontier.safe_cursor == 1
+    assert frontier.round_stats.considered_count == 5
+    assert frontier.round_stats.selected_count == 2
+
+    first = frontier.dispatch_next()
+    second = frontier.dispatch_next()
+    assert first is not None and second is not None
+    assert (first.url_id, second.url_id) == (2, 4)
+    frontier.settle(second)
+    assert frontier.safe_cursor == 1
+    frontier.settle(first)
+    assert frontier.safe_cursor == 5
+
+
+def test_recovered_round_holds_threshold_without_calling_controller() -> None:
+    calls: list[FrontierRoundStats] = []
+
+    def next_threshold(stats: FrontierRoundStats) -> int:
+        calls.append(stats)
+        return 900_000
+
+    policy = FrontierSweepPolicy(
+        urgency_policy_version=_POLICY_VERSION,
+        threshold_initial=100,
+        threshold_min=10,
+        fetch_urgency=lambda _facts: 1_000_000,
+        next_threshold=next_threshold,
+    )
+    recovered = FrontierRoundStats(
+        threshold_round=321,
+        recovered_round=True,
+        considered_count=100,
+        selected_count=99,
+    )
+
+    assert policy.threshold_after(recovered) == 321
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "readback",
+    (
+        SweepStateReadback(0, 101, 12, 19, "test-sweep-v2"),
+        SweepStateReadback(0, 101, 12, 20, _POLICY_VERSION),
+        SweepStateReadback(9, 100, 10, 10, _POLICY_VERSION),
+    ),
+)
+def test_rollover_readback_requires_every_round_fact(
+    readback: SweepStateReadback,
+) -> None:
+    rollover = build_sweep_rollover(
+        expected_cursor=9,
+        expected_sweep_started_at=100,
+        expected_fixed_tail=9,
+        expected_threshold_round=10,
+        expected_urgency_policy_version=_POLICY_VERSION,
+        database_now=101,
+        new_fixed_tail=12,
+        new_threshold_round=20,
+        new_urgency_policy_version="test-sweep-v2",
+    )
+
+    assert (
+        classify_rollover_readback(rollover, readback)
+        is RolloverRecoveryAction.CONFLICT
+    )
+
+
+def test_threshold_and_policy_version_are_frozen_until_rollover() -> None:
+    frontier = _frontier(
+        durable_cursor=0,
+        sweep_started_at=100,
+        fixed_tail=1,
+        threshold_round=123,
+        urgency_policy_version="frozen-v1",
+    )
+    frontier.observe_scan(
+        (),
+        scanned_through=1,
+        considered_count=1,
+        now_monotonic=0,
+    )
+
+    assert frontier.threshold_round == 123
+    assert frontier.urgency_policy_version == "frozen-v1"
+    frontier.acknowledge_cursor_persisted(1, sweep_started_at=100)
+    frontier.start_next_sweep(
+        sweep_started_at=101,
+        fixed_tail=2,
+        threshold_round=456,
+        urgency_policy_version="frozen-v2",
+    )
+    assert frontier.threshold_round == 456
+    assert frontier.urgency_policy_version == "frozen-v2"
+
+
+def test_external_dispatch_shares_duplicate_guard_and_rollover_barrier() -> None:
+    frontier = _frontier(
+        durable_cursor=0,
+        sweep_started_at=100,
+        fixed_tail=3,
+    )
+    selection = frontier.dispatch_external(
+        _candidate(7),
+        now_monotonic=0,
+    )
+    assert selection is not None
+
+    assert frontier.owns_in_flight(selection)
+    assert frontier.in_flight_ids == (7,)
+    assert not frontier.can_rollover
+    with pytest.raises(RuntimeError, match="already pending"):
+        frontier.dispatch_external(
+            _candidate(7),
+            now_monotonic=0,
+        )
+
+    frontier.observe_scan((), scanned_through=3, now_monotonic=0)
+    frontier.settle(selection)
+    frontier.acknowledge_cursor_persisted(3, sweep_started_at=100)
+    assert frontier.can_rollover
+
+
+def test_external_recovery_can_refresh_or_cancel_the_exact_baseline() -> None:
+    frontier = _frontier(
+        durable_cursor=0,
+        sweep_started_at=100,
+        fixed_tail=3,
+    )
+    selection = frontier.dispatch_external(
+        _candidate(2, attempted_at=10),
+        now_monotonic=0,
+    )
+    assert selection is not None
+    refreshed = FrontierSelection(
+        url_id=2,
+        sweep_started_at=100,
+        last_processing_attempted_at=20,
+        suppression_reason=None,
+    )
+
+    frontier.refresh_in_flight(selection, refreshed=refreshed)
+    assert frontier.owns_in_flight(refreshed)
+    assert not frontier.owns_in_flight(selection)
+    frontier.cancel_external(refreshed)
+    assert frontier.in_flight_ids == ()
+
+
+def test_external_dispatch_shares_the_ordinary_defer_deadline() -> None:
+    frontier = _frontier(
+        durable_cursor=0,
+        sweep_started_at=100,
+        fixed_tail=3,
+    )
+    first = frontier.dispatch_external(
+        _candidate(7),
+        now_monotonic=100,
+    )
+    assert first is not None
+    frontier.defer(
+        first,
+        retry_after_seconds=10,
+        now_monotonic=100,
+    )
+
+    assert (
+        frontier.dispatch_external(
+            _candidate(7),
+            now_monotonic=109.999,
+        )
+        is None
+    )
+    assert frontier.deferred_not_before(7) == 110
+
+    retried = frontier.dispatch_external(
+        _candidate(7),
+        now_monotonic=110,
+    )
+    assert retried is not None
+    assert frontier.owns_in_flight(retried)
+    assert frontier.deferred_not_before(7) is None

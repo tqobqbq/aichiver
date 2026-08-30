@@ -7,12 +7,12 @@ from typing import Iterable
 from sqlalchemy import select
 
 from aichiver.site_ai.runtime.protocol.activation import REVIEWABLE_OPERATIONS
-from aichiver.site_ai.source.contracts import require_candidate_digest
 from aichiver.site_ai.workflow.state import (
     ClaimToken,
     JobSnapshot,
     PACKAGE_UPDATING,
     STATE_ACTIVATED,
+    STATE_AWAITING_REVIEW,
     STATE_GENERATING,
     STATE_PUBLISHING,
     STATE_VALIDATING,
@@ -20,15 +20,17 @@ from aichiver.site_ai.workflow.state import (
     WorkflowInvariantError,
     WorkflowNotFound,
     job_snapshot,
+    require_commit_oid,
     require_job_state,
     require_package_id,
+    require_review_epoch,
 )
 
 from .claims import _job_id
 from .models import (
     ActivationObservation,
-    BindingObservation,
     PackageCoordination,
+    _package_current_commit_oid,
     _package_status,
 )
 
@@ -57,6 +59,30 @@ class _ObservationOperations:
         rows = self.db.execute(statement).scalars().all()
         return tuple(job_snapshot(row) for row in rows)
 
+    def assert_review_fence(
+        self,
+        job_id: int,
+        *,
+        expected_commit_oid: str,
+        expected_review_epoch: int,
+    ) -> JobSnapshot:
+        """Lock and prove the exact still-open human-review identity."""
+
+        commit_oid = require_commit_oid(
+            expected_commit_oid,
+            label="expected candidate commit OID",
+        )
+        epoch = require_review_epoch(expected_review_epoch)
+        snapshot = job_snapshot(self._lock_job(job_id))
+        if (
+            snapshot.state != STATE_AWAITING_REVIEW
+            or snapshot.candidate_commit_oid != commit_oid
+            or snapshot.claim_epoch != epoch
+            or snapshot.claim_owner is not None
+        ):
+            raise WorkflowConflict("review identity is stale")
+        return snapshot
+
     def list_package_coordination(self) -> tuple[PackageCoordination, ...]:
         packages = (
             self.db.execute(
@@ -73,15 +99,21 @@ class _ObservationOperations:
         writers: dict[int, list[int]] = {}
         for job_id, package_id in job_rows:
             writers.setdefault(int(package_id), []).append(int(job_id))
-        return tuple(
-            PackageCoordination(
-                package_id=int(package.id),
-                status=_package_status(package),
-                writer_job_ids=tuple(writers.get(int(package.id), ())),
+        coordination: list[PackageCoordination] = []
+        for package in packages:
+            package_id = int(package.id)
+            current_commit_oid = _package_current_commit_oid(package)
+            if package_id == 0:
+                continue
+            coordination.append(
+                PackageCoordination(
+                    package_id=package_id,
+                    status=_package_status(package),
+                    current_commit_oid=current_commit_oid,
+                    writer_job_ids=tuple(writers.get(package_id, ())),
+                )
             )
-            for package in packages
-            if int(package.id) != 0
-        )
+        return tuple(coordination)
 
     def lock_package_coordination(
         self,
@@ -113,6 +145,7 @@ class _ObservationOperations:
         return PackageCoordination(
             package_id=package_id,
             status=_package_status(package),
+            current_commit_oid=_package_current_commit_oid(package),
             writer_job_ids=tuple(snapshot.job_id for snapshot in snapshots),
         )
 
@@ -128,19 +161,24 @@ class _ObservationOperations:
         )
 
     def observe_activation(self, job_id: int) -> ActivationObservation:
-        job = self.get_job(job_id)
+        job_id = _job_id(job_id)
+        job_model = self.models.job
+        apex_model = self.models.apex
+        package_model = self.models.package
+        rows = self.db.execute(
+            select(job_model, apex_model, package_model)
+            .join(apex_model, apex_model.id == job_model.apex_domain_id)
+            .join(package_model, package_model.id == job_model.target_package_id)
+            .where(job_model.id == job_id)
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if rows is None:
+            raise WorkflowNotFound(f"Site-AI job {job_id} does not exist")
+        job_row, apex, package = rows
+        job = job_snapshot(job_row)
         if job.apex_domain_id is None or job.target_package_id is None:
             raise WorkflowInvariantError("activation job has no apex or target")
-        apex = self.db.execute(
-            select(self.models.apex).where(self.models.apex.id == job.apex_domain_id)
-        ).scalar_one_or_none()
-        package = self.db.execute(
-            select(self.models.package).where(
-                self.models.package.id == job.target_package_id
-            )
-        ).scalar_one_or_none()
-        if apex is None or package is None:
-            raise WorkflowInvariantError("activation coordination rows are missing")
+        package_current_commit_oid = _package_current_commit_oid(package)
         return ActivationObservation(
             job=job,
             apex_current_package_id=int(apex.site_ai_package_id),
@@ -151,40 +189,19 @@ class _ObservationOperations:
             ),
             apex_waiting=bool(apex.site_ai_package_waiting),
             package_status=_package_status(package),
-        )
-
-    def observe_binding(
-        self,
-        *,
-        apex_domain_id: int,
-        package_id: int,
-    ) -> BindingObservation:
-        apex = self.db.execute(
-            select(self.models.apex).where(self.models.apex.id == apex_domain_id)
-        ).scalar_one_or_none()
-        if apex is None:
-            raise WorkflowInvariantError("activation apex is missing")
-        package = self.db.execute(
-            select(self.models.package).where(self.models.package.id == package_id)
-        ).scalar_one_or_none()
-        return BindingObservation(
-            apex_current_package_id=int(apex.site_ai_package_id),
-            apex_pending_package_id=(
-                None
-                if apex.pending_site_ai_package_id is None
-                else int(apex.pending_site_ai_package_id)
-            ),
-            apex_waiting=bool(apex.site_ai_package_waiting),
-            package_status=None if package is None else _package_status(package),
+            package_current_commit_oid=package_current_commit_oid,
         )
 
     def assert_validation_fence(
         self,
         token: ClaimToken,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
     ) -> JobSnapshot:
-        digest = require_candidate_digest(expected_digest)
+        commit_oid = require_commit_oid(
+            expected_commit_oid,
+            label="expected candidate commit OID",
+        )
         preliminary = self.get_job(token.job_id)
         if preliminary.target_package_id is None or preliminary.apex_domain_id is None:
             raise WorkflowInvariantError("validation target is missing")
@@ -194,8 +211,8 @@ class _ObservationOperations:
         apex = self._lock_apex(preliminary.apex_domain_id)
         row = self._lock_job(token.job_id)
         self._require_claimed_row(row, token, state=STATE_VALIDATING)
-        if row.candidate_digest != digest:
-            raise WorkflowConflict("validation candidate digest changed")
+        if row.candidate_commit_oid != commit_oid:
+            raise WorkflowConflict("validation candidate commit changed")
         if (
             row.target_package_id is None
             or int(row.target_package_id) != preliminary.target_package_id
@@ -256,13 +273,8 @@ class _ObservationOperations:
             snapshot.apex_domain_id != preliminary.apex_domain_id
             or snapshot.target_package_id != preliminary.target_package_id
             or snapshot.operation != preliminary.operation
-            or snapshot.candidate_digest != preliminary.candidate_digest
-        ):
-            raise WorkflowConflict("workflow identity changed before settlement")
-        if (
-            snapshot.operation != preliminary.operation
-            or snapshot.target_package_id != preliminary.target_package_id
-            or snapshot.apex_domain_id != preliminary.apex_domain_id
+            or snapshot.candidate_commit_oid
+            != preliminary.candidate_commit_oid
         ):
             raise WorkflowConflict("package asset fence is stale")
         if expected_state == STATE_ACTIVATED:
@@ -283,9 +295,12 @@ class _ObservationOperations:
         self,
         token: ClaimToken,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
     ) -> ActivationObservation:
-        digest = require_candidate_digest(expected_digest)
+        commit_oid = require_commit_oid(
+            expected_commit_oid,
+            label="expected candidate commit OID",
+        )
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None or preliminary.target_package_id is None:
             raise WorkflowInvariantError("publication target is missing")
@@ -293,6 +308,7 @@ class _ObservationOperations:
         apex = self._lock_apex(preliminary.apex_domain_id)
         row = self._lock_job(token.job_id)
         job = job_snapshot(row)
+        package_current_commit_oid = _package_current_commit_oid(package)
         observed = ActivationObservation(
             job=job,
             apex_current_package_id=int(apex.site_ai_package_id),
@@ -303,19 +319,24 @@ class _ObservationOperations:
             ),
             apex_waiting=bool(apex.site_ai_package_waiting),
             package_status=_package_status(package),
+            package_current_commit_oid=package_current_commit_oid,
         )
         if (
             job.state != STATE_PUBLISHING
             or job.operation != preliminary.operation
-            or job.candidate_digest != digest
+            or job.candidate_commit_oid != commit_oid
             or job.claim_owner != token.owner
             or job.claim_epoch != token.epoch
             or job.target_package_id != preliminary.target_package_id
             or job.apex_domain_id != preliminary.apex_domain_id
             or job.activation_expected_current_package_id
             != preliminary.activation_expected_current_package_id
+            or job.activation_expected_current_commit_oid
+            != preliminary.activation_expected_current_commit_oid
             or job.activation_expected_current_package_id
             != observed.apex_current_package_id
+            or job.activation_expected_current_commit_oid
+            != observed.package_current_commit_oid
             or observed.apex_pending_package_id != job.target_package_id
             or not observed.apex_waiting
             or observed.package_status != PACKAGE_UPDATING

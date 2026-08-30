@@ -1,28 +1,32 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from aichiver.site_ai.source.contracts import (
-    CandidateContractError,
-    is_candidate_digest,
-    require_candidate_digest,
+    RuntimeSnapshot,
+    require_source_revision,
 )
-
-
-@pytest.mark.parametrize("digest", ("0" * 64, "abcdef0123456789" * 4))
-def test_candidate_digest_contract_accepts_lowercase_sha256(digest: str) -> None:
-    assert is_candidate_digest(digest) is True
-    assert require_candidate_digest(digest) == digest
 
 
 @pytest.mark.parametrize(
-    "digest",
-    (None, "", "A" * 64, "a" * 63, "g" * 64, 7, True),
+    "revision",
+    ("application-deployment", "0" * 40, "a" * 64),
 )
-def test_candidate_digest_contract_rejects_every_other_shape(digest: object) -> None:
-    assert is_candidate_digest(digest) is False
-    with pytest.raises(
-        CandidateContractError,
-        match="candidate digest must be lowercase SHA-256",
-    ):
-        require_candidate_digest(digest)
+def test_source_revision_is_opaque_normalized_text(revision: str) -> None:
+    assert require_source_revision(revision) == revision
+
+
+@pytest.mark.parametrize(
+    "revision",
+    (None, "", " leading", "trailing ", "nul\x00revision", "a" * 129, 7, True),
+)
+def test_source_revision_rejects_non_normalized_values(revision: object) -> None:
+    with pytest.raises(ValueError, match="source revision must be normalized text"):
+        require_source_revision(revision)
+
+
+def test_runtime_snapshot_requires_an_absolute_source() -> None:
+    with pytest.raises(ValueError, match="runtime source must be an absolute path"):
+        RuntimeSnapshot(package_id=1, source=Path("relative"), revision="revision")

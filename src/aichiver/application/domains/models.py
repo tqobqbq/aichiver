@@ -18,11 +18,6 @@ class DomainView:
     id: int
     apex_hostname: str
     status: DomainStatus
-    seen_http: bool
-    seen_https: bool
-    crawl_count: int
-    success_count: int
-    failure_count: int
     site_ai_package_id: int
     pending_site_ai_package_id: int | None
     site_ai_package_waiting: bool

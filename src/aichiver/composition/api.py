@@ -7,8 +7,14 @@ from threading import Lock
 from typing import TypeVar
 
 from aichiver.composition.authoring import build_authoring_runtime
-from aichiver.composition.execution import compose_execution_runtime
-from aichiver.composition.governance import build_governance_runtime
+from aichiver.composition.execution import (
+    build_execution_worker,
+    compose_execution_runtime,
+)
+from aichiver.composition.governance import (
+    build_governance_runtime,
+    build_governance_worker,
+)
 from aichiver.composition.learning import build_disabled_learning_runtime
 from aichiver.composition.lifecycle import RuntimeLifecycle, RuntimeUnavailable
 from aichiver.composition.package_inputs import (
@@ -79,9 +85,6 @@ class ApiRuntimeManager:
 
     def require_execution(self) -> object:
         return self._slots.execution.require()
-
-    def require_learning(self) -> object:
-        return self._slots.learning.require()
 
     def require_governance(self) -> object:
         return self._slots.governance.require()
@@ -184,11 +187,7 @@ def compose_api_runtime_manager(
             learning=RuntimeLifecycle(
                 plane="learning",
                 builder=learning_builder,
-                validator=lambda runtime: _validate_runtime(
-                    runtime,
-                    "predict",
-                    "record",
-                ),
+                validator=_validate_runtime,
             ),
             governance=governance,
             authoring=authoring,
@@ -205,7 +204,11 @@ def build_api_runtime_manager() -> ApiRuntimeManager:
         storage = shared.storage()
         sources = bootstrap_execution_package_sources(
             layout=storage.layout,
-            releases=storage.releases,
+            releases=storage.exports,
+            session_factory=storage.session_factory,
+            application_deployment_revision=(
+                execution_settings().application_deployment_revision
+            ),
         )
         return compose_execution_runtime(
             layout=sources.layout,
@@ -263,7 +266,7 @@ class _SharedPackageGraph:
         with self._lock:
             worker = self._execution_worker
             if worker is None:
-                worker = TrustedPackageWorker()
+                worker = build_execution_worker()
                 self._execution_worker = worker
             return worker
 
@@ -271,12 +274,7 @@ class _SharedPackageGraph:
         with self._lock:
             worker = self._governance_worker
             if worker is None:
-                worker = TrustedPackageWorker(
-                    target=(
-                        "aichiver.site_ai.runtime.governance_entrypoint:"
-                        "dispatch_governance_envelope"
-                    )
-                )
+                worker = build_governance_worker()
                 self._governance_worker = worker
             return worker
 
@@ -355,7 +353,6 @@ async def _stop_slots(
 
 __all__ = [
     "ApiRuntimeManager",
-    "RuntimeSlots",
     "build_api_runtime_manager",
     "compose_api_runtime_manager",
 ]

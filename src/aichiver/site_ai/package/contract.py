@@ -1,9 +1,8 @@
-"""Deterministic Site-AI package entrypoint validation.
+"""Site-AI package entrypoint validation for an immutable commit export.
 
-Static validation consumes an immutable :class:`PackageTree`; it never imports
-candidate code or evaluates module top-level statements.  Dynamic loading is a
-separate trusted-worker operation after the root transaction and direct
-operation context are established.
+Static validation reads ordinary files without executing candidate code.
+Dynamic loading is a separate trusted-worker operation and is bound to the
+same export directory; Git commit identity remains the sole revision identity.
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ import importlib.machinery
 import importlib.util
 import inspect
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -26,14 +26,14 @@ from typing import Any
 from uuid import uuid4
 import zipimport
 
-from aichiver.site_ai.package.tree import (
-    PackageTree,
-    PackageTreeChanged,
-    PackageTreeEntry,
+from aichiver.site_ai.extensions.frontend import (
+    FrontendRegistrationIdentity,
+    FrontendReleaseError,
 )
 
 ROUTER_PATH = "router.py"
 LIFECYCLE_PATH = "lifecycle.py"
+FRONTEND_MANIFEST_PATH = "frontend.json"
 _IMPORT_LOCK = RLock()
 _IMPORT_ISSUE_LIMIT = 2
 _IMPORT_TARGET_LIMIT = 256
@@ -140,22 +140,18 @@ def lifecycle_feedback_issue(error: BaseException) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class PackageContract:
-    """Static contract bound to one immutable package tree digest."""
+    """Static facts read from one immutable commit export directory."""
 
-    tree: PackageTree
+    root: Path
+    paths: tuple[str, ...]
     python_files: tuple[str, ...]
+    frontend_registration: FrontendRegistrationIdentity | None
     _absolute_imports: tuple[_ImportIssue, ...] = field(
         default=(),
         repr=False,
         compare=False,
         kw_only=True,
     )
-
-    @property
-    def digest(self) -> str:
-        return self.tree.digest
-
-
 @dataclass(frozen=True, slots=True)
 class LoadedPackage:
     """Dynamically checked entrypoints from one materialized package tree."""
@@ -184,31 +180,32 @@ class _ImportIssue:
     reason: str
 
 
-def parse_package_contract(tree: PackageTree) -> PackageContract:
-    """Compile and inspect one immutable tree without executing its code."""
+def parse_package_contract(package_root: str | Path) -> PackageContract:
+    """Compile and inspect one immutable export without executing its code."""
 
-    if not isinstance(tree, PackageTree):
-        raise TypeError("tree must be a PackageTree")
-    router = _required_entry(tree, ROUTER_PATH)
-    lifecycle = _required_entry(tree, LIFECYCLE_PATH)
+    root = _package_root(package_root)
+    paths = _package_paths(root)
+    _required_entry(paths, ROUTER_PATH)
+    _required_entry(paths, LIFECYCLE_PATH)
 
     parsed: dict[str, ast.Module] = {}
-    python_files = tuple(
-        entry.path for entry in tree.entries if entry.path.endswith(".py")
-    )
+    python_files = tuple(path for path in paths if path.endswith(".py"))
     for path in python_files:
-        entry = tree.get(path)
-        assert entry is not None
-        parsed[path] = _compile_python(entry)
-    absolute_imports = _validate_import_closure(tree, parsed)
+        parsed[path] = _compile_python(root, path)
+    absolute_imports = _validate_import_closure(paths, parsed)
+    frontend_registration = _frontend_registration(root, paths)
 
-    _require_sync_function(parsed[router.path], "route", ("ctx", "url"), router.path)
-    _require_sync_function(parsed[lifecycle.path], "prepare", ("ctx",), lifecycle.path)
-    _require_sync_function(parsed[lifecycle.path], "trial", ("ctx",), lifecycle.path)
+    _require_sync_function(parsed[ROUTER_PATH], "route", ("ctx", "url"), ROUTER_PATH)
+    _require_sync_function(
+        parsed[LIFECYCLE_PATH], "prepare", ("ctx",), LIFECYCLE_PATH
+    )
+    _require_sync_function(parsed[LIFECYCLE_PATH], "trial", ("ctx",), LIFECYCLE_PATH)
 
     return PackageContract(
-        tree=tree,
+        root=root,
+        paths=paths,
         python_files=python_files,
+        frontend_registration=frontend_registration,
         _absolute_imports=absolute_imports,
     )
 
@@ -221,17 +218,10 @@ def validate_package_imports(package: PackageContract) -> None:
     _validate_runtime_imports(package._absolute_imports)
 
 
-def validate_package_contract(
-    candidate: str | Path | PackageTree,
-) -> PackageContract:
-    """Capture and statically validate one candidate package."""
+def validate_package_contract(package_root: str | Path) -> PackageContract:
+    """Statically validate one immutable candidate commit export."""
 
-    tree = (
-        candidate
-        if isinstance(candidate, PackageTree)
-        else PackageTree.capture(candidate)
-    )
-    package = parse_package_contract(tree)
+    package = parse_package_contract(package_root)
     validate_package_imports(package)
     return package
 
@@ -259,23 +249,17 @@ def validate_loaded_package(
 @contextmanager
 def load_package_contract(
     package: PackageContract,
-    package_root: str | Path,
 ) -> Iterator[LoadedPackage]:
-    """Import a sealed materialization and dynamically verify its entrypoints.
+    """Import the validated export and dynamically verify its entrypoints.
 
     This helper supplies import hygiene, not process isolation.  Callers must
-    invoke it inside their supervisor boundary.  The materialized directory is
-    recaptured before import and must exactly match the statically checked tree.
+    invoke it inside their supervisor boundary.  Static and dynamic validation
+    use the exact same immutable export root.
     """
 
     if not isinstance(package, PackageContract):
         raise TypeError("package must be a PackageContract")
-    root = Path(os.path.abspath(os.fspath(Path(package_root).expanduser())))
-    observed = PackageTree.capture(root)
-    try:
-        observed.require_digest(package.digest)
-    except PackageTreeChanged as exc:
-        raise LifecycleLoadError(str(exc)) from exc
+    root = package.root
 
     namespace = f"_aichiver_site_package_{uuid4().hex}"
     root_text = str(root)
@@ -312,7 +296,7 @@ def load_package_contract(
                 raise
             except Exception as exc:
                 raise LifecycleLoadError(
-                    f"package {package.digest} could not be loaded"
+                    f"package export {root} could not be loaded"
                 ) from exc
             yield loaded
         finally:
@@ -333,28 +317,101 @@ def load_package_contract(
             sys.dont_write_bytecode = previous_bytecode_setting
 
 
-def _required_entry(tree: PackageTree, path: str) -> PackageTreeEntry:
-    entry = tree.get(path)
-    if entry is None:
-        raise LifecycleContractError(f"package must contain {path}")
-    return entry
-
-
-def _compile_python(entry: PackageTreeEntry) -> ast.Module:
-    try:
-        encoding, _ = tokenize.detect_encoding(io.BytesIO(entry.data).readline)
-        source = entry.data.decode(encoding)
-        tree = ast.parse(source, filename=entry.path, mode="exec")
-        compile(tree, entry.path, "exec", dont_inherit=True)
-        return tree
-    except (LookupError, SyntaxError, UnicodeDecodeError) as exc:
+def _package_root(value: str | Path) -> Path:
+    if not isinstance(value, (str, Path)):
+        raise TypeError("package_root must be a path")
+    root = Path(os.path.abspath(os.fspath(Path(value).expanduser())))
+    if root.is_symlink() or not root.is_dir():
         raise LifecycleContractError(
-            f"invalid Python source in {entry.path}: {exc}"
+            f"package export root is not a plain directory: {root}"
+        )
+    return root
+
+
+def _package_paths(root: Path) -> tuple[str, ...]:
+    try:
+        return tuple(
+            sorted(
+                path.relative_to(root).as_posix()
+                for path in root.rglob("*")
+                if path.is_file()
+            )
+        )
+    except OSError as exc:
+        raise LifecycleContractError(f"package export is unreadable: {root}") from exc
+
+
+def _required_entry(paths: tuple[str, ...], path: str) -> None:
+    if path not in paths:
+        raise LifecycleContractError(f"package must contain {path}")
+
+
+def _frontend_registration(
+    root: Path,
+    paths: tuple[str, ...],
+) -> FrontendRegistrationIdentity | None:
+    if FRONTEND_MANIFEST_PATH not in paths:
+        return None
+    path = root / FRONTEND_MANIFEST_PATH
+
+    def exact_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise LifecycleContractError(
+                    "frontend.json must not contain duplicate keys"
+                )
+            result[key] = value
+        return result
+
+    def reject_constant(value: str) -> object:
+        raise LifecycleContractError(
+            f"frontend.json contains a non-JSON constant: {value}"
+        )
+
+    try:
+        value = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=exact_object,
+            parse_constant=reject_constant,
+        )
+    except LifecycleContractError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise LifecycleContractError("frontend.json is not strict UTF-8 JSON") from exc
+    if type(value) is not dict or set(value) != {"name", "static_root"}:
+        raise LifecycleContractError(
+            "frontend.json must contain exactly name and static_root"
+        )
+    try:
+        registration = FrontendRegistrationIdentity(
+            name=value["name"],
+            static_root=value["static_root"],
+        )
+    except (FrontendReleaseError, TypeError) as exc:
+        raise LifecycleContractError("frontend.json registration is invalid") from exc
+    static_root = root.joinpath(*registration.static_root.split("/"))
+    if static_root.is_symlink() or not static_root.is_dir():
+        raise LifecycleContractError("frontend.json static_root is unavailable")
+    return registration
+
+
+def _compile_python(root: Path, relative: str) -> ast.Module:
+    try:
+        data = (root / relative).read_bytes()
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+        source = data.decode(encoding)
+        tree = ast.parse(source, filename=relative, mode="exec")
+        compile(tree, relative, "exec", dont_inherit=True)
+        return tree
+    except (LookupError, OSError, SyntaxError, UnicodeDecodeError) as exc:
+        raise LifecycleContractError(
+            f"invalid Python source in {relative}: {exc}"
         ) from exc
 
 
 def _validate_import_closure(
-    package: PackageTree,
+    paths: tuple[str, ...],
     parsed: Mapping[str, ast.Module],
 ) -> tuple[_ImportIssue, ...]:
     """Reject imports that cannot resolve in the isolated package runtime.
@@ -366,7 +423,7 @@ def _validate_import_closure(
     so parsing the same package tree remains deterministic.
     """
 
-    modules = _candidate_module_index(package, parsed)
+    modules = _candidate_module_index(paths, parsed)
     issues: list[_ImportIssue] = []
     absolute_imports: dict[str, _ImportIssue] = {}
     import_targets = 0
@@ -437,7 +494,7 @@ def _compact_import_text(value: str) -> str:
 
 
 def _candidate_module_index(
-    package: PackageTree,
+    paths: tuple[str, ...],
     parsed: Mapping[str, ast.Module],
 ) -> _CandidateModuleIndex:
     targets: set[tuple[str, ...]] = set()
@@ -452,8 +509,8 @@ def _candidate_module_index(
                 "candidate Python module index exceeds structural limits"
             )
 
-    for entry in package.entries:
-        directories = tuple(entry.path.split("/")[:-1])
+    for path in paths:
+        directories = tuple(path.split("/")[:-1])
         for depth in range(1, len(directories) + 1):
             add_target(directories[:depth])
     for path in parsed:
@@ -975,6 +1032,7 @@ def _module_is_under(module: object, root: Path) -> bool:
 
 
 __all__ = [
+    "FRONTEND_MANIFEST_PATH",
     "LIFECYCLE_PATH",
     "ROUTER_PATH",
     "LifecycleContractError",

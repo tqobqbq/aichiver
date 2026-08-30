@@ -24,6 +24,9 @@ def test_rollover_fence_drains_old_transactions_and_rejects_late_workers(
                 id=1,
                 cursor=1,
                 sweep_started_at=decode_project_second(100),
+                fixed_tail=1,
+                threshold_round=1_000_000,
+                urgency_policy_version="fence-test-v1",
             )
         )
 

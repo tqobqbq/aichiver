@@ -15,12 +15,12 @@ def test_site_ai_responses_are_never_http_cached(api) -> None:
 def test_snapshot_failures_do_not_expose_internal_paths(api, monkeypatch) -> None:
     client, _db, console = api
 
-    def fail(_package_id: int):
+    def fail(_db, _package_id: int):
         raise PackageReleaseError(
             "runtime metadata is missing: /srv/private/site-ai/releases/secret.json"
         )
 
-    monkeypatch.setattr(console, "_package_tree", fail)
+    monkeypatch.setattr(console, "_package_source", fail)
 
     response = client.get("/api/site-ai/packages/0/files")
 

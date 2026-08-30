@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -11,7 +12,6 @@ import aichiver.site_ai.source.repository.process as repository_process_module
 import aichiver.site_ai.source.repository.refs as repository_refs_module
 from aichiver.site_ai.package.errors import SitePackageError
 from aichiver.site_ai.package.layout import PackageLayout
-from aichiver.site_ai.package.tree import REGULAR_FILE_MODE
 from aichiver.site_ai.source.repository import (
     GitMaintenanceStatus,
     PackageRepository,
@@ -19,7 +19,63 @@ from aichiver.site_ai.source.repository import (
     PackageRepositoryTimeout,
     repository_operation_lock,
 )
-from tests.unit.site_ai.source.support import _prepare, _store, _tree
+from aichiver.site_ai.source.workspaces import CandidateWorkspaceStore
+
+
+def _store(tmp_path: Path) -> tuple[PackageLayout, PackageRepository]:
+    project = tmp_path / "project"
+    default = project / "scripts/site_packages/0"
+    default.mkdir(parents=True)
+    layout = PackageLayout(
+        state_root=tmp_path / "package-state",
+        default_package_root=default,
+        project_root=project,
+    )
+    repository = PackageRepository(layout)
+    repository.ensure()
+    return layout, repository
+
+
+def _commit(
+    repository: PackageRepository,
+    *,
+    package_id: int,
+    job_id: str,
+    payload: bytes,
+) -> str:
+    workspace = CandidateWorkspaceStore(repository.layout).prepare(
+        job_id=job_id,
+        claim_epoch=1,
+        source=None,
+    )
+    workspace.joinpath("router.py").write_bytes(payload)
+    return repository.commit_candidate(
+        package_id=package_id,
+        job_id=job_id,
+        claim_epoch=1,
+        expected_current=None,
+        base_commit=None,
+    ).commit_oid
+
+
+def _git_object_exists(
+    layout: PackageLayout,
+    oid: str,
+    *,
+    kind: str,
+) -> bool:
+    result = subprocess.run(
+        [
+            "git",
+            f"--git-dir={layout.repository}",
+            "cat-file",
+            "-e",
+            f"{oid}^{{{kind}}}",
+        ],
+        check=False,
+        capture_output=True,
+    )
+    return result.returncode == 0
 
 
 def test_missing_repository_ready_marker_recovers_across_instances(
@@ -74,14 +130,25 @@ def test_every_git_subprocess_has_separate_configurable_timeout(
     )
     observed: list[float] = []
 
-    def timeout(*_args, **kwargs):
-        observed.append(kwargs["timeout"])
-        raise repository_process_module.subprocess.TimeoutExpired(
-            "git", kwargs["timeout"]
-        )
+    class TimedOutProcess:
+        pid = 12345
 
-    monkeypatch.setattr(repository_process_module.subprocess, "run", timeout)
+        def communicate(self, *, input, timeout):
+            del input
+            observed.append(timeout)
+            raise repository_process_module.subprocess.TimeoutExpired("git", timeout)
+
+    monkeypatch.setattr(
+        repository_process_module.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: TimedOutProcess(),
+    )
     repository = PackageRepository(layout, git_timeout_seconds=0.25)
+    monkeypatch.setattr(
+        repository,
+        "_terminate_process_group",
+        lambda _process: None,
+    )
 
     with pytest.raises(PackageRepositoryTimeout, match="Git deadline"):
         repository.ensure()
@@ -93,36 +160,35 @@ def test_package_repository_ignores_ambient_git_namespace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("GIT_NAMESPACE", "ambient-shadow")
-    layout, repository, _releases = _store(tmp_path)
-    prepared = _prepare(
+    layout, repository = _store(tmp_path)
+    commit = _commit(
         repository,
-        15,
-        "namespace",
-        _tree(("router.py", b"canonical ref", REGULAR_FILE_MODE)),
+        package_id=15,
+        job_id="namespace",
+        payload=b"canonical ref",
     )
-    repository.advance_accepted(prepared)
 
     monkeypatch.delenv("GIT_NAMESPACE")
     clean_process_view = PackageRepository(layout)
-    assert clean_process_view.accepted_commit(15) == prepared.commit_oid
+    assert clean_process_view.candidate_commit("namespace", 1) == commit
 
 
 def test_repository_ensure_removes_only_canonical_stale_managed_ref_locks(
     tmp_path: Path,
 ) -> None:
-    layout, _repository, _releases = _store(tmp_path)
-    package_refs = layout.repository / "refs/packages/35"
-    package_refs.mkdir(parents=True)
-    accepted_lock = package_refs / "accepted.lock"
-    accepted_lock.write_bytes(b"stale")
+    layout, _repository = _store(tmp_path)
+    ref_parent = layout.repository / "refs/jobs/stale-lock/1"
+    ref_parent.mkdir(parents=True)
+    current_lock = ref_parent / "current.lock"
+    current_lock.write_bytes(b"stale")
     packed_lock = layout.repository / "packed-refs.lock"
     packed_lock.write_bytes(b"stale")
 
     PackageRepository(layout).ensure()
-    assert not accepted_lock.exists()
+    assert not current_lock.exists()
     assert not packed_lock.exists()
 
-    invalid = package_refs / "unexpected.lock"
+    invalid = ref_parent / "unexpected.lock"
     invalid.write_bytes(b"do not guess")
     with pytest.raises(PackageRepositoryError, match="invalid managed Git ref lock"):
         PackageRepository(layout).ensure()
@@ -133,17 +199,17 @@ def test_stale_ref_lock_cleanup_retries_directory_barrier_after_unlink(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    layout, _repository, _releases = _store(tmp_path)
-    package_refs = layout.repository / "refs/packages/36"
-    package_refs.mkdir(parents=True)
-    stale = package_refs / "accepted.lock"
+    layout, _repository = _store(tmp_path)
+    ref_parent = layout.repository / "refs/jobs/retry-lock/1"
+    ref_parent.mkdir(parents=True)
+    stale = ref_parent / "current.lock"
     stale.write_bytes(b"stale")
     synchronize = repository_refs_module.sync_directory_durably
     failed = False
 
     def fail_once(path: Path) -> None:
         nonlocal failed
-        if path == package_refs and not failed:
+        if path == ref_parent and not failed:
             failed = True
             raise SitePackageError("simulated stale-lock parent fsync failure")
         synchronize(path)
@@ -164,15 +230,15 @@ def test_stale_ref_lock_cleanup_retries_directory_barrier_after_unlink(
 def test_delayed_maintenance_respects_due_marker_and_unreachable_grace(
     tmp_path: Path,
 ) -> None:
-    layout, repository, _releases = _store(tmp_path)
-    accepted = _prepare(
+    layout, repository = _store(tmp_path)
+    commit = _commit(
         repository,
-        30,
-        "accepted",
-        _tree(("router.py", b"accepted", REGULAR_FILE_MODE)),
+        package_id=30,
+        job_id="reachable",
+        payload=b"reachable",
     )
-    repository.advance_accepted(accepted)
-    repository.delete_job_refs(30, "accepted")
+    repository.retain_revision(30, commit)
+    repository.delete_job_claim_refs("reachable")
     with repository_operation_lock(layout, exclusive=False):
         orphan = (
             repository._git(
@@ -192,7 +258,7 @@ def test_delayed_maintenance_respects_due_marker_and_unreachable_grace(
         unreachable_grace=timedelta(days=14),
     )
     assert first.status is GitMaintenanceStatus.COMPLETED
-    assert repository.object_type(orphan) == "blob"
+    assert _git_object_exists(layout, orphan, kind="blob")
 
     skipped = repository.maybe_maintain(
         now=started + timedelta(hours=1),
@@ -207,15 +273,14 @@ def test_delayed_maintenance_respects_due_marker_and_unreachable_grace(
         unreachable_grace=timedelta(days=14),
     )
     assert expired.status is GitMaintenanceStatus.COMPLETED
-    with pytest.raises(PackageRepositoryError, match="missing or corrupt"):
-        repository.object_type(orphan)
-    assert repository.object_type(accepted.commit_oid) == "commit"
+    assert not _git_object_exists(layout, orphan, kind="blob")
+    assert _git_object_exists(layout, commit, kind="commit")
 
 
 def test_repository_ensure_cleans_only_strict_crash_temporaries(
     tmp_path: Path,
 ) -> None:
-    layout, repository, _releases = _store(tmp_path)
+    layout, repository = _store(tmp_path)
     stale_ready = layout.state_root / ".repository.ready.0123456789abcdef.tmp"
     stale_maintenance = (
         layout.state_root / ".repository.maintenance.fedcba9876543210.tmp"
@@ -238,7 +303,7 @@ def test_maintenance_timeout_reaps_group_and_next_run_recovers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    layout, repository, _releases = _store(tmp_path)
+    layout, repository = _store(tmp_path)
     original_command = repository._gc_command
     script = (
         "from pathlib import Path; import subprocess, sys, time; "

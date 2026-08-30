@@ -11,49 +11,12 @@ Artifact packed locator、零号哨兵与高频外键/冗余 CHECK 收缩均已�
 
 ## 1. 部署边界与 PostgreSQL 18
 
-项目基线要求 PostgreSQL 18 或更高版本；migration 和 readiness/schema inspection 都会在
-`server_version_num < 180000` 时 fail closed。当前本机环境为：
+项目基线要求 PostgreSQL 18 或更高版本；migration 和 readiness/schema inspection 在
+`server_version_num < 180000` 时 fail closed。只接受唯一 `0001_fresh_schema`，不 upgrade、stamp 或兼容读取
+`0099_final_schema`。Capture 使用普通未分区表；设计不依赖 PostgreSQL core global index。
 
-| 项目 | 实时结果 |
-|---|---|
-| 主集群 | PostgreSQL 18.6，`18/main`，端口 5432，online，checksums on |
-| 旧集群 | PostgreSQL 16，`16/main`，端口 5433，down；仍保留作人工回退材料 |
-| PostgreSQL 18 core global index | 不存在；本项目也不依赖该能力 |
-| Capture 物理表 | 普通未分区表，不是 partitioned table |
-| 本机 live `aichiver` | `0001_fresh_schema`；fresh reset/bootstrap 与实时 drift/catalog 核对已通过 |
-
-旧 `0099_final_schema` 没有被 upgrade、stamp 或伪装成 `0001`；它只保留在已校验备份与隔离 restore
-drill 中。live 数据库现在直接使用新 baseline 的 BIGINT Capture identity、ProjectSecond、无通用软删除
-和 hot/cold URL schema，当前代码仍不接受旧库作为兼容输入。
-
-### 1.1 备份
-
-fresh-baseline 切换前新增了一个 PG18 custom-format 备份：
-
-- `/var/backups/postgresql/aichiver-pre-fresh-baseline-2026-08-14.dump`
-  - SHA-256：`bc5ee96683465a50ae4689b6d35406126400f07597c43158461a51b0ba406287`
-  - `pg_restore --list` 可读；archive 来源和工具版本均为 PostgreSQL 18.6；隔离 restore drill 已恢复
-    26 张旧表、10 行与 `0099_final_schema`，逐表读取后清理临时库。
-
-packed Artifact live reset 前另生成完整数据库备份（包含私有 control schema）：
-
-- `/var/backups/postgresql/aichiver-pre-packed-artifact-reset-2026-08-15.dump`
-  - SHA-256：`1d479748838138e81203343adad2e2c7225ca14f3a948a6b3bab1012c40f60f5`
-  - `pg_restore --list` 与隔离 restore drill 通过；恢复出的 23 张 public 表、control latch、旧 Artifact
-    五列/sequence 和行数均核对后删除临时库。
-- 旧 131-byte orphan file 1 可恢复地保存在
-  `/var/backups/postgresql/aichiver-packfiles-pre-packed-reset-2026-08-15/`，SHA-256 为
-  `36497946efaec1999ab040509875916b6887e663954e0f1b9206d2f384f04a80`。
-
-PG16 → PG18 系统升级前的主 SQL 备份仍保留：
-
-- `/var/backups/postgresql/pre-pg18-final-2026-08-14.sql`
-  - SHA-256：`a5ebe50c76d014b5aa8c2533823b9ef30de31592b2a7a0ac35346df987fc9b20`
-- `/var/backups/postgresql/pre-pg18-2026-08-14.sql`
-- `/var/backups/postgresql/pg16-config-2026-08-14.tar.gz`
-
-本轮不删除 PG16 集群或备份，也没有对 live Aichiver 数据库执行 restore 或集群切换。经用户明确
-授权的 destructive 操作只有 fresh reset/bootstrap；已完成的 restore drill 仅作用于隔离临时库。
+本机集群版本、live reset、备份路径、SHA-256、隔离 restore drill 和当时表/行数都是 2026-08-14～15 的执行证据，统一保留在
+[`persistence-density-execution-plan.md`](persistence-density-execution-plan.md)，不在现行决策中复制为“实时结果”。
 
 ## 2. 最终选择总表
 
@@ -66,9 +29,13 @@ PG16 → PG18 系统升级前的主 SQL 备份仍保留：
 | URL digest | 完整 XXH3-128，原生 UUID 容器，命中后复核原始 `path` |
 | URL 文本 | `original_url` 已删除；由 domain、scheme 和 `path` 无损重建 |
 | 删除 | 通用软删除列、过滤和 revive 路径已删除；不建删除侧表 |
-| Proxy | `proxy_endpoints.id` 及 Capture/session 引用为 `SMALLINT` |
+| Proxy | 集中 proxy pool / session 持久化已删除；仅保留每次请求显式 `proxy_url` transport |
 | 高频 FK | Capture FK、Artifact → ArtifactFile FK 以及指定的 URL/state FK 不落库；完整性由 writer/verifier 保证 |
-| Sweep | 单 coordinator、ID 水位；只持久 `cursor + sweep_started_at` |
+| Content-Type code | `content_type_codes.id` 与 GET/POST Capture、POST URL 引用统一 `SMALLINT`；1..32767，耗尽 fail closed |
+| Blacklist | `apex_blacklist(apex_domain_id PK/FK)`；启动时一次 JOIN 加载 immutable apex set；运行期 `matches()` 零 SQL |
+| Label authority | 持久层 `source_code SMALLINT`：human=2、llm=1；API 仍映射为字符串 source |
+| Rate limit | `duration_seconds INTEGER` + `window_ends_at` + `used_cost`；不持久 `window_started_at` |
+| Sweep | 单 coordinator、ID 水位；持久完整 round snapshot：`cursor/sweep_started_at/fixed_tail/threshold_round/urgency_policy_version` |
 | Replay | nearest 为左右边界 probe；Timemap 为独立 ID keyset page |
 | 分区 | Capture 不分区，也不分库分表 |
 | URL 热冷 | `get_urls` 身份表 + `get_url_states` 1:1 状态表，已采用 |
@@ -86,7 +53,6 @@ PostgreSQL 的 `SMALLINT`、`INTEGER` 和 `BIGINT` 都是有符号类型。项�
 | 身份 | 当前契约 |
 |---|---|
 | URL、FullDomain、ApexDomain、Job、Plan、Label | 接受各自 PostgreSQL signed 类型的完整范围，包括 0 和负数；sequence 从 1 开始只是默认分配策略 |
-| Proxy | 接受 signed `SMALLINT` 完整范围，包括 0 和负数；自动 sequence 的正数寿命不改变数据契约 |
 | Site-AI package | signed `INTEGER`；默认 package 是 0，非默认 workflow 只排除 0，允许负数 |
 | Capture | 31/8/24 frozen layout，必须非负，但 0 合法 |
 | Artifact | 23/40 frozen locator，必须非负，但 0 合法 |
@@ -175,20 +141,19 @@ GET 与 POST 的数值 ID 可能相同；完整身份始终是 `(capture_kind, c
 ```text
 get_captures
   id BIGINT PK, artifact_id BIGINT, url_id INTEGER,
-  content_type_code INTEGER, proxy_endpoint_id SMALLINT NULL,
+  content_type_code SMALLINT,
   http_status SMALLINT NULL, final_url_override TEXT NULL
 
 post_captures
   id BIGINT PK, request_artifact_id BIGINT, response_artifact_id BIGINT,
-  url_id INTEGER, content_type_code INTEGER,
-  proxy_endpoint_id SMALLINT NULL, http_status SMALLINT NULL,
-  final_url_override TEXT NULL
+  url_id INTEGER, content_type_code SMALLINT,
+  http_status SMALLINT NULL, final_url_override TEXT NULL
 ```
 
 `started_at`、`finished_at`、`is_deleted` 不再存在。finish 从 ID 解码；近似 start 为 finish 减去
 `duration_tick * 10ms`。
 
-Capture 的 Artifact、URL、Proxy 和 Content-Type FK 均已删除，目的是避免每次 `10^11` 量级插入的
+Capture 的 Artifact、URL 和 Content-Type FK 均不落库，目的是避免每次 `10^11` 量级插入的
 FK probe。本轮同样删除第 10 节精确列出的高频 URL/state 外键和 Artifact 外键；不将“无外键”
 扩大为所有表的无差别规则。写入端在提交前、reconciliation 和读取端显式验证完整 graph：
 
@@ -197,7 +162,7 @@ FK probe。本轮同样删除第 10 节精确列出的高频 URL/state 外键和
 - XXH3-128 与完整 `path` 重新计算结果一致；
 - request/response Artifact 的 packed locator 可解码，对应 ArtifactFile 存在，且 offset、
   size/content identity 与 packfile 边界完整；
-- Content-Type code 与非空 Proxy 引用存在且相符；
+- Content-Type code 可按 codebook 正常解码；
 - HTTP status 和 `final_url_override` 合法；与原 URL 相同的冗余 override 也拒绝。
 
 nearest 先确定最近 Capture，再验证被选中的 graph；损坏时 fail closed，不回退到更远记录。取消 FK
@@ -222,8 +187,8 @@ UUID(bytes=XXH3-128(persisted_path.encode("utf-8")))
 PG18 CI benchmark 后，热冷拆分已采用：
 
 - `get_urls`：几乎只读的身份行；
-- `get_url_states`：以 `url_id` 为 PK 的 1:1 窄状态行，保存 attempt/success、最近 Capture/status、
-  score、failure、suppression 和 error code。
+- `get_url_states`：以 `url_id` 为 PK 的 1:1 窄状态行，保存 attempt/success、status、score、failure、
+  suppression 和 error code；**不保存 latest Capture pointer**，最新 GET Capture 由 `(url_id,id)` 索引 `MAX(id)` 推导。
 
 相对 counterfactual 单表默认布局，拆分使初始 heap+index 从 304.01 增至 362.00 B/URL（+19.08%），
 一次性 insert 时间 +125.40%、insert WAL +30.34%；但每次 attempt WAL 从 474.49 降为 235.66 B
@@ -234,33 +199,36 @@ PG18 CI benchmark 后，热冷拆分已采用：
 ## 7. 删除与 Proxy
 
 平台通用 `is_deleted/deleted_at/include_deleted/revive` 语义已经删除，也没有 `deleted_captures` 侧表。
-显式 package 治理删除、active/waiting、proxy health/enabled 和 URL suppression 是各自业务状态，不属于
-通用软删除。
+显式 package 治理删除、active/waiting 和 URL suppression 是各自业务状态，不属于通用软删除。
 
-`proxy_endpoints.id`、Capture proxy 引用和 session sticky proxy 引用为 `SMALLINT`。常规 sequence
-自然从 1 生成，因此自动生成空间的实际寿命上限仍是 32,767；达到上限前必须升级 schema，
-不能 wrap 或复用。但数据契约不增加通用 `id > 0` CHECK 或重复的应用层正数校验。
-Proxy 属于低速窄 ID，sequence cache 保持 1。
+集中 proxy pool、`proxy_endpoints`/`capture_proxy_endpoints` 持久化、apex sticky session 和 Capture 上的
+proxy endpoint identity 都已删除。**保留的能力只有显式 per-request `proxy_url`**：调用者为一次 HTTP/
+browser/archive 请求选择具体 URL transport；它不进入数据库身份，也没有 pool health、weight、cooldown、
+sequence 或 readiness 状态面。
 
 ## 8. Sweep
 
-Sweep 保持 `get_urls.id` 升序水位扫描，不改成优先队列，也没有持久 claim lease。唯一持久状态是：
+Sweep 保持 `get_urls.id` 升序水位扫描，不改成优先队列，也没有持久 claim lease。持久化的是一个完整
+round snapshot：
 
 ```text
 sweep_state(id SMALLINT PK CHECK id=1,
             cursor INTEGER NOT NULL,
-            sweep_started_at INTEGER NULL)
+            sweep_started_at INTEGER NOT NULL,
+            fixed_tail INTEGER NOT NULL,
+            threshold_round INTEGER NOT NULL,
+            urgency_policy_version VARCHAR(64) NOT NULL)
 ```
 
-`sweep_completions`、durable `round_number` 和 marker 查询均已删除。queue、fixed tail、scan position、
-in-flight 和完成前缀都留在单 coordinator 进程内。
+`sweep_completions`、durable per-item marker 和 claim 表均不存在。in-flight 与完成前缀留在单 coordinator
+进程内；`fixed_tail/threshold_round/policy_version` 持久化用于重启后恢复同一轮的确定边界与策略状态。
 
 只有所有已选中的较小 ID 都结算后，volatile cursor 才能推进。默认每 1,024 个 settled item 或 30 秒
 flush 一次，barrier/clean shutdown 尽力 flush。持久 cursor 可以落后，绝不能领先未完成项。
 
-重启从持久 cursor 后继续；`get_url_states.last_attempted_at >= sweep_started_at` 的 URL 跳过。cursor 滞后
-主要造成有界重复；用户已接受近似恢复，不为追求 exactly-once 恢复 marker 表。round tail 不持久化，重启
-重新 snapshot。换轮在一个事务中写 `cursor=0` 和严格递增的数据库 ProjectSecond；数据库秒未前进或回退时
+重启从持久 cursor/fixed tail/threshold round 继续；`get_url_states.last_processing_attempted_at >= sweep_started_at`
+的 URL 跳过。cursor 滞后主要造成有界重复；不为追求 exactly-once 恢复 marker 表。换轮在一个事务中写新的
+fixed tail、`cursor=0`、threshold/policy snapshot 和严格递增的数据库 ProjectSecond；数据库秒未前进或回退时
 在事务外短轮询，horizon 到达则 fail closed。
 
 该契约只覆盖一个数据库、一个 coordinator、进程内多个 worker。多个独立 coordinator 需要新的 leader/
@@ -303,7 +271,6 @@ Artifact 表收缩为：
 ```text
 artifacts
   id          BIGINT PRIMARY KEY
-  created_at  ProjectSecond INTEGER NOT NULL DEFAULT ProjectSecond-now
   content_key UUID NOT NULL UNIQUE
 ```
 
@@ -319,8 +286,8 @@ file_id     = artifact_id >> 40
 offset      = artifact_id & ((1 << 40) - 1)
 ```
 
-`artifacts.file_id`、`artifacts.offset`、Artifact Identity/sequence 以及 Artifact → ArtifactFile FK
-全部删除。`created_at` 仍是独立 ProjectSecond，不打入 ID。`content_key` 继续为
+`artifacts.file_id`、`artifacts.offset`、`artifacts.created_at`、Artifact Identity/sequence 以及
+Artifact → ArtifactFile FK 全部删除。时间事实由引用它的 Capture ID 表达；`content_key` 继续为
 5-byte logical size + 11-byte XXH3-128 prefix；`size_bytes` 从它推导，`storage_path`、
 `file_id` 和 `offset` 从 ID 推导，不再落冗余列。
 
@@ -337,7 +304,7 @@ scope 和同一项目初始化临界区中
 
 ```text
 artifact_files(id=0, written_bytes=1)
-artifacts(id=0, created_at=<initializer ProjectSecond>, content_key=artifact_content_key(b""))
+artifacts(id=0, content_key=artifact_content_key(b""))
 <local_artifact_root>/packfiles/00000000000000000000.pack   # 物理初始长度 1 byte
 ```
 
@@ -352,8 +319,7 @@ pack 0，fsync 文件与目录，再于数据库事务中建立/核对两行。�
 创建但尚未写入的 0-byte file 0，重试可完成首字节；若留下精确 1-byte NUL file 0 但 DB
 事务未 commit，重试可继续完成 DB 阶段。已 commit 的 DB 哨兵则使文件路径
 只读验证。任何路径都不覆盖、截断或“修复”已有 pack 0。就绪门必须在三个事实缺任一或
-不一致时 fail closed。Artifact 0 的 `created_at` 保存首次成功初始化的 operational
-ProjectSecond；重入不改写它，它也不改变第 3 节的固定 epoch。
+不一致时 fail closed。Artifact 0 不保存独立创建时间；重入只核对 identity/packfile 三事实，不改写它们。
 初始化后 file 0 是普通 packfile；其 `written_bytes` 和物理长度可随后续 payload 增大，但字节 0
 必须永远为 NUL，且物理长度不得小于已 commit 的 `written_bytes`。
 
@@ -377,9 +343,9 @@ file ID。这是运维/格式不变量，按当前容量不可能逼近，故不
 - `post_urls.request_content_type_code` 外键；
 - Artifact → ArtifactFile 外键（随 `artifacts.file_id` 列一同消失）。
 
-同时删除 GET/POST Capture `id > 0`、Proxy ID `1..32767`、Artifact `created_at >= 0`、
-`get_url_states.last_attempted_at >= 0` 和 `last_success_at >= 0` CHECK；后三者只重复
-ProjectSecond codec 的非负契约。不建立“所有 ID 必须为正”的数据库
+同时删除 GET/POST Capture `id > 0`、Artifact `created_at >= 0`，以及
+`get_url_states` processing/fetch time 与五个 error/counter/version domain CHECK；这些范围由中央
+ID/ProjectSecond codec 或写入边界保证。不建立“所有 ID 必须为正”的数据库
 或应用层通用 validator；普通 sequence 可继续自然从 1 生成，但正数不是这些主键的
 持久契约。Capture 只按 31/8/24 位布局产生非负 ID，`id=0` 不禁止；公开 wire
 因此使用 canonical nonnegative decimal string。
@@ -387,20 +353,21 @@ ProjectSecond codec 的非负契约。不建立“所有 ID 必须为正”的�
 删除这些 FK/CHECK 为减少高频写入 probe 和重复校验，不是每行存储节省；FK、CHECK
 和 NOT NULL 本身不在每行携带一份约束数据。PK、`artifacts.content_key` UNIQUE、GET/POST URL
 identity UNIQUE、domain/code get-or-create UNIQUE、nearest/provenance 索引与必要 NOT NULL 保留。
-rate-limit window duration/order、Sweep singleton/cursor、error-code domain 以及其余低频表中明确保护
-ProjectSecond 的 CHECK 也保留。当前 metadata 没有 HTTP status、score、topic score、uncertainty 或
-failure-count CHECK；不为配合文档反向新增它们。
+`apex_rate_limit_windows` 的 4 条 duration/order/ProjectSecond CHECK 也已删除；`GetUrlState` 越界 error code
+由 `SignedInt16Enum(..., unknown_result=UNKNOWN)` fail closed 解码，官方 writer 负责 counter/version 范围。
+保留的是 Sweep snapshot、LLM workflow、frontend shape、label provenance/size 等低频持久状态 CHECK。当前 metadata
+没有 HTTP status、score、topic score 或 uncertainty CHECK；不为配合文档反向新增它们。
 删除 FK 后，writer/readiness/graph verifier 必须对应验证引用完整性；raw SQL 可制造悬空引用
 是明确接受的风险。
 
 ### 10.5 其他物理参数
 
-PG18 CI benchmark 后的其他选择不变：
+带日期的 PG18 benchmark、参数和精确结果见执行记录；现行选择是：
 
 - `get_urls.id`、`post_urls.id` 使用 Identity `CACHE 1024`；Artifact 不使用 sequence；
 - 其他低速或窄 ID sequence 保持 `CACHE 1`；Capture 和 SweepState 不使用 sequence；
-- 不设置表级 fillfactor；实测最高 HOT 也只有 34.85%，不足以冻结 80/85/90 任一值；
-- 不全局设置 LZ4；当前服务器 `default_toast_compression=pglz`，真实 cookies/evidence 分布尚未测；
+- 不设置表级 fillfactor，已有小规模证据不足以冻结 80/85/90 任一值；
+- 不全局设置 LZ4，真实 cookies/evidence 分布尚未测；
 - 不默认增加 BRIN；时间范围可先转换成 Capture ID 边界并用现有 B-tree；
 - 不写入固定 autovacuum 参数，等待更大、超 shared_buffers 的稳态测试。
 
@@ -413,45 +380,47 @@ PG18 CI benchmark 后的其他选择不变：
 ### 11.2 transient outcome
 
 `routing_indeterminate`、`rate_limited`、`platform_persistence_failed` 是 requeue 后立即返回的 transient
-outcome，不写入 `last_error_kind`。
+outcome，不写入 processing 或 fetch error fact。
 
-### 11.3 last_error_kind
+### 11.3 processing/fetch error kind
 
-suppression_reason 保留自由文本，不做 codebook。last_error_kind 的生产写入 inventory 已完成：普通失败
-只能经 normalize_error_kind 收敛为 21 个稳定值；成功、operator retry 和 workflow reset 只写 NULL；读取端
-只判断 NULL/非 NULL 或输出 wire string，不按具体字符串驱动持久逻辑。routing_indeterminate、rate_limited、
-platform_persistence_failed 是 requeue 后立即返回的非持久调度结果，不会写入 last_error_kind。
+2026-08-19 的 fact split 把原 `last_error_kind` 改成
+`last_processing_error_kind` 与 `last_fetch_error_kind`。两列都使用 `GetUrlErrorKind` nullable
+`SMALLINT` adapter，wire/API 保持稳定字符串；精确 CHECK 允许 NULL 或冻结 code，raw SQL 非法值 fail closed。
 
-因此 get_url_states.last_error_kind 冻结为 nullable SMALLINT，并由 GetUrlErrorKind adapter 保持 wire/API
-字符串不变。初始 code 表为：auth_error=0、challenge_blocked=1、configuration_error=2、conflict=3、
+processing failure 经统一 failure-kind normalization 写 `last_processing_error_kind`；completed/skipped、operator retry 和
+workflow reset 清空它。
+
+默认 selected canonical GET 的 success 随 terminal root transaction 写 fetch attempted/success/status 并清
+`last_fetch_error_kind`。transport failure 使用 selection 时冻结的 attempted/success/status/error 四字段 baseline，以
+`IS NOT DISTINCT FROM` 做 CAS：写新的 attempted/error、清 status，并保留上一次 success。operation 同时异常时 processing 与
+fetch failure 在同一独立短事务原子提交；caught failure 后返回 deferred 时只写 fetch failure。stale baseline 使整个对应
+transaction rollback，不能覆盖并发新 observation。其他 URL、POST、自建 client 或后续解析异常不自动写 fetch fact。
+
+共享初始 code 表为：auth_error=0、challenge_blocked=1、configuration_error=2、conflict=3、
 historical_acceptance_fail=4、network_error=5、not_found=6、permission_denied=7、quota_exhausted=8、
 record_assert_fail=9、render_assert_fail=10、runtime_error=11、script_error=12、site_ai_runtime_error=13、
 storage_error=14、structure_assert_fail=15、timeout=16、unavailable=17、unknown_route=18、
-validation_error=19、worker_error=20。后续只能追加新 code，已发布 code 永不重排或复用。这个决定只确认
-编码边界；精确 CHECK 允许 NULL 或上述 code，并让绕过 ORM 的非法 raw SQL 写入 fail closed，不建立逐行
-探测的 codebook 外键表。未以未知 NULL 比例夸大容量收益。
+validation_error=19、worker_error=20。后续只能追加新 code，已发布 code 永不重排或复用；不建立逐行探测的 codebook
+外键表，也不以未知 NULL 比例夸大容量收益。
 
 ## 12. Benchmark 口径与剩余风险
 
-已完成报告为
-`benchmark-results/persistence-hot-paths-pg18-ci-2026-08-14.json`，SHA-256
-`ea245917e38c25e44a2dc2208f069a460513ac35147214a0de8091d8e78d4b55`。它使用 100k URL/digest、2 次
-update pass、80 次 lookup/position、2k 合成 TOAST 行、100k sequence calls × 3 trials/4 workers 的
-PG18.6 CI 快档，状态为 `ok`，scratch database 已删除。它证明相对布局和查询形态，不证明 `10^11` 行的
-绝对延迟、vacuum/freeze/reindex 时长或 TB 级故障恢复。
+2026-08-14 PG18 CI 快档的报告、SHA-256、参数、精确结果和 scratch database 清理证据统一见
+[`persistence-density-execution-plan.md`](persistence-density-execution-plan.md)。它只支持相对布局与查询形态决策，
+不证明 `10^11` 行绝对延迟、vacuum/freeze/reindex 时长或 TB 级故障恢复。
 
-XXH3 UUID 的 heap+identity index 相对 SHA-256 BYTEA 小 14.0%，约少 40.96 B/URL；nearest 的
-1/1k/100k capture-per-URL 档均为双索引 probe、无 SeqScan。以下非发布阻塞的容量与运维证据尚待完成：
+以下非发布阻塞的容量与运维证据尚待完成：
 
 - 10M 人工容量档（一次运行被主机意外重启中断，没有完整报告，不能计为通过）；
 - 数据量超过 shared_buffers 的对照；
 - 真实 cookies/evidence TOAST 样本；
 - autovacuum 参数档；
 - TB 级单表 REINDEX/freeze/恢复演练；
-- TB 级或大数据量 restore drill（当前只完成小型旧库的隔离恢复证明）。
+- TB 级或大数据量 restore drill。
 
-CI WAL 包含 FPI/checkpoint 与 server-wide sequence 噪声，因此只作为相对证据。原先“4～5 TB heap”或
-“5 倍写放大下降”的说法不再作为验收事实。
+已有 CI WAL 含 FPI/checkpoint 与 server-wide sequence 噪声，只能作相对证据；“4～5 TB heap”或“5 倍写放大下降”
+不作为验收事实。
 
 ## 13. 不可逆约束
 

@@ -3,7 +3,8 @@ import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-q
 import { CirclePause, Play } from 'lucide-react';
 import { crawlApi, crawlKeys } from '../api';
 import type { CrawlPlanItem } from '../types';
-import { CursorLoadMore, PageSection, QueryState, StatusBadge, formatUnix } from '@/shared/components/Console';
+import { CursorLoadMore, PageSection, QueryState, StatusBadge } from '@/shared/components/Console';
+import { formatTimestamp } from '@/shared/lib/format';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
 import { useToast } from '@/shared/lib/toast';
 
@@ -42,7 +43,7 @@ export const PeriodicState = () => {
   return (
     <PageSection title="Crawl Plans">
       <QueryState loading={plans.isPending} error={!planItems.length ? plans.error : null} staleError={planItems.length && !plans.isFetchNextPageError ? plans.error : null} empty={!planItems.length} emptyLabel="No crawl plans are configured" refreshing={plans.isFetching && !plans.isPending && !plans.isFetchingNextPage} onRetry={() => void plans.refetch()}>
-        <div className="data-list dense">{planItems.map((row) => <div className="data-row" key={row.id}><div><strong>{row.task_name}</strong><small>Package #{row.site_ai_package_id} · {row.apex_domain_id === null ? 'all apexes' : `apex #${row.apex_domain_id}`} · next {formatUnix(row.next_run_at)} · every {row.interval_seconds}s · failures {row.consecutive_failures}{row.last_error ? ` · ${row.last_error}` : ''}</small></div><div className="row-tools"><StatusBadge tone={row.enabled ? 'ok' : 'warn'}>{row.enabled ? 'enabled' : 'disabled'}</StatusBadge><button className="icon-button secondary" type="button" disabled={update.isPending} title={row.enabled ? 'Disable plan' : 'Enable plan'} aria-label={row.enabled ? `Disable ${row.task_name}` : `Enable ${row.task_name}`} onClick={() => update.mutate({ id: row.id, expectedScheduleVersion: row.schedule_version, enabled: !row.enabled })}>{row.enabled ? <CirclePause size={16} /> : <Play size={16} />}</button></div></div>)}</div>
+        <div className="data-list dense">{planItems.map((row) => <div className="data-row" key={row.id}><div><strong>{row.task_name}</strong><small>Package #{row.site_ai_package_id} · {row.apex_domain_id === null ? 'all apexes' : `apex #${row.apex_domain_id}`} · next {formatTimestamp(row.next_run_at)} · every {row.interval_seconds}s · failures {row.consecutive_failures}{row.last_error ? ` · ${row.last_error}` : ''}</small></div><div className="row-tools"><StatusBadge tone={row.enabled ? 'ok' : 'warn'}>{row.enabled ? 'enabled' : 'disabled'}</StatusBadge><button className="icon-button secondary" type="button" disabled={update.isPending} title={row.enabled ? 'Disable plan' : 'Enable plan'} aria-label={row.enabled ? `Disable ${row.task_name}` : `Enable ${row.task_name}`} onClick={() => update.mutate({ id: row.id, expectedScheduleVersion: row.schedule_version, enabled: !row.enabled })}>{row.enabled ? <CirclePause size={16} /> : <Play size={16} />}</button></div></div>)}</div>
         <CursorLoadMore hasMore={plans.hasNextPage} loading={plans.isFetchingNextPage} error={cursorLoadError(plans)} onLoad={() => void plans.fetchNextPage()} onRetry={() => void plans.fetchNextPage()} />
       </QueryState>
     </PageSection>

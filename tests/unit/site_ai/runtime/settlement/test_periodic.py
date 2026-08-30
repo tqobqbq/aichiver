@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 from uuid import UUID
 
 import pytest
@@ -26,7 +24,7 @@ from aichiver.site_ai.runtime.context.controls import (
     PeriodicPlanView,
 )
 
-from aichiver.site_ai.runtime.settlement import OperationSelectionConflict
+from aichiver.site_ai.runtime.settlement.errors import OperationSelectionConflict
 
 from aichiver.site_ai.runtime.settlement.periodic import (
     apply_periodic_mutation_overlay,
@@ -54,16 +52,14 @@ class _RecordingSession(Session):
 
     def execute(self, statement, params=None, **kwargs):
         del kwargs
-        self.statements.append((str(statement), dict(params or {})))
+        sql = str(statement)
+        self.statements.append((sql, dict(params or {})))
+        if "pg_advisory_xact_lock" in sql:
+            return _Result(1)
         rowcount = (
             self.rowcounts.pop(0) if len(self.rowcounts) > 1 else self.rowcounts[0]
         )
         return _Result(rowcount)
-
-    def get_bind(self, mapper=None, *, clause=None, bind=None, **kwargs):
-        del mapper, clause, bind, kwargs
-        return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
-
 
 def test_periodic_settlement_matches_complete_frozen_selection() -> None:
     selection = PeriodicSelection(

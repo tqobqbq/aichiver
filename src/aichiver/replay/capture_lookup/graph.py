@@ -17,7 +17,6 @@ from aichiver.db.models import (
     GetUrl,
     PostCapture,
     PostUrl,
-    ProxyEndpoint,
 )
 
 from .models import ReplayGraphError, ReplaySelection, _ReplayGraph
@@ -39,7 +38,6 @@ def _get_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
             ArtifactFile.written_bytes,
             ContentTypeCode.id,
             ContentTypeCode.name,
-            ProxyEndpoint.id,
         )
         .select_from(capture_ids)
         .join(GetCapture, GetCapture.id == capture_ids.c.capture_id)
@@ -55,14 +53,12 @@ def _get_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
             ),
         )
         .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
-        .outerjoin(ProxyEndpoint, ProxyEndpoint.id == GetCapture.proxy_endpoint_id)
         .options(
             load_only(
                 GetCapture.id,
                 GetCapture.artifact_id,
                 GetCapture.url_id,
                 GetCapture.content_type_code,
-                GetCapture.proxy_endpoint_id,
                 GetCapture.http_status,
                 GetCapture.final_url_override,
             ),
@@ -70,7 +66,6 @@ def _get_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
                 GetUrl.id,
                 GetUrl.full_domain_id,
                 GetUrl.is_https,
-                GetUrl.path_digest,
                 GetUrl.path,
             ),
             load_only(
@@ -96,7 +91,6 @@ def _get_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
             response_written_bytes=response_written_bytes,
             response_content_type_id=response_content_type_id,
             response_content_type_name=response_content_type_name,
-            proxy_id=proxy_id,
         )
         for (
             capture,
@@ -111,7 +105,6 @@ def _get_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
             response_written_bytes,
             response_content_type_id,
             response_content_type_name,
-            proxy_id,
         ) in db.execute(statement).all()
     ]
 
@@ -136,7 +129,6 @@ def _post_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
             response_file.written_bytes,
             response_content_type.id,
             response_content_type.name,
-            ProxyEndpoint.id,
             request_artifact,
             request_file.id,
             request_file.written_bytes,
@@ -163,7 +155,6 @@ def _post_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
             response_content_type,
             response_content_type.id == PostCapture.content_type_code,
         )
-        .outerjoin(ProxyEndpoint, ProxyEndpoint.id == PostCapture.proxy_endpoint_id)
         .outerjoin(
             request_artifact,
             request_artifact.id == PostCapture.request_artifact_id,
@@ -186,7 +177,6 @@ def _post_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
                 PostCapture.response_artifact_id,
                 PostCapture.url_id,
                 PostCapture.content_type_code,
-                PostCapture.proxy_endpoint_id,
                 PostCapture.http_status,
                 PostCapture.final_url_override,
             ),
@@ -195,7 +185,6 @@ def _post_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
                 PostUrl.full_domain_id,
                 PostUrl.request_content_type_code,
                 PostUrl.is_https,
-                PostUrl.path_digest,
                 PostUrl.path,
             ),
             load_only(
@@ -225,7 +214,6 @@ def _post_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
             response_written_bytes=response_written_bytes,
             response_content_type_id=response_content_type_id,
             response_content_type_name=response_content_type_name,
-            proxy_id=proxy_id,
             request_artifact=request,
             request_file_id=request_file_id,
             request_written_bytes=request_written_bytes,
@@ -245,7 +233,6 @@ def _post_graphs(db: Session, capture_ids: Subquery) -> list[_ReplayGraph]:
             response_written_bytes,
             response_content_type_id,
             response_content_type_name,
-            proxy_id,
             request,
             request_file_id,
             request_written_bytes,

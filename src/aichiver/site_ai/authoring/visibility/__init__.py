@@ -1,1 +1,0 @@
-"""Model-boundary visibility auditing."""

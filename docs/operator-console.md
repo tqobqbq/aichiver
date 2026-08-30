@@ -21,20 +21,21 @@
 
 | Path | 页面 | 日常用途 |
 |---|---|---|
-| `/overview` | Overview | execution、disabled learning、governance、authoring 四平面 readiness，以及存储、frontier 和近期执行摘要 |
+| `/overview` | Overview | execution、configured-disabled learning、governance、authoring 四平面 readiness，以及存储、frontier 和近期执行摘要 |
 | `/archive` | Archive | 搜索 URL 身份、遍历完整 GET/POST 历史、查看 dossier、生成回放链接 |
 | `/crawl` | Crawl | 手工 GET/POST、frontier retry/suppress、domain、crawl plan 和 execution trace |
-| `/site-ai` | Site AI | apex current/pending/waiting、unfinished jobs、candidate diff/files、人工审核和 accepted package files |
+| `/site-ai` | Site AI | apex current/pending/waiting、unfinished jobs、candidate diff/files、人工审核和 current package files |
 | `/data` | Data | 表规模、列定义、存储估算和受控的服务端分页浏览 |
-| `/review` | Review | Topic Relevance 及三类 append-only 人工标签、历史与纠错 |
+| `/review` | Review | 页面主题价值、术语候选、两类通用 capture 标签，以及 durable learning 状态 |
 | `/settings` | Settings | 白名单运行参数的 default、override、active、pending 和 reset |
 
 每页有独立 loading、empty、error、stale 和 retry 状态。顶栏 Auto refresh 只刷新当前页面的数据；手动
 刷新也不会使其他页面的 query 失效。
 
-Overview 不再用一个 Site-AI 状态覆盖全部能力。Execution 同时显示 runtime 与数据库/存储硬门；Learning 当前固定显示
-disabled；Governance 独立显示 workflow/reconciler 和 package facts；Authoring 独立显示 runtime、preflight 与 provider。
-authoring unavailable 不应被解释为 accepted package 无法 render/process。
+Overview 不再用一个 Site-AI 状态覆盖全部能力。Execution 同时显示 runtime 与数据库/存储硬门；Learning 当前按 API slot
+和版本化 policy 显示 disabled，这表示尚未激活而非代码机制不存在；Governance 独立显示 workflow/reconciler 和 package facts；
+Authoring 独立显示 runtime、preflight 与 provider。
+authoring unavailable 不应被解释为 current package 无法 render/process。
 
 API 进程不是 coordinator，不取得 coordinator leadership，也不提供单步派发 URL 的 HTTP 入口。Frontier 与 periodic
 执行由单独的 CLI coordinator 进程负责；`frontier-loop`、`periodic-run` 和 `run-topic` 竞争同一个 PostgreSQL session
@@ -82,10 +83,16 @@ Manual Capture 支持 GET 与 POST。POST 需要显式 Content-Type 和 request 
 Crawl Plans 和 Executions 各自分页；选中执行事实后可查看 capture trace。
 
 Frontier 状态同时显示 persisted cursor 和 volatile cursor。后者是当前进程已经安全结算的前缀，可以暂时
-领先前者；系统按批次或时间间隔刷盘，crash 后从 persisted cursor 重扫，并用本轮 attempt 时间跳过已提交
-请求。数据库没有逐 URL completion marker 或 round number，因此运维上应接受少量重复扫描，不应把两个
+领先前者；系统按批次或时间间隔刷盘，crash 后从 persisted cursor 重扫，并用本轮 processing attempt 时间跳过已提交
+请求。数据库另持久本轮 `fixed_tail/threshold_round/urgency_policy_version`，但没有逐 URL completion marker 或 round number，
+因此运维上应接受少量重复扫描，不应把两个
 cursor 的短暂差值当成数据丢失。`get_urls.id`使用 sequence cache，ID gap也属正常；cursor是水位而非
 已处理行数。
+
+Frontier 行将 processing 与 standard fetch 分开显示。processing error表示 package operation 结算失败；fetch error只表示默认
+`fetch-url` 对 selected canonical GET 的 transport failure。HTTP 4xx/5xx 是已取得 response，显示 HTTP status而不是 transport
+error；其他 URL、POST、browser或package自建client不会自动写这些字段。Retry只清 processing eligibility，不抹掉历史
+fetch/capture facts。
 
 POST 是 fire-once 请求，不进入 GET sweep，也不会由框架自动重试。操作按钮处于 pending 时会禁用，
 避免重复提交。
@@ -97,33 +104,42 @@ Site AI 页面以 apex 为入口，明确显示：
 - current package：当前已提交 live binding；
 - pending package：尚未激活的下一 binding；
 - waiting：该 apex 是否有生成、验证、审核、发布或删除结算；
-- unfinished jobs：operation、state、target、latest instruction、candidate digest、`claim_epoch` 和更新时间；
-- accepted packages：`updating/active`、current/pending 引用数和只读 package files。
+- unfinished jobs：operation、state、target、latest instruction、`candidate_commit_oid`、`claim_epoch`和更新时间；
+- packages：`updating/active`、`current_commit_oid`、current/pending引用数和只读revision files。
 
-Start workflow 可以让 LLM 决定生成或复用，也可以针对已有非零 package 发起 change/repair。package `0`
-不进入 Site-AI 修改或删除。模型只写 Git 外 candidate，不能覆盖 accepted ref 或 runtime release。
+Start workflow可以让LLM决定生成或复用，也可以针对已有非零package发起change/repair。Package 0不进入Site-AI修改或删除，
+它直接随主应用Git/deployment更新。模型只写Git外candidate目录；宿主提交Git commit，模型不能直接修改job/revision ref或DB
+`current_commit_oid`。
 
-只有完整 validation 成功并固定 digest 的 job 进入人工审核。页面显示同一 digest 的 diff、candidate files
-和 validation summary。人工动作只有：
+只有exact candidate commit完整validation成功的job进入人工审核。页面显示同一commit相对base/current revision的diff、candidate
+files和validation summary。人工动作只有：
 
 - Request changes：提交最新修改意见，保持 waiting，LLM 修改后重新完整验证；
 - Reject：按 create/change/repair/recovery 分支删除新行或恢复/保持 package 状态；
-- Accept：提交 accepted source并正式只运行 `prepare`，成功后原子激活；
+- Accept：冻结candidate commit，纯解析根目录可选strict`frontend.json`，确保immutable revision ref和runtime/frontend cache可用，
+  然后正式只运行`prepare`；成功时在同一DB COMMIT中更新`current_commit_oid`、冻结frontend facts并原子激活；
 - Cancel：请求 workflow 可恢复地停止，不强杀后假装已经结算。
 
-页面把当前 job `claim_epoch` 作为 review epoch；审核请求同时携带 expected candidate digest 和
-`expected_review_epoch`，`activation_failed` 修改虽无 digest 也必须携带 epoch。过时请求返回冲突；即使
-新审核轮生成相同 digest，旧 epoch 也不能命中。人工等待期间不持有数据库 transaction 或跨 operation 的
-运行时锁。package files只读，任何修改都必须经过新 candidate、validation和人工 accept。
+validation成功后若本轮产生可复用knowledge proposal，页面通过独立的inspect/promotion操作展示每个topic。人工必须核对并可编辑
+目标path与通用内容，确认generic-knowledge attestation后逐项显式Promote；promotion以job、apex、candidate commit、review epoch、
+proposal manifest和approved-file baseline做CAS。Accept只推进package activation，**绝不隐式promotion**；未晋升proposal在terminal cleanup中删除。
 
-审核、修改和取消命令以 job state、candidate digest 和 review epoch 做 CAS，每次只打开完成一次协调
-读取或写入所需的短 session/transaction。涉及 Git、candidate 或 release 的路径由 per-package asset lock
-串行化，并在锁内重新读取 durable facts；模型运行和人工等待不占用数据库 transaction。
+页面把当前job `claim_epoch`作为review epoch；审核请求同时携带`expected_candidate_commit_oid`和
+`expected_review_epoch`。过时请求返回冲突；即使新审核轮复用相同commit，旧epoch也不能命中。人工等待期间不持有数据库
+transaction或跨operation运行时锁。revision files只读，任何源码修改都必须形成新candidate commit并重新validation。
+
+审核、修改和取消命令以job state、candidate commit和review epoch做CAS，每次只打开完成一次协调读取或写入所需的短
+session/transaction。涉及Git、candidate或commit export的路径由job/package lock串行化并重新读取durable facts；模型运行和人工
+等待不占用数据库transaction。Git ref只保持object reachable，不表示accepted/current；current revision只看DB。
+
+Authoring LLM拥有正式数据库完整SQL。它在generation期间执行并提交的DDL/DML可能立即进入真实数据库，Reject、validation
+rollback或Cancel不会自动撤销。Console必须把这一事实展示为受信Authoring操作边界，不得给operator造成“接受前无数据库effect”
+的错觉。
 
 Delete 对非零 package 建立可恢复 fence并为引用 apex选择 replacement；它不删除任何业务表。若部署中的
 delete coordinator尚未通过 readiness/集成验证，UI/API应明确失败，不能退化成直接删除 package row。
 删除请求的首个 fencing 事务只提交 durable intent，不等待可能由正在运行的 authoring process 持有的
-asset lock；真正清理 Git/candidate/runtime 时才取得 asset lock 并重新复核 delete fence。
+asset lock；真正清理job/revision refs、candidate workspace和可重建runtime/frontend cache时才取得asset lock并重新复核delete fence。
 
 ## Data 与 Review
 
@@ -131,11 +147,27 @@ Data 默认使用 PostgreSQL planner estimate，不为大表自动执行精确 `
 分页均在后端完成；credential 等敏感列遮蔽，artifact 正文不内联，也没有任意 SQL 控制台。当前唯一
 数据库基线是 PostgreSQL 18，Capture 表不分区；控制台不提供旧版本或分区路由兼容层。
 
-Review 聚合四类判断：Topic Relevance 使用 `topic_page_labels`，继续影响已有主题学习链路；Capture
-Quality、Search Relevance 和 Link Importance 写入 `human_labels`。通用标签是append-only，人为纠错通过
-追加新记录完成，当前值取 `(created_at, id)` 最新者。除 Topic Relevance 外，其他标签在出现明确消费者
-前只代表可查询的人类事实，不应理解为已经改变模型或调度。统一record/extraction-quality subject已删除，
-不能恢复为package输出索引。
+页面主题审核从最新完整 GET capture 的正文/DOM 生成有界 FeatureVector；浏览器不能提交或覆盖训练 X。
+`strong/weak/irrelevant` 与 immutable X 一起 append 到 `topic_page_labels`，`abstain` 不建行。权威顺序固定为
+human 高于 LLM，同级按 `(created_at, id)` 最新者生效；纠错永远追加新事实。训练重建只读每 URL 的权威
+label/blob，不读取被标签回写后的 frontier score，因此不会发生 label leakage。
+
+投影只更新当前 `D/E1/V`：strong 令 D/V 为 1；weak 的 D 为 0.4；irrelevant 的 D 为 0。已有 E1 时按
+`V=1-(1-D)(1-E1)` 重算；E1 未知时 weak 只保证 V 不低于 0.4，irrelevant 保留旧 V。irrelevant 不等于
+suppression，suppression 仍由 operator/package 独立拥有；weak/irrelevant 也不伪造新的 uncertainty。
+
+页面卡显示 readable text、关键词、DOM evidence、page-direct mean/trust/disagreement 和当前 D/E1/V。
+Blind mode 会隐藏模型提示；快捷键可提交 strong/weak/irrelevant/abstain，成功后本地前进到下一项。
+历史明确展示 human/LLM provenance，并说明 correction 不会追溯撤销旧 link-head gradients。
+
+Learning Status 只读取三个 family 的 committed manifest 与数据库 `SweepState`，显示 lineage、schema、
+calibration、update/sample counts、threshold/fixed-tail/policy version。RPC latency、fast-lane size 和未 checkpoint
+计数不进入该 API。exact-expansion/lower-bound/weak-expansion 尚无独立 durable receipt 时明确显示 unavailable，
+不得以 live counter 或伪造的 0 代替。
+
+通用 `human_labels` 现在只承载 Capture Quality 与 Search Relevance；旧 `link_importance` 已删除，链接学习
+只接受由抓取结果产生的 bounded fast feedback，不提供人工 link-importance gold。通用标签仍 append-only，
+当前值取 `(created_at, id)` 最新者。统一 record/extraction-quality subject 也已删除，不能恢复为 package 输出索引。
 
 ## Settings 生效方式
 
@@ -144,18 +176,17 @@ Quality、Search Relevance 和 Link Importance 写入 `human_labels`。通用标
 
 `next-run` 参数在下一次对应操作边界读取：
 
-- `default_request_timeout_seconds`、`default_playwright_timeout_seconds`；
-- `max_link_candidates_per_page`、`frontier_model_save_every_updates`；
-- `escalation_enabled`、`escalation_max_tiers`、`proxy_pool_enabled`、`proxy_cooldown_seconds`。
+- `default_request_timeout_seconds`；
 
-两个 fetch timeout 的当前校验上限均为 165,600 秒（46 小时）；这是允许的配置上限，不是默认值，也不会
+该 fetch timeout 的当前校验上限为 165,600 秒（46 小时）；这是允许的配置上限，不是默认值，也不会
 扩大 package operation 的执行预算。
 
 以下参数修改后保持 pending，必须重启对应进程/组件：
 
 - `crawl_workers`：crawl pool；
 - `periodic_workers`：periodic task pool；
-- `sweep_min_round_interval_seconds`：sweep runner。
+- `sweep_min_round_interval_seconds`：sweep runner；
+- `learning_checkpoint_every_updates`：coordinator learning runtime。
 
 连接串、密钥、artifact 路径、multipart boundary、host/port 和 authoring cgroup/run 配置只读且按需遮蔽，
 必须通过环境配置并重启。固定 boundary 不写入 Content-Type codebook；codebook 只记录末尾裸 marker。但固定值存在于规范化
@@ -178,8 +209,9 @@ make local-readiness
 - replay wrapper 打开但 iframe 失败：核对 `APP_ORIGIN`/`REPLAY_ORIGIN`、DNS/TLS、Host 转发和 raw request-target 保留；
 - archived resource 为 404：确认该 URL/capture/artifact 已持久化；系统不会用 live site 兜底；
 - 设置显示 pending：按行内 restart target 重启对应服务；
-- 审核返回 409：candidate digest或job state已变化，刷新job后重新决定；
-- Site-AI job 长时间不推进：检查workflow runner/reconciler、数据库、Git/release、job claim/epoch和trusted worker结果；
+- 审核返回409：candidate commit、review epoch或job state已变化，刷新job后重新决定；
+- Site-AI job长时间不推进：检查workflow runner/reconciler、数据库`current_commit_oid`、Git job/revision refs、commit export、job
+  claim/epoch和trusted worker结果；
 - 表行数与预期略有差异：统计页显示 planner estimate，数据分页结果才是实际行事实。
 
 当前挂载的精确 HTTP 面见 `docs/api-route-inventory.md`。

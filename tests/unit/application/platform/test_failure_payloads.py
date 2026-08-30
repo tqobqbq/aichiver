@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 import aichiver.application.platform.failure_payloads as failure_payloads
 from aichiver.application.platform.failure_payloads import (
     failure_payload,
@@ -11,7 +13,6 @@ from aichiver.site_ai.runtime.protocol.failure_kinds import (
     exception_error_kind,
     normalize_error_kind,
 )
-
 
 EXPECTED_GET_URL_ERROR_KIND_CODES = {
     "auth_error": 0,
@@ -76,14 +77,35 @@ def test_exception_error_kind_prefers_known_failure_kind() -> None:
     assert exception_error_kind(exc) == "record_assert_fail"
 
 
+@pytest.mark.parametrize(
+    ("class_name", "expected"),
+    (
+        ("ConnectError", "network_error"),
+        ("ProxyError", "network_error"),
+        ("ReadError", "network_error"),
+        ("ConnectTimeout", "timeout"),
+        ("ReadTimeout", "timeout"),
+        ("PoolTimeout", "timeout"),
+    ),
+)
+def test_http_transport_exception_names_map_to_fetch_error_kinds(
+    class_name: str,
+    expected: str,
+) -> None:
+    assert normalize_error_kind(class_name) == expected
+
+
 def test_get_url_error_kind_codes_are_frozen_and_normalization_is_exhaustive() -> None:
-    actual = {kind.value: kind.code for kind in GetUrlErrorKind}
+    actual = {
+        kind.value: kind.code
+        for kind in GetUrlErrorKind
+        if kind is not GetUrlErrorKind.UNKNOWN
+    }
 
     assert actual == EXPECTED_GET_URL_ERROR_KIND_CODES
     assert FAILURE_KINDS == frozenset(EXPECTED_GET_URL_ERROR_KIND_CODES)
     assert {
-        wire: normalize_error_kind(wire)
-        for wire in EXPECTED_GET_URL_ERROR_KIND_CODES
+        wire: normalize_error_kind(wire) for wire in EXPECTED_GET_URL_ERROR_KIND_CODES
     } == {wire: wire for wire in EXPECTED_GET_URL_ERROR_KIND_CODES}
 
 

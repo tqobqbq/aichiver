@@ -76,6 +76,19 @@ def artifact_content_hash(content_key: UUID) -> bytes:
     )
 
 
+def artifact_content_hash_hex(value: object) -> str:
+    """Return one validated persisted artifact hash as lowercase hex."""
+
+    if (
+        isinstance(value, (bytes, bytearray, memoryview))
+        and len(value) == ARTIFACT_HASH_BYTES
+    ):
+        return bytes(value).hex()
+    raise TypeError(
+        f"Artifact content_hash must be {ARTIFACT_HASH_BYTES}-byte binary data"
+    )
+
+
 def artifact_advisory_lock_key(content_key: UUID) -> int:
     """Derive PostgreSQL's signed int64 lock key from the hash suffix.
 

@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from scripts import benchmark_g2_readable_text as benchmark_script
-from aichiver.g2_benchmarks.readable_text_benchmark import (
+from benchmarks.g2.readable_text_benchmark import (
     load_dragnet_documents,
     run_readable_text_benchmark,
     score_text_pair,

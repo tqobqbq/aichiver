@@ -8,14 +8,24 @@ from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
 from aichiver.site_ai.workflow.delete.models import DeleteTicket
 from aichiver.site_ai.workflow.delete.store import PackageDeleteStore
 from aichiver.site_ai.workflow.state import STATE_GENERATING
-from aichiver.site_ai.workflow.store import WorkflowStore
+from aichiver.site_ai.workflow.store.store import WorkflowStore
 
 NOW = datetime(2026, 8, 4, tzinfo=UTC)
 
 
 def package(maker, package_id: int, *, is_active: bool = True) -> None:
     with maker.begin() as db:
-        db.add(SiteAiPackage(id=package_id, is_active=is_active))
+        db.add(
+            SiteAiPackage(
+                id=package_id,
+                is_active=is_active,
+                current_commit_oid=(
+                    f"package-{package_id}-commit"
+                    if is_active and package_id != 0
+                    else None
+                ),
+            )
+        )
 
 
 def apex(

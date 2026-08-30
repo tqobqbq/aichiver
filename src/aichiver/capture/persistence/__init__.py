@@ -1,6 +1,7 @@
 """Durable capture persistence API."""
 
 from .graph import lock_captures
+from .latest import latest_get_capture_id, lock_get_url_state_and_latest_capture
 from .models import (
     CaptureIdentityMismatchError,
     CaptureInsertResult,
@@ -10,7 +11,7 @@ from .models import (
     CaptureWriteReceipt,
 )
 from .readback import capture_is_persisted, capture_write_is_persisted
-from .writer import insert_capture, record_get_capture_summary
+from .writer import insert_capture
 
 __all__ = [
     "CaptureIdentityMismatchError",
@@ -22,6 +23,7 @@ __all__ = [
     "capture_is_persisted",
     "capture_write_is_persisted",
     "insert_capture",
+    "latest_get_capture_id",
     "lock_captures",
-    "record_get_capture_summary",
+    "lock_get_url_state_and_latest_capture",
 ]

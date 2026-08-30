@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session, sessionmaker
 
-from aichiver.db.models import FrontendRegistration
+from aichiver.site_ai.extensions.blacklist import ApexBlacklist
 from aichiver.site_ai.extensions.frontend import FrontendReleaseError
 from aichiver.site_ai.extensions.frontier import FrontierSelection
 from aichiver.site_ai.package.layout import PackageLayout
+from aichiver.site_ai.runtime.context.base import RouteIdentity
 from aichiver.site_ai.runtime.governance import (
     ProductionGovernanceOperationRuntime,
     _validate_candidate_frontend,
@@ -22,9 +22,12 @@ from aichiver.site_ai.runtime.protocol.operations import (
     ProcessUrlOperation,
     ValidationOperation,
 )
-from aichiver.site_ai.source.candidates import CandidateStore
-from aichiver.site_ai.source.releases import PackageReleaseStore
+from aichiver.site_ai.source.exports import CommitExportStore
 from aichiver.site_ai.source.repository import PackageRepository
+
+_POSTGRESQL_URL = (
+    "postgresql+psycopg://governance-test:governance-test@db.invalid/aichiver"
+)
 
 
 def _runtime(tmp_path: Path):
@@ -37,8 +40,8 @@ def _runtime(tmp_path: Path):
         project_root=project,
     )
     repository = PackageRepository(layout)
-    releases = PackageReleaseStore(layout, repository)
-    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    exports = CommitExportStore(layout, repository)
+    engine = sa.create_engine(_POSTGRESQL_URL)
     factory = sessionmaker(
         bind=engine,
         class_=Session,
@@ -48,8 +51,9 @@ def _runtime(tmp_path: Path):
     runtime = ProductionGovernanceOperationRuntime(
         layout=layout,
         repository=repository,
-        releases=releases,
-        candidates=CandidateStore(layout.candidates),
+        exports=exports,
+        application_deployment_revision="test-deployment",
+        url_blacklist=ApexBlacklist(),
         session_factory=factory,
     )
     return engine, runtime
@@ -74,7 +78,7 @@ def test_validation_services_hold_the_operation_backend_fence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, runtime = _runtime(tmp_path)
-    operation = ValidationOperation("job-7", 7, "d" * 64)
+    operation = ValidationOperation("job-7", 7, "d" * 40)
     held: list[tuple[Session, ValidationOperation]] = []
     monkeypatch.setattr(
         "aichiver.site_ai.runtime.governance.hold_validation_backend_fence",
@@ -89,25 +93,38 @@ def test_validation_services_hold_the_operation_backend_fence(
         engine.dispose()
 
 
-class _RegistrationSession:
-    def __init__(self, row) -> None:
-        self.row = row
-        self.flushed = False
+def test_validation_resources_are_ephemeral_and_removed_with_services(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, runtime = _runtime(tmp_path)
+    operation = ValidationOperation("job-7", 7, "d" * 40)
+    monkeypatch.setattr(
+        "aichiver.site_ai.runtime.governance.hold_validation_backend_fence",
+        lambda _session, _request: None,
+    )
+    services = runtime.services(OperationEnvelope(operation))
+    scratch = services.contexts.dependencies.scratch
+    try:
+        resources = services.contexts.lifecycle_prepare(
+            RouteIdentity(7, None, None)
+        ).resources
+        marker = resources / "validation-only-state"
+        marker.write_text("ephemeral", encoding="utf-8")
+        assert resources.is_relative_to(scratch)
+        assert marker.is_file()
+    finally:
+        services.close()
+        engine.dispose()
 
-    def flush(self) -> None:
-        self.flushed = True
-
-    def get(self, model, package_id):
-        assert model is FrontendRegistration
-        assert package_id == -12
-        return self.row
+    assert not scratch.exists()
 
 
 def _candidate_snapshot(root: Path) -> PackageSnapshot:
     return PackageSnapshot(
         package_id=-12,
         source=root,
-        digest="d" * 64,
+        revision="d" * 40,
         kind="candidate",
         candidate_id=7,
     )
@@ -123,17 +140,24 @@ def test_candidate_frontend_validation_materializes_final_registration(
         '<script src="/assets/app.js"></script>',
         encoding="utf-8",
     )
-    session = _RegistrationSession(
-        SimpleNamespace(registered_name="console", static_root="browser")
+    (candidate / "router.py").write_text(
+        "def route(ctx, url): return object()\n",
+        encoding="utf-8",
+    )
+    (candidate / "lifecycle.py").write_text(
+        "def prepare(ctx): return None\ndef trial(ctx): return None\n",
+        encoding="utf-8",
+    )
+    (candidate / "frontend.json").write_text(
+        '{"name":"console","static_root":"browser"}\n',
+        encoding="utf-8",
     )
 
     with pytest.raises(FrontendReleaseError, match="unrevisioned absolute resource"):
         _validate_candidate_frontend(
-            session,  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
             _candidate_snapshot(candidate),
         )
-
-    assert session.flushed is True
 
 
 def test_candidate_frontend_validation_skips_unregistered_package(
@@ -141,64 +165,58 @@ def test_candidate_frontend_validation_skips_unregistered_package(
 ) -> None:
     candidate = tmp_path / "candidate"
     candidate.mkdir()
-    session = _RegistrationSession(None)
+    (candidate / "router.py").write_text(
+        "def route(ctx, url): return object()\n",
+        encoding="utf-8",
+    )
+    (candidate / "lifecycle.py").write_text(
+        "def prepare(ctx): return None\ndef trial(ctx): return None\n",
+        encoding="utf-8",
+    )
 
     _validate_candidate_frontend(
-        session,  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
         _candidate_snapshot(candidate),
     )
 
-    assert session.flushed is True
 
-
-def test_activation_settlement_requires_the_pointer_at_the_frozen_target(
+def test_activation_settlement_requires_retained_exported_revision(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, runtime = _runtime(tmp_path)
+    workspace = runtime.layout.candidate_workspace("42", 3)
+    workspace.mkdir(parents=True)
+    (workspace / "router.py").write_text(
+        "def route(ctx, url): return object()\n",
+        encoding="utf-8",
+    )
+    (workspace / "lifecycle.py").write_text(
+        "def prepare(ctx): return None\ndef trial(ctx): return None\n",
+        encoding="utf-8",
+    )
+    committed = runtime.repository.commit_candidate(
+        package_id=12,
+        job_id="42",
+        claim_epoch=3,
+        expected_current=None,
+        base_commit=None,
+    )
     operation = ActivationPrepareOperation(
         job_id="42",
         package_id=12,
         expected_claim_owner="worker-1",
         expected_claim_epoch=3,
         expected_current_package_id=0,
-        expected_commit="c" * 40,
-        reviewed_digest="d" * 64,
-        expected_pointer_predecessor="b" * 40,
-    )
-    pointer = {"value": operation.expected_pointer_predecessor}
-    monkeypatch.setattr(
-        runtime.repository,
-        "publishing_candidate",
-        lambda package_id, job_id: operation.expected_commit,
-    )
-    monkeypatch.setattr(
-        runtime.repository,
-        "accepted_commit",
-        lambda package_id: operation.expected_commit,
-    )
-    monkeypatch.setattr(
-        runtime.releases,
-        "pointer_commit",
-        lambda package_id: pointer["value"],
-    )
-    monkeypatch.setattr(
-        runtime.repository,
-        "commit_parents",
-        lambda commit: (operation.expected_pointer_predecessor,),
-    )
-    monkeypatch.setattr(
-        runtime.releases,
-        "verify_release",
-        lambda **kwargs: SimpleNamespace(
-            commit_oid=operation.expected_commit,
-            digest=operation.reviewed_digest,
-        ),
+        candidate_commit_oid=committed.commit_oid,
+        expected_current_commit_oid=None,
+        frontend_registered_name=None,
+        frontend_static_root=None,
     )
 
-    with pytest.raises(RuntimeError, match="frozen target"):
+    with pytest.raises(RuntimeError, match="not retained"):
         runtime._require_activation_publication(operation)
 
-    pointer["value"] = operation.expected_commit
+    runtime.repository.retain_revision(12, committed.commit_oid)
+    runtime.exports.materialize(package_id=12, commit_oid=committed.commit_oid)
     runtime._require_activation_publication(operation)
     engine.dispose()

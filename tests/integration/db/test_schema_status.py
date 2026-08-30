@@ -74,6 +74,9 @@ def test_reset_schema_recreates_the_fresh_baseline(postgres_engine: sa.Engine) -
         "id",
         "cursor",
         "sweep_started_at",
+        "fixed_tail",
+        "threshold_round",
+        "urgency_policy_version",
     }
     assert status["postgresql_version_num"] >= 180000
     assert status["project_second_function_ready"] is True
@@ -226,6 +229,18 @@ def test_schema_status_detects_all_get_url_state_default_drift(
         )
         connection.execute(
             sa.text(
+                "ALTER TABLE get_url_states "
+                "ALTER COLUMN one_hop_score SET DEFAULT 0"
+            )
+        )
+        connection.execute(
+            sa.text(
+                "ALTER TABLE get_url_states "
+                "ALTER COLUMN processing_completed_count SET DEFAULT 7"
+            )
+        )
+        connection.execute(
+            sa.text(
                 "ALTER TABLE get_url_states " "ALTER COLUMN score_version SET DEFAULT 9"
             )
         )
@@ -238,6 +253,8 @@ def test_schema_status_detects_all_get_url_state_default_drift(
     assert "score default is '7'; expected '0'" in drift
     assert "topic_score default is None; expected '0'" in drift
     assert "last_http_status default is '204'; expected None" in drift
+    assert "one_hop_score default is '0'; expected None" in drift
+    assert "processing_completed_count default is '7'; expected '0'" in drift
     assert "score_version default is '9'; expected '0'" in drift
 
 
@@ -290,7 +307,7 @@ def test_schema_status_detects_missing_changed_and_reordered_primary_keys(
             sa.text(
                 "ALTER TABLE apex_rate_limit_windows "
                 "ADD CONSTRAINT apex_rate_limit_windows_pkey "
-                "PRIMARY KEY (duration_ns, apex_hostname)"
+                "PRIMARY KEY (duration_seconds, apex_hostname)"
             )
         )
 
@@ -300,8 +317,8 @@ def test_schema_status_detects_missing_changed_and_reordered_primary_keys(
     assert status["structure_ready"] is False
     assert status["primary_key_drift"] == {
         "apex_rate_limit_windows": [
-            "primary key columns are (duration_ns, apex_hostname); "
-            "expected (apex_hostname, duration_ns)"
+            "primary key columns are (duration_seconds, apex_hostname); "
+            "expected (apex_hostname, duration_seconds)"
         ],
         "get_captures": ["primary key is missing; expected (id)"],
         "get_url_states": ["primary key columns are (score); expected (url_id)"],
@@ -415,7 +432,7 @@ def test_schema_status_detects_sequence_domain_drift(
     _reset(postgres_engine, fence)
     with postgres_engine.begin() as connection:
         connection.execute(
-            sa.text("ALTER SEQUENCE proxy_endpoints_id_seq MAXVALUE 32000")
+            sa.text("ALTER SEQUENCE content_type_codes_id_seq MAXVALUE 32000")
         )
 
     status = build_schema_status(postgres_engine, execution_scope=fence)
@@ -423,7 +440,7 @@ def test_schema_status_detects_sequence_domain_drift(
     assert status["status"] == "not_ready"
     assert status["sequence_policy_ready"] is False
     assert any(
-        "proxy_endpoints.id sequence min/max is 1/32000; expected 1/32767" in item
+        "content_type_codes.id sequence min/max is 1/32000; expected 1/32767" in item
         for item in status["sequence_policy_drift"]
     )
 
@@ -470,13 +487,34 @@ def test_fresh_constraints_keep_business_domains_without_generic_id_checks(
 
     invalid_statements = (
         """
-        INSERT INTO runtime_settings
-            (created_at, updated_at, key, value_json)
-        VALUES (-1, 0, 'invalid-project-second', '{}'::jsonb)
+        INSERT INTO sweep_state (
+            id, cursor, sweep_started_at, fixed_tail,
+            threshold_round, urgency_policy_version
+        ) VALUES (2, 0, 0, 0, 0, 'policy')
         """,
         """
-        INSERT INTO sweep_state (sweep_started_at, cursor, id)
-        VALUES (0, 0, 2)
+        INSERT INTO sweep_state (
+            id, cursor, sweep_started_at, fixed_tail,
+            threshold_round, urgency_policy_version
+        ) VALUES (1, 2, 0, 1, 0, 'policy')
+        """,
+        """
+        INSERT INTO sweep_state (
+            id, cursor, sweep_started_at, fixed_tail,
+            threshold_round, urgency_policy_version
+        ) VALUES (1, 0, 0, -1, 0, 'policy')
+        """,
+        """
+        INSERT INTO sweep_state (
+            id, cursor, sweep_started_at, fixed_tail,
+            threshold_round, urgency_policy_version
+        ) VALUES (1, 0, 0, 0, 1000001, 'policy')
+        """,
+        """
+        INSERT INTO sweep_state (
+            id, cursor, sweep_started_at, fixed_tail,
+            threshold_round, urgency_policy_version
+        ) VALUES (1, 0, 0, 0, 0, '')
         """,
     )
     for statement in invalid_statements:
@@ -485,11 +523,6 @@ def test_fresh_constraints_keep_business_domains_without_generic_id_checks(
                 connection.execute(sa.text(statement))
 
     with postgres_engine.begin() as connection:
-        connection.execute(sa.text("""
-                INSERT INTO proxy_endpoints
-                    (success_count, failure_count, id, weight, health, enabled, proxy_url)
-                VALUES (0, 0, 0, 100, 0, true, 'http://zero-proxy')
-                """))
         connection.execute(sa.text("""
                 INSERT INTO get_captures
                     (id, artifact_id, url_id, content_type_code)
@@ -500,10 +533,8 @@ def test_fresh_constraints_keep_business_domains_without_generic_id_checks(
                 VALUES (0, true)
                 """))
         connection.execute(sa.text("""
-                INSERT INTO apex_domains (
-                    id, crawl_count, success_count, failure_count,
-                    seen_http, seen_https, apex_hostname
-                ) VALUES (1, 0, 0, 0, false, true, 'example.com')
+                INSERT INTO apex_domains (id, apex_hostname)
+                VALUES (1, 'example.com')
                 """))
         connection.execute(sa.text("""
                 INSERT INTO full_domains (id, apex_domain_id, subdomain)
@@ -519,44 +550,35 @@ def test_fresh_constraints_keep_business_domains_without_generic_id_checks(
                 )
                 """))
 
-    for column_name in (
-        "last_processing_error_kind",
-        "last_fetch_error_kind",
-    ):
-        for invalid_code in (-1, 21):
-            with pytest.raises(sa.exc.IntegrityError):
-                with postgres_engine.begin() as connection:
-                    connection.execute(
-                        sa.text(
-                            f"INSERT INTO get_url_states (url_id, {column_name}) "
-                            "VALUES (1, :invalid_code)"
-                        ),
-                        {"invalid_code": invalid_code},
-                    )
-
-    with pytest.raises(sa.exc.IntegrityError):
-        with postgres_engine.begin() as connection:
-            connection.execute(sa.text("""
-                    INSERT INTO get_url_states (url_id, score_version)
-                    VALUES (1, -1)
-                    """))
-
+    # WP10 deliberately removed the five GetUrlState CHECK constraints. Raw
+    # SQL can therefore contain out-of-contract codes/counters; ORM decoding
+    # and application validation are the fail-closed boundary.
     with postgres_engine.begin() as connection:
         connection.execute(sa.text("""
                 INSERT INTO get_url_states (
                     url_id,
                     last_processing_error_kind,
-                    last_fetch_error_kind
-                ) VALUES (1, 20, 20)
+                    last_fetch_error_kind,
+                    processing_completed_count,
+                    score_version
+                ) VALUES (1, 21, -1, -1, -1)
                 """))
         assert connection.execute(sa.text("""
                 SELECT
                     last_processing_error_kind,
                     last_fetch_error_kind,
+                    one_hop_score,
+                    processing_completed_count,
                     score_version
                 FROM get_url_states
                 WHERE url_id = 1
-                """)).one() == (20, 20, 0)
+                """)).one() == (21, -1, None, -1, -1)
+        connection.execute(
+            sa.text("UPDATE get_url_states SET one_hop_score = 0 WHERE url_id = 1")
+        )
+        assert connection.scalar(
+            sa.text("SELECT one_hop_score FROM get_url_states WHERE url_id = 1")
+        ) == 0
 
     # Capture graph integrity is intentionally application-verified: raw SQL
     # may insert dangling identities because all Capture FKs are gone.

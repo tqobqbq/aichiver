@@ -1,15 +1,16 @@
-.PHONY: test test-integration productize migrate bootstrap readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-setup local-readiness local-schema-drift-check local-reset-schema local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture frontend-install frontend-build frontend-dev frontend-test
+.PHONY: test test-integration productize migrate bootstrap readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-setup local-readiness local-schema-drift-check local-reset-schema local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture frontend-build frontend-dev frontend-test
 
 # Helper: source local .env.local before running a aichiver subcommand.
 # Usage:  make archive-url URL='http://example.com'
 #         make replay-capture KIND=get ID=12 OUTPUT=.artifacts/cap-12.html
-LOCAL_ENV_SOURCE = set -a && [ -f .env.local ] && . ./.env.local; set +a;
+LOCAL_ENV_SOURCE = set -a; if [ -f .env.local ]; then . ./.env.local || exit $$?; fi; set +a;
+FRONTEND_INSTALL_STAMP = frontend/node_modules/.aichiver-install-stamp
 
 test:
-	env -u AICHIVER_CODEX_PROVIDER_ID python3 -m pytest -q
+	env -u AICHIVER_CODEX_PROVIDER_ID python3 -m pytest
 
 test-integration:
-	@$(LOCAL_ENV_SOURCE) env -u AICHIVER_CODEX_PROVIDER_ID python3 -m pytest -q -m integration
+	@$(LOCAL_ENV_SOURCE) if [ -z "$$AICHIVER_TEST_POSTGRES_URL" ]; then echo 'AICHIVER_TEST_POSTGRES_URL is required'; exit 2; fi; env -u AICHIVER_CODEX_PROVIDER_ID python3 -m pytest -m integration
 
 productize: test local-readiness local-gate
 
@@ -85,8 +86,11 @@ replay-capture:
 	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main replay-capture --kind "$(or $(KIND),get)" --id "$(ID)" $(if $(OUTPUT),--output "$(OUTPUT)",)
 
 # Frontend targets (not wired into make test; run manually when developing the console UI)
-frontend-install:
-	cd frontend && npm install
+frontend-install: $(FRONTEND_INSTALL_STAMP)
+
+$(FRONTEND_INSTALL_STAMP): frontend/package.json frontend/package-lock.json
+	cd frontend && npm ci
+	touch $@
 
 frontend-build: frontend-install
 	cd frontend && npm run build

@@ -28,7 +28,11 @@ def db(postgres_database_engine: Engine) -> Iterable[Session]:
         session.add_all(
             [
                 SiteAiPackage(id=0, is_active=True),
-                SiteAiPackage(id=7, is_active=True),
+                SiteAiPackage(
+                    id=7,
+                    is_active=True,
+                    current_commit_oid="package-7-commit",
+                ),
                 SiteAiPackage(id=8, is_active=False),
             ]
         )

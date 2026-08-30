@@ -16,12 +16,22 @@ from aichiver.api.routes.site_ai.dependencies import (
     console_http_error,
     console_service,
 )
-from aichiver.api.routes.site_ai.schemas import JobId, ReviewRequest, StartJobRequest
+from aichiver.api.routes.site_ai.schemas import (
+    JobId,
+    KnowledgeApexDomainId,
+    KnowledgeCandidateCommitOid,
+    KnowledgePromotionReceipt,
+    KnowledgeProposalResponse,
+    KnowledgeReviewEpoch,
+    OptionalKnowledgeManifestSha256,
+    PromoteKnowledgeRequest,
+    ReviewRequest,
+    StartJobRequest,
+)
 from aichiver.execution_gates.admission import GlobalExecutionScope
 from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from aichiver.site_ai.console.errors import ConsoleError
 from aichiver.site_ai.console.service import SiteAiConsoleService
-
 
 router = APIRouter()
 
@@ -91,6 +101,61 @@ def get_job(
         raise console_http_error(exc) from exc
 
 
+@router.get(
+    "/jobs/{job_id}/knowledge-proposal",
+    response_model=KnowledgeProposalResponse,
+)
+def inspect_knowledge_proposal(
+    job_id: JobId,
+    apex_domain_id: KnowledgeApexDomainId,
+    candidate_commit_oid: KnowledgeCandidateCommitOid,
+    review_epoch: KnowledgeReviewEpoch,
+    expected_manifest_sha256: OptionalKnowledgeManifestSha256 = None,
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(console_service),
+) -> dict[str, object]:
+    try:
+        return service.inspect_knowledge_proposal(
+            db,
+            job_id=job_id,
+            apex_domain_id=apex_domain_id,
+            candidate_commit_oid=candidate_commit_oid,
+            review_epoch=review_epoch,
+            expected_manifest_sha256=expected_manifest_sha256,
+        )
+    except ConsoleError as exc:
+        raise console_http_error(exc) from exc
+
+
+@router.post(
+    "/jobs/{job_id}/knowledge-proposal/promote",
+    response_model=KnowledgePromotionReceipt,
+)
+def promote_knowledge_proposal(
+    job_id: JobId,
+    request: PromoteKnowledgeRequest,
+    db: Session = Depends(db_session),
+    service: SiteAiConsoleService = Depends(console_service),
+) -> dict[str, object]:
+    try:
+        return service.promote_knowledge_proposal(
+            db,
+            job_id=job_id,
+            apex_domain_id=request.apex_domain_id,
+            candidate_commit_oid=request.candidate_commit_oid,
+            review_epoch=request.review_epoch,
+            manifest_sha256=request.manifest_sha256,
+            candidate_path=request.candidate_path,
+            candidate_sha256=request.candidate_sha256,
+            approved_path=request.approved_path,
+            reviewed_content=request.reviewed_content,
+            expected_approved_sha256=request.expected_approved_sha256,
+            reviewed_generic_attestation=request.reviewed_generic_attestation,
+        )
+    except ConsoleError as exc:
+        raise console_http_error(exc) from exc
+
+
 @router.post("/jobs/{job_id}/review", status_code=202)
 def review_job(
     job_id: JobId,
@@ -104,7 +169,7 @@ def review_job(
         return service.review_job(
             job_id=job_id,
             action=request.action,
-            expected_digest=request.expected_candidate_digest,
+            expected_commit_oid=request.expected_candidate_commit_oid,
             expected_review_epoch=request.expected_review_epoch,
             instruction=request.instruction,
         )

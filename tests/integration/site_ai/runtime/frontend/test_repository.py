@@ -8,7 +8,7 @@ import pytest
 
 from sqlalchemy.orm import Session
 
-from aichiver.db.models import FrontendReleaseRetention, SiteAiPackage
+from aichiver.db.models import FrontendReleaseManifest, SiteAiPackage
 
 from aichiver.site_ai.extensions.frontend import (
     FrontendRegistrationIdentity,
@@ -29,8 +29,7 @@ def _package(db: Session, package_id: int = 7, *, active: bool = True) -> None:
         SiteAiPackage(
             id=package_id,
             is_active=active,
-            created_at=NOW,
-            updated_at=NOW,
+            current_commit_oid="c" * 40 if active else None,
         )
     )
     db.flush()
@@ -39,8 +38,7 @@ def _package(db: Session, package_id: int = 7, *, active: bool = True) -> None:
 def _manifest(
     *,
     package_id: int = 7,
-    source_digest: str = "a" * 64,
-    materialized_digest: str = "b" * 64,
+    source_revision: str = "c" * 40,
     name: str | None = "console",
 ) -> FrontendManifest:
     registration = (
@@ -48,18 +46,15 @@ def _manifest(
     )
     revision = frontend_revision_token(
         package_id=package_id,
-        source_commit_oid="c" * 40,
-        source_digest=source_digest,
+        source_revision=source_revision,
         registration=registration,
     )
     return FrontendManifest(
         package_id=package_id,
         package_revision=revision,
-        source_commit_oid="c" * 40,
-        source_digest=source_digest,
+        source_revision=source_revision,
         registered_name=None if registration is None else registration.name,
         static_root=None if registration is None else registration.static_root,
-        materialized_digest=None if registration is None else materialized_digest,
     )
 
 
@@ -76,12 +71,9 @@ def test_prune_rechecks_retention_after_concurrent_reactivation(
     with postgres_session_factory.begin() as setup:
         _package(setup)
         repository.store_manifest(setup, manifest)
-        setup.add(
-            FrontendReleaseRetention(
-                package_revision=manifest.package_revision,
-                superseded_until=NOW - timedelta(seconds=1),
-            )
-        )
+        row = setup.get(FrontendReleaseManifest, manifest.package_revision)
+        assert row is not None
+        row.superseded_until = NOW - timedelta(seconds=1)
 
     pruning_session = postgres_session_factory()
     reached_package_lock = Event()
@@ -146,11 +138,17 @@ def test_frontend_repository_uses_real_postgres_constraints_and_cascade(
     postgres_session: Session,
 ) -> None:
     package_id = 701
-    postgres_session.add(SiteAiPackage(id=package_id, is_active=True))
+    postgres_session.add(
+        SiteAiPackage(
+            id=package_id,
+            is_active=True,
+            current_commit_oid="c" * 40,
+        )
+    )
     postgres_session.flush()
     repository = FrontendReleaseRepository()
-    predecessor = _manifest(package_id=package_id, source_digest="7" * 64)
-    target = _manifest(package_id=package_id, source_digest="8" * 64)
+    predecessor = _manifest(package_id=package_id, source_revision="7" * 40)
+    target = _manifest(package_id=package_id, source_revision="8" * 40)
     repository.store_manifest(postgres_session, predecessor)
     repository.publish(
         postgres_session,

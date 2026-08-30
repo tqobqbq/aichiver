@@ -13,7 +13,6 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
 from site_package_sdk import UrlStateAccessError
-from aichiver.cli.output import _close_session
 from aichiver.integer_limits import SIGNED_INT32_MAX
 from aichiver.execution_gates.context import bind_execution_scope
 from aichiver.execution_gates.admission import GlobalExecutionScope
@@ -132,14 +131,7 @@ def _project_db_for_active_scope(
             yield _ProjectDbFrame(db=db, global_scope=scope)
             _assert_scope_active(scope)
         finally:
-            _close_session(db)
-
-
-def _commit(frame: _ProjectDbFrame) -> None:
-    """Revalidate the global lease immediately before a CLI-owned commit."""
-
-    _assert_scope_active(frame.global_scope)
-    frame.db.commit()
+            db.close()
 
 
 def run_bootstrap(
@@ -237,6 +229,18 @@ def _reset_url_states(db: Session) -> None:
     db.execute(sa_text(_RESET_URLS_SQL))
 
 
+def _reset_topic_url_states(
+    *,
+    runtime: _ProjectCommandRuntime,
+    session_factory: SessionFactory,
+) -> None:
+    with _project_db(runtime, session_factory) as frame:
+        _reset_url_states(frame.db)
+        # Revalidate the global lease immediately before this CLI-owned commit.
+        _assert_scope_active(frame.global_scope)
+        frame.db.commit()
+
+
 def run_seed_topic(
     args: object,
     *,
@@ -247,9 +251,7 @@ def run_seed_topic(
 
     profile = load_topic_profile(get_settings())
     if getattr(args, "reset"):
-        with _project_db(runtime, session_factory) as frame:
-            _reset_url_states(frame.db)
-            _commit(frame)
+        _reset_topic_url_states(runtime=runtime, session_factory=session_factory)
         print(f"# reset get_url_states before seeding topic={profile.canonical_name!r}")
     seeded: list[dict[str, object]] = []
     for seed in profile.seed_urls:
@@ -280,8 +282,6 @@ def run_frontier_loop(
     runtime: WorkflowCommandRuntime,
     session_factory: SessionFactory,
 ) -> None:
-    from aichiver.learning.model.ftrl import save_model
-
     workers_arg = getattr(args, "workers", None)
     workers = get_settings().crawl_workers if workers_arg is None else int(workers_arg)
     if workers > 0:
@@ -301,7 +301,6 @@ def run_frontier_loop(
         progress_every=getattr(args, "progress_every"),
     )
     _flush_frontier(runtime, session_factory=session_factory)
-    save_model()
     print(json.dumps(summary, indent=2, sort_keys=True))
 
 
@@ -443,7 +442,6 @@ def _run_frontier_pool(
     session_factory: SessionFactory,
     workers: int,
 ) -> None:
-    from aichiver.learning.model.ftrl import save_model
     from aichiver.application.execution.frontier.pool import CrawlPool
 
     settings = get_settings()
@@ -457,7 +455,6 @@ def _run_frontier_pool(
     evidence = pool.crawl(
         max_iterations=getattr(args, "max_iterations"),
     )
-    save_model()
     print(json.dumps(evidence, indent=2, sort_keys=True))
 
 
@@ -587,7 +584,6 @@ def run_topic(
     runtime: WorkflowCommandRuntime,
     session_factory: SessionFactory,
 ) -> None:
-    from aichiver.learning.model.ftrl import save_model
     from aichiver.learning.topic.profile import load_topic_profile
 
     topic = load_topic_profile(get_settings())
@@ -596,9 +592,7 @@ def run_topic(
 
     if not getattr(args, "no_seed"):
         if getattr(args, "reset"):
-            with _project_db(runtime, session_factory) as frame:
-                frame.db.execute(sa_text(_RESET_URLS_SQL))
-                _commit(frame)
+            _reset_topic_url_states(runtime=runtime, session_factory=session_factory)
         seeded: list[dict[str, object]] = []
         for seed in topic.seed_urls:
             with _project_db(runtime, session_factory) as frame:
@@ -630,7 +624,6 @@ def run_topic(
         label="run-topic loop iter",
     )
     _flush_frontier(runtime, session_factory=session_factory)
-    save_model()
 
     with _project_db(runtime, session_factory) as frame:
         totals = frame.db.execute(

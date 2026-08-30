@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
+from aichiver.capture.persistence import latest_get_capture_id
 from aichiver.capture_identity import capture_id_wire
 from aichiver.db.models import ApexDomain, FullDomain, GetUrl, GetUrlState, SweepState
 from aichiver.time import unix_seconds
@@ -15,11 +16,13 @@ class FrontierItemNotFound(LookupError):
 
 
 def _serialize_url(
+    db: Session,
     item: GetUrl,
     state: GetUrlState,
     full_domain: FullDomain,
     apex: ApexDomain,
 ) -> dict[str, object]:
+    latest_capture_id = latest_get_capture_id(db, int(item.id))
     return {
         "id": item.id,
         "url_id": item.id,
@@ -31,6 +34,7 @@ def _serialize_url(
         ),
         "score": state.score,
         "topic_score": state.topic_score,
+        "one_hop_score": state.one_hop_score,
         "uncertainty": state.uncertainty,
         "score_version": state.score_version,
         "suppression_reason": state.suppression_reason,
@@ -43,6 +47,7 @@ def _serialize_url(
             if state.last_processing_error_kind is not None
             else None
         ),
+        "processing_completed_count": state.processing_completed_count,
         "processing_consecutive_failures": state.processing_consecutive_failures,
         "last_fetch_attempted_at": unix_seconds(state.last_fetch_attempted_at),
         "last_fetch_success_at": unix_seconds(state.last_fetch_success_at),
@@ -55,9 +60,9 @@ def _serialize_url(
         "last_complete_get_capture": (
             {
                 "kind": "get",
-                "id": capture_id_wire(state.last_complete_get_capture_id),
+                "id": capture_id_wire(latest_capture_id),
             }
-            if state.last_complete_get_capture_id is not None
+            if latest_capture_id is not None
             else None
         ),
     }
@@ -85,6 +90,13 @@ def frontier_summary(db: Session) -> dict[str, object]:
             "persisted_cursor": 0 if sweep is None else int(sweep.cursor),
             "sweep_started_at": (
                 None if sweep is None else unix_seconds(sweep.sweep_started_at)
+            ),
+            "fixed_tail": None if sweep is None else int(sweep.fixed_tail),
+            "threshold_round": (
+                None if sweep is None else int(sweep.threshold_round)
+            ),
+            "urgency_policy_version": (
+                None if sweep is None else str(sweep.urgency_policy_version)
             ),
         },
     }
@@ -115,7 +127,7 @@ def frontier_page(
         "has_more": len(rows) > limit,
         "next_cursor": page_rows[-1][0].id if page_rows else after_url_id,
         "items": [
-            _serialize_url(row, state, domain, apex)
+            _serialize_url(db, row, state, domain, apex)
             for row, state, domain, apex in page_rows
         ],
     }
@@ -147,7 +159,7 @@ def retry_frontier(db: Session, frontier_id: int) -> dict[str, object]:
     state.processing_consecutive_failures = 0
     state.suppression_reason = None
     db.commit()
-    return _serialize_url(item, state, full_domain, apex)
+    return _serialize_url(db, item, state, full_domain, apex)
 
 
 def suppress_frontier(
@@ -159,7 +171,7 @@ def suppress_frontier(
     item, state, full_domain, apex = _frontier_url_or_404(db, frontier_id)
     state.suppression_reason = reason
     db.commit()
-    return _serialize_url(item, state, full_domain, apex)
+    return _serialize_url(db, item, state, full_domain, apex)
 
 
 __all__ = [

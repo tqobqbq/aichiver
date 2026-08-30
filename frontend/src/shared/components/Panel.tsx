@@ -20,31 +20,6 @@ export const Panel = ({ title, pill, pillTone, children }: PanelProps) => (
   </article>
 );
 
-interface StatusCardProps {
-  label: string;
-  value: string;
-  tone: StatusTone;
-  detail: string;
-  loading?: boolean;
-}
-
-export const StatusCard = ({ label, value, tone, detail, loading = false }: StatusCardProps) => (
-  <article className="panel" aria-busy={loading}>
-    <p className="label">{label}</p>
-    {loading ? (
-      <>
-        <span className="skeleton" style={{ height: '1.6rem', marginTop: 12 }} />
-        <span className="skeleton" style={{ height: '0.9rem', marginTop: 10, width: '70%' }} />
-      </>
-    ) : (
-      <>
-        <strong className={`status-value ${tone}`}>{value}</strong>
-        <span className="detail">{detail}</span>
-      </>
-    )}
-  </article>
-);
-
 interface ListProps<T> {
   items: T[];
   emptyLabel: string;

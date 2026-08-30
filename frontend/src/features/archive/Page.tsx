@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { Copy, ExternalLink, FileClock, Search } from 'lucide-react';
+import { Copy, ExternalLink, Search } from 'lucide-react';
 import { archiveApi, archiveKeys } from './api';
 import type { ArchiveCaptureItem, ArchiveUrlItem } from './types';
-import { CursorLoadMore, JsonBlock, PageSection, QueryState, formatBytes, formatUnix } from '@/shared/components/Console';
+import { captureApi } from '@/shared/api/capture';
+import { replayRenderHref } from '@/shared/api/wire';
+import { CursorLoadMore, JsonBlock, PageSection, QueryState, formatBytes } from '@/shared/components/Console';
+import { formatTimestamp } from '@/shared/lib/format';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
 import { useToast } from '@/shared/lib/toast';
 
@@ -45,7 +48,7 @@ export const ArchivePage = () => {
   });
   const dossier = useQuery({
     queryKey: archiveKeys.capture(selectedCapture?.kind, selectedCapture?.id),
-    queryFn: () => archiveApi.capture((selectedCapture as ArchiveCaptureItem).kind, (selectedCapture as ArchiveCaptureItem).id),
+    queryFn: () => captureApi.detail((selectedCapture as ArchiveCaptureItem).kind, (selectedCapture as ArchiveCaptureItem).id),
     enabled: selectedCapture !== null,
   });
 
@@ -57,8 +60,6 @@ export const ArchivePage = () => {
     () => flattenCursorPages(history.data, (item: ArchiveCaptureItem) => `${item.kind}:${item.id}`),
     [history.data],
   );
-  const timemapUrl = history.data?.pages[0]?.timemap_url;
-
   useEffect(() => {
     if (selectedCapture?.finished_at !== null && selectedCapture?.finished_at !== undefined) {
       setTimestamp(String(selectedCapture.finished_at));
@@ -68,7 +69,7 @@ export const ArchivePage = () => {
   const replayHref = useMemo(() => {
     if (!selectedUrl || selectedCapture?.kind !== 'get' || !/^\d+$/.test(timestamp)) return null;
     const parsed = Number(timestamp);
-    return Number.isSafeInteger(parsed) ? archiveApi.replayHref(parsed, selectedUrl) : null;
+    return Number.isSafeInteger(parsed) ? replayRenderHref(parsed, selectedUrl) : null;
   }, [selectedCapture?.kind, selectedUrl, timestamp]);
 
   const submitSearch = (event: FormEvent) => {
@@ -145,7 +146,7 @@ export const ArchivePage = () => {
           )}
         </PageSection>
 
-        <PageSection title="Capture Timeline" actions={timemapUrl ? <a className="icon-link" href={timemapUrl} target="_blank" rel="noreferrer" title="Open Timemap"><FileClock size={17} /></a> : undefined}>
+        <PageSection title="Capture Timeline">
           {!selectedUrl ? <div className="state">Select a URL identity</div> : (
             <QueryState
               loading={history.isPending}
@@ -160,7 +161,7 @@ export const ArchivePage = () => {
                 {historyItems.map((capture) => (
                   <button type="button" key={`${capture.kind}-${capture.id}`} className={selectedCapture?.kind === capture.kind && selectedCapture.id === capture.id ? 'selected' : ''} onClick={() => setSelectedCapture(capture)}>
                     <span className="timeline-dot" />
-                    <span className="timeline-main"><strong>{formatUnix(capture.finished_at)}</strong><small>{capture.final_url ?? selectedUrl}</small>{capture.kind === 'post' ? <small>{capture.request_content_type ?? 'Unknown Content-Type'} · {capture.request_body_digest ?? 'No request digest'}</small> : null}</span>
+                    <span className="timeline-main"><strong>{formatTimestamp(capture.finished_at)}</strong><small>{capture.final_url ?? selectedUrl}</small>{capture.kind === 'post' ? <small>{capture.request_content_type ?? 'Unknown Content-Type'} · {capture.request_body_digest ?? 'No request digest'}</small> : null}</span>
                     <span className="timeline-meta"><span>{capture.kind.toUpperCase()} #{capture.id}</span><span>HTTP {capture.http_status ?? 'n/a'}</span></span>
                   </button>
                 ))}

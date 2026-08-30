@@ -7,7 +7,10 @@ from typing import TypeAlias
 from sqlalchemy.orm import Session
 
 from aichiver.site_ai.runtime.context.factory import DirectContextFactory
-from aichiver.site_ai.runtime.limits import DEFAULT_RENDER_RESULT_MAX_BYTES
+from aichiver.site_ai.runtime.limits import (
+    DEFAULT_RENDER_RESULT_MAX_BYTES,
+    require_positive_int,
+)
 from aichiver.site_ai.runtime.protocol.operations import OperationEnvelope
 from aichiver.site_ai.runtime.package_registry import PackageRegistry
 from aichiver.site_ai.runtime.settlement.driver import SettlementDriver
@@ -36,11 +39,11 @@ class OperationServices:
             raise TypeError("contexts must be DirectContextFactory")
         if self.contexts.dependencies.session is not self.session:
             raise ValueError("direct contexts must use the operation root session")
-        self.render_result_max_bytes = _positive_limit(
+        self.render_result_max_bytes = require_positive_int(
             self.render_result_max_bytes,
             "render_result_max_bytes",
         )
-        self.frontend_json_max_bytes = _positive_limit(
+        self.frontend_json_max_bytes = require_positive_int(
             self.frontend_json_max_bytes,
             "frontend_json_max_bytes",
         )
@@ -66,14 +69,6 @@ class OperationServices:
 
 
 ServicesFactory: TypeAlias = Callable[[OperationEnvelope], OperationServices]
-
-
-def _positive_limit(value: object, label: str) -> int:
-    if type(value) is not int:
-        raise TypeError(f"{label} must be an integer")
-    if value <= 0:
-        raise ValueError(f"{label} must be positive")
-    return value
 
 
 __all__ = ["OperationServices", "ServicesFactory"]

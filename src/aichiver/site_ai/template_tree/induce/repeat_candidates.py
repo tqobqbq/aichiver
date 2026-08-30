@@ -74,18 +74,6 @@ def _html_space_tokens(value: str) -> frozenset[str]:
     )
 
 
-def _balanced(unit: list[Tok]) -> bool:
-    depth = 0
-    for t in unit:
-        if t.kind == "open":
-            depth += 1
-        elif t.kind == "close":
-            depth -= 1
-            if depth < 0:
-                return False
-    return depth == 0 and unit and unit[0].kind in ("open", "void")
-
-
 def _candidate_patterns(pages: list[list[Tok]]) -> set[_IterPattern]:
     """Repeated sibling patterns with cross-page evidence in the same local region."""
     if len(pages) < 2:
@@ -239,7 +227,7 @@ def _repeat_run_end(run: _RepeatRun) -> int:
 
 
 def _balance_index(toks: list[Tok]) -> tuple[list[int], dict[int, list[int]], list[int]]:
-    """Index exactly the spans accepted by ``_balanced`` without rescanning each width."""
+    """Index token-boundary depths for balanced repeated-unit spans."""
     depths = [0]
     positions: defaultdict[int, list[int]] = defaultdict(list)
     positions[0].append(0)

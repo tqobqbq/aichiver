@@ -7,6 +7,7 @@ from ipaddress import IPv4Address, IPv6Address, ip_address
 import select
 import socket
 import ssl
+import threading
 
 import httpcore
 import httpx
@@ -21,9 +22,65 @@ from httpcore import (
 )
 
 
+class _NetworkCancellation:
+    """Close every socket owned by one synchronous HTTP transport."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sockets: set[socket.socket] = set()
+        self._cancelled = False
+
+    def register(self, sock: socket.socket) -> None:
+        with self._lock:
+            if self._cancelled:
+                try:
+                    sock.close()
+                finally:
+                    raise CoreConnectError(OSError("HTTP transport was cancelled"))
+            self._sockets.add(sock)
+
+    def replace(self, previous: socket.socket, current: socket.socket) -> None:
+        with self._lock:
+            self._sockets.discard(previous)
+            if self._cancelled:
+                try:
+                    current.close()
+                finally:
+                    raise CoreConnectError(OSError("HTTP transport was cancelled"))
+            self._sockets.add(current)
+
+    def discard(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._sockets.discard(sock)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            sockets = tuple(self._sockets)
+            self._sockets.clear()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 class _SocketNetworkStream(httpcore.NetworkStream):
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        cancellation: _NetworkCancellation | None = None,
+        *,
+        register: bool = True,
+    ) -> None:
         self._sock = sock
+        self._cancellation = cancellation
+        if cancellation is not None and register:
+            cancellation.register(sock)
 
     def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
         try:
@@ -46,6 +103,8 @@ class _SocketNetworkStream(httpcore.NetworkStream):
             raise CoreWriteError(exc) from exc
 
     def close(self) -> None:
+        if self._cancellation is not None:
+            self._cancellation.discard(self._sock)
         self._sock.close()
 
     def start_tls(
@@ -66,7 +125,13 @@ class _SocketNetworkStream(httpcore.NetworkStream):
         except OSError as exc:
             self.close()
             raise CoreConnectError(exc) from exc
-        return _SocketNetworkStream(wrapped)
+        if self._cancellation is not None:
+            self._cancellation.replace(self._sock, wrapped)
+        return _SocketNetworkStream(
+            wrapped,
+            self._cancellation,
+            register=False,
+        )
 
     def get_extra_info(self, info: str) -> object:
         if info == "ssl_object" and isinstance(self._sock, ssl.SSLSocket):
@@ -87,6 +152,7 @@ class _SocketNetworkStream(httpcore.NetworkStream):
             return bool(readable or exceptional)
         return None
 
+
 class _CoreResponseStream(httpx.SyncByteStream):
     def __init__(self, response: httpcore.Response) -> None:
         self._response = response
@@ -96,6 +162,7 @@ class _CoreResponseStream(httpx.SyncByteStream):
 
     def close(self) -> None:
         self._response.close()
+
 
 class _OwnedCoreResponseStream(_CoreResponseStream):
     def __init__(
@@ -112,14 +179,17 @@ class _OwnedCoreResponseStream(_CoreResponseStream):
         finally:
             self._owner.close()
 
+
 def _numeric_peer_address(sock: socket.socket) -> IPv4Address | IPv6Address:
     raw = str(sock.getpeername()[0]).split("%", 1)[0]
     return ip_address(raw)
+
 
 def _raise_core_connect_error(exc: OSError) -> None:
     if isinstance(exc, socket.timeout):
         raise CoreConnectTimeout(exc) from exc
     raise CoreConnectError(exc) from exc
+
 
 @contextmanager
 def _map_httpcore_exceptions():

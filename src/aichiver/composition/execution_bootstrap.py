@@ -5,7 +5,9 @@ from __future__ import annotations
 from aichiver.application.execution.coordination.leadership import (
     CoordinatorLeadership,
 )
+from aichiver.composition.coordinator_learning import CoordinatorLearningRuntime
 from aichiver.composition.execution import (
+    ExecutionAuxiliary,
     ProductionExecutionRuntime,
     compose_execution_runtime,
 )
@@ -15,6 +17,8 @@ from aichiver.composition.package_bootstrap import build_execution_package_sourc
 def build_execution_runtime(
     *,
     coordinator_leadership: CoordinatorLeadership | None = None,
+    learning_runtime: CoordinatorLearningRuntime | None = None,
+    auxiliary_resources: tuple[ExecutionAuxiliary, ...] = (),
 ) -> ProductionExecutionRuntime:
     from aichiver.settings import execution_settings
 
@@ -26,6 +30,8 @@ def build_execution_runtime(
             execution_settings().sweep_min_round_interval_seconds
         ),
         coordinator_leadership=coordinator_leadership,
+        learning_runtime=learning_runtime,
+        auxiliary_resources=auxiliary_resources,
     )
 
 

@@ -21,9 +21,9 @@ from aichiver.site_ai.authoring.agents.codex.private_storage import (
 from aichiver.site_ai.authoring.agents.codex.telemetry import (
     codex_item_type_is_tool,
 )
-from aichiver.site_ai.authoring.tools.contracts import (
-    AUTHORING_TOOL_AUDIT_MAX_EVENTS,
+from aichiver.site_ai.authoring.agents.budget import (
     DEFAULT_AUTHORING_TOOL_CALL_LIMIT,
+    MAX_AUTHORING_TOOL_CALLS,
     SITE_AI_GENERATION_BUDGET_PROFILE_TIME_ONLY,
     site_ai_generation_budget_profile,
 )
@@ -58,7 +58,7 @@ _STREAM_BUDGET_LIMIT_SPECS = (
         "completed_tool_calls",
         SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS_ENV,
         SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS,
-        AUTHORING_TOOL_AUDIT_MAX_EVENTS,
+        MAX_AUTHORING_TOOL_CALLS,
     ),
     (
         "exec_attempts",

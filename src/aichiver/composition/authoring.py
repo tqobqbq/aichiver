@@ -7,6 +7,10 @@ from pathlib import Path
 
 from aichiver.composition.package_inputs import PackageCompositionInputs
 from aichiver.composition.status import RuntimeStatus
+from aichiver.site_ai.authoring.generation.capabilities import (
+    DirectAuthoringCapabilities,
+    project_direct_authoring_capabilities,
+)
 from aichiver.site_ai.authoring.generation.target_catalog import TargetCatalogLimits
 from aichiver.site_ai.authoring.generation.workflow_adapter import (
     AgentWorkflowGenerator,
@@ -16,7 +20,6 @@ from aichiver.site_ai.workflow.runner import PackageGenerator
 
 GeneratorFactory = Callable[..., PackageGenerator]
 
-
 @dataclass(frozen=True, slots=True)
 class AuthoringConfig:
     selection_root: str | Path
@@ -24,9 +27,7 @@ class AuthoringConfig:
     authoring_cgroup_root: str | Path
     repo_root: str | Path
     catalog_limits: TargetCatalogLimits
-    agent_reference_root: str | Path | None = None
-    agent_reference_sha256: str | None = None
-    approved_knowledge_snapshot: object | None = None
+    capabilities: DirectAuthoringCapabilities
     authoring_topic_context: AuthoringTopicContext | None = None
 
 
@@ -87,16 +88,13 @@ def compose_authoring_runtime(
     if receipt["status"] == "ready":
         generator = generator_factory(
             session_scope=inputs.session_scope,
-            repository=inputs.repository,
-            releases=inputs.releases,
+            exports=inputs.exports,
             selection_root=config.selection_root,
             run_root=config.run_root,
             authoring_cgroup_root=config.authoring_cgroup_root,
             repo_root=config.repo_root,
             catalog_limits=config.catalog_limits,
-            agent_reference_root=config.agent_reference_root,
-            agent_reference_sha256=config.agent_reference_sha256,
-            approved_knowledge_snapshot=config.approved_knowledge_snapshot,
+            direct_capabilities=config.capabilities,
             authoring_topic_context=config.authoring_topic_context,
         )
         if not callable(getattr(generator, "select_target", None)) or not callable(
@@ -115,9 +113,6 @@ def compose_authoring_runtime(
 def build_authoring_runtime(
     *,
     inputs: PackageCompositionInputs,
-    agent_reference_root: str | Path | None = None,
-    agent_reference_sha256: str | None = None,
-    approved_knowledge_snapshot: object | None = None,
 ) -> ProductionAuthoringRuntime:
     from aichiver.settings import authoring_settings
     from aichiver.site_ai.authoring.preflight.report import (
@@ -125,10 +120,14 @@ def build_authoring_runtime(
     )
 
     settings = authoring_settings()
+    repo_root = Path(__file__).resolve().parents[3]
+    capabilities = project_direct_authoring_capabilities(
+        application_dsn=settings.database_url,
+        local_artifact_root=settings.local_artifact_root,
+        project_root=repo_root,
+    )
     preflight_receipt = build_site_ai_agent_preflight(
-        settings.database_url,
-        agent_reference_root=agent_reference_root,
-        agent_reference_sha256=agent_reference_sha256,
+        capabilities,
         authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
     )
     topic_context = None
@@ -151,16 +150,14 @@ def build_authoring_runtime(
             selection_root=inputs.layout.state_root / "target-selection",
             run_root=Path(settings.site_ai_authoring_run_root),
             authoring_cgroup_root=Path(settings.site_ai_authoring_cgroup_root),
-            repo_root=Path(__file__).resolve().parents[3],
+            repo_root=repo_root,
             catalog_limits=TargetCatalogLimits(
                 max_packages=settings.site_ai_target_catalog_max_packages,
                 max_files=settings.site_ai_target_catalog_max_files,
                 max_source_bytes=settings.site_ai_target_catalog_max_source_bytes,
                 max_index_bytes=settings.site_ai_target_catalog_max_index_bytes,
             ),
-            agent_reference_root=agent_reference_root,
-            agent_reference_sha256=agent_reference_sha256,
-            approved_knowledge_snapshot=approved_knowledge_snapshot,
+            capabilities=capabilities,
             authoring_topic_context=topic_context,
         ),
         preflight_receipt=preflight_receipt,

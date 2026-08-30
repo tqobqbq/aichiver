@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from aichiver.g2_benchmarks.url_wpt import (
+from benchmarks.g2.url_wpt import (
     WPT_URLTESTDATA_URL,
     download_wpt_dataset,
     load_wpt_dataset,
@@ -103,7 +103,7 @@ def test_download_wpt_dataset_uses_explicit_proxy(monkeypatch) -> None:
         seen["proxies"] = handler.proxies
         return _Opener()
 
-    monkeypatch.setattr("aichiver.g2_benchmarks.url_wpt.build_opener", fake_build_opener)
+    monkeypatch.setattr("benchmarks.g2.url_wpt.build_opener", fake_build_opener)
     dataset = download_wpt_dataset(
         url="https://example.invalid/wpt.json",
         proxy="http://127.0.0.1:10808",
@@ -127,7 +127,7 @@ def test_cli_writes_report_for_local_dataset(tmp_path: Path, capsys) -> None:
     summary = json.loads(capsys.readouterr().out)
     assert summary["output"] == str(output_path)
     assert json.loads(output_path.read_text(encoding="utf-8"))["profile"] == (
-        "wpt-urltestdata-frontier-identity-v1"
+        "wpt-urltestdata-benchmark-canonicalization-v1"
     )
 
 

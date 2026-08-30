@@ -38,7 +38,17 @@ def fetch_url_hook(
         kwargs["body"] = request.body
         if request.content_type is not None:
             kwargs["content_type"] = request.content_type
-    response = method(request.url, **kwargs)
+    try:
+        response = method(request.url, **kwargs)
+    except Exception as failure:
+        stage_failure = getattr(ctx, "stage_fetch_failure", None)
+        if (
+            callable(stage_failure)
+            and request.method == "GET"
+            and canonical_wire_url(request.url) == state.url
+        ):
+            stage_failure(request.url, failure)
+        raise
     if type(response) is not FetchedResponse:
         raise HookContractError("HTTP adapter must return FetchedResponse")
     state.replace_response(response)

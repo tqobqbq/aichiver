@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import aichiver.extract.primitives.lexical as lexical
 
-from aichiver.learning.feedback.rewards import training_reward
 from aichiver.learning.topic.scale import clamp_score
 from aichiver.learning.topic.page_scorer import score_topic_page
 from aichiver.learning.topic.profile import TopicProfile, TopicSeedUrl
@@ -106,15 +105,6 @@ def test_score_topic_page_tokenizes_once_for_a_large_word_lexicon(monkeypatch) -
 
     assert score_topic_page("<p>topic term199</p>", profile) == 35
     assert calls == 1
-
-
-def test_training_reward_bands_match_page_score_thresholds() -> None:
-    assert training_reward(100) == 1.0
-    assert training_reward(70) == 1.0
-    assert training_reward(69) == 0.4
-    assert training_reward(40) == 0.4
-    assert training_reward(39) == 0.0
-    assert training_reward(0) == 0.0
 
 
 def test_clamp_score_is_the_single_zero_to_hundred_home() -> None:

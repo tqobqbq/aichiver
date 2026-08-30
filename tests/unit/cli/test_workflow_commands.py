@@ -39,7 +39,6 @@ def test_run_topic_only_orchestrates_seed_and_frontier(capsys) -> None:
             "aichiver.learning.topic.profile.load_topic_profile",
             return_value=topic,
         ),
-        patch("aichiver.learning.model.ftrl.save_model") as save_model,
     ):
         archive_service = MagicMock()
         scope = SimpleNamespace(
@@ -73,7 +72,6 @@ def test_run_topic_only_orchestrates_seed_and_frontier(capsys) -> None:
         runtime,
         session_factory=session_factory,
     )
-    save_model.assert_called_once_with()
     payload = json.loads(capsys.readouterr().out)
     assert payload["phases"] == {"frontier_loop": frontier_summary}
     assert payload["totals"] == {

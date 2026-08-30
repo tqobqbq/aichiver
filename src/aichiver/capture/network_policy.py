@@ -2,21 +2,8 @@ from __future__ import annotations
 
 import socket
 from dataclasses import dataclass
-from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from urllib.parse import urlsplit
-
-
-class NetworkRouteAction(StrEnum):
-    BLOCK = "block"
-    PASS_THROUGH = "pass_through"
-    ROUTE_AS_CRAWL = "route_as_crawl"
-
-
-@dataclass(frozen=True, slots=True)
-class NetworkRouteDecision:
-    action: NetworkRouteAction
-    reason: str
 
 
 class NetworkTargetBlocked(ValueError):
@@ -38,11 +25,6 @@ class PublicHttpTarget:
     addresses: tuple[IPv4Address | IPv6Address, ...]
 
 
-_ANALYTICS_HOST_PARTS = (
-    "google-analytics.com",
-    "googletagmanager.com",
-    "doubleclick.net",
-)
 _LOCAL_HOSTNAMES = frozenset(
     {
         "localhost",
@@ -219,35 +201,9 @@ def _is_public_address(address: IPv4Address | IPv6Address) -> bool:
     )
 
 
-def decide_network_route(url: str, *, resource_type: str, method: str) -> NetworkRouteDecision:
-    parts = urlsplit(url)
-    if parts.scheme not in {"http", "https"}:
-        return NetworkRouteDecision(NetworkRouteAction.PASS_THROUGH, "non_http")
-    host = parts.hostname or ""
-    if _is_private_host(host):
-        return NetworkRouteDecision(NetworkRouteAction.BLOCK, "private_network")
-    if any(host == part or host.endswith(f".{part}") for part in _ANALYTICS_HOST_PARTS):
-        return NetworkRouteDecision(NetworkRouteAction.PASS_THROUGH, "analytics")
-    return NetworkRouteDecision(NetworkRouteAction.ROUTE_AS_CRAWL, "default_route_as_crawl")
-
-
-def _is_private_host(host: str) -> bool:
-    normalized = host.rstrip(".").casefold()
-    if normalized in _LOCAL_HOSTNAMES or normalized.endswith(".localhost"):
-        return True
-    try:
-        parsed = ip_address(normalized)
-    except ValueError:
-        return False
-    return not _is_public_address(parsed)
-
-
 __all__ = [
-    "NetworkRouteAction",
-    "NetworkRouteDecision",
     "NetworkTargetBlocked",
     "PublicHttpTarget",
-    "decide_network_route",
     "require_http_url_syntax",
     "require_public_http_url",
     "resolve_pinned_public_http_target",

@@ -2,63 +2,42 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
 
-_CANDIDATE_DIGEST_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
-
-
-class CandidateContractError(ValueError):
-    """A candidate identity is not valid at a source boundary."""
-
-
 class PackageReleaseError(RuntimeError):
-    """A runtime release is incomplete, mutable, or inconsistent."""
-
-
-class PackageReleaseReadError(PackageReleaseError):
-    """Runtime storage could not be read with a reliable, stable outcome."""
-
-
-class RuntimePointerConflict(PackageReleaseError):
-    """The active runtime pointer changed before an operation completed."""
-
-
-@dataclass(frozen=True, slots=True)
-class AcceptedSource:
-    package_id: int
-    commit_oid: str
-    tree_oid: str
+    """A current source revision cannot be resolved safely."""
 
 
 @dataclass(frozen=True, slots=True)
 class RuntimeSnapshot:
     package_id: int
     source: Path
-    digest: str
-    commit_oid: str | None
-    tree_oid: str | None
+    revision: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, Path) or not self.source.is_absolute():
+            raise ValueError("runtime source must be an absolute path")
+        require_source_revision(self.revision)
 
 
-def is_candidate_digest(value: object) -> bool:
-    return isinstance(value, str) and _CANDIDATE_DIGEST_RE.fullmatch(value) is not None
+def require_source_revision(value: object) -> str:
+    """Validate opaque revision text without interpreting its Git format."""
 
-
-def require_candidate_digest(value: object) -> str:
-    if not is_candidate_digest(value):
-        raise CandidateContractError("candidate digest must be lowercase SHA-256")
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or "\x00" in value
+        or len(value.encode("utf-8")) > 128
+    ):
+        raise ValueError("source revision must be normalized text")
     return value
 
 
 __all__ = [
-    "AcceptedSource",
-    "CandidateContractError",
     "PackageReleaseError",
-    "PackageReleaseReadError",
-    "RuntimePointerConflict",
     "RuntimeSnapshot",
-    "is_candidate_digest",
-    "require_candidate_digest",
+    "require_source_revision",
 ]

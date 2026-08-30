@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-import os
 import secrets
 from uuid import uuid4
 
@@ -25,9 +25,17 @@ from aichiver.execution_gates.gates.postgres import (
 pytestmark = pytest.mark.integration
 
 
+@contextmanager
+def _using_role(cursor: psycopg.Cursor, role: str) -> Iterator[None]:
+    cursor.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+    try:
+        yield
+    finally:
+        cursor.execute("RESET ROLE")
+
+
 @dataclass(frozen=True, slots=True)
 class _GateRoles:
-    admin_url: str
     control_url: str
     app_url: str
     data_url: str
@@ -52,10 +60,7 @@ class _GateRoles:
 
 
 @pytest.fixture(scope="module")
-def gate_roles() -> Iterator[_GateRoles]:
-    admin_url = os.environ.get("AICHIVER_TEST_POSTGRES_URL", "").strip()
-    if not admin_url:
-        pytest.skip("set AICHIVER_TEST_POSTGRES_URL for PostgreSQL integration")
+def gate_roles(postgres_admin_conninfo: str) -> Iterator[_GateRoles]:
     suffix = uuid4().hex[:16]
     control = f"wa_gate_control_{suffix}"
     app = f"wa_gate_app_{suffix}"
@@ -63,8 +68,9 @@ def gate_roles() -> Iterator[_GateRoles]:
     owner = f"wa_gate_owner_{suffix}"
     project_schema = f"wa_gate_project_{suffix}"
     passwords = {role: secrets.token_urlsafe(24) for role in (control, app, data)}
-    admin = psycopg.connect(admin_url, autocommit=True)
+    admin = psycopg.connect(postgres_admin_conninfo, autocommit=True)
     created_roles: list[str] = []
+    database_grantees: list[str] = []
     private_schema_created = False
     project_schema_created = False
     try:
@@ -81,6 +87,11 @@ def gate_roles() -> Iterator[_GateRoles]:
                 ).format(sql.Identifier(owner))
             )
             created_roles.append(owner)
+            cursor.execute(
+                sql.SQL(
+                    "GRANT {} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE"
+                ).format(sql.Identifier(owner))
+            )
             for role in (control, app, data):
                 cursor.execute(
                     sql.SQL(
@@ -89,6 +100,13 @@ def gate_roles() -> Iterator[_GateRoles]:
                     ).format(sql.Identifier(role), sql.Literal(passwords[role]))
                 )
                 created_roles.append(role)
+                if role == control:
+                    cursor.execute(
+                        sql.SQL(
+                            "GRANT {} TO CURRENT_USER "
+                            "WITH INHERIT FALSE, SET TRUE"
+                        ).format(sql.Identifier(role))
+                    )
             cursor.execute(
                 sql.SQL("GRANT {} TO {}, {}").format(
                     sql.Identifier(owner),
@@ -104,13 +122,17 @@ def gate_roles() -> Iterator[_GateRoles]:
                     sql.Identifier(data),
                 )
             )
+            database_grantees.extend((control, app, data))
             cursor.execute(
                 sql.SQL(
                     "CREATE SCHEMA aichiver_control AUTHORIZATION {}"
                 ).format(sql.Identifier(control))
             )
             private_schema_created = True
-            cursor.execute("REVOKE ALL ON SCHEMA aichiver_control FROM PUBLIC")
+            with _using_role(cursor, control):
+                cursor.execute(
+                    "REVOKE ALL ON SCHEMA aichiver_control FROM PUBLIC"
+                )
             cursor.execute(
                 sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(
                     sql.Identifier(project_schema),
@@ -118,20 +140,19 @@ def gate_roles() -> Iterator[_GateRoles]:
                 )
             )
             project_schema_created = True
-            cursor.execute(
-                sql.SQL("CREATE TABLE {}.project_rows (value integer NOT NULL)").format(
-                    sql.Identifier(project_schema)
+            with _using_role(cursor, owner):
+                cursor.execute(
+                    sql.SQL(
+                        "CREATE TABLE {}.project_rows (value integer NOT NULL)"
+                    ).format(sql.Identifier(project_schema))
                 )
-            )
-            cursor.execute(
-                sql.SQL("ALTER TABLE {}.project_rows OWNER TO {}").format(
-                    sql.Identifier(project_schema),
-                    sql.Identifier(owner),
-                )
-            )
 
         urls = {
-            role: make_conninfo(admin_url, user=role, password=passwords[role])
+            role: make_conninfo(
+                postgres_admin_conninfo,
+                user=role,
+                password=passwords[role],
+            )
             for role in (control, app, data)
         }
         try:
@@ -140,7 +161,6 @@ def gate_roles() -> Iterator[_GateRoles]:
         except psycopg.Error:
             pytest.skip("test PostgreSQL authentication cannot use fresh login roles")
         yield _GateRoles(
-            admin_url=admin_url,
             control_url=urls[control],
             app_url=urls[app],
             data_url=urls[data],
@@ -159,26 +179,24 @@ def gate_roles() -> Iterator[_GateRoles]:
                         "WHERE usename = %s AND pid <> pg_backend_pid()",
                         (role,),
                     )
-                if private_schema_created:
-                    cursor.execute("DROP SCHEMA aichiver_control CASCADE")
                 if project_schema_created:
-                    cursor.execute(
-                        sql.SQL("DROP SCHEMA {} CASCADE").format(
-                            sql.Identifier(project_schema)
+                    with _using_role(cursor, owner):
+                        cursor.execute(
+                            sql.SQL("DROP SCHEMA {} CASCADE").format(
+                                sql.Identifier(project_schema)
+                            )
                         )
-                    )
-                if app in created_roles and data in created_roles and owner in created_roles:
+                if private_schema_created:
+                    with _using_role(cursor, control):
+                        cursor.execute("DROP SCHEMA aichiver_control CASCADE")
+                for role in reversed(database_grantees):
                     cursor.execute(
-                        sql.SQL("REVOKE {} FROM {}, {}").format(
-                            sql.Identifier(owner),
-                            sql.Identifier(app),
-                            sql.Identifier(data),
+                        sql.SQL("REVOKE CONNECT ON DATABASE {} FROM {}").format(
+                            sql.Identifier(admin.info.dbname),
+                            sql.Identifier(role),
                         )
                     )
                 for role in reversed(created_roles):
-                    cursor.execute(
-                        sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role))
-                    )
                     cursor.execute(
                         sql.SQL("DROP ROLE {}").format(sql.Identifier(role))
                     )

@@ -145,11 +145,6 @@ def _domain_view(row: ApexDomain) -> DomainView:
         id=int(row.id),
         apex_hostname=str(row.apex_hostname),
         status=DomainStatus(row.status.value),
-        seen_http=bool(row.seen_http),
-        seen_https=bool(row.seen_https),
-        crawl_count=int(row.crawl_count),
-        success_count=int(row.success_count),
-        failure_count=int(row.failure_count),
         site_ai_package_id=int(row.site_ai_package_id),
         pending_site_ai_package_id=(
             int(row.pending_site_ai_package_id)

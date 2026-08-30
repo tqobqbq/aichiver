@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { siteAiApi, siteAiKeys } from '../api';
-import type { DomainItem, SiteAiStartOperation } from '../types';
+import type { SiteAiStartOperation } from '../types';
+import { domainKeys, domainsApi, type DomainItem } from '@/shared/api/domains';
 import { CursorLoadMore, QueryState } from '@/shared/components/Console';
 import { Panel } from '@/shared/components/Panel';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
@@ -14,8 +15,8 @@ export const ApexWorkflow = ({ onJobStarted }: { onJobStarted: (jobId: number) =
   const [operation, setOperation] = useState<SiteAiStartOperation>('select');
   const [instruction, setInstruction] = useState('');
   const domains = useInfiniteQuery({
-    queryKey: siteAiKeys.domains,
-    queryFn: ({ pageParam }) => siteAiApi.domains(pageParam),
+    queryKey: domainKeys.all,
+    queryFn: ({ pageParam }) => domainsApi.list(pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: cursorFromPage,
   });
@@ -94,7 +95,7 @@ export const ApexWorkflow = ({ onJobStarted }: { onJobStarted: (jobId: number) =
         empty={!domainItems.length}
         emptyLabel="No apex domains"
       >
-        <form className="inline-form compact-form" onSubmit={submit}>
+        <form className="inline-form" onSubmit={submit}>
           <label className="field grow"><span>Apex</span><select value={apexId ?? ''} onChange={(event) => setApexId(Number(event.target.value))}>{domainItems.map((row) => <option key={row.id} value={row.id}>{row.apex_hostname}</option>)}</select></label>
           <label className="field"><span>Workflow</span><select value={operation} onChange={(event) => setOperation(event.target.value as SiteAiStartOperation)}><option value="select">LLM decide: keep, reuse, or create</option><option value="repair" disabled={selectedApex?.site_ai_package_id === 0 || currentPackage?.status === 'updating'}>Repair current package</option></select></label>
           {operation === 'repair' ? <label className="field"><span>Target package</span><output>#{selectedApex?.site_ai_package_id}</output></label> : null}

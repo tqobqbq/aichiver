@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from sqlalchemy.orm import Session
@@ -8,13 +10,12 @@ from aichiver.api.pagination import encode_cursor
 
 from aichiver.api.deps import db_session, global_execution_scope
 
-from aichiver.db.models import ApexDomain, LlmJob
-
-from aichiver.site_ai.source.candidates import CandidateScope
+from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
 
 from aichiver.site_ai.console.service import SiteAiConsoleService
 
-from aichiver.site_ai.package.tree import PackageTree, PackageTreeEntry
+
+FileSpec = tuple[str, int, bytes]
 
 
 def test_select_and_cancel_only_change_coordination_rows(api) -> None:
@@ -148,29 +149,26 @@ def test_job_and_package_cursors_accept_negative_signed_positions(api) -> None:
     )
 
 
-def test_review_compare_and_swap_rejects_a_stale_digest(api) -> None:
-    client, db, _console = api
-    apex = db.get(ApexDomain, 1)
-    apex.pending_site_ai_package_id = 1
-    apex.site_ai_package_waiting = True
-    digest = "a" * 64
-    job = LlmJob(
-        apex_domain_id=1,
-        target_package_id=1,
+def test_review_compare_and_swap_rejects_a_stale_commit(api) -> None:
+    client, db, console = api
+    job, commit_oid = _committed_job(
+        db,
+        console,
         operation="reuse",
-        state="awaiting_review",
-        candidate_digest=digest,
         claim_epoch=3,
+        files=(("router.py", 0o644, b"candidate revision\n"),),
     )
-    db.add(job)
-    db.commit()
+    package = db.get(SiteAiPackage, 1)
+    stale_commit_oid = package.current_commit_oid
+    assert stale_commit_oid is not None
+    assert stale_commit_oid != commit_oid
 
     stale = client.post(
         f"/api/site-ai/jobs/{job.id}/review",
         json={
             "action": "accept",
             "expected_review_epoch": 3,
-            "expected_candidate_digest": "b" * 64,
+            "expected_candidate_commit_oid": stale_commit_oid,
         },
     )
     modified = client.post(
@@ -178,7 +176,7 @@ def test_review_compare_and_swap_rejects_a_stale_digest(api) -> None:
         json={
             "action": "modify",
             "expected_review_epoch": 3,
-            "expected_candidate_digest": digest,
+            "expected_candidate_commit_oid": commit_oid,
             "instruction": "Handle the alternate layout",
         },
     )
@@ -187,36 +185,33 @@ def test_review_compare_and_swap_rejects_a_stale_digest(api) -> None:
     assert modified.status_code == 202
     assert modified.json()["state"] == "generating"
     db.refresh(job)
-    assert job.candidate_digest is None
+    assert job.candidate_commit_oid == commit_oid
     assert job.review_instruction == "Handle the alternate layout"
-    assert apex.site_ai_package_id == 0
-    stale_candidate = client.get(
+    assert db.get(ApexDomain, 1).site_ai_package_id == 0
+    retained_base = client.get(
         f"/api/site-ai/jobs/{job.id}/candidate/files",
-        params={"candidate_digest": digest},
+        params={"candidate_commit_oid": commit_oid},
     )
-    assert stale_candidate.status_code == 409
+    assert retained_base.status_code == 200
+    assert retained_base.json()["candidate_commit_oid"] == commit_oid
+    assert [item["path"] for item in retained_base.json()["items"]] == ["router.py"]
 
 
 def test_non_modify_review_rejects_an_ignored_instruction(api) -> None:
-    client, db, _console = api
-    digest = "a" * 64
-    job = LlmJob(
-        apex_domain_id=1,
-        target_package_id=1,
+    client, db, console = api
+    job, commit_oid = _committed_job(
+        db,
+        console,
         operation="reuse",
-        state="awaiting_review",
-        candidate_digest=digest,
-        claim_epoch=1,
+        files=(("router.py", 0o644, b"candidate revision\n"),),
     )
-    db.add(job)
-    db.commit()
 
     response = client.post(
         f"/api/site-ai/jobs/{job.id}/review",
         json={
             "action": "accept",
             "expected_review_epoch": 1,
-            "expected_candidate_digest": digest,
+            "expected_candidate_commit_oid": commit_oid,
             "instruction": "this must not be ignored",
         },
     )
@@ -227,7 +222,7 @@ def test_non_modify_review_rejects_an_ignored_instruction(api) -> None:
     )
     db.refresh(job)
     assert job.state == "awaiting_review"
-    assert job.candidate_digest == digest
+    assert job.candidate_commit_oid == commit_oid
 
 
 @pytest.mark.parametrize(
@@ -235,17 +230,17 @@ def test_non_modify_review_rejects_an_ignored_instruction(api) -> None:
     [
         {
             "action": "accept",
-            "expected_candidate_digest": "a" * 64,
+            "expected_candidate_commit_oid": "opaque-commit",
         },
         {
             "action": "accept",
             "expected_review_epoch": True,
-            "expected_candidate_digest": "a" * 64,
+            "expected_candidate_commit_oid": "opaque-commit",
         },
         {
             "action": "approve",
             "expected_review_epoch": 1,
-            "expected_candidate_digest": "a" * 64,
+            "expected_candidate_commit_oid": "opaque-commit",
         },
         {
             "action": "modify",
@@ -269,24 +264,22 @@ def test_review_rejects_stale_or_malformed_request_shapes(api, payload) -> None:
     assert db.query(LlmJob).count() == 0
 
 
-def test_job_review_exposes_durable_candidate_identity(api) -> None:
+def test_awaiting_review_payload_uses_job_commit_and_epoch(api) -> None:
     client, db, console = api
-    job, seal = _sealed_job(
+    job, commit_oid = _committed_job(
         db,
         console,
         operation="create",
-        entries=(PackageTreeEntry(path="router.py", mode=0o100644, data=b"pass\n"),),
-        reviewed=True,
+        files=(("router.py", 0o644, b"pass\n"),),
     )
 
     payload = client.get(f"/api/site-ai/jobs/{job.id}").json()
 
-    assert payload["review"] == {
-        "candidate_digest": seal.digest,
-        "reviewed_epoch": 1,
-        "matches_candidate": True,
-    }
+    assert payload["state"] == "awaiting_review"
+    assert payload["candidate_commit_oid"] == commit_oid
     assert payload["claim_epoch"] == 1
+    assert payload["allowed_actions"] == ["accept", "cancel", "modify", "reject"]
+    assert "review" not in payload
 
 
 def test_activation_failed_offers_modify_but_not_meaningless_cancel(api) -> None:
@@ -307,65 +300,24 @@ def test_activation_failed_offers_modify_but_not_meaningless_cancel(api) -> None
     assert response.json()["allowed_actions"] == ["modify"]
 
 
-def test_job_payload_marks_previous_review_as_superseded_during_revalidation(
+def test_validating_job_retains_candidate_without_review_actions(
     api,
 ) -> None:
     client, db, console = api
-    apex = db.get(ApexDomain, 1)
-    apex.pending_site_ai_package_id = 1
-    apex.site_ai_package_waiting = True
-    job = LlmJob(
-        apex_domain_id=1,
-        target_package_id=1,
+    job, commit_oid = _committed_job(
+        db,
+        console,
         operation="reuse",
-        state="validating",
-        claim_epoch=2,
+        files=(("router.py", 0o644, b"candidate revision\n"),),
     )
-    db.add(job)
-    db.flush()
-    old_scope = CandidateScope(job_id=job.id, claim_epoch=1)
-    console.candidates.fence_claim(
-        old_scope,
-        package_id=1,
-        retain_reviewed=False,
-    )
-    console.candidates.create_workspace(
-        old_scope,
-        package_id=1,
-        source=PackageTree.from_entries(
-            (PackageTreeEntry(path="router.py", mode=0o100644, data=b"old\n"),)
-        ),
-    )
-    old_seal = console.candidates.freeze(old_scope)
-    console.candidates.mark_reviewed(
-        old_seal,
-        claim_scope=old_scope,
-    )
-    new_scope = CandidateScope(job_id=job.id, claim_epoch=2)
-    console.candidates.fence_claim(
-        new_scope,
-        package_id=1,
-        retain_reviewed=True,
-    )
-    console.candidates.create_workspace(
-        new_scope,
-        package_id=1,
-        source=PackageTree.from_entries(
-            (PackageTreeEntry(path="router.py", mode=0o100644, data=b"new\n"),)
-        ),
-    )
-    new_seal = console.candidates.freeze(new_scope)
-    job.candidate_digest = new_seal.digest
+    job.state = "validating"
     db.commit()
 
     response = client.get(f"/api/site-ai/jobs/{job.id}")
 
     assert response.status_code == 200
-    assert response.json()["review"] == {
-        "candidate_digest": old_seal.digest,
-        "reviewed_epoch": 1,
-        "matches_candidate": False,
-    }
+    assert response.json()["candidate_commit_oid"] == commit_oid
+    assert response.json()["allowed_actions"] == ["cancel"]
 
 
 def test_cancel_route_holds_global_scope_without_opening_request_session(api) -> None:
@@ -389,21 +341,13 @@ def test_cancel_route_holds_global_scope_without_opening_request_session(api) ->
 
 
 def test_review_route_opens_neither_request_session_nor_outer_global_scope(api) -> None:
-    client, db, _console = api
-    digest = "a" * 64
-    apex = db.get(ApexDomain, 1)
-    apex.pending_site_ai_package_id = 1
-    apex.site_ai_package_waiting = True
-    job = LlmJob(
-        apex_domain_id=1,
-        target_package_id=1,
+    client, db, console = api
+    job, commit_oid = _committed_job(
+        db,
+        console,
         operation="reuse",
-        state="awaiting_review",
-        candidate_digest=digest,
-        claim_epoch=1,
+        files=(("router.py", 0o644, b"candidate revision\n"),),
     )
-    db.add(job)
-    db.commit()
     opened = 0
     scoped = 0
 
@@ -424,7 +368,7 @@ def test_review_route_opens_neither_request_session_nor_outer_global_scope(api) 
         json={
             "action": "modify",
             "expected_review_epoch": 1,
-            "expected_candidate_digest": digest,
+            "expected_candidate_commit_oid": commit_oid,
             "instruction": "Refine the candidate",
         },
     )
@@ -434,14 +378,14 @@ def test_review_route_opens_neither_request_session_nor_outer_global_scope(api) 
     assert scoped == 0
 
 
-def _sealed_job(
+def _committed_job(
     db: Session,
     console: SiteAiConsoleService,
     *,
     operation: str,
-    entries: tuple[PackageTreeEntry, ...],
-    reviewed: bool = False,
-):
+    files: tuple[FileSpec, ...],
+    claim_epoch: int = 1,
+) -> tuple[LlmJob, str]:
     apex = db.get(ApexDomain, 1)
     apex.pending_site_ai_package_id = 1
     apex.site_ai_package_waiting = True
@@ -449,29 +393,27 @@ def _sealed_job(
         apex_domain_id=1,
         target_package_id=1,
         operation=operation,
-        state="validating",
-        claim_epoch=1,
+        # Materialize the Git commit before entering a state that requires it.
+        state="generating",
+        claim_epoch=claim_epoch,
     )
     db.add(job)
     db.flush()
-    scope = CandidateScope(job_id=job.id, claim_epoch=1)
-    console.candidates.fence_claim(
-        scope,
+    workspace = console.layout.candidate_workspace(str(job.id), claim_epoch)
+    workspace.mkdir(parents=True)
+    for relative_path, mode, content in files:
+        destination = workspace.joinpath(*Path(relative_path).parts)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(content)
+        destination.chmod(mode)
+    committed = console.repository.commit_candidate(
         package_id=1,
-        retain_reviewed=False,
+        job_id=str(job.id),
+        claim_epoch=claim_epoch,
+        expected_current=None,
+        base_commit=None,
     )
-    console.candidates.create_workspace(
-        scope,
-        package_id=1,
-        source=PackageTree.from_entries(entries),
-    )
-    seal = console.candidates.freeze(scope)
-    if reviewed:
-        console.candidates.mark_reviewed(
-            seal,
-            claim_scope=scope,
-        )
     job.state = "awaiting_review"
-    job.candidate_digest = seal.digest
+    job.candidate_commit_oid = committed.commit_oid
     db.commit()
-    return job, seal
+    return job, committed.commit_oid

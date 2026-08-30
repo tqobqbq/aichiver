@@ -380,11 +380,19 @@ def prepare_site_ai_codex_home(
     *,
     source_codex_home: str | os.PathLike[str] | None = None,
     copy_auth: bool = True,
+    copy_model_catalog: bool = True,
     redact_provider_credentials: bool = False,
 ) -> dict[str, object]:
-    """Create or validate one run-scoped Codex home with safe config/auth."""
-    if type(copy_auth) is not bool or type(redact_provider_credentials) is not bool:
-        raise TypeError("copy_auth and redact_provider_credentials must be bool")
+    """Create or validate one run-scoped Codex home with safe provider state."""
+    if (
+        type(copy_auth) is not bool
+        or type(copy_model_catalog) is not bool
+        or type(redact_provider_credentials) is not bool
+    ):
+        raise TypeError(
+            "copy_auth, copy_model_catalog, and redact_provider_credentials "
+            "must be bool"
+        )
     target_lexical = Path(codex_home).expanduser()
     if not target_lexical.is_absolute():
         raise errors.CodexAgentTurnError("isolated Codex home path must be absolute")
@@ -475,9 +483,10 @@ def prepare_site_ai_codex_home(
         auth_copied = (
             provider._copy_source_auth(source, auth_path) if copy_auth else False
         )
-        model_catalog_copied = provider._copy_source_models_cache(
-            source,
-            models_cache_path,
+        model_catalog_copied = (
+            provider._copy_source_models_cache(source, models_cache_path)
+            if copy_model_catalog
+            else False
         )
         proxy_environment_copied = provider._copy_source_proxy_environment(
             source,

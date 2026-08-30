@@ -44,53 +44,7 @@ def test_parser_includes_ai_provider_smoke_command() -> None:
     args = parser.parse_args(["ai-provider-smoke"])
 
     assert args.command == "ai-provider-smoke"
-    assert args.mode == "version"
-
-    args = parser.parse_args(["ai-provider-smoke", "--mode", "small-prompt"])
-    assert args.mode == "small-prompt"
-
-
-def test_parser_includes_ai_response_cache_maintenance_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args(
-        [
-            "ai-response-cache-maintenance",
-            "--cache-dir",
-            "/tmp/cache",
-            "--ttl-seconds",
-            "3600",
-            "--max-entry-bytes",
-            "262144",
-            "--limit",
-            "25",
-            "--apply",
-        ]
-    )
-
-    assert args.command == "ai-response-cache-maintenance"
-    assert args.cache_dir == "/tmp/cache"
-    assert args.ttl_seconds == 3600
-    assert args.max_entry_bytes == 262144
-    assert args.limit == 25
-    assert args.apply is True
-
-
-def test_parser_includes_ai_response_cache_clear_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args(
-        [
-            "ai-response-cache-clear",
-            "--cache-dir",
-            "/tmp/cache",
-            "--i-understand-cache-loss",
-        ]
-    )
-
-    assert args.command == "ai-response-cache-clear"
-    assert args.cache_dir == "/tmp/cache"
-    assert args.i_understand_cache_loss is True
+    assert not hasattr(args, "mode")
 
 
 def test_parser_includes_productization_gate_command() -> None:
@@ -129,14 +83,6 @@ def test_parser_includes_reset_local_schema_command() -> None:
     assert args.bootstrap is True
 
 
-def test_parser_includes_generate_secret_key_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args(["generate-secret-key"])
-
-    assert args.command == "generate-secret-key"
-
-
 def test_parser_includes_generate_multipart_boundary_command() -> None:
     parser = build_parser()
 
@@ -153,18 +99,6 @@ def test_parser_includes_readiness_snapshot_command() -> None:
     assert args.command == "readiness-snapshot"
 
 
-def test_parser_includes_background_maintenance_daemon_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args(
-        ["background-maintenance-daemon", "--max-run-seconds", "0.1"]
-    )
-
-    assert args.command == "background-maintenance-daemon"
-    assert args.max_run_seconds == 0.1
-    assert args.respect_enabled_env is False
-
-
 def test_parser_includes_storage_audit_command() -> None:
     parser = build_parser()
 
@@ -175,7 +109,6 @@ def test_parser_includes_storage_audit_command() -> None:
     assert args.command == "storage-audit"
     assert args.prefix == "get-artifacts/"
     assert args.limit == 5
-    assert args.delete is False
 
 
 def test_parser_includes_storage_health_command() -> None:
@@ -195,11 +128,15 @@ def test_parser_includes_site_ai_agent_preflight_command() -> None:
     assert args.command == "site-ai-agent-preflight"
 
 
-def test_parser_excludes_legacy_site_ai_commands(capsys) -> None:
+def test_parser_excludes_retired_commands(capsys) -> None:
     parser = build_parser()
 
     for command in (
+        "ai-response-cache-maintenance",
+        "ai-response-cache-clear",
+        "background-maintenance-daemon",
         "codec-hot-path-profile",
+        "generate-secret-key",
         "script-doctor",
     ):
         try:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import statistics
-from typing import Callable
 from urllib.parse import urlparse
 
 import aichiver.site_ai.template_tree.embedded as embedded
@@ -22,7 +21,6 @@ from aichiver.site_ai.template_tree.induce.models import (
 )
 from aichiver.site_ai.template_tree.induce.repeat_candidates import (
     _LINK_RESOURCE_RELATIONS,
-    _alignment_contexts,
     _candidate_patterns,
     _collapse,
     _html_space_tokens,

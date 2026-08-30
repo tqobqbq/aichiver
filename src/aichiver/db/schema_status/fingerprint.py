@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cache
 import hashlib
 
 import sqlalchemy as sa
@@ -27,6 +28,7 @@ from aichiver.db.schema_status.tables import (
 from aichiver.db.sequence_policy import SEQUENCE_CACHE_BY_COLUMN
 
 
+@cache
 def _metadata_fingerprint() -> str:
     dialect = postgresql.dialect()
     parts: list[str] = [

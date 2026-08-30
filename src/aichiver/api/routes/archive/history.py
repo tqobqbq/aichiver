@@ -1,18 +1,19 @@
 from __future__ import annotations
 
-from urllib.parse import quote
-
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from aichiver.api.deps import db_session
-from aichiver.api.routes.archive.schemas import (
-    capture_graph_http_error,
+from aichiver.api.pagination import (
+    CursorError,
+    cursor_http_error,
+    cursor_int,
     decode_cursor,
     encode_cursor,
 )
+from aichiver.api.routes.archive.schemas import capture_graph_http_error
 from aichiver.application.archive import queries as archive_queries
-from aichiver.artifact_identity import ARTIFACT_HASH_BYTES
+from aichiver.artifact_identity import artifact_content_hash_hex
 from aichiver.artifact_locator import artifact_id_wire
 from aichiver.capture_identity import (
     CAPTURE_GENERATOR_SLOT,
@@ -33,6 +34,7 @@ from aichiver.url_identity import canonical_wire_url, replay_url
 
 
 router = APIRouter()
+_CURSOR_SCOPE = "archive-url-history"
 
 
 @router.get("/history")
@@ -56,7 +58,23 @@ def url_capture_history(
     post_urls = archive_queries.post_urls_for_identity(db, original_url)
     if not get_urls and not post_urls:
         raise HTTPException(status_code=404, detail="archived URL identity not found")
-    cursor_key = _history_cursor_key(decode_cursor(cursor)) if cursor else None
+    filters = {
+        "url": original_url,
+        "capture_kind": capture_kind,
+        "http_status": http_status,
+        "from_second": from_second,
+        "to_second": to_second,
+    }
+    try:
+        cursor_key = (
+            _history_cursor_key(
+                decode_cursor(cursor, _CURSOR_SCOPE, filters=filters)
+            )
+            if cursor
+            else None
+        )
+    except CursorError as exc:
+        raise cursor_http_error(exc) from exc
     items: list[dict[str, object]] = []
     if get_urls and capture_kind in {"all", "get"}:
         url_ids = {int(row.id) for row in get_urls}
@@ -118,11 +136,14 @@ def url_capture_history(
         "items": page,
         "has_more": len(items) > limit,
         "next_cursor": (
-            encode_cursor(_history_cursor(page[-1]))
+            encode_cursor(
+                _CURSOR_SCOPE,
+                _history_cursor(page[-1]),
+                filters=filters,
+            )
             if len(items) > limit and page
             else None
         ),
-        "timemap_url": f"/api/replay/timemap?url={quote(original_url, safe='')}",
     }
 
 
@@ -151,7 +172,9 @@ def _history_item(selection: ReplaySelection) -> dict[str, object]:
             "response_artifact_id": artifact_id_wire(int(row.response_artifact_id)),
             "request_artifact_id": artifact_id_wire(int(row.request_artifact_id)),
             "request_content_type": request_content_type,
-            "request_body_digest": _content_hash_hex(request_artifact.content_hash),
+            "request_body_digest": artifact_content_hash_hex(
+                request_artifact.content_hash
+            ),
             "request_body_size": request_artifact.size_bytes,
         }
     )
@@ -210,41 +233,24 @@ def _history_cursor(item: dict[str, object]) -> dict[str, object]:
 
 
 def _history_cursor_key(payload: dict[str, object]) -> tuple[int, int, int]:
-    second = payload.get("second")
-    kind = payload.get("kind")
-    capture_id = payload.get("id")
-    if any(
-        isinstance(value, bool) or not isinstance(value, int)
-        for value in (second, kind, capture_id)
-    ):
-        raise HTTPException(status_code=400, detail="invalid history cursor")
-    assert isinstance(second, int)
-    assert isinstance(kind, int)
-    assert isinstance(capture_id, int)
+    second = cursor_int(payload, "second")
+    kind = cursor_int(payload, "kind", maximum=1)
+    capture_id = cursor_int(payload, "id")
     try:
         parts = unpack_capture_id(capture_id)
         actual_second = unix_seconds(capture_finished_at(capture_id))
     except (TypeError, ValueError, OverflowError) as exc:
-        raise HTTPException(status_code=400, detail="invalid history cursor") from exc
+        raise CursorError(
+            "The cursor has an invalid Capture identity. Reload the list from the first page."
+        ) from exc
     if (
-        second < 0
-        or kind not in {0, 1}
-        or parts.generator_slot != CAPTURE_GENERATOR_SLOT
+        parts.generator_slot != CAPTURE_GENERATOR_SLOT
         or actual_second != second
     ):
-        raise HTTPException(status_code=400, detail="invalid history cursor")
+        raise CursorError(
+            "The cursor has an invalid Capture identity. Reload the list from the first page."
+        )
     return second, kind, capture_id
-
-
-def _content_hash_hex(value: object) -> str:
-    if (
-        isinstance(value, (bytes, bytearray, memoryview))
-        and len(value) == ARTIFACT_HASH_BYTES
-    ):
-        return bytes(value).hex()
-    raise TypeError(
-        f"Artifact content_hash must be {ARTIFACT_HASH_BYTES}-byte binary data"
-    )
 
 
 __all__ = ["router", "url_capture_history"]

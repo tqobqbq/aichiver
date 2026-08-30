@@ -53,7 +53,7 @@ Frontier按`get_urls.id`执行id-watermark sweep：
 static checks
 → prepare + trial + cleanup + rollback
 → human review
-→ accept only: accepted commit + formal prepare + atomic activation
+→ accept only: reviewed candidate commit + formal prepare + atomic activation
 ```
 
 默认current是`apex_domains.site_ai_package_id=0`，不是NULL或“未生成”script哨兵。生成/验证期间current

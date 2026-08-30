@@ -363,49 +363,6 @@ def test_replay_origin_exposes_no_operator_api_surface() -> None:
     assert response.status_code == 404
 
 
-def test_timemap_is_get_only_and_uses_unix_seconds() -> None:
-    page = {
-        "mementos": [
-            {
-                "capture_kind": "get",
-                "capture_id": 4,
-                "timestamp": 100,
-                "memento_url": "http://localhost:8000/render/100/https://example.com/page",
-            }
-        ],
-        "cdxj_mementos": [],
-        "has_more": False,
-        "source": "get_captures",
-    }
-    with patch("aichiver.replay.memento_http.memento_service.timemap_page_records", return_value=page):
-        response = _client().get("/api/replay/timemap?url=https://example.com/page")
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["page"]["source"] == "get_captures"
-    assert payload["mementos"] == page["mementos"]
-    assert payload["mementos"][0]["timestamp"] == 100
-
-
-def test_timegate_accepts_unix_timestamp_and_redirects_to_wayback_path() -> None:
-    selected = {
-        "capture_kind": "get",
-        "capture_id": 4,
-        "timestamp": 90,
-        "memento_url": "http://localhost:8000/render/90/https://example.com/page",
-    }
-    with patch("aichiver.replay.memento_service.timegate_memento", return_value=selected) as lookup:
-        response = _client().get(
-            "/api/replay/timegate?url=https://example.com/page&timestamp=100",
-            follow_redirects=False,
-        )
-
-    assert response.status_code == 302
-    assert response.headers["location"] == selected["memento_url"]
-    lookup.assert_called_once()
-    assert lookup.call_args.kwargs["target_second"] == 100
-
-
 def test_removed_urlkey_coverage_endpoint_is_not_routed() -> None:
     response = _client().get("/api/replay/urlkey-index-coverage-profile")
     assert response.status_code == 404

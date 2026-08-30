@@ -9,7 +9,7 @@ from sqlalchemy.engine import Connection
 
 from aichiver.db.schema_status.report import (
     _assert_active,
-    _require_postgresql_connection,
+    _postgresql_version_num,
     build_schema_status,
 )
 from aichiver.db.session import commit_outcome_may_be_unknown
@@ -27,7 +27,7 @@ def reset_schema(
 ) -> dict[str, object]:
     if not isinstance(connection, Connection):
         raise TypeError("schema reset requires an explicit SQLAlchemy Connection")
-    _require_postgresql_connection(connection)
+    _postgresql_version_num(connection)
     transaction = None
     commit_started = False
     try:

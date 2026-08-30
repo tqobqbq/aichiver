@@ -19,8 +19,8 @@ from .models import (
     FrontendWorker,
 )
 from .repository import FrontendReleaseRepository
-from .resolver import FrontendCurrentnessResolver
-from .service import FrontendRuntime, build_default_frontend_runtime
+from .resolver import FrontendCurrentnessResolver, resolve_deployment_frontend
+from .service import FrontendRuntime
 from .storage import FrontendReleaseStorage
 
 __all__ = [
@@ -44,5 +44,5 @@ __all__ = [
     "ResolvedFrontendRelease",
     "RetentionState",
     "FrontendWorker",
-    "build_default_frontend_runtime",
+    "resolve_deployment_frontend",
 ]

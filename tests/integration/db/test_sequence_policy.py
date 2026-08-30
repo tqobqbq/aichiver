@@ -102,13 +102,13 @@ def test_fresh_baseline_installs_exact_sequence_cache_policy(
             )
 
 
-def test_schema_status_rejects_cached_identity_and_proxy_cache_drift(
+def test_schema_status_rejects_cached_identity_and_low_rate_cache_drift(
     postgres_engine: sa.Engine,
 ) -> None:
     _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(sa.text("ALTER SEQUENCE get_urls_id_seq CACHE 1"))
-        connection.execute(sa.text("ALTER SEQUENCE proxy_endpoints_id_seq CACHE 1024"))
+        connection.execute(sa.text("ALTER SEQUENCE content_type_codes_id_seq CACHE 1024"))
 
     status = build_schema_status(
         postgres_engine,
@@ -119,5 +119,5 @@ def test_schema_status_rejects_cached_identity_and_proxy_cache_drift(
     assert status["sequence_policy_ready"] is False
     drift = " ".join(status["sequence_policy_drift"])
     assert "get_urls.id sequence cache is 1; expected 1024" in drift
-    assert "proxy_endpoints.id sequence cache is 1024; expected 1" in drift
+    assert "content_type_codes.id sequence cache is 1024; expected 1" in drift
     assert any("Sequence policy drift" in reason for reason in status["reasons"])

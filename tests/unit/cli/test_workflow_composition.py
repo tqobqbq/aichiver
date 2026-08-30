@@ -358,8 +358,6 @@ def test_frontier_pool_receives_injected_runner_and_session_factory(
         "get_settings",
         lambda: SimpleNamespace(periodic_workers=3),
     )
-    monkeypatch.setattr("aichiver.learning.model.ftrl.save_model", lambda: None)
-
     workflow_commands._run_frontier_pool(
         SimpleNamespace(max_iterations=7),
         runtime=runtime,

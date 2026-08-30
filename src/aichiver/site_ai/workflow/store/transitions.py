@@ -6,7 +6,6 @@ from sqlalchemy import select
 
 from aichiver.site_ai.console.contracts import MAX_REVIEW_INSTRUCTION_BYTES
 from aichiver.site_ai.runtime.protocol.activation import REVIEWABLE_OPERATIONS
-from aichiver.site_ai.source.contracts import require_candidate_digest
 from aichiver.site_ai.workflow.state import (
     ClaimToken,
     EXISTING_CHANGE_OPERATIONS,
@@ -29,12 +28,13 @@ from aichiver.site_ai.workflow.state import (
     WorkflowInvariantError,
     job_snapshot,
     normalize_review_instruction,
-    require_job_state,
+    require_commit_oid,
     require_package_id,
     require_review_epoch,
 )
 
-from .claims import _job_id, _next_claim_epoch
+from .claims import _next_claim_epoch
+from .models import _package_current_commit_oid
 
 
 class _TransitionOperations:
@@ -59,7 +59,7 @@ class _TransitionOperations:
             operation=OP_SELECT,
             state=STATE_GENERATING,
             review_instruction=_optional_instruction(instruction),
-            candidate_digest=None,
+            candidate_commit_oid=None,
             claim_owner=None,
             claim_epoch=0,
             claim_expires_at=None,
@@ -87,6 +87,8 @@ class _TransitionOperations:
             )
         if package.is_active not in {True, False}:
             raise WorkflowInvariantError("repair target has an unknown status")
+        if _package_current_commit_oid(package) is None:
+            raise WorkflowInvariantError("repair target has no current commit")
         self._require_no_apex_job(apex_domain_id)
         self._require_no_package_writer(package_id)
         self._require_not_delete_fenced(package_id)
@@ -101,7 +103,7 @@ class _TransitionOperations:
             operation=OP_REPAIR,
             state=STATE_GENERATING,
             review_instruction=_optional_instruction(instruction),
-            candidate_digest=None,
+            candidate_commit_oid=None,
             claim_owner=None,
             claim_epoch=0,
             claim_expires_at=None,
@@ -190,19 +192,32 @@ class _TransitionOperations:
         self.db.flush()
         return job_snapshot(row)
 
-    def mark_validating(self, token: ClaimToken, digest: str) -> JobSnapshot:
-        digest = require_candidate_digest(digest)
+    def mark_validating(
+        self,
+        token: ClaimToken,
+        commit_oid: str,
+    ) -> JobSnapshot:
+        commit_oid = require_commit_oid(commit_oid, label="candidate commit OID")
         current = self.get_job(token.job_id)
         if current.target_package_id is None or current.operation == OP_SELECT:
             raise WorkflowInvariantError("validation requires a frozen target")
         return self._cas_claimed(
             token,
             expected_states=(STATE_GENERATING,),
-            expected_digest=None,
+            expected_commit_oid=current.candidate_commit_oid,
             expected_operation=current.operation,
             expected_target=current.target_package_id,
             expected_apex=current.apex_domain_id,
-            values={"state": STATE_VALIDATING, "candidate_digest": digest},
+            expected_activation_current_package_id=(
+                current.activation_expected_current_package_id
+            ),
+            expected_activation_current_commit_oid=(
+                current.activation_expected_current_commit_oid
+            ),
+            values={
+                "state": STATE_VALIDATING,
+                "candidate_commit_oid": commit_oid,
+            },
             message="job cannot enter validation",
         )
 
@@ -210,38 +225,51 @@ class _TransitionOperations:
         self,
         token: ClaimToken,
         *,
-        expected_digest: str,
-        replacement_digest: str,
+        expected_commit_oid: str,
+        replacement_commit_oid: str,
     ) -> JobSnapshot:
         """Atomically advance one validated revision without dropping its fence."""
 
-        expected = require_candidate_digest(expected_digest)
-        replacement = require_candidate_digest(replacement_digest)
+        expected = require_commit_oid(
+            expected_commit_oid,
+            label="expected candidate commit OID",
+        )
+        replacement = require_commit_oid(
+            replacement_commit_oid,
+            label="replacement candidate commit OID",
+        )
         current = self.get_job(token.job_id)
         return self._cas_claimed(
             token,
             expected_states=(STATE_VALIDATING,),
-            expected_digest=expected,
+            expected_commit_oid=expected,
             expected_operation=current.operation,
             expected_target=current.target_package_id,
             expected_apex=current.apex_domain_id,
-            values={"state": STATE_VALIDATING, "candidate_digest": replacement},
+            values={
+                "state": STATE_VALIDATING,
+                "candidate_commit_oid": replacement,
+            },
             message="validation revision is stale",
         )
 
-    def mark_awaiting_review(self, token: ClaimToken, digest: str) -> JobSnapshot:
-        digest = require_candidate_digest(digest)
+    def mark_awaiting_review(
+        self,
+        token: ClaimToken,
+        commit_oid: str,
+    ) -> JobSnapshot:
+        commit_oid = require_commit_oid(commit_oid, label="candidate commit OID")
         current = self.get_job(token.job_id)
         return self._cas_claimed(
             token,
             expected_states=(STATE_VALIDATING,),
-            expected_digest=digest,
+            expected_commit_oid=commit_oid,
             expected_operation=current.operation,
             expected_target=current.target_package_id,
             expected_apex=current.apex_domain_id,
             values={
                 "state": STATE_AWAITING_REVIEW,
-                "candidate_digest": digest,
+                "candidate_commit_oid": commit_oid,
                 "claim_owner": None,
                 "claim_expires_at": None,
             },
@@ -252,11 +280,14 @@ class _TransitionOperations:
         self,
         token: ClaimToken,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
     ) -> JobSnapshot:
         """Revalidate a sealed review after the process-local proof was lost."""
 
-        digest = require_candidate_digest(expected_digest)
+        commit_oid = require_commit_oid(
+            expected_commit_oid,
+            label="expected candidate commit OID",
+        )
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None or preliminary.target_package_id is None:
             raise WorkflowInvariantError("review validation target is missing")
@@ -269,7 +300,7 @@ class _TransitionOperations:
             locked.apex_domain_id != preliminary.apex_domain_id
             or locked.target_package_id != preliminary.target_package_id
             or locked.operation != preliminary.operation
-            or locked.candidate_digest != digest
+            or locked.candidate_commit_oid != commit_oid
         ):
             raise WorkflowConflict("review candidate changed before revalidation")
         self._require_pending_target(apex, preliminary.target_package_id)
@@ -280,7 +311,7 @@ class _TransitionOperations:
         return job_snapshot(row)
 
     def request_publication_revision(self, token: ClaimToken) -> JobSnapshot:
-        """Return a deterministically broken accepted snapshot to generation."""
+        """Return a deterministically broken publishing candidate to generation."""
 
         current = self.get_job(token.job_id)
         if current.target_package_id is None:
@@ -291,16 +322,22 @@ class _TransitionOperations:
         return self._cas_claimed(
             token,
             expected_states=(STATE_PUBLISHING,),
-            expected_digest=current.candidate_digest,
+            expected_commit_oid=current.candidate_commit_oid,
             expected_operation=current.operation,
             expected_target=current.target_package_id,
             expected_apex=current.apex_domain_id,
+            expected_activation_current_package_id=(
+                current.activation_expected_current_package_id
+            ),
+            expected_activation_current_commit_oid=(
+                current.activation_expected_current_commit_oid
+            ),
             values={
                 "state": STATE_GENERATING,
-                "candidate_digest": None,
                 "claim_owner": None,
                 "claim_expires_at": None,
                 "activation_expected_current_package_id": None,
+                "activation_expected_current_commit_oid": None,
             },
             message="publication revision request is stale",
         )
@@ -312,7 +349,7 @@ class _TransitionOperations:
         return self._cas_claimed(
             token,
             expected_states=(STATE_GENERATING,),
-            expected_digest=None,
+            expected_commit_oid=None,
             expected_operation=OP_SELECT,
             expected_target=None,
             expected_apex=current.apex_domain_id,
@@ -334,9 +371,10 @@ class _TransitionOperations:
             expected_operation=current.operation,
             expected_target=current.target_package_id,
             expected_apex=current.apex_domain_id,
+            expected_commit_oid=current.candidate_commit_oid,
             values={
                 "state": STATE_ABORTING,
-                "candidate_digest": None,
+                "candidate_commit_oid": None,
                 "claim_owner": None,
                 "claim_expires_at": None,
             },
@@ -357,10 +395,10 @@ class _TransitionOperations:
             STATE_CANCELING if current.target_package_id is None else STATE_ABORTING
         )
         job = self.models.job
-        digest_condition = (
-            job.candidate_digest.is_(None)
-            if current.candidate_digest is None
-            else job.candidate_digest == current.candidate_digest
+        commit_condition = (
+            job.candidate_commit_oid.is_(None)
+            if current.candidate_commit_oid is None
+            else job.candidate_commit_oid == current.candidate_commit_oid
         )
         target_condition = (
             job.target_package_id.is_(None)
@@ -374,12 +412,12 @@ class _TransitionOperations:
                 job.state == current.state,
                 job.claim_epoch == current.claim_epoch,
                 job.operation == current.operation,
-                digest_condition,
+                commit_condition,
                 target_condition,
             ],
             values={
                 "state": next_state,
-                "candidate_digest": None,
+                "candidate_commit_oid": None,
                 "claim_owner": None,
                 "claim_epoch": _next_claim_epoch(current.claim_epoch),
                 "claim_expires_at": None,
@@ -391,14 +429,17 @@ class _TransitionOperations:
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
         instruction: str,
         max_instruction_bytes: int,
     ) -> JobSnapshot:
         if not 0 < max_instruction_bytes <= MAX_REVIEW_INSTRUCTION_BYTES:
             raise ValueError("invalid review instruction byte limit")
-        digest = require_candidate_digest(expected_digest)
+        commit_oid = require_commit_oid(
+            expected_commit_oid,
+            label="expected candidate commit OID",
+        )
         epoch = require_review_epoch(expected_review_epoch)
         instruction = normalize_review_instruction(
             instruction,
@@ -410,14 +451,13 @@ class _TransitionOperations:
         return self._cas_unclaimed_job(
             job_id,
             expected_state=STATE_AWAITING_REVIEW,
-            expected_digest=digest,
+            expected_commit_oid=commit_oid,
             expected_claim_epoch=epoch,
             expected_operation=current.operation,
             expected_target=current.target_package_id,
             values={
                 "state": STATE_GENERATING,
                 "review_instruction": instruction,
-                "candidate_digest": None,
             },
             message="review candidate changed or was already decided",
         )
@@ -445,7 +485,7 @@ class _TransitionOperations:
         return self._cas_unclaimed_job(
             job_id,
             expected_state=STATE_ACTIVATION_FAILED,
-            expected_digest=None,
+            expected_commit_oid=None,
             expected_claim_epoch=epoch,
             expected_operation=current.operation,
             expected_target=current.target_package_id,
@@ -457,10 +497,13 @@ class _TransitionOperations:
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ) -> JobSnapshot:
-        digest = require_candidate_digest(expected_digest)
+        commit_oid = require_commit_oid(
+            expected_commit_oid,
+            label="expected candidate commit OID",
+        )
         epoch = require_review_epoch(expected_review_epoch)
         current = self.get_job(job_id)
         if current.operation not in REVIEWABLE_OPERATIONS:
@@ -468,54 +511,28 @@ class _TransitionOperations:
         return self._cas_unclaimed_job(
             job_id,
             expected_state=STATE_AWAITING_REVIEW,
-            expected_digest=digest,
+            expected_commit_oid=commit_oid,
             expected_claim_epoch=epoch,
             expected_operation=current.operation,
             expected_target=current.target_package_id,
-            values={"state": STATE_REJECTING, "candidate_digest": digest},
+            values={
+                "state": STATE_REJECTING,
+                "candidate_commit_oid": commit_oid,
+            },
             message="review candidate changed or was already decided",
         )
-
-    def fence_indeterminate_review(
-        self,
-        job_id: int,
-        *,
-        expected_digest: str,
-        expected_review_epoch: int,
-    ) -> JobSnapshot:
-        """Keep an unclassifiable existing-package review fail-closed."""
-
-        digest = require_candidate_digest(expected_digest)
-        epoch = require_review_epoch(expected_review_epoch)
-        preliminary = self.get_job(job_id)
-        if preliminary.target_package_id is None:
-            raise WorkflowInvariantError("review target is missing")
-        package = self._lock_package(preliminary.target_package_id)
-        if package.is_active not in {True, False}:
-            raise WorkflowInvariantError("package has an unknown status")
-        row = self._lock_job(job_id)
-        if (
-            row.state != STATE_AWAITING_REVIEW
-            or row.candidate_digest != digest
-            or int(row.claim_epoch) != epoch
-            or row.claim_owner is not None
-            or row.operation != preliminary.operation
-            or row.target_package_id is None
-            or int(row.target_package_id) != preliminary.target_package_id
-        ):
-            raise WorkflowConflict("review changed before fail-closed fencing")
-        package.is_active = False
-        self.db.flush()
-        return job_snapshot(row)
 
     def request_review_accept(
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ) -> JobSnapshot:
-        digest = require_candidate_digest(expected_digest)
+        commit_oid = require_commit_oid(
+            expected_commit_oid,
+            label="expected candidate commit OID",
+        )
         epoch = require_review_epoch(expected_review_epoch)
         preliminary = self.get_job(job_id)
         if preliminary.apex_domain_id is None or preliminary.target_package_id is None:
@@ -541,10 +558,24 @@ class _TransitionOperations:
             )
         }
         apex = self._lock_apex(preliminary.apex_domain_id)
+        row = self._lock_job(job_id)
+        locked = job_snapshot(row)
+        if (
+            locked.state != STATE_AWAITING_REVIEW
+            or locked.claim_owner is not None
+            or locked.claim_epoch != epoch
+            or locked.candidate_commit_oid != commit_oid
+            or locked.operation != preliminary.operation
+            or locked.target_package_id != preliminary.target_package_id
+            or locked.apex_domain_id != preliminary.apex_domain_id
+        ):
+            raise WorkflowConflict("review candidate changed before acceptance")
         if int(apex.site_ai_package_id) != current_package_id:
             raise WorkflowConflict("apex current package changed before review")
         self._require_pending_target(apex, preliminary.target_package_id)
         package = packages[preliminary.target_package_id]
+        _package_current_commit_oid(packages[current_package_id])
+        current_commit_oid = _package_current_commit_oid(package)
         if preliminary.operation == OP_CREATE:
             if current_package_id == preliminary.target_package_id:
                 raise WorkflowInvariantError(
@@ -554,6 +585,10 @@ class _TransitionOperations:
                 raise WorkflowConflict("create review source is not active")
             if package.is_active is not False:
                 raise WorkflowConflict("created review target is not updating")
+            if current_commit_oid is not None:
+                raise WorkflowInvariantError(
+                    "created review target already has a current commit"
+                )
         elif preliminary.operation == OP_REUSE:
             if current_package_id == preliminary.target_package_id:
                 raise WorkflowInvariantError(
@@ -578,16 +613,21 @@ class _TransitionOperations:
                 raise WorkflowInvariantError("package has an unknown status")
         else:
             raise WorkflowInvariantError("review operation shape is invalid")
+        if preliminary.operation != OP_CREATE and current_commit_oid is None:
+            raise WorkflowInvariantError(
+                "existing review target has no current commit"
+            )
         result = self._cas_unclaimed_job(
             job_id,
             expected_state=STATE_AWAITING_REVIEW,
-            expected_digest=digest,
+            expected_commit_oid=commit_oid,
             expected_claim_epoch=epoch,
             expected_operation=preliminary.operation,
             expected_target=preliminary.target_package_id,
             values={
                 "state": STATE_PUBLISHING,
                 "activation_expected_current_package_id": current_package_id,
+                "activation_expected_current_commit_oid": current_commit_oid,
             },
             message="review candidate changed or was already decided",
         )
@@ -604,53 +644,29 @@ class _TransitionOperations:
     def settle_abort(self, token: ClaimToken) -> JobSnapshot:
         return self._settle_without_activation(token, expected_state=STATE_ABORTING)
 
-    def settle_abort_after_accepted_advance(self, token: ClaimToken) -> JobSnapshot:
-        return self._enter_activation_failed(token, expected_state=STATE_ABORTING)
-
-    def settle_cancel_after_accepted_advance(self, token: ClaimToken) -> JobSnapshot:
-        return self._enter_activation_failed(token, expected_state=STATE_CANCELING)
-
-    def settle_rejection_after_accepted_advance(
-        self,
-        token: ClaimToken,
-    ) -> JobSnapshot:
-        return self._enter_activation_failed(token, expected_state=STATE_REJECTING)
-
-    def fence_indeterminate_cleanup(
+    def settle_activation(
         self,
         token: ClaimToken,
         *,
-        expected_state: str,
-    ) -> JobSnapshot:
-        """Keep a cleanup saga closed when its accepted-ref truth is unknown."""
-
-        expected_state = require_job_state(expected_state)
-        current = self.get_job(token.job_id)
-        if current.target_package_id is None:
-            raise WorkflowInvariantError("cleanup target is missing")
-        package = self._lock_package(current.target_package_id)
-        row = self._lock_job(token.job_id)
-        self._require_claimed_row(row, token, state=expected_state)
-        if package.is_active not in {True, False}:
-            raise WorkflowInvariantError("package has an unknown status")
-        package.is_active = False
-        self.db.flush()
-        return job_snapshot(row)
-
-    def activate(
-        self,
-        token: ClaimToken,
-        *,
-        expected_digest: str,
+        target_commit_oid: str,
         expected_current_package_id: int,
+        expected_current_commit_oid: str | None,
     ) -> JobSnapshot:
-        """Commit the binding/status portion after formal prepare is clean."""
+        """Atomically cut the DB-authoritative package revision and binding."""
 
-        digest = require_candidate_digest(expected_digest)
+        target_commit_oid = require_commit_oid(
+            target_commit_oid,
+            label="target candidate commit OID",
+        )
         expected_current_package_id = require_package_id(
             expected_current_package_id,
             allow_default=True,
         )
+        if expected_current_commit_oid is not None:
+            expected_current_commit_oid = require_commit_oid(
+                expected_current_commit_oid,
+                label="expected package commit OID",
+            )
         preliminary = self.get_job(token.job_id)
         if preliminary.apex_domain_id is None or preliminary.target_package_id is None:
             raise WorkflowInvariantError("publishing job has no apex or target")
@@ -658,20 +674,27 @@ class _TransitionOperations:
         apex = self._lock_apex(preliminary.apex_domain_id)
         row = self._lock_job(token.job_id)
         self._require_claimed_row(row, token, state=STATE_PUBLISHING)
-        if row.candidate_digest != digest:
-            raise WorkflowConflict("publishing candidate digest changed")
+        locked = job_snapshot(row)
         if (
-            row.operation != preliminary.operation
-            or int(row.target_package_id) != preliminary.target_package_id
-            or row.activation_expected_current_package_id != expected_current_package_id
+            locked.operation != preliminary.operation
+            or locked.target_package_id != preliminary.target_package_id
+            or locked.apex_domain_id != preliminary.apex_domain_id
+            or locked.candidate_commit_oid != target_commit_oid
+            or locked.activation_expected_current_package_id
+            != expected_current_package_id
+            or locked.activation_expected_current_commit_oid
+            != expected_current_commit_oid
         ):
-            raise WorkflowConflict("publishing target changed")
+            raise WorkflowConflict("publishing identity changed")
         self._require_pending_target(apex, preliminary.target_package_id)
         if int(apex.site_ai_package_id) != expected_current_package_id:
             raise WorkflowConflict("apex current binding changed")
         if package.is_active is not False:
             raise WorkflowConflict("publishing package is not fenced")
+        if _package_current_commit_oid(package) != expected_current_commit_oid:
+            raise WorkflowConflict("package current commit changed")
 
+        package.current_commit_oid = target_commit_oid
         package.is_active = True
         apex.site_ai_package_id = preliminary.target_package_id
         apex.pending_site_ai_package_id = None
@@ -693,6 +716,11 @@ class _TransitionOperations:
         if package.is_active is not True:
             raise WorkflowConflict("activated package is not active")
         if (
+            _package_current_commit_oid(package)
+            != preliminary.candidate_commit_oid
+        ):
+            raise WorkflowConflict("activated package commit changed")
+        if (
             int(apex.site_ai_package_id) != preliminary.target_package_id
             or apex.pending_site_ai_package_id is not None
             or bool(apex.site_ai_package_waiting)
@@ -702,40 +730,6 @@ class _TransitionOperations:
         self.db.delete(row)
         self.db.flush()
         return snapshot
-
-    def lock_publishing_journal_owner(
-        self,
-        package_id: int,
-        job_id: int | None,
-    ) -> bool:
-        """Lock a package and freshly prove that a job owns its Git journal."""
-
-        package_id = require_package_id(package_id)
-        if job_id is not None:
-            job_id = _job_id(job_id)
-        package = self.db.execute(
-            select(self.models.package)
-            .where(self.models.package.id == package_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        ).scalar_one_or_none()
-        if package is None:
-            return False
-        if package.is_active not in {True, False}:
-            raise WorkflowInvariantError("package has an unknown status")
-        if job_id is None:
-            return False
-        row = self.db.execute(
-            select(self.models.job)
-            .where(self.models.job.id == job_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        ).scalar_one_or_none()
-        return (
-            row is not None
-            and row.target_package_id is not None
-            and int(row.target_package_id) == package_id
-        )
 
     def _settle_without_activation(
         self,
@@ -755,8 +749,12 @@ class _TransitionOperations:
         row = self._lock_job(token.job_id)
         self._require_claimed_row(row, token, state=expected_state)
         snapshot = job_snapshot(row)
-        if package is not None and package.is_active not in {True, False}:
-            raise WorkflowInvariantError("package has an unknown status")
+        package_current_commit_oid = (
+            _package_current_commit_oid(package) if package is not None else None
+        )
+        if package is not None:
+            if package.is_active not in {True, False}:
+                raise WorkflowInvariantError("package has an unknown status")
         if bool(apex.site_ai_package_waiting) is not True:
             raise WorkflowConflict("apex waiting fence was already changed")
         if apex.pending_site_ai_package_id != preliminary.target_package_id:
@@ -774,10 +772,14 @@ class _TransitionOperations:
         elif operation in EXISTING_CHANGE_OPERATIONS:
             if package is None:
                 raise WorkflowInvariantError("existing package is missing")
+            if package_current_commit_oid is None:
+                raise WorkflowInvariantError("existing package has no current commit")
             package.is_active = True
         elif operation == OP_REPAIR:
             if package is None:
                 raise WorkflowInvariantError("repair package is missing")
+            if package_current_commit_oid is None:
+                raise WorkflowInvariantError("repair package has no current commit")
             package.is_active = False
         else:
             raise WorkflowInvariantError(f"cannot settle operation {operation!r}")
@@ -791,35 +793,6 @@ class _TransitionOperations:
             self.db.delete(package)
             self.db.flush()
         return snapshot
-
-    def _enter_activation_failed(
-        self,
-        token: ClaimToken,
-        *,
-        expected_state: str,
-    ) -> JobSnapshot:
-        current = self.get_job(token.job_id)
-        if current.target_package_id is None:
-            raise WorkflowInvariantError("workflow target is missing")
-        package = self._lock_package(current.target_package_id)
-        if package.is_active is not False:
-            raise WorkflowConflict("activation recovery package is not fenced")
-        return self._cas_claimed(
-            token,
-            expected_states=(expected_state,),
-            expected_digest=current.candidate_digest,
-            expected_operation=current.operation,
-            expected_target=current.target_package_id,
-            expected_apex=current.apex_domain_id,
-            values={
-                "state": STATE_ACTIVATION_FAILED,
-                "candidate_digest": None,
-                "claim_owner": None,
-                "claim_expires_at": None,
-            },
-            message="activation recovery settlement is stale",
-        )
-
 
 def _optional_instruction(instruction: str | None) -> str | None:
     if instruction is None:

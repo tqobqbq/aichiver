@@ -4,10 +4,10 @@ import pytest
 
 from aichiver.execution_gates.gates import (
     ExecutionGateQuarantine,
-    InProcessGateBackend,
 )
 
 from aichiver.execution_gates.admission import ExecutionGateController
+from tests.unit.execution_gates.support import InProcessGateBackend
 
 
 class _TestProjectDatabaseRuntime:

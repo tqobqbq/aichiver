@@ -62,7 +62,7 @@ router.route → handler.process_url / lifecycle.prepare / lifecycle.trial
   └─ ctx.archive.capture/store_response   → G1 replayable graph
 ```
 
-package ID、candidate digest或handler返回值不会自动进入capture。Validation调用archive API可能产生受当前
+package ID、candidate commit OID或handler返回值不会自动进入capture。Validation调用archive API可能产生受当前
 transaction控制的项目数据库写入，但网络/外部效果仍不可rollback；正式持久成功必须等待transaction
 settlement明确完成。
 

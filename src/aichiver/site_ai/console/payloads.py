@@ -5,23 +5,15 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import difflib
-import hashlib
 import json
+import os
+from pathlib import Path, PurePosixPath
+import stat
 from typing import TYPE_CHECKING
 
 from aichiver.site_ai.console.contracts import (
     MAX_CONTENT_PAGE_BYTES,
     MAX_FILE_LIST_PAGE,
-)
-from aichiver.site_ai.package.tree import (
-    PackageTree,
-    PackageTreeEntry,
-    PackageTreeError,
-    normalize_tree_path,
-)
-from aichiver.site_ai.source.candidates.models import (
-    CandidateReview,
-    CandidateStoreError,
 )
 from aichiver.site_ai.workflow.state import (
     PACKAGE_ACTIVE,
@@ -32,7 +24,6 @@ from aichiver.site_ai.workflow.state import (
     WorkflowInvariantError,
     job_snapshot,
 )
-from aichiver.time import unix_seconds
 
 if TYPE_CHECKING:
     from aichiver.db.models.console import LlmJob
@@ -76,8 +67,7 @@ def package_payload(
     return {
         "id": int(row.id),
         "status": status,
-        "created_at": unix_seconds(row.created_at),
-        "updated_at": unix_seconds(row.updated_at),
+        "current_commit_oid": row.current_commit_oid,
         "current_binding_count": int(current_count),
         "pending_binding_count": int(pending_count),
     }
@@ -85,23 +75,11 @@ def package_payload(
 
 def job_payload(
     row: LlmJob,
-    *,
-    review: CandidateReview | None,
 ) -> dict[str, object]:
     snapshot = job_snapshot(row)
     actions = set(snapshot.allowed_review_actions)
     if snapshot.state in _CANCELABLE_STATES:
         actions.add("cancel")
-    matches_candidate = bool(
-        review is not None
-        and snapshot.candidate_digest is not None
-        and review.digest == snapshot.candidate_digest
-        and review.reviewed_epoch == snapshot.claim_epoch
-    )
-    if snapshot.state == STATE_AWAITING_REVIEW and not matches_candidate:
-        raise CandidateStoreError(
-            "reviewed proof does not match the coordinated candidate"
-        )
     return {
         "job_id": snapshot.job_id,
         "apex_domain_id": snapshot.apex_domain_id,
@@ -109,20 +87,9 @@ def job_payload(
         "operation": snapshot.operation,
         "state": snapshot.state,
         "review_instruction": snapshot.review_instruction,
-        "candidate_digest": snapshot.candidate_digest,
+        "candidate_commit_oid": snapshot.candidate_commit_oid,
         "claim_epoch": snapshot.claim_epoch,
-        "created_at": unix_seconds(row.created_at),
-        "updated_at": unix_seconds(row.updated_at),
         "allowed_actions": sorted(actions),
-        "review": (
-            {
-                "candidate_digest": review.digest,
-                "reviewed_epoch": review.reviewed_epoch,
-                "matches_candidate": matches_candidate,
-            }
-            if review is not None
-            else None
-        ),
     }
 
 
@@ -131,81 +98,160 @@ def receipt(job_id: int, state: str) -> dict[str, object]:
 
 
 def normalize_relative_path(value: str) -> str:
-    try:
-        return normalize_tree_path(value)
-    except PackageTreeError as exc:
-        raise ValueError("package file path is invalid") from exc
+    if not isinstance(value, str) or not value or "\\" in value or "\x00" in value:
+        raise ValueError("package file path is invalid")
+    path = PurePosixPath(value)
+    if (
+        path.is_absolute()
+        or path.as_posix() != value
+        or any(part in {"", ".", ".."} for part in path.parts)
+    ):
+        raise ValueError("package file path is invalid")
+    return value
 
 
-def file_list_payload(
-    tree: PackageTree,
+@dataclass(frozen=True, slots=True)
+class _SourceFile:
+    path: str
+    size: int
+    executable: bool
+
+
+def candidate_file_list_payload(
+    source: str | Path,
+    candidate_commit_oid: str,
     *,
     offset: int,
     limit: int,
 ) -> dict[str, object]:
+    return _file_list_payload(
+        source,
+        identity={"candidate_commit_oid": candidate_commit_oid},
+        offset=offset,
+        limit=limit,
+    )
+
+
+def package_file_list_payload(
+    source: str | Path,
+    current_commit_oid: str | None,
+    *,
+    offset: int,
+    limit: int,
+) -> dict[str, object]:
+    return _file_list_payload(
+        source,
+        identity={"current_commit_oid": current_commit_oid},
+        offset=offset,
+        limit=limit,
+    )
+
+
+def _file_list_payload(
+    source: str | Path,
+    *,
+    identity: dict[str, object],
+    offset: int,
+    limit: int,
+) -> dict[str, object]:
+    files = _source_files(source)
     _page_bounds(
         offset,
         limit,
-        total=len(tree.entries),
+        total=len(files),
         maximum=MAX_FILE_LIST_PAGE,
     )
-    end = min(len(tree.entries), offset + limit)
+    end = min(len(files), offset + limit)
     return {
-        "tree_digest": tree.digest,
-        "items": [_entry_summary(entry) for entry in tree.entries[offset:end]],
+        **identity,
+        "items": [_file_summary(entry) for entry in files[offset:end]],
         "offset": offset,
-        "total": len(tree.entries),
-        "has_more": end < len(tree.entries),
-        "next_offset": end if end < len(tree.entries) else None,
+        "total": len(files),
+        "has_more": end < len(files),
+        "next_offset": end if end < len(files) else None,
     }
 
 
-def file_payload(
-    tree: PackageTree,
+def candidate_file_payload(
+    source: str | Path,
+    candidate_commit_oid: str,
     relative_path: str,
     *,
     offset: int,
     limit: int,
 ) -> dict[str, object]:
-    entry = tree.get(relative_path)
-    if entry is None:
-        raise LookupError(f"package file does not exist: {relative_path}")
+    return _file_payload(
+        source,
+        relative_path,
+        identity={"candidate_commit_oid": candidate_commit_oid},
+        offset=offset,
+        limit=limit,
+    )
+
+
+def package_file_payload(
+    source: str | Path,
+    current_commit_oid: str | None,
+    relative_path: str,
+    *,
+    offset: int,
+    limit: int,
+) -> dict[str, object]:
+    return _file_payload(
+        source,
+        relative_path,
+        identity={"current_commit_oid": current_commit_oid},
+        offset=offset,
+        limit=limit,
+    )
+
+
+def _file_payload(
+    source: str | Path,
+    relative_path: str,
+    *,
+    identity: dict[str, object],
+    offset: int,
+    limit: int,
+) -> dict[str, object]:
+    entry, data = _read_source_file(source, relative_path)
+    text = _is_text(data)
     return {
-        "tree_digest": tree.digest,
-        **_entry_summary(entry),
+        **identity,
+        **_file_summary(entry),
+        "type": "text" if text else "bytes",
         **_content_page(
-            entry.data,
+            data,
             offset=offset,
             limit=limit,
-            text=_is_text(entry.data),
+            text=text,
         ),
     }
 
 
 def candidate_diff_payload(
-    base: PackageTree,
-    candidate: PackageTree,
+    base: str | Path | None,
+    candidate: str | Path,
     *,
+    candidate_commit_oid: str,
+    base_commit_oid: str | None,
     offset: int,
     limit: int,
 ) -> dict[str, object]:
-    raw = _tree_diff(base, candidate).encode("utf-8")
+    raw = _source_diff(base, candidate).encode("utf-8")
     return {
-        "candidate_digest": candidate.digest,
-        "base_digest": base.digest,
-        "sha256": hashlib.sha256(raw).hexdigest(),
+        "candidate_commit_oid": candidate_commit_oid,
+        "base_commit_oid": base_commit_oid,
         "total_bytes": len(raw),
         **_content_page(raw, offset=offset, limit=limit, text=True),
     }
 
 
-def _entry_summary(entry: PackageTreeEntry) -> dict[str, object]:
+def _file_summary(entry: _SourceFile) -> dict[str, object]:
     return {
         "path": entry.path,
-        "size": len(entry.data),
-        "sha256": entry.sha256,
-        "type": "text" if _is_text(entry.data) else "bytes",
-        "executable": bool(entry.mode & 0o111),
+        "size": entry.size,
+        "executable": entry.executable,
     }
 
 
@@ -284,17 +330,124 @@ def _binary_page_end(total: int, *, offset: int, limit: int) -> int:
     return end
 
 
-def _tree_diff(before: PackageTree, after: PackageTree) -> str:
-    old = {entry.path: entry for entry in before.entries}
-    new = {entry.path: entry for entry in after.entries}
+def _source_root(value: str | Path) -> Path:
+    path = Path(value)
+    if path.is_symlink():
+        raise ValueError("package source root must not be a symlink")
+    try:
+        root = path.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("package source root is unavailable") from exc
+    if not root.is_dir():
+        raise ValueError("package source root is not a directory")
+    return root
+
+
+def _source_files(value: str | Path) -> tuple[_SourceFile, ...]:
+    root = _source_root(value)
+    files: list[_SourceFile] = []
+    def fail(error: OSError) -> None:
+        raise ValueError("package source could not be listed") from error
+
+    for directory, names, filenames in os.walk(
+        root,
+        followlinks=False,
+        onerror=fail,
+    ):
+        current = Path(directory)
+        names.sort()
+        filenames.sort()
+        for name in names:
+            if (current / name).is_symlink():
+                raise ValueError("package source contains a symlink")
+        for name in filenames:
+            source = current / name
+            try:
+                metadata = source.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise ValueError("package source file is unavailable") from exc
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError("package source contains a non-plain file")
+            files.append(
+                _SourceFile(
+                    path=source.relative_to(root).as_posix(),
+                    size=metadata.st_size,
+                    executable=bool(metadata.st_mode & 0o111),
+                )
+            )
+    files.sort(key=lambda entry: entry.path.encode("utf-8"))
+    return tuple(files)
+
+
+def _read_source_file(
+    value: str | Path,
+    relative_path: str,
+) -> tuple[_SourceFile, bytes]:
+    normalized = normalize_relative_path(relative_path)
+    root = _source_root(value)
+    source = root
+    try:
+        for part in PurePosixPath(normalized).parts:
+            source = source / part
+            if source.is_symlink():
+                raise ValueError("package file path traverses a symlink")
+    except OSError as exc:
+        raise ValueError("package file path is unavailable") from exc
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(source, flags)
+    except FileNotFoundError as exc:
+        raise LookupError(f"package file does not exist: {normalized}") from exc
+    except OSError as exc:
+        raise ValueError("package file is unavailable") from exc
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("package file is not a plain file")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            data = stream.read()
+        after = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    if _stat_identity(before) != _stat_identity(after) or len(data) != before.st_size:
+        raise ValueError("package file changed while being read")
+    return (
+        _SourceFile(
+            path=normalized,
+            size=before.st_size,
+            executable=bool(before.st_mode & 0o111),
+        ),
+        data,
+    )
+
+
+def _stat_identity(value: os.stat_result) -> tuple[int, ...]:
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
+
+
+def _source_diff(before: str | Path | None, after: str | Path) -> str:
+    old = {} if before is None else {entry.path: entry for entry in _source_files(before)}
+    new = {entry.path: entry for entry in _source_files(after)}
     chunks: list[str] = []
     for path in sorted(set(old) | set(new), key=lambda value: value.encode("utf-8")):
         left = old.get(path)
         right = new.get(path)
-        if left == right:
+        left_data = b"" if left is None else _read_source_file(before, path)[1]  # type: ignore[arg-type]
+        right_data = b"" if right is None else _read_source_file(after, path)[1]
+        if (
+            left is not None
+            and right is not None
+            and left_data == right_data
+            and left.executable == right.executable
+        ):
             continue
-        left_data = left.data if left is not None else b""
-        right_data = right.data if right is not None else b""
         left_label = _diff_path("a", path) if left is not None else "/dev/null"
         right_label = _diff_path("b", path) if right is not None else "/dev/null"
         if _is_text(left_data) and _is_text(right_data):
@@ -318,17 +471,19 @@ def _tree_diff(before: PackageTree, after: PackageTree) -> str:
         else:
             chunks.extend(
                 (
-                    f"--- {left_label} (binary; size={len(left_data)}; "
-                    f"sha256={hashlib.sha256(left_data).hexdigest()})\n",
-                    f"+++ {right_label} (binary; size={len(right_data)}; "
-                    f"sha256={hashlib.sha256(right_data).hexdigest()})\n",
+                    f"--- {left_label} (binary; size={len(left_data)})\n",
+                    f"+++ {right_label} (binary; size={len(right_data)})\n",
                     "@@ binary base64 @@\n",
                     f"-{base64.b64encode(left_data).decode('ascii')}\n",
                     f"+{base64.b64encode(right_data).decode('ascii')}\n",
                 )
             )
-        left_mode = f"{left.mode:o}" if left is not None else "absent"
-        right_mode = f"{right.mode:o}" if right is not None else "absent"
+        left_mode = (
+            "100755" if left is not None and left.executable else "100644"
+        ) if left is not None else "absent"
+        right_mode = (
+            "100755" if right is not None and right.executable else "100644"
+        ) if right is not None else "absent"
         if left_mode != right_mode:
             chunks.append(f"mode {_quoted_path(path)}: {left_mode} -> {right_mode}\n")
     return "".join(chunks)
@@ -360,10 +515,12 @@ def _is_text(value: bytes) -> bool:
 __all__ = [
     "Page",
     "candidate_diff_payload",
-    "file_list_payload",
-    "file_payload",
+    "candidate_file_list_payload",
+    "candidate_file_payload",
     "job_payload",
     "normalize_relative_path",
+    "package_file_list_payload",
+    "package_file_payload",
     "package_payload",
     "receipt",
 ]

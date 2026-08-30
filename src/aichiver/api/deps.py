@@ -13,8 +13,6 @@ from aichiver.execution_gates.admission import (
     RouteDecision,
 )
 
-DbSession = Session
-
 
 async def global_execution_scope(
     request: Request,
@@ -79,4 +77,4 @@ def db_session(
         session.close()
 
 
-__all__ = ["DbSession", "db_session", "global_execution_scope"]
+__all__ = ["db_session", "global_execution_scope"]

@@ -5,12 +5,14 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from aichiver.integer_limits import validate_signed_int32
-
+from aichiver.fixed_point import (
+    normalize_one_hop_score,
+    normalize_url_score,
+    normalize_url_uncertainty,
+)
 
 HIGH_TOPIC_THRESHOLD = 50
 UNCERTAIN_TOPIC_THRESHOLD = 50
-LABEL_STUDIO_IMPORT_PROFILE = "label-studio-inspired-topic-review-annotation-import-v1"
 
 
 def is_reviewable_url(state: object) -> bool:
@@ -22,16 +24,38 @@ def serialize_review_candidate(
     state: object,
     *,
     original_url: str,
+    observed_capture_id: int | None = None,
+    page_features: object | None = None,
+    page_prediction: object | None = None,
 ) -> dict[str, object]:
     topic_score = int(getattr(state, "topic_score", 0) or 0)
     uncertainty_score = int(getattr(state, "uncertainty", 0) or 0)
+    one_hop_score = getattr(state, "one_hop_score", None)
+    evidence = _page_evidence(page_features)
     return {
         "url_id": getattr(url, "id"),
         "url": original_url,
+        "observed_capture_id": (
+            None if observed_capture_id is None else str(observed_capture_id)
+        ),
         "topic_hit_score": topic_score,
         "topic_uncertainty_score": uncertainty_score,
         "priority_score": int(getattr(state, "score", 0) or 0),
         "review_reason": review_reason(topic_score=topic_score, uncertainty_score=uncertainty_score),
+        "page_evidence": evidence,
+        "evidence_complete": bool(
+            page_features is not None
+            and getattr(getattr(page_features, "vector", None), "has_sufficient_label_evidence", False)
+        ),
+        "page_direct_model": _page_prediction(page_prediction),
+        "current_projection": {
+            "d": normalize_url_score(topic_score),
+            "e1": normalize_one_hop_score(
+                None if one_hop_score is None else int(one_hop_score)
+            ),
+            "v": normalize_url_score(int(getattr(state, "score", 0) or 0)),
+            "uncertainty": normalize_url_uncertainty(uncertainty_score),
+        },
     }
 
 
@@ -43,163 +67,71 @@ def review_reason(*, topic_score: int, uncertainty_score: int) -> str:
     return "frontier-candidate"
 
 
-def label_studio_task(item: dict[str, object]) -> dict[str, object]:
-    url_id = int(item["url_id"])
-    topic_hit_score = int(item.get("topic_hit_score") or 0)
-    suggested_label = "strong" if topic_hit_score >= HIGH_TOPIC_THRESHOLD else "weak"
+def serialize_training_example(example: object) -> dict[str, object]:
+    """Serialize one immutable page-model ``X/Y`` pair.
+
+    The feature payload deliberately has no URL text or mutable frontier
+    projection.  It is reconstructed exclusively from the blob stored beside
+    the authoritative label.
+    """
+
+    features = getattr(example, "features")
     return {
-        "id": f"topic-review-url-{url_id}",
-        "data": {
-            "url_id": url_id,
-            "url": item.get("url"),
-            "review_reason": item.get("review_reason"),
+        "label_id": int(getattr(example, "label_id")),
+        "url_id": int(getattr(example, "url_id")),
+        "label": _wire_value(getattr(example, "label")),
+        "target": float(getattr(example, "target")),
+        "sample_weight": float(getattr(example, "sample_weight")),
+        "source": _wire_value(getattr(example, "source")),
+        "features": {
+            "schema_version": int(getattr(features, "schema_version")),
+            "indices": list(getattr(features, "indices")),
+            "readable_char_count": int(
+                getattr(features, "readable_char_count")
+            ),
+            "token_count": int(getattr(features, "token_count")),
+            "truncated": bool(getattr(features, "truncated")),
         },
-        "predictions": [
-            {
-                "score": round(max(0, min(topic_hit_score, 100)) / 100, 2),
-                "result": [
-                    {
-                        "from_name": "topic_label",
-                        "to_name": "url",
-                        "type": "choices",
-                        "value": {"choices": [suggested_label]},
-                    }
-                ],
-            }
-        ],
-        "meta": {
-            "topic_hit_score": topic_hit_score,
-            "topic_uncertainty_score": int(item.get("topic_uncertainty_score") or 0),
-            "priority_score": int(item.get("priority_score") or 0),
-            "raw_html_included": False,
-            "raw_page_text_included": False,
-        },
-    }
-
-
-def label_studio_selected_annotation(task: dict[str, object]) -> dict[str, object]:
-    annotations = task.get("annotations")
-    if not isinstance(annotations, list) or not annotations:
-        raise ValueError("missing annotation")
-    annotation = annotations[-1]
-    if not isinstance(annotation, dict):
-        raise ValueError("invalid annotation")
-    return annotation
-
-
-def label_studio_selected_prediction(task: dict[str, object]) -> dict[str, object] | None:
-    predictions = task.get("predictions")
-    if not isinstance(predictions, list) or not predictions:
-        return None
-    prediction = predictions[0]
-    return prediction if isinstance(prediction, dict) else None
-
-
-def label_studio_choice(container: dict[str, object]) -> str:
-    results = container.get("result")
-    if not isinstance(results, list):
-        raise ValueError("missing label result")
-    for result in results:
-        if not isinstance(result, dict):
-            continue
-        if result.get("from_name") != "topic_label" or result.get("type") != "choices":
-            continue
-        value = result.get("value")
-        choices = value.get("choices") if isinstance(value, dict) else None
-        if isinstance(choices, list) and choices:
-            return str(choices[0]).strip().lower()
-    raise ValueError("missing topic label choice")
-
-
-def label_studio_url_id(task: dict[str, object]) -> int:
-    data = task.get("data")
-    if isinstance(data, dict) and data.get("url_id") is not None:
-        return validate_signed_int32(data["url_id"], label="url_id")
-    task_id = str(task.get("id") or "")
-    match = re.fullmatch(r"topic-review-url-(-?(?:0|[1-9]\d*))", task_id)
-    if match is None:
-        raise ValueError("missing url_id")
-    encoded = match.group(1)
-    url_id = int(encoded)
-    if str(url_id) != encoded:
-        raise ValueError("url_id must use canonical decimal spelling")
-    return validate_signed_int32(url_id, label="url_id")
-
-
-def label_studio_reviewer(annotation: dict[str, object]) -> str | None:
-    completed_by = annotation.get("completed_by")
-    if isinstance(completed_by, dict):
-        for key in ("email", "username", "id"):
-            value = completed_by.get(key)
-            if value is not None and str(value).strip():
-                return str(value).strip()
-    if completed_by is not None and str(completed_by).strip():
-        return str(completed_by).strip()
-    return None
-
-
-def label_studio_agreement_status(label: str, model_label: str | None) -> str:
-    if model_label is None:
-        return "no_prediction"
-    if label == model_label:
-        return "agreed"
-    return "disagreed"
-
-
-def label_studio_review_reason(task: dict[str, object]) -> str | None:
-    data = task.get("data")
-    if isinstance(data, dict) and data.get("review_reason") is not None:
-        return str(data["review_reason"])
-    return None
-
-
-def serialize_training_example(
-    label: object,
-    url: object,
-    state: object,
-    *,
-    original_url: str,
-) -> dict[str, object]:
-    label_value = getattr(getattr(label, "label", None), "value", getattr(label, "label", None))
-    return {
-        "url_id": getattr(label, "url_id"),
-        "url": original_url,
-        "label": str(label_value),
-        "reviewer": getattr(label, "reviewer", None),
-        "evidence": getattr(label, "evidence_json", None) or {},
-        "features": training_features(state),
-    }
-
-
-def training_features(state: object | None) -> dict[str, object]:
-    if state is None:
-        return {}
-    return {
-        "topic_hit_score": int(getattr(state, "topic_score", 0) or 0),
-        "topic_uncertainty_score": int(getattr(state, "uncertainty", 0) or 0),
-        "priority_score": int(getattr(state, "score", 0) or 0),
     }
 
 
 def training_dataset_evaluation_report(examples: list[dict[str, object]]) -> dict[str, object]:
     label_counts: dict[str, int] = {}
-    hit_score_totals: dict[str, int] = {}
-    uncertainty_score_totals: dict[str, int] = {}
+    source_counts: dict[str, int] = {}
+    feature_count_totals: dict[str, int] = {}
+    sample_weight_totals: dict[str, float] = {}
+    truncated_count = 0
     for example in examples:
         label = str(example.get("label") or "unknown")
+        source = str(example.get("source") or "unknown")
         features = example.get("features")
         if not isinstance(features, dict):
             features = {}
+        indices = features.get("indices")
+        if not isinstance(indices, list):
+            indices = []
         label_counts[label] = label_counts.get(label, 0) + 1
-        hit_score_totals[label] = hit_score_totals.get(label, 0) + int(features.get("topic_hit_score") or 0)
-        uncertainty_score_totals[label] = uncertainty_score_totals.get(label, 0) + int(
-            features.get("topic_uncertainty_score") or 0
+        source_counts[source] = source_counts.get(source, 0) + 1
+        feature_count_totals[label] = feature_count_totals.get(label, 0) + len(
+            indices
         )
+        sample_weight_totals[label] = sample_weight_totals.get(label, 0.0) + float(
+            example.get("sample_weight") or 0.0
+        )
+        truncated_count += int(features.get("truncated") is True)
     return {
         "example_count": len(examples),
         "label_counts": dict(sorted(label_counts.items())),
-        "average_topic_hit_score_by_label": _averages_by_label(hit_score_totals, label_counts),
-        "average_topic_uncertainty_score_by_label": _averages_by_label(uncertainty_score_totals, label_counts),
+        "source_counts": dict(sorted(source_counts.items())),
+        "average_feature_count_by_label": _averages_by_label(
+            feature_count_totals,
+            label_counts,
+        ),
+        "average_sample_weight_by_label": {
+            label: round(sample_weight_totals[label] / label_counts[label], 4)
+            for label in sorted(label_counts)
+        },
+        "truncated_example_count": truncated_count,
     }
 
 
@@ -219,3 +151,86 @@ def normalize_term_key(term: str | None) -> str:
 
 def _averages_by_label(totals: dict[str, int], counts: dict[str, int]) -> dict[str, int]:
     return {label: round(totals[label] / counts[label]) for label in sorted(counts)}
+
+
+def _wire_value(value: object) -> str:
+    enum_value = getattr(value, "value", value)
+    if not isinstance(enum_value, str):
+        raise TypeError("wire value must be text")
+    return enum_value
+
+
+def _page_evidence(features: object | None) -> dict[str, object] | None:
+    if features is None:
+        return None
+    vector = getattr(features, "vector")
+    dom = getattr(features, "dom")
+    return {
+        "feature_schema_version": int(getattr(vector, "schema_version")),
+        "readable_text": str(getattr(features, "readable_text"))[:12_000],
+        "readable_text_truncated_for_review": len(
+            str(getattr(features, "readable_text"))
+        )
+        > 12_000,
+        "readable_char_count": int(getattr(vector, "readable_char_count")),
+        "token_count": int(getattr(vector, "token_count")),
+        "feature_count": len(getattr(vector, "indices")),
+        "feature_vector_truncated": bool(getattr(vector, "truncated")),
+        "keyword_matches": [
+            {
+                "term": item.term,
+                "kind": item.kind,
+                "occurrences": item.occurrences,
+            }
+            for item in getattr(features, "keyword_matches")
+        ],
+        "dom": {
+            "is_probably_readable": bool(getattr(dom, "is_probably_readable")),
+            "paragraph_count": int(getattr(dom, "paragraph_count")),
+            "content_block_count": int(getattr(dom, "content_block_count")),
+            "candidate_content_block_count": int(
+                getattr(dom, "candidate_content_block_count")
+            ),
+            "template_noise_ratio": float(getattr(dom, "template_noise_ratio")),
+            "region_counts": dict(getattr(dom, "region_counts")),
+            "language": getattr(dom, "language"),
+        },
+    }
+
+
+def _page_prediction(prediction: object | None) -> dict[str, object] | None:
+    if prediction is None:
+        return None
+    mean = getattr(prediction, "mean_expected_value", None)
+    if mean is None:
+        mean = getattr(prediction, "expected_value", None)
+    if mean is None:
+        return None
+    lineage = getattr(prediction, "lineage", None)
+    if lineage is None:
+        lineage = getattr(prediction, "model_lineage", None)
+    return {
+        "mean": float(mean),
+        "trust": float(getattr(prediction, "trust")),
+        "disagreement": _optional_float(
+            getattr(prediction, "member_disagreement", None)
+        ),
+        "confidence": _optional_float(
+            getattr(prediction, "model_confidence", None)
+        ),
+        "evidence_count": _optional_int(
+            getattr(prediction, "evidence_count", None)
+        ),
+        "lineage": None if lineage is None else str(lineage),
+        "served_update_counter": _optional_int(
+            getattr(prediction, "served_update_counter", None)
+        ),
+    }
+
+
+def _optional_float(value: object) -> float | None:
+    return None if value is None else float(value)
+
+
+def _optional_int(value: object) -> int | None:
+    return None if value is None else int(value)

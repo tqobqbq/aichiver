@@ -7,13 +7,11 @@ from collections.abc import Mapping
 from aichiver.db.models import ApexDomain
 from aichiver.site_ai.authoring.generation.prompts import (
     AUTONOMOUS_BUILD_PROMPT,
-    CLAUDE_AUTONOMOUS_BUILD_PROMPT,
-    CLAUDE_VALIDATION_REVISION_PROMPT,
     TARGET_CONTEXT_KEYS,
     VALIDATION_REVISION_PROMPT,
     build_autonomous_prompt,
 )
-from aichiver.site_ai.authoring.tools.contracts import (
+from aichiver.site_ai.authoring.agents.budget import (
     site_ai_generation_time_only_enabled,
 )
 
@@ -72,7 +70,6 @@ def autonomous_prompt_and_context(
 
 def effective_authoring_prompt(
     *,
-    provider: str,
     build_prompt: str,
     context: Mapping[str, object] | None,
 ) -> str:
@@ -83,12 +80,6 @@ def effective_authoring_prompt(
     validation_revision = bool(
         isinstance(context, Mapping) and "validation_summary" in context
     )
-    if provider == "claude":
-        return (
-            CLAUDE_VALIDATION_REVISION_PROMPT
-            if validation_revision
-            else CLAUDE_AUTONOMOUS_BUILD_PROMPT
-        )
     return (
         VALIDATION_REVISION_PROMPT if validation_revision else AUTONOMOUS_BUILD_PROMPT
     )

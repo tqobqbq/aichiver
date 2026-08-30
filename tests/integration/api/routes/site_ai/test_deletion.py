@@ -32,7 +32,9 @@ def test_delete_endpoint_durably_fences_and_returns_async_receipt(api) -> None:
 
 def test_delete_endpoint_is_idempotent_and_can_refine_fencing_intent(api) -> None:
     client, db, _console = api
-    db.add(SiteAiPackage(id=2, is_active=True))
+    db.add(
+        SiteAiPackage(id=2, is_active=True, current_commit_oid="package-2-commit")
+    )
     db.get(ApexDomain, 1).site_ai_package_id = 1
     db.commit()
 

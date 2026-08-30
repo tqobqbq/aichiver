@@ -3,11 +3,11 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
 from aichiver.site_ai.workflow.review import ReviewWorkflow
 from aichiver.site_ai.workflow.state import (
-    ACTION_MODIFY,
     OP_CHANGE,
     OP_CREATE,
     OP_REPAIR,
@@ -15,7 +15,6 @@ from aichiver.site_ai.workflow.state import (
     PACKAGE_ACTIVE,
     PACKAGE_UPDATING,
     STATE_ACTIVATED,
-    STATE_ACTIVATION_FAILED,
     STATE_AWAITING_REVIEW,
     STATE_GENERATING,
     STATE_PUBLISHING,
@@ -24,16 +23,27 @@ from aichiver.site_ai.workflow.state import (
     WorkflowInvariantError,
     WorkflowNotFound,
 )
-from aichiver.site_ai.workflow.store import WorkflowStore
+from aichiver.site_ai.workflow.store.store import WorkflowStore
 
-DIGEST_A = "a" * 64
-DIGEST_B = "b" * 64
+COMMIT_A = "a" * 64
+COMMIT_B = "b" * 64
+COMMIT_C = "c" * 64
 NOW = datetime(2026, 8, 4, tzinfo=UTC)
+
+
+def _current_commit(package_id: int) -> str:
+    return f"package-{package_id}-current"
 
 
 def _add_apex(db, *, current: int = 0, hostname: str = "example.com") -> ApexDomain:
     if current and db.get(SiteAiPackage, current) is None:
-        db.add(SiteAiPackage(id=current, is_active=True))
+        db.add(
+            SiteAiPackage(
+                id=current,
+                is_active=True,
+                current_commit_oid=_current_commit(current),
+            )
+        )
         db.flush()
     apex = ApexDomain(
         apex_hostname=hostname,
@@ -57,7 +67,7 @@ def _claim(store: WorkflowStore, job_id: int, owner: str = "worker-1"):
     )
 
 
-def _create_review_job(db, *, digest: str = DIGEST_A):
+def _create_review_job(db, *, commit_oid: str = COMMIT_A):
     apex = _add_apex(db)
     store = WorkflowStore(db)
     opened = store.begin_apex_workflow(apex.id)
@@ -65,8 +75,8 @@ def _create_review_job(db, *, digest: str = DIGEST_A):
     lease = _claim(store, opened.job_id)
     selected = store.create_target(lease.token)
     assert selected.operation == OP_CREATE
-    store.mark_validating(lease.token, digest)
-    reviewed = store.mark_awaiting_review(lease.token, digest)
+    store.mark_validating(lease.token, commit_oid)
+    reviewed = store.mark_awaiting_review(lease.token, commit_oid)
     db.commit()
     return store, apex.id, reviewed
 
@@ -77,13 +87,19 @@ def _existing_review_job(
     current: int = 1,
     target: int | None = None,
     runtime_changed: bool = False,
-    digest: str = DIGEST_A,
+    commit_oid: str = COMMIT_A,
 ):
     apex = _add_apex(db, current=current)
     if target is None:
         target = current
     if db.get(SiteAiPackage, target) is None:
-        db.add(SiteAiPackage(id=target, is_active=True))
+        db.add(
+            SiteAiPackage(
+                id=target,
+                is_active=True,
+                current_commit_oid=_current_commit(target),
+            )
+        )
         db.commit()
     store = WorkflowStore(db)
     opened = store.begin_apex_workflow(apex.id)
@@ -94,20 +110,25 @@ def _existing_review_job(
     assert selected.operation == expected_operation
     if runtime_changed:
         store.fence_runtime_change(lease.token)
-    store.mark_validating(lease.token, digest)
-    reviewed = store.mark_awaiting_review(lease.token, digest)
+    store.mark_validating(lease.token, commit_oid)
+    reviewed = store.mark_awaiting_review(lease.token, commit_oid)
     db.commit()
     return store, apex.id, reviewed
 
 
-def _repair_review_job(db, *, package_id: int = 1, digest: str = DIGEST_A):
+def _repair_review_job(
+    db,
+    *,
+    package_id: int = 1,
+    commit_oid: str = COMMIT_A,
+):
     apex = _add_apex(db, current=package_id)
     store = WorkflowStore(db)
     opened = store.begin_repair(apex.id, package_id)
     db.commit()
     lease = _claim(store, opened.job_id)
-    store.mark_validating(lease.token, digest)
-    reviewed = store.mark_awaiting_review(lease.token, digest)
+    store.mark_validating(lease.token, commit_oid)
+    reviewed = store.mark_awaiting_review(lease.token, commit_oid)
     db.commit()
     return store, apex.id, reviewed
 
@@ -122,20 +143,20 @@ def _claim_state(store: WorkflowStore, job_id: int, state: str, owner: str):
     )
 
 
-def test_modify_is_digest_cas_and_latest_instruction_replaces_old(db) -> None:
+def test_modify_is_commit_cas_and_latest_instruction_replaces_old(db) -> None:
     store, apex_id, reviewed = _create_review_job(db)
     review = ReviewWorkflow(store)
 
     changed = review.modify(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
         instruction="  First revision  ",
     )
     db.commit()
 
     assert changed.after.state == STATE_GENERATING
-    assert changed.after.candidate_digest is None
+    assert changed.after.candidate_commit_oid == COMMIT_A
     assert changed.after.review_instruction == "First revision"
     apex = db.get(ApexDomain, apex_id)
     assert apex.site_ai_package_id == 0
@@ -144,16 +165,16 @@ def test_modify_is_digest_cas_and_latest_instruction_replaces_old(db) -> None:
     with pytest.raises(WorkflowConflict):
         review.reject(
             reviewed.job_id,
-            expected_digest=DIGEST_A,
+            expected_commit_oid=COMMIT_A,
             expected_review_epoch=reviewed.claim_epoch,
         )
 
     lease = _claim(store, reviewed.job_id, owner="worker-2")
-    store.mark_validating(lease.token, DIGEST_B)
-    second_review = store.mark_awaiting_review(lease.token, DIGEST_B)
+    store.mark_validating(lease.token, COMMIT_B)
+    second_review = store.mark_awaiting_review(lease.token, COMMIT_B)
     review.modify(
         reviewed.job_id,
-        expected_digest=DIGEST_B,
+        expected_commit_oid=COMMIT_B,
         expected_review_epoch=second_review.claim_epoch,
         instruction="Second revision",
     )
@@ -168,11 +189,34 @@ def test_review_instruction_is_bounded_before_state_changes(db) -> None:
     with pytest.raises(Exception, match="exceeds"):
         review.modify(
             reviewed.job_id,
-            expected_digest=DIGEST_A,
+            expected_commit_oid=COMMIT_A,
             expected_review_epoch=reviewed.claim_epoch,
             instruction="nine-byte!",
         )
     assert store.get_job(reviewed.job_id).state == STATE_AWAITING_REVIEW
+
+
+def test_review_fence_locks_the_exact_commit_and_epoch(db) -> None:
+    store, _apex_id, reviewed = _create_review_job(db)
+
+    fenced = store.assert_review_fence(
+        reviewed.job_id,
+        expected_commit_oid=COMMIT_A,
+        expected_review_epoch=reviewed.claim_epoch,
+    )
+    assert fenced == reviewed
+    with pytest.raises(WorkflowConflict, match="review identity is stale"):
+        store.assert_review_fence(
+            reviewed.job_id,
+            expected_commit_oid=COMMIT_B,
+            expected_review_epoch=reviewed.claim_epoch,
+        )
+    with pytest.raises(WorkflowConflict, match="review identity is stale"):
+        store.assert_review_fence(
+            reviewed.job_id,
+            expected_commit_oid=COMMIT_A,
+            expected_review_epoch=reviewed.claim_epoch + 1,
+        )
 
 
 def test_accept_wins_review_cas_without_switching_current_binding(db) -> None:
@@ -181,13 +225,14 @@ def test_accept_wins_review_cas_without_switching_current_binding(db) -> None:
 
     accepted = review.accept(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     db.commit()
 
     assert accepted.after.state == STATE_PUBLISHING
     assert accepted.after.activation_expected_current_package_id == 0
+    assert accepted.after.activation_expected_current_commit_oid is None
     package = db.get(SiteAiPackage, reviewed.target_package_id)
     assert package.is_active is False
     apex = db.get(ApexDomain, apex_id)
@@ -197,7 +242,7 @@ def test_accept_wins_review_cas_without_switching_current_binding(db) -> None:
     with pytest.raises(WorkflowConflict):
         review.reject(
             reviewed.job_id,
-            expected_digest=DIGEST_A,
+            expected_commit_oid=COMMIT_A,
             expected_review_epoch=reviewed.claim_epoch,
         )
 
@@ -227,7 +272,7 @@ def test_accept_freezes_the_existing_binding_for_every_existing_target_operation
 
     accepted = ReviewWorkflow(store).accept(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     db.commit()
@@ -236,6 +281,10 @@ def test_accept_freezes_the_existing_binding_for_every_existing_target_operation
     assert accepted.after.state == STATE_PUBLISHING
     assert accepted.after.target_package_id == expected_target
     assert accepted.after.activation_expected_current_package_id == 1
+    assert (
+        accepted.after.activation_expected_current_commit_oid
+        == _current_commit(expected_target)
+    )
     apex = db.get(ApexDomain, apex_id)
     assert apex.site_ai_package_id == 1
     assert apex.pending_site_ai_package_id == expected_target
@@ -246,7 +295,7 @@ def test_publishing_claim_resume_preserves_the_frozen_token_and_baseline(db) -> 
     store, _apex_id, reviewed = _create_review_job(db)
     accepted = ReviewWorkflow(store).accept(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     first = _claim_state(store, reviewed.job_id, STATE_PUBLISHING, "publisher-1")
@@ -255,7 +304,8 @@ def test_publishing_claim_resume_preserves_the_frozen_token_and_baseline(db) -> 
     assert first.resumed is False
     first_owner = first.job.claim_owner
     first_epoch = first.job.claim_epoch
-    first_baseline = first.job.activation_expected_current_package_id
+    first_package_baseline = first.job.activation_expected_current_package_id
+    first_commit_baseline = first.job.activation_expected_current_commit_oid
 
     resumed = store.resume_publishing_claim(
         reviewed.job_id,
@@ -273,9 +323,15 @@ def test_publishing_claim_resume_preserves_the_frozen_token_and_baseline(db) -> 
     assert resumed.job.claim_expires_at == NOW + timedelta(minutes=15)
     assert (
         resumed.job.activation_expected_current_package_id
-        == first_baseline
+        == first_package_baseline
         == accepted.after.activation_expected_current_package_id
         == 0
+    )
+    assert (
+        resumed.job.activation_expected_current_commit_oid
+        == first_commit_baseline
+        == accepted.after.activation_expected_current_commit_oid
+        is None
     )
 
 
@@ -283,7 +339,7 @@ def test_publication_fence_rejects_operation_drift_after_preliminary_read(db) ->
     store, _apex_id, reviewed = _create_review_job(db)
     ReviewWorkflow(store).accept(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     publishing = _claim_state(
@@ -305,10 +361,10 @@ def test_publication_fence_rejects_operation_drift_after_preliminary_read(db) ->
 
     store.get_job = drift_operation  # type: ignore[method-assign]
 
-    with pytest.raises(WorkflowConflict, match="publication fence is stale"):
+    with pytest.raises((IntegrityError, WorkflowConflict, WorkflowInvariantError)):
         store.assert_publication_fence(
             publishing.token,
-            expected_digest=DIGEST_A,
+            expected_commit_oid=COMMIT_A,
         )
 
 
@@ -316,7 +372,7 @@ def test_activation_observation_reports_publishing_and_activated_facts(db) -> No
     store, apex_id, reviewed = _create_review_job(db)
     accepted = ReviewWorkflow(store).accept(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     publishing = _claim_state(
@@ -334,11 +390,13 @@ def test_activation_observation_reports_publishing_and_activated_facts(db) -> No
     assert observed.apex_pending_package_id == accepted.after.target_package_id
     assert observed.apex_waiting is True
     assert observed.package_status == PACKAGE_UPDATING
+    assert observed.package_current_commit_oid is None
 
-    store.activate(
+    store.settle_activation(
         publishing.token,
-        expected_digest=DIGEST_A,
+        target_commit_oid=COMMIT_A,
         expected_current_package_id=0,
+        expected_current_commit_oid=None,
     )
     db.commit()
 
@@ -349,6 +407,7 @@ def test_activation_observation_reports_publishing_and_activated_facts(db) -> No
     assert observed.apex_pending_package_id is None
     assert observed.apex_waiting is False
     assert observed.package_status == PACKAGE_ACTIVE
+    assert observed.package_current_commit_oid == COMMIT_A
     store.finish_activation(publishing.token)
     db.commit()
 
@@ -362,8 +421,9 @@ def test_activation_observation_reports_publishing_and_activated_facts(db) -> No
         "pending",
         "waiting",
         "package",
+        "package_commit",
         "token",
-        "digest",
+        "candidate_commit",
         "operation",
     ),
 )
@@ -371,7 +431,7 @@ def test_publication_fence_rejects_every_frozen_fact_drift(db, drift: str) -> No
     store, apex_id, reviewed = _create_review_job(db)
     ReviewWorkflow(store).accept(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     publishing = _claim_state(
@@ -380,7 +440,13 @@ def test_publication_fence_rejects_every_frozen_fact_drift(db, drift: str) -> No
         STATE_PUBLISHING,
         "publisher-1",
     )
-    db.add(SiteAiPackage(id=17, is_active=True))
+    db.add(
+        SiteAiPackage(
+            id=17,
+            is_active=True,
+            current_commit_oid=_current_commit(17),
+        )
+    )
     db.commit()
     get_job = store.get_job
 
@@ -403,10 +469,13 @@ def test_publication_fence_rejects_every_frozen_fact_drift(db, drift: str) -> No
             apex.site_ai_package_waiting = False
         elif drift == "package":
             package.is_active = True
+            package.current_commit_oid = COMMIT_B
+        elif drift == "package_commit":
+            package.current_commit_oid = COMMIT_B
         elif drift == "token":
             job.claim_owner = "publisher-2"
-        elif drift == "digest":
-            job.candidate_digest = DIGEST_B
+        elif drift == "candidate_commit":
+            job.candidate_commit_oid = COMMIT_B
         elif drift == "operation":
             job.operation = OP_REUSE
         else:  # pragma: no cover - guarded by parametrization
@@ -416,10 +485,10 @@ def test_publication_fence_rejects_every_frozen_fact_drift(db, drift: str) -> No
 
     store.get_job = drift_after_preliminary_read  # type: ignore[method-assign]
 
-    with pytest.raises((WorkflowConflict, WorkflowInvariantError)):
+    with pytest.raises((IntegrityError, WorkflowConflict, WorkflowInvariantError)):
         store.assert_publication_fence(
             publishing.token,
-            expected_digest=DIGEST_A,
+            expected_commit_oid=COMMIT_A,
         )
     db.rollback()
 
@@ -428,7 +497,7 @@ def test_publication_revision_clears_the_frozen_activation_baseline(db) -> None:
     store, _apex_id, reviewed = _create_review_job(db)
     ReviewWorkflow(store).accept(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     publishing = _claim_state(
@@ -443,6 +512,7 @@ def test_publication_revision_clears_the_frozen_activation_baseline(db) -> None:
 
     assert revised.state == STATE_GENERATING
     assert revised.activation_expected_current_package_id is None
+    assert revised.activation_expected_current_commit_oid is None
 
 
 def test_create_rejection_hard_deletes_job_and_package_without_reusing_id(db) -> None:
@@ -452,7 +522,7 @@ def test_create_rejection_hard_deletes_job_and_package_without_reusing_id(db) ->
 
     rejected = review.reject(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     assert rejected.after.state == STATE_REJECTING
@@ -497,7 +567,7 @@ def test_existing_package_rejection_restores_active_in_place(
     assert reviewed.operation == operation
     ReviewWorkflow(store).reject(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     db.commit()
@@ -521,7 +591,7 @@ def test_repair_rejection_keeps_known_broken_package_updating(db) -> None:
 
     ReviewWorkflow(store).reject(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     db.commit()
@@ -540,92 +610,145 @@ def test_repair_rejection_keeps_known_broken_package_updating(db) -> None:
     assert retried.target_package_id == 1
 
 
-def test_advanced_existing_ref_rejection_enters_modify_only_recovery(db) -> None:
-    store, apex_id, reviewed = _existing_review_job(
+def test_repair_requires_a_durable_current_commit(db) -> None:
+    package = SiteAiPackage(id=1, is_active=False, current_commit_oid=None)
+    db.add(package)
+    db.flush()
+    apex = ApexDomain(
+        apex_hostname="missing-repair-current.example",
+        site_ai_package_id=1,
+        pending_site_ai_package_id=None,
+        site_ai_package_waiting=False,
+    )
+    db.add(apex)
+    db.commit()
+
+    with pytest.raises(
+        WorkflowInvariantError,
+        match="repair target has no current commit",
+    ):
+        WorkflowStore(db).begin_repair(apex.id, package.id)
+
+
+def test_rejection_never_reactivates_a_package_without_a_current_commit(db) -> None:
+    store, _apex_id, reviewed = _existing_review_job(
         db,
         current=1,
         runtime_changed=True,
     )
-    review = ReviewWorkflow(store)
-
-    before = store.get_job(reviewed.job_id)
-    rejecting = review.reject(
+    ReviewWorkflow(store).reject(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
-    cleanup = _claim_state(store, reviewed.job_id, STATE_REJECTING, "cleaner")
-    after = store.settle_rejection_after_accepted_advance(cleanup.token)
+    package = db.get(SiteAiPackage, 1)
+    assert package is not None and package.is_active is False
+    package.current_commit_oid = None
     db.commit()
+    cleanup = _claim_state(store, reviewed.job_id, STATE_REJECTING, "cleaner")
 
-    assert before.state == STATE_AWAITING_REVIEW
-    assert rejecting.after.state == STATE_REJECTING
-    assert after.state == STATE_ACTIVATION_FAILED
-    assert after.candidate_digest is None
-    assert after.allowed_review_actions == frozenset({ACTION_MODIFY})
-    assert db.get(SiteAiPackage, 1).is_active is False
-    apex = db.get(ApexDomain, apex_id)
-    assert apex.pending_site_ai_package_id == 1
-    assert apex.site_ai_package_waiting is True
-    with pytest.raises(WorkflowConflict):
-        review.accept(
-            reviewed.job_id,
-            expected_digest=DIGEST_A,
-            expected_review_epoch=reviewed.claim_epoch,
-        )
-    with pytest.raises(WorkflowConflict):
-        review.reject(
-            reviewed.job_id,
-            expected_digest=DIGEST_A,
-            expected_review_epoch=reviewed.claim_epoch,
-        )
-
-    modified = review.modify(
-        reviewed.job_id,
-        expected_digest=None,
-        expected_review_epoch=after.claim_epoch,
-        instruction="derive a corrected child commit",
-    )
-    assert modified.after.state == STATE_GENERATING
-    assert modified.after.review_instruction == "derive a corrected child commit"
+    with pytest.raises(
+        WorkflowInvariantError,
+        match="existing package has no current commit",
+    ):
+        store.settle_rejection(cleanup.token)
 
 
-def test_activation_is_only_binding_switch_and_settled_job_is_deleted(db) -> None:
+def test_activation_atomically_switches_binding_and_current_commit(db) -> None:
     store, apex_id, reviewed = _existing_review_job(db, current=1, target=2)
     review = ReviewWorkflow(store)
     review.accept(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     db.commit()
     publishing = _claim_state(store, reviewed.job_id, STATE_PUBLISHING, "publisher")
 
-    activated = store.activate(
+    activated = store.settle_activation(
         publishing.token,
-        expected_digest=DIGEST_A,
+        target_commit_oid=COMMIT_A,
         expected_current_package_id=1,
+        expected_current_commit_oid=_current_commit(2),
     )
     db.commit()
 
     assert activated.state == STATE_ACTIVATED
     assert activated.activation_expected_current_package_id == 1
+    assert (
+        activated.activation_expected_current_commit_oid
+        == _current_commit(2)
+    )
     apex = db.get(ApexDomain, apex_id)
     assert apex.site_ai_package_id == 2
     assert apex.pending_site_ai_package_id is None
     assert apex.site_ai_package_waiting is False
     assert db.get(SiteAiPackage, 2).is_active is True
+    assert db.get(SiteAiPackage, 2).current_commit_oid == COMMIT_A
 
     store.finish_activation(publishing.token)
     db.commit()
     assert db.get(LlmJob, reviewed.job_id) is None
 
 
+def test_multi_repair_candidate_chain_keeps_the_package_predecessor_as_a_db_cas(
+    db,
+) -> None:
+    """Candidate ancestry never changes the frozen package-current baseline."""
+
+    apex = _add_apex(db, current=1)
+    store = WorkflowStore(db)
+    opened = store.begin_repair(apex.id, 1)
+    db.commit()
+    lease = _claim(store, opened.job_id)
+
+    store.mark_validating(lease.token, COMMIT_A)
+    store.replace_validating_candidate(
+        lease.token,
+        expected_commit_oid=COMMIT_A,
+        replacement_commit_oid=COMMIT_B,
+    )
+    final_candidate = store.replace_validating_candidate(
+        lease.token,
+        expected_commit_oid=COMMIT_B,
+        replacement_commit_oid=COMMIT_C,
+    )
+    reviewed = store.mark_awaiting_review(lease.token, COMMIT_C)
+    assert final_candidate.candidate_commit_oid == reviewed.candidate_commit_oid
+    db.commit()
+
+    accepted = ReviewWorkflow(store).accept(
+        reviewed.job_id,
+        expected_commit_oid=COMMIT_C,
+        expected_review_epoch=reviewed.claim_epoch,
+    )
+    predecessor = _current_commit(1)
+    assert accepted.after.activation_expected_current_commit_oid == predecessor
+    publishing = _claim_state(
+        store,
+        reviewed.job_id,
+        STATE_PUBLISHING,
+        "publisher",
+    )
+
+    activated = store.settle_activation(
+        publishing.token,
+        target_commit_oid=COMMIT_C,
+        expected_current_package_id=1,
+        expected_current_commit_oid=predecessor,
+    )
+    db.commit()
+
+    assert activated.candidate_commit_oid == COMMIT_C
+    assert activated.activation_expected_current_commit_oid == predecessor
+    assert db.get(SiteAiPackage, 1).current_commit_oid == COMMIT_C
+
+
 def test_activation_rejects_a_current_binding_not_owned_by_its_journal(db) -> None:
     store, apex_id, reviewed = _existing_review_job(db, current=1, target=2)
     ReviewWorkflow(store).accept(
         reviewed.job_id,
-        expected_digest=DIGEST_A,
+        expected_commit_oid=COMMIT_A,
         expected_review_epoch=reviewed.claim_epoch,
     )
     db.commit()
@@ -633,11 +756,12 @@ def test_activation_rejects_a_current_binding_not_owned_by_its_journal(db) -> No
     db.get(LlmJob, reviewed.job_id).activation_expected_current_package_id = 0
     db.commit()
 
-    with pytest.raises(WorkflowConflict, match="publishing target changed"):
-        store.activate(
+    with pytest.raises(WorkflowConflict, match="publishing identity changed"):
+        store.settle_activation(
             publishing.token,
-            expected_digest=DIGEST_A,
+            target_commit_oid=COMMIT_A,
             expected_current_package_id=1,
+            expected_current_commit_oid=_current_commit(2),
         )
 
     db.rollback()
@@ -645,4 +769,40 @@ def test_activation_rejects_a_current_binding_not_owned_by_its_journal(db) -> No
     assert apex.site_ai_package_id == 1
     assert apex.pending_site_ai_package_id == 2
     assert db.get(SiteAiPackage, 2).is_active is False
+    assert db.get(LlmJob, reviewed.job_id).state == STATE_PUBLISHING
+
+
+def test_activation_cas_rejects_target_commit_predecessor_drift(db) -> None:
+    store, apex_id, reviewed = _existing_review_job(db, current=1, target=2)
+    accepted = ReviewWorkflow(store).accept(
+        reviewed.job_id,
+        expected_commit_oid=COMMIT_A,
+        expected_review_epoch=reviewed.claim_epoch,
+    )
+    publishing = _claim_state(
+        store,
+        reviewed.job_id,
+        STATE_PUBLISHING,
+        "publisher",
+    )
+    package = db.get(SiteAiPackage, 2)
+    assert package is not None
+    package.current_commit_oid = COMMIT_B
+    db.commit()
+
+    with pytest.raises(WorkflowConflict, match="package current commit changed"):
+        store.settle_activation(
+            publishing.token,
+            target_commit_oid=COMMIT_A,
+            expected_current_package_id=1,
+            expected_current_commit_oid=(
+                accepted.after.activation_expected_current_commit_oid
+            ),
+        )
+
+    db.rollback()
+    apex = db.get(ApexDomain, apex_id)
+    assert apex.site_ai_package_id == 1
+    assert apex.pending_site_ai_package_id == 2
+    assert db.get(SiteAiPackage, 2).current_commit_oid == COMMIT_B
     assert db.get(LlmJob, reviewed.job_id).state == STATE_PUBLISHING

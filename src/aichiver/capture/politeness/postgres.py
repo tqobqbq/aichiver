@@ -37,7 +37,6 @@ from aichiver.scheduler.domain_identity import extract_apex_domain
 from aichiver.time import PROJECT_SECOND_MAX, validate_project_second
 
 
-_NANOSECONDS_PER_SECOND = 1_000_000_000
 _PUBLIC_METADATA = sa.MetaData()
 _PUBLIC_APEX_DOMAINS = ApexDomain.__table__.to_metadata(
     _PUBLIC_METADATA,
@@ -154,11 +153,6 @@ class PostgresApexThrottle:
         _validate_postgres_precision(specs)
         validate_cost_fits_policy(normalized_cost, specs)
 
-        if self.engine.dialect.name != "postgresql":
-            self._note_error()
-            raise RateLimitUnavailable(
-                "global rate limiting requires a PostgreSQL database"
-            )
         if execution_scope is None:
             self._note_error()
             raise RateLimitUnavailable(
@@ -305,27 +299,24 @@ class PostgresApexThrottle:
         connection,
         hostname: str,
         specs: tuple[WindowSpec, ...],
-    ) -> dict[int, tuple[datetime, datetime, int]]:
+    ) -> dict[int, tuple[datetime, int]]:
         if not specs:
             return {}
         table = _PUBLIC_RATE_LIMIT_WINDOWS
         result = connection.execute(
             sa.select(
-                table.c.duration_ns,
-                table.c.window_started_at,
+                table.c.duration_seconds,
                 table.c.window_ends_at,
                 table.c.used_cost,
             ).where(
                 table.c.apex_hostname == hostname,
-                table.c.duration_ns.in_([spec.duration_ns for spec in specs]),
+                table.c.duration_seconds.in_(
+                    [spec.duration_seconds for spec in specs]
+                ),
             )
         )
         return {
-            int(row.duration_ns): (
-                row.window_started_at,
-                row.window_ends_at,
-                int(row.used_cost),
-            )
+            int(row.duration_seconds): (row.window_ends_at, int(row.used_cost))
             for row in result
         }
 
@@ -334,9 +325,8 @@ class PostgresApexThrottle:
         table = _PUBLIC_RATE_LIMIT_WINDOWS
         statement = postgresql_insert(table).values(updates)
         statement = statement.on_conflict_do_update(
-            index_elements=[table.c.apex_hostname, table.c.duration_ns],
+            index_elements=[table.c.apex_hostname, table.c.duration_seconds],
             set_={
-                "window_started_at": statement.excluded.window_started_at,
                 "window_ends_at": statement.excluded.window_ends_at,
                 "used_cost": statement.excluded.used_cost,
             },
@@ -371,7 +361,7 @@ class PostgresApexThrottle:
 def _database_decision(
     hostname: str,
     specs: tuple[WindowSpec, ...],
-    rows: dict[int, tuple[datetime, datetime, int]],
+    rows: dict[int, tuple[datetime, int]],
     *,
     now: datetime,
     cost: int,
@@ -379,12 +369,12 @@ def _database_decision(
     observed: list[tuple[WindowSpec, datetime | None, int]] = []
     blocked_until: list[datetime] = []
     for spec in specs:
-        current = rows.get(spec.duration_ns)
-        if current is None or current[1] <= now:
+        current = rows.get(spec.duration_seconds)
+        if current is None or current[0] <= now:
             end_at = None
             count = 0
         else:
-            _started_at, end_at, count = current
+            end_at, count = current
         observed.append((spec, end_at, count))
         if count + cost > spec.limit:
             blocked_until.append(end_at or now)
@@ -400,11 +390,9 @@ def _database_decision(
             duration_seconds = _postgres_duration_seconds(spec)
             reset_after = float(duration_seconds) if allowed else 0.0
             result_end = now + timedelta(seconds=duration_seconds)
-            result_start = now
         else:
             reset_after = max(0.0, (end_at - now).total_seconds())
             result_end = end_at
-            result_start = rows[spec.duration_ns][0]
         statuses.append(
             RateLimitWindowStatus(
                 duration_seconds=spec.duration_seconds,
@@ -419,8 +407,7 @@ def _database_decision(
             updates.append(
                 {
                     "apex_hostname": hostname,
-                    "duration_ns": spec.duration_ns,
-                    "window_started_at": result_start,
+                    "duration_seconds": spec.duration_seconds,
                     "window_ends_at": result_end,
                     "used_cost": result_count,
                 }
@@ -450,13 +437,7 @@ def _validate_postgres_precision(specs: tuple[WindowSpec, ...]) -> None:
 
 
 def _postgres_duration_seconds(spec: WindowSpec) -> int:
-    if spec.duration_ns < _NANOSECONDS_PER_SECOND:
-        raise ValueError("global rate-limit duration must be at least one second")
-    if spec.duration_ns % _NANOSECONDS_PER_SECOND:
-        raise ValueError(
-            "global rate-limit duration must be a whole-second multiple"
-        )
-    return spec.duration_ns // _NANOSECONDS_PER_SECOND
+    return spec.duration_seconds
 
 
 def _validate_project_second_window_horizon(

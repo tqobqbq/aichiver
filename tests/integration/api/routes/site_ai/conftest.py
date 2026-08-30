@@ -15,20 +15,21 @@ from aichiver.api.routes.site_ai.dependencies import console_service
 from aichiver.composition.api_application import build_api_application
 
 from aichiver.api.deps import db_session, global_execution_scope
+from aichiver.api.routes.site_ai.dependencies import authoring_runtime
+from aichiver.api.routes.site_ai import jobs as jobs_routes
 
 from aichiver.db.models import ApexDomain, SiteAiPackage
 
+from aichiver.site_ai.authoring.review.proposals import KnowledgeProposalStore
 from aichiver.site_ai.console.service import SiteAiConsoleService
 
 from aichiver.site_ai.package.layout import PackageLayout
-
-from aichiver.site_ai.source.releases import PackageReleaseStore
 
 from aichiver.site_ai.source.repository import PackageRepository
 
 from aichiver.site_ai.workflow.review import ReviewWorkflow
 
-from aichiver.site_ai.workflow.store import WorkflowStore
+from aichiver.site_ai.workflow.store.store import WorkflowStore
 
 
 class _Commands:
@@ -48,13 +49,13 @@ class _Commands:
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ):
         return self._write(
             lambda: ReviewWorkflow(WorkflowStore(self.db)).accept(
                 job_id,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected_commit_oid,
                 expected_review_epoch=expected_review_epoch,
             )
         )
@@ -64,14 +65,14 @@ class _Commands:
         job_id: int,
         *,
         instruction: str,
-        expected_digest: str | None,
+        expected_commit_oid: str | None,
         expected_review_epoch: int,
     ):
         return self._write(
             lambda: ReviewWorkflow(WorkflowStore(self.db)).modify(
                 job_id,
                 instruction=instruction,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected_commit_oid,
                 expected_review_epoch=expected_review_epoch,
             )
         )
@@ -80,13 +81,13 @@ class _Commands:
         self,
         job_id: int,
         *,
-        expected_digest: str,
+        expected_commit_oid: str,
         expected_review_epoch: int,
     ):
         return self._write(
             lambda: ReviewWorkflow(WorkflowStore(self.db)).reject(
                 job_id,
-                expected_digest=expected_digest,
+                expected_commit_oid=expected_commit_oid,
                 expected_review_epoch=expected_review_epoch,
             )
         )
@@ -96,7 +97,11 @@ class _Commands:
 
 
 @pytest.fixture()
-def api(tmp_path: Path, postgres_session: Session):
+def api(
+    tmp_path: Path,
+    postgres_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
     db = postgres_session
     default = tmp_path / "default-package"
     default.mkdir()
@@ -109,18 +114,35 @@ def api(tmp_path: Path, postgres_session: Session):
         default_package_root=default,
     )
     repository = PackageRepository(layout)
-    releases = PackageReleaseStore(layout, repository)
-    releases.deploy_default()
+    bootstrap = layout.candidate_workspace("bootstrap", 1)
+    bootstrap.mkdir(parents=True)
+    (bootstrap / "router.py").write_text((default / "router.py").read_text())
+    (bootstrap / "lifecycle.py").write_text((default / "lifecycle.py").read_text())
+    initial = repository.commit_candidate(
+        package_id=1,
+        job_id="bootstrap",
+        claim_epoch=1,
+        expected_current=None,
+        base_commit=None,
+    )
+    knowledge_proposals = KnowledgeProposalStore(
+        layout.knowledge_proposals,
+        approved_root=tmp_path / "approved-knowledge",
+    )
     console = SiteAiConsoleService(
+        knowledge_proposals=knowledge_proposals,
         layout=layout,
         repository=repository,
-        releases=releases,
         command_provider=lambda: _Commands(db),
     )
     db.add_all(
         [
             SiteAiPackage(id=0, is_active=True),
-            SiteAiPackage(id=1, is_active=True),
+            SiteAiPackage(
+                id=1,
+                is_active=True,
+                current_commit_oid=initial.commit_oid,
+            ),
         ]
     )
     db.flush()
@@ -131,6 +153,15 @@ def api(tmp_path: Path, postgres_session: Session):
     app.dependency_overrides[console_service] = lambda: console
     app.dependency_overrides[db_session] = lambda: db
     app.dependency_overrides[global_execution_scope] = lambda: SimpleNamespace()
+    app.dependency_overrides[authoring_runtime] = lambda: SimpleNamespace()
+    # The review route intentionally checks this capability only for modify
+    # actions and calls the dependency directly; provide the same test runtime
+    # for that branch without starting the production lifecycle.
+    monkeypatch.setattr(
+        jobs_routes,
+        "authoring_runtime",
+        lambda _request: SimpleNamespace(),
+    )
     client = TestClient(app)
     try:
         yield client, db, console

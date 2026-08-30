@@ -5,22 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 import stat
 
+from aichiver.integer_limits import validate_signed_int32
 from aichiver.site_ai.package.durability import sync_directory_durably
 from aichiver.site_ai.package.errors import SitePackageError
 from aichiver.site_ai.package.layout import (
     PackageLayoutError,
     nondefault_package_id,
     normalize_job_id,
-    normalize_object_id,
-)
-from aichiver.site_ai.source.accepted import (
-    AcceptedSourceError,
-    read_accepted_commit,
 )
 
 from .errors import PackageRefConflict, PackageRepositoryError
 from .lock import repository_operation_lock
-from .models import PublishingRefs
+from .oid import normalize_object_id
 from .process import _error_text, _single_line
 
 
@@ -36,8 +32,13 @@ class _RepositoryRefsMixin:
         if packed_lock.exists() or packed_lock.is_symlink():
             candidates.append((packed_lock, None))
 
-        managed_root = self.path / "refs" / "packages"
-        if managed_root.exists() or managed_root.is_symlink():
+        managed_roots = (
+            self.path / "refs" / "packages",
+            self.path / "refs" / "jobs",
+        )
+        for managed_root in managed_roots:
+            if not managed_root.exists() and not managed_root.is_symlink():
+                continue
             try:
                 root_metadata = managed_root.lstat()
             except OSError as exc:
@@ -152,22 +153,75 @@ class _RepositoryRefsMixin:
                     f"Git ref directory could not be synchronized: {directory}"
                 ) from exc
 
-    def accepted_ref(self, package_id: object) -> str:
-        return self.layout.accepted_ref(package_id)
-
-    def accepted_commit(self, package_id: object) -> str | None:
+    def job_claim_refs(
+        self,
+        job_id: object | None = None,
+    ) -> tuple[tuple[str, str], ...]:
+        prefix = "refs/jobs/"
+        if job_id is not None:
+            prefix += normalize_repository_job_id(job_id) + "/"
         with repository_operation_lock(self.layout, exclusive=False):
-            return self._accepted_commit_locked(package_id)
+            return self._managed_refs_under_locked(prefix)
 
-    def _accepted_commit_locked(self, package_id: object) -> str | None:
-        try:
-            return read_accepted_commit(
-                self.layout,
-                package_id,
-                timeout_seconds=self.git_timeout_seconds,
+    def revision_refs(
+        self,
+        package_id: object | None = None,
+    ) -> tuple[tuple[str, str], ...]:
+        prefix = "refs/packages/"
+        if package_id is not None:
+            prefix += f"{nondefault_package_id(package_id)}/revisions/"
+        with repository_operation_lock(self.layout, exclusive=False):
+            return tuple(
+                item
+                for item in self._managed_refs_under_locked(prefix)
+                if "/revisions/" in item[0]
             )
-        except AcceptedSourceError as exc:
-            raise PackageRepositoryError(str(exc)) from exc
+
+    def delete_job_claim_refs(
+        self,
+        job_id: object,
+        claim_epoch: int | None = None,
+    ) -> tuple[str, ...]:
+        job = normalize_repository_job_id(job_id)
+        prefix = f"refs/jobs/{job}/"
+        if claim_epoch is not None:
+            # Let PackageLayout own the epoch validation and canonical spelling.
+            prefix = self.layout.job_ref(job, claim_epoch, "current").rsplit("/", 1)[0] + "/"
+        with repository_operation_lock(self.layout):
+            refs = self._managed_refs_under_locked(prefix)
+            if refs:
+                self._delete_refs_locked(refs)
+            return tuple(ref for ref, _oid in refs)
+
+    def delete_revision(self, package_id: object, commit_oid: object) -> bool:
+        commit = normalize_object_id(commit_oid)
+        ref = self.layout.revision_ref(package_id, commit)
+        with repository_operation_lock(self.layout):
+            return self._delete_ref_locked(ref, expected=commit)
+
+    def _managed_refs_under_locked(self, prefix: str) -> tuple[tuple[str, str], ...]:
+        self._require_repository()
+        result = self._git(
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            prefix,
+        )
+        try:
+            lines = result.stdout.decode("ascii").splitlines()
+        except UnicodeDecodeError as exc:
+            raise PackageRepositoryError("managed Git refs are not ASCII") from exc
+        refs: list[tuple[str, str]] = []
+        for line in lines:
+            fields = line.split(" ")
+            if len(fields) != 2:
+                raise PackageRepositoryError("managed Git ref output is malformed")
+            ref, oid = fields
+            require_managed_ref(ref)
+            commit = normalize_object_id(oid)
+            if self._object_type_locked(commit) != "commit":
+                raise PackageRepositoryError("managed Git ref is not a commit")
+            refs.append((ref, commit))
+        return tuple(sorted(refs))
 
     def read_ref(self, ref: str, *, require_commit: bool = False) -> str | None:
         with repository_operation_lock(self.layout, exclusive=False):
@@ -224,10 +278,6 @@ class _RepositoryRefsMixin:
             )
         return oid
 
-    def object_type(self, oid: object) -> str:
-        with repository_operation_lock(self.layout, exclusive=False):
-            return self._object_type_locked(oid)
-
     def _object_type_locked(self, oid: object) -> str:
         normalized = normalize_object_id(oid)
         result = self._git("cat-file", "-t", normalized, check=False)
@@ -237,10 +287,6 @@ class _RepositoryRefsMixin:
             )
         return _single_line(result.stdout, label=f"Git object {normalized}")
 
-    def commit_tree_oid(self, commit_oid: object) -> str:
-        with repository_operation_lock(self.layout, exclusive=False):
-            return self._commit_tree_oid_locked(commit_oid)
-
     def _commit_tree_oid_locked(self, commit_oid: object) -> str:
         commit = normalize_object_id(commit_oid)
         if self._object_type_locked(commit) != "commit":
@@ -249,10 +295,6 @@ class _RepositoryRefsMixin:
         tree = _single_line(result.stdout, label=f"commit tree {commit}")
         normalize_object_id(tree)
         return tree
-
-    def commit_parents(self, commit_oid: object) -> tuple[str, ...]:
-        with repository_operation_lock(self.layout, exclusive=False):
-            return self._commit_parents_locked(commit_oid)
 
     def _commit_parents_locked(self, commit_oid: object) -> tuple[str, ...]:
         commit = normalize_object_id(commit_oid)
@@ -264,10 +306,6 @@ class _RepositoryRefsMixin:
             normalize_object_id(parent)
         return tuple(values[1:])
 
-    def delete_ref(self, ref: str, *, expected: object) -> bool:
-        with repository_operation_lock(self.layout, exclusive=False):
-            return self._delete_ref_locked(ref, expected=expected)
-
     def _delete_ref_locked(self, ref: str, *, expected: object) -> bool:
         normalized = normalize_object_id(expected)
         current = self._read_ref_locked(ref)
@@ -278,132 +316,6 @@ class _RepositoryRefsMixin:
             raise PackageRefConflict(f"Git ref changed before deletion: {ref}")
         self._delete_refs_locked(((ref, normalized),))
         return True
-
-    def delete_job_refs(self, package_id: object, job_id: object) -> tuple[str, ...]:
-        with repository_operation_lock(self.layout, exclusive=False):
-            return self._delete_job_refs_locked(package_id, job_id)
-
-    def _delete_job_refs_locked(
-        self,
-        package_id: object,
-        job_id: object,
-    ) -> tuple[str, ...]:
-        package = nondefault_package_id(package_id)
-        job = normalize_job_id(job_id)
-        refs = (
-            self.layout.publishing_ref(package, job, "base"),
-            self.layout.publishing_ref(package, job, "candidate"),
-        )
-        present = tuple(
-            (ref, oid)
-            for ref in refs
-            if (oid := self._read_ref_locked(ref)) is not None
-        )
-        if present:
-            self._delete_refs_locked(present)
-        else:
-            self._sync_managed_ref_directories_locked(refs)
-        return tuple(ref for ref, _oid in present)
-
-    def publishing_refs(self) -> tuple[PublishingRefs, ...]:
-        """Return every job-scoped publication journal in canonical order."""
-
-        with repository_operation_lock(self.layout, exclusive=False):
-            return self._publishing_refs_locked()
-
-    def _publishing_refs_locked(self) -> tuple[PublishingRefs, ...]:
-        self._require_repository()
-        result = self._git(
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            "refs/packages",
-        )
-        grouped: dict[tuple[int, str], dict[str, str]] = {}
-        try:
-            lines = result.stdout.decode("ascii").splitlines()
-        except UnicodeDecodeError as exc:
-            raise PackageRepositoryError("managed Git refs are not ASCII") from exc
-        for line in lines:
-            values = line.split(" ")
-            if len(values) != 2:
-                raise PackageRepositoryError("managed Git ref output is malformed")
-            ref, oid = values
-            normalize_object_id(oid)
-            parts = ref.split("/")
-            if len(parts) == 4 and parts[:2] == ["refs", "packages"]:
-                if parts[3] != "accepted":
-                    raise PackageRepositoryError("unknown managed Git ref")
-                nondefault_package_id(parts[2])
-                continue
-            require_managed_ref(ref)
-            package = nondefault_package_id(parts[2])
-            job = normalize_job_id(parts[4])
-            kind = parts[5]
-            entry = grouped.setdefault((package, job), {})
-            if kind in entry:
-                raise PackageRepositoryError("duplicate managed Git ref")
-            entry[kind] = oid
-        return tuple(
-            PublishingRefs(
-                package_id=package,
-                job_id=job,
-                base_oid=refs.get("base"),
-                candidate_oid=refs.get("candidate"),
-            )
-            for (package, job), refs in sorted(grouped.items())
-        )
-
-    def accepted_refs(self) -> tuple[tuple[int, str], ...]:
-        """Return every public accepted ref in package-id order."""
-
-        with repository_operation_lock(self.layout, exclusive=False):
-            return self._accepted_refs_locked()
-
-    def _accepted_refs_locked(self) -> tuple[tuple[int, str], ...]:
-        self._require_repository()
-        result = self._git(
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            "refs/packages",
-        )
-        accepted: list[tuple[int, str]] = []
-        try:
-            lines = result.stdout.decode("ascii").splitlines()
-        except UnicodeDecodeError as exc:
-            raise PackageRepositoryError("managed Git refs are not ASCII") from exc
-        for line in lines:
-            values = line.split(" ")
-            if len(values) != 2:
-                raise PackageRepositoryError("managed Git ref output is malformed")
-            ref, oid = values
-            parts = ref.split("/")
-            if len(parts) == 4 and parts[:2] == ["refs", "packages"]:
-                if parts[3] != "accepted":
-                    raise PackageRepositoryError("unknown managed Git ref")
-                package = nondefault_package_id(parts[2])
-                normalize_object_id(oid)
-                accepted.append((package, oid))
-        return tuple(sorted(accepted))
-
-    def delete_publishing_candidate(
-        self,
-        package_id: object,
-        job_id: object,
-    ) -> bool:
-        with repository_operation_lock(self.layout, exclusive=False):
-            ref = self.layout.publishing_ref(package_id, job_id, "candidate")
-            current = self._read_ref_locked(ref)
-            if current is None:
-                self._sync_managed_ref_directories_locked((ref,))
-                return False
-            return self._delete_ref_locked(ref, expected=current)
-
-    def delete_accepted(self, package_id: object, *, expected: object) -> bool:
-        with repository_operation_lock(self.layout, exclusive=False):
-            return self._delete_ref_locked(
-                self.accepted_ref(package_id),
-                expected=expected,
-            )
 
     def _update_ref_locked(
         self,
@@ -450,10 +362,6 @@ class _RepositoryRefsMixin:
             self._managed_ref_locks_clean = False
             raise PackageRefConflict(f"{message}: {_error_text(result)}")
         self._sync_managed_ref_directories_locked(refs)
-
-    def _verify_ref_command(self, ref: str, expected: str | None) -> str:
-        require_managed_ref(ref)
-        return f"verify {ref} {self._ref_value_locked(expected)}"
 
     def _update_ref_command(
         self,
@@ -506,22 +414,39 @@ def require_managed_ref(ref: object) -> str:
         raise PackageRepositoryError("package ref is invalid")
     parts = ref.split("/")
     try:
-        if len(parts) == 4 and parts[:2] == ["refs", "packages"]:
-            nondefault_package_id(parts[2])
-            if parts[3] == "accepted":
-                return ref
-        elif (
-            len(parts) == 6
+        if len(parts) == 5 and parts[:2] == ["refs", "jobs"]:
+            job = normalize_job_id(parts[2])
+            epoch = int(parts[3])
+            if (
+                parts[4] in {"current", "best"}
+                and str(epoch) == parts[3]
+                and validate_signed_int32(epoch, label="claim_epoch") > 0
+            ):
+                if job == parts[2]:
+                    return ref
+        if (
+            len(parts) == 5
             and parts[:2] == ["refs", "packages"]
-            and parts[3] == "publishing"
-            and parts[5] in {"base", "candidate"}
+            and parts[3] == "revisions"
         ):
             nondefault_package_id(parts[2])
-            normalize_job_id(parts[4])
-            return ref
-    except PackageLayoutError as exc:
+            oid = normalize_object_id(parts[4])
+            if oid == parts[4]:
+                return ref
+    except (PackageLayoutError, ValueError) as exc:
         raise PackageRepositoryError("package ref is invalid") from exc
     raise PackageRepositoryError("package ref is outside the managed namespace")
+
+
+def normalize_repository_job_id(value: object) -> str:
+    """Normalize a database integer or an already-canonical external job ID."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise PackageRepositoryError("job id is invalid")
+    try:
+        return normalize_job_id(str(value))
+    except PackageLayoutError as exc:
+        raise PackageRepositoryError("job id is invalid") from exc
 
 
 def _ref_transaction_refs(commands: tuple[str, ...]) -> tuple[str, ...]:
@@ -530,7 +455,7 @@ def _ref_transaction_refs(commands: tuple[str, ...]) -> tuple[str, ...]:
     refs: set[str] = set()
     for command in commands:
         fields = command.split(" ")
-        expected_fields = {"verify": 3, "delete": 3, "update": 4}
+        expected_fields = {"delete": 3, "update": 4}
         if (
             not fields
             or fields[0] not in expected_fields

@@ -4,10 +4,6 @@ from types import SimpleNamespace
 
 from unittest.mock import MagicMock
 
-import pytest
-
-from aichiver.application.artifact_storage.cleanup import cleanup_orphan_artifacts
-
 from aichiver.application.artifact_storage.health import build_artifact_storage_health
 
 from aichiver.application.artifact_storage.inventory import audit_artifact_storage
@@ -18,7 +14,6 @@ from aichiver.db.models import Artifact
 class FakeStorage:
     def __init__(self, keys: list[str]) -> None:
         self.keys = keys
-        self.deleted: list[str] = []
         self.listed_prefix: str | None = None
 
     def list_keys(self, prefix: str | None = None) -> list[str]:
@@ -26,10 +21,6 @@ class FakeStorage:
         if prefix:
             return [key for key in self.keys if key.startswith(prefix)]
         return list(self.keys)
-
-    def delete_key(self, key: str) -> None:
-        self.deleted.append(key)
-
 
 def _query_with_rows(rows: list[object]):
     query = MagicMock()
@@ -143,27 +134,3 @@ def test_build_artifact_storage_health_reports_counts_without_payload_reads() ->
     assert {"referenced_bytes", "packfile_count", "packfile_bytes"}.isdisjoint(result)
     assert "local_packfile_writes_rely_on_database_row_locks" in result["limitations"]
     assert "not_multi_host_object_storage" in result["limitations"]
-
-
-def test_cleanup_non_pack_backend_fails_closed_without_safe_delete_protocol() -> None:
-    db = _db_with_artifact_rows(
-        get_rows=[SimpleNamespace(storage_path="get-artifacts/kept.html")],
-        post_rows=[],
-    )
-    storage = FakeStorage(
-        [
-            "get-artifacts/kept.html",
-            "get-artifacts/orphan-a.html",
-            "get-artifacts/orphan-b.html",
-        ]
-    )
-
-    with pytest.raises(RuntimeError, match="generation-safe backend deletion"):
-        cleanup_orphan_artifacts(
-            db,
-            storage=storage,
-            prefix="get-artifacts/",
-            limit=1,
-        )
-
-    assert storage.deleted == []

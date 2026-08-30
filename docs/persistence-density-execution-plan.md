@@ -1,11 +1,12 @@
-# 持久化密度改造：执行记录与当前计划
+# 持久化密度改造：执行记录与待验证项
 
 状态：Artifact packed locator、Artifact/File 0 初始化、高频 FK/冗余 CHECK 收缩和 signed-ID
 收口已经实施；第 19 节功能发布门与 live reset/bootstrap 均于 2026-08-15 通过。第 18.2 节的
 真实规模/长期运维 benchmark 仍是独立待办，不冒充本轮功能验收。
 
-本文记录的已实施 Sweep 是 pure-ID fresh runtime；它没有 fast-feedback lane 或 production training。代码重排方案
-WP-06/WP-07 中的 X/Y contract、概率 fast-feedback 和 checkpoint 接线是可选未来 activation，不属于本文已完成发布门。
+本文第 8 节记录的是 2026-08-15 当时的 pure-ID Sweep 基线，不是当前 as-built learning 合同。后续主线二已实现
+fast-feedback/adaptive 机制，但 policy 仍 disabled，F0 与 rollout gates 尚未评估；现行语义统一见正式 learning design、
+execution plan 与 `g2-topic-frontier-loop.md`，不得用本历史记录覆盖当前实现。
 
 最终契约见 [persistence-density-decisions.md](persistence-density-decisions.md)。
 
@@ -169,12 +170,14 @@ get_urls:
   full_domain_id INTEGER, is_https BOOL, path_digest UUID, path TEXT
 
 get_url_states:
-  last_capture_id BIGINT NULL
-  last_attempted_at/last_success_at INTEGER NULL
+  last_complete_get_capture_id BIGINT NULL
+  last_processing_attempted_at/last_processing_success_at INTEGER NULL
+  last_fetch_attempted_at/last_fetch_success_at INTEGER NULL
   url_id INTEGER PK
-  score/topic_score/uncertainty/consecutive_failures SMALLINT
+  score_version INTEGER
+  score/topic_score/uncertainty/processing_consecutive_failures SMALLINT
   last_http_status SMALLINT NULL
-  last_error_kind SMALLINT NULL CHECK 0..20
+  last_processing_error_kind/last_fetch_error_kind SMALLINT NULL CHECK 0..20
   suppression_reason VARCHAR(120) NULL
 
 post_urls:
@@ -231,27 +234,16 @@ ContentType 使用窄标量投影，避免旧 Session 值掩盖破损 graph，�
 
 ## 8. Sweep 执行结果
 
-持久状态缩为 `sweep_state(id=1,cursor,sweep_started_at)`。默认 batch 100；完成前缀每 1,024 settled item
-或 30 秒 lazy flush。scan position、fixed tail、普通 FIFO、selected set 和 in-flight 都是进程内状态；当前 runtime
+本历史检查点当时把持久状态缩为 `sweep_state(id=1,cursor,sweep_started_at)`。默认 batch 100；完成前缀每 1,024 settled item
+或 30 秒 lazy flush。scan position、fixed tail、普通 FIFO、selected set 和 in-flight 在该检查点都是进程内状态；当时 runtime
 没有 fast-feedback lane 或 production learning，也没有持久 marker/round/lease。
 
 cursor 只能落后，不能越过未结算选项；重启依据 `GetUrlState.last_processing_attempted_at` 跳过本轮已提交 attempt。
 换轮事务写 cursor 0 与严格更大的 DB ProjectSecond；时钟未前进时事务外短等待。一个数据库只允许一个
 coordinator；多 coordinator 不在本次契约内。
 
-只有 WP-06/WP-07 另行批准后，才可增加独立、bounded、process-local fast-feedback lane：source operation known COMMIT
-后，runtime-private worker result 把本次真正 `inserted` 的 URL + `FeatureVector(X)` 交给 parent learning service；predict
-后按 `topic-learning-policy` 的 `0..1` 概率抽样，命中项才进入 fast lane。该概率不是 hard URL safety policy。fast lane
-优先于普通 FIFO，但默认每连续 8 个 fast selection 后为非空普通 queue 让出一次。它必须和普通 lane 共用 hard gate、
-URL 去重、in-flight、settlement/recovery 与 rollover barrier；fast 项被选择时 `url_id + X` 一起进入共享 in-flight
-selection，并保留到结果判定结束。普通 DB scan 和 durable cursor 始终按 `get_urls.id ASC`，不增加 lane、sample 或 claim
-数据库表。
-
-fast-feedback 目标 `process_url` 只在 `completed` 时可返回 finite `0..1` 的 `page_reward(Y)`；目标事务 known COMMIT 且
-X/Y 都存在时才调用 `learning.record(X, Y)`。原始 DOM、X、lane membership、served prediction/confidence 和 sample ledger
-均不持久化；队列满、rollback、COMMIT unknown、重启或 learning degraded 只丢快速训练机会。checkpoint 也不进入数据库：
-先原子 replace 模型文件，再原子 replace 以 model digest/update count 绑定的 calibration 文件；两次 replace 之间崩溃时
-保留有效模型并重置不匹配 calibration，不提供 bundle-level atomicity 或 exactly-once 训练。
+本执行记录不定义后续 lane、X/Y 或 checkpoint contract。该检查点的 production learning 固定 disabled；后续变化必须先更新
+最高权威需求，不能从本轮持久化改造或旧代码重排工作包反推。
 
 ## 9. Replay 与 Timemap 执行结果
 
@@ -335,11 +327,20 @@ identity 也必须改为 canonical nonnegative decimal string，不得经过 Jav
 ID 和 Unix 秒仍为 number。旧的 7 files/36 tests 只证明上一阶段 Capture wire；新 Artifact wire 与
 Capture 0 必须通过第 19 节的新回归。
 
-## 13. last_error_kind 实施
+## 13. Error kind 实施与后续 fact split
 
-`GetUrlErrorKind` 是冻结的 SMALLINT adapter；wire/API 仍输出稳定字符串。code 0..20 只能追加不能重排，
-raw SQL code 21 会被 CHECK 拒绝。成功、operator retry 和 workflow reset 清空为 NULL；三个 transient requeue
-outcome 不持久化。`suppression_reason` 保持自由文本。
+2026-08-17 阶段先把单一 `last_error_kind` 收敛为冻结的 `GetUrlErrorKind` SMALLINT adapter；2026-08-19 随
+processing/fetch fact 拆分，fresh ORM 与唯一 migration 改为 `last_processing_error_kind` 和
+`last_fetch_error_kind`。两列共享 code 0..20，只能追加不能重排；raw SQL code 21 由各自 CHECK 拒绝，wire/API 仍输出
+稳定字符串。
+
+processing failure 具有非 NULL writer；completed/skipped、operator retry 和 workflow reset 清空 processing error。三个
+transient requeue outcome 不持久化。
+
+后续 current runtime 已补齐 standard fetch failure writer：selected canonical GET success 随 terminal root transaction 写
+attempted/success/status 并清 error；transport failure 以冻结的四字段 fetch baseline CAS 写 attempted/error、清 status并保留
+历史 success。operation 同时异常时 processing/fetch failure 在同一短事务原子提交，caught failure 后 deferred 只写 fetch
+fact。该后续事实不改变 2026-08-15 本执行记录的发布门，只说明现行 schema 字段不再是占位。`suppression_reason` 保持自由文本。
 
 ## 14. Timeout、错误码与物理参数
 
@@ -348,17 +349,7 @@ outcome 不持久化。`suppression_reason` 保持自由文本。
 HTTP/Playwright requested/effective timeout 接受最大 165,600 秒，超过即拒绝；Playwright 转换为
 165,600,000ms。默认 timeout 不因此变成 46h，host monotonic deadline 和 package budget 仍可进一步收紧。
 
-### 14.2 last_error_kind
-
-生产 inventory 已确认持久值域封闭：普通失败统一经过 normalize_error_kind，成功与人工重试只清空为
-NULL；routing_indeterminate、rate_limited、platform_persistence_failed 只作为非持久 requeue 结果返回，
-不写数据库。get_url_states.last_error_kind 因此改为 GetUrlErrorKind nullable SMALLINT adapter，初始
-21 个 code 冻结且只能追加、不得重排或复用；列 CHECK 只接受 NULL 或这 21 个 code，raw SQL 非法值
-fail closed；API/wire 继续输出原字符串。suppression_reason 不改。
-
-这项变更已纳入本轮聚合实现与回归，不阻塞 Capture 核心改造。
-
-### 14.3 物理参数
+### 14.2 物理参数
 
 CI 快档已经足以选择 hot/cold 与三个高吞吐 sequence cache，但不足以选择 fillfactor、全局/列级 LZ4、
 autovacuum 或 BRIN。这些选项保持数据库默认或不存在，而不是“忘记实施”。
@@ -495,8 +486,8 @@ Artifact ID 就是物理位置，所以现有 Artifact 不得就地 relocation/r
 - [x] ORM 与 `0001_fresh_schema` 把 `artifacts` 收缩为
   `id BIGINT PK, created_at INTEGER NOT NULL, content_key UUID NOT NULL UNIQUE`；删除 `file_id`、
   `offset`、Artifact Identity/sequence 和 ArtifactFile FK。
-- [x] 删除 GET/POST Capture `id > 0`、Proxy ID `1..32767`、Artifact `created_at >= 0`、
-  `get_url_states.last_attempted_at >= 0` 和 `last_success_at >= 0` CHECK；不注册通用
+- [x] 删除 GET/POST Capture `id > 0`、Proxy ID `1..32767`、Artifact `created_at >= 0`，以及
+  `get_url_states` 四个 processing/fetch attempted/success ProjectSecond 字段的非负 CHECK；不注册通用
   `_positive_id` 之类的主键校验。
 - [x] 删除 `get_urls.full_domain_id`、`get_url_states.url_id`、`post_urls.full_domain_id`、
   `post_urls.request_content_type_code` 外键；保留它们的必要列、PK/identity UNIQUE 与查询索引。

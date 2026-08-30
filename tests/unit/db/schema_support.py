@@ -17,10 +17,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 MIGRATION_PATH = PROJECT_ROOT / "migrations" / "versions" / "0001_fresh_schema.py"
 
 EXPECTED_TABLES = {
-    "apex_credentials",
+    "apex_blacklist",
     "apex_domains",
     "apex_rate_limit_windows",
-    "apex_sessions",
     "artifact_files",
     "artifacts",
     "content_type_codes",
@@ -29,20 +28,15 @@ EXPECTED_TABLES = {
     "get_captures",
     "get_url_states",
     "get_urls",
-    "human_labels",
     "llm_jobs",
     "post_captures",
     "post_urls",
-    "proxy_endpoints",
-    "runtime_settings",
-    "site_ai_frontend_registrations",
     "site_ai_frontend_release_manifests",
-    "site_ai_frontend_release_retentions",
     "site_ai_packages",
     "sweep_state",
+    "topic_keyword_matcher_state",
     "topic_page_labels",
     "topic_term_candidates",
-    "url_blacklist_rules",
 }
 
 

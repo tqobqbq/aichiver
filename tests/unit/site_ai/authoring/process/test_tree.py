@@ -226,7 +226,9 @@ def test_run_process_tree_closes_handoff_when_spawn_fails(
 
     def fail_spawn(*_args, **kwargs):
         assert 99 in kwargs["pass_fds"]
-        assert _args[0][1:3] == [
+        assert _args[0][1:5] == [
+            "-I",
+            "-S",
             "-B",
             str(
                 process_tree.Path(process_tree.__file__)
@@ -447,7 +449,7 @@ def test_authoring_owner_sigkill_settles_before_releasing_asset_lock(
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=2)
 
-        lock_path = layout.pointer_lock(19)
+        lock_path = layout.asset_lock(19)
         lock_fd = os.open(lock_path, os.O_RDWR)
         try:
             with pytest.raises(BlockingIOError):
@@ -545,6 +547,79 @@ def test_authoring_real_model_command_waits_for_host_attach_and_go2(
     assert completed.returncode == 0
     assert events == ["host_attach_model"]
     assert marker.read_text(encoding="utf-8") == "ran"
+
+
+def test_authoring_guardian_settles_from_scrubbed_env_and_disjoint_cwd(
+    tmp_path: Path,
+) -> None:
+    """Guardian settlement must not depend on model-visible import paths."""
+
+    project = tmp_path / "project"
+    default = project / "scripts" / "site_packages" / "0"
+    default.mkdir(parents=True)
+    disjoint_cwd = tmp_path / "disjoint-cwd"
+    disjoint_cwd.mkdir()
+    layout = PackageLayout(
+        state_root=tmp_path / "state",
+        default_package_root=default,
+        project_root=project,
+    )
+
+    with package_asset_lock(layout, 27) as lease:
+        completed = run_process_tree(
+            ["/bin/true"],
+            input="",
+            timeout=5.0,
+            env={},
+            cwd=str(disjoint_cwd),
+            authoring_handoff=lease.authoring_handoff(),
+            authoring_cgroup_root=_real_authoring_cgroup_root(),
+        )
+
+    assert completed.returncode == 0
+    assert completed.stdout == ""
+    assert completed.stderr == ""
+
+
+def test_authoring_guardian_ignores_python_startup_injection(
+    tmp_path: Path,
+) -> None:
+    """The guardian must execute trusted code before any model environment hook."""
+
+    project = tmp_path / "project"
+    default = project / "scripts" / "site_packages" / "0"
+    default.mkdir(parents=True)
+    disjoint_cwd = tmp_path / "disjoint-cwd"
+    disjoint_cwd.mkdir()
+    poison = tmp_path / "poison"
+    poison.mkdir()
+    marker = tmp_path / "sitecustomize-ran"
+    (poison / "sitecustomize.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    layout = PackageLayout(
+        state_root=tmp_path / "state",
+        default_package_root=default,
+        project_root=project,
+    )
+
+    with package_asset_lock(layout, 28) as lease:
+        completed = run_process_tree(
+            ["/bin/true"],
+            input="",
+            timeout=5.0,
+            env={"PYTHONPATH": str(poison)},
+            cwd=str(disjoint_cwd),
+            authoring_handoff=lease.authoring_handoff(),
+            authoring_cgroup_root=_real_authoring_cgroup_root(),
+        )
+
+    assert completed.returncode == 0
+    assert completed.stdout == ""
+    assert completed.stderr == ""
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("mode", ("normal", "timeout", "observer"))

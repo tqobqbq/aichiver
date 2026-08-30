@@ -28,14 +28,4 @@ export interface ArchiveHistoryPayload {
   items?: ArchiveCaptureItem[];
   has_more?: boolean;
   next_cursor?: string | null;
-  timemap_url?: string;
-}
-
-export interface CaptureDetail {
-  id?: CaptureId;
-  kind?: 'get' | 'post' | string;
-  final_url?: string | null;
-  http_status?: number | null;
-  captured_at?: number | null;
-  [key: string]: unknown;
 }

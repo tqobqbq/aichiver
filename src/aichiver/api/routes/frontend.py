@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session
 
 from site_package_sdk import FrontendActionRequest
 from aichiver.api.deps import db_session
+from aichiver.api.origin import same_origin
+from aichiver.api.request_body import read_bounded_request_body
 from aichiver.settings import get_settings
 from aichiver.site_ai.runtime.frontend.service import (
     FrontendActionFailed,
@@ -22,8 +24,11 @@ from aichiver.site_ai.runtime.frontend.service import (
     FrontendRuntime,
     FrontendUnavailableError,
 )
+from aichiver.strict_json import strict_json_loads
 
 router = APIRouter(tags=["site-ai-frontend"])
+
+
 _ACTION_BODY_MAX_BYTES = 1 * 1024 * 1024
 _HASHED_ASSET_RE = re.compile(r"(?:^|[._-])[0-9a-fA-F]{8,}(?:[._-]|$)")
 
@@ -222,13 +227,14 @@ async def _action_request(request: Request) -> FrontendActionRequest:
         parameter = parameters.strip().casefold().replace(" ", "")
         if parameter not in {"charset=utf-8", 'charset="utf-8"'}:
             raise HTTPException(status_code=415, detail="application_json_required")
-    body = await _bounded_action_body(request)
+    body = await read_bounded_request_body(
+        request,
+        maximum=_ACTION_BODY_MAX_BYTES,
+        too_large_detail="frontend_action_body_too_large",
+        invalid_content_length_detail="invalid_content_length",
+    )
     try:
-        value = json.loads(
-            body,
-            object_pairs_hook=_unique_object,
-            parse_constant=_reject_constant,
-        )
+        value = strict_json_loads(body)
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,
@@ -246,86 +252,10 @@ async def _action_request(request: Request) -> FrontendActionRequest:
         raise HTTPException(
             status_code=400, detail="invalid_frontend_action_shape"
         ) from exc
-
-
-async def _bounded_action_body(request: Request) -> bytes:
-    content_length = request.headers.get("content-length")
-    if content_length is not None:
-        try:
-            declared = int(content_length, 10)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail="invalid_content_length",
-            ) from exc
-        if declared < 0:
-            raise HTTPException(status_code=400, detail="invalid_content_length")
-        if declared > _ACTION_BODY_MAX_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="frontend_action_body_too_large",
-            )
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(chunk) > _ACTION_BODY_MAX_BYTES - len(body):
-            raise HTTPException(
-                status_code=413,
-                detail="frontend_action_body_too_large",
-            )
-        body.extend(chunk)
-    return bytes(body)
-
-
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
-
-
-def _reject_constant(value: str) -> object:
-    raise ValueError(f"non-finite JSON value: {value}")
-
-
 def _require_action_origin(request: Request) -> None:
     origin = request.headers.get("origin")
-    if origin is None or not _same_origin(origin, get_settings().app_origin):
+    if origin is None or not same_origin(origin, get_settings().app_origin):
         raise HTTPException(status_code=403, detail="frontend_action_origin_rejected")
-
-
-def _same_origin(value: str, expected: str) -> bool:
-    try:
-        actual = urlsplit(value)
-        configured = urlsplit(expected)
-        actual_port = actual.port or (
-            443 if actual.scheme.casefold() == "https" else 80
-        )
-        configured_port = configured.port or (
-            443 if configured.scheme.casefold() == "https" else 80
-        )
-    except ValueError:
-        return False
-    return (
-        actual.scheme.casefold(),
-        (actual.hostname or "").casefold(),
-        actual_port,
-        actual.path,
-        actual.query,
-        actual.fragment,
-        actual.username,
-        actual.password,
-    ) == (
-        configured.scheme.casefold(),
-        (configured.hostname or "").casefold(),
-        configured_port,
-        "",
-        "",
-        "",
-        None,
-        None,
-    )
 
 
 def _static_headers(relative_path: str, spa_fallback: bool) -> dict[str, str]:

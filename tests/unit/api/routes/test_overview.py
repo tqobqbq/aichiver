@@ -4,20 +4,22 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from aichiver.api.routes.overview import operator_dashboard
+from aichiver.application.platform.overview import site_ai_operator_summary
 
 
 class _QueryStub:
-    def __init__(self, model_name: str, rows: list[object]) -> None:
-        self.model_name = model_name
-        self.rows = rows
-        self.conditions: list[object] = []
+    def __init__(self, db: "_OverviewDb", kind: str) -> None:
+        self.db = db
+        self.kind = kind
         self.limit_value: int | None = None
 
-    def filter(self, *conditions: object) -> "_QueryStub":
-        self.conditions.extend(conditions)
+    def select_from(self, *_args: object) -> "_QueryStub":
         return self
 
-    def join(self, *_args: object) -> "_QueryStub":
+    def outerjoin(self, *_args: object) -> "_QueryStub":
+        return self
+
+    def group_by(self, *_args: object) -> "_QueryStub":
         return self
 
     def order_by(self, *_args: object) -> "_QueryStub":
@@ -28,51 +30,36 @@ class _QueryStub:
         return self
 
     def all(self) -> list[object]:
-        rows = [row for row in self.rows if self._matches(row)]
+        assert self.kind == "packages"
+        rows = [
+            (
+                package,
+                sum(
+                    domain.site_ai_package_id == package.id
+                    for domain in self.db.domains
+                ),
+                sum(
+                    domain.pending_site_ai_package_id == package.id
+                    for domain in self.db.domains
+                ),
+                len(self.db.packages),
+                sum(package.is_active for package in self.db.packages),
+                sum(not package.is_active for package in self.db.packages),
+            )
+            for package in self.db.packages
+        ]
         return rows if self.limit_value is None else rows[: self.limit_value]
 
-    def count(self) -> int:
-        return len(self.all())
-
-    def _matches(self, row: object) -> bool:
-        subject = row[0] if isinstance(row, tuple) else row
-        for condition in self.conditions:
-            text = str(condition)
-            state = (
-                row[1]
-                if isinstance(row, tuple)
-                and len(row) >= 2
-                and "get_url_states." in text
-                else subject
-            )
-            if "site_ai_package_waiting IS true" in text and not getattr(
-                subject, "site_ai_package_waiting", False
-            ):
-                return False
-            if (
-                "suppression_reason IS NULL" in text
-                and getattr(state, "suppression_reason", None) is not None
-            ):
-                return False
-            if (
-                "suppression_reason IS NOT NULL" in text
-                and getattr(state, "suppression_reason", None) is None
-            ):
-                return False
-            if (
-                "last_processing_error_kind IS NOT NULL" in text
-                and getattr(state, "last_processing_error_kind", None) is None
-            ):
-                return False
-            if "apex_domains.site_ai_package_id =" in text:
-                expected = getattr(getattr(condition, "right", None), "value", None)
-                if getattr(subject, "site_ai_package_id", None) != expected:
-                    return False
-            if "apex_domains.pending_site_ai_package_id =" in text:
-                expected = getattr(getattr(condition, "right", None), "value", None)
-                if getattr(subject, "pending_site_ai_package_id", None) != expected:
-                    return False
-        return True
+    def one(self) -> tuple[int, int, int]:
+        assert self.kind == "frontier"
+        return (
+            len(self.db.frontier),
+            sum(row.state.suppression_reason is not None for row in self.db.frontier),
+            sum(
+                row.state.last_processing_error_kind is not None
+                for row in self.db.frontier
+            ),
+        )
 
 
 class _OverviewDb:
@@ -84,22 +71,22 @@ class _OverviewDb:
         frontier: list[object],
         jobs: int = 0,
     ) -> None:
-        self.rows = {
-            "SiteAiPackage": packages,
-            "ApexDomain": domains,
-            "GetUrl": frontier,
-            "GetUrlState": [row.state for row in frontier],
-            "LlmJob": [object() for _ in range(jobs)],
-        }
+        self.packages = packages
+        self.domains = domains
+        self.frontier = frontier
+        self.jobs = jobs
+        self.query_count = 0
 
     def query(self, *models: object) -> _QueryStub:
-        model_names = tuple(getattr(model, "__name__", "") for model in models)
-        rows = list(self.rows.get(model_names[0], [])) if model_names else []
-        if model_names == ("GetUrl", "GetUrlState", "FullDomain", "ApexDomain"):
-            rows = [(row, row.state, row.full_domain, row.apex_domain) for row in rows]
-        elif model_names == ("GetUrl", "FullDomain", "ApexDomain"):
-            rows = [(row, row.full_domain, row.apex_domain) for row in rows]
-        return _QueryStub(",".join(model_names), rows)
+        self.query_count += 1
+        kind = (
+            "packages"
+            if any(
+                getattr(model, "__name__", "") == "SiteAiPackage" for model in models
+            )
+            else "frontier"
+        )
+        return _QueryStub(self, kind)
 
 
 def _fixture_db() -> _OverviewDb:
@@ -183,7 +170,7 @@ def test_operator_dashboard_summarizes_fresh_runtime_and_package_bindings() -> N
             "status": "ready",
             "current_revision": "0001_fresh_schema",
             "expected_revision": "0001_fresh_schema",
-            "metadata_fingerprint": "abc",
+            "fingerprint": "abc",
             "reasons": [],
         },
         "execution_readiness": {
@@ -203,13 +190,6 @@ def test_operator_dashboard_summarizes_fresh_runtime_and_package_bindings() -> N
                     "enabled": False,
                 }
             ],
-        },
-        "proxy_pool": {
-            "status": "disabled",
-            "reason": "proxy_pool_disabled",
-            "available_count": 0,
-            "enabled_count": 0,
-            "total_count": 0,
         },
         "credential_encryption": {
             "status": "unused",
@@ -231,15 +211,14 @@ def test_operator_dashboard_summarizes_fresh_runtime_and_package_bindings() -> N
         "aichiver.api.routes.overview.build_readiness_snapshot",
         return_value=readiness,
     ):
-        result = operator_dashboard(db=_fixture_db())
+        db = _fixture_db()
+        result = operator_dashboard(db=db)
 
     assert result["schema"]["revision"] == "0001_fresh_schema"
+    assert result["schema"]["fingerprint"] == "abc"
     assert result["execution_readiness"]["status"] == "ready"
     assert result["runtime"]["status"] == "ready"
     assert [row["primary"] for row in result["runtime"]["items"]] == [
-        "Solver adapters",
-        "Proxy pool",
-        "Credential encryption",
         "Artifact storage",
     ]
     assert result["frontier"]["queue"] == {
@@ -248,8 +227,58 @@ def test_operator_dashboard_summarizes_fresh_runtime_and_package_bindings() -> N
         "suppressed": 1,
         "failed": 1,
     }
-    assert result["frontier"]["runtime_queue"] == {}
     assert result["site_ai"]["status_counts"] == {"active": 2, "updating": 1}
     package = next(row for row in result["site_ai"]["packages"] if row["id"] == 6)
     assert package["current_binding_count"] == 2
     assert package["pending_binding_count"] == 0
+    assert db.query_count == 2
+
+
+def test_operator_dashboard_uses_light_runtime_configuration_without_unknown() -> None:
+    readiness = {
+        "db_schema": {
+            "status": "ready",
+            "current_revision": "0001_fresh_schema",
+            "expected_revision": "0001_fresh_schema",
+            "fingerprint": "abc",
+            "reasons": [],
+        },
+        "execution_readiness": {
+            "status": "ready",
+            "reasons": [],
+            "checks": {"db_schema_ready": True},
+        },
+        "artifact_bootstrap": {"status": "ready"},
+        "runtime_configuration": {
+            "artifact_storage_backend": "LocalArtifactStorage",
+        },
+    }
+
+    with patch(
+        "aichiver.api.routes.overview.build_readiness_snapshot",
+        return_value=readiness,
+    ):
+        result = operator_dashboard(db=_fixture_db())
+
+    assert result["runtime"]["status"] == "ready"
+    assert [item["status"] for item in result["runtime"]["items"]] == ["ready"]
+    assert "deep audit" in result["runtime"]["items"][0]["secondary"]
+
+
+def test_site_ai_summary_window_counts_all_packages_beyond_display_limit() -> None:
+    packages = [
+        SimpleNamespace(
+            id=package_id,
+            is_active=package_id % 3 != 0,
+            updated_at=None,
+        )
+        for package_id in range(15, 0, -1)
+    ]
+    db = _OverviewDb(packages=packages, domains=[], frontier=[])
+
+    result = site_ai_operator_summary(db)  # type: ignore[arg-type]
+
+    assert result["total"] == 15
+    assert result["status_counts"] == {"active": 10, "updating": 5}
+    assert len(result["packages"]) == 8
+    assert db.query_count == 1

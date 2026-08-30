@@ -1,6 +1,7 @@
 from .base import DefaultSiteScript
 from .context_types import (
     FrontendActionContext,
+    Learning,
     LifecyclePrepareContext,
     LifecycleTrialContext,
     PackageContext,
@@ -14,9 +15,16 @@ from .context_types import (
     RouterModule,
 )
 from .hooks import HookChain, HookContractError, HookEntry, run_process_hooks
+from .learning import (
+    KeywordMatcherSnapshot,
+    LearningDecisionPolicy,
+    LearningFamilyLineage,
+    LearningLineageSnapshot,
+)
 from .pipelines.process_url import default_process_hooks
 from .results import (
     ArchiveReadResult,
+    ArchiveStoreResult,
     CaptureRef,
     FrontendActionRequest,
     FrontendActionResult,
@@ -25,8 +33,12 @@ from .results import (
     RenderResult,
 )
 from .state import (
+    DiscoverySubmissionResult,
     FetchRequest,
     FetchedResponse,
+    FeatureVector,
+    HtmlLinkReference,
+    LearningPrediction,
     ProcessUrlRequest,
     UrlCandidate,
     UrlProcessState,
@@ -39,10 +51,13 @@ from .state import (
 
 __all__ = [
     "ArchiveReadResult",
+    "ArchiveStoreResult",
     "CaptureRef",
     "DefaultSiteScript",
+    "DiscoverySubmissionResult",
     "FetchRequest",
     "FetchedResponse",
+    "FeatureVector",
     "FrontendActionRequest",
     "FrontendActionResult",
     "FrontendActionContext",
@@ -50,6 +65,13 @@ __all__ = [
     "HookContractError",
     "HookEntry",
     "JsonValue",
+    "HtmlLinkReference",
+    "Learning",
+    "LearningDecisionPolicy",
+    "LearningFamilyLineage",
+    "LearningLineageSnapshot",
+    "LearningPrediction",
+    "KeywordMatcherSnapshot",
     "LifecyclePrepareContext",
     "LifecycleTrialContext",
     "PackageContext",

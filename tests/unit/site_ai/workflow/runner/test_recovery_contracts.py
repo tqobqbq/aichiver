@@ -15,25 +15,23 @@ from aichiver.site_ai.workflow.runner.recovery import (
 )
 
 
-def test_activation_recovery_uses_ref_pointer_and_workflow_matrix() -> None:
-    predecessor = "a" * 40
+def test_activation_recovery_uses_workflow_facts_and_backend_liveness() -> None:
     target = "b" * 40
     operation = ActivationPrepareOperation(
-        "job",
-        9,
-        "worker-1",
-        3,
-        0,
-        target,
-        "c" * 64,
-        predecessor,
+        job_id="job",
+        package_id=9,
+        expected_claim_owner="worker-1",
+        expected_claim_epoch=3,
+        expected_current_package_id=0,
+        candidate_commit_oid=target,
+        expected_current_commit_oid="c" * 64,
+        frontend_registered_name=None,
+        frontend_static_root=None,
     )
     assert (
         classify_activation_recovery(
             operation,
             ActivationReadback(
-                target,
-                target,
                 ActivationFacts.ACTIVATED,
                 backend_terminated=True,
             ),
@@ -44,20 +42,6 @@ def test_activation_recovery_uses_ref_pointer_and_workflow_matrix() -> None:
         classify_activation_recovery(
             operation,
             ActivationReadback(
-                target,
-                predecessor,
-                ActivationFacts.PRE_ACTIVATION,
-                backend_terminated=False,
-            ),
-        )
-        is ActivationRecoveryAction.ROLL_FORWARD_POINTER
-    )
-    assert (
-        classify_activation_recovery(
-            operation,
-            ActivationReadback(
-                predecessor,
-                predecessor,
                 ActivationFacts.PRE_ACTIVATION,
                 backend_terminated=False,
             ),
@@ -68,34 +52,41 @@ def test_activation_recovery_uses_ref_pointer_and_workflow_matrix() -> None:
         classify_activation_recovery(
             operation,
             ActivationReadback(
-                predecessor,
-                predecessor,
                 ActivationFacts.PRE_ACTIVATION,
                 backend_terminated=True,
             ),
         )
         is ActivationRecoveryAction.RETRY_FROZEN_PREPARE
     )
+    assert (
+        classify_activation_recovery(
+            operation,
+            ActivationReadback(
+                ActivationFacts.OTHER,
+                backend_terminated=False,
+            ),
+        )
+        is ActivationRecoveryAction.INDETERMINATE
+    )
 
 
 def test_noop_activation_uses_workflow_facts_not_storage_identity() -> None:
     target = "d" * 40
     operation = ActivationPrepareOperation(
-        "job",
-        9,
-        "worker-1",
-        3,
-        0,
-        target,
-        "e" * 64,
-        target,
+        job_id="job",
+        package_id=9,
+        expected_claim_owner="worker-1",
+        expected_claim_epoch=3,
+        expected_current_package_id=0,
+        candidate_commit_oid=target,
+        expected_current_commit_oid=target,
+        frontend_registered_name=None,
+        frontend_static_root=None,
     )
     assert (
         classify_activation_recovery(
             operation,
             ActivationReadback(
-                target,
-                target,
                 ActivationFacts.ACTIVATED,
                 backend_terminated=True,
             ),
@@ -106,8 +97,6 @@ def test_noop_activation_uses_workflow_facts_not_storage_identity() -> None:
         classify_activation_recovery(
             operation,
             ActivationReadback(
-                target,
-                target,
                 ActivationFacts.PRE_ACTIVATION,
                 backend_terminated=True,
             ),

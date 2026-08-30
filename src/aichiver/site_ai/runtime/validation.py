@@ -11,6 +11,7 @@ from site_package_sdk import (
 )
 
 from aichiver.site_ai.runtime.context.factory import DirectContextFactory
+from aichiver.site_ai.runtime.limits import require_positive_int
 from aichiver.site_ai.runtime.protocol.operations import (
     ActivationPrepareOperation,
     FrontendActionOperation,
@@ -119,8 +120,8 @@ def invoke_validation(
         )
     if snapshot.candidate_id != operation.candidate_id:
         raise PackageContractError("candidate resolver returned the wrong candidate")
-    if snapshot.digest != operation.tree_digest:
-        raise PackageContractError("candidate resolver returned the wrong digest")
+    if snapshot.revision != operation.candidate_commit_oid:
+        raise PackageContractError("candidate resolver returned the wrong commit")
     loaded = registry.pin_exact(snapshot)
     context = contexts.lifecycle_prepare(_package_identity(snapshot.package_id))
     _invoke_none(loaded.lifecycle.prepare, context, "lifecycle.prepare")
@@ -139,10 +140,8 @@ def invoke_activation_prepare(
 ) -> None:
     snapshot = resolver.activation_prepare(operation)
     _require_snapshot(snapshot, kind="activation", package_id=operation.package_id)
-    if snapshot.commit_oid != operation.expected_commit:
+    if snapshot.revision != operation.candidate_commit_oid:
         raise PackageContractError("activation resolver returned the wrong commit")
-    if snapshot.digest != operation.reviewed_digest:
-        raise PackageContractError("activation resolver returned the wrong digest")
     loaded = registry.pin_exact(snapshot)
     context = contexts.lifecycle_prepare(_package_identity(operation.package_id))
     _invoke_none(loaded.lifecycle.prepare, context, "lifecycle.prepare")
@@ -186,10 +185,8 @@ def invoke_frontend_action(
         kind="frontend_action",
         package_id=operation.package_id,
     )
-    if snapshot.commit_oid != operation.source_commit_oid:
-        raise PackageContractError("frontend resolver returned the wrong commit")
-    if snapshot.digest != operation.source_digest:
-        raise PackageContractError("frontend resolver returned the wrong digest")
+    if snapshot.revision != operation.source_revision:
+        raise PackageContractError("frontend resolver returned the wrong revision")
     loaded = registry.pin_exact(snapshot)
     if loaded.frontend is None:
         raise PackageContractError("package has no frontend.py")
@@ -216,7 +213,7 @@ def require_render_result(
     *,
     body_max_bytes: int,
 ) -> RenderResult:
-    maximum = _positive_limit(body_max_bytes, "body_max_bytes")
+    maximum = require_positive_int(body_max_bytes, "body_max_bytes")
     if type(value) is not RenderResult:
         raise PackageReturnContractError("render must return RenderResult")
     if len(value.body) > maximum:
@@ -229,7 +226,7 @@ def require_frontend_action_result(
     *,
     json_max_bytes: int,
 ) -> FrontendActionResult:
-    maximum = _positive_limit(json_max_bytes, "json_max_bytes")
+    maximum = require_positive_int(json_max_bytes, "json_max_bytes")
     if type(value) is not FrontendActionResult:
         raise PackageReturnContractError(
             "frontend.handle must return FrontendActionResult"
@@ -295,14 +292,6 @@ def _invoke_none(function: object, argument: object, label: str) -> None:
         raise PackageContractError(f"{label} is not callable")
     result = function(argument)
     require_lifecycle_none(result, entrypoint=label)
-
-
-def _positive_limit(value: object, label: str) -> int:
-    if type(value) is not int:
-        raise TypeError(f"{label} must be an integer")
-    if value <= 0:
-        raise ValueError(f"{label} must be positive")
-    return value
 
 
 __all__ = [
