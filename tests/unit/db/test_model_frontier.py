@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import sqlalchemy as sa
-from sqlalchemy import CheckConstraint, UniqueConstraint
 from sqlalchemy.dialects import postgresql
 
 from aichiver.db.models import Base
-from aichiver.db.models.base import SignedInt16, SignedInt32
-from tests.unit.db.schema_support import foreign_keys, unique_columns
+from aichiver.db.models.base import SignedInt16, SignedInt32, SignedInt64
+from tests.unit.db.schema_support import foreign_keys, index_columns, unique_columns
 
 
 def test_crawl_plan_identity_is_package_owned_with_optional_apex_context() -> None:
@@ -21,7 +20,6 @@ def test_crawl_plan_identity_is_package_owned_with_optional_apex_context() -> No
         "apex_domain_id",
         "interval_seconds",
         "schedule_version",
-        "last_settlement_token",
         "consecutive_failures",
         "enabled",
         "task_name",
@@ -30,35 +28,16 @@ def test_crawl_plan_identity_is_package_owned_with_optional_apex_context() -> No
     assert {"entrypoint", "status", "route_script_id"}.isdisjoint(table.c)
     assert foreign_keys("crawl_plans") == {
         "site_ai_package_id": ("site_ai_packages.id", "CASCADE"),
-        "apex_domain_id": ("apex_domains.id", "CASCADE"),
+        "apex_domain_id": ("apex_domains.id", None),
     }
     assert table.c.site_ai_package_id.nullable is False
     assert table.c.apex_domain_id.nullable is True
     assert table.c.interval_seconds.nullable is False
     assert str(table.c.schedule_version.server_default.arg) == "0"
-    assert table.c.last_settlement_token.server_default is None
     assert str(table.c.enabled.server_default.arg).lower() == "true"
-    unique = next(
-        constraint
-        for constraint in table.constraints
-        if isinstance(constraint, UniqueConstraint)
-    )
-    assert tuple(column.name for column in unique.columns) == (
-        "site_ai_package_id",
-        "apex_domain_id",
-        "task_name",
-    )
-    assert unique.dialect_options["postgresql"]["nulls_not_distinct"] is True
-    assert {
-        constraint.name
-        for constraint in table.constraints
-        if isinstance(constraint, CheckConstraint)
-    } == {
-        "ck_crawl_plans_interval_positive",
-        "ck_crawl_plans_schedule_version_non_negative",
-        "ck_crawl_plans_failures_non_negative",
-    }
-    assert not table.indexes
+    # Plan identity is (package, task, apex), serialized by the package's call FIFO.
+    assert unique_columns("crawl_plans") == set()
+    assert index_columns("crawl_plans") == {("site_ai_package_id",)}
 
 
 def test_get_url_state_separates_processing_fetch_capture_and_score_facts() -> None:
@@ -81,16 +60,6 @@ def test_get_url_state_separates_processing_fetch_capture_and_score_facts() -> N
         "last_processing_error_kind",
         "last_fetch_error_kind",
         "suppression_reason",
-    ]
-    assert not {
-        constraint
-        for constraint in identity.constraints
-        if isinstance(constraint, CheckConstraint)
-    }
-    assert not [
-        constraint
-        for constraint in state.constraints
-        if isinstance(constraint, CheckConstraint)
     ]
     assert not identity.foreign_keys
     assert not state.foreign_keys
@@ -142,35 +111,17 @@ def test_sweep_state_is_one_complete_durable_round_snapshot() -> None:
         "sweep_started_at",
         "fixed_tail",
         "threshold_round",
-        "urgency_policy_version",
+        "urgency_policy_state",
     ]
     assert {column.name for column in table.primary_key.columns} == {"id"}
     assert table.c.id.autoincrement is False
     assert table.c.sweep_started_at.nullable is False
     assert table.c.fixed_tail.nullable is False
     assert table.c.threshold_round.nullable is False
-    assert table.c.urgency_policy_version.nullable is False
-    assert table.c.urgency_policy_version.type.length == 64
+    assert table.c.urgency_policy_state.nullable is False
+    assert isinstance(table.c.urgency_policy_state.type, sa.Text)
     assert not table.foreign_keys
     assert not table.indexes
-    assert {
-        constraint.name
-        for constraint in table.constraints
-        if isinstance(constraint, CheckConstraint)
-    } == {
-        "ck_sweep_state_singleton",
-        "ck_sweep_state_cursor_non_negative",
-        "ck_sweep_state_started_project_second",
-        "ck_sweep_state_fixed_tail_non_negative",
-        "ck_sweep_state_cursor_within_fixed_tail",
-        "ck_sweep_state_threshold_range",
-        "ck_sweep_state_policy_version_length",
-    }
-    cursor_constraint = next(
-        constraint
-        for constraint in table.constraints
-        if constraint.name == "ck_sweep_state_cursor_non_negative"
-    )
-    assert str(cursor_constraint.sqltext) == "cursor >= 0"
-    assert type(table.c.fixed_tail.type) is SignedInt32
+    assert type(table.c.cursor.type) is SignedInt64
+    assert type(table.c.fixed_tail.type) is SignedInt64
     assert type(table.c.threshold_round.type) is SignedInt32

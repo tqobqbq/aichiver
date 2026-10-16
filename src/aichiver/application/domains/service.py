@@ -15,10 +15,11 @@ from aichiver.application.domains.models import (
 from aichiver.capture_identity import capture_finished_at
 from aichiver.db.enums import ApexDomainStatus as StoredDomainStatus
 from aichiver.db.models import ApexDomain
-from aichiver.replay.capture_lookup import (
+from aichiver.archive.replay.capture_lookup import (
     ReplaySelection,
     domain_capture_selections,
 )
+from aichiver.authoring.policy import AuthoringPolicy, AuthoringPolicyRepository
 from aichiver.time import unix_microseconds
 
 
@@ -56,7 +57,10 @@ def list_domains(
         .limit(limit + 1)
         .all()
     )
-    return [_domain_view(row) for row in rows[:limit]], len(rows) > limit
+    if not rows:
+        return [], False
+    policy = AuthoringPolicyRepository().read(db)
+    return [_domain_view(row, policy) for row in rows[:limit]], len(rows) > limit
 
 
 def _get_domain(db: Session, apex_domain_id: int) -> ApexDomain | None:
@@ -85,7 +89,7 @@ def update_domain_status(
         return None
     apex.status = StoredDomainStatus(status.value)
     db.commit()
-    return _domain_view(apex)
+    return _domain_view(apex, AuthoringPolicyRepository().read(db))
 
 
 def domain_capture_page(
@@ -130,7 +134,7 @@ def domain_capture_page(
             int(selection.capture.id) - 1,
         )
     return DomainCapturePage(
-        domain=_domain_view(apex),
+        domain=_domain_view(apex, AuthoringPolicyRepository().read(db)),
         entries=tuple(
             _domain_capture_view(source, selection)
             for _key, source, selection in selected
@@ -140,7 +144,7 @@ def domain_capture_page(
     )
 
 
-def _domain_view(row: ApexDomain) -> DomainView:
+def _domain_view(row: ApexDomain, policy: AuthoringPolicy) -> DomainView:
     return DomainView(
         id=int(row.id),
         apex_hostname=str(row.apex_hostname),
@@ -152,6 +156,11 @@ def _domain_view(row: ApexDomain) -> DomainView:
             else None
         ),
         site_ai_package_waiting=bool(row.site_ai_package_waiting),
+        success_count=row.success_count,
+        failure_count=row.failure_count,
+        automatic_authoring_count=row.automatic_authoring_count,
+        score=policy.score(successes=row.success_count, failures=row.failure_count),
+        next_threshold=policy.threshold_for(row.automatic_authoring_count),
     )
 
 

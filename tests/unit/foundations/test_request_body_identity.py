@@ -5,9 +5,8 @@ from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 
 import aichiver.db.models as models
 
-import aichiver.storage.shared as shared_storage
 
-from aichiver.artifact_identity import pack_artifact_content_key
+from aichiver.artifact_identity import artifact_advisory_lock_key, pack_artifact_content_key
 
 
 def test_request_artifact_and_url_identity_schema_is_canonical_on_postgresql() -> None:
@@ -108,25 +107,7 @@ def test_request_artifact_and_url_identity_schema_is_canonical_on_postgresql() -
     )
 
 
-class _RecordingDb:
-    def __init__(self) -> None:
-        self.executed: list[tuple[str, dict[str, object]]] = []
+def test_artifact_content_lock_key_is_the_signed_hash_prefix() -> None:
+    key = pack_artifact_content_key(size_bytes=123, content_hash=bytes.fromhex("ffffffffffffffff0000000000000000"))
 
-    def execute(self, statement, params=None):
-        self.executed.append((str(statement), dict(params or {})))
-
-
-def test_artifact_content_lock_uses_transaction_advisory_lock_on_postgres() -> None:
-    db = _RecordingDb()
-
-    shared_storage._lock_artifact_content_key(
-        db,
-        pack_artifact_content_key(
-            size_bytes=123,
-            content_hash=bytes.fromhex("ffffffffffffffff0000000000000000"),
-        ),
-    )
-
-    assert db.executed == [
-        ("SELECT pg_advisory_xact_lock(:lock_key)", {"lock_key": -1}),
-    ]
+    assert artifact_advisory_lock_key(key) == -1

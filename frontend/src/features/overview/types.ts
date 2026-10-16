@@ -1,30 +1,20 @@
+import type { DisplayCounts } from '@/shared/api/wire';
+
 interface ReadinessSummary {
-  status?: string;
-  reasons?: string[];
+  status: string;
+  reasons: string[];
 }
 
 export interface OperatorPayload {
-  schema?: {
-    status?: string;
-    revision?: string | null;
-    expected_revision?: string | null;
+  schema: {
+    status: string;
+    revision: string | null;
+    expected_revision: string | null;
   };
-  execution_readiness?: ReadinessSummary;
-  runtime?: {
-    status?: string;
-    items?: Array<{ primary?: string; secondary?: string; status?: string }>;
-  };
-  frontier?: {
-    queue?: {
-      total?: number;
-      eligible?: number;
-      suppressed?: number;
-      failed?: number;
-    };
-  };
-  site_ai?: {
-    total?: number;
-    packages?: Array<{
+  execution_readiness: ReadinessSummary;
+  counts: DisplayCounts;
+  site_ai: {
+    packages: Array<{
       id: number;
       status: string;
       current_binding_count: number;

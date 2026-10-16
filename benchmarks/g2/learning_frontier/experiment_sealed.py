@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import hashlib
 
-from aichiver.application.learning.label_authority import PageLabel, PageLabelSource
+from aichiver.crawl.frontier.state import SWEEP_START_CURSOR
+from aichiver.db.enums import PageLabelSource, TopicPageLabel
 from aichiver.feedback_limits import MAX_FROZEN_CHILD_VALUES
+from aichiver.learning.scheduling.urgency import URGENCY_MAX
 
 from .experiment_artifacts import (
     SEALED_GOLD_ROW_PROFILE,
@@ -17,11 +18,10 @@ from .experiment_artifacts import (
     _Unavailable,
     _canonical_jsonl,
     _canonical_text,
-    _code_digest,
     _decode_canonical_jsonl,
     _exact_fields,
-    _feature_schema_digest,
-    _json_digest,
+    _feature_schema_snapshot,
+    _json_bytes,
     _nonnegative_int,
     _optional_bool,
     _optional_intent,
@@ -29,11 +29,12 @@ from .experiment_artifacts import (
     _positive_int,
     _strict_bool,
     _unit,
-    canonical_experiment_config_sha256,
+    canonical_experiment_config_snapshot,
 )
 from .experiment_records import (
     _VALIDATION_KINDS,
     _Common,
+    _Record,
     _ThroughputRecord,
     _common_output,
     _latest_source_label,
@@ -51,9 +52,10 @@ from .experiment_records import (
 )
 from .experiment_replay import (
     PreparedThroughputWorkload,
+    _Models,
     _create_models,
     _join_sealed_one_hop,
-    _model_digest,
+    _model_snapshot,
     _replay_sealed_inputs,
     _require_training_coverage,
     _train,
@@ -70,59 +72,16 @@ def run_sealed_learning_frontier_replay(
 ) -> bytes:
     """Deterministically rebuild frozen models and replay gold-free sealed input."""
 
-    if type(config) is not ExperimentConfig:
-        raise TypeError("config must be an ExperimentConfig")
-    if type(expected_bindings) is not ExperimentBindings:
-        raise TypeError("expected_bindings must be ExperimentBindings")
-    train_payloads, train_digest = _snapshot_rows(train_records, label="train")
-    train = _parse_rows(train_payloads, split="train")
-    input_payloads = _decode_canonical_jsonl(sealed_input, label="sealed input")
-    sealed = _parse_sealed_inputs(input_payloads)
-    _require_split_contract(train, sealed)
-
-    config_digest = canonical_experiment_config_sha256(config)
-    code_digest = _code_digest()
-    feature_digest = _feature_schema_digest()
-    expected = expected_bindings
-    actual_static = {
-        "config_sha256": config_digest,
-        "code_sha256": code_digest,
-        "feature_schema_sha256": feature_digest,
-        "train_input_sha256": train_digest,
-    }
-    for field, actual in actual_static.items():
-        if actual != getattr(expected, field):
-            raise _Unavailable(
-                "sealed_binding_mismatch",
-                f"sealed replay {field} does not match the frozen experiment",
-            )
-    models = _create_models(
-        config,
-        config_digest=config_digest,
-        train_input_digest=train_digest,
+    models, sealed, _rows = _rebuild_frozen_models(
+        train_records=train_records,
+        sealed_input=sealed_input,
+        config=config,
+        expected_bindings=expected_bindings,
+        operation="sealed",
     )
-    training = _train(models, train, config=config)
-    _require_training_coverage(training)
-    if _model_digest(models) != expected.model_sha256:
-        raise _Unavailable(
-            "sealed_model_digest_mismatch",
-            "retrained sealed model does not match the frozen model digest",
-        )
-    if _update_counts(models) != expected.model_update_counts:
-        raise _Unavailable(
-            "sealed_model_update_mismatch",
-            "retrained sealed model update counters do not match",
-        )
-    if tuple((name, family.lineage) for name, family in models.named()) != (
-        expected.model_lineages
-    ):
-        raise _Unavailable(
-            "sealed_model_lineage_mismatch",
-            "retrained sealed model lineages do not match",
-        )
-    frozen_digest = _model_digest(models)
+    frozen_model = _model_snapshot(models)
     output = _replay_sealed_inputs(models, sealed, config=config)
-    if _model_digest(models) != frozen_digest:
+    if _json_bytes(_model_snapshot(models)) != _json_bytes(frozen_model):
         raise RuntimeError("sealed replay mutated a frozen training model")
     return _canonical_jsonl(output)
 
@@ -136,52 +95,13 @@ def prepare_throughput_workload(
 ) -> PreparedThroughputWorkload:
     """Rebuild and verify the frozen gold-free workload without timing it."""
 
-    if type(config) is not ExperimentConfig:
-        raise TypeError("config must be an ExperimentConfig")
-    if type(expected_bindings) is not ExperimentBindings:
-        raise TypeError("expected_bindings must be ExperimentBindings")
-    train_payloads, train_digest = _snapshot_rows(train_records, label="train")
-    train = _parse_rows(train_payloads, split="train")
-    sealed_rows = _decode_canonical_jsonl(sealed_input, label="sealed input")
-    sealed = _parse_sealed_inputs(sealed_rows)
-    _require_split_contract(train, sealed)
-    actual = {
-        "config_sha256": canonical_experiment_config_sha256(config),
-        "code_sha256": _code_digest(),
-        "feature_schema_sha256": _feature_schema_digest(),
-        "train_input_sha256": train_digest,
-    }
-    for field, value in actual.items():
-        if value != getattr(expected_bindings, field):
-            raise _Unavailable(
-                "throughput_binding_mismatch",
-                f"throughput {field} does not match the frozen experiment",
-            )
-    models = _create_models(
-        config,
-        config_digest=actual["config_sha256"],
-        train_input_digest=train_digest,
+    models, sealed, sealed_rows = _rebuild_frozen_models(
+        train_records=train_records,
+        sealed_input=sealed_input,
+        config=config,
+        expected_bindings=expected_bindings,
+        operation="throughput",
     )
-    training = _train(models, train, config=config)
-    _require_training_coverage(training)
-    frozen_model = _model_digest(models)
-    if frozen_model != expected_bindings.model_sha256:
-        raise _Unavailable(
-            "throughput_model_digest_mismatch",
-            "throughput model does not match the frozen experiment",
-        )
-    if _update_counts(models) != expected_bindings.model_update_counts:
-        raise _Unavailable(
-            "throughput_model_update_mismatch",
-            "throughput model updates do not match the frozen experiment",
-        )
-    if tuple((name, family.lineage) for name, family in models.named()) != (
-        expected_bindings.model_lineages
-    ):
-        raise _Unavailable(
-            "throughput_model_lineage_mismatch",
-            "throughput model lineages do not match the frozen experiment",
-        )
     records = tuple(item for item in sealed if isinstance(item, _ThroughputRecord))
     if not records:
         raise _Unavailable(
@@ -193,14 +113,64 @@ def prepare_throughput_workload(
         "records": [_sealed_input_row(item) for item in records],
     }
     return PreparedThroughputWorkload(
-        sealed_input_sha256=hashlib.sha256(sealed_input).hexdigest(),
-        workload_sha256=_json_digest(workload_payload),
+        sealed_input_snapshot=sealed_rows,
+        workload_snapshot=workload_payload,
         candidate_count=sum(len(item.candidate_links) for item in records),
         _models=models,
         _records=records,
         _config=config,
-        _frozen_model_sha256=frozen_model,
+        _frozen_model_snapshot=_model_snapshot(models),
     )
+
+
+def _rebuild_frozen_models(
+    *,
+    train_records: tuple[Mapping[str, object], ...],
+    sealed_input: bytes,
+    config: ExperimentConfig,
+    expected_bindings: ExperimentBindings,
+    operation: str,
+) -> tuple[_Models, tuple[_Record, ...], tuple[dict[str, object], ...]]:
+    if type(config) is not ExperimentConfig:
+        raise TypeError("config must be an ExperimentConfig")
+    if type(expected_bindings) is not ExperimentBindings:
+        raise TypeError("expected_bindings must be ExperimentBindings")
+    train_payloads = _snapshot_rows(train_records, label="train")
+    train = _parse_rows(train_payloads, split="train")
+    sealed_rows = _decode_canonical_jsonl(sealed_input, label="sealed input")
+    sealed = _parse_sealed_inputs(sealed_rows)
+    _require_split_contract(train, sealed)
+    actual = {
+        "config_snapshot": canonical_experiment_config_snapshot(config),
+        "feature_schema_snapshot": _feature_schema_snapshot(),
+        "train_input_snapshot": train_payloads,
+    }
+    for field, value in actual.items():
+        if _json_bytes(value) != _json_bytes(getattr(expected_bindings, field)):
+            raise _Unavailable(
+                f"{operation}_binding_mismatch",
+                f"{operation} {field} does not match the frozen experiment",
+            )
+    models = _create_models(config)
+    _require_training_coverage(_train(models, train, config=config))
+    if _json_bytes(_model_snapshot(models)) != _json_bytes(expected_bindings.model_snapshot):
+        raise _Unavailable(
+            f"{operation}_model_snapshot_mismatch",
+            f"{operation} model does not match the frozen experiment",
+        )
+    if _update_counts(models) != expected_bindings.model_update_counts:
+        raise _Unavailable(
+            f"{operation}_model_update_mismatch",
+            f"{operation} model updates do not match the frozen experiment",
+        )
+    if tuple((name, family.lineage) for name, family in models.named()) != (
+        expected_bindings.model_lineages
+    ):
+        raise _Unavailable(
+            f"{operation}_model_lineage_mismatch",
+            f"{operation} model lineages do not match the frozen experiment",
+        )
+    return models, sealed, sealed_rows
 
 
 def join_sealed_learning_frontier_records(
@@ -310,12 +280,12 @@ def join_sealed_learning_frontier_records(
             if rollover is not None and prediction["threshold_after"] is not None:
                 rollover_consistent = (
                     rollover["cursor_before"] == rollover["fixed_tail_before"]
-                    and rollover["cursor_after"] == 0
+                    and rollover["cursor_after"] == SWEEP_START_CURSOR
                     and rollover["fixed_tail_after"]
                     == rollover["max_url_id_at_rollover"]
                     and rollover["threshold_after"] == prediction["threshold_after"]
                     and rollover["policy_version_after"]
-                    == config.policy.urgency_policy_version
+                    == config.policy.urgency_policy_state
                 )
             metrics.append(
                 {
@@ -423,7 +393,7 @@ def _validate_sealed_gold_values(
         )
         return {
             "gold_label": target.label.value,
-            "strong_gold": target.label is PageLabel.STRONG,
+            "strong_gold": target.label is TopicPageLabel.STRONG,
             "human_label": _latest_source_label(
                 target,
                 PageLabelSource.HUMAN,
@@ -432,7 +402,7 @@ def _validate_sealed_gold_values(
                 target,
                 PageLabelSource.LLM,
             ),
-            "provenance_sha256": target.provenance_sha256,
+            "provenance_snapshot": target.provenance_snapshot,
         }
     elif kind == "html_link_direct":
         _exact_fields(
@@ -447,7 +417,7 @@ def _validate_sealed_gold_values(
         return {
             "fetched": _optional_bool(values["fetched"], label="fetched"),
             "gold_direct_value": target.value,
-            "provenance_sha256": target.provenance_sha256,
+            "provenance_snapshot": target.provenance_snapshot,
         }
     elif kind == "one_hop":
         _exact_fields(
@@ -489,8 +459,8 @@ def _validate_sealed_gold_values(
                     "child_id": child_id,
                     "direct_value": None if target is None else target.value,
                     "direct_trust": None if target is None else target.trust,
-                    "provenance_sha256": (
-                        None if target is None else target.provenance_sha256
+                    "provenance_snapshot": (
+                        None if target is None else target.provenance_snapshot
                     ),
                 }
             )
@@ -540,12 +510,12 @@ def _validate_sealed_gold_values(
             label="label_observations",
         )
         return {
-            "high_value": target.label is PageLabel.STRONG,
+            "high_value": target.label is TopicPageLabel.STRONG,
             "cost_units": _optional_nonnegative_number(
                 values["cost_units"],
                 label="cost_units",
             ),
-            "provenance_sha256": target.provenance_sha256,
+            "provenance_snapshot": target.provenance_snapshot,
         }
     elif kind == "urgency":
         _exact_fields(values, {"scheduler_observation"}, label="urgency gold")
@@ -707,9 +677,9 @@ def _validate_sealed_output_values(
             row["threshold_round"],
             label="threshold_round",
         )
-        if urgency > config.policy.sweep.urgency_max:
+        if urgency > URGENCY_MAX:
             raise ValueError("urgency exceeds the frozen urgency maximum")
-        if threshold_round > config.policy.sweep.urgency_max:
+        if threshold_round > URGENCY_MAX:
             raise ValueError("threshold_round exceeds the urgency maximum")
         if selected != (urgency >= threshold_round):
             raise ValueError("selected is inconsistent with urgency threshold")

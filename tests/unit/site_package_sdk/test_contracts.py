@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
+from pathlib import Path
+import runpy
 from types import SimpleNamespace
 
 import pytest
@@ -18,30 +21,85 @@ from site_package_sdk import (
     HookContractError,
     HtmlLinkReference,
     KeywordMatcherSnapshot,
-    Learning,
     LearningDecisionPolicy,
     LearningLineageSnapshot,
     LearningPrediction,
+    PeriodicResult,
     ProcessUrlRequest,
     ProcessUrlResult,
     RenderResult,
+    RateLimitDeferred,
     UrlCandidate,
-    UrlScoreState,
     UrlSubmissionResult,
     UrlProcessState,
 )
-from aichiver_site_package_sdk.defaults.archive import archive_response_hook
-from aichiver_site_package_sdk.context_types import Urls
-from aichiver_site_package_sdk.defaults.discovery import (
+from site_package_sdk.defaults.archive import archive_response_hook
+from site_package_sdk.defaults.discovery import (
     decode_or_parse_hook,
     discover_links_hook,
 )
-from aichiver_site_package_sdk.defaults.fetch import fetch_url_hook
-from aichiver_site_package_sdk.defaults.page_value import observe_page_value_hook
+from site_package_sdk.defaults.fetch import fetch_url_hook
+from site_package_sdk.defaults.page_value import observe_page_value_hook
 from aichiver.learning.discovery.features import FeatureNamespace
-from aichiver.learning.discovery.link_features import hash_link_feature
+from aichiver.learning.discovery.link_features import link_feature_index
 from aichiver.learning.topic.features import extract_page_features
 from aichiver.page_reward import PageRewardObservation, PageRewardSource
+from aichiver.packages.contracts import PackageCallCancelled, PackageCallTimedOut, PackageContractError
+from tests.helpers.sdk_host import capabilities, sdk_call
+
+
+def test_periodic_result_and_rate_limit_exception_are_public_sdk_contracts() -> None:
+    from aichiver.capture.politeness.contracts import RateLimitDeferred as HostDeferred
+
+    assert RateLimitDeferred is HostDeferred
+    assert PeriodicResult.completed().retry_after_seconds is None
+    result = PeriodicResult.deferred("rate_limited", retry_after_seconds=17)
+    assert result.outcome == "deferred"
+    assert result.reason_code == "rate_limited"
+    assert result.retry_after_seconds == 17
+    with pytest.raises(ValueError, match="completed"):
+        PeriodicResult("completed", "rate_limited", 17)
+    with pytest.raises(ValueError, match="skipped"):
+        PeriodicResult("skipped")
+
+
+@pytest.mark.parametrize("delay", [False, 0, -1, 0.5, 2**31])
+def test_periodic_retry_delay_must_fit_a_positive_schedule_integer(delay) -> None:
+    with pytest.raises((ValueError, TypeError), match="retry_after_seconds"):
+        PeriodicResult.deferred("rate_limited", retry_after_seconds=delay)
+
+
+@pytest.mark.parametrize("method", ("GET", "POST"))
+def test_default_manual_capture_uses_the_sdk_archive_and_forwards_proxy(method):
+    calls = []
+
+    def capture(url, **kwargs):
+        calls.append((url, kwargs))
+        return CaptureRef(method.lower(), 12)
+
+    script = DefaultSiteScript()
+    body = b"query=example" if method == "POST" else b""
+    with sdk_call({"archive.capture": capture}):
+        result = script.capture_url(
+            "https://example.com/path", method=method, body=body,
+            proxy_url="http://localhost:8080",
+        )
+
+    assert result == CaptureRef(method.lower(), 12)
+    assert calls[0][0] == "https://example.com/path"
+    assert calls[0][1]["method"] == method
+    assert calls[0][1]["body"] == body
+    assert calls[0][1]["proxy_url"] == "http://localhost:8080"
+
+
+@pytest.mark.parametrize("method", ("GET", "POST"))
+def test_package_zero_no_fetch_skips_manual_capture_without_an_archive_capability(method):
+    source = Path(__file__).resolve().parents[3] / "scripts/site_packages/0/no_fetch_site.py"
+    site = runpy.run_path(str(source))["NO_FETCH_SITE"]
+
+    assert site.capture_url(
+        "https://blocked.example/", method=method, body=b"query",
+    ) is None
 
 
 def _request() -> ProcessUrlRequest:
@@ -62,35 +120,22 @@ def _predicting_policy() -> LearningDecisionPolicy:
         admission_floor=0.2,
         cold_exploration=0.9,
         mature_exploration=0.02,
+        fast_feedback_probability=0.5,
         uniform_exploration_probability=0.1,
-        feedback_capacity=64,
     )
 
 
-def test_public_learning_protocol_does_not_expose_capacity_leases() -> None:
-    assert not hasattr(Learning, "reserve_fast_feedback")
-    assert not hasattr(Learning, "cancel_fast_feedback")
-    assert not hasattr(Learning, "commit_fast_feedback")
+def test_public_learning_functions_do_not_expose_capacity_leases() -> None:
+    from site_package_sdk import learning
+
+    for name in ("reserve_fast_feedback", "cancel_fast_feedback", "commit_fast_feedback"):
+        assert not hasattr(learning, name)
 
 
-def test_public_urls_protocol_does_not_expose_page_reward_authority() -> None:
-    assert not hasattr(Urls, "resolve_authoritative_page_reward")
+def test_public_urls_functions_do_not_expose_page_reward_authority() -> None:
+    from site_package_sdk import urls
 
-
-def test_process_request_uses_full_signed_database_id_domain() -> None:
-    request = ProcessUrlRequest(
-        url="https://example.com/",
-        url_id=-(2**31),
-        apex_domain_id=0,
-        apex_hostname="example.com",
-    )
-    assert request.url_id == -(2**31)
-    with pytest.raises(TypeError):
-        replace(request, url_id=True)
-    with pytest.raises(ValueError):
-        replace(request, apex_domain_id=2**31)
-    with pytest.raises(ValueError, match="canonical"):
-        replace(request, url="HTTPS://EXAMPLE.COM")
+    assert not hasattr(urls, "resolve_authoritative_page_reward")
 
 
 def _response(*, body: bytes = b"body", content_type: str | None = "text/plain"):
@@ -106,183 +151,23 @@ def _response(*, body: bytes = b"body", content_type: str | None = "text/plain")
     )
 
 
-def test_process_result_enforces_all_field_combinations() -> None:
+def test_process_result_enforces_its_retry_contract() -> None:
     assert ProcessUrlResult.completed().outcome == "completed"
-    assert ProcessUrlResult.completed(page_reward=0.75).page_reward == 0.75
-    assert ProcessUrlResult.completed(page_reward=1).page_reward == 1.0
     assert ProcessUrlResult.skipped("not-target").outcome == "skipped"
-    assert (
-        ProcessUrlResult.deferred("rate-limit", retry_after_seconds=30).outcome
-        == "deferred"
-    )
-    with pytest.raises(ValueError):
-        ProcessUrlResult("completed", reason_code="wrong")
-    with pytest.raises(ValueError):
-        ProcessUrlResult("skipped", reason_code="valid", retry_after_seconds=1)
-    with pytest.raises(TypeError):
-        ProcessUrlResult.deferred("wait", retry_after_seconds=True)
-    with pytest.raises(ValueError):
-        ProcessUrlResult.deferred("wait", retry_after_seconds=86_401)
-    with pytest.raises(ValueError, match="only completed"):
-        ProcessUrlResult("skipped", reason_code="policy", page_reward=0.5)
-    for invalid_reward in (True, float("nan"), float("inf"), -0.01, 1.01):
-        with pytest.raises((TypeError, ValueError)):
-            ProcessUrlResult.completed(page_reward=invalid_reward)
-
-
-def test_feature_vector_is_canonical_dimensioned_and_byte_bounded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    vector = FeatureVector((0, 7, FeatureVector.DIMENSION - 1))
-    assert vector.indices == (0, 7, FeatureVector.DIMENSION - 1)
-    assert FeatureVector(()) == FeatureVector(())
-
-    with pytest.raises(TypeError, match="tuple"):
-        FeatureVector([1, 2])  # type: ignore[arg-type]
-    for invalid in ((True,), (-1,), (FeatureVector.DIMENSION,)):
-        with pytest.raises((TypeError, ValueError)):
-            FeatureVector(invalid)
-    for invalid in ((1, 1), (2, 1)):
-        with pytest.raises(ValueError, match="strictly increasing"):
-            FeatureVector(invalid)
-    with pytest.raises(ValueError, match="indices"):
-        FeatureVector(tuple(range(FeatureVector.MAX_INDICES + 1)))
-
-    monkeypatch.setattr(
-        FeatureVector,
-        "MAX_INDICES",
-        FeatureVector.MAX_INDICES + 1,
-    )
-    with pytest.raises(ValueError, match="bytes"):
-        FeatureVector(tuple(range((FeatureVector.MAX_BYTES // 4) + 1)))
-
-
-def test_discovery_references_require_absolute_urls_and_exact_features() -> None:
-    features = FeatureVector((1, 3))
-    assert HtmlLinkReference("https://example.com/article", features).features is features
-    for reference in (HtmlLinkReference,):
-        with pytest.raises(ValueError, match="absolute"):
-            reference("/relative", features)
-        with pytest.raises(TypeError, match="FeatureVector"):
-            reference("https://example.com/value", (1, 3))  # type: ignore[arg-type]
-
-
-def test_learning_prediction_has_one_explicit_unavailable_state() -> None:
-    unavailable = LearningPrediction.unavailable()
-    assert unavailable.available is False
-    assert unavailable.trust == 0.0
-
-    available = LearningPrediction(
-        expected_value=1,
-        model_confidence=0.75,
-        trust=0.25,
-        model_lineage="lineage-1",
-        feature_schema_version=4,
-        calibration_contract="calibration-v1",
-        served_update_counter=9,
-    )
-    assert available.available is True
-    assert available.expected_value == 1.0
-    assert available.trust == 0.25
-
-    with pytest.raises(ValueError, match="unavailable"):
-        LearningPrediction(
-            expected_value=None,
-            model_confidence=None,
-            trust=0.1,
-            model_lineage=None,
-            feature_schema_version=None,
-            calibration_contract=None,
-            served_update_counter=None,
-        )
-    with pytest.raises(ValueError, match="complete"):
-        LearningPrediction(
-            expected_value=0.5,
-            model_confidence=None,
-            trust=0.0,
-            model_lineage=None,
-            feature_schema_version=4,
-            calibration_contract="calibration-v1",
-            served_update_counter=0,
-        )
-    for field, value in (
-        ("expected_value", float("nan")),
-        ("model_confidence", float("nan")),
-        ("trust", float("inf")),
-        ("feature_schema_version", True),
-        ("served_update_counter", -1),
+    assert ProcessUrlResult.deferred("rate-limit", retry_after_seconds=30).retry_after_seconds == 30
+    for invalid in (
+        lambda: ProcessUrlResult("skipped", reason_code="valid", retry_after_seconds=1),
+        lambda: ProcessUrlResult.deferred("wait", retry_after_seconds=True),
+        lambda: ProcessUrlResult.deferred("wait", retry_after_seconds=86_401),
+        lambda: ProcessUrlResult("deferred", reason_code="wait"),
+        lambda: ProcessUrlResult("bogus"),
     ):
-        values = {
-            "expected_value": 0.5,
-            "model_confidence": 0.75,
-            "trust": 0.5,
-            "model_lineage": "lineage-1",
-            "feature_schema_version": 4,
-            "calibration_contract": "calibration-v1",
-            "served_update_counter": 0,
-        }
-        values[field] = value
-        with pytest.raises((TypeError, ValueError)):
-            LearningPrediction(**values)  # type: ignore[arg-type]
-
-
-def test_discovery_submission_result_is_bounded_and_selects_one_accepted_item(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    inserted = UrlSubmissionResult(
-        "inserted",
-        "https://example.com/inserted",
-        url_id=1,
-    )
-    rejected = UrlSubmissionResult("rejected", "https://example.com/rejected")
-    result = DiscoverySubmissionResult((inserted, rejected), selected_index=0)
-    assert result.selected is inserted
-    assert DiscoverySubmissionResult((rejected,)).selected is None
-
-    with pytest.raises(TypeError, match="tuple"):
-        DiscoverySubmissionResult([inserted])  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="accepted"):
-        DiscoverySubmissionResult((rejected,), selected_index=0)
-    with pytest.raises((TypeError, ValueError)):
-        DiscoverySubmissionResult((inserted,), selected_index=True)
-    with pytest.raises(ValueError, match="submissions"):
-        DiscoverySubmissionResult(
-            (inserted,) * (DiscoverySubmissionResult.MAX_SUBMISSIONS + 1)
-        )
-
-    monkeypatch.setattr(
-        DiscoverySubmissionResult,
-        "MAX_CANONICAL_URL_BYTES",
-        len(inserted.canonical_url.encode("utf-8")) - 1,
-    )
-    with pytest.raises(ValueError, match="canonical URLs"):
-        DiscoverySubmissionResult((inserted,))
-
-
-def test_nullable_one_hop_score_keeps_unknown_distinct_from_zero() -> None:
-    unknown = UrlCandidate("https://example.com/unknown", one_hop_score=None)
-    zero = UrlCandidate("https://example.com/zero", one_hop_score=0)
-    assert unknown.one_hop_score is None
-    assert zero.one_hop_score == 0
-
-    state = UrlScoreState(
-        url_id=7,
-        score=10,
-        topic_score=11,
-        one_hop_score=None,
-        uncertainty=12,
-        score_version=0,
-    )
-    assert state.one_hop_score is None
-    for invalid in (True, -(2**15) - 1, 2**15):
-        with pytest.raises((TypeError, ValueError)):
-            replace(unknown, one_hop_score=invalid)
-        with pytest.raises((TypeError, ValueError)):
-            replace(state, one_hop_score=invalid)
+        with pytest.raises(ValueError, match="retry_after_seconds"):
+            invalid()
 
 
 def test_learning_protocol_and_new_types_are_exported_by_public_facade() -> None:
-    import aichiver_site_package_sdk as implementation
+    import site_package_sdk as implementation
     import site_package_sdk as public
 
     exported = (
@@ -290,7 +175,6 @@ def test_learning_protocol_and_new_types_are_exported_by_public_facade() -> None
         "FeatureVector",
         "HtmlLinkReference",
         "KeywordMatcherSnapshot",
-        "Learning",
         "LearningDecisionPolicy",
         "LearningFamilyLineage",
         "LearningLineageSnapshot",
@@ -300,28 +184,31 @@ def test_learning_protocol_and_new_types_are_exported_by_public_facade() -> None
         assert name in implementation.__all__
         assert name in public.__all__
         assert getattr(public, name) is getattr(implementation, name)
+    learning = getattr(public, "learning")
     assert not any(
-        name in Learning.__dict__
+        hasattr(learning, name)
         for name in ("record", "reset", "save", "update")
     )
 
 
-def test_public_learning_policy_requires_high_value_dominance() -> None:
-    values = {
-        "mode": "training",
-        "aggregate_top_k": 8,
-        "aggregate_power": 1.000_001,
-        "admission_threshold": 0.6,
-        "admission_floor": 0.2,
-        "cold_exploration": 0.9,
-        "mature_exploration": 0.02,
-        "uniform_exploration_probability": 0.1,
-        "feedback_capacity": 64,
-    }
-    assert LearningDecisionPolicy(**values).aggregate_power > 1.0  # type: ignore[arg-type]
-    values["aggregate_power"] = 1.0
-    with pytest.raises(ValueError, match="greater than 1"):
-        LearningDecisionPolicy(**values)  # type: ignore[arg-type]
+@pytest.mark.parametrize("probability", [0.0, math.nextafter(1.0, 0.0)])
+def test_public_learning_policy_accepts_fast_feedback_below_one(
+    probability: float,
+) -> None:
+    policy = replace(_predicting_policy(), fast_feedback_probability=probability)
+
+    assert policy.fast_feedback_probability == probability
+
+
+@pytest.mark.parametrize("probability", [0.0, 1.0])
+def test_public_learning_policy_keeps_uniform_exploration_boundaries(
+    probability: float,
+) -> None:
+    policy = replace(
+        _predicting_policy(), uniform_exploration_probability=probability,
+    )
+
+    assert policy.uniform_exploration_probability == probability
 
 
 def test_capture_ref_public_codec_is_lossless_and_namespace_explicit() -> None:
@@ -332,16 +219,6 @@ def test_capture_ref_public_codec_is_lossless_and_namespace_explicit() -> None:
     for invalid in (1, "01", "+1", " 1", "1.0", "1e1"):
         with pytest.raises((TypeError, ValueError)):
             CaptureRef.from_public_json({"kind": "get", "id": invalid})
-
-
-def test_archive_store_result_requires_exact_capture_and_boolean() -> None:
-    capture = CaptureRef("get", 7)
-    assert ArchiveStoreResult(capture, created=True).capture == capture
-    assert ArchiveStoreResult(capture, created=False).created is False
-    with pytest.raises(TypeError, match="capture"):
-        ArchiveStoreResult(object(), created=True)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="created"):
-        ArchiveStoreResult(capture, created=1)  # type: ignore[arg-type]
 
 
 def test_fetched_response_with_content_preserves_content_type_for_none() -> None:
@@ -404,13 +281,11 @@ def test_default_fetch_stages_only_the_selected_frontier_get(
             )
 
     observations: list[FetchedResponse] = []
-    context = SimpleNamespace(
-        http=Http(),
-        stage_fetch_observation=observations.append,
-    )
+    host = {**capabilities(http=Http()), "urls.stage_fetch_observation": observations.append}
     state = UrlProcessState(_request(), fetch_request=fetch_request)
 
-    returned = fetch_url_hook(object(), context, state)
+    with sdk_call(host):
+        returned = fetch_url_hook(object(), state)
 
     assert returned is state
     assert state.response is not None
@@ -449,18 +324,51 @@ def test_default_fetch_stages_only_selected_frontier_get_failures(
             raise failure
 
     failures: list[tuple[str, BaseException]] = []
-    context = SimpleNamespace(
-        http=Http(),
-        stage_fetch_failure=lambda url, error: failures.append((url, error)),
-    )
+    host = {
+        **capabilities(http=Http()),
+        "urls.stage_fetch_failure": lambda url, error: failures.append((url, error)),
+    }
     state = UrlProcessState(_request(), fetch_request=fetch_request)
 
-    with pytest.raises(TimeoutError, match="fetch timeout"):
-        fetch_url_hook(object(), context, state)
+    with sdk_call(host), pytest.raises(TimeoutError, match="fetch timeout"):
+        fetch_url_hook(object(), state)
 
     assert len(failures) == expected_failures
     if failures:
         assert failures == [(fetch_request.url, failure)]
+
+
+@pytest.mark.parametrize("failure_type", (PackageCallCancelled, PackageCallTimedOut, PackageContractError))
+def test_default_fetch_does_not_report_host_failures_as_transport_failure(failure_type):
+    def cancelled(*_args, **_kwargs):
+        raise failure_type("host stopped before transport")
+
+    observed = []
+    host = {"http.get": cancelled, "urls.stage_fetch_failure": lambda *args: observed.append(args)}
+    state = UrlProcessState(_request(), fetch_request=FetchRequest(_request().url))
+    with sdk_call(host), pytest.raises(failure_type):
+        fetch_url_hook(object(), state)
+    assert observed == []
+
+
+def test_invalid_http_parameters_are_not_staged_as_transport_failure():
+    import httpx
+    from aichiver.infra.http import DirectHttpClient
+
+    sent = []
+    observed = []
+    with httpx.Client(transport=httpx.MockTransport(lambda request: sent.append(request))) as client:
+        host = {
+            **capabilities(http=DirectHttpClient(client)),
+            "urls.stage_fetch_failure": lambda *args: observed.append(args),
+        }
+        state = UrlProcessState(_request(), fetch_request=FetchRequest(
+            _request().url, cookies=({"name": "session", "value": "v", "path": "relative"},),
+        ))
+        with sdk_call(host), pytest.raises(ValueError, match="cookie 0 path"):
+            fetch_url_hook(object(), state)
+    assert sent == []
+    assert observed == []
 
 
 def test_default_discovery_splits_html_features_from_rule_scored_assets() -> None:
@@ -472,10 +380,7 @@ def test_default_discovery_splits_html_features_from_rule_scored_assets() -> Non
         def submit_discovered_html(
             self,
             links: tuple[HtmlLinkReference, ...],
-            *,
-            source_page_score: int | None,
         ) -> DiscoverySubmissionResult:
-            assert source_page_score is None
             self.html = links
             return DiscoverySubmissionResult(
                 tuple(
@@ -494,7 +399,7 @@ def test_default_discovery_splits_html_features_from_rule_scored_assets() -> Non
             ]
 
     urls = Urls()
-    context = SimpleNamespace(
+    host = capabilities(
         urls=urls,
         learning=SimpleNamespace(
             status_lineage=lambda: LearningLineageSnapshot(
@@ -530,8 +435,9 @@ def test_default_discovery_splits_html_features_from_rule_scored_assets() -> Non
     )
     state = UrlProcessState(_request(), response=response)
 
-    decode_or_parse_hook(object(), context, state)
-    returned = discover_links_hook(object(), context, state)
+    decode_or_parse_hook(object(), state)
+    with sdk_call(host):
+        returned = discover_links_hook(object(), state)
 
     assert returned is state
     assert [item.url for item in urls.html] == [
@@ -571,10 +477,7 @@ def test_default_discovery_deduplicates_canonical_urls_before_batch_limit() -> N
         def submit_discovered_html(
             self,
             links: tuple[HtmlLinkReference, ...],
-            *,
-            source_page_score: int | None,
         ) -> DiscoverySubmissionResult:
-            assert source_page_score is None
             self.submitted = links
             return DiscoverySubmissionResult(
                 tuple(
@@ -600,9 +503,10 @@ def test_default_discovery_deduplicates_canonical_urls_before_batch_limit() -> N
     )
     state = UrlProcessState(_request(), response=response)
 
-    context = SimpleNamespace(urls=urls, learning=object())
-    decode_or_parse_hook(object(), context, state)
-    discover_links_hook(object(), context, state)
+    host = capabilities(urls=urls, learning=object())
+    decode_or_parse_hook(object(), state)
+    with sdk_call(host):
+        discover_links_hook(object(), state)
 
     assert [item.url for item in urls.submitted] == ["https://example.com/path"]
     assert state.submission_results == [
@@ -618,10 +522,7 @@ def test_default_discovery_consumes_one_operation_keyword_snapshot() -> None:
         def submit_discovered_html(
             self,
             links: tuple[HtmlLinkReference, ...],
-            *,
-            source_page_score: int | None,
         ) -> DiscoverySubmissionResult:
-            del source_page_score
             self.html = links
             return DiscoverySubmissionResult(
                 tuple(
@@ -655,7 +556,7 @@ def test_default_discovery_consumes_one_operation_keyword_snapshot() -> None:
 
     urls = Urls()
     learning = LearningStatus()
-    context = SimpleNamespace(urls=urls, learning=learning)
+    host = capabilities(urls=urls, learning=learning)
     state = UrlProcessState(
         _request(),
         response=_response(
@@ -667,10 +568,11 @@ def test_default_discovery_consumes_one_operation_keyword_snapshot() -> None:
         ),
     )
 
-    decode_or_parse_hook(object(), context, state)
-    discover_links_hook(object(), context, state)
+    decode_or_parse_hook(object(), state)
+    with sdk_call(host):
+        discover_links_hook(object(), state)
 
-    expected = hash_link_feature(
+    expected = link_feature_index(
         FeatureNamespace.LEXICON,
         "anchor:approved:watershed",
     )
@@ -679,7 +581,10 @@ def test_default_discovery_consumes_one_operation_keyword_snapshot() -> None:
     assert urls.assets[0].score >= 10
 
 
-def test_page_value_uses_operation_keywords_and_keeps_model_reward_private() -> None:
+@pytest.mark.parametrize("unmatched_terms", [0, 256])
+def test_page_value_uses_operation_keywords_and_keeps_model_reward_private(
+    unmatched_terms: int,
+) -> None:
     document = (
         "<html><body><article>River watershed research explains ecology "
         "while casino noise appears in this substantive report.</article></body></html>"
@@ -687,7 +592,10 @@ def test_page_value_uses_operation_keywords_and_keeps_model_reward_private() -> 
     matcher = KeywordMatcherSnapshot(
         version="topic-keywords-v1-test",
         primary_terms=("river",),
-        approved_terms=("watershed",),
+        approved_terms=(
+            *(f"unused{index:03d}" for index in range(unmatched_terms)),
+            "watershed",
+        ),
         negative_terms=("casino",),
     )
     expected = FeatureVector(
@@ -735,7 +643,7 @@ def test_page_value_uses_operation_keywords_and_keeps_model_reward_private() -> 
 
     learning = LearningContext()
     urls = Urls()
-    context = SimpleNamespace(learning=learning, urls=urls)
+    host = capabilities(learning=learning, urls=urls)
     state = UrlProcessState(
         _request(),
         response=_response(
@@ -743,9 +651,10 @@ def test_page_value_uses_operation_keywords_and_keeps_model_reward_private() -> 
             content_type="text/html; charset=utf-8",
         ),
     )
-    decode_or_parse_hook(object(), context, state)
+    decode_or_parse_hook(object(), state)
 
-    returned = observe_page_value_hook(object(), context, state)
+    with sdk_call(host):
+        returned = observe_page_value_hook(object(), state)
 
     assert returned is state
     assert state.page_features == expected
@@ -786,7 +695,7 @@ def test_page_value_exposes_only_authoritative_reward() -> None:
             assert page_prediction == prediction
             return authoritative
 
-    context = SimpleNamespace(learning=LearningContext(), urls=Urls())
+    host = capabilities(learning=LearningContext(), urls=Urls())
     state = UrlProcessState(
         _request(),
         response=_response(
@@ -794,9 +703,10 @@ def test_page_value_exposes_only_authoritative_reward() -> None:
             content_type="text/html; charset=utf-8",
         ),
     )
-    decode_or_parse_hook(object(), context, state)
+    decode_or_parse_hook(object(), state)
 
-    observe_page_value_hook(object(), context, state)
+    with sdk_call(host):
+        observe_page_value_hook(object(), state)
 
     assert state.page_reward == 0.4
 
@@ -804,7 +714,7 @@ def test_page_value_exposes_only_authoritative_reward() -> None:
 def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from aichiver_site_package_sdk.defaults import page_value
+    from site_package_sdk.defaults import page_value
 
     class LearningContext:
         @staticmethod
@@ -813,7 +723,7 @@ def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
 
     monkeypatch.setattr(
         page_value,
-        "extract_page_features",
+        "extract_vocabulary_page_features",
         lambda *_args, **_kwargs: pytest.fail(
             "disabled page learning extracted features"
         ),
@@ -829,13 +739,10 @@ def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
             content_type="text/html; charset=utf-8",
         ),
     )
-    decode_or_parse_hook(object(), object(), state)
+    decode_or_parse_hook(object(), state)
 
-    returned = observe_page_value_hook(
-        object(),
-        SimpleNamespace(learning=LearningContext()),
-        state,
-    )
+    with sdk_call(capabilities(learning=LearningContext())):
+        returned = observe_page_value_hook(object(), state)
 
     assert returned is state
     assert state.page_features is None
@@ -845,7 +752,7 @@ def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
 def test_disabled_default_discovery_uses_empty_link_features(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from aichiver_site_package_sdk.defaults import discovery
+    from site_package_sdk.defaults import discovery
 
     class LearningContext:
         @staticmethod
@@ -858,10 +765,7 @@ def test_disabled_default_discovery_uses_empty_link_features(
         def submit_discovered_html(
             self,
             links: tuple[HtmlLinkReference, ...],
-            *,
-            source_page_score: int | None,
         ) -> DiscoverySubmissionResult:
-            del source_page_score
             self.submitted = links
             return DiscoverySubmissionResult(
                 tuple(
@@ -878,7 +782,7 @@ def test_disabled_default_discovery_uses_empty_link_features(
         ),
     )
     urls = Urls()
-    context = SimpleNamespace(learning=LearningContext(), urls=urls)
+    host = capabilities(learning=LearningContext(), urls=urls)
     state = UrlProcessState(
         _request(),
         response=_response(
@@ -886,9 +790,10 @@ def test_disabled_default_discovery_uses_empty_link_features(
             content_type="text/html; charset=utf-8",
         ),
     )
-    decode_or_parse_hook(object(), context, state)
+    decode_or_parse_hook(object(), state)
 
-    discover_links_hook(object(), context, state)
+    with sdk_call(host):
+        discover_links_hook(object(), state)
 
     assert len(urls.submitted) == 1
     assert urls.submitted[0].features == FeatureVector(())
@@ -914,43 +819,28 @@ def test_each_default_handler_gets_an_independent_chain() -> None:
 
 
 def test_hook_chain_freezes_on_first_execution() -> None:
-    def done(script, ctx, state):
-        del script, ctx
+    def done(script, state):
+        del script
         return state
 
     chain = HookChain([("done", done)])
     script = DefaultSiteScript()
     script.process_hooks = chain
 
-    class Context:
-        pass
-
-    assert script.process_url(Context(), _request()) == ProcessUrlResult.completed()
+    assert script.process_url(_request()) == ProcessUrlResult.completed()
     assert chain.frozen is True
     with pytest.raises(HookContractError):
         chain.remove("done")
-
-
-def test_hook_state_replacement_cannot_change_operation_identity() -> None:
-    def corrupt(script, ctx, state):
-        del script, ctx
-        changed = replace(state.request, url_id=8)
-        return UrlProcessState(changed)
-
-    script = DefaultSiteScript()
-    script.process_hooks = HookChain([("corrupt", corrupt)])
-    with pytest.raises(HookContractError, match="identity"):
-        script.process_url(object(), _request())
 
 
 def test_hook_none_and_completed_short_circuit_are_contract_errors() -> None:
     for returned in (None, ProcessUrlResult.completed()):
         script = DefaultSiteScript()
         script.process_hooks = HookChain(
-            [("invalid", lambda script, ctx, state, value=returned: value)]
+            [("invalid", lambda script, state, value=returned: value)]
         )
         with pytest.raises(HookContractError):
-            script.process_url(object(), _request())
+            script.process_url(_request())
 
 
 def test_default_archive_hook_prefers_conditional_capture_reuse() -> None:
@@ -965,17 +855,27 @@ def test_default_archive_hook_prefers_conditional_capture_reuse() -> None:
         def store_response(self, _response):
             raise AssertionError("unconditional archive path was used")
 
-    class Context:
-        archive = Archive()
-
     state = UrlProcessState(_request())
     state.response = _response()
 
-    returned = archive_response_hook(object(), Context(), state)
+    with sdk_call(capabilities(archive=Archive())):
+        returned = archive_response_hook(object(), state)
 
     assert returned is state
     assert state.capture_refs == [CaptureRef("get", 12)]
     assert calls == ["conditional"]
+
+
+def test_artifact_read_is_available_through_the_sdk_host_call() -> None:
+    from site_package_sdk import archive
+
+    class Archive:
+        def read_artifact(self, artifact_id):
+            assert artifact_id == 42
+            return b"\x00\xffsaved bytes"
+
+    with sdk_call(capabilities(archive=Archive())):
+        assert archive.read_artifact(42) == b"\x00\xffsaved bytes"
 
 
 def test_default_render_always_returns_saved_representation_as_200() -> None:
@@ -990,12 +890,9 @@ def test_default_render_always_returns_saved_representation_as_200() -> None:
                 final_url="https://example.com/final",
             )
 
-    class Context:
-        archive = Archive()
-
-    result = DefaultSiteScript().render(
-        Context(),
-        "https://example.com/path",
-        CaptureRef("get", 11),
-    )
+    with sdk_call(capabilities(archive=Archive())):
+        result = DefaultSiteScript().render(
+            "https://example.com/path",
+            CaptureRef("get", 11),
+        )
     assert result == RenderResult(b"saved", "application/octet-stream", 200)

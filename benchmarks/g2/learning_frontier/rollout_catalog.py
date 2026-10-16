@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -482,10 +481,6 @@ class FrozenRolloutPolicy:
                 )
             ],
         }
-
-    @property
-    def sha256(self) -> str:
-        return hashlib.sha256(_canonical_json(self.as_dict())).hexdigest()
 
 
 def validate_rollout_policy(policy: FrozenRolloutPolicy) -> None:

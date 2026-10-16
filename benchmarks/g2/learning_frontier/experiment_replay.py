@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
-import hashlib
+from dataclasses import dataclass, replace
 import random
 
 from aichiver.admission import assess_admission_values, sample_admission_probability
-from aichiver.application.learning.label_authority import PageLabel, PageLabelSource
+from aichiver.crawl.frontier.state import SWEEP_START_CURSOR
+from aichiver.db.enums import PageLabelSource, TopicPageLabel
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.learning.discovery.link_features import (
     LinkFeatureVector,
@@ -25,6 +25,7 @@ from aichiver.learning.scheduling.threshold import (
     ThresholdParameters,
 )
 from aichiver.learning.scheduling.urgency import (
+    URGENCY_MAX,
     UrgencyParameters,
     UrlUrgencyState,
     fetch_urgency,
@@ -37,17 +38,17 @@ from aichiver.link_value import (
     url_value,
     weak_expansion_weight,
 )
-from aichiver.site_ai.extensions.fast_feedback import (
+from aichiver.crawl.frontier.fast_feedback import (
     FastFeedbackCandidate,
     select_fast_feedback,
 )
 
 from .experiment_artifacts import (
-    EXPERIMENT_PROFILE,
     SEALED_OUTPUT_ROW_PROFILE,
     ExperimentConfig,
     _Unavailable,
-    _json_digest,
+    _json_clone,
+    _json_bytes,
 )
 from .experiment_records import (
     _AdmissionRecord,
@@ -61,9 +62,17 @@ from .experiment_records import (
     _UrgencyRecord,
     _common_output,
     _latest_source_label,
-    _provenance_digest,
+    _provenance_snapshot,
     _scheduler_observation_payload,
 )
+
+
+_BOOTSTRAP_PHASE_BY_ROLE = {
+    "page": 0,
+    "direct": 1,
+    "expansion-shadow": 2,
+    "expansion-weak": 3,
+}
 
 
 @dataclass(slots=True)
@@ -86,13 +95,13 @@ class _Models:
 class PreparedThroughputWorkload:
     """Opaque, verified model/workload pair for in-process runtime timing."""
 
-    sealed_input_sha256: str
-    workload_sha256: str
+    sealed_input_snapshot: tuple[dict[str, object], ...]
+    workload_snapshot: dict[str, object]
     candidate_count: int
     _models: _Models
     _records: tuple[_ThroughputRecord, ...]
     _config: ExperimentConfig
-    _frozen_model_sha256: str
+    _frozen_model_snapshot: dict[str, object]
 
     def execute_once(self) -> None:
         for workload in self._records:
@@ -103,7 +112,7 @@ class PreparedThroughputWorkload:
                 self._models.expansion_weak.predict(vector.indices)
 
     def assert_frozen(self) -> None:
-        if _model_digest(self._models) != self._frozen_model_sha256:
+        if _json_bytes(_model_snapshot(self._models)) != _json_bytes(self._frozen_model_snapshot):
             raise RuntimeError("throughput workload mutated the frozen model")
 
 
@@ -247,24 +256,15 @@ def _join_sealed_one_hop(
     )
 
 
-def _create_models(
-    config: ExperimentConfig,
-    *,
-    config_digest: str,
-    train_input_digest: str,
-) -> _Models:
+def _create_models(config: ExperimentConfig) -> _Models:
     def family(name: ModelFamilyName, role: str) -> ModelFamily:
-        lineage_token = hashlib.sha256(
-            (
-                f"{EXPERIMENT_PROFILE}\0{config_digest}\0"
-                f"{train_input_digest}\0{role}"
-            ).encode("ascii")
-        ).hexdigest()
         return create_model_family(
             name,
             member_count=config.member_count,
-            lineage_token=lineage_token,
-            bootstrap_seed=f"{config.seed}:{role}",
+            # These models exist only inside this experiment. Configuration,
+            # training observations and state are bound separately as raw values.
+            lineage_token=f"experiment-v1-{role}",
+            bootstrap_phase=_BOOTSTRAP_PHASE_BY_ROLE[role],
             alpha=config.alpha,
             beta=config.beta,
             l1=config.l1,
@@ -412,7 +412,7 @@ def _train(
         },
         "one_hop": dict(sorted(counts.items())),
         "model_update_counts": dict(_update_counts(models)),
-        "authoritative_provenance_sha256": _provenance_digest(records),
+        "authoritative_provenance_snapshot": _provenance_snapshot(records),
     }
 
 
@@ -459,7 +459,7 @@ def _replay(
                     "kind": "page",
                     "noisy": record.noisy,
                     "gold_label": record.target.label.value,
-                    "strong_gold": record.target.label is PageLabel.STRONG,
+                    "strong_gold": record.target.label is TopicPageLabel.STRONG,
                     "human_label": _latest_source_label(
                         record.target,
                         PageLabelSource.HUMAN,
@@ -522,7 +522,7 @@ def _replay(
     counts["feature_throughput_workload"] += len(throughput)
     return output, {
         "output_counts": dict(sorted(counts.items())),
-        "authoritative_provenance_sha256": _provenance_digest(records),
+        "authoritative_provenance_snapshot": _provenance_snapshot(records),
         "admission": admission_diagnostics,
         "urgency": urgency_diagnostics,
         "throughput": {
@@ -788,7 +788,7 @@ def _replay_admission(
     for item in evaluated:
         record = _admission_record(item)
         assert record.target is not None
-        high_value = record.target.label is PageLabel.STRONG
+        high_value = record.target.label is TopicPageLabel.STRONG
         normal = bool(item["normal"])
         fast = bool(item["fast"])
         final = normal or fast
@@ -877,14 +877,14 @@ def _admission_decisions(
         rng = random.Random(_stable_seed(config.seed, "fast-feedback", batch_id))
         choice = select_fast_feedback(
             candidates,
+            fast_feedback_probability=config.policy.fast_feedback.fast_feedback_probability,
             uniform_exploration_probability=(
                 config.policy.fast_feedback.uniform_exploration_probability
             ),
-            lane_available=True,
             rng=rng,
         )
-        if choice is not None and not bool(batch[choice.candidate_index]["normal"]):
-            batch[choice.candidate_index]["fast"] = True
+        if choice is not None and not bool(batch[choice]["normal"]):
+            batch[choice]["fast"] = True
     return evaluated
 
 
@@ -932,7 +932,7 @@ def _replay_urgency(
         }
     sweep = config.policy.sweep
     urgency_parameters = UrgencyParameters(
-        urgency_max=sweep.urgency_max,
+        urgency_max=URGENCY_MAX,
         interest_floor=sweep.interest_floor,
         uncertainty_weight=sweep.uncertainty_weight,
         base_interval_seconds=sweep.base_interval_seconds,
@@ -941,7 +941,7 @@ def _replay_urgency(
     )
     threshold_parameters = ThresholdParameters(
         threshold_min=sweep.threshold_min,
-        urgency_max=sweep.urgency_max,
+        urgency_max=URGENCY_MAX,
         target_fraction=sweep.target_fraction,
         adapt_rate=sweep.adapt_rate,
         deadband=sweep.deadband,
@@ -999,7 +999,11 @@ def _replay_urgency(
             urgency = fetch_urgency(state, urgency_parameters)
             admitted = urgency >= round_threshold
             observed_urgencies.append(urgency)
-            controller = controller.observe_ordinary(selected=admitted)
+            controller = replace(
+                controller,
+                considered_count=controller.considered_count + 1,
+                selected_count=controller.selected_count + int(admitted),
+            )
             effective_last = max(
                 value
                 for value in (
@@ -1097,11 +1101,11 @@ def _replay_urgency(
                 continue
             candidate_output["rollover_consistent"] = (
                 rollover.cursor_before == rollover.fixed_tail_before
-                and rollover.cursor_after == 0
+                and rollover.cursor_after == SWEEP_START_CURSOR
                 and rollover.fixed_tail_after == rollover.max_url_id_at_rollover
                 and rollover.threshold_after == next_threshold
                 and rollover.policy_version_after
-                == config.policy.urgency_policy_version
+                == config.policy.urgency_policy_state
             )
         output.append(
             {
@@ -1332,17 +1336,31 @@ def _keyword_prediction(
     return float(matched.has_positive and not matched.negative_hits)
 
 
-def _model_digest(models: _Models) -> str:
+def _model_snapshot(models: _Models) -> dict[str, object]:
     payload: dict[str, object] = {}
     for name, family in models.named():
         with family.serialization_guard():
+            feature_schema = family.ensemble.feature_schema
+            if any(
+                member.feature_schema != feature_schema
+                for member in family.ensemble.members
+            ):
+                raise RuntimeError("frozen model members have inconsistent feature schemas")
             payload[name] = {
                 "family": family.name.value,
                 "lineage": family.lineage,
-                "checkpoint_generation": family.checkpoint_generation,
+                "feature_schema": feature_schema.payload(),
                 "sample_count": family.ensemble.sample_count,
-                "bootstrap_seed": family.ensemble.bootstrap_seed,
-                "calibration": family.calibration.report(),
+                "bootstrap_phase": family.ensemble.bootstrap_phase,
+                "calibration": {
+                    "bin_count": family.calibration.bin_count,
+                    "total_updates": family.calibration.total_updates,
+                    "reward_unpaired_updates": family.calibration.reward_unpaired_updates,
+                    "direction_unpaired_updates": family.calibration.direction_unpaired_updates,
+                    "last_model_update_count": family.calibration.last_model_update_count,
+                    "reward": family.calibration.reward.payload(),
+                    "direction": family.calibration.direction.payload(),
+                },
                 "members": [
                     {
                         "alpha": member.alpha,
@@ -1361,7 +1379,7 @@ def _model_digest(models: _Models) -> str:
                     for member in family.ensemble.members
                 ],
             }
-    return _json_digest(payload)
+    return _json_clone(payload)
 
 
 def _update_counts(models: _Models) -> tuple[tuple[str, int], ...]:
@@ -1369,12 +1387,17 @@ def _update_counts(models: _Models) -> tuple[tuple[str, int], ...]:
 
 
 def _stable_seed(seed: str, *parts: str) -> int:
-    payload = "\0".join((seed, *parts)).encode("utf-8")
-    return int.from_bytes(hashlib.sha256(payload).digest()[:8], "big")
+    # Length framing preserves every UTF-8 byte and field boundary. A leading
+    # nonzero byte makes conversion to an integer reversible, including NULs.
+    fields = (value.encode("utf-8") for value in (seed, *parts))
+    payload = b"\x01" + b"".join(
+        len(value).to_bytes(8, "big") + value for value in fields
+    )
+    return int.from_bytes(payload, "big")
 
 
 def _stable_uniform(seed: str, *parts: str) -> float:
-    return (_stable_seed(seed, *parts) + 0.5) / 2**64
+    return random.Random(_stable_seed(seed, *parts)).random()
 
 
 __all__ = ["PreparedThroughputWorkload"]

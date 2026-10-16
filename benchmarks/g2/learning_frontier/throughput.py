@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
-import hashlib
-import json
 import os
 import platform
 import time
@@ -15,6 +14,7 @@ from benchmarks.g2.learning_frontier.experiment import (
     ExperimentConfig,
     prepare_throughput_workload,
 )
+from .experiment_artifacts import _json_clone
 
 THROUGHPUT_EVIDENCE_PROFILE = "aichiver-learning-frontier-throughput-evidence-v1"
 THROUGHPUT_RUN_SPEC_PROFILE = "aichiver-learning-frontier-throughput-run-spec-v1"
@@ -50,46 +50,37 @@ class ThroughputEvidence:
     """Runner-issued raw samples; callers cannot construct a filled DTO."""
 
     bindings: ExperimentBindings
-    sealed_input_sha256: str
-    workload_sha256: str
+    sealed_input_snapshot: tuple[dict[str, object], ...]
+    workload_snapshot: dict[str, object]
     run_spec: ThroughputRunSpec
-    run_spec_sha256: str
     environment: tuple[tuple[str, str | int], ...]
-    environment_sha256: str
     candidate_count: int
     operation_count_per_sample: int
     elapsed_ns_samples: tuple[int, ...]
-    artifact_sha256: str
 
     @classmethod
     def _from_measurement(
         cls,
         *,
         bindings: ExperimentBindings,
-        sealed_input_sha256: str,
-        workload_sha256: str,
+        sealed_input_snapshot: tuple[dict[str, object], ...],
+        workload_snapshot: dict[str, object],
         run_spec: ThroughputRunSpec,
-        run_spec_sha256: str,
         environment: Mapping[str, str | int],
-        environment_sha256: str,
         candidate_count: int,
         operation_count_per_sample: int,
         elapsed_ns_samples: tuple[int, ...],
-        artifact_sha256: str,
     ) -> ThroughputEvidence:
         evidence = object.__new__(cls)
         values = {
-            "bindings": bindings,
-            "sealed_input_sha256": sealed_input_sha256,
-            "workload_sha256": workload_sha256,
+            "bindings": deepcopy(bindings),
+            "sealed_input_snapshot": deepcopy(sealed_input_snapshot),
+            "workload_snapshot": deepcopy(workload_snapshot),
             "run_spec": run_spec,
-            "run_spec_sha256": run_spec_sha256,
             "environment": tuple(environment.items()),
-            "environment_sha256": environment_sha256,
             "candidate_count": candidate_count,
             "operation_count_per_sample": operation_count_per_sample,
             "elapsed_ns_samples": elapsed_ns_samples,
-            "artifact_sha256": artifact_sha256,
         }
         for field, value in values.items():
             object.__setattr__(evidence, field, value)
@@ -110,16 +101,13 @@ class ThroughputEvidence:
         return {
             "profile": THROUGHPUT_EVIDENCE_PROFILE,
             "bindings": self.bindings.as_dict(),
-            "sealed_input_sha256": self.sealed_input_sha256,
-            "workload_sha256": self.workload_sha256,
+            "sealed_input_snapshot": _json_clone(self.sealed_input_snapshot),
+            "workload_snapshot": _json_clone(self.workload_snapshot),
             "run_spec": self.run_spec.as_dict(),
-            "run_spec_sha256": self.run_spec_sha256,
             "environment": dict(self.environment),
-            "environment_sha256": self.environment_sha256,
             "candidate_count": self.candidate_count,
             "operation_count_per_sample": self.operation_count_per_sample,
             "elapsed_ns_samples": list(self.elapsed_ns_samples),
-            "artifact_sha256": self.artifact_sha256,
         }
 
 
@@ -156,36 +144,16 @@ def run_learning_frontier_throughput(
         samples.append(elapsed)
     workload.assert_frozen()
 
-    spec_payload = run_spec.as_dict()
-    spec_digest = _digest(spec_payload)
-    environment = _environment_payload()
-    environment_digest = _digest(environment)
     operation_count = workload.candidate_count * run_spec.repetitions
-    content = {
-        "profile": THROUGHPUT_EVIDENCE_PROFILE,
-        "bindings": expected_bindings.as_dict(),
-        "sealed_input_sha256": workload.sealed_input_sha256,
-        "workload_sha256": workload.workload_sha256,
-        "run_spec": spec_payload,
-        "run_spec_sha256": spec_digest,
-        "environment": environment,
-        "environment_sha256": environment_digest,
-        "candidate_count": workload.candidate_count,
-        "operation_count_per_sample": operation_count,
-        "elapsed_ns_samples": samples,
-    }
     return ThroughputEvidence._from_measurement(
         bindings=expected_bindings,
-        sealed_input_sha256=workload.sealed_input_sha256,
-        workload_sha256=workload.workload_sha256,
+        sealed_input_snapshot=workload.sealed_input_snapshot,
+        workload_snapshot=workload.workload_snapshot,
         run_spec=run_spec,
-        run_spec_sha256=spec_digest,
-        environment=environment,
-        environment_sha256=environment_digest,
+        environment=_environment_payload(),
         candidate_count=workload.candidate_count,
         operation_count_per_sample=operation_count,
         elapsed_ns_samples=tuple(samples),
-        artifact_sha256=_digest(content),
     )
 
 
@@ -219,17 +187,6 @@ def _bounded_nonnegative_int(value: object, label: str, maximum: int) -> int:
     ):
         raise ValueError(f"{label} must be an integer in 0..{maximum}")
     return value
-
-
-def _digest(value: object) -> str:
-    payload = json.dumps(
-        value,
-        ensure_ascii=True,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("ascii")
-    return hashlib.sha256(payload).hexdigest()
 
 
 __all__ = [

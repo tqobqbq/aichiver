@@ -21,6 +21,11 @@ class DomainView:
     site_ai_package_id: int
     pending_site_ai_package_id: int | None
     site_ai_package_waiting: bool
+    success_count: int
+    failure_count: int
+    automatic_authoring_count: int
+    score: int
+    next_threshold: int | None
 
 
 @dataclass(frozen=True, slots=True)

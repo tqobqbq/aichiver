@@ -17,16 +17,19 @@ from __future__ import annotations
 
 import unicodedata
 from dataclasses import dataclass
+from heapq import merge
 from typing import Iterable, Iterator, Literal
 
 import regex
 
-from aichiver.extract.primitives.unicode_scripts import is_no_space_char
+from aichiver.extract.primitives.unicode_scripts import has_no_space_content
 
 
 TermMatchMode = Literal["word", "phrase", "no_space", "literal"]
 
 _WHITESPACE_RE = regex.compile(r"\s+", regex.VERSION1)
+_HORIZONTAL_SPACE_RE = regex.compile(r"\h+", regex.VERSION1)
+_LINE_BREAK_RE = regex.compile(r"\R", regex.VERSION1)
 _GRAPHEME_RE = regex.compile(r"\X", regex.VERSION1)
 _WORD_RE = regex.compile(r"[^\W_]+", regex.VERSION1)
 
@@ -41,12 +44,23 @@ class LexicalWord:
     no_space: bool
 
 
-def normalize_text(value: str | None) -> str:
+@dataclass(frozen=True, slots=True)
+class TermSpan:
+    """A complete-grapheme term span in the normalized input text."""
+
+    term: str
+    start: int
+    end: int
+
+
+def normalize_text(value: str | None, *, preserve_newlines: bool = False) -> str:
     """Return the canonical text form shared by tokenization and matching."""
 
     if not value:
         return ""
     normalized = unicodedata.normalize("NFKC", value).casefold()
+    if preserve_newlines:
+        return _HORIZONTAL_SPACE_RE.sub(" ", normalized).strip(" ")
     return _WHITESPACE_RE.sub(" ", normalized).strip()
 
 
@@ -66,70 +80,46 @@ def lexical_words(value: str | None) -> tuple[LexicalWord, ...]:
     script evidence.
     """
 
-    normalized = normalize_text(value)
+    return _lexical_words_normalized(normalize_text(value))
+
+
+def _lexical_words_normalized(normalized: str) -> tuple[LexicalWord, ...]:
     if not normalized:
         return ()
 
     words: list[LexicalWord] = []
     for match in _WORD_RE.finditer(normalized):
-        clusters = tuple(_GRAPHEME_RE.finditer(match.group(0)))
-        if not clusters or not any(_cluster_has_word_content(item.group(0)) for item in clusters):
+        value = match.group(0)
+        if not any(char.isalnum() for char in value):
             continue
-        run_start = 0
-        run_kind = _cluster_is_no_space(clusters[0].group(0))
-        for index in range(1, len(clusters) + 1):
-            next_kind = (
-                _cluster_is_no_space(clusters[index].group(0))
-                if index < len(clusters)
-                else None
-            )
+        clusters = _GRAPHEME_RE.finditer(value)
+        run_start = match.start()
+        run_kind = has_no_space_content(next(clusters).group(0))
+        for cluster in clusters:
+            next_kind = has_no_space_content(cluster.group(0))
             if next_kind == run_kind:
                 continue
-            first = clusters[run_start]
-            last = clusters[index - 1]
-            start = match.start() + first.start()
-            end = match.start() + last.end()
+            end = match.start() + cluster.start()
             words.append(
                 LexicalWord(
-                    value=normalized[start:end],
-                    start=start,
+                    value=normalized[run_start:end],
+                    start=run_start,
                     end=end,
-                    no_space=bool(run_kind),
+                    no_space=run_kind,
                 )
             )
-            run_start = index
+            run_start = end
             run_kind = next_kind
+        words.append(
+            LexicalWord(
+                value=normalized[run_start:match.end()],
+                start=run_start,
+                end=match.end(),
+                no_space=run_kind,
+            )
+        )
     return tuple(words)
 
-
-def compact_grapheme_runs(value: str | None) -> tuple[LexicalWord, ...]:
-    """Return contiguous word-content runs without splitting script changes.
-
-    This view is for no-space candidate discovery.  Digits and adjacent
-    no-space characters therefore stay together (``第2章``), while whitespace
-    and punctuation terminate a run (``foo-bar`` becomes two runs).  The
-    ordinary :func:`lexical_words` view remains split by script kind for stable
-    word features and readable-text signatures.
-    """
-
-    normalized = normalize_text(value)
-    if not normalized:
-        return ()
-    clusters = tuple(_GRAPHEME_RE.finditer(normalized))
-    runs: list[LexicalWord] = []
-    start_cluster: int | None = None
-    for index, match in enumerate(clusters):
-        cluster = match.group(0)
-        if _cluster_has_word_content(cluster):
-            if start_cluster is None:
-                start_cluster = index
-            continue
-        if start_cluster is not None:
-            runs.append(_compact_run(normalized, clusters, start_cluster, index))
-            start_cluster = None
-    if start_cluster is not None:
-        runs.append(_compact_run(normalized, clusters, start_cluster, len(clusters)))
-    return tuple(runs)
 
 
 def word_tokens(value: str | None) -> list[str]:
@@ -184,8 +174,7 @@ def term_match_mode(term: str | None) -> TermMatchMode | None:
         words = lexical_words(normalized)
         if words and " ".join(word.value for word in words) == normalized:
             return "phrase"
-    clusters = tuple(_GRAPHEME_RE.findall(normalized))
-    if any(_cluster_is_no_space(cluster) for cluster in clusters):
+    if has_no_space_content(normalized):
         return "no_space"
     return "word" if _WORD_RE.fullmatch(normalized) else "literal"
 
@@ -216,9 +205,62 @@ def term_occurrence_counts(
         return {term: 0 for term in normalized_terms}
     words = lexical_words(normalized_text)
     return {
-        term: _term_occurrences_normalized(normalized_text, term, words)
+        term: sum(1 for _ in _term_spans_normalized(normalized_text, term, words))
         for term in normalized_terms
     }
+
+
+def term_occurrence_spans(
+    text: str | None,
+    terms: Iterable[str],
+    *,
+    overlapping: bool = False,
+    preserve_newlines: bool = False,
+) -> Iterator[TermSpan]:
+    """Yield original matches ordered by their normalized ending offset.
+
+    Matching uses the same word, phrase, no-space and literal rules as page
+    scoring. This span view also requires complete graphemes. Preserved line
+    breaks are hard boundaries, including for phrases; punctuation inside an
+    explicit term remains significant. Only one pending match per term is kept.
+    """
+
+    normalized_text = normalize_text(text, preserve_newlines=preserve_newlines)
+    normalized_terms = tuple(dict.fromkeys(
+        normalized
+        for term in terms
+        if (normalized := normalize_text(term, preserve_newlines=preserve_newlines))
+    ))
+    if preserve_newlines and any(_LINE_BREAK_RE.search(term) for term in normalized_terms):
+        raise ValueError("terms must contain no line breaks")
+    if not normalized_text or not normalized_terms:
+        return
+    words = _lexical_words_normalized(normalized_text)
+    boundaries = bytearray(len(normalized_text) + 1)
+    boundaries[0] = 1
+    for match in _GRAPHEME_RE.finditer(normalized_text):
+        boundaries[match.end()] = 1
+
+    def matches(term: str) -> Iterator[TermSpan]:
+        previous_end = -1
+        # Filter before choosing non-overlapping matches: an incomplete
+        # grapheme or cross-line hit must not hide a later valid occurrence.
+        for start, end in _term_spans_normalized(
+            normalized_text, term, words, overlapping=True,
+        ):
+            if not overlapping and start < previous_end:
+                continue
+            if not boundaries[start] or not boundaries[end]:
+                continue
+            if preserve_newlines and _LINE_BREAK_RE.search(normalized_text, start, end):
+                continue
+            previous_end = end
+            yield TermSpan(term, start, end)
+
+    yield from merge(
+        *(matches(term) for term in normalized_terms),
+        key=lambda span: (span.end, span.start, span.term),
+    )
 
 
 def any_terms_match(text: str | None, terms: tuple[str, ...] | list[str]) -> bool:
@@ -230,11 +272,9 @@ def any_terms_match(text: str | None, terms: tuple[str, ...] | list[str]) -> boo
     words = lexical_words(normalized_text)
     for term in terms:
         normalized_term = normalize_text(term)
-        if normalized_term and _term_occurrences_normalized(
-            normalized_text,
-            normalized_term,
-            words,
-        ) > 0:
+        if normalized_term and next(
+            _term_spans_normalized(normalized_text, normalized_term, words), None,
+        ) is not None:
             return True
     return False
 
@@ -248,9 +288,7 @@ def lexical_tokens(
 ) -> list[str]:
     """Compact token stream used by readable-text density evidence.
 
-    The default emits each full run plus bigrams. Callers that need a wider
-    feature range should build from :func:`compact_grapheme_runs` directly so
-    the budget is explicit.
+    The default emits each full run plus bigrams.
     """
 
     if min_no_space_n < 1 or max_no_space_n < min_no_space_n:
@@ -283,53 +321,33 @@ def _ngrams_for_word(value: str, *, min_n: int, max_n: int) -> Iterator[str]:
             yield "".join(clusters[start : start + n])
 
 
-def _cluster_is_no_space(cluster: str) -> bool:
-    return any(is_no_space_char(char) for char in cluster)
-
-
-def _cluster_has_word_content(cluster: str) -> bool:
-    """Reject format-only clusters such as a standalone zero-width joiner."""
-
-    return any(char.isalnum() or is_no_space_char(char) for char in cluster)
-
-
-def _compact_run(
-    normalized: str,
-    clusters: tuple[regex.Match[str], ...],
-    start: int,
-    end: int,
-) -> LexicalWord:
-    first = clusters[start]
-    last = clusters[end - 1]
-    value = normalized[first.start() : last.end()]
-    return LexicalWord(
-        value=value,
-        start=first.start(),
-        end=last.end(),
-        no_space=any(_cluster_is_no_space(item.group(0)) for item in clusters[start:end]),
-    )
-
-
 def _is_whitespace_gap(text: str, start: int, end: int) -> bool:
     gap = text[start:end]
     return bool(gap) and all(char.isspace() for char in gap)
 
 
-def _term_occurrences_normalized(
+def _term_spans_normalized(
     normalized_text: str,
     normalized_term: str,
     words: tuple[LexicalWord, ...],
-) -> int:
+    *,
+    overlapping: bool = False,
+) -> Iterator[tuple[int, int]]:
     mode = term_match_mode(normalized_term)
     if mode == "no_space":
-        return normalized_text.count(normalized_term)
+        cursor = 0
+        while (start := normalized_text.find(normalized_term, cursor)) >= 0:
+            end = start + len(normalized_term)
+            yield start, end
+            cursor = start + 1 if overlapping else end
+        return
     if mode == "literal":
-        return _literal_occurrences(normalized_text, normalized_term)
+        yield from _literal_spans(normalized_text, normalized_term, overlapping=overlapping)
+        return
     if mode == "phrase":
         target = tuple(word_tokens(normalized_term))
         if not target:
-            return 0
-        occurrences = 0
+            return
         size = len(target)
         start = 0
         while start <= len(words) - size:
@@ -339,46 +357,50 @@ def _term_occurrences_normalized(
                 for left, right in zip(window, window[1:])
             )
             if matched:
-                occurrences += 1
-                start += size
+                yield window[0].start, window[-1].end
+                start += 1 if overlapping else size
             else:
                 start += 1
-        return occurrences
-    return sum(word.value == normalized_term for word in words)
+        return
+    for word in words:
+        if word.value == normalized_term:
+            yield word.start, word.end
 
 
-def _literal_occurrences(text: str, term: str) -> int:
-    """Count punctuation-bearing terms only at alphanumeric boundaries."""
+def _literal_spans(
+    text: str, term: str, *, overlapping: bool,
+) -> Iterator[tuple[int, int]]:
+    """Match punctuation-bearing terms only at alphanumeric boundaries."""
 
-    count = 0
     cursor = 0
     while True:
         start = text.find(term, cursor)
         if start < 0:
-            return count
+            return
         end = start + len(term)
         left = text[start - 1] if start else ""
         right = text[end] if end < len(text) else ""
         if not _is_word_boundary_char(left) and not _is_word_boundary_char(right):
-            count += 1
-        cursor = end
+            yield start, end
+        cursor = start + 1 if overlapping else end
 
 
 def _is_word_boundary_char(value: str) -> bool:
-    return bool(value) and (value.isalnum() or value == "_" or is_no_space_char(value))
+    return bool(value) and (value.isalnum() or value == "_")
 
 
 __all__ = [
     "LexicalWord",
     "TermMatchMode",
+    "TermSpan",
     "any_terms_match",
-    "compact_grapheme_runs",
     "grapheme_clusters",
     "lexical_tokens",
     "lexical_words",
     "normalize_text",
     "term_match_mode",
     "term_occurrence_counts",
+    "term_occurrence_spans",
     "word_phrases",
     "word_tokens",
 ]

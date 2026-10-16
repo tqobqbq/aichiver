@@ -23,7 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=100, help="Maximum pages per split.")
     parser.add_argument("--all", action="store_true", help="Evaluate every page in the selected split(s).")
     parser.add_argument("--reward-probe-limit", type=int, default=12)
-    parser.add_argument("--seed", default=DEFAULT_SEED)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--include-rows", action="store_true")
     parser.add_argument("--output", default=".artifacts/g2-benchmark/readable-text-report.json")
     return parser
@@ -41,7 +41,7 @@ def main() -> int:
     )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)
+    payload = json.dumps(report, ensure_ascii=True, indent=2, sort_keys=True)
     temporary = output.with_name(f".{output.name}.tmp")
     temporary.write_text(payload + "\n", encoding="utf-8")
     temporary.replace(output)

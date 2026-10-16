@@ -3,8 +3,8 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-import hashlib
 import html as html_lib
+import random
 import re
 import statistics
 import time
@@ -17,7 +17,7 @@ from aichiver.extract.readable_text import readable_text_preview, readability_si
 
 
 BENCHMARK_PROFILE = "g2-dragnet-readable-text-v1"
-DEFAULT_SEED = "aichiver-g2-readable-v1"
+DEFAULT_SEED = 0
 _CORRECTED_COMMENT_MARKER = "!@#$%^&*()  COMMENTS"
 _TOKEN_RE = re.compile(r"[\w]+", re.UNICODE)
 _HTML_LANG_RE = re.compile(r"<html\b[^>]*\blang\s*=\s*([\"']?)([^\s\"'>]+)\1", re.IGNORECASE)
@@ -33,13 +33,12 @@ class DragnetDocument:
     split: str
     page_id: str
     html: str
+    corrected_text: str
     gold_text: str
     gold_comments_text: str
     gold_all_text: str
     html_bytes: int
     gold_bytes: int
-    html_sha256: str
-    gold_sha256: str
 
 
 def load_dragnet_documents(
@@ -47,10 +46,12 @@ def load_dragnet_documents(
     *,
     split: str = "test",
     limit: int | None = None,
-    seed: str = DEFAULT_SEED,
+    seed: int = DEFAULT_SEED,
 ) -> list[DragnetDocument]:
     """Load raw Dragnet HTML and official corrected text without synthetic rewriting."""
 
+    if type(seed) is not int:
+        raise TypeError("seed must be an integer")
     if limit is not None and limit < 0:
         raise ValueError("limit must be >= 0 or None")
     root = Path(root)
@@ -62,7 +63,8 @@ def load_dragnet_documents(
         raise FileNotFoundError(f"Dragnet data is incomplete under: {root}")
 
     page_ids = [line.strip() for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
-    page_ids.sort(key=lambda page_id: _stable_key(seed, split_name, page_id))
+    page_ids.sort()
+    random.Random(seed).shuffle(page_ids)
     if limit is not None:
         page_ids = page_ids[:limit]
 
@@ -81,13 +83,12 @@ def load_dragnet_documents(
             split=split_name,
             page_id=page_id,
             html=page_html,
+            corrected_text=gold_bytes.decode("utf-8", errors="surrogateescape"),
             gold_text=gold_text,
             gold_comments_text=gold_comments_text,
             gold_all_text=gold_all_text,
             html_bytes=len(html_bytes),
             gold_bytes=len(gold_bytes),
-            html_sha256=hashlib.sha256(html_bytes).hexdigest(),
-            gold_sha256=hashlib.sha256(gold_bytes).hexdigest(),
         ))
     return documents
 
@@ -179,13 +180,15 @@ def run_readable_text_benchmark(
     *,
     split: str = "both",
     limit: int | None = 100,
-    seed: str = DEFAULT_SEED,
+    seed: int = DEFAULT_SEED,
     reward_probe_limit: int = 12,
     include_rows: bool = False,
     extractor: Callable[[str], str] = readable_text_preview,
 ) -> dict[str, object]:
     """Benchmark G2 readable text, readability evidence, and reward shaping."""
 
+    if type(seed) is not int:
+        raise TypeError("seed must be an integer")
     if reward_probe_limit < 0:
         raise ValueError("reward_probe_limit must be >= 0")
     split_names = _requested_splits(split)
@@ -207,6 +210,7 @@ def run_readable_text_benchmark(
                 "message": str(exc),
             })
 
+    inputs = _document_inputs(documents)
     rows: list[dict[str, object]] = []
     execution_errors: list[dict[str, str]] = []
     for document in documents:
@@ -253,8 +257,11 @@ def run_readable_text_benchmark(
             "name": "Dragnet corrected text",
             "loaded_document_count": len(documents),
             "evaluated_document_count": len(rows),
-            "input_fingerprint_sha256": _input_fingerprint(documents),
-            "manifest": [_document_manifest(document) for document in documents],
+            "inputs": inputs,
+            "selection": [
+                {"split": document.split, "page_id": document.page_id}
+                for document in documents
+            ],
             "load_errors": load_errors,
             "execution_errors": execution_errors,
         },
@@ -319,8 +326,6 @@ def _evaluate_document(
         "page_id": document.page_id,
         "html_bytes": document.html_bytes,
         "gold_bytes": document.gold_bytes,
-        "html_sha256": document.html_sha256,
-        "gold_sha256": document.gold_sha256,
         "language_bucket": language,
         "gold_length_bucket": length_bucket,
         "html_size_bucket": html_size_bucket,
@@ -714,24 +719,14 @@ def _improvement(priority: str, area: str, evidence: str, action: str) -> dict[s
     return {"priority": priority, "area": area, "evidence": evidence, "action": action}
 
 
-def _document_manifest(document: DragnetDocument) -> dict[str, object]:
-    return {
-        "split": document.split,
-        "page_id": document.page_id,
-        "html_bytes": document.html_bytes,
-        "gold_bytes": document.gold_bytes,
-        "html_sha256": document.html_sha256,
-        "gold_sha256": document.gold_sha256,
-    }
-
-
-def _input_fingerprint(documents: Iterable[DragnetDocument]) -> str:
-    digest = hashlib.sha256()
-    for document in sorted(documents, key=lambda item: (item.split, item.page_id)):
-        digest.update(
-            f"{document.split}\0{document.page_id}\0{document.html_sha256}\0{document.gold_sha256}\n".encode()
-        )
-    return digest.hexdigest()
+def _document_inputs(documents: Iterable[DragnetDocument]) -> dict[str, dict[str, str]]:
+    inputs: dict[str, dict[str, str]] = {}
+    for document in documents:
+        source = {"html": document.html, "corrected_text": document.corrected_text}
+        if document.page_id in inputs and inputs[document.page_id] != source:
+            raise ValueError(f"Dragnet page {document.page_id!r} has conflicting source inputs")
+        inputs[document.page_id] = source
+    return inputs
 
 
 def _dragnet_gold_sections(corrected: str) -> tuple[str, str, str]:
@@ -923,10 +918,6 @@ def _probe_noise(body: str) -> str:
     base = "Navigation login register subscribe advertisement promoted related share privacy terms topic keyword "
     target_length = max(600, min(12_000, len(body) * 3))
     return (base * (target_length // len(base) + 1))[:target_length]
-
-
-def _stable_key(*parts: str) -> str:
-    return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
 __all__ = [

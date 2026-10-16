@@ -1,4 +1,4 @@
-import { getJson } from '@/shared/api/client';
+import { getJson, queryString } from '@/shared/api/client';
 import type { OperatorPayload } from './types';
 
 export const overviewKeys = {
@@ -7,5 +7,8 @@ export const overviewKeys = {
 };
 
 export const overviewApi = {
-  operator: () => getJson<OperatorPayload>('/api/overview/operator'),
+  // `recompute` asks the backend to measure display counts again instead of
+  // serving its short-lived cache; live readiness is always read fresh.
+  operator: (recompute = false) =>
+    getJson<OperatorPayload>(`/api/overview/operator${queryString({ refresh: recompute ? 'true' : null })}`),
 };

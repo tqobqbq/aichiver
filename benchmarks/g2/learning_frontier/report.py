@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -18,6 +17,7 @@ from .dataset import (
     GateThresholdEvidence,
     LearningFrontierInputError,
     _canonical_json as _canonical_dataset_json,
+    _json_bytes,
     _load_freeze_receipt_with_raw,
     load_dataset_manifest,
     load_dataset_split,
@@ -29,7 +29,7 @@ from .experiment import (
     ExperimentBindings,
     ExperimentConfig,
     ExperimentResult,
-    canonical_experiment_config_sha256,
+    canonical_experiment_config_snapshot,
     experiment_config_from_json,
     experiment_config_to_json,
     prepare_throughput_workload,
@@ -37,14 +37,13 @@ from .experiment import (
     verify_experiment_result,
 )
 from .experiment_records import _partition_sealed_records
-from .experiment_artifacts import _code_digest, _feature_schema_digest
+from .experiment_artifacts import _feature_schema_snapshot
 from .metrics import evaluate_metrics_and_gates
 from .rollout_catalog import (
     FrozenRolloutPolicy,
     decode_rollout_policy_json,
     encode_rollout_policy_json,
 )
-from .rollout_conformance import rollout_code_sha256
 from .throughput import (
     THROUGHPUT_ENVIRONMENT_PROFILE,
     THROUGHPUT_EVIDENCE_PROFILE,
@@ -54,7 +53,7 @@ from .throughput import (
     run_learning_frontier_throughput,
 )
 
-REPORT_PROFILE = "aichiver-learning-frontier-f0-report-v2"
+REPORT_PROFILE = "aichiver-learning-frontier-f0-report-v3"
 F0_AUTHORITY_BINDINGS_PROFILE = (
     "aichiver-learning-frontier-f0-experiment-bindings-authority-v1"
 )
@@ -88,23 +87,18 @@ _INPUT_FIELDS = frozenset(
     }
 )
 _LOADED_SPLIT_FIELDS = frozenset({"train", "validation", "frozen_test"})
-_EXPERIMENT_SUMMARY_FIELDS = frozenset(
-    {"status", "artifact_sha256", "bindings", "diagnostics"}
-)
+_EXPERIMENT_SUMMARY_FIELDS = frozenset({"status", "bindings", "diagnostics"})
 _THROUGHPUT_FIELDS = frozenset(
     {
         "profile",
         "bindings",
-        "sealed_input_sha256",
-        "workload_sha256",
+        "sealed_input_snapshot",
+        "workload_snapshot",
         "run_spec",
-        "run_spec_sha256",
         "environment",
-        "environment_sha256",
         "candidate_count",
         "operation_count_per_sample",
         "elapsed_ns_samples",
-        "artifact_sha256",
     }
 )
 _THROUGHPUT_RUN_SPEC_FIELDS = frozenset(
@@ -127,13 +121,9 @@ _THROUGHPUT_ENVIRONMENT_FIELDS = frozenset(
 class FrozenF0Authority:
     """Path-loaded F0 authority safe for the next sealed preparation step."""
 
-    report_sha256: str
-    freeze_receipt_sha256: str
-    experiment_artifact_sha256: str
-    experiment_bindings_sha256: str
+    report_snapshot: dict[str, object]
     bindings: ExperimentBindings
-    throughput_artifact_sha256: str
-    throughput_environment_sha256: str
+    throughput: ThroughputEvidence
     manifest: DatasetManifest
     gates: GateThresholdEvidence
     receipt: FreezeReceipt
@@ -196,15 +186,17 @@ def build_f0_report(
         try:
             verify_freeze_receipt(receipt, manifest, gates)
             _verify_receipt_producer_precommit(receipt, config=config)
-            if receipt.rollout_policy_sha256 != rollout_policy.sha256:
+            if _json_bytes(receipt.rollout_policy_snapshot) != _json_bytes(
+                rollout_policy.as_dict()
+            ):
                 raise LearningFrontierInputError(
-                    "freeze_receipt_digest_mismatch",
+                    "freeze_receipt_mismatch",
                     "rollout policy differs from the precommitted freeze receipt",
                 )
         except (LearningFrontierInputError, OSError, RuntimeError, ValueError) as exc:
-            code = getattr(exc, "code", "freeze_receipt_digest_mismatch")
+            code = getattr(exc, "code", "freeze_receipt_mismatch")
             if not isinstance(code, str) or not code:
-                code = "freeze_receipt_digest_mismatch"
+                code = "freeze_receipt_mismatch"
             errors.append({"code": code, "message": str(exc)})
 
     inputs = _inputs(
@@ -221,8 +213,12 @@ def build_f0_report(
 
     assert manifest is not None and gates is not None and receipt is not None
     try:
-        train = load_dataset_split(manifest, "train")
-        validation = load_dataset_split(manifest, "validation")
+        train = load_dataset_split(manifest, "train", receipt=receipt)
+        validation = load_dataset_split(manifest, "validation", receipt=receipt)
+        _require_split_binding(train, manifest=manifest, receipt=receipt, name="train")
+        _require_split_binding(
+            validation, manifest=manifest, receipt=receipt, name="validation"
+        )
     except LearningFrontierInputError as exc:
         return _unavailable(
             inputs=inputs,
@@ -431,14 +427,16 @@ def decode_and_verify_f0_report(
         )
     verify_freeze_receipt(receipt, manifest, gates)
     _verify_receipt_producer_precommit(receipt, config=config)
-    if receipt.rollout_policy_sha256 != rollout_policy.sha256:
+    if _json_bytes(receipt.rollout_policy_snapshot) != _json_bytes(
+        rollout_policy.as_dict()
+    ):
         raise LearningFrontierInputError(
-            "freeze_receipt_digest_mismatch",
+            "freeze_receipt_mismatch",
             "rollout policy differs from the precommitted freeze receipt",
         )
 
-    train = load_dataset_split(manifest, "train")
-    validation = load_dataset_split(manifest, "validation")
+    train = load_dataset_split(manifest, "train", receipt=receipt)
+    validation = load_dataset_split(manifest, "validation", receipt=receipt)
     raw = _read_authority_document(
         f0_report_path,
         label="F0 report",
@@ -453,7 +451,6 @@ def decode_and_verify_f0_report(
         validation=validation,
         config=config,
         rollout_policy=rollout_policy,
-        freeze_receipt_sha256=hashlib.sha256(receipt_raw).hexdigest(),
     )
     _verify_fresh_throughput(reconstructed)
     return reconstructed.authority
@@ -469,7 +466,6 @@ def _decode_and_verify_f0_report_content(
     validation: DatasetSplit,
     config: ExperimentConfig,
     rollout_policy: FrozenRolloutPolicy,
-    freeze_receipt_sha256: str,
 ) -> _ReconstructedF0:
     """Reconstruct content already loaded by the path-only authority."""
 
@@ -482,14 +478,16 @@ def _decode_and_verify_f0_report_content(
         config=config,
         rollout_policy=rollout_policy,
     )
-    if not _is_sha256(freeze_receipt_sha256):
-        _report_error("freeze receipt content digest is invalid")
     verify_freeze_receipt(receipt, manifest, gates)
     _verify_receipt_producer_precommit(receipt, config=config)
-    if receipt.rollout_policy_sha256 != rollout_policy.sha256:
+    if _json_bytes(receipt.rollout_policy_snapshot) != _json_bytes(
+        rollout_policy.as_dict()
+    ):
         _report_error("rollout policy differs from the freeze receipt")
-    _require_split_binding(train, manifest=manifest, name="train")
-    _require_split_binding(validation, manifest=manifest, name="validation")
+    _require_split_binding(train, manifest=manifest, receipt=receipt, name="train")
+    _require_split_binding(
+        validation, manifest=manifest, receipt=receipt, name="validation"
+    )
     payload = _decode_canonical_f0_report(raw)
     _exact_fields(payload, _REPORT_FIELDS, label="F0 report")
     if (
@@ -512,11 +510,12 @@ def _decode_and_verify_f0_report_content(
         label="F0 report loaded_splits",
     )
     if (
-        inputs["dataset_manifest"] != manifest.as_dict()
-        or inputs["gates"] != gates.as_dict()
-        or inputs["freeze_receipt"] != receipt.as_dict()
-        or loaded_splits["train"] != train.evidence.as_dict()
-        or loaded_splits["validation"] != validation.evidence.as_dict()
+        _json_bytes(inputs["dataset_manifest"]) != _json_bytes(manifest.as_dict())
+        or _json_bytes(inputs["gates"]) != _json_bytes(gates.as_dict())
+        or _json_bytes(inputs["freeze_receipt"]) != _json_bytes(receipt.as_dict())
+        or _json_bytes(loaded_splits["train"]) != _json_bytes(train.evidence.as_dict())
+        or _json_bytes(loaded_splits["validation"])
+        != _json_bytes(validation.evidence.as_dict())
         or loaded_splits["frozen_test"] != "not_read_by_f0"
     ):
         _report_error("F0 report inputs differ from the frozen authority")
@@ -534,8 +533,7 @@ def _decode_and_verify_f0_report_content(
     ):
         _report_error("F0 experiment cannot be reproduced from frozen inputs")
     bindings = experiment.bindings
-    artifact_sha256 = experiment.artifact_sha256
-    if bindings is None or artifact_sha256 is None:
+    if bindings is None:
         _report_error("reproduced F0 experiment omitted immutable bindings")
     _verify_receipt_experiment_bindings(
         receipt,
@@ -553,7 +551,6 @@ def _decode_and_verify_f0_report_content(
     )
     expected_experiment_summary = {
         "status": experiment.status,
-        "artifact_sha256": artifact_sha256,
         "bindings": bindings.as_dict(),
         "diagnostics": experiment.diagnostics,
     }
@@ -601,21 +598,11 @@ def _decode_and_verify_f0_report_content(
     if raw != _encode_f0_report(expected_report):
         _report_error("F0 report differs from the fully reconstructed report")
 
-    bindings_sha256 = _digest(
-        {
-            "profile": F0_AUTHORITY_BINDINGS_PROFILE,
-            "bindings": bindings.as_dict(),
-        }
-    )
     return _ReconstructedF0(
         authority=FrozenF0Authority(
-            report_sha256=hashlib.sha256(raw).hexdigest(),
-            freeze_receipt_sha256=freeze_receipt_sha256,
-            experiment_artifact_sha256=artifact_sha256,
-            experiment_bindings_sha256=bindings_sha256,
+            report_snapshot=payload,
             bindings=bindings,
-            throughput_artifact_sha256=throughput.artifact_sha256,
-            throughput_environment_sha256=throughput.environment_sha256,
+            throughput=throughput,
             manifest=manifest,
             gates=gates,
             receipt=receipt,
@@ -649,9 +636,8 @@ def _verify_fresh_throughput(reconstructed: _ReconstructedF0) -> None:
             config=authority.config,
         ):
             _report_error("fresh F0 throughput evidence is not internally bound")
-        if (
-            throughput.environment_sha256
-            != reconstructed.reported_throughput.environment_sha256
+        if dict(throughput.environment) != dict(
+            reconstructed.reported_throughput.environment
         ):
             _report_error(
                 "fresh F0 throughput verification ran in a different environment"
@@ -744,11 +730,15 @@ def _require_split_binding(
     split: DatasetSplit,
     *,
     manifest: DatasetManifest,
+    receipt: FreezeReceipt,
     name: str,
 ) -> None:
     metadata = manifest.split(name)
     try:
         records = split.records
+        raw_records = tuple(
+            json.loads(line) for line in split.raw.splitlines() if line.strip()
+        )
         raw_record_ids = tuple(row["record_id"] for row in records)
         if any(not isinstance(identity, str) for identity in raw_record_ids):
             _report_error(f"{name} split record_id must be text")
@@ -766,57 +756,51 @@ def _require_split_binding(
     except (KeyError, TypeError, ValueError) as exc:
         _report_error(f"{name} split census is invalid: {exc}")
     if (
-        split.evidence.metadata != metadata
+        split.raw != receipt.read_snapshot(name + ".jsonl")
+        or _json_bytes(raw_records) != _json_bytes(records)
+        or _json_bytes(split.evidence.metadata.as_dict())
+        != _json_bytes(metadata.as_dict())
         or len(records) != metadata.record_count
         or len(record_ids) != metadata.record_count
         or split.record_ids != record_ids
         or split.apex_identities != apex
         or split.template_identities != templates
         or len(evidence_kind_counts) != len(split.evidence.record_kind_counts)
-        or evidence_kind_counts != kind_counts
+        or _json_bytes(evidence_kind_counts) != _json_bytes(kind_counts)
         or len(evidence_identity_counts) != len(split.evidence.identity_counts)
-        or evidence_identity_counts != {"apex": len(apex), "template": len(templates)}
+        or _json_bytes(evidence_identity_counts)
+        != _json_bytes({"apex": len(apex), "template": len(templates)})
     ):
         _report_error(f"{name} split differs from the frozen manifest")
 
 
 def _verify_receipt_experiment_bindings(
-    receipt: FreezeReceipt,
-    *,
-    bindings: ExperimentBindings,
-    config: ExperimentConfig,
+    receipt: FreezeReceipt, *, bindings: ExperimentBindings, config: ExperimentConfig
 ) -> None:
-    config_sha256 = canonical_experiment_config_sha256(config)
     if (
-        bindings.config_sha256 != config_sha256
-        or receipt.experiment_code_sha256 != bindings.code_sha256
-        or receipt.feature_schema_sha256 != bindings.feature_schema_sha256
+        _json_bytes(bindings.config_snapshot)
+        != _json_bytes(canonical_experiment_config_snapshot(config))
+        or _json_bytes(bindings.config_snapshot)
+        != _json_bytes(receipt.experiment_config_snapshot)
+        or _json_bytes(bindings.feature_schema_snapshot)
+        != _json_bytes(receipt.feature_schema_snapshot)
     ):
-        _report_error(
-            "experiment config/code/schema or rollout code differs from the "
-            "precommitted freeze receipt"
-        )
+        _report_error("experiment config/schema differs from the frozen authority")
 
 
 def _verify_receipt_producer_precommit(
-    receipt: FreezeReceipt,
-    *,
-    config: ExperimentConfig,
+    receipt: FreezeReceipt, *, config: ExperimentConfig
 ) -> None:
-    expected = {
-        "experiment_config_sha256": canonical_experiment_config_sha256(config),
-        "experiment_code_sha256": _code_digest(),
-        "feature_schema_sha256": _feature_schema_digest(),
-        "rollout_code_sha256": rollout_code_sha256(),
-    }
-    changed = [
-        field for field, digest in expected.items() if getattr(receipt, field) != digest
-    ]
-    if changed:
+    if _json_bytes(receipt.experiment_config_snapshot) != _json_bytes(
+        canonical_experiment_config_snapshot(config)
+    ) or _json_bytes(receipt.feature_schema_snapshot) != _json_bytes(
+        _feature_schema_snapshot()
+    ):
         raise LearningFrontierInputError(
-            "freeze_receipt_digest_mismatch",
-            "freeze receipt precommit differs: " + ", ".join(changed),
+            "freeze_receipt_mismatch",
+            "experiment config/schema differs from the frozen authority",
         )
+    receipt.verify_source()
 
 
 def _decode_throughput_evidence(
@@ -828,7 +812,7 @@ def _decode_throughput_evidence(
     _exact_fields(payload, _THROUGHPUT_FIELDS, label="F0 report throughput")
     if payload["profile"] != THROUGHPUT_EVIDENCE_PROFILE:
         _report_error("F0 throughput profile is unsupported")
-    if payload["bindings"] != bindings.as_dict():
+    if _json_bytes(payload["bindings"]) != _json_bytes(bindings.as_dict()):
         _report_error("F0 throughput bindings differ from the experiment")
 
     spec_payload = _object(
@@ -896,24 +880,12 @@ def _decode_throughput_evidence(
     )
     return ThroughputEvidence._from_measurement(
         bindings=bindings,
-        sealed_input_sha256=_sha256_text(
-            payload["sealed_input_sha256"],
-            label="throughput sealed_input_sha256",
-        ),
-        workload_sha256=_sha256_text(
-            payload["workload_sha256"],
-            label="throughput workload_sha256",
+        sealed_input_snapshot=tuple(payload["sealed_input_snapshot"]),
+        workload_snapshot=_object(
+            payload["workload_snapshot"], label="throughput workload"
         ),
         run_spec=run_spec,
-        run_spec_sha256=_sha256_text(
-            payload["run_spec_sha256"],
-            label="throughput run_spec_sha256",
-        ),
-        environment=environment,  # type: ignore[arg-type]
-        environment_sha256=_sha256_text(
-            payload["environment_sha256"],
-            label="throughput environment_sha256",
-        ),
+        environment=environment,
         candidate_count=_positive_integer(
             payload["candidate_count"],
             label="throughput candidate_count",
@@ -923,10 +895,6 @@ def _decode_throughput_evidence(
             label="throughput operation_count_per_sample",
         ),
         elapsed_ns_samples=samples,
-        artifact_sha256=_sha256_text(
-            payload["artifact_sha256"],
-            label="throughput artifact_sha256",
-        ),
     )
 
 
@@ -1094,12 +1062,6 @@ def _positive_integer(value: object, *, label: str) -> int:
     return result
 
 
-def _sha256_text(value: object, *, label: str) -> str:
-    if not _is_sha256(value):
-        _report_error(f"{label} must be a lowercase SHA-256 digest")
-    return value
-
-
 def _report_error(message: str) -> None:
     raise LearningFrontierInputError("f0_report_invalid", message)
 
@@ -1129,7 +1091,6 @@ def _inputs(
             if experiment is None
             else {
                 "status": experiment.status,
-                "artifact_sha256": experiment.artifact_sha256,
                 "bindings": None if bindings is None else bindings.as_dict(),
                 "diagnostics": experiment.diagnostics,
             }
@@ -1154,16 +1115,12 @@ def _throughput_evidence_is_bound(
         spec = _F0_THROUGHPUT_RUN_SPEC
         samples = evidence.elapsed_ns_samples
         if (
-            evidence.bindings != bindings
-            or evidence.run_spec != spec
-            or evidence.sealed_input_sha256 != hashlib.sha256(sealed_input).hexdigest()
-            or not _is_sha256(evidence.workload_sha256)
-            or not _is_sha256(evidence.run_spec_sha256)
-            or not _is_sha256(evidence.environment_sha256)
-            or not _is_sha256(evidence.artifact_sha256)
+            _json_bytes(evidence.bindings.as_dict()) != _json_bytes(bindings.as_dict())
+            or _json_bytes(evidence.run_spec.as_dict()) != _json_bytes(spec.as_dict())
             or isinstance(evidence.candidate_count, bool)
             or not isinstance(evidence.candidate_count, int)
             or evidence.candidate_count <= 0
+            or type(evidence.operation_count_per_sample) is not int
             or evidence.operation_count_per_sample
             != evidence.candidate_count * spec.repetitions
             or len(samples) != spec.sample_count
@@ -1193,10 +1150,6 @@ def _throughput_evidence_is_bound(
             or int(environment["logical_cpu_count"]) < 0
         ):
             return False
-        if evidence.run_spec_sha256 != _digest(spec.as_dict()):
-            return False
-        if evidence.environment_sha256 != _digest(environment):
-            return False
         workload = prepare_throughput_workload(
             train_records=train_records,
             sealed_input=sealed_input,
@@ -1204,39 +1157,17 @@ def _throughput_evidence_is_bound(
             expected_bindings=bindings,
         )
         if (
-            workload.sealed_input_sha256 != evidence.sealed_input_sha256
-            or workload.workload_sha256 != evidence.workload_sha256
+            _json_bytes(workload.sealed_input_snapshot)
+            != _json_bytes(evidence.sealed_input_snapshot)
+            or _json_bytes(workload.workload_snapshot)
+            != _json_bytes(evidence.workload_snapshot)
             or workload.candidate_count != evidence.candidate_count
         ):
             return False
         workload.assert_frozen()
-        payload = evidence.as_dict()
-        artifact = payload.pop("artifact_sha256")
-        return payload.get(
-            "profile"
-        ) == THROUGHPUT_EVIDENCE_PROFILE and artifact == _digest(payload)
+        return evidence.as_dict().get("profile") == THROUGHPUT_EVIDENCE_PROFILE
     except (AttributeError, TypeError, ValueError, OverflowError, RecursionError):
         return False
-
-
-def _digest(value: object) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            value,
-            ensure_ascii=True,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("ascii")
-    ).hexdigest()
-
-
-def _is_sha256(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-    )
 
 
 def _unavailable(

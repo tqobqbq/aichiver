@@ -7,11 +7,16 @@
 > Baseline `HEAD`: `fb337ee9a5310d67ecb4abc0e64f3e04feb00676`  
 > Branch: `main`
 
-本文是 2026-08-18～19 代码重排的唯一现行历史摘要，合并原方向方案、执行手册、过程偏差与结构证据。两份 plan
-路径现在只保留兼容导航，完整旧正文从 Git history 追溯。下列最终测试数字只证明对应冻结树和环境；PostgreSQL、provider、
+本文是 2026-08-18～19 代码重排的历史摘要，合并当轮方向方案、执行手册、过程偏差与结构证据。两份 plan
+文件已删除，完整旧正文从 Git history 追溯。四平面 composition、worker 路径与 dormant learning 描述仅适用于当轮，
+后续 Runtime 重构见[09-03 记录](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md)，当前布局见[仓库结构](repository-structure.md)。下列最终测试数字只证明对应冻结树和环境；PostgreSQL、provider、
 browser 或 live 环境缺失导致的 skip 一律记为“未取得证据”，不能计入通过。
 
 ## Scope Decision
+
+下列 dormant learning/no-fast 决定仅属于 08-18～19 当轮范围。2026-10-04 已确认 fast feedback 在所有模式统一使用，
+不按 learning/training 开关禁用；Learning 开启时用快速取得的 Y 匹配内存 X、减少驻留。
+当前实现差距见[第二轮精简审计](2026-09-24-second-simplification-audit-and-decisions.md)，不改写下列历史范围和测试结果。
 
 - 强制主线为 WP-00～WP-05B、WP-08～WP-16A、WP-17、WP-18。
 - WP-06、WP-07、WP-16B 未获独立批准，本轮不执行。learning 保持 dormant：默认 hook 不生成 X/Y，生产路径不
@@ -105,7 +110,7 @@ visibility invariant。继续拆分会复制 manifest contract 或引入跨模�
 - `authoring/agents/codex/provider.py`（1091 行）：单一 host-to-isolated Codex 投影边界；allowlist、TOML 复验、URL/header/env 净化和 credential/cache/proxy materialization 必须保持同一策略。原子文件写入已独立到 `private_storage.py`。
 - `template_tree/plan.py`（1082 行）：单一模板编译器与 immutable IR；authoring validation、anchor/JSON/volatile/derive/render lowering 汇入同一 exact-source cache。
 
-`generation/reference.py` 最终为 1594 行；其余 production Python 文件均不超过 1000 行。
+`generation/reference.py` 当轮最终为 1594 行；除它与上列七个模块外，其余 production Python 文件均不超过 1000 行。该清单不是当前行数或保留要求。
 
 ## WP-18B Final Verification
 

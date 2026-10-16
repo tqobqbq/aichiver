@@ -1,18 +1,11 @@
-"""Checkpoint-bound online-model calibration telemetry."""
+"""Online-model calibration telemetry, checkpointed with its model family."""
 
 from __future__ import annotations
 
-import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
-from threading import Lock, RLock
-
-from aichiver.learning.model._persistence import (
-    atomic_json_write as _atomic_json_write,
-    exact_int_or_none as _exact_int_or_none,
-)
-from aichiver.learning.model.schemas import ExtractorFeatureSchema
+from threading import RLock
 
 
 FORMAT_VERSION = 3
@@ -63,6 +56,11 @@ class _MetricAccumulator(_MetricBin):
     def empty(cls, bin_count: int) -> _MetricAccumulator:
         return cls(bins=[_MetricBin() for _ in range(bin_count)])
 
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, object]) -> _MetricAccumulator:
+        bins = [_MetricBin(**item) for item in payload["bins"]]
+        return cls(**{**payload, "bins": bins})
+
     def observe(self, prediction: float, outcome: float) -> None:
         _MetricBin.observe(self, prediction, outcome)
         self.bins[_bin_index(prediction, len(self.bins))].observe(prediction, outcome)
@@ -74,7 +72,7 @@ class _MetricAccumulator(_MetricBin):
 
 
 class CalibrationTelemetry:
-    """Prediction-time calibration state persisted independently from WAFT.
+    """Prediction-time calibration state.
 
     Reward calibration compares the served expected reward with the later
     continuous shaped reward. Direction calibration compares served confidence
@@ -88,7 +86,6 @@ class CalibrationTelemetry:
             raise ValueError("bin_count must be a positive integer")
         self._bin_count = bin_count
         self._lock = RLock()
-        self._save_lock = Lock()
         self.reset()
 
     @property
@@ -171,234 +168,34 @@ class CalibrationTelemetry:
                 },
             }
 
-    def save(
-        self,
-        path: str | Path,
-        *,
-        feature_schema: ExtractorFeatureSchema,
-        model_update_count: int,
-        model_digest: str,
-    ) -> None:
-        schema = _feature_schema(feature_schema)
-        checkpoint_count = _required_nonnegative_int(
-            model_update_count,
-            name="model_update_count",
-        )
-        target = Path(path)
-        with self._save_lock:
-            with self._lock:
-                payload = {
-                    "format_version": FORMAT_VERSION,
-                    "feature_schema_contract": schema.contract,
-                    "feature_schema_version": schema.version,
-                    "feature_schema_digest": schema.digest,
-                    "model_update_count": checkpoint_count,
-                    "model_digest": _required_digest(model_digest),
-                    "bin_count": self._bin_count,
-                    "total_updates": self.total_updates,
-                    "reward_unpaired_updates": self.reward_unpaired_updates,
-                    "direction_unpaired_updates": self.direction_unpaired_updates,
-                    "last_model_update_count": self.last_model_update_count,
-                    "reward": self.reward.payload(),
-                    "direction": self.direction.payload(),
-                }
-            _atomic_json_write(target, payload)
+    def payload(self) -> dict[str, object]:
+        """Return the complete state a family checkpoint persists."""
 
-    def load(
-        self,
-        path: str | Path,
-        *,
-        feature_schema: ExtractorFeatureSchema,
-        model_update_count: int,
-        model_digest: str,
-    ) -> bool:
-        schema = _feature_schema(feature_schema)
-        try:
-            payload = json.loads(Path(path).read_text(encoding="utf-8"))
-            state = _decode_payload(
-                payload,
-                feature_schema=schema,
-                model_update_count=model_update_count,
-                model_digest=model_digest,
-                bin_count=self._bin_count,
-            )
-        except (OSError, UnicodeError, TypeError, ValueError, RecursionError):
-            state = None
-        if state is None:
-            self.reset()
-            return False
         with self._lock:
-            (
-                self.total_updates,
-                self.reward_unpaired_updates,
-                self.direction_unpaired_updates,
-                self.last_model_update_count,
-                self.reward,
-                self.direction,
-            ) = state
-        return True
+            return {
+                "total_updates": self.total_updates,
+                "reward_unpaired_updates": self.reward_unpaired_updates,
+                "direction_unpaired_updates": self.direction_unpaired_updates,
+                "last_model_update_count": self.last_model_update_count,
+                "reward": self.reward.payload(),
+                "direction": self.direction.payload(),
+            }
 
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, object]) -> CalibrationTelemetry:
+        """Restore the state written by :meth:`payload`."""
 
-def _decode_payload(
-    payload: object,
-    *,
-    feature_schema: ExtractorFeatureSchema,
-    model_update_count: int,
-    model_digest: str,
-    bin_count: int,
-) -> tuple[int, int, int, int, _MetricAccumulator, _MetricAccumulator] | None:
-    if not isinstance(payload, dict) or set(payload) != {
-        "format_version",
-        "feature_schema_contract",
-        "feature_schema_version",
-        "feature_schema_digest",
-        "model_update_count",
-        "model_digest",
-        "bin_count",
-        "total_updates",
-        "reward_unpaired_updates",
-        "direction_unpaired_updates",
-        "last_model_update_count",
-        "reward",
-        "direction",
-    }:
-        return None
-    if (
-        _exact_int_or_none(payload.get("format_version")) != FORMAT_VERSION
-        or payload.get("feature_schema_contract") != feature_schema.contract
-        or _exact_int_or_none(payload.get("feature_schema_version"))
-        != feature_schema.version
-        or payload.get("feature_schema_digest") != feature_schema.digest
-        or _exact_int_or_none(payload.get("model_update_count"))
-        != model_update_count
-        or payload.get("model_digest") != _required_digest(model_digest)
-        or _exact_int_or_none(payload.get("bin_count")) != bin_count
-    ):
-        return None
-    total = _nonnegative_int(payload.get("total_updates"))
-    reward_unpaired = _nonnegative_int(payload.get("reward_unpaired_updates"))
-    direction_unpaired = _nonnegative_int(payload.get("direction_unpaired_updates"))
-    last_update = _nonnegative_int(payload.get("last_model_update_count"))
-    if (
-        total is None
-        or reward_unpaired is None
-        or direction_unpaired is None
-        or last_update is None
-        or reward_unpaired > total
-        or direction_unpaired > total
-        or total > model_update_count
-        or direction_unpaired < reward_unpaired
-        or last_update > model_update_count
-    ):
-        return None
-    reward_paired = total - reward_unpaired
-    direction_paired = total - direction_unpaired
-    reward = _decode_accumulator(payload.get("reward"), bin_count, reward_paired)
-    direction = _decode_accumulator(
-        payload.get("direction"),
-        bin_count,
-        direction_paired,
-        binary_outcomes=True,
-    )
-    if reward is None or direction is None:
-        return None
-    return total, reward_unpaired, direction_unpaired, last_update, reward, direction
-
-
-def _decode_accumulator(
-    payload: object,
-    bin_count: int,
-    expected_count: int,
-    *,
-    binary_outcomes: bool = False,
-) -> _MetricAccumulator | None:
-    if not isinstance(payload, dict) or set(payload) != {
-        "count",
-        "prediction_sum",
-        "outcome_sum",
-        "absolute_error_sum",
-        "squared_error_sum",
-        "bins",
-    }:
-        return None
-    decoded = _decode_metric(payload, binary_outcomes=binary_outcomes, allow_bins=True)
-    if decoded is None:
-        return None
-    raw_bins = payload.get("bins")
-    if not isinstance(raw_bins, list) or len(raw_bins) != bin_count:
-        return None
-    bins: list[_MetricBin] = []
-    for index, raw in enumerate(raw_bins):
-        item = _decode_metric(raw, binary_outcomes=binary_outcomes)
-        if item is None:
-            return None
-        if item.count:
-            prediction_mean = item.prediction_sum / item.count
-            lower = index / bin_count
-            upper = (index + 1) / bin_count
-            if prediction_mean < lower - 1e-12 or prediction_mean > upper + 1e-12:
-                return None
-        bins.append(item)
-    if decoded.count != expected_count or sum(item.count for item in bins) != expected_count:
-        return None
-    for field_name in (
-        "prediction_sum",
-        "outcome_sum",
-        "absolute_error_sum",
-        "squared_error_sum",
-    ):
-        if not _close(
-            getattr(decoded, field_name),
-            sum(getattr(item, field_name) for item in bins),
-        ):
-            return None
-    return _MetricAccumulator(
-        count=decoded.count,
-        prediction_sum=decoded.prediction_sum,
-        outcome_sum=decoded.outcome_sum,
-        absolute_error_sum=decoded.absolute_error_sum,
-        squared_error_sum=decoded.squared_error_sum,
-        bins=bins,
-    )
-
-
-def _decode_metric(
-    payload: object,
-    *,
-    binary_outcomes: bool = False,
-    allow_bins: bool = False,
-) -> _MetricBin | None:
-    expected_keys = {
-        "count",
-        "prediction_sum",
-        "outcome_sum",
-        "absolute_error_sum",
-        "squared_error_sum",
-    }
-    if not isinstance(payload, dict) or set(payload) != expected_keys | ({"bins"} if allow_bins else set()):
-        return None
-    count = _nonnegative_int(payload.get("count"))
-    values = tuple(
-        _finite_nonnegative(payload.get(name))
-        for name in (
-            "prediction_sum",
-            "outcome_sum",
-            "absolute_error_sum",
-            "squared_error_sum",
-        )
-    )
-    if count is None or any(value is None or value > count + 1e-6 for value in values):
-        return None
-    prediction_sum, outcome_sum, absolute_error_sum, squared_error_sum = values
-    if (
-        (count == 0 and any(not _close(value, 0.0) for value in values))
-        or (binary_outcomes and not _close(outcome_sum, round(outcome_sum)))
-        or abs(prediction_sum - outcome_sum) > absolute_error_sum + 1e-9
-        or squared_error_sum > absolute_error_sum + 1e-9
-        or (count and squared_error_sum + 1e-9 < absolute_error_sum**2 / count)
-    ):
-        return None
-    return _MetricBin(count, values[0], values[1], values[2], values[3])
+        telemetry = cls()
+        telemetry.total_updates = payload["total_updates"]
+        telemetry.reward_unpaired_updates = payload["reward_unpaired_updates"]
+        telemetry.direction_unpaired_updates = payload["direction_unpaired_updates"]
+        telemetry.last_model_update_count = payload["last_model_update_count"]
+        telemetry.reward = _MetricAccumulator.from_payload(payload["reward"])
+        telemetry.direction = _MetricAccumulator.from_payload(payload["direction"])
+        bin_counts = {len(telemetry.reward.bins), len(telemetry.direction.bins)}
+        if bin_counts != {telemetry.bin_count}:
+            raise ValueError("calibration bins do not match the bin count")
+        return telemetry
 
 
 def _expected_calibration_error(accumulator: _MetricAccumulator) -> float:
@@ -435,39 +232,9 @@ def _optional_bounded_unit(value: object) -> float | None:
 
 
 def _required_nonnegative_int(value: object, *, name: str) -> int:
-    parsed = _nonnegative_int(value)
-    if parsed is None:
-        raise ValueError(f"{name} must be a nonnegative integer")
-    return parsed
-
-
-def _required_digest(value: object) -> str:
-    if (
-        not isinstance(value, str)
-        or len(value) != 64
-        or any(character not in "0123456789abcdef" for character in value)
-    ):
-        raise ValueError("model_digest must be a lowercase SHA-256 digest")
-    return value
-
-
-def _feature_schema(value: object) -> ExtractorFeatureSchema:
-    if type(value) is not ExtractorFeatureSchema:
-        raise TypeError("feature_schema must be an ExtractorFeatureSchema")
-    return value
-
-
-def _nonnegative_int(value: object) -> int | None:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-        return None
+        raise ValueError(f"{name} must be a nonnegative integer")
     return value
-
-
-def _finite_nonnegative(value: object) -> float | None:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return None
-    numeric = float(value)
-    return numeric if math.isfinite(numeric) and numeric >= 0.0 else None
 
 
 def _bin_index(value: float, bin_count: int) -> int:
@@ -476,10 +243,6 @@ def _bin_index(value: float, bin_count: int) -> int:
 
 def _mean(total: float, count: int) -> float:
     return 0.0 if count <= 0 else float(total) / count
-
-
-def _close(left: float, right: float) -> bool:
-    return math.isclose(left, right, rel_tol=1e-12, abs_tol=1e-12)
 
 
 __all__ = [

@@ -1,4 +1,4 @@
-from aichiver.scheduler.domain_identity import extract_apex_domain, extract_domain_parts
+from aichiver.url_identity import extract_apex_domain, extract_domain_parts
 
 
 def test_domain_identity_groups_by_public_suffix_apex() -> None:

@@ -25,29 +25,28 @@ describe('review API', () => {
       url_id: 17,
       observed_capture_id: '123',
       label: 'weak',
-      confidence: 1,
-      reason_codes: ['human_review'],
-      evidence: [{ code: 'readable_text', excerpt: 'bounded evidence' }],
     };
-    const termPayload: TermDecisionPayload = {
-      decision: 'approve',
-      confidence: 1,
-      reason_codes: ['human_review'],
-      evidence: [{ code: 'term_candidate_evidence', excerpt: 'bounded evidence' }],
-    };
+    const termPayload: TermDecisionPayload = { decision: 'approve' };
 
     await reviewApi.topicLabel(pagePayload);
     await reviewApi.termCandidates();
-    await reviewApi.termDecision(9, termPayload);
+    await reviewApi.termDecision('9007199254740993', termPayload);
     await reviewApi.learningStatus();
 
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       '/api/topic-review/labels',
       '/api/topic-review/term-candidates',
-      '/api/topic-review/term-candidates/9/decision',
+      '/api/topic-review/term-candidates/9007199254740993/decision',
       '/api/topic-review/status',
     ]);
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual(pagePayload);
     expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual(termPayload);
+  });
+
+  it('posts a manual LLM batch with its opaque continuation cursor', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+    await reviewApi.llmLabelsBatch('opaque/next');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/topic-review/llm-labels/batch');
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ limit: 25, cursor: 'opaque/next' });
   });
 });

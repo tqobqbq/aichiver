@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { reviewApi } from '@/features/review/api';
 import { ReviewPage } from '@/features/review/Page';
 import { PageLabelActions } from '@/features/review/components/PageLabelActions';
-import type { LearningStatusPayload, TopicReviewItem } from '@/features/review/types';
+import type { LearningStatusPayload, TermCandidate, TopicReviewItem } from '@/features/review/types';
 import { ApiError } from '@/shared/api/client';
 import { ToastProvider } from '@/shared/lib/toast';
 
@@ -45,6 +45,41 @@ const page = (urlId: number, name: string): TopicReviewItem => ({
     served_update_counter: 31,
   },
   current_projection: { d: 0.6, e1: 0.2, v: 0.68 },
+});
+
+const termCandidate = (): TermCandidate => ({
+  id: '7',
+  term: 'web archive',
+  status: 'pending',
+  evidence: {
+    positive_weight: 0.8,
+    background_weight: 0.1,
+    positive_exposure: 1000,
+    background_exposure: 1000,
+    positive_rate: 0.0013,
+    background_rate: 0.0006,
+    rate_lift: 2.167,
+    score: 1.115,
+    qualified: false,
+    reason: 'insufficient_support',
+  },
+  reviewed_at: null,
+});
+
+const termWithoutStatistics = (): TermCandidate => ({
+  ...termCandidate(),
+  evidence: {
+    positive_weight: 0,
+    background_weight: 0,
+    positive_exposure: 0,
+    background_exposure: 0,
+    positive_rate: null,
+    background_rate: null,
+    rate_lift: null,
+    score: null,
+    qualified: false,
+    reason: 'insufficient_exposure',
+  },
 });
 
 const renderPage = () => {
@@ -106,9 +141,6 @@ describe('WP-11 page review', () => {
       url_id: 1,
       observed_capture_id: '101',
       label: 'strong',
-      confidence: 1,
-      reason_codes: ['human_review'],
-      evidence: [{ code: 'readable_text', excerpt: 'first readable archive content' }],
     });
     expect(await screen.findByText('second readable archive content')).toBeInTheDocument();
   });
@@ -140,9 +172,6 @@ describe('WP-11 page review', () => {
       url_id: 7,
       observed_capture_id: '107',
       label: 'weak',
-      confidence: 1,
-      reason_codes: ['human_review'],
-      evidence: [{ code: 'readable_text', excerpt: 'corrected readable archive content' }],
     }));
   });
 
@@ -171,7 +200,6 @@ describe('WP-11 page review', () => {
     await waitFor(() => expect(append).toHaveBeenCalledWith(expect.objectContaining({
       url_id: 1,
       observed_capture_id: '202',
-      evidence: [{ code: 'readable_text', excerpt: 'fresh-history readable archive content' }],
     })));
   });
 
@@ -208,7 +236,6 @@ describe('WP-11 page review', () => {
     await user.click(await screen.findByRole('button', { name: 'Correct to strong' }));
     await waitFor(() => expect(append).toHaveBeenLastCalledWith(expect.objectContaining({
       observed_capture_id: '309',
-      evidence: [{ code: 'readable_text', excerpt: 'corrected-2 readable archive content' }],
     })));
   });
 
@@ -217,15 +244,8 @@ describe('WP-11 page review', () => {
     vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
     const status = {
       policy: { available: true, version: 'policy-v2', mode: 'shadow', predict: true, update: true, admission: false, ordinary_gate: false, expansion_in_value: false },
-      checkpoints: { families: [{ family: 'page_direct', state: 'ready', generation: 4, lineage: 'lineage-4', feature_schema_version: 1, calibration_contract: 'calibration-v1', sample_count: 25, member_update_counts: [25, 24, 26], family_model_digest: 'digest-4' }] },
-      sweep: { cursor: 40, fixed_tail: 100, threshold_round: 7, urgency_policy_version: 'urgency-v2', sweep_started_at: 1000, completion: 0.4 },
-      feedback: {
-        durable_counts_available: false,
-        exact_expansion_count: null,
-        lower_bound_telemetry_count: null,
-        weak_expansion_count: null,
-        reason: 'not durably persisted',
-      },
+      checkpoints: { families: [{ family: 'page_direct', state: 'committed', lineage: 'lineage-4', feature_schema_version: 1, calibration_contract: 'calibration-v1', sample_count: 25, member_update_counts: [25, 24, 26] }] },
+      sweep: { cursor: 40, fixed_tail: 100, threshold_round: 7, urgency_policy_state: '{"mode":"pure-id-high-recall-v1"}', sweep_started_at: 1000, completion: 0.4 },
       rpc_latency: 'LIVE-RPC-SECRET',
       fast_lane_live_size: 'LIVE-FAST-SECRET',
       uncheckpointed_update_count: 'LIVE-UPDATE-SECRET',
@@ -237,30 +257,68 @@ describe('WP-11 page review', () => {
     await user.click(await screen.findByRole('tab', { name: 'Learning Status' }));
     expect(await screen.findByText('lineage-4')).toBeInTheDocument();
     expect(screen.getByText('40%')).toBeInTheDocument();
-    expect(screen.getByText('not durably persisted')).toBeInTheDocument();
-    const feedback = screen.getByText('Durable feedback counts').closest('div') as HTMLElement;
-    expect(within(feedback).getAllByText('Unavailable')).toHaveLength(3);
-    expect(within(feedback).queryByText('0')).not.toBeInTheDocument();
+    expect(screen.getByText('{"mode":"pure-id-high-recall-v1"}')).toBeInTheDocument();
     expect(screen.queryByText(/LIVE-RPC-SECRET|LIVE-FAST-SECRET|LIVE-UPDATE-SECRET/)).not.toBeInTheDocument();
   });
 
-  it('submits strict human term decisions from bounded candidate evidence', async () => {
+  it('allows human term decisions from current statistics below the recommendation threshold', async () => {
     mockBase();
     vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
-    vi.spyOn(reviewApi, 'termCandidates').mockResolvedValue({ items: [{ id: 7, term: 'web archive', status: 'pending', evidence: { excerpt: 'content corpus support' } }] });
+    const term = termCandidate();
+    vi.spyOn(reviewApi, 'termCandidates').mockResolvedValue({ items: [term] });
     const decide = vi.spyOn(reviewApi, 'termDecision').mockResolvedValue({});
 
     renderPage();
     const user = userEvent.setup();
     await user.click(await screen.findByRole('tab', { name: 'Term Candidates' }));
     const candidate = await screen.findByText('web archive');
+    expect(screen.getByText('Current word statistics')).toBeInTheDocument();
     await user.click(within(candidate.closest('article') as HTMLElement).getByRole('button', { name: 'Approve' }));
 
-    await waitFor(() => expect(decide).toHaveBeenCalledWith(7, {
-      decision: 'approve',
-      confidence: 1,
-      reason_codes: ['human_review'],
-      evidence: [{ code: 'term_candidate_evidence', excerpt: '{"excerpt":"content corpus support"}' }],
-    }));
+    await waitFor(() => expect(decide).toHaveBeenCalledWith('7', { decision: 'approve' }));
+  });
+
+  it('runs LLM batches only on request and continues past abstained or missing evidence', async () => {
+    mockBase();
+    vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
+    const batch = vi.spyOn(reviewApi, 'llmLabelsBatch').mockResolvedValueOnce({
+      requested_limit: 25, processed_count: 25, persisted_count: 10, abstained_count: 5,
+      skipped_no_evidence_count: 10, has_more: true, next_cursor: 'opaque/next',
+    }).mockResolvedValueOnce({
+      requested_limit: 25, processed_count: 2, persisted_count: 2, abstained_count: 0,
+      skipped_no_evidence_count: 0, has_more: false, next_cursor: null,
+    });
+    renderPage();
+    const user = userEvent.setup();
+    expect(batch).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole('button', { name: 'Run LLM batch (25 pages)' }));
+    expect(batch).toHaveBeenNthCalledWith(1, null);
+    expect(await screen.findByText('Last LLM batch: 10 saved, 5 abstained, 10 without evidence.')).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: 'Continue LLM batch (25 pages)' }));
+    expect(batch).toHaveBeenNthCalledWith(2, 'opaque/next');
+    expect(await screen.findByRole('button', { name: 'Run LLM batch (25 pages)' })).toBeInTheDocument();
+  });
+
+  it('allows correcting a reviewed term after its statistics expire', async () => {
+    mockBase();
+    vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
+    const term: TermCandidate = {
+      ...termWithoutStatistics(),
+      status: 'approved',
+      reviewed_at: 123,
+    };
+    vi.spyOn(reviewApi, 'termCandidates').mockResolvedValue({ items: [term] });
+    const decide = vi.spyOn(reviewApi, 'termDecision').mockResolvedValue({});
+
+    renderPage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: 'Term Candidates' }));
+    const article = (await screen.findByText('web archive')).closest('article') as HTMLElement;
+    expect(within(article).getByText('Latest review')).toBeInTheDocument();
+    expect(within(article).queryByRole('button', { name: 'Abstain' })).not.toBeInTheDocument();
+    await user.click(within(article).getByRole('button', { name: 'Reject' }));
+
+    await waitFor(() => expect(decide).toHaveBeenCalledWith('7', { decision: 'reject' }));
+    expect(await screen.findByText('Term decision recorded')).toBeInTheDocument();
   });
 });

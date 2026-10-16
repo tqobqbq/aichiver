@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from aichiver.api.app import DIST_INDEX
-from aichiver.composition.api_application import build_api_application
+from aichiver.api.app import create_app
 
 ROOT = Path(__file__).resolve().parents[3]
 FRONTEND_SRC = ROOT / "frontend" / "src"
@@ -18,7 +18,7 @@ def _frontend_source_text() -> str:
 
 
 def test_index_serves_built_console_or_build_instructions() -> None:
-    client = TestClient(build_api_application())
+    client = TestClient(create_app())
 
     response = client.get("/")
 
@@ -35,7 +35,7 @@ def test_index_serves_built_console_or_build_instructions() -> None:
 def test_built_assets_are_mounted_when_dist_exists() -> None:
     if not DIST_INDEX.is_file():
         pytest.skip("frontend dist not built")
-    client = TestClient(build_api_application())
+    client = TestClient(create_app())
     index = client.get("/").text
     marker = 'src="/assets/'
     assert marker in index
@@ -65,7 +65,7 @@ def test_assets_mount_serves_bundles_on_demand(tmp_path: Path) -> None:
         patch("aichiver.api.app.DIST_DIR", fake_dist),
         patch("aichiver.api.app.DIST_INDEX", fake_index),
     ):
-        client = TestClient(build_api_application())
+        client = TestClient(create_app())
         index_response = client.get("/")
         assert index_response.status_code == 200
         assert 'src="/assets/app-abc.js"' in index_response.text
@@ -98,7 +98,6 @@ def test_frontend_sources_cover_console_surfaces() -> None:
     assert "Execution readiness" in source
     assert "Site AI Packages" in source
     assert "Schema & Gate" in source
-    assert "Runtime & Security" in source
     assert "Frontier Queue" in source
     # Crawl, archive search, and the two retained review surfaces.
     assert "Manual Capture" in source
@@ -106,7 +105,7 @@ def test_frontend_sources_cover_console_surfaces() -> None:
     assert "URL Search" in source
     assert "Archived Replay" in source
     assert "Learning Status" in source
-    assert "Unfinished jobs" in source
+    assert "Authoring jobs" in source
     assert "Apex workflow" in source
     assert "Human review" in source
     assert "Package registry" in source
@@ -136,7 +135,7 @@ def test_frontend_does_not_call_removed_endpoints() -> None:
 
 
 def test_no_authentication_surface_is_advertised() -> None:
-    client = TestClient(build_api_application())
+    client = TestClient(create_app())
 
     response = client.get("/api/auth/status")
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import random
@@ -114,19 +113,23 @@ def stratified_interval(
         name: tuple(item for item in data if item.stratum == name)
         for name in sorted({item.stratum for item in data})
     }
-    evidence_digest = _sha256(
-        _canonical_json(
-            [
-                {
-                    "case_id": item.case_id,
-                    "stratum": item.stratum,
-                    "value": item.value,
-                }
-                for item in data
-            ]
-        )
+    evidence = _canonical_json(
+        [
+            {
+                "case_id": item.case_id,
+                "stratum": item.stratum,
+                "value": item.value,
+            }
+            for item in data
+        ]
     )
-    seed = policy.seed ^ int(_sha256(f"{salt}:{evidence_digest}".encode())[:16], 16)
+    # Length framing preserves every seed input without an extra content identity.
+    # Pass an integer: Random(str/bytes) would add its own cryptographic digest.
+    parts = (str(policy.seed).encode("ascii"), salt.encode("utf-8"), evidence)
+    seed = int.from_bytes(
+        b"\x01" + b"".join(len(part).to_bytes(8, "big") + part for part in parts),
+        "big",
+    )
     rng = random.Random(seed)
     samples: list[float] = []
     bootstrap_statistic = series.bootstrap_statistic or series.statistic
@@ -454,10 +457,6 @@ def _canonical_json(value: object) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("ascii")
-
-
-def _sha256(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
 
 
 def _error(code: str, message: str) -> None:

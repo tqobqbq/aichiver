@@ -1,109 +1,89 @@
-# G1：显式单 URL 归档与回放
+# G1：显式单 URL 保存与离线回放
 
-G1 是明确选择的 `URL/request body → Artifact → capture → replay` 路径。它与普通 Site-AI routed fetch
-分离：普通 fetch 默认不写任何内容，只有 package/operator显式调用 archive-capture API才进入 G1。
+G1 通过当前 package 保存指定 GET/POST，再从已验证的 Capture/Artifact graph 离线回放。
+API、CLI 和 seed 共用唯一 PackageRuntime，内容保存由 package 显式决定。
 
-## HTTP 入口
+## 入口
+
+先启动 `make local-serve`，另一个终端执行：
+
+```bash
+make archive-url URL="https://example.com/"
+```
+
+CLI 请求现有 `POST /api/archive/captures`。HTTP 的 method 字段使用小写：
 
 ```http
 POST /api/archive/captures
 Content-Type: application/json
 
-{
-  "url": "https://example.com/",
-  "method": "GET"
-}
+{"url":"https://example.com/","method":"get","max_seconds":300}
 ```
 
-POST archive需要明确body和Content-Type：
+POST 示例：
 
 ```json
 {
   "url": "https://example.com/api",
-  "method": "POST",
-  "body": "{\"id\": 1}",
-  "content_type": "application/json"
+  "method": "post",
+  "body": "{\"id\":1}",
+  "content_type": "application/json",
+  "max_seconds": 300
 }
 ```
 
-控制台 Archive/Crawl页面或 package `ctx.archive.capture(...)` 使用同一显式语义。mounted operator写入口
-是`POST /api/archive/captures`；普通router没有隐式capture适配层。
-
-## 写入边界
-
-一次成功显式archive transaction原子创建或关联：
-
-- domain和GET/POST URL identity；
-- response Artifact；
-- GET或POST capture；
-- POST时的request Artifact和规范Content-Type；`post_captures.request_artifact_id`直接引用该
-  Artifact，不建立request-body中间实体。
-
-GET identity是`(full_domain_id, is_https, path_digest)`；POST identity另含
-`request_content_type_code`。`path`包含query、不含fragment，`path_digest`是canonical path+query的
-完整XXH3-128，以原生UUID定长保存；命中后仍逐字节复核原始`path`。POST body不参与endpoint identity，只参与该次
-capture的request identity。
-
-输入先统一为`canonical_wire_url`，再派生domain/path并持久化。archive写入、查询、回放和Memento只读取
-这一种identity；不尝试Unicode旧格式、percent-decoded变体或`equivalent_persisted_urls`。`%2F`、`%23`
-等reserved escape和query顺序保持身份语义，canonical未命中即本站未命中。
-
-Artifact按单列UUID `content_key`（40-bit size + 88-bit hash）复用，命中不复读payload。平台不创建统一record、package provenance或
-正文去重签名。
-
-## 与 Site-AI runtime 的关系
+HTTP 的 body 是 UTF-8 文本；需要其他 bytes 表示时由 package 自己使用 SDK。GET 不能附带 body/content_type。
+可选 `proxy_url` 由本次 package capture 传给 HTTP helper。
 
 ```text
-router.route → handler.process_url / lifecycle.prepare / lifecycle.trial
-  ├─ ctx.http / ctx.browser                → direct in-process fetch, memory only
-  ├─ ctx.urls.submit                       → GET frontier only
-  ├─ ctx.store_artifact                   → explicit bytes only
-  ├─ ctx.db                               → explicit SQL only
-  └─ ctx.archive.capture/store_response   → G1 replayable graph
+HTTP 参数与 canonical URL
+→ 当前 apex/package
+→ 共享 Runtime 调用 router.select(..., "capture_url", ...)
+→ package 显式抓取与保存
+→ 返回 CaptureRef、普通结果或 None
 ```
 
-package ID、candidate commit OID或handler返回值不会自动进入capture。Validation调用archive API可能产生受当前
-transaction控制的项目数据库写入，但网络/外部效果仍不可rollback；正式持久成功必须等待transaction
-settlement明确完成。
+默认 `DefaultSiteScript.capture_url` 抓取并保存；package 可改写存储行为或返回 `None` 表示 skipped。
+Package 0 的 blacklist 路径不会发起 GET/POST 抓取。成功返回 CaptureRef 时，API 输出 capture kind、十进制字符串 ID 和
+完成时间；不能仅因 HTTP 请求完成就假定 package 一定保存了正文。
 
-图中的 direct networking、root transaction 和 `CaptureRef` 语义见 `docs/script-runtime.md` 与
-`docs/security.md`。worker 是 fully trusted；context adapter 不构成网络或数据库权限边界。
+## 写入与失败
 
-## 回放
+唯一第一方 CaptureWriter 负责规范化、identity、URL 锁、Artifact 存储和 Capture 行。一次 package 根事务写入
+对应 domain/URL、response Artifact、GET/POST Capture；POST request Artifact 直接由 Capture 引用，不增加中间实体。
 
-可分享URL为：
+`store_response` 无条件创建历史 Capture；`store_response_if_changed` 对相同 request identity 的规范化 bytes、
+content type、status 和 final URL 比较，相同则复用旧 Capture。Artifact 的内容身份负责跨 Capture byte 复用，
+package 的站点原生 identity 和语义版本仍由 package 自己决定。
 
-```text
-{APP_ORIGIN}/render/{unix_second}/{canonical_wire_url}
+API 不在 Runtime 返回后另写一份内容事务。正常返回均提交 package 根事务，异常回滚；返回值在 COMMIT 前完成序列化。
+回包丢失或进程退出不能证明回滚，重试可能重复已有写入；先查询相应业务事实，客户端不自动重发。
+validation 使用 archive helper 时只回滚其数据库根事务，不撤销网络、文件或额外连接效果。
+
+标准 HTTP helper 使用宿主共享连接池，每次显式 GET/POST 预约一次 apex quota，cookie 不跨调用保留，deadline 传入网络请求。
+SDK `http`/`browser` 获取 bytes 本身不创建 Capture；保存发生于显式 archive/Artifact/SQL 调用。
+
+## Identity 与回放
+
+URL 只有 `canonical_wire_url` 一种身份。GET key 为 `(full_domain_id, is_https, path_digest)`；POST endpoint
+另含规范 request content type，request body 属于 Capture 请求身份。query 顺序和 reserved escape 保持其身份语义。
+完整整数、Content-Type 与 packfile 格式见[持久化原则](persistence-principles.md)。
+
+GET/POST 始终用 `CaptureRef(kind, id)` 区分。Capture ID 允许 0，浏览器 JSON 使用规范非负十进制字符串，避免精度损失。
+
+分享入口为 `{APP_ORIGIN}/render/{unix_second}/{canonical_wire_url}`。APP origin 返回 wrapper，独立 REPLAY origin
+提供 payload。GET 按 URL 与目标时间选已存 Capture，POST 还匹配规范 Content-Type 和完整 request bytes。
+HTML/CSS/JavaScript 资源重写到归档读取路径，缺失或损坏的 graph 返回失败，不回源。
+历史分页使用 `GET /api/archive/history`；底层 GET 分页查询曾称 Timemap，当前没有独立 Timemap/Timegate HTTP 端点。
+
+离线读取不要求服务运行：
+
+```bash
+make replay-capture KIND=get ID=12 OUTPUT=.artifacts/cap-12.html
 ```
 
-APP origin返回wrapper，REPLAY origin返回payload；二者必须不同。GET按精确URL identity取得已持久化capture
-候选。ordinary nearest 对`(url_id,id)`复合索引做目标秒边界左右各一个`LIMIT 1` probe，最多验证两条候选，
-再按完成秒距离选择；等距取较早秒，同秒不承诺最小ID，也不加载该URL的完整历史。POST replay还要求URL、
-规范Content-Type和完整request bytes匹配。
+这个命令只读取现有 Capture/Artifact，输出 HTML，不创建 Runtime 或发起网络抓取。
+package render 是另一条经 router 执行的自定义展示路径，默认只读归档；其 normal return 仍遵循 live 调用的 COMMIT 规则。
 
-Capture数据库身份是非负`BIGINT`，`0`合法；公开JSON一律输出canonical nonnegative
-decimal string（`"0"`合法，`"00"`非法），避免超过JavaScript `2^53-1`后的精度损失；数据库和
-Python内部继续使用整数。
-
-回放只读取已保存数据：
-
-- 未归档资源返回本站缺失/失败，不回源；
-- Timemap/Timegate只覆盖GET；
-- HTML/CSS/module和动态请求改写到REPLAY origin；
-- Artifact损坏fail closed；
-- 文本解码只影响render interpretation，不改变保存的原始bytes。
-
-## CLI 与验证
-
-本机CLI的精确命令以`python3 -m aichiver.main --help`和当前parser为准；不要从历史script ID、trial
-endpoint或render hook推断API。HTTP mounted真相见`docs/api-route-inventory.md`。
-
-核心integration应证明：
-
-- 显式GET/POST archive原子写入并可离线回放；
-- 普通GET/POST/Playwright routed fetch前后内容表和object bytes不增长；
-- replay缺失不回源；
-- database/Artifact故障不会生成半个capture graph。
-
-平台不提供WARC/WACZ或正文搜索。
+验证应覆盖 package-only GET/POST 写入、条件保存复用、真实提交/回滚及回包丢失、GET/POST identity 不混淆、缺失不回源，
+以及 Artifact 故障不产生可被当作完整数据读取的半个 graph。最终结果见[现状](current-state-and-architecture-debt.md)。

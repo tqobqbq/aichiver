@@ -7,13 +7,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
 
-from aichiver.application.learning.label_authority import (
-    PageLabel,
-    PageLabelSource,
-    authoritative_page_label,
-    page_label_source_code,
-    page_label_target,
-)
+from aichiver.crawl.learning.label_authority import authoritative_page_label, page_label_target
+from aichiver.db.enums import PageLabelSource, TopicPageLabel
 from aichiver.feedback_limits import MAX_FROZEN_CHILD_VALUES
 from aichiver.parsing.primitives.link_context import (
     DOM_REGIONS,
@@ -24,7 +19,9 @@ from aichiver.parsing.primitives.link_context import (
     TEXT_LENGTH_BUCKETS,
     LinkDomContext,
 )
-from aichiver.site_ai.extensions.fast_feedback import FastFeedbackHistory
+from aichiver.crawl.frontier.fast_feedback import FastFeedbackHistory
+from aichiver.crawl.frontier.state import SWEEP_START_CURSOR
+from aichiver.url_identity import canonical_wire_url
 
 from .experiment_artifacts import (
     GROUPING_FIELDS,
@@ -37,7 +34,6 @@ from .experiment_artifacts import (
     _canonical_jsonl,
     _canonical_text,
     _exact_fields,
-    _json_digest,
     _nonnegative_int,
     _optional_bool,
     _optional_intent,
@@ -45,7 +41,6 @@ from .experiment_artifacts import (
     _optional_nonnegative_number,
     _positive_int,
     _positive_unit,
-    _sha256,
     _snapshot_rows,
     _strict_bool,
 )
@@ -136,24 +131,20 @@ class _LabelObservation:
     id: int
     created_at: datetime
     created_at_text: str
-    label: PageLabel
-    source_kind: PageLabelSource
+    label: TopicPageLabel
+    source: PageLabelSource
     sample_weight: float
     provider: str | None
     model: str | None
     prompt_version: str | None
 
-    @property
-    def source_code(self) -> int:
-        return page_label_source_code(self.source_kind)
-
 
 @dataclass(frozen=True, slots=True)
 class _AuthoritativeTarget:
-    label: PageLabel
+    label: TopicPageLabel
     value: float
     trust: float
-    provenance_sha256: str
+    provenance_snapshot: dict[str, object]
     observations: tuple[_LabelObservation, ...]
 
 
@@ -259,17 +250,17 @@ def validate_experiment_records(
     records: tuple[Mapping[str, object], ...],
     *,
     split: Literal["train", "validation", "frozen_test"],
-) -> str:
-    """Strictly validate one raw split and return its canonical input digest."""
+) -> tuple[dict[str, object], ...]:
+    """Strictly validate one raw split and return its detached input rows."""
 
     if split not in {"train", "validation", "frozen_test"}:
         raise ValueError("split must be train, validation, or frozen_test")
-    payloads, digest = _snapshot_rows(records, label=split)
+    payloads = _snapshot_rows(records, label=split)
     _parse_rows(
         payloads,
         split="train" if split == "train" else "validation",
     )
-    return digest
+    return payloads
 
 
 def _partition_sealed_records(
@@ -277,7 +268,7 @@ def _partition_sealed_records(
 ) -> tuple[bytes, bytes]:
     """Split raw sealed rows into canonical, one-to-one input and gold JSONL."""
 
-    payloads, _digest = _snapshot_rows(records, label="sealed records")
+    payloads = _snapshot_rows(records, label="sealed records")
     parsed = _parse_rows(payloads, split="validation")
     inputs = tuple(
         sorted(
@@ -538,7 +529,9 @@ def _optional_target(
         if type(raw) is not dict:
             raise TypeError(f"{label}[{index}] must be an object")
         _exact_fields(raw, _LABEL_FIELDS, label=f"{label}[{index}]")
-        record_id = _positive_int(raw["id"], label="label id")
+        record_id = raw["id"]
+        if isinstance(record_id, bool) or not isinstance(record_id, int) or not -(2**31) <= record_id < 2**31:
+            raise ValueError("label id must be a signed 32-bit integer")
         if record_id in seen:
             raise ValueError("label observation ids must be unique")
         seen.add(record_id)
@@ -573,7 +566,7 @@ def _optional_target(
                 created_at=created_at,
                 created_at_text=created_at_text,
                 label=page_label,
-                source_kind=source,
+                source=source,
                 sample_weight=_positive_unit(
                     raw["sample_weight"],
                     label="sample_weight",
@@ -588,17 +581,15 @@ def _optional_target(
     ordered = tuple(sorted(observations, key=lambda item: item.id))
     selected = authoritative_page_label(ordered)
     assert selected is not None
-    provenance = _json_digest(
-        {
-            "observations": [_label_payload(item) for item in ordered],
-            "authoritative_label_id": selected.id,
-        }
-    )
+    provenance = {
+        "observations": [_label_payload(item) for item in ordered],
+        "authoritative_label_id": selected.id,
+    }
     return _AuthoritativeTarget(
         label=selected.label,
         value=page_label_target(selected.label),
         trust=selected.sample_weight,
-        provenance_sha256=provenance,
+        provenance_snapshot=provenance,
         observations=ordered,
     )
 
@@ -608,7 +599,7 @@ def _label_payload(observation: _LabelObservation) -> dict[str, object]:
         "id": observation.id,
         "created_at": observation.created_at_text,
         "label": observation.label.value,
-        "source_kind": observation.source_kind.value,
+        "source_kind": observation.source.value,
         "sample_weight": observation.sample_weight,
         "provider": observation.provider,
         "model": observation.model,
@@ -761,23 +752,23 @@ def _parse_scheduler_observation(value: object) -> _SchedulerObservation | None:
             label="scheduler_observation.rollover",
         )
         rollover = _RolloverObservation(
-            cursor_before=_nonnegative_int(
+            cursor_before=_sweep_position(
                 rollover_raw["cursor_before"],
                 label="cursor_before",
             ),
-            fixed_tail_before=_nonnegative_int(
+            fixed_tail_before=_sweep_position(
                 rollover_raw["fixed_tail_before"],
                 label="fixed_tail_before",
             ),
-            max_url_id_at_rollover=_nonnegative_int(
+            max_url_id_at_rollover=_sweep_position(
                 rollover_raw["max_url_id_at_rollover"],
                 label="max_url_id_at_rollover",
             ),
-            cursor_after=_nonnegative_int(
+            cursor_after=_sweep_position(
                 rollover_raw["cursor_after"],
                 label="cursor_after",
             ),
-            fixed_tail_after=_nonnegative_int(
+            fixed_tail_after=_sweep_position(
                 rollover_raw["fixed_tail_after"],
                 label="fixed_tail_after",
             ),
@@ -928,7 +919,7 @@ def _latest_source_label(
         (
             observation
             for observation in target.observations
-            if observation.source_kind is source
+            if observation.source is source
         ),
         key=lambda observation: (observation.created_at, observation.id),
         default=None,
@@ -1185,8 +1176,8 @@ def _require_split_contract(
             )
 
 
-def _provenance_digest(records: tuple[_Record, ...]) -> str:
-    rows: list[tuple[str, str, str]] = []
+def _provenance_snapshot(records: tuple[_Record, ...]) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
     for record in records:
         targets: list[tuple[str, _AuthoritativeTarget]] = []
         if isinstance(record, (_PageRecord, _DirectRecord, _AdmissionRecord)):
@@ -1199,10 +1190,14 @@ def _provenance_digest(records: tuple[_Record, ...]) -> str:
                 if child.target is not None
             )
         rows.extend(
-            (record.common.record_id, role, target.provenance_sha256)
+            {
+                "record_id": record.common.record_id,
+                "role": role,
+                "provenance": target.provenance_snapshot,
+            }
             for role, target in targets
         )
-    return _json_digest(sorted(rows))
+    return sorted(rows, key=lambda row: (str(row["record_id"]), str(row["role"])))
 
 
 def _common_output(common: _Common) -> dict[str, object]:
@@ -1215,16 +1210,16 @@ def _common_output(common: _Common) -> dict[str, object]:
 
 def _canonical_target_id(value: object) -> str:
     try:
-        return _sha256(value, label="child_id")
-    except ValueError as exc:
-        raise ValueError(
-            "child_id must be the lowercase sha256 of a canonical target URL"
-        ) from exc
+        if not isinstance(value, str) or canonical_wire_url(value) != value:
+            raise ValueError("noncanonical target URL")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("child_id must be a canonical target URL") from exc
+    return value
 
 
-def _page_label(value: object) -> PageLabel:
+def _page_label(value: object) -> TopicPageLabel:
     try:
-        return PageLabel(value)
+        return TopicPageLabel(value)
     except (TypeError, ValueError) as exc:
         raise ValueError("label must be strong, weak, or irrelevant") from exc
 
@@ -1255,6 +1250,12 @@ def _optional_text(value: object, *, label: str) -> str | None:
     if value is None:
         return None
     return _canonical_text(value, label=label, maximum_bytes=16_384, strip=False)
+
+
+def _sweep_position(value: object, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not SWEEP_START_CURSOR <= value < 2**31:
+        raise ValueError(f"{label} must be a sweep position")
+    return value
 
 
 __all__ = [

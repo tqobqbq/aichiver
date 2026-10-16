@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { useIsFetching, useQueryClient } from '@tanstack/react-query';
+import { useIsFetching, useQueryClient, type Query } from '@tanstack/react-query';
 import {
   Archive,
   BarChart3,
@@ -22,6 +22,7 @@ import { reviewKeys } from '@/features/review/api';
 import { SiteAiPage } from '@/features/site_ai/Page';
 import { siteAiKeys } from '@/features/site_ai/api';
 import { domainKeys } from '@/shared/api/domains';
+import { isLiveQuery, queryRecompute } from '@/shared/api/refresh';
 import { navigate, SpaLink, usePathname } from '@/shared/lib/navigation';
 import { useTheme } from '@/shared/lib/theme';
 
@@ -44,26 +45,42 @@ const AppShell = ({ route, children }: { route: AppRoute; children: ReactNode })
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [updatedAt, setUpdatedAt] = useState(() => new Date());
-  const ownsQuery = useCallback(
-    (root: unknown) => route.queryRoots.some((queryRoot) => queryRoot === root),
+  const [fetchedAt, setFetchedAt] = useState(() => new Date());
+  // Neither refresh reaches content pinned to a commit OID: those bytes are
+  // final for that OID, so re-reading them would only repeat work.
+  const refreshable = useCallback(
+    (query: Query) => route.queryRoots.some((queryRoot) => queryRoot === query.queryKey[0])
+      && isLiveQuery(query),
     [route.queryRoots],
   );
-  const isFetching = useIsFetching({ predicate: (query) => ownsQuery(query.queryKey[0]) });
+  const isFetching = useIsFetching({ predicate: refreshable });
 
-  const refreshCurrent = useCallback(
-    () => queryClient.invalidateQueries({ predicate: (query) => ownsQuery(query.queryKey[0]) }),
-    [ownsQuery, queryClient],
+  // On a timer only live facts are re-read; counts keep the value the backend
+  // measured, which travels with its own timestamp.
+  const refreshLive = useCallback(
+    () => queryClient.invalidateQueries({ predicate: refreshable }),
+    [queryClient, refreshable],
   );
+  // A manual refresh means the operator wants the newest numbers, so queries
+  // carrying display counts run their recompute instead of a plain refetch.
+  const refreshNow = useCallback(() => Promise.all([
+    queryClient.invalidateQueries({
+      predicate: (query) => refreshable(query) && queryRecompute(query) === null,
+    }),
+    ...queryClient.getQueryCache().findAll({ predicate: refreshable }).flatMap((query) => {
+      const recompute = queryRecompute(query);
+      return recompute ? [recompute()] : [];
+    }),
+  ]), [queryClient, refreshable]);
 
   useEffect(() => {
     if (!autoRefresh) return;
-    const timer = window.setInterval(() => void refreshCurrent(), AUTO_REFRESH_MS);
+    const timer = window.setInterval(() => void refreshLive(), AUTO_REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [autoRefresh, refreshCurrent]);
+  }, [autoRefresh, refreshLive]);
 
   useEffect(() => {
-    if (!isFetching) setUpdatedAt(new Date());
+    if (!isFetching) setFetchedAt(new Date());
   }, [isFetching]);
 
   return (
@@ -82,9 +99,9 @@ const AppShell = ({ route, children }: { route: AppRoute; children: ReactNode })
         <header className="app-header">
           <div><p className="eyebrow">Operator Console</p><h1>{route.label}</h1></div>
           <div className="header-tools">
-            <span className="timestamp" aria-live="polite">{isFetching ? 'Refreshing' : updatedAt.toLocaleTimeString()}</span>
-            <label className="toggle compact"><input type="checkbox" checked={autoRefresh} onChange={(event) => setAutoRefresh(event.target.checked)} /><span>Auto refresh</span></label>
-            <button className="icon-button secondary" type="button" onClick={() => void refreshCurrent()} title="Refresh page" aria-label="Refresh page"><RefreshCw size={17} /></button>
+            <span className="timestamp" aria-live="polite" title="Live facts last read; counts show when the backend measured them">{isFetching ? 'Refreshing' : `Live ${fetchedAt.toLocaleTimeString()}`}</span>
+            <label className="toggle compact" title="Re-read live facts every 30 seconds"><input type="checkbox" checked={autoRefresh} onChange={(event) => setAutoRefresh(event.target.checked)} /><span>Auto refresh</span></label>
+            <button className="icon-button secondary" type="button" onClick={() => void refreshNow()} title="Re-read live facts and recompute counts" aria-label="Refresh live facts and recompute counts"><RefreshCw size={17} /></button>
             <button className="icon-button secondary" type="button" onClick={toggleTheme} title={`Use ${theme === 'light' ? 'dark' : 'light'} theme`} aria-label="Toggle theme">
               {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
             </button>

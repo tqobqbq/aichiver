@@ -11,14 +11,20 @@
 
 ## 复现
 
-第三方语料和报告写入 gitignored 的 `.artifacts/`。发布结果时记录代码版本、上游 revision 或 dataset fingerprint 和完整参数。
+以下命令从仓库根目录执行；使用模块入口以确保 `benchmarks` 可导入。
+第三方语料和报告写入 gitignored 的 `.artifacts/`。发布结果时记录代码版本、上游 revision、完整参数与实际输入，
+不为 dataset、HTML、gold 或报告建立摘要身份。
+
+WPT 报告在 `input.text` 中保存一份原始 JSON 文本（包含原有 BOM），以 `selected_case_indices` 记录实际选取顺序；
+直接传入 case iterable 时使用 `input.cases` 保存结构化输入。Dragnet 报告按 page ID 保存一份 HTML/Corrected 原文，
+另记录 split/page ID 选择顺序，跨 split 不重复正文；`--seed` 是默认 `0` 的显式整数。
 
 ```bash
-python3 scripts/benchmark_g2_url_wpt.py \
+rtk proxy python3 -m scripts.benchmark_g2_url_wpt \
   --dataset .artifacts/g2-benchmark/urltestdata.json \
   --output .artifacts/g2-benchmark/url-wpt.json
 
-python3 scripts/benchmark_g2_readable_text.py \
+rtk proxy python3 -m scripts.benchmark_g2_readable_text \
   --dragnet-root .artifacts/codec-benchmark/dragnet_data \
   --split both --all \
   --output .artifacts/g2-benchmark/readable-text-report.json

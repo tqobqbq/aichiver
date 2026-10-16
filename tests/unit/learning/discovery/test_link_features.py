@@ -4,8 +4,9 @@ from aichiver.learning.discovery.features import FeatureNamespace, feature_names
 from aichiver.learning.discovery.link_features import (
     MAX_HTML_LINK_FEATURES,
     extract_html_link_features,
-    hash_link_feature,
+    link_feature_index,
 )
+from aichiver.learning.feature_keys import decode_feature_key
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.parsing.links import extract_document_references
 
@@ -85,5 +86,11 @@ def test_link_feature_vector_is_bounded_and_uses_expected_channels() -> None:
     )
 
 
-def test_link_feature_hash_has_a_frozen_schema_golden_value() -> None:
-    assert hash_link_feature(FeatureNamespace.ANCHOR, "word:river") == 666_628
+def test_link_feature_identity_is_reversible_and_collision_free() -> None:
+    index = link_feature_index(FeatureNamespace.ANCHOR, "word:river")
+    decoded = decode_feature_key(index)
+
+    assert decoded is not None
+    assert decoded.channel == int(FeatureNamespace.ANCHOR)
+    assert decoded.value == "word:river"
+    assert index != link_feature_index(FeatureNamespace.ANCHOR, "word:stream")

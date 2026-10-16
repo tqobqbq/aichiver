@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import secrets
 from dataclasses import dataclass
 from email.message import Message
 
@@ -14,11 +13,12 @@ from aichiver.http_content_type import (
 )
 
 
-DEFAULT_MULTIPART_BOUNDARY = (
+# Archived bodies carry this one boundary instead of the sender's random one,
+# so equal bodies share one identity. It needs no MIME quoting.
+MULTIPART_BOUNDARY = (
     "----Aichiver-v1-7dfcb713a17e4c16b40b697a5558bb73d71003d2f5eebbe0"
 )
 _BOUNDARY_RE = re.compile(r"^[0-9A-Za-z'()+_,\-./:=? ]{1,70}$")
-_FIXED_BOUNDARY_RE = re.compile(r"^[A-Za-z'+\-._][0-9A-Za-z'+\-._]{63}$")
 _HEADER_FIELD_NAME_RE = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _LINE_END_RE = re.compile(rb"\r\n|\n")
 _MAX_CANONICAL_BOUNDARIES = 1_000_000
@@ -46,14 +46,12 @@ class _ParsedContentType:
 def normalize_http_body_identity(
     content_type: str,
     body: bytes,
-    *,
-    fixed_boundary: str | None = None,
 ) -> NormalizedHttpBodyIdentity:
     """Return the persisted identity shared by request and response bodies.
 
     A valid top-level ``boundary`` parameter, on any media type, triggers the
     transformation: matching delimiter lines are rewritten to
-    ``fixed_boundary`` and the parameter is removed from persisted
+    ``MULTIPART_BOUNDARY`` and the parameter is removed from persisted
     Content-Type.  Without that parameter the body is unchanged and the header
     receives only the ordinary Content-Type canonicalization.  A truncated
     body, including one with no delimiter yet, is still a valid archival
@@ -63,43 +61,31 @@ def normalize_http_body_identity(
     if not isinstance(body, bytes):
         raise TypeError("HTTP body must be bytes")
     parsed = _parse_content_type(content_type, request=False)
-    return _normalize_parsed_body_identity(
-        parsed,
-        body,
-        fixed_boundary=fixed_boundary,
-    )
+    return _normalize_parsed_body_identity(parsed, body)
 
 
 def normalize_request_identity(
     content_type: str,
     body: bytes,
-    *,
-    fixed_boundary: str | None = None,
 ) -> NormalizedHttpBodyIdentity:
     """Request-bounded wrapper around :func:`normalize_http_body_identity`."""
 
     if not isinstance(body, bytes):
         raise TypeError("request body must be bytes")
     parsed = _parse_content_type(content_type, request=True)
-    return _normalize_parsed_body_identity(
-        parsed,
-        body,
-        fixed_boundary=fixed_boundary,
-    )
+    return _normalize_parsed_body_identity(parsed, body)
 
 
 def _normalize_parsed_body_identity(
     parsed: _ParsedContentType,
     body: bytes,
-    *,
-    fixed_boundary: str | None,
 ) -> NormalizedHttpBodyIdentity:
     source = parsed.boundary
     if source is None:
         return NormalizedHttpBodyIdentity(parsed.normalized, body)
 
-    replacement = validate_multipart_boundary(fixed_boundary, fixed=True)
-    # Wire input whose top-level token already equals the deployment token is
+    replacement = MULTIPART_BOUNDARY
+    # Wire input whose top-level token already equals the archive token is
     # information-theoretically indistinguishable from a rendered canonical
     # body.  Re-scanning it would let a pre-existing ``--replacement`` payload
     # line become framing on the second pass and could then rewrite unrelated
@@ -123,60 +109,13 @@ def _normalize_parsed_body_identity(
     )
 
 
-def generate_multipart_boundary() -> str:
-    """Generate a high-entropy deployment boundary that needs no MIME quoting."""
 
-    return f"----Aichiver-v1-{secrets.token_hex(24)}"
-
-
-def normalize_request_content_type_identity(
-    content_type: str,
-    *,
-    fixed_boundary: str | None = None,
-) -> str:
-    """Return the persisted request endpoint Content-Type identity.
-
-    Any valid ``boundary`` parameter is removed, independent of media type, and
-    recorded as one bare internal marker.  An already persisted marker is
-    accepted idempotently because endpoint identity can be derived after body
-    normalization.  Body-bearing wire input uses the stricter normalizers and
-    therefore cannot turn a caller-supplied naked marker into a source token.
-    """
-
-    try:
-        boundaryless, marker_present = split_persisted_content_type_identity(
-            content_type
-        )
-    except ValueError:
-        parsed = _parse_content_type(content_type, request=True)
-    else:
-        if marker_present:
-            validate_multipart_boundary(fixed_boundary, fixed=True)
-            return encode_persisted_content_type_identity(
-                boundaryless,
-                has_top_boundary=True,
-            )
-        parsed = _parse_content_type(boundaryless, request=True)
-
-    if parsed.boundary is None:
-        return parsed.normalized
-    validate_multipart_boundary(fixed_boundary, fixed=True)
-    return encode_persisted_content_type_identity(
-        _content_type_without_boundary(parsed),
-        has_top_boundary=True,
-    )
-
-
-def render_http_content_type(
-    content_type: str,
-    *,
-    fixed_boundary: str | None = None,
-) -> str:
-    """Restore a deployment boundary only where the persisted marker exists.
+def render_http_content_type(content_type: str) -> str:
+    """Restore the archive boundary only where the persisted marker exists.
 
     The internal bare ``boundary`` parameter records that capture received a
     real, non-empty top-level boundary without persisting either that random
-    value or the deployment value.  Boundaryless multipart input has no marker
+    value or the archive value.  Boundaryless multipart input has no marker
     and is therefore rendered byte/header-faithfully.  A valid already-rendered
     ``boundary=value`` is also accepted to keep this operation idempotent.
     """
@@ -192,47 +131,30 @@ def render_http_content_type(
     else:
         if not marker_present:
             return boundaryless
-        replacement = validate_multipart_boundary(fixed_boundary, fixed=True)
         parsed = _parse_content_type(boundaryless, request=False)
         parameters = list(parsed.parameters)
-        parameters.append(("boundary", f'"{replacement}"'))
+        parameters.append(("boundary", f'"{MULTIPART_BOUNDARY}"'))
         return _serialize_content_type(parsed.media_type, parameters)
 
     if parsed.boundary is None:
         return parsed.normalized
-    replacement = validate_multipart_boundary(fixed_boundary, fixed=True)
     parameters = [
         (name, value) for name, value in parsed.parameters if name != "boundary"
     ]
-    parameters.append(("boundary", f'"{replacement}"'))
+    parameters.append(("boundary", f'"{MULTIPART_BOUNDARY}"'))
     return _serialize_content_type(
         parsed.media_type,
         parameters,
     )
 
 
-def validate_multipart_boundary(
-    value: object,
-    *,
-    fixed: bool = False,
-) -> str:
-    """Validate an RFC 2046 boundary, or the stricter configured boundary."""
+def _validate_multipart_boundary(value: str) -> str:
+    """Validate one received RFC 2046 boundary."""
 
-    if not isinstance(value, str) or not value:
+    if not value:
         raise ValueError("multipart boundary must be a non-empty string")
-    try:
-        value.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("multipart boundary must contain only ASCII characters") from exc
-    pattern = _FIXED_BOUNDARY_RE if fixed else _BOUNDARY_RE
-    if pattern.fullmatch(value) is None or value.endswith(" "):
-        kind = "configured multipart boundary" if fixed else "multipart boundary"
-        if fixed:
-            raise ValueError(
-                f"{kind} must contain exactly 64 safe ASCII characters "
-                "and must not start with a digit"
-            )
-        raise ValueError(f"{kind} contains invalid characters or exceeds 70 bytes")
+    if _BOUNDARY_RE.fullmatch(value) is None or value.endswith(" "):
+        raise ValueError("multipart boundary contains invalid characters or exceeds 70 bytes")
     return value
 
 
@@ -320,7 +242,7 @@ def _source_boundary_parameter(value: object) -> str:
         raise ValueError(
             "multipart boundary must contain only ASCII characters"
         ) from exc
-    return validate_multipart_boundary(boundary)
+    return _validate_multipart_boundary(boundary)
 
 
 def _serialize_content_type(
@@ -711,13 +633,10 @@ def _iter_lines(body: bytes):
 
 
 __all__ = [
-    "DEFAULT_MULTIPART_BOUNDARY",
+    "MULTIPART_BOUNDARY",
     "NormalizedHttpBodyIdentity",
     "NormalizedRequestIdentity",
-    "generate_multipart_boundary",
     "normalize_http_body_identity",
-    "normalize_request_content_type_identity",
     "normalize_request_identity",
     "render_http_content_type",
-    "validate_multipart_boundary",
 ]

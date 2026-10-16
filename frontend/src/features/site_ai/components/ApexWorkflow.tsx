@@ -3,6 +3,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 import { siteAiApi, siteAiKeys } from '../api';
 import type { SiteAiStartOperation } from '../types';
 import { domainKeys, domainsApi, type DomainItem } from '@/shared/api/domains';
+import { isLiveQuery } from '@/shared/api/refresh';
 import { CursorLoadMore, QueryState } from '@/shared/components/Console';
 import { Panel } from '@/shared/components/Panel';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
@@ -74,7 +75,7 @@ export const ApexWorkflow = ({ onJobStarted }: { onJobStarted: (jobId: number) =
       setInstruction('');
       onJobStarted(receipt.job_id);
       pushToast({ kind: 'success', title: `Workflow #${receipt.job_id} started` });
-      void queryClient.invalidateQueries({ queryKey: siteAiKeys.all });
+      void queryClient.invalidateQueries({ queryKey: siteAiKeys.all, predicate: isLiveQuery });
     },
     onError: (error) => pushError('Unable to start Site-AI workflow', error),
   });
@@ -102,7 +103,19 @@ export const ApexWorkflow = ({ onJobStarted }: { onJobStarted: (jobId: number) =
           <label className="field grow"><span>Instruction</span><input value={instruction} onChange={(event) => setInstruction(event.target.value)} placeholder="Optional generation context" /></label>
           <button type="submit" disabled={startJob.isPending || routingCanceled || packageStateUnknown}>{startJob.isPending ? 'Starting' : 'Start'}</button>
         </form>
-        {selectedApex ? <><dl className="kv-grid site-ai-binding"><dt>Current</dt><dd>package #{selectedApex.site_ai_package_id}{currentPackage ? ` · ${currentPackage.status}` : ''}</dd><dt>Pending</dt><dd>{selectedApex.pending_site_ai_package_id === null ? 'none' : `package #${selectedApex.pending_site_ai_package_id}`}</dd><dt>Waiting</dt><dd>{selectedApex.site_ai_package_waiting ? 'yes' : 'no'}</dd></dl><div className="notice">{routingMessage}</div></> : null}
+        {selectedApex ? <>
+          <dl className="kv-grid site-ai-binding">
+            <dt>Current</dt><dd>package #{selectedApex.site_ai_package_id}{currentPackage ? ` · ${currentPackage.status}` : ''}</dd>
+            <dt>Pending</dt><dd>{selectedApex.pending_site_ai_package_id === null ? 'none' : `package #${selectedApex.pending_site_ai_package_id}`}</dd>
+            <dt>Waiting</dt><dd>{selectedApex.site_ai_package_waiting ? 'yes' : 'no'}</dd>
+            <dt>Successes</dt><dd>{selectedApex.success_count}</dd>
+            <dt>Failures</dt><dd>{selectedApex.failure_count}</dd>
+            <dt>Authoring score</dt><dd>{selectedApex.score}</dd>
+            <dt>Next threshold</dt><dd>{selectedApex.next_threshold ?? 'No further automatic runs'}</dd>
+            <dt>Automatic authoring runs</dt><dd>{selectedApex.automatic_authoring_count}</dd>
+          </dl>
+          <div className="notice">{routingMessage}</div>
+        </> : null}
         <CursorLoadMore hasMore={domains.hasNextPage} loading={domains.isFetchingNextPage} error={cursorLoadError(domains)} onLoad={() => void domains.fetchNextPage()} onRetry={() => void domains.fetchNextPage()} label="More apex domains" />
       </QueryState>
     </Panel>

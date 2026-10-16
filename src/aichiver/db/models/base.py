@@ -3,11 +3,16 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import BigInteger, Integer, SmallInteger
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy import BigInteger, Identity, Integer, SmallInteger, func
+from sqlalchemy.orm import DeclarativeBase, MappedColumn, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 from aichiver.db.enums import CodedStrEnum
+from aichiver.integer_limits import (
+    SIGNED_INT16_MIN,
+    SIGNED_INT32_MIN,
+    SIGNED_INT64_MIN,
+)
 from aichiver.time import (
     decode_project_second,
     encode_deadline_project_second,
@@ -16,6 +21,8 @@ from aichiver.time import (
 
 
 PROJECT_SECOND_NOW_SQL = "public.aichiver_project_second(CURRENT_TIMESTAMP)"
+# The database clock as one ProjectSecond, for scheduling decisions in SQL.
+DATABASE_PROJECT_SECOND = func.public.aichiver_project_second(func.clock_timestamp())
 
 
 class Base(DeclarativeBase):
@@ -27,6 +34,36 @@ class Base(DeclarativeBase):
 SignedInt16 = SmallInteger
 SignedInt32 = Integer
 SignedInt64 = BigInteger
+
+# High-throughput identities cache a block of IDs per session. Every narrower
+# or low-rate identity keeps PostgreSQL's cache of 1 so process churn cannot
+# waste a material share of its finite ID space.
+HIGH_THROUGHPUT_SEQUENCE_CACHE = 1024
+
+_SIGNED_MINIMUM = {
+    SignedInt16: SIGNED_INT16_MIN,
+    SignedInt32: SIGNED_INT32_MIN,
+    SignedInt64: SIGNED_INT64_MIN,
+}
+
+
+def surrogate_id(
+    id_type: type[Integer],
+    *,
+    cache: int | None = None,
+) -> MappedColumn[int]:
+    """Map a surrogate primary key numbered upward from its type minimum.
+
+    Surrogate IDs carry no meaning in their sign or magnitude, so the identity
+    spans the whole signed range instead of only its positive half.
+    """
+
+    minimum = _SIGNED_MINIMUM[id_type]
+    return mapped_column(
+        id_type,
+        Identity(start=minimum, minvalue=minimum, cache=cache),
+        primary_key=True,
+    )
 
 
 class ProjectSecond(TypeDecorator[datetime]):
@@ -42,8 +79,6 @@ class ProjectSecond(TypeDecorator[datetime]):
     cache_ok = True
 
     def __init__(self, deadline: bool = False) -> None:
-        if not isinstance(deadline, bool):
-            raise TypeError("deadline must be a boolean")
         self.deadline = deadline
         super().__init__()
 
@@ -83,35 +118,15 @@ class SignedInt16Enum(TypeDecorator[CodedStrEnum]):
     """Persist one :class:`CodedStrEnum` as PostgreSQL ``SMALLINT``.
 
     ORM reads return the declared enum class, while binds accept that class or
-    its public wire string.  Accepting strings keeps request-boundary and
-    compare-and-swap code concise without exposing numeric codes to callers.
+    its public wire string, so request-boundary code needs no conversion.
     """
 
     impl = SmallInteger
     cache_ok = True
 
-    def __init__(
-        self,
-        enum_type: type[CodedStrEnum],
-        *,
-        unknown_result: CodedStrEnum | None = None,
-    ) -> None:
-        if not isinstance(enum_type, type) or not issubclass(enum_type, CodedStrEnum):
-            raise TypeError("enum_type must derive from CodedStrEnum")
-        if unknown_result is not None and not isinstance(unknown_result, enum_type):
-            raise TypeError("unknown_result must belong to enum_type")
-        members_by_code: dict[int, CodedStrEnum] = {}
-        for member in enum_type:
-            if member.code in members_by_code:
-                raise ValueError(
-                    f"duplicate code {member.code} in {enum_type.__name__}"
-                )
-            members_by_code[member.code] = member
-        if not members_by_code:
-            raise ValueError("coded enum must declare at least one member")
+    def __init__(self, enum_type: type[CodedStrEnum]) -> None:
         self.enum_type = enum_type
-        self._members_by_code = members_by_code
-        self._unknown_result = unknown_result
+        self._members_by_code = {member.code: member for member in enum_type}
         super().__init__()
 
     @property
@@ -119,40 +134,7 @@ class SignedInt16Enum(TypeDecorator[CodedStrEnum]):
         return self.enum_type
 
     def process_bind_param(self, value: object, dialect: Any) -> int | None:
-        del dialect
-        if value is None:
-            return None
-        if isinstance(value, CodedStrEnum) and not isinstance(value, self.enum_type):
-            raise TypeError(
-                f"expected {self.enum_type.__name__}, got {type(value).__name__}"
-            )
-        try:
-            member = value if isinstance(value, self.enum_type) else self.enum_type(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"invalid {self.enum_type.__name__} wire value: {value!r}"
-            ) from exc
-        if member is self._unknown_result:
-            raise ValueError(
-                f"invalid {self.enum_type.__name__} wire value: {value!r}"
-            )
-        return member.code
+        return None if value is None else self.enum_type(value).code
 
-    def process_result_value(
-        self,
-        value: object,
-        dialect: Any,
-    ) -> CodedStrEnum | None:
-        del dialect
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(
-                f"invalid stored {self.enum_type.__name__} code: {value!r}"
-            )
-        member = self._members_by_code.get(value)
-        if member is not None:
-            return member
-        if self._unknown_result is not None:
-            return self._unknown_result
-        raise ValueError(f"unknown stored {self.enum_type.__name__} code: {value}")
+    def process_result_value(self, value: object, dialect: Any) -> CodedStrEnum | None:
+        return None if value is None else self._members_by_code[value]

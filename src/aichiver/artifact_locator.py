@@ -14,9 +14,7 @@ from __future__ import annotations
 
 ARTIFACT_FILE_ID_BITS = 23
 ARTIFACT_OFFSET_BITS = 40
-ARTIFACT_FILE_ID_LIMIT = 1 << ARTIFACT_FILE_ID_BITS
 ARTIFACT_OFFSET_LIMIT = 1 << ARTIFACT_OFFSET_BITS
-MAX_ARTIFACT_FILE_ID = ARTIFACT_FILE_ID_LIMIT - 1
 MAX_ARTIFACT_OFFSET = ARTIFACT_OFFSET_LIMIT - 1
 MAX_ARTIFACT_ID = (1 << 63) - 1
 EMPTY_ARTIFACT_FILE_ID = 0
@@ -68,24 +66,6 @@ def artifact_id_wire(artifact_id: int) -> str:
     return str(_artifact_id(artifact_id))
 
 
-def parse_artifact_id_wire(value: object) -> int:
-    """Parse a canonical unsigned decimal Artifact id, including ``"0"``."""
-
-    if (
-        not isinstance(value, str)
-        or not value
-        or not value.isascii()
-        or not value.isdecimal()
-        or (len(value) > 1 and value.startswith("0"))
-    ):
-        raise ValueError(
-            "artifact id must be a canonical non-negative decimal string"
-        )
-    artifact_id = int(value)
-    _artifact_id(artifact_id)
-    return artifact_id
-
-
 def _artifact_id(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError("artifact id must be an integer")
@@ -111,18 +91,15 @@ def _non_negative_int(value: object, *, name: str) -> int:
 
 __all__ = [
     "ARTIFACT_FILE_ID_BITS",
-    "ARTIFACT_FILE_ID_LIMIT",
     "ARTIFACT_OFFSET_BITS",
     "ARTIFACT_OFFSET_LIMIT",
     "EMPTY_ARTIFACT_FILE_ID",
     "EMPTY_ARTIFACT_ID",
-    "MAX_ARTIFACT_FILE_ID",
     "MAX_ARTIFACT_ID",
     "MAX_ARTIFACT_OFFSET",
     "artifact_file_id",
     "artifact_id_wire",
     "artifact_offset",
     "pack_artifact_id",
-    "parse_artifact_id_wire",
     "unpack_artifact_id",
 ]

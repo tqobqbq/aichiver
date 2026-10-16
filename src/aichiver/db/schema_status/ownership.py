@@ -6,9 +6,9 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
 from aichiver.db.models import Base
+from aichiver.db.schema import PROJECT_SECOND_FUNCTION_NAME
 from aichiver.db.schema_status.tables import (
     ALEMBIC_VERSION_TABLE,
-    _PROJECT_SECOND_FUNCTION_NAME,
 )
 
 
@@ -101,7 +101,7 @@ def _owner_drift(
               AND pg_catalog.oidvectortypes(function_proc.proargtypes) =
                   'timestamp with time zone'
             """),
-            {"function_name": _PROJECT_SECOND_FUNCTION_NAME},
+            {"function_name": PROJECT_SECOND_FUNCTION_NAME},
         )
         .mappings()
         .all()

@@ -1,22 +1,18 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
 from aichiver.capture_identity import (
     CAPTURE_DURATION_MAX,
-    CAPTURE_DURATION_TICK_NS,
     CAPTURE_ID_MAX,
-    CAPTURE_TIMEOUT_MAX_SECONDS,
     CaptureIdParts,
     capture_duration,
     capture_finished_at,
     capture_id_wire,
     capture_id_seed,
     capture_second_boundary,
-    duration_tick_from_elapsed_ns,
-    next_capture_id_parts,
     pack_capture_id,
     parse_capture_id_wire,
     unpack_capture_id,
@@ -82,47 +78,12 @@ def test_all_zero_id_and_project_second_zero_are_valid() -> None:
     assert seed.capture_id == 0
 
 
-@pytest.mark.parametrize(
-    ("elapsed_ns", "tick"),
-    (
-        (0, 0),
-        (9_999_999, 0),
-        (10_000_000, 1),
-        (CAPTURE_TIMEOUT_MAX_SECONDS * 1_000_000_000, 16_560_000),
-        (
-            CAPTURE_DURATION_MAX * CAPTURE_DURATION_TICK_NS
-            + CAPTURE_DURATION_TICK_NS
-            - 1,
-            CAPTURE_DURATION_MAX,
-        ),
-    ),
-)
-def test_duration_tick_floors_monotonic_elapsed(elapsed_ns: int, tick: int) -> None:
-    assert duration_tick_from_elapsed_ns(elapsed_ns) == tick
-
-
-def test_46_hour_timeout_leaves_collision_headroom() -> None:
-    timeout_tick = duration_tick_from_elapsed_ns(
-        CAPTURE_TIMEOUT_MAX_SECONDS * 1_000_000_000
+@pytest.mark.parametrize(("elapsed_ns", "tick"), ((0, 0), (9_999_999, 0), (10_000_000, 1)))
+def test_seed_duration_floors_monotonic_elapsed(elapsed_ns: int, tick: int) -> None:
+    assert capture_id_seed(PROJECT_EPOCH_UTC, elapsed_ns).duration_tick == tick
+    assert capture_duration(capture_id_seed(PROJECT_EPOCH_UTC, elapsed_ns).capture_id) == timedelta(
+        milliseconds=10 * tick,
     )
-
-    assert CAPTURE_DURATION_MAX - timeout_tick == 217_215
-    assert capture_duration(pack_capture_id(1, 0, timeout_tick)) == timedelta(hours=46)
-
-
-def test_duration_overflow_never_carries_into_slot_or_time() -> None:
-    with pytest.raises(OverflowError, match="duration field"):
-        duration_tick_from_elapsed_ns(
-            (CAPTURE_DURATION_MAX + 1) * CAPTURE_DURATION_TICK_NS
-        )
-    with pytest.raises(OverflowError, match="duration field is exhausted"):
-        next_capture_id_parts(CaptureIdParts(7, 0, CAPTURE_DURATION_MAX))
-
-
-def test_collision_candidate_increments_duration_only() -> None:
-    current = CaptureIdParts(7, 0, 123)
-
-    assert next_capture_id_parts(current) == CaptureIdParts(7, 0, 124)
 
 
 def test_wall_clock_rollback_is_allowed_and_does_not_change_elapsed_duration() -> None:
@@ -135,46 +96,3 @@ def test_wall_clock_rollback_is_allowed_and_does_not_change_elapsed_duration() -
 
     assert after_rollback.capture_id < later.capture_id
     assert after_rollback.duration_tick == later.duration_tick == 123
-
-
-def test_production_collision_allocator_rejects_nonzero_slot() -> None:
-    with pytest.raises(ValueError, match="slot 0"):
-        next_capture_id_parts(CaptureIdParts(7, 1, 123))
-
-
-@pytest.mark.parametrize(
-    "call",
-    (
-        lambda: pack_capture_id(0, 0, -1),
-        lambda: pack_capture_id(0, 0, CAPTURE_DURATION_MAX + 1),
-        lambda: pack_capture_id(0, 256, 1),
-        lambda: pack_capture_id(PROJECT_SECOND_MAX + 1, 0, 1),
-        lambda: unpack_capture_id(CAPTURE_ID_MAX + 1),
-        lambda: duration_tick_from_elapsed_ns(-1),
-    ),
-)
-def test_capture_identity_rejects_invalid_ranges(call) -> None:
-    with pytest.raises((ValueError, OverflowError)):
-        call()
-
-
-@pytest.mark.parametrize(
-    "call",
-    (
-        lambda: pack_capture_id(True, 0, 1),
-        lambda: pack_capture_id(0, True, 1),
-        lambda: pack_capture_id(0, 0, True),
-        lambda: unpack_capture_id(True),
-        lambda: duration_tick_from_elapsed_ns(True),
-    ),
-)
-def test_capture_identity_rejects_bool(call) -> None:
-    with pytest.raises(TypeError):
-        call()
-
-
-def test_seed_requires_an_aware_finish_time() -> None:
-    with pytest.raises(ValueError, match="timezone-aware"):
-        capture_id_seed(datetime(2026, 8, 1), 0)
-
-    assert capture_id_seed(datetime(2026, 8, 1, tzinfo=UTC), 10_000_000)

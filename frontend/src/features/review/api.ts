@@ -1,6 +1,7 @@
 import { getJson, postJson, queryString } from '@/shared/api/client';
 import type {
   LearningStatusPayload,
+  LLMBatchResult,
   PageLabelPayload,
   TermCandidatesPayload,
   TermDecisionPayload,
@@ -29,9 +30,11 @@ export const reviewApi = {
       label: PageLabelPayload['label'];
       source: 'human';
     }>('/api/topic-review/labels', payload),
+  llmLabelsBatch: (cursor: string | null = null, limit = 25) =>
+    postJson<LLMBatchResult>('/api/topic-review/llm-labels/batch', { limit, cursor }),
   termCandidates: () =>
     getJson<TermCandidatesPayload>('/api/topic-review/term-candidates'),
-  termDecision: (candidateId: number, payload: TermDecisionPayload) =>
+  termDecision: (candidateId: string, payload: TermDecisionPayload) =>
     postJson(`/api/topic-review/term-candidates/${candidateId}/decision`, payload),
   learningStatus: () =>
     getJson<LearningStatusPayload>('/api/topic-review/status'),

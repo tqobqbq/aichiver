@@ -1,53 +1,42 @@
-"""Homogeneous FTRL ensembles with deterministic online bootstrap weights."""
+"""Homogeneous sparse-FTRL ensembles with an explicit cyclic update schedule."""
 
 from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-import hashlib
 import math
 from threading import RLock
 from typing import Iterable
 
 from aichiver.learning.model.ftrl import (
-    HashedFtrlModel,
-    ModelPrediction,
-    _unique_indices,
+    SparseFtrlModel,
     validate_sample_weight,
 )
 from aichiver.learning.model.schemas import ExtractorFeatureSchema
 
 
 DEFAULT_MEMBER_COUNT = 3
-BOOTSTRAP_CONTRACT = "sha256-poisson-1-v1"
-_POISSON_LAMBDA = 1.0
-_MAX_BOOTSTRAP_MULTIPLICITY = 32
+BOOTSTRAP_CONTRACT = "explicit-cyclic-multiplicity-v1"
+_MULTIPLICITY_CYCLE = (0, 1, 2, 1, 1, 0, 3, 1, 0, 2, 1, 1, 0, 1, 2, 1)
+_MEMBER_PHASE_STRIDE = 5
 
 
 @dataclass(frozen=True, slots=True)
 class EnsemblePrediction:
-    """Bounded ensemble output and conservative local evidence summary."""
-
     mean_expected_value: float
     member_disagreement: float
     ensemble_agreement: float
     evidence_count: int
-    feature_coverage: float
     feature_support: float
-    prequential_mae: float
-    estimated_accuracy: float
     mean_confidence: float
-    channel_coverage: tuple[tuple[str, float], ...]
-    member_expected_values: tuple[float, ...]
-    member_update_counts: tuple[int, ...]
 
 
 @dataclass(slots=True)
 class OnlineBootstrapEnsemble:
-    """Three-by-default identical models trained by hash-derived Poisson weights."""
+    """Train homogeneous members with a declared, inspectable cyclic schedule."""
 
-    members: tuple[HashedFtrlModel, ...]
-    bootstrap_seed: str
+    members: tuple[SparseFtrlModel, ...]
+    bootstrap_phase: int = 0
     sample_count: int = 0
     _lock: RLock = field(default_factory=RLock, init=False, repr=False)
 
@@ -55,32 +44,32 @@ class OnlineBootstrapEnsemble:
         members = tuple(self.members)
         if not members:
             raise ValueError("ensemble must contain at least one member")
-        if any(type(member) is not HashedFtrlModel for member in members):
-            raise TypeError("ensemble members must be HashedFtrlModel instances")
+        if any(type(member) is not SparseFtrlModel for member in members):
+            raise TypeError("ensemble members must be SparseFtrlModel instances")
         signatures = {_hyperparameter_signature(member) for member in members}
         if len(signatures) != 1:
             raise ValueError("ensemble members must use identical hyperparameters")
-        schemas = {member.feature_schema for member in members}
-        if len(schemas) != 1:
+        schema = members[0].feature_schema
+        if any(member.feature_schema != schema for member in members[1:]):
             raise ValueError("ensemble members must use an identical feature schema")
-        if not isinstance(self.bootstrap_seed, str) or not self.bootstrap_seed:
-            raise ValueError("bootstrap_seed must be non-empty text")
-        if len(self.bootstrap_seed.encode("utf-8")) > 256:
-            raise ValueError("bootstrap_seed is too long")
-        if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int):
-            raise TypeError("sample_count must be an integer")
-        if self.sample_count < 0:
-            raise ValueError("sample_count must be non-negative")
-        if any(member.update_count > self.sample_count for member in members):
+        phase = _nonnegative_int(self.bootstrap_phase, label="bootstrap_phase")
+        if phase >= len(_MULTIPLICITY_CYCLE):
+            raise ValueError(
+                f"bootstrap_phase must be in [0, {len(_MULTIPLICITY_CYCLE)})"
+            )
+        sample_count = _nonnegative_int(self.sample_count, label="sample_count")
+        if any(member.update_count > sample_count for member in members):
             raise ValueError("member updates cannot exceed ensemble sample_count")
         object.__setattr__(self, "members", members)
+        object.__setattr__(self, "bootstrap_phase", phase)
+        object.__setattr__(self, "sample_count", sample_count)
 
     @classmethod
     def create(
         cls,
         *,
         feature_schema: ExtractorFeatureSchema,
-        bootstrap_seed: str,
+        bootstrap_phase: int = 0,
         member_count: int = DEFAULT_MEMBER_COUNT,
         alpha: float = 0.05,
         beta: float = 1.0,
@@ -95,7 +84,7 @@ class OnlineBootstrapEnsemble:
             raise TypeError("feature_schema must be an ExtractorFeatureSchema")
         return cls(
             tuple(
-                HashedFtrlModel(
+                SparseFtrlModel(
                     feature_schema=feature_schema,
                     alpha=alpha,
                     beta=beta,
@@ -104,7 +93,7 @@ class OnlineBootstrapEnsemble:
                 )
                 for _ in range(member_count)
             ),
-            bootstrap_seed=bootstrap_seed,
+            bootstrap_phase=bootstrap_phase,
         )
 
     @property
@@ -121,13 +110,9 @@ class OnlineBootstrapEnsemble:
             return tuple(member.update_count for member in self.members)
 
     def predict(self, x: Iterable[int]) -> EnsemblePrediction:
-        features = tuple(x)
         with self._lock:
-            indices = _unique_indices(
-                features,
-                hash_dim=self.feature_schema.hash_dim,
-            )
-            return self._predict_unlocked(indices)
+            indices, groups = self.feature_schema.group_indices(x)
+            return self._predict_unlocked(indices, groups)
 
     def update(
         self,
@@ -136,34 +121,29 @@ class OnlineBootstrapEnsemble:
         *,
         sample_weight: float = 1.0,
     ) -> EnsemblePrediction:
-        features = tuple(x)
         weight = validate_sample_weight(sample_weight)
         reward_value = float(reward)
         if not math.isfinite(reward_value):
             raise ValueError("reward must be finite")
         bounded_reward = max(0.0, min(1.0, reward_value))
-        indices = _unique_indices(
-            features,
-            hash_dim=self.feature_schema.hash_dim,
-        )
+        indices, groups = self.feature_schema.group_indices(x)
         with self._lock, ExitStack() as member_locks:
             for member in self.members:
                 member_locks.enter_context(member._lock)
-            prediction = self._predict_unlocked(indices)
+            prediction = self._predict_unlocked(indices, groups)
             if weight == 0.0:
                 return prediction
             sample_index = self.sample_count
-            multiplicities = tuple(
-                bootstrap_multiplicity(
-                    self.bootstrap_seed,
-                    sample_index=sample_index,
-                    member_index=member_index,
+            effective_weights = tuple(
+                validate_sample_weight(
+                    weight
+                    * bootstrap_multiplicity(
+                        self.bootstrap_phase,
+                        sample_index=sample_index,
+                        member_index=member_index,
+                    )
                 )
                 for member_index in range(len(self.members))
-            )
-            effective_weights = tuple(
-                validate_sample_weight(weight * multiplicity)
-                for multiplicity in multiplicities
             )
             prepared_updates = tuple(
                 member._prepare_update_unlocked(
@@ -186,9 +166,11 @@ class OnlineBootstrapEnsemble:
             self.sample_count += 1
             return prediction
 
-    def _predict_unlocked(self, indices: tuple[int, ...]) -> EnsemblePrediction:
+    def _predict_unlocked(
+        self, indices: tuple[int, ...], groups: tuple[tuple[int, ...], ...],
+    ) -> EnsemblePrediction:
         predictions = tuple(
-            member._predict_with_confidence_from_validated_indices(indices)
+            member._predict_grouped(indices, groups)
             for member in self.members
         )
         expected_values = tuple(item.expected_reward for item in predictions)
@@ -199,63 +181,28 @@ class OnlineBootstrapEnsemble:
             member_disagreement=disagreement,
             ensemble_agreement=max(0.0, min(1.0, 1.0 - disagreement)),
             evidence_count=min(item.evidence_count for item in predictions),
-            feature_coverage=min(item.feature_coverage for item in predictions),
             feature_support=min(item.feature_support for item in predictions),
-            prequential_mae=max(item.prequential_mae for item in predictions),
-            estimated_accuracy=min(item.estimated_accuracy for item in predictions),
             mean_confidence=(
                 math.fsum(item.confidence for item in predictions) / len(predictions)
             ),
-            channel_coverage=_channel_coverage(predictions),
-            member_expected_values=expected_values,
-            member_update_counts=tuple(member.update_count for member in self.members),
         )
 
 
 def bootstrap_multiplicity(
-    seed: str,
+    phase: int,
     *,
     sample_index: int,
     member_index: int,
 ) -> int:
-    """Return a deterministic Poisson(1) multiplicity for one member/sample."""
+    """Return one transparent cyclic multiplicity without a hash or RNG state."""
 
-    if not isinstance(seed, str) or not seed:
-        raise ValueError("seed must be non-empty text")
-    sample = _nonnegative_int(sample_index, label="sample_index")
-    member = _nonnegative_int(member_index, label="member_index")
-    digest = hashlib.sha256(
-        f"{seed}\0{sample}\0{member}".encode("utf-8")
-    ).digest()
-    uniform = (int.from_bytes(digest[:8], "big") + 0.5) / 2**64
-    probability = math.exp(-_POISSON_LAMBDA)
-    cumulative = probability
-    multiplicity = 0
-    while uniform > cumulative and multiplicity < _MAX_BOOTSTRAP_MULTIPLICITY:
-        multiplicity += 1
-        probability *= _POISSON_LAMBDA / multiplicity
-        cumulative += probability
-    return multiplicity
+    index = (
+        phase + sample_index + member_index * _MEMBER_PHASE_STRIDE
+    ) % len(_MULTIPLICITY_CYCLE)
+    return _MULTIPLICITY_CYCLE[index]
 
 
-def _channel_coverage(
-    predictions: tuple[ModelPrediction, ...],
-) -> tuple[tuple[str, float], ...]:
-    names = sorted(
-        {
-            name
-            for prediction in predictions
-            for name, _coverage in prediction.channel_coverage
-        }
-    )
-    rows = [dict(prediction.channel_coverage) for prediction in predictions]
-    return tuple(
-        (name, min(row.get(name, 0.0) for row in rows))
-        for name in names
-    )
-
-
-def _hyperparameter_signature(model: HashedFtrlModel) -> tuple[float, ...]:
+def _hyperparameter_signature(model: SparseFtrlModel) -> tuple[float, ...]:
     return (model.alpha, model.beta, model.l1, model.l2)
 
 

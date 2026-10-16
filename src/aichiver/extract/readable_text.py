@@ -5,17 +5,6 @@ from html.parser import HTMLParser
 from aichiver.extract.primitives.lexical import lexical_tokens
 
 
-READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
-    "extractor": "aichiver-readable-html-text-fallback",
-    "version": "2026-07-29.1",
-    "input": "artifact_preview",
-    "template_noise_policy": "skip_non_content_tags_and_template_regions",
-    "retention_policy": "diagnostic_response_only",
-    "content_indexing": "disabled",
-    "search_surface": "metadata_only_not_body_index",
-}
-
-
 READABILITY_SIGNAL_VERSION = "2026-07-29.1"
 TEXT_BLOCK_DENSITY_PROFILE = "boilerpipe-inspired-readable-text-block-density-v1"
 

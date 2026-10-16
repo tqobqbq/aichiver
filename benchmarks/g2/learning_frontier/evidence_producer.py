@@ -7,7 +7,6 @@ primitive facts stay missing so the rollout evaluator can fail closed.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from collections import defaultdict
@@ -34,6 +33,7 @@ from .runtime_trace import (
     RpcCallEvent,
     RuntimeLearningMode,
     RuntimeTraceBindings,
+    runtime_facts_equal,
     ShadowCaseEvent,
     SweepCaseEvent,
     SweepCasOutcome,
@@ -104,11 +104,11 @@ def produce_rollout_evidence(
     assertions = (
         _offline_assertions(rows)
         + _runtime_assertions(trace)
-        + _conformance_assertions(
-            sealed_evaluation.run_output.challenge.code_sha256
-        )
+        + _conformance_assertions(sealed_evaluation.source_snapshot)
     )
-    metrics = tuple(sorted(offline + runtime, key=lambda item: (item.metric, item.slice_name)))
+    metrics = tuple(
+        sorted(offline + runtime, key=lambda item: (item.metric, item.slice_name))
+    )
     return EvidenceBundle(
         metrics=metrics,
         assertions=tuple(sorted(assertions, key=lambda item: item.assertion)),
@@ -116,8 +116,10 @@ def produce_rollout_evidence(
     )
 
 
-def _conformance_assertions(code_sha256: str) -> tuple[AssertionEvidence, ...]:
-    cases = no_online_propensity_cases(expected_code_sha256=code_sha256)
+def _conformance_assertions(
+    source_snapshot: dict[str, object],
+) -> tuple[AssertionEvidence, ...]:
+    cases = no_online_propensity_cases(expected_source_snapshot=source_snapshot)
     return (
         AssertionEvidence(
             "admission.no_online_propensity_claim",
@@ -148,18 +150,14 @@ def _join_sealed(
 def _decode_bound_trace(output: SealedRunOutput) -> FinalizedRuntimeTrace:
     profile = decode_runtime_trace_run_profile(output.run_profile)
     challenge = output.challenge
-    if profile.challenge_id != challenge.challenge_id or profile.sha256 != challenge.run_profile_sha256:
-        _error("runtime_trace_run_profile_mismatch", "run profile differs from challenge")
+    if profile.challenge_id != challenge.challenge_id or not runtime_facts_equal(
+        profile.as_dict(), challenge.manifest.run_profile
+    ):
+        _error(
+            "runtime_trace_run_profile_mismatch", "run profile differs from challenge"
+        )
     bindings = RuntimeTraceBindings(
-        input_sha256=challenge.input_sha256,
-        gold_sha256=challenge.gold_sha256,
-        rollout_policy_sha256=challenge.rollout_policy_sha256,
-        experiment_config_sha256=challenge.experiment_config_sha256,
-        code_sha256=challenge.code_sha256,
-        feature_schema_sha256=challenge.feature_schema_sha256,
-        model_sha256=challenge.model_sha256,
-        environment_sha256=challenge.environment_sha256,
-        run_profile_sha256=challenge.run_profile_sha256,
+        challenge_id=challenge.challenge_id, run_profile=profile
     )
     return decode_and_verify_runtime_trace(
         output.runtime_trace,
@@ -210,7 +208,9 @@ def _offline_metrics(
             for row in members
             if row.get("human_label") is not None and row.get("llm_label") is not None
         )
-        _add(result, "page.human_llm_agreement", slice_name, ANNOTATION_AUDIT, agreement)
+        _add(
+            result, "page.human_llm_agreement", slice_name, ANNOTATION_AUDIT, agreement
+        )
 
     directs = [row for row in rows if row["kind"] == "html_link_direct"]
     rankings: dict[str, list[dict[str, object]]] = defaultdict(list)
@@ -241,7 +241,7 @@ def _offline_metrics(
             )
             ranking_data.append(
                 EvidenceDatum(
-                    _sha256(f"direct-ranking:{ranking_id}".encode()),
+                    f"direct-ranking:{ranking_id}",
                     next(iter(ranking_strata)),
                     (values, next(iter(rank_values))),
                 )
@@ -261,7 +261,9 @@ def _offline_metrics(
                 )
                 for row in members
             )
-    _add(result, "direct.recall_at_k", "overall", SEALED_GOLD_REPLAY, tuple(ranking_data))
+    _add(
+        result, "direct.recall_at_k", "overall", SEALED_GOLD_REPLAY, tuple(ranking_data)
+    )
     _add(result, "direct.ndcg_at_k", "overall", SEALED_GOLD_REPLAY, tuple(ranking_data))
     _add(
         result,
@@ -289,11 +291,7 @@ def _offline_metrics(
         if row.get("sample_type") == "weak_correction"
         and row.get("weak_eligible") is True
     ]
-    weak = [
-        row
-        for row in one_hop
-        if row.get("sample_type") == "weak_evaluation"
-    ]
+    weak = [row for row in one_hop if row.get("sample_type") == "weak_evaluation"]
     exact_flags = _row_values(
         opportunities,
         lambda row: float(row.get("sample_type") == "exact"),
@@ -304,7 +302,13 @@ def _offline_metrics(
         lambda row: float(row.get("sample_type") == "lower_bound"),
         prefix="expansion-lower-census",
     )
-    _add(result, "expansion.exact_sample_count", "overall", TRAINING_MANIFEST, exact_flags)
+    _add(
+        result,
+        "expansion.exact_sample_count",
+        "overall",
+        TRAINING_MANIFEST,
+        exact_flags,
+    )
     _add(result, "expansion.exact_coverage", "overall", TRAINING_MANIFEST, exact_flags)
     _add(
         result,
@@ -461,11 +465,15 @@ def _offline_metrics(
             SEALED_GOLD_REPLAY,
             _row_values(
                 admissions,
-                lambda row: _nonnegative_number(row["cost_units"], "admission cost_units"),
+                lambda row: _nonnegative_number(
+                    row["cost_units"], "admission cost_units"
+                ),
                 prefix="admission-cost",
             ),
         )
-    disabled = [row for row in admissions if row.get("disabled_baseline_admitted") is not None]
+    disabled = [
+        row for row in admissions if row.get("disabled_baseline_admitted") is not None
+    ]
     _add(
         result,
         "admission.disable_baseline_delta",
@@ -473,7 +481,9 @@ def _offline_metrics(
         SEALED_GOLD_REPLAY,
         _row_values(
             disabled,
-            lambda row: float(bool(row["final_admitted"]) != bool(row["disabled_baseline_admitted"])),
+            lambda row: float(
+                bool(row["final_admitted"]) != bool(row["disabled_baseline_admitted"])
+            ),
             prefix="admission-disabled-delta",
         ),
     )
@@ -526,14 +536,54 @@ def _runtime_metrics(trace: FinalizedRuntimeTrace) -> tuple[MetricEvidence, ...]
             if mode is None or event.mode is mode  # type: ignore[union-attr]
         )
 
-    _runtime_add(result, "system.extraction_throughput", data(RpcCallEvent, lambda event: (event.extracted_candidates, event.extraction_seconds)))
-    _runtime_add(result, "system.rpc_latency", data(RpcCallEvent, lambda event: (event.rpc_seconds, event.rpc_calls)))
-    _runtime_add(result, "system.rpc_throughput", data(RpcCallEvent, lambda event: (event.rpc_calls, event.rpc_seconds)))
-    _runtime_add(result, "system.rpc_error_rate", data(RpcCallEvent, lambda event: (event.rpc_errors, event.rpc_calls)))
-    _runtime_add(result, "system.telemetry_count", data(RpcCallEvent, lambda event: float(event.telemetry_items)))
-    _runtime_add(result, "system.telemetry_bytes", data(RpcCallEvent, lambda event: float(event.telemetry_bytes)))
-    _runtime_add(result, "system.model_update_latency", data(LearningCycleEvent, lambda event: (event.update_seconds, event.update_count)))
-    _runtime_add(result, "system.checkpoint_latency", data(LearningCycleEvent, lambda event: (event.checkpoint_seconds, event.checkpoint_count)))
+    _runtime_add(
+        result,
+        "system.extraction_throughput",
+        data(
+            RpcCallEvent,
+            lambda event: (event.extracted_candidates, event.extraction_seconds),
+        ),
+    )
+    _runtime_add(
+        result,
+        "system.rpc_latency",
+        data(RpcCallEvent, lambda event: (event.rpc_seconds, event.rpc_calls)),
+    )
+    _runtime_add(
+        result,
+        "system.rpc_throughput",
+        data(RpcCallEvent, lambda event: (event.rpc_calls, event.rpc_seconds)),
+    )
+    _runtime_add(
+        result,
+        "system.rpc_error_rate",
+        data(RpcCallEvent, lambda event: (event.rpc_errors, event.rpc_calls)),
+    )
+    _runtime_add(
+        result,
+        "system.telemetry_count",
+        data(RpcCallEvent, lambda event: float(event.telemetry_items)),
+    )
+    _runtime_add(
+        result,
+        "system.telemetry_bytes",
+        data(RpcCallEvent, lambda event: float(event.telemetry_bytes)),
+    )
+    _runtime_add(
+        result,
+        "system.model_update_latency",
+        data(
+            LearningCycleEvent, lambda event: (event.update_seconds, event.update_count)
+        ),
+    )
+    _runtime_add(
+        result,
+        "system.checkpoint_latency",
+        data(
+            LearningCycleEvent,
+            lambda event: (event.checkpoint_seconds, event.checkpoint_count),
+        ),
+    )
     _runtime_add(
         result,
         "system.ticket_live_count",
@@ -564,13 +614,41 @@ def _runtime_metrics(trace: FinalizedRuntimeTrace) -> tuple[MetricEvidence, ...]
             mode=RuntimeLearningMode.ACTIVE,
         ),
     )
-    _runtime_add(result, "system.queue_full_rate", data(QueueCycleEvent, lambda event: (event.queue_full, event.queue_attempts)))
-    _runtime_add(result, "system.queue_drop_rate", data(QueueCycleEvent, lambda event: (event.queue_dropped, event.queue_attempts)))
-    _runtime_add(result, "system.restart_loss_rate", data(QueueCycleEvent, lambda event: (event.restart_lost, event.restart_pending)))
-    _runtime_add(result, "system.db_query_cost", data(DbCycleEvent, lambda event: float(event.queries)))
-    _runtime_add(result, "system.db_row_cost", data(DbCycleEvent, lambda event: float(event.rows)))
+    _runtime_add(
+        result,
+        "system.queue_full_rate",
+        data(QueueCycleEvent, lambda event: (event.queue_full, event.queue_attempts)),
+    )
+    _runtime_add(
+        result,
+        "system.queue_drop_rate",
+        data(
+            QueueCycleEvent, lambda event: (event.queue_dropped, event.queue_attempts)
+        ),
+    )
+    _runtime_add(
+        result,
+        "system.restart_loss_rate",
+        data(
+            QueueCycleEvent, lambda event: (event.restart_lost, event.restart_pending)
+        ),
+    )
+    _runtime_add(
+        result,
+        "system.db_query_cost",
+        data(DbCycleEvent, lambda event: float(event.queries)),
+    )
+    _runtime_add(
+        result,
+        "system.db_row_cost",
+        data(DbCycleEvent, lambda event: float(event.rows)),
+    )
     # This is the application-visible typed result projection, never wire bytes.
-    _runtime_add(result, "system.db_byte_cost", data(DbCycleEvent, lambda event: float(event.application_bytes)))
+    _runtime_add(
+        result,
+        "system.db_byte_cost",
+        data(DbCycleEvent, lambda event: float(event.application_bytes)),
+    )
 
     sweeps = tuple(event for event in trace.events if type(event) is SweepCaseEvent)
     threshold = tuple(
@@ -587,14 +665,10 @@ def _runtime_metrics(trace: FinalizedRuntimeTrace) -> tuple[MetricEvidence, ...]
     )
     selected = tuple(event for event in threshold if event.considered_count > 0)
     failure = tuple(
-        event
-        for event in sweeps
-        if event.scenario is SweepScenario.FAILURE_INVARIANCE
+        event for event in sweeps if event.scenario is SweepScenario.FAILURE_INVARIANCE
     )
     restart = tuple(
-        event
-        for event in sweeps
-        if event.scenario is SweepScenario.RECOVERED_RESTART
+        event for event in sweeps if event.scenario is SweepScenario.RECOVERED_RESTART
     )
     rollover = tuple(
         event
@@ -616,7 +690,7 @@ def _runtime_metrics(trace: FinalizedRuntimeTrace) -> tuple[MetricEvidence, ...]
         "scheduler.selected_ratio",
         tuple(
             EvidenceDatum(
-                _sha256(f"sweep-round:{event.round_sha256}".encode()),
+                f"sweep-round:{event.round_id}",
                 event.stratum,
                 (event.selected_count, event.considered_count),
             )
@@ -628,7 +702,7 @@ def _runtime_metrics(trace: FinalizedRuntimeTrace) -> tuple[MetricEvidence, ...]
         "scheduler.selected_count",
         tuple(
             EvidenceDatum(
-                _sha256(f"sweep-round-count:{event.round_sha256}".encode()),
+                f"sweep-round-count:{event.round_id}",
                 event.stratum,
                 float(event.selected_count),
             )
@@ -640,12 +714,9 @@ def _runtime_metrics(trace: FinalizedRuntimeTrace) -> tuple[MetricEvidence, ...]
         "scheduler.threshold_trace_direction_error_rate",
         tuple(
             EvidenceDatum(
-                _sha256(f"sweep-threshold:{event.round_sha256}".encode()),
+                f"sweep-threshold:{event.round_id}",
                 event.stratum,
-                float(
-                    event.expected_threshold_after
-                    != event.observed_threshold_after
-                ),
+                float(event.expected_threshold_after != event.observed_threshold_after),
             )
             for event in threshold_rounds
         ),
@@ -655,7 +726,7 @@ def _runtime_metrics(trace: FinalizedRuntimeTrace) -> tuple[MetricEvidence, ...]
         "scheduler.never_attempted_first_fetch_rate",
         tuple(
             EvidenceDatum(
-                _sha256(f"sweep-first-fetch:{candidate}".encode()),
+                f"sweep-first-fetch:{candidate}",
                 members[0].stratum,
                 float(members[-1].attempt_count_after > 0),
             )
@@ -704,10 +775,10 @@ def _runtime_metrics(trace: FinalizedRuntimeTrace) -> tuple[MetricEvidence, ...]
 def _sweep_rounds(events: tuple[SweepCaseEvent, ...]) -> tuple[SweepCaseEvent, ...]:
     grouped: dict[str, list[SweepCaseEvent]] = defaultdict(list)
     for event in events:
-        grouped[event.round_sha256].append(event)
+        grouped[event.round_id].append(event)
     result: list[SweepCaseEvent] = []
-    for round_sha256, members in sorted(grouped.items()):
-        shared = {
+    for round_id, members in sorted(grouped.items()):
+        shared = [
             (
                 item.round_index,
                 item.threshold_before,
@@ -717,21 +788,21 @@ def _sweep_rounds(events: tuple[SweepCaseEvent, ...]) -> tuple[SweepCaseEvent, .
                 item.selected_count,
                 item.controller_target_count,
                 item.scenario,
-                item.transition_chain_sha256,
+                item.transition_chain_id,
                 item.transition_index,
                 item.transition_length,
                 item.expected_transition_terminal_count,
                 item.observed_transition_terminal_count,
-                item.expected_fixed_tail_sha256,
-                item.observed_fixed_tail_sha256,
-                item.expected_policy_sha256,
-                item.observed_policy_sha256,
-                item.expected_round_facts_sha256,
-                item.observed_round_facts_sha256,
+                item.expected_fixed_tail,
+                item.observed_fixed_tail,
+                item.expected_policy,
+                item.observed_policy,
+                item.expected_round_facts,
+                item.observed_round_facts,
                 item.cas_outcome,
-                item.cursor_before_sha256,
-                item.expected_cursor_after_sha256,
-                item.observed_cursor_after_sha256,
+                item.cursor_before,
+                item.expected_cursor_after,
+                item.observed_cursor_after,
                 item.expected_cursor_advance_count,
                 item.observed_cursor_advance_count,
                 item.expected_retry_count,
@@ -742,11 +813,14 @@ def _sweep_rounds(events: tuple[SweepCaseEvent, ...]) -> tuple[SweepCaseEvent, .
                 item.observed_publish_suppressed_count,
             )
             for item in members
-        }
-        if len(shared) != 1 or len({item.stratum for item in members}) != 1:
+        ]
+        if (
+            any(not runtime_facts_equal(shared[0], item) for item in shared[1:])
+            or len({item.stratum for item in members}) != 1
+        ):
             _error(
                 "runtime_trace_sequence_invalid",
-                f"round {round_sha256} has inconsistent aggregate facts",
+                f"round {round_id} has inconsistent aggregate facts",
             )
         result.append(min(members, key=lambda item: item.case_id))
     return tuple(result)
@@ -758,7 +832,7 @@ def _sweep_timelines(
     grouped: dict[str, list[SweepCaseEvent]] = defaultdict(list)
     for event in events:
         if event.scenario is SweepScenario.NEVER_ATTEMPTED_HORIZON:
-            grouped[event.candidate_sha256].append(event)
+            grouped[event.candidate_id].append(event)
     return tuple(
         (candidate, tuple(sorted(members, key=lambda item: item.horizon_index)))
         for candidate, members in sorted(grouped.items())
@@ -768,11 +842,12 @@ def _sweep_timelines(
 def _sweep_scenario_consistent(event: SweepCaseEvent) -> bool:
     shared = (
         event.expected_threshold_after != event.observed_threshold_after
-        or event.expected_fixed_tail_sha256 != event.observed_fixed_tail_sha256
-        or event.expected_policy_sha256 != event.observed_policy_sha256
-        or event.expected_round_facts_sha256 != event.observed_round_facts_sha256
-        or event.expected_cursor_advance_count
-        != event.observed_cursor_advance_count
+        or not runtime_facts_equal(event.expected_fixed_tail, event.observed_fixed_tail)
+        or not runtime_facts_equal(event.expected_policy, event.observed_policy)
+        or not runtime_facts_equal(
+            event.expected_round_facts, event.observed_round_facts
+        )
+        or event.expected_cursor_advance_count != event.observed_cursor_advance_count
         or event.expected_retry_count != event.observed_retry_count
         or event.expected_blocked_count != event.observed_blocked_count
         or event.expected_transition_terminal_count
@@ -784,32 +859,46 @@ def _sweep_scenario_consistent(event: SweepCaseEvent) -> bool:
         SweepCasOutcome.APPLIED,
         SweepCasOutcome.READBACK_MATCH,
     }
-    cursor_matches = (
-        event.expected_cursor_after_sha256 == event.observed_cursor_after_sha256
+    cursor_matches = runtime_facts_equal(
+        event.expected_cursor_after, event.observed_cursor_after
     )
     return not shared and cursor_matches is cursor_match_expected
 
 
-def _offline_assertions(rows: tuple[dict[str, object], ...]) -> tuple[AssertionEvidence, ...]:
+def _offline_assertions(
+    rows: tuple[dict[str, object], ...],
+) -> tuple[AssertionEvidence, ...]:
     weak = [
         row
         for row in rows
-        if row["kind"] == "one_hop"
-        and row.get("sample_type") == "weak_evaluation"
+        if row["kind"] == "one_hop" and row.get("sample_type") == "weak_evaluation"
     ]
     result: list[AssertionEvidence] = []
     if weak:
         cases = tuple(_case_id("weak-assertion", row) for row in weak)
         independent = all(row.get("gold_source") == "independent_exact" for row in weak)
         delta = sum(
-            abs(_number(row["weak_prediction"], "weak prediction") - _number(row["gold_value"], "gold"))
-            - abs(_number(row["shadow_prediction"], "shadow prediction") - _number(row["gold_value"], "gold"))
+            abs(
+                _number(row["weak_prediction"], "weak prediction")
+                - _number(row["gold_value"], "gold")
+            )
+            - abs(
+                _number(row["shadow_prediction"], "shadow prediction")
+                - _number(row["gold_value"], "gold")
+            )
             for row in weak
         ) / len(weak)
         result.extend(
             (
-                AssertionEvidence("expansion.independent_gold", SEALED_GOLD_REPLAY, cases, independent),
-                AssertionEvidence("expansion.weak_top1_not_degraded", SEALED_GOLD_REPLAY, cases, delta <= 0.0),
+                AssertionEvidence(
+                    "expansion.independent_gold", SEALED_GOLD_REPLAY, cases, independent
+                ),
+                AssertionEvidence(
+                    "expansion.weak_top1_not_degraded",
+                    SEALED_GOLD_REPLAY,
+                    cases,
+                    delta <= 0.0,
+                ),
             )
         )
     return tuple(result)
@@ -825,9 +914,7 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
         and event.mode is RuntimeLearningMode.TRAINING
     ]
     expansion_updates = [
-        event
-        for event in trace.events
-        if type(event) is ExpansionUpdateCaseEvent
+        event for event in trace.events if type(event) is ExpansionUpdateCaseEvent
     ]
     admission = [event for event in trace.events if type(event) is AdmissionCaseEvent]
     result: list[AssertionEvidence] = []
@@ -840,8 +927,11 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                     ATTESTED_RUNTIME,
                     cases,
                     all(
-                        event.baseline_insertion_sha256 == event.learned_insertion_sha256
-                        and event.baseline_inserted_count == event.learned_inserted_count
+                        runtime_facts_equal(
+                            event.baseline_insertion, event.learned_insertion
+                        )
+                        and event.baseline_inserted_count
+                        == event.learned_inserted_count
                         for event in shadow
                     ),
                 ),
@@ -850,8 +940,11 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                     ATTESTED_RUNTIME,
                     cases,
                     all(
-                        event.baseline_dispatch_sha256 == event.learned_dispatch_sha256
-                        and event.baseline_dispatched_count == event.learned_dispatched_count
+                        runtime_facts_equal(
+                            event.baseline_dispatch, event.learned_dispatch
+                        )
+                        and event.baseline_dispatched_count
+                        == event.learned_dispatched_count
                         for event in shadow
                     ),
                 ),
@@ -864,7 +957,8 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
             if event.root_outcome is RootTransactionOutcome.COMMITTED
         )
         has_noncommit = any(
-            event.root_outcome is not RootTransactionOutcome.COMMITTED for event in commit
+            event.root_outcome is not RootTransactionOutcome.COMMITTED
+            for event in commit
         )
         result.append(
             AssertionEvidence(
@@ -875,8 +969,8 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                 and bool(training)
                 and has_noncommit
                 and len(committed) == len(training)
-                and {event.subject_sha256 for event in committed}
-                == {event.subject_sha256 for event in training}
+                and {event.subject_id for event in committed}
+                == {event.subject_id for event in training}
                 and all(
                     (
                         event.applied_updates_after - event.applied_updates_before
@@ -923,7 +1017,9 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                 tuple(event.case_id for event in training),
                 all(
                     event.served_value == event.direct_value
-                    and event.served_decision_sha256 == event.direct_decision_sha256
+                    and runtime_facts_equal(
+                        event.served_decision, event.direct_decision
+                    )
                     for event in training
                 ),
             )
@@ -937,8 +1033,9 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                     ATTESTED_RUNTIME,
                     cases,
                     all(
-                        event.observed_persist_path_sha256
-                        == event.normal_persist_path_sha256
+                        runtime_facts_equal(
+                            event.observed_persist_path, event.normal_persist_path
+                        )
                         for event in admission
                     ),
                 ),
@@ -947,8 +1044,9 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                     ATTESTED_RUNTIME,
                     cases,
                     all(
-                        event.disabled_decision_sha256
-                        == event.baseline_decision_sha256
+                        runtime_facts_equal(
+                            event.disabled_decision, event.baseline_decision
+                        )
                         for event in admission
                     ),
                 ),
@@ -975,8 +1073,7 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                     CONFORMANCE_PROOF,
                     cases,
                     all(
-                        event.expected_threshold_after
-                        == event.observed_threshold_after
+                        event.expected_threshold_after == event.observed_threshold_after
                         for event in sweeps
                     ),
                 ),
@@ -985,8 +1082,9 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                     CONFORMANCE_PROOF,
                     cases,
                     all(
-                        event.expected_fixed_tail_sha256
-                        == event.observed_fixed_tail_sha256
+                        runtime_facts_equal(
+                            event.expected_fixed_tail, event.observed_fixed_tail
+                        )
                         for event in sweeps
                     ),
                 ),
@@ -995,7 +1093,9 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                     CONFORMANCE_PROOF,
                     cases,
                     all(
-                        event.expected_policy_sha256 == event.observed_policy_sha256
+                        runtime_facts_equal(
+                            event.expected_policy, event.observed_policy
+                        )
                         for event in sweeps
                     ),
                 ),
@@ -1003,7 +1103,7 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                     "scheduler.no_never_attempted_starvation",
                     ATTESTED_RUNTIME,
                     tuple(
-                        _sha256(f"sweep-first-fetch:{candidate}".encode())
+                        f"sweep-first-fetch:{candidate}"
                         for candidate, _members in timelines
                     ),
                     bool(timelines)
@@ -1036,10 +1136,7 @@ def _runtime_assertions(trace: FinalizedRuntimeTrace) -> tuple[AssertionEvidence
                     "scheduler.cursor_recovery_consistent",
                     CONFORMANCE_PROOF,
                     cases,
-                    all(
-                        _sweep_scenario_consistent(event)
-                        for event in sweeps
-                    ),
+                    all(_sweep_scenario_consistent(event) for event in sweeps),
                 ),
             )
         )
@@ -1101,7 +1198,14 @@ def _add(
     data: tuple[EvidenceDatum, ...],
 ) -> None:
     if data:
-        result.append(MetricEvidence(metric, slice_name, provenance, tuple(sorted(data, key=lambda item: item.case_id))))
+        result.append(
+            MetricEvidence(
+                metric,
+                slice_name,
+                provenance,
+                tuple(sorted(data, key=lambda item: item.case_id)),
+            )
+        )
 
 
 def _page_ordinal_datum(row: dict[str, object]) -> EvidenceDatum:
@@ -1174,12 +1278,14 @@ def _valid_weak_correction(row: dict[str, object]) -> bool:
     return (
         row.get("gold_source") == "top1_correction_not_benchmark_gold"
         and "gold_value" not in row
-        and ((eligible and selected and weight > 0.0) or (not eligible and weight == 0.0))
+        and (
+            (eligible and selected and weight > 0.0) or (not eligible and weight == 0.0)
+        )
     )
 
 
 def _case_id(prefix: str, row: dict[str, object]) -> str:
-    return _sha256(f"{prefix}:{_text(row.get('record_id'), 'record_id')}".encode())
+    return _json([prefix, _text(row.get("record_id"), "record_id")]).decode("ascii")
 
 
 def _group(row: dict[str, object]) -> dict[str, object]:
@@ -1191,14 +1297,12 @@ def _group(row: dict[str, object]) -> dict[str, object]:
 
 def _stratum(row: dict[str, object]) -> str:
     group = _group(row)
-    return _sha256(
-        _json(
-            {
-                field: _text(group.get(field), f"group {field}")
-                for field in STRATIFICATION_GROUPING_FIELDS
-            }
-        )
-    )
+    return _json(
+        {
+            field: _text(group.get(field), f"group {field}")
+            for field in STRATIFICATION_GROUPING_FIELDS
+        }
+    ).decode("ascii")
 
 
 def _number(value: object, label: str) -> float:
@@ -1250,10 +1354,6 @@ def _json(value: object) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("ascii")
-
-
-def _sha256(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
 
 
 def _error(code: str, message: str) -> None:

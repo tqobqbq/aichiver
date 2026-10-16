@@ -5,6 +5,7 @@ import { crawlApi, crawlKeys } from '../api';
 import type { DomainCaptureItem, FrontierItem } from '../types';
 import { domainKeys, domainsApi, type DomainItem } from '@/shared/api/domains';
 import { frontierApi, frontierKeys } from '@/shared/api/frontier';
+import { recomputeMeta } from '@/shared/api/refresh';
 import { CursorLoadMore, PageSection, QueryState, StatusBadge, toneFor } from '@/shared/components/Console';
 import { formatTimestamp } from '@/shared/lib/format';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
@@ -20,9 +21,17 @@ export const FrontierState = () => {
     initialPageParam: null as number | null,
     getNextPageParam: cursorFromPage,
   });
+  // An explicit recompute makes the backend measure the display counts again;
+  // the sweep round beside them is read live on every request.
+  const recomputeCounts = () => queryClient.fetchQuery({
+    queryKey: frontierKeys.summary,
+    queryFn: () => frontierApi.summary(true),
+    staleTime: 0,
+  }).catch(() => undefined);
   const frontierSummary = useQuery({
     queryKey: frontierKeys.summary,
-    queryFn: frontierApi.summary,
+    queryFn: () => frontierApi.summary(),
+    meta: recomputeMeta(recomputeCounts),
   });
   const domains = useInfiniteQuery({
     queryKey: domainKeys.all,
@@ -89,10 +98,10 @@ export const FrontierState = () => {
 
   return (
     <div className="two-column">
-      <PageSection title="Frontier" actions={frontierSummary.data ? <StatusBadge tone="info">Cursor {frontierSummary.data.sweep?.persisted_cursor ?? 0} · {frontierSummary.data.eligible_count ?? 0} eligible</StatusBadge> : frontierSummary.isError ? <StatusBadge tone="bad">Summary unavailable</StatusBadge> : undefined}>
+      <PageSection title="Frontier" actions={frontierSummary.data ? <><StatusBadge tone="info">{frontierSummary.data.sweep ? `Cursor ${frontierSummary.data.sweep.persisted_cursor}` : 'No sweep round'}</StatusBadge><StatusBadge tone="info">{frontierSummary.data.counts.frontier.eligible} eligible</StatusBadge><span className="timestamp">Counted {formatTimestamp(frontierSummary.data.counts.computed_at)}</span><button className="secondary small" type="button" disabled={frontierSummary.isFetching} onClick={() => void recomputeCounts()}>Recompute</button></> : frontierSummary.isError ? <StatusBadge tone="bad">Summary unavailable</StatusBadge> : undefined}>
         <QueryState loading={frontier.isPending} error={!frontierItems.length ? frontier.error : null} staleError={frontierItems.length && !frontier.isFetchNextPageError ? frontier.error : null} empty={!frontierItems.length} emptyLabel="The frontier is empty" refreshing={frontier.isFetching && !frontier.isPending && !frontier.isFetchingNextPage} onRetry={() => void frontier.refetch()}>
           <div className="data-list dense">
-            {frontierItems.map((item) => <div className="data-row" key={item.id}><div><strong>{item.url}</strong><small>Score {item.score ?? 0} · topic {item.topic_score ?? 0} · uncertainty {item.uncertainty ?? 0} · processing failures {item.processing_consecutive_failures ?? 0}{item.last_processing_error_kind ? ` · ${item.last_processing_error_kind}` : ''}{item.last_fetch_error_kind ? ` · fetch ${item.last_fetch_error_kind}` : ''}{item.last_http_status ? ` · HTTP ${item.last_http_status}` : ''}{item.suppression_reason ? ` · ${item.suppression_reason}` : ''}</small></div><div className="row-tools"><button className="icon-button secondary" type="button" title="Retry" aria-label={`Retry ${item.url}`} disabled={frontierAction.isPending} onClick={() => frontierAction.mutate({ id: item.id, action: 'retry' })}><RefreshCcw size={16} /></button><button className="icon-button secondary" type="button" title="Suppress" aria-label={`Suppress ${item.url}`} disabled={frontierAction.isPending} onClick={() => suppress(item.id)}><ShieldOff size={16} /></button></div></div>)}
+            {frontierItems.map((item) => <div className="data-row" key={item.id}><div><strong>{item.url}</strong><small>Score {item.score} · topic {item.topic_score} · uncertainty {item.uncertainty} · processing failures {item.processing_consecutive_failures}{item.last_processing_error_kind ? ` · ${item.last_processing_error_kind}` : ''}{item.last_fetch_error_kind ? ` · fetch ${item.last_fetch_error_kind}` : ''}{item.last_http_status ? ` · HTTP ${item.last_http_status}` : ''}{item.suppression_reason ? ` · ${item.suppression_reason}` : ''}</small></div><div className="row-tools"><button className="icon-button secondary" type="button" title="Retry" aria-label={`Retry ${item.url}`} disabled={frontierAction.isPending} onClick={() => frontierAction.mutate({ id: item.id, action: 'retry' })}><RefreshCcw size={16} /></button><button className="icon-button secondary" type="button" title="Suppress" aria-label={`Suppress ${item.url}`} disabled={frontierAction.isPending} onClick={() => suppress(item.id)}><ShieldOff size={16} /></button></div></div>)}
           </div>
           <CursorLoadMore hasMore={frontier.hasNextPage} loading={frontier.isFetchingNextPage} error={cursorLoadError(frontier)} onLoad={() => void frontier.fetchNextPage()} onRetry={() => void frontier.fetchNextPage()} />
         </QueryState>
@@ -105,7 +114,7 @@ export const FrontierState = () => {
           </div>
           <CursorLoadMore hasMore={domains.hasNextPage} loading={domains.isFetchingNextPage} error={cursorLoadError(domains)} onLoad={() => void domains.fetchNextPage()} onRetry={() => void domains.fetchNextPage()} label="More domains" />
         </QueryState>
-        {domainId ? <QueryState loading={domainCaptures.isPending} error={!captureItems.length ? domainCaptures.error : null} staleError={captureItems.length && !domainCaptures.isFetchNextPageError ? domainCaptures.error : null} empty={!captureItems.length} emptyLabel="No captures for this domain" refreshing={domainCaptures.isFetching && !domainCaptures.isPending && !domainCaptures.isFetchingNextPage} onRetry={() => void domainCaptures.refetch()}><div className="data-list dense inset-list">{captureItems.map((row) => <div className="data-row" key={`${row.kind}:${row.id}`}><div><strong>{row.final_url ?? 'Unknown URL'}</strong><small>{row.kind.toUpperCase()} #{row.id} · {formatTimestamp(row.captured_at ?? row.occurred_at)} · HTTP {row.http_status ?? 'n/a'}</small></div></div>)}</div><CursorLoadMore hasMore={domainCaptures.hasNextPage} loading={domainCaptures.isFetchingNextPage} error={cursorLoadError(domainCaptures)} onLoad={() => void domainCaptures.fetchNextPage()} onRetry={() => void domainCaptures.fetchNextPage()} label="Older domain captures" /></QueryState> : null}
+        {domainId !== null ? <QueryState loading={domainCaptures.isPending} error={!captureItems.length ? domainCaptures.error : null} staleError={captureItems.length && !domainCaptures.isFetchNextPageError ? domainCaptures.error : null} empty={!captureItems.length} emptyLabel="No captures for this domain" refreshing={domainCaptures.isFetching && !domainCaptures.isPending && !domainCaptures.isFetchingNextPage} onRetry={() => void domainCaptures.refetch()}><div className="data-list dense inset-list">{captureItems.map((row) => <div className="data-row" key={`${row.kind}:${row.id}`}><div><strong>{row.final_url}</strong><small>{row.kind.toUpperCase()} #{row.id} · {formatTimestamp(row.captured_at)} · HTTP {row.http_status ?? 'n/a'}</small></div></div>)}</div><CursorLoadMore hasMore={domainCaptures.hasNextPage} loading={domainCaptures.isFetchingNextPage} error={cursorLoadError(domainCaptures)} onLoad={() => void domainCaptures.fetchNextPage()} onRetry={() => void domainCaptures.fetchNextPage()} label="Older domain captures" /></QueryState> : null}
       </PageSection>
     </div>
   );

@@ -53,7 +53,7 @@ def test_matcher_snapshot_rejects_ambiguous_or_unbounded_terms() -> None:
 
 def test_atomic_matcher_swap_preserves_immutable_reader_snapshots() -> None:
     first = KeywordMatcherSnapshot(version="terms-1", approved_terms=("alpha",))
-    second = first.with_approved_terms(("beta",), version="terms-2")
+    second = KeywordMatcherSnapshot(version="terms-2", approved_terms=("alpha", "beta"))
     owner = AtomicKeywordMatcher(first)
 
     observed = owner.snapshot()
@@ -65,3 +65,15 @@ def test_atomic_matcher_swap_preserves_immutable_reader_snapshots() -> None:
     assert owner.snapshot() is second
     assert owner.match("alpha beta").approved_hits == ("alpha", "beta")
     assert not hasattr(owner, "_lock")
+
+
+@pytest.mark.parametrize("term", ["a" * 255, "界" * 170 + "ab"])
+def test_matcher_accepts_terms_at_the_shared_word_length_boundaries(term: str) -> None:
+    snapshot = KeywordMatcherSnapshot(version="bounds", approved_terms=(term,))
+
+    assert snapshot.match(term).approved_hits == (term,)
+
+
+def test_matcher_rejects_a_term_beyond_the_shared_character_bound() -> None:
+    with pytest.raises(ValueError, match="255 characters"):
+        KeywordMatcherSnapshot(version="bounds", approved_terms=("a" * 256,))

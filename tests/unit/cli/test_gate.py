@@ -1,260 +1,76 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
-from unittest.mock import MagicMock
+import pytest
 
-from unittest.mock import patch
-
-
-def test_generate_multipart_boundary_returns_high_entropy_token() -> None:
-    from aichiver.request_identity import (
-        generate_multipart_boundary,
-        validate_multipart_boundary,
-    )
-
-    first = generate_multipart_boundary()
-    second = generate_multipart_boundary()
-
-    assert first != second
-    assert len(first) == 64
-    assert validate_multipart_boundary(first, fixed=True) == first
+from aichiver.cli import gate
+from aichiver.learning.discovery.policy import PolicyError
 
 
-def _ready_execution_snapshot() -> dict[str, object]:
-    return {
-        "execution_readiness": {
-            "profile": "aichiver-execution-readiness-v1",
-            "plane": "execution",
-            "status": "ready",
-            "checks": {"production_secret_configured": True},
-            "reasons": ["ready"],
-        }
-    }
+@pytest.fixture
+def planes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    state = SimpleNamespace(execution="ready", authoring="ready", profile_error=None, policy_error=None, calls=[])
+
+    @contextmanager
+    def sessions():
+        yield "db"
+
+    def readiness(db, *, storage, deep):
+        state.calls.append((db, storage, deep))
+        return {"execution_readiness": {"status": state.execution}}
+
+    def preflight(**paths):
+        state.calls.append(paths)
+        return {"status": state.authoring}
+
+    def profile(_settings):
+        if state.profile_error:
+            raise ValueError(state.profile_error)
+
+    def policy():
+        if state.policy_error:
+            raise PolicyError(state.policy_error)
+
+    monkeypatch.setattr(gate, "SessionLocal", sessions)
+    monkeypatch.setattr(gate, "build_artifact_storage", lambda: "storage")
+    monkeypatch.setattr(gate, "build_readiness_snapshot", readiness)
+    monkeypatch.setattr(gate, "build_site_ai_agent_preflight", preflight)
+    monkeypatch.setattr(gate, "load_topic_profile", profile)
+    monkeypatch.setattr(gate, "load_topic_learning_policy", policy)
+    monkeypatch.setattr(gate, "get_settings", lambda: SimpleNamespace(
+        site_ai_llm_adapter="codex", site_ai_authoring_cgroup_root="/cgroup", site_ai_authoring_run_root="/runs",
+    ))
+    return state
 
 
-def _ready_authoring_provider() -> dict[str, object]:
-    return {
-        "status": "configured",
-        "provider_name": "codex",
-        "transport_available": True,
-    }
+def test_gate_runs_the_deep_audit_and_the_configured_preflight(planes) -> None:
+    result = gate.build_productization_gate()
+
+    assert (result["status"], result["degraded"], result["configuration_errors"]) == ("ready", False, {})
+    assert planes.calls == [
+        ("db", "storage", True),
+        {"adapter": "codex", "authoring_cgroup_root": "/cgroup", "run_root": "/runs"},
+    ]
 
 
-def _ready_authoring_smoke() -> dict[str, object]:
-    return {"status": "ok", "stage": "version", "summary_present": True}
+def test_only_execution_readiness_gates_the_status(planes) -> None:
+    planes.execution = "not_ready"
+
+    assert gate.build_productization_gate()["status"] == "not_ready"
 
 
-def test_productization_gate_reports_ready_execution_and_authoring_planes() -> None:
-    from aichiver.cli.gate import build_productization_gate
+@pytest.mark.parametrize("fault", ["authoring", "profile", "policy"])
+def test_authoring_or_configuration_faults_degrade_without_blocking(planes, fault: str) -> None:
+    if fault == "authoring":
+        planes.authoring = "not_ready"
+    else:
+        setattr(planes, f"{fault}_error", "broken")
 
-    gate = build_productization_gate(
-        provider_status_fn=MagicMock(return_value=_ready_authoring_provider()),
-        smoke_fn=MagicMock(return_value=_ready_authoring_smoke()),
-        schema_status_fn=MagicMock(return_value={"status": "ready"}),
-        execution_readiness_snapshot_fn=MagicMock(
-            return_value=_ready_execution_snapshot()
-        ),
-    )
+    result = gate.build_productization_gate()
 
-    assert gate["profile"] == "aichiver-productization-gate-v2"
-    assert gate["status"] == "ready"
-    assert gate["degraded"] is False
-    assert gate["planes"] == {
-        "execution": {
-            "status": "ready",
-            "checks": {"schema_ready": True, "execution_readiness_ready": True},
-            "reasons": ["Accepted-package execution gate is ready"],
-        },
-        "authoring": {
-            "status": "ready",
-            "checks": {
-                "provider_transport_available": True,
-                "provider_version_smoke_ready": True,
-            },
-            "reasons": ["Authoring provider diagnostics are ready"],
-        },
-    }
-
-
-def test_productization_gate_reuses_its_deep_schema_sample_for_readiness() -> None:
-    from aichiver.cli.gate import build_productization_gate
-
-    schema = {"status": "ready", "fingerprint": "one-sample"}
-    readiness = _ready_execution_snapshot()
-    with (
-        patch(
-            "aichiver.cli.gate._build_schema_status_for_gate",
-            return_value=schema,
-        ) as schema_audit,
-        patch(
-            "aichiver.cli.gate._build_execution_readiness_snapshot_for_gate",
-            return_value=readiness,
-        ) as readiness_audit,
-    ):
-        gate = build_productization_gate(
-            provider_status_fn=lambda: _ready_authoring_provider(),
-            smoke_fn=lambda: _ready_authoring_smoke(),
-        )
-
-    schema_audit.assert_called_once_with()
-    readiness_audit.assert_called_once_with(schema)
-    assert gate["schema"] == schema
-    assert gate["execution_readiness"] == readiness
-
-
-def test_authoring_smoke_failure_degrades_but_does_not_block_execution() -> None:
-    from aichiver.cli.gate import build_productization_gate
-
-    smoke = {
-        "status": "error",
-        "stage": "version",
-        "message": "provider failed with sk-" + ("a" * 24),
-        "api_key": "must-not-leak",
-    }
-    gate = build_productization_gate(
-        provider_status_fn=MagicMock(return_value=_ready_authoring_provider()),
-        smoke_fn=MagicMock(return_value=smoke),
-        schema_status_fn=MagicMock(return_value={"status": "ready"}),
-        execution_readiness_snapshot_fn=MagicMock(
-            return_value=_ready_execution_snapshot()
-        ),
-    )
-
-    assert gate["status"] == "ready"
-    assert gate["degraded"] is True
-    assert gate["planes"]["execution"]["status"] == "ready"
-    assert gate["planes"]["authoring"]["status"] == "not_ready"
-    assert "must-not-leak" not in str(gate)
-    assert "sk-" + ("a" * 24) not in str(gate)
-
-
-def test_productization_gate_requires_ready_execution_snapshot() -> None:
-    from aichiver.cli.gate import build_productization_gate
-
-    snapshot = {
-        "execution_readiness": {
-            "status": "not_ready",
-            "checks": {"production_secret_configured": False},
-        }
-    }
-    gate = build_productization_gate(
-        provider_status_fn=MagicMock(return_value=_ready_authoring_provider()),
-        smoke_fn=MagicMock(return_value=_ready_authoring_smoke()),
-        schema_status_fn=MagicMock(return_value={"status": "ready"}),
-        execution_readiness_snapshot_fn=MagicMock(return_value=snapshot),
-    )
-
-    assert gate["status"] == "not_ready"
-    assert gate["planes"]["execution"]["checks"] == {
-        "schema_ready": True,
-        "execution_readiness_ready": False,
-    }
-    assert gate["reasons"] == ["Execution is not ready"]
-    assert gate["execution_readiness"] == snapshot
-
-
-def test_productization_gate_reports_schema_drift() -> None:
-    from aichiver.cli.gate import build_productization_gate
-
-    schema = {"status": "not_ready", "current_revision": None}
-    gate = build_productization_gate(
-        provider_status_fn=MagicMock(return_value=_ready_authoring_provider()),
-        smoke_fn=MagicMock(return_value=_ready_authoring_smoke()),
-        schema_status_fn=MagicMock(return_value=schema),
-        execution_readiness_snapshot_fn=MagicMock(
-            return_value=_ready_execution_snapshot()
-        ),
-    )
-
-    assert gate["status"] == "not_ready"
-    assert gate["planes"]["execution"]["checks"]["schema_ready"] is False
-    assert gate["reasons"] == ["Database schema is not current"]
-    assert gate["schema"] == schema
-
-
-def test_productization_gate_returns_structured_execution_readiness_error() -> None:
-    from aichiver.cli.gate import build_productization_gate
-
-    gate = build_productization_gate(
-        provider_status_fn=MagicMock(return_value=_ready_authoring_provider()),
-        smoke_fn=MagicMock(return_value=_ready_authoring_smoke()),
-        schema_status_fn=MagicMock(return_value={"status": "ready"}),
-        execution_readiness_snapshot_fn=MagicMock(
-            side_effect=RuntimeError("database unavailable for sk-" + ("a" * 24))
-        ),
-    )
-
-    assert gate["status"] == "not_ready"
-    assert gate["reasons"] == ["Execution readiness snapshot failed"]
-    assert gate["execution_readiness"] == {
-        "status": "error",
-        "error_kind": "RuntimeError",
-        "message": "database unavailable for [REDACTED]",
-    }
-
-
-def test_provider_probe_exception_only_degrades_authoring_plane() -> None:
-    from aichiver.cli.gate import build_productization_gate
-
-    gate = build_productization_gate(
-        provider_status_fn=MagicMock(side_effect=OSError("provider unavailable")),
-        smoke_fn=MagicMock(side_effect=OSError("smoke unavailable")),
-        schema_status_fn=MagicMock(return_value={"status": "ready"}),
-        execution_readiness_snapshot_fn=MagicMock(
-            return_value=_ready_execution_snapshot()
-        ),
-    )
-
-    assert gate["status"] == "ready"
-    assert gate["degraded"] is True
-    assert gate["planes"]["execution"]["status"] == "ready"
-    assert gate["planes"]["authoring"]["status"] == "not_ready"
-
-
-def test_build_ai_provider_smoke_reports_cli_version(monkeypatch) -> None:
-    from aichiver.cli.gate import build_ai_provider_smoke
-
-    monkeypatch.setattr(
-        "aichiver.cli.gate.shutil.which", lambda binary: "/usr/bin/codex"
-    )
-    result = build_ai_provider_smoke(
-        runner=lambda: SimpleNamespace(
-            returncode=0, stdout="codex 0.137.0\n", stderr=""
-        )
-    )
-    assert result["status"] == "ok"
-    assert result["summary_present"] is True
-    assert result["transport"] == "cli"
-    assert result["version"] == "codex 0.137.0"
-    assert result["provider_status"]["binary"] == "codex"
-
-
-def test_build_ai_provider_smoke_reports_missing_binary(monkeypatch) -> None:
-    from aichiver.cli.gate import build_ai_provider_smoke
-
-    monkeypatch.setattr("aichiver.cli.gate.shutil.which", lambda binary: None)
-    result = build_ai_provider_smoke()
-    assert result["status"] == "error"
-    assert result["stage"] == "which"
-    assert result["summary_present"] is False
-    assert result["provider_status"]["binary"] == "codex"
-
-
-def test_build_ai_provider_smoke_redacts_secret_shaped_failure_messages(
-    monkeypatch,
-) -> None:
-    from aichiver.cli.gate import build_ai_provider_smoke
-
-    monkeypatch.setattr(
-        "aichiver.cli.gate.shutil.which", lambda binary: "/usr/bin/codex"
-    )
-    leaked_key = "sk-" + "a" * 40
-
-    def boom():
-        raise RuntimeError(f"boom {leaked_key}")
-
-    result = build_ai_provider_smoke(runner=boom)
-    assert result["status"] == "error"
-    assert result["summary_present"] is False
-    assert leaked_key not in str(result)
+    assert (result["status"], result["degraded"]) == ("ready", True)
+    if fault != "authoring":
+        key = "topic_profile" if fault == "profile" else "topic_learning_policy"
+        assert result["configuration_errors"] == {key: "broken"}

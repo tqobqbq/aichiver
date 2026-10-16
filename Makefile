@@ -1,4 +1,4 @@
-.PHONY: test test-integration productize migrate bootstrap readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-setup local-readiness local-schema-drift-check local-reset-schema local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture frontend-build frontend-dev frontend-test
+.PHONY: test test-integration productize local-install local-migrate local-bootstrap local-setup local-readiness local-reset-schema local-print-config local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture frontend-install frontend-build frontend-dev frontend-test
 
 # Helper: source local .env.local before running a aichiver subcommand.
 # Usage:  make archive-url URL='http://example.com'
@@ -7,36 +7,12 @@ LOCAL_ENV_SOURCE = set -a; if [ -f .env.local ]; then . ./.env.local || exit $$?
 FRONTEND_INSTALL_STAMP = frontend/node_modules/.aichiver-install-stamp
 
 test:
-	env -u AICHIVER_CODEX_PROVIDER_ID python3 -m pytest
+	python3 -m pytest
 
 test-integration:
-	@$(LOCAL_ENV_SOURCE) if [ -z "$$AICHIVER_TEST_POSTGRES_URL" ]; then echo 'AICHIVER_TEST_POSTGRES_URL is required'; exit 2; fi; env -u AICHIVER_CODEX_PROVIDER_ID python3 -m pytest -m integration
+	@$(LOCAL_ENV_SOURCE) if [ -z "$$AICHIVER_TEST_POSTGRES_URL" ]; then echo 'AICHIVER_TEST_POSTGRES_URL is required'; exit 2; fi; python3 -m pytest -m integration
 
 productize: test local-readiness local-gate
-
-migrate:
-	alembic upgrade head
-
-bootstrap:
-	python3 -m aichiver.main bootstrap
-
-readiness:
-	python3 -m aichiver.main readiness-snapshot
-
-ai-status:
-	python3 -m aichiver.main ai-provider-status
-
-ai-smoke:
-	python3 -m aichiver.main ai-provider-smoke
-
-gate:
-	python3 -m aichiver.main productization-gate
-
-secret:
-	python3 -m aichiver.main generate-secret-key
-
-local-db-status:
-	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main database-status
 
 local-install:
 	python3 -m pip install -e .[dev]
@@ -47,13 +23,10 @@ local-migrate:
 local-bootstrap:
 	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main bootstrap
 
-local-setup: local-db-status local-migrate local-bootstrap
+local-setup: local-migrate local-bootstrap
 
 local-readiness:
-	@$(LOCAL_ENV_SOURCE) AICHIVER_LOCAL_READINESS_MODE=true python3 -m aichiver.main readiness-snapshot
-
-local-schema-drift-check:
-	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main schema-drift-check
+	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main readiness-snapshot
 
 local-reset-schema:
 	@if [ "$(I_UNDERSTAND_DATA_LOSS)" != "true" ]; then echo 'usage: make local-reset-schema I_UNDERSTAND_DATA_LOSS=true [BOOTSTRAP=true]'; exit 2; fi
@@ -61,9 +34,6 @@ local-reset-schema:
 
 local-print-config:
 	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main print-config
-
-local-ai-status:
-	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main ai-provider-status
 
 local-gate:
 	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main productization-gate
@@ -75,11 +45,11 @@ local-run-topic:
 	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main run-topic $(ARGS)
 
 local-serve:
-	@$(LOCAL_ENV_SOURCE) AICHIVER_LOCAL_READINESS_MODE=true python3 -m aichiver.main serve
+	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main serve
 
 archive-url:
-	@if [ -z "$(URL)" ]; then echo 'usage: make archive-url URL="http://example.com" [SAVE_RENDER=.artifacts/x.html]'; exit 2; fi
-	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main archive-url "$(URL)" $(if $(SAVE_RENDER),--save-render "$(SAVE_RENDER)",)
+	@if [ -z "$(URL)" ]; then echo 'usage: make archive-url URL="http://example.com"'; exit 2; fi
+	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main archive-url "$(URL)"
 
 replay-capture:
 	@if [ -z "$(ID)" ]; then echo 'usage: make replay-capture ID=12 [KIND=get] [OUTPUT=.artifacts/cap.html]'; exit 2; fi

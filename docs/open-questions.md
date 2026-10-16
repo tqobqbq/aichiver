@@ -1,13 +1,14 @@
 # 未决事项
 
-本文只保留真正尚未被批准为当前需求的研究方向。fresh Site-AI重构的必做差距记录在
-`current-state-and-architecture-debt.md`，不能转移到本文后当成“可选”。
+本文只保留尚未纳入需求的研究方向。已批准但未实现的工作和已确认的启用规则见
+[当前状态与架构债务](current-state-and-architecture-debt.md)，不能转移到本文后当成可选研究。
 
 ## 候选发现与主题学习
 
 页面直接价值、HTML link direct/一跳 expansion 双头、资产分流、主进程唯一 learning singleton、默认完整 helper 的单次
 fast selection、普通 admission/fast override 共用 URL persist、自适应 ID-sweep 和持久 round facts 已经确认，不再是未决项；
-机制代码也已实施，当前只因 policy disabled 与 F0/Gate A–E 未评估而尚未 activation，见正式 learning design 与 execution plan。
+所有模式共用 fast 路径等机制已落地，实施与验证见[第二轮审计 5.5](2026-09-24-second-simplification-audit-and-decisions.md#55-2026-10-04-按文档实施)。Learning 已确认按对应及前序 Gate 分阶段开放；
+当前真实评估尚未完成，policy 保持 disabled，见正式 learning design 与 execution plan。
 
 以下扩展方向只有真实数据证明收益后才逐项评审：
 
@@ -35,8 +36,8 @@ fast selection、普通 admission/fast override 共用 URL persist、自适应 I
 - operation 的普通 deadline/frame 限制由应用配置管理；package 不提供 limits override；
 - 不要求manifest、编号crawler/codec配对、逐文件append-only或package版本行；
 - 不做旧库迁移/兼容/回填/降级；
-- package可通过应用DSN、`ctx.db`或native client操作任意项目表、访问网络并启动子进程；standard context
-  是direct convenience，不是权限边界（详见`docs/script-runtime.md`）；
+- package可通过应用DSN、SDK `db`或native client操作任意项目表、访问网络并启动子进程；标准 SDK 模块
+  是direct convenience，不是权限边界（详见`docs/site-ai-package-runtime-contract.md`）；
 - 普通fetch默认零内容持久化；默认 selected canonical GET 的成功/失败 standard-fetch fact 可以按现行
   `site-ai-package-runtime-contract.md` 结算，但这不是 body 持久化或 transport audit；
 - 人工审核必须保留；

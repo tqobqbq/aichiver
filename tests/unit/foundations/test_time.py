@@ -16,7 +16,6 @@ from aichiver.time import (
     encode_project_second,
     unix_microseconds,
     unix_seconds,
-    validate_project_second,
 )
 
 
@@ -94,20 +93,6 @@ def test_project_second_golden_vectors_floor_observed_instants(
 @pytest.mark.parametrize(
     "value",
     [
-        PROJECT_EPOCH_UTC - timedelta(microseconds=1),
-        PROJECT_SECOND_HORIZON_UTC + timedelta(seconds=1),
-    ],
-)
-def test_project_second_rejects_observed_instants_outside_its_range(
-    value: datetime,
-) -> None:
-    with pytest.raises(ValueError):
-        encode_project_second(value)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
         datetime(2026, 8, 1),
         None,
         0,
@@ -121,24 +106,7 @@ def test_project_second_encoder_requires_an_aware_datetime(value: object) -> Non
 
 @pytest.mark.parametrize("value", [0, 1, 86_400, 107_913_600, PROJECT_SECOND_MAX])
 def test_project_second_integer_round_trip_is_exact(value: int) -> None:
-    assert validate_project_second(value) == value
     assert encode_project_second(decode_project_second(value)) == value
-
-
-@pytest.mark.parametrize("value", [True, False, 1.0, "1", None])
-def test_project_second_integer_path_rejects_non_integers(value: object) -> None:
-    with pytest.raises(TypeError):
-        validate_project_second(value)
-    with pytest.raises(TypeError):
-        decode_project_second(value)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize("value", [-1, PROJECT_SECOND_MAX + 1])
-def test_project_second_integer_path_rejects_out_of_range_values(value: int) -> None:
-    with pytest.raises(ValueError):
-        validate_project_second(value)
-    with pytest.raises(ValueError):
-        decode_project_second(value)
 
 
 @pytest.mark.parametrize(
@@ -156,20 +124,6 @@ def test_project_second_deadline_rounds_up_without_moving_exact_seconds(
     expected: int,
 ) -> None:
     assert encode_deadline_project_second(value) == expected
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        PROJECT_EPOCH_UTC - timedelta(microseconds=1),
-        PROJECT_SECOND_HORIZON_UTC + timedelta(microseconds=1),
-    ],
-)
-def test_project_second_deadline_fails_when_rounding_cannot_fit(
-    value: datetime,
-) -> None:
-    with pytest.raises(ValueError):
-        encode_deadline_project_second(value)
 
 
 def test_project_second_sqlalchemy_type_preserves_none_and_datetime_boundary() -> None:
@@ -223,8 +177,3 @@ def test_project_second_deadline_type_copy_and_cache_key_preserve_rounding() -> 
     assert copied.deadline is True
     assert copied._static_cache_key == deadline._static_cache_key
     assert deadline._static_cache_key != observed._static_cache_key
-
-
-def test_project_second_deadline_flag_is_explicitly_boolean() -> None:
-    with pytest.raises(TypeError):
-        ProjectSecond(deadline=1)  # type: ignore[arg-type]

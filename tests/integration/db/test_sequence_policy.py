@@ -2,30 +2,16 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 
+from aichiver.config import get_settings
 from aichiver.db.schema_status import build_schema_status, reset_schema
-
-from aichiver.db.sequence_policy import (
-    CACHED_IDENTITY_COLUMNS,
-    EXPLICIT_ID_COLUMNS_WITHOUT_SEQUENCE,
-    SEQUENCE_CACHE_BY_COLUMN,
+from aichiver.integer_limits import (
+    SIGNED_INT16_MIN,
+    SIGNED_INT32_MIN,
+    SIGNED_INT64_MIN,
 )
-
-from aichiver.settings import get_settings
-
-
-class _ExecutionFence:
-    def __init__(self) -> None:
-        self.quarantined_by: BaseException | None = None
-
-    def assert_active(self) -> None:
-        return None
-
-    def quarantine(self, cause: BaseException | None = None) -> None:
-        self.quarantined_by = cause
 
 
 def _reset(engine: sa.Engine) -> dict[str, object]:
-    fence = _ExecutionFence()
     with engine.connect() as connection:
         settings = get_settings()
         previous_owner_role = settings.database_owner_role
@@ -34,19 +20,22 @@ def _reset(engine: sa.Engine) -> dict[str, object]:
         )
         connection.rollback()
         try:
-            status = reset_schema(connection, execution_scope=fence)
+            status = reset_schema(connection)
         finally:
             settings.database_owner_role = previous_owner_role
-    assert fence.quarantined_by is None
+
     return status
 
 
-def _owned_sequence_policy(connection: sa.Connection) -> dict[str, dict[str, object]]:
+def _owned_sequence_policy(connection: sa.Connection) -> dict[str, tuple[object, ...]]:
     rows = connection.execute(sa.text("""
             SELECT table_class.relname AS table_name,
                    attribute.attname AS column_name,
-                   sequence.seqcache::integer AS cache_size,
-                   dependency.deptype AS dependency_type
+                   dependency.deptype AS dependency_type,
+                   attribute.attidentity AS identity_kind,
+                   sequence.seqstart AS start,
+                   sequence.seqmin AS minvalue,
+                   sequence.seqcache AS cache
             FROM pg_catalog.pg_class AS sequence_class
             JOIN pg_catalog.pg_namespace AS sequence_namespace
               ON sequence_namespace.oid = sequence_class.relnamespace
@@ -68,38 +57,65 @@ def _owned_sequence_policy(connection: sa.Connection) -> dict[str, dict[str, obj
             WHERE sequence_class.relkind = 'S'
               AND sequence_namespace.nspname = current_schema()
               AND table_namespace.nspname = current_schema()
-            ORDER BY table_class.relname, attribute.attname
             """)).mappings()
-    return {f"{row['table_name']}.{row['column_name']}": dict(row) for row in rows}
+    return {
+        f"{row['table_name']}.{row['column_name']}": (
+            row["dependency_type"],
+            row["identity_kind"],
+            row["start"],
+            row["minvalue"],
+            row["cache"],
+        )
+        for row in rows
+    }
 
 
-def test_fresh_baseline_installs_exact_sequence_cache_policy(
+def test_fresh_baseline_installs_exact_identity_sequences(
     postgres_engine: sa.Engine,
 ) -> None:
     status = _reset(postgres_engine)
 
     assert status["status"] == "ready", status
-    assert status["sequence_policy_ready"] is True
+    assert not status["sequence_policy_drift"]
     assert status["sequence_policy_drift"] == []
-    with postgres_engine.connect() as connection:
-        actual = _owned_sequence_policy(connection)
-        assert {
-            identity: int(row["cache_size"]) for identity, row in actual.items()
-        } == SEQUENCE_CACHE_BY_COLUMN
-        assert {
-            identity
-            for identity, row in actual.items()
-            if row["dependency_type"] == "i"
-        } == CACHED_IDENTITY_COLUMNS
-        for identity in EXPLICIT_ID_COLUMNS_WITHOUT_SEQUENCE:
-            table_name, column_name = identity.split(".")
-            assert (
-                connection.scalar(
-                    sa.text("SELECT pg_get_serial_sequence(:table_name, :column_name)"),
-                    {"table_name": table_name, "column_name": column_name},
-                )
-                is None
+    int32 = ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1)
+    with postgres_engine.begin() as connection:
+        assert _owned_sequence_policy(connection) == {
+            "apex_domains.id": int32,
+            "artifact_files.id": ("i", "d", 1, 1, 1),
+            "content_type_codes.id": (
+                "i",
+                "d",
+                SIGNED_INT16_MIN,
+                SIGNED_INT16_MIN,
+                1,
+            ),
+            "crawl_plans.id": int32,
+            "full_domains.id": int32,
+            "get_urls.id": ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1024),
+            "llm_jobs.id": int32,
+            "post_urls.id": ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1024),
+            "site_ai_packages.id": int32,
+            "topic_page_labels.id": int32,
+            "topic_term_candidates.id": (
+                "i",
+                "d",
+                SIGNED_INT64_MIN,
+                SIGNED_INT64_MIN,
+                1024,
+            ),
+        }
+        assert connection.scalar(
+            sa.text(
+                "INSERT INTO content_type_codes (name) VALUES ('text/html') "
+                "RETURNING id"
             )
+        ) == SIGNED_INT16_MIN
+        assert connection.scalar(
+            sa.text(
+                "INSERT INTO artifact_files (written_bytes) VALUES (0) RETURNING id"
+            )
+        ) == 1
 
 
 def test_schema_status_rejects_cached_identity_and_low_rate_cache_drift(
@@ -110,14 +126,12 @@ def test_schema_status_rejects_cached_identity_and_low_rate_cache_drift(
         connection.execute(sa.text("ALTER SEQUENCE get_urls_id_seq CACHE 1"))
         connection.execute(sa.text("ALTER SEQUENCE content_type_codes_id_seq CACHE 1024"))
 
-    status = build_schema_status(
-        postgres_engine,
-        execution_scope=_ExecutionFence(),
-    )
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
-    assert status["sequence_policy_ready"] is False
-    drift = " ".join(status["sequence_policy_drift"])
-    assert "get_urls.id sequence cache is 1; expected 1024" in drift
-    assert "content_type_codes.id sequence cache is 1024; expected 1" in drift
-    assert any("Sequence policy drift" in reason for reason in status["reasons"])
+    assert status["sequence_policy_drift"]
+    assert status["sequence_policy_drift"] == [
+        "content_type_codes.id sequence cache is 1024; expected 1",
+        "get_urls.id sequence cache is 1; expected 1024",
+    ]
+    assert any("sequence_policy_drift" in reason for reason in status["reasons"])

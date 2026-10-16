@@ -1,37 +1,13 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from fastapi.testclient import TestClient
 
-from aichiver.composition.api_application import build_api_application
-
-
-class _Runtime:
-    def __init__(self) -> None:
-        self.started = 0
-        self.stopped = 0
-
-    async def start(self) -> None:
-        self.started += 1
-
-    async def stop(self) -> None:
-        self.stopped += 1
-
-    def require_execution(self) -> None:
-        return None
-
-    def status_snapshot(self) -> dict[str, object]:
-        return {"execution": {"available": True, "ready": True}}
-
-
-def _app():
-    runtime = _Runtime()
-    app = build_api_application(runtime_manager=runtime)
-    return app, runtime
+from aichiver.api.app import create_app
 
 
 def test_spa_routes_refresh_without_swallowing_api_or_render_paths() -> None:
-    app, _maintenance = _app()
-    client = TestClient(app)
+    client = TestClient(create_app())
 
     page = client.get("/archive", headers={"host": "localhost:8000"})
     missing_api = client.get("/api/does-not-exist", headers={"host": "localhost:8000"})
@@ -45,8 +21,7 @@ def test_spa_routes_refresh_without_swallowing_api_or_render_paths() -> None:
 
 
 def test_replay_origin_exposes_only_render_namespace() -> None:
-    app, _maintenance = _app()
-    client = TestClient(app)
+    client = TestClient(create_app())
 
     for path in ("/", "/archive", "/api/readiness", "/health", "/assets/missing.js"):
         response = client.get(path, headers={"host": "replay.localhost:8000"})
@@ -54,11 +29,17 @@ def test_replay_origin_exposes_only_render_namespace() -> None:
         assert response.json() == {"detail": "not found"}
 
 
-def test_app_lifespan_starts_and_stops_runtime() -> None:
-    app, runtime = _app()
+def test_app_factory_uses_the_explicit_lifespan() -> None:
+    events = []
 
-    with TestClient(app) as client:
+    @asynccontextmanager
+    async def lifespan(_app):
+        events.append("start")
+        yield
+        events.append("stop")
+
+    with TestClient(create_app(lifespan=lifespan)) as client:
         assert client.get("/health").status_code == 200
-        assert runtime.started == 1
+        assert events == ["start"]
 
-    assert runtime.stopped == 1
+    assert events == ["start", "stop"]

@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-import hashlib
 import json
 import math
-from pathlib import Path
 from typing import Any, Literal
 
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
@@ -15,10 +13,7 @@ from aichiver.learning.discovery.policy import (
     TopicLearningPolicy,
     topic_learning_policy_from_json,
 )
-from aichiver.learning.model.families import (
-    model_schema_contract,
-    model_schema_contract_digest,
-)
+from aichiver.learning.model.families import model_schema_contract
 
 EXPERIMENT_PROFILE = "aichiver-learning-frontier-experiment-v1"
 EXPERIMENT_CONFIG_PROFILE = "aichiver-learning-frontier-experiment-config-v1"
@@ -42,17 +37,16 @@ _RESULT_FIELDS = frozenset(
         "bindings",
         "metric_records",
         "diagnostics",
-        "artifact_sha256",
+        "validation_records_snapshot",
     }
 )
 _BINDING_FIELDS = frozenset(
     {
-        "config_sha256",
-        "code_sha256",
-        "feature_schema_sha256",
-        "train_input_sha256",
-        "validation_input_sha256",
-        "model_sha256",
+        "config_snapshot",
+        "feature_schema_snapshot",
+        "train_input_snapshot",
+        "validation_input_snapshot",
+        "model_snapshot",
         "model_lineages",
         "model_update_counts",
     }
@@ -114,26 +108,28 @@ class ExperimentConfig:
 
 @dataclass(frozen=True, slots=True)
 class ExperimentBindings:
-    config_sha256: str
-    code_sha256: str
-    feature_schema_sha256: str
-    train_input_sha256: str
-    validation_input_sha256: str
-    model_sha256: str
+    """Runner-visible training state and gold-free validation inputs."""
+
+    config_snapshot: dict[str, object]
+    feature_schema_snapshot: dict[str, object]
+    train_input_snapshot: tuple[dict[str, object], ...]
+    validation_input_snapshot: tuple[dict[str, object], ...]
+    model_snapshot: dict[str, object]
     model_lineages: tuple[tuple[str, str], ...]
     model_update_counts: tuple[tuple[str, int], ...]
 
     def as_dict(self) -> dict[str, object]:
-        return {
-            "config_sha256": self.config_sha256,
-            "code_sha256": self.code_sha256,
-            "feature_schema_sha256": self.feature_schema_sha256,
-            "train_input_sha256": self.train_input_sha256,
-            "validation_input_sha256": self.validation_input_sha256,
-            "model_sha256": self.model_sha256,
-            "model_lineages": dict(self.model_lineages),
-            "model_update_counts": dict(self.model_update_counts),
-        }
+        return _json_clone(
+            {
+                "config_snapshot": self.config_snapshot,
+                "feature_schema_snapshot": self.feature_schema_snapshot,
+                "train_input_snapshot": self.train_input_snapshot,
+                "validation_input_snapshot": self.validation_input_snapshot,
+                "model_snapshot": self.model_snapshot,
+                "model_lineages": dict(self.model_lineages),
+                "model_update_counts": dict(self.model_update_counts),
+            }
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +139,8 @@ class ExperimentResult:
     bindings: ExperimentBindings | None
     metric_records: tuple[dict[str, object], ...]
     diagnostics: dict[str, object]
-    artifact_sha256: str | None
+    # Validation labels belong to the evaluator result, never runner bindings.
+    validation_records_snapshot: tuple[dict[str, object], ...]
 
     def verify_inputs(
         self,
@@ -157,14 +154,14 @@ class ExperimentResult:
         if bindings is None:
             return False
         try:
-            train = canonical_experiment_input_sha256(train_records)
-            validation = canonical_experiment_input_sha256(validation_records)
+            train = canonical_experiment_input_snapshot(train_records)
+            validation = canonical_experiment_input_snapshot(validation_records)
+            return (
+                _json_bytes(train) == _json_bytes(bindings.train_input_snapshot)
+                and _json_bytes(validation) == _json_bytes(self.validation_records_snapshot)
+            )
         except (TypeError, ValueError, RecursionError):
             return False
-        return (
-            train == bindings.train_input_sha256
-            and validation == bindings.validation_input_sha256
-        )
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -176,7 +173,7 @@ class ExperimentResult:
             "bindings": None if self.bindings is None else self.bindings.as_dict(),
             "metric_records": _json_clone(self.metric_records),
             "diagnostics": _json_clone(self.diagnostics),
-            "artifact_sha256": self.artifact_sha256,
+            "validation_records_snapshot": _json_clone(self.validation_records_snapshot),
         }
 
 
@@ -186,21 +183,20 @@ class _Unavailable(ValueError):
         super().__init__(message)
 
 
-def canonical_experiment_input_sha256(
+def canonical_experiment_input_snapshot(
     records: tuple[Mapping[str, object], ...],
-) -> str:
-    """Digest the exact finite JSON snapshot consumed by the producer."""
+) -> tuple[dict[str, object], ...]:
+    """Return the detached finite JSON rows consumed by the producer."""
 
-    _rows, digest = _snapshot_rows(records, label="experiment input")
-    return digest
+    return _snapshot_rows(records, label="experiment input")
 
 
 def _snapshot_rows(
     rows: object,
     *,
     label: str,
-) -> tuple[tuple[dict[str, object], ...], str]:
-    """Detach and digest one bounded immutable strict-JSON row snapshot."""
+) -> tuple[dict[str, object], ...]:
+    """Detach one bounded strict-JSON row snapshot."""
 
     if type(rows) is not tuple:
         raise TypeError(f"{label}_records must be an immutable tuple")
@@ -212,25 +208,18 @@ def _snapshot_rows(
     if len(rows) > _MAX_RECORDS:
         raise ValueError(f"{label} exceeds {_MAX_RECORDS} records")
     try:
-        encoded = json.dumps(
-            rows,
-            ensure_ascii=True,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("ascii")
-        decoded = json.loads(encoded)
+        decoded = _json_clone(rows)
     except (TypeError, ValueError, RecursionError) as exc:
         raise ValueError(f"{label} must be finite strict JSON") from exc
     if not isinstance(decoded, list) or any(type(row) is not dict for row in decoded):
         raise TypeError(f"{label} rows must be JSON objects")
-    return tuple(decoded), hashlib.sha256(encoded).hexdigest()
+    return tuple(decoded)
 
 
-def canonical_experiment_config_sha256(config: ExperimentConfig) -> str:
+def canonical_experiment_config_snapshot(config: ExperimentConfig) -> dict[str, object]:
     if type(config) is not ExperimentConfig:
         raise TypeError("config must be an ExperimentConfig")
-    return _json_digest(
+    return _json_clone(
         {"profile": EXPERIMENT_CONFIG_PROFILE, **_config_payload(config)}
     )
 
@@ -319,7 +308,7 @@ def verify_experiment_result(
     validation_records: tuple[Mapping[str, object], ...],
     config: ExperimentConfig,
 ) -> bool:
-    """Verify current code/config/schema/input and artifact bindings, without retraining."""
+    """Rebuild the result and compare its complete state and caller's inputs."""
 
     if type(result) is not ExperimentResult or type(config) is not ExperimentConfig:
         return False
@@ -331,18 +320,15 @@ def verify_experiment_result(
             validation_records=validation_records,
         ):
             return False
-        return (
-            bindings.config_sha256 == canonical_experiment_config_sha256(config)
-            and bindings.code_sha256 == _code_digest()
-            and bindings.feature_schema_sha256
-            == _feature_schema_digest()
+        return _json_bytes(bindings.config_snapshot) == _json_bytes(
+            canonical_experiment_config_snapshot(config)
         )
     except (OSError, TypeError, ValueError, RecursionError):
         return False
 
 
 def experiment_result_from_json(raw: str | bytes) -> ExperimentResult:
-    """Decode and cryptographically verify one serialized experiment result."""
+    """Decode strict JSON and reproduce the bound models and replay output."""
 
     if not isinstance(raw, (str, bytes)):
         raise TypeError("experiment result JSON must be text or bytes")
@@ -376,14 +362,14 @@ def experiment_result_from_json(raw: str | bytes) -> ExperimentResult:
     metric_records = _json_clone(metric_records)
     diagnostics = _json_clone(diagnostics)
     bindings_raw = payload["bindings"]
-    artifact_raw = payload["artifact_sha256"]
+    validation_raw = payload["validation_records_snapshot"]
     if status == "unavailable":
         if (
             not reasons
             or bindings_raw is not None
             or metric_records
             or diagnostics
-            or artifact_raw is not None
+            or validation_raw != []
         ):
             raise ValueError("unavailable experiment result carries partial evidence")
         return ExperimentResult(
@@ -392,30 +378,35 @@ def experiment_result_from_json(raw: str | bytes) -> ExperimentResult:
             bindings=None,
             metric_records=(),
             diagnostics={},
-            artifact_sha256=None,
+            validation_records_snapshot=(),
         )
     if reasons:
         raise ValueError("complete experiment result must not carry reasons")
     bindings = _decode_bindings(bindings_raw)
-    artifact = _sha256(artifact_raw, label="artifact_sha256")
-    expected = _json_digest(
-        {
-            "profile": EXPERIMENT_PROFILE,
-            "bindings": bindings.as_dict(),
-            "metric_records": metric_records,
-            "diagnostics": diagnostics,
-        }
-    )
-    if artifact != expected:
-        raise ValueError("experiment result artifact digest does not match payload")
-    return ExperimentResult(
+    if type(validation_raw) is not list:
+        raise ValueError("validation_records_snapshot must be an array")
+    validation = _snapshot_rows(tuple(validation_raw), label="validation")
+    result = ExperimentResult(
         status="complete",
         reasons=(),
         bindings=bindings,
         metric_records=tuple(metric_records),
         diagnostics=diagnostics,
-        artifact_sha256=artifact,
+        validation_records_snapshot=validation,
     )
+    # The serialized result is evidence, not an authority for its predictions.
+    # Recompute from raw training/validation observations and compare original
+    # JSON values; this also rejects bool/numeric and malformed model substitutions.
+    from .experiment import run_learning_frontier_experiment
+
+    expected = run_learning_frontier_experiment(
+        train_records=bindings.train_input_snapshot,
+        validation_records=validation,
+        config=experiment_config_from_json(_json_bytes(bindings.config_snapshot)),
+    )
+    if _json_bytes(result.as_dict()) != _json_bytes(expected.as_dict()):
+        raise ValueError("experiment result does not match replayed evidence")
+    return result
 
 
 def _decode_reasons(value: object) -> tuple[tuple[str, str], ...]:
@@ -450,22 +441,22 @@ def _decode_bindings(value: object) -> ExperimentBindings:
         raise ValueError("model_lineages must contain every experiment model role")
     if type(updates) is not dict or set(updates) != set(_MODEL_ROLES):
         raise ValueError("model_update_counts must contain every experiment model role")
+    for field in ("config_snapshot", "feature_schema_snapshot", "model_snapshot"):
+        if type(value[field]) is not dict:
+            raise ValueError(f"{field} must be an object")
+    for field in ("train_input_snapshot", "validation_input_snapshot"):
+        if type(value[field]) is not list:
+            raise ValueError(f"{field} must be an array of objects")
     return ExperimentBindings(
-        config_sha256=_sha256(value["config_sha256"], label="config_sha256"),
-        code_sha256=_sha256(value["code_sha256"], label="code_sha256"),
-        feature_schema_sha256=_sha256(
-            value["feature_schema_sha256"],
-            label="feature_schema_sha256",
+        config_snapshot=_json_clone(value["config_snapshot"]),
+        feature_schema_snapshot=_json_clone(value["feature_schema_snapshot"]),
+        train_input_snapshot=_snapshot_rows(
+            tuple(value["train_input_snapshot"]), label="train"
         ),
-        train_input_sha256=_sha256(
-            value["train_input_sha256"],
-            label="train_input_sha256",
+        validation_input_snapshot=_snapshot_rows(
+            tuple(value["validation_input_snapshot"]), label="validation input"
         ),
-        validation_input_sha256=_sha256(
-            value["validation_input_sha256"],
-            label="validation_input_sha256",
-        ),
-        model_sha256=_sha256(value["model_sha256"], label="model_sha256"),
+        model_snapshot=_json_clone(value["model_snapshot"]),
         model_lineages=tuple(
             (
                 role,
@@ -512,7 +503,7 @@ def _unavailable(code: str, message: str) -> ExperimentResult:
         bindings=None,
         metric_records=(),
         diagnostics={},
-        artifact_sha256=None,
+        validation_records_snapshot=(),
     )
 
 
@@ -548,57 +539,8 @@ def _config_payload(config: ExperimentConfig) -> dict[str, object]:
     }
 
 
-def _feature_schema_payload() -> dict[str, object]:
-    return model_schema_contract()
-
-
-def _feature_schema_digest() -> str:
-    return model_schema_contract_digest()
-
-
-def _code_digest() -> str:
-    repository = Path(__file__).resolve().parents[4]
-    source_root = repository / "src"
-    if not source_root.is_dir():
-        raise _Unavailable(
-            "experiment_code_unavailable",
-            "repository source tree is unavailable",
-        )
-    paths = tuple(
-        sorted(
-            (
-                path
-                for path in source_root.rglob("*.py")
-                if "__pycache__" not in path.parts
-            ),
-            key=lambda path: path.relative_to(repository).as_posix(),
-        )
-    )
-    if not paths:
-        raise _Unavailable(
-            "experiment_code_unavailable",
-            "repository source manifest is empty",
-        )
-    digest = hashlib.sha256()
-    digest.update(b"aichiver-python-source-manifest-v1\0")
-    for path in paths:
-        relative = path.relative_to(repository).as_posix()
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise _Unavailable(
-                "experiment_code_unavailable",
-                f"cannot bind source for {relative}: {exc}",
-            ) from exc
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(raw)
-        digest.update(b"\0")
-    return digest.hexdigest()
-
-
-def _json_digest(value: object) -> str:
-    return hashlib.sha256(_json_bytes(value)).hexdigest()
+def _feature_schema_snapshot() -> dict[str, object]:
+    return _json_clone(model_schema_contract())
 
 
 def _canonical_jsonl(rows: tuple[dict[str, object], ...]) -> bytes:
@@ -647,16 +589,6 @@ def _json_bytes(value: object) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("ascii")
-
-
-def _sha256(value: object, *, label: str) -> str:
-    if (
-        not isinstance(value, str)
-        or len(value) != 64
-        or any(character not in "0123456789abcdef" for character in value)
-    ):
-        raise ValueError(f"{label} must be lowercase sha256")
-    return value
 
 
 def _exact_fields(
@@ -779,8 +711,8 @@ __all__ = [
     "ExperimentBindings",
     "ExperimentConfig",
     "ExperimentResult",
-    "canonical_experiment_config_sha256",
-    "canonical_experiment_input_sha256",
+    "canonical_experiment_config_snapshot",
+    "canonical_experiment_input_snapshot",
     "experiment_config_from_json",
     "experiment_config_to_json",
     "experiment_result_from_json",

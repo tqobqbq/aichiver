@@ -15,6 +15,7 @@ from aichiver.application.domains.service import (
 )
 from aichiver.capture_identity import pack_capture_id
 from aichiver.db.enums import ApexDomainStatus
+from aichiver.db.models import SiteAiAuthoringPolicy
 from aichiver.time import encode_project_second, unix_seconds
 
 
@@ -26,6 +27,16 @@ def _apex(*, apex_id: int, hostname: str) -> SimpleNamespace:
         site_ai_package_id=0,
         pending_site_ai_package_id=None,
         site_ai_package_waiting=False,
+        success_count=9,
+        failure_count=5,
+        automatic_authoring_count=0,
+    )
+
+
+def _policy() -> SiteAiAuthoringPolicy:
+    return SiteAiAuthoringPolicy(
+        id=1, success_weight=5, failure_weight=1,
+        thresholds="50,200,500", global_notes_auto=True,
     )
 
 
@@ -39,6 +50,7 @@ def test_list_domains_returns_page_and_has_more_from_limit_plus_one_query() -> N
     query.all.return_value = [first, extra]
     db = MagicMock()
     db.query.return_value = query
+    db.get.return_value = _policy()
 
     page, has_more = list_domains(
         db,
@@ -56,6 +68,11 @@ def test_list_domains_returns_page_and_has_more_from_limit_plus_one_query() -> N
             site_ai_package_id=0,
             pending_site_ai_package_id=None,
             site_ai_package_waiting=False,
+            success_count=9,
+            failure_count=5,
+            automatic_authoring_count=0,
+            score=50,
+            next_threshold=50,
         )
     ]
     assert has_more is True
@@ -68,6 +85,7 @@ def test_update_domain_status_commits_and_returns_domain() -> None:
     apex = _apex(apex_id=7, hostname="a.example")
     db = MagicMock()
     db.query.return_value.filter.return_value.one_or_none.return_value = apex
+    db.get.return_value = _policy()
 
     result = update_domain_status(db, 7, DomainStatus.PAUSED)
 
@@ -78,6 +96,11 @@ def test_update_domain_status_commits_and_returns_domain() -> None:
         site_ai_package_id=0,
         pending_site_ai_package_id=None,
         site_ai_package_waiting=False,
+        success_count=9,
+        failure_count=5,
+        automatic_authoring_count=0,
+        score=50,
+        next_threshold=50,
     )
     assert apex.status is ApexDomainStatus.PAUSED
     db.commit.assert_called_once_with()
@@ -106,6 +129,7 @@ def test_domain_capture_page_merges_persisted_streams_into_dtos() -> None:
     )
     db = MagicMock()
     db.query.return_value.filter.return_value.one_or_none.return_value = apex
+    db.get.return_value = _policy()
 
     with patch(
         "aichiver.application.domains.service.domain_capture_selections",
@@ -126,6 +150,11 @@ def test_domain_capture_page_merges_persisted_streams_into_dtos() -> None:
             site_ai_package_id=0,
             pending_site_ai_package_id=None,
             site_ai_package_waiting=False,
+            success_count=9,
+            failure_count=5,
+            automatic_authoring_count=0,
+            score=50,
+            next_threshold=50,
         ),
         entries=(
             DomainCaptureView(

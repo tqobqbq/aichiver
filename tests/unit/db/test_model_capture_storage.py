@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import CheckConstraint
 from sqlalchemy.dialects import postgresql
 
 from aichiver.artifact_identity import pack_artifact_content_key
@@ -47,11 +46,6 @@ def test_archive_capture_rows_store_only_finalized_capture_facts() -> None:
         assert table.c.id.autoincrement is False
         assert table.c.id.server_default is None
         assert not table.foreign_keys
-        assert {
-            constraint.name
-            for constraint in table.constraints
-            if isinstance(constraint, CheckConstraint)
-        } == set()
 
 
 def test_fresh_schema_keeps_only_query_backed_archive_indexes() -> None:
@@ -66,6 +60,7 @@ def test_fresh_schema_keeps_only_query_backed_archive_indexes() -> None:
     assert ("subdomain",) not in index_columns("full_domains")
     assert index_columns("topic_term_candidates") == {
         ("is_approved", "term", "id"),
+        ("expires_at_units",),
     }
 
 
@@ -78,11 +73,6 @@ def test_artifact_identity_uses_one_native_fixed_width_uuid() -> None:
     assert table.c.id.autoincrement is False
     assert table.c.id.identity is None
     assert not table.foreign_keys
-    assert not {
-        constraint
-        for constraint in table.constraints
-        if isinstance(constraint, CheckConstraint)
-    }
     assert isinstance(table.c.content_key.type, postgresql.UUID)
     assert table.c.content_key.type.as_uuid is True
     assert unique_columns("artifacts") == {("content_key",)}

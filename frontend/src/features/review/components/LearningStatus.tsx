@@ -4,10 +4,6 @@ import { formatPercent, formatTimestamp } from '@/shared/lib/format';
 import { reviewApi, reviewKeys } from '../api';
 import type { DurableCheckpoint } from '../types';
 
-const durableCount = (available: boolean, value: number | null): number | string => (
-  available && value !== null ? value : 'Unavailable'
-);
-
 const CheckpointCard = ({ checkpoint }: { checkpoint: DurableCheckpoint }) => (
   <article className="checkpoint-card">
     <header>
@@ -15,13 +11,11 @@ const CheckpointCard = ({ checkpoint }: { checkpoint: DurableCheckpoint }) => (
       <StatusBadge tone={toneFor(checkpoint.state)}>{checkpoint.state}</StatusBadge>
     </header>
     <dl className="status-detail-grid">
-      <div><dt>Generation</dt><dd>{checkpoint.generation ?? 'Not recorded'}</dd></div>
       <div><dt>Lineage</dt><dd>{checkpoint.lineage ?? 'Not recorded'}</dd></div>
       <div><dt>Feature schema</dt><dd>{checkpoint.feature_schema_version ?? 'Not recorded'}</dd></div>
       <div><dt>Samples</dt><dd>{checkpoint.sample_count ?? 'Not recorded'}</dd></div>
       <div><dt>Member updates</dt><dd>{checkpoint.member_update_counts?.join(' / ') || 'Not recorded'}</dd></div>
       <div><dt>Calibration</dt><dd>{checkpoint.calibration_contract ?? 'Not recorded'}</dd></div>
-      <div><dt>Model digest</dt><dd>{checkpoint.family_model_digest ?? 'Not recorded'}</dd></div>
     </dl>
   </article>
 );
@@ -65,19 +59,10 @@ export const LearningStatus = () => {
               <div><dt>Fixed tail</dt><dd>{data.sweep.fixed_tail}</dd></div>
               <div><dt>Completion</dt><dd>{formatPercent(data.sweep.completion)}</dd></div>
               <div><dt>Threshold round</dt><dd>{data.sweep.threshold_round}</dd></div>
-              <div><dt>Policy version</dt><dd>{data.sweep.urgency_policy_version}</dd></div>
+              <div><dt>Urgency policy</dt><dd><code>{data.sweep.urgency_policy_state}</code></dd></div>
               <div><dt>Sweep started</dt><dd>{formatTimestamp(data.sweep.sweep_started_at)}</dd></div>
           </dl>
           ) : <div className="state compact-state">No durable sweep snapshot</div>}
-          <div className="durable-feedback">
-            <strong>Durable feedback counts</strong>
-            <dl className="status-detail-grid">
-              <div><dt>Exact expansion</dt><dd>{durableCount(data.feedback.durable_counts_available, data.feedback.exact_expansion_count)}</dd></div>
-              <div><dt>Lower-bound telemetry</dt><dd>{durableCount(data.feedback.durable_counts_available, data.feedback.lower_bound_telemetry_count)}</dd></div>
-              <div><dt>Weak expansion</dt><dd>{durableCount(data.feedback.durable_counts_available, data.feedback.weak_expansion_count)}</dd></div>
-            </dl>
-            {!data.feedback.durable_counts_available ? <p>{data.feedback.reason ?? 'No durable feedback counters are available.'}</p> : null}
-          </div>
         </PageSection>
       </div> : null}
     </QueryState>

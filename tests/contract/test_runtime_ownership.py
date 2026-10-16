@@ -1,0 +1,32 @@
+"""Static completion gates for the runtime's product ownership boundaries."""
+
+import ast
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_only_serve_constructs_the_live_package_runtime() -> None:
+    constructors = []
+    for path in (ROOT / "src/aichiver").rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "PackageRuntime":
+                constructors.append(path.relative_to(ROOT).as_posix())
+    assert constructors == ["src/aichiver/app.py"]
+
+
+def test_capture_writer_is_invoked_only_by_the_package_context() -> None:
+    consumers = []
+    for path in (ROOT / "src/aichiver").rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        if any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "CaptureWriter" for node in ast.walk(tree)):
+            consumers.append(path.relative_to(ROOT).as_posix())
+    assert consumers == ["src/aichiver/packages/context/archive.py"]
+
+
+def test_live_cli_does_not_construct_or_import_an_application_runtime() -> None:
+    for path in (ROOT / "src/aichiver/cli").rglob("*.py"):
+        source = path.read_text()
+        for forbidden in ("PackageRuntime", "build_app_resources", "build_execution_runtime", "build_coordinator_runtime"):
+            assert forbidden not in source, path

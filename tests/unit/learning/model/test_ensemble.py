@@ -2,27 +2,29 @@ from __future__ import annotations
 
 import pytest
 
+from tests.helpers.learning_features import link_features, page_features
+
 import aichiver.learning.model.ensemble as ensemble_module
 from aichiver.learning.model.ensemble import (
     DEFAULT_MEMBER_COUNT,
     OnlineBootstrapEnsemble,
     bootstrap_multiplicity,
 )
-from aichiver.learning.model.ftrl import HashedFtrlModel
+from aichiver.learning.model.ftrl import SparseFtrlModel
 from aichiver.learning.model.schemas import (
     HTML_LINK_EXTRACTOR_SCHEMA,
     PAGE_EXTRACTOR_SCHEMA,
 )
 
 
-def _member(**hyperparameters: float) -> HashedFtrlModel:
-    return HashedFtrlModel(
+def _member(**hyperparameters: float) -> SparseFtrlModel:
+    return SparseFtrlModel(
         feature_schema=HTML_LINK_EXTRACTOR_SCHEMA,
         **hyperparameters,
     )
 
 
-def _member_state(member: HashedFtrlModel) -> tuple[object, ...]:
+def _member_state(member: SparseFtrlModel) -> tuple[object, ...]:
     return (
         dict(member.z),
         dict(member.n),
@@ -36,23 +38,42 @@ def _member_state(member: HashedFtrlModel) -> tuple[object, ...]:
 def test_default_ensemble_has_three_homogeneous_members() -> None:
     ensemble = OnlineBootstrapEnsemble.create(
         feature_schema=HTML_LINK_EXTRACTOR_SCHEMA,
-        bootstrap_seed="test-seed",
+        bootstrap_phase=2,
     )
 
     assert ensemble.member_count == DEFAULT_MEMBER_COUNT == 3
     assert len({(m.alpha, m.beta, m.l1, m.l2) for m in ensemble.members}) == 1
-    prediction = ensemble.predict((1,))
+    prediction = ensemble.predict(link_features(1))
     assert prediction.mean_expected_value == pytest.approx(0.5)
     assert prediction.member_disagreement == 0.0
     assert prediction.ensemble_agreement == 1.0
-    assert prediction.prequential_mae == 0.0
+
+
+@pytest.mark.parametrize("ensemble", (False, True))
+@pytest.mark.parametrize("index", (0, 7, page_features(7)[0]))
+def test_model_entry_points_reject_unencoded_or_foreign_features(
+    ensemble: bool, index: int,
+) -> None:
+    model = (
+        OnlineBootstrapEnsemble.create(feature_schema=HTML_LINK_EXTRACTOR_SCHEMA)
+        if ensemble else _member()
+    )
+    members = model.members if ensemble else (model,)
+    before = tuple(_member_state(member) for member in members)
+
+    with pytest.raises(ValueError, match="extractor schema"):
+        model.predict((index,))
+    with pytest.raises(ValueError, match="extractor schema"):
+        model.update((index,), 1.0)
+
+    assert tuple(_member_state(member) for member in members) == before
 
 
 def test_ensemble_rejects_heterogeneous_members() -> None:
     with pytest.raises(ValueError, match="identical hyperparameters"):
         OnlineBootstrapEnsemble(
             members=(_member(), _member(alpha=0.1)),
-            bootstrap_seed="test-seed",
+            bootstrap_phase=2,
         )
 
 
@@ -61,20 +82,20 @@ def test_ensemble_rejects_members_with_different_feature_schemas() -> None:
         OnlineBootstrapEnsemble(
             members=(
                 _member(),
-                HashedFtrlModel(feature_schema=PAGE_EXTRACTOR_SCHEMA),
+                SparseFtrlModel(feature_schema=PAGE_EXTRACTOR_SCHEMA),
             ),
-            bootstrap_seed="test-seed",
+            bootstrap_phase=2,
         )
 
 
 def test_bootstrap_multiplicity_is_deterministic_and_member_specific() -> None:
     first = tuple(
-        bootstrap_multiplicity("stable", sample_index=sample, member_index=member)
+        bootstrap_multiplicity(3, sample_index=sample, member_index=member)
         for sample in range(16)
         for member in range(3)
     )
     second = tuple(
-        bootstrap_multiplicity("stable", sample_index=sample, member_index=member)
+        bootstrap_multiplicity(3, sample_index=sample, member_index=member)
         for sample in range(16)
         for member in range(3)
     )
@@ -84,26 +105,26 @@ def test_bootstrap_multiplicity_is_deterministic_and_member_specific() -> None:
     assert all(isinstance(value, int) and value >= 0 for value in first)
 
 
-def test_update_uses_hash_derived_poisson_sample_weights() -> None:
-    seed = "weighted-bootstrap"
+def test_update_uses_declared_cyclic_sample_weights() -> None:
+    phase = 4
     ensemble = OnlineBootstrapEnsemble.create(
         feature_schema=HTML_LINK_EXTRACTOR_SCHEMA,
-        bootstrap_seed=seed,
+        bootstrap_phase=phase,
     )
     multiplicities = tuple(
-        bootstrap_multiplicity(seed, sample_index=0, member_index=index)
+        bootstrap_multiplicity(phase, sample_index=0, member_index=index)
         for index in range(ensemble.member_count)
     )
 
-    before = ensemble.update((11,), 1.0, sample_weight=2.0)
+    before = ensemble.update(link_features(11), 1.0, sample_weight=2.0)
 
-    assert before.member_update_counts == (0, 0, 0)
+    assert before.mean_expected_value == pytest.approx(0.5)
     assert ensemble.sample_count == 1
     for member, multiplicity in zip(ensemble.members, multiplicities, strict=True):
         assert member.update_count == int(multiplicity > 0)
         if multiplicity:
-            assert member.n[11] == pytest.approx(float(multiplicity * multiplicity))
-            assert member.feature_observations[11] == 1
+            assert member.n[link_features(11)[0]] == pytest.approx(float(multiplicity * multiplicity))
+            assert member.feature_observations[link_features(11)[0]] == 1
         else:
             assert member.n == {}
 
@@ -111,11 +132,11 @@ def test_update_uses_hash_derived_poisson_sample_weights() -> None:
 def test_zero_weight_does_not_advance_bootstrap_sequence() -> None:
     ensemble = OnlineBootstrapEnsemble.create(
         feature_schema=HTML_LINK_EXTRACTOR_SCHEMA,
-        bootstrap_seed="zero",
+        bootstrap_phase=7,
     )
     before = tuple(_member_state(member) for member in ensemble.members)
 
-    prediction = ensemble.update((5,), 1.0, sample_weight=0.0)
+    prediction = ensemble.update(link_features(5), 1.0, sample_weight=0.0)
 
     assert prediction.mean_expected_value == pytest.approx(0.5)
     assert ensemble.sample_count == 0
@@ -127,17 +148,17 @@ def test_member_updates_are_transactional_when_a_later_weight_overflows(
 ) -> None:
     ensemble = OnlineBootstrapEnsemble.create(
         feature_schema=HTML_LINK_EXTRACTOR_SCHEMA,
-        bootstrap_seed="overflow",
+        bootstrap_phase=1,
     )
     monkeypatch.setattr(
         ensemble_module,
         "bootstrap_multiplicity",
-        lambda _seed, *, sample_index, member_index: member_index + 1,
+        lambda _phase, *, sample_index, member_index: member_index + 1,
     )
     before = tuple(_member_state(member) for member in ensemble.members)
 
     with pytest.raises(ValueError, match="too large"):
-        ensemble.update((13,), 1.0, sample_weight=1e154)
+        ensemble.update(link_features(13), 1.0, sample_weight=1e154)
 
     assert ensemble.sample_count == 0
     assert tuple(_member_state(member) for member in ensemble.members) == before

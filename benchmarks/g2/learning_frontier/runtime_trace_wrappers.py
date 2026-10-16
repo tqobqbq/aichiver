@@ -37,8 +37,9 @@ from .runtime_trace import (
     SweepCasOutcome,
     SweepScenario,
     TrainingCaseEvent,
+    freeze_runtime_fact,
     require_expected_case,
-    sweep_case_subject_sha256,
+    sweep_case_subject_id,
 )
 
 
@@ -53,13 +54,13 @@ class RpcCallProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        subject_sha256: str,
+        subject_id: str,
     ) -> None:
         self._case = require_expected_case(
             case,
             RuntimeEventKind.RPC_CALL,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         self._closed = False
         self._extracted = self._rpc_calls = self._rpc_errors = 0
@@ -124,7 +125,7 @@ class RpcCallProbe:
             case_id=self._case.case_id,
             stratum=self._case.stratum,
             mode=self._case.mode,
-            subject_sha256=self._case.subject_sha256,
+            subject_id=self._case.subject_id,
             extracted_candidates=self._extracted,
             extraction_seconds=self._extraction_seconds,
             rpc_calls=self._rpc_calls,
@@ -159,13 +160,13 @@ class LearningCycleProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        subject_sha256: str,
+        subject_id: str,
     ) -> None:
         self._case = require_expected_case(
             case,
             RuntimeEventKind.LEARNING_CYCLE,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         self._closed = False
         self._updates = self._checkpoints = 0
@@ -184,7 +185,7 @@ class LearningCycleProbe:
             case_id=self._case.case_id,
             stratum=self._case.stratum,
             mode=self._case.mode,
-            subject_sha256=self._case.subject_sha256,
+            subject_id=self._case.subject_id,
             update_count=self._updates,
             update_seconds=self._update_seconds,
             checkpoint_count=self._checkpoints,
@@ -233,13 +234,13 @@ class ExpansionUpdateProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        subject_sha256: str,
+        subject_id: str,
     ) -> None:
         self._case = require_expected_case(
             case,
             RuntimeEventKind.EXPANSION_UPDATE_CASE,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         self._used = False
 
@@ -307,7 +308,7 @@ class ExpansionUpdateProbe:
             case_id=self._case.case_id,
             stratum=self._case.stratum,
             mode=self._case.mode,
-            subject_sha256=self._case.subject_sha256,
+            subject_id=self._case.subject_id,
             scenario=self._case.scenario,
             eligible_count=eligible_count,
             applied_update_count=applied_update_count,
@@ -318,15 +319,15 @@ class ExpansionUpdateProbe:
 
 @dataclass(frozen=True, slots=True)
 class OperationOutcome:
-    insertion_sha256: str
+    insertion: object
     inserted_count: int
-    dispatch_sha256: str
+    dispatch: object
     dispatched_count: int
 
     def __post_init__(self) -> None:
-        _opaque_digest(self.insertion_sha256, "insertion_sha256")
+        object.__setattr__(self, "insertion", freeze_runtime_fact(self.insertion, name="insertion"))
         _count(self.inserted_count, "inserted_count")
-        _opaque_digest(self.dispatch_sha256, "dispatch_sha256")
+        object.__setattr__(self, "dispatch", freeze_runtime_fact(self.dispatch, name="dispatch"))
         _count(self.dispatched_count, "dispatched_count")
 
 
@@ -336,7 +337,7 @@ class OperationProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        subject_sha256: str,
+        subject_id: str,
         baseline: OperationOutcome,
         learned: OperationOutcome,
     ) -> ShadowCaseEvent:
@@ -344,7 +345,7 @@ class OperationProbe:
             case,
             RuntimeEventKind.SHADOW_CASE,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         if type(baseline) is not OperationOutcome or type(learned) is not OperationOutcome:
             raise TypeError("baseline and learned must be OperationOutcome")
@@ -352,13 +353,13 @@ class OperationProbe:
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
-            baseline.insertion_sha256,
-            learned.insertion_sha256,
+            case.subject_id,
+            baseline.insertion,
+            learned.insertion,
             baseline.inserted_count,
             learned.inserted_count,
-            baseline.dispatch_sha256,
-            learned.dispatch_sha256,
+            baseline.dispatch,
+            learned.dispatch,
             baseline.dispatched_count,
             learned.dispatched_count,
         )
@@ -368,7 +369,7 @@ class OperationProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        subject_sha256: str,
+        subject_id: str,
         root_outcome: RootTransactionOutcome,
         eligible_updates_before: int,
         eligible_updates_after: int,
@@ -379,7 +380,7 @@ class OperationProbe:
             case,
             RuntimeEventKind.COMMIT_CASE,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         if root_outcome is not case.scenario:
             _error(
@@ -390,7 +391,7 @@ class OperationProbe:
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
+            case.subject_id,
             root_outcome,
             eligible_updates_before,
             eligible_updates_after,
@@ -403,29 +404,29 @@ class OperationProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        subject_sha256: str,
+        subject_id: str,
         direct_value: float,
         one_hop_value: float,
         served_value: float,
-        direct_decision_sha256: str,
-        served_decision_sha256: str,
+        direct_decision: object,
+        served_decision: object,
     ) -> TrainingCaseEvent:
         case = require_expected_case(
             case,
             RuntimeEventKind.TRAINING_CASE,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         return TrainingCaseEvent(
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
+            case.subject_id,
             direct_value,
             one_hop_value,
             served_value,
-            direct_decision_sha256,
-            served_decision_sha256,
+            direct_decision,
+            served_decision,
         )
 
     @staticmethod
@@ -433,33 +434,33 @@ class OperationProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        subject_sha256: str,
-        fast_override_selection_sha256: str,
-        normal_persist_path_sha256: str,
-        observed_persist_path_sha256: str,
-        persist_invocation_sha256: str,
-        insert_result_sha256: str,
-        disabled_decision_sha256: str,
-        baseline_decision_sha256: str,
+        subject_id: str,
+        fast_override_selection: object,
+        normal_persist_path: object,
+        observed_persist_path: object,
+        persist_invocation: object,
+        insert_result: object,
+        disabled_decision: object,
+        baseline_decision: object,
     ) -> AdmissionCaseEvent:
         case = require_expected_case(
             case,
             RuntimeEventKind.ADMISSION_CASE,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         return AdmissionCaseEvent(
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
-            fast_override_selection_sha256,
-            normal_persist_path_sha256,
-            observed_persist_path_sha256,
-            persist_invocation_sha256,
-            insert_result_sha256,
-            disabled_decision_sha256,
-            baseline_decision_sha256,
+            case.subject_id,
+            fast_override_selection,
+            normal_persist_path,
+            observed_persist_path,
+            persist_invocation,
+            insert_result,
+            disabled_decision,
+            baseline_decision,
         )
 
 
@@ -467,17 +468,17 @@ class FrontierProbe:
     @staticmethod
     def resource_snapshot(
         *, case: RuntimeExpectedCase, mode: RuntimeLearningMode,
-        subject_sha256: str, ticket_live: int, frame_live: int,
+        subject_id: str, ticket_live: int, frame_live: int,
         normal_backlog_waiting: int, normal_backlog_served: int,
     ) -> ResourceSnapshotEvent:
         case = require_expected_case(
             case,
             RuntimeEventKind.RESOURCE_SNAPSHOT,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         return ResourceSnapshotEvent(
-            case.case_id, case.stratum, case.mode, case.subject_sha256,
+            case.case_id, case.stratum, case.mode, case.subject_id,
             ticket_live, frame_live,
             normal_backlog_waiting, normal_backlog_served,
         )
@@ -485,17 +486,17 @@ class FrontierProbe:
     @staticmethod
     def queue_cycle(
         *, case: RuntimeExpectedCase, mode: RuntimeLearningMode,
-        subject_sha256: str, queue_attempts: int, queue_full: int,
+        subject_id: str, queue_attempts: int, queue_full: int,
         queue_dropped: int, restart_pending: int, restart_lost: int,
     ) -> QueueCycleEvent:
         case = require_expected_case(
             case,
             RuntimeEventKind.QUEUE_CYCLE,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         return QueueCycleEvent(
-            case.case_id, case.stratum, case.mode, case.subject_sha256,
+            case.case_id, case.stratum, case.mode, case.subject_id,
             queue_attempts, queue_full,
             queue_dropped, restart_pending, restart_lost,
         )
@@ -505,10 +506,10 @@ class FrontierProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        round_sha256: str,
-        candidate_sha256: str,
+        round_id: str,
+        candidate_id: str,
         scenario: SweepScenario,
-        transition_chain_sha256: str,
+        transition_chain_id: str,
         transition_index: int,
         transition_length: int,
         expected_transition_terminal_count: int,
@@ -517,12 +518,12 @@ class FrontierProbe:
         threshold_before: int,
         expected_threshold_after: int,
         observed_threshold_after: int,
-        expected_fixed_tail_sha256: str,
-        observed_fixed_tail_sha256: str,
-        expected_policy_sha256: str,
-        observed_policy_sha256: str,
-        expected_round_facts_sha256: str,
-        observed_round_facts_sha256: str,
+        expected_fixed_tail: object,
+        observed_fixed_tail: object,
+        expected_policy: object,
+        observed_policy: object,
+        expected_round_facts: object,
+        observed_round_facts: object,
         cas_outcome: SweepCasOutcome,
         horizon_index: int,
         horizon_length: int,
@@ -535,9 +536,9 @@ class FrontierProbe:
         process_failures: int,
         urgency_without_failure: int,
         urgency_with_failure: int,
-        cursor_before_sha256: str,
-        expected_cursor_after_sha256: str,
-        observed_cursor_after_sha256: str,
+        cursor_before: object,
+        expected_cursor_after: object,
+        observed_cursor_after: object,
         expected_cursor_advance_count: int,
         observed_cursor_advance_count: int,
         expected_retry_count: int,
@@ -551,10 +552,10 @@ class FrontierProbe:
             case,
             RuntimeEventKind.SWEEP_CASE,
             mode=mode,
-            subject_sha256=sweep_case_subject_sha256(
-                round_sha256=round_sha256,
-                candidate_sha256=candidate_sha256,
-                transition_chain_sha256=transition_chain_sha256,
+            subject_id=sweep_case_subject_id(
+                round_id=round_id,
+                candidate_id=candidate_id,
+                transition_chain_id=transition_chain_id,
                 transition_index=transition_index,
             ),
         )
@@ -567,11 +568,11 @@ class FrontierProbe:
             case_id=case.case_id,
             stratum=case.stratum,
             mode=case.mode,
-            subject_sha256=case.subject_sha256,
-            round_sha256=round_sha256,
-            candidate_sha256=candidate_sha256,
+            subject_id=case.subject_id,
+            round_id=round_id,
+            candidate_id=candidate_id,
             scenario=scenario,
-            transition_chain_sha256=transition_chain_sha256,
+            transition_chain_id=transition_chain_id,
             transition_index=transition_index,
             transition_length=transition_length,
             expected_transition_terminal_count=expected_transition_terminal_count,
@@ -580,12 +581,12 @@ class FrontierProbe:
             threshold_before=threshold_before,
             expected_threshold_after=expected_threshold_after,
             observed_threshold_after=observed_threshold_after,
-            expected_fixed_tail_sha256=expected_fixed_tail_sha256,
-            observed_fixed_tail_sha256=observed_fixed_tail_sha256,
-            expected_policy_sha256=expected_policy_sha256,
-            observed_policy_sha256=observed_policy_sha256,
-            expected_round_facts_sha256=expected_round_facts_sha256,
-            observed_round_facts_sha256=observed_round_facts_sha256,
+            expected_fixed_tail=expected_fixed_tail,
+            observed_fixed_tail=observed_fixed_tail,
+            expected_policy=expected_policy,
+            observed_policy=observed_policy,
+            expected_round_facts=expected_round_facts,
+            observed_round_facts=observed_round_facts,
             cas_outcome=cas_outcome,
             horizon_index=horizon_index,
             horizon_length=horizon_length,
@@ -598,9 +599,9 @@ class FrontierProbe:
             process_failures=process_failures,
             urgency_without_failure=urgency_without_failure,
             urgency_with_failure=urgency_with_failure,
-            cursor_before_sha256=cursor_before_sha256,
-            expected_cursor_after_sha256=expected_cursor_after_sha256,
-            observed_cursor_after_sha256=observed_cursor_after_sha256,
+            cursor_before=cursor_before,
+            expected_cursor_after=expected_cursor_after,
+            observed_cursor_after=observed_cursor_after,
             expected_cursor_advance_count=expected_cursor_advance_count,
             observed_cursor_advance_count=observed_cursor_advance_count,
             expected_retry_count=expected_retry_count,
@@ -616,7 +617,7 @@ class FrontierProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        frame_token_sha256: str,
+        frame_token_id: str,
         terminal_kind: FrameTerminalKind,
         acquired_count: int,
         terminal_count: int,
@@ -628,7 +629,7 @@ class FrontierProbe:
             case,
             RuntimeEventKind.FRAME_CASE,
             mode=mode,
-            subject_sha256=frame_token_sha256,
+            subject_id=frame_token_id,
         )
         if terminal_kind is not case.scenario:
             _error(
@@ -639,8 +640,8 @@ class FrontierProbe:
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
-            frame_token_sha256,
+            case.subject_id,
+            frame_token_id,
             terminal_kind,
             acquired_count,
             terminal_count,
@@ -658,13 +659,13 @@ class DbCycleProbe:
         *,
         case: RuntimeExpectedCase,
         mode: RuntimeLearningMode,
-        subject_sha256: str,
+        subject_id: str,
     ) -> None:
         self._case = require_expected_case(
             case,
             RuntimeEventKind.DB_CYCLE,
             mode=mode,
-            subject_sha256=subject_sha256,
+            subject_id=subject_id,
         )
         self._queries = self._rows = self._application_bytes = self._active = 0
         self._closed = False
@@ -698,7 +699,7 @@ class DbCycleProbe:
                 self._case.case_id,
                 self._case.stratum,
                 self._case.mode,
-                self._case.subject_sha256,
+                self._case.subject_id,
                 self._queries,
                 self._rows,
                 self._application_bytes,
@@ -745,16 +746,6 @@ def _byte_projection(value: object, name: str) -> tuple[int, int]:
 def _count(value: object, name: str) -> int:
     if type(value) is not int or not 0 <= value <= MAX_EXACT_INTEGER:
         _error("runtime_trace_probe_invalid", f"{name} must be a bounded count")
-    return value
-
-
-def _opaque_digest(value: object, name: str) -> str:
-    if (
-        type(value) is not str
-        or len(value) != 64
-        or any(character not in "0123456789abcdef" for character in value)
-    ):
-        _error("runtime_trace_probe_invalid", f"{name} must be an opaque digest")
     return value
 
 

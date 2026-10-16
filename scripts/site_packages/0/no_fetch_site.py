@@ -4,6 +4,7 @@ from site_package_sdk import (
     ProcessUrlRequest,
     ProcessUrlResult,
     RenderResult,
+    urls,
 )
 
 
@@ -12,12 +13,16 @@ class PackageZeroNoFetchSite(DefaultSiteScript):
         del url
         return False
 
-    def process_url(self, ctx, request: ProcessUrlRequest) -> ProcessUrlResult:
-        ctx.urls.suppress(request.url_id, reason="runtime-blacklist")
+    def process_url(self, request: ProcessUrlRequest) -> ProcessUrlResult:
+        urls.suppress(request.url_id, reason="runtime-blacklist")
         return ProcessUrlResult.skipped("runtime-blacklist")
 
-    def render(self, ctx, url: str, capture: CaptureRef) -> RenderResult:
-        del ctx, url, capture
+    def capture_url(self, url: str, **kwargs: object) -> None:
+        del url, kwargs
+        return None
+
+    def render(self, url: str, capture: CaptureRef) -> RenderResult:
+        del url, capture
         return RenderResult.empty(status_code=404)
 
 

@@ -2,26 +2,25 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from types import SimpleNamespace
 
 import pytest
-
 from sqlalchemy import Engine, event
-
 from sqlalchemy.exc import IntegrityError
-
 from sqlalchemy.orm import Session
 
 import aichiver.db.models as models
-
-import aichiver.storage.shared as shared_storage
-
+import aichiver.url_identity as url_identity_module
+from aichiver.archive.artifacts.shared import store_artifact
+from aichiver.artifact_locator import pack_artifact_id
+from aichiver.db import url_persistence
+from aichiver.db.codebooks import content_type_code
 from aichiver.http_content_type import normalize_content_type_header
-
+from aichiver.request_identity import MULTIPART_BOUNDARY, normalize_request_identity
 from aichiver.url_identity import reconstruct_persisted_url
 
 
-pytestmark = pytest.mark.usefixtures("clear_codebook_caches")
+def _request_type(value: str) -> str:
+    return normalize_request_identity(value, b"").content_type
 
 
 def _hide_first_query_result(monkeypatch, db: Session, model: type) -> None:
@@ -50,6 +49,22 @@ def _hide_first_query_result(monkeypatch, db: Session, model: type) -> None:
     monkeypatch.setattr(db, "query", query)
 
 
+def _hide_first_batch_read(monkeypatch, name: str) -> None:
+    """Make one batched identity pre-read miss so the insert must recover."""
+
+    original = getattr(url_persistence, name)
+    hidden = False
+
+    def read(db, keys):
+        nonlocal hidden
+        if hidden:
+            return original(db, keys)
+        hidden = True
+        return {}
+
+    monkeypatch.setattr(url_persistence, name, read)
+
+
 def _reconstructed_url(db: Session, row: models.GetUrl | models.PostUrl) -> str:
     domain, apex = (
         db.query(models.FullDomain, models.ApexDomain)
@@ -71,17 +86,17 @@ def _reconstructed_url(db: Session, row: models.GetUrl | models.PostUrl) -> str:
 class _PackStorage:
     def __init__(self) -> None:
         self.writes: list[bytes] = []
-        self.reads: list[str] = []
-        self.payloads: dict[str, bytes] = {}
+        self.reads: list[int] = []
+        self.payloads: dict[int, bytes] = {}
 
     def put_bytes(self, data: bytes, *, db):
         _ = db
         self.writes.append(data)
         offset = len(self.writes) * 100
-        self.payloads[f"artifact-pack://1/{offset}/{len(data)}"] = data
-        return SimpleNamespace(file_id=1, offset=offset)
+        self.payloads[pack_artifact_id(1, offset)] = data
+        return pack_artifact_id(1, offset)
 
-    def get_bytes(self, key: str) -> bytes:
+    def get_bytes(self, key: int, size_bytes: int) -> bytes:
         self.reads.append(key)
         try:
             return self.payloads[key]
@@ -90,9 +105,8 @@ class _PackStorage:
 
 
 @pytest.fixture
-def request_identity_db(monkeypatch, postgres_database_engine: Engine):
+def request_identity_db(postgres_database_engine: Engine):
     storage = _PackStorage()
-    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: storage)
     with Session(postgres_database_engine) as db:
         db.add(models.SiteAiPackage(id=0, is_active=True))
         db.flush()
@@ -107,19 +121,19 @@ def test_request_artifacts_are_content_addressed_independently_of_post_content_t
     db, storage = request_identity_db
     payload = b'{"page": 1}'
 
-    first = shared_storage.store_artifact(db, payload, "application/json")
-    same = shared_storage.store_artifact(db, payload, "text/plain")
-    other = shared_storage.store_artifact(db, b'{"page": 2}', "application/json")
-    empty = shared_storage.store_artifact(db, b"", "application/json")
-    json_url = shared_storage.get_or_create_post_url(
+    first = store_artifact(db, payload, storage=storage)
+    same = store_artifact(db, payload, storage=storage)
+    other = store_artifact(db, b'{"page": 2}', storage=storage)
+    empty = store_artifact(db, b"", storage=storage)
+    json_url = url_persistence.get_or_create_post_url(
         db,
         "https://example.com/items",
-        request_content_type="Application/JSON",
+        request_content_type=_request_type("Application/JSON"),
     )
-    text_url = shared_storage.get_or_create_post_url(
+    text_url = url_persistence.get_or_create_post_url(
         db,
         "https://example.com/items",
-        request_content_type="text/plain",
+        request_content_type=_request_type("text/plain"),
     )
 
     assert same.id == first.id
@@ -146,10 +160,10 @@ def test_post_content_type_rejects_unpersistable_values_without_writing_artifact
     )
     for value in invalid_values:
         with pytest.raises(ValueError, match="Content-Type"):
-            shared_storage.get_or_create_post_url(
+            url_persistence.get_or_create_post_url(
                 db,
                 "https://example.com/items",
-                request_content_type=value,
+                request_content_type=_request_type(value),
             )
 
     assert storage.writes == []
@@ -161,24 +175,25 @@ def test_get_or_create_helpers_recover_from_concurrent_unique_conflicts(
     request_identity_db,
     monkeypatch,
 ) -> None:
-    db, _storage = request_identity_db
+    db, storage = request_identity_db
     payload = b'{"page": 1}'
 
-    artifact = shared_storage.store_artifact(db, payload, "application/json")
+    artifact = store_artifact(db, payload, storage=storage)
     db.commit()
     with monkeypatch.context() as scoped:
         _hide_first_query_result(scoped, db, models.Artifact)
         assert (
-            shared_storage.store_artifact(db, payload, "application/json").id
+            store_artifact(db, payload, storage=storage).id
             == artifact.id
         )
-    assert _storage.reads == []
+    assert storage.writes == [payload]
+    assert storage.reads == []
 
-    get_url = shared_storage.get_or_create_url(db, "https://example.com/items")
+    get_url = url_persistence.get_or_create_url(db, "https://example.com/items")
     db.commit()
     with monkeypatch.context() as scoped:
-        _hide_first_query_result(scoped, db, models.GetUrl)
-        recovered_get_url = shared_storage.get_or_create_url(
+        _hide_first_batch_read(scoped, "_select_get_urls")
+        recovered_get_url = url_persistence.get_or_create_url(
             db, "https://example.com/items"
         )
     assert recovered_get_url.id == get_url.id
@@ -189,18 +204,18 @@ def test_get_or_create_helpers_recover_from_concurrent_unique_conflicts(
         == 1
     )
 
-    post_url = shared_storage.get_or_create_post_url(
+    post_url = url_persistence.get_or_create_post_url(
         db,
         "https://example.com/items",
-        request_content_type="application/json",
+        request_content_type=_request_type("application/json"),
     )
     db.commit()
     with monkeypatch.context() as scoped:
         _hide_first_query_result(scoped, db, models.PostUrl)
-        recovered_post_url = shared_storage.get_or_create_post_url(
+        recovered_post_url = url_persistence.get_or_create_post_url(
             db,
             "https://example.com/items",
-            request_content_type="application/json",
+            request_content_type=_request_type("application/json"),
         )
     assert recovered_post_url.id == post_url.id
 
@@ -218,7 +233,7 @@ def test_concurrent_get_identity_creates_exactly_one_url_state_chain(
     def create() -> int:
         with postgres_session_factory() as db:
             start.wait(timeout=10)
-            row = shared_storage.get_or_create_url(db, target)
+            row = url_persistence.get_or_create_url(db, target)
             row_id = int(row.id)
             db.commit()
             return row_id
@@ -234,21 +249,27 @@ def test_concurrent_get_identity_creates_exactly_one_url_state_chain(
         assert db.query(models.GetUrlState).count() == 1
 
 
+def _full_domain(db: Session, url: str) -> models.FullDomain:
+    return url_persistence.get_or_create_full_domains(
+        db, (url_persistence.url_identity(url),)
+    )[0]
+
+
 def test_root_and_subdomain_full_domain_identity_is_unique_and_race_safe(
     request_identity_db,
     monkeypatch,
 ) -> None:
     db, _storage = request_identity_db
 
-    root = shared_storage.get_or_create_full_domain(db, "https://example.com/")
-    subdomain = shared_storage.get_or_create_full_domain(db, "https://www.example.com/")
+    root = _full_domain(db, "https://example.com/")
+    subdomain = _full_domain(db, "https://www.example.com/")
     db.commit()
     root_id = root.id
     apex_domain_id = root.apex_domain_id
 
     with monkeypatch.context() as scoped:
-        _hide_first_query_result(scoped, db, models.FullDomain)
-        recovered_root = shared_storage.get_or_create_full_domain(
+        _hide_first_batch_read(scoped, "_select_full_domains")
+        recovered_root = _full_domain(
             db, "https://example.com/other"
         )
 
@@ -276,28 +297,23 @@ def test_post_url_identity_records_only_boundary_presence(
 ) -> None:
     db, storage = request_identity_db
 
-    first_url = shared_storage.get_or_create_post_url(
+    first_url = url_persistence.get_or_create_post_url(
         db,
         "https://example.com/upload",
-        request_content_type=f"{media_type}; boundary=AaB03X",
+        request_content_type=_request_type(f"{media_type}; boundary=AaB03X"),
     )
-    random_boundary_url = shared_storage.get_or_create_post_url(
+    random_boundary_url = url_persistence.get_or_create_post_url(
         db,
         "https://example.com/upload",
-        request_content_type=f"{media_type}; boundary=OtherBoundary",
-    )
-    already_normalized_url = shared_storage.get_or_create_post_url(
-        db,
-        "https://example.com/upload",
-        request_content_type=f"{media_type}; boundary",
+        request_content_type=_request_type(f"{media_type}; boundary=OtherBoundary"),
     )
 
-    assert random_boundary_url.id == already_normalized_url.id == first_url.id
+    assert random_boundary_url.id == first_url.id
     first_code = db.get(models.ContentTypeCode, first_url.request_content_type_code)
     assert first_code.name == f"{media_type}; boundary"
     assert "AaB03X" not in first_code.name
     assert "OtherBoundary" not in first_code.name
-    assert shared_storage.get_settings().multipart_boundary not in first_code.name
+    assert MULTIPART_BOUNDARY not in first_code.name
     assert storage.writes == []
 
 
@@ -307,7 +323,7 @@ def test_response_content_type_codebook_accepts_normalized_values_longer_than_re
     db, _storage = request_identity_db
     response_content_type = "text/plain; profile=" + ("x" * 300)
 
-    code_id = shared_storage.content_type_codes.get_or_create(db, response_content_type)
+    code_id = content_type_code(db, normalize_content_type_header(response_content_type))
     db.flush()
 
     stored_name = db.get(models.ContentTypeCode, code_id).name
@@ -320,19 +336,19 @@ def test_get_and_post_url_identity_is_unique_at_the_database_level(
 ) -> None:
     db, _storage = request_identity_db
 
-    get_url = shared_storage.get_or_create_url(db, "https://example.com/items?page=1")
-    same_get_url = shared_storage.get_or_create_url(
+    get_url = url_persistence.get_or_create_url(db, "https://example.com/items?page=1")
+    same_get_url = url_persistence.get_or_create_url(
         db, "https://example.com/items?page=1"
     )
-    post_url = shared_storage.get_or_create_post_url(
+    post_url = url_persistence.get_or_create_post_url(
         db,
         "https://example.com/items?page=1",
-        request_content_type="application/json",
+        request_content_type=_request_type("application/json"),
     )
-    same_post_url = shared_storage.get_or_create_post_url(
+    same_post_url = url_persistence.get_or_create_post_url(
         db,
         "https://example.com/items?page=1",
-        request_content_type=" Application/JSON ",
+        request_content_type=_request_type(" Application/JSON "),
     )
 
     assert same_get_url.id == get_url.id
@@ -370,12 +386,12 @@ def test_new_url_rows_use_the_shared_browser_wire_identity(request_identity_db) 
     unicode_url = "https://bücher.example/über?q=红"
     canonical_url = "https://xn--bcher-kva.example/%C3%BCber?q=%E7%BA%A2"
 
-    get_url = shared_storage.get_or_create_url(db, unicode_url)
-    same_get_url = shared_storage.get_or_create_url(db, canonical_url)
-    post_url = shared_storage.get_or_create_post_url(
+    get_url = url_persistence.get_or_create_url(db, unicode_url)
+    same_get_url = url_persistence.get_or_create_url(db, canonical_url)
+    post_url = url_persistence.get_or_create_post_url(
         db,
         unicode_url,
-        request_content_type="application/json",
+        request_content_type=_request_type("application/json"),
     )
 
     assert get_url.id == same_get_url.id
@@ -388,47 +404,47 @@ def test_url_identity_distinguishes_non_default_ports_and_post_content_types(
 ) -> None:
     db, _storage = request_identity_db
 
-    implicit_https = shared_storage.get_or_create_url(
+    implicit_https = url_persistence.get_or_create_url(
         db, "https://example.com/items?page=1"
     )
-    explicit_https_default = shared_storage.get_or_create_url(
+    explicit_https_default = url_persistence.get_or_create_url(
         db, "https://example.com:443/items?page=1"
     )
-    alternate_https = shared_storage.get_or_create_url(
+    alternate_https = url_persistence.get_or_create_url(
         db, "https://example.com:8443/items?page=1"
     )
-    other_https_port = shared_storage.get_or_create_url(
+    other_https_port = url_persistence.get_or_create_url(
         db, "https://example.com:9443/items?page=1"
     )
-    implicit_http = shared_storage.get_or_create_url(
+    implicit_http = url_persistence.get_or_create_url(
         db, "http://example.com/items?page=1"
     )
-    explicit_http_default = shared_storage.get_or_create_url(
+    explicit_http_default = url_persistence.get_or_create_url(
         db, "http://example.com:80/items?page=1"
     )
-    alternate_http = shared_storage.get_or_create_url(
+    alternate_http = url_persistence.get_or_create_url(
         db, "http://example.com:8080/items?page=1"
     )
 
-    json_post = shared_storage.get_or_create_post_url(
+    json_post = url_persistence.get_or_create_post_url(
         db,
         "https://example.com/items?page=1",
-        request_content_type="application/json",
+        request_content_type=_request_type("application/json"),
     )
-    explicit_default_json_post = shared_storage.get_or_create_post_url(
+    explicit_default_json_post = url_persistence.get_or_create_post_url(
         db,
         "https://example.com:443/items?page=1",
-        request_content_type="application/json",
+        request_content_type=_request_type("application/json"),
     )
-    form_post = shared_storage.get_or_create_post_url(
+    form_post = url_persistence.get_or_create_post_url(
         db,
         "https://example.com/items?page=1",
-        request_content_type="application/x-www-form-urlencoded",
+        request_content_type=_request_type("application/x-www-form-urlencoded"),
     )
-    alternate_port_json_post = shared_storage.get_or_create_post_url(
+    alternate_port_json_post = url_persistence.get_or_create_post_url(
         db,
         "https://example.com:8443/items?page=1",
-        request_content_type="application/json",
+        request_content_type=_request_type("application/json"),
     )
 
     assert explicit_https_default.id == implicit_https.id
@@ -458,24 +474,24 @@ def test_find_get_url_by_identity_matches_default_ports_and_host_case(
 ) -> None:
     db, _storage = request_identity_db
 
-    implicit = shared_storage.get_or_create_url(
+    implicit = url_persistence.get_or_create_url(
         db,
         "https://example.com/implicit?page=1",
     )
-    explicit_default = shared_storage.get_or_create_url(
+    explicit_default = url_persistence.get_or_create_url(
         db,
         "https://example.com:443/explicit?page=1",
     )
 
     assert (
-        shared_storage.find_get_url_by_identity(
+        url_persistence.find_get_url_by_identity(
             db,
             "https://EXAMPLE.com:443/implicit?page=1",
         ).id
         == implicit.id
     )
     assert (
-        shared_storage.find_get_url_by_identity(
+        url_persistence.find_get_url_by_identity(
             db,
             "https://example.com/explicit?page=1",
         ).id
@@ -487,14 +503,14 @@ def test_get_and_post_identity_lookups_are_one_join_and_verify_the_full_path(
     request_identity_db,
 ) -> None:
     db, _storage = request_identity_db
-    get_url = shared_storage.get_or_create_url(
+    get_url = url_persistence.get_or_create_url(
         db,
         "https://www.example.com:8443/items?b=2&a=1",
     )
-    post_url = shared_storage.get_or_create_post_url(
+    post_url = url_persistence.get_or_create_post_url(
         db,
         "https://www.example.com:8443/items?b=2&a=1",
-        request_content_type="application/json",
+        request_content_type=_request_type("application/json"),
     )
     db.commit()
 
@@ -508,16 +524,16 @@ def test_get_and_post_identity_lookups_are_one_join_and_verify_the_full_path(
     db.connection().exec_driver_sql("SET LOCAL enable_seqscan = off")
     event.listen(engine, "before_cursor_execute", record_statement)
     try:
-        found_get = shared_storage.find_get_url_by_identity(
+        found_get = url_persistence.find_get_url_by_identity(
             db,
             "https://WWW.EXAMPLE.COM:8443/items?b=2&a=1",
         )
         get_statements = list(statements)
         statements.clear()
-        found_post = shared_storage.find_post_url_by_identity(
+        found_post = url_persistence.find_post_url_by_identity(
             db,
             "https://www.example.com:8443/items?b=2&a=1",
-            "Application/JSON",
+            _request_type("Application/JSON"),
         )
         post_statements = list(statements)
     finally:
@@ -560,20 +576,20 @@ def test_digest_match_still_requires_the_exact_full_path(
     monkeypatch,
 ) -> None:
     db, _storage = request_identity_db
-    first = shared_storage.get_or_create_url(db, "https://example.com/first")
+    first = url_persistence.get_or_create_url(db, "https://example.com/first")
     db.commit()
-    first_digest = shared_storage.path_digest("/first")
-    monkeypatch.setattr(shared_storage, "path_digest", lambda _path: first_digest)
+    first_digest = url_identity_module.path_digest("/first")
+    monkeypatch.setattr(url_identity_module, "path_digest", lambda _path: first_digest)
 
     assert (
-        shared_storage.find_get_url_by_identity(
+        url_persistence.find_get_url_by_identity(
             db,
             "https://example.com/second",
         )
         is None
     )
     assert (
-        shared_storage.find_get_url_by_identity(
+        url_persistence.find_get_url_by_identity(
             db,
             "https://example.com/first",
         ).id
@@ -587,13 +603,13 @@ def test_get_or_create_url_reuses_the_existing_identity_chain(
     db, _storage = request_identity_db
     target = "https://www.example.com/existing?page=1"
 
-    url_row = shared_storage.get_or_create_url(db, target)
+    url_row = url_persistence.get_or_create_url(db, target)
     full_domain = db.get(models.FullDomain, url_row.full_domain_id)
     apex_domain = db.get(models.ApexDomain, full_domain.apex_domain_id)
     db.commit()
     original_ids = (apex_domain.id, full_domain.id, url_row.id)
 
-    existing = shared_storage.get_or_create_url(db, target)
+    existing = url_persistence.get_or_create_url(db, target)
     db.flush()
     existing_full_domain = db.get(models.FullDomain, existing.full_domain_id)
     existing_apex_domain = db.get(
@@ -605,7 +621,7 @@ def test_get_or_create_url_reuses_the_existing_identity_chain(
         existing_full_domain.id,
         existing.id,
     ) == original_ids
-    assert shared_storage.find_get_url_by_identity(db, target).id == existing.id
+    assert url_persistence.find_get_url_by_identity(db, target).id == existing.id
 
 
 def test_get_or_create_url_fails_closed_when_identity_has_no_state(
@@ -613,7 +629,7 @@ def test_get_or_create_url_fails_closed_when_identity_has_no_state(
 ) -> None:
     db, _storage = request_identity_db
     target = "https://www.example.com/corrupt"
-    url_row = shared_storage.get_or_create_url(db, target)
+    url_row = url_persistence.get_or_create_url(db, target)
     db.commit()
 
     state = db.get(models.GetUrlState, url_row.id)
@@ -622,7 +638,7 @@ def test_get_or_create_url_fails_closed_when_identity_has_no_state(
     db.commit()
 
     with pytest.raises(RuntimeError, match="missing its 1:1 state row"):
-        shared_storage.get_or_create_url(db, target)
+        url_persistence.get_or_create_url(db, target)
 
 
 def test_find_get_url_by_identity_keeps_non_default_ports_separate(
@@ -630,21 +646,21 @@ def test_find_get_url_by_identity_keeps_non_default_ports_separate(
 ) -> None:
     db, _storage = request_identity_db
 
-    default = shared_storage.get_or_create_url(db, "https://example.com/items")
-    alternate = shared_storage.get_or_create_url(
+    default = url_persistence.get_or_create_url(db, "https://example.com/items")
+    alternate = url_persistence.get_or_create_url(
         db,
         "https://example.com:8443/items",
     )
 
     assert (
-        shared_storage.find_get_url_by_identity(
+        url_persistence.find_get_url_by_identity(
             db,
             "https://example.com:443/items",
         ).id
         == default.id
     )
     assert (
-        shared_storage.find_get_url_by_identity(
+        url_persistence.find_get_url_by_identity(
             db,
             "https://EXAMPLE.com:8443/items",
         ).id
@@ -665,14 +681,14 @@ def test_find_get_url_by_identity_is_read_only_and_rejects_userinfo(
     before = {model: db.query(model).count() for model in models_to_count}
 
     assert (
-        shared_storage.find_get_url_by_identity(
+        url_persistence.find_get_url_by_identity(
             db,
             "https://missing.example.net:443/not-stored",
         )
         is None
     )
     with pytest.raises(ValueError, match="userinfo"):
-        shared_storage.find_get_url_by_identity(
+        url_persistence.find_get_url_by_identity(
             db,
             "https://user:secret@example.com/private",
         )
@@ -686,30 +702,30 @@ def test_url_ingress_rejects_unsupported_transport_and_malformed_urls(
     db, _storage = request_identity_db
 
     with pytest.raises(ValueError, match="http or https"):
-        shared_storage.get_or_create_url(db, "ftp://example.com/archive")
+        url_persistence.get_or_create_url(db, "ftp://example.com/archive")
     with pytest.raises(ValueError, match="hostname"):
-        shared_storage.get_or_create_url(db, "https:///archive")
+        url_persistence.get_or_create_url(db, "https:///archive")
     with pytest.raises(ValueError, match="port"):
-        shared_storage.get_or_create_url(db, "https://example.com:99999/archive")
+        url_persistence.get_or_create_url(db, "https://example.com:99999/archive")
     with pytest.raises(ValueError, match="userinfo"):
-        shared_storage.get_or_create_url(db, "https://user:secret@example.com/archive")
+        url_persistence.get_or_create_url(db, "https://user:secret@example.com/archive")
     with pytest.raises(ValueError, match="non-empty absolute URL"):
-        shared_storage.get_or_create_url(db, "")
+        url_persistence.get_or_create_url(db, "")
     with pytest.raises(ValueError, match="non-empty absolute URL"):
-        shared_storage.get_or_create_url(db, " https://example.com/archive")
+        url_persistence.get_or_create_url(db, " https://example.com/archive")
     with pytest.raises(ValueError, match="control characters"):
-        shared_storage.get_or_create_url(db, "https://example.com/archive\n")
+        url_persistence.get_or_create_url(db, "https://example.com/archive\n")
     with pytest.raises(ValueError, match="control characters"):
-        shared_storage.get_or_create_url(db, "https://example.com/arch\tive")
+        url_persistence.get_or_create_url(db, "https://example.com/arch\tive")
     with pytest.raises(ValueError, match="http or https"):
-        shared_storage.get_or_create_post_url(
+        url_persistence.get_or_create_post_url(
             db,
             "ftp://example.com/archive",
-            request_content_type="application/json",
+            request_content_type=_request_type("application/json"),
         )
     with pytest.raises(ValueError, match="content type must not be empty"):
-        shared_storage.get_or_create_post_url(
-            db, "https://example.com/archive", request_content_type=""
+        url_persistence.get_or_create_post_url(
+            db, "https://example.com/archive", request_content_type=_request_type("")
         )
 
     assert db.query(models.ApexDomain).count() == 0

@@ -3,21 +3,14 @@ import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { siteAiApi, siteAiKeys } from '../api';
 import type { SiteAiJob, SiteAiJobState } from '../types';
 import { domainKeys } from '@/shared/api/domains';
+import { isLiveQuery } from '@/shared/api/refresh';
 import { CursorLoadMore, QueryState } from '@/shared/components/Console';
 import { Panel } from '@/shared/components/Panel';
 import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
 import { humanizeStatus, statusTone } from '@/shared/lib/status';
 
 export const ACTIVE_JOB_STATES = new Set<SiteAiJobState>([
-  'generating',
-  'validating',
-  'publishing',
-  'activated',
-  'canceling',
-  'aborting',
-  'rejecting',
-  'fencing',
-  'draining',
+  'queued', 'generating', 'validating', 'publishing',
 ]);
 
 export const JobList = ({
@@ -52,17 +45,17 @@ export const JobList = ({
     if (jobs.dataUpdatedAt === 0) return;
     void Promise.all([
       queryClient.invalidateQueries({ queryKey: domainKeys.all, exact: true }),
-      queryClient.invalidateQueries({ queryKey: siteAiKeys.packages }),
+      queryClient.invalidateQueries({ queryKey: siteAiKeys.packages, predicate: isLiveQuery }),
     ]);
   }, [jobs.dataUpdatedAt, queryClient]);
 
   return (
-    <Panel title="Unfinished jobs" pill={`${jobItems.length}`} pillTone={jobs.isError ? 'bad' : null}>
+    <Panel title="Authoring jobs" pill={`${jobItems.length}`} pillTone={jobs.isError ? 'bad' : null}>
       <QueryState
         loading={jobs.isPending}
         error={!jobItems.length ? jobs.error : null}
         empty={!jobItems.length}
-        emptyLabel="No unfinished Site-AI work"
+        emptyLabel="No Site-AI authoring jobs"
       >
         <div className="data-list dense">
           {jobItems.map((row) => (
@@ -74,7 +67,7 @@ export const JobList = ({
             >
               <div>
                 <strong>#{row.job_id} · {row.operation}</strong>
-                <small>apex {row.apex_domain_id ?? 'n/a'} · package {row.target_package_id ?? 'undecided'}</small>
+                <small>apex {row.apex_domain_id} · package {row.target_package_id ?? 'undecided'}</small>
               </div>
               <span className={`pill ${statusTone(row.state)}`}>{humanizeStatus(row.state)}</span>
             </button>

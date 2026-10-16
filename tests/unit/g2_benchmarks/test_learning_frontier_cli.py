@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import stat
@@ -25,7 +24,6 @@ from benchmarks.g2.learning_frontier.dataset import (
 )
 from benchmarks.g2.learning_frontier.experiment import (
     ExperimentConfig,
-    canonical_experiment_config_sha256,
     experiment_config_to_json,
 )
 from benchmarks.g2.learning_frontier.experiment_records import (
@@ -39,9 +37,6 @@ from benchmarks.g2.learning_frontier.rollout_catalog import (
     FrozenRolloutPolicy,
     encode_rollout_policy_json,
 )
-from benchmarks.g2.learning_frontier.rollout_conformance import (
-    rollout_code_sha256,
-)
 from benchmarks.g2.learning_frontier.runtime_trace import (
     RuntimeCasePlan,
     RuntimeCaseScenario,
@@ -49,9 +44,12 @@ from benchmarks.g2.learning_frontier.runtime_trace import (
     RuntimeGroupingFacts,
     RuntimeLearningMode,
     RuntimeTraceRunProfile,
+    RuntimeTraceBindings,
+    RuntimeTraceCollector,
+    ShadowCaseEvent,
     RuntimeWorkload,
     TraceBudget,
-    runtime_case_oracle_sha256,
+    runtime_case_oracle_facts,
 )
 from benchmarks.g2.learning_frontier.sealed import (
     ExecutionManifest,
@@ -72,6 +70,16 @@ from tests.unit.g2_benchmarks.test_learning_frontier_freeze import (
 )
 from tests.unit.g2_benchmarks.test_learning_frontier_report import _Harness
 from tests.unit.g2_benchmarks.test_learning_frontier_rollout import _policy
+
+
+def test_cli_default_artifacts_are_under_the_repository() -> None:
+    repository = Path(__file__).resolve().parents[3]
+    args = cli.build_parser().parse_args(["freeze"])
+
+    assert Path(args.dataset_manifest) == (
+        repository / ".artifacts/g2-learning-frontier/dataset-manifest.json"
+    )
+    assert sealed_workflow.SEALED_PATHS.root == repository / ".artifacts/g2-learning-frontier"
 
 
 def test_cli_freeze_then_run_f0_writes_one_durable_report(
@@ -214,7 +222,7 @@ def test_run_f0_durability_failure_burns_the_output_path(
     assert json.loads(capsys.readouterr().err)["code"] == "f0_report_conflict"
 
 
-def test_prepare_sealed_builds_one_fixed_content_addressed_registry(
+def test_prepare_sealed_builds_one_fixed_private_snapshot_registry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -227,11 +235,15 @@ def test_prepare_sealed_builds_one_fixed_content_addressed_registry(
 
     assert console["status"] == "prepared"
     assert registry.registry_id == profile.challenge_id
-    assert registry.challenge.prepare_claim_sha256 == _file_digest(
-        paths.prepare_claim
+    assert paths.prepare_claim.read_bytes() == sealed_module._encode_prepare_claim(
+        challenge_id=profile.challenge_id, manifest=registry.challenge.manifest
     )
-    assert registry.challenge.input_sha256 == _file_digest(paths.input)
-    assert registry.challenge.gold_sha256 == _file_digest(paths.gold)
+    assert (
+        paths.authority_root / "input.jsonl"
+    ).read_bytes() == paths.input.read_bytes()
+    assert (paths.authority_root / "gold.jsonl").read_bytes() == paths.gold.read_bytes()
+    assert "gold" not in registry.challenge.manifest.as_dict()
+    assert stat.S_IMODE((paths.authority_root / "gold.jsonl").stat().st_mode) == 0o600
     assert stat.S_IMODE(paths.prepare_claim.stat().st_mode) == 0o600
 
     assert cli.main(["prepare-sealed"]) == 2
@@ -263,7 +275,7 @@ def test_prepare_claim_fsyncs_file_before_parent_directory(
 
 @pytest.mark.parametrize(
     "field",
-    ("environment_sha256", "throughput_artifact_sha256"),
+    ("environment", "experiment_bindings"),
 )
 def test_prepare_sealed_rejects_manifest_drift_before_creating_registry(
     tmp_path: Path,
@@ -273,7 +285,7 @@ def test_prepare_sealed_rejects_manifest_drift_before_creating_registry(
 ) -> None:
     paths, _manifest, _profile = _install_sealed_authority(tmp_path, monkeypatch)
     payload = json.loads(paths.execution_manifest.read_bytes())
-    payload[field] = "0" * 64
+    payload[field] = {"changed": True}
     paths.execution_manifest.write_bytes(sealed_workflow._canonical_json(payload))
 
     assert cli.main(["prepare-sealed"]) == 2
@@ -301,6 +313,63 @@ def test_prepare_sealed_rejects_any_fixed_partition_byte_mismatch(
     assert not (paths.authority_root / "registry.json").exists()
 
 
+@pytest.mark.parametrize("artifact", ("input", "gold"))
+def test_prepare_keeps_verified_bytes_if_partition_changes_during_initialization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    artifact: str,
+) -> None:
+    paths, manifest, profile = _install_sealed_authority(tmp_path, monkeypatch)
+    originals = {name: getattr(paths, name).read_bytes() for name in ("input", "gold")}
+    initialize = sealed_workflow.initialize_sealed_registry
+
+    def replace_partition(path: str | Path, **kwargs: object) -> object:
+        assert kwargs["input_snapshot"] == originals["input"]
+        assert kwargs["gold_snapshot"] == originals["gold"]
+        getattr(paths, artifact).write_bytes(b'{"replaced_after_validation":true}\n')
+        return initialize(path, **kwargs)
+
+    monkeypatch.setattr(
+        sealed_workflow, "initialize_sealed_registry", replace_partition
+    )
+    assert cli.main(["prepare-sealed"]) == 0
+    capsys.readouterr()
+    for name in ("input", "gold"):
+        assert (paths.authority_root / f"{name}.jsonl").read_bytes() == originals[name]
+
+    harness = sealed_module._issue_composition_harness(
+        manifest=manifest,
+        run_profile=profile.payload,
+        run_once=lambda _input: SealedRunResult(
+            payload=b'{"gold_free":"invalid-test-payload"}\n',
+            runtime_trace=_runtime_trace(profile),
+        ),
+    )
+    monkeypatch.setattr(
+        sealed_workflow, "_composition_harness", lambda _registry: harness
+    )
+    if artifact == "input":
+        assert cli.main(["run-sealed"]) == 2
+        assert (
+            json.loads(capsys.readouterr().err)["code"]
+            == "sealed_artifact_snapshot_mismatch"
+        )
+        assert not paths.output.exists()
+        assert (paths.authority_root / "claim.json").is_file()
+    else:
+        assert cli.main(["run-sealed"]) == 0
+        capsys.readouterr()
+        assert cli.main(["evaluate-rollout"]) == 1
+        capsys.readouterr()
+        dossier = json.loads(paths.dossier.read_bytes())
+        assert {
+            reason["code"]
+            for gate in dossier["gates"].values()
+            for reason in gate["reasons"]
+        } == {"sealed_artifact_snapshot_mismatch"}
+
+
 def test_partition_failure_burns_the_prepare_claim_and_cannot_be_retried(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -319,9 +388,8 @@ def test_partition_failure_burns_the_prepare_claim_and_cannot_be_retried(
 
     paths.input.write_bytes(original_input)
     assert cli.main(["prepare-sealed"]) == 2
-    assert json.loads(capsys.readouterr().err)["code"] == (
-        "sealed_prepare_already_claimed"
-    )
+    retry_error = json.loads(capsys.readouterr().err)
+    assert retry_error["code"] == "sealed_prepare_already_claimed", retry_error
     assert not (paths.authority_root / "registry.json").exists()
 
 
@@ -337,7 +405,7 @@ def test_prepare_sealed_rejects_replaced_frozen_test_before_registry_claim(
     assert cli.main(["prepare-sealed"]) == 2
 
     error = json.loads(capsys.readouterr().err)
-    assert error["code"] == "dataset_split_digest_mismatch"
+    assert error["code"] == "dataset_split_snapshot_mismatch"
     assert paths.prepare_claim.is_file()
     assert not (paths.authority_root / "registry.json").exists()
 
@@ -349,7 +417,7 @@ def test_prepare_sealed_rejects_mismatched_f0_bindings(
 ) -> None:
     paths, _manifest, _profile = _install_sealed_authority(tmp_path, monkeypatch)
     report = json.loads(paths.f0_report.read_bytes())
-    report["inputs"]["experiment"]["bindings"]["model_sha256"] = "0" * 64
+    report["inputs"]["experiment"]["bindings"]["model_snapshot"] = {"changed": True}
     paths.f0_report.write_bytes(_pretty_json(report))
 
     assert cli.main(["prepare-sealed"]) == 2
@@ -400,10 +468,8 @@ def test_prepare_failure_never_touches_frozen_test(
         paths.f0_report.write_bytes(_pretty_json(report))
     else:
         manifest = json.loads(paths.execution_manifest.read_bytes())
-        manifest["environment_sha256"] = "0" * 64
-        paths.execution_manifest.write_bytes(
-            sealed_workflow._canonical_json(manifest)
-        )
+        manifest["environment"] = {"changed": True}
+        paths.execution_manifest.write_bytes(sealed_workflow._canonical_json(manifest))
 
     frozen_test = paths.root / "frozen_test.jsonl"
     original_stat = Path.stat
@@ -482,7 +548,7 @@ def test_fixed_sealed_cli_runs_once_and_writes_a_fail_closed_dossier(
         run_profile=profile.payload,
         run_once=lambda execution_input: SealedRunResult(
             payload=b'{"gold_free":"invalid-test-payload"}\n',
-            runtime_trace=b'{"invalid":"runtime-trace"}',
+            runtime_trace=_runtime_trace(profile),
         ),
     )
     monkeypatch.setattr(
@@ -504,9 +570,8 @@ def test_fixed_sealed_cli_runs_once_and_writes_a_fail_closed_dossier(
     assert not console["sealed_rollout_passed"]
     assert dossier["status"] == "failed"
     assert not dossier["sealed_rollout_passed"]
-    assert dossier["bindings"]["prepare_claim_sha256"] == _file_digest(
-        paths.prepare_claim
-    )
+    assert dossier["bindings"]["challenge_id"] == profile.challenge_id
+    assert console["dossier_path"] == str(paths.dossier.resolve())
 
 
 def test_rollout_evaluator_rechecks_the_fixed_input_before_opening_gold(
@@ -523,7 +588,7 @@ def test_rollout_evaluator_rechecks_the_fixed_input_before_opening_gold(
         run_profile=profile.payload,
         run_once=lambda _execution_input: SealedRunResult(
             payload=b'{"gold_free":"invalid-test-payload"}\n',
-            runtime_trace=b'{"invalid":"runtime-trace"}',
+            runtime_trace=_runtime_trace(profile),
         ),
     )
     monkeypatch.setattr(
@@ -545,7 +610,7 @@ def test_rollout_evaluator_rechecks_the_fixed_input_before_opening_gold(
         for reason in gate["reasons"]
     }
     assert console["status"] == "failed"
-    assert reason_codes == {"sealed_artifact_digest_mismatch"}
+    assert reason_codes == {"sealed_artifact_snapshot_mismatch"}
 
 
 @pytest.mark.parametrize(
@@ -618,6 +683,9 @@ def _install_sealed_authority(
     sealed_workflow.SealedArtifactPaths,
     ExecutionManifest,
     RuntimeTraceRunProfile,
+    RuntimeTraceBindings,
+    RuntimeTraceCollector,
+    ShadowCaseEvent,
 ]:
     paths = sealed_workflow.SealedArtifactPaths(root / "fixed-artifacts")
     paths.root.mkdir(parents=True)
@@ -630,7 +698,9 @@ def _install_sealed_authority(
         experiment_config_to_json(config),
         encoding="ascii",
     )
-    paths.environment.write_bytes(b'{"environment":"unit-test"}')
+    paths.environment.write_bytes(
+        sealed_workflow._canonical_json({"environment": "unit-test"})
+    )
     manifest, f0 = _write_sealed_f0_authority(
         paths,
         config=config,
@@ -643,63 +713,76 @@ def _install_sealed_authority(
 
     grouping = RuntimeGroupingFacts(
         workload=RuntimeWorkload.OPERATION,
-        apex_sha256="a" * 64,
-        template_sha256="b" * 64,
+        apex_group="example.test",
+        template_group="/article/{slug}",
     )
 
     def shadow_plan(ordinal: int) -> RuntimeCasePlan:
-        subject_sha256 = f"{ordinal + 1:064x}"
+        subject_id = f"shadow-{ordinal + 1}"
         return RuntimeCasePlan(
             kind=RuntimeEventKind.SHADOW_CASE,
             ordinal=ordinal,
             grouping=grouping,
             scenario=RuntimeCaseScenario.MEASUREMENT,
             mode=RuntimeLearningMode.SHADOW,
-            subject_sha256=subject_sha256,
-            oracle_sha256=runtime_case_oracle_sha256(
+            subject_id=subject_id,
+            oracle_facts=runtime_case_oracle_facts(
                 kind=RuntimeEventKind.SHADOW_CASE,
                 mode=RuntimeLearningMode.SHADOW,
-                subject_sha256=subject_sha256,
+                subject_id=subject_id,
                 expected_facts={
-                    "baseline_insertion_sha256": "1" * 64,
+                    "baseline_insertion": ["candidate-1"],
                     "baseline_inserted_count": 1,
-                    "baseline_dispatch_sha256": "2" * 64,
+                    "baseline_dispatch": ["candidate-2"],
                     "baseline_dispatched_count": 1,
                 },
             ),
         )
 
     profile = RuntimeTraceRunProfile(
-        challenge_id="c" * 64,
+        challenge_id="sealed-cli-challenge",
         budget=TraceBudget(max_events=2, max_bytes=64 * 1024),
         minimum_cases_per_stratum=2,
         cases=tuple(shadow_plan(ordinal) for ordinal in range(2)),
     )
     paths.run_profile.write_bytes(profile.payload)
     manifest = ExecutionManifest(
-        dataset_manifest_sha256=manifest.sha256,
-        freeze_receipt_sha256=_file_digest(paths.freeze_receipt),
-        frozen_test_sha256=manifest.frozen_test_sha256,
-        f0_report_sha256=f0.report_sha256,
-        experiment_artifact_sha256=f0.experiment_artifact_sha256,
-        experiment_bindings_sha256=f0.experiment_bindings_sha256,
-        throughput_artifact_sha256=f0.throughput_artifact_sha256,
-        throughput_environment_sha256=f0.throughput_environment_sha256,
-        experiment_code_sha256=f0.bindings.code_sha256,
-        train_input_sha256=f0.bindings.train_input_sha256,
-        validation_input_sha256=f0.bindings.validation_input_sha256,
-        rollout_policy_sha256=policy.sha256,
-        experiment_config_sha256=canonical_experiment_config_sha256(config),
-        code_sha256=rollout_code_sha256(),
-        feature_schema_sha256=f0.bindings.feature_schema_sha256,
-        model_sha256=f0.bindings.model_sha256,
-        environment_sha256=_file_digest(paths.environment),
-        run_profile_sha256=profile.sha256,
+        dataset_id=manifest.dataset_id,
+        freeze_receipt_path=f0.receipt.path,
+        experiment_bindings=f0.bindings.as_dict(),
+        rollout_policy=policy.as_dict(),
+        environment=json.loads(paths.environment.read_bytes()),
+        run_profile=profile.as_dict(),
     )
     paths.execution_manifest.write_bytes(
         sealed_workflow._canonical_json(manifest.as_dict())
     )
     return paths, manifest, profile
+
+
+def _runtime_trace(profile: RuntimeTraceRunProfile) -> bytes:
+    collector = RuntimeTraceCollector(
+        bindings=RuntimeTraceBindings(profile.challenge_id, profile),
+        run_profile=profile,
+    )
+    for case in profile.expected_cases:
+        collector.append(
+            ShadowCaseEvent(
+                case_id=case.case_id,
+                stratum=case.stratum,
+                mode=case.mode,
+                subject_id=case.subject_id,
+                baseline_insertion=["candidate-1"],
+                learned_insertion=["candidate-1"],
+                baseline_inserted_count=1,
+                learned_inserted_count=1,
+                baseline_dispatch=["candidate-2"],
+                learned_dispatch=["candidate-2"],
+                baseline_dispatched_count=1,
+                learned_dispatched_count=1,
+            )
+        )
+    return collector.finalize().payload
 
 
 def _write_sealed_f0_authority(
@@ -739,13 +822,10 @@ def _write_sealed_f0_authority(
     split_documents: dict[str, dict[str, object]] = {}
     for name, rows in records.items():
         split_path = paths.root / f"{name}.jsonl"
-        split_path.write_bytes(
-            b"".join(_compact_json(row) + b"\n" for row in rows)
-        )
+        split_path.write_bytes(b"".join(_compact_json(row) + b"\n" for row in rows))
         window_start, window_end = windows[name]
         split_documents[name] = {
             "path": split_path.name,
-            "sha256": _file_digest(split_path),
             "record_count": len(rows),
             "window_start": window_start,
             "window_end": window_end,
@@ -765,7 +845,9 @@ def _write_sealed_f0_authority(
         _compact_json(
             {
                 "profile": GATE_THRESHOLDS_PROFILE,
-                "dataset_manifest_sha256": _file_digest(paths.dataset_manifest),
+                "dataset_manifest_snapshot": json.loads(
+                    paths.dataset_manifest.read_bytes()
+                ),
                 "confidence_interval": {
                     "method": "stratified-bootstrap-v1",
                     "confidence_level": 0.95,
@@ -802,7 +884,12 @@ def _write_sealed_f0_authority(
     )
     assert report["status"] == "passed", report["reasons"]
     paths.f0_report.write_bytes(
-        (json.dumps(report, ensure_ascii=True, allow_nan=False, indent=2, sort_keys=True) + "\n").encode("ascii")
+        (
+            json.dumps(
+                report, ensure_ascii=True, allow_nan=False, indent=2, sort_keys=True
+            )
+            + "\n"
+        ).encode("ascii")
     )
 
     authority = decode_and_verify_f0_report(
@@ -837,10 +924,6 @@ def _pretty_json(value: object) -> bytes:
         )
         + "\n"
     ).encode("ascii")
-
-
-def _file_digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _freeze_args(authority: dict[str, Path], receipt: Path) -> list[str]:

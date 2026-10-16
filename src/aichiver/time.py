@@ -48,63 +48,27 @@ def datetime_from_unix_microseconds(value: int) -> datetime:
     return _UNIX_EPOCH + timedelta(seconds=seconds, microseconds=microseconds)
 
 
-def validate_project_second(value: object) -> int:
-    """Return one valid persisted ProjectSecond integer.
-
-    ``bool`` is rejected explicitly even though it subclasses ``int``.  This
-    validator is the only integer entry point for ProjectSecond consumers;
-    datetime values must go through :func:`encode_project_second` instead.
-    """
-
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError("project second must be an integer")
-    if not 0 <= value <= PROJECT_SECOND_MAX:
-        raise ValueError(
-            f"project second must be in 0..{PROJECT_SECOND_MAX}, got {value}"
-        )
-    return value
-
-
-def _project_delta(value: object) -> timedelta:
-    if not isinstance(value, datetime):
-        raise TypeError("project time must be a datetime")
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("project time must be timezone-aware")
-    return value.astimezone(UTC) - PROJECT_EPOCH_UTC
-
-
-def _whole_project_seconds(delta: timedelta) -> int:
-    """Floor a timedelta to whole seconds without binary floating point."""
-
-    return delta.days * _SECONDS_PER_DAY + delta.seconds
-
-
 def encode_project_second(value: datetime) -> int:
-    """Encode an observed instant as a UTC ProjectSecond, flooring fractions.
+    """Encode an aware instant as a UTC ProjectSecond, flooring fractions.
 
-    The epoch is a durable format constant.  Callers cannot supply or override
-    it, and out-of-range instants fail instead of saturating or wrapping.
+    The epoch is a durable format constant that callers cannot override.
     """
 
-    return validate_project_second(_whole_project_seconds(_project_delta(value)))
+    delta = value - PROJECT_EPOCH_UTC
+    return delta.days * _SECONDS_PER_DAY + delta.seconds
 
 
 def encode_deadline_project_second(value: datetime) -> int:
     """Encode a deadline, rounding up so persistence never makes it earlier."""
 
-    delta = _project_delta(value)
-    if delta.days < 0:
-        raise ValueError("project time precedes PROJECT_EPOCH_UTC")
-    seconds = _whole_project_seconds(delta)
-    if delta.microseconds:
-        seconds += 1
-    return validate_project_second(seconds)
+    delta = value - PROJECT_EPOCH_UTC
+    return delta.days * _SECONDS_PER_DAY + delta.seconds + bool(delta.microseconds)
 
 
 def decode_project_second(value: int) -> datetime:
     """Decode one persisted ProjectSecond to an aware UTC datetime."""
 
-    return PROJECT_EPOCH_UTC + timedelta(seconds=validate_project_second(value))
+    return PROJECT_EPOCH_UTC + timedelta(seconds=value)
 
 
 __all__ = [
@@ -117,5 +81,4 @@ __all__ = [
     "encode_project_second",
     "unix_microseconds",
     "unix_seconds",
-    "validate_project_second",
 ]

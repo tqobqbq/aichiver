@@ -1,113 +1,54 @@
-# Site-AI Package Runtime Implementation History
+# Site-AI Package Runtime 实现沿革
 
-> 状态：**日期性历史摘要；不具有规范效力**  
-> 当前合同：`site-ai-package-runtime-contract.md`  
-> 当前实现差距：`current-state-and-architecture-debt.md`
+本文只解释历史变化，不定义现行接口或待办。当前执行边界见
+[Runtime 合同](site-ai-package-runtime-contract.md)，实现差距与证据见
+[当前状态](current-state-and-architecture-debt.md)。完整旧方案和测试快照保留在 Git history。
 
-本文压缩原 `site-ai-package-sdk-design-and-execution-plan.md` 中的实施基线、阶段清单和测试快照。完整旧正文保留在 Git history；
-现行仓库不再维护一份会与需求、架构和代码同时漂移的 2700 行混合文档。
+## 2026-08：Fresh Trusted Runtime
 
-## 2026-08-18：Fresh Trusted Runtime 决策
+这一轮确定 package 是完全可信的应用代码，不为它建立低权限数据库角色、Python sandbox 或 capability allowlist。
+同时确立 typed `CaptureRef(kind, id)`、package-owned periodic、Git exact source review，以及
+validation 的 `prepare → trial → ROLLBACK` 和 activation 的 `prepare` 与发布事实同事务提交。
 
-该轮从尚未投产的 fresh baseline 出发，选择：
+当时的运行入口是 `router.route(ctx, url)` 返回 handler，每次 operation 使用 disposable worker；
+这些执行方式后来被驻留 Cell 和直接返回结果的 Router 取代。旧 `composition/`、`site_ai/` 和独立 SDK
+实现层的目录表同样只属于当时的布局，现行目录见 [仓库结构](repository-structure.md)。
 
-- package 是 fully trusted 应用代码，不再保留 host DB/HTTP capability broker 或 Python runtime sandbox；
-- 一个 operation 一个 disposable worker，process boundary 只作状态清理与 result/reap 生命周期；
-- 正常 URL 执行固定为 `router.route(ctx, url) -> handler.process_url(ctx, request)`；
-- validation 固定为同一 worker/root transaction 中的 `prepare -> trial -> rollback`；
-- activation 只执行 frozen reviewed release 的 `prepare`，并与 package/apex/job CAS 同一 COMMIT；
-- GET frontier 只保留 pure-ID durable lane，不建 per-URL lease、generation 或通用 operation history；
-- periodic 改为 package-owned，使用 plan version + settlement token；
-- frontend 改为 source/registration identity 推导的 immutable revision + mutable retention；
-- public SDK 使用永久 `site_package_sdk` facade，package 内部文件不进入平台逐文件 registry；
-- capture identity统一为 typed `CaptureRef(kind, id)`，browser-facing ID使用 decimal string。
+旧实施记录还曾记载：selected canonical GET 的 fetch 失败可通过 fetch-baseline CAS 保存 attempted/error，
+并与 processing failure 原子结算；caught failure 后 deferred 只写 fetch fact。后续 Cell 重构曾将失败写入
+package 根事务，导致未捕获异常时一起回滚。2026-10-04 用户确认保留独立保存与四字段 baseline CAS 的要求；
+本轮已恢复为完整 Cell 响应携带确认失败、宿主独立结算，边界详见 [Runtime 合同](site-ai-package-runtime-contract.md)。
 
-这一轮的详细 rationale、伪代码、旧方案对照和阶段 checklist 已从现行文档删除；需要时从该日期前后的 Git revision读取。
+## 2026-09：驻留 Cell 与直接 Authoring
 
-## 2026-08-19：目录与三平面收敛
+[重构决定与执行方案](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md)
+将普通执行统一为一个应用拥有的 `PackageRuntime`：每个 package 的 Router、Frontend、Periodic 共用
+驻留 Cell，入口为 `router.select(url, function_name, kwargs, ctx)`。生命周期 validation/activation
+继续使用一次性进程。package 数据与宿主 processing/schedule 分两次提交，恢复读取各调用处已有的业务事实。
 
-代码重排将 production owner稳定到：
+正式 Authoring 已接入完整 SQL、原 packfile、普通 candidate 文件、终态 JSON 和宿主 validation/repair。
+早期文档中的“尚待把实验数据面迁入正式 generation”已不再是当前缺口。
+生产 notes 的 AUTO/MANUAL 与实验控制器管理的轮次 baseline 是两个不同流程，见
+[Authoring 实验计划](site-ai-authoring-cli-progressive-disclosure-plan.md)。
 
-- `composition/`：execution、learning、governance、authoring四个组合根；
-- `site_ai/runtime/`：protocol、worker/dispatch、context、settlement、recovery、render、frontend；
-- `site_ai/source/`：accepted source truth和 release；
-- `site_ai/workflow/`：generation/review/activation/delete协调；
-- `site_ai/authoring/`：provider、agent、MCP、tool和preflight；
-- `application/execution/`：frontier/periodic coordinator；
-- `db/models/` 与 `db/schema_status/`：fresh ORM和drift owner；
-- `aichiver_site_package_sdk/` 与 `site_package_sdk/`：实现和public facade。
+## 2026-10-04：简化修订
 
-强制 relayout主线完成，最终证据统一见 `code-file-relayout-execution-log.md`。WP-06/WP-07 learning activation没有批准，
-没有随着机械重排进入production；其候选思路后来由
-`learning-link-value-and-adaptive-frontier-design.md` 的正式主线二设计取代。
+[第二次精简审计](2026-09-24-second-simplification-audit-and-decisions.md)记录了新的决定和各阶段状态。
+其中已完成的修订包括 Package 0 revision 固定为 `deployment`、Codex adapter 直接运行本机 CLI、
+adapter/model/effort 启动时固定，以及 term 审核不确定 COMMIT 后的词表读回与发布。
+随后实施的 frontend 改造删除 release manifest 与保留期，URL 直接使用 current source revision；导出、验证和 Runtime
+统一使用 `RuntimeSnapshot`。其 current-only 发布与恢复合同见[发布流程](rollout.md)。
 
-## Current Runtime Facts Added After the Original Plan
+本次文档核对中，用户另行确认 fast feedback 在所有 Learning 模式统一使用，训练开启时才额外将快速抓取的 Y
+与内存 X 匹配；本轮已分离 fast URL 与可选训练证据，移除 `policy.updates` 对 fast 调度的限制。
+Runtime 同时收为一个 `DirectOperationContext`，每次 operation 缓存首次有效 lineage，并以固定方法表派发父进程 RPC。
 
-原混合文档冻结后，代码和现行合同继续演进：
+## 2026-10-04 至 10-07：每 run 进程与常驻 Cell
 
-- processing和standard-fetch facts拆分；
-- CrawlPlan使用 `enabled BOOLEAN`，不再有coded status；
-- browser执行面明确分为 `APP_ORIGIN`、`REPLAY_ORIGIN` 和 `PACKAGE_RENDER_ORIGIN`；
-- authoring目标改为全库SQL、原packfile direct read、普通candidate文件和阶段终态JSON，但正式generation仍未迁移；
-- standard fetch失败语义获得明确实现：selected canonical GET失败可通过fetch-baseline CAS持久化 attempted/error，并与
-  processing failure原子结算；caught failure后deferred只写fetch fact。
+[并行脚本与统一 RPC](2026-10-04-parallel-script-rpc-design.md)曾改为每 run 一个独立进程、同 package 可并行，
+并以宿主 register、SDK expose 统一接口。2026-10-07 实测每 run 进程开销 129–153 ms 后，用户决定回到每个 package
+一个常驻 Cell、FIFO 与 LRU 软目标，并去掉 ctx，见[常驻 Cell 运行时](2026-10-07-resident-cell-runtime-design.md)。
+统一 RPC、宿主唯一持有资源与事务语义沿用。
 
-因此旧阶段清单和旧测试数字不能作为当前实现真相。
-
-## Historical Implementation Sequence
-
-原计划曾按以下依赖顺序组织；这些只解释历史，不是待执行清单：
-
-1. 同步 requirements、operation matrix和fresh schema；
-2. 建 public SDK、direct context和disposable worker；
-3. 接默认hook、cross-apex admission和Package 0；
-4. 接 pure-ID frontier、settlement/recovery和package render；
-5. 接 package-owned periodic；
-6. 接 revision-addressed frontend/action；
-7. 同步 authoring、templates、目录和文档；
-8. 收集 PostgreSQL、worker、browser、provider和真实LLM证据。
-
-阶段0～7的核心代码面已经落地，但“代码存在”不等于production proof。阶段8中的真实环境证据仍按
-`current-state-and-architecture-debt.md`逐项记录。
-
-## Historical Evidence Boundary
-
-旧文档曾记录 `4430 passed`、`15 passed` 等日期性数字；代码重排日志随后记录另一组最终树检查点。它们只证明对应命令、
-对应日期和对应环境，不会随dirty working tree自动更新，也不构成production guarantee。
-
-现行证据规则：
-
-- 当前命令实际运行后才能声称通过；
-- PostgreSQL/provider/browser/live-network skip只表示未取得证据；
-- unit/contract test不能替代真实transaction、process crash、COMMIT ACK loss或browser flow；
-- 文档不再复制滚动test count；
-- 备份、restore、benchmark和schema reset细节分别留在其日期性execution log。
-
-## Superseded or Rejected Directions
-
-以下历史方向不应从旧正文恢复：
-
-- host代持DB/HTTP broker和package capability allowlist；
-- package runtime独立低权限DB role、UID/GID、namespace、seccomp或egress sandbox；
-- `router.run`、dict dispatcher、package `LIMITS`或编号crawler/codec；
-- apex-owned periodic或从apex current binding反推task owner；
-- per-URL durable lease、frontier generation、priority lane、通用operation history；
-- current accepted revision数据库行；
--在线物理删除accepted source/browser tree；
-- 无批准的X/Y、fast-feedback和production checkpoint接线；
-- 把MCP/JSON/base64 Artifact搬运当作最终authoring数据面。
-
-如果未来重新提出其中任何能力，必须作为新的产品需求重新论证，而不是以“历史方案已经写过”为实施依据。
-
-## Remaining Evidence, Not Remaining Design
-
-当前主要缺口是证据和已确认authoring迁移，而不是恢复旧方案：
-
-- 真实PostgreSQL并发、baseline CAS、COMMIT unknown和role/DDL；
-- worker partial frame、失联、process-group reap和root cleanup；
-- activation ref/pointer/DB crash matrix；
-- frontend真实build、stale revision、Origin/CSRF和desktop/mobile flow；
--真实Codex generation、validation feedback、人工review、activation和current revision execution；
-- 将实验中的全库SQL/原packfile/普通文件CLI/阶段JSON合入正式authoring，并删除被取代的数据面。
-
-这些缺口只在 `current-state-and-architecture-debt.md`维护；本文不再叠加新的执行进度。
+历史测试数字只证明相应日期、命令和环境，不能视为当前 working tree 的验证结果。单元测试也不替代
+真实数据库、进程崩溃、浏览器流程或模型实验。本文不重复维护测试计数、验收门或实施待办。

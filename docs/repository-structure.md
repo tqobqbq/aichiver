@@ -1,238 +1,129 @@
 # 仓库结构说明
 
-本文说明 fresh 架构的目录所有权和规范入口，不维护逐文件注册表。需求冲突时依次采用
-`docs/requirements-and-framework.md`、`docs/architecture.md`、`docs/persistence-principles.md` 和本文。
+本文提供当前代码归属和导航，不维护逐文件注册表。产品与运行原则见[需求](requirements-and-framework.md)、
+[架构](architecture.md)和[持久化原则](persistence-principles.md)。
 
 ## 顶层目录
 
-| 路径 | 所有权 |
+| 路径 | 职责 |
 |---|---|
-| `src/aichiver/` | Python 平台内核、HTTP、数据库、调度、发布和可信执行编排 |
-| `src/aichiver_site_package_sdk/` | Site-AI SDK 实现与默认 pipeline |
-| `src/site_package_sdk/` | package-facing public SDK facade |
-| `frontend/` | React + TypeScript + Vite 运维控制台源码 |
-| `scripts/site_packages/0/` | 默认 package `0`，属于主项目 deployment source |
-| `scripts/site_packages/_templates/` | minimal/standard/full package authoring 模板 |
-| `migrations/` | 唯一 fresh Alembic baseline，当前 head 为 `0001_fresh_schema` |
-| `tests/` | unit、contract、PostgreSQL integration、frontend 和文档测试 |
-| `benchmarks/g2/` | 不进入 production wheel 的 G2 benchmark 与 sealed evidence 实现 |
-| `config/` | 版本化非秘密运行策略 |
-| `local_experiments/` | gitignored、host-only 的真实模型/站点实验；生产代码不得 import，胜出的通用能力才迁入 `src/` 或 `scripts/` |
-| `docs/` | 当前需求、架构、authoring 指南和明确标为历史的研究记录 |
+| `src/aichiver/` | 应用入口、HTTP、数据库、调度、存储、发布和 package 执行 |
+| `src/site_package_sdk/` | 唯一公共 SDK，宿主能力模块函数、当前调用事实、稳定 values、默认 hooks 与按需导出 |
+| `scripts/site_packages/0/` | 随应用 deployment 发布的 Package 0 |
+| `scripts/site_packages/knowledge/` | 共享通用 notes 与索引 |
+| `scripts/` | 本机运维、authoring 辅助和数据处理入口 |
+| `frontend/` | React/TypeScript/Vite 运维控制台及其测试 |
+| `migrations/` | 唯一 `0001_fresh_schema` Alembic baseline |
+| `config/` | 版本化非秘密策略 |
+| `tests/` | 后端 unit、contract 与显式启用的 PostgreSQL integration |
+| `benchmarks/g2/` | 独立 benchmark 和历史 sealed evidence，实现不进入生产 wheel |
+| `local_experiments/site_ai/` | 真实模型实验 HTTP driver、round 冻结与 notes 控制器 |
+| `docs/` | 当前合同、运行指南及压缩历史记录 |
 
-非零 package 的 bare Git、authoring workspace 和 commit-addressed runtime/frontend cache 根由部署设置决定，不是普通源码目录，
-也不进入主项目 Git。
-`benchmarks/g2/` 已物理迁出 `src/aichiver`，只由 benchmark scripts 和对应测试导入；production runtime 不得 import 它，
-setuptools 只从 `src/` 发现 package，因此 benchmark 不进入 wheel。
-Python/pytest cache、`*.tsbuildinfo`、frontend dist、`dist/`、`build/` 与 `*.egg-info/` 均为 ignored、可重建生成物。
+实验控制器源码可以进入 Git；round 数据、报告、历史副本和 provider 私密文件仍被忽略，不进入 wheel。
+非零 package 的 bare Git、candidate、resources、runtime source export 与 current frontend 物化文件使用部署数据根，不属于主项目源码。
+source export 可重建；非零 package 的 frontend 请求不自动补建缺失文件，current 物化文件须与数据库和 Git 协调备份。
+Python cache、frontend dist、build 和测试缓存都是可重建产物。
 
-`src/aichiver/` 根级只放真正跨平面、无状态所有权的窄 foundation leaf，例如 `strict_json.py`、`fixed_point.py`、
-`monotonic_deadline.py`、`artifact_identity.py`、`capture_identity.py` 和 URL/request identity。调用层自己的 body/collection 上限、
-错误 kind、事务与 capability 检查不得下沉为通用 helper；不新增含混的 `utils.py`。
+## 应用与调用链
 
-## Composition、API 与 application
+[src/aichiver/app.py](../src/aichiver/app.py) 是唯一生产资源 owner：serve lifespan 构造 AppResources，先取得
+leadership，再启动共享 Runtime 与 resident coordinator，负责统一关闭。组装函数随 owner 放在
+`src/aichiver/packages/factory.py`、`src/aichiver/authoring/factory.py` 和 `src/aichiver/crawl/learning/runtime.py`，
+不另建组合根或第二个 Runtime。
 
-`src/aichiver/composition/` 是唯一依赖组装层：
+| 路径 | 职责 |
+|---|---|
+| `src/aichiver/config.py` | 部署 settings 与配置读取 |
+| `src/aichiver/api/app.py` | 组装 FastAPI routes 与静态资源，接受 lifespan |
+| `src/aichiver/api/deps.py` | 读取 app resources，提供普通请求 Session |
+| `src/aichiver/api/` | HTTP 参数、业务调用、graph/currentness 验证和响应 |
+| `src/aichiver/api/crawl/` | Frontier 与 crawl plan HTTP 路由 |
+| `src/aichiver/api/packages/` | Package/source 运维路由及 Site-AI 路由聚合 |
+| `src/aichiver/api/authoring/` | Jobs、candidate review、GLOBAL_NOTES 与 authoring policy HTTP 路由 |
+| `src/aichiver/cli/` | 在线 operator HTTP 客户端及独立离线/维护命令 |
+| `src/aichiver/crawl/coordinator.py` | Resident 调度与 workflow 线程，以及共享 control lock |
+| `src/aichiver/crawl/frontier/` | 单队列、ID sweep、fast feedback 与至少一次的 URL 后续结算 |
+| `src/aichiver/crawl/periodic/` | Plan 选择、进程内 reservation 与 schedule-version CAS |
+| `src/aichiver/infra/postgres_locks.py` | PostgreSQL coordinator leadership |
+| `src/aichiver/archive/writer.py` | 唯一第一方 CaptureWriter |
+| `src/aichiver/archive/` | 归档查询、persistence、Artifact storage 与 replay |
+| `src/aichiver/crawl/learning/` | Learning owner 组装、page reward、review、keyword/model 读取与 term mining |
+| `src/aichiver/application/platform/` | Readiness、overview、display counts 与离线维护 |
 
-- `status.py`、`lifecycle.py` 定义 execution、learning、governance、authoring 的独立状态和生命周期；
-- `execution.py` 只组合 DB-current/Package 0 deployment execution；`governance.py` 组合 workflow/review/activation；
-- `authoring.py` 组合 preflight 与 concrete generator；`learning.py` 只构造 API 进程 status-only 的 disabled slot；
-- `coordinator_learning.py` 拥有 policy-driven model families、checkpoint、feedback 与只读 RPC handler；
-- `api.py` 原子管理四个 API slot，`coordinator.py` 是唯一取得 leadership 并构造 mutable learning singleton 的组合入口；
-- `package_inputs.py` 只共享一次底层 layout/source graph，不对 HTTP handler 暴露 repository/session/worker。
+API 不构造 Runtime 或 source repository。Package 业务在 package 中执行，processing/schedule 等后续结算留在对应
+调用处。Operator routes 只暴露 seed、bounded topic/periodic run；manual capture 复用 archive endpoint。
 
-`src/aichiver/api/app.py` 只定义接收已组合 `ApiRuntime` 的 HTTP adapter；`api/lifecycle.py` 管理注入 runtime 的
-FastAPI lifespan。`src/aichiver/composition/api_application.py` 是规范 ASGI 入口，负责把 `composition/api.py` 的四个
-runtime slot、frontend/render 与 background maintenance 原子绑定到 application。
-`src/aichiver/api/` 其余模块只负责参数、依赖、service 调用、graph validation 和响应编码：
+## Package、Runtime 与 Authoring
 
-- `routes/archive/`、`site_ai/` 与 `routes/learning/topic_review.py` 分别拥有 archive、Site-AI governance 和 topic review HTTP 面；
-- captures、crawl plans、domains、frontend、frontier、overview、package render、readiness 与 replay 保持单一窄 route 文件；
-- `inventory.py`、`pagination.py` 分别拥有 mounted route inventory 和 keyset primitive。
+Package 执行与 source 归属 `src/aichiver/packages/`，生成和 jobs 归属 `src/aichiver/authoring/`：
 
-不存在 executions、settings、tables、generic human-label 或 generic search router。Archive 搜索只通过
-`/api/archive/urls` 和 `/api/archive/history`；review 只通过 Site-AI job review 与 topic review 暴露。
+| 路径 | 职责 |
+|---|---|
+| `src/aichiver/packages/runtime.py` | 每 package FIFO、Cell LRU 软目标、drain、取消、validation/activation 一次性 Cell |
+| `src/aichiver/packages/cell.py` | 常驻 Cell 的启动、调用会话、停止监督、进程树清理和 Cell 内调用循环 |
+| `src/aichiver/packages/template.py` | 预导入 runtime/SDK 的模板进程，按需 fork Cell 并返回 pidfd |
+| `src/aichiver/packages/loader.py` | 固定入口真实 import、router select、批量 admission 与可选模块函数调用 |
+| `src/aichiver/packages/environment.py`、`src/aichiver/packages/context/` | 每次调用的 Session/context/清理、原子激活事实、learning 与跨 package admission |
+| `src/aichiver/packages/rpc.py`、`src/site_package_sdk/rpc.py` | 宿主唯一 endpoint 表与调用 token 检查；脚本侧 expose、client 与当前调用 |
+| `src/aichiver/packages/contracts.py`、`src/aichiver/packages/failures.py` | 小型调用合同、错误类型与 fetch error kind 映射 |
+| `src/aichiver/packages/factory.py` | 宿主共享资源、生产 RunEnvironment 与 HTTP apex quota 预约 |
+| `src/aichiver/packages/frontend/` | Current revision 检查、静态树物化与当前 browser bytes |
+| `src/aichiver/packages/source/` | Bare Git、candidate workspace、reachability refs、commit export 和 current reader |
+| `src/aichiver/packages/contract.py`、`src/aichiver/packages/layout.py` | 固定文件合同、部署数据路径与进程内 package lock |
+| `src/aichiver/packages/deletion.py` | 同步删除的数据库事实 |
+| `src/aichiver/packages/console/` | 运维界面的 package/job/source 查询与操作 |
+| `src/aichiver/authoring/service.py`、`src/aichiver/authoring/llm.py` | AuthoringService 与 LLMAdapter |
+| `src/aichiver/authoring/jobs.py`、`src/aichiver/authoring/store.py` | 九状态 workflow、review 与 AuthoringJobRepository |
+| `src/aichiver/authoring/generation/`、`src/aichiver/authoring/preflight/` | Prompt、生成输入与 authoring 可用性检查 |
+| `src/aichiver/authoring/global_notes.py` | 正式 GLOBAL_NOTES AUTO/MANUAL |
+| `src/aichiver/authoring/adapters/` | Codex / Claude CLI adapter：每个 turn 直接运行本机 `codex exec` / `claude --print` |
+| `src/site_package_sdk/template_tree/` | HTML template 归纳、抽取、render 和 drift 检查 |
 
-静态 operator frontend 只读取构建产物；package frontend 只读取 commit-addressed immutable browser bytes。API route 不构造
-repository、worker、source store、model 或 agent，也不取得 coordinator leadership。
+公共 SDK 位于 `src/site_package_sdk/`，默认站点基类在 `site.py`，当前调用事实在 `current.py`。
+宿主能力模块用 `f = expose("name")` 声明函数，`rpc.py` 统一调用并绑定当前调用，导入不连接；不生成 `.pyi`。
+Package 可直接导入内部模块，但稳定 API 只由 SDK 明确提供。
 
-`src/aichiver/application/` 保存跨领域编排：
+Package 0 的 `router.py` 导出 `select(url, function_name, kwargs)`，`lifecycle.py` 导出 `prepare/trial`；
+其余源码和可选 frontend/periodic 的示例见[package 目录](examples/route-package-tree.md)。不再维护 standard/minimal/full
+模板，也不把 package 内部文件放入平台 registry。
 
-- `execution/frontier/`：GET ID-watermark coordinator 与 worker pool；
-- `execution/periodic/`：package-owned periodic selection/settlement；
-- `execution/coordination/`：leadership 与运行协调；
-- `archive/service.py`、`capture.py`：显式 archive capture；`archive/replay.py`：capture replay worker 编排；
-- `archive/queries.py`：archive 只读查询；
-- `artifact_storage/`：artifact cleanup、health 和 inventory；
-- `platform/`：bootstrap、配置、readiness 和 overview；
-- `domains/`、`learning/`、`review/`：各自的窄用例服务。
+## 数据、网络与文件
 
-HTTP handler 不承载 package 业务，ORM model 不复制 workflow 状态机。
+`src/aichiver/db/` 拥有 ORM models、codebooks、Session factory、bootstrap、角色和只读 schema drift 检查。
+`src/aichiver/db/models/` 保留内聚子包，`models/__init__.py` 聚合 metadata；`db/schema.py` 是迁移与测试共用的建表入口，
+`db/schema_status/` 组合 Alembic 比较与 PostgreSQL 补充检查，不再维护第二份 DDL/metadata 签名。数据库维护互斥位于 `src/aichiver/infra/database_maintenance.py`，
+通用持久文件原语位于 `src/aichiver/infra/durable_fs.py`：可信文件树使用临时文件、fsync、rename 与父目录 fsync，
+不使用文件锁、ready marker，也不逐层验证发布树的 inode/fingerprint。
 
-`src/aichiver/learning/model/` 按 checkpoint、families、ensemble、FTRL、calibration 和 schemas 分 leaf 所有；根
-`__init__.py` 只是 marker，不提供 eager barrel。production、benchmark 和 tests 都直接导入真实 owner。
-`src/aichiver/storage/factory.py:ArtifactStorageProvider` 只为显式 operation/service lifecycle 惰性持有一个 byte storage；它不是
-全局 service locator。Artifact fsync pending state 仍由 `storage/local_backend.py` 绑定 SQLAlchemy Session。
+`src/aichiver/infra/process/` 拥有进程树/cgroup 生命周期；`src/aichiver/infra/http.py` 与 `src/aichiver/infra/browser.py`
+拥有宿主共享 HTTP/browser 资源及每次调用的视图。`src/aichiver/capture/` 保留请求/响应类型、request cost 与 apex politeness；
+request identity 位于 `src/aichiver/request_identity.py`。URL 规范化、PSL 与完整 identity 投影统一在 `src/aichiver/url_identity.py`；
+批量 URL/domain/state 持久化和单条 GET/POST 查找创建统一在 `src/aichiver/db/url_persistence.py`，不由 artifact 或 run context 层拥有。
+Capture 写入与 graph 验证位于 `src/aichiver/archive/persistence/`；写入后不再整图读回自证。
 
-## Database
+`src/aichiver/archive/artifacts/` 拥有唯一 `LocalArtifactStorage`、packfile durability 和 storage health；context 调用唯一 CaptureWriter。
+内部 byte API 直接使用 packed Artifact ID 与长度，不经过字符串 locator 或通用 storage Provider/Protocol。
+`src/aichiver/archive/replay/` 拥有离线 replay 编排及 HTML/CSS/JavaScript 重写。
 
-`src/aichiver/db/` 聚合 ORM metadata、bootstrap、codebook、session、schema status 和 fresh models。`models/__init__.py` 是唯一 ORM 聚合入口，模型按职责拆在：
+`src/aichiver/learning/` 保留特征、模型、checkpoint、discovery policy 与 adaptive scheduling 等纯算法；
+`src/aichiver/crawl/learning/` 持有应用编排和 Runtime 组装，可变模型仍由 AppResources 唯一拥有。
+跨领域且无状态 owner 的 identity、JSON、数值和 deadline 原语放在 `src/aichiver/` 的明确命名 leaf 中。
 
-- `models/site_ai.py`：package ID/active/current commit、apex current/pending/waiting 和 frontend registration/release facts；
-- `models/frontier.py`：canonical domains/URLs、URL state、sweep 和 package-owned `crawl_plans`；
-- `models/captures.py`：显式 GET/POST capture 与 Artifact 关系；
-- `models/console.py`：当前 Site-AI job 与 review 所需事实；
-- `models/codes.py`、`models/base.py`：codebook model 与 ORM 基础类型；
-- `schema_status/report.py`：聚合 revision、table、index、constraint、owner 和 sequence drift 报告；
-- `schema_status/tables.py`、`sequences.py`、`indexes.py`、`constraints.py`、`ownership.py`、`fingerprint.py`：各自的只读检查与 metadata 指纹 leaf；
-- `schema_status/reset.py`：显式 PostgreSQL fresh-schema reset；`db.schema_status` 只暴露 report/reset 的公共 facade；
-- `bootstrap.py`：Package 0 与 storage sentinel 初始化。
+## 实验、前端与测试
 
-不存在 crawler/script registry、trial event、统一 record view、通用 package source manifest/version row、通用软删除或旧 schema compatibility model。
+`local_experiments/site_ai/server.py` 复用正式 serve lifespan，resource factory 在 coordinator 启动前冻结 round 输入。
+实验 driver 只请求 HTTP，跨轮 notes 控制器读取完整证据后原子替换下一轮 baseline；生产 `src/` 不导入实验控制器。
 
-## Site-AI runtime
+运维前端源码位于 `frontend/`，构建到 `src/aichiver/web/dist`。package frontend 的 immutable bytes 放在部署数据根中，
+不进入运维前端产物。前端测试与 feature/source colocate，由 `make frontend-test` 运行。
 
-`src/aichiver/site_ai/runtime/` 承载 trusted worker、operation codec、direct adapters 和 settlement 等主要运行时组件：
+后端使用 `tests/unit/`、`tests/contract/`、`tests/integration/`，依照被测职责组织。默认 pytest 排除 integration；
+真实数据库测试显式启用并创建隔离测试库。测试 helper 留在 tests，文档测试核对稳定入口和路径，不保护旧行文、内部类名或数量。
 
-- `worker.py`：一个 operation 一个 fully trusted disposable worker；
-- `protocol/operations.py`、`results.py`、`codec.py`、`contracts.py`、`failure_kinds.py`、`services.py`：每个 protocol
-  symbol 的唯一 owner；package `__init__.py` 不做 re-export；
-- `dispatch.py`：只解码并调用显式 services factory；
-- `execution_entrypoint.py`：普通 worker 的默认 target，只组合DB-current/Package 0 deployment execution graph；
-- `governance_entrypoint.py`：governance worker 的显式 target，是 child process 中唯一可组合 candidate validation/activation graph 的入口；
-- `production.py`：只接受DB-current commit或Package 0 deployment revision的execution operation runtime；
-- `governance.py`及其窄resolver：candidate validation、activation与冻结commit resolver；
-- `operation_graph.py`：两种 operation runtime 共用的 operation-local direct context/settlement graph；
-- package registry/current resolver：route registry、DB current commit与operation-local revision pin；
-- `context/`：database、HTTP、browser、archive、URL、package 和 control 的同进程 direct adapters；
-- `settlement/`、`recovery.py`：operation-specific CAS 与 unknown/recovery；
-- `render.py`、`frontend/`：package render 和 revision-addressed frontend action；
-- `validation.py`：candidate `prepare -> trial -> rollback`。
+## 职责图与实际文件组织
 
-`runtime/context/`、`runtime/settlement/` 与 `workflow/store/` 的 `__init__.py` 仅为 package marker；production 和 tests
-都直接导入职责 leaf，不维护 tests-only re-export barrel。
-
-`src/aichiver/composition/api.py` 组合 API 进程的四个独立 lifecycle slot；
-`src/aichiver/composition/execution.py`、`learning.py`、`governance.py`、`authoring.py` 分别拥有各自的生产组合根。
-`site_ai/runtime` 不再反向组合 authoring 或 API lifecycle。
-
-`src/aichiver/site_ai/package/`只拥有package contract、少量layout、durability、asset lock、delete intent和package-local errors。
-`package/tree.py`以及所有`PackageTree`、tree digest、stable tree capture和snapshot职责全部删除；静态contract直接读取Git commit
-export目录。`src/aichiver/site_ai/`根目录只有package marker，不保留旧入口alias或聚合facade。
-
-`src/aichiver/site_ai/source/`只拥有单一`packages.git` repository、job/revision reachability refs和commit-addressed runtime export：
-
-- `repository/`：Git process、job refs、immutable revision refs和maintenance；
-- `exports/`或等价leaf：按commit OID创建/读取可重建runtime目录；
-- 不再保留`candidates/`自定义snapshot store、accepted ref publication、release pointer、tree digest或三方recovery。
-
-数据库`site_ai_packages.current_commit_oid`是非零package current source owner。Package 0直接属于主项目deployment，不进入该source
-store；不存在第二套candidate snapshot、accepted publication、release pointer或tree integrity owner。
-`src/aichiver/site_ai/workflow/` 拥有 durable state、store、runner/reconciler、review/feedback 和 package-wide delete；它只通过
-generator、operation executor、backend probe 与 cleanup protocol 调用 authoring/runtime，不 import composition root。
-
-`src/aichiver/site_ai/extensions/` 放置 frontier、periodic、frontend 和 blacklist 等 package 语义扩展；它们不属于
-worker process/codec 内核。
-
-`src/aichiver_site_package_sdk/` 提供 `ProcessUrlRequest/Result`、`FetchedResponse`、`CaptureRef`、`RenderResult`、
-`FrontendActionRequest/Result`、typed URL state 和默认 hooks。package 只需要从 `site_package_sdk` 导入 public facade。
-
-`src/aichiver/site_ai/authoring/`保存prompt、generation guide、clean-room输入选择、provider/session状态机和普通CLI invocation。
-模型直接使用正式数据库完整SQL、原packfile、普通candidate文件、shell/Python、网络和代理；目录中不存在`authoring/mcp/`、旧tool
-broker、Artifact/Apex投影、draft-file MCP或giant catalog。仅当上游CLI物理上不能直连时才允许不改变权限的最小adapter。
-`authoring/preflight/`只检查真实provider/CLI/process可用性，不构造权限收窄或数据保密层。authoring不参与在线route/settlement。
-
-`authoring/agents/supervisor.py` 只拥有 lease、turn 和 provider 调用边界；`session_driver.py` 拥有 validation/retry、deadline
-与最终 session outcome；`failures.py` 拥有 supervisor error 和 host-sealed generation failure projection。三者使用直接叶子导入，
-不从 `agents/__init__.py` 或旧 supervisor 路径 re-export。
-
-`authoring/preflight/` 的规范 owner 是 `host.py`（cgroup、锁和进程 fixture）、`codex.py`（权限与 CLI canary）、
-`filesystem.py`（外部输入/跨轮污染审计）、`paths.py`（repo、Git 和 instruction ancestry）、`database.py`、`providers.py` 与唯一聚合入口
-`report.py`；execution startup 不导入这个 package，preflight不注册自定义MCP server。
-
-`authoring/visibility/`只保留跨轮评测污染和普通日志/review最小化真正需要的审计；内部消费者直接导入职责leaf，不为旧MCP投影、
-credential hiding或tests-only facade保留wrapper。
-
-`authoring/review/`只有package marker和唯一owner `proposals.py`。该leaf拥有claim-epoch共享draft、validation后四元绑定seal、
-transaction-bound显式inspect/promote、approved digest CAS以及跨轮/terminal discard；不保留按asset、budget、knowledge、path或snapshot
-拆出的旧review helper。
-
-## Capture、replay 与 execution gates
-
-`src/aichiver/capture/` 只拥有在线获取与持久化：
-
-- `persistence/` 将 capture models、serialization、writer、readback 和 graph verification 分开；
-- `requests_capture/` 将 facade、direct/proxy transport 与 response stream 分开；显式 per-request `proxy_url` 也只属于这一 transport 路径；
-- `politeness/contracts.py` 定义接口，`postgres.py` 实现后端，`factory.py` 负责选择；
-- Playwright/browser 与 network policy 保持各自 owner；集中 proxy-pool/session 运行面已物理删除。
-
-`src/aichiver/replay/` 是只读回放域。`capture_lookup/` 拆分 query、selection、graph 与 validation；`rewriter/` 拆分
-HTML、CSS、JavaScript、rewrite decision 和 runtime injection。项目不维护无 consumer 的 dependency index。
-
-`src/aichiver/execution_gates/` 是唯一准入/gate owner：route context/model 在根 leaf，
-`admission/` 拆 scope/selection/controller，`gates/` 拆 contract/model/quarantine/memory，PostgreSQL connection、latch、lease、
-backend 和 transaction fence 位于 `gates/postgres/`。不存在旧 gate 目录或 re-export 入口。
-
-## Package source layout
-
-```text
-scripts/site_packages/0/
-├── router.py          # route(ctx, url)
-├── lifecycle.py       # prepare(ctx), trial(ctx)
-├── default_site.py    # 默认 fetch/discovery/archive handler
-└── no_fetch_site.py   # blacklist 命中的 no-fetch handler
-
-scripts/site_packages/_templates/{minimal,standard,full}/
-└── optional handlers/periodic/frontend.json/frontend.py/frontend resources
-```
-
-package 内部文件任意命名；不要求通用source manifest、编号crawler、codec配对、逐文件状态或compatibility alias。
-`periodic.py:TASKS`和`frontend.py:handle`是可选固定入口；source根可选strict`frontend.json`只声明`name/static_root`，缺失即不注册。
-registration纯解析自exact source，不由lifecycle mutation或额外job字段提供。其他实现文件完全由package所有。
-
-## Frontend 与 tests
-
-`frontend/` 是唯一 operator console 源码，构建产物位于 `src/aichiver/web/dist`。package frontend browser bytes 不放进
-主项目静态目录；它由frontend cache从commit-addressed source确定性物化到immutable revision directory。前端测试与 feature co-locate，位于
-`frontend/src/features/**/test/` 和 `frontend/src/shared/test/`。
-`make frontend-build/dev/test` 依赖 lockfile-aware install stamp：仅在 `package.json` 或 lockfile 变化时执行 `npm ci`，
-不会在每次目标调用时重复安装。
-
-后端测试已建立 production ownership 镜像目录，只有根 `tests/__init__.py` 作为显式 support-module
-namespace 锚点；子目录不使用 package marker，统一依赖 pytest `--import-mode=importlib` 收集，测试模块保留
-`test_` 前缀：
-
-```text
-tests/
-├── contract/                         # import、文档、SDK 和目录护栏
-├── helpers/process_targets.py        # subprocess target，唯一全局 helper
-├── integration/
-│   ├── conftest.py                    # 真实 PostgreSQL fixtures 的唯一 owner
-│   ├── api/routes/                    # 需要 DB 的 HTTP resource integration
-│   ├── application/{artifact_storage,execution,learning,platform,review}/
-│   ├── capture/、db/、execution_gates/、foundations/、replay/、storage/
-│   ├── runtime/                       # worker target/spawn
-│   └── site_ai/{authoring,runtime,workflow}/
-└── unit/
-    ├── api/routes/                    # HTTP route adapters
-    ├── application/{archive,artifact_storage,domains,execution,learning,platform,review}/
-    ├── capture/                       # transport、persistence
-    ├── cli/、composition/、db/、execution_gates/
-    ├── extract/、foundations/、learning/、parsing/、replay/、scheduler/、storage/
-    ├── site_ai/{authoring,extensions,package,runtime,source,template_tree,workflow}/
-    └── site_package_sdk/
-```
-
-所有真实 PostgreSQL fixture 消费者已物理归入 `tests/integration/`；WP-17 的大聚合测试拆分、文档路径和
-collection-rule 审计已完成。最终严格收集统一使用 `pytest --strict-markers --import-mode=importlib`，从测试路径即可判断
-ownership，不能依赖冗长的 `test_site_ai_*` 文件名前缀。文档测试只校验规范入口和当前路径存在，不把历史日志当作运行契约。
-
-## 放置规则
-
-1. HTTP adapter 放 `api/`，跨模块编排放 `application/` 或明确 domain service。
-2. 所有 concrete wiring 放 `composition/`；application 和 API 只依赖窄 protocol/facade。
-3. 协调状态/CAS、source/cache、workflow、authoring 和 trusted runtime 分别留在其职责目录。
-4. Package 0 随主项目；非零 source object只在bare Git，current revision选择只在数据库。
-5. package 内部文件不进入平台逐文件registry，也不新增统一manifest；`frontend.json`只承担可选frontend descriptor。
-6. 新入口同步更新 mounted route inventory、architecture 和 contract tests。
-7. 不为旧 API、旧 schema、旧 import 或旧目录保留 alias。
+Runtime 重构已在行为完成门通过后独立迁移路径、import 和导航，记录见
+[Runtime 历史](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md)。CLI、`db.models`、package `context/`
+与 `source/` 保留内聚子包；组装函数进入对应 owner，不创建转发模块。第二轮合并已落实到当前路径，
+实施与验证记录见[第二轮精简审计](2026-09-24-second-simplification-audit-and-decisions.md#5-执行阶段与状态)。

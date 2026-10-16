@@ -1,183 +1,103 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+from pathlib import Path
 
-from unittest.mock import patch
-
-from sqlalchemy import Engine
-
+import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from aichiver.application.platform.readiness import build_readiness_snapshot
-
-from aichiver.db.bootstrap import ensure_default_site_ai_package
-
-from aichiver.db.models import SiteAiPackage
-
-from aichiver.settings import Settings
-
-
-class _Query:
-    def __init__(
-        self,
-        *,
-        rows: list[object] | None = None,
-        count_value: int = 0,
-        one_row: tuple[object, ...] | None = None,
-    ) -> None:
-        self.rows = rows or []
-        self.count_value = count_value
-        self.one_row = one_row
-
-    def filter(self, *_args: object) -> "_Query":
-        return self
-
-    def all(self) -> list[object]:
-        return self.rows
-
-    def select_from(self, *_args: object) -> "_Query":
-        return self
-
-    def outerjoin(self, *_args: object) -> "_Query":
-        return self
-
-    def group_by(self, *_args: object) -> "_Query":
-        return self
-
-    def one(self) -> tuple[object, ...]:
-        assert self.one_row is not None
-        return self.one_row
-
-    def count(self) -> int:
-        return self.count_value
+from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
+from aichiver.config import get_settings
+from aichiver.db.bootstrap import bootstrap_database
+from aichiver.db.models import ApexDomain, FullDomain, GetUrl, SiteAiPackage
+from aichiver.db.schema_status import FINAL_SCHEMA_REVISION, reset_schema
+from aichiver.url_identity import path_digest
 
 
-class _Db:
-    def __init__(self, *, frontier_state_count: int = 5) -> None:
-        self.package_query_count = 0
-        self.frontier_state_count = frontier_state_count
-
-    def query(self, *models: object) -> _Query:
-        rendered = " ".join(str(model) for model in models)
-        if "count(get_urls.id)" in rendered:
-            return _Query(one_row=(5, self.frontier_state_count))
-        if "suppression_reason" in rendered:
-            return _Query(rows=[("search-results", 1)])
-        if "count(site_ai_packages.id)" in rendered:
-            return _Query(one_row=(2, 1, 0))
-        model = models[0]
-        name = getattr(model, "__name__", "")
-        if name == "GetCapture":
-            return _Query(count_value=2)
-        if name == "PostCapture":
-            return _Query(count_value=1)
-        if name == "ApexDomain":
-            return _Query(count_value=1)
-        if name == "LlmJob":
-            return _Query(count_value=3)
-        return _Query()
-
-    def get(
-        self,
-        model: object,
-        identifier: int,
-        *,
-        populate_existing: bool = False,
-    ) -> object | None:
-        assert getattr(model, "__name__", "") == "SiteAiPackage"
-        assert identifier == 0
-        assert populate_existing is True
-        return SimpleNamespace(id=0, is_active=True)
+def _reset(engine: sa.Engine) -> None:
+    settings = get_settings()
+    previous_owner_role = settings.database_owner_role
+    with engine.connect() as connection:
+        settings.database_owner_role = str(connection.scalar(sa.text("SELECT current_user")))
+        connection.rollback()
+        try:
+            reset_schema(connection)
+        finally:
+            settings.database_owner_role = previous_owner_role
 
 
-def _snapshot(
-    db: _Db | Session,
-    *,
-    artifact_bootstrap_status: str = "ready",
-) -> dict[str, object]:
-    settings = Settings(
-        secret_key="x" * 40,
-        local_readiness_mode=True,
-        flaresolverr_endpoint="http://fs.local:8191",
-    )
-
-    with (
-        patch(
-            "aichiver.application.platform.readiness._build_db_schema_status",
-            return_value=None,
-        ),
-        patch(
-            "aichiver.application.platform.readiness.build_artifact_storage_health",
-            return_value={
-                "profile": "aichiver-artifact-storage-health-v1",
-                "status": "healthy",
-            },
-        ),
-        patch(
-            "aichiver.application.platform.readiness._safe_artifact_bootstrap",
-            return_value={
-                "profile": "aichiver-empty-artifact-bootstrap-v1",
-                "status": artifact_bootstrap_status,
-                "artifact_file_id": 0,
-                "artifact_id": "0",
-                "written_bytes": 1,
-            },
-        ),
-    ):
-        return build_readiness_snapshot(db, settings=settings)
+def _storage(tmp_path: Path) -> LocalArtifactStorage:
+    return LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
 
 
-def test_readiness_bypasses_cached_default_package_deleted_externally(
-    postgres_database_engine: Engine,
+def test_light_and_deep_readiness_of_a_bootstrapped_schema(postgres_engine: sa.Engine, tmp_path: Path) -> None:
+    _reset(postgres_engine)
+    storage = _storage(tmp_path)
+    with Session(postgres_engine) as db:
+        bootstrap_database(db, storage=storage)
+        light = build_readiness_snapshot(db, storage=storage)
+        deep = build_readiness_snapshot(db, storage=storage, deep=True)
+
+    assert light["db_schema"]["current_revision"] == FINAL_SCHEMA_REVISION
+    assert light["execution_readiness"] == {
+        "status": "ready",
+        "reasons": ["execution is ready"],
+        "checks": {"db_schema_ready": True, "artifact_bootstrap_ready": True, "default_package_active": True},
+    }
+    assert "storage" not in light
+    assert deep["db_schema"]["structure_ready"] is True
+    assert deep["storage"]["status"] == "healthy"
+    assert deep["execution_readiness"]["status"] == "ready"
+    assert deep["execution_readiness"]["checks"]["frontier_state_complete"] is True
+
+
+def test_readiness_stops_at_an_unready_schema(postgres_database_engine: sa.Engine, tmp_path: Path) -> None:
+    with Session(postgres_database_engine) as db:
+        db.execute(sa.text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)"))
+        snapshot = build_readiness_snapshot(db, storage=_storage(tmp_path))
+
+    assert snapshot["db_schema"]["current_revision"] is None
+    assert snapshot["execution_readiness"]["checks"] == {"db_schema_ready": False}
+    assert snapshot["execution_readiness"]["reasons"] == ["db_schema_ready is false"]
+
+
+def test_readiness_reports_missing_bootstrap_and_inactive_default_package(
+    postgres_engine: sa.Engine, tmp_path: Path,
 ) -> None:
-    with Session(
-        postgres_database_engine,
-        expire_on_commit=False,
-    ) as stale_session:
-        ensure_default_site_ai_package(stale_session)
-        stale_session.commit()
-        cached = stale_session.get(SiteAiPackage, 0)
-        assert cached is not None and cached.is_active is True
+    _reset(postgres_engine)
+    storage = _storage(tmp_path)
+    with Session(postgres_engine) as db:
+        missing = build_readiness_snapshot(db, storage=storage)
+        bootstrap_database(db, storage=storage)
+        db.get(SiteAiPackage, 0).is_active = False
+        db.commit()
+        inactive = build_readiness_snapshot(db, storage=storage)
 
-        with Session(postgres_database_engine) as external_session:
-            current = external_session.get(SiteAiPackage, 0)
-            assert current is not None
-            external_session.delete(current)
-            external_session.commit()
-
-        result = _snapshot(stale_session)
-
-    assert result["governance"]["default_package_active"] is False
-    assert (
-        result["execution_readiness"]["checks"]["site_ai_package_registry_available"]
-        is False
-    )
-    assert result["execution_readiness"]["status"] == "not_ready"
+    assert missing["execution_readiness"]["reasons"] == [
+        "artifact_bootstrap_ready is false", "default_package_active is false",
+    ]
+    assert inactive["execution_readiness"]["reasons"] == ["default_package_active is false"]
 
 
-def test_readiness_bypasses_cached_default_package_inactivated_externally(
-    postgres_database_engine: Engine,
+def test_only_deep_readiness_inventories_a_url_without_its_state_row(
+    postgres_engine: sa.Engine, tmp_path: Path,
 ) -> None:
-    with Session(
-        postgres_database_engine,
-        expire_on_commit=False,
-    ) as stale_session:
-        ensure_default_site_ai_package(stale_session)
-        stale_session.commit()
-        cached = stale_session.get(SiteAiPackage, 0)
-        assert cached is not None and cached.is_active is True
+    _reset(postgres_engine)
+    storage = _storage(tmp_path)
+    with Session(postgres_engine) as db:
+        bootstrap_database(db, storage=storage)
+        apex = ApexDomain(apex_hostname="stateless.example", site_ai_package_id=0, site_ai_package_waiting=False)
+        db.add(apex)
+        db.flush()
+        domain = FullDomain(apex_domain_id=apex.id, subdomain=None)
+        db.add(domain)
+        db.flush()
+        db.add(GetUrl(full_domain_id=domain.id, is_https=True, path_digest=path_digest("/orphan"), path="/orphan"))
+        db.commit()
 
-        with Session(postgres_database_engine) as external_session:
-            current = external_session.get(SiteAiPackage, 0)
-            assert current is not None
-            current.is_active = False
-            external_session.commit()
+        light = build_readiness_snapshot(db, storage=storage)
+        deep = build_readiness_snapshot(db, storage=storage, deep=True)
 
-        result = _snapshot(stale_session)
-
-    assert result["governance"]["default_package_active"] is False
-    assert (
-        result["execution_readiness"]["checks"]["site_ai_package_registry_available"]
-        is False
-    )
-    assert result["execution_readiness"]["status"] == "not_ready"
+    assert light["execution_readiness"]["status"] == "ready"
+    assert deep["execution_readiness"]["status"] == "not_ready"
+    assert deep["execution_readiness"]["reasons"] == ["frontier_state_complete is false"]

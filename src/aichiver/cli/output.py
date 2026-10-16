@@ -41,7 +41,7 @@ def _redact_secret_values(text: str) -> str:
 
 
 def _public_settings_payload(settings: object) -> dict[str, object]:
-    payload = settings.model_dump()
+    payload = settings.model_dump(mode="json")
     return {
         key: "[REDACTED]"
         if value is not None and key.endswith("database_url")

@@ -1,14 +1,15 @@
-import { getNoStoreJson, postJson, queryString } from '@/shared/api/client';
+import { deleteJson, getNoStoreJson, patchJson, postJson, queryString } from '@/shared/api/client';
 import type {
+  SiteAiAuthoringPolicy,
+  SiteAiDeleteReceipt,
   SiteAiDiffPayload,
   SiteAiCandidateFilePayload,
   SiteAiCandidateFilesPayload,
   SiteAiJob,
   SiteAiJobReceipt,
   SiteAiJobsPayload,
-  SiteAiKnowledgePromotionReceipt,
-  SiteAiKnowledgePromotionRequest,
-  SiteAiKnowledgeProposal,
+  SiteAiGlobalNotesDecision,
+  SiteAiGlobalNotesReviews,
   SiteAiPackagesPayload,
   SiteAiPackageFilePayload,
   SiteAiPackageFilesPayload,
@@ -20,6 +21,8 @@ import type {
 
 export const siteAiKeys = {
   all: ['site-ai'] as const,
+  authoringPolicy: ['site-ai', 'authoring-policy'] as const,
+  globalNotesReviews: ['site-ai', 'global-notes-reviews'] as const,
   packages: ['site-ai', 'packages'] as const,
   package: (id: number | null) => ['site-ai', 'packages', id] as const,
   packageFiles: (id: number | null, commitOid: string | null) =>
@@ -34,25 +37,19 @@ export const siteAiKeys = {
     ['site-ai', 'jobs', id, 'candidate', commitOid, 'files'] as const,
   candidateFile: (id: number | null, commitOid: string | null, path: string | null) =>
     ['site-ai', 'jobs', id, 'candidate', commitOid, 'file', path] as const,
-  knowledgeProposal: (
-    jobId: number,
-    apexDomainId: number,
-    candidateCommitOid: string,
-    reviewEpoch: number,
-    manifestSha256: string | null,
-  ) => [
-    'site-ai',
-    'jobs',
-    jobId,
-    'knowledge-proposal',
-    apexDomainId,
-    candidateCommitOid,
-    reviewEpoch,
-    manifestSha256,
-  ] as const,
 };
 
 export const siteAiApi = {
+  authoringPolicy: () =>
+    getNoStoreJson<SiteAiAuthoringPolicy>('/api/site-ai/authoring-policy'),
+  updateAuthoringPolicy: (payload: Partial<SiteAiAuthoringPolicy>) =>
+    patchJson<SiteAiAuthoringPolicy>('/api/site-ai/authoring-policy', payload),
+  globalNotesReviews: () =>
+    getNoStoreJson<SiteAiGlobalNotesReviews>('/api/site-ai/global-notes/reviews'),
+  approveGlobalNotes: (jobId: number, turnId: string) =>
+    postJson<SiteAiGlobalNotesDecision>('/api/site-ai/global-notes/reviews/approve', { job_id: jobId, turn_id: turnId }),
+  rejectGlobalNotes: (jobId: number, turnId: string) =>
+    postJson<SiteAiGlobalNotesDecision>('/api/site-ai/global-notes/reviews/reject', { job_id: jobId, turn_id: turnId }),
   packages: (cursor?: string | null, status?: SiteAiPackageStatus | null, limit = 50) =>
     getNoStoreJson<SiteAiPackagesPayload>(`/api/site-ai/packages${queryString({ cursor, status, limit })}`),
   package: (packageId: number) =>
@@ -72,31 +69,10 @@ export const siteAiApi = {
     getNoStoreJson<SiteAiCandidateFilesPayload>(`/api/site-ai/jobs/${jobId}/candidate/files${queryString({ candidate_commit_oid: candidateCommitOid, offset, limit })}`),
   candidateFile: (jobId: number, candidateCommitOid: string, path: string, offset = 0, limit = 65_536) =>
     getNoStoreJson<SiteAiCandidateFilePayload>(`/api/site-ai/jobs/${jobId}/candidate/files/${path.split('/').map(encodeURIComponent).join('/')}${queryString({ candidate_commit_oid: candidateCommitOid, offset, limit })}`),
-  knowledgeProposal: (
-    jobId: number,
-    apexDomainId: number,
-    candidateCommitOid: string,
-    reviewEpoch: number,
-    expectedManifestSha256?: string | null,
-  ) => getNoStoreJson<SiteAiKnowledgeProposal>(
-    `/api/site-ai/jobs/${jobId}/knowledge-proposal${queryString({
-      apex_domain_id: apexDomainId,
-      candidate_commit_oid: candidateCommitOid,
-      review_epoch: reviewEpoch,
-      expected_manifest_sha256: expectedManifestSha256,
-    })}`,
-  ),
-  promoteKnowledge: (
-    jobId: number,
-    payload: SiteAiKnowledgePromotionRequest,
-  ) => postJson<SiteAiKnowledgePromotionReceipt>(
-    `/api/site-ai/jobs/${jobId}/knowledge-proposal/promote`,
-    payload,
-  ),
   reviewJob: (
     jobId: number,
     action: SiteAiReviewAction,
-    expectedCommitOid: string | null,
+    expectedCommitOid: string,
     expectedReviewEpoch: number,
     instruction?: string,
   ) => postJson<SiteAiJobReceipt>(`/api/site-ai/jobs/${jobId}/review`, {
@@ -107,6 +83,6 @@ export const siteAiApi = {
   }),
   cancelJob: (jobId: number) =>
     postJson<SiteAiJobReceipt>(`/api/site-ai/jobs/${jobId}/cancel`),
-  deletePackage: (packageId: number, replacements: Record<string, number> = {}) =>
-    postJson<SiteAiJobReceipt>(`/api/site-ai/packages/${packageId}/delete`, { replacements }),
+  deletePackage: (packageId: number) =>
+    deleteJson<SiteAiDeleteReceipt>(`/api/site-ai/packages/${packageId}`),
 };

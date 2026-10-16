@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -33,7 +32,6 @@ from .rollout_catalog import (
     ThresholdDirection,
     validate_rollout_policy,
 )
-from .rollout_conformance import verify_rollout_code
 from .rollout_statistics import (
     build_metric_series,
     inside_metric_domain,
@@ -52,7 +50,7 @@ if TYPE_CHECKING:
     from .experiment import ExperimentConfig
 
 
-ROLLOUT_DOSSIER_PROFILE = "aichiver-learning-frontier-rollout-dossier-v2"
+ROLLOUT_DOSSIER_PROFILE = "aichiver-learning-frontier-rollout-dossier-v3"
 MAX_ROLLOUT_DOSSIER_BYTES = 64 * 1024 * 1024
 _ROLLOUT_EVALUATION_TOKEN = object()
 
@@ -130,42 +128,13 @@ class AssertionObservation:
 
 @dataclass(frozen=True, slots=True)
 class RolloutBindings:
-    registry_sha256: str
-    gold_index_sha256: str
+    registry_id: str
     challenge_id: str
-    challenge_sha256: str
-    prepare_claim_sha256: str
-    claim_sha256: str
-    final_receipt_sha256: str
-    dataset_manifest_sha256: str
-    freeze_receipt_sha256: str
-    frozen_test_sha256: str
-    f0_report_sha256: str
-    experiment_artifact_sha256: str
-    experiment_bindings_sha256: str
-    throughput_artifact_sha256: str
-    throughput_environment_sha256: str
-    experiment_code_sha256: str
-    train_input_sha256: str
-    validation_input_sha256: str
-    input_sha256: str
-    gold_sha256: str
-    rollout_policy_sha256: str
-    experiment_config_sha256: str
-    code_sha256: str
-    feature_schema_sha256: str
-    model_sha256: str
-    environment_sha256: str
-    run_profile_sha256: str
-    output_sha256: str
-    payload_sha256: str
-    runtime_trace_sha256: str
+    output_path: str
+    execution_manifest: dict[str, object]
 
-    def as_dict(self) -> dict[str, str]:
-        return {
-            name: getattr(self, name)
-            for name in self.__dataclass_fields__
-        }
+    def as_dict(self) -> dict[str, object]:
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,10 +170,6 @@ class RolloutEvaluation:
                 for item in self.gates
             },
         }
-
-    @property
-    def sha256(self) -> str:
-        return _sha256(_canonical_json(self.as_dict()))
 
 
 def write_rollout_dossier_once(
@@ -256,7 +221,7 @@ def write_rollout_dossier_once(
             f"cannot durably write rollout dossier: {exc}",
         )
     load_and_verify_rollout_dossier(target, expected=evaluation)
-    return _sha256(encoded)
+    return str(target.resolve())
 
 
 def load_and_verify_rollout_dossier(
@@ -325,12 +290,13 @@ def evaluate_sealed_rollout(
         verify_sealed_run_output(run_output, registry=registry)
         _verify_registry_binding(registry, run_output)
         _verify_config(experiment_config, run_output)
-        if run_output.challenge.rollout_policy_sha256 != policy.sha256:
+        if _canonical_json(
+            run_output.challenge.manifest.rollout_policy
+        ) != _canonical_json(policy.as_dict()):
             _error(
                 "rollout_policy_mismatch",
                 "policy differs from registered challenge",
             )
-        verify_rollout_code(run_output.challenge.code_sha256)
         evaluation_input = open_sealed_evaluation(
             registry=registry,
             run_output=run_output,
@@ -404,7 +370,7 @@ def evaluate_sealed_rollout(
                     threshold,
                     item,
                     policy,
-                    run_output.challenge_sha256,
+                    run_output.challenge.challenge_id,
                     reasons,
                 )
             )
@@ -534,7 +500,7 @@ def _evaluate_metric(
     threshold: MetricThreshold,
     evidence: MetricEvidence,
     policy: FrozenRolloutPolicy,
-    challenge_sha256: str,
+    challenge_id: str,
     reasons: dict[GateName, list[DossierReason]],
 ) -> MetricObservation:
     evidence_name = f"{spec.name.value}:{threshold.slice_name}"
@@ -560,25 +526,20 @@ def _evaluate_metric(
     estimate, lower, upper = stratified_interval(
         build_metric_series(evidence, spec, threshold),
         policy.confidence,
-        salt=f"{challenge_sha256}:{evidence_name}",
+        salt=json.dumps([challenge_id, evidence_name], ensure_ascii=True),
     )
-    if not all(
-        inside_metric_domain(value, spec)
-        for value in (estimate, lower, upper)
-    ):
+    if not all(inside_metric_domain(value, spec) for value in (estimate, lower, upper)):
         _error(
             "derived_metric_invalid",
             "metric estimate is outside its theoretical domain",
         )
     if spec.direction is ThresholdDirection.MINIMUM:
-        passed = (
-            estimate >= float(threshold.pass_minimum)
-            and lower >= float(threshold.pass_minimum)
+        passed = estimate >= float(threshold.pass_minimum) and lower >= float(
+            threshold.pass_minimum
         )
     elif spec.direction is ThresholdDirection.MAXIMUM:
-        passed = (
-            estimate <= float(threshold.pass_maximum)
-            and upper <= float(threshold.pass_maximum)
+        passed = estimate <= float(threshold.pass_maximum) and upper <= float(
+            threshold.pass_maximum
         )
     else:
         passed = (
@@ -660,17 +621,16 @@ def _missing_assertion_observations(
 
 
 def _verify_config(config: ExperimentConfig, output: SealedRunOutput) -> None:
-    from .experiment import ExperimentConfig, canonical_experiment_config_sha256
+    from .experiment import ExperimentConfig, canonical_experiment_config_snapshot
 
     if type(config) is not ExperimentConfig:
         _error("rollout_config_invalid", "dossier requires an ExperimentConfig")
-    if (
-        canonical_experiment_config_sha256(config)
-        != output.challenge.experiment_config_sha256
+    if _canonical_json(canonical_experiment_config_snapshot(config)) != _canonical_json(
+        output.challenge.manifest.experiment_bindings.get("config_snapshot")
     ):
         _error(
             "rollout_config_mismatch",
-            "experiment config does not match sealed identity",
+            "experiment config does not match the frozen manifest",
         )
 
 
@@ -678,7 +638,9 @@ def _verify_registry_binding(
     registry: SealedRegistry,
     output: SealedRunOutput,
 ) -> None:
-    if type(registry) is not SealedRegistry or registry != output.registry:
+    if type(registry) is not SealedRegistry or _canonical_json(
+        registry.as_dict()
+    ) != _canonical_json(output.registry.as_dict()):
         _error(
             "sealed_registry_mismatch",
             "dossier output does not belong to the trusted sealed registry",
@@ -691,9 +653,7 @@ def _validate_page_slices(
     reasons: dict[GateName, list[DossierReason]],
 ) -> None:
     categories = {category for category, _name in actual}
-    if not {SliceCategory.SHORT.value, SliceCategory.NOISY.value}.issubset(
-        categories
-    ):
+    if not {SliceCategory.SHORT.value, SliceCategory.NOISY.value}.issubset(categories):
         _one(
             reasons,
             GateName.B,
@@ -729,38 +689,12 @@ def _evaluation(
     challenge = output.challenge
     return RolloutEvaluation(
         RolloutBindings(
-            registry_sha256=output.registry.sha256,
-            gold_index_sha256=output.registry.gold_index_sha256,
+            registry_id=output.registry.registry_id,
             challenge_id=challenge.challenge_id,
-            challenge_sha256=challenge.sha256,
-            prepare_claim_sha256=challenge.prepare_claim_sha256,
-            claim_sha256=output.claim_sha256,
-            final_receipt_sha256=output.final_receipt_sha256,
-            dataset_manifest_sha256=challenge.dataset_manifest_sha256,
-            freeze_receipt_sha256=challenge.freeze_receipt_sha256,
-            frozen_test_sha256=challenge.frozen_test_sha256,
-            f0_report_sha256=challenge.f0_report_sha256,
-            experiment_artifact_sha256=challenge.experiment_artifact_sha256,
-            experiment_bindings_sha256=challenge.experiment_bindings_sha256,
-            throughput_artifact_sha256=challenge.throughput_artifact_sha256,
-            throughput_environment_sha256=(
-                challenge.throughput_environment_sha256
+            output_path=output.output_path,
+            execution_manifest=json.loads(
+                _canonical_json(challenge.manifest.as_dict())
             ),
-            experiment_code_sha256=challenge.experiment_code_sha256,
-            train_input_sha256=challenge.train_input_sha256,
-            validation_input_sha256=challenge.validation_input_sha256,
-            input_sha256=challenge.input_sha256,
-            gold_sha256=challenge.gold_sha256,
-            rollout_policy_sha256=policy.sha256,
-            experiment_config_sha256=challenge.experiment_config_sha256,
-            code_sha256=challenge.code_sha256,
-            feature_schema_sha256=challenge.feature_schema_sha256,
-            model_sha256=challenge.model_sha256,
-            environment_sha256=challenge.environment_sha256,
-            run_profile_sha256=challenge.run_profile_sha256,
-            output_sha256=output.output_sha256,
-            payload_sha256=output.payload_sha256,
-            runtime_trace_sha256=output.runtime_trace_sha256,
         ),
         tuple(
             GateEvaluation(gate, not reasons[gate], tuple(reasons[gate]))
@@ -817,9 +751,7 @@ def _all_observations_available_and_passing(
         and _finite(item.confidence_upper)
         for item in evaluation.metrics
     ) and all(
-        item.status == "available"
-        and item.sample_size >= 2
-        and item.passed is True
+        item.status == "available" and item.sample_size >= 2 and item.passed is True
         for item in evaluation.assertions
     )
 
@@ -860,10 +792,6 @@ def _canonical_json(payload: object) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("ascii")
-
-
-def _sha256(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
 
 
 def _error(code: str, message: str) -> None:

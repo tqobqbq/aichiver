@@ -137,7 +137,7 @@ export const ArchivePage = () => {
               <div className="select-list">
                 {urlItems.map((item) => (
                   <button type="button" className={selectedUrl === item.url ? 'selected' : ''} key={`${item.kind}-${item.id}`} onClick={() => selectUrl(item)}>
-                    <span>{item.url}</span><small>{item.kind.toUpperCase()} identity #{item.id}{item.request_content_type_code ? ` · Content-Type #${item.request_content_type_code}` : ''}</small>
+                    <span>{item.url}</span><small>{item.kind.toUpperCase()} identity #{item.id}{item.request_content_type_code !== undefined ? ` · Content-Type #${item.request_content_type_code}` : ''}</small>
                   </button>
                 ))}
               </div>

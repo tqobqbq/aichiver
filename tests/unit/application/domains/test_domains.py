@@ -1,4 +1,4 @@
-from aichiver.scheduler.domain_identity import extract_domain_parts
+from aichiver.url_identity import extract_domain_parts
 
 
 def test_extract_domain_parts_for_subdomain() -> None:

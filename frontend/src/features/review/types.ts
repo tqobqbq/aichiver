@@ -41,10 +41,10 @@ interface PageFeatureEvidence {
 interface PageDirectModelSummary {
   mean: number;
   trust: number;
-  disagreement: number | null;
-  evidence_count: number | null;
-  lineage: string | null;
-  served_update_counter: number | null;
+  disagreement: number;
+  evidence_count: number;
+  lineage: string;
+  served_update_counter: number;
 }
 
 export interface TopicReviewItem {
@@ -68,9 +68,16 @@ export interface PageLabelPayload {
   url_id: number;
   observed_capture_id: string | null;
   label: PageLabel;
-  confidence: number;
-  reason_codes: string[];
-  evidence: PageEvidenceItem[];
+}
+
+export interface LLMBatchResult {
+  requested_limit: number;
+  processed_count: number;
+  persisted_count: number;
+  abstained_count: number;
+  skipped_no_evidence_count: number;
+  has_more: boolean;
+  next_cursor: string | null;
 }
 
 export interface TopicLabelRecord {
@@ -95,41 +102,50 @@ export interface TopicLabelHistoryPayload {
   next_cursor: string | null;
 }
 
-export type TermDecision = 'approve' | 'reject' | 'abstain';
+export type TermDecision = 'approve' | 'reject';
 
-export interface TermCandidate {
-  id: number;
-  term: string;
-  status?: string;
-  evidence?: Record<string, unknown> | PageEvidenceItem[];
+export interface TermStatistics {
+  positive_weight: number;
+  background_weight: number;
+  positive_exposure: number;
+  background_exposure: number;
+  positive_rate: number | null;
+  background_rate: number | null;
+  rate_lift: number | null;
+  score: number | null;
+  qualified: boolean;
+  reason: string;
 }
 
-export interface TermCandidatesPayload { items?: TermCandidate[] }
+export interface TermCandidate {
+  id: string;
+  term: string;
+  status: 'pending' | 'approved' | 'rejected';
+  evidence: TermStatistics;
+  reviewed_at: number | null;
+}
+
+export interface TermCandidatesPayload { items: TermCandidate[] }
 
 export interface TermDecisionPayload {
   decision: TermDecision;
-  confidence: number;
-  reason_codes: string[];
-  evidence: PageEvidenceItem[];
 }
 
 export interface DurableCheckpoint {
   family: string;
   state: string;
-  generation?: number | null;
   lineage?: string | null;
   feature_schema_version?: number | null;
   calibration_contract?: string | null;
   sample_count?: number;
   member_update_counts?: number[];
-  family_model_digest?: string | null;
 }
 
 interface DurableSweepStatus {
   cursor: number;
   fixed_tail: number;
   threshold_round: number;
-  urgency_policy_version: string;
+  urgency_policy_state: string;
   sweep_started_at: number | string;
   completion: number;
 }
@@ -147,11 +163,4 @@ export interface LearningStatusPayload {
   };
   checkpoints: { families: DurableCheckpoint[] };
   sweep: DurableSweepStatus | null;
-  feedback: {
-    durable_counts_available: boolean;
-    reason?: string | null;
-    exact_expansion_count: number | null;
-    lower_bound_telemetry_count: number | null;
-    weak_expansion_count: number | null;
-  };
 }

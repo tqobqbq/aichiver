@@ -10,7 +10,7 @@ import {
 } from '../pages';
 import { ACTIVE_JOB_STATES } from './JobList';
 import { FileBrowser } from './FileBrowser';
-import { KnowledgeProposalReview } from './KnowledgeProposalReview';
+import { isLiveQuery, pinnedContentOptions } from '@/shared/api/refresh';
 import { CursorLoadMore, QueryState, formatBytes } from '@/shared/components/Console';
 import { Panel } from '@/shared/components/Panel';
 import { cursorLoadError } from '@/shared/lib/pagination';
@@ -19,7 +19,7 @@ import { useToast } from '@/shared/lib/toast';
 
 const RECEIPT_TITLES: Record<SiteAiReviewAction, string> = {
   modify: 'Modification queued',
-  reject: 'Rejection queued',
+  reject: 'Candidate rejected',
   accept: 'Acceptance queued',
 };
 
@@ -52,6 +52,7 @@ export const JobReview = ({
     getNextPageParam: (page) => page.has_more && page.next_offset !== null
       ? page.next_offset
       : undefined,
+    ...pinnedContentOptions(candidateCommitOid),
     enabled: jobId !== null && candidateCommitOid !== null,
   });
   const diffContent = useMemo(
@@ -69,6 +70,7 @@ export const JobReview = ({
     getNextPageParam: (page) => page.has_more && page.next_offset !== null
       ? page.next_offset
       : undefined,
+    ...pinnedContentOptions(candidateCommitOid),
     enabled: jobId !== null && candidateCommitOid !== null,
   });
   const fileList = useMemo(
@@ -94,6 +96,7 @@ export const JobReview = ({
     getNextPageParam: (page) => page.has_more && page.next_offset !== null
       ? page.next_offset
       : undefined,
+    ...pinnedContentOptions(candidateCommitOid),
     enabled: jobId !== null && candidateCommitOid !== null && selectedFile !== null,
   });
   const fileContent = useMemo(
@@ -101,16 +104,17 @@ export const JobReview = ({
     [candidateCommitOid, candidateFile.data],
   );
 
-  const refresh = () => queryClient.invalidateQueries({ queryKey: siteAiKeys.all });
+  // Candidate bytes are pinned to their commit OID, so a review decision
+  // only re-reads the live job facts around them.
+  const refresh = () => queryClient.invalidateQueries({ queryKey: siteAiKeys.all, predicate: isLiveQuery });
   const reviewJob = useMutation({
     mutationFn: ({ action }: { action: SiteAiReviewAction }) => {
       if (!currentJob) throw new Error('Select a job');
       if (action === 'modify' && !reviewInstruction.trim()) {
         throw new Error('Modification instruction is required');
       }
-      const commitOid = currentJob.state === 'activation_failed' && action === 'modify'
-        ? null
-        : currentJob.candidate_commit_oid ?? null;
+      const commitOid = currentJob.candidate_commit_oid;
+      if (!commitOid) throw new Error('This job has no candidate to review');
       return siteAiApi.reviewJob(
         currentJob.job_id,
         action,
@@ -136,7 +140,7 @@ export const JobReview = ({
       return siteAiApi.cancelJob(currentJob.job_id);
     },
     onSuccess: (receipt) => {
-      pushToast({ kind: 'success', title: `Workflow #${receipt.job_id} is canceling` });
+      pushToast({ kind: 'success', title: `Workflow #${receipt.job_id} was cancelled` });
       void refresh();
     },
     onError: (error) => pushError('Cancel failed', error),
@@ -150,7 +154,7 @@ export const JobReview = ({
       pillTone={statusTone(currentJob?.state)}
     >
       {jobId === null ? (
-        <div className="state">Select an unfinished job</div>
+        <div className="state">Select an authoring job</div>
       ) : (
         <QueryState
           loading={job.isPending}
@@ -160,24 +164,14 @@ export const JobReview = ({
         >
           {currentJob ? (
             <>
-              <dl className="kv-grid"><dt>Operation</dt><dd>{currentJob.operation}</dd><dt>Apex</dt><dd>{currentJob.apex_domain_id ?? 'package-wide'}</dd><dt>Target</dt><dd>{currentJob.target_package_id ?? 'not selected'}</dd><dt>Candidate commit</dt><dd><code>{currentJob.candidate_commit_oid ?? 'not validated'}</code></dd><dt>Claim epoch</dt><dd>{currentJob.claim_epoch}</dd><dt>Latest instruction</dt><dd>{currentJob.review_instruction ?? 'none'}</dd></dl>
+              <dl className="kv-grid"><dt>Operation</dt><dd>{currentJob.operation}</dd><dt>Apex</dt><dd>{currentJob.apex_domain_id}</dd><dt>Target</dt><dd>{currentJob.target_package_id ?? 'not selected'}</dd><dt>Candidate commit</dt><dd><code>{currentJob.candidate_commit_oid ?? 'not validated'}</code></dd><dt>Claim epoch</dt><dd>{currentJob.claim_epoch}</dd><dt>Latest instruction</dt><dd>{currentJob.review_instruction ?? 'none'}</dd></dl>
               {candidateCommitOid ? <details className="detail-section" open><summary>Candidate diff</summary><QueryState loading={jobDiff.isPending} error={diffContent.error ?? (!jobDiff.data ? jobDiff.error : null)} onRetry={() => void jobDiff.refetch()}><div className="package-file-heading"><span>{formatBytes(diffContent.value?.content_bytes)} / {formatBytes(diffContent.value?.total_bytes)} · base {diffContent.value?.base_commit_oid?.slice(0, 12) ?? 'empty'}</span></div><pre className="diff-block">{diffContent.value?.content ?? ''}</pre><CursorLoadMore hasMore={jobDiff.hasNextPage} loading={jobDiff.isFetchingNextPage} error={cursorLoadError(jobDiff)} onLoad={() => void jobDiff.fetchNextPage()} onRetry={() => void jobDiff.fetchNextPage()} label="Load next diff range" /></QueryState></details> : null}
               {candidateCommitOid ? <QueryState loading={candidateFiles.isPending} error={fileList.error ?? (!candidateFiles.data ? candidateFiles.error : null)} empty={fileList.value?.total === 0} emptyLabel="Candidate has no files" onRetry={() => void candidateFiles.refetch()}><div className="package-file-heading"><h3>Candidate files</h3><span>{fileList.value?.loaded ?? 0} / {fileList.value?.total ?? 0} · commit {fileList.value?.commitOid?.slice(0, 12) ?? '…'}</span></div><FileBrowser items={fileItems} selected={selectedFile} onSelect={setSelectedFile} content={fileContent.value} loading={candidateFile.isPending} hasMoreItems={candidateFiles.hasNextPage} loadingMoreItems={candidateFiles.isFetchingNextPage} itemsError={cursorLoadError(candidateFiles)} onMoreItems={() => void candidateFiles.fetchNextPage()} hasMoreContent={candidateFile.hasNextPage} loadingMoreContent={candidateFile.isFetchingNextPage} contentError={fileContent.error ?? candidateFile.error} onMoreContent={() => void candidateFile.fetchNextPage()} onRetryContent={() => void candidateFile.refetch()} /></QueryState> : null}
-              {currentJob.state === 'awaiting_review'
-                && currentJob.apex_domain_id !== null
-                && candidateCommitOid !== null ? (
-                  <KnowledgeProposalReview
-                    jobId={currentJob.job_id}
-                    apexDomainId={currentJob.apex_domain_id}
-                    candidateCommitOid={candidateCommitOid}
-                    reviewEpoch={currentJob.claim_epoch}
-                  />
-                ) : null}
               <div className="site-ai-review-actions">
                 {allowed.has('modify') ? <label className="field grow"><span>Modification instruction</span><input value={reviewInstruction} onChange={(event) => setReviewInstruction(event.target.value)} /></label> : null}
                 {allowed.has('modify') ? <button type="button" disabled={reviewJob.isPending || !reviewInstruction.trim()} onClick={() => reviewJob.mutate({ action: 'modify' })}>Request changes</button> : null}
                 {allowed.has('reject') ? <button className="secondary" type="button" disabled={reviewJob.isPending} onClick={() => window.confirm('Reject this candidate?') && reviewJob.mutate({ action: 'reject' })}>Reject</button> : null}
-                {allowed.has('accept') ? <button type="button" disabled={reviewJob.isPending || !isCompleteSiteAiDiff(diffContent.value) || Boolean(diffContent.error || jobDiff.error)} onClick={() => window.confirm('Accept this candidate and begin publication? Acceptance does not promote knowledge proposals.') && reviewJob.mutate({ action: 'accept' })}>Accept</button> : null}
+                {allowed.has('accept') ? <button type="button" disabled={reviewJob.isPending || !isCompleteSiteAiDiff(diffContent.value) || Boolean(diffContent.error || jobDiff.error)} onClick={() => window.confirm('Accept this candidate and begin publication?') && reviewJob.mutate({ action: 'accept' })}>Accept</button> : null}
                 {allowed.has('cancel') ? <button className="secondary" type="button" disabled={cancelJob.isPending} onClick={() => cancelJob.mutate()}>Cancel</button> : null}
               </div>
             </>

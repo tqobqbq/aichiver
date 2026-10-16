@@ -22,12 +22,11 @@ from .experiment_artifacts import (
     ExperimentConfig,
     ExperimentResult,
     _Unavailable,
-    _code_digest,
-    _feature_schema_digest,
-    _json_digest,
+    _feature_schema_snapshot,
+    _json_bytes,
     _unavailable,
-    canonical_experiment_config_sha256,
-    canonical_experiment_input_sha256,
+    canonical_experiment_config_snapshot,
+    canonical_experiment_input_snapshot,
     experiment_config_from_json,
     experiment_config_to_json,
     experiment_result_from_json,
@@ -36,13 +35,14 @@ from .experiment_artifacts import (
 from .experiment_records import (
     _parse_rows,
     _require_split_contract,
+    _sealed_input_row,
     _snapshot_rows,
     validate_experiment_records,
 )
 from .experiment_replay import (
     PreparedThroughputWorkload,
     _create_models,
-    _model_digest,
+    _model_snapshot,
     _replay,
     _require_training_coverage,
     _require_validation_coverage,
@@ -67,8 +67,8 @@ def run_learning_frontier_experiment(
     if type(config) is not ExperimentConfig:
         raise TypeError("config must be an ExperimentConfig")
     try:
-        train_payloads, train_digest = _snapshot_rows(train_records, label="train")
-        validation_payloads, validation_digest = _snapshot_rows(
+        train_payloads = _snapshot_rows(train_records, label="train")
+        validation_payloads = _snapshot_rows(
             validation_records,
             label="validation",
         )
@@ -76,17 +76,10 @@ def run_learning_frontier_experiment(
         validation = _parse_rows(validation_payloads, split="validation")
         _require_split_contract(train, validation)
 
-        config_digest = canonical_experiment_config_sha256(config)
-        code_digest = _code_digest()
-        feature_digest = _feature_schema_digest()
-        models = _create_models(
-            config,
-            config_digest=config_digest,
-            train_input_digest=train_digest,
-        )
+        models = _create_models(config)
         training = _train(models, train, config=config)
         _require_training_coverage(training)
-        frozen_model_digest = _model_digest(models)
+        frozen_model = _model_snapshot(models)
         frozen_updates = _update_counts(models)
 
         metric_records, validation_diagnostics = _replay(
@@ -95,19 +88,23 @@ def run_learning_frontier_experiment(
             config=config,
         )
         if (
-            _model_digest(models) != frozen_model_digest
+            _json_bytes(_model_snapshot(models)) != _json_bytes(frozen_model)
             or _update_counts(models) != frozen_updates
         ):
             raise RuntimeError("validation replay mutated a frozen training model")
         _require_validation_coverage(validation_diagnostics)
 
         bindings = ExperimentBindings(
-            config_sha256=config_digest,
-            code_sha256=code_digest,
-            feature_schema_sha256=feature_digest,
-            train_input_sha256=train_digest,
-            validation_input_sha256=validation_digest,
-            model_sha256=frozen_model_digest,
+            config_snapshot=canonical_experiment_config_snapshot(config),
+            feature_schema_snapshot=_feature_schema_snapshot(),
+            train_input_snapshot=train_payloads,
+            validation_input_snapshot=tuple(
+                sorted(
+                    (_sealed_input_row(record) for record in validation),
+                    key=lambda row: str(row["record_id"]),
+                )
+            ),
+            model_snapshot=frozen_model,
             model_lineages=tuple(
                 (name, family.lineage) for name, family in models.named()
             ),
@@ -117,23 +114,15 @@ def run_learning_frontier_experiment(
             "training": training,
             "validation": validation_diagnostics,
             "strict_train_then_validation": True,
-            "validation_model_digest_unchanged": True,
+            "validation_model_unchanged": True,
         }
-        artifact = _json_digest(
-            {
-                "profile": EXPERIMENT_PROFILE,
-                "bindings": bindings.as_dict(),
-                "metric_records": metric_records,
-                "diagnostics": diagnostics,
-            }
-        )
         return ExperimentResult(
             status="complete",
             reasons=(),
             bindings=bindings,
             metric_records=tuple(metric_records),
             diagnostics=diagnostics,
-            artifact_sha256=artifact,
+            validation_records_snapshot=validation_payloads,
         )
     except _Unavailable as exc:
         return _unavailable(exc.code, str(exc))
@@ -154,8 +143,8 @@ __all__ = [
     "PreparedThroughputWorkload",
     "GROUPING_FIELDS",
     "PAGE_LENGTHS",
-    "canonical_experiment_config_sha256",
-    "canonical_experiment_input_sha256",
+    "canonical_experiment_config_snapshot",
+    "canonical_experiment_input_snapshot",
     "experiment_config_from_json",
     "experiment_config_to_json",
     "experiment_result_from_json",

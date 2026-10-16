@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+from collections import deque
+from threading import Event
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from aichiver.infra.postgres_locks import CoordinatorLeadershipUnavailable
+from aichiver.crawl.coordinator import ResidentCoordinator
+from aichiver.crawl.frontier.pool import CrawlPool
+from aichiver.crawl.frontier.state import FrontierSelection
+
+
+class _Session:
+    def __enter__(self) -> _Session:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+
+class _Frontier:
+    def __init__(self, count: int = 2) -> None:
+        self.selections = deque(FrontierSelection(index, 1) for index in range(1, count + 1))
+        self.started = {index: Event() for index in range(1, count + 1)}
+        self.release = {index: Event() for index in range(1, count + 1)}
+        self.executed: list[int] = []
+        self.flushes = 0
+
+    def reserve_next(self, _db):
+        return self.selections.popleft() if self.selections else None
+
+    def execute(self, _db, selection):
+        self.executed.append(selection.url_id)
+        self.started[selection.url_id].set()
+        assert self.release[selection.url_id].wait(5)
+        return {"status": "completed"}
+
+    def flush(self, _db):
+        self.flushes += 1
+        return 0
+
+    def status(self):
+        return {"executed": list(self.executed)}
+
+
+class _Workflow:
+    def __init__(self, *, blocking: bool = False) -> None:
+        self.started = Event()
+        self.release = Event()
+        if not blocking:
+            self.release.set()
+
+    def reconcile(self) -> None:
+        self.started.set()
+        assert self.release.wait(5)
+
+
+def _pool(frontier: _Frontier) -> CrawlPool:
+    return CrawlPool(
+        frontier, session_factory=_Session, workers=1, idle_sleep_seconds=0.001,
+    )
+
+
+def test_operator_pauses_dispatch_while_workers_and_long_authoring_finish() -> None:
+    frontier = _Frontier()
+    workflow = _Workflow(blocking=True)
+    pool = _pool(frontier)
+    coordinator = ResidentCoordinator(pool, workflow)
+    coordinator.start()
+    try:
+        assert frontier.started[1].wait(2)
+        assert workflow.started.wait(2)
+        assert coordinator.control_lock.acquire(timeout=0.5)
+        try:
+            frontier.release[1].set()
+            pool.wait_idle(deadline_monotonic=time.monotonic() + 2)
+            assert frontier.executed == [1]
+            assert not frontier.started[2].is_set()
+        finally:
+            coordinator.control_lock.release()
+
+        assert frontier.started[2].wait(2)
+        coordinator.request_stop()
+        assert not coordinator.accepting
+        assert not frontier.release[2].is_set()
+        assert not workflow.release.is_set()
+    finally:
+        coordinator.request_stop()
+        for release in frontier.release.values():
+            release.set()
+        workflow.release.set()
+        coordinator.stop()
+
+    assert frontier.executed == [1, 2]
+    assert frontier.flushes == 1
+    status = coordinator.status_snapshot()
+    assert status["running"] is False
+    assert status["workflow_running"] is False
+    assert status["error"] is None
+    assert status["workflow_error"] is None
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_grouped_leadership_loss_stops_resident_dispatch(nested: bool) -> None:
+    class UnavailableFrontier(_Frontier):
+        def reserve_next(self, _db):
+            failure = CoordinatorLeadershipUnavailable("leadership lost")
+            if nested:
+                raise ExceptionGroup("selection failed", [ValueError("scan"), failure])
+            raise failure
+
+        def flush(self, _db):
+            self.flushes += 1
+            raise CoordinatorLeadershipUnavailable("leadership lost")
+
+    frontier = UnavailableFrontier(count=0)
+    coordinator = ResidentCoordinator(_pool(frontier), _Workflow())
+    coordinator.start()
+    try:
+        assert coordinator._stop.wait(2)
+        assert not coordinator.accepting
+        assert coordinator.error == "leadership lost"
+    finally:
+        coordinator.stop()
+    assert frontier.flushes == 1
+
+
+def test_workflow_reconcile_uses_the_configured_interval() -> None:
+    repeated = Event()
+    times: list[float] = []
+
+    class Workflow(_Workflow):
+        def reconcile(self) -> None:
+            times.append(time.monotonic())
+            if len(times) == 2:
+                repeated.set()
+
+    coordinator = ResidentCoordinator(
+        _pool(_Frontier(count=0)), Workflow(), reconcile_interval_seconds=0.02,
+    )
+    coordinator.start()
+    try:
+        assert repeated.wait(0.75)
+        assert times[1] - times[0] >= 0.015
+    finally:
+        coordinator.stop()
+
+
+def test_manual_mode_keeps_workflow_active_without_frontier_or_periodic_dispatch() -> None:
+    reconciled_twice = Event()
+    reconciliations = []
+    periodic_calls = []
+
+    class Workflow(_Workflow):
+        def reconcile(self) -> None:
+            reconciliations.append(True)
+            if len(reconciliations) >= 2:
+                reconciled_twice.set()
+
+    frontier = _Frontier(count=1)
+    frontier.release[1].set()
+    pool = CrawlPool(
+        frontier, session_factory=_Session, workers=1,
+        periodic_runner=SimpleNamespace(
+            scheduler=object(),
+            run_next_due=lambda *_args, **_kwargs: periodic_calls.append(True),
+        ),
+    )
+    coordinator = ResidentCoordinator(
+        pool, Workflow(), background_crawl_enabled=False,
+        reconcile_interval_seconds=0.01,
+    )
+    coordinator.start()
+    workflow_thread = coordinator._workflow_thread
+    try:
+        assert reconciled_twice.wait(2)
+        assert frontier.executed == []
+        assert periodic_calls == []
+        status = coordinator.status_snapshot()
+        assert status["accepting"] is True
+        assert status["background_crawl_enabled"] is False
+        assert status["running"] is False
+        assert status["workflow_running"] is True
+        assert status["error"] is None
+        assert status["workflow_error"] is None
+        with pytest.raises(RuntimeError, match="already started or stopped"):
+            coordinator.start()
+    finally:
+        coordinator.stop()
+
+    assert workflow_thread is not None and not workflow_thread.is_alive()
+    assert coordinator.status_snapshot()["workflow_running"] is False
+    assert not coordinator.accepting
+    with pytest.raises(RuntimeError, match="already started or stopped"):
+        coordinator.start()

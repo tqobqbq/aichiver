@@ -1,148 +1,124 @@
-# G2：Topic Frontier Loop
+# G2：主题 Frontier
 
-G2把显式提交的GET URL扩展成持续sweep。它只持久化URL身份、准入/结果事实、完成水位和本轮固定的
-scheduler facts，不维护持久执行队列、URL state machine、claim lease或评分优先队列。
+resident coordinator 持续处理已准入的 GET URL。frontier 使用一个内存 deque，ID scanner 从右侧追加，
+已提交的 fast discovery 从左侧追加，统一从左侧取出；数据库保存身份、processing/suppression 和 sweep 恢复事实。
 
-主线二机制已接入 fresh runtime：public X/Y、只读 worker RPC、coordinator model/checkpoint、完整 discovery helper、
-bounded fast-feedback lane 和 adaptive ordinary gate 均有实现。当前版本化 policy 仍为 `mode: disabled`，因此不构造模型/lane，
-ordinary lane 使用 pure-ID high-recall fallback；F0 与 Gate A–E 尚未评估，不能宣称 learning 已 rollout。
+Learning 机制保留，但[当前 policy](../config/topic-learning-policy.json) 仍为 `mode: disabled`。
+所有模式共用 ID scan 与 fast feedback 抓取；训练关闭或预测不可用时，fast 调度仍然执行。
+真实数据、F0、sealed replay 与 Gate A–E 尚未评估，关闭模型时不预测或训练。
 
-## 持久事实
+## 启动与有界操作
 
-`get_urls`只保存冷身份：
+`make local-serve` 同时启动 HTTP API、常驻 frontier/periodic 调度和独立 workflow 线程，唯一 AppResources
+持有 coordinator leadership 与 PackageRuntime。第二个同库 serve 不能取得 leadership；在线 CLI 不另启动调度进程。
 
-- `(full_domain_id, is_https, path_digest)`身份，其中`path_digest`是完整XXH3-128 UUID，原始`path`用于
-  摘要命中后的碰撞复核和回放。
+服务运行时可在另一个终端执行：
 
-一对一的`get_url_states(url_id)`保存热状态：
-
-- score/topic_score/uncertainty、`score_version`与suppression；
-- processing attempted/success/error和consecutive failures；
-- committed standard-fetch attempted/success、HTTP status 与 fetch error 列；latest GET Capture 不落 state 列，按需由 `get_captures(url_id,id)` 的 `MAX(id)` 推导。
-
-创建GET identity时同transaction建立state行；sweep明确join两表。这样每轮更新attempt摘要不会重写带
-完整path的身份tuple。processing/fetch error kind 在库内是 nullable SMALLINT code，代码和API边界使用稳定的
-字符串枚举；已发布code只能追加，不能重排或复用。
-
-standard fetch success 随 completed/skipped root transaction 提交，写 attempted/success/status 并清 error。默认
-`fetch-url` 的 selected canonical GET 失败会在 root rollback 后通过独立短事务写 attempted/error、清 status 并保留上一次
-success；若 operation 同时异常，processing/fetch failure 在同一短事务原子提交。caught failure 后 deferred 只写 fetch
-failure，不写 processing fact。四个 fetch 字段使用 selection 时冻结的 baseline CAS，竞争写入不静默覆盖。
-
-`sweep_state` 保存 singleton `id`、完成水位 `cursor`、本轮起点 `sweep_started_at`、固定尾部 `fixed_tail`、
-`threshold_round` 和 `urgency_policy_version`。轮次开始时这些值与 cursor/start 同事务写入；同一 policy version 的项目重启
-复用完整 round facts，rollover COMMIT-unknown readback 也把它们全部纳入匹配。数据库仍不增加 `sweep_completions`、durable
-round number、逐 URL claim、outcome、fast ticket 或 round counter；scan position、in-flight、完成前缀和
-considered/selected 计数继续只在单 coordinator 进程内。
-
-普通Site-AI process operation默认不创建capture、Artifact或record。frontier已有的URL/domain和调度事实不属于
-隐式内容写入；package只有显式调用archive capture或其他持久化接口才保存内容。
-
-## Sweep
-
-每轮只按 `get_urls.id` 升序扫描，并以 round fact 中的 `fixed_tail` 限定普通 lane。任何模式都不按 score 重排，也没有持久
-优先队列。启用 training 及以上模式时可有 bounded process-local fast lane；它不改变 durable ID order，不写 fast ticket/queue。
-`get_urls.id` 的 Identity 使用 `CACHE 1024`，所以 ID 允许有 gap；cursor 是水位，不是连续行号或已处理数量。
-
-当 policy mode 为 `active` 或 `expansion_active` 时，`_scan()` 对每个 hard-eligible URL 用 `score/uncertainty`、成功完成次数、
-最近 processing/fetch 时间和本轮固定 `sweep_started_at` 计算 deterministic urgency；网络/处理失败次数不进入公式。urgency
-低于持久 `threshold_round` 的 URL 只在本轮软跳过：不写 attempt、不 suppress、不进入 durable queue，scan/safe cursor 正常
-推进，下个 sweep 重新计算。完整且未恢复的轮次结束时根据 ordinary considered/selected ratio 有界调整下一轮 threshold；重启
-恢复过的轮次因内存统计不完整，rollover 保持 threshold 不变一次。当前 disabled policy 使用 urgency max、threshold 0 的
-pure-ID policy，因此不产生软跳过。
-
-completed/skipped把package effects和URL terminal摘要放在同一个root transaction；异常先rollback root，再以独立短事务
-提交URL failure摘要；deferred和waiting/updating取消不写attempt/result。对应durable outcome已经
-确定后，coordinator才从in-flight移除URL，并按`min(scan_id, min(queue ∪ in-flight)-1)`推进安全前缀。
-多worker乱序完成不能越过更早的pending项。
-
-cursor不逐项写盘：默认累计约1,024次结算或约30秒后批量flush，barrier、rollover和正常shutdown也会
-尝试flush。重启从持久cursor之后重扫，并以`last_processing_attempted_at IS NULL OR last_processing_attempted_at <
-sweep_started_at`过滤本轮已经提交的attempt。落盘水位可能滞后，crash因此可能重复扫描或让没有attempt
-时间的取消项再次经过gate；设计不声称exactly-once。批准目标的重启复用持久 fixed tail，不把重启期间新插入 URL 扩进
-当前 round；正常 rollover 在一个 transaction 内写新 cursor/start/fixed-tail/threshold/policy-version。
-
-## 运行归属与 Leadership
-
-API runtime只提供frontier查询、retry和suppress等管理接口，不取得coordinator leadership，也没有
-`POST /api/frontier/run-next`。URL选择只能由coordinator CLI runtime执行。
-
-`frontier-loop`、`periodic-run`和`run-topic`共用一个专用PostgreSQL session上的同一把advisory lock；同一数据库
-一次只能有一个这样的命令。Frontier和periodic在每次选择或recovery前都确认该session仍持锁，连接/锁状态不确定就停止
-新dispatch。`frontier-loop`默认常驻，并在frontier与due periodic work之间轮转；有界`run-topic`和诊断用
-`periodic-run`也遵守相同互斥边界。
-
-## 路由准入与 Cursor
-
-Coordinator必须持有leadership，再选择工作。完整决策如下：
-
-| 情况 | 是否运行 package | 是否推进 cursor | 是否写 attempt/result |
-|---|---:|---:|---:|
-| leadership缺失、丢失或无法确认 | 否，且不取项 | 否 | 否 |
-| 可靠确认apex waiting | 否，直接取消 | 是 | 否 |
-| 可靠确认current package非active或current commit/export无效 | 否，直接取消 | 是 | 否 |
-| DB读取、取消结算或COMMIT结果不确定 | 否 | 否 | 否 |
-| 正常package handler执行成功/失败/timeout | 是 | 是 | 写本轮attempt/result |
-
-取消不延后、不重新排队、不fallback到package `0`、不运行pending。数据库恢复后，未推进项重试相同
-数据库流程。已pin source的operation可以按其baseline完成，但失去leadership的coordinator不能继续选择或recovery。
-
-## Package 调用
-
-```text
-assert coordinator leadership on its dedicated PostgreSQL session
-→ selection Session按ID选择URL并冻结sweep/processing/suppression baseline
-→ disposable worker重读URL、apex、current package和DB指定的commit export
-→ router.route(ctx, url).process_url(ctx, ProcessUrlRequest(...))
-→ validate exact typed result
-→ COMMIT package effects + URL settlement, or ROLLBACK
-→ coordinator在recovery/settlement前再次确认leadership
-→ settle process-local selection并只推进safe completion prefix
-→ lazily flush the singleton cursor
+```bash
+rtk proxy make local-topic-summary
+rtk proxy make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"
 ```
 
-默认current是package `0`，不是NULL哨兵。路由不使用旧script ID、编号crawler或manifest。pending从不参与
-执行。handler只能返回typed `ProcessUrlResult`；平台不从任意dict猜测capture、discovery或其他持久事实。
+`seed-topic`、`periodic-run`、`run-topic` 分别调用 `/api/operator/topic/seed`、
+`/api/operator/periodic/run`、`/api/operator/topic/run`。
+operator 先取得共享 control lock，再在 deadline 内等待已派发工作完成。常驻调度只在派发时持锁，调用执行和
+workflow reconcile 不占用这把锁。operator 操作结束后常驻调度继续工作。
 
-## 发现与 Learning 边界
+frontier/periodic 每次选择或恢复前重新确认专用 PostgreSQL session 仍持 leadership。连接或锁状态不确定时停止新调度，
+不凭旧内存状态推进数据库事实。
 
-package 可用低层 `ctx.urls.submit/submit_many(UrlCandidate)` 自定义 discovery，也可把整页 HTML references 一次性交给
-`ctx.urls.submit_discovered_html`。完整 helper 先 canonicalize/去重并执行 target package admission，再按 operation-frozen
-learning policy 做 batch prediction、normal admission、至多一个 fast override，最终全部走同一 persist；资产由确定性 scorer
-分流后走普通提交。disabled mode 直接保持 target-admitted high-recall baseline，不调用模型、不抽样、不创建 ticket。
+## 持久事实与恢复
 
-页面直接价值、HTML link direct/一跳 expansion 和资产评分已经分开。一跳 expansion 只聚合目标页面直接 HTML 子页面的
-直接 `D`，不递归使用 child expansion。coordinator 主进程拥有唯一可变 model singleton；package 通过只读 `ctx.learning`
-batch RPC预测。默认完整 helper 在**一次调用**中只做一次 uniform-vs-history 分支判定；history 分支从
-`EXISTING_UNFETCHED > NEW > EXISTING_FETCHED` 的最高非空类别等概率选一项，整个调用至多选择一个。custom package 多次调用
-不由平台全局强制合并。普通分数未过门但被选中的新 URL 与普通高分 URL 共用相同 `DirectUrls` persist；易失 one-hop frame
-在 child feedback 的所有 terminal 路径释放。实现细节以正式 learning design 为准。
+| 表 | 职责 |
+|---|---|
+| `get_urls` | canonical GET 冷身份，保留完整 path 并用 path_digest 定位 |
+| `get_url_states` | score/uncertainty、suppression、processing、standard-fetch facts |
+| `sweep_state` | cursor、sweep_started_at、fixed_tail、threshold_round、urgency_policy_state |
+| `apex_domains` | current/pending/waiting、success/failure 和 automatic_authoring_count |
 
-## 限速
+URL identity 与 state 同事务创建。latest GET Capture 按 `(url_id,id)` 推导，不另存 latest pointer。
+queue、in-flight、安全完成前缀、fast ticket/one-hop evidence 与本轮计数留在进程内，不建立持久执行队列或 per-URL lease。
 
-平台`ctx.http`/`ctx.browser` helper按规范apex hostname共用PostgreSQL fixed-window policy：数据库时钟、
-per-apex advisory transaction lock和全窗口原子upsert定义准入；不确定故障在transport前fail closed。
-package只能对helper加严或添加AND window。
+每轮按 `get_urls.id` 升序扫描到固定 tail。ID 可以有 gap；cursor 是安全水位，不是处理数量。
+只有已可靠结算或排除的前缀才能推进 cursor，不能越过更早的 queued/in-flight 项。cursor 批量写入，崩溃后从
+持久水位重扫，用本轮已提交的 processing 时间过滤已完成项；允许重复执行，不承诺 exactly-once。
 
-标准helper会执行canonical URL/apex policy，但package也能直接联网；这是fully trusted runtime，不是网络边界。
+同一 urgency policy 状态重启时复用完整 round facts。正常 rollover 原子更新 cursor/start/tail/threshold/policy；
+COMMIT 不确定时比较这些已有字段。读不到可靠事实时保持恢复阻塞，不另建通用 operation history。
 
-## 验证重点
+## Package 调用与两个事务
 
-- waiting/updating取消推进cursor但不改变attempt/result/限速计数；
-- maintenance和DB indeterminate不推进；
-- pending永不运行；
-- 更新共享package期间每个operation只pin一个commit，不混读新旧revision；
-- 普通fetch前后内容表/object bytes不增长，除非package显式保存；
-- crash重启从持久水位恢复，已提交attempt由本轮时间过滤，允许水位滞后造成的有界重复；
-- 多worker乱序完成时，水位只越过连续已结算前缀，绝不越过未结算项；
-- schema中没有completion marker或round number，单数据库只运行一个拥有该易失完成前缀的coordinator；
-- readiness 与 UI 必须按当前 policy 报告 disabled；机制已接线不等于 F0 或 rollout gate 已通过；
-- fixed-tail/threshold/policy-version 的初始轮、正常 rollover、重启续接和 COMMIT unknown readback 已有聚焦测试，仍需真实
-  PostgreSQL/进程恢复证据；
-- 软跳过不能阻塞 safe cursor，fast lane 不能饥饿普通 lane，learning failure 不能破坏 ID fallback、settlement 或 recovery；
-- 默认 helper 单次最多一个 ticket、最高历史类别、一次概率、不回退、one-hop parent frame 和全部 terminal release 路径必须有测试；
-- custom package 多次调用 helper 不被平台全局强制合并，文档和 runtime status 不得把该约定夸大为强制 invariant。
-- F0、Gate A–E 与 sealed replay 仍未评估；缺真实数据时 benchmark 只能报告 unavailable/not-evaluated，不能产生假 pass。
+```text
+确认 leadership
+→ 选择 URL，读取 eligibility、current package 与 processing baseline
+→ Runtime 调用 router.select(..., "process_url", {"request": ...})
+→ Cell 执行 package，序列化返回值并提交 package 根事务
+→ 调用方独立结算 processing/apex/job facts
+→ 更新内存完成前缀并按需写 cursor
+```
 
-当前本机CLI名称和参数以`python3 -m aichiver.main --help`为准；不要从历史命令或测试文件推断
-mounted运行面。
+同 package 所有入口在同一 Cell FIFO 串行，不同 package 可以并行。等待更新、inactive、suppressed 或已失效的 selection
+按其当前数据库事实处理；pending package 不作为执行 source。
+
+| 结果 | Package 根事务 | Frontier 后续事实 |
+|---|---|---|
+| completed | COMMIT | processing 成功，apex success 增加 |
+| skipped | COMMIT | processing attempt，success/failure 不增加 |
+| deferred | COMMIT | 不写 processing attempt，按返回延迟重试 |
+| 未捕获 package 异常 | ROLLBACK | 独立记录 processing failure，apex failure 增加 |
+| 取消、timeout、暂不可调用 | 不据失败推断已无效果 | 不增加 success/failure，按调度事实延后或恢复 |
+
+两次事务间崩溃时 package 数据可能已存在，主流程结算尚未写入；重试仍可能再次执行 package。
+package 持久化应使用站点原生 identity、唯一约束和幂等写法。后续结算的 commit-unknown 只按 URL/sweep 等本业务事实恢复。
+
+`suppress/unsuppress` 与 standard-fetch 成功观察写 package 根事务。默认 hook 只观察 selected canonical GET：
+成功写 attempted/success/status 并清 error；失败应写 attempted/error、清 status、保留历史 success。
+
+已确认标准 GET transport failure 必须按调用前 fetch baseline 做 CAS 并独立结算；operation 同时异常时，
+processing 与 fetch failure 在同一短事务保存，不能随 package 根事务回滚丢失，也不能覆盖更新的 fetch observation。
+默认 hook 已将确认的失败观察随完整 Cell 响应交给宿主；deferred 或超时宽限期收到失败观察时只结算 fetch facts。
+同一次调用先成功后失败时，只有其自身已确认提交的成功可以推进 CAS baseline；根事务回滚或提交结果未知时仍用
+调用前 baseline。详见[持久化决定](persistence-density-decisions.md#113-processingfetch-error-kind)。POST、其他 URL、
+自建 client、browser、请求校验失败、quota 失败和后续解析异常不自动冒充这个 transport 观察。
+
+completed/failed 的 apex 计数与自动 authoring 阈值判断共用调用方短事务和 apex 行锁。默认分数为
+`5 * success + failure`，阈值为 `50,200,500`；已有 unfinished job 时不重复创建，人工 job 不消耗 automatic count。
+
+## Discovery、Learning 与 fast selection
+
+`urls.submit/submit_many` 先规范化和去重，再由目标 package 返回 exact bool admission。同 package 的 URL 由宿主
+一次回调本 Cell 批量判断；跨 package 时宿主为每个目标 package 发起一次 `admission` 调用，进入其 FIFO 并在其 Cell
+中执行，目标事务独立。未知 apex 先由 Package 0 准入。
+
+默认 HTML helper 将整页 references 一次交给 `submit_discovered_html`，完成 target admission、批量预测、普通准入、
+至多一次 fast 选择和统一持久化。assets 使用单独评分。disabled 模式保留目标准入的高召回路径，不调用模型；
+fast 选择/前插在所有模式使用，训练开关与预测可用性只决定是否保留训练证据及更新模型。
+具体选择与训练边界见[Learning 设计](learning-link-value-and-adaptive-frontier-design.md#51-一个高层默认接口)。
+
+fast probability 必须满足 `0 <= p < 1`。先独立抽样，再按
+`existing_unfetched > new > existing_fetched` 的最高非空类别或均匀探索选择。
+只在 package COMMIT 明确成功后前插，同 URL 不同时 queued/in-flight。fast 内存状态丢失不影响 ID scanner 找到持久 URL。
+独立抽样假设下可说明已有队列项以概率 1 最终获得机会，不提供确定性的有限等待上界，也不增加第二条 lane 或 burst 仲裁。
+
+可变模型与 checkpoint writer 在应用进程唯一持有；SDK `learning` 经该 Cell 的连接请求只读预测及 lineage。
+page direct、link direct、one-hop expansion 与 asset scorer 分开，一跳不递归使用 child expansion。
+训练开启时，fast 尽快取得目标页面结果 Y，与链接特征 X 配对后更新并释放 X，避免特征长期驻留。
+训练关闭时仍 fast 抓取，但不消费 X/Y 训练。completed 的学习标签与 skipped/deferred 区分，COMMIT 本身不构成成功标签；
+post-commit feedback 失败不撤销已提交数据。
+
+active/expansion_active 模式的 adaptive sweep 用 score、uncertainty、完成次数及 processing/fetch 时间计算 urgency。
+低于本轮 threshold 只软跳过该轮，不改 suppression 或 processing；恢复过的轮次不使用不完整的内存统计调整阈值。
+具体算法见[Learning 设计](learning-link-value-and-adaptive-frontier-design.md)，Runtime 所有权以[执行合同](site-ai-package-runtime-contract.md)为准。
+
+## HTTP quota 与验证
+
+标准 `http.get/post` 在 transport 前由宿主预约一次 canonical apex quota：
+数据库时钟、apex advisory transaction lock 和窗口原子更新定义准入。每次显式请求只预约一次，redirect 不另计 cost。
+该短事务独立于 package 根事务，回滚不退回已预约额度；quota 不确定时不开始 transport。
+
+宿主共享 HTTP/TLS 连接池，cookie 每调用隔离；timeout 使用显式/默认值与剩余 deadline 的较小值，browser 导航也受 deadline
+约束。这些 helper 规则不限制可信 package 直接使用网络库。
+
+验证应覆盖单队列、并发完成的安全 cursor、fixed tail/rollover/readback、两事务崩溃窗口、正常 deferred 提交、
+概率边界和自动 authoring 计数。真实数据库和进程故障证据以[当前验证登记](current-state-and-architecture-debt.md)为准，
+不把旧测试或未评估 benchmark 记成当前通过。

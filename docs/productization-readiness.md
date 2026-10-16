@@ -1,83 +1,85 @@
 # 本地产品化检查
 
-本文定义当前可执行的发布检查，不声称项目已经产品化。规范入口是 `make productize`；
-单独运行 `productization-gate` 只检查 execution schema/readiness 与 authoring CLI provider 诊断，不会运行测试、前端构建或
-真实 Site-AI 生成。
+本文定义当前可执行的发布检查，不声称项目已经产品化。环境准备见[本地启动](setup-local.md)，已记录的验证证据见
+[当前状态与债务](current-state-and-architecture-debt.md)。检查不发起付费真实模型调用。
 
 ## 复合检查
 
-在按 `docs/setup-local.md` 配好 `.env.local`、PostgreSQL 和迁移后运行：
+配置 `.env.local`、PostgreSQL、fresh migration 与 bootstrap，并启动单 worker `serve` 后运行：
 
 ```bash
 make productize
 ```
 
-该 target 当前依次覆盖：
+该 target 包含：
 
-- `make test`：Python 测试；
-- `make local-readiness`：本地 readiness 诊断；
-- `make local-gate`：DB-current/Package 0 execution 硬门与 authoring provider 降级诊断。
+- `make test`：默认 Python 测试集；
+- `make local-readiness`：经 HTTP 读取正在运行服务的 readiness；
+- `make local-gate`：统一离线诊断入口，覆盖 deep schema/storage/execution 与 no-model authoring preflight。
 
-任一步非零退出都不能宣称通过。若发布包含 Operator Dashboard，还必须另外运行
-`make frontend-build` 和 `make frontend-test`；它们当前没有接入 `make productize`。
-需要真实外网、浏览器或目标站点的验证也仍是显式 opt-in integration smoke，不在默认测试中。
+任一步非零退出都不能宣称通过。前端和 PostgreSQL integration 是独立检查：
 
-## `productization-gate` 的准确范围
+```bash
+make frontend-test
+make frontend-build
+make test-integration
+```
 
-`python3 -m aichiver.main productization-gate` 复用一次deep schema/storage采样；只有以下两个 execution 硬门全部为真时才输出
-`status: "ready"` 并以 0 退出：
+Integration 需要显式设置 `AICHIVER_TEST_POSTGRES_URL`。目标站点、浏览器和真实 provider 路径的 smoke 仍需单独取得证据，
+不能从默认测试或版本探测推出成功。
 
-- 当前 schema checker 对 Alembic revision 和受管表结构返回 `ready`；
-- `execution_readiness` 为 `ready`，其中包括数据库连接、非占位
-  `AICHIVER_SECRET_KEY`、frontier 与 current package routing 状态。
+## Productization gate 的范围
 
-所选 CLI provider 是否在 `PATH` 及其 `--version` 探测结果只进入 `planes.authoring`。
-失败时顶层 `degraded: true`，但不阻止 current package 的 execution gate；完整 authoring 发布必须另行运行
-`site-ai-agent-preflight` 并取得 `ready`。
+`python3 -m aichiver.main productization-gate` 直接采样数据库和 storage，复用一次 deep schema 检查结果。
+只有 schema 与 execution readiness 两个硬门都通过，才返回 `status: "ready"` 并以 0 退出。
 
-gate 输出会经过公共 payload 清理，但仍不得把凭据写入配置、命令行或日志。
-`AICHIVER_LLM_CLI_SANDBOX_PROVIDER` 当前只支持未设置或 `none`；其他值 fail closed。
+Execution 检查包括：
 
-该 gate **不会**：
+- 当前 Alembic revision 与受管 schema；
+- 空 Artifact bootstrap 和 packfile 深度完整性检查；
+- frontier identity/state 一致性（URL 与 state 的全表盘点，只在 gate 的 deep 检查中执行）；
+- Package 0 存在且已启用。“active 非零 package 必有 current commit、Package 0 没有 commit”由 writer 在 package
+  行锁下维护，source 解析、package render、console、frontend 等消费者读到违例时各自 fail closed；readiness 不另行探测。
 
-- 发起真实 LLM 请求或验证 token、quota、模型权限、provider 网络；
-- 验证一次 Site-AI 生成能成功；
-- 运行 Python、前端或 opt-in integration 测试；
-- 启动 HTTP 服务。
+Authoring 平面运行基础 no-model preflight：`codex` 在 PATH 上、授权 cgroup 可以创建并清理、run root
+在仓库之外。检查使用一次性 cgroup，可与 serve 并行运行。失败时顶层 `degraded: true`，但不阻止已发布 package 执行；
+本机 Codex 的 auth、provider 与 settings 不在检查范围内，一次真实生成仍需单独 smoke。
 
-因此，仅有 gate 通过不足以替代 `make productize` 和部署所需的真实路径验证。
+`configuration` 段按服务启动时的同一解析规则读取 topic profile 与 learning policy。服务遇到这两个文件无效时只降级
+（关闭关键词特性或按 disabled 运行 learning），因此无效时同样只置 `degraded: true`，`errors` 逐项给出出错字段。
+服务组装 authoring 时还要求 topic profile 可用；缺失或无效会令服务的 authoring preflight 不就绪。
+`AICHIVER_*` 环境配置本身在 `Settings` 构造时校验，无效时命令直接失败。
 
-## 常见阻断
+不限定 CLI 版本。authoring 直接运行本机 `codex exec`，sandbox、web search 等能力由本机 `~/.codex` 配置决定。
 
-- PostgreSQL 未运行、`AICHIVER_DATABASE_URL` 不可达或迁移未到当前 head；
-- `.env.local` 仍使用示例 secret；可运行
-  `python3 -m aichiver.main generate-secret-key` 生成值后手动写入 `.env.local`；
-- 所选 CLI 不在 `PATH`，或其 `--version` 返回失败；
-- current package registry 或 routing state 不可证明。
+Gate 不启动 HTTP 服务，不执行测试或前端构建，也不验证 provider token、quota、模型质量或一次真实生成。
+它的 `planes.execution/authoring` 是本次诊断结果，不能当作 Runtime 生命周期槽。
 
-Provider、authoring process/cgroup、instruction ancestry或direct-input构造问题只降低authoring readiness，不改变execution gate。
-正式generation没有自定义Site-AI MCP检查。完整authoring发布必须分别证明provider/CLI、正式应用DSN完整SQL、原packfile、普通
-candidate workspace、Git提交/导出和network/proxy真实可用；`productization-gate`的provider版本探测不能替代这些smoke，完整SQL
-也不得通过read-only、Apex-scoped或round-local substitute伪造通过。
+## 服务状态与排障
 
-HTTP `/api/readiness` 另行返回四个 runtime slot：execution、learning、governance、authoring。当前 learning 必须明确为
-disabled；这是 API 不持有 live coordinator model 且版本化 policy 当前未激活的准确状态，不表示 learning 机制代码不存在。
-governance reconciler 可以独立 degraded；authoring unavailable 只关闭 generation。`productization-gate` 的
-`planes` 输出仍只表达它实际检查的 execution 硬门和 authoring provider 诊断，不能冒充四平面 runtime lifecycle 快照。
+`/api/readiness` 同时返回轻量 execution 检查、唯一 AppResources 的 runtime 状态和 authoring preflight。
+轻量检查只做主键读取和 revision 核对，不扫描大表；返回 `not_ready` 时 `readiness-snapshot` 以 1 退出。
+AppResources 统一拥有 PackageRuntime、resident coordinator 和 learning；authoring preflight 失败只停用生成能力。
+Learning 当前 policy 为 `mode: disabled`，模型不可用必须显示 unavailable，不能解释为分数 0。
 
-`make productize` 当前也不提供主线二效果验收：真实 train/validation/frozen-test 数据、F0、sealed replay、Gate A–E、
-calibration/throughput/cost 与真实 PostgreSQL feedback/scheduler 证据必须另行取得。`/api/topic-review/status` 只读 durable
-policy/checkpoint/sweep facts，不访问 live coordinator；missing 或 unavailable 不能解释为 0 或 pass。
+常见阻断包括 PostgreSQL 不可达、schema 未到 head、bootstrap/packfile 不完整、Package 0 未启用、
+CLI 不可用或 authoring cgroup 配置不满足要求。Package 0 的 revision 固定为 `deployment`，无需配置或源码摘要。
 
-即使本地 gate 通过，也不能据此声称 trusted package runtime 已完成生产证明。disposable worker result/reap、root
-connection cleanup、真实 PostgreSQL 并发、COMMIT acknowledgment loss、frontier/periodic recovery 和 frontend revision
-currentness 都需要各自的 integration/readiness 证据。worker 是 fully trusted process，readiness 不应虚构权限或网络隔离门。
+只使用 `.env.local`，不创建会被 settings 自动加载的 `.env`。初始化和 reset 必须在 serve 停止时执行；在线命令统一走
+同一服务的 HTTP API。具体命令和 origin 配置不在此重复，见[本地启动](setup-local.md)。
 
-使用 `.env.local`，不要创建 `.env`；后者会被 `pydantic-settings` 自动加载并污染测试契约。
-数据库初始化、schema drift 检查和启动命令不在本文重复，统一见
-`docs/setup-local.md`。
+## 证据边界
+
+每次发布应针对待发布工作树验证 Cell 的 FIFO、跨 package 并行、软 LRU、共享 drain、整个 Cell 的 hard cancel、连接清理，
+以及 package COMMIT 与调用处结算之间的崩溃、PostgreSQL 并发、activation 提交确认丢失和 frontend currentness。
+`cell_target` 是空闲回收软目标，不是进程数或 RSS 硬上限；受信进程也不是 hostile-code 权限隔离。
+
+主线二真实 train/validation/frozen-test 数据、F0、sealed replay、Gate A–E、calibration、throughput 和 cost 均需另行评估。
+`/api/topic-review/status` 投影服务已加载 policy 与持久 checkpoint/sweep，不能用缺失数据、机制测试或实时内存计数代替 rollout 证据。
+真实 authoring 必须使用正式数据库完整 SQL、原 packfile、普通 candidate、Git、direct network 和规定的模型工具，
+不能以只读或 round-local substitute 充当正式路径。
 
 ## 不使用 GitHub Actions
 
-owner 明确禁止 `.github/workflows/*.yml`。发布证据只通过上述本机 Make/CLI 命令产生；
-`tests/unit/api/test_deployment_assets.py` 会检查仓库没有 GitHub Actions workflow。
+Owner 明确禁止 `.github/workflows/*.yml`。发布证据由本机 Make/CLI 命令产生；
+`tests/unit/api/test_deployment_assets.py` 检查仓库没有 GitHub Actions workflow。

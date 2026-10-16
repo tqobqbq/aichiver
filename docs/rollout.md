@@ -1,189 +1,133 @@
 # Site-AI Package 审核、激活与删除
 
-本文定义 fresh package lifecycle。package 状态只保留 `updating` 与 `active`；Modify、Reject、Accept 是人工动作，job state 是可恢复协调态，不增加第三套 package status。
+本文说明当前 package lifecycle；运行与事务合同见[Package Runtime 合同](site-ai-package-runtime-contract.md)，
+作者入口见[作者指南](script-authoring.md)。项目采用 fresh schema，不保留旧 workflow 或删除流程。
 
-本合同采用以下唯一 source 事实：
+## Current 与工作流事实
 
-- Package 0 直接属于主项目 Git 与应用 deployment，不进入 Site-AI workflow；
-- 非零 package 的当前运行 revision 只由 `site_ai_packages.current_commit_oid` 表示；
-- Git 保存 immutable commit object，ref 只用于 reachability；
-- 不存在 moving accepted ref、runtime current pointer、candidate digest、package tree digest 或 `PackageTree` snapshot。
+Package 0 直接随主项目 Git 和应用 deployment 发布，不进入 Site-AI 修改或删除。非零 package 的 current source
+只由 `site_ai_packages.current_commit_oid` 表示；`is_active` 决定能否接受新调用。Git refs 保持 commit 可达，
+源码导出可由 Git 重建，导出、验证和 Runtime 共用 `RuntimeSnapshot`。Frontend URL revision 直接使用 current commit OID，
+只保留 current 的物化文件，请求时不自动重建丢失文件。Package 0 使用 `deployment`，每次启动重新物化且响应禁用缓存。
+Frontend registration 保存在 package 行，与 current 同事务更新；没有 release manifest 表、编码 token 或旧版本保留期。
 
-## 治理单位与 binding
+每个 apex 保存 current package、pending package 和 waiting。生成、验证和人工审核保留原 current；激活成功时才原子切换。
+同一个 apex 至多有一个未完成 job，同一个非零 package 至多有一个 writer；短事务行锁、claim epoch 和旧值 CAS 负责协调。
 
-审核单位是一个 exact Git commit 所表示的完整 package revision。package 内没有 crawler、codec、plan 或普通 Python 文件的独立 approval/status。
+工作流只有九种状态：
 
-每个 apex 保存：
+| 状态 | 含义 |
+|---|---|
+| `queued` | 等待执行 |
+| `generating` | 选择目标或修改 candidate |
+| `validating` | 验证 exact candidate commit |
+| `awaiting_review` | 等待人工审核已验证 commit |
+| `publishing` | 对已接受 commit 执行正式 prepare 和激活 |
+| `succeeded` | 激活已提交 |
+| `failed` | 工作流失败并完成终态结算 |
+| `cancelled` | 工作流取消 |
+| `rejected` | 人工拒绝候选 |
 
-```text
-current  = site_ai_package_id
-pending  = pending_site_ai_package_id
-waiting  = site_ai_package_waiting
-```
+Selection 可以选择不建立 package、create 或 reuse；针对已有 package 的 change/repair 使用同一流程。
+删除是独立同步操作，不是 job operation。终态 job 行保留，临时 refs 和 candidate workspace 在结算后清理。
 
-workflow 生成、验证、Modify 和 Reject 不提前改变 current binding。只有 Accept 后的 activation transaction 才能切换 package revision 或 apex binding；删除 current package 时按 replacement 重绑是唯一管理例外。
+## Candidate 与验证
 
-## 进入 workflow
+模型编辑 Git 外普通 candidate 目录；支持的流程由宿主写入 bare `packages.git` 并保存 `candidate_commit_oid`。
+job ref 按 `job_id/claim_epoch` 隔离，每个 claim 只有一条 current ref，package revision ref 按 commit 保持已发布 source 可达。
+相同 Git tree 可以复用现有 commit，不建立第二套 source 摘要或 snapshot。
 
-LLM 可以决定：
-
-- **none**：不创建、不复用，不产生 package row；
-- **create**：分配永不复用的新 ID，创建 `updating` row，`current_commit_oid=NULL`；
-- **reuse**：选择已有非零 package，并可继续修改；
-- **change**：在同一个 package ID 内更新 source；
-- **repair**：修复已确认的 package-level deterministic error；
-- **delete**：执行 package-wide 删除协调。
-
-普通 workflow 由 apex 发起。同一个 apex 同时最多一个 unfinished job；同一个非零 package 同时最多一个 writer。行锁、claim owner/expiry、单调 `claim_epoch` 与旧值 CAS 串行化。Package 0 不进入 create/reuse/change/repair/delete。
-
-## Candidate Git
-
-candidate 是 Git 外普通可写目录，模型看不到 Git metadata。宿主是唯一 Git writer，并复用项目已有的单一 bare `packages.git`。
-
-最小 ref topology：
+静态检查、动态验证和人工文件浏览都读取 exact commit export，后续 workspace 修改不会改变已验证对象。
+验证在一次性 Cell 内导入所有存在的固定入口，并在一个 root transaction 中执行：
 
 ```text
-refs/jobs/<job_id>/<claim_epoch>/current
-refs/jobs/<job_id>/<claim_epoch>/best
-refs/packages/<package_id>/revisions/<commit_oid>
+exact commit → prepare() → trial() → ROLLBACK
 ```
 
-规则：
+只有两个函数正常返回并完成 rollback 才算验证成功；Cell 或结果丢失时，下一次完整验证仍从 prepare 开始。
+验证使用正常 package resource 目录。额外数据库连接、HTTP、文件、对象存储、subprocess 和 sequence effect 不随 root
+transaction 回滚。Authoring LLM 是受信代码，拥有正式数据库完整 SQL；人工 Accept 不是这些外部 effect 的提交门。
 
-1. 宿主使用 job-private Git index 执行 `git add -A` 与 `git write-tree`；Git tree 是提交内容的直接来源，不构造内存 bytes tree；
-2. 若新 tree 与 current commit 的 tree 相同，复用 current commit，不创建 no-op commit；
-3. 否则以 current commit 为 parent 创建一个新 commit，并 CAS 更新 job current ref；
-4. validation 成功且质量优于当前 best 时更新 best ref；Repair 回归时把 candidate workspace/current ref 恢复到 best；
-5. 不建立永久 attempt ref；失败 commit 失去引用后由普通 Git maintenance 回收；
-6. `llm_jobs.candidate_commit_oid` 保存当前 candidate revision，API、review 与 workflow CAS 使用 commit OID；
-7. Git tree/blob OID 只是 Git 内部写入、读取与 no-op 判断事实，不进入额外业务字段；
-8. 不存在 `PackageTree`、candidate SHA-256、bytes snapshot、snapshot materialization 或第二套 restore/export。
+## 更新与共享 drain
 
-静态检查、dynamic validation 与人工 review 都从 exact commit 导出目录，不读取仍可编辑的 workspace。后续 workspace 修改不会改变已验证结果。
+已有 package 开始 authoring 前取得 `runtime.drain(package_id)`：拒绝新 run，等待该 package 全部已接受 run 完成并清理，
+并保留阻止冷启动的 sentinel。随后持久化 `is_active=False`，在生成、验证和人工等待期间持续保持停用。
+其他 package 仍可运行，变更方可以在自己的 drain 内执行一次性 validation 或 activation。
 
-## Validation
-
-一次 validation 在同一个 disposable trusted worker 与 root transaction 中执行：
-
-```text
-exact commit export
-→ prepare(ctx)
-→ frontend candidate validation
-→ trial(ctx)
-→ ROLLBACK
-```
-
-无 frontend 时中间步骤为空。只有两个 lifecycle 函数正常返回且 rollback 明确成功，validation 才成功。worker/result 丢失时对同一 commit 从 `prepare` 重跑，不从 `trial` 续跑。
-
-Validation 只能回滚它拥有的 root transaction。Authoring LLM 对正式数据库执行的完整 SQL、额外 connection、HTTP、文件、对象存储、subprocess 与 sequence effect 不会被 validation 撤销；人工 review 也不是这些 effect 的提交门。
-
-成功 job 进入 `awaiting_review`，并以：
-
-```text
-candidate_commit_oid
-review_epoch = claim_epoch
-```
-
-作为本轮 review CAS。相同 commit 在新的 review epoch 中仍是新的人工动作轮，旧请求不得形成 ABA 命中。
+服务存活期间，同一 drain 持有至工作流终态，包括失败；人工等待不占用数据库事务。关停释放进程内 drain，
+持久 inactive 状态继续阻止旧代码冷启动。恢复后根据 job/current 事实继续处理，不从 refs 或 cache 猜测激活结果。
 
 ## 人工动作
 
-### Modify
+审核请求同时绑定 `awaiting_review`、`expected_candidate_commit_oid` 和 `expected_review_epoch`；review epoch
+使用当前 claim epoch。即使两个审核轮复用相同 commit，旧请求也不能命中新一轮。
 
-以 `awaiting_review + expected candidate_commit_oid + expected review_epoch` CAS：
+| 动作 | 结果 |
+|---|---|
+| Request changes | 保存修改意见并回到 generating；新候选须重新完整验证和审核，drain 保留 |
+| Reject | job 进入 rejected，清理 apex pending/waiting；已有 current 保留并恢复 active，无 current 的新 package 保持 inactive |
+| Accept | 进入 publishing，冻结原 current/apex binding，按已审核 commit 激活 |
+| Cancel | 停止当前生成并等待退出，再结算取消和释放 drain；publishing 阶段拒绝取消 |
 
-- 保存新的有界 instruction；
-- 回到 generation；
-- 保留 package updating/waiting；
-- 模型继续修改普通 candidate directory；
-- 新 commit 必须重新完整 validation。
+失败与取消也保留原 current 并清理 pending/waiting。新建但未激活的 package 行可以保持 inactive，之后按引用检查删除；
+ID 不复用。GLOBAL_NOTES 的 AUTO/MANUAL 更新独立于以上审核，见[运维指南](operator-console.md)。
 
-### Reject
+## 激活事务
 
-- create：取消 pending binding，删除未激活 package row 与 job；package ID 不复用；
-- ordinary change/reuse：数据库 current commit 从未提前改变，因此恢复 package active 并保留原 `current_commit_oid`；
-- repair：保持 updating，因为原 current revision 已知有问题；
-- activation failure：数据库 current commit 若仍是 predecessor，则可回到 `activation_failed` 后继续修改或重试同一 commit。
+Accept 后依次完成：
 
-Reject 先以 state + expected commit + expected review epoch 写 rejecting intent，再结算数据库事实。COMMIT 后删除 job refs与可重建 candidate workspace；不可达 Git object 由 maintenance 回收。
+1. 保持 shared drain，准备 exact commit 的 revision ref 和源码 export。
+2. 读取可选 `frontend.json` 中必需的字符串 `name/static_root`，准备该 revision 的静态文件；不在激活时运行 build。
+3. 一次性 Cell 从该 commit 执行正式 `lifecycle.prepare()`。
+4. 在 prepare 的同一个 root transaction 内提交业务写入、prepare 注册的 periodic facts、frontend facts、
+   `current_commit_oid`、active、apex binding 和 job succeeded。
+5. 确认提交后清理非 current 的 frontend 文件与 job refs/workspace，释放 drain；下一次调用由新 Cell 加载新 current。
 
-### Accept
+数据库 COMMIT 是激活的唯一线性化点。Git ref、export 或 frontend bytes 预先存在只表示准备过文件，不表示已发布。
+普通 live 调用采用 package COMMIT 后再由调用处结算 processing/schedule 的两个事务；上述 activation 是明确的原子发布例外。
 
-Accept 以 `awaiting_review + expected candidate_commit_oid + expected review_epoch` 冻结：
+若 activation 的提交确认丢失，先等一次性进程退出，再锁定并读取该 job 的具体事实：已是同 commit 的 succeeded 时只清理，
+不重跑 prepare；仍是本轮 publishing 且可确认未提交时回到 generating，修复后重新验证和审核。无法读取或事实冲突时报告
+不确定结果，不能从文件存在性推断成功，也不建立通用 operation ledger。
 
-```text
-job_id
-claim_epoch
-package_id
-candidate_commit_oid
-expected_current_commit_oid
-expected apex/package facts
-frontend registration identity纯解析自candidate commit根的可选frontend.json
+准备新 frontend 文件时仍保留原 current 文件，直到读取到确定的激活结果。明确回滚后清理未发布文件；确认成功后只保留
+新 current，若新版本移除了 frontend 则清理整个 browser revision 集合。清理失败留下不可访问的文件垃圾，由维护命令回收。
+旧 revision 静态请求返回 410，action 返回 409；失败或结果不确定的 action 不自动重试。
+
+## 同步删除
+
+非零 package 删除使用同一个 shared drain，先等待已有调用完成，再在短事务内复查引用。以下情况拒绝删除：
+
+- Package 0；
+- 仍被任意 apex 的 current 或 pending 引用；
+- 仍有 enabled crawl plan；
+- 仍有未完成 authoring job。
+
+解除引用后，事务删除 package 和相关平台事实；COMMIT 后清理该 package 的 job/revision refs、源码/frontend cache
+和 resource 目录。清理失败会留下待维护的文件垃圾，不改变已经提交的删除事实。
+
+删除不会选择 replacement、自动重绑 apex 或建立删除 saga，也不推测、drop 或迁移 package 的业务表。
+数据库、bare Git、packfile、package resources 与 current frontend 文件需要协调备份。
+真实 PostgreSQL、Git/FS 故障和进程提交确认丢失的验证结果统一登记于
+[当前状态与债务](current-state-and-architecture-debt.md)。
+
+## 显式维护入口
+
+上面各处"待维护"的文件垃圾由唯一的显式命令回收，没有常驻 daemon，也没有通用维护账本：
+
+```bash
+python3 -m aichiver maintain
 ```
 
-`frontend.json`不存在表示不注册；存在时必须是只含`name/static_root`的strict object。该identity属于frozen activation envelope，
-不新增`llm_jobs` registration列，也不由`prepare`动态修改。
+先按[本机配置](setup-local.md#本机配置)导出 `.env.local`。该命令取得 serve 启动时使用的同一把 PostgreSQL leadership，
+因此必须在 serve 停止时运行；serve 正在运行时输出
+`{"error_kind": "maintenance_unavailable"}` 并以 1 退出。一次执行按固定顺序进行：
 
-执行顺序：
+1. 读取权威数据库事实：非零 package 的 current commit、frontend registration，以及未结束 job 的 claim epoch 与 candidate commit。
+2. 清理失效 claim workspace 与其 job ref、崩溃遗留的 staging、确认不可达的源码导出和 frontend 文件。
+   源码导出保留 current 和未完成 candidate；frontend 只保留仍有 registration 的 current，包括更新期间 inactive 的原 current，
+   以便 reject/cancel 后恢复。Package 0 的 deployment 文件由应用启动负责替换，维护命令跳过。
+3. 执行带 14 天 grace 的 cruft GC；current 与未完成 candidate 由 revision/job ref 保持可达。
+4. 打印 `status` 与 `cleaned` / `failed` 明细。存在 failed 时以 1 退出。
 
-1. job 进入 publishing，package 置 updating；新 operation admission 停止；
-2. 创建或确认 immutable revision ref `refs/packages/<package>/revisions/<commit>`，使 commit 保持 reachable；
-3. 创建或确认 `runtime/releases/<package>/<commit>` immutable export；该目录只是可重建 cache；
-4. 从exact commit纯解析`frontend.json`，并按该registration创建或确认revision-addressed frontend bytes。浏览器文件必须已进入被审核 commit，activation 不运行非确定性 build，也不计算额外 materialized tree digest；
-5. 启动 `activation_prepare`，只加载 frozen commit；
-6. 在同一个 root transaction 中运行 `prepare`，并提交 prepare effects、periodic registration、已冻结frontend facts/retention、`site_ai_packages.current_commit_oid`、package/apex/job CAS；
-7. 只有 COMMIT 明确成功或数据库 readback 证明成功后，才删除 job refs、candidate workspace 与 finished job残留。
-
-Git ref、runtime export 与 frontend bytes 都在 DB transaction 前准备，因此失败可能留下垃圾；它们不表示 current revision。数据库 `current_commit_oid` 是唯一 activation 线性化点。
-
-## COMMIT unknown 与恢复
-
-不再存在 accepted ref/runtime pointer/DB 三方 recovery。恢复只读取数据库和 frozen job identity：
-
-| 数据库事实 | 处理 |
-|---|---|
-| current 仍是 expected predecessor，job 仍 publishing/updating，claim/commit 一致 | 确认旧 worker 已结束后，可对同一 commit 从 `prepare` 重试 |
-| current 是 target，package active，pending/waiting 已结算，job terminal 或已删除 | activation 已提交；禁止重跑 `prepare`，只做幂等 cleanup |
-| current、job、claim、apex facts 不匹配 | fail closed，报告 indeterminate，停止自动推进 |
-
-`candidate_commit_oid == expected_current_commit_oid` 的 no-op activation 合法。此时仍通过 DB package/apex/job facts区分是否提交，不能从 Git ref或export存在性猜测。
-
-## Package Git 与 runtime cache
-
-- Package 0 只在主项目 Git，运行时直接读取应用 deployment source；
-- 非零 package 共用一个 bare `packages.git`；
-- `site_ai_packages.current_commit_oid` 是 current source truth；
-- immutable package revision ref只防止 Git GC，不表示 accepted/current；
-- job refs绑定 `job_id + claim_epoch`，防止旧 claim 对新 claim 的 ABA 写入；
-- runtime release 和 frontend revision directory都是可重建cache；
-- 不保存 runtime pointer；operation 从数据库读取 commit OID并派生 release路径；
-- 数据库与 bare Git仍应协调备份，因为数据库可能引用 Git commit object；cache不需要作为source truth备份。
-
-## 更新期间的准入
-
-`updating` 是新 operation 的 admission fence，不是 revision drain/lease。它禁止以该 package 为 source 的新 process/render/periodic、尚未首次解析的 cross-apex target 以及 current static/action。新请求失败或取消，不等待、不 fallback 到 Package 0，也不读取 pending revision。
-
-已在一次 operation 中 pin predecessor source/target 的 worker、已 pin frontend revision 的 static request，以及已通过 currentness admission 的 frontend action可以使用原revision完成。新 `prepare` 的数据库变化必须与 predecessor 在途代码 online-compatible；破坏性 migration只能在全节点 stop-new、drain/terminate 后执行。
-
-## 删除非零 package
-
-删除是 DB-authoritative 可恢复 saga：
-
-1. 锁 target并创建/接管 delete job，立即置 updating；
-2. 禁止新 workflow/reuse/binding选择target，不取消已pin operation；
-3. 取消仅pending引用；
-4. 为current引用选择active replacement（默认0），写pending/waiting；
-5. 最终transaction复查引用集合和replacement，原子切current、清pending/waiting、删除package-owned periodic/frontend rows、job与package row；
-6. COMMIT是删除的线性化点；已pin source/target/static或已通过action admission的operation可以结束，但terminal CAS失败时其root transaction必须rollback；
-7. COMMIT后删除该package的job refs、无DB/frontend reachability的immutable revision refs以及runtime/frontend cache；Git object按maintenance grace回收。
-
-删除不自动drop、迁移、归档或猜测package业务表，也不复用package ID。`ON DELETE RESTRICT` 是遗漏引用的最后保护。
-
-## 恢复不变量
-
-任何 crash 后只允许收敛到：
-
-- DB current仍是predecessor，package保持updating/pending/waiting并保留同一candidate commit的可恢复job；或
-- DB current是target，package active，binding与frontend/periodic事实完整提交。
-
-Git refs和cache不得反向覆盖数据库，不得从candidate workspace、export目录或文件mtime猜测current revision。实现必须用真实PostgreSQL、Git/FS故障注入和worker COMMIT-ack-loss测试证明；文档本身不构成证明。
+中途失败可以直接重跑：每次执行都从 current 与 unfinished job 的权威事实重新计算回收集合。

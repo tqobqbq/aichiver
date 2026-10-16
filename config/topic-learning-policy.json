@@ -16,12 +16,10 @@
     "mature_exploration": 0.02
   },
   "fast_feedback": {
-    "uniform_exploration_probability": 0.1,
-    "capacity": 256,
-    "max_burst": 8
+    "fast_feedback_probability": 0.8,
+    "uniform_exploration_probability": 0.1
   },
   "sweep": {
-    "urgency_max": 1000000,
     "threshold_initial": 1000000,
     "threshold_min": 1,
     "target_fraction": 0.1,

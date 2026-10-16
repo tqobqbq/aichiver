@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { crawlApi } from '@/features/crawl/api';
+import { frontierApi } from '@/shared/api/frontier';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -27,5 +28,17 @@ describe('crawl API', () => {
       expected_schedule_version: 4,
       run_now: true,
     });
+  });
+});
+
+describe('frontier summary read', () => {
+  it('asks for a recompute only when the operator requests one', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
+
+    await frontierApi.summary();
+    await frontierApi.summary(true);
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/frontier/summary');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/frontier/summary?refresh=true');
   });
 });

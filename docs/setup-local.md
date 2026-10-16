@@ -1,26 +1,18 @@
-# 本地开发环境（不用 Docker）
+# 本机配置与运行
 
-支持路径是本机 Python 3.11+、PostgreSQL 18 和 Make targets。Node.js/npm 只在构建 operator console 或 package frontend
-时需要；仓库不提供 Dockerfile 或 Compose 入口。
+支持本机 Python 3.11+、PostgreSQL 18 和 Make targets。构建运维界面需要 Node.js/npm；使用 browser helper
+时另需 Playwright Chromium。项目没有 Docker/Compose 启动入口。
 
-## 1. 安装依赖
+## 安装与数据库
+
+依赖直接装进系统 Python，不建立虚拟环境；Ubuntu 的系统 Python 带 PEP 668 标记，因此需要显式允许：
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install -e ".[dev,playwright]"
+python3 -m pip install --break-system-packages -e ".[dev,playwright]"
 python3 -m playwright install chromium
 ```
 
-启动 PostgreSQL 18，并确认应用账号可连接：
-
-```bash
-pg_isready -h localhost -p 5432
-psql -W -h localhost -U aichiver_app -d aichiver -c "select 1;"
-```
-
-fresh 部署可使用一个 `NOLOGIN` owner 和一个应用 LOGIN。可信 worker 使用同一个应用 DSN；没有 package 专用低权限数据
-账号或控制账号，因为 package 是 fully trusted 应用代码。
+启动 PostgreSQL 18。fresh 部署可以使用一个 NOLOGIN owner 和一个应用 LOGIN：
 
 ```sql
 CREATE ROLE aichiver_owner
@@ -34,78 +26,134 @@ REVOKE ALL ON DATABASE aichiver FROM PUBLIC;
 GRANT CONNECT ON DATABASE aichiver TO aichiver_app;
 ```
 
-用交互式 `\password aichiver_app` 设置密码，不把 secret 写进 shell history 或文档。应用账号需要完整项目服务权限；
-这不是 package 权限隔离。
+用 psql 的 `\password aichiver_app` 交互设置密码。应用和可信 package 使用同一应用 DSN，owner role 用于项目对象所有权，
+不构成 package 间权限隔离。
 
-## 2. 配置 `.env.local`
+## 本机配置
 
-在仓库根创建 mode `0600` 的 `.env.local`，不要提交：
+在仓库根创建权限为 `0600` 的 `.env.local`，不提交到 Git：
 
 ```ini
 AICHIVER_DATABASE_URL=postgresql+psycopg://aichiver_app:change-me@localhost:5432/aichiver
 AICHIVER_DATABASE_OWNER_ROLE=aichiver_owner
-AICHIVER_LOCAL_READINESS_MODE=true
 AICHIVER_LOCAL_ARTIFACT_ROOT=.artifacts
 AICHIVER_APP_ORIGIN=http://localhost:8000
 AICHIVER_REPLAY_ORIGIN=http://replay.localhost:8000
 AICHIVER_PACKAGE_RENDER_ORIGIN=http://package-render.localhost:8000
 ```
 
-APP、replay 和 package-render 必须是三个不同 origin。反向代理必须保留 Host、scheme、raw path 和 query，不能解码或合并
-嵌入 URL 的 `%2F`、`%23` 和 `//`。
+Package 0 的 revision 固定为 `deployment`，不计算源码摘要。发布新代码后重启服务，不要在同一进程内替换 Package 0 或 SDK 源码。
 
-Site-AI authoring generation plane 默认使用 Codex CLI；该选择同时影响 CLI/API 触发的生成与 authoring preflight，但不影响
-DB-current/Package 0 execution：
+三个 origin 必须不同；package static/action frontend 与 operator console 共用 APP origin。反向代理应保留 Host、
+scheme、raw path 和 query，避免改变嵌入 URL 的 `%2F`、`%23` 或 `//` 身份。
 
-```ini
-AICHIVER_LLM_CLI_SANDBOX_PROVIDER=none
-```
-
-不要把CLI token、`CODEX_HOME`或provider私有配置无意义地复制进prompt、candidate、review payload或日志。Authoring invocation
-直接把正式项目数据库的应用 DSN 以`AICHIVER_DATABASE_URL`交给受信模型，同时以`DATABASE_URL`提供同一连接的
-libpq URL（例如`psql --dbname "$DATABASE_URL"`），并通过
-`AICHIVER_ARTIFACT_PACKFILE_ROOT`、`AICHIVER_SOURCE_PATHS_JSON`和`AICHIVER_CANDIDATE_ROOT`提供原packfile根、当前源码输入与
-普通candidate目录；真实network/proxy和shell/Python同样直接可用。无需配置authoring专用role、round-local数据库或自定义
-Site-AI MCP；DSN仍不应进入candidate源码、review payload或普通日志。
-
-## 3. 初始化 Fresh Database
+Makefile 的本机运行目标会加载 `.env.local`。直接运行 CLI 时先导出同一文件：
 
 ```bash
-make local-db-status
+set -a
+source .env.local
+set +a
+```
+
+Settings 也支持自动读取 `.env`，但本机流程统一使用 `.env.local`，避免两份配置漂移。在线 CLI 只读取 APP origin 与可选认证，
+若外部认证层要求 Authorization，可设置 `AICHIVER_OPERATOR_AUTHORIZATION` 让客户端转发该 header。
+这不是内建认证配置，部署边界见[安全说明](security.md)。
+
+package store、authoring run 与 Artifact 根由各自设置决定。备份应协调数据库、被数据库引用的 `packages.git`、
+packfile、package resources 和仍可访问的 frontend release 文件。源码 export 可由 Git 重建；当前 frontend 读取不自动重建
+丢失的物化文件，不能随意删除 current frontend 文件。发布确认后只保留 current 的物化版本，见[本轮实现](current-state-and-architecture-debt.md#本轮结构与行为改造)。
+
+## 初始化与启动
+
+在服务停止时执行：
+
+```bash
 make local-migrate
 make local-bootstrap
-make local-schema-drift-check
-```
-
-`local-bootstrap` 幂等建立 codebook、active Package 0、ArtifactFile 0、空 Artifact 0 和 NUL packfile 0。当前只有
-`0001_fresh_schema`；没有 upgrade/backfill/downgrade/stamp compatibility path。
-
-migration 同时建立由 `aichiver_owner` 持有的 `aichiver_control` schema；bootstrap 在应用 control connection
-显式 `SET ROLE aichiver_owner` 后初始化 execution latch。这里的独立 schema 只隔离项目数据与协调表的命名和 ACL，
-不是 package 权限边界：fully trusted package 使用同一应用凭据，也能够取得 owner role。
-
-重建未投入使用的开发 schema 是数据丢失操作：
-
-```bash
-make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true
-```
-
-命令删除目标 current schema 的全部表。不要对共享 schema 或含其他应用数据的数据库运行。
-
-## 4. 构建与测试
-
-```bash
-make frontend-build
-make frontend-test
-make test
-make local-readiness
 make local-gate
+make frontend-build
+make local-serve
 ```
 
-PostgreSQL integration tests只使用一个显式管理入口`AICHIVER_TEST_POSTGRES_URL`。它必须属于专用的
-`LOGIN CREATEDB CREATEROLE`测试角色；fixture只创建并删除由该角色拥有、名称严格匹配
-`wa_test_<32位十六进制>`的隔离数据库。owner-role与execution-gate测试还会创建并回收严格命名的临时roles，因此需要
-`CREATEROLE`。不要复用默认`NOCREATEDB NOCREATEROLE`的应用账号，也不要把应用数据库本身当作测试数据库：
+唯一 migration 为 `0001_fresh_schema`。bootstrap 建立 active Package 0、authoring policy 和 Artifact/packfile
+sentinel。bootstrap/reset 通过 coordinator leadership 确认服务未运行；migration 使用独立的维护互斥。
+
+`serve` 使用官方 `aichiver.app:app`，一个 Uvicorn worker 同时提供 HTTP API、常驻 frontier/periodic 调度及独立 workflow
+线程，拥有唯一 AppResources 和 PackageRuntime。第二个连接同一数据库的 serve 或多 worker 配置会被拒绝。
+
+服务默认监听 `0.0.0.0:8000`。保持服务运行，在另一个终端执行：
+
+```bash
+make local-readiness
+make archive-url URL="https://example.com/"
+make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"
+```
+
+在线命令复用服务，不另启动 coordinator：
+
+| CLI | HTTP 操作 |
+|---|---|
+| `archive-url` | `POST /api/archive/captures` |
+| `seed-topic` | `POST /api/operator/topic/seed` |
+| `periodic-run` | `POST /api/operator/periodic/run` |
+| `run-topic` | `POST /api/operator/topic/run` |
+| `readiness-snapshot` | `GET /api/readiness` |
+| `topic-summary` | `GET /api/frontier/summary` |
+
+operator 调度先取得 control lock，再在同一 deadline 内等待已派发工作结束；常驻调度只在派发时持有该锁。
+客户端不会自动重试或跟随写请求重定向。响应丢失时先查询服务事实，再决定是否重发。
+
+`/health` 提供进程 liveness，`/api/readiness` 返回平台检查及同一 resources 的 runtime 状态。
+authoring preflight 不可用不妨碍 Package 0 执行。Learning policy 当前仍为 disabled；readiness 不证明 rollout 已通过。
+`make local-gate` 执行 deep schema/storage/frontier 诊断和 no-model authoring preflight，不替代真实模型实验。
+
+## Authoring 与前端
+
+正式 authoring 需要可用的本机 Codex CLI 或 Claude Code CLI，以及可写委派的 cgroup v2，cgroup 根由
+`AICHIVER_SITE_AI_AUTHORING_CGROUP_ROOT` 指定。服务在取得 leadership 后先清理遗留 authoring cgroup，再开始工作。
+`/api/readiness` 的 `authoring_preflight` 和 `make local-gate` 显示 preflight 状态；它们不运行付费真实 LLM。
+
+配置 `AICHIVER_SITE_AI_LLM_ADAPTER` 为 `codex`（默认）或 `claude`，model 和 effort 分别使用
+`AICHIVER_SITE_AI_LLM_MODEL`、`AICHIVER_SITE_AI_LLM_EFFORT`。配置修改后重启 serve 生效，页面标注共用相同配置。
+Codex 不填写时使用 `gpt-6-luna` / `max`；Claude 必须显式填写，例如：
+
+```dotenv
+AICHIVER_SITE_AI_LLM_ADAPTER=claude
+AICHIVER_SITE_AI_LLM_MODEL=sonnet
+AICHIVER_SITE_AI_LLM_EFFORT=high
+```
+
+model 可使用本机 Claude CLI 接受的完整 ID 或别名；effort 接受 `low/medium/high/xhigh/max`，模型实际能力由 CLI/provider 决定。
+旧 `AICHIVER_SITE_AI_CODEX_MODEL`、`AICHIVER_SITE_AI_CODEX_REASONING_EFFORT` 配置已删除，应改用上述通用名称。
+预检只检查所选 CLI，不要求另一种也安装。
+
+每个 turn 拼接参数列表直接执行 `codex exec` 或 `claude --print --verbose --output-format stream-json`，Prompt 从 stdin 传入。
+两者都使用本机登录与 settings，工具权限应在本机 CLI 中配置为适合无人值守运行；应用不创建独立登录或权限 profile。
+Claude 使用 `--json-schema` 的 `structured_output`、`--resume` 和原生 `system/init` 会话事件，
+见[CLI 文档](https://code.claude.com/docs/en/headless)。Claude 用量以本 turn 主会话的 `usage` 为准，
+不重复累计续接时的会话总额；中断或发生子 agent 调用时标记为 partial。
+Codex adapter 另附模型 shell 直连参数。本机 Codex 0.160 的无模型检查记录了
+`~/.codex/.env` 的代理加载与 `CODEX_*` 限制，见[验证记录](2026-09-24-second-simplification-audit-and-decisions.md#53-2026-10-04-修订与执行记录)；
+这不是跨 CLI 版本保证。provider 需要的 `CODEX_CA_CERTIFICATE` 等由 serve 环境导出。
+缺少 Linux、测试工具或私网 IPv4 等运行前提的测试会 skip，skip 不能算通过。
+
+Authoring 直接使用正式数据库完整 SQL、原 packfile、普通 candidate、聚焦源码与网络；不使用另一个试验数据库。
+provider 私密配置不复制进 candidate 或普通日志。正式 notes AUTO/MANUAL、实验冻结与独立 notes 控制器见
+[编写指南](script-authoring.md)及[实验计划](site-ai-authoring-cli-progressive-disclosure-plan.md)。
+
+运维前端在 `frontend/` 开发，`make frontend-build` 输出到 `src/aichiver/web/dist`，`make frontend-dev` 启动开发服务器。
+package frontend 由作者构建并提交到 source，通过可选 `frontend.json` 声明 name/static_root；activation 只物化已提交 bytes。
+
+## 检查与重建
+
+```bash
+make test
+make frontend-test
+make frontend-build
+```
+
+PostgreSQL integration 使用显式 `AICHIVER_TEST_POSTGRES_URL`。完整测试集需要专用 LOGIN 具备 CREATEDB、CREATEROLE，
+用于创建 `wa_test_<32位十六进制>` 隔离数据库及 owner-role 测试的临时角色：
 
 ```sql
 CREATE ROLE aichiver_test LOGIN CREATEDB CREATEROLE
@@ -114,71 +162,14 @@ CREATE DATABASE aichiver_test OWNER aichiver_test;
 REVOKE ALL ON DATABASE aichiver_test FROM PUBLIC;
 ```
 
-用交互式`\password aichiver_test`设置密码，然后在未提交的`.env.local`中加入：
+交互设置密码，并在 `.env.local` 中配置测试入口后运行 `make test-integration`。fixture 清理其创建的隔离数据库和角色，
+不能用应用库自身替代测试库。缺少入口或必要权限时显式 integration 失败；skip 不能当作验证通过。
 
-```ini
-AICHIVER_TEST_POSTGRES_URL=postgresql+psycopg://aichiver_test:change-me@localhost:5432/aichiver_test
-```
-
-```bash
-make test-integration
-```
-
-schema migration/readiness与其余数据库 integration test共用这一个入口，不再需要第二个测试 DSN。缺失 URL、连接失败或
-缺少上述数据库/角色管理权限都会令显式 integration run 失败，不会以 skip 冒充通过。
-
-operator console 源码位于 `frontend/`，构建产物位于 `src/aichiver/web/dist`。package frontend 在 authoring 阶段自行构建，
-产物留在package candidate中，并由source根可选strict`frontend.json`声明`name/static_root`；activation从exact revision纯解析该
-descriptor，再确定性物化revision-addressed browser bytes。descriptor缺失表示不注册frontend。
-
-真实 PostgreSQL 与 live network tests 必须显式提供对应环境变量；live network测试的skip不是交付证据。readiness 分别返回
-execution 的revision/bootstrap/frontier/current-source light硬门，以及 execution、configured-disabled learning、governance、authoring 四个 API
-runtime slot；coordinator-only model/RPC/lane 不被 API readiness 穿透查询，当前 policy 也仍为 disabled。
-authoring preflight/provider 失败不会把 execution 判为 unavailable。它不检查不存在的 runtime permission boundary。
-
-`make local-readiness`和HTTP高频状态使用light采样，不扫描完整schema catalog，也不做storage deep probe；
-`make local-gate`/`productization-gate`才运行deep schema与storage诊断，并复用同一次deep采样。
-
-## 5. 启动
+需要丢弃尚未投入使用的开发 schema 时，先停止 serve，然后明确执行：
 
 ```bash
-make local-serve
+make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true
 ```
 
-默认监听 `0.0.0.0:8000`：
-
-```bash
-curl http://localhost:8000/health
-curl http://localhost:8000/api/readiness
-```
-
-前端开发：
-
-```bash
-make frontend-dev
-```
-
-也可以显式加载 `.env.local` 后运行 `python3 -m aichiver.main serve`。
-
-API 进程只提供 HTTP surface，不运行 frontier/periodic coordinator，也不取得 coordinator leadership。另开进程运行常驻
-coordinator：
-
-```bash
-python3 -m aichiver.main frontier-loop
-```
-
-`frontier-loop`会在 frontier 与到期 periodic task 之间轮转。`periodic-run`和`run-topic`是有界/组合入口；三者共用同一把
-PostgreSQL session advisory lock，同一数据库不能并行启动。控制台没有 `run-next` 按钮，HTTP API 也不提供相应派发入口。
-
-## 常用 Target
-
-| target | 用途 |
-|---|---|
-| `make local-migrate` | 创建唯一 fresh schema |
-| `make local-bootstrap` | 初始化 codebook、Package 0 和 storage sentinel |
-| `make local-schema-drift-check` | 比较 revision、metadata 和实际 schema |
-| `make local-readiness` | 输出数据库、存储、package/release 和调度 readiness |
-| `make local-run-topic ARGS="..."` | 运行 seed/frontier/Site-AI 集成入口 |
-| `make archive-url URL="..."` | 显式归档单个 URL |
-| `make local-serve` | 加载本地配置并启动 API |
-| `make frontend-build` | 构建 operator console |
+该命令删除目标 schema 的数据。离线 replay 不需要启动 serve，可用
+`make replay-capture KIND=get ID=12 OUTPUT=.artifacts/cap-12.html` 读取现有 Capture；只读取归档，不发起网络抓取。

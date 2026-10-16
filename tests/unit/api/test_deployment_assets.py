@@ -19,7 +19,7 @@ def test_makefile_keeps_local_runtime_targets_without_docker_targets() -> None:
     assert "local-migrate:" in makefile
     assert "local-bootstrap:" in makefile
     assert "local-readiness:" in makefile
-    assert "local-schema-drift-check:" in makefile
+    assert "local-gate:" in makefile
     assert "local-reset-schema:" in makefile
     assert "--i-understand-data-loss" in makefile
     assert "local-run-topic:" in makefile

@@ -1,6 +1,21 @@
 from __future__ import annotations
 
 import argparse
+import math
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def _positive_seconds(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("must be positive and finite")
+    return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -13,28 +28,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("print-config", help="Print resolved configuration")
     subparsers.add_parser(
-        "validate-config",
+        "route-inventory", help="Print the mounted HTTP route inventory as Markdown",
+    )
+    subparsers.add_parser(
+        "productization-gate",
         help=(
-            "Validate the active topic profile, URL safety policy, and topic "
-            "learning policy"
+            "Offline check: schema drift, deep execution readiness including "
+            "Artifact storage, the no-model authoring preflight, and the topic "
+            "profile and learning policy files"
         ),
     )
-    route_inventory_parser = subparsers.add_parser(
-        "route-inventory",
-        help="Print mounted FastAPI route inventory or write it as Markdown",
-    )
-    route_inventory_parser.add_argument("--output", default=None)
-    subparsers.add_parser("ai-provider-status", help="Print sanitized AI provider configuration status")
-    subparsers.add_parser(
-        "ai-provider-smoke",
-        help="Check that the configured AI provider CLI reports its version",
-    )
-    subparsers.add_parser("productization-gate", help="Run the productization release gate checks")
-    subparsers.add_parser(
-        "database-status",
-        help="Verify the configured project database and role boundary",
-    )
-    subparsers.add_parser("schema-drift-check", help="Compare the configured database schema to ORM metadata")
     reset_schema_parser = subparsers.add_parser(
         "reset-local-schema",
         help="Destructively rebuild the configured database schema from ORM metadata",
@@ -50,10 +53,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run bootstrap after recreating the schema",
     )
     subparsers.add_parser(
-        "generate-multipart-boundary",
-        help="Generate a fixed AICHIVER_MULTIPART_BOUNDARY value",
+        "maintain",
+        help=(
+            "Reclaim package-store garbage and run Git GC while serve is "
+            "stopped"
+        ),
     )
-    subparsers.add_parser("readiness-snapshot", help="Print readiness snapshot from the configured database")
+    subparsers.add_parser("readiness-snapshot", help="Read readiness from the serving application")
     subparsers.add_parser(
         "bootstrap",
         help="Seed the required default package after Alembic upgrade",
@@ -63,15 +69,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Archive a single URL end-to-end (capture + persist + render readiness)",
     )
     archive_url_parser.add_argument("url", help="URL to archive")
+    archive_url_parser.add_argument("--method", choices=("get", "post"), default="get")
+    archive_url_parser.add_argument("--body", default="", help="POST request body")
+    archive_url_parser.add_argument("--content-type", default=None)
+    archive_url_parser.add_argument(
+        "--max-seconds", type=_positive_seconds, default=300.0,
+        help="Server operation deadline in seconds (default 300s)",
+    )
     archive_url_parser.add_argument(
         "--proxy-url",
         default=None,
         help="Optional one-off proxy URL to route this capture through",
-    )
-    archive_url_parser.add_argument(
-        "--save-render",
-        default=None,
-        help="If set, render the resulting capture and save the HTML to this path",
     )
     replay_capture_parser = subparsers.add_parser(
         "replay-capture",
@@ -98,39 +106,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Reset GET URL frontier state (scores/attempt stamps) before seeding",
     )
-    frontier_loop_parser = subparsers.add_parser(
-        "frontier-loop",
-        help="Run FrontierRunner.run_next() in a loop with simple progress output",
-    )
-    frontier_loop_parser.add_argument(
-        "--max-iterations",
-        type=int,
-        default=None,
-        help=(
-            "Optional diagnostic bound on total dispatched sweep items and plan slices; "
-            "the default frontier loop is resident"
-        ),
-    )
-    frontier_loop_parser.add_argument(
-        "--workers",
-        type=int,
-        default=None,
-        help=(
-            "Crawl with a thread pool of N workers (fixed-window admission at send time); "
-            "0 = single-threaded loop (default: AICHIVER_CRAWL_WORKERS)"
-        ),
-    )
-    frontier_loop_parser.add_argument(
-        "--progress-every",
-        type=int,
-        default=10,
-        help="Print a one-line progress digest every N iterations (default 10)",
-    )
-    frontier_loop_parser.add_argument(
-        "--idle-sleep-seconds",
-        type=float,
-        default=2.0,
-        help="Sleep this long when run_next returns no candidates before retrying (default 2s)",
+    seed_topic_parser.add_argument(
+        "--max-seconds", type=_positive_seconds, default=600.0,
+        help="Server operation deadline in seconds (default 600s)",
     )
     periodic_run_parser = subparsers.add_parser(
         "periodic-run",
@@ -138,43 +116,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     periodic_run_parser.add_argument(
         "--max-tasks",
-        type=int,
+        type=_positive_int,
         default=1,
         help="Run at most this many due tasks (default 1)",
     )
+    periodic_run_parser.add_argument(
+        "--max-seconds", type=_positive_seconds, default=300.0,
+        help="Server operation deadline in seconds (default 300s)",
+    )
     subparsers.add_parser(
         "topic-summary",
-        help="Print frontier topology and topic score distribution for the active topic profile",
-    )
-    mine_terms_parser = subparsers.add_parser(
-        "mine-topic-terms-content",
-        help="Offline: mine contrastive topic-term candidates from captured page text into the review queue",
-    )
-    mine_terms_parser.add_argument(
-        "--per-corpus-limit",
-        type=int,
-        default=2000,
-        help="Max pages sampled per corpus (positive/background) per run (default 2000)",
-    )
-    mine_terms_parser.add_argument(
-        "--top-k",
-        type=int,
-        default=100,
-        help="Max new candidate terms to propose this run (default 100)",
+        help="Read the frontier summary from the serving application",
     )
     run_topic_parser = subparsers.add_parser(
         "run-topic",
-        help="Run topic seeding followed by a bounded frontier loop",
+        help="Run bounded topic seeding, crawling, and automatic authoring in serve",
     )
     run_topic_parser.add_argument(
         "--max-seconds",
-        type=float,
+        type=_positive_seconds,
         default=600.0,
-        help="Time limit for the frontier loop phase (default 600s)",
+        help="Server operation deadline in seconds (default 600s)",
     )
     run_topic_parser.add_argument(
         "--max-iterations",
-        type=int,
+        type=_positive_int,
         default=100,
         help="Iteration limit for the frontier loop phase (default 100)",
     )
@@ -187,20 +153,5 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-seed",
         action="store_true",
         help="Skip the seed-topic phase (assume urls already seeded)",
-    )
-    storage_audit_parser = subparsers.add_parser(
-        "storage-audit",
-        help="Report artifact storage reference and integrity diagnostics without deleting objects",
-    )
-    storage_audit_parser.add_argument("--prefix", default=None)
-    storage_audit_parser.add_argument("--limit", type=int, default=100)
-    storage_health_parser = subparsers.add_parser(
-        "storage-health",
-        help="Print a bounded artifact storage health snapshot",
-    )
-    storage_health_parser.add_argument("--prefix", default=None)
-    subparsers.add_parser(
-        "site-ai-agent-preflight",
-        help="Check Codex CLI and direct SQL, workspace, network, packfile, and host-isolation prerequisites for site-AI generation",
     )
     return parser

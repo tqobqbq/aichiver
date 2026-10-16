@@ -6,11 +6,17 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
 from aichiver.db.models import Base
-from aichiver.db.sequence_policy import SEQUENCE_CACHE_BY_COLUMN
-from aichiver.db.schema_status.tables import (
-    _normalize_default,
-    _normalize_type_name,
+from aichiver.integer_limits import (
+    SIGNED_INT16_MAX,
+    SIGNED_INT32_MAX,
+    SIGNED_INT64_MAX,
 )
+
+_TYPE_MAXIMUM = {
+    "smallint": SIGNED_INT16_MAX,
+    "integer": SIGNED_INT32_MAX,
+    "bigint": SIGNED_INT64_MAX,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +45,7 @@ def _sequence_policy_drift(
     *,
     expected_owner: str,
 ) -> list[str]:
-    """Verify every table-owned ID sequence and its reviewed cache policy."""
+    """Verify every table-owned sequence against its ORM identity."""
 
     rows = connection.execute(sa.text("""
             SELECT table_class.relname AS table_name,
@@ -49,22 +55,18 @@ def _sequence_policy_drift(
                        sequence_class.relowner
                    ) AS sequence_owner,
                    sequence_class.relpersistence AS sequence_persistence,
-                   sequence_catalog.seqstart AS start_value,
-                   sequence_catalog.seqincrement AS increment_by,
+                   sequence_dependency.deptype AS dependency_type,
+                   owned_attribute.attidentity AS identity_kind,
                    pg_catalog.format_type(
                        sequence_catalog.seqtypid,
                        NULL
-                   ) AS data_type,
-                   sequence_catalog.seqmin AS minimum_value,
-                   sequence_catalog.seqmax AS maximum_value,
-                   sequence_catalog.seqcache AS cache_size,
-                   sequence_catalog.seqcycle AS cycle,
-                   sequence_dependency.deptype AS dependency_type,
-                   owned_attribute.attidentity AS identity_kind,
-                   pg_catalog.pg_get_expr(
-                       attribute_default.adbin,
-                       attribute_default.adrelid
-                   ) AS column_default
+                   ) AS type,
+                   sequence_catalog.seqstart AS start,
+                   sequence_catalog.seqincrement AS increment,
+                   sequence_catalog.seqmin AS minvalue,
+                   sequence_catalog.seqmax AS maxvalue,
+                   sequence_catalog.seqcache AS cache,
+                   sequence_catalog.seqcycle AS cycle
             FROM pg_catalog.pg_class AS sequence_class
             JOIN pg_catalog.pg_namespace AS sequence_namespace
               ON sequence_namespace.oid = sequence_class.relnamespace
@@ -83,9 +85,6 @@ def _sequence_policy_drift(
             JOIN pg_catalog.pg_attribute AS owned_attribute
               ON owned_attribute.attrelid = table_class.oid
              AND owned_attribute.attnum = sequence_dependency.refobjsubid
-            LEFT JOIN pg_catalog.pg_attrdef AS attribute_default
-              ON attribute_default.adrelid = table_class.oid
-             AND attribute_default.adnum = owned_attribute.attnum
             WHERE sequence_class.relkind = 'S'
               AND sequence_namespace.nspname = current_schema()
               AND table_namespace.nspname = current_schema()
@@ -94,6 +93,8 @@ def _sequence_policy_drift(
     actual: dict[str, dict[str, object]] = {}
     drift: list[str] = []
     for row in rows:
+        if row["table_name"] not in Base.metadata.tables:
+            continue
         identity = f"{row['table_name']}.{row['column_name']}"
         if identity in actual:
             drift.append(f"{identity} owns more than one sequence")
@@ -101,18 +102,20 @@ def _sequence_policy_drift(
         actual[identity] = dict(row)
 
     expected = {
-        identity: cache
-        for identity, cache in SEQUENCE_CACHE_BY_COLUMN.items()
-        if identity.partition(".")[0] in actual_tables
+        f"{table.name}.{column.name}": column
+        for table in Base.metadata.sorted_tables
+        if table.name in actual_tables
+        for column in table.columns
+        if column.identity is not None
     }
     for identity in sorted(expected.keys() - actual.keys()):
-        drift.append(f"{identity} is missing its owned sequence")
+        drift.append(f"{identity} is missing its identity sequence")
     for identity in sorted(actual.keys() - expected.keys()):
         row = actual[identity]
         drift.append(f"{identity} has unexpected owned sequence {row['sequence_name']}")
     for identity in sorted(expected.keys() & actual.keys()):
         row = actual[identity]
-        expected_cache = expected[identity]
+        column = expected[identity]
         drift.extend(
             _sequence_owner_persistence_drift(
                 identity,
@@ -120,69 +123,18 @@ def _sequence_policy_drift(
                 expected_owner=expected_owner,
             )
         )
-        if int(row["cache_size"]) != expected_cache:
-            drift.append(
-                f"{identity} sequence cache is {row['cache_size']}; "
-                f"expected {expected_cache}"
-            )
-        if int(row["start_value"]) != 1 or int(row["increment_by"]) != 1:
-            drift.append(
-                f"{identity} sequence start/increment is "
-                f"{row['start_value']}/{row['increment_by']}; expected 1/1"
-            )
-        if bool(row["cycle"]):
-            drift.append(f"{identity} sequence must not cycle")
-        table_name, _, column_name = identity.partition(".")
-        column = Base.metadata.tables[table_name].columns[column_name]
-        expected_data_type, expected_minimum, expected_maximum = (
-            _expected_sequence_domain(column, dialect=connection.dialect)
-        )
-        if str(row["data_type"]) != expected_data_type:
-            drift.append(
-                f"{identity} sequence type is {row['data_type']!r}; "
-                f"expected {expected_data_type!r}"
-            )
-        if (
-            int(row["minimum_value"]) != expected_minimum
-            or int(row["maximum_value"]) != expected_maximum
+        always = bool(column.identity.always)
+        if row["dependency_type"] != "i" or row["identity_kind"] != (
+            "a" if always else "d"
         ):
-            drift.append(
-                f"{identity} sequence min/max is "
-                f"{row['minimum_value']}/{row['maximum_value']}; expected "
-                f"{expected_minimum}/{expected_maximum}"
-            )
-        metadata_identity = column.identity
-        expected_dependency = "i" if metadata_identity is not None else "a"
-        if row["dependency_type"] != expected_dependency:
-            kind = "identity" if expected_dependency == "i" else "serial"
-            drift.append(f"{identity} sequence must use {kind} ownership")
-        actual_identity_kind = str(row["identity_kind"] or "")
-        actual_default = _normalize_default(row["column_default"])
-        if metadata_identity is not None:
-            expected_identity_kind = "a" if metadata_identity.always else "d"
-            if actual_identity_kind != expected_identity_kind:
+            mode = "ALWAYS" if always else "BY DEFAULT"
+            drift.append(f"{identity} must be a GENERATED {mode} AS IDENTITY column")
+        policy = _expected_sequence_policy(column, dialect=connection.dialect)
+        for field, expected_value in policy.items():
+            if row[field] != expected_value:
                 drift.append(
-                    f"{identity} identity kind is {actual_identity_kind!r}; "
-                    f"expected {expected_identity_kind!r}"
-                )
-            if actual_default is not None:
-                drift.append(
-                    f"{identity} identity has unexpected catalog default "
-                    f"{actual_default!r}"
-                )
-        else:
-            if actual_identity_kind:
-                drift.append(
-                    f"{identity} must use a serial default, not identity kind "
-                    f"{actual_identity_kind!r}"
-                )
-            expected_default = _normalize_default(
-                f"nextval('{row['sequence_name']}'::regclass)"
-            )
-            if actual_default != expected_default:
-                drift.append(
-                    f"{identity} sequence default is {actual_default!r}; "
-                    f"expected {expected_default!r}"
+                    f"{identity} sequence {field} is {row[field]!r}; "
+                    f"expected {expected_value!r}"
                 )
     return drift
 
@@ -207,21 +159,30 @@ def _sequence_owner_persistence_drift(
     return drift
 
 
-def _expected_sequence_domain(
+def _expected_sequence_policy(
     column: sa.Column[object],
     *,
     dialect: sa.Dialect,
-) -> tuple[str, int, int]:
-    type_name = _normalize_type_name(column.type.compile(dialect=dialect))
-    domains = {
-        "SMALLINT": ("smallint", 1, 2**15 - 1),
-        "INTEGER": ("integer", 1, 2**31 - 1),
-        "BIGINT": ("bigint", 1, 2**63 - 1),
+) -> dict[str, object]:
+    """Return the catalog sequence PostgreSQL creates for ``column.identity``.
+
+    Fields the identity leaves undeclared take PostgreSQL's ascending defaults.
+    """
+
+    identity = column.identity
+    assert identity is not None
+    type_name = column.type.compile(dialect=dialect).lower()
+    minimum = 1 if identity.minvalue is None else identity.minvalue
+    return {
+        "type": type_name,
+        "start": minimum if identity.start is None else identity.start,
+        "increment": 1 if identity.increment is None else identity.increment,
+        "minvalue": minimum,
+        "maxvalue": (
+            _TYPE_MAXIMUM[type_name]
+            if identity.maxvalue is None
+            else identity.maxvalue
+        ),
+        "cache": 1 if identity.cache is None else identity.cache,
+        "cycle": bool(identity.cycle),
     }
-    try:
-        return domains[type_name]
-    except KeyError as exc:
-        raise RuntimeError(
-            f"sequence-managed column {column.table.name}.{column.name} "
-            f"has unsupported type {type_name}"
-        ) from exc

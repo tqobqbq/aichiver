@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
 import os
@@ -24,8 +23,10 @@ from benchmarks.g2.learning_frontier.dataset import (
     GATE_THRESHOLDS_PROFILE,
     REQUIRED_SPLITS,
     _load_freeze_receipt_with_raw,
+    load_dataset_manifest,
     load_freeze_receipt,
     load_gate_thresholds,
+    verify_freeze_receipt,
 )
 from benchmarks.g2.learning_frontier.experiment import (
     ExperimentConfig,
@@ -95,7 +96,9 @@ def test_freeze_validates_authority_before_all_splits_in_order(
     observed: list[str] = []
     strict_validator = freeze_module.validate_experiment_records
 
-    def validate(records: tuple[dict[str, object], ...], *, split: str) -> str:
+    def validate(
+        records: tuple[dict[str, object], ...], *, split: str
+    ) -> tuple[dict[str, object], ...]:
         observed.append(split)
         return strict_validator(records, split=split)  # type: ignore[arg-type]
 
@@ -108,6 +111,25 @@ def test_freeze_validates_authority_before_all_splits_in_order(
     assert observed == list(REQUIRED_SPLITS)
     assert result == load_freeze_receipt(receipt_path).as_dict()
     assert stat.S_IMODE(receipt_path.stat().st_mode) == 0o600
+    receipt = load_freeze_receipt(receipt_path)
+    assert stat.S_IMODE(receipt.snapshot_root.stat().st_mode) == 0o700
+    for name, original in {
+        "manifest.json": authority["dataset_manifest_path"],
+        "gates.json": authority["gate_thresholds_path"],
+        "experiment-config.json": authority["experiment_config_path"],
+        "rollout-policy.json": authority["rollout_policy_path"],
+        **{split + ".jsonl": tmp_path / (split + ".jsonl") for split in REQUIRED_SPLITS},
+    }.items():
+        assert receipt.read_snapshot(name) == original.read_bytes()
+        assert stat.S_IMODE((receipt.snapshot_root / name).stat().st_mode) == 0o600
+    assert result["dataset_manifest_snapshot"] == json.loads(
+        authority["dataset_manifest_path"].read_bytes()
+    )
+    assert result["gate_thresholds_snapshot"] == json.loads(
+        authority["gate_thresholds_path"].read_bytes()
+    )
+    source = json.loads(receipt.read_snapshot("source.json"))
+    assert source["files"] and all(set(item) == {"path", "content"} for item in source["files"])
 
 
 def test_gate_and_receipt_authority_never_follow_symlinks(
@@ -289,27 +311,43 @@ def test_existing_receipt_path_is_always_a_write_once_conflict(
     assert receipt_path.read_bytes() == original
 
 
-def test_partial_receipt_write_burns_the_authority_path(
+@pytest.mark.parametrize("failed_file", ("manifest.json", "freeze-receipt.json"))
+def test_partial_authority_write_burns_the_claimed_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failed_file: str,
 ) -> None:
     authority = _write_inputs(tmp_path)
     receipt_path = tmp_path / "freeze-receipt.json"
     real_fdopen = os.fdopen
+    write_bytes_once = freeze_module._write_bytes_once
 
     def short_fdopen(descriptor: int, mode: str) -> _ShortStream:
         return _ShortStream(real_fdopen(descriptor, mode))
 
-    monkeypatch.setattr(freeze_module.os, "fdopen", short_fdopen)
+    def partial_write(target: Path, raw: bytes) -> None:
+        if target.name != failed_file:
+            write_bytes_once(target, raw)
+            return
+        with monkeypatch.context() as patch:
+            patch.setattr(freeze_module.os, "fdopen", short_fdopen)
+            write_bytes_once(target, raw)
+
+    monkeypatch.setattr(freeze_module, "_write_bytes_once", partial_write)
     with pytest.raises(LearningFrontierInputError) as failed:
         freeze_learning_frontier_inputs(
             **authority,
             receipt_path=receipt_path,
         )
     assert failed.value.code == "freeze_receipt_unwritable"
-    assert receipt_path.is_file()
+    claimed_path = (
+        receipt_path if failed_file == receipt_path.name
+        else Path(str(receipt_path) + ".inputs") / failed_file
+    )
+    assert claimed_path.is_file()
+    assert claimed_path.stat().st_size > 0
 
-    monkeypatch.setattr(freeze_module.os, "fdopen", real_fdopen)
+    monkeypatch.setattr(freeze_module, "_write_bytes_once", write_bytes_once)
     with pytest.raises(LearningFrontierInputError) as retry:
         freeze_learning_frontier_inputs(
             **authority,
@@ -318,18 +356,20 @@ def test_partial_receipt_write_burns_the_authority_path(
     assert retry.value.code == "freeze_receipt_conflict"
 
 
-def test_success_fsyncs_receipt_then_parent_directory(
+def test_success_syncs_all_frozen_copies_before_receipt_and_parent_directory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     authority = _write_inputs(tmp_path)
     receipt_path = tmp_path / "authority" / "freeze-receipt.json"
     real_fsync = os.fsync
-    observed: list[str] = []
+    observed: list[tuple[str, int]] = []
 
     def fsync(descriptor: int) -> None:
-        mode = os.fstat(descriptor).st_mode
-        observed.append("directory" if stat.S_ISDIR(mode) else "file")
+        metadata = os.fstat(descriptor)
+        observed.append((
+            "directory" if stat.S_ISDIR(metadata.st_mode) else "file", metadata.st_ino
+        ))
         real_fsync(descriptor)
 
     monkeypatch.setattr(freeze_module.os, "fsync", fsync)
@@ -338,7 +378,58 @@ def test_success_fsyncs_receipt_then_parent_directory(
         receipt_path=receipt_path,
     )
 
-    assert observed == ["file", "directory"]
+    receipt = load_freeze_receipt(receipt_path)
+    receipt_sync = ("file", receipt_path.stat().st_ino)
+    before_receipt = observed[:observed.index(receipt_sync)]
+    assert all(
+        ("file", path.stat().st_ino) in before_receipt
+        for path in receipt.snapshot_root.iterdir()
+    )
+    assert ("directory", receipt.snapshot_root.stat().st_ino) in before_receipt
+    assert observed[-2:] == [
+        receipt_sync, ("directory", receipt_path.parent.stat().st_ino)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("document", "side"),
+    (("manifest", "original"), ("gates", "original"), ("manifest", "copy"), ("gates", "copy")),
+)
+def test_receipt_rejects_changed_authority_bytes_even_when_json_values_match(
+    tmp_path: Path, document: str, side: str
+) -> None:
+    authority = _write_inputs(tmp_path)
+    receipt_path = tmp_path / "receipt.json"
+    freeze_learning_frontier_inputs(**authority, receipt_path=receipt_path)
+    receipt = load_freeze_receipt(receipt_path)
+    original = authority[
+        "dataset_manifest_path" if document == "manifest" else "gate_thresholds_path"
+    ]
+    changed = original if side == "original" else receipt.snapshot_root / (document + ".json")
+    changed.write_bytes(changed.read_bytes() + b" ")
+
+    with pytest.raises(LearningFrontierInputError) as observed:
+        verify_freeze_receipt(
+            receipt,
+            load_dataset_manifest(authority["dataset_manifest_path"]),
+            load_gate_thresholds(authority["gate_thresholds_path"]),
+        )
+    assert observed.value.code == "freeze_receipt_mismatch"
+
+
+def test_receipt_rejects_changed_frozen_source_copy(tmp_path: Path) -> None:
+    authority = _write_inputs(tmp_path)
+    receipt_path = tmp_path / "receipt.json"
+    freeze_learning_frontier_inputs(**authority, receipt_path=receipt_path)
+    receipt = load_freeze_receipt(receipt_path)
+    source_path = receipt.snapshot_root / "source.json"
+    source = json.loads(source_path.read_bytes())
+    source["files"][0]["content"] += "\n# changed frozen source\n"
+    source_path.write_bytes(dataset_module._canonical_json(source))
+
+    with pytest.raises(LearningFrontierInputError) as observed:
+        receipt.verify_source()
+    assert observed.value.code == "rollout_source_mismatch"
 
 
 class _ShortStream:
@@ -386,7 +477,6 @@ def _write_inputs(
         )
         splits[name] = {
             "path": split_path.name,
-            "sha256": _sha256(split_path.read_bytes()),
             "record_count": 1,
             "window_start": window_start,
             "window_end": window_end,
@@ -414,7 +504,7 @@ def _write_inputs(
         json.dumps(
             {
                 "profile": GATE_THRESHOLDS_PROFILE,
-                "dataset_manifest_sha256": _sha256(manifest_path.read_bytes()),
+                "dataset_manifest_snapshot": json.loads(manifest_path.read_bytes()),
                 "confidence_interval": {
                     "method": "stratified-bootstrap-v1",
                     "confidence_level": 0.95,
@@ -488,7 +578,3 @@ def _page_row(split: str) -> dict[str, object]:
             }
         ],
     }
-
-
-def _sha256(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()

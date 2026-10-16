@@ -1,4 +1,4 @@
-"""Content-addressed raw evidence for the learning/frontier benchmark.
+"""Raw evidence and explicit frozen copies for the learning/frontier benchmark.
 
 This module owns the dataset envelope, never an experiment's row schema.  It
 binds split bytes, time windows, record identities, kinds, and leakage groups.
@@ -9,20 +9,18 @@ derives predictions, replay outcomes, and metrics from them.
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import math
 import os
-import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
-DATASET_MANIFEST_PROFILE = "aichiver-learning-frontier-dataset-manifest-v1"
-GATE_THRESHOLDS_PROFILE = "aichiver-learning-frontier-f0-gates-v1"
-FREEZE_RECEIPT_PROFILE = "aichiver-learning-frontier-freeze-receipt-v2"
+DATASET_MANIFEST_PROFILE = "aichiver-learning-frontier-dataset-manifest-v2"
+GATE_THRESHOLDS_PROFILE = "aichiver-learning-frontier-f0-gates-v2"
+FREEZE_RECEIPT_PROFILE = "aichiver-learning-frontier-freeze-receipt-v3"
 
 MAX_DATASET_AUTHORITY_DOCUMENT_BYTES = 1 * 1024 * 1024
 MAX_DATASET_SPLIT_BYTES = 256 * 1024 * 1024
@@ -75,15 +73,12 @@ F0_GATE_NAMES = (
     "feature_candidates_per_second_min",
 )
 
-_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _MANIFEST_FIELDS = frozenset({"profile", "dataset_id", "grouping_fields", "splits"})
-_SPLIT_FIELDS = frozenset(
-    {"path", "sha256", "record_count", "window_start", "window_end"}
-)
+_SPLIT_FIELDS = frozenset({"path", "record_count", "window_start", "window_end"})
 _GATE_FIELDS = frozenset(
     {
         "profile",
-        "dataset_manifest_sha256",
+        "dataset_manifest_snapshot",
         "confidence_interval",
         "minimum_slice_sizes",
         "thresholds",
@@ -93,14 +88,11 @@ _CONFIDENCE_FIELDS = frozenset({"method", "confidence_level", "resamples", "seed
 _FREEZE_FIELDS = frozenset(
     {
         "profile",
-        "dataset_manifest_sha256",
-        "gate_thresholds_sha256",
-        "frozen_test_sha256",
-        "experiment_config_sha256",
-        "rollout_policy_sha256",
-        "experiment_code_sha256",
-        "feature_schema_sha256",
-        "rollout_code_sha256",
+        "dataset_manifest_snapshot",
+        "gate_thresholds_snapshot",
+        "experiment_config_snapshot",
+        "rollout_policy_snapshot",
+        "feature_schema_snapshot",
     }
 )
 
@@ -117,7 +109,6 @@ class LearningFrontierInputError(ValueError):
 class SplitMetadata:
     name: str
     path: str
-    sha256: str
     record_count: int
     window_start: str
     window_end: str
@@ -126,7 +117,6 @@ class SplitMetadata:
         return {
             "name": self.name,
             "path": self.path,
-            "sha256": self.sha256,
             "record_count": self.record_count,
             "window_start": self.window_start,
             "window_end": self.window_end,
@@ -136,7 +126,7 @@ class SplitMetadata:
 @dataclass(frozen=True, slots=True)
 class DatasetManifest:
     path: str
-    sha256: str
+    raw: bytes = field(repr=False)
     dataset_id: str
     grouping_fields: tuple[str, ...]
     splits: tuple[SplitMetadata, ...]
@@ -147,13 +137,13 @@ class DatasetManifest:
         return next(item for item in self.splits if item.name == name)
 
     @property
-    def frozen_test_sha256(self) -> str:
-        return self.split("frozen_test").sha256
+    def snapshot(self) -> dict[str, object]:
+        return json.loads(self.raw)
 
     def as_dict(self) -> dict[str, object]:
         return {
             "manifest_path": self.path,
-            "manifest_sha256": self.sha256,
+            "manifest": self.snapshot,
             "dataset_id": self.dataset_id,
             "grouping_fields": list(self.grouping_fields),
             "declared_record_count": sum(item.record_count for item in self.splits),
@@ -180,14 +170,10 @@ class DatasetEvidence:
     manifest: DatasetManifest
     splits: tuple[SplitEvidence, ...]
 
-    @property
-    def frozen_test_sha256(self) -> str:
-        return self.manifest.frozen_test_sha256
-
     def as_dict(self) -> dict[str, object]:
         return {
             "manifest_path": self.manifest.path,
-            "manifest_sha256": self.manifest.sha256,
+            "manifest": self.manifest.snapshot,
             "dataset_id": self.manifest.dataset_id,
             "grouping_fields": list(self.manifest.grouping_fields),
             "total_record_count": sum(
@@ -200,8 +186,8 @@ class DatasetEvidence:
 @dataclass(frozen=True, slots=True)
 class GateThresholdEvidence:
     path: str
-    sha256: str
-    dataset_manifest_sha256: str
+    raw: bytes = field(repr=False)
+    dataset_manifest_snapshot: dict[str, object]
     confidence_interval: tuple[tuple[str, object], ...]
     minimum_slice_sizes: tuple[tuple[str, int], ...]
     thresholds: tuple[tuple[str, int | float], ...]
@@ -209,8 +195,7 @@ class GateThresholdEvidence:
     def as_dict(self) -> dict[str, object]:
         return {
             "path": self.path,
-            "sha256": self.sha256,
-            "dataset_manifest_sha256": self.dataset_manifest_sha256,
+            "dataset_manifest_snapshot": self.dataset_manifest_snapshot,
             "confidence_interval": dict(self.confidence_interval),
             "minimum_slice_sizes": dict(self.minimum_slice_sizes),
             "thresholds": dict(self.thresholds),
@@ -219,32 +204,71 @@ class GateThresholdEvidence:
 
 @dataclass(frozen=True, slots=True)
 class FreezeReceipt:
-    dataset_manifest_sha256: str
-    gate_thresholds_sha256: str
-    frozen_test_sha256: str
-    experiment_config_sha256: str
-    rollout_policy_sha256: str
-    experiment_code_sha256: str
-    feature_schema_sha256: str
-    rollout_code_sha256: str
+    """One write-once authority with private original-byte snapshot files."""
 
-    def as_dict(self) -> dict[str, str]:
+    path: str
+    dataset_manifest_snapshot: dict[str, object]
+    gate_thresholds_snapshot: dict[str, object]
+    experiment_config_snapshot: dict[str, object]
+    rollout_policy_snapshot: dict[str, object]
+    feature_schema_snapshot: dict[str, object]
+
+    @property
+    def snapshot_root(self) -> Path:
+        return Path(self.path + ".inputs")
+
+    def as_dict(self) -> dict[str, object]:
         return {
             "profile": FREEZE_RECEIPT_PROFILE,
-            "dataset_manifest_sha256": self.dataset_manifest_sha256,
-            "gate_thresholds_sha256": self.gate_thresholds_sha256,
-            "frozen_test_sha256": self.frozen_test_sha256,
-            "experiment_config_sha256": self.experiment_config_sha256,
-            "rollout_policy_sha256": self.rollout_policy_sha256,
-            "experiment_code_sha256": self.experiment_code_sha256,
-            "feature_schema_sha256": self.feature_schema_sha256,
-            "rollout_code_sha256": self.rollout_code_sha256,
+            **{name: getattr(self, name) for name in _FREEZE_FIELDS - {"profile"}},
         }
+
+    def read_snapshot(
+        self, name: str, *, maximum: int = MAX_DATASET_SPLIT_BYTES
+    ) -> bytes:
+        if name not in {
+            "manifest.json",
+            "gates.json",
+            "experiment-config.json",
+            "rollout-policy.json",
+            "source.json",
+            *(split + ".jsonl" for split in REQUIRED_SPLITS),
+        }:
+            raise ValueError("unknown freeze snapshot")
+        return _read_bounded_regular(
+            self.snapshot_root / name,
+            maximum=maximum,
+            label=f"frozen {name}",
+            missing_code="freeze_snapshot_missing",
+            unreadable_code="freeze_snapshot_invalid",
+        )
+
+    def read_source_snapshot(self) -> dict[str, object]:
+        raw = self.read_snapshot("source.json", maximum=64 * 1024 * 1024)
+        try:
+            snapshot = json.loads(
+                raw,
+                object_pairs_hook=_unique_json_object,
+                parse_constant=_reject_json_constant,
+            )
+        except (UnicodeError, ValueError, RecursionError) as exc:
+            _raise("freeze_snapshot_invalid", f"invalid frozen source: {exc}")
+        if type(snapshot) is not dict or _canonical_json(snapshot) != raw:
+            _raise(
+                "freeze_snapshot_invalid", "frozen source must be a canonical object"
+            )
+        return snapshot
+
+    def verify_source(self) -> None:
+        from .rollout_conformance import verify_rollout_source
+
+        verify_rollout_source(self.read_source_snapshot())
 
 
 @dataclass(frozen=True, slots=True)
 class DatasetSplit:
     evidence: SplitEvidence
+    raw: bytes = field(repr=False)
     records: tuple[dict[str, object], ...]
     record_ids: frozenset[str]
     apex_identities: frozenset[object]
@@ -254,12 +278,24 @@ class DatasetSplit:
 def load_dataset_split(
     manifest: DatasetManifest,
     split: str,
+    *,
+    receipt: FreezeReceipt | None = None,
 ) -> DatasetSplit:
     """Load and verify exactly one raw split; no other split path is touched."""
 
     if type(manifest) is not DatasetManifest:
         raise TypeError("manifest must be a DatasetManifest")
-    return _load_split_records(manifest, manifest.split(split))
+    if receipt is not None and _json_bytes(
+        receipt.dataset_manifest_snapshot
+    ) != _json_bytes(manifest.snapshot):
+        _raise("freeze_receipt_mismatch", "split belongs to a different frozen dataset")
+    return _load_split_records(
+        manifest,
+        manifest.split(split),
+        expected_raw=(
+            None if receipt is None else receipt.read_snapshot(split + ".jsonl")
+        ),
+    )
 
 
 def load_dataset_manifest(path: str | Path) -> DatasetManifest:
@@ -300,9 +336,6 @@ def load_dataset_manifest(path: str | Path) -> DatasetManifest:
         relative_path = _safe_relative_path(
             split_payload["path"], label=f"split {name} path"
         )
-        expected_sha256 = _sha256_text(
-            split_payload["sha256"], label=f"split {name} sha256"
-        )
         expected_count = _positive_int(
             split_payload["record_count"],
             label=f"split {name} record_count",
@@ -320,7 +353,6 @@ def load_dataset_manifest(path: str | Path) -> DatasetManifest:
             SplitMetadata(
                 name=name,
                 path=relative_path,
-                sha256=expected_sha256,
                 record_count=expected_count,
                 window_start=str(split_payload["window_start"]),
                 window_end=str(split_payload["window_end"]),
@@ -335,7 +367,7 @@ def load_dataset_manifest(path: str | Path) -> DatasetManifest:
             )
     return DatasetManifest(
         path=str(manifest_path),
-        sha256=hashlib.sha256(raw).hexdigest(),
+        raw=raw,
         dataset_id=dataset_id,
         grouping_fields=grouping_fields,
         splits=tuple(splits),
@@ -379,10 +411,9 @@ def load_gate_thresholds(path: str | Path) -> GateThresholdEvidence:
     _require_exact_fields(payload, _GATE_FIELDS, label="gate thresholds")
     if payload["profile"] != GATE_THRESHOLDS_PROFILE:
         _raise("gate_thresholds_invalid", "gate threshold profile is unsupported")
-    dataset_digest = _sha256_text(
-        payload["dataset_manifest_sha256"],
-        label="dataset_manifest_sha256",
-    )
+    dataset_snapshot = payload["dataset_manifest_snapshot"]
+    if type(dataset_snapshot) is not dict:
+        _raise("gate_thresholds_invalid", "dataset_manifest_snapshot must be an object")
     confidence = payload["confidence_interval"]
     if not isinstance(confidence, dict):
         _raise("gate_thresholds_invalid", "confidence_interval must be an object")
@@ -452,8 +483,8 @@ def load_gate_thresholds(path: str | Path) -> GateThresholdEvidence:
         )
     return GateThresholdEvidence(
         path=str(gate_path),
-        sha256=hashlib.sha256(raw).hexdigest(),
-        dataset_manifest_sha256=dataset_digest,
+        raw=raw,
+        dataset_manifest_snapshot=dataset_snapshot,
         confidence_interval=(
             ("method", method),
             ("confidence_level", confidence_level),
@@ -471,120 +502,73 @@ def load_freeze_receipt(path: str | Path) -> FreezeReceipt:
     return _load_freeze_receipt_with_raw(path)[1]
 
 
-def _load_freeze_receipt_with_raw(
-    path: str | Path,
-) -> tuple[bytes, FreezeReceipt]:
-    """Return exact receipt bytes and typed authority from the same read."""
-
-    receipt_path = Path(path)
+def _load_freeze_receipt_with_raw(path: str | Path) -> tuple[bytes, FreezeReceipt]:
     raw, payload = _read_json_object(
-        receipt_path,
+        Path(path),
         missing_code="freeze_receipt_missing",
         invalid_code="freeze_receipt_invalid",
     )
     _require_exact_fields(payload, _FREEZE_FIELDS, label="freeze receipt")
     if payload["profile"] != FREEZE_RECEIPT_PROFILE:
         _raise("freeze_receipt_invalid", "freeze receipt profile is unsupported")
-    return (
-        raw,
-        FreezeReceipt(
-            dataset_manifest_sha256=_sha256_text(
-                payload["dataset_manifest_sha256"],
-                label="dataset_manifest_sha256",
-            ),
-            gate_thresholds_sha256=_sha256_text(
-                payload["gate_thresholds_sha256"],
-                label="gate_thresholds_sha256",
-            ),
-            frozen_test_sha256=_sha256_text(
-                payload["frozen_test_sha256"], label="frozen_test_sha256"
-            ),
-            experiment_config_sha256=_sha256_text(
-                payload["experiment_config_sha256"],
-                label="experiment_config_sha256",
-            ),
-            rollout_policy_sha256=_sha256_text(
-                payload["rollout_policy_sha256"],
-                label="rollout_policy_sha256",
-            ),
-            experiment_code_sha256=_sha256_text(
-                payload["experiment_code_sha256"],
-                label="experiment_code_sha256",
-            ),
-            feature_schema_sha256=_sha256_text(
-                payload["feature_schema_sha256"],
-                label="feature_schema_sha256",
-            ),
-            rollout_code_sha256=_sha256_text(
-                payload["rollout_code_sha256"],
-                label="rollout_code_sha256",
-            ),
-        ),
-    )
+    values = {name: payload[name] for name in _FREEZE_FIELDS - {"profile"}}
+    if any(type(value) is not dict for value in values.values()):
+        _raise("freeze_receipt_invalid", "freeze snapshots must be structured objects")
+    return raw, FreezeReceipt(path=str(path), **values)
 
 
 def verify_freeze_receipt(
-    receipt: FreezeReceipt,
-    manifest: DatasetManifest,
-    gates: GateThresholdEvidence,
+    receipt: FreezeReceipt, manifest: DatasetManifest, gates: GateThresholdEvidence
 ) -> None:
     if (
-        receipt.dataset_manifest_sha256 != manifest.sha256
-        or receipt.gate_thresholds_sha256 != gates.sha256
-        or receipt.frozen_test_sha256 != manifest.frozen_test_sha256
-        or gates.dataset_manifest_sha256 != manifest.sha256
+        _json_bytes(receipt.dataset_manifest_snapshot) != _json_bytes(manifest.snapshot)
+        or _json_bytes(receipt.gate_thresholds_snapshot)
+        != _json_bytes(json.loads(gates.raw))
+        or _json_bytes(gates.dataset_manifest_snapshot)
+        != _json_bytes(manifest.snapshot)
+        or receipt.read_snapshot("manifest.json") != manifest.raw
+        or receipt.read_snapshot("gates.json") != gates.raw
+        or receipt.read_snapshot("experiment-config.json")
+        != _json_bytes(receipt.experiment_config_snapshot)
+        or receipt.read_snapshot("rollout-policy.json")
+        != _json_bytes(receipt.rollout_policy_snapshot)
     ):
         _raise(
-            "freeze_receipt_digest_mismatch",
-            "freeze receipt does not match the manifest metadata and gates",
+            "freeze_receipt_mismatch",
+            "freeze snapshots do not match the manifest and gates",
         )
+    receipt.verify_source()
 
 
 def _build_freeze_receipt(
     manifest: DatasetManifest,
     gates: GateThresholdEvidence,
     *,
-    experiment_config_sha256: str,
-    rollout_policy_sha256: str,
-    experiment_code_sha256: str,
-    feature_schema_sha256: str,
-    rollout_code_sha256: str,
+    path: str | Path,
+    experiment_config_snapshot: dict[str, object],
+    rollout_policy_snapshot: dict[str, object],
+    feature_schema_snapshot: dict[str, object],
 ) -> FreezeReceipt:
-    if gates.dataset_manifest_sha256 != manifest.sha256:
+    if _json_bytes(gates.dataset_manifest_snapshot) != _json_bytes(manifest.snapshot):
         _raise(
-            "gate_dataset_digest_mismatch",
+            "gate_dataset_mismatch",
             "gate thresholds are not bound to this dataset manifest",
         )
     return FreezeReceipt(
-        dataset_manifest_sha256=manifest.sha256,
-        gate_thresholds_sha256=gates.sha256,
-        frozen_test_sha256=manifest.frozen_test_sha256,
-        experiment_config_sha256=_sha256_text(
-            experiment_config_sha256,
-            label="experiment_config_sha256",
-        ),
-        rollout_policy_sha256=_sha256_text(
-            rollout_policy_sha256,
-            label="rollout_policy_sha256",
-        ),
-        experiment_code_sha256=_sha256_text(
-            experiment_code_sha256,
-            label="experiment_code_sha256",
-        ),
-        feature_schema_sha256=_sha256_text(
-            feature_schema_sha256,
-            label="feature_schema_sha256",
-        ),
-        rollout_code_sha256=_sha256_text(
-            rollout_code_sha256,
-            label="rollout_code_sha256",
-        ),
+        path=str(path),
+        dataset_manifest_snapshot=manifest.snapshot,
+        gate_thresholds_snapshot=json.loads(gates.raw),
+        experiment_config_snapshot=experiment_config_snapshot,
+        rollout_policy_snapshot=rollout_policy_snapshot,
+        feature_schema_snapshot=feature_schema_snapshot,
     )
 
 
 def _load_split_records(
     manifest: DatasetManifest,
     metadata: SplitMetadata,
+    *,
+    expected_raw: bytes | None = None,
 ) -> DatasetSplit:
     name = metadata.name
     split_path = Path(manifest.path).parent / metadata.path
@@ -595,11 +579,10 @@ def _load_split_records(
         missing_code="dataset_split_missing",
         unreadable_code="dataset_split_unreadable",
     )
-    actual_sha256 = hashlib.sha256(raw).hexdigest()
-    if actual_sha256 != metadata.sha256:
+    if expected_raw is not None and raw != expected_raw:
         _raise(
-            "dataset_split_digest_mismatch",
-            f"split {name} sha256 does not match manifest",
+            "dataset_split_snapshot_mismatch",
+            f"split {name} differs from its frozen bytes",
         )
     try:
         text = raw.decode("utf-8")
@@ -696,6 +679,7 @@ def _load_split_records(
                 ("template", len(template_identities)),
             ),
         ),
+        raw=raw,
         records=tuple(records),
         record_ids=frozenset(record_ids),
         apex_identities=frozenset(apex_identities),
@@ -916,13 +900,6 @@ def _required_text(value: object, *, label: str) -> str:
     return value
 
 
-def _sha256_text(value: object, *, label: str) -> str:
-    text = _required_text(value, label=label)
-    if _SHA256_RE.fullmatch(text) is None:
-        _raise("benchmark_input_value_invalid", f"{label} must be lowercase sha256")
-    return text
-
-
 def _utc_timestamp(value: object, *, label: str) -> datetime:
     text = _required_text(value, label=label)
     try:
@@ -1028,3 +1005,9 @@ __all__ = [
     "load_gate_thresholds",
     "verify_freeze_receipt",
 ]
+
+
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")

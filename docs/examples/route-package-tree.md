@@ -1,40 +1,70 @@
-# Fresh Site-AI Package Source Example
+# Package 源码示例
 
-> 本文件名只为保留稳定文档链接；这里的普通目录结构不是已退役的 `PackageTree` 数据结构或 snapshot 协议。
-
-平台只要求 `router.py` 与 `lifecycle.py`。下面展示一个包含全部可选 surface 的 package；它不是文件注册表：
+平台要求 `router.py` 与 `lifecycle.py`；其余内部模块由 package 自己组织。下面只是固定入口示例，
+完整规则见 [Runtime 合同](../site-ai-package-runtime-contract.md)。
 
 ```text
 package-42/
 ├── router.py
 ├── lifecycle.py
-├── handlers/
-│   ├── __init__.py
-│   ├── listing.py
-│   └── article.py
-├── periodic.py
-├── jobs/
-│   └── refresh.py
-├── frontend.json
-├── frontend.py
+├── site.py
+├── periodic.py          # 可选
+├── frontend.py          # 可选
+├── frontend.json        # 可选 registration
 └── frontend/
     └── dist/
         ├── index.html
         └── assets/...
 ```
 
-`router.py` 导出 `route(ctx, url)` 并返回带 `can_admit_url/process_url/render` 的 handler；`lifecycle.py` 导出
-`prepare(ctx)` 和 `trial(ctx)`。`periodic.py:TASKS`、`frontend.json`与`frontend.py:handle`都可省略。handler、jobs 和 frontend
-内部文件完全由package决定，也可在一个文件内实现全部逻辑。
+`site.py` 可以使用默认 SDK 实现，也可以替换其中的 hook 或方法：
 
-`frontend.json`若存在必须是strict object：
+```python
+from site_package_sdk import DefaultSiteScript
+
+SITE = DefaultSiteScript()
+```
+
+`router.py` 在模块级导入自己的实现，并在 Cell 内执行目标方法：
+
+```python
+from .site import SITE
+
+
+def select(url: str, function_name: str, kwargs: dict[str, object]):
+    return getattr(SITE, function_name)(**kwargs)
+```
+
+有多个站点实现时，用 `url` 选择相应单例。不要向宿主返回单例本身。默认 SDK 方法包括 `can_admit_url`、
+`process_url`、`capture_url`、`render`，只接收业务参数；宿主能力通过 `site_package_sdk` 模块函数使用。
+
+`lifecycle.py` 必须定义两个同步函数，并返回 `None`：
+
+```python
+def prepare() -> None:
+    # 在此创建或调整 package 自建表、注册 periodic plan。
+    pass
+
+
+def trial() -> None:
+    # 在此断言关键解析和持久化行为。
+    pass
+```
+
+validation 真实导入所有存在的固定入口后执行 `prepare → trial`，根事务始终回滚。activation 对 exact reviewed
+commit 只执行 `prepare`，并与 current source 及发布事实一起提交。HTTP、文件和额外连接的效果不随其回滚。
+
+`periodic.py` 和 `frontend.py` 定义普通公开函数 `def function_name(**kwargs)`。plan 的 task name 或 frontend
+请求的 action name 选择该函数；两个模块首次使用才导入，之后与 router 共用 Cell。缺失模块正常表示该可选入口不可用。
+
+可选 `frontend.json`：
 
 ```json
 {"name":"example","static_root":"frontend/dist"}
 ```
 
-它只声明frontend registration，缺失表示不注册；lifecycle没有动态register/unregister。除此之外不存在通用`manifest.json`、编号
-crawler、同号codec、逐文件append-only registry或request/action dispatcher。
+缺失表示不注册 frontend。浏览器文件必须在 source commit 中，activation 只物化已提交的 bytes，不运行构建；
+lifecycle 不提供动态 frontend register/unregister。
 
 ## Package 0
 
@@ -46,31 +76,27 @@ scripts/site_packages/0/
 └── no_fetch_site.py
 ```
 
-Package 0 是主项目 Git 与当前应用 deployment source 的一部分。runtime 直接读取这份源码；Site-AI workflow/API 不为它创建
-candidate、Git revision ref、独立 deployment、source digest 或 current pointer，也不能修改或删除它。
+Package 0 随主项目 Git 与应用 deployment 发布。router 根据 blacklist 选择默认单例或 no-fetch 单例；
+no-fetch 不准入 URL，manual GET/POST 不发起网络抓取。Site-AI workflow 不修改或删除 Package 0。
 
-## 非零 Package 的 Source 与 Runtime
+## 非零 package 的 source 与运行数据
 
 ```text
-ordinary writable candidate directory
-└── <job workspace>/...
-
-shared bare packages.git
-├── refs/jobs/<job_id>/<claim_epoch>/current
-├── refs/jobs/<job_id>/<claim_epoch>/best
-└── refs/packages/<package_id>/revisions/<commit_oid>
-
-rebuildable runtime cache
-└── runtime/releases/<package_id>/<commit_oid>/...
-
-rebuildable browser bytes
-└── frontend/<revision>/...
+<package state root>/
+├── packages.git/
+│   ├── refs/jobs/<job_id>/<claim_epoch>/current
+│   └── refs/packages/<package_id>/revisions/<commit_oid>
+├── candidates/<job_id>/claims/<claim_epoch>/work/...
+├── resources/<package_id>/...
+└── runtime/
+    ├── releases/<package_id>/<commit_oid>/...
+    ├── pycache/...                 # Cell 的字节码缓存，可重建
+    └── frontend/releases/...
 ```
 
-模型只编辑普通 candidate 目录；宿主用 job-private Git index 生成或复用 exact commit，并把
-`llm_jobs.candidate_commit_oid` 更新为该 revision。job `current/best` ref 与 immutable revision ref 只维持 Git object
-reachability，不表达 current/accepted 业务状态。
+模型编辑普通 candidate 目录；宿主提交 exact commit，并把 `llm_jobs.candidate_commit_oid` 更新为该 revision。
+Git refs 维持对象可达性，`site_ai_packages.current_commit_oid` 决定当前运行 source。export 缺失时可由 Git 重建。
 
-非零 package 的当前运行 revision 只由数据库 `site_ai_packages.current_commit_oid` 决定。runtime 从该 commit 的导出缓存加载，
-缓存缺失时由 `packages.git` 重建；operation pin commit 直至结束。不存在 moving accepted ref、runtime current pointer、candidate
-tree digest、bytes snapshot 或 request-time 整目录完整性扫描。
+`current.resources()` 指向 source 之外的持久目录，跨调用和 revision 保留，也不因 validation 回滚而删除。
+`current.scratch()` 只属于当前调用。一个 Cell 固定加载一个 source revision，更新通过 drain 关闭整个旧 Cell 后，
+在下一次调用中懒加载新的 current commit。

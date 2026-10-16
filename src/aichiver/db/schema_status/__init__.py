@@ -3,7 +3,7 @@ from aichiver.db.schema_status.report import (
     build_schema_status,
 )
 from aichiver.db.schema_status.reset import reset_schema
-from aichiver.db.schema_status.tables import PROJECT_SECOND_FUNCTION_SQL
+from aichiver.db.schema import PROJECT_SECOND_FUNCTION_SQL
 
 __all__ = [
     "FINAL_SCHEMA_REVISION",

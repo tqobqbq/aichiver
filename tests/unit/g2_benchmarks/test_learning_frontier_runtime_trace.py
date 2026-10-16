@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
@@ -25,6 +24,7 @@ from benchmarks.g2.learning_frontier.runtime_trace import (
     FrameTerminalKind,
     LearningCycleEvent,
     MAX_RUNTIME_EVENTS,
+    MAX_RUNTIME_IDENTIFIER_LENGTH,
     MAX_RUNTIME_TRACE_BYTES,
     QueueCycleEvent,
     RUNTIME_TRACE_PROFILE,
@@ -50,10 +50,9 @@ from benchmarks.g2.learning_frontier.runtime_trace import (
     decode_and_verify_runtime_trace,
     decode_runtime_trace_run_profile,
     runtime_case_id,
-    runtime_case_oracle_sha256,
-    runtime_event_id,
-    runtime_event_oracle_sha256,
-    sweep_case_subject_sha256,
+    runtime_case_oracle_facts,
+    runtime_event_oracle_facts,
+    sweep_case_subject_id,
 )
 from benchmarks.g2.learning_frontier.runtime_trace_wrappers import (
     DbCycleProbe,
@@ -107,22 +106,51 @@ def test_run_profile_freezes_typed_case_census_and_round_trips_canonically() -> 
             challenge_id=profile.challenge_id,
             kind=RuntimeEventKind(case["kind"]),
             ordinal=case["ordinal"],
-            scenario=_wire_scenario(case["kind"], case["scenario"]),
-            mode=RuntimeLearningMode(case["mode"]),
-            subject_sha256=case["subject_sha256"],
-            oracle_sha256=case["oracle_sha256"],
         )
         for case in payload["cases"]
     )
     assert decode_runtime_trace_run_profile(profile.payload) == profile
-    assert hashlib.sha256(profile.payload).hexdigest() == profile.sha256
+
+
+@pytest.mark.parametrize("character", ("x", "界"))
+def test_run_profile_rejects_oversized_derived_case_id_at_construction(
+    character: str,
+) -> None:
+    profile = _profile()
+
+    with pytest.raises(LearningFrontierInputError, match="case_id") as captured:
+        replace(profile, challenge_id=character * MAX_RUNTIME_IDENTIFIER_LENGTH)
+
+    assert captured.value.code == "runtime_trace_value_invalid"
+
+
+@pytest.mark.parametrize("field", ("apex_group", "template_group"))
+def test_grouping_rejects_oversized_derived_stratum_at_construction(field: str) -> None:
+    group = _group(RuntimeWorkload.EXTRACTION_RPC)
+
+    with pytest.raises(LearningFrontierInputError, match="stratum") as captured:
+        replace(group, **{field: "x" * MAX_RUNTIME_IDENTIFIER_LENGTH})
+
+    assert captured.value.code == "runtime_trace_value_invalid"
+
+
+def test_sweep_subject_identity_rejects_oversized_combined_coordinates() -> None:
+    with pytest.raises(LearningFrontierInputError, match="subject_id") as captured:
+        sweep_case_subject_id(
+            round_id="x" * MAX_RUNTIME_IDENTIFIER_LENGTH,
+            candidate_id="candidate",
+            transition_chain_id="transition-chain",
+            transition_index=0,
+        )
+
+    assert captured.value.code == "runtime_trace_value_invalid"
 
 
 def test_run_profile_rejects_singleton_strata_workload_drift_and_derived_tamper() -> None:
     group = _group(RuntimeWorkload.EXTRACTION_RPC)
     with pytest.raises(LearningFrontierInputError, match="singleton"):
         RuntimeTraceRunProfile(
-            challenge_id=_digest("challenge"),
+            challenge_id="challenge",
             budget=TraceBudget(max_events=2, max_bytes=MAX_RUNTIME_TRACE_BYTES),
             minimum_cases_per_stratum=1,
             cases=(
@@ -132,8 +160,8 @@ def test_run_profile_rejects_singleton_strata_workload_drift_and_derived_tamper(
                     grouping=group,
                     scenario=RuntimeCaseScenario.MEASUREMENT,
                     mode=RuntimeLearningMode.SHADOW,
-                    subject_sha256=_digest("rpc-subject"),
-                    oracle_sha256=_digest("oracle"),
+                    subject_id="rpc-subject",
+                    oracle_facts={},
                 ),
             ),
         )
@@ -144,8 +172,8 @@ def test_run_profile_rejects_singleton_strata_workload_drift_and_derived_tamper(
             grouping=_group(RuntimeWorkload.FRONTIER),
             scenario=RuntimeCaseScenario.MEASUREMENT,
             mode=RuntimeLearningMode.ACTIVE,
-            subject_sha256=_digest("db-subject"),
-            oracle_sha256=_digest("oracle"),
+            subject_id="db-subject",
+            oracle_facts={},
         )
     with pytest.raises(LearningFrontierInputError, match="cannot provide"):
         RuntimeCasePlan(
@@ -154,8 +182,8 @@ def test_run_profile_rejects_singleton_strata_workload_drift_and_derived_tamper(
             grouping=group,
             scenario=RuntimeCaseScenario.MEASUREMENT,
             mode=RuntimeLearningMode.ACTIVE,
-            subject_sha256=_digest("rpc-subject"),
-            oracle_sha256=_digest("oracle"),
+            subject_id="rpc-subject",
+            oracle_facts={},
         )
     duplicate_subject = tuple(
         RuntimeCasePlan(
@@ -164,21 +192,21 @@ def test_run_profile_rejects_singleton_strata_workload_drift_and_derived_tamper(
             grouping=group,
             scenario=RuntimeCaseScenario.MEASUREMENT,
             mode=RuntimeLearningMode.SHADOW,
-            subject_sha256=_digest("same-rpc-subject"),
-            oracle_sha256=_digest(f"oracle-{ordinal}"),
+            subject_id="same-rpc-subject",
+            oracle_facts={},
         )
         for ordinal in range(2)
     )
     with pytest.raises(LearningFrontierInputError, match="kind/subject"):
         RuntimeTraceRunProfile(
-            challenge_id=_digest("challenge"),
+            challenge_id="challenge",
             budget=TraceBudget(2, MAX_RUNTIME_TRACE_BYTES),
             minimum_cases_per_stratum=2,
             cases=duplicate_subject,
         )
 
     raw = json.loads(_profile().payload)
-    raw["cases"][0]["stratum"] = _digest("attacker-selected-singleton")
+    raw["cases"][0]["stratum"] = "attacker-selected-singleton"
     tampered = json.dumps(raw, sort_keys=True, separators=(",", ":")).encode("ascii")
     with pytest.raises(LearningFrontierInputError, match="not canonical"):
         decode_runtime_trace_run_profile(tampered)
@@ -224,20 +252,20 @@ def test_run_profile_rejects_incomplete_security_scenario_matrices(
             grouping=_group(_workload(kind)),
             scenario=scenario,
             mode=_mode(kind),
-            subject_sha256=_planned_subject(kind, ordinal, scenario),
-            oracle_sha256=_planned_oracle(
+            subject_id=_planned_subject(kind, ordinal, scenario),
+            oracle_facts=_planned_oracle(
                 kind,
                 ordinal,
                 scenario,
                 mode=_mode(kind),
-                subject_sha256=_planned_subject(kind, ordinal, scenario),
+                subject_id=_planned_subject(kind, ordinal, scenario),
             ),
         )
         for ordinal, scenario in enumerate(scenarios)
     )
     with pytest.raises(LearningFrontierInputError, match="must freeze"):
         RuntimeTraceRunProfile(
-            challenge_id=_digest("challenge"),
+            challenge_id="challenge",
             budget=TraceBudget(len(plans), MAX_RUNTIME_TRACE_BYTES),
             minimum_cases_per_stratum=2,
             cases=plans,
@@ -273,18 +301,99 @@ def test_collector_canonicalizes_parallel_order_and_strong_decoder_rechecks_it()
     assert [event["case_id"] for event in payload["events"]] == sorted(
         event.case_id for event in events
     )
-    assert all(
-        event["event_id"]
-        == runtime_event_id(
-                kind=RuntimeEventKind(event["kind"]),
-                case_id=event["case_id"],
-                stratum=event["stratum"],
-                mode=RuntimeLearningMode(event["mode"]),
-                subject_sha256=event["subject_sha256"],
-                facts=event["facts"],
-        )
-        for event in payload["events"]
+    assert all(event["event_id"] == event["case_id"] for event in payload["events"])
+
+
+def test_structured_oracle_and_observations_are_frozen_before_collection() -> None:
+    insertion = [101, 102]
+    dispatch = {"selected_ids": [101], "urgent": True}
+    oracle = {
+        "baseline_insertion": insertion,
+        "baseline_inserted_count": 2,
+        "baseline_dispatch": dispatch,
+        "baseline_dispatched_count": 1,
+    }
+    profile = RuntimeTraceRunProfile(
+        challenge_id="structured-operations",
+        budget=TraceBudget(2, MAX_RUNTIME_TRACE_BYTES),
+        minimum_cases_per_stratum=2,
+        cases=tuple(
+            RuntimeCasePlan(
+                kind=RuntimeEventKind.SHADOW_CASE,
+                ordinal=ordinal,
+                grouping=_group(RuntimeWorkload.OPERATION),
+                scenario=RuntimeCaseScenario.MEASUREMENT,
+                mode=RuntimeLearningMode.SHADOW,
+                subject_id=f"operation-{ordinal}",
+                oracle_facts=oracle,
+            )
+            for ordinal in range(2)
+        ),
     )
+    observed = OperationOutcome(insertion, 2, dispatch, 1)
+    insertion.append(999)
+    dispatch["selected_ids"].append(999)
+    oracle["baseline_inserted_count"] = 3
+
+    events = tuple(
+        OperationProbe.shadow_case(
+            case=case,
+            mode=case.mode,
+            subject_id=case.subject_id,
+            baseline=observed,
+            learned=observed,
+        )
+        for case in profile.expected_cases
+    )
+    assert events[0].facts["baseline_insertion"] == [101, 102]
+    assert events[0].facts["baseline_dispatch"] == {"selected_ids": [101], "urgent": True}
+    assert profile.cases[0].oracle_facts["baseline_inserted_count"] == 2
+    with pytest.raises(TypeError):
+        profile.cases[0].oracle_facts["baseline_inserted_count"] = 9
+
+    bindings = _bindings(profile)
+    collector = RuntimeTraceCollector(bindings=bindings, run_profile=profile)
+    for event in events:
+        collector.append(event)
+    artifact = collector.finalize()
+    decoded = decode_and_verify_runtime_trace(
+        artifact.payload, bindings=bindings, run_profile=profile,
+    )
+    assert decoded.events == events
+
+    changed = replace(
+        events[0], baseline_dispatch={"selected_ids": [101], "urgent": 1},
+    )
+    rejecting = RuntimeTraceCollector(bindings=bindings, run_profile=profile)
+    with pytest.raises(LearningFrontierInputError) as mismatch:
+        rejecting.append(changed)
+    assert mismatch.value.code == "runtime_trace_case_mismatch"
+
+
+def test_binding_rejects_changed_oracle_despite_unchanged_case_identity() -> None:
+    original = _profile()
+    changed = replace(
+        original,
+        cases=tuple(
+            replace(plan, oracle_facts={**plan.oracle_facts, "baseline_inserted_count": 9})
+            if plan.kind is RuntimeEventKind.SHADOW_CASE
+            else plan
+            for plan in original.cases
+        ),
+    )
+    assert [case.case_id for case in original.expected_cases] == [
+        case.case_id for case in changed.expected_cases
+    ]
+    with pytest.raises(LearningFrontierInputError) as mismatch:
+        RuntimeTraceCollector(bindings=_bindings(original), run_profile=changed)
+    assert mismatch.value.code == "runtime_trace_run_profile_mismatch"
+
+
+def test_case_oracle_has_no_field_for_hidden_gold() -> None:
+    plan = _profile().cases[0]
+    with pytest.raises(LearningFrontierInputError) as invalid:
+        replace(plan, oracle_facts={**plan.oracle_facts, "gold": {"label": 1}})
+    assert invalid.value.code == "runtime_trace_oracle_invalid"
 
 
 def test_failure_urgency_assertion_uses_only_its_frozen_scenario() -> None:
@@ -344,7 +453,7 @@ def test_failure_urgency_assertion_uses_only_its_frozen_scenario() -> None:
         "online_propensity_claimed",
         "acquired",
         "released",
-        "terminal_path_sha256",
+        "terminal_path",
         "never_attempted_before",
         "attempted_after",
         "bytes",
@@ -385,10 +494,10 @@ def test_missing_extra_duplicate_and_late_cases_fail_closed() -> None:
     extra = RuntimeTraceCollector(bindings=bindings, run_profile=profile)
     rpc_case = profile.case(RuntimeEventKind.RPC_CALL, 0)
     unplanned = _rpc_event(
-        case_id=_digest("unplanned"),
+        case_id="unplanned",
         stratum=rpc_case.stratum,
         mode=rpc_case.mode,
-        subject_sha256=rpc_case.subject_sha256,
+        subject_id=rpc_case.subject_id,
     )
     with pytest.raises(LearningFrontierInputError) as outside:
         extra.append(unplanned)
@@ -407,7 +516,7 @@ def test_missing_extra_duplicate_and_late_cases_fail_closed() -> None:
     rpc_event = next(event for event in events if type(event) is RpcCallEvent)
     with pytest.raises(LearningFrontierInputError) as subject_mismatch:
         wrong_subject.append(
-            replace(rpc_event, subject_sha256=_digest("different-subject"))
+            replace(rpc_event, subject_id="different-subject")
         )
     assert subject_mismatch.value.code == "runtime_trace_case_mismatch"
 
@@ -423,7 +532,7 @@ def test_missing_extra_duplicate_and_late_cases_fail_closed() -> None:
                     committed.case_id,
                     committed.stratum,
                     committed.mode,
-                    committed.subject_sha256,
+                    committed.subject_id,
                     RootTransactionOutcome.ROLLED_BACK,
                 0,
                 1,
@@ -452,7 +561,7 @@ def test_byte_overflow_is_permanent_and_cannot_be_finalized_as_truncation() -> N
         reference.append(event)
     exact_bytes = reference.finalize().byte_count
 
-    tight_profile = _profile(max_bytes=exact_bytes - 1)
+    tight_profile = _profile(max_bytes=exact_bytes - 64)
     tight = RuntimeTraceCollector(bindings=_bindings(tight_profile), run_profile=tight_profile)
     with pytest.raises(LearningFrontierInputError) as overflow:
         for event in _events(tight_profile):
@@ -479,7 +588,7 @@ def test_never_attempted_horizon_requires_consecutive_rounds() -> None:
     plans = tuple(
         replace(
             plan,
-            oracle_sha256=runtime_event_oracle_sha256(planned_tamper),
+            oracle_facts=runtime_event_oracle_facts(planned_tamper),
         )
         if plan.kind is RuntimeEventKind.SWEEP_CASE
         and plan.ordinal == original_profile.case(
@@ -589,23 +698,23 @@ def test_stale_retry_chain_must_end_in_its_prefrozen_applied_transition() -> Non
         if type(event) is SweepCaseEvent
         and event.scenario is SweepScenario.ROLLOVER_APPLIED
     )
-    different_chain = _digest("different-rollover-chain")
-    different_subject = sweep_case_subject_sha256(
-        round_sha256=applied.round_sha256,
-        candidate_sha256=applied.candidate_sha256,
-        transition_chain_sha256=different_chain,
+    different_chain = "different-rollover-chain"
+    different_subject = sweep_case_subject_id(
+        round_id=applied.round_id,
+        candidate_id=applied.candidate_id,
+        transition_chain_id=different_chain,
         transition_index=applied.transition_index,
     )
     prototype = replace(
         applied,
-        subject_sha256=different_subject,
-        transition_chain_sha256=different_chain,
+        subject_id=different_subject,
+        transition_chain_id=different_chain,
     )
     plans = tuple(
         replace(
             plan,
-            subject_sha256=different_subject,
-            oracle_sha256=runtime_event_oracle_sha256(prototype),
+            subject_id=different_subject,
+            oracle_facts=runtime_event_oracle_facts(prototype),
         )
         if plan.kind is RuntimeEventKind.SWEEP_CASE
         and plan.ordinal == original_profile.case(
@@ -719,6 +828,18 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
     assert mismatch.value.code == "runtime_trace_case_mismatch"
 
 
+def test_sweep_cursor_comparison_preserves_json_scalar_types() -> None:
+    case = _scenario_case(
+        _profile(), RuntimeEventKind.SWEEP_CASE, SweepScenario.CONTROLLER_OVERSHOOT,
+    )
+    with pytest.raises(LearningFrontierInputError, match="cursor transition"):
+        replace(
+            _event(case),
+            expected_cursor_after={"cursor": 1},
+            observed_cursor_after={"cursor": True},
+        )
+
+
 @pytest.mark.parametrize(
     ("kind", "build"),
     [
@@ -728,7 +849,7 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
                     case.case_id,
                     case.stratum,
                     case.mode,
-                    case.subject_sha256,
+                    case.subject_id,
                     RootTransactionOutcome.COMMITTED,
                 0,
                 1,
@@ -742,8 +863,8 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
                     case.case_id,
                     case.stratum,
                     case.mode,
-                    case.subject_sha256,
-                    case.subject_sha256,
+                    case.subject_id,
+                    case.subject_id,
                     FrameTerminalKind.DIRECT_ONLY_COMPLETED,
                 0,
                 0,
@@ -758,8 +879,8 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
                 case.case_id,
                 case.stratum,
                 case.mode,
-                case.subject_sha256,
-                case.subject_sha256,
+                case.subject_id,
+                case.subject_id,
                 FrameTerminalKind.DIRECT_ONLY_COMPLETED,
                 1,
                 1,
@@ -774,8 +895,8 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
                     case.case_id,
                     case.stratum,
                     case.mode,
-                    case.subject_sha256,
-                    case.subject_sha256,
+                    case.subject_id,
+                    case.subject_id,
                     FrameTerminalKind.DIRECT_ONLY_COMPLETED,
                 2,
                 2,
@@ -790,7 +911,7 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
                     case.case_id,
                     case.stratum,
                     case.mode,
-                    case.subject_sha256,
+                    case.subject_id,
                     0,
                     0,
                     0,
@@ -803,7 +924,7 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
                     case.case_id,
                     case.stratum,
                     case.mode,
-                    case.subject_sha256,
+                    case.subject_id,
                     1,
                     0,
                     0,
@@ -817,16 +938,16 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
                     case_id=case.case_id,
                     stratum=case.stratum,
                     mode=RuntimeLearningMode.ACTIVE,
-                    subject_sha256=sweep_case_subject_sha256(
-                        round_sha256=_digest("round"),
-                        candidate_sha256=_digest("candidate"),
-                        transition_chain_sha256=_digest("chain"),
+                    subject_id=sweep_case_subject_id(
+                        round_id="round",
+                        candidate_id="candidate",
+                        transition_chain_id="chain",
                         transition_index=0,
                     ),
-                    round_sha256=_digest("round"),
-                candidate_sha256=_digest("candidate"),
+                    round_id="round",
+                candidate_id="candidate",
                 scenario=SweepScenario.FAILURE_INVARIANCE,
-                transition_chain_sha256=_digest("chain"),
+                transition_chain_id="chain",
                 transition_index=0,
                 transition_length=1,
                 expected_transition_terminal_count=1,
@@ -835,12 +956,12 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
                 threshold_before=1,
                 expected_threshold_after=1,
                 observed_threshold_after=1,
-                expected_fixed_tail_sha256=_digest("tail"),
-                observed_fixed_tail_sha256=_digest("tail"),
-                expected_policy_sha256=_digest("policy"),
-                observed_policy_sha256=_digest("policy"),
-                expected_round_facts_sha256=_digest("facts"),
-                observed_round_facts_sha256=_digest("facts"),
+                expected_fixed_tail="tail",
+                observed_fixed_tail="tail",
+                expected_policy="policy",
+                observed_policy="policy",
+                expected_round_facts="facts",
+                observed_round_facts="facts",
                 cas_outcome=SweepCasOutcome.APPLIED,
                 horizon_index=0,
                 horizon_length=1,
@@ -853,9 +974,9 @@ def test_sweep_oracle_binds_controller_and_cas_inputs() -> None:
                 process_failures=0,
                 urgency_without_failure=50,
                 urgency_with_failure=50,
-                cursor_before_sha256=_digest("cursor-before"),
-                expected_cursor_after_sha256=_digest("cursor-after"),
-                observed_cursor_after_sha256=_digest("cursor-after"),
+                cursor_before="cursor-before",
+                expected_cursor_after="cursor-after",
+                observed_cursor_after="cursor-after",
                 expected_cursor_advance_count=1,
                 observed_cursor_advance_count=1,
                 expected_retry_count=0,
@@ -876,10 +997,10 @@ def test_assertion_cases_require_non_vacuous_preconditions(kind, build) -> None:
 def test_huge_numeric_facts_fail_with_the_typed_input_error() -> None:
     with pytest.raises(LearningFrontierInputError) as timing:
         RpcCallEvent(
-            _digest("case"),
-            _digest("stratum"),
+            "case",
+            "stratum",
             RuntimeLearningMode.SHADOW,
-            _digest("subject"),
+            "subject",
             1,
             10**400,
             1,
@@ -892,15 +1013,15 @@ def test_huge_numeric_facts_fail_with_the_typed_input_error() -> None:
 
     with pytest.raises(LearningFrontierInputError) as value:
         TrainingCaseEvent(
-            _digest("case"),
-            _digest("stratum"),
+            "case",
+            "stratum",
             RuntimeLearningMode.TRAINING,
-            _digest("subject"),
+            "subject",
             10**400,
             0.0,
             0.0,
-            _digest("direct"),
-            _digest("served"),
+            "direct",
+            "served",
         )
     assert value.value.code == "runtime_trace_value_invalid"
 
@@ -917,7 +1038,7 @@ def test_rpc_and_learning_wrappers_derive_facts_without_retaining_payloads(
     rpc = RpcCallProbe(
         case=rpc_case,
         mode=rpc_case.mode,
-        subject_sha256=rpc_case.subject_sha256,
+        subject_id=rpc_case.subject_id,
     )
     extracted = rpc.run_extraction(lambda: ["https://sensitive.example/path"])
     response = rpc.run_rpc(lambda: {"dom": "private content"})
@@ -932,7 +1053,7 @@ def test_rpc_and_learning_wrappers_derive_facts_without_retaining_payloads(
     learning = LearningCycleProbe(
         case=learning_case,
         mode=learning_case.mode,
-        subject_sha256=learning_case.subject_sha256,
+        subject_id=learning_case.subject_id,
     )
     assert learning.run_update(lambda: "private model") == "private model"
     assert learning.run_checkpoint(lambda: b"private checkpoint") == b"private checkpoint"
@@ -976,17 +1097,17 @@ def test_expansion_probe_derives_closed_receipts_from_one_operation() -> None:
     exact_value, exact = ExpansionUpdateProbe(
         case=exact_case,
         mode=exact_case.mode,
-        subject_sha256=exact_case.subject_sha256,
+        subject_id=exact_case.subject_id,
     ).run_exact_update(lambda: "private exact update")
     lower_value, lower = ExpansionUpdateProbe(
         case=lower_case,
         mode=lower_case.mode,
-        subject_sha256=lower_case.subject_sha256,
+        subject_id=lower_case.subject_id,
     ).run_lower_bound_telemetry(lambda: b"private lower-bound telemetry")
     weak_probe = ExpansionUpdateProbe(
         case=weak_case,
         mode=weak_case.mode,
-        subject_sha256=weak_case.subject_sha256,
+        subject_id=weak_case.subject_id,
     )
     weak_value, weak = weak_probe.run_top1_weak_update(
         lambda: WeightedUpdateResult("private weak update", 250_000)
@@ -1009,7 +1130,7 @@ def test_expansion_probe_derives_closed_receipts_from_one_operation() -> None:
 
 def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> None:
     profile = _profile()
-    cursor = _digest("cursor")
+    cursor = "cursor"
     shadow_case = profile.case(RuntimeEventKind.SHADOW_CASE, 0)
     commit_case = _scenario_case(
         profile,
@@ -1038,18 +1159,18 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
         OperationProbe.shadow_case(
             case=shadow_case,
             mode=shadow_case.mode,
-            subject_sha256=shadow_case.subject_sha256,
+            subject_id=shadow_case.subject_id,
             baseline=OperationOutcome(
-                _digest("insertions"), 1, _digest("dispatches"), 0
+                "insertions", 1, "dispatches", 0
             ),
             learned=OperationOutcome(
-                _digest("insertions"), 1, _digest("dispatches"), 0
+                "insertions", 1, "dispatches", 0
             ),
         ),
         OperationProbe.commit_case(
             case=commit_case,
             mode=commit_case.mode,
-            subject_sha256=commit_case.subject_sha256,
+            subject_id=commit_case.subject_id,
             root_outcome=RootTransactionOutcome.ROLLED_BACK,
             eligible_updates_before=0,
             eligible_updates_after=1,
@@ -1059,29 +1180,29 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
         OperationProbe.training_case(
             case=training_case,
             mode=RuntimeLearningMode.TRAINING,
-            subject_sha256=training_case.subject_sha256,
+            subject_id=training_case.subject_id,
             direct_value=40.0,
             one_hop_value=80.0,
             served_value=40.0,
-            direct_decision_sha256=_digest("direct-decision"),
-            served_decision_sha256=_digest("direct-decision"),
+            direct_decision="direct-decision",
+            served_decision="direct-decision",
         ),
         OperationProbe.admission_case(
             case=admission_case,
             mode=admission_case.mode,
-            subject_sha256=admission_case.subject_sha256,
-            fast_override_selection_sha256=_digest("selection"),
-            normal_persist_path_sha256=_digest("persist-path"),
-            observed_persist_path_sha256=_digest("persist-path"),
-            persist_invocation_sha256=_digest("invocation"),
-            insert_result_sha256=_digest("insert-result"),
-            disabled_decision_sha256=_digest("baseline-decision"),
-            baseline_decision_sha256=_digest("baseline-decision"),
+            subject_id=admission_case.subject_id,
+            fast_override_selection="selection",
+            normal_persist_path="persist-path",
+            observed_persist_path="persist-path",
+            persist_invocation="invocation",
+            insert_result="insert-result",
+            disabled_decision="baseline-decision",
+            baseline_decision="baseline-decision",
         ),
         FrontierProbe.resource_snapshot(
             case=resource_case,
             mode=resource_case.mode,
-            subject_sha256=resource_case.subject_sha256,
+            subject_id=resource_case.subject_id,
             ticket_live=1,
             frame_live=2,
             normal_backlog_waiting=4,
@@ -1090,7 +1211,7 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
         FrontierProbe.queue_cycle(
             case=queue_case,
             mode=queue_case.mode,
-            subject_sha256=queue_case.subject_sha256,
+            subject_id=queue_case.subject_id,
             queue_attempts=4,
             queue_full=1,
             queue_dropped=1,
@@ -1100,11 +1221,11 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
         FrontierProbe.sweep_case(
             case=sweep_case,
             mode=sweep_case.mode,
-            round_sha256=_digest(f"round-{sweep_case.ordinal}"),
-            candidate_sha256=_digest("candidate-controller_overshoot"),
+            round_id=f"round-{sweep_case.ordinal}",
+            candidate_id="candidate-controller_overshoot",
             scenario=SweepScenario.CONTROLLER_OVERSHOOT,
-            transition_chain_sha256=sweep_transition[
-                "transition_chain_sha256"
+            transition_chain_id=sweep_transition[
+                "transition_chain_id"
             ],
             transition_index=0,
             transition_length=1,
@@ -1114,12 +1235,12 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
             threshold_before=400_000,
             expected_threshold_after=500_000,
             observed_threshold_after=500_000,
-            expected_fixed_tail_sha256=_digest("fixed-tail"),
-            observed_fixed_tail_sha256=_digest("fixed-tail"),
-            expected_policy_sha256=_digest("policy"),
-            observed_policy_sha256=_digest("policy"),
-            expected_round_facts_sha256=_digest("round-facts"),
-            observed_round_facts_sha256=_digest("round-facts"),
+            expected_fixed_tail="fixed-tail",
+            observed_fixed_tail="fixed-tail",
+            expected_policy="policy",
+            observed_policy="policy",
+            expected_round_facts="round-facts",
+            observed_round_facts="round-facts",
             cas_outcome=SweepCasOutcome.APPLIED,
             horizon_index=0,
             horizon_length=1,
@@ -1132,9 +1253,9 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
             process_failures=0,
             urgency_without_failure=800_000,
             urgency_with_failure=800_000,
-            cursor_before_sha256=_digest("cursor-before"),
-            expected_cursor_after_sha256=cursor,
-            observed_cursor_after_sha256=cursor,
+            cursor_before="cursor-before",
+            expected_cursor_after=cursor,
+            observed_cursor_after=cursor,
             expected_cursor_advance_count=1,
             observed_cursor_advance_count=1,
             expected_retry_count=0,
@@ -1147,7 +1268,7 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
         FrontierProbe.frame_case(
             case=frame_case,
             mode=frame_case.mode,
-            frame_token_sha256=frame_case.subject_sha256,
+            frame_token_id=frame_case.subject_id,
             terminal_kind=FrameTerminalKind.DIRECT_ONLY_COMPLETED,
             acquired_count=1,
             terminal_count=1,
@@ -1161,7 +1282,7 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
         FrontierProbe.frame_case(
             case=profile.case(RuntimeEventKind.QUEUE_CYCLE, 0),
             mode=RuntimeLearningMode.EXPANSION_ACTIVE,
-            frame_token_sha256=_digest("frame-token"),
+            frame_token_id="frame-token",
             terminal_kind=FrameTerminalKind.DIRECT_ONLY_COMPLETED,
             acquired_count=1,
             terminal_count=1,
@@ -1174,7 +1295,7 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
     db = DbCycleProbe(
         case=db_case,
         mode=db_case.mode,
-        subject_sha256=db_case.subject_sha256,
+        subject_id=db_case.subject_id,
     )
     rows = db.run_query(lambda: (b"a" * 32, b"b" * 32, b"c" * 64))
     assert len(rows) == 3
@@ -1193,7 +1314,7 @@ def test_operation_frontier_and_db_probes_accept_only_expected_typed_cases() -> 
     missing = DbCycleProbe(
         case=missing_case,
         mode=missing_case.mode,
-        subject_sha256=missing_case.subject_sha256,
+        subject_id=missing_case.subject_id,
     )
     with pytest.raises(LearningFrontierInputError, match="tuple of bytes"):
         missing.run_query(lambda: ("private row",))  # type: ignore[return-value]
@@ -1265,15 +1386,15 @@ def test_budget_and_artifact_hard_caps_reject_invalid_values() -> None:
     with pytest.raises(LearningFrontierInputError):
         TraceBudget(1, MAX_RUNTIME_TRACE_BYTES + 1)
     with pytest.raises(LearningFrontierInputError):
-        RuntimeTraceArtifact(b"{}", _digest("wrong"), 0)
+        RuntimeTraceArtifact(b"{}", MAX_RUNTIME_EVENTS + 1)
     with pytest.raises(TypeError):
         FinalizedRuntimeTrace()  # type: ignore[call-arg]
     with pytest.raises(LearningFrontierInputError):
         RpcCallEvent(
-            _digest("case"),
-            _digest("stratum"),
+            "case",
+            "stratum",
             RuntimeLearningMode.SHADOW,
-            _digest("subject"),
+            "subject",
             1,
             float("nan"),
             True,
@@ -1303,13 +1424,13 @@ def _profile(*, max_bytes: int = MAX_RUNTIME_TRACE_BYTES) -> RuntimeTraceRunProf
                 grouping=_group(_workload(kind)),
                 scenario=scenario,  # type: ignore[arg-type]
                 mode=selected_mode,
-                subject_sha256=subject,
-                oracle_sha256=_planned_oracle(
+                subject_id=subject,
+                oracle_facts=_planned_oracle(
                     kind,
                     ordinal,
                     scenario,
                     mode=selected_mode,
-                    subject_sha256=subject,
+                    subject_id=subject,
                 ),
             )
         )
@@ -1362,7 +1483,7 @@ def _profile(*, max_bytes: int = MAX_RUNTIME_TRACE_BYTES) -> RuntimeTraceRunProf
             for ordinal in range(2):
                 add(kind, ordinal, RuntimeCaseScenario.MEASUREMENT)
     return RuntimeTraceRunProfile(
-        challenge_id=_digest("pretrace-challenge-id"),
+        challenge_id="pretrace-challenge-id",
         budget=TraceBudget(max_events=len(plans), max_bytes=max_bytes),
         minimum_cases_per_stratum=2,
         cases=tuple(plans),
@@ -1371,15 +1492,8 @@ def _profile(*, max_bytes: int = MAX_RUNTIME_TRACE_BYTES) -> RuntimeTraceRunProf
 
 def _bindings(profile: RuntimeTraceRunProfile) -> RuntimeTraceBindings:
     return RuntimeTraceBindings(
-        input_sha256=_digest("input"),
-        gold_sha256=hashlib.sha256(b"unrevealed-gold-content").hexdigest(),
-        rollout_policy_sha256=_digest("policy"),
-        experiment_config_sha256=_digest("experiment"),
-        code_sha256=_digest("code"),
-        feature_schema_sha256=_digest("feature-schema"),
-        model_sha256=_digest("model"),
-        environment_sha256=_digest("environment"),
-        run_profile_sha256=profile.sha256,
+        challenge_id=profile.challenge_id,
+        run_profile=profile,
     )
 
 
@@ -1413,13 +1527,13 @@ def _event(case):
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
+            case.subject_id,
         ),
         RuntimeEventKind.LEARNING_CYCLE: lambda: LearningCycleEvent(
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
+            case.subject_id,
             2,
             0.1,
             1,
@@ -1429,7 +1543,7 @@ def _event(case):
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
+            case.subject_id,
             1,
             1,
             2,
@@ -1439,7 +1553,7 @@ def _event(case):
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
+            case.subject_id,
             4,
             1,
             1,
@@ -1450,7 +1564,7 @@ def _event(case):
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
+            case.subject_id,
             2,
             3,
             40,
@@ -1459,13 +1573,13 @@ def _event(case):
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
-            _digest("insertions"),
-            _digest("insertions"),
+            case.subject_id,
+            "insertions",
+            "insertions",
             1,
             1,
-            _digest("dispatches"),
-            _digest("dispatches"),
+            "dispatches",
+            "dispatches",
             1,
             1,
         ),
@@ -1473,7 +1587,7 @@ def _event(case):
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
+            case.subject_id,
             case.scenario,
             0,
             1,
@@ -1484,18 +1598,18 @@ def _event(case):
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
+            case.subject_id,
             40.0,
             80.0,
             40.0,
-            _digest("direct-decision"),
-            _digest("direct-decision"),
+            "direct-decision",
+            "direct-decision",
         ),
         RuntimeEventKind.EXPANSION_UPDATE_CASE: lambda: ExpansionUpdateCaseEvent(
             case_id=case.case_id,
             stratum=case.stratum,
             mode=case.mode,
-            subject_sha256=case.subject_sha256,
+            subject_id=case.subject_id,
             scenario=case.scenario,
             **_expansion_fixture(case.scenario),
         ),
@@ -1503,28 +1617,28 @@ def _event(case):
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
-            _digest("selection"),
-            _digest("persist-path"),
-            _digest("persist-path"),
-            _digest("invocation"),
-            _digest("insert-result"),
-            _digest("baseline-decision"),
-            _digest("baseline-decision"),
+            case.subject_id,
+            "selection",
+            "persist-path",
+            "persist-path",
+            "invocation",
+            "insert-result",
+            "baseline-decision",
+            "baseline-decision",
         ),
         RuntimeEventKind.SWEEP_CASE: lambda: SweepCaseEvent(
             case_id=case.case_id,
             stratum=case.stratum,
             mode=case.mode,
-            subject_sha256=case.subject_sha256,
-            round_sha256=_digest(f"round-{case.ordinal}"),
-            candidate_sha256=(
-                _digest("never-attempted-candidate")
+            subject_id=case.subject_id,
+            round_id=f"round-{case.ordinal}",
+            candidate_id=(
+                "never-attempted-candidate"
                 if horizon
-                else _digest(f"candidate-{sweep_scenario.value}")
+                else f"candidate-{sweep_scenario.value}"
             ),
             scenario=sweep_scenario,
-            transition_chain_sha256=sweep["transition_chain_sha256"],
+            transition_chain_id=sweep["transition_chain_id"],
             transition_index=sweep["transition_index"],
             transition_length=sweep["transition_length"],
             expected_transition_terminal_count=sweep[
@@ -1537,12 +1651,12 @@ def _event(case):
             threshold_before=sweep["threshold_before"],
             expected_threshold_after=sweep["expected_threshold_after"],
             observed_threshold_after=sweep["expected_threshold_after"],
-            expected_fixed_tail_sha256=_digest("fixed-tail"),
-            observed_fixed_tail_sha256=_digest("fixed-tail"),
-            expected_policy_sha256=_digest("policy"),
-            observed_policy_sha256=_digest("policy"),
-            expected_round_facts_sha256=_digest("round-facts"),
-            observed_round_facts_sha256=_digest("round-facts"),
+            expected_fixed_tail="fixed-tail",
+            observed_fixed_tail="fixed-tail",
+            expected_policy="policy",
+            observed_policy="policy",
+            expected_round_facts="round-facts",
+            observed_round_facts="round-facts",
             cas_outcome=sweep["cas_outcome"],
             horizon_index=horizon_index,
             horizon_length=horizon_length,
@@ -1559,12 +1673,12 @@ def _event(case):
             ),
             urgency_without_failure=800_000,
             urgency_with_failure=800_000,
-            cursor_before_sha256=_digest("cursor-before"),
-            expected_cursor_after_sha256=_digest("cursor-after"),
-            observed_cursor_after_sha256=(
-                _digest("different-cursor")
+            cursor_before="cursor-before",
+            expected_cursor_after="cursor-after",
+            observed_cursor_after=(
+                "different-cursor"
                 if sweep["cursor_mismatch"]
-                else _digest("cursor-after")
+                else "cursor-after"
             ),
             expected_cursor_advance_count=sweep["cursor_advance_count"],
             observed_cursor_advance_count=sweep["cursor_advance_count"],
@@ -1583,8 +1697,8 @@ def _event(case):
             case.case_id,
             case.stratum,
             case.mode,
-            case.subject_sha256,
-            _digest(f"frame-token-{case.ordinal}"),
+            case.subject_id,
+            f"frame-token-{case.ordinal}",
             frame_terminal,
             1 if frame_owned else 0,
             1 if frame_owned else 0,
@@ -1600,13 +1714,13 @@ def _rpc_event(
     case_id: str,
     stratum: str,
     mode: RuntimeLearningMode,
-    subject_sha256: str,
+    subject_id: str,
 ) -> RpcCallEvent:
     return RpcCallEvent(
         case_id,
         stratum,
         mode,
-        subject_sha256,
+        subject_id,
         20,
         0.2,
         2,
@@ -1657,26 +1771,26 @@ def _planned_subject(
     scenario: object,
 ) -> str:
     if kind is RuntimeEventKind.COMMIT_CASE and scenario is RootTransactionOutcome.COMMITTED:
-        return _digest(f"direct-operation-{ordinal}")
+        return f"direct-operation-{ordinal}"
     if kind is RuntimeEventKind.TRAINING_CASE:
-        return _digest(f"direct-operation-{ordinal}")
+        return f"direct-operation-{ordinal}"
     if kind is RuntimeEventKind.SWEEP_CASE:
         assert isinstance(scenario, SweepScenario)
         sweep = _sweep_fixture(scenario, ordinal)
         candidate = (
-            _digest("never-attempted-candidate")
+            "never-attempted-candidate"
             if scenario is SweepScenario.NEVER_ATTEMPTED_HORIZON
-            else _digest(f"candidate-{scenario.value}")
+            else f"candidate-{scenario.value}"
         )
-        return sweep_case_subject_sha256(
-            round_sha256=_digest(f"round-{ordinal}"),
-            candidate_sha256=candidate,
-            transition_chain_sha256=sweep["transition_chain_sha256"],
+        return sweep_case_subject_id(
+            round_id=f"round-{ordinal}",
+            candidate_id=candidate,
+            transition_chain_id=sweep["transition_chain_id"],
             transition_index=sweep["transition_index"],
         )
     if kind is RuntimeEventKind.FRAME_CASE:
-        return _digest(f"frame-token-{ordinal}")
-    return _digest(f"{kind.value}-subject-{ordinal}")
+        return f"frame-token-{ordinal}"
+    return f"{kind.value}-subject-{ordinal}"
 
 
 def _sweep_fixture(scenario: SweepScenario, ordinal: int) -> dict[str, object]:
@@ -1706,13 +1820,11 @@ def _sweep_fixture(scenario: SweepScenario, ordinal: int) -> dict[str, object]:
         SweepScenario.ROLLOVER_STALE_RETRY,
         SweepScenario.ROLLOVER_APPLIED,
     }:
-        transition_chain_sha256 = _digest("rollover-retry-chain")
+        transition_chain_id = "rollover-retry-chain"
         transition_index = int(scenario is SweepScenario.ROLLOVER_APPLIED)
         transition_length = 2
     else:
-        transition_chain_sha256 = _digest(
-            f"transition-{scenario.value}-{ordinal}"
-        )
+        transition_chain_id = f"transition-{scenario.value}-{ordinal}"
         transition_index = 0
         transition_length = 1
     return {
@@ -1727,7 +1839,7 @@ def _sweep_fixture(scenario: SweepScenario, ordinal: int) -> dict[str, object]:
         "cursor_advance_count": advance,
         "retry_count": retry,
         "blocked_count": blocked,
-        "transition_chain_sha256": transition_chain_sha256,
+        "transition_chain_id": transition_chain_id,
         "transition_index": transition_index,
         "transition_length": transition_length,
         "transition_terminal_count": int(
@@ -1766,14 +1878,14 @@ def _planned_oracle(
     scenario: object,
     *,
     mode: RuntimeLearningMode,
-    subject_sha256: str,
-) -> str:
+    subject_id: str,
+) -> Mapping[str, object]:
     expected: dict[str, object]
     if kind is RuntimeEventKind.SHADOW_CASE:
         expected = {
-            "baseline_insertion_sha256": _digest("insertions"),
+            "baseline_insertion": "insertions",
             "baseline_inserted_count": 1,
-            "baseline_dispatch_sha256": _digest("dispatches"),
+            "baseline_dispatch": "dispatches",
             "baseline_dispatched_count": 1,
         }
     elif kind is RuntimeEventKind.COMMIT_CASE:
@@ -1787,7 +1899,7 @@ def _planned_oracle(
     elif kind is RuntimeEventKind.TRAINING_CASE:
         expected = {
             "direct_value": 40.0,
-            "direct_decision_sha256": _digest("direct-decision"),
+            "direct_decision": "direct-decision",
         }
     elif kind is RuntimeEventKind.EXPANSION_UPDATE_CASE:
         assert isinstance(scenario, ExpansionUpdateScenario)
@@ -1797,23 +1909,23 @@ def _planned_oracle(
         }
     elif kind is RuntimeEventKind.ADMISSION_CASE:
         expected = {
-            "fast_override_selection_sha256": _digest("selection"),
-            "normal_persist_path_sha256": _digest("persist-path"),
-            "baseline_decision_sha256": _digest("baseline-decision"),
+            "fast_override_selection": "selection",
+            "normal_persist_path": "persist-path",
+            "baseline_decision": "baseline-decision",
         }
     elif kind is RuntimeEventKind.SWEEP_CASE:
         assert isinstance(scenario, SweepScenario)
         horizon = scenario is SweepScenario.NEVER_ATTEMPTED_HORIZON
         sweep = _sweep_fixture(scenario, ordinal)
         expected = {
-            "round_sha256": _digest(f"round-{ordinal}"),
-            "candidate_sha256": (
-                _digest("never-attempted-candidate")
+            "round_id": f"round-{ordinal}",
+            "candidate_id": (
+                "never-attempted-candidate"
                 if horizon
-                else _digest(f"candidate-{scenario.value}")
+                else f"candidate-{scenario.value}"
             ),
             "scenario": scenario.value,
-            "transition_chain_sha256": sweep["transition_chain_sha256"],
+            "transition_chain_id": sweep["transition_chain_id"],
             "transition_index": sweep["transition_index"],
             "transition_length": sweep["transition_length"],
             "expected_transition_terminal_count": sweep[
@@ -1822,17 +1934,17 @@ def _planned_oracle(
             "round_index": ordinal,
             "threshold_before": sweep["threshold_before"],
             "expected_threshold_after": sweep["expected_threshold_after"],
-            "expected_fixed_tail_sha256": _digest("fixed-tail"),
-            "expected_policy_sha256": _digest("policy"),
-            "expected_round_facts_sha256": _digest("round-facts"),
+            "expected_fixed_tail": "fixed-tail",
+            "expected_policy": "policy",
+            "expected_round_facts": "round-facts",
             "horizon_index": ordinal if horizon else 0,
             "horizon_length": 2 if horizon else 1,
             "considered_count": sweep["considered_count"],
             "controller_target_count": sweep["controller_target_count"],
             "selected_count": sweep["selected_count"],
             "cas_outcome": sweep["cas_outcome"].value,
-            "cursor_before_sha256": _digest("cursor-before"),
-            "expected_cursor_after_sha256": _digest("cursor-after"),
+            "cursor_before": "cursor-before",
+            "expected_cursor_after": "cursor-after",
             "expected_cursor_advance_count": sweep["cursor_advance_count"],
             "expected_retry_count": sweep["retry_count"],
             "expected_blocked_count": sweep["blocked_count"],
@@ -1843,15 +1955,15 @@ def _planned_oracle(
     elif kind is RuntimeEventKind.FRAME_CASE:
         assert isinstance(scenario, FrameTerminalKind)
         expected = {
-            "frame_token_sha256": subject_sha256,
+            "frame_token_id": subject_id,
             "terminal_kind": scenario.value,
         }
     else:
         expected = {}
-    return runtime_case_oracle_sha256(
+    return runtime_case_oracle_facts(
         kind=kind,
         mode=mode,
-        subject_sha256=subject_sha256,
+        subject_id=subject_id,
         expected_facts=expected,
     )
 
@@ -1864,25 +1976,8 @@ def _scenario_case(profile, kind, scenario):
     )
 
 
-def _wire_scenario(kind: str, scenario: str):
-    event_kind = RuntimeEventKind(kind)
-    if event_kind is RuntimeEventKind.COMMIT_CASE:
-        return RootTransactionOutcome(scenario)
-    if event_kind is RuntimeEventKind.SWEEP_CASE:
-        return SweepScenario(scenario)
-    if event_kind is RuntimeEventKind.EXPANSION_UPDATE_CASE:
-        return ExpansionUpdateScenario(scenario)
-    if event_kind is RuntimeEventKind.FRAME_CASE:
-        return FrameTerminalKind(scenario)
-    return RuntimeCaseScenario(scenario)
-
-
 def _group(workload: RuntimeWorkload) -> RuntimeGroupingFacts:
-    return RuntimeGroupingFacts(workload, _digest("apex"), _digest("template"))
-
-
-def _digest(value: str) -> str:
-    return hashlib.sha256(value.encode()).hexdigest()
+    return RuntimeGroupingFacts(workload, "apex", "template")
 
 
 def _clock(*values: float):

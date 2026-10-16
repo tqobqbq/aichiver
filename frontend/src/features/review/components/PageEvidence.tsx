@@ -3,13 +3,11 @@ import { formatPercent } from '@/shared/lib/format';
 
 const keywordDescription = (match: KeywordMatch): string => [
   match.kind,
-  match.occurrences === undefined ? null : `${match.occurrences} occurrence${match.occurrences === 1 ? '' : 's'}`,
+  `${match.occurrences} occurrence${match.occurrences === 1 ? '' : 's'}`,
 ].filter(Boolean).join(' · ');
 
 const KeywordBreakdown = ({ item }: { item: TopicReviewItem }) => {
-  const matches = (item.page_evidence?.keyword_matches ?? []).filter((value): value is KeywordMatch => (
-      Boolean(value) && typeof value === 'object' && typeof value.term === 'string'
-  ));
+  const matches = item.page_evidence?.keyword_matches ?? [];
   return matches.length ? (
       <ul className="keyword-breakdown">
         {matches.map((match, index) => (
@@ -44,13 +42,9 @@ const ModelProjection = ({ item }: { item: TopicReviewItem }) => {
           <div><dt>V</dt><dd>{formatPercent(projection?.v)}</dd></div>
         </dl>
       </section>
-      {direct ? <p className="model-lineage">{
-        [
-          direct.lineage ? `Lineage ${direct.lineage}` : null,
-          direct.served_update_counter === null ? null : `served update ${direct.served_update_counter}`,
-          direct.evidence_count === null ? null : `evidence ${direct.evidence_count}`,
-        ].filter(Boolean).join(' · ') || 'No durable model lineage details'
-      }</p> : null}
+      {direct ? <p className="model-lineage">
+        Lineage {direct.lineage} · served update {direct.served_update_counter} · evidence {direct.evidence_count}
+      </p> : null}
     </div>
   );
 };

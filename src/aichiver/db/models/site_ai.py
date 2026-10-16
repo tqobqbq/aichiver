@@ -4,15 +4,16 @@ from datetime import datetime
 
 from sqlalchemy import (
     Boolean,
-    CheckConstraint,
     ForeignKey,
     Index,
     PrimaryKeyConstraint,
     String,
+    Text,
     UniqueConstraint,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.dialects.postgresql import JSONB
 
 from aichiver.db.enums import ApexDomainStatus
 from aichiver.db.models.base import (
@@ -21,6 +22,8 @@ from aichiver.db.models.base import (
     SignedInt16,
     SignedInt16Enum,
     SignedInt32,
+    SignedInt64,
+    surrogate_id,
 )
 
 
@@ -35,10 +38,21 @@ class ApexDomain(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    success_count: Mapped[int] = mapped_column(
+        SignedInt64,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    failure_count: Mapped[int] = mapped_column(
+        SignedInt64,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    id: Mapped[int] = surrogate_id(SignedInt32)
     site_ai_package_id: Mapped[int] = mapped_column(
         SignedInt32,
-        ForeignKey("site_ai_packages.id", ondelete="RESTRICT"),
         default=0,
         server_default=text("0"),
         nullable=False,
@@ -46,8 +60,13 @@ class ApexDomain(Base):
     )
     pending_site_ai_package_id: Mapped[int | None] = mapped_column(
         SignedInt32,
-        ForeignKey("site_ai_packages.id", ondelete="RESTRICT"),
         nullable=True,
+    )
+    automatic_authoring_count: Mapped[int] = mapped_column(
+        SignedInt16,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
     )
     status: Mapped[ApexDomainStatus] = mapped_column(
         SignedInt16Enum(ApexDomainStatus),
@@ -62,6 +81,15 @@ class ApexDomain(Base):
         nullable=False,
     )
     apex_hostname: Mapped[str] = mapped_column(String(255))
+
+
+class ApexRateLimitPolicy(Base):
+    """An optional per-apex replacement for the deployment's default windows."""
+
+    __tablename__ = "apex_rate_limit_policies"
+
+    apex_hostname: Mapped[str] = mapped_column(String(255), primary_key=True)
+    windows: Mapped[list[list[int]]] = mapped_column(JSONB, nullable=False)
 
 
 class ApexRateLimitWindow(Base):
@@ -79,19 +107,24 @@ class ApexRateLimitWindow(Base):
     apex_hostname: Mapped[str] = mapped_column(String(255), primary_key=True)
 
 
+class SiteAiAuthoringPolicy(Base):
+    __tablename__ = "site_ai_authoring_policy"
+
+    success_weight: Mapped[int] = mapped_column(SignedInt32, nullable=False)
+    failure_weight: Mapped[int] = mapped_column(SignedInt32, nullable=False)
+    id: Mapped[int] = mapped_column(
+        SignedInt16,
+        primary_key=True,
+        autoincrement=False,
+        default=1,
+    )
+    global_notes_auto: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    thresholds: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class SiteAiPackage(Base):
     __tablename__ = "site_ai_packages"
     __table_args__ = (
-        CheckConstraint(
-            "(current_commit_oid IS NULL OR current_commit_oid <> '') AND "
-            "((id = 0 AND current_commit_oid IS NULL) OR "
-            "(id <> 0 AND (NOT is_active OR current_commit_oid IS NOT NULL)))",
-            name="ck_site_ai_packages_current_commit",
-        ),
-        CheckConstraint(
-            "(frontend_registered_name IS NULL) = (frontend_static_root IS NULL)",
-            name="ck_site_ai_packages_frontend_shape",
-        ),
         Index(
             "uq_site_ai_packages_frontend_name",
             "frontend_registered_name",
@@ -100,7 +133,7 @@ class SiteAiPackage(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    id: Mapped[int] = surrogate_id(SignedInt32)
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -122,34 +155,10 @@ class ApexBlacklistEntry(Base):
 
     __tablename__ = "apex_blacklist"
 
+    # The key is the only apex existence check on raw-SQL blacklist writes.
     apex_domain_id: Mapped[int] = mapped_column(
         SignedInt32,
-        ForeignKey("apex_domains.id", ondelete="CASCADE"),
+        ForeignKey("apex_domains.id"),
         primary_key=True,
         autoincrement=False,
-    )
-
-
-class FrontendReleaseManifest(Base):
-    __tablename__ = "site_ai_frontend_release_manifests"
-    __table_args__ = (
-        CheckConstraint(
-            "(registered_name IS NULL AND static_root IS NULL) OR "
-            "(registered_name IS NOT NULL AND static_root IS NOT NULL)",
-            name="ck_site_ai_frontend_release_manifest_shape",
-        ),
-    )
-
-    package_id: Mapped[int] = mapped_column(
-        SignedInt32,
-        ForeignKey("site_ai_packages.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    package_revision: Mapped[str] = mapped_column(String(43), primary_key=True)
-    source_revision: Mapped[str] = mapped_column(String(128), nullable=False)
-    registered_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    static_root: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    superseded_until: Mapped[datetime | None] = mapped_column(
-        ProjectSecond(deadline=True), nullable=True
     )

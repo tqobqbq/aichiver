@@ -4,9 +4,9 @@ import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/li
 
 interface Row { id: number; value: string }
 interface CursorPage<T, C = string | number | null> {
-  items?: T[];
-  has_more?: boolean;
-  next_cursor?: C | null;
+  items: T[];
+  has_more: boolean;
+  next_cursor: C | null;
 }
 
 describe('cursor pagination helpers', () => {

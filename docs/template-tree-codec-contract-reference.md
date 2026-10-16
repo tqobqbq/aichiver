@@ -5,8 +5,8 @@ the Site-AI package file contract: a package may use zero, one, or many codecs u
 name, and codecs have no database identity or required relationship to Python files.
 
 Within this optional format, `codec.html` is one serialized representation for a
-`Template`: fixed HTML bytes plus annotated holes, followed by an inert JSON
-configuration block:
+`Template`: an inert JSON configuration block followed by fixed HTML bytes and
+annotated holes:
 
 ```html
 <script type="application/aichiver+codec">
@@ -19,7 +19,11 @@ configuration block:
 - `Template.parts` is an ordered list of literal HTML strings and `Hole` values.
 - Literal strings are fixed anchors. A literal `{{` in site content is escaped as `\{{`.
 - The same template renders records forward and extracts records backward from a page.
-- `assert_extract()` reports one of `ok`, `drift`, `extract_incomplete`, `route_mismatch`, or `unrouted`; oneof holes additionally report `no_form_matched` sub-drift and a root-level `no_form_anchor` route check.
+- Rendering uses one compiled `Plan` implementation. Passing a `Template` compiles it
+  for that call; compile once and reuse the `Plan` when rendering multiple records.
+- Given a `Template` or compiled `Plan`, `assert_extract()` reports `ok`, `drift`,
+  `extract_incomplete`, or `route_mismatch`. Oneof holes additionally report
+  `no_form_matched` sub-drift and a root-level `no_form_anchor` route check.
 - Extraction is anchor-based over canonicalized HTML and returns residual quality metrics.
 
 ## Hole Markers
@@ -109,5 +113,6 @@ the codec format does not impose an append-only filename or binding policy.
 
 `codec.html` is not a free-form template language. When used, it carries a deterministic
 render/extract plan, hole metadata, and fixed page structure. Site-specific behavior
-remains ordinary package code behind `router.route(ctx, url)` and its returned handler; the platform neither discovers nor
-binds codec files. The format contains no package or apex identity.
+remains ordinary package code invoked by `router.select(url, function_name, kwargs)`;
+the router returns the method result. The platform neither discovers nor binds codec
+files. The format contains no package or apex identity.

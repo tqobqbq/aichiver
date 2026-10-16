@@ -23,7 +23,6 @@ from benchmarks.g2.learning_frontier.rollout_catalog import (
 )
 from benchmarks.g2.learning_frontier import sealed_workflow
 
-
 DEFAULT_ROOT = sealed_workflow.DEFAULT_ROOT
 
 
@@ -187,7 +186,7 @@ def _run_sealed() -> int:
 
 def _evaluate_rollout() -> int:
     try:
-        evaluation, dossier_sha256 = sealed_workflow.evaluate_sealed_authority()
+        evaluation, dossier_path = sealed_workflow.evaluate_sealed_authority()
     except (LearningFrontierInputError, OSError, TypeError, ValueError) as exc:
         return _print_error(exc)
     print(
@@ -195,8 +194,7 @@ def _evaluate_rollout() -> int:
             {
                 "status": "passed" if evaluation.sealed_rollout_passed else "failed",
                 "sealed_rollout_passed": evaluation.sealed_rollout_passed,
-                "output": str(sealed_workflow.SEALED_PATHS.dossier),
-                "dossier_sha256": dossier_sha256,
+                "dossier_path": dossier_path,
             },
             ensure_ascii=True,
             indent=2,

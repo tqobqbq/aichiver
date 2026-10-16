@@ -6,10 +6,13 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from aichiver.extract.primitives.lexical import normalize_text, term_occurrence_counts
+from aichiver.learning.topic.term_tokens import (
+    MAX_TERM_BYTES as MAX_MATCHER_TERM_BYTES,
+    MAX_TERM_CODEPOINTS,
+)
 
 
 MAX_MATCHER_TERMS = 4_096
-MAX_MATCHER_TERM_BYTES = 256
 MAX_MATCHER_SNAPSHOT_BYTES = 128 * 1_024
 MAX_MATCH_TEXT_CHARS = 2_048
 MAX_MATCHER_VERSION_BYTES = 128
@@ -84,19 +87,6 @@ class KeywordMatcherSnapshot:
             negative_terms=tuple(negative_terms),
         )
 
-    def with_approved_terms(
-        self,
-        terms: Iterable[str],
-        *,
-        version: str,
-    ) -> KeywordMatcherSnapshot:
-        return KeywordMatcherSnapshot(
-            version=version,
-            primary_terms=self.primary_terms,
-            approved_terms=(*self.approved_terms, *tuple(terms)),
-            negative_terms=self.negative_terms,
-        )
-
     def match(self, text: str | None) -> KeywordMatch:
         bounded = (text or "")[:MAX_MATCH_TEXT_CHARS]
         all_terms = (*self.primary_terms, *self.approved_terms, *self.negative_terms)
@@ -145,6 +135,10 @@ def _normalize_terms(values: Iterable[str]) -> tuple[str, ...]:
         if len(term.encode("utf-8")) > MAX_MATCHER_TERM_BYTES:
             raise ValueError(
                 f"matcher term exceeds {MAX_MATCHER_TERM_BYTES} UTF-8 bytes"
+            )
+        if len(term) > MAX_TERM_CODEPOINTS:
+            raise ValueError(
+                f"matcher term exceeds {MAX_TERM_CODEPOINTS} characters"
             )
         normalized.setdefault(term, None)
     return tuple(normalized)

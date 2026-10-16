@@ -3,10 +3,10 @@ from __future__ import annotations
 from uuid import UUID
 
 from sqlalchemy import (
+    Identity,
     Index,
     Text,
     UniqueConstraint,
-    text,
 )
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -28,7 +28,14 @@ class ArtifactFile(Base):
     __tablename__ = "artifact_files"
 
     written_bytes: Mapped[int] = mapped_column(SignedInt64, default=0, nullable=False)
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    # File numbers are packed into non-negative Artifact locators, file 0 is
+    # the bootstrap file, and the highest ID is the current packfile, so new
+    # files count up from 1.
+    id: Mapped[int] = mapped_column(
+        SignedInt32,
+        Identity(start=1, minvalue=1),
+        primary_key=True,
+    )
 
 
 class Artifact(Base):
@@ -63,34 +70,35 @@ class Artifact(Base):
     def content_hash(self) -> bytes:
         return artifact_content_hash(self.content_key)
 
-    @property
-    def storage_path(self) -> str:
-        return f"artifact-pack://{self.file_id}/{self.offset}/{self.size_bytes}"
 
-
-class GetCapture(Base):
-    __tablename__ = "get_captures"
-    __table_args__ = (Index("ix_get_captures_url_id", "url_id", "id"),)
-
+class _CaptureColumns:
     id: Mapped[int] = mapped_column(
         SignedInt64,
         primary_key=True,
         autoincrement=False,
-    )
-    artifact_id: Mapped[int] = mapped_column(
-        SignedInt64,
-        nullable=False,
+        sort_order=-10,
     )
     url_id: Mapped[int] = mapped_column(
         SignedInt32,
         nullable=False,
+        sort_order=10,
     )
-    content_type_code: Mapped[int] = mapped_column(SignedInt16, nullable=False)
-    http_status: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
-    final_url_override: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_type_code: Mapped[int] = mapped_column(SignedInt16, nullable=False, sort_order=20)
+    http_status: Mapped[int | None] = mapped_column(SignedInt16, nullable=True, sort_order=30)
+    final_url_override: Mapped[str | None] = mapped_column(Text, nullable=True, sort_order=40)
 
 
-class PostCapture(Base):
+class GetCapture(_CaptureColumns, Base):
+    __tablename__ = "get_captures"
+    __table_args__ = (Index("ix_get_captures_url_id", "url_id", "id"),)
+
+    artifact_id: Mapped[int] = mapped_column(
+        SignedInt64,
+        nullable=False,
+    )
+
+
+class PostCapture(_CaptureColumns, Base):
     """One fire-once POST invocation: endpoint + the exact request body sent."""
 
     __tablename__ = "post_captures"
@@ -104,11 +112,6 @@ class PostCapture(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(
-        SignedInt64,
-        primary_key=True,
-        autoincrement=False,
-    )
     request_artifact_id: Mapped[int] = mapped_column(
         SignedInt64,
         nullable=False,
@@ -117,10 +120,3 @@ class PostCapture(Base):
         SignedInt64,
         nullable=False,
     )
-    url_id: Mapped[int] = mapped_column(
-        SignedInt32,
-        nullable=False,
-    )
-    content_type_code: Mapped[int] = mapped_column(SignedInt16, nullable=False)
-    http_status: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
-    final_url_override: Mapped[str | None] = mapped_column(Text, nullable=True)

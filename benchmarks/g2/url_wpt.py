@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -46,7 +45,7 @@ class WPTUrlCase:
 @dataclass(frozen=True, slots=True)
 class WPTDataset:
     source: str
-    sha256: str
+    source_text: str
     cases: tuple[WPTUrlCase, ...]
     comment_count: int
     raw_bytes: int
@@ -67,7 +66,8 @@ def load_wpt_dataset(path: str | Path) -> WPTDataset:
 
 def parse_wpt_dataset(payload: bytes | str, *, source: str = "inline") -> WPTDataset:
     raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-    decoded = json.loads(raw.decode("utf-8-sig"))
+    source_text = raw.decode("utf-8")
+    decoded = json.loads(source_text.removeprefix("\ufeff"))
     if not isinstance(decoded, list):
         raise ValueError("WPT URL dataset must be a JSON array")
     cases: list[WPTUrlCase] = []
@@ -96,7 +96,7 @@ def parse_wpt_dataset(payload: bytes | str, *, source: str = "inline") -> WPTDat
         )
     return WPTDataset(
         source=source,
-        sha256=hashlib.sha256(raw).hexdigest(),
+        source_text=source_text,
         cases=tuple(cases),
         comment_count=comments,
         raw_bytes=len(raw),
@@ -127,17 +127,33 @@ def run_url_wpt_benchmark(
     failure_examples: int = 20,
 ) -> dict[str, Any]:
     if isinstance(dataset, WPTDataset):
+        parsed = parse_wpt_dataset(dataset.source_text, source=dataset.source)
+        encoder = json.JSONEncoder(sort_keys=True, allow_nan=False, default=asdict)
+        if encoder.encode(dataset) != encoder.encode(parsed):
+            raise ValueError("WPT dataset cases and statistics do not match source_text")
+        dataset = parsed
         source = dataset.source
-        digest = dataset.sha256
+        input_snapshot: dict[str, Any] = {"text": dataset.source_text}
         comment_count = dataset.comment_count
         raw_bytes = dataset.raw_bytes
         cases = list(dataset.cases)
     else:
         source = "iterable"
-        digest = None
         comment_count = 0
         raw_bytes = None
         cases = list(dataset)
+        input_snapshot = {
+            "cases": [
+                {
+                    "index": case.index,
+                    "input": case.input,
+                    "base": case.base,
+                    "expected": dict(case.expected),
+                    "comment": case.comment,
+                }
+                for case in cases
+            ],
+        }
     if max_cases is not None:
         if max_cases < 0:
             raise ValueError("max_cases must be >= 0")
@@ -184,7 +200,8 @@ def run_url_wpt_benchmark(
         "profile": WPT_PROFILE,
         "status": "completed",
         "source": source,
-        "input_sha256": digest,
+        "input": input_snapshot,
+        "selected_case_indices": [case.index for case in cases],
         "raw_bytes": raw_bytes,
         "comment_count": comment_count,
         "case_count": len(cases),

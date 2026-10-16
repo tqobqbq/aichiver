@@ -1,18 +1,18 @@
-"""Persisted feature-index schema shared by learning models."""
+"""Explicit feature channels for reversible HTML-link feature identities."""
 
 from __future__ import annotations
 
 from enum import IntEnum
 
-
-HASH_DIM = 2**22
-FEATURE_NAMESPACE_BITS = 3
-FEATURE_NAMESPACE_SHIFT = 22 - FEATURE_NAMESPACE_BITS
-FEATURE_NAMESPACE_SIZE = 1 << FEATURE_NAMESPACE_SHIFT
+from aichiver.learning.feature_keys import (
+    FEATURE_INDEX_LIMIT,
+    HTML_LINK_FEATURE_FAMILY,
+    decode_feature_key,
+)
 
 
 class FeatureNamespace(IntEnum):
-    """Feature channel encoded in the high bits of persisted model indices."""
+    """Stable channel codes encoded directly in every link feature key."""
 
     STRUCTURE = 0
     ANCHOR = 1
@@ -25,20 +25,19 @@ class FeatureNamespace(IntEnum):
 
 
 def feature_namespace(index: int) -> FeatureNamespace:
-    """Recover the persisted feature channel for an existing model index."""
+    """Recover the exact channel from a generated reversible feature key."""
 
-    if not isinstance(index, int) or isinstance(index, bool):
-        raise TypeError("feature index must be an integer")
-    if index < 0 or index >= HASH_DIM:
-        raise ValueError(f"feature index must be in [0, {HASH_DIM})")
-    return FeatureNamespace(index >> FEATURE_NAMESPACE_SHIFT)
+    decoded = decode_feature_key(index)
+    if decoded is None or decoded.family != HTML_LINK_FEATURE_FAMILY:
+        raise ValueError("feature index is not an HTML-link feature key")
+    try:
+        return FeatureNamespace(decoded.channel)
+    except ValueError as exc:
+        raise ValueError("HTML-link feature key carries an unknown channel") from exc
 
 
 __all__ = [
-    "FEATURE_NAMESPACE_BITS",
-    "FEATURE_NAMESPACE_SHIFT",
-    "FEATURE_NAMESPACE_SIZE",
-    "HASH_DIM",
+    "FEATURE_INDEX_LIMIT",
     "FeatureNamespace",
     "feature_namespace",
 ]

@@ -1,8 +1,7 @@
-"""Fixed-schema hashed features for one local HTML-link observation."""
+"""Reversible bounded features for one local HTML-link observation."""
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Protocol
@@ -13,16 +12,17 @@ from aichiver.extract.primitives.lexical import (
     normalize_text,
     word_phrases,
 )
-from aichiver.learning.discovery.features import (
-    FEATURE_NAMESPACE_SIZE,
-    HASH_DIM,
-    FeatureNamespace,
+from aichiver.learning.discovery.features import FEATURE_INDEX_LIMIT, FeatureNamespace
+from aichiver.learning.feature_keys import (
+    FEATURE_KEY_MAX_VALUE_BYTES,
+    HTML_LINK_FEATURE_FAMILY,
+    encode_feature_key,
 )
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.parsing.primitives.link_context import LinkDomContext
 
 
-HTML_LINK_FEATURE_SCHEMA_VERSION = 1
+HTML_LINK_FEATURE_SCHEMA_VERSION = 2
 MAX_FEATURE_TEXT_CHARS = 512
 
 _NAMESPACE_BUDGET = {
@@ -40,8 +40,9 @@ HTML_LINK_FEATURE_SCHEMA = MappingProxyType(
     {
         "version": HTML_LINK_FEATURE_SCHEMA_VERSION,
         "normalization": "nfkc-casefold-lexical-v1",
-        "hash": "blake2b-64-html-link-namespace-v1",
-        "hash_dim": HASH_DIM,
+        "identity": "reversible-utf8-frame-v1",
+        "feature_index_limit": FEATURE_INDEX_LIMIT,
+        "max_feature_value_bytes": FEATURE_KEY_MAX_VALUE_BYTES,
         "max_feature_text_chars": MAX_FEATURE_TEXT_CHARS,
         "max_features": MAX_HTML_LINK_FEATURES,
         "namespace_budgets": tuple(
@@ -77,7 +78,7 @@ class LinkFeatureVector:
         if any(
             isinstance(index, bool)
             or not isinstance(index, int)
-            or not 0 <= index < HASH_DIM
+            or not 0 <= index < FEATURE_INDEX_LIMIT
             for index in self.indices
         ):
             raise ValueError("feature indices are outside the fixed hash space")
@@ -164,23 +165,25 @@ def extract_html_link_features(
     indices: set[int] = set()
     for namespace, values in by_namespace.items():
         for value in _unique(values)[: _NAMESPACE_BUDGET[namespace]]:
-            indices.add(hash_link_feature(namespace, value))
+            try:
+                indices.add(link_feature_index(namespace, value))
+            except ValueError:
+                continue
     return LinkFeatureVector(tuple(sorted(indices)))
 
 
-def hash_link_feature(namespace: FeatureNamespace, value: str) -> int:
-    """Map one namespaced feature to a stable persisted index."""
+def link_feature_index(namespace: FeatureNamespace, value: str) -> int:
+    """Map one exact namespaced feature to a reversible persisted index."""
 
     if type(namespace) is not FeatureNamespace:
         raise TypeError("namespace must be FeatureNamespace")
     if not isinstance(value, str) or not value:
         raise ValueError("feature value must be non-empty text")
-    payload = (
-        f"aichiver-html-link-v{HTML_LINK_FEATURE_SCHEMA_VERSION}\0"
-        f"{namespace.name}\0{value}"
-    ).encode("utf-8")
-    offset = int.from_bytes(hashlib.sha256(payload).digest()[:8], "little")
-    return int(namespace) * FEATURE_NAMESPACE_SIZE + offset % FEATURE_NAMESPACE_SIZE
+    return encode_feature_key(
+        family=HTML_LINK_FEATURE_FAMILY,
+        channel=int(namespace),
+        value=value,
+    )
 
 
 def _text_features(value: str | None) -> list[str]:
@@ -251,5 +254,5 @@ __all__ = [
     "MAX_FEATURE_TEXT_CHARS",
     "MAX_HTML_LINK_FEATURES",
     "extract_html_link_features",
-    "hash_link_feature",
+    "link_feature_index",
 ]

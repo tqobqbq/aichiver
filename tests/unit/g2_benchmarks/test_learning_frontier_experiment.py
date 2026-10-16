@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import hashlib
+from dataclasses import replace
 import json
+import random
 
 import pytest
 
+from aichiver.crawl.frontier.state import SWEEP_START_CURSOR
+from aichiver.integer_limits import SIGNED_INT32_MIN
 from benchmarks.g2.learning_frontier.experiment import (
     EXPERIMENT_CONFIG_PROFILE,
     EXPERIMENT_PROFILE,
@@ -13,12 +16,13 @@ from benchmarks.g2.learning_frontier.experiment import (
     SEALED_INPUT_ROW_PROFILE,
     SEALED_OUTPUT_ROW_PROFILE,
     ExperimentConfig,
-    canonical_experiment_config_sha256,
-    canonical_experiment_input_sha256,
+    canonical_experiment_config_snapshot,
+    canonical_experiment_input_snapshot,
     experiment_config_from_json,
     experiment_config_to_json,
     experiment_result_from_json,
     join_sealed_learning_frontier_records,
+    prepare_throughput_workload,
     run_learning_frontier_experiment,
     run_sealed_learning_frontier_replay,
     validate_experiment_records,
@@ -26,6 +30,10 @@ from benchmarks.g2.learning_frontier.experiment import (
 )
 from benchmarks.g2.learning_frontier.experiment_records import (
     _partition_sealed_records as partition_sealed_records,
+)
+from benchmarks.g2.learning_frontier.experiment_replay import (
+    _stable_seed,
+    _stable_uniform,
 )
 from benchmarks.g2.learning_frontier.throughput import (
     THROUGHPUT_ENVIRONMENT_PROFILE,
@@ -38,24 +46,30 @@ from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.learning.discovery.policy import topic_learning_policy_from_json
 
 
-def test_producer_trains_then_replays_every_wp01_family_from_raw_evidence() -> None:
+@pytest.mark.parametrize(
+    ("fast_feedback_probability", "expected_fast_override"),
+    ((0.0, False), (0.99, True)),
+)
+def test_producer_trains_then_replays_every_wp01_family_from_raw_evidence(
+    fast_feedback_probability: float,
+    expected_fast_override: bool,
+) -> None:
     train, validation = _complete_inputs()
 
     result = run_learning_frontier_experiment(
         train_records=train,
         validation_records=validation,
-        config=_config(),
+        config=_config(fast_feedback_probability=fast_feedback_probability),
     )
 
     assert result.status == "complete", result.reasons
     assert result.reasons == ()
     assert result.bindings is not None
-    assert len(result.artifact_sha256 or "") == 64
-    assert all(
-        len(value) == 64
-        for key, value in result.bindings.as_dict().items()
-        if key.endswith("sha256")
+    assert result.bindings.config_snapshot == canonical_experiment_config_snapshot(
+        _config(fast_feedback_probability=fast_feedback_probability)
     )
+    assert result.bindings.train_input_snapshot == train
+    assert result.validation_records_snapshot == validation
     assert dict(result.bindings.model_update_counts)["one_hop_weak"] == (
         dict(result.bindings.model_update_counts)["one_hop_shadow"] + 1
     )
@@ -108,7 +122,9 @@ def test_producer_trains_then_replays_every_wp01_family_from_raw_evidence() -> N
         "normal_plus_fast_override",
     }
     assert admission["high_value_count"] == 1
-    assert any(row["fast_override"] for row in by_kind["admission"])
+    assert any(row["fast_override"] for row in by_kind["admission"]) is (
+        expected_fast_override
+    )
     assert all(row["disabled_baseline_admitted"] for row in by_kind["admission"])
     assert sum(float(row["cost_units"]) for row in by_kind["admission"]) == 2.0
     assert all(
@@ -161,10 +177,10 @@ def test_producer_trains_then_replays_every_wp01_family_from_raw_evidence() -> N
         "measurement_artifact_required": True,
     }
     assert result.diagnostics["strict_train_then_validation"] is True
-    assert result.diagnostics["validation_model_digest_unchanged"] is True
+    assert result.diagnostics["validation_model_unchanged"] is True
     payload = result.as_dict()
     assert payload["profile"] == EXPERIMENT_PROFILE
-    assert payload["artifact_sha256"] == result.artifact_sha256
+    assert payload["validation_records_snapshot"] == list(validation)
 
 
 def test_prediction_and_replay_outcome_fields_cannot_be_injected() -> None:
@@ -192,7 +208,7 @@ def test_authoritative_targets_resolve_human_then_latest_and_keep_pairing() -> N
     page["label_observations"] = [
         *_labels(
             "strong",
-            record_id=1,
+            record_id=SIGNED_INT32_MIN,
             created_at="2026-02-01T00:00:02Z",
             source_kind="llm",
             sample_weight=0.7,
@@ -202,12 +218,12 @@ def test_authoritative_targets_resolve_human_then_latest_and_keep_pairing() -> N
         ),
         *_labels(
             "irrelevant",
-            record_id=2,
+            record_id=-1,
             created_at="2026-01-01T00:00:00Z",
         ),
         *_labels(
             "weak",
-            record_id=3,
+            record_id=0,
             created_at="2026-02-01T00:00:01Z",
         ),
     ]
@@ -289,11 +305,11 @@ def test_page_noisy_fact_and_page_length_vocabulary_are_strict() -> None:
     assert "short, medium, or long" in invalid.reasons[0][1]
 
 
-def test_one_hop_child_identity_is_a_canonical_target_digest() -> None:
+def test_one_hop_child_identity_is_a_canonical_target_url() -> None:
     train, validation = _complete_inputs()
     changed = list(deepcopy(validation))
     one_hop = next(row for row in changed if row["kind"] == "one_hop")
-    one_hop["children"][0]["child_id"] = "https://example.test/raw"
+    one_hop["children"][0]["child_id"] = "https://EXAMPLE.test/raw#fragment"
 
     result = run_learning_frontier_experiment(
         train_records=train,
@@ -302,7 +318,7 @@ def test_one_hop_child_identity_is_a_canonical_target_digest() -> None:
     )
 
     assert result.status == "unavailable"
-    assert "lowercase sha256 of a canonical target URL" in result.reasons[0][1]
+    assert "child_id must be a canonical target URL" in result.reasons[0][1]
 
 
 def test_listed_known_children_are_not_exact_without_complete_census() -> None:
@@ -342,7 +358,7 @@ def test_missing_real_family_evidence_fails_closed_without_partial_output() -> N
     assert result.status == "unavailable"
     assert result.reasons[0][0] == "validation_evidence_missing"
     assert result.metric_records == ()
-    assert result.artifact_sha256 is None
+    assert result.validation_records_snapshot == ()
 
 
 def test_train_validation_time_and_leakage_identity_are_enforced() -> None:
@@ -370,7 +386,7 @@ def test_train_validation_time_and_leakage_identity_are_enforced() -> None:
     assert overlap.reasons[0][0] == "train_validation_window_overlap"
 
 
-def test_all_digests_bind_config_inputs_code_features_and_trained_model() -> None:
+def test_snapshots_bind_config_inputs_features_and_actual_trained_model() -> None:
     train, validation = _complete_inputs()
     first = run_learning_frontier_experiment(
         train_records=train,
@@ -395,16 +411,16 @@ def test_all_digests_bind_config_inputs_code_features_and_trained_model() -> Non
     assert first.bindings is not None
     assert second.bindings is not None
     assert third.bindings is not None
-    assert first.bindings.code_sha256 == second.bindings.code_sha256
-    assert first.bindings.feature_schema_sha256 == second.bindings.feature_schema_sha256
-    assert first.bindings.config_sha256 != second.bindings.config_sha256
-    assert first.bindings.model_sha256 != second.bindings.model_sha256
-    assert first.bindings.train_input_sha256 != third.bindings.train_input_sha256
-    assert first.bindings.model_sha256 != third.bindings.model_sha256
-    assert first.artifact_sha256 != second.artifact_sha256 != third.artifact_sha256
+    assert first.bindings.feature_schema_snapshot == second.bindings.feature_schema_snapshot
+    assert first.bindings.config_snapshot != second.bindings.config_snapshot
+    # The seed affects replay choices, not the deterministic training algorithm.
+    assert first.bindings.model_snapshot == second.bindings.model_snapshot
+    assert first.bindings.train_input_snapshot != third.bindings.train_input_snapshot
+    assert first.bindings.model_snapshot != third.bindings.model_snapshot
+    assert first.as_dict() != second.as_dict() != third.as_dict()
 
 
-def test_result_json_and_public_input_digest_verify_the_pipeline_seam() -> None:
+def test_result_json_and_public_input_snapshot_verify_the_pipeline_seam() -> None:
     train, validation = _complete_inputs()
     produced = run_learning_frontier_experiment(
         train_records=train,
@@ -421,7 +437,7 @@ def test_result_json_and_public_input_digest_verify_the_pipeline_seam() -> None:
         validation_records=validation,
     )
     assert loaded.bindings is not None
-    assert loaded.bindings.train_input_sha256 == canonical_experiment_input_sha256(train)
+    assert loaded.bindings.train_input_snapshot == canonical_experiment_input_snapshot(train)
     changed = list(deepcopy(validation))
     changed[0]["label_observations"][0]["label"] = "irrelevant"
     assert not loaded.verify_inputs(
@@ -431,13 +447,13 @@ def test_result_json_and_public_input_digest_verify_the_pipeline_seam() -> None:
 
     tampered = produced.as_dict()
     tampered["metric_records"][0]["prediction"] = 1.0
-    with pytest.raises(ValueError, match="artifact digest"):
+    with pytest.raises(ValueError, match="replayed evidence"):
         experiment_result_from_json(json.dumps(tampered))
     with pytest.raises(ValueError, match="duplicate JSON key"):
         experiment_result_from_json('{"profile":"x","profile":"y"}')
 
 
-def test_config_json_is_strict_complete_and_digest_stable() -> None:
+def test_config_json_is_strict_complete_and_keeps_original_values() -> None:
     config = _config()
     encoded = experiment_config_to_json(config)
 
@@ -446,11 +462,9 @@ def test_config_json_is_strict_complete_and_digest_stable() -> None:
     assert loaded == config
     assert json.loads(encoded)["profile"] == EXPERIMENT_CONFIG_PROFILE
     assert "throughput_repetitions" not in json.loads(encoded)
-    assert canonical_experiment_config_sha256(config) == hashlib.sha256(
-        encoded.encode("ascii")
-    ).hexdigest()
-    assert canonical_experiment_config_sha256(loaded) == (
-        canonical_experiment_config_sha256(config)
+    assert canonical_experiment_config_snapshot(config) == json.loads(encoded)
+    assert canonical_experiment_config_snapshot(loaded) == (
+        canonical_experiment_config_snapshot(config)
     )
     unknown = json.loads(encoded)
     unknown["legacy_alias"] = True
@@ -470,10 +484,10 @@ def test_public_record_validator_and_result_environment_verifier_fail_closed() -
     )
 
     assert validate_experiment_records(train, split="train") == (
-        canonical_experiment_input_sha256(train)
+        canonical_experiment_input_snapshot(train)
     )
     assert validate_experiment_records(validation, split="frozen_test") == (
-        canonical_experiment_input_sha256(validation)
+        canonical_experiment_input_snapshot(validation)
     )
     assert verify_experiment_result(
         result,
@@ -489,6 +503,107 @@ def test_public_record_validator_and_result_environment_verifier_fail_closed() -
     )
     with pytest.raises(ValueError, match="split must be"):
         validate_experiment_records(validation, split="test")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    (
+        lambda payload: payload["diagnostics"].update(strict_train_then_validation=1),
+        lambda payload: payload["bindings"]["model_snapshot"]["page_direct"].update(
+            sample_count=True
+        ),
+        lambda payload: payload["bindings"]["feature_schema_snapshot"].update(version=True),
+        lambda payload: payload["bindings"]["validation_input_snapshot"][0].update(
+            label_observations=[]
+        ),
+    ),
+)
+def test_result_decoder_replays_instead_of_trusting_snapshot_or_output_claims(
+    mutate: object,
+) -> None:
+    train, validation = _complete_inputs()
+    result = run_learning_frontier_experiment(
+        train_records=train,
+        validation_records=validation,
+        config=_config(),
+    )
+    assert result.status == "complete", result.reasons
+    payload = result.as_dict()
+    assert callable(mutate)
+    mutate(payload)
+
+    with pytest.raises(ValueError, match="replayed evidence"):
+        experiment_result_from_json(json.dumps(payload))
+
+
+def test_validation_gold_stays_in_evaluator_result_and_snapshots_are_detached() -> None:
+    train, validation = _complete_inputs()
+    result = run_learning_frontier_experiment(
+        train_records=train,
+        validation_records=validation,
+        config=_config(),
+    )
+    assert result.bindings is not None
+    sealed_input, _gold = partition_sealed_records(validation)
+    assert result.bindings.validation_input_snapshot == tuple(_jsonl(sealed_input))
+    assert not _contains_key(
+        list(result.bindings.validation_input_snapshot),
+        {"gold", "label_observations", "scheduler_observation", "cost_units"},
+    )
+    assert _contains_key(list(result.validation_records_snapshot), {"label_observations"})
+
+    payload = result.bindings.as_dict()
+    payload["train_input_snapshot"][0]["label_observations"][0]["label"] = "irrelevant"
+    assert result.bindings.train_input_snapshot == train
+    train[0]["label_observations"][0]["label"] = "irrelevant"
+    assert result.bindings.train_input_snapshot != train
+    assert not result.verify_inputs(train_records=train, validation_records=validation)
+
+
+@pytest.mark.parametrize("changed", ("calibration", "member_parameter_type"))
+def test_validation_replay_must_leave_all_frozen_model_state_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    changed: str,
+) -> None:
+    from benchmarks.g2.learning_frontier import experiment as module
+
+    train, validation = _complete_inputs()
+    original = module._replay
+
+    def mutating_replay(models, records, *, config):
+        output = original(models, records, config=config)
+        if changed == "calibration":
+            models.page.calibration.direction.absolute_error_sum += 1.0
+        else:
+            models.page.ensemble.members[0].beta = True
+        return output
+
+    monkeypatch.setattr(module, "_replay", mutating_replay)
+    with pytest.raises(RuntimeError, match="mutated a frozen training model"):
+        run_learning_frontier_experiment(
+            train_records=train,
+            validation_records=validation,
+            config=_config(),
+        )
+
+
+def test_trial_seed_framing_is_reversible_and_preserves_field_boundaries() -> None:
+    values = ("seed\0雪", "admission", "record\0id")
+    seed = _stable_seed(*values)
+    encoded = seed.to_bytes((seed.bit_length() + 7) // 8, "big")
+    assert encoded[:1] == b"\x01"
+    decoded: list[str] = []
+    offset = 1
+    while offset < len(encoded):
+        size = int.from_bytes(encoded[offset : offset + 8], "big")
+        offset += 8
+        decoded.append(encoded[offset : offset + size].decode("utf-8"))
+        offset += size
+    assert tuple(decoded) == values
+    assert _stable_seed("a\0b", "c") != _stable_seed("a", "b\0c")
+    assert _stable_uniform(*values) == random.Random(seed).random()
+    assert _stable_uniform(*values) == _stable_uniform(*values)
+    assert 0.0 <= _stable_uniform(*values) < 1.0
 
 
 def test_sealed_partition_is_canonical_one_to_one_and_removes_all_gold() -> None:
@@ -618,7 +733,7 @@ def test_sealed_replay_retrains_verified_model_and_never_consumes_gold() -> None
         "prediction",
     }
 
-    with pytest.raises(ValueError, match="config_sha256"):
+    with pytest.raises(ValueError, match="config_snapshot"):
         run_sealed_learning_frontier_replay(
             train_records=train,
             sealed_input=sealed_input,
@@ -772,15 +887,14 @@ def test_runtime_throughput_is_measured_in_process_and_bound_as_raw_samples(
     assert payload["profile"] == THROUGHPUT_EVIDENCE_PROFILE
     assert payload["environment"]["profile"] == THROUGHPUT_ENVIRONMENT_PROFILE
     assert "candidates_per_second" not in payload
-    content = {key: value for key, value in payload.items() if key != "artifact_sha256"}
-    encoded = json.dumps(
-        content,
-        ensure_ascii=True,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("ascii")
-    assert payload["artifact_sha256"] == hashlib.sha256(encoded).hexdigest()
+    assert payload["sealed_input_snapshot"] == _jsonl(sealed_input)
+    assert payload["workload_snapshot"]["records"] == [
+        row for row in _jsonl(sealed_input) if row["kind"] == "feature_throughput"
+    ]
+    assert payload["bindings"] == experiment.bindings.as_dict()
+    assert evidence.bindings is not experiment.bindings
+    experiment.bindings.model_snapshot.clear()
+    assert evidence.bindings.model_snapshot == payload["bindings"]["model_snapshot"]
     with pytest.raises(TypeError):
         ThroughputEvidence(elapsed_ns_samples=(1,))  # type: ignore[call-arg]
 
@@ -816,7 +930,98 @@ def test_runtime_throughput_rejects_nonadvancing_clock(
         )
 
 
-def _config(*, seed: str = "offline-experiment-seed") -> ExperimentConfig:
+@pytest.mark.parametrize("changed", ("calibration", "member_parameter_type"))
+def test_throughput_rebuild_rejects_wrong_model_and_detects_later_mutation(changed: str) -> None:
+    train, validation = _complete_inputs()
+    config = _config()
+    experiment = run_learning_frontier_experiment(
+        train_records=train,
+        validation_records=validation,
+        config=config,
+    )
+    assert experiment.bindings is not None
+    sealed_input, _gold = partition_sealed_records(validation)
+    wrong_model = deepcopy(experiment.bindings.model_snapshot)
+    wrong_model["page_direct"]["sample_count"] += 1
+    with pytest.raises(ValueError, match="model does not match"):
+        prepare_throughput_workload(
+            train_records=train,
+            sealed_input=sealed_input,
+            config=config,
+            expected_bindings=replace(experiment.bindings, model_snapshot=wrong_model),
+        )
+
+    workload = prepare_throughput_workload(
+        train_records=train,
+        sealed_input=sealed_input,
+        config=config,
+        expected_bindings=experiment.bindings,
+    )
+    workload.execute_once()
+    workload.assert_frozen()
+    if changed == "calibration":
+        workload._models.page.calibration.direction.absolute_error_sum += 1.0
+    else:
+        workload._models.page.ensemble.members[0].beta = True
+    with pytest.raises(RuntimeError, match="mutated the frozen model"):
+        workload.assert_frozen()
+
+
+def test_throughput_freeze_checks_feature_schema_of_every_model_member() -> None:
+    train, validation = _complete_inputs()
+    config = _config()
+    experiment = run_learning_frontier_experiment(
+        train_records=train,
+        validation_records=validation,
+        config=config,
+    )
+    assert experiment.bindings is not None
+    sealed_input, _gold = partition_sealed_records(validation)
+    workload = prepare_throughput_workload(
+        train_records=train,
+        sealed_input=sealed_input,
+        config=config,
+        expected_bindings=experiment.bindings,
+    )
+    member = workload._models.direct.ensemble.members[1]
+    member.feature_schema = replace(member.feature_schema, contract="another-extractor")
+
+    with pytest.raises(RuntimeError, match="inconsistent feature schemas"):
+        workload.assert_frozen()
+
+
+def test_sealed_replay_rejects_type_changes_to_frozen_model_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from benchmarks.g2.learning_frontier import experiment_sealed as module
+
+    train, validation = _complete_inputs()
+    config = _config()
+    experiment = run_learning_frontier_experiment(
+        train_records=train, validation_records=validation, config=config,
+    )
+    assert experiment.bindings is not None
+    sealed_input, _gold = partition_sealed_records(validation)
+    original = module._replay_sealed_inputs
+
+    def mutating_replay(models, records, *, config):
+        output = original(models, records, config=config)
+        models.page.ensemble.members[0].beta = True
+        return output
+
+    monkeypatch.setattr(module, "_replay_sealed_inputs", mutating_replay)
+    with pytest.raises(RuntimeError, match="mutated a frozen training model"):
+        run_sealed_learning_frontier_replay(
+            train_records=train, sealed_input=sealed_input,
+            config=config, expected_bindings=experiment.bindings,
+        )
+
+
+def _config(
+    *,
+    seed: str = "offline-experiment-seed",
+    fast_feedback_probability: float = 0.5,
+) -> ExperimentConfig:
     policy = topic_learning_policy_from_json(
         {
             "version": "offline-test-v1",
@@ -836,12 +1041,10 @@ def _config(*, seed: str = "offline-experiment-seed") -> ExperimentConfig:
                 "mature_exploration": 0.01,
             },
             "fast_feedback": {
+                "fast_feedback_probability": fast_feedback_probability,
                 "uniform_exploration_probability": 0.0,
-                "capacity": 8,
-                "max_burst": 2,
             },
             "sweep": {
-                "urgency_max": 1_000_000,
                 "threshold_initial": 1_000_000,
                 "threshold_min": 1,
                 "target_fraction": 0.25,
@@ -1079,11 +1282,11 @@ def _complete_inputs() -> tuple[tuple[dict[str, object], ...], tuple[dict[str, o
                     "cursor_before": 10,
                     "fixed_tail_before": 10,
                     "max_url_id_at_rollover": 12,
-                    "cursor_after": 0,
+                    "cursor_after": SWEEP_START_CURSOR,
                     "fixed_tail_after": 12,
                     "threshold_after": 1_000_000,
                     "policy_version_after": (
-                        _config().policy.urgency_policy_version
+                        _config().policy.urgency_policy_state
                     ),
                 },
             },
@@ -1165,7 +1368,7 @@ def _child(
 
 
 def _target_id(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"https://target.example/{value}"
 
 
 def _labels(

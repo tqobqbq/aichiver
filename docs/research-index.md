@@ -1,46 +1,57 @@
 # 研究与历史结论索引
 
-历史设计、外部研究和逐轮评测正文不具有规范效力。仍有效的产品决定必须迁入领域契约；带日期的执行记录只证明对应
-基线，旧方案正文优先从 Git 历史检索。为兼容既有链接而保留的重定向文件不得继续承载独立契约。
+本页用于找到研究、实验与历史证据。有效产品约束由[需求](requirements-and-framework.md)和领域合同维护；
+历史报告只证明对应代码、数据和配置，完整旧正文与命令从 Git history 检索。
 
-## 当前权威入口
+## 当前入口
 
-- GET sweep 运行语义：`docs/g2-topic-frontier-loop.md`
-- 可选 template-tree codec 算法：`docs/template-tree-codec-contract-reference.md`
-- 脚本与主动计划：`docs/script-authoring.md`、`docs/script-runtime.md`
-- Site-AI validation、审核与发布：`docs/architecture.md`、`docs/security.md`、`docs/rollout.md`
-- Site-AI package/runtime 与 recovery matrix：`docs/site-ai-package-runtime-contract.md`
-- 已确认但尚未落地的差距：`docs/current-state-and-architecture-debt.md`
-- 代码冗余、DB-authoritative source、PackageTree退役、直接正式DB Authoring与执行顺序：
-  `docs/2026-08-24-code-redundancy-audit-and-fresh-refactor-plan.md`
-- 尚未批准的研究方向：`docs/open-questions.md`
-- 已落地机制与 activation 边界的主线二设计：`docs/learning-link-value-and-adaptive-frontier-design.md`
-- 主线二机制实施状态及尚缺 F0/rollout 证据：`docs/learning-link-value-and-adaptive-frontier-execution-plan.md`
+| 主题 | 文档 |
+|---|---|
+| 产品、架构、持久化 | [需求](requirements-and-framework.md)、[架构](architecture.md)、[持久化原则](persistence-principles.md) |
+| Runtime 与 package authoring | [运行合同](site-ai-package-runtime-contract.md)、[编写指南](script-authoring.md) |
+| Runtime 重构历史 | [Runtime 重构决定与执行方案](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md) |
+| 当前证据与债务 | [现状](current-state-and-architecture-debt.md) |
+| 精简审计与决定 | [第二轮精简审计及决定](2026-09-24-second-simplification-audit-and-decisions.md) |
+| Learning 算法与评估 | [设计](learning-link-value-and-adaptive-frontier-design.md)、[执行与证据](learning-link-value-and-adaptive-frontier-execution-plan.md) |
+| 流式挖词 | [分词、统计合同与历史测量](2026-09-07-term-mining-tokenization-and-streaming-statistics.md) |
+| 主线三当前实验 | [真实 LLM 实验计划](site-ai-authoring-cli-progressive-disclosure-plan.md) |
+| Template Tree | [格式参考](template-tree-codec-contract-reference.md) |
+| 未批准研究方向 | [开放问题](open-questions.md) |
 
-## 已移除的实验链
+Runtime 重构方案保存对应时期的决定和证据；后续已批准变更及未完成工作见第二轮精简决定。
+长期运行规则集中在当前合同；日期性方案中的已批准未实现项仍是待办，不能仅因代码尚未实现而删除。
 
-旧候选 URL pipeline、DOM 链接 scorer 和 WebKB frontier replay 已没有生产入口；对应实验实现、测试和逐轮说明已删除。
-当前页面/link价值、一跳 expansion、主进程 learning singleton、默认完整 helper、URL admission/fast override 和 adaptive
-ID-sweep 由正式 design 定义并已实现机制；版本化 policy 仍 disabled，且 F0/Gate A–E 尚无真实数据证据。旧实验链既不能证明
-当前实现正确，也不能把 disabled 误写成 active。
+## 主线三实验结论的使用规则
 
-## 非规范执行与实验记录
+真实实验的方法、模型矩阵、clean-room 输入、notes 控制器和操作者命令集中在
+[实验操作计划](site-ai-authoring-cli-progressive-disclosure-plan.md)，不在索引重复维护。
+初始 URL 只是观察入口，单站 evaluator 不能替代通用生产合同；基础设施失败与 candidate 语义失败分开记录。
+重构后的真实 LLM 实验仍未完成，旧轮次或 fake adapter 测试不能作为当前模型质量、成本或站点覆盖证据。
 
-- `docs/code-file-relayout-execution-log.md`：2026-08-18～19 代码重排的唯一历史摘要；两份 relayout plan 只保留旧链接。
-- `docs/site-ai-package-runtime-history.md`：原 Site-AI SDK/runtime 混合方案的实施历史与被取代方向。
-- `docs/persistence-density-execution-plan.md`：2026-08-14～15 持久化改造、备份/restore 与发布门证据。
-- `docs/site-ai-authoring-cli-progressive-disclosure-plan.md`：尚未合入正式 generation path 的候选架构和真实模型实验。
+## 主线二与 Benchmark
 
-## Site-AI 与 Codec 研究结论
+Learning policy 仍为 disabled，F0 与 Gate A–E 尚未评估。当前模型、one-hop evidence、单队列 frontier 与 adaptive sweep
+的实现测试不能替代真实数据 rollout 证据；旧实验不能把当前 disabled 路径写成 active。
+所有模式共用 fast 抓取、只有训练开启时消费 X/Y 的要求已实施；具体边界见 Learning 设计。
 
-- Site-AI 使用通用 prompt，并只追加结构化 apex/topic 输入；不得加入站点特异 `mission` 或前轮答案。目标全库信任流程
-  向模型提供上线后真实可用的数据库、原 packfile、网络、代理池和系统工具，不把代理坐标误判为评测泄漏。
-- LLM 可以决定不创建 package；这不产生 package row，并与人工拒绝一个已创建 candidate 区分。
-- Site-AI 普通 fetch 默认只在内存中处理，不自动创建 URL/capture/Artifact/record/provenance；package 可以显式写表、保存 archive capture/Artifact，或什么都不保存。
-- codec 对漂移零容忍；离线审查应获得完整可用证据，但不强制用 batch Artifact 或统一 indirection 搬运记录。
-- 多形态使用统一 one-of，关系执行必须确定；induce/derive 代码不提出价值判断。
+- [G2 数据集 benchmark](g2-dataset-benchmark.md)
+- [Readable text benchmark](g2-readable-text-benchmark.md)
 
-## 可复现 Benchmark
+报告应保存代码和上游数据 revision、完整参数及输入来源。旧报告中的 fingerprint 只属于其历史证据格式；
+当前 benchmark 的摘要已替换为原值、已有 ID 与整数 seed，批准例外由
+[严格 Hash 禁令](requirements-and-framework.md#最小机制与严格-hash-禁令)定义，已有实现不产生新授权。
 
-- `docs/g2-dataset-benchmark.md`
-- `docs/g2-readable-text-benchmark.md`
+## 压缩后的历史执行记录
+
+| 记录 | 可查证内容 |
+|---|---|
+| [持久化密度执行](persistence-density-execution-plan.md) | fresh schema、Artifact locator 与日期性备份/恢复证据 |
+| [数据库效率审计](2026-08-24-database-table-field-and-constraint-efficiency-audit.md) | row width、schema 候选及其成本 |
+| [最大化删减决定](2026-08-27-maximal-schema-and-code-deletion-decisions.md)与[执行](2026-08-27-maximal-schema-and-code-deletion-execution-plan.md) | 删除取舍、并发与已回滚候选 |
+| [代码冗余审计](2026-08-24-code-redundancy-audit-and-fresh-refactor-plan.md) | DB-authoritative source 与 direct authoring 的历史切换 |
+| [孤儿清理](2026-08-28-post-audit-orphan-cleanup-execution-plan.md) | 孤儿代码清理与 Template Tree 保留 |
+| [代码精简](code-simplification-execution-plan.md)、[目录重排记录](code-file-relayout-execution-log.md) | 对应日期的重排检查点 |
+| [SDK/Runtime 历史](site-ai-package-runtime-history.md) | 已替换方案的实施摘要 |
+
+旧测试数字、模型对话、逐轮 candidate 和废弃架构不复制回现行合同。当前路径以[仓库结构](repository-structure.md)为准；
+Runtime 重构的 Phase 12B 已在行为完成门之后独立迁移路径；历史摘要仍保留当时的目录叙述。

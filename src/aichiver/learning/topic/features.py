@@ -8,8 +8,6 @@ same immutable ``X``.
 
 from __future__ import annotations
 
-import hashlib
-import math
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
@@ -24,29 +22,40 @@ from aichiver.extract.primitives.lexical import (
     term_occurrence_counts,
 )
 from aichiver.extract.readable_text import readable_text_and_signal
+from aichiver.keyword_matcher import (
+    MAX_MATCHER_TERMS as PAGE_MAX_INPUT_KEYWORDS,
+    KeywordMatcherSnapshot,
+)
+from aichiver.learning.feature_keys import (
+    FEATURE_INDEX_LIMIT,
+    FEATURE_KEY_MAX_VALUE_BYTES,
+    PAGE_FEATURE_FAMILY,
+    decode_feature_key,
+    encode_feature_key,
+    feature_index_size,
+)
+from aichiver.learning.topic.term_tokens import (
+    MAX_TERM_CODEPOINTS as PAGE_MAX_KEYWORD_CHARS,
+)
 
 
-PAGE_FEATURE_SCHEMA_VERSION = 1
+PAGE_FEATURE_SCHEMA_VERSION = 2
 PAGE_FEATURE_TOKENIZER_VERSION = "nfkc-casefold-uax29-v1"
-PAGE_FEATURE_HASH_DIM = 1 << 22
-PAGE_FEATURE_CHANNEL_BITS = 3
-PAGE_FEATURE_CHANNEL_SHIFT = 22 - PAGE_FEATURE_CHANNEL_BITS
-PAGE_FEATURE_CHANNEL_SIZE = 1 << PAGE_FEATURE_CHANNEL_SHIFT
+PAGE_FEATURE_INDEX_LIMIT = FEATURE_INDEX_LIMIT
 
 PAGE_MAX_DOCUMENT_CHARS = 262_144
 PAGE_MAX_READABLE_CHARS = 65_536
 PAGE_MAX_TOKENS = 4_096
-PAGE_MAX_FEATURES = 4_096
+PAGE_MAX_FEATURES = 896
 PAGE_MAX_KEYWORDS_PER_KIND = 256
-PAGE_MAX_KEYWORD_CHARS = 160
 PAGE_MIN_LABEL_TEXT_CHARS = 40
 PAGE_MIN_LABEL_TOKENS = 5
 
-_MAX_TEXT_TOKEN_FEATURES = 1_536
-_MAX_TEXT_BIGRAM_FEATURES = 1_024
-_MAX_NO_SPACE_NGRAM_FEATURES = 512
-_MAX_KEYWORD_FEATURES_PER_KIND = 384
-_MAX_DOM_TEXT_FEATURES = 128
+_MAX_TEXT_TOKEN_FEATURES = 256
+_MAX_TEXT_BIGRAM_FEATURES = 192
+_MAX_NO_SPACE_NGRAM_FEATURES = 128
+_MAX_KEYWORD_FEATURES_PER_KIND = 96
+_MAX_DOM_TEXT_FEATURES = 64
 _MAX_DOM_REGION_FEATURES = 32
 _MAX_LAYOUT_FEATURES = 32
 _MAX_DOM_TEXT_CHARS_PER_FIELD = 1_024
@@ -54,16 +63,14 @@ _MAX_REGION_COUNT = 65_535
 
 _BLOB_MAGIC = b"APFV"
 _BLOB_TRUNCATED = 1
-_BLOB_KNOWN_FLAGS = _BLOB_TRUNCATED
 _BLOB_HEADER = struct.Struct(">4sHHIIH")
-_BLOB_INDEX = struct.Struct(">I")
-PAGE_MAX_FEATURE_BLOB_BYTES = _BLOB_HEADER.size + PAGE_MAX_FEATURES * _BLOB_INDEX.size
+_BLOB_INDEX_LENGTH = struct.Struct(">H")
 
 PageKeywordKind = Literal["approved", "negative"]
 
 
 class PageFeatureChannel(IntEnum):
-    """Disjoint hash namespaces for one persisted page-feature schema."""
+    """Stable channel codes encoded directly in each page feature key."""
 
     TEXT_TOKEN = 0
     TEXT_BIGRAM = 1
@@ -79,13 +86,15 @@ PAGE_FEATURE_SCHEMA = MappingProxyType(
     {
         "version": PAGE_FEATURE_SCHEMA_VERSION,
         "tokenizer": PAGE_FEATURE_TOKENIZER_VERSION,
-        "hash": "blake2s-32-page-channel-v1",
-        "hash_dim": PAGE_FEATURE_HASH_DIM,
+        "identity": "reversible-utf8-frame-v1",
+        "feature_index_limit": PAGE_FEATURE_INDEX_LIMIT,
+        "max_feature_value_bytes": FEATURE_KEY_MAX_VALUE_BYTES,
         "max_document_chars": PAGE_MAX_DOCUMENT_CHARS,
         "max_readable_chars": PAGE_MAX_READABLE_CHARS,
         "max_tokens": PAGE_MAX_TOKENS,
         "max_features": PAGE_MAX_FEATURES,
-        "max_keywords_per_kind": PAGE_MAX_KEYWORDS_PER_KIND,
+        "max_input_keywords": PAGE_MAX_INPUT_KEYWORDS,
+        "max_keyword_matches_per_kind": PAGE_MAX_KEYWORDS_PER_KIND,
         "max_keyword_chars": PAGE_MAX_KEYWORD_CHARS,
         "max_dom_text_chars_per_field": _MAX_DOM_TEXT_CHARS_PER_FIELD,
         "max_region_count": _MAX_REGION_COUNT,
@@ -121,20 +130,6 @@ class PageKeywordMatch:
     kind: PageKeywordKind
     occurrences: int
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.term, str) or not self.term:
-            raise ValueError("keyword term must be a non-empty normalized string")
-        if len(self.term) > PAGE_MAX_KEYWORD_CHARS:
-            raise ValueError("keyword term exceeds the page-feature bound")
-        if self.kind not in {"approved", "negative"}:
-            raise ValueError("keyword kind must be approved or negative")
-        if (
-            isinstance(self.occurrences, bool)
-            or not isinstance(self.occurrences, int)
-            or self.occurrences < 1
-        ):
-            raise ValueError("keyword occurrences must be a positive integer")
-
 
 @dataclass(frozen=True, slots=True)
 class PageDomEvidence:
@@ -148,48 +143,10 @@ class PageDomEvidence:
     region_counts: tuple[tuple[str, int], ...]
     language: str | None = None
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.is_probably_readable, bool):
-            raise TypeError("is_probably_readable must be a boolean")
-        for name in (
-            "paragraph_count",
-            "content_block_count",
-            "candidate_content_block_count",
-        ):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{name} must be a non-negative integer")
-        if (
-            isinstance(self.template_noise_ratio, bool)
-            or not isinstance(self.template_noise_ratio, (int, float))
-            or not math.isfinite(float(self.template_noise_ratio))
-            or not 0.0 <= float(self.template_noise_ratio) <= 1.0
-        ):
-            raise ValueError("template_noise_ratio must be finite and in 0..1")
-        if not isinstance(self.region_counts, tuple):
-            raise TypeError("region_counts must be a tuple")
-        previous = ""
-        for region, count in self.region_counts:
-            if region not in _RegionCounter.TRACKED_TAGS or region <= previous:
-                raise ValueError("region_counts must be unique and sorted")
-            if (
-                isinstance(count, bool)
-                or not isinstance(count, int)
-                or not 0 <= count <= _MAX_REGION_COUNT
-            ):
-                raise ValueError("DOM region count is outside its bound")
-            previous = region
-        if self.language is not None and (
-            not isinstance(self.language, str)
-            or not self.language
-            or len(self.language) > 32
-        ):
-            raise ValueError("language must be a short non-empty tag when present")
-
 
 @dataclass(frozen=True, slots=True)
 class PageFeatureVector:
-    """Immutable hashed page ``X`` suitable for persistence and model rebuild."""
+    """Immutable reversible page ``X`` suitable for persistence and rebuild."""
 
     schema_version: int
     indices: tuple[int, ...]
@@ -197,55 +154,12 @@ class PageFeatureVector:
     token_count: int
     truncated: bool
 
-    def __post_init__(self) -> None:
-        if self.schema_version != PAGE_FEATURE_SCHEMA_VERSION:
-            raise ValueError(
-                f"page feature schema must be {PAGE_FEATURE_SCHEMA_VERSION}"
-            )
-        if not isinstance(self.indices, tuple):
-            raise TypeError("page feature indices must be a tuple")
-        if len(self.indices) > PAGE_MAX_FEATURES:
-            raise ValueError("page feature count exceeds its bound")
-        previous = -1
-        for index in self.indices:
-            if (
-                isinstance(index, bool)
-                or not isinstance(index, int)
-                or not 0 <= index < PAGE_FEATURE_HASH_DIM
-            ):
-                raise ValueError("page feature index is outside the hash space")
-            if index <= previous:
-                raise ValueError("page feature indices must be unique and sorted")
-            previous = index
-        if (
-            isinstance(self.readable_char_count, bool)
-            or not isinstance(self.readable_char_count, int)
-            or not 0 <= self.readable_char_count <= PAGE_MAX_READABLE_CHARS
-        ):
-            raise ValueError("readable_char_count is outside its bound")
-        if (
-            isinstance(self.token_count, bool)
-            or not isinstance(self.token_count, int)
-            or not 0 <= self.token_count <= PAGE_MAX_READABLE_CHARS
-        ):
-            raise ValueError("token_count is outside its bound")
-        if not isinstance(self.truncated, bool):
-            raise TypeError("truncated must be a boolean")
-
     @property
     def has_sufficient_label_evidence(self) -> bool:
         return (
             self.readable_char_count >= PAGE_MIN_LABEL_TEXT_CHARS
             and self.token_count >= PAGE_MIN_LABEL_TOKENS
         )
-
-    @property
-    def channel_counts(self) -> tuple[tuple[PageFeatureChannel, int], ...]:
-        counts = {channel: 0 for channel in PageFeatureChannel}
-        for index in self.indices:
-            counts[page_feature_channel(index)] += 1
-        return tuple((channel, counts[channel]) for channel in PageFeatureChannel)
-
 
 @dataclass(frozen=True, slots=True)
 class PageFeatureExtraction:
@@ -256,22 +170,6 @@ class PageFeatureExtraction:
     keyword_matches: tuple[PageKeywordMatch, ...]
     dom: PageDomEvidence
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.vector, PageFeatureVector):
-            raise TypeError("vector must be a PageFeatureVector")
-        if not isinstance(self.readable_text, str):
-            raise TypeError("readable_text must be a string")
-        if len(self.readable_text) > PAGE_MAX_READABLE_CHARS:
-            raise ValueError("readable_text exceeds its bound")
-        if not isinstance(self.keyword_matches, tuple) or not all(
-            isinstance(item, PageKeywordMatch) for item in self.keyword_matches
-        ):
-            raise TypeError("keyword_matches must contain PageKeywordMatch values")
-        if len(self.keyword_matches) > PAGE_MAX_KEYWORDS_PER_KIND * 2:
-            raise ValueError("keyword_matches exceed their bound")
-        if not isinstance(self.dom, PageDomEvidence):
-            raise TypeError("dom must be PageDomEvidence")
-
 
 def extract_page_features(
     document: str,
@@ -281,10 +179,10 @@ def extract_page_features(
 ) -> PageFeatureExtraction:
     """Extract a bounded page observation without consulting URL/state facts."""
 
-    if not isinstance(document, str):
-        raise TypeError("document must be a string")
     approved = _bounded_terms(approved_terms, label="approved_terms")
     negative = _bounded_terms(negative_terms, label="negative_terms")
+    if len(approved) + len(negative) > PAGE_MAX_INPUT_KEYWORDS:
+        raise ValueError("keyword vocabulary exceeds its term-count bound")
 
     bounded_document = document[:PAGE_MAX_DOCUMENT_CHARS]
     document_truncated = len(document) > len(bounded_document)
@@ -296,7 +194,7 @@ def extract_page_features(
     words = all_words[:PAGE_MAX_TOKENS]
     token_truncated = len(all_words) > len(words)
 
-    keyword_matches = _keyword_matches(readable_text, approved, negative)
+    keyword_matches, keyword_truncated = _keyword_matches(readable_text, approved, negative)
     dom = _dom_evidence(bounded_document, signal)
     indices, feature_truncated = _feature_indices(
         readable_text,
@@ -314,6 +212,7 @@ def extract_page_features(
             document_truncated
             or readable_truncated
             or token_truncated
+            or keyword_truncated
             or feature_truncated
         ),
     )
@@ -325,22 +224,27 @@ def extract_page_features(
     )
 
 
-def extract_page_feature_vector(
+def extract_vocabulary_page_features(
     document: str,
-    *,
-    approved_terms: Iterable[str] = (),
-    negative_terms: Iterable[str] = (),
-) -> PageFeatureVector:
+    vocabulary: KeywordMatcherSnapshot | None,
+) -> PageFeatureExtraction:
+    """Extract page features under the published topic vocabulary.
+
+    Review labels and crawl-time predictions share this mapping, so the page
+    head trains and serves on the same ``X``. Primary names count as approved
+    keywords; without a vocabulary there are no keyword features.
+    """
+
+    if vocabulary is None:
+        return extract_page_features(document)
     return extract_page_features(
         document,
-        approved_terms=approved_terms,
-        negative_terms=negative_terms,
-    ).vector
+        approved_terms=(*vocabulary.primary_terms, *vocabulary.approved_terms),
+        negative_terms=vocabulary.negative_terms,
+    )
 
 
 def encode_page_feature_vector(vector: PageFeatureVector) -> bytes:
-    if not isinstance(vector, PageFeatureVector):
-        raise TypeError("vector must be a PageFeatureVector")
     flags = _BLOB_TRUNCATED if vector.truncated else 0
     blob = bytearray(
         _BLOB_HEADER.pack(
@@ -353,34 +257,26 @@ def encode_page_feature_vector(vector: PageFeatureVector) -> bytes:
         )
     )
     for index in vector.indices:
-        blob += _BLOB_INDEX.pack(index)
+        raw = index.to_bytes(feature_index_size(index), "big")
+        blob += _BLOB_INDEX_LENGTH.pack(len(raw))
+        blob += raw
     return bytes(blob)
 
 
 def decode_page_feature_vector(blob: bytes) -> PageFeatureVector:
-    if not isinstance(blob, bytes):
-        raise TypeError("page feature blob must be bytes")
-    if not _BLOB_HEADER.size <= len(blob) <= PAGE_MAX_FEATURE_BLOB_BYTES:
-        raise ValueError("page feature blob length is outside its bound")
-    magic, schema_version, flags, char_count, token_count, feature_count = (
-        _BLOB_HEADER.unpack_from(blob)
-    )
-    if magic != _BLOB_MAGIC:
-        raise ValueError("invalid page feature blob magic")
-    if schema_version != PAGE_FEATURE_SCHEMA_VERSION:
-        raise ValueError("unsupported page feature schema")
-    if flags & ~_BLOB_KNOWN_FLAGS:
-        raise ValueError("page feature blob has unknown flags")
-    expected_length = _BLOB_HEADER.size + feature_count * _BLOB_INDEX.size
-    if feature_count > PAGE_MAX_FEATURES or len(blob) != expected_length:
-        raise ValueError("page feature blob has an invalid feature count")
-    indices = tuple(
-        _BLOB_INDEX.unpack_from(blob, offset)[0]
-        for offset in range(_BLOB_HEADER.size, len(blob), _BLOB_INDEX.size)
-    )
+    magic, schema_version, flags, char_count, token_count, feature_count = _BLOB_HEADER.unpack_from(blob)
+    if magic != _BLOB_MAGIC or schema_version != PAGE_FEATURE_SCHEMA_VERSION:
+        raise ValueError("unsupported page feature blob")
+    offset = _BLOB_HEADER.size
+    indices = []
+    for _index in range(feature_count):
+        (size,) = _BLOB_INDEX_LENGTH.unpack_from(blob, offset)
+        offset += _BLOB_INDEX_LENGTH.size
+        indices.append(int.from_bytes(blob[offset : offset + size], "big"))
+        offset += size
     return PageFeatureVector(
         schema_version=schema_version,
-        indices=indices,
+        indices=tuple(indices),
         readable_char_count=char_count,
         token_count=token_count,
         truncated=bool(flags & _BLOB_TRUNCATED),
@@ -388,11 +284,11 @@ def decode_page_feature_vector(blob: bytes) -> PageFeatureVector:
 
 
 def page_feature_channel(index: int) -> PageFeatureChannel:
-    if isinstance(index, bool) or not isinstance(index, int):
-        raise TypeError("page feature index must be an integer")
-    if not 0 <= index < PAGE_FEATURE_HASH_DIM:
-        raise ValueError("page feature index is outside the hash space")
-    return PageFeatureChannel(index >> PAGE_FEATURE_CHANNEL_SHIFT)
+    """The channel of a generated page feature; other families never alias one."""
+    decoded = decode_feature_key(index)
+    if decoded is None or decoded.family != PAGE_FEATURE_FAMILY:
+        raise ValueError("page feature index is not a generated page feature")
+    return PageFeatureChannel(decoded.channel)
 
 
 def _feature_indices(
@@ -408,7 +304,7 @@ def _feature_indices(
     for word in words:
         if not _add_feature(
             channels[PageFeatureChannel.TEXT_TOKEN],
-            _hash_feature(PageFeatureChannel.TEXT_TOKEN, word.value),
+            _feature_index(PageFeatureChannel.TEXT_TOKEN, word.value),
             _MAX_TEXT_TOKEN_FEATURES,
         ):
             truncated = True
@@ -420,7 +316,7 @@ def _feature_indices(
             continue
         if not _add_feature(
             channels[PageFeatureChannel.TEXT_BIGRAM],
-            _hash_feature(
+            _feature_index(
                 PageFeatureChannel.TEXT_BIGRAM,
                 f"{left.value}\0{right.value}",
             ),
@@ -440,7 +336,7 @@ def _feature_indices(
             for start in range(len(clusters) - size + 1):
                 if not _add_feature(
                     channels[PageFeatureChannel.NO_SPACE_NGRAM],
-                    _hash_feature(
+                    _feature_index(
                         PageFeatureChannel.NO_SPACE_NGRAM,
                         "".join(clusters[start : start + size]),
                     ),
@@ -464,7 +360,7 @@ def _feature_indices(
         for value in (match.term, f"{match.term}\0count={_count_bucket(match.occurrences)}"):
             if not _add_feature(
                 target,
-                _hash_feature(channel, value),
+                _feature_index(channel, value),
                 _MAX_KEYWORD_FEATURES_PER_KIND,
             ):
                 truncated = True
@@ -480,7 +376,7 @@ def _feature_indices(
             for word in lexical_words(value[:_MAX_DOM_TEXT_CHARS_PER_FIELD]):
                 if not _add_feature(
                     channels[PageFeatureChannel.DOM_TEXT],
-                    _hash_feature(PageFeatureChannel.DOM_TEXT, f"{field}\0{word.value}"),
+                    _feature_index(PageFeatureChannel.DOM_TEXT, f"{field}\0{word.value}"),
                     _MAX_DOM_TEXT_FEATURES,
                 ):
                     dom_text_full = True
@@ -493,7 +389,7 @@ def _feature_indices(
         if count:
             _add_feature(
                 channels[PageFeatureChannel.DOM_REGION],
-                _hash_feature(
+                _feature_index(
                     PageFeatureChannel.DOM_REGION,
                     f"{region}\0{_count_bucket(count)}",
                 ),
@@ -502,7 +398,7 @@ def _feature_indices(
     if dom.language:
         _add_feature(
             channels[PageFeatureChannel.DOM_REGION],
-            _hash_feature(PageFeatureChannel.DOM_REGION, f"language\0{dom.language}"),
+            _feature_index(PageFeatureChannel.DOM_REGION, f"language\0{dom.language}"),
             _MAX_DOM_REGION_FEATURES,
         )
 
@@ -518,7 +414,7 @@ def _feature_indices(
     for value in layout_values:
         _add_feature(
             channels[PageFeatureChannel.LAYOUT],
-            _hash_feature(PageFeatureChannel.LAYOUT, value),
+            _feature_index(PageFeatureChannel.LAYOUT, value),
             _MAX_LAYOUT_FEATURES,
         )
 
@@ -532,19 +428,18 @@ def _keyword_matches(
     readable_text: str,
     approved: tuple[str, ...],
     negative: tuple[str, ...],
-) -> tuple[PageKeywordMatch, ...]:
+) -> tuple[tuple[PageKeywordMatch, ...], bool]:
     counts = term_occurrence_counts(readable_text, (*approved, *negative))
-    matches = [
-        PageKeywordMatch(term=term, kind="approved", occurrences=counts[term])
-        for term in approved
-        if counts.get(term, 0) > 0
-    ]
-    matches.extend(
-        PageKeywordMatch(term=term, kind="negative", occurrences=counts[term])
-        for term in negative
-        if counts.get(term, 0) > 0
-    )
-    return tuple(matches)
+    matches: list[PageKeywordMatch] = []
+    truncated = False
+    for kind, terms in (("approved", approved), ("negative", negative)):
+        matched = sorted(term for term in terms if counts.get(term, 0) > 0)
+        truncated |= len(matched) > PAGE_MAX_KEYWORDS_PER_KIND
+        matches.extend(
+            PageKeywordMatch(term=term, kind=kind, occurrences=counts[term])
+            for term in matched[:PAGE_MAX_KEYWORDS_PER_KIND]
+        )
+    return tuple(matches), truncated
 
 
 def _bounded_terms(values: Iterable[str], *, label: str) -> tuple[str, ...]:
@@ -560,7 +455,7 @@ def _bounded_terms(values: Iterable[str], *, label: str) -> tuple[str, ...]:
         if len(term) > PAGE_MAX_KEYWORD_CHARS:
             raise ValueError(f"{label} contains a term longer than the bound")
         terms.setdefault(term, None)
-        if len(terms) > PAGE_MAX_KEYWORDS_PER_KIND:
+        if len(terms) > PAGE_MAX_INPUT_KEYWORDS:
             raise ValueError(f"{label} exceeds its term-count bound")
     return tuple(terms)
 
@@ -569,21 +464,14 @@ def _dom_evidence(document: str, signal: dict[str, object]) -> PageDomEvidence:
     parser = _RegionCounter()
     parser.feed(document)
     parser.close()
-    density = signal.get("text_block_density_profile")
-    density = density if isinstance(density, dict) else {}
-    derived = signal.get("derived_metadata")
-    derived = derived if isinstance(derived, dict) else {}
-    language = derived.get("language")
     return PageDomEvidence(
-        is_probably_readable=signal.get("is_probably_readable") is True,
-        paragraph_count=_nonnegative_int(signal.get("paragraph_count")),
-        content_block_count=_nonnegative_int(signal.get("content_block_count")),
-        candidate_content_block_count=_nonnegative_int(
-            density.get("candidate_content_block_count")
-        ),
-        template_noise_ratio=_bounded_ratio(signal.get("template_noise_ratio")),
+        is_probably_readable=signal["is_probably_readable"],
+        paragraph_count=signal["paragraph_count"],
+        content_block_count=signal["content_block_count"],
+        candidate_content_block_count=signal.get("text_block_density_profile", {}).get("candidate_content_block_count", 0),
+        template_noise_ratio=signal["template_noise_ratio"],
         region_counts=tuple(sorted(parser.counts.items())),
-        language=language if isinstance(language, str) and language else None,
+        language=signal.get("derived_metadata", {}).get("language"),
     )
 
 
@@ -618,17 +506,20 @@ class _RegionCounter(HTMLParser):
             )
 
 
-def _hash_feature(channel: PageFeatureChannel, value: str) -> int:
-    digest = hashlib.blake2s(
-        value.encode("utf-8", errors="surrogatepass"),
-        digest_size=4,
-        person=b"aipage1",
-    ).digest()
-    offset = int.from_bytes(digest, "big") % PAGE_FEATURE_CHANNEL_SIZE
-    return int(channel) * PAGE_FEATURE_CHANNEL_SIZE + offset
+def _feature_index(channel: PageFeatureChannel, value: str) -> int | None:
+    try:
+        return encode_feature_key(
+            family=PAGE_FEATURE_FAMILY,
+            channel=int(channel),
+            value=value,
+        )
+    except ValueError:
+        return None
 
 
-def _add_feature(target: set[int], index: int, limit: int) -> bool:
+def _add_feature(target: set[int], index: int | None, limit: int) -> bool:
+    if index is None:
+        return True
     if index in target:
         return True
     if len(target) >= limit:
@@ -657,32 +548,14 @@ def _ratio_bucket(value: float) -> str:
     return str(min(4, int(value * 5)))
 
 
-def _nonnegative_int(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return 0
-    return max(0, value)
-
-
-def _bounded_ratio(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0.0
-    parsed = float(value)
-    if not math.isfinite(parsed):
-        return 0.0
-    return max(0.0, min(1.0, parsed))
-
-
 __all__ = [
-    "PAGE_FEATURE_CHANNEL_BITS",
-    "PAGE_FEATURE_CHANNEL_SHIFT",
-    "PAGE_FEATURE_CHANNEL_SIZE",
-    "PAGE_FEATURE_HASH_DIM",
+    "PAGE_FEATURE_INDEX_LIMIT",
     "PAGE_FEATURE_SCHEMA",
     "PAGE_FEATURE_SCHEMA_VERSION",
     "PAGE_FEATURE_TOKENIZER_VERSION",
     "PAGE_MAX_DOCUMENT_CHARS",
-    "PAGE_MAX_FEATURE_BLOB_BYTES",
     "PAGE_MAX_FEATURES",
+    "PAGE_MAX_INPUT_KEYWORDS",
     "PAGE_MAX_KEYWORD_CHARS",
     "PAGE_MAX_KEYWORDS_PER_KIND",
     "PAGE_MAX_READABLE_CHARS",
@@ -695,7 +568,7 @@ __all__ = [
     "PageKeywordMatch",
     "decode_page_feature_vector",
     "encode_page_feature_vector",
-    "extract_page_feature_vector",
     "extract_page_features",
+    "extract_vocabulary_page_features",
     "page_feature_channel",
 ]

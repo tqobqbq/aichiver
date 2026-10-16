@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 
 import pytest
 
 from benchmarks.g2.learning_frontier.dataset import (
+    DATASET_MANIFEST_PROFILE,
     F0_GATE_NAMES,
+    GATE_THRESHOLDS_PROFILE,
     GateThresholdEvidence,
     LearningFrontierInputError,
 )
-from benchmarks.g2.learning_frontier.experiment import ExperimentBindings
+from benchmarks.g2.learning_frontier.experiment import (
+    prepare_throughput_workload,
+    run_learning_frontier_experiment,
+)
+from benchmarks.g2.learning_frontier.experiment_records import _partition_sealed_records
 from benchmarks.g2.learning_frontier.evidence_producer import (
     _offline_metrics,
 )
@@ -21,6 +28,7 @@ from benchmarks.g2.learning_frontier.throughput import (
     ThroughputEvidence,
     ThroughputRunSpec,
 )
+from tests.unit.g2_benchmarks.test_learning_frontier_experiment import _complete_inputs, _config
 
 
 def test_f0_slices_are_exact_and_metrics_are_input_order_stable() -> None:
@@ -57,7 +65,6 @@ def test_f0_slices_are_exact_and_metrics_are_input_order_stable() -> None:
         if name != "page_strong_auprc_min":
             assert set(result["slices"]) == {"overall"}
     assert metrics["throughput"] == {
-        "evidence_artifact_sha256": "d" * 64,
         "measurement_count": 5,
         "candidate_count": 2,
         "operation_count_per_sample": 6,
@@ -331,44 +338,66 @@ def _gates() -> GateThresholdEvidence:
         "admission_high_value_recall_min": 0.0,
         "urgency_never_attempted_starvation_rate_max": 1.0,
         "urgency_unreachable_threshold_round_rate_max": 1.0,
-        "feature_candidates_per_second_min": 0.0,
+        "feature_candidates_per_second_min": 0.000001,
     }
+    manifest = {
+        "profile": DATASET_MANIFEST_PROFILE,
+        "dataset_id": "metric-fixture",
+        "grouping_fields": ["apex", "template", "language", "page_length"],
+        "splits": {
+            name: {
+                "path": name + ".jsonl",
+                "record_count": 1,
+                "window_start": f"2026-0{index}-01T00:00:00Z",
+                "window_end": f"2026-0{index + 1}-01T00:00:00Z",
+            }
+            for index, name in enumerate(("train", "validation", "frozen_test"), 1)
+        },
+    }
+    confidence = {
+        "method": "stratified-bootstrap-v1",
+        "confidence_level": 0.95,
+        "resamples": 1_000,
+        "seed": 11,
+    }
+    sizes = {name: 1 for name in F0_GATE_NAMES}
+    raw = json.dumps({
+        "profile": GATE_THRESHOLDS_PROFILE,
+        "dataset_manifest_snapshot": manifest,
+        "confidence_interval": confidence,
+        "minimum_slice_sizes": sizes,
+        "thresholds": thresholds,
+    }, sort_keys=True).encode("utf-8")
     return GateThresholdEvidence(
         path="f0-gates.json",
-        sha256="1" * 64,
-        dataset_manifest_sha256="2" * 64,
-        confidence_interval=(
-            ("method", "stratified-bootstrap-v1"),
-            ("confidence_level", 0.95),
-            ("resamples", 1_000),
-            ("seed", 11),
-        ),
-        minimum_slice_sizes=tuple((name, 1) for name in F0_GATE_NAMES),
+        raw=raw,
+        dataset_manifest_snapshot=manifest,
+        confidence_interval=tuple(confidence.items()),
+        minimum_slice_sizes=tuple(sizes.items()),
         thresholds=tuple((name, thresholds[name]) for name in F0_GATE_NAMES),
     )
 
 
 def _throughput_evidence() -> ThroughputEvidence:
     spec = ThroughputRunSpec()
+    train, validation = _complete_inputs()
+    config = _config()
+    experiment = run_learning_frontier_experiment(
+        train_records=train, validation_records=validation, config=config
+    )
+    assert experiment.bindings is not None
+    sealed_input, _gold = _partition_sealed_records(validation)
+    workload = prepare_throughput_workload(
+        train_records=train, sealed_input=sealed_input,
+        config=config, expected_bindings=experiment.bindings,
+    )
     return ThroughputEvidence._from_measurement(
-        bindings=ExperimentBindings(
-            config_sha256="3" * 64,
-            code_sha256="4" * 64,
-            feature_schema_sha256="5" * 64,
-            train_input_sha256="6" * 64,
-            validation_input_sha256="7" * 64,
-            model_sha256="8" * 64,
-            model_lineages=(("page_direct", "lineage"),),
-            model_update_counts=(("page_direct", 1),),
-        ),
-        sealed_input_sha256="9" * 64,
-        workload_sha256="a" * 64,
+        bindings=experiment.bindings,
+        sealed_input_snapshot=workload.sealed_input_snapshot,
+        workload_snapshot=workload.workload_snapshot,
         run_spec=spec,
-        run_spec_sha256="b" * 64,
         environment={"profile": THROUGHPUT_ENVIRONMENT_PROFILE},
-        environment_sha256="c" * 64,
         candidate_count=2,
         operation_count_per_sample=6,
         elapsed_ns_samples=(1_000_000_000,) * spec.sample_count,
-        artifact_sha256="d" * 64,
     )

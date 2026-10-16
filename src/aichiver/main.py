@@ -1,246 +1,96 @@
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Callable
-from types import SimpleNamespace
 
-import uvicorn
-
-from aichiver.cli.operator_commands import (
-    run_ai_provider_smoke,
-    run_ai_provider_status,
-    run_database_status,
-    run_generate_multipart_boundary,
-    run_print_config,
-    run_productization_gate,
-    require_reset_local_schema_confirmation,
-    run_readiness_snapshot,
-    run_reset_local_schema,
-    run_route_inventory,
-    run_schema_drift_check,
-    run_site_ai_agent_preflight,
-    run_storage_audit,
-    run_storage_health,
-    run_validate_config,
-)
-from aichiver.cli.workflow_commands import (
-    run_archive_url,
-    run_bootstrap,
-    run_frontier_loop,
-    run_mine_topic_terms_content,
-    run_periodic_run,
-    run_replay_capture,
-    run_seed_topic,
-    run_topic,
-    run_topic_summary,
-)
+from aichiver.cli.live_commands import LIVE_COMMANDS, run_live_command
 from aichiver.cli.parser import build_parser
-from aichiver.db.access import (
-    build_project_database_runtime,
-    project_execution_scope,
-)
-from aichiver.settings import get_settings
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    settings = get_settings()
-
-    db_free_handlers: dict[str, Callable[[], None]] = {
-        "print-config": lambda: run_print_config(settings),
-        "validate-config": lambda: run_validate_config(settings),
-        "route-inventory": lambda: run_route_inventory(args),
-        "ai-provider-status": run_ai_provider_status,
-        "ai-provider-smoke": run_ai_provider_smoke,
-        "generate-multipart-boundary": run_generate_multipart_boundary,
-        "site-ai-agent-preflight": run_site_ai_agent_preflight,
-    }
-    handler = db_free_handlers.get(args.command)
-    if handler is not None:
-        handler()
+    if args.command in LIVE_COMMANDS:
+        run_live_command(args)
         return
+
+    from aichiver.config import get_settings, require_single_worker
+
     if args.command == "serve":
-        from aichiver.composition.api_application import app
+        settings = get_settings()
+        try:
+            require_single_worker()
+        except ValueError as exc:
+            parser.error(str(exc))
+        import uvicorn
+        from aichiver.app import app
 
         uvicorn.run(
             app,
             host=args.host or settings.host,
             port=args.port or settings.port,
+            workers=1,
+            reload=False,
         )
         return
-    if args.command in _DATABASE_ONLY_COMMANDS:
-        _run_database_command(args, parser)
-        return
-    asyncio.run(_run_runtime_command(args, parser))
 
+    from aichiver.cli import operator_commands as operator
 
-_DATABASE_ONLY_COMMANDS = frozenset(
-    {
-        "productization-gate",
-        "database-status",
-        "schema-drift-check",
-        "reset-local-schema",
-        "readiness-snapshot",
-        "bootstrap",
-        "archive-url",
-        "replay-capture",
-        "seed-topic",
-        "topic-summary",
-        "mine-topic-terms-content",
-        "storage-audit",
-        "storage-health",
+    local_handlers = {
+        "print-config": lambda: operator.run_print_config(get_settings()),
+        "route-inventory": operator.run_route_inventory,
     }
-)
+    handler = local_handlers.get(args.command)
+    if handler is not None:
+        handler()
+        return
+    _run_database_command(args, parser)
 
 
 def _run_database_command(args: object, parser: object) -> None:
-    """Run schema-independent commands without Git/cgroup/reconciler setup."""
+    """Offline reads and stopped-server maintenance never build a Runtime."""
 
-    from aichiver.db.session import SessionLocal
+    from aichiver.cli import operator_commands as operator
+    from aichiver.cli import workflow_commands as workflow
+    from aichiver.db.session import SessionLocal, get_default_engine
 
-    command = getattr(args, "command", None)
-    if command == "reset-local-schema":
-        require_reset_local_schema_confirmation(args)
-    with build_project_database_runtime() as database_runtime:
+    command = getattr(args, "command")
+    if command in {"reset-local-schema", "bootstrap", "maintain"}:
         if command == "reset-local-schema":
-            bootstrap_service = None
-            if bool(getattr(args, "bootstrap")):
-                from aichiver.application.platform.bootstrap import (
-                    DatabaseBootstrapService,
-                )
+            operator.require_reset_local_schema_confirmation(args)
+        with _serve_exclusive_leadership(SessionLocal):
+            if command == "maintain":
+                workflow.run_maintain(session_factory=SessionLocal)
+                return
+            from aichiver.infra.database_maintenance import migration_bootstrap_lock
 
-                bootstrap_service = DatabaseBootstrapService()
-            with database_runtime.maintenance_scope(
-                recover_on_success=bool(getattr(args, "bootstrap")),
-            ):
-                run_reset_local_schema(
-                    args,
-                    bootstrap_service=bootstrap_service,
-                )
-            return
+            if command == "reset-local-schema":
+                operator.run_reset_local_schema(args)
+            else:
+                with get_default_engine().connect() as connection:
+                    with migration_bootstrap_lock(connection):
+                        workflow.run_bootstrap(session_factory=SessionLocal)
+        return
 
-        if command == "bootstrap":
-            from aichiver.application.platform.bootstrap import (
-                DatabaseBootstrapService,
-            )
-
-            bootstrap_service = DatabaseBootstrapService()
-            runtime = SimpleNamespace(
-                execution_scope=database_runtime.execution.execution_scope,
-                database_bootstrap_service=bootstrap_service,
-            )
-            with database_runtime.maintenance_scope() as scope:
-                run_bootstrap(
-                    runtime=runtime,
-                    session_factory=SessionLocal,
-                    execution_scope=scope,
-                )
-            return
-
-        direct_handlers: dict[str, Callable[[], None]] = {
-            "productization-gate": run_productization_gate,
-            "database-status": run_database_status,
-            "schema-drift-check": run_schema_drift_check,
-            "readiness-snapshot": run_readiness_snapshot,
-            "storage-audit": lambda: run_storage_audit(args),
-            "storage-health": lambda: run_storage_health(args),
-        }
-        direct = direct_handlers.get(command)
-        if direct is not None:
-            with project_execution_scope(database_runtime.execution):
-                direct()
-            return
-
-        runtime_services: dict[str, object] = {
-            "execution_scope": database_runtime.execution.execution_scope,
-        }
-        if command in {"archive-url", "seed-topic"}:
-            from aichiver.application.archive.service import ArchiveService
-
-            runtime_services["archive_service"] = ArchiveService()
-        if command in {"archive-url", "replay-capture"}:
-            from aichiver.application.archive.replay import ArchiveReplayService
-
-            runtime_services["archive_replay_service"] = ArchiveReplayService()
-        simple_runtime = SimpleNamespace(**runtime_services)
-
-        workflow_handlers: dict[str, Callable[[], None]] = {
-            "archive-url": lambda: run_archive_url(
-                args,
-                runtime=simple_runtime,
-                session_factory=SessionLocal,
-            ),
-            "replay-capture": lambda: run_replay_capture(
-                args,
-                runtime=simple_runtime,
-                session_factory=SessionLocal,
-            ),
-            "seed-topic": lambda: run_seed_topic(
-                args,
-                runtime=simple_runtime,
-                session_factory=SessionLocal,
-            ),
-            "topic-summary": lambda: run_topic_summary(
-                runtime=simple_runtime,
-                session_factory=SessionLocal,
-            ),
-            "mine-topic-terms-content": lambda: run_mine_topic_terms_content(
-                args,
-                runtime=simple_runtime,
-                session_factory=SessionLocal,
-            ),
-        }
-        handler = workflow_handlers.get(command)
-        if handler is None:
-            parser.error(f"Unknown command: {command}")
-        handler()
-
-
-async def _run_runtime_command(args: object, parser: object) -> None:
-    """Run one CLI command inside its execution-only composition."""
-
-    from aichiver.composition.coordinator import build_coordinator_runtime
-    from aichiver.composition.execution_bootstrap import build_execution_runtime
-
-    command = getattr(args, "command", None)
-    builder = (
-        build_coordinator_runtime
-        if command in {"frontier-loop", "periodic-run", "run-topic"}
-        else build_execution_runtime
-    )
-    runtime = await asyncio.to_thread(builder)
-    try:
-        await asyncio.to_thread(_dispatch_runtime_command, args, parser, runtime)
-    finally:
-        await asyncio.to_thread(runtime.close)
-
-
-def _dispatch_runtime_command(args: object, parser: object, runtime: object) -> None:
-    from aichiver.db.session import DirectSessionLocal
-
-    command = getattr(args, "command", None)
-    workflow_handlers: dict[str, Callable[[], None]] = {
-        "frontier-loop": lambda: run_frontier_loop(
-            args,
-            runtime=runtime,
-            session_factory=DirectSessionLocal,
-        ),
-        "periodic-run": lambda: run_periodic_run(
-            args,
-            runtime=runtime,
-            session_factory=DirectSessionLocal,
-        ),
-        "run-topic": lambda: run_topic(
-            args,
-            runtime=runtime,
-            session_factory=DirectSessionLocal,
-        ),
+    handlers = {
+        "productization-gate": operator.run_productization_gate,
+        "replay-capture": lambda: workflow.run_replay_capture(args, session_factory=SessionLocal),
     }
-    handler = workflow_handlers.get(command)
+    handler = handlers.get(command)
     if handler is None:
         parser.error(f"Unknown command: {command}")
     handler()
+
+
+def _serve_exclusive_leadership(session_factory: object) -> object:
+    """Take the one lock serve holds, so maintenance never races a Runtime."""
+
+    import json
+    from aichiver.infra.postgres_locks import CoordinatorLeadership, CoordinatorLeadershipUnavailable
+
+    try:
+        return CoordinatorLeadership.acquire(session_factory)
+    except CoordinatorLeadershipUnavailable as exc:
+        print(json.dumps({"error_kind": "maintenance_unavailable", "reason": str(exc)}))
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":

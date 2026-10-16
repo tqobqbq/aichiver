@@ -144,25 +144,6 @@ def encode_persisted_content_type_identity(
     return _append_persisted_boundary_marker(normalized)
 
 
-def normalize_persisted_content_type_identity(value: object) -> str | None:
-    """Canonicalize a trusted codebook identity, preserving its bare marker.
-
-    This parser is for internal persisted identities only.  External HTTP
-    headers must continue through :func:`normalize_content_type_header`, where
-    a naked or empty boundary is not treated as a usable source boundary.
-    Boundary values are forbidden here so the codebook can never retain the
-    configured project boundary (or any remote boundary value).
-    """
-
-    normalized, marker_present = _normalize_persisted_content_type_identity(
-        value,
-        allow_marker=True,
-    )
-    if normalized is None or not marker_present:
-        return normalized
-    return _append_persisted_boundary_marker(normalized)
-
-
 def split_persisted_content_type_identity(value: object) -> tuple[str, bool]:
     """Return the boundaryless header name and top-level-boundary presence."""
 
@@ -238,20 +219,11 @@ def normalize_request_content_type_header(value: object) -> str | None:
     return normalized
 
 
-def content_type_media_type(value: object) -> str | None:
-    normalized = normalize_content_type_header(value)
-    if normalized is None:
-        return None
-    return normalized.split(";", 1)[0]
-
-
 __all__ = [
     "CONTENT_TYPE_MAX_BYTES",
     "REQUEST_CONTENT_TYPE_MAX_LENGTH",
-    "content_type_media_type",
     "encode_persisted_content_type_identity",
     "normalize_content_type_header",
-    "normalize_persisted_content_type_identity",
     "normalize_request_content_type_header",
     "split_persisted_content_type_identity",
 ]

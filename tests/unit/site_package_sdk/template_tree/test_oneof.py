@@ -1,0 +1,353 @@
+"""Unified oneof (§4.3 方案 D′): one mechanism for page-level and region-level multi-form."""
+
+import json
+
+import pytest
+
+from site_package_sdk.template_tree import assert_extract, render
+from site_package_sdk.template_tree.codec import from_codec_html, to_codec_html
+from site_package_sdk.template_tree.model import Hole, Template
+from site_package_sdk.template_tree.plan import compile_codec_html
+from site_package_sdk.template_tree.residual import residual_round_trip_equal
+from site_package_sdk.template_tree.tool import merge_page_codecs, render_codec_preview
+
+
+def _root_oneof_template(meta=None):
+    return Template(
+        parts=[
+            Hole(field="page", kind="oneof", arms=[
+                ("grid", Template(parts=[
+                    '<html><body><div class="grid"><h1>', Hole(field="title"),
+                    '</h1><span class="price">', Hole(field="price"), "</span></div></body></html>",
+                ])),
+                ("list", Template(parts=[
+                    '<html><body><ul class="list"><li>', Hole(field="item"),
+                    '</li></ul><p class="note">', Hole(field="note"), "</p></body></html>",
+                ])),
+            ]),
+        ],
+        meta=meta or {},
+    )
+
+
+def _shared_chrome_oneof_template(meta=None):
+    return Template(
+        parts=[
+            '<header><b class="site">',
+            Hole(field="site"),
+            "</b></header><main>",
+            Hole(field="page", kind="oneof", arms=[
+                ("article", Template(parts=[
+                    "<article><h1>", Hole(field="title"), "</h1></article>",
+                ])),
+                ("table", Template(parts=[
+                    "<table><tr><td>", Hole(field="cell"), "</td></tr></table>",
+                ])),
+            ]),
+            '</main><footer lang="',
+            Hole(field="locale"),
+            '">done</footer>',
+        ],
+        meta=meta or {},
+    )
+
+
+_GRID_PAGE = '<html><body><div class="grid"><h1>Lamp</h1><span class="price">$5</span></div></body></html>'
+_LIST_PAGE = '<html><body><ul class="list"><li>Bolt</li></ul><p class="note">bulk</p></body></html>'
+
+
+def _internal_oneof_codec() -> str:
+    return to_codec_html(Template(parts=[
+        "<html><body><h1>", Hole(field="title"), "</h1>",
+        Hole(field="media", kind="oneof", arms=[
+            ("video", Template(parts=['<video src="', Hole(field="src"), '"></video>'])),
+            ("image", Template(parts=['<img alt="', Hole(field="alt"), '">'])),
+        ]),
+        "<footer>done</footer></body></html>",
+    ]))
+
+
+def test_root_oneof_extracts_both_forms_and_renders_bytes_back():
+    plan = compile_codec_html(to_codec_html(_root_oneof_template()))
+    for page, form, fields in (
+        (_GRID_PAGE, "grid", {"title": "Lamp", "price": "$5"}),
+        (_LIST_PAGE, "list", {"item": "Bolt", "note": "bulk"}),
+    ):
+        result = assert_extract(plan, page)
+        assert result.status == "ok"
+        assert result.extracted == {"page": {"form": form, **fields}}
+        assert render(plan, result.extracted) == page          # byte round-trip per arm (§4.3-⑦)
+        assert render(plan.template, result.extracted) == page  # template walk agrees with plan walk
+
+
+def test_shared_chrome_top_level_oneof_extracts_and_renders_each_form():
+    plan = compile_codec_html(to_codec_html(_shared_chrome_oneof_template()))
+    pages = (
+        (
+            '<header><b class="site">Docs</b></header><main><article><h1>Guide</h1></article>'
+            '</main><footer lang="en">done</footer>',
+            {"site": "Docs", "page": {"form": "article", "title": "Guide"}, "locale": "en"},
+        ),
+        (
+            '<header><b class="site">Shop</b></header><main><table><tr><td>Bolt</td></tr></table>'
+            '</main><footer lang="de">done</footer>',
+            {"site": "Shop", "page": {"form": "table", "cell": "Bolt"}, "locale": "de"},
+        ),
+    )
+    for html, expected in pages:
+        result = assert_extract(plan, html)
+        assert result.status == "ok"
+        assert result.extracted == expected
+        assert render(plan, result.extracted) == html
+
+
+def test_root_oneof_alien_page_is_route_mismatch_with_arm_leads():
+    plan = compile_codec_html(to_codec_html(_root_oneof_template()))
+    result = assert_extract(plan, "<html><body><table><td>?</td></table></body></html>")
+    assert result.status == "route_mismatch"
+    assert result.extracted == {}
+    [item] = result.drift
+    assert (item.field, item.kind, item.reason) == ("page", "route", "no_form_anchor")
+    assert len(item.expected) == 2                             # each arm's lead, head bytes
+    assert all(lead and len(lead) <= 48 for lead in item.expected)
+
+
+def test_internal_oneof_matches_each_form_and_drifts_on_a_third_shape():
+    plan = compile_codec_html(_internal_oneof_codec())
+    video = '<html><body><h1>T</h1><video src="v.mp4"></video><footer>done</footer></body></html>'
+    image = '<html><body><h1>T</h1><img alt="pic"><footer>done</footer></body></html>'
+    for page, media in ((video, {"form": "video", "src": "v.mp4"}), (image, {"form": "image", "alt": "pic"})):
+        result = assert_extract(plan, page)
+        assert result.status == "ok"
+        assert result.extracted == {"title": "T", "media": media}
+        assert render(plan, result.extracted) == page
+
+    third = '<html><body><h1>T</h1><audio src="a.mp3"></audio><footer>done</footer></body></html>'
+    result = assert_extract(plan, third)
+    assert result.status == "drift"                            # known page, unknown region form → template work
+    [item] = [d for d in result.drift if d.kind == "oneof"]
+    assert item.reason == "no_form_matched"
+    assert [attempt["form"] for attempt in item.observed] == ["video", "image"]
+    assert all(attempt["reason"] == "form_anchor_absent" for attempt in item.observed)
+
+
+def test_oneof_arm_unconsumed_tail_is_preserved_by_same_pass_residual() -> None:
+    template = Template(parts=[Hole(field="page", kind="oneof", arms=[
+        ("article", Template(parts=[
+            "<html><body><main><h1>", Hole(field="title"), "</h1></main>",
+        ])),
+        ("listing", Template(parts=[
+            "<html><body><ul><li>", Hole(field="item"), "</li></ul>",
+        ])),
+    ])])
+    page = "<html><body><main><h1>Title</h1></main><!-- edge --></body></html>\n"
+
+    result = assert_extract(template, page)
+
+    assert result.status == "ok" and not result.drift
+    assert residual_round_trip_equal(
+        render(template, result.extracted),
+        page,
+        result.residual,
+        result.masks,
+    )
+
+def test_oneof_declaration_order_is_priority_and_loser_drift_is_discarded():
+    codec = to_codec_html(Template(parts=[
+        "<main>",
+        Hole(field="block", kind="oneof", arms=[
+            ("first", Template(parts=['<div class="x"><b>', Hole(field="a"), "</b></div>"])),
+            ("second", Template(parts=['<div class="x"><i>', Hole(field="b"), "</i></div>"])),
+        ]),
+        "</main>",
+    ]))
+    plan = compile_codec_html(codec)
+    result = assert_extract(plan, '<main><div class="x"><i>v</i></div></main>')
+    assert result.status == "ok"                               # first arm probes, fails, leaves no page drift
+    assert result.extracted == {"block": {"form": "second", "b": "v"}}
+
+
+def test_oneof_nests_with_iterators_both_ways():
+    codec = to_codec_html(Template(parts=[
+        "<main>",
+        Hole(field="page", kind="oneof", arms=[
+            ("listing", Template(parts=[
+                '<ul class="rows">',
+                Hole(field="rows", kind="iter", item=Template(parts=[
+                    "<li>",
+                    Hole(field="cell", kind="oneof", arms=[
+                        ("bold", Template(parts=["<b>", Hole(field="name"), "</b>"])),
+                        ("plain", Template(parts=["<i>", Hole(field="name"), "</i>"])),
+                    ]),
+                    "</li>",
+                ])),
+                "</ul>",
+            ])),
+            ("empty", Template(parts=['<p class="none">nothing</p>'])),
+        ]),
+        "</main>",
+    ]))
+    plan = compile_codec_html(codec)
+    page = '<main><ul class="rows"><li><b>x</b></li><li><i>y</i></li></ul></main>'
+    result = assert_extract(plan, page)
+    assert result.status == "ok"
+    assert result.extracted == {"page": {"form": "listing", "rows": [
+        {"cell": {"form": "bold", "name": "x"}},
+        {"cell": {"form": "plain", "name": "y"}},
+    ]}}
+    assert render(plan, result.extracted) == page
+
+    result = assert_extract(plan, '<main><p class="none">nothing</p></main>')
+    assert result.status == "ok"
+    assert result.extracted == {"page": {"form": "empty"}}
+
+
+def test_codec_round_trip_is_a_fixed_point_and_registers_arm_hole_meta():
+    template = _root_oneof_template()
+    template.parts[0].arms[0][1].parts[1].presence = 0.5       # hole meta inside an arm survives the trip
+    codec = to_codec_html(template)
+    assert to_codec_html(from_codec_html(codec)) == codec
+    parsed = from_codec_html(codec)
+    [oneof] = parsed.holes()
+    assert oneof.kind == "oneof"
+    assert [name for name, _arm in oneof.arms] == ["grid", "list"]
+    assert parsed.fields["page"].arms[0][1].parts[1].presence == 0.5
+
+
+def test_form_marker_authoring_rules():
+    def codec(body, holes=None):
+        config = json.dumps({"codec_version": 1, "holes": holes or {}}, indent=1)
+        return f'<script type="application/aichiver+codec">\n{config}\n</script>\n{body}'
+
+    with pytest.raises(ValueError, match="only legal directly inside"):
+        from_codec_html(codec("<main>{{#form a}}<b>{{x}}</b>{{/form}}</main>"))
+    with pytest.raises(ValueError, match="only.*#form.*blocks"):
+        from_codec_html(codec("{{#oneof p}}<b>stray</b>{{#form a}}<b>{{x}}</b>{{/form}}{{#form b}}<i>{{y}}</i>{{/form}}{{/oneof}}"))
+    with pytest.raises(ValueError, match="at least two form arms"):
+        from_codec_html(codec("{{#oneof p}}{{#form a}}<b>{{x}}</b>{{/form}}{{/oneof}}"))
+    with pytest.raises(ValueError, match="duplicate form name"):
+        from_codec_html(codec("{{#oneof p}}{{#form a}}<b>{{x}}</b>{{/form}}{{#form a}}<i>{{y}}</i>{{/form}}{{/oneof}}"))
+    with pytest.raises(ValueError, match="does not match open block"):
+        from_codec_html(codec("{{#oneof p}}{{#form a}}<b>{{x}}</b>{{/oneof}}{{/form}}"))
+
+    lenient = codec("{{#oneof p}}\n  {{#form a}}<b>{{x}}</b>{{/form}}\n  {{#form b}}<i>{{y}}</i>{{/form}}\n{{/oneof}}")
+    parsed = from_codec_html(lenient)                          # whitespace separators are legal and insignificant
+    assert [name for name, _arm in parsed.fields["p"].arms] == ["a", "b"]
+    assert to_codec_html(from_codec_html(to_codec_html(parsed))) == to_codec_html(parsed)
+
+
+def test_plan_rejects_unanchored_oneof_arms_and_accepts_root_oneof_without_top_literal():
+    def codec(body):
+        config = json.dumps({"codec_version": 1, "holes": {}}, indent=1)
+        return f'<script type="application/aichiver+codec">\n{config}\n</script>\n{body}'
+
+    with pytest.raises(ValueError, match="oneof_arm_unanchored: p.a"):
+        compile_codec_html(codec("{{#oneof p}}{{#form a}}{{x}}<b>k</b>{{/form}}{{#form b}}<i>{{y}}</i>{{/form}}{{/oneof}}"))
+    plan = compile_codec_html(codec("{{#oneof p}}{{#form a}}<b>{{x}}</b>{{/form}}{{#form b}}<i>{{y}}</i>{{/form}}{{/oneof}}"))
+    assert plan.template.fields["p"].kind == "oneof"           # root oneof needs no top-level literal (§4.3-⑤)
+
+
+def test_merge_page_codecs_assembles_a_working_root_oneof():
+    grid = to_codec_html(Template(
+        parts=['<html><body><div class="grid"><h1>', Hole(field="title"), "</h1></div></body></html>"],
+        page_type="grid-page", sample_count=3, confidence=0.9, url_patterns=("/g/*",),
+        meta={"record_schema": {"record_type": "grid", "key_fields": ["title"]}},
+    ))
+    listing = to_codec_html(Template(
+        parts=['<html><body><ul class="list"><li>', Hole(field="item"), "</li></ul></body></html>"],
+        page_type="list-page", sample_count=2, confidence=0.8, url_patterns=("/l/*",),
+        meta={"record_schema": {"record_type": "list", "key_fields": ["item"]}},
+    ))
+    out = merge_page_codecs([grid, listing], ["grid", "list"])
+    assert out["status"] == "ok"
+    plan = compile_codec_html(out["codec_html"])
+    assert plan.meta["record_schema"] == {"oneof_forms": {
+        "grid": {"record_type": "grid", "key_fields": ["title"]},
+        "list": {"record_type": "list", "key_fields": ["item"]},
+    }}
+    grid_page = '<html><body><div class="grid"><h1>Lamp</h1></div></body></html>'
+    list_page = '<html><body><ul class="list"><li>Bolt</li></ul></body></html>'
+    for page, form in ((grid_page, "grid"), (list_page, "list")):
+        result = assert_extract(plan, page)
+        assert result.status == "ok"
+        assert result.extracted["page"]["form"] == form
+        assert render(plan, result.extracted) == page
+    [digest_row] = out["region_digest"]
+    assert digest_row["role"] == "form_variants"
+    assert [form["form"] for form in digest_row["forms"]] == ["grid", "list"]
+
+
+def test_compile_rejects_oneof_arm_form_field_collision():
+    template = Template(parts=[Hole(field="page", kind="oneof", arms=[
+        ("grid", Template(parts=["<h1>", Hole(field="form"), "</h1>"])),
+        ("list", Template(parts=["<p>", Hole(field="item"), "</p>"])),
+    ])])
+
+    with pytest.raises(ValueError, match="reserved discriminator"):
+        compile_codec_html(to_codec_html(template))
+
+
+def test_root_oneof_record_asserts_target_shared_root_fields():
+    arm_local = Template(
+        parts=[Hole(field="page", kind="oneof", arms=[
+            ("grid", Template(parts=["<h1>", Hole(field="left"), "</h1><b>", Hole(field="right"), "</b>"])),
+            ("list", Template(parts=["<p>", Hole(field="left"), "</p><i>", Hole(field="right"), "</i>"])),
+        ])],
+        meta={"record_asserts": [{"assert": "equal", "fields": ["left", "right"]}]},
+    )
+    with pytest.raises(ValueError, match="record_asserts reference unknown fields"):
+        compile_codec_html(to_codec_html(arm_local))
+
+    shared = Template(
+        parts=[
+            Hole(field="page", kind="oneof", arms=[
+                ("grid", Template(parts=["<h1>grid</h1>"])),
+                ("list", Template(parts=["<p>list</p>"])),
+            ]),
+            "<b>", Hole(field="left"), "</b><i>", Hole(field="right"), "</i>",
+        ],
+        meta={"record_asserts": [{"assert": "equal", "fields": ["left", "right"]}]},
+    )
+    plan = compile_codec_html(to_codec_html(shared))
+    assert assert_extract(plan, "<h1>grid</h1><b>x</b><i>x</i>").status == "ok"
+    assert assert_extract(plan, "<p>list</p><b>x</b><i>y</i>").status == "drift"
+
+
+def test_merged_root_oneof_rejects_arm_local_record_asserts():
+    meta = {"record_asserts": [{"assert": "equal", "fields": ["title", "mirror"]}]}
+    grid = to_codec_html(Template(
+        parts=["<h1>", Hole(field="title"), "</h1><b>", Hole(field="mirror"), "</b>"],
+        meta=meta,
+    ))
+    listing = to_codec_html(Template(
+        parts=["<p>", Hole(field="title"), "</p><i>", Hole(field="mirror"), "</i>"],
+        meta=meta,
+    ))
+    with pytest.raises(ValueError, match="arm-local record_asserts"):
+        merge_page_codecs([grid, listing], ["grid", "list"])
+
+
+def test_merge_page_codecs_rejects_bad_shapes_and_meta_conflicts():
+    codec = to_codec_html(Template(
+        parts=["<b>", Hole(field="x"), "</b>"],
+        meta={"fixture_meta": {"variant": "left"}},
+    ))
+    conflicting = to_codec_html(Template(
+        parts=["<i>", Hole(field="y"), "</i>"],
+        meta={"fixture_meta": {"variant": "right"}},
+    ))
+    with pytest.raises(ValueError, match="same length"):
+        merge_page_codecs([codec], ["a", "b"])
+    with pytest.raises(ValueError, match="at least two"):
+        merge_page_codecs([codec], ["a"])
+    with pytest.raises(ValueError, match="unique"):
+        merge_page_codecs([codec, codec], ["a", "a"])
+    with pytest.raises(ValueError, match="conflicts on fixture_meta"):
+        merge_page_codecs([codec, conflicting], ["a", "b"])
+
+
+def test_render_codec_preview_uses_the_first_form_for_samples():
+    preview = render_codec_preview(to_codec_html(_root_oneof_template()))
+    assert preview["status"] == "ok"
+    assert preview["record"]["page"]["form"] == "grid"
+    assert '<div class="grid">' in preview["html"]

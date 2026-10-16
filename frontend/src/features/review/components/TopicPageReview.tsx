@@ -20,6 +20,7 @@ export const TopicPageReview = () => {
   const [selectedUrlId, setSelectedUrlId] = useState<number | null>(null);
   const [historyUrlId, setHistoryUrlId] = useState<number | null>(null);
   const [correctionItem, setCorrectionItem] = useState<TopicReviewItem | null>(null);
+  const [batchCursor, setBatchCursor] = useState<string | null>(null);
   const queue = useInfiniteQuery({
     queryKey: reviewKeys.topicQueue,
     queryFn: ({ pageParam }) => reviewApi.topicQueue(pageParam),
@@ -62,6 +63,17 @@ export const TopicPageReview = () => {
     },
   });
 
+  const batch = useMutation({
+    mutationFn: () => reviewApi.llmLabelsBatch(batchCursor),
+    onSuccess: (result) => {
+      setBatchCursor(result.next_cursor);
+      pushToast({ kind: 'success', title: `LLM batch finished: ${result.persisted_count} labels saved` });
+    },
+    onError: (error) => pushError('LLM batch failed', error),
+    // Earlier pages may have committed even if a later provider call fails.
+    onSettled: () => queryClient.invalidateQueries({ queryKey: reviewKeys.all }),
+  });
+
   const openCurrentHistory = () => {
     if (!current) return;
     setHistoryUrlId(current.url_id);
@@ -74,6 +86,10 @@ export const TopicPageReview = () => {
         title="Page Topic Review"
         actions={<>
           <StatusBadge tone="info">{available.length} loaded</StatusBadge>
+          <button type="button" disabled={batch.isPending || label.isPending} onClick={() => batch.mutate()}>
+            {batch.isPending ? 'Labeling pages…' : batchCursor ? 'Continue LLM batch (25 pages)' : 'Run LLM batch (25 pages)'}
+          </button>
+          {batchCursor ? <button type="button" className="secondary" disabled={batch.isPending} onClick={() => setBatchCursor(null)}>Restart LLM scan</button> : null}
           <label className="toggle compact blind-toggle">
             <input type="checkbox" checked={blind} onChange={(event) => setBlind(event.target.checked)} />
             <EyeOff size={15} aria-hidden="true" /><span>Blind mode</span>
@@ -85,6 +101,7 @@ export const TopicPageReview = () => {
           ) : null}
         </>}
       >
+        {batch.data ? <p role="status">Last LLM batch: {batch.data.persisted_count} saved, {batch.data.abstained_count} abstained, {batch.data.skipped_no_evidence_count} without evidence.</p> : null}
         <QueryState
           loading={queue.isPending}
           error={!items.length ? queue.error : null}
@@ -104,7 +121,7 @@ export const TopicPageReview = () => {
                 <PageLabelActions
                   keyboard
                   canPersist={hasEvidence}
-                  disabled={label.isPending}
+                  disabled={label.isPending || batch.isPending}
                   onLabel={(value) => label.mutate({ item: current, value })}
                 />
               </>}

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import stat
@@ -182,162 +181,141 @@ def test_policy_json_integer_limit_failure_is_translated_to_domain_error() -> No
     assert captured.value.code == "rollout_policy_invalid"
 
 
-def test_no_propensity_conformance_is_recomputed_and_code_bound() -> None:
-    code_sha256 = conformance_module.rollout_code_sha256()
+@pytest.fixture
+def source_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Exercise real file reads in an isolated copy of the execution tree."""
 
+    entries = conformance_module._source_entries()
+    root = tmp_path / "source"
+    for relative in conformance_module._SOURCE_ROOTS:
+        (root / relative).mkdir(parents=True, exist_ok=True)
+    for entry in entries:
+        target = root / entry["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(entry["content"].encode("utf-8"))
+    monkeypatch.setattr(conformance_module, "_PROJECT_ROOT", root)
+    return root
+
+
+def test_no_propensity_conformance_compares_frozen_source_and_raw_surfaces() -> None:
+    expected = conformance_module.rollout_source_snapshot()
     cases = conformance_module.no_online_propensity_cases(
-        expected_code_sha256=code_sha256
+        expected_source_snapshot=expected,
     )
 
     assert len(cases) == len({case.case_id for case in cases}) == 2
     assert all(case.passed for case in cases)
-    assert all(len(case.surface_sha256) == 64 for case in cases)
+    assert cases[0].surface == expected["public_api"]
+    assert cases[1].surface == expected["persistence"]
+    assert all(set(entry) == {"path", "content"} for entry in expected["files"])
+    assert expected["files"]
 
 
-def test_no_propensity_conformance_rejects_source_tampering(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    expected = conformance_module.rollout_code_sha256()
-    read_source = conformance_module._read_source
-    changed = False
-
-    def tampered(relative: Path) -> bytes:
-        nonlocal changed
-        raw = read_source(relative)
-        if not changed:
-            changed = True
-            return raw + b"\n# tampered after authority freeze\n"
-        return raw
-
-    monkeypatch.setattr(conformance_module, "_read_source", tampered)
+def test_no_propensity_conformance_rejects_source_tampering(source_tree: Path) -> None:
+    expected = conformance_module.rollout_source_snapshot()
+    target = source_tree / conformance_module._SOURCE_FILES[0]
+    target.write_bytes(target.read_bytes() + b"\n# changed after authority freeze\n")
 
     with pytest.raises(LearningFrontierInputError) as captured:
-        conformance_module.verify_rollout_code(expected)
+        conformance_module.verify_rollout_source(expected)
 
-    assert captured.value.code == "rollout_code_mismatch"
+    assert captured.value.code == "rollout_source_mismatch"
 
 
 @pytest.mark.parametrize("mutation", ("added", "changed"))
 def test_persistence_conformance_rejects_migration_tree_drift(
-    monkeypatch: pytest.MonkeyPatch,
+    source_tree: Path,
     mutation: str,
 ) -> None:
-    original = conformance_module._migration_entries
+    expected = conformance_module.rollout_source_snapshot()
+    directory = source_tree / "migrations/versions"
+    if mutation == "added":
+        (directory / "0002_unregistered.py").write_text("revision = 'unregistered'\n")
+    else:
+        target = next(directory.glob("*.py"))
+        target.write_bytes(target.read_bytes() + b"\n# changed migration\n")
 
-    def drifted() -> tuple[dict[str, str], ...]:
-        entries = list(original())
-        if mutation == "added":
-            entries.append(
-                {
-                    "path": "migrations/versions/0002_forbidden_history.py",
-                    "sha256": "f" * 64,
-                }
-            )
-        else:
-            entries[0] = {**entries[0], "sha256": "f" * 64}
-        return tuple(entries)
+    with pytest.raises(LearningFrontierInputError) as captured:
+        conformance_module.no_online_propensity_cases(expected_source_snapshot=expected)
 
-    monkeypatch.setattr(conformance_module, "_migration_entries", drifted)
-    code_sha256 = conformance_module.rollout_code_sha256()
-    cases = conformance_module.no_online_propensity_cases(
-        expected_code_sha256=code_sha256
-    )
-
-    assert next(case for case in cases if case.name == "public-admission-api").passed
-    assert not next(
-        case for case in cases if case.name == "persistence-and-dossier-schema"
-    ).passed
+    assert captured.value.code == "rollout_source_mismatch"
 
 
 @pytest.mark.parametrize("mutation", ("table", "column"))
-def test_persistence_conformance_rejects_orm_schema_drift(
-    monkeypatch: pytest.MonkeyPatch,
-    mutation: str,
+def test_persistence_conformance_rejects_orm_schema_drift(mutation: str) -> None:
+    from sqlalchemy import Column, Integer, Table
+    from aichiver.db.models import Base
+
+    expected = conformance_module.rollout_source_snapshot()
+    if mutation == "table":
+        table = Table("unregistered_table", Base.metadata, Column("id", Integer))
+        added_column = None
+    else:
+        table = Base.metadata.tables["get_urls"]
+        added_column = Column("unregistered_column", Integer)
+        table.append_column(added_column)
+    try:
+        with pytest.raises(LearningFrontierInputError) as captured:
+            conformance_module.verify_rollout_source(expected)
+        assert captured.value.code == "rollout_source_mismatch"
+    finally:
+        if added_column is None:
+            Base.metadata.remove(table)
+        else:
+            table._columns.remove(added_column)
+
+
+def test_persistence_conformance_rejects_dossier_profile_source_drift(
+    source_tree: Path,
 ) -> None:
-    original = conformance_module._persistence_dossier_surface
-
-    def with_table() -> dict[str, object]:
-        surface = original()
-        if mutation == "table":
-            tables = surface["database_tables"]
-            assert isinstance(tables, tuple)
-            return {**surface, "database_tables": tables + ("forbidden_history",)}
-        return {**surface, "orm_table_column_contract_sha256": "f" * 64}
-
-    monkeypatch.setattr(
-        conformance_module,
-        "_persistence_dossier_surface",
-        with_table,
+    expected = conformance_module.rollout_source_snapshot()
+    target = source_tree / "benchmarks/g2/learning_frontier/rollout.py"
+    original = target.read_bytes()
+    changed = original.replace(
+        rollout_module.ROLLOUT_DOSSIER_PROFILE.encode("ascii"),
+        b"unregistered-dossier-profile",
     )
-    code_sha256 = conformance_module.rollout_code_sha256()
-    cases = conformance_module.no_online_propensity_cases(
-        expected_code_sha256=code_sha256
-    )
+    assert changed != original
+    target.write_bytes(changed)
 
-    assert not next(
-        case for case in cases if case.name == "persistence-and-dossier-schema"
-    ).passed
+    with pytest.raises(LearningFrontierInputError) as captured:
+        conformance_module.verify_rollout_source(expected)
 
-
-def test_persistence_conformance_rejects_the_old_dossier_profile(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original = conformance_module._read_source
-    rollout_source = Path(
-        "benchmarks/g2/learning_frontier/rollout.py"
-    )
-
-    def with_v1_profile(relative: Path) -> bytes:
-        raw = original(relative)
-        if relative == rollout_source:
-            return raw.replace(
-                b"aichiver-learning-frontier-rollout-dossier-v2",
-                b"aichiver-learning-frontier-rollout-dossier-v1",
-            )
-        return raw
-
-    monkeypatch.setattr(conformance_module, "_read_source", with_v1_profile)
-    code_sha256 = conformance_module.rollout_code_sha256()
-    cases = conformance_module.no_online_propensity_cases(
-        expected_code_sha256=code_sha256
-    )
-
-    assert not next(
-        case for case in cases if case.name == "persistence-and-dossier-schema"
-    ).passed
+    assert captured.value.code == "rollout_source_mismatch"
 
 
-def test_no_propensity_conformance_rejects_a_new_propensity_surface(
+def test_no_propensity_conformance_rejects_a_new_public_export(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original = conformance_module._public_api_surface
+    import aichiver.admission as admission
 
-    def with_propensity() -> dict[str, object]:
-        surface = original()
-        return {**surface, "online_propensity_claim": ("propensity",)}
+    expected = conformance_module.rollout_source_snapshot()
+    monkeypatch.setattr(admission, "__all__", (*admission.__all__, "online_propensity_claim"))
+    with pytest.raises(LearningFrontierInputError) as captured:
+        conformance_module.verify_rollout_source(expected)
+    assert captured.value.code == "rollout_source_mismatch"
 
-    monkeypatch.setattr(conformance_module, "_public_api_surface", with_propensity)
-    code_sha256 = conformance_module.rollout_code_sha256()
-
-    cases = conformance_module.no_online_propensity_cases(
-        expected_code_sha256=code_sha256
-    )
-
-    assert not next(
-        case for case in cases if case.name == "public-admission-api"
-    ).passed
-    assert next(
-        case for case in cases if case.name == "persistence-and-dossier-schema"
-    ).passed
+    observed = conformance_module.rollout_source_snapshot()
+    cases = conformance_module.no_online_propensity_cases(expected_source_snapshot=observed)
+    assert not next(case for case in cases if case.name == "public-admission-api").passed
+    assert next(case for case in cases if case.name == "persistence-and-dossier-schema").passed
 
 
 def test_no_propensity_conformance_rejects_an_actually_mounted_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from aichiver.api import app as app_module
+    from aichiver.config import Settings
     from pydantic import BaseModel
 
-    application = app_module.create_app(runtime_manager=object())
+    application = app_module.create_app(
+        settings=Settings(
+            app_name="Aichiver",
+            _env_file=None,
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda *, settings: application)
+    expected = conformance_module.rollout_source_snapshot()
 
     class LearningState(BaseModel):
         online_propensity_claim: bool
@@ -346,22 +324,14 @@ def test_no_propensity_conformance_rejects_an_actually_mounted_route(
     def learning_state() -> LearningState:
         return LearningState(online_propensity_claim=True)
 
-    monkeypatch.setattr(
-        app_module,
-        "create_app",
-        lambda *, runtime_manager: application,
-    )
-    assert conformance_module._mounted_api_surface()[
-        "forbidden_route_surface_tokens"
-    ] == ("propensity",)
-    code_sha256 = conformance_module.rollout_code_sha256()
+    application.openapi_schema = None
+    with pytest.raises(LearningFrontierInputError) as captured:
+        conformance_module.verify_rollout_source(expected)
+    assert captured.value.code == "rollout_source_mismatch"
 
-    cases = conformance_module.no_online_propensity_cases(
-        expected_code_sha256=code_sha256
-    )
-    public_api = next(case for case in cases if case.name == "public-admission-api")
-
-    assert not public_api.passed
+    observed = conformance_module.rollout_source_snapshot()
+    cases = conformance_module.no_online_propensity_cases(expected_source_snapshot=observed)
+    assert not next(case for case in cases if case.name == "public-admission-api").passed
 
 
 def test_bootstrap_strata_use_only_the_frozen_stratification_fields() -> None:
@@ -519,10 +489,7 @@ def test_expansion_false_positive_rate_uses_only_gold_negative_cases() -> None:
 
 
 def test_resource_metrics_are_isolated_by_rollout_mode() -> None:
-    def digest(value: str) -> str:
-        return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-    stratum = digest("resource-stratum")
+    stratum = "resource-stratum"
 
     def snapshot(
         label: str,
@@ -534,10 +501,10 @@ def test_resource_metrics_are_isolated_by_rollout_mode() -> None:
         served: int,
     ) -> ResourceSnapshotEvent:
         return ResourceSnapshotEvent(
-            digest(f"case:{label}"),
+            f"case:{label}",
             stratum,
             mode,
-            digest(f"subject:{label}"),
+            f"subject:{label}",
             ticket_live,
             frame_live,
             waiting,
@@ -615,7 +582,18 @@ def test_auprc_is_invariant_to_input_order_with_tied_scores() -> None:
     assert statistics_module._auprc(first) == statistics_module._auprc(second)
 
 
-def test_auprc_bootstrap_skips_single_class_draws_deterministically() -> None:
+def test_auprc_bootstrap_skips_single_class_draws_deterministically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_random = statistics_module.random.Random
+    seeds: list[int] = []
+
+    def seeded(seed: int):
+        assert type(seed) is int
+        seeds.append(seed)
+        return original_random(seed)
+
+    monkeypatch.setattr(statistics_module.random, "Random", seeded)
     spec = next(item for item in METRIC_CATALOG if item.statistic == "auprc")
     threshold = MetricThreshold(
         metric=spec.name,
@@ -667,6 +645,7 @@ def test_auprc_bootstrap_skips_single_class_draws_deterministically() -> None:
     assert first == second
     assert first_undefined == tuple(undefined)
     assert any(first_undefined)
+    assert len(seeds) == 2 and seeds[0] == seeds[1]
 
 
 def test_direct_ranking_ties_use_stable_identity_not_input_order() -> None:
@@ -700,10 +679,10 @@ def test_rollout_dossier_is_canonical_and_write_once(tmp_path: Path) -> None:
     evaluation = _synthetic_evaluation()
     dossier = tmp_path / "authority" / "rollout-dossier.json"
 
-    digest = rollout_module.write_rollout_dossier_once(dossier, evaluation)
+    stored_path = rollout_module.write_rollout_dossier_once(dossier, evaluation)
     original = dossier.read_bytes()
 
-    assert hashlib.sha256(original).hexdigest() == digest
+    assert stored_path == str(dossier.resolve())
     assert stat.S_IMODE(dossier.stat().st_mode) == 0o600
     assert original == rollout_module._canonical_json(evaluation.as_dict())
     assert (
@@ -732,6 +711,7 @@ def test_rollout_dossier_rejects_a_non_evaluator_token(tmp_path: Path) -> None:
     "mutation",
     (
         "binding",
+        "manifest",
         "missing-metric",
         "duplicate-assertion",
         "gate-result",
@@ -748,7 +728,9 @@ def test_rollout_dossier_loader_rejects_any_durable_result_tamper(
     payload = json.loads(dossier.read_bytes())
 
     if mutation == "binding":
-        payload["bindings"]["prepare_claim_sha256"] = "f" * 64
+        payload["bindings"]["challenge_id"] = "another-challenge"
+    elif mutation == "manifest":
+        payload["bindings"]["execution_manifest"]["dataset_id"] = "another-dataset"
     elif mutation == "missing-metric":
         payload["metrics"].pop()
     elif mutation == "duplicate-assertion":
@@ -854,10 +836,14 @@ def _synthetic_evaluation() -> RolloutEvaluation:
         for spec in ASSERTION_CATALOG
     )
     bindings = RolloutBindings(
-        **{
-            name: f"{index:064x}"
-            for index, name in enumerate(RolloutBindings.__dataclass_fields__, 1)
-        }
+        registry_id="authority",
+        challenge_id="challenge",
+        output_path="/authority/output.json",
+        execution_manifest={
+            "dataset_id": "dossier-codec-fixture",
+            "rollout_policy": policy.as_dict(),
+            "run_profile": {"challenge_id": "challenge"},
+        },
     )
     return RolloutEvaluation(
         bindings=bindings,

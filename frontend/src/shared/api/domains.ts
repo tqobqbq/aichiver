@@ -7,16 +7,21 @@ export const domainKeys = {
 export interface DomainItem {
   id: number;
   apex_hostname: string;
-  status?: string;
+  status: string;
   site_ai_package_id: number;
   pending_site_ai_package_id: number | null;
   site_ai_package_waiting: boolean;
+  success_count: number;
+  failure_count: number;
+  automatic_authoring_count: number;
+  score: number;
+  next_threshold: number | null;
 }
 
 interface DomainsPayload {
-  items?: DomainItem[];
-  has_more?: boolean;
-  next_cursor?: string | null;
+  items: DomainItem[];
+  has_more: boolean;
+  next_cursor: string | null;
 }
 
 export const domainsApi = {

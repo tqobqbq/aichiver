@@ -1,18 +1,16 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 from collections.abc import Mapping
 from datetime import datetime
 
 from fastapi import HTTPException
 
-from aichiver.application.platform.failure_payloads import http_failure_detail
-from aichiver.time import datetime_from_unix_microseconds, unix_microseconds
+from aichiver.api.failures import http_failure_detail
+from aichiver.time import datetime_from_unix_microseconds
 
 
-_CURSOR_VERSION = 1
 _MAX_CURSOR_BYTES = 2048
 
 
@@ -27,13 +25,21 @@ def encode_cursor(
     filters: Mapping[str, object] | None = None,
 ) -> str:
     payload = {
-        "v": _CURSOR_VERSION,
         "scope": scope,
         "key": dict(key),
-        "filters": _filter_fingerprint(filters),
+        "filters": dict(filters or {}),
     }
-    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("ascii")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    raw = json.dumps(
+        payload,
+        ensure_ascii=True,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("ascii")
+    encoded = base64.urlsafe_b64encode(raw)
+    if len(encoded) > _MAX_CURSOR_BYTES:
+        raise CursorError("The cursor state is too large to encode.")
+    return encoded.decode("ascii").rstrip("=")
 
 
 def decode_cursor(
@@ -50,19 +56,14 @@ def decode_cursor(
         payload = json.loads(raw)
     except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise CursorError("The cursor is malformed. Reload the list from the first page.") from exc
-    if not isinstance(payload, dict) or payload.get("v") != _CURSOR_VERSION or payload.get("scope") != scope:
+    if not isinstance(payload, dict) or payload.get("scope") != scope:
         raise CursorError("The cursor does not belong to this list. Reload the list from the first page.")
-    if payload.get("filters") != _filter_fingerprint(filters):
+    if payload.get("filters") != dict(filters or {}):
         raise CursorError("The cursor does not match the current filters. Reload the filtered list.")
     key = payload.get("key")
     if not isinstance(key, dict):
         raise CursorError("The cursor has no valid position. Reload the list from the first page.")
     return key
-
-
-def _filter_fingerprint(filters: Mapping[str, object] | None) -> str:
-    raw = json.dumps(dict(filters or {}), ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("ascii")
-    return hashlib.sha256(raw).hexdigest()
 
 
 def cursor_int(
@@ -88,10 +89,6 @@ def cursor_text(key: Mapping[str, object], field: str, *, maximum: int = 1000) -
     if not isinstance(value, str) or not value or len(value) > maximum:
         raise CursorError("The cursor has an invalid position. Reload the list from the first page.")
     return value
-
-
-def datetime_cursor_value(value: datetime) -> int:
-    return unix_microseconds(value)
 
 
 def cursor_datetime(key: Mapping[str, object], field: str) -> datetime:
@@ -120,7 +117,6 @@ __all__ = [
     "cursor_http_error",
     "cursor_int",
     "cursor_text",
-    "datetime_cursor_value",
     "decode_cursor",
     "encode_cursor",
 ]

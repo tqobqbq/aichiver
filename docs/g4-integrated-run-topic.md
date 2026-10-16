@@ -1,72 +1,87 @@
-# G4：`aichiver run-topic`
+# G4：通过 serve 执行 `run-topic`
 
-`run-topic` 是本机批处理组合入口，不是daemon，也不建立逐轮运行历史。它可以组合seed、有限frontier
-loop和Site-AI workflow触发；每个阶段仍必须遵守自己的transaction、gate和持久化边界。
+`aichiver run-topic` 把一次有时间和迭代上限的主题工作请求发送给 `POST /api/operator/topic/run`。
+唯一的长期 `serve` 负责 seed、frontier/periodic 调度和自动 authoring；CLI 编码参数、打印响应并映射退出码。
 
-## 前置条件
+## 启动与调用
 
-```bash
-make local-migrate
-make local-bootstrap
-make local-schema-drift-check
-```
-
-schema check必须显示`expected_revision=0001_fresh_schema`和`status=ready`。项目只支持fresh database，
-没有旧revision upgrade/stamp路径。
-
-当前命令参数以：
+先按[本地部署指南](setup-local.md)完成依赖、环境和 fresh database 初始化：
 
 ```bash
-python3 -m aichiver.main run-topic --help
+rtk proxy make local-migrate
+rtk proxy make local-bootstrap
+rtk proxy make local-gate
+rtk proxy make local-serve
 ```
 
-为准。历史文档中的extractor、script ID、固定trial次数或旧package状态不能作为参数契约。
+`local-serve` 在当前终端运行。它先取得 deployment 的 coordinator leadership，再创建唯一 `AppResources`、
+`PackageRuntime` 和 resident coordinator。正式运行只有一个 Uvicorn worker；第二个 serve 无法取得同一 leadership。
 
-## Coordinator Leadership
+`AICHIVER_BACKGROUND_CRAWL_ENABLED` 默认 `true`，持续调度 frontier 和 periodic task。
+在启动前设为 `false` 可按需手动执行：服务保留同一个资源 owner、Runtime、runner 和 Operator API，
+仅停止后台抓取调度；独立 workflow 线程继续推进已有生成、修复和发布任务。
+设置变更需重启服务，状态中的 `background_crawl_enabled=false`、`running=false` 表示有意关闭后台抓取。
+显式 Operator 调用仍能触发 authoring policy；sweep 间隔只控制轮次节奏，不能用作暂停开关。
 
-`run-topic`使用coordinator runtime，并在一个专用PostgreSQL session上取得全局唯一的coordinator advisory lock。
-`frontier-loop`和`periodic-run`使用同一把锁，因此三个命令不能针对同一数据库并行运行。API runtime不取得该锁，也不提供
-手动run-next HTTP入口；命令在每次frontier/periodic选择和recovery前确认锁仍持有，无法确认时停止dispatch。
+在另一个终端调用已启动的服务：
 
-## Seed 与 Frontier
+```bash
+rtk proxy make local-run-topic ARGS="--max-seconds 600 --max-iterations 100"
+```
 
-Seed负责把明确选择的GET URL提交到frontier。是否同时做显式archive capture必须由当前命令/API明确
-选择；普通handler fetch不能因为是seed而自动保存response。
+Makefile 从 `.env.local` 加载部署配置。`AICHIVER_APP_ORIGIN` 必须是服务的应用 origin；认证沿用
+`AICHIVER_OPERATOR_AUTHORIZATION` 和统一 Operator API。
+CLI 不获取另一份 leadership，也不创建 Runtime、Cell 或常驻 coordinator。
+参数以 `rtk proxy python3 -m aichiver.main run-topic --help` 为准。
 
-Frontier按`get_urls.id`执行id-watermark sweep：
+| 参数 | 作用 |
+|---|---|
+| `--max-seconds` | 服务端总时间预算，默认 600 秒，包含等待 control lock 的时间 |
+| `--max-iterations` | frontier 返回结果和已执行 periodic task 合计次数上限，默认 100；不是成功抓取页数 |
+| `--no-seed` | 使用已有 URL/Capture，跳过 seed |
+| `--reset` | seed 前重置分数、suppression、processing attempt/success/error 与 sweep；保留 URL/Capture、fetch facts、one-hop score 和 completed count，不能与 `--no-seed` 同用 |
 
-- topic score只参与发现准入，不重新排序已准入URL；
-- 没有评分lane或持久优先队列；
-- 成功/失败attempt与完成水位可靠结算后才推进cursor；
-- waiting/updating取消推进cursor但不记attempt/result；
-- global maintenance、DB读取/结算失败或COMMIT不确定不运行也不推进；
-- 达到本次时间/迭代边界时flush已可靠完成的buffer，不越过未结算项。
+## 同一 owner 内的执行
 
-详细语义见`docs/g2-topic-frontier-loop.md`。
+Operator action 与 resident coordinator 复用一个 control lock。请求持锁期间 resident 暂停新一轮 frontier/periodic 调度，
+请求完成或失败后恢复；独立的 authoring workflow 线程仍可处理队列。应用中始终只有同一个 Runtime 和一条 frontier deque。
 
-## Site-AI workflow 触发
+本次 Operator 调用依次执行可选 seed、有界 frontier/periodic 调度、处理本次触发的自动 authoring job；
+独立 workflow 线程可能使 authoring 与抓取并发。
+Seed 使用当前包的 Router `capture_url`，通过唯一 `CaptureWriter` 建立普通 URL/Capture/Artifact 事实。
+`archive-url` 对应 `POST /api/archive/captures`；`seed-topic` 和 `periodic-run` 同样调用各自的窄 Operator endpoint。
 
-组合入口只可以为选中的apex创建fresh unfinished job；它不能自动接受或激活代码。LLM随后可决定不创建、
-复用/修改已有非零active package或创建新package。candidate在Git外生成，并严格经历：
+Frontier 按 ID 扫描把普通项放到 deque 尾部，fast-feedback 项放到头部；topic score 用于准入，不能重新排序已经准入的 URL。
+默认完整 helper 每次调用至多选择一个 fast URL，建议每页只调用一次；概率必须小于 1。
+关闭 Learning/训练也共用 fast 抓取路径，仅训练开启时消费 X/Y，见[默认接口](learning-link-value-and-adaptive-frontier-design.md#51-一个高层默认接口)。队列、提交和失败语义见
+[Frontier 文档](g2-topic-frontier-loop.md)与[Runtime 合同](site-ai-package-runtime-contract.md)。
+
+## Authoring 与审核
+
+是否自动创建 job 由当前 authoring policy 和 apex 计数决定。普通工作流运行真实 Discovery，即使可复用 catalog 为空；
+显式 repair 直接针对已知 package。
 
 ```text
-static checks
-→ prepare + trial + cleanup + rollback
-→ human review
-→ accept only: reviewed candidate commit + formal prepare + atomic activation
+generating → exact candidate commit → validating → awaiting_review
+人工接受 → publishing → lifecycle.prepare + 原子 activation → succeeded
 ```
 
-默认current是`apex_domains.site_ai_package_id=0`，不是NULL或“未生成”script哨兵。生成/验证期间current
-不变，pending/waiting表达未完成binding。`run-topic`成功返回只表示workflow已触发或某阶段已完成，不等于
-人工accept、正式prepare或package active。
+Validation 在一次性 Cell 中真实导入固定入口，执行 `prepare()`、`trial()`，随后回滚 root transaction。
+它失败时可以把反馈交回 authoring，或结束为 `failed`。服务存活期间，更新已有 package 持续持有同一
+`runtime.drain(package_id)` 直到工作流终态（包括失败）。旧 Cell 先完成已接受调用（含排队）并退役；更新期间不能冷启动旧代码。
+关停释放进程内 drain；持久 inactive 状态仍阻止更新中的旧代码冷启动。
 
-## 输出与失败
+`run-topic` 不代替人工审核。响应里的 `awaiting_review` 不意味着已接受、已执行正式 prepare 或 package 已上线。
+Package 0 是默认 current package；工作流状态和共享 GLOBAL_NOTES 审核各自独立。
 
-命令输出应保持有界，只报告当次phase摘要、frontier统计和workflow receipt；它不是持久审计表，也不能
-装载网页response、candidate正文、trial transcript或无限错误列表。
+## 响应与故障
 
-- DB不可用时停止依赖DB的阶段，不绕过status检查继续；
-- 单个正常fetch失败是本轮attempt并可推进cursor；
-- Site-AI validation失败保留/结算当前workflow，由LLM决定是否修改继续；
-- LLM决定none不产生package row，与人工reject已创建candidate不同；
-- 第三方live target与真实LLM验证必须显式opt in，不属于默认unit test。
+成功响应包含 `topic`、`elapsed_seconds`、`phases` 和 `totals`。`phases` 记录本次 seed/crawl/authoring 结果；
+`totals` 是查询时全库 URL、曾成功 processing 的 URL 和 GET Capture 数量，不是本次增量。
+达到边界后停止本次有界调度；尚未结束的 job 应通过 Site-AI API/控制台查询。
+
+CLI 不自动重试写请求。连接中断或响应丢失时，先核对服务端状态，再决定是否提交另一个请求。
+单次网页失败、validation 失败与 Operator/数据库故障按各自层处理，不能把收到 HTTP 响应等同于所有阶段成功。
+
+Package 普通调用的正常返回（包括 `completed`、`skipped`、`deferred`）提交其事务，异常回滚；后续 frontier 主流程使用自己的事务。
+真实站点和模型实验另按[实验操作计划](site-ai-authoring-cli-progressive-disclosure-plan.md)执行，本次重构测试不代表已完成这些实验。

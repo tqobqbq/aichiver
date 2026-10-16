@@ -1,73 +1,66 @@
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
+import os
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
 from benchmarks.g2.learning_frontier import report as report_module
 from benchmarks.g2.learning_frontier.dataset import (
     F0_GATE_NAMES,
-    REQUIRED_GROUPING_FIELDS,
     DatasetManifest,
     DatasetSplit,
     FreezeReceipt,
     GateThresholdEvidence,
     LearningFrontierInputError,
-    SplitEvidence,
-    SplitMetadata,
+    _canonical_json,
+    load_dataset_manifest,
+    load_dataset_split,
+    load_freeze_receipt,
+    load_gate_thresholds,
 )
 from benchmarks.g2.learning_frontier.experiment import (
     ExperimentBindings,
     ExperimentConfig,
     ExperimentResult,
-    canonical_experiment_config_sha256,
     experiment_config_to_json,
-    prepare_throughput_workload,
     run_learning_frontier_experiment,
 )
 from benchmarks.g2.learning_frontier.experiment_records import (
     _partition_sealed_records as partition_sealed_records,
 )
-from benchmarks.g2.learning_frontier.experiment_artifacts import (
-    _code_digest,
-    _feature_schema_digest,
-)
+from benchmarks.g2.learning_frontier.freeze import freeze_learning_frontier_inputs
 from benchmarks.g2.learning_frontier.metrics import (
     evaluate_metrics_and_gates,
 )
 from benchmarks.g2.learning_frontier.report import (
-    F0_AUTHORITY_BINDINGS_PROFILE,
     FrozenF0Authority,
     build_f0_report,
     decode_and_verify_f0_report,
-)
-from benchmarks.g2.learning_frontier.rollout_conformance import (
-    rollout_code_sha256,
 )
 from benchmarks.g2.learning_frontier.rollout_catalog import (
     FrozenRolloutPolicy,
     encode_rollout_policy_json,
 )
 from benchmarks.g2.learning_frontier.throughput import (
-    THROUGHPUT_ENVIRONMENT_PROFILE,
-    THROUGHPUT_EVIDENCE_PROFILE,
     ThroughputEvidence,
     ThroughputRunSpec,
+    run_learning_frontier_throughput,
 )
-from aichiver.keyword_matcher import KeywordMatcherSnapshot
-from aichiver.learning.discovery.policy import load_topic_learning_policy
 from tests.unit.g2_benchmarks.test_learning_frontier_rollout import _policy
+from tests.unit.g2_benchmarks.test_learning_frontier_freeze import _write_inputs
 from tests.unit.g2_benchmarks.test_learning_frontier_experiment import (
     _common,
     _complete_inputs,
     _config,
     _document,
     _labels,
+    _encode_jsonl,
 )
 
 
@@ -76,18 +69,22 @@ def test_f0_reruns_and_times_bound_validation_without_touching_frozen_test(
 ) -> None:
     harness = _Harness()
     calls = harness.install(monkeypatch)
-    frozen_path = Path(harness.manifest.split("frozen_test").path)
+    frozen_paths = {
+        Path(harness.manifest.path).parent / harness.manifest.split("frozen_test").path,
+        harness.receipt.snapshot_root / "frozen_test.jsonl",
+    }
     original_stat = Path.stat
     original_open = Path.open
     original_read_bytes = Path.read_bytes
+    original_os_open = os.open
 
     def guarded_stat(path: Path, *args: object, **kwargs: object) -> object:
-        if path == frozen_path:
+        if path in frozen_paths:
             raise AssertionError("F0 statted frozen-test")
         return original_stat(path, *args, **kwargs)
 
     def guarded_read_bytes(path: Path) -> bytes:
-        if path == frozen_path:
+        if path in frozen_paths:
             raise AssertionError("F0 read frozen-test")
         return original_read_bytes(path)
 
@@ -96,13 +93,19 @@ def test_f0_reruns_and_times_bound_validation_without_touching_frozen_test(
         *args: object,
         **kwargs: object,
     ) -> object:
-        if path == frozen_path:
+        if path in frozen_paths:
             raise AssertionError("F0 opened frozen-test")
         return original_open(path, *args, **kwargs)
+
+    def guarded_os_open(path, *args, **kwargs):
+        if Path(path) in frozen_paths:
+            raise AssertionError("F0 opened frozen-test bytes with os.open")
+        return original_os_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", guarded_stat)
     monkeypatch.setattr(Path, "open", guarded_open)
     monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+    monkeypatch.setattr(os, "open", guarded_os_open)
 
     result = build_f0_report(
         dataset_manifest="manifest.json",
@@ -135,7 +138,10 @@ def test_f0_reruns_and_times_bound_validation_without_touching_frozen_test(
 
 @pytest.mark.parametrize(
     "tamper",
-    ["bindings", "run_spec", "workload", "environment", "artifact"],
+    [
+        "bindings", "bindings-bool", "run_spec", "workload",
+        "workload-number-type", "sealed-input-number-type", "environment", "samples",
+    ],
 )
 def test_f0_rejects_tampered_throughput_binding(
     monkeypatch: pytest.MonkeyPatch,
@@ -144,32 +150,52 @@ def test_f0_rejects_tampered_throughput_binding(
     harness = _Harness()
     evidence = harness.throughput
     if tamper == "bindings":
-        evidence = _throughput(
-            _bindings(code_sha256="f" * 64),
-            harness.sealed_input,
+        model = deepcopy(harness.bindings.model_snapshot)
+        model["page_direct"]["sample_count"] += 1
+        evidence = _reissue_throughput(
+            evidence, bindings=replace(harness.bindings, model_snapshot=model)
+        )
+    elif tamper == "bindings-bool":
+        config = deepcopy(harness.bindings.config_snapshot)
+        config["model"]["beta"] = True
+        evidence = _reissue_throughput(
+            evidence, bindings=replace(harness.bindings, config_snapshot=config)
         )
     elif tamper == "run_spec":
-        evidence = _throughput(
-            harness.bindings,
-            harness.sealed_input,
-            spec=ThroughputRunSpec(
+        evidence = _reissue_throughput(
+            evidence, run_spec=ThroughputRunSpec(
                 sample_count=1,
                 repetitions=1,
                 warmup_repetitions=0,
             ),
         )
     elif tamper == "workload":
-        evidence = _reissue_throughput(evidence, workload_sha256="f" * 64)
+        workload = deepcopy(evidence.workload_snapshot)
+        workload["records"][0]["document"] += "changed workload"
+        evidence = _reissue_throughput(evidence, workload_snapshot=workload)
+    elif tamper == "workload-number-type":
+        workload = deepcopy(evidence.workload_snapshot)
+        link = workload["records"][0]["candidate_links"][0]
+        link["source_direct_score"] = float(link["source_direct_score"])
+        evidence = _reissue_throughput(evidence, workload_snapshot=workload)
+    elif tamper == "sealed-input-number-type":
+        rows = deepcopy(evidence.sealed_input_snapshot)
+        workload = next(row for row in rows if row["kind"] == "feature_throughput")
+        link = workload["candidate_links"][0]
+        link["source_direct_score"] = float(link["source_direct_score"])
+        evidence = _reissue_throughput(evidence, sealed_input_snapshot=rows)
     elif tamper == "environment":
         evidence = _reissue_throughput(
             evidence,
             environment={
-                "profile": THROUGHPUT_ENVIRONMENT_PROFILE,
+                "profile": dict(evidence.environment)["profile"],
                 "system": "forged",
             },
         )
     else:
-        object.__setattr__(evidence, "artifact_sha256", "f" * 64)
+        evidence = _reissue_throughput(
+            evidence, samples=(0,) * evidence.run_spec.sample_count
+        )
     harness.install(monkeypatch, throughput=evidence)
 
     result = build_f0_report(
@@ -261,11 +287,11 @@ def test_f0_rejects_incomplete_evaluation_census(
 @pytest.mark.parametrize(
     "field",
     (
-        "experiment_config_sha256",
-        "rollout_policy_sha256",
-        "experiment_code_sha256",
-        "feature_schema_sha256",
-        "rollout_code_sha256",
+        "experiment_config_snapshot",
+        "rollout_policy_snapshot",
+        "feature_schema_snapshot",
+        "dataset_manifest_snapshot",
+        "gate_thresholds_snapshot",
     ),
 )
 def test_f0_rejects_every_precommit_drift_before_reading_splits(
@@ -274,7 +300,7 @@ def test_f0_rejects_every_precommit_drift_before_reading_splits(
 ) -> None:
     harness = _Harness()
     calls = harness.install(monkeypatch)
-    changed = replace(harness.receipt, **{field: "f" * 64})
+    changed = replace(harness.receipt, **{field: {"changed": True}})
     monkeypatch.setattr(report_module, "load_freeze_receipt", lambda _path: changed)
 
     result = build_f0_report(
@@ -287,7 +313,47 @@ def test_f0_rejects_every_precommit_drift_before_reading_splits(
 
     assert result["status"] == "unavailable"
     assert result["f0_passed"] is False
-    assert result["reasons"][0]["code"] == "freeze_receipt_digest_mismatch"
+    assert result["reasons"][0]["code"] == "freeze_receipt_mismatch"
+    assert calls["loaded_splits"] == []
+
+
+def test_f0_rejects_changed_source_copy_before_reading_splits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _Harness()
+    calls = harness.install(monkeypatch)
+    source_path = harness.receipt.snapshot_root / "source.json"
+    source = json.loads(source_path.read_bytes())
+    source["files"][0]["content"] += "\n# altered frozen source\n"
+    source_path.write_bytes(_canonical_json(source))
+
+    result = build_f0_report(
+        dataset_manifest="manifest.json", gate_thresholds="gates.json",
+        freeze_receipt="receipt.json", config=harness.config, rollout_policy=harness.policy,
+    )
+
+    assert result["status"] == "unavailable"
+    assert result["reasons"][0]["code"] == "rollout_source_mismatch"
+    assert calls["loaded_splits"] == []
+
+
+def test_f0_rejects_boolean_substitution_in_receipt_config_before_split_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _Harness()
+    calls = harness.install(monkeypatch)
+    config = deepcopy(harness.receipt.experiment_config_snapshot)
+    config["model"]["beta"] = True
+    receipt = replace(harness.receipt, experiment_config_snapshot=config)
+    monkeypatch.setattr(report_module, "load_freeze_receipt", lambda _path: receipt)
+
+    result = build_f0_report(
+        dataset_manifest="manifest.json", gate_thresholds="gates.json",
+        freeze_receipt="receipt.json", config=harness.config, rollout_policy=harness.policy,
+    )
+
+    assert result["status"] == "unavailable"
+    assert result["reasons"][0]["code"] == "freeze_receipt_mismatch"
     assert calls["loaded_splits"] == []
 
 
@@ -311,9 +377,9 @@ def test_path_only_f0_authority_loads_no_frozen_test_and_retimes(
         rollout_policy_path="policy.json",
     )
 
-    assert authority.report_sha256 == hashlib.sha256(frozen_authority.raw).hexdigest()
+    assert authority.report_snapshot == json.loads(frozen_authority.raw)
     assert authority.manifest is frozen_authority.manifest
-    assert authority.rollout_policy.sha256 == frozen_authority.policy.sha256
+    assert authority.rollout_policy.as_dict() == frozen_authority.policy.as_dict()
     assert calls == {"splits": ["train", "validation"], "fresh_timing": 1}
     assert set(inspect.signature(decode_and_verify_f0_report).parameters) == {
         "f0_report_path",
@@ -331,7 +397,7 @@ def test_path_only_f0_authority_rejects_policy_drift_before_split_read(
 ) -> None:
     receipt = replace(
         frozen_authority.receipt,
-        rollout_policy_sha256="f" * 64,
+        rollout_policy_snapshot={"changed": True},
     )
     calls = _install_path_authority(
         monkeypatch,
@@ -349,7 +415,7 @@ def test_path_only_f0_authority_rejects_policy_drift_before_split_read(
             rollout_policy_path="policy.json",
         )
 
-    assert captured.value.code == "freeze_receipt_digest_mismatch"
+    assert captured.value.code == "freeze_receipt_mismatch"
     assert calls == {"splits": [], "fresh_timing": 0}
 
 
@@ -412,23 +478,9 @@ def test_strict_f0_decoder_reconstructs_typed_authority(
     authority = _decode(frozen_authority, frozen_authority.raw)
 
     assert type(authority) is FrozenF0Authority
-    assert authority.report_sha256 == hashlib.sha256(frozen_authority.raw).hexdigest()
-    assert authority.experiment_artifact_sha256 == (
-        frozen_authority.experiment.artifact_sha256
-    )
+    assert authority.report_snapshot == json.loads(frozen_authority.raw)
     assert authority.bindings == frozen_authority.experiment.bindings
-    assert authority.experiment_bindings_sha256 == _digest(
-        {
-            "profile": F0_AUTHORITY_BINDINGS_PROFILE,
-            "bindings": authority.bindings.as_dict(),
-        }
-    )
-    assert authority.throughput_artifact_sha256 == (
-        frozen_authority.throughput.artifact_sha256
-    )
-    assert authority.throughput_environment_sha256 == (
-        frozen_authority.throughput.environment_sha256
-    )
+    assert authority.throughput.as_dict() == frozen_authority.throughput.as_dict()
     assert authority.rollout_policy == frozen_authority.policy
 
 
@@ -483,9 +535,9 @@ def test_strict_f0_decoder_rejects_report_fact_tampering(
     elif tamper == "status":
         payload["f0_passed"] = False
     elif tamper == "experiment":
-        payload["inputs"]["experiment"]["artifact_sha256"] = "f" * 64
+        payload["inputs"]["experiment"]["diagnostics"]["strict_train_then_validation"] = False
     elif tamper == "throughput":
-        payload["inputs"]["throughput"]["artifact_sha256"] = "f" * 64
+        payload["inputs"]["throughput"]["elapsed_ns_samples"][0] = 0
     else:
         name = next(iter(payload["gates"]))
         payload["gates"][name]["status"] = "failed"
@@ -501,10 +553,7 @@ def test_strict_f0_decoder_recomputes_throughput_workload_binding(
 ) -> None:
     payload = json.loads(frozen_authority.raw)
     throughput = payload["inputs"]["throughput"]
-    throughput["workload_sha256"] = "f" * 64
-    content = dict(throughput)
-    content.pop("artifact_sha256")
-    throughput["artifact_sha256"] = _digest(content)
+    throughput["workload_snapshot"]["records"][0]["document"] += "changed workload"
 
     with pytest.raises(LearningFrontierInputError) as captured:
         _decode(frozen_authority, report_module._encode_f0_report(payload))
@@ -531,7 +580,6 @@ def test_strict_f0_decoder_recomputes_typed_split_census(
             validation=frozen_authority.validation,
             config=frozen_authority.config,
             rollout_policy=frozen_authority.policy,
-            freeze_receipt_sha256="0" * 64,
         )
 
     assert captured.value.code == "f0_report_invalid"
@@ -541,17 +589,18 @@ def test_strict_f0_decoder_recomputes_typed_split_census(
 @pytest.mark.parametrize(
     "field",
     (
-        "experiment_config_sha256",
-        "experiment_code_sha256",
-        "feature_schema_sha256",
-        "rollout_code_sha256",
+        "experiment_config_snapshot",
+        "rollout_policy_snapshot",
+        "feature_schema_snapshot",
+        "dataset_manifest_snapshot",
+        "gate_thresholds_snapshot",
     ),
 )
 def test_strict_f0_decoder_rejects_receipt_precommit_drift(
     frozen_authority: _FrozenAuthorityFixture,
     field: str,
 ) -> None:
-    changed = replace(frozen_authority.receipt, **{field: "f" * 64})
+    changed = replace(frozen_authority.receipt, **{field: {"changed": True}})
 
     with pytest.raises(LearningFrontierInputError) as captured:
         report_module._decode_and_verify_f0_report_content(
@@ -563,51 +612,32 @@ def test_strict_f0_decoder_rejects_receipt_precommit_drift(
             validation=frozen_authority.validation,
             config=frozen_authority.config,
             rollout_policy=frozen_authority.policy,
-            freeze_receipt_sha256="0" * 64,
         )
 
     assert captured.value.code in {
         "f0_report_invalid",
-        "freeze_receipt_digest_mismatch",
+        "freeze_receipt_mismatch",
     }
 
 
+
 class _Harness:
+    """Real frozen values with counters around the F0 orchestration calls."""
+
     def __init__(self) -> None:
-        self.config = ExperimentConfig(
-            policy=load_topic_learning_policy(),
-            matcher=KeywordMatcherSnapshot.from_terms(
-                version="f0-report-test-v1",
-                canonical_name="alpha",
-            ),
-            seed="f0-report-test-seed",
-        )
-        self.manifest = _manifest()
-        self.gates = _gates(self.manifest.sha256)
-        self.policy = _policy()
-        self.receipt = FreezeReceipt(
-            dataset_manifest_sha256=self.manifest.sha256,
-            gate_thresholds_sha256=self.gates.sha256,
-            frozen_test_sha256=self.manifest.frozen_test_sha256,
-            experiment_config_sha256=canonical_experiment_config_sha256(self.config),
-            rollout_policy_sha256=self.policy.sha256,
-            experiment_code_sha256=_code_digest(),
-            feature_schema_sha256=_feature_schema_digest(),
-            rollout_code_sha256=rollout_code_sha256(),
-        )
-        self.train = _split(self.manifest.split("train"))
-        self.validation = _split(self.manifest.split("validation"))
-        self.bindings = _bindings()
-        self.experiment = ExperimentResult(
-            status="complete",
-            reasons=(),
-            bindings=self.bindings,
-            metric_records=(),
-            diagnostics={"strict_train_then_validation": True},
-            artifact_sha256="e" * 64,
-        )
-        self.sealed_input = b'{"profile":"gold-free-validation"}\n'
-        self.throughput = _throughput(self.bindings, self.sealed_input)
+        self._authority = _frozen_authority_fixture()
+        self.config = self._authority.config
+        self.manifest = self._authority.manifest
+        self.gates = self._authority.gates
+        self.policy = self._authority.policy
+        self.receipt = self._authority.receipt
+        self.train = self._authority.train
+        self.validation = self._authority.validation
+        self.experiment = self._authority.experiment
+        assert self.experiment.bindings is not None
+        self.bindings = self.experiment.bindings
+        self.sealed_input, _gold = partition_sealed_records(self.validation.records)
+        self.throughput = self._authority.throughput
 
     def install(
         self,
@@ -623,32 +653,16 @@ class _Harness:
             "throughput_runs": 0,
             "metric_evaluations": 0,
         }
-        monkeypatch.setattr(
-            report_module,
-            "load_dataset_manifest",
-            lambda path: self.manifest,
-        )
-        monkeypatch.setattr(
-            report_module,
-            "load_gate_thresholds",
-            lambda path: self.gates,
-        )
-        monkeypatch.setattr(
-            report_module,
-            "load_freeze_receipt",
-            lambda path: self.receipt,
-        )
-        monkeypatch.setattr(
-            report_module,
-            "verify_freeze_receipt",
-            lambda receipt, manifest, gates: None,
-        )
+        monkeypatch.setattr(report_module, "load_dataset_manifest", lambda _path: self.manifest)
+        monkeypatch.setattr(report_module, "load_gate_thresholds", lambda _path: self.gates)
+        monkeypatch.setattr(report_module, "load_freeze_receipt", lambda _path: self.receipt)
 
-        def load_split(manifest: DatasetManifest, name: str) -> DatasetSplit:
+        def load_split(
+            manifest: DatasetManifest, name: str, *, receipt: FreezeReceipt
+        ) -> DatasetSplit:
             assert manifest is self.manifest
-            loaded = calls["loaded_splits"]
-            assert isinstance(loaded, list)
-            loaded.append(name)
+            assert receipt is self.receipt
+            calls["loaded_splits"].append(name)
             if name == "train":
                 return self.train
             if name == "validation":
@@ -661,12 +675,12 @@ class _Harness:
                 "validation_records": self.validation.records,
                 "config": self.config,
             }
-            calls["experiment_runs"] = int(calls["experiment_runs"]) + 1
+            calls["experiment_runs"] += 1
             return self.experiment
 
         def partition(records: object) -> tuple[bytes, bytes]:
             assert records == self.validation.records
-            calls["partitions"] = int(calls["partitions"]) + 1
+            calls["partitions"] += 1
             return self.sealed_input, b"gold-never-used-by-throughput\n"
 
         def run_throughput(**kwargs: object) -> ThroughputEvidence:
@@ -677,209 +691,28 @@ class _Harness:
                 "expected_bindings": self.bindings,
                 "run_spec": ThroughputRunSpec(),
             }
-            calls["throughput_runs"] = int(calls["throughput_runs"]) + 1
+            calls["throughput_runs"] += 1
             if throughput_error is not None:
                 raise throughput_error
             return throughput or self.throughput
 
-        def prepare_workload(**kwargs: object) -> _TestWorkload:
-            assert kwargs == {
-                "train_records": self.train.records,
-                "sealed_input": self.sealed_input,
-                "config": self.config,
-                "expected_bindings": self.bindings,
-            }
-            return _TestWorkload(
-                sealed_input_sha256=self.throughput.sealed_input_sha256,
-                workload_sha256=self.throughput.workload_sha256,
-                candidate_count=self.throughput.candidate_count,
-            )
-
-        def evaluate(
-            *args: object,
-            **kwargs: object,
-        ) -> tuple[dict[str, object], dict[str, object]]:
+        def evaluate(*args: object, **kwargs: object):
             assert args == (self.experiment.metric_records, self.gates)
-            assert kwargs == {
-                "throughput_evidence": throughput or self.throughput,
-            }
-            calls["metric_evaluations"] = int(calls["metric_evaluations"]) + 1
-            metrics = {
-                name: {"measured": True}
-                for name in (
-                    "page",
-                    "link_direct",
-                    "one_hop",
-                    "admission",
-                    "urgency",
-                    "throughput",
-                )
-            }
-            return metrics, {
-                name: {
-                    "status": "passed",
-                    "failed_slices": [],
-                    "slices": {"overall": {"status": "passed"}},
-                }
-                for name in F0_GATE_NAMES
-            }
+            assert kwargs == {"throughput_evidence": throughput or self.throughput}
+            calls["metric_evaluations"] += 1
+            return evaluate_metrics_and_gates(*args, **kwargs)
 
         monkeypatch.setattr(report_module, "load_dataset_split", load_split)
-        monkeypatch.setattr(
-            report_module,
-            "run_learning_frontier_experiment",
-            run_experiment,
-        )
-        monkeypatch.setattr(
-            report_module,
-            "verify_experiment_result",
-            lambda *args, **kwargs: True,
-        )
+        monkeypatch.setattr(report_module, "run_learning_frontier_experiment", run_experiment)
         monkeypatch.setattr(report_module, "_partition_sealed_records", partition)
-        monkeypatch.setattr(
-            report_module,
-            "run_learning_frontier_throughput",
-            run_throughput,
-        )
-        monkeypatch.setattr(
-            report_module,
-            "prepare_throughput_workload",
-            prepare_workload,
-        )
+        monkeypatch.setattr(report_module, "run_learning_frontier_throughput", run_throughput)
         monkeypatch.setattr(report_module, "evaluate_metrics_and_gates", evaluate)
         return calls
 
 
-def _manifest() -> DatasetManifest:
-    splits = tuple(
-        SplitMetadata(
-            name=name,
-            path=(
-                "/f0-must-not-touch/frozen-test.jsonl"
-                if name == "frozen_test"
-                else f"/f0-fixture/{name}.jsonl"
-            ),
-            sha256=digest * 64,
-            record_count=1,
-            window_start=f"2026-0{index}-01T00:00:00Z",
-            window_end=f"2026-0{index + 1}-01T00:00:00Z",
-        )
-        for index, (name, digest) in enumerate(
-            (("train", "a"), ("validation", "b"), ("frozen_test", "c")),
-            start=1,
-        )
-    )
-    return DatasetManifest(
-        path="/f0-fixture/manifest.json",
-        sha256="d" * 64,
-        dataset_id="f0-report-fixture",
-        grouping_fields=REQUIRED_GROUPING_FIELDS,
-        splits=splits,
-    )
-
-
-def _split(metadata: SplitMetadata) -> DatasetSplit:
-    evidence = SplitEvidence(
-        metadata=metadata,
-        record_kind_counts=(("page", 1),),
-        identity_counts=(("apex", 1), ("template", 1)),
-    )
-    record = {"record_id": f"{metadata.name}-row", "kind": "page"}
-    return DatasetSplit(
-        evidence=evidence,
-        records=(record,),
-        record_ids=frozenset({str(record["record_id"])}),
-        apex_identities=frozenset({f"{metadata.name}.example"}),
-        template_identities=frozenset({f"{metadata.name}-template"}),
-    )
-
-
-def _gates(manifest_sha256: str) -> GateThresholdEvidence:
-    return GateThresholdEvidence(
-        path="/f0-fixture/gates.json",
-        sha256="1" * 64,
-        dataset_manifest_sha256=manifest_sha256,
-        confidence_interval=(
-            ("method", "stratified-bootstrap-v1"),
-            ("confidence_level", 0.95),
-            ("resamples", 1_000),
-            ("seed", 7),
-        ),
-        minimum_slice_sizes=tuple((name, 1) for name in F0_GATE_NAMES),
-        thresholds=tuple((name, 0.0) for name in F0_GATE_NAMES),
-    )
-
-
-def _bindings(*, code_sha256: str = "3" * 64) -> ExperimentBindings:
-    return ExperimentBindings(
-        config_sha256="2" * 64,
-        code_sha256=code_sha256,
-        feature_schema_sha256="4" * 64,
-        train_input_sha256="5" * 64,
-        validation_input_sha256="6" * 64,
-        model_sha256="7" * 64,
-        model_lineages=(("page_direct", "lineage"),),
-        model_update_counts=(("page_direct", 1),),
-    )
-
-
-def _throughput(
-    bindings: ExperimentBindings,
-    sealed_input: bytes,
-    *,
-    spec: ThroughputRunSpec | None = None,
-) -> ThroughputEvidence:
-    spec = spec or ThroughputRunSpec()
-    environment = {
-        "profile": THROUGHPUT_ENVIRONMENT_PROFILE,
-        "system": "test",
-        "release": "test",
-        "machine": "test",
-        "python_implementation": "CPython",
-        "python_version": "3.12",
-        "logical_cpu_count": 1,
-    }
-    samples = (1_000,) * spec.sample_count
-    content: dict[str, object] = {
-        "profile": THROUGHPUT_EVIDENCE_PROFILE,
-        "bindings": bindings.as_dict(),
-        "sealed_input_sha256": hashlib.sha256(sealed_input).hexdigest(),
-        "workload_sha256": "8" * 64,
-        "run_spec": spec.as_dict(),
-        "run_spec_sha256": _digest(spec.as_dict()),
-        "environment": environment,
-        "environment_sha256": _digest(environment),
-        "candidate_count": 2,
-        "operation_count_per_sample": 2 * spec.repetitions,
-        "elapsed_ns_samples": list(samples),
-    }
-    return ThroughputEvidence._from_measurement(
-        bindings=bindings,
-        sealed_input_sha256=str(content["sealed_input_sha256"]),
-        workload_sha256=str(content["workload_sha256"]),
-        run_spec=spec,
-        run_spec_sha256=str(content["run_spec_sha256"]),
-        environment=environment,
-        environment_sha256=str(content["environment_sha256"]),
-        candidate_count=2,
-        operation_count_per_sample=2 * spec.repetitions,
-        elapsed_ns_samples=samples,
-        artifact_sha256=_digest(content),
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _TestWorkload:
-    sealed_input_sha256: str
-    workload_sha256: str
-    candidate_count: int
-
-    def assert_frozen(self) -> None:
-        return None
-
-
 @dataclass(frozen=True, slots=True)
 class _FrozenAuthorityFixture:
+    workspace: TemporaryDirectory
     raw: bytes
     manifest: DatasetManifest
     gates: GateThresholdEvidence
@@ -893,13 +726,14 @@ class _FrozenAuthorityFixture:
 
 
 def _frozen_authority_fixture() -> _FrozenAuthorityFixture:
+    workspace = TemporaryDirectory(prefix="aichiver-f0-authority-test-")
+    root = Path(workspace.name)
+    paths = _write_inputs(root)
     train_records, original_validation = _complete_inputs()
     validation_records = list(deepcopy(original_validation))
     positive = next(row for row in validation_records if row["kind"] == "page")
     positive["noisy"] = True
-    positive_group = positive["group"]
-    assert isinstance(positive_group, dict)
-    positive_group["page_length"] = "short"
+    positive["group"]["page_length"] = "short"
     negative = {
         **_common("validation-page-negative", "2026-02-01T00:00:01Z"),
         "kind": "page",
@@ -907,56 +741,23 @@ def _frozen_authority_fixture() -> _FrozenAuthorityFixture:
         "noisy": True,
         "label_observations": _labels("irrelevant", record_id=2),
     }
-    negative_group = negative["group"]
-    assert isinstance(negative_group, dict)
-    negative_group["page_length"] = "short"
+    negative["group"]["page_length"] = "short"
     validation_records.append(negative)
-    validation_tuple = tuple(validation_records)
     config = _config()
     policy = _policy()
-    experiment = run_learning_frontier_experiment(
-        train_records=train_records,
-        validation_records=validation_tuple,
-        config=config,
-    )
-    assert experiment.status == "complete", experiment.reasons
-    assert experiment.bindings is not None
-    assert experiment.artifact_sha256 is not None
-
-    train_metadata = SplitMetadata(
-        name="train",
-        path="/f0-authority/train.jsonl",
-        sha256="a" * 64,
-        record_count=len(train_records),
-        window_start="2026-01-01T00:00:00Z",
-        window_end="2026-02-01T00:00:00Z",
-    )
-    validation_metadata = SplitMetadata(
-        name="validation",
-        path="/f0-authority/validation.jsonl",
-        sha256="b" * 64,
-        record_count=len(validation_tuple),
-        window_start="2026-02-01T00:00:00Z",
-        window_end="2026-03-01T00:00:00Z",
-    )
-    frozen_metadata = SplitMetadata(
-        name="frozen_test",
-        path="/f0-authority/frozen-test.jsonl",
-        sha256="c" * 64,
-        record_count=1,
-        window_start="2026-03-01T00:00:00Z",
-        window_end="2026-04-01T00:00:00Z",
-    )
-    manifest = DatasetManifest(
-        path="/f0-authority/dataset-manifest.json",
-        sha256="d" * 64,
-        dataset_id="strict-f0-authority",
-        grouping_fields=REQUIRED_GROUPING_FIELDS,
-        splits=(train_metadata, validation_metadata, frozen_metadata),
-    )
-    train = _authority_split(train_metadata, train_records)
-    validation = _authority_split(validation_metadata, validation_tuple)
-    thresholds: dict[str, int | float] = {
+    paths["experiment_config_path"].write_text(experiment_config_to_json(config), encoding="ascii")
+    paths["rollout_policy_path"].write_bytes(encode_rollout_policy_json(policy))
+    manifest_payload = json.loads(paths["dataset_manifest_path"].read_bytes())
+    for name, records in (("train", train_records), ("validation", tuple(validation_records))):
+        (root / (name + ".jsonl")).write_bytes(_encode_jsonl(list(records)))
+        manifest_payload["splits"][name]["record_count"] = len(records)
+    paths["dataset_manifest_path"].write_text(json.dumps(manifest_payload, sort_keys=True), encoding="utf-8")
+    gates_payload = json.loads(paths["gate_thresholds_path"].read_bytes())
+    gates_payload["dataset_manifest_snapshot"] = manifest_payload
+    gates_payload["minimum_slice_sizes"] = {
+        name: 2 if name == "page_strong_auprc_min" else 1 for name in F0_GATE_NAMES
+    }
+    gates_payload["thresholds"] = {
         "page_strong_auprc_min": 0.0,
         "link_direct_ndcg_at_k_lift_min": -1.0,
         "one_hop_exact_sample_count_min": 1,
@@ -966,144 +767,48 @@ def _frozen_authority_fixture() -> _FrozenAuthorityFixture:
         "urgency_unreachable_threshold_round_rate_max": 1.0,
         "feature_candidates_per_second_min": 0.000001,
     }
-    gates = GateThresholdEvidence(
-        path="/f0-authority/f0-gates.json",
-        sha256="e" * 64,
-        dataset_manifest_sha256=manifest.sha256,
-        confidence_interval=(
-            ("method", "stratified-bootstrap-v1"),
-            ("confidence_level", 0.95),
-            ("resamples", 1_000),
-            ("seed", 17),
-        ),
-        minimum_slice_sizes=tuple(
-            (name, 2 if name == "page_strong_auprc_min" else 1)
-            for name in F0_GATE_NAMES
-        ),
-        thresholds=tuple((name, thresholds[name]) for name in F0_GATE_NAMES),
+    paths["gate_thresholds_path"].write_text(json.dumps(gates_payload, sort_keys=True), encoding="utf-8")
+    receipt_path = root / "receipt.json"
+    freeze_learning_frontier_inputs(**paths, receipt_path=receipt_path)
+    manifest = load_dataset_manifest(paths["dataset_manifest_path"])
+    gates = load_gate_thresholds(paths["gate_thresholds_path"])
+    receipt = load_freeze_receipt(receipt_path)
+    train = load_dataset_split(manifest, "train", receipt=receipt)
+    validation = load_dataset_split(manifest, "validation", receipt=receipt)
+    experiment = run_learning_frontier_experiment(
+        train_records=train.records, validation_records=validation.records, config=config
     )
-    receipt = FreezeReceipt(
-        dataset_manifest_sha256=manifest.sha256,
-        gate_thresholds_sha256=gates.sha256,
-        frozen_test_sha256=manifest.frozen_test_sha256,
-        experiment_config_sha256=experiment.bindings.config_sha256,
-        rollout_policy_sha256=policy.sha256,
-        experiment_code_sha256=experiment.bindings.code_sha256,
-        feature_schema_sha256=experiment.bindings.feature_schema_sha256,
-        rollout_code_sha256=rollout_code_sha256(),
-    )
-    sealed_input, _sealed_gold = partition_sealed_records(validation.records)
-    workload = prepare_throughput_workload(
-        train_records=train.records,
-        sealed_input=sealed_input,
-        config=config,
-        expected_bindings=experiment.bindings,
-    )
-    run_spec = ThroughputRunSpec()
-    environment: dict[str, str | int] = {
-        "profile": THROUGHPUT_ENVIRONMENT_PROFILE,
-        "system": "unit-test",
-        "release": "authority",
-        "machine": "test-machine",
-        "python_implementation": "CPython",
-        "python_version": "3.12",
-        "logical_cpu_count": 1,
-    }
-    samples = (1_000,) * run_spec.sample_count
-    throughput_content: dict[str, object] = {
-        "profile": THROUGHPUT_EVIDENCE_PROFILE,
-        "bindings": experiment.bindings.as_dict(),
-        "sealed_input_sha256": workload.sealed_input_sha256,
-        "workload_sha256": workload.workload_sha256,
-        "run_spec": run_spec.as_dict(),
-        "run_spec_sha256": _digest(run_spec.as_dict()),
-        "environment": environment,
-        "environment_sha256": _digest(environment),
-        "candidate_count": workload.candidate_count,
-        "operation_count_per_sample": workload.candidate_count * run_spec.repetitions,
-        "elapsed_ns_samples": list(samples),
-    }
-    throughput = ThroughputEvidence._from_measurement(
-        bindings=experiment.bindings,
-        sealed_input_sha256=workload.sealed_input_sha256,
-        workload_sha256=workload.workload_sha256,
-        run_spec=run_spec,
-        run_spec_sha256=str(throughput_content["run_spec_sha256"]),
-        environment=environment,
-        environment_sha256=str(throughput_content["environment_sha256"]),
-        candidate_count=workload.candidate_count,
-        operation_count_per_sample=workload.candidate_count * run_spec.repetitions,
-        elapsed_ns_samples=samples,
-        artifact_sha256=_digest(throughput_content),
+    assert experiment.status == "complete", experiment.reasons
+    assert experiment.bindings is not None
+    sealed_input, _gold = partition_sealed_records(validation.records)
+    throughput = run_learning_frontier_throughput(
+        train_records=train.records, sealed_input=sealed_input, config=config,
+        expected_bindings=experiment.bindings, run_spec=ThroughputRunSpec(),
     )
     metrics, gate_results = evaluate_metrics_and_gates(
-        experiment.metric_records,
-        gates,
-        throughput_evidence=throughput,
-    )
-    inputs = report_module._inputs(
-        manifest=manifest,
-        gates=gates,
-        receipt=receipt,
-        train=train,
-        validation=validation,
-        experiment=experiment,
-        throughput=throughput,
+        experiment.metric_records, gates, throughput_evidence=throughput,
     )
     report = report_module._evaluated_report(
-        inputs=inputs,
-        metrics=metrics,
-        gate_results=gate_results,
+        inputs=report_module._inputs(
+            manifest=manifest, gates=gates, receipt=receipt,
+            train=train, validation=validation, experiment=experiment, throughput=throughput,
+        ),
+        metrics=metrics, gate_results=gate_results,
     )
     assert report["status"] == "passed", report["reasons"]
     return _FrozenAuthorityFixture(
+        workspace=workspace,
         raw=report_module._encode_f0_report(report),
-        manifest=manifest,
-        gates=gates,
-        receipt=receipt,
-        train=train,
-        validation=validation,
-        config=config,
-        policy=policy,
-        experiment=experiment,
-        throughput=throughput,
-    )
-
-
-def _authority_split(
-    metadata: SplitMetadata,
-    records: tuple[dict[str, object], ...],
-) -> DatasetSplit:
-    kind_counts = {
-        kind: sum(row["kind"] == kind for row in records)
-        for kind in sorted({str(row["kind"]) for row in records})
-    }
-    apex = frozenset(row["group"]["apex"] for row in records)
-    templates = frozenset(row["group"]["template"] for row in records)
-    return DatasetSplit(
-        evidence=SplitEvidence(
-            metadata=metadata,
-            record_kind_counts=tuple(kind_counts.items()),
-            identity_counts=(("apex", len(apex)), ("template", len(templates))),
-        ),
-        records=records,
-        record_ids=frozenset(str(row["record_id"]) for row in records),
-        apex_identities=apex,
-        template_identities=templates,
+        manifest=manifest, gates=gates, receipt=receipt, train=train, validation=validation,
+        config=config, policy=policy, experiment=experiment, throughput=throughput,
     )
 
 
 def _decode(fixture: _FrozenAuthorityFixture, raw: bytes) -> FrozenF0Authority:
     reconstructed = report_module._decode_and_verify_f0_report_content(
-        raw,
-        manifest=fixture.manifest,
-        gates=fixture.gates,
-        receipt=fixture.receipt,
-        train=fixture.train,
-        validation=fixture.validation,
-        config=fixture.config,
+        raw, manifest=fixture.manifest, gates=fixture.gates, receipt=fixture.receipt,
+        train=fixture.train, validation=fixture.validation, config=fixture.config,
         rollout_policy=fixture.policy,
-        freeze_receipt_sha256="0" * 64,
     )
     return reconstructed.authority
 
@@ -1124,94 +829,63 @@ def _install_path_authority(
         "F0 report": report_raw or fixture.raw,
     }
     calls: dict[str, object] = {"splits": [], "fresh_timing": 0}
+    monkeypatch.setattr(report_module, "load_dataset_manifest", lambda _path: fixture.manifest)
+    monkeypatch.setattr(report_module, "load_gate_thresholds", lambda _path: fixture.gates)
     monkeypatch.setattr(
-        report_module,
-        "load_dataset_manifest",
-        lambda _path: fixture.manifest,
-    )
-    monkeypatch.setattr(
-        report_module,
-        "load_gate_thresholds",
-        lambda _path: fixture.gates,
-    )
-    monkeypatch.setattr(
-        report_module,
-        "_load_freeze_receipt_with_raw",
+        report_module, "_load_freeze_receipt_with_raw",
         lambda _path: (documents["freeze receipt"], fixed_receipt),
     )
     monkeypatch.setattr(
-        report_module,
-        "_read_authority_document",
+        report_module, "_read_authority_document",
         lambda _path, *, label, maximum: documents[label],
     )
 
-    def load_split(_manifest: DatasetManifest, name: str) -> DatasetSplit:
-        splits = calls["splits"]
-        assert isinstance(splits, list)
-        splits.append(name)
+    def load_split(
+        manifest: DatasetManifest, name: str, *, receipt: FreezeReceipt
+    ) -> DatasetSplit:
+        assert manifest is fixture.manifest
+        assert receipt is fixed_receipt
+        calls["splits"].append(name)
         if name == "train":
             return fixture.train
         if name == "validation":
             return fixture.validation
         raise AssertionError("path-only F0 opened frozen-test")
 
-    def run_throughput(**_kwargs: object) -> ThroughputEvidence:
-        calls["fresh_timing"] = int(calls["fresh_timing"]) + 1
+    def run_throughput(**kwargs: object) -> ThroughputEvidence:
+        assert kwargs == {
+            "train_records": fixture.train.records,
+            "sealed_input": partition_sealed_records(fixture.validation.records)[0],
+            "config": fixture.config,
+            "expected_bindings": fixture.experiment.bindings,
+            "run_spec": ThroughputRunSpec(),
+        }
+        calls["fresh_timing"] += 1
         return verification_throughput or fixture.throughput
 
     monkeypatch.setattr(report_module, "load_dataset_split", load_split)
-    monkeypatch.setattr(
-        report_module,
-        "run_learning_frontier_throughput",
-        run_throughput,
-    )
+    monkeypatch.setattr(report_module, "run_learning_frontier_throughput", run_throughput)
     return calls
 
 
 def _reissue_throughput(
     evidence: ThroughputEvidence,
     *,
-    workload_sha256: str | None = None,
+    bindings: ExperimentBindings | None = None,
+    sealed_input_snapshot: tuple[dict[str, object], ...] | None = None,
+    workload_snapshot: dict[str, object] | None = None,
+    run_spec: ThroughputRunSpec | None = None,
     environment: dict[str, str | int] | None = None,
     samples: tuple[int, ...] | None = None,
 ) -> ThroughputEvidence:
-    fixed_environment = environment or dict(evidence.environment)
-    fixed_samples = samples or evidence.elapsed_ns_samples
-    content: dict[str, object] = {
-        "profile": THROUGHPUT_EVIDENCE_PROFILE,
-        "bindings": evidence.bindings.as_dict(),
-        "sealed_input_sha256": evidence.sealed_input_sha256,
-        "workload_sha256": workload_sha256 or evidence.workload_sha256,
-        "run_spec": evidence.run_spec.as_dict(),
-        "run_spec_sha256": evidence.run_spec_sha256,
-        "environment": fixed_environment,
-        "environment_sha256": _digest(fixed_environment),
-        "candidate_count": evidence.candidate_count,
-        "operation_count_per_sample": evidence.operation_count_per_sample,
-        "elapsed_ns_samples": list(fixed_samples),
-    }
+    spec = run_spec or evidence.run_spec
     return ThroughputEvidence._from_measurement(
-        bindings=evidence.bindings,
-        sealed_input_sha256=evidence.sealed_input_sha256,
-        workload_sha256=str(content["workload_sha256"]),
-        run_spec=evidence.run_spec,
-        run_spec_sha256=evidence.run_spec_sha256,
-        environment=fixed_environment,
-        environment_sha256=str(content["environment_sha256"]),
+        bindings=evidence.bindings if bindings is None else bindings,
+        sealed_input_snapshot=(evidence.sealed_input_snapshot if sealed_input_snapshot is None else sealed_input_snapshot),
+        workload_snapshot=evidence.workload_snapshot if workload_snapshot is None else workload_snapshot,
+        run_spec=spec,
+        environment=dict(evidence.environment) if environment is None else environment,
         candidate_count=evidence.candidate_count,
-        operation_count_per_sample=evidence.operation_count_per_sample,
-        elapsed_ns_samples=fixed_samples,
-        artifact_sha256=_digest(content),
+        operation_count_per_sample=evidence.candidate_count * spec.repetitions,
+        elapsed_ns_samples=evidence.elapsed_ns_samples if samples is None else samples,
     )
-
-
-def _digest(value: object) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            value,
-            ensure_ascii=True,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("ascii")
-    ).hexdigest()

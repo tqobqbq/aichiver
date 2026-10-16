@@ -7,19 +7,26 @@ execution fallback.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from enum import Enum
-import hashlib
 import json
-import math
 from pathlib import Path
-from typing import Any
+from typing import Annotated
 
-from aichiver.feedback_limits import (
-    MAX_AGGREGATE_TOP_K,
-    MAX_FAST_FEEDBACK_BURST,
-    MAX_FAST_FEEDBACK_LANE_CAPACITY,
+from pydantic import (
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
 )
+from pydantic.dataclasses import dataclass
+
+from aichiver.config import validation_summary
+from aichiver.feedback_limits import MAX_AGGREGATE_TOP_K
 from aichiver.learning.scheduling.urgency import URGENCY_MAX
 from aichiver.strict_json import strict_json_loads
 
@@ -27,10 +34,8 @@ from aichiver.strict_json import strict_json_loads
 _DEFAULT_POLICY_PATH = (
     Path(__file__).resolve().parents[4] / "config" / "topic-learning-policy.json"
 )
-
-TOPIC_LEARNING_POLICY_FIELDS = frozenset(
-    {"version", "mode", "value", "admission", "fast_feedback", "sweep"}
-)
+_POLICY = ConfigDict(extra="forbid", allow_inf_nan=False)
+_INT32_MAX = 2**31 - 1
 
 
 class PolicyError(ValueError):
@@ -75,64 +80,81 @@ class LearningMode(str, Enum):
         return self is LearningMode.EXPANSION_ACTIVE
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, config=_POLICY)
 class ValuePolicy:
-    aggregate_top_k: int
-    aggregate_power: float
-    aggregate_saturation: float
-    lower_bound_expansion_floor: float
-    weak_expansion_scale: float
-    weak_expansion_min_weight: float
+    aggregate_top_k: StrictInt = Field(ge=1, le=MAX_AGGREGATE_TOP_K)
+    aggregate_power: StrictFloat = Field(gt=1.0, le=16.0)
+    aggregate_saturation: StrictFloat = Field(gt=0.0, le=100.0)
+    lower_bound_expansion_floor: StrictFloat = Field(ge=0.0, le=1.0)
+    weak_expansion_scale: StrictFloat = Field(ge=0.0, le=1.0)
+    weak_expansion_min_weight: StrictFloat = Field(ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> ValuePolicy:
+        if self.weak_expansion_min_weight > self.weak_expansion_scale:
+            raise ValueError("weak_expansion_min_weight must not exceed weak_expansion_scale")
+        return self
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, config=_POLICY)
 class AdmissionPolicy:
-    threshold: float
-    floor: float
-    cold_exploration: float
-    mature_exploration: float
+    threshold: StrictFloat = Field(ge=0.0, le=1.0)
+    floor: StrictFloat = Field(ge=0.0, le=1.0)
+    cold_exploration: StrictFloat = Field(ge=0.0, le=1.0)
+    mature_exploration: StrictFloat = Field(gt=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> AdmissionPolicy:
+        if self.floor >= self.threshold:
+            raise ValueError("floor must be lower than threshold")
+        if self.mature_exploration > self.cold_exploration:
+            raise ValueError("mature_exploration must not exceed cold_exploration")
+        return self
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, config=_POLICY)
 class FastFeedbackPolicy:
-    uniform_exploration_probability: float
-    capacity: int
-    max_burst: int
+    fast_feedback_probability: StrictFloat = Field(ge=0.0, lt=1.0)
+    uniform_exploration_probability: StrictFloat = Field(ge=0.0, le=1.0)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, config=_POLICY)
 class SweepPolicy:
-    urgency_max: int
-    threshold_initial: int
-    threshold_min: int
-    target_fraction: float
-    adapt_rate: float
-    deadband: float
-    min_change_factor: float
-    max_change_factor: float
-    interest_floor: float
-    uncertainty_weight: float
-    base_interval_seconds: float
-    completion_exponent: float
-    urgency_scale: float
+    threshold_initial: StrictInt = Field(ge=0, le=URGENCY_MAX)
+    threshold_min: StrictInt = Field(ge=0, le=URGENCY_MAX)
+    target_fraction: StrictFloat = Field(gt=0.0, le=1.0)
+    adapt_rate: StrictFloat = Field(gt=0.0, lt=1.0)
+    deadband: StrictFloat = Field(ge=0.0, lt=1.0)
+    min_change_factor: StrictFloat = Field(gt=0.0, le=1.0)
+    max_change_factor: StrictFloat = Field(ge=1.0, le=100.0)
+    interest_floor: StrictFloat = Field(ge=0.0, le=1.0)
+    uncertainty_weight: StrictFloat = Field(ge=0.0, le=1.0)
+    base_interval_seconds: StrictFloat = Field(gt=0.0, le=_INT32_MAX)
+    completion_exponent: StrictFloat = Field(ge=0.0, le=16.0)
+    urgency_scale: StrictFloat = Field(ge=0.0, le=_INT32_MAX)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> SweepPolicy:
+        if self.threshold_min > self.threshold_initial:
+            raise ValueError("threshold_min must not exceed threshold_initial")
+        return self
 
     @property
-    def stable_digest(self) -> str:
-        """Digest every scheduler input that must stay frozen within a round."""
+    def exact_state(self) -> str:
+        """Return every scheduler input as canonical JSON, without a digest."""
 
-        payload = json.dumps(
-            asdict(self),
+        return json.dumps(
+            {**asdict(self), "urgency_max": URGENCY_MAX},
             ensure_ascii=True,
             allow_nan=False,
             sort_keys=True,
             separators=(",", ":"),
-        ).encode("ascii")
-        return hashlib.sha256(payload).hexdigest()[:32]
+        )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, config=_POLICY)
 class TopicLearningPolicy:
-    version: str
+    version: Annotated[StrictStr, Field(pattern=r"^[!-~]{1,120}$")]
     mode: LearningMode
     value: ValuePolicy
     admission: AdmissionPolicy
@@ -140,8 +162,11 @@ class TopicLearningPolicy:
     sweep: SweepPolicy
 
     @property
-    def urgency_policy_version(self) -> str:
-        return self.sweep.stable_digest
+    def urgency_policy_state(self) -> str:
+        return self.sweep.exact_state
+
+
+_POLICY_ADAPTER = TypeAdapter(TopicLearningPolicy)
 
 
 def load_topic_learning_policy(
@@ -151,8 +176,6 @@ def load_topic_learning_policy(
         payload = strict_json_loads(
             Path(path or _DEFAULT_POLICY_PATH).read_text(encoding="utf-8")
         )
-    except PolicyError:
-        raise
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise PolicyError(
             f"topic learning policy is unreadable: {type(exc).__name__}"
@@ -163,272 +186,10 @@ def load_topic_learning_policy(
 
 
 def topic_learning_policy_from_json(payload: object) -> TopicLearningPolicy:
-    root = _exact_object(payload, TOPIC_LEARNING_POLICY_FIELDS, "$")
-    version = _text(root["version"], "version", maximum_bytes=120)
     try:
-        mode = LearningMode(_text(root["mode"], "mode", maximum_bytes=32))
-    except ValueError as exc:
-        raise PolicyError("mode is unsupported") from exc
-
-    value_raw = _exact_object(
-        root["value"],
-        {
-            "aggregate_top_k",
-            "aggregate_power",
-            "aggregate_saturation",
-            "lower_bound_expansion_floor",
-            "weak_expansion_scale",
-            "weak_expansion_min_weight",
-        },
-        "value",
-    )
-    value = ValuePolicy(
-        aggregate_top_k=_integer(
-            value_raw["aggregate_top_k"],
-            "value.aggregate_top_k",
-            minimum=1,
-            maximum=MAX_AGGREGATE_TOP_K,
-        ),
-        aggregate_power=_number(
-            value_raw["aggregate_power"],
-            "value.aggregate_power",
-            minimum=1.000_001,
-            maximum=16.0,
-        ),
-        aggregate_saturation=_number(
-            value_raw["aggregate_saturation"],
-            "value.aggregate_saturation",
-            minimum=1e-9,
-            maximum=100.0,
-        ),
-        lower_bound_expansion_floor=_probability(
-            value_raw["lower_bound_expansion_floor"],
-            "value.lower_bound_expansion_floor",
-        ),
-        weak_expansion_scale=_probability(
-            value_raw["weak_expansion_scale"], "value.weak_expansion_scale"
-        ),
-        weak_expansion_min_weight=_probability(
-            value_raw["weak_expansion_min_weight"],
-            "value.weak_expansion_min_weight",
-        ),
-    )
-    if value.weak_expansion_min_weight > value.weak_expansion_scale:
-        raise PolicyError(
-            "value.weak_expansion_min_weight must not exceed weak_expansion_scale"
-        )
-
-    admission_raw = _exact_object(
-        root["admission"],
-        {"threshold", "floor", "cold_exploration", "mature_exploration"},
-        "admission",
-    )
-    admission = AdmissionPolicy(
-        threshold=_probability(admission_raw["threshold"], "admission.threshold"),
-        floor=_probability(admission_raw["floor"], "admission.floor"),
-        cold_exploration=_probability(
-            admission_raw["cold_exploration"], "admission.cold_exploration"
-        ),
-        mature_exploration=_probability(
-            admission_raw["mature_exploration"], "admission.mature_exploration"
-        ),
-    )
-    if admission.floor >= admission.threshold:
-        raise PolicyError("admission.floor must be lower than admission.threshold")
-    if not 0.0 < admission.mature_exploration <= admission.cold_exploration:
-        raise PolicyError(
-            "admission exploration values must satisfy "
-            "0 < mature_exploration <= cold_exploration"
-        )
-
-    fast_raw = _exact_object(
-        root["fast_feedback"],
-        {"uniform_exploration_probability", "capacity", "max_burst"},
-        "fast_feedback",
-    )
-    fast_feedback = FastFeedbackPolicy(
-        uniform_exploration_probability=_probability(
-            fast_raw["uniform_exploration_probability"],
-            "fast_feedback.uniform_exploration_probability",
-        ),
-        capacity=_integer(
-            fast_raw["capacity"],
-            "fast_feedback.capacity",
-            minimum=1,
-            maximum=MAX_FAST_FEEDBACK_LANE_CAPACITY,
-        ),
-        max_burst=_integer(
-            fast_raw["max_burst"],
-            "fast_feedback.max_burst",
-            minimum=1,
-            maximum=MAX_FAST_FEEDBACK_BURST,
-        ),
-    )
-    if fast_feedback.max_burst > fast_feedback.capacity:
-        raise PolicyError("fast_feedback.max_burst must not exceed capacity")
-
-    sweep_raw = _exact_object(
-        root["sweep"],
-        {
-            "urgency_max",
-            "threshold_initial",
-            "threshold_min",
-            "target_fraction",
-            "adapt_rate",
-            "deadband",
-            "min_change_factor",
-            "max_change_factor",
-            "interest_floor",
-            "uncertainty_weight",
-            "base_interval_seconds",
-            "completion_exponent",
-            "urgency_scale",
-        },
-        "sweep",
-    )
-    sweep = SweepPolicy(
-        urgency_max=_integer(
-            sweep_raw["urgency_max"],
-            "sweep.urgency_max",
-            minimum=1,
-            maximum=2**31 - 1,
-        ),
-        threshold_initial=_integer(
-            sweep_raw["threshold_initial"],
-            "sweep.threshold_initial",
-            minimum=0,
-            maximum=2**31 - 1,
-        ),
-        threshold_min=_integer(
-            sweep_raw["threshold_min"],
-            "sweep.threshold_min",
-            minimum=0,
-            maximum=2**31 - 1,
-        ),
-        target_fraction=_probability(
-            sweep_raw["target_fraction"], "sweep.target_fraction"
-        ),
-        adapt_rate=_number(
-            sweep_raw["adapt_rate"],
-            "sweep.adapt_rate",
-            minimum=1e-9,
-            maximum=0.999_999,
-        ),
-        deadband=_probability(sweep_raw["deadband"], "sweep.deadband"),
-        min_change_factor=_number(
-            sweep_raw["min_change_factor"],
-            "sweep.min_change_factor",
-            minimum=1e-9,
-            maximum=1.0,
-        ),
-        max_change_factor=_number(
-            sweep_raw["max_change_factor"],
-            "sweep.max_change_factor",
-            minimum=1.0,
-            maximum=100.0,
-        ),
-        interest_floor=_probability(
-            sweep_raw["interest_floor"], "sweep.interest_floor"
-        ),
-        uncertainty_weight=_number(
-            sweep_raw["uncertainty_weight"],
-            "sweep.uncertainty_weight",
-            minimum=0.0,
-            maximum=1.0,
-        ),
-        base_interval_seconds=_number(
-            sweep_raw["base_interval_seconds"],
-            "sweep.base_interval_seconds",
-            minimum=1e-9,
-            maximum=float(2**31 - 1),
-        ),
-        completion_exponent=_number(
-            sweep_raw["completion_exponent"],
-            "sweep.completion_exponent",
-            minimum=0.0,
-            maximum=16.0,
-        ),
-        urgency_scale=_number(
-            sweep_raw["urgency_scale"],
-            "sweep.urgency_scale",
-            minimum=0.0,
-            maximum=float(2**31 - 1),
-        ),
-    )
-    if not 0.0 < sweep.target_fraction <= 1.0:
-        raise PolicyError("sweep.target_fraction must be in (0, 1]")
-    if sweep.deadband >= 1.0:
-        raise PolicyError("sweep.deadband must be in [0, 1)")
-    if sweep.urgency_max != URGENCY_MAX:
-        raise PolicyError(f"sweep.urgency_max must equal {URGENCY_MAX}")
-    if sweep.threshold_min > sweep.threshold_initial:
-        raise PolicyError(
-            "sweep.threshold_min must not exceed threshold_initial"
-        )
-    if sweep.threshold_initial > sweep.urgency_max:
-        raise PolicyError("sweep.threshold_initial must not exceed urgency_max")
-    if sweep.max_change_factor < sweep.min_change_factor:
-        raise PolicyError(
-            "sweep.max_change_factor must not be lower than min_change_factor"
-        )
-
-    return TopicLearningPolicy(
-        version=version,
-        mode=mode,
-        value=value,
-        admission=admission,
-        fast_feedback=fast_feedback,
-        sweep=sweep,
-    )
-
-
-def _exact_object(
-    value: object,
-    fields: set[str] | frozenset[str],
-    path: str,
-) -> dict[str, Any]:
-    if not isinstance(value, dict) or any(type(key) is not str for key in value):
-        raise PolicyError(f"{path} must be an object")
-    missing = sorted(fields - set(value))
-    unknown = sorted(set(value) - fields)
-    if unknown:
-        raise PolicyError(f"{path} has unknown fields: {', '.join(unknown)}")
-    if missing:
-        raise PolicyError(f"{path} is missing fields: {', '.join(missing)}")
-    return value
-
-
-def _text(value: object, path: str, *, maximum_bytes: int) -> str:
-    if type(value) is not str or not value or value != value.strip():
-        raise PolicyError(f"{path} must be canonical non-empty text")
-    try:
-        size = len(value.encode("utf-8"))
-    except UnicodeEncodeError as exc:
-        raise PolicyError(f"{path} must be valid UTF-8") from exc
-    if size > maximum_bytes or any(ord(character) < 32 for character in value):
-        raise PolicyError(f"{path} is outside its text bounds")
-    return value
-
-
-def _integer(value: object, path: str, *, minimum: int, maximum: int) -> int:
-    if type(value) is not int or not minimum <= value <= maximum:
-        raise PolicyError(
-            f"{path} must be an integer in [{minimum}, {maximum}]"
-        )
-    return value
-
-
-def _number(value: object, path: str, *, minimum: float, maximum: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise PolicyError(f"{path} must be a finite number")
-    result = float(value)
-    if not math.isfinite(result) or not minimum <= result <= maximum:
-        raise PolicyError(f"{path} must be in [{minimum}, {maximum}]")
-    return result
-
-
-def _probability(value: object, path: str) -> float:
-    return _number(value, path, minimum=0.0, maximum=1.0)
+        return _POLICY_ADAPTER.validate_python(payload)
+    except ValidationError as exc:
+        raise PolicyError(validation_summary(exc)) from None
 
 
 __all__ = [
@@ -437,7 +198,6 @@ __all__ = [
     "LearningMode",
     "PolicyError",
     "SweepPolicy",
-    "TOPIC_LEARNING_POLICY_FIELDS",
     "TopicLearningPolicy",
     "ValuePolicy",
     "load_topic_learning_policy",

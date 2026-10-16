@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import stat
@@ -38,12 +37,12 @@ from .sealed import (
     load_sealed_registry,
     load_sealed_run_output,
     _encode_prepare_claim,
+    _decode_canonical_object,
     _write_once,
 )
 from .experiment_records import _partition_sealed_records
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[4]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_ROOT = PROJECT_ROOT / ".artifacts/g2-learning-frontier"
 
 
@@ -138,40 +137,30 @@ def prepare_sealed_authority() -> SealedRegistry:
         maximum=MAX_SEALED_RUN_PROFILE_BYTES,
     )
     run_profile = decode_runtime_trace_run_profile(run_profile_raw)
-    environment_sha256 = _sha256_file(
-        paths.environment,
-        label="runtime environment",
-        maximum=MAX_SEALED_AUTHORITY_DOCUMENT_BYTES,
+    environment = _decode_canonical_object(
+        _read_fixed(
+            paths.environment,
+            label="runtime environment",
+            maximum=MAX_SEALED_AUTHORITY_DOCUMENT_BYTES,
+        ),
+        code="sealed_authority_input_invalid",
     )
-
-    bindings = f0.bindings
-    expected = {
-        "dataset_manifest_sha256": dataset_manifest.sha256,
-        "freeze_receipt_sha256": f0.freeze_receipt_sha256,
-        "frozen_test_sha256": dataset_manifest.frozen_test_sha256,
-        "f0_report_sha256": f0.report_sha256,
-        "experiment_artifact_sha256": f0.experiment_artifact_sha256,
-        "experiment_bindings_sha256": f0.experiment_bindings_sha256,
-        "throughput_artifact_sha256": f0.throughput_artifact_sha256,
-        "throughput_environment_sha256": f0.throughput_environment_sha256,
-        "experiment_code_sha256": bindings.code_sha256,
-        "train_input_sha256": bindings.train_input_sha256,
-        "validation_input_sha256": bindings.validation_input_sha256,
-        "rollout_policy_sha256": receipt.rollout_policy_sha256,
-        "experiment_config_sha256": receipt.experiment_config_sha256,
-        "code_sha256": receipt.rollout_code_sha256,
-        "feature_schema_sha256": receipt.feature_schema_sha256,
-        "model_sha256": bindings.model_sha256,
-        "environment_sha256": environment_sha256,
-        "run_profile_sha256": run_profile.sha256,
-    }
+    expected = ExecutionManifest(
+        dataset_id=dataset_manifest.dataset_id,
+        freeze_receipt_path=receipt.path,
+        experiment_bindings=f0.bindings.as_dict(),
+        rollout_policy=receipt.rollout_policy_snapshot,
+        environment=environment,
+        run_profile=run_profile.as_dict(),
+    )
     execution_manifest = _load_execution_manifest(paths.execution_manifest)
-    for field, digest in expected.items():
-        if getattr(execution_manifest, field) != digest:
-            _error(
-                "sealed_authority_binding_mismatch",
-                f"execution manifest {field} differs from the fixed artifact",
-            )
+    if _canonical_json(execution_manifest.as_dict()) != _canonical_json(
+        expected.as_dict()
+    ):
+        _error(
+            "sealed_authority_binding_mismatch",
+            "execution manifest differs from the frozen artifacts",
+        )
 
     prepare_claim = _encode_prepare_claim(
         challenge_id=run_profile.challenge_id,
@@ -183,9 +172,7 @@ def prepare_sealed_authority() -> SealedRegistry:
         exists_code="sealed_prepare_already_claimed",
         unwritable_code="sealed_prepare_claim_unwritable",
     )
-    prepare_claim_sha256 = hashlib.sha256(prepare_claim).hexdigest()
-
-    frozen_test = load_dataset_split(dataset_manifest, "frozen_test")
+    frozen_test = load_dataset_split(dataset_manifest, "frozen_test", receipt=receipt)
     sealed_input, sealed_gold = _partition_sealed_records(frozen_test.records)
     fixed_input = _read_fixed(
         paths.input,
@@ -204,16 +191,16 @@ def prepare_sealed_authority() -> SealedRegistry:
         )
     challenge = ChallengeDescriptor(
         challenge_id=run_profile.challenge_id,
-        prepare_claim_sha256=prepare_claim_sha256,
-        input_sha256=hashlib.sha256(sealed_input).hexdigest(),
-        gold_sha256=hashlib.sha256(sealed_gold).hexdigest(),
-        **expected,
+        manifest=execution_manifest,
     )
     return initialize_sealed_registry(
         paths.authority_root,
         registry_id=run_profile.challenge_id,
         challenge=challenge,
+        input_snapshot=sealed_input,
+        gold_snapshot=sealed_gold,
         gold_path=paths.gold,
+        source_snapshot=receipt.read_source_snapshot(),
     )
 
 
@@ -318,24 +305,6 @@ def _read_fixed(path: Path, *, label: str, maximum: int) -> bytes:
             f"fixed {label} is empty or exceeds its byte bound",
         )
     return raw
-
-
-def _sha256_file(path: Path, *, label: str, maximum: int) -> str:
-    descriptor = _open_fixed(path, label=label, maximum=maximum)
-    digest = hashlib.sha256()
-    size = 0
-    with os.fdopen(descriptor, "rb") as stream:
-        while block := stream.read(1024 * 1024):
-            size += len(block)
-            if size > maximum:
-                _error(
-                    "sealed_authority_input_invalid",
-                    f"fixed {label} exceeds its byte bound",
-                )
-            digest.update(block)
-    if size == 0:
-        _error("sealed_authority_input_invalid", f"fixed {label} is empty")
-    return digest.hexdigest()
 
 
 def _open_fixed(path: Path, *, label: str, maximum: int) -> int:

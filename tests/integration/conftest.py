@@ -7,10 +7,6 @@ from time import sleep
 from uuid import uuid4
 
 os.environ.setdefault("DISABLE_SQLALCHEMY_CEXT_RUNTIME", "1")
-os.environ.setdefault(
-    "AICHIVER_APPLICATION_DEPLOYMENT_REVISION",
-    "aichiver-test-deployment",
-)
 
 import pytest
 import sqlalchemy as sa
@@ -19,28 +15,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
-from aichiver.db.models import Base
-from aichiver.db.schema_status import PROJECT_SECOND_FUNCTION_SQL
+from aichiver.db.schema import create_schema
 
 _INTEGRATION_ROOT = Path(__file__).resolve().parent
 _TEST_DATABASE_RE = re.compile(r"wa_test_[0-9a-f]{32}\Z")
-
-
-@pytest.fixture()
-def clear_codebook_caches() -> None:
-    """Isolate process-local codebook state for explicit DB consumers."""
-    from aichiver.db import codebooks
-
-    def clear() -> None:
-        with codebooks._LOCK:
-            for codebook in codebooks._REGISTRY:
-                codebook._clear()
-
-    clear()
-    try:
-        yield
-    finally:
-        clear()
 
 
 def _test_postgres_url() -> URL:
@@ -207,8 +185,7 @@ def postgres_engine(postgres_database_name: str) -> sa.Engine:
 @pytest.fixture()
 def postgres_database_engine(postgres_engine: sa.Engine) -> sa.Engine:
     with postgres_engine.begin() as connection:
-        connection.execute(sa.text(PROJECT_SECOND_FUNCTION_SQL))
-    Base.metadata.create_all(postgres_engine)
+        create_schema(connection)
     return postgres_engine
 
 

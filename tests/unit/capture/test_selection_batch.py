@@ -6,8 +6,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from aichiver.capture_identity import pack_capture_id
-from aichiver.replay.capture_lookup import ReplaySelection
-from aichiver.replay.capture_lookup import selection as capture_lookup
+from aichiver.archive.persistence.graph import CaptureGraph
+from aichiver.archive.replay.capture_lookup import ReplaySelection
+from aichiver.archive.replay.capture_lookup import selection as capture_lookup
+from aichiver.db.models import GetCapture
 
 
 def _selection(capture_id: int) -> ReplaySelection:
@@ -78,7 +80,7 @@ def test_capture_selections_fails_closed_when_a_requested_row_disappears(
         )
 
 
-def test_capture_selections_rejects_unbounded_or_foreign_slot_inputs() -> None:
+def test_capture_selections_rejects_unbounded_inputs() -> None:
     oversized = [
         pack_capture_id(100, 0, duration_tick)
         for duration_tick in range(
@@ -93,9 +95,21 @@ def test_capture_selections_rejects_unbounded_or_foreign_slot_inputs() -> None:
             capture_ids=oversized,
         )
 
-    with pytest.raises(ValueError, match="generator slot"):
+
+def test_capture_selections_checks_the_loaded_capture_layout(monkeypatch) -> None:
+    capture_id = pack_capture_id(100, 1, 1)
+    graph = CaptureGraph(
+        kind="get", capture=GetCapture(id=capture_id), url=None,
+        full_domain_id=None, subdomain=None, apex_domain_id=None, apex_hostname=None,
+        response_artifact=None, response_file_id=None, response_written_bytes=None,
+        response_content_type_name=None,
+    )
+    monkeypatch.setattr(capture_lookup, "_get_graphs", lambda *_args: [graph])
+
+    with pytest.raises(capture_lookup.ReplayGraphError) as rejected:
         capture_lookup.capture_selections(
             MagicMock(),
             capture_kind="get",
-            capture_ids=[pack_capture_id(100, 1, 1)],
+            capture_ids=[capture_id],
         )
+    assert "generator slot" in str(rejected.value.__cause__)

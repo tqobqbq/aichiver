@@ -14,9 +14,15 @@ import { SiteAiWorkspace } from '@/features/site_ai/Workspace';
 const domain = (overrides: Partial<DomainItem> = {}): DomainItem => ({
   id: 1,
   apex_hostname: 'example.com',
+  status: 'active',
   site_ai_package_id: 0,
   pending_site_ai_package_id: null,
   site_ai_package_waiting: false,
+  success_count: 40,
+  failure_count: 5,
+  automatic_authoring_count: 1,
+  score: 205,
+  next_threshold: 200,
   ...overrides,
 });
 
@@ -36,11 +42,11 @@ const job = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
   apex_domain_id: 1,
   target_package_id: 1,
   operation: 'repair',
-  state: 'activation_failed',
+  state: 'failed',
   review_instruction: null,
   candidate_commit_oid: null,
   claim_epoch: 2,
-  allowed_actions: ['modify'],
+  allowed_actions: [],
   ...overrides,
 });
 
@@ -55,6 +61,11 @@ const mockApi = ({
   packageDetails?: SiteAiPackageSummary[];
   jobs?: SiteAiJob[];
 } = {}) => {
+  vi.spyOn(siteAiApi, 'authoringPolicy').mockResolvedValue({
+    success_weight: 5, failure_weight: 1,
+    thresholds: '50,200,500', global_notes_auto: true,
+  });
+  vi.spyOn(siteAiApi, 'globalNotesReviews').mockResolvedValue({ items: [] });
   vi.spyOn(domainsApi, 'list').mockResolvedValue({ items: domains, has_more: false, next_cursor: null });
   vi.spyOn(siteAiApi, 'packages').mockResolvedValue({ items: packages, has_more: false, next_cursor: null });
   vi.spyOn(siteAiApi, 'package').mockImplementation(async (packageId) => {
@@ -99,6 +110,31 @@ afterEach(() => {
 });
 
 describe('fresh Site-AI workspace', () => {
+  it('shows apex authoring counters and automatically saves policy changes', async () => {
+    mockApi();
+    const update = vi.spyOn(siteAiApi, 'updateAuthoringPolicy').mockResolvedValue({
+      success_weight: 5, failure_weight: 1,
+      thresholds: '50,200,500', global_notes_auto: false,
+    });
+    renderWorkspace();
+    const user = userEvent.setup();
+
+    expect(await screen.findByText('205')).toBeVisible();
+    expect(screen.getByText('Authoring score')).toBeVisible();
+    expect(screen.getByText('Next threshold')).toBeVisible();
+    expect(screen.getByText('Automatic authoring runs')).toBeVisible();
+    await user.selectOptions(screen.getByLabelText('GLOBAL_NOTES'), 'manual');
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ global_notes_auto: false }, expect.anything()));
+    expect(screen.getByLabelText('GLOBAL_NOTES')).toHaveValue('manual');
+
+    update.mockResolvedValue({
+      success_weight: 5, failure_weight: 1, thresholds: '', global_notes_auto: false,
+    });
+    await user.clear(screen.getByLabelText('Thresholds (comma-separated)'));
+    await user.tab();
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith({ thresholds: '' }, expect.anything()));
+  });
+
   it('starts the server-authoritative select workflow', async () => {
     mockApi();
     const start = vi.spyOn(siteAiApi, 'startJob').mockResolvedValue({
@@ -147,7 +183,7 @@ describe('fresh Site-AI workspace', () => {
     expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
   });
 
-  it('offers only modification for an activation recovery job', async () => {
+  it('shows terminal failure without offering stale review actions', async () => {
     const recovery = job();
     mockApi({
       domains: [domain({
@@ -163,7 +199,8 @@ describe('fresh Site-AI workspace', () => {
     });
     renderWorkspace();
 
-    expect(await screen.findByRole('button', { name: 'Request changes' })).toBeVisible();
+    expect(await screen.findByText('Workflow #7')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Request changes' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
   });
 });

@@ -1,16 +1,21 @@
 # 图能力边界
 
-`src/aichiver/graph/` 当前不存在（does not exist）。不要为“以后可能有用”创建通用 graph package、edge 表或 graph
+`src/aichiver/graph/` 当前不存在。不要为“以后可能有用”创建通用 graph package、edge 表或 graph
 store；benchmark 输入中的 link graph 也不构成产品持久化需求。
 
 ## 当前归属
 
-- 候选发现只写 canonical GET URL identity、准入结果和 URL state，不保存 source-target edge；实现位于
-  `src/aichiver/site_ai/runtime/context/urls.py`、`runtime/context/packages.py` 和 frontier application。
+- 候选发现持久化已准入的 canonical GET URL identity 和 URL state，不另存 admission audit 或 source-target edge；实现位于
+  `src/aichiver/packages/context/urls.py`、`src/aichiver/packages/context/packages.py` 和 `src/aichiver/crawl/frontier/`。
 - `crawl_plans` 是 package-owned scheduler fact。它的 `(package_id, apex_id-or-NULL, task_name)` identity 表示任务
   所有权和可选 execution context，不是 link graph，也不经过 `router` 的 request dispatcher。
 - archive graph 是 capture、URL、request identity、Artifact 和 response metadata 的验证关系；它不等于页面链接图。
-- template/codec 关系只属于可选的 `src/aichiver/site_ai/template_tree/` 算法，不是 package binding 或 route identity。
+- template/codec 关系只属于可选的 `src/site_package_sdk/template_tree/` 算法，不是 package binding 或 route identity。
+
+Capture 的 GET/POST 查询、投影与验证统一由 `src/aichiver/archive/persistence/graph.py` 承担，replay 只适配选择结果，
+writer 额外比较本次写入 intent。后续 API 不重新验证同一次查询已保证的 JOIN 等式和字段形状。
+Package render 在同一事务内验证 Capture 并投影 current package 路由，结束事务后只携带普通值调用 Runtime，
+不让 ORM 对象跨过 rollback 再触发查询。package 内的 archive read 属于另一个读取边界，仍独立验证。
 
 ## 不混用的概念
 

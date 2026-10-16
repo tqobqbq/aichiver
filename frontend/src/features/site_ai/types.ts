@@ -1,3 +1,10 @@
+export interface SiteAiAuthoringPolicy {
+  success_weight: number;
+  failure_weight: number;
+  thresholds: string;
+  global_notes_auto: boolean;
+}
+
 export interface SiteAiFileItem {
   path: string;
   size: number;
@@ -35,19 +42,21 @@ export interface SiteAiPackageFilePayload extends SiteAiFilePage {
 export type SiteAiFilePayload = SiteAiCandidateFilePayload | SiteAiPackageFilePayload;
 export type SiteAiPackageStatus = 'active' | 'updating';
 export type SiteAiStartOperation = 'select' | 'repair';
-type SiteAiWorkflowOperation = SiteAiStartOperation | 'create' | 'reuse' | 'change' | 'delete';
+type SiteAiWorkflowOperation = SiteAiStartOperation | 'create' | 'reuse' | 'change';
 export type SiteAiJobState =
+  | 'queued'
   | 'generating'
   | 'validating'
   | 'awaiting_review'
   | 'publishing'
-  | 'activated'
-  | 'activation_failed'
-  | 'canceling'
-  | 'aborting'
-  | 'rejecting'
-  | 'fencing'
-  | 'draining';
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'rejected';
+export interface SiteAiDeleteReceipt {
+  package_id: number;
+  deleted: true;
+}
 export type SiteAiReviewAction = 'modify' | 'reject' | 'accept';
 type SiteAiJobAction = SiteAiReviewAction | 'cancel';
 export interface SiteAiPackageSummary {
@@ -64,7 +73,7 @@ export interface SiteAiPackagesPayload {
 }
 export interface SiteAiJob {
   job_id: number;
-  apex_domain_id: number | null;
+  apex_domain_id: number;
   target_package_id: number | null;
   operation: SiteAiWorkflowOperation;
   state: SiteAiJobState;
@@ -100,53 +109,19 @@ export interface SiteAiJobReceipt {
   state: SiteAiJobState;
 }
 
-export interface SiteAiKnowledgeProposalTopic {
-  candidate_path: string;
-  candidate_sha256: string;
-  content: string;
-  suggested_approved_path: string;
-  expected_approved_sha256: string | null;
-  promoted: boolean;
-}
-
-export interface SiteAiKnowledgeProposal {
-  profile: 'aichiver-site-ai-knowledge-proposal-v1';
+export interface SiteAiGlobalNotesReview {
   job_id: number;
-  apex_domain_id: number;
-  candidate_commit_oid: string;
-  review_epoch: number;
-  manifest_sha256: string;
-  captured_at: string;
-  topics: SiteAiKnowledgeProposalTopic[];
-  requires_explicit_promotion: true;
+  turn_id: string;
+  diff: string;
 }
 
-export interface SiteAiKnowledgePromotionRequest {
-  apex_domain_id: number;
-  candidate_commit_oid: string;
-  review_epoch: number;
-  manifest_sha256: string;
-  candidate_path: string;
-  candidate_sha256: string;
-  approved_path: string;
-  reviewed_content: string;
-  expected_approved_sha256: string | null;
-  reviewed_generic_attestation: true;
+export interface SiteAiGlobalNotesReviews {
+  items: SiteAiGlobalNotesReview[];
 }
 
-export interface SiteAiKnowledgePromotionReceipt {
-  profile: 'aichiver-site-ai-knowledge-promotion-v1';
-  promoted_at: string;
+export interface SiteAiGlobalNotesDecision {
   job_id: number;
-  apex_domain_id: number;
-  candidate_commit_oid: string;
-  review_epoch: number;
-  manifest_sha256: string;
-  candidate_path: string;
-  candidate_sha256: string;
-  approved_path: string;
-  previous_approved_sha256: string | null;
-  approved_sha256: string;
-  approved_bytes: number;
-  reviewed_generic_attestation: true;
+  turn_id: string;
+  decision: 'approved' | 'rejected';
+  changed: boolean;
 }

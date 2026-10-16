@@ -1,32 +1,27 @@
+"""Every repository path named by a contract document has to exist."""
+
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
+from tests.contract.repository_structure_support import CONTRACT_DOCS, ROOT
 
-ROOT = Path(__file__).resolve().parents[2]
-ACTIVE_DOCS = (
-    "README.md",
-    "docs/requirements-and-framework.md",
-    "docs/architecture.md",
-    "docs/persistence-principles.md",
-    "docs/repository-structure.md",
-    "docs/current-state-and-architecture-debt.md",
-)
-PATH_PATTERN = re.compile(
-    r"(?:src/aichiver|src/aichiver_site_package_sdk|src/site_package_sdk|docs)"
-    r"/[A-Za-z0-9_./-]+(?:\.py|\.md|/)?"
+REFERENCE_PATTERN = re.compile(
+    r"(?:src/aichiver|src/site_package_sdk|docs)/[A-Za-z0-9_./-]+"
 )
 
 
-def test_active_document_paths_exist() -> None:
+def test_contract_documents_exist() -> None:
+    assert [doc for doc in CONTRACT_DOCS if not (ROOT / doc).is_file()] == []
+
+
+def test_contract_documents_name_existing_repository_paths() -> None:
     missing: list[str] = []
-    for relative_document in ACTIVE_DOCS:
-        text = (ROOT / relative_document).read_text(encoding="utf-8")
-        for reference in sorted(set(PATH_PATTERN.findall(text))):
+    for document in CONTRACT_DOCS:
+        text = (ROOT / document).read_text(encoding="utf-8")
+        for reference in sorted(set(REFERENCE_PATTERN.findall(text))):
             normalized = reference.rstrip("/.,;:)")
             if not (ROOT / normalized).exists():
-                missing.append(f"{relative_document}: {normalized}")
+                missing.append(f"{document}: {normalized}")
 
     assert missing == []
-

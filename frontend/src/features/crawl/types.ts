@@ -11,32 +11,31 @@ export interface CaptureExecuteResult {
 export interface FrontierItem {
   id: number;
   url: string;
-  score?: number;
-  topic_score?: number;
-  uncertainty?: number;
-  suppression_reason?: string | null;
-  last_processing_error_kind?: string | null;
-  processing_consecutive_failures?: number;
-  last_fetch_error_kind?: string | null;
-  last_http_status?: number | null;
+  score: number;
+  topic_score: number;
+  uncertainty: number;
+  suppression_reason: string | null;
+  last_processing_error_kind: string | null;
+  processing_consecutive_failures: number;
+  last_fetch_error_kind: string | null;
+  last_http_status: number | null;
 }
 export interface FrontierPagePayload {
-  items?: FrontierItem[];
-  has_more?: boolean;
-  next_cursor?: number | null;
+  items: FrontierItem[];
+  has_more: boolean;
+  next_cursor: number | null;
 }
 export interface DomainCaptureItem {
   kind: 'get' | 'post';
   id: CaptureId;
-  final_url?: string | null;
-  http_status?: number | null;
-  occurred_at?: number | null;
-  captured_at?: number | null;
+  final_url: string;
+  http_status: number | null;
+  captured_at: number;
 }
 export interface DomainCapturesPayload {
-  items?: DomainCaptureItem[];
-  has_more?: boolean;
-  next_cursor?: string | null;
+  items: DomainCaptureItem[];
+  has_more: boolean;
+  next_cursor: string | null;
 }
 export interface CrawlPlanItem {
   id: number;
@@ -51,9 +50,9 @@ export interface CrawlPlanItem {
   last_error: string | null;
 }
 export interface CrawlPlansPayload {
-  items?: CrawlPlanItem[];
-  has_more?: boolean;
-  next_cursor?: number | null;
+  items: CrawlPlanItem[];
+  has_more: boolean;
+  next_cursor: number | null;
 }
 export interface CrawlPlanUpdateRequest {
   expected_schedule_version: number;

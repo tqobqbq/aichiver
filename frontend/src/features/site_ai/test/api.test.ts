@@ -4,6 +4,29 @@ import { siteAiApi } from '@/features/site_ai/api';
 afterEach(() => vi.restoreAllMocks());
 
 describe('Site-AI API', () => {
+  it('deletes an unreferenced package synchronously', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('{"package_id":7,"deleted":true}', { status: 200 }),
+    );
+    expect(await siteAiApi.deletePackage(7)).toEqual({ package_id: 7, deleted: true });
+    expect(fetchMock).toHaveBeenCalledWith('/api/site-ai/packages/7', expect.objectContaining({ method: 'DELETE' }));
+    expect(fetchMock.mock.calls[0][1]?.body).toBeUndefined();
+  });
+
+  it('reads policy without caching and sends only changed fields', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
+
+    await siteAiApi.authoringPolicy();
+    await siteAiApi.updateAuthoringPolicy({ thresholds: '', global_notes_auto: false });
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/site-ai/authoring-policy');
+    expect(fetchMock.mock.calls[0][1]?.cache).toBe('no-store');
+    expect(fetchMock.mock.calls[1][1]?.method).toBe('PATCH');
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
+      thresholds: '', global_notes_auto: false,
+    });
+  });
+
   it('encodes candidate commits, paths, and no-store reads', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
     const commitOid = 'a'.repeat(40);
@@ -36,48 +59,25 @@ describe('Site-AI API', () => {
     });
   });
 
-  it('keeps knowledge inspection and explicit promotion on separate wires', async () => {
+  it('reviews notes with only job and turn identity', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(
       async () => new Response('{}', { status: 200 }),
     );
-    const commitOid = 'opaque-commit-oid';
-    const manifestSha256 = 'a'.repeat(64);
-    const candidateSha256 = 'b'.repeat(64);
-
-    await siteAiApi.knowledgeProposal(7, 11, commitOid, 3, manifestSha256);
-    await siteAiApi.promoteKnowledge(7, {
-      apex_domain_id: 11,
-      candidate_commit_oid: commitOid,
-      review_epoch: 3,
-      manifest_sha256: manifestSha256,
-      candidate_path: 'topics/example.md',
-      candidate_sha256: candidateSha256,
-      approved_path: 'shared/example.md',
-      reviewed_content: 'Reviewed generic knowledge.',
-      expected_approved_sha256: null,
-      reviewed_generic_attestation: true,
-    });
+    await siteAiApi.globalNotesReviews();
+    await siteAiApi.approveGlobalNotes(7, 'turn/one');
+    await siteAiApi.rejectGlobalNotes(7, 'turn/two');
 
     expect(fetchMock.mock.calls[0][0]).toBe(
-      '/api/site-ai/jobs/7/knowledge-proposal'
-      + `?apex_domain_id=11&candidate_commit_oid=${commitOid}`
-      + `&review_epoch=3&expected_manifest_sha256=${manifestSha256}`,
+      '/api/site-ai/global-notes/reviews',
     );
     expect(fetchMock.mock.calls[0][1]?.cache).toBe('no-store');
     expect(fetchMock.mock.calls[1][0]).toBe(
-      '/api/site-ai/jobs/7/knowledge-proposal/promote',
+      '/api/site-ai/global-notes/reviews/approve',
     );
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
-      apex_domain_id: 11,
-      candidate_commit_oid: commitOid,
-      review_epoch: 3,
-      manifest_sha256: manifestSha256,
-      candidate_path: 'topics/example.md',
-      candidate_sha256: candidateSha256,
-      approved_path: 'shared/example.md',
-      reviewed_content: 'Reviewed generic knowledge.',
-      expected_approved_sha256: null,
-      reviewed_generic_attestation: true,
+      job_id: 7, turn_id: 'turn/one',
     });
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/site-ai/global-notes/reviews/reject');
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({ job_id: 7, turn_id: 'turn/two' });
   });
 });

@@ -3,8 +3,6 @@ from __future__ import annotations
 from typing import Literal
 from urllib.parse import urlparse
 
-from aichiver.integer_limits import validate_positive_signed_int32
-
 RequestKind = Literal["document", "other"]
 
 DOCUMENT_REQUEST_COST = 10
@@ -58,15 +56,6 @@ _KNOWN_OTHER_EXTENSIONS = frozenset(
 )
 
 
-def normalize_request_kind(value: object) -> RequestKind:
-    text = str(value or "").strip().lower().replace("-", "_")
-    if text in {"document", "html", "page", "unknown"}:
-        return "document"
-    if text in {"other", "resource", "subresource", "asset", "css", "non_document"}:
-        return "other"
-    raise ValueError("request_kind must be 'document' or 'other'")
-
-
 def classify_request_kind(url: str) -> RequestKind:
     """Classify before sending; response content never retroactively changes cost."""
 
@@ -79,20 +68,12 @@ def classify_request_kind(url: str) -> RequestKind:
     return "other" if extension in _KNOWN_OTHER_EXTENSIONS else "document"
 
 
-def request_cost_for_kind(kind: object) -> int:
+def request_cost_for_url(url: str) -> int:
     return (
         DOCUMENT_REQUEST_COST
-        if normalize_request_kind(kind) == "document"
+        if classify_request_kind(url) == "document"
         else OTHER_REQUEST_COST
     )
-
-
-def request_cost_for_url(url: str) -> int:
-    return request_cost_for_kind(classify_request_kind(url))
-
-
-def validate_request_cost(cost: object) -> int:
-    return validate_positive_signed_int32(cost, label="request cost")
 
 
 __all__ = [
@@ -100,8 +81,5 @@ __all__ = [
     "OTHER_REQUEST_COST",
     "RequestKind",
     "classify_request_kind",
-    "normalize_request_kind",
-    "request_cost_for_kind",
     "request_cost_for_url",
-    "validate_request_cost",
 ]

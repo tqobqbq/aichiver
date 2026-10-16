@@ -3,7 +3,7 @@ from __future__ import annotations
 from sqlalchemy import Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from aichiver.db.models.base import Base, SignedInt16
+from aichiver.db.models.base import Base, SignedInt16, surrogate_id
 
 
 class ContentTypeCode(Base):
@@ -12,7 +12,7 @@ class ContentTypeCode(Base):
         UniqueConstraint("name", name="uq_content_type_codes_name"),
     )
 
-    id: Mapped[int] = mapped_column(SignedInt16, primary_key=True)
+    id: Mapped[int] = surrogate_id(SignedInt16)
     # Response Content-Type headers are remote data and can legitimately exceed
     # the request-side 255-character validation bound.
     name: Mapped[str] = mapped_column(Text(collation="C"), nullable=False)

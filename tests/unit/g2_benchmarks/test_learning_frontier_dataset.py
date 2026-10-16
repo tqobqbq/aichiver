@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -13,7 +12,10 @@ from benchmarks.g2.learning_frontier.dataset import (
     load_dataset_evidence,
     load_dataset_manifest,
     load_dataset_split,
+    load_freeze_receipt,
 )
+from benchmarks.g2.learning_frontier.freeze import freeze_learning_frontier_inputs
+from tests.unit.g2_benchmarks.test_learning_frontier_freeze import _write_inputs
 
 _WINDOWS = {
     "train": ("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z"),
@@ -30,7 +32,8 @@ def test_manifest_and_selected_split_never_touch_frozen_test_bytes(
     manifest = load_dataset_manifest(manifest_path)
     validation = load_dataset_split(manifest, "validation")
 
-    assert manifest.frozen_test_sha256 == "0" * 64
+    assert manifest.raw == manifest_path.read_bytes()
+    assert manifest.snapshot["splits"]["frozen_test"]["path"] == "frozen_test.jsonl"
     assert tuple(row["record_id"] for row in validation.records) == ("validation-1",)
     with pytest.raises(LearningFrontierInputError) as observed:
         load_dataset_evidence(manifest_path)
@@ -80,14 +83,24 @@ def test_dataset_accepts_unrecognized_raw_fields_for_the_producer_to_validate(
     }
 
 
-def test_split_bytes_must_match_the_manifest_digest(tmp_path: Path) -> None:
-    manifest_path = _write_dataset(tmp_path)
-    train_path = tmp_path / "train.jsonl"
-    train_path.write_bytes(train_path.read_bytes() + b"\n")
+@pytest.mark.parametrize("changed", ("original", "frozen_copy"))
+def test_split_bytes_must_match_the_frozen_copy(tmp_path: Path, changed: str) -> None:
+    inputs = _write_inputs(tmp_path)
+    receipt_path = tmp_path / "receipt.json"
+    freeze_learning_frontier_inputs(**inputs, receipt_path=receipt_path)
+    receipt = load_freeze_receipt(receipt_path)
+    target = (
+        tmp_path / "train.jsonl"
+        if changed == "original"
+        else receipt.snapshot_root / "train.jsonl"
+    )
+    target.write_bytes(target.read_bytes().replace(b"raw train document", b"new train document"))
 
     with pytest.raises(LearningFrontierInputError) as observed:
-        load_dataset_split(load_dataset_manifest(manifest_path), "train")
-    assert observed.value.code == "dataset_split_digest_mismatch"
+        load_dataset_split(
+            load_dataset_manifest(inputs["dataset_manifest_path"]), "train", receipt=receipt
+        )
+    assert observed.value.code == "dataset_split_snapshot_mismatch"
 
 
 def test_manifest_and_split_authority_never_follow_symlinks(
@@ -237,7 +250,7 @@ def test_unknown_manifest_profile_is_rejected_without_a_compatibility_path(
 ) -> None:
     manifest_path = _write_dataset(tmp_path)
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    payload["profile"] = "aichiver-learning-frontier-dataset-manifest-v2"
+    payload["profile"] = DATASET_MANIFEST_PROFILE + "-unsupported"
     manifest_path.write_text(json.dumps(payload), encoding="utf-8")
 
     with pytest.raises(LearningFrontierInputError) as observed:
@@ -267,14 +280,10 @@ def _write_dataset(tmp_path: Path, *, missing: set[str] | None = None) -> Path:
     splits: dict[str, dict[str, object]] = {}
     for name, (window_start, window_end) in _WINDOWS.items():
         split_path = tmp_path / f"{name}.jsonl"
-        if name in missing:
-            digest = "0" * 64
-        else:
+        if name not in missing:
             _write_jsonl(split_path, [_raw_row(name)])
-            digest = _sha256(split_path)
         splits[name] = {
             "path": split_path.name,
-            "sha256": digest,
             "record_count": 1,
             "window_start": window_start,
             "window_end": window_end,
@@ -335,7 +344,7 @@ def _bind_split(
     record_count: int,
 ) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["splits"][split]["sha256"] = _sha256(split_path)
+    manifest["splits"][split]["path"] = split_path.name
     manifest["splits"][split]["record_count"] = record_count
     manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
 
@@ -347,7 +356,3 @@ def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
         ),
         encoding="utf-8",
     )
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()

@@ -1,12 +1,12 @@
 """Package 0 lifecycle hooks."""
 
 
-def prepare(ctx) -> None:
-    del ctx
+def prepare() -> None:
+    return None
 
 
-def trial(ctx) -> None:
-    del ctx
+def trial() -> None:
+    return None
 
 
 __all__ = ["prepare", "trial"]

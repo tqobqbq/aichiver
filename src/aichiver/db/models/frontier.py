@@ -5,9 +5,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     Boolean,
-    CheckConstraint,
     ForeignKey,
-    Identity,
     Index,
     LargeBinary,
     String,
@@ -21,19 +19,21 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from aichiver.db.enums import (
     GetUrlErrorKind,
+    PageLabelSource,
     TopicPageLabel,
     TopicTermStatus,
 )
 from aichiver.db.models.base import (
     Base,
+    HIGH_THROUGHPUT_SEQUENCE_CACHE,
     PROJECT_SECOND_NOW_SQL,
     ProjectSecond,
     SignedInt16,
     SignedInt16Enum,
     SignedInt32,
     SignedInt64,
+    surrogate_id,
 )
-from aichiver.db.sequence_policy import HIGH_THROUGHPUT_SEQUENCE_CACHE
 
 
 class GetUrl(Base):
@@ -49,10 +49,9 @@ class GetUrl(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(
+    id: Mapped[int] = surrogate_id(
         SignedInt32,
-        Identity(cache=HIGH_THROUGHPUT_SEQUENCE_CACHE),
-        primary_key=True,
+        cache=HIGH_THROUGHPUT_SEQUENCE_CACHE,
     )
     full_domain_id: Mapped[int] = mapped_column(SignedInt32)
     is_https: Mapped[bool] = mapped_column(Boolean, nullable=False)
@@ -128,11 +127,11 @@ class GetUrlState(Base):
     )
     last_http_status: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
     last_processing_error_kind: Mapped[GetUrlErrorKind | None] = mapped_column(
-        SignedInt16Enum(GetUrlErrorKind, unknown_result=GetUrlErrorKind.UNKNOWN),
+        SignedInt16Enum(GetUrlErrorKind),
         nullable=True,
     )
     last_fetch_error_kind: Mapped[GetUrlErrorKind | None] = mapped_column(
-        SignedInt16Enum(GetUrlErrorKind, unknown_result=GetUrlErrorKind.UNKNOWN),
+        SignedInt16Enum(GetUrlErrorKind),
         nullable=True,
     )
     suppression_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -152,10 +151,9 @@ class PostUrl(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(
+    id: Mapped[int] = surrogate_id(
         SignedInt32,
-        Identity(cache=HIGH_THROUGHPUT_SEQUENCE_CACHE),
-        primary_key=True,
+        cache=HIGH_THROUGHPUT_SEQUENCE_CACHE,
     )
     full_domain_id: Mapped[int] = mapped_column(SignedInt32)
     request_content_type_code: Mapped[int] = mapped_column(SignedInt16)
@@ -171,33 +169,6 @@ class SweepState(Base):
     """Single-row durable snapshot for one ID-ordered sweep round."""
 
     __tablename__ = "sweep_state"
-    __table_args__ = (
-        CheckConstraint("id = 1", name="ck_sweep_state_singleton"),
-        CheckConstraint(
-            "cursor >= 0",
-            name="ck_sweep_state_cursor_non_negative",
-        ),
-        CheckConstraint(
-            "sweep_started_at >= 0",
-            name="ck_sweep_state_started_project_second",
-        ),
-        CheckConstraint(
-            "fixed_tail >= 0",
-            name="ck_sweep_state_fixed_tail_non_negative",
-        ),
-        CheckConstraint(
-            "cursor <= fixed_tail",
-            name="ck_sweep_state_cursor_within_fixed_tail",
-        ),
-        CheckConstraint(
-            "threshold_round BETWEEN 0 AND 1000000",
-            name="ck_sweep_state_threshold_range",
-        ),
-        CheckConstraint(
-            "length(urgency_policy_version) BETWEEN 1 AND 64",
-            name="ck_sweep_state_policy_version_length",
-        ),
-    )
 
     id: Mapped[int] = mapped_column(
         SignedInt16,
@@ -205,40 +176,22 @@ class SweepState(Base):
         autoincrement=False,
         default=1,
     )
-    cursor: Mapped[int] = mapped_column(SignedInt32, default=0, nullable=False)
+    # Scan positions, not URL IDs: the round-start sentinel is one below the
+    # smallest signed int32 URL ID, so both need BIGINT.
+    cursor: Mapped[int] = mapped_column(SignedInt64, nullable=False)
     sweep_started_at: Mapped[datetime] = mapped_column(
         ProjectSecond,
         nullable=False,
     )
-    fixed_tail: Mapped[int] = mapped_column(SignedInt32, nullable=False)
+    fixed_tail: Mapped[int] = mapped_column(SignedInt64, nullable=False)
     threshold_round: Mapped[int] = mapped_column(SignedInt32, nullable=False)
-    urgency_policy_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    urgency_policy_state: Mapped[str] = mapped_column(Text, nullable=False)
+
 
 class CrawlPlan(Base):
     """One package-owned periodic task with an optional apex context."""
 
     __tablename__ = "crawl_plans"
-    __table_args__ = (
-        UniqueConstraint(
-            "site_ai_package_id",
-            "apex_domain_id",
-            "task_name",
-            name="uq_crawl_plans_package_apex_task",
-            postgresql_nulls_not_distinct=True,
-        ),
-        CheckConstraint(
-            "interval_seconds > 0",
-            name="ck_crawl_plans_interval_positive",
-        ),
-        CheckConstraint(
-            "schedule_version >= 0",
-            name="ck_crawl_plans_schedule_version_non_negative",
-        ),
-        CheckConstraint(
-            "consecutive_failures >= 0",
-            name="ck_crawl_plans_failures_non_negative",
-        ),
-    )
 
     next_run_at: Mapped[datetime] = mapped_column(
         ProjectSecond(deadline=True), nullable=False
@@ -246,15 +199,18 @@ class CrawlPlan(Base):
     last_run_at: Mapped[datetime | None] = mapped_column(
         ProjectSecond, nullable=True
     )
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    id: Mapped[int] = surrogate_id(SignedInt32)
+    # Package deletion removes plans through the cascade; the apex key is the
+    # only apex existence check on plan registration.
     site_ai_package_id: Mapped[int] = mapped_column(
         SignedInt32,
         ForeignKey("site_ai_packages.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
     )
     apex_domain_id: Mapped[int | None] = mapped_column(
         SignedInt32,
-        ForeignKey("apex_domains.id", ondelete="CASCADE"),
+        ForeignKey("apex_domains.id"),
         nullable=True,
     )
     interval_seconds: Mapped[int] = mapped_column(SignedInt32, nullable=False)
@@ -263,10 +219,6 @@ class CrawlPlan(Base):
         default=0,
         server_default=text("0"),
         nullable=False,
-    )
-    last_settlement_token: Mapped[UUID | None] = mapped_column(
-        PostgreSQLUUID(as_uuid=True),
-        nullable=True,
     )
     consecutive_failures: Mapped[int] = mapped_column(
         SignedInt16, default=0, nullable=False
@@ -292,70 +244,28 @@ class FullDomain(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
-    apex_domain_id: Mapped[int] = mapped_column(
-        SignedInt32,
-        ForeignKey("apex_domains.id"),
-    )
+    id: Mapped[int] = surrogate_id(SignedInt32)
+    apex_domain_id: Mapped[int] = mapped_column(SignedInt32)
     subdomain: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class TopicPageLabelRecord(Base):
     __tablename__ = "topic_page_labels"
-    __table_args__ = (
-        CheckConstraint(
-            "octet_length(feature_blob) BETWEEN 18 AND 16402",
-            name="ck_topic_page_labels_feature_blob_size",
-        ),
-        CheckConstraint(
-            "confidence > 0 AND confidence <= 1",
-            name="ck_topic_page_labels_confidence",
-        ),
-        CheckConstraint(
-            "length(provider) BETWEEN 1 AND 64",
-            name="ck_topic_page_labels_provider_length",
-        ),
-        CheckConstraint(
-            "(source_code = 2 AND model IS NULL) OR "
-            "(source_code = 1 AND length(model) BETWEEN 1 AND 120)",
-            name="ck_topic_page_labels_model_provenance",
-        ),
-        CheckConstraint(
-            "length(prompt_version) BETWEEN 1 AND 80",
-            name="ck_topic_page_labels_prompt_version_length",
-        ),
-        CheckConstraint(
-            "jsonb_typeof(reason_codes_json) = 'array' AND "
-            "jsonb_array_length(reason_codes_json) BETWEEN 1 AND 16 AND "
-            "pg_column_size(reason_codes_json) <= 2048",
-            name="ck_topic_page_labels_reason_codes",
-        ),
-        CheckConstraint(
-            "jsonb_typeof(evidence_json) = 'array' AND "
-            "jsonb_array_length(evidence_json) <= 16 AND "
-            "pg_column_size(evidence_json) <= 8192",
-            name="ck_topic_page_labels_evidence",
-        ),
-    )
 
     created_at: Mapped[datetime] = mapped_column(
         ProjectSecond,
         server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
-    url_id: Mapped[int] = mapped_column(
-        SignedInt32,
-        ForeignKey("get_urls.id"),
-        nullable=False,
-    )
+    id: Mapped[int] = surrogate_id(SignedInt32)
+    url_id: Mapped[int] = mapped_column(SignedInt32, nullable=False)
     label: Mapped[TopicPageLabel] = mapped_column(
         SignedInt16Enum(TopicPageLabel),
         nullable=False,
     )
     feature_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     confidence: Mapped[float] = mapped_column(DOUBLE_PRECISION, nullable=False)
-    source_code: Mapped[int] = mapped_column(SignedInt16, nullable=False)
+    source: Mapped[PageLabelSource] = mapped_column(SignedInt16Enum(PageLabelSource), nullable=False)
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
     model: Mapped[str | None] = mapped_column(String(120), nullable=True)
     prompt_version: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -377,20 +287,46 @@ Index(
 Index(
     "ix_topic_page_labels_url_authority",
     TopicPageLabelRecord.url_id,
-    TopicPageLabelRecord.source_code.desc(),
+    TopicPageLabelRecord.source.desc(),
     TopicPageLabelRecord.created_at.desc(),
     TopicPageLabelRecord.id.desc(),
 )
 
 
 class TopicTermCandidate(Base):
+    """One term's current streaming statistics and optional review decision."""
+
     __tablename__ = "topic_term_candidates"
     __table_args__ = (UniqueConstraint("term", name="uq_topic_term_candidates_term"),)
 
-    id: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
+    id: Mapped[int] = surrogate_id(
+        SignedInt64,
+        cache=HIGH_THROUGHPUT_SEQUENCE_CACHE,
+    )
     is_approved: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     term: Mapped[str] = mapped_column(String(255), nullable=False)
-    evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    positive_weight: Mapped[float] = mapped_column(
+        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
+    )
+    background_weight: Mapped[float] = mapped_column(
+        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
+    )
+    start_positive_total: Mapped[float] = mapped_column(
+        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
+    )
+    start_background_total: Mapped[float] = mapped_column(
+        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
+    )
+    started_at_units: Mapped[int] = mapped_column(
+        SignedInt64, default=0, server_default=text("0"), nullable=False,
+    )
+    updated_at_units: Mapped[int] = mapped_column(
+        SignedInt64, default=0, server_default=text("0"), nullable=False,
+    )
+    expires_at_units: Mapped[int] = mapped_column(
+        SignedInt64, default=0, server_default=text("0"), nullable=False,
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(ProjectSecond, nullable=True)
 
     @property
     def status(self) -> TopicTermStatus:
@@ -416,30 +352,26 @@ Index(
 )
 
 
-class TopicKeywordMatcherState(Base):
-    """Durable invalidation token for the coordinator-owned matcher."""
+Index(
+    "ix_topic_term_candidates_expiry",
+    TopicTermCandidate.expires_at_units,
+    postgresql_where=text("is_approved IS NULL"),
+)
 
-    __tablename__ = "topic_keyword_matcher_state"
-    __table_args__ = (
-        CheckConstraint(
-            "id = 1",
-            name="ck_topic_keyword_matcher_state_singleton",
-        ),
-        CheckConstraint(
-            "generation >= 0",
-            name="ck_topic_keyword_matcher_state_generation_non_negative",
-        ),
-    )
 
-    generation: Mapped[int] = mapped_column(
-        SignedInt64,
-        default=0,
-        server_default=text("0"),
-        nullable=False,
+class TopicTermMiningState(Base):
+    """Global text clock and exposure totals, without any document identity."""
+
+    __tablename__ = "topic_term_mining_state"
+
+    id: Mapped[int] = mapped_column(SignedInt16, primary_key=True, autoincrement=False)
+    input_units: Mapped[int] = mapped_column(
+        SignedInt64, default=0, server_default=text("0"), nullable=False,
     )
-    id: Mapped[int] = mapped_column(
-        SignedInt16,
-        primary_key=True,
-        autoincrement=False,
-        default=1,
+    positive_total: Mapped[float] = mapped_column(
+        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
     )
+    background_total: Mapped[float] = mapped_column(
+        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
+    )
+    parameters_json: Mapped[dict] = mapped_column(JSONB, nullable=False)

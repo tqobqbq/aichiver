@@ -10,29 +10,14 @@ from aichiver.db.schema_status import (
     reset_schema,
 )
 
-from aichiver.execution_gates.context import ExecutionScopeRequired
 
-from aichiver.settings import get_settings
+from aichiver.config import get_settings
 
-from aichiver.storage.local_backend import LocalArtifactStorage
-
-
-class _ExecutionFence:
-    def __init__(self, *, fail_on_assertion: int | None = None) -> None:
-        self.assertions = 0
-        self.fail_on_assertion = fail_on_assertion
-        self.quarantined_by: BaseException | None = None
-
-    def assert_active(self) -> None:
-        self.assertions += 1
-        if self.assertions == self.fail_on_assertion:
-            raise ConnectionError("execution fence was lost")
-
-    def quarantine(self, cause: BaseException | None = None) -> None:
-        self.quarantined_by = cause
+from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 
 
-def _reset(engine: sa.Engine, fence: _ExecutionFence) -> dict[str, object]:
+
+def _reset(engine: sa.Engine) -> dict[str, object]:
     with engine.connect() as connection:
         settings = get_settings()
         previous_owner_role = settings.database_owner_role
@@ -41,7 +26,7 @@ def _reset(engine: sa.Engine, fence: _ExecutionFence) -> dict[str, object]:
         )
         connection.rollback()
         try:
-            return reset_schema(connection, execution_scope=fence)
+            return reset_schema(connection)
         finally:
             settings.database_owner_role = previous_owner_role
 
@@ -53,8 +38,7 @@ def test_reset_schema_recreates_the_fresh_baseline(postgres_engine: sa.Engine) -
             sa.text("CREATE TABLE obsolete_table (id INTEGER PRIMARY KEY)")
         )
 
-    fence = _ExecutionFence()
-    status = _reset(engine, fence)
+    status = _reset(engine)
 
     assert FINAL_SCHEMA_REVISION == "0001_fresh_schema"
     assert status["reasons"] == ["database schema matches ORM metadata"]
@@ -76,46 +60,42 @@ def test_reset_schema_recreates_the_fresh_baseline(postgres_engine: sa.Engine) -
         "sweep_started_at",
         "fixed_tail",
         "threshold_round",
-        "urgency_policy_version",
+        "urgency_policy_state",
     }
     assert status["postgresql_version_num"] >= 180000
-    assert status["project_second_function_ready"] is True
-    assert status["capture_storage_ready"] is True
-    assert status["table_persistence_ready"] is True
-    assert status["owner_ready"] is True
+    assert not status["project_second_function_drift"]
+    assert not status["capture_storage_drift"]
+    assert not status["table_persistence_drift"]
+    assert not status["owner_drift"]
     assert status["owner_drift"] == []
     assert status["index_catalog_drift"] == {}
     assert status["primary_key_drift"] == {}
-    assert fence.assertions >= 3
-    assert fence.quarantined_by is None
 
 
-def test_fresh_bootstrap_matches_schema_fingerprint(
+def test_fresh_bootstrap_matches_exact_schema_contract(
     postgres_engine: sa.Engine,
     tmp_path,
 ) -> None:
     engine = postgres_engine
-    fence = _ExecutionFence()
-    _reset(engine, fence)
+    _reset(engine)
     with sa.orm.Session(engine) as db:
         bootstrap_database(
             db,
-            storage=LocalArtifactStorage(str(tmp_path / "artifacts")),
+            storage=LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20),
         )
 
-    status = build_schema_status(engine, execution_scope=fence)
+    status = build_schema_status(engine)
 
     assert status["status"] == "ready", status
     assert status["structure_ready"] is True
-    assert status["fingerprint"]
+    assert "fingerprint" not in status
 
 
 def test_reset_is_reentrant_with_the_project_second_function(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    first = _reset(postgres_engine, fence)
-    second = _reset(postgres_engine, fence)
+    first = _reset(postgres_engine)
+    second = _reset(postgres_engine)
 
     assert first["status"] == "ready", first
     assert second["status"] == "ready", second
@@ -125,8 +105,7 @@ def test_reset_is_reentrant_with_the_project_second_function(
 def test_schema_status_detects_project_second_function_body_drift(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(sa.text("""
                 CREATE OR REPLACE FUNCTION public.aichiver_project_second(
@@ -137,10 +116,10 @@ def test_schema_status_detects_project_second_function_body_drift(
                 AS 'SELECT 7'
                 """))
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
-    assert status["project_second_function_ready"] is False
+    assert status["project_second_function_drift"]
     drift = " ".join(status["project_second_function_drift"])
     assert "language" in drift
     assert "body" in drift
@@ -149,8 +128,7 @@ def test_schema_status_detects_project_second_function_body_drift(
 def test_schema_status_detects_project_second_function_acl_drift(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(
             sa.text(
@@ -159,20 +137,19 @@ def test_schema_status_detects_project_second_function_acl_drift(
             )
         )
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
     assert any("acl" in item for item in status["project_second_function_drift"])
 
-    repaired = _reset(postgres_engine, fence)
+    repaired = _reset(postgres_engine)
     assert repaired["status"] == "ready", repaired
 
 
 def test_schema_status_detects_storage_width_and_capture_default_drift(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(
             sa.text(
@@ -190,19 +167,19 @@ def test_schema_status_detects_storage_width_and_capture_default_drift(
             sa.text("ALTER TABLE get_captures ALTER COLUMN id SET DEFAULT 1")
         )
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
     assert any(
-        "last_processing_attempted_at type" in item
-        for item in status["column_layout_drift"]["get_url_states"]
+        "modify_type get_url_states.last_processing_attempted_at" in item
+        for item in status["metadata_drift"]
     )
     assert any(
-        "last_processing_error_kind type" in item
-        for item in status["column_layout_drift"]["get_url_states"]
+        "modify_type get_url_states.last_processing_error_kind" in item
+        for item in status["metadata_drift"]
     )
     assert any(
-        "sequence/default" in item
+        "id default is" in item
         for item in status["column_layout_drift"]["get_captures"]
     )
 
@@ -210,8 +187,7 @@ def test_schema_status_detects_storage_width_and_capture_default_drift(
 def test_schema_status_detects_all_get_url_state_default_drift(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(
             sa.text("ALTER TABLE get_url_states " "ALTER COLUMN score SET DEFAULT 7")
@@ -245,7 +221,7 @@ def test_schema_status_detects_all_get_url_state_default_drift(
             )
         )
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
     assert status["structure_ready"] is False
@@ -258,32 +234,60 @@ def test_schema_status_detects_all_get_url_state_default_drift(
     assert "score_version default is '9'; expected '0'" in drift
 
 
-def test_schema_status_validates_sequence_managed_defaults_separately(
+@pytest.mark.parametrize(
+    ("statement", "expected_drift"),
+    (
+        (
+            "ALTER TABLE apex_domains ALTER COLUMN id DROP IDENTITY",
+            ["apex_domains.id is missing its identity sequence"],
+        ),
+        (
+            "ALTER TABLE apex_domains ALTER COLUMN id SET GENERATED ALWAYS",
+            ["apex_domains.id must be a GENERATED BY DEFAULT AS IDENTITY column"],
+        ),
+        (
+            "ALTER TABLE apex_domains ALTER COLUMN id "
+            "SET START WITH 1 SET MINVALUE 1 RESTART",
+            [
+                "apex_domains.id sequence start is 1; expected -2147483648",
+                "apex_domains.id sequence minvalue is 1; expected -2147483648",
+            ],
+        ),
+        (
+            "ALTER SEQUENCE content_type_codes_id_seq MAXVALUE 32000",
+            ["content_type_codes.id sequence maxvalue is 32000; expected 32767"],
+        ),
+        (
+            "ALTER SEQUENCE artifact_files_id_seq "
+            "MINVALUE -2147483648 START WITH -2147483648",
+            [
+                "artifact_files.id sequence start is -2147483648; expected 1",
+                "artifact_files.id sequence minvalue is -2147483648; expected 1",
+            ],
+        ),
+    ),
+)
+def test_schema_status_derives_sequence_policy_from_orm_identities(
     postgres_engine: sa.Engine,
+    statement: str,
+    expected_drift: list[str],
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
-        connection.execute(
-            sa.text("ALTER TABLE apex_domains ALTER COLUMN id DROP DEFAULT")
-        )
+        connection.execute(sa.text(statement))
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
-    assert status["sequence_policy_ready"] is False
-    assert status["sequence_policy_drift"] == [
-        "apex_domains.id sequence default is None; "
-        "expected \"nextval('apex_domains_id_seq'::regclass)\""
-    ]
+    assert status["sequence_policy_drift"]
+    assert status["sequence_policy_drift"] == expected_drift
     assert "apex_domains" not in status["column_layout_drift"]
 
 
 def test_schema_status_detects_missing_changed_and_reordered_primary_keys(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(
             sa.text("ALTER TABLE get_url_states " "DROP CONSTRAINT get_url_states_pkey")
@@ -311,7 +315,7 @@ def test_schema_status_detects_missing_changed_and_reordered_primary_keys(
             )
         )
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
     assert status["structure_ready"] is False
@@ -323,14 +327,13 @@ def test_schema_status_detects_missing_changed_and_reordered_primary_keys(
         "get_captures": ["primary key is missing; expected (id)"],
         "get_url_states": ["primary key columns are (score); expected (url_id)"],
     }
-    assert any(reason.startswith("Primary-key drift:") for reason in status["reasons"])
+    assert any(reason.startswith("primary_key_drift:") for reason in status["reasons"])
 
 
 def test_schema_status_detects_nulls_not_distinct_unique_drift(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(
             sa.text(
@@ -346,27 +349,17 @@ def test_schema_status_detects_nulls_not_distinct_unique_drift(
             )
         )
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
-    assert status["missing_unique_constraints"] == {
-        "full_domains": [
-            "uq_full_domains_apex_subdomain UNIQUE NULLS NOT DISTINCT "
-            "(apex_domain_id, subdomain)"
-        ]
-    }
-    assert status["extra_unique_constraints"] == {
-        "full_domains": [
-            "uq_full_domains_apex_subdomain UNIQUE " "(apex_domain_id, subdomain)"
-        ]
-    }
+    assert "remove_constraint full_domains.uq_full_domains_apex_subdomain (apex_domain_id, subdomain)" in status["metadata_drift"]
+    assert "add_constraint full_domains.uq_full_domains_apex_subdomain (apex_domain_id, subdomain)" in status["metadata_drift"]
 
 
 def test_schema_status_freezes_required_index_access_and_ordering(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(sa.text("DROP INDEX ix_llm_jobs_apex_domain_id"))
         connection.execute(
@@ -384,29 +377,20 @@ def test_schema_status_freezes_required_index_access_and_ordering(
             )
         )
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
-    missing = " ".join(
-        status["missing_indexes"]["llm_jobs"]
-        + status["missing_indexes"]["topic_page_labels"]
-    )
-    extra = " ".join(
-        status["extra_indexes"]["llm_jobs"]
-        + status["extra_indexes"]["topic_page_labels"]
-    )
-    assert "ix_llm_jobs_apex_domain_id INDEX USING btree" in missing
-    assert "ix_llm_jobs_apex_domain_id INDEX USING brin" in extra
-    assert "created_at DESC NULLS FIRST" in missing
-    assert "created_at ASC NULLS FIRST" in extra
-    assert "id DESC NULLS LAST" in extra
+    assert status["index_catalog_drift"]["llm_jobs"] == [
+        "ix_llm_jobs_apex_domain_id using is 'brin'; expected 'btree'"
+    ]
+    assert "remove_index topic_page_labels.ix_topic_page_labels_recent (created_at, id)" in status["metadata_drift"]
+    assert "add_index topic_page_labels.ix_topic_page_labels_recent (created_at, id)" in status["metadata_drift"]
 
 
 def test_schema_status_detects_unexpected_foreign_key_enforcement_drift(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(
             sa.text(
@@ -417,51 +401,51 @@ def test_schema_status_detects_unexpected_foreign_key_enforcement_drift(
             )
         )
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
-    assert "get_url_states" not in status["missing_foreign_keys"]
-    extra = " ".join(status["extra_foreign_keys"]["get_url_states"])
-    assert "DEFERRABLE INITIALLY DEFERRED NOT VALID ENFORCED" in extra
+    assert "remove_fk get_url_states.get_url_states_url_id_fkey (url_id)" in status["metadata_drift"]
+    assert status["constraint_catalog_drift"]["get_url_states"] == [
+        "get_url_states_url_id_fkey validated=False, enforced=True; expected both true"
+    ]
 
 
-def test_schema_status_detects_sequence_domain_drift(
+def test_schema_status_rejects_any_check_constraint(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(
-            sa.text("ALTER SEQUENCE content_type_codes_id_seq MAXVALUE 32000")
+            sa.text(
+                "ALTER TABLE crawl_plans ADD CONSTRAINT ck_crawl_plans_interval "
+                "CHECK (interval_seconds > 0)"
+            )
         )
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
-    assert status["sequence_policy_ready"] is False
-    assert any(
-        "content_type_codes.id sequence min/max is 1/32000; expected 1/32767" in item
-        for item in status["sequence_policy_drift"]
-    )
+    assert status["constraint_catalog_drift"] == {
+        "crawl_plans": ["unexpected CHECK ck_crawl_plans_interval"]
+    }
 
 
 def test_schema_status_requires_permanent_tables(
     postgres_engine: sa.Engine,
 ) -> None:
-    fence = _ExecutionFence()
-    _reset(postgres_engine, fence)
+    _reset(postgres_engine)
     with postgres_engine.begin() as connection:
         connection.execute(sa.text("ALTER TABLE sweep_state SET UNLOGGED"))
 
-    status = build_schema_status(postgres_engine, execution_scope=fence)
+    status = build_schema_status(postgres_engine)
 
     assert status["status"] == "not_ready"
-    assert status["table_persistence_ready"] is False
+    assert status["table_persistence_drift"]
     assert status["table_persistence_drift"] == [
         "sweep_state persistence is 'unlogged'; expected 'permanent'"
     ]
     assert any(
-        reason.startswith("Table persistence drift:") for reason in status["reasons"]
+        reason.startswith("table_persistence_drift:") for reason in status["reasons"]
     )
 
 
@@ -474,53 +458,16 @@ def test_schema_gate_rejects_a_pre_18_server_before_inspection(
         with pytest.raises(RuntimeError, match="PostgreSQL 18 or newer"):
             build_schema_status(
                 postgres_engine,
-                execution_scope=_ExecutionFence(),
+
             )
     finally:
         postgres_engine.dialect.server_version_info = original
 
 
-def test_fresh_constraints_keep_business_domains_without_generic_id_checks(
+def test_fresh_schema_has_no_generic_id_or_capture_graph_checks(
     postgres_engine: sa.Engine,
 ) -> None:
-    _reset(postgres_engine, _ExecutionFence())
-
-    invalid_statements = (
-        """
-        INSERT INTO sweep_state (
-            id, cursor, sweep_started_at, fixed_tail,
-            threshold_round, urgency_policy_version
-        ) VALUES (2, 0, 0, 0, 0, 'policy')
-        """,
-        """
-        INSERT INTO sweep_state (
-            id, cursor, sweep_started_at, fixed_tail,
-            threshold_round, urgency_policy_version
-        ) VALUES (1, 2, 0, 1, 0, 'policy')
-        """,
-        """
-        INSERT INTO sweep_state (
-            id, cursor, sweep_started_at, fixed_tail,
-            threshold_round, urgency_policy_version
-        ) VALUES (1, 0, 0, -1, 0, 'policy')
-        """,
-        """
-        INSERT INTO sweep_state (
-            id, cursor, sweep_started_at, fixed_tail,
-            threshold_round, urgency_policy_version
-        ) VALUES (1, 0, 0, 0, 1000001, 'policy')
-        """,
-        """
-        INSERT INTO sweep_state (
-            id, cursor, sweep_started_at, fixed_tail,
-            threshold_round, urgency_policy_version
-        ) VALUES (1, 0, 0, 0, 0, '')
-        """,
-    )
-    for statement in invalid_statements:
-        with pytest.raises(sa.exc.IntegrityError):
-            with postgres_engine.begin() as connection:
-                connection.execute(sa.text(statement))
+    _reset(postgres_engine)
 
     with postgres_engine.begin() as connection:
         connection.execute(sa.text("""
@@ -611,69 +558,100 @@ def test_schema_status_reports_missing_fresh_columns(
 
     status = build_schema_status(
         engine,
-        execution_scope=_ExecutionFence(),
+
     )
 
     assert status["status"] == "not_ready"
-    assert "is_active" in status["missing_columns"]["site_ai_packages"]
+    assert "add_column site_ai_packages.is_active" in status["metadata_drift"]
 
 
 def test_package_owned_extra_tables_do_not_make_core_schema_unready(
     postgres_engine: sa.Engine,
 ) -> None:
     engine = postgres_engine
-    fence = _ExecutionFence()
-    _reset(engine, fence)
+    _reset(engine)
     with engine.begin() as connection:
         connection.execute(
-            sa.text("CREATE TABLE package_data (id INTEGER PRIMARY KEY)")
+            sa.text("CREATE TABLE package_data (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY)")
         )
 
-    status = build_schema_status(engine, execution_scope=fence)
+    status = build_schema_status(engine)
 
     assert status["status"] == "ready", status
     assert status["extra_tables"] == ["package_data"]
 
 
-def test_schema_engine_access_requires_execution_fence_before_checkout(
+@pytest.mark.parametrize(
+    ("default", "expected_value", "expected_status"),
+    (
+        ("((100)::boolean)::integer", 1, "not_ready"),
+        ("(100)::smallint", 100, "ready"),
+    ),
+)
+def test_schema_status_preserves_default_cast_semantics(
     postgres_engine: sa.Engine,
+    default: str,
+    expected_value: int,
+    expected_status: str,
 ) -> None:
-    engine = postgres_engine
-    checkouts = 0
+    _reset(postgres_engine)
+    with postgres_engine.begin() as connection:
+        connection.execute(sa.text(
+            "ALTER TABLE get_url_states ALTER COLUMN uncertainty "
+            f"SET DEFAULT {default}"
+        ))
+        connection.execute(sa.text(
+            "ALTER TABLE site_ai_packages ALTER COLUMN is_active "
+            "SET DEFAULT (false)::boolean"
+        ))
+        assert connection.scalar(sa.text(
+            "INSERT INTO get_url_states (url_id) VALUES (42) RETURNING uncertainty"
+        )) == expected_value
 
-    @sa.event.listens_for(engine, "checkout")
-    def checked_out(*_args) -> None:
-        nonlocal checkouts
-        checkouts += 1
+    status = build_schema_status(postgres_engine)
 
-    with pytest.raises(ExecutionScopeRequired, match="execution fence"):
-        build_schema_status(engine)
-    assert checkouts == 0
+    assert status["status"] == expected_status, status
+    if expected_status == "not_ready":
+        assert any(
+            "uncertainty default is" in item
+            for item in status["column_layout_drift"]["get_url_states"]
+        )
+    else:
+        assert status["column_layout_drift"] == {}
 
 
-def test_reset_schema_rechecks_and_quarantines_lost_precommit_fence(
+@pytest.mark.parametrize("initially", ("IMMEDIATE", "DEFERRED"))
+@pytest.mark.parametrize(
+    ("table", "constraint", "definition"),
+    (
+        ("get_url_states", "get_url_states_pkey", "PRIMARY KEY (url_id)"),
+        (
+            "full_domains",
+            "uq_full_domains_apex_subdomain",
+            "UNIQUE NULLS NOT DISTINCT (apex_domain_id, subdomain)",
+        ),
+    ),
+)
+def test_schema_status_detects_primary_and_unique_constraint_timing_drift(
     postgres_engine: sa.Engine,
+    table: str,
+    constraint: str,
+    definition: str,
+    initially: str,
 ) -> None:
-    engine = postgres_engine
-    fence = _ExecutionFence(fail_on_assertion=2)
-    with pytest.raises(ConnectionError, match="execution fence was lost"):
-        _reset(engine, fence)
-    assert fence.assertions == 2
-    assert isinstance(fence.quarantined_by, ConnectionError)
+    _reset(postgres_engine)
+    with postgres_engine.begin() as connection:
+        connection.execute(sa.text(f"ALTER TABLE {table} DROP CONSTRAINT {constraint}"))
+        connection.execute(sa.text(
+            f"ALTER TABLE {table} ADD CONSTRAINT {constraint} "
+            f"{definition} DEFERRABLE INITIALLY {initially}"
+        ))
 
+    status = build_schema_status(postgres_engine)
 
-def test_reset_schema_quarantines_unknown_commit_outcome(
-    postgres_engine: sa.Engine,
-) -> None:
-    engine = postgres_engine
-    fence = _ExecutionFence()
-    failure = OSError("schema COMMIT reply was lost")
-
-    @sa.event.listens_for(engine, "commit")
-    def lose_commit_reply(_connection) -> None:
-        raise failure
-
-    with pytest.raises(OSError, match="COMMIT reply was lost"):
-        _reset(engine, fence)
-    assert fence.assertions == 2
-    assert fence.quarantined_by is failure
+    assert status["status"] == "not_ready"
+    assert status["constraint_catalog_drift"][table] == [
+        f"{constraint} deferrable=True, "
+        f"initially_deferred={initially == 'DEFERRED'}; expected "
+        "deferrable=False, initially_deferred=False"
+    ]

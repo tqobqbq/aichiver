@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import stat
 from pathlib import Path
 
@@ -16,18 +17,17 @@ from .dataset import (
     load_gate_thresholds,
 )
 from .experiment import (
-    canonical_experiment_config_sha256,
+    canonical_experiment_config_snapshot,
     experiment_config_from_json,
     experiment_config_to_json,
     validate_experiment_records,
 )
-from .experiment_artifacts import _code_digest, _feature_schema_digest
+from .experiment_artifacts import _feature_schema_snapshot
 from .rollout_catalog import (
     decode_rollout_policy_json,
     encode_rollout_policy_json,
 )
-from .rollout_conformance import rollout_code_sha256
-
+from .rollout_conformance import rollout_source_snapshot, verify_rollout_source
 
 MAX_FREEZE_AUTHORITY_DOCUMENT_BYTES = 1 * 1024 * 1024
 
@@ -39,7 +39,7 @@ def freeze_learning_frontier_inputs(
     experiment_config_path: str | Path,
     rollout_policy_path: str | Path,
     receipt_path: str | Path,
-) -> dict[str, str]:
+) -> dict[str, object]:
     """Validate every frozen raw input and durably claim one receipt path.
 
     The authority accepts paths only. It always loads the numerical policy
@@ -67,12 +67,11 @@ def freeze_learning_frontier_inputs(
             "freeze_authority_input_invalid",
             "rollout policy is not canonical",
         )
+    source = rollout_source_snapshot()
     authority = {
-        "experiment_config_sha256": canonical_experiment_config_sha256(config),
-        "rollout_policy_sha256": policy.sha256,
-        "experiment_code_sha256": _code_digest(),
-        "feature_schema_sha256": _feature_schema_digest(),
-        "rollout_code_sha256": rollout_code_sha256(),
+        "experiment_config_snapshot": canonical_experiment_config_snapshot(config),
+        "rollout_policy_snapshot": json.loads(policy_raw),
+        "feature_schema_snapshot": _feature_schema_snapshot(),
     }
     gates = load_gate_thresholds(gate_thresholds_path)
     dataset, splits = _load_dataset_for_freeze(dataset_manifest_path)
@@ -89,8 +88,29 @@ def freeze_learning_frontier_inputs(
                 "dataset_split_schema_invalid",
                 f"split {name} violates the experiment input contract: {exc}",
             ) from exc
-    receipt = _build_freeze_receipt(dataset.manifest, gates, **authority)
-    _write_receipt_once(Path(receipt_path), receipt)
+    receipt = _build_freeze_receipt(
+        dataset.manifest, gates, path=receipt_path, **authority
+    )
+    verify_rollout_source(source)
+    target = Path(receipt_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        receipt.snapshot_root.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise LearningFrontierInputError(
+            "freeze_receipt_conflict", "freeze snapshot directory already exists"
+        ) from exc
+    snapshots = {
+        "manifest.json": dataset.manifest.raw,
+        "gates.json": gates.raw,
+        "experiment-config.json": config_raw,
+        "rollout-policy.json": policy_raw,
+        "source.json": _canonical_json(source),
+        **{split.evidence.metadata.name + ".jsonl": split.raw for split in splits},
+    }
+    for name, raw in snapshots.items():
+        _write_bytes_once(receipt.snapshot_root / name, raw)
+    _write_receipt_once(target, receipt)
     return receipt.as_dict()
 
 
@@ -146,7 +166,10 @@ def _read_authority_document(path: str | Path, *, label: str) -> bytes:
 
 
 def _write_receipt_once(target: Path, receipt: FreezeReceipt) -> None:
-    encoded = _canonical_json(receipt.as_dict())
+    _write_bytes_once(target, _canonical_json(receipt.as_dict()))
+
+
+def _write_bytes_once(target: Path, encoded: bytes) -> None:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(

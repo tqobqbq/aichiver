@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -14,6 +14,21 @@ from benchmarks.g2.learning_frontier import sealed as sealed_module
 from benchmarks.g2.learning_frontier.dataset import (
     LearningFrontierInputError,
 )
+from benchmarks.g2.learning_frontier.rollout_conformance import rollout_source_snapshot
+from benchmarks.g2.learning_frontier.runtime_trace import (
+    RuntimeCasePlan,
+    RuntimeCaseScenario,
+    RuntimeEventKind,
+    RuntimeGroupingFacts,
+    RuntimeLearningMode,
+    RuntimeTraceBindings,
+    RuntimeTraceCollector,
+    RuntimeTraceRunProfile,
+    RuntimeWorkload,
+    TraceBudget,
+    decode_runtime_trace_run_profile,
+)
+from benchmarks.g2.learning_frontier.runtime_trace_wrappers import RpcCallProbe
 from benchmarks.g2.learning_frontier.sealed import (
     ChallengeDescriptor,
     ExecutionManifest,
@@ -32,9 +47,8 @@ from benchmarks.g2.learning_frontier.sealed import (
 
 _INPUT = b'{"cases":["gold-blind"]}\n'
 _GOLD = b'{"answers":["authority-only"]}\n'
-_RUN_PROFILE = b'{"profile":"frozen-runtime-census"}\n'
 _PAYLOAD = b"a"
-_RUNTIME_TRACE = b"b"
+_INVALID_TRACE = b"invalid trace"
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,22 +67,29 @@ def _harness(
     *,
     failure: BaseException | None = None,
 ) -> object:
-    manifest = ExecutionManifest(
-        **{
-            field: getattr(challenge, field)
-            for field in ExecutionManifest.__dataclass_fields__
-        }
+    manifest = challenge.manifest
+    profile = decode_runtime_trace_run_profile(
+        sealed_module._canonical_json(manifest.run_profile, newline_terminated=False)
     )
 
     def run(execution_input: bytes) -> SealedRunResult:
         assert execution_input == _INPUT
         if failure is not None:
             raise failure
-        return SealedRunResult(payload=_PAYLOAD, runtime_trace=_RUNTIME_TRACE)
+        collector = RuntimeTraceCollector(
+            bindings=RuntimeTraceBindings(challenge.challenge_id, profile),
+            run_profile=profile,
+        )
+        for case in profile.expected_cases:
+            probe = RpcCallProbe(case=case, mode=case.mode, subject_id=case.subject_id)
+            probe.run_extraction(lambda: ("candidate",))
+            probe.run_rpc(lambda: None)
+            collector.append(probe.event())
+        return SealedRunResult(payload=_PAYLOAD, runtime_trace=collector.finalize().payload)
 
     return sealed_module._issue_composition_harness(
         manifest=manifest,
-        run_profile=_RUN_PROFILE,
+        run_profile=profile.payload,
         run_once=run,
     )
 
@@ -102,10 +123,10 @@ evaluation = open_sealed_evaluation(
     input_path=sys.argv[3],
 )
 print(json.dumps({
-    "registry_sha256": registry.sha256,
-    "output_sha256": output.output_sha256,
-    "claim_sha256": output.claim_sha256,
-    "final_receipt_sha256": output.final_receipt_sha256,
+    "registry_id": registry.registry_id,
+    "challenge_id": output.challenge.challenge_id,
+    "output_path": output.output_path,
+    "event_count": len(json.loads(output.runtime_trace)["events"]),
     "payload": output.payload.decode("ascii"),
     "input": evaluation.sealed_input.decode("ascii"),
     "gold": evaluation.gold.decode("ascii"),
@@ -129,10 +150,10 @@ print(json.dumps({
     observed = json.loads(completed.stdout)
 
     assert observed == {
-        "registry_sha256": fixture.registry.sha256,
-        "output_sha256": fixture.output.output_sha256,
-        "claim_sha256": fixture.output.claim_sha256,
-        "final_receipt_sha256": fixture.output.final_receipt_sha256,
+        "registry_id": fixture.registry.registry_id,
+        "challenge_id": fixture.output.challenge.challenge_id,
+        "output_path": str(fixture.output_path),
+        "event_count": 2,
         "payload": _PAYLOAD.decode("ascii"),
         "input": _INPUT.decode("ascii"),
         "gold": _GOLD.decode("ascii"),
@@ -145,12 +166,12 @@ def test_gold_is_read_only_after_claim_output_and_receipt_verify(
 ) -> None:
     fixture = _fixture(tmp_path)
     assert fixture.output is not None
-    original_read = sealed_module._read_content_addressed
+    original_read = sealed_module._compare_snapshot
     labels: list[str] = []
 
     def observe_read(
         path: Path,
-        expected: str,
+        expected: Path,
         *,
         label: str,
         maximum: int,
@@ -158,7 +179,7 @@ def test_gold_is_read_only_after_claim_output_and_receipt_verify(
         labels.append(label)
         return original_read(path, expected, label=label, maximum=maximum)
 
-    monkeypatch.setattr(sealed_module, "_read_content_addressed", observe_read)
+    monkeypatch.setattr(sealed_module, "_compare_snapshot", observe_read)
     receipt_path = fixture.root / "final-receipt.json"
     receipt_path.write_bytes(receipt_path.read_bytes() + b" ")
 
@@ -179,12 +200,12 @@ def test_successful_evaluation_reads_gold_after_durable_verification(
 ) -> None:
     fixture = _fixture(tmp_path)
     assert fixture.output is not None
-    original_read = sealed_module._read_content_addressed
+    original_read = sealed_module._compare_snapshot
     labels: list[str] = []
 
     def observe_read(
         path: Path,
-        expected: str,
+        expected: Path,
         *,
         label: str,
         maximum: int,
@@ -192,7 +213,7 @@ def test_successful_evaluation_reads_gold_after_durable_verification(
         labels.append(label)
         return original_read(path, expected, label=label, maximum=maximum)
 
-    monkeypatch.setattr(sealed_module, "_read_content_addressed", observe_read)
+    monkeypatch.setattr(sealed_module, "_compare_snapshot", observe_read)
 
     evaluation = open_sealed_evaluation(
         registry=fixture.registry,
@@ -202,7 +223,7 @@ def test_successful_evaluation_reads_gold_after_durable_verification(
 
     assert evaluation.sealed_input == _INPUT
     assert evaluation.gold == _GOLD
-    assert labels == ["sealed execution input", "sealed gold"]
+    assert labels == ["sealed output", "sealed input", "sealed gold"]
 
 
 def test_evaluation_rejects_replaced_input_before_opening_gold(
@@ -211,12 +232,12 @@ def test_evaluation_rejects_replaced_input_before_opening_gold(
 ) -> None:
     fixture = _fixture(tmp_path)
     assert fixture.output is not None
-    original_read = sealed_module._read_content_addressed
+    original_read = sealed_module._compare_snapshot
     labels: list[str] = []
 
     def observe_read(
         path: Path,
-        expected: str,
+        expected: Path,
         *,
         label: str,
         maximum: int,
@@ -224,7 +245,7 @@ def test_evaluation_rejects_replaced_input_before_opening_gold(
         labels.append(label)
         return original_read(path, expected, label=label, maximum=maximum)
 
-    monkeypatch.setattr(sealed_module, "_read_content_addressed", observe_read)
+    monkeypatch.setattr(sealed_module, "_compare_snapshot", observe_read)
     fixture.input_path.write_bytes(b"replaced after execution\n")
 
     with pytest.raises(LearningFrontierInputError) as captured:
@@ -234,8 +255,8 @@ def test_evaluation_rejects_replaced_input_before_opening_gold(
             input_path=fixture.input_path,
         )
 
-    assert captured.value.code == "sealed_artifact_digest_mismatch"
-    assert labels == ["sealed execution input"]
+    assert captured.value.code == "sealed_artifact_snapshot_mismatch"
+    assert labels == ["sealed output", "sealed input"]
 
 
 def test_evaluation_rejects_input_symlink_before_opening_gold(
@@ -244,12 +265,12 @@ def test_evaluation_rejects_input_symlink_before_opening_gold(
 ) -> None:
     fixture = _fixture(tmp_path)
     assert fixture.output is not None
-    original_read = sealed_module._read_content_addressed
+    original_read = sealed_module._compare_snapshot
     labels: list[str] = []
 
     def observe_read(
         path: Path,
-        expected: str,
+        expected: Path,
         *,
         label: str,
         maximum: int,
@@ -257,7 +278,7 @@ def test_evaluation_rejects_input_symlink_before_opening_gold(
         labels.append(label)
         return original_read(path, expected, label=label, maximum=maximum)
 
-    monkeypatch.setattr(sealed_module, "_read_content_addressed", observe_read)
+    monkeypatch.setattr(sealed_module, "_compare_snapshot", observe_read)
     real_input = tmp_path / "moved-input.json"
     fixture.input_path.rename(real_input)
     fixture.input_path.symlink_to(real_input)
@@ -270,7 +291,81 @@ def test_evaluation_rejects_input_symlink_before_opening_gold(
         )
 
     assert captured.value.code == "sealed_file_missing"
-    assert labels == []
+    assert labels == ["sealed output"]
+
+
+def test_evaluation_rejects_gold_replacement_against_private_snapshot(tmp_path: Path) -> None:
+    fixture = _fixture(tmp_path)
+    assert fixture.output is not None
+    fixture.gold_path.write_bytes(b'{"answers":["changed"]}\n')
+
+    with pytest.raises(LearningFrontierInputError) as captured:
+        open_sealed_evaluation(
+            registry=fixture.registry,
+            run_output=fixture.output,
+            input_path=fixture.input_path,
+        )
+
+    assert captured.value.code == "sealed_artifact_snapshot_mismatch"
+
+
+def test_execution_fsyncs_output_and_private_copy_before_final_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _fixture(tmp_path, execute=False)
+    expected = (
+        fixture.output_path,
+        fixture.root / "output.json",
+        fixture.root / "final-receipt.json",
+    )
+    original = sealed_module.os.fsync
+    synced: list[Path] = []
+
+    def record(descriptor: int) -> None:
+        info = os.fstat(descriptor)
+        if stat.S_ISREG(info.st_mode):
+            for path in expected:
+                if path.exists() and path.stat().st_ino == info.st_ino:
+                    synced.append(path)
+        original(descriptor)
+
+    monkeypatch.setattr(sealed_module.os, "fsync", record)
+    output = execute_sealed_run_once(
+        registry=fixture.registry,
+        paths=SealedRunPaths(fixture.input_path, fixture.output_path),
+        harness=fixture.harness,
+    )
+
+    assert synced == list(expected)
+    verify_sealed_run_output(output, registry=fixture.registry)
+
+
+@pytest.mark.parametrize("field", ("payload", "runtime_trace"))
+def test_empty_execution_output_is_rejected_after_burning_claim(
+    tmp_path: Path, field: str,
+) -> None:
+    fixture = _fixture(tmp_path, execute=False)
+
+    def invalid(execution_input: bytes) -> SealedRunResult:
+        return replace(fixture.harness.run(execution_input), **{field: b""})
+
+    harness = sealed_module._issue_composition_harness(
+        manifest=fixture.harness.manifest,
+        run_profile=fixture.harness.run_profile,
+        run_once=invalid,
+    )
+    with pytest.raises(LearningFrontierInputError) as captured:
+        execute_sealed_run_once(
+            registry=fixture.registry,
+            paths=SealedRunPaths(fixture.input_path, fixture.output_path),
+            harness=harness,
+        )
+
+    assert captured.value.code == "sealed_run_artifacts_invalid"
+    assert (fixture.root / "claim.json").is_file()
+    assert not fixture.output_path.exists()
+    assert not (fixture.root / "final-receipt.json").exists()
 
 
 def test_runner_failure_permanently_burns_the_challenge_claim(tmp_path: Path) -> None:
@@ -308,7 +403,7 @@ def test_generic_callable_is_rejected_before_the_challenge_is_claimed(
         execute_sealed_run_once(
             registry=fixture.registry,
             paths=SealedRunPaths(fixture.input_path, fixture.output_path),
-            harness=lambda _: SealedRunResult(_PAYLOAD, _RUNTIME_TRACE),  # type: ignore[arg-type]
+            harness=lambda _: SealedRunResult(_PAYLOAD, _INVALID_TRACE),  # type: ignore[arg-type]
         )
 
     assert captured.value.code == "sealed_runner_invalid"
@@ -333,7 +428,7 @@ def test_execution_harness_is_a_private_final_exact_capability(
 
         @staticmethod
         def run(execution_input: bytes) -> SealedRunResult:
-            return SealedRunResult(execution_input, _RUNTIME_TRACE)
+            return SealedRunResult(execution_input, _INVALID_TRACE)
 
     with pytest.raises(LearningFrontierInputError) as captured:
         execute_sealed_run_once(
@@ -362,7 +457,7 @@ def test_execution_harness_is_a_private_final_exact_capability(
         ("authority/registry.json", "sealed_registry_invalid"),
         ("authority/claim.json", "sealed_claim_replaced"),
         ("authority/final-receipt.json", "sealed_final_receipt_replaced"),
-        ("output.json", "sealed_output_invalid"),
+        ("output.json", "sealed_artifact_snapshot_mismatch"),
     ),
 )
 def test_durable_artifact_tampering_is_rejected(
@@ -423,15 +518,12 @@ def test_registry_rejects_a_v1_challenge_profile(tmp_path: Path) -> None:
 def test_output_rejects_a_v1_execution_manifest_profile(tmp_path: Path) -> None:
     fixture = _fixture(tmp_path)
     document = json.loads(fixture.output_path.read_bytes())
-    document["execution_manifest"]["profile"] = (
+    document["challenge"]["manifest"]["profile"] = (
         "aichiver-learning-frontier-execution-manifest-v1"
     )
-    fixture.output_path.write_bytes(sealed_module._canonical_json(document))
-
     with pytest.raises(LearningFrontierInputError) as captured:
-        load_sealed_run_output(
-            registry=fixture.registry,
-            output_path=fixture.output_path,
+        sealed_module._decode_output_envelope(
+            sealed_module._canonical_json(document), fixture.registry, fixture.output_path,
         )
 
     assert captured.value.code == "sealed_output_invalid"
@@ -444,21 +536,9 @@ def test_output_rejects_noncanonical_base64_even_when_it_decodes_identically(
     document = json.loads(fixture.output_path.read_bytes())
     assert document["payload_base64"] == "YQ=="
     document["payload_base64"] = "YR=="
-    fixture.output_path.write_bytes(
-        json.dumps(
-            document,
-            ensure_ascii=True,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("ascii")
-        + b"\n"
-    )
-
     with pytest.raises(LearningFrontierInputError) as captured:
-        load_sealed_run_output(
-            registry=fixture.registry,
-            output_path=fixture.output_path,
+        sealed_module._decode_output_envelope(
+            sealed_module._canonical_json(document), fixture.registry, fixture.output_path,
         )
 
     assert captured.value.code == "sealed_output_invalid"
@@ -476,7 +556,7 @@ def test_registry_substitution_cannot_open_or_verify_another_registrys_output(
             registry=second.registry,
             output_path=first.output_path,
         )
-    assert loading.value.code == "sealed_output_invalid"
+    assert loading.value.code == "sealed_artifact_snapshot_mismatch"
 
     with pytest.raises(LearningFrontierInputError) as verifying:
         verify_sealed_run_output(first.output, registry=second.registry)
@@ -508,26 +588,31 @@ def _fixture(
     output_path = base / "output.json"
     input_path.write_bytes(_INPUT)
     gold_path.write_bytes(_GOLD)
-    challenge_id = _digest("challenge")
+    challenge_id = "challenge"
+    profile = RuntimeTraceRunProfile(
+        challenge_id=challenge_id,
+        budget=TraceBudget(max_events=2, max_bytes=64 * 1024),
+        minimum_cases_per_stratum=2,
+        cases=tuple(
+            RuntimeCasePlan(
+                kind=RuntimeEventKind.RPC_CALL,
+                ordinal=ordinal,
+                grouping=RuntimeGroupingFacts(RuntimeWorkload.EXTRACTION_RPC, "apex", "template"),
+                scenario=RuntimeCaseScenario.MEASUREMENT,
+                mode=RuntimeLearningMode.SHADOW,
+                subject_id=f"operation-{ordinal}",
+                oracle_facts={},
+            )
+            for ordinal in range(2)
+        ),
+    )
     manifest = ExecutionManifest(
-        dataset_manifest_sha256=_digest("dataset-manifest"),
-        freeze_receipt_sha256=_digest("freeze-receipt"),
-        frozen_test_sha256=_digest("frozen-test"),
-        f0_report_sha256=_digest("f0-report"),
-        experiment_artifact_sha256=_digest("experiment-artifact"),
-        experiment_bindings_sha256=_digest("experiment-bindings"),
-        throughput_artifact_sha256=_digest("throughput-artifact"),
-        throughput_environment_sha256=_digest("throughput-environment"),
-        experiment_code_sha256=_digest("experiment-code"),
-        train_input_sha256=_digest("train-input"),
-        validation_input_sha256=_digest("validation-input"),
-        rollout_policy_sha256=_digest("policy"),
-        experiment_config_sha256=_digest("experiment-config"),
-        code_sha256=_digest("code"),
-        feature_schema_sha256=_digest("feature-schema"),
-        model_sha256=_digest("model"),
-        environment_sha256=_digest("environment"),
-        run_profile_sha256=_sha256(_RUN_PROFILE),
+        dataset_id="sealed-unit-dataset",
+        freeze_receipt_path=str(base / "freeze-receipt.json"),
+        experiment_bindings={"training_ids": ["train"]},
+        rollout_policy={"mode": "disabled"},
+        environment={"runner": "unit-test"},
+        run_profile=profile.as_dict(),
     )
     prepare_claim = sealed_module._encode_prepare_claim(
         challenge_id=challenge_id,
@@ -535,13 +620,7 @@ def _fixture(
     )
     challenge = ChallengeDescriptor(
         challenge_id=challenge_id,
-        prepare_claim_sha256=_sha256(prepare_claim),
-        input_sha256=_sha256(_INPUT),
-        gold_sha256=_sha256(_GOLD),
-        **{
-            field: getattr(manifest, field)
-            for field in ExecutionManifest.__dataclass_fields__
-        },
+        manifest=manifest,
     )
     root = base / "authority"
     root.mkdir()
@@ -550,7 +629,10 @@ def _fixture(
         root,
         registry_id=registry_id,
         challenge=challenge,
+        input_snapshot=input_path.read_bytes(),
+        gold_snapshot=gold_path.read_bytes(),
         gold_path=gold_path,
+        source_snapshot=rollout_source_snapshot(),
     )
     harness = _harness(challenge)
     output = (
@@ -571,11 +653,3 @@ def _fixture(
         output=output,
         harness=harness,
     )
-
-
-def _sha256(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
-
-
-def _digest(value: str) -> str:
-    return _sha256(value.encode("ascii"))

@@ -66,6 +66,7 @@ export const getJson = <T>(url: string): Promise<T> => request<T>(url);
 export const getNoStoreJson = <T>(url: string): Promise<T> => request<T>(url, { cache: 'no-store' });
 export const postJson = <T>(url: string, payload: unknown = {}): Promise<T> =>
   request<T>(url, { method: 'POST', body: JSON.stringify(payload) });
+export const deleteJson = <T>(url: string): Promise<T> => request<T>(url, { method: 'DELETE' });
 export const patchJson = <T>(url: string, payload: unknown): Promise<T> =>
   request<T>(url, { method: 'PATCH', body: JSON.stringify(payload) });
 

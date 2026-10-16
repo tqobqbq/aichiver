@@ -4,7 +4,6 @@ from typing import Callable, TypeVar
 
 from sqlalchemy.exc import IntegrityError
 
-from aichiver.db.session import fail_closed_savepoint
 
 
 RowT = TypeVar("RowT")
@@ -13,7 +12,7 @@ RowT = TypeVar("RowT")
 def add_or_get_on_conflict(db, row: RowT, lookup: Callable[[], RowT | None]) -> RowT:
     """Insert inside a savepoint and recover a concurrently-created row."""
     try:
-        with fail_closed_savepoint(db):
+        with db.begin_nested():
             db.add(row)
             db.flush()
     except IntegrityError:

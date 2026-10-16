@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from aichiver.settings import Settings
+from aichiver.config import Settings
 from aichiver.learning.topic.profile import TopicSeedUrl, load_topic_profile
 
 
@@ -66,7 +66,7 @@ def test_load_topic_profile_rejects_empty_seed_urls(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match="seed_urls must not be empty"):
+    with pytest.raises(ValueError, match="seed_urls: Tuple should have at least 1 item"):
         load_topic_profile(Settings(topic_profile_path=str(profile_path)))
 
 
@@ -86,7 +86,7 @@ def test_load_topic_profile_rejects_whitespace_only_seed_url(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match=r"seed_urls\[0\]\.url must be a non-empty string"):
+    with pytest.raises(ValueError, match=r"seed_urls\.0\.url: String should have at least 1 character"):
         load_topic_profile(Settings(topic_profile_path=str(profile_path)))
 
 
@@ -106,5 +106,5 @@ def test_load_topic_profile_rejects_string_seed_urls(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match=r"seed_urls\[0\] must be an object"):
+    with pytest.raises(ValueError, match=r"seed_urls\.0: Input should be an object"):
         load_topic_profile(Settings(topic_profile_path=str(profile_path)))

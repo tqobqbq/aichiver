@@ -1,17 +1,44 @@
+# Local configuration and workspaces.
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
 .worktrees/
 .artifacts/
-*.pyc
+/data/
+
+# Python dependencies, caches and test output.
+*.py[cod]
 __pycache__/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .venv/
-.env
-.env.local
 *.egg-info/
-scripts/generated/*.py
-!scripts/generated/__init__.py
-frontend/node_modules/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Frontend dependencies and build output.
+node_modules/
 *.tsbuildinfo
 dist/
 build/
-# Local-only experiment workspace.
-/local_experiments/
+
+# Process output.
+*.log
+*.pid
+
+# Keep experiment controllers and drivers, not round data or historical copies.
+/local_experiments/*
+!/local_experiments/site_ai/
+/local_experiments/site_ai/*
+!/local_experiments/site_ai/*.py
+!/local_experiments/site_ai/README.md
+!/local_experiments/site_ai/pixiv/
+/local_experiments/site_ai/pixiv/*
+!/local_experiments/site_ai/pixiv/*.py
+!/local_experiments/site_ai/pixiv/README.md
+!/local_experiments/site_ai/pixiv/topic-profile.json
+!/local_experiments/site_ai/pixiv/experiment-20261012.md

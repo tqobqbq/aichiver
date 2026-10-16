@@ -8,71 +8,20 @@ from alembic.config import Config
 from sqlalchemy.engine import Connection
 
 from aichiver.db.schema_status.report import (
-    _assert_active,
     _postgresql_version_num,
     build_schema_status,
 )
-from aichiver.db.session import commit_outcome_may_be_unknown
-from aichiver.execution_gates.context import ExecutionFence
-from aichiver.execution_gates.gates import DataTransactionFence
-from aichiver.execution_gates.gates.postgres import (
-    acquire_sqlalchemy_data_transaction_fence,
-)
+from aichiver.infra.database_maintenance import migration_bootstrap_lock
 
 
-def reset_schema(
-    connection: Connection,
-    *,
-    execution_scope: ExecutionFence,
-) -> dict[str, object]:
-    if not isinstance(connection, Connection):
-        raise TypeError("schema reset requires an explicit SQLAlchemy Connection")
+def reset_schema(connection: Connection) -> dict[str, object]:
     _postgresql_version_num(connection)
-    transaction = None
-    commit_started = False
-    try:
-        _assert_active(execution_scope)
-        transaction = connection.begin()
-        _acquire_schema_reset_fence(connection)
-        _drop_existing_tables(connection)
-        _upgrade_to_head(connection)
-        _assert_active(execution_scope)
-        commit_started = True
-        transaction.commit()
-    except BaseException as failure:
-        if commit_started and commit_outcome_may_be_unknown(failure):
-            execution_scope.quarantine(failure)
-            raise
-        if transaction is None:
-            raise
-        try:
-            transaction.rollback()
-        except BaseException as rollback_failure:
-            execution_scope.quarantine(rollback_failure)
-            raise BaseExceptionGroup(
-                "schema reset and rollback both failed",
-                [failure, rollback_failure],
-            ) from None
-        raise
-    _assert_active(execution_scope)
-    verification = connection.begin()
-    try:
-        _acquire_schema_reset_fence(connection)
-        status = build_schema_status(
-            connection,
-            execution_scope=execution_scope,
-        )
-        _assert_active(execution_scope)
-        return status
-    finally:
-        verification.rollback()
-
-
-def _acquire_schema_reset_fence(connection: Connection) -> None:
-    acquire_sqlalchemy_data_transaction_fence(
-        connection,
-        DataTransactionFence.validation(),
-    )
+    with migration_bootstrap_lock(connection):
+        with connection.begin():
+            _drop_existing_tables(connection)
+            _upgrade_to_head(connection)
+        with connection.begin():
+            return build_schema_status(connection)
 
 
 def _upgrade_to_head(connection: Connection) -> None:

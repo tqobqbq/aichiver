@@ -1,35 +1,28 @@
 from __future__ import annotations
 
 from pathlib import Path
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from aichiver.api.lifecycle import (
-    ApiRuntimeBindings,
-    RuntimeBindingFactory,
-    api_lifespan,
-)
 from aichiver.api.origin import request_uses_origin
-from aichiver.api.runtime import ApiRuntime
-from aichiver.api.routes.archive.routes import (
-    archive_commit_outcome_unknown_response,
-    router as archive_router,
-)
-from aichiver.api.routes.captures import router as captures_router
-from aichiver.api.routes.crawl_plans import router as crawl_plans_router
-from aichiver.api.routes.domains import router as domains_router
-from aichiver.api.routes.frontend import router as package_frontend_router
-from aichiver.api.routes.frontier import router as frontier_router
-from aichiver.api.routes.overview import router as overview_router
-from aichiver.api.routes.package_render import router as package_render_router
-from aichiver.api.routes.replay import render_router, router as replay_router
-from aichiver.api.routes.readiness import router as readiness_router
-from aichiver.api.routes.site_ai import router as site_ai_router
-from aichiver.api.routes.learning.topic_review import router as topic_review_router
-from aichiver.application.archive.service import ArchiveCommitOutcomeUnknown
-from aichiver.settings import get_settings
+from aichiver.api.archive.routes import router as archive_router
+from aichiver.api.captures import router as captures_router
+from aichiver.api.crawl.plans import router as crawl_plans_router
+from aichiver.api.domains import router as domains_router
+from aichiver.api.frontend import router as package_frontend_router
+from aichiver.api.crawl.frontier import router as frontier_router
+from aichiver.api.overview import router as overview_router
+from aichiver.api.package_render import router as package_render_router
+from aichiver.api.replay import render_router, router as replay_router
+from aichiver.api.readiness import router as readiness_router
+from aichiver.api.packages import router as site_ai_router
+from aichiver.api.learning.topic_review import router as topic_review_router
+from aichiver.api.operator import router as operator_router
+from aichiver.config import Settings, get_settings
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 DIST_DIR = WEB_DIR / "dist"
@@ -56,27 +49,16 @@ _FRONTEND_NOT_BUILT_PAGE = """<!doctype html>
 
 def create_app(
     *,
-    runtime_manager: ApiRuntime,
-    runtime_binding_factory: RuntimeBindingFactory | None = None,
+    lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
+    settings: Settings | None = None,
 ) -> FastAPI:
-    settings = get_settings()
-    binding_factory = runtime_binding_factory or (
-        lambda _runtime: ApiRuntimeBindings()
-    )
+    if settings is None:
+        settings = get_settings()
     app = FastAPI(
         title=settings.app_name,
-        lifespan=api_lifespan(
-            runtime=runtime_manager,
-            binding_factory=binding_factory,
-        ),
+        lifespan=lifespan,
     )
-    app.state.runtime_manager = runtime_manager
-    app.state.site_ai_frontend = None
-    app.state.site_ai_package_render = None
-    app.add_exception_handler(
-        ArchiveCommitOutcomeUnknown,
-        archive_commit_outcome_unknown_response,
-    )
+    app.state.resources = None
 
     @app.middleware("http")
     async def isolate_replay_origin(request, call_next):
@@ -92,17 +74,10 @@ def create_app(
     app.mount("/assets", StaticFiles(directory=str(DIST_DIR / "assets"), check_dir=False), name="assets")
 
     @app.get("/health")
-    def health() -> JSONResponse:
-        # Liveness is deliberately database-free. Detailed component readiness
-        # belongs to /api/readiness and cannot turn this process probe into a
-        # database or coordinator probe.
-        return JSONResponse(
-            {
-                "status": "ok",
-                "app": settings.app_name,
-                "runtime_slots": runtime_manager.status_snapshot(),
-            }
-        )
+    async def health() -> dict[str, str]:
+        # Liveness is deliberately database-free; component readiness belongs
+        # to /api/readiness.
+        return {"status": "ok", "app": settings.app_name}
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
@@ -123,13 +98,12 @@ def create_app(
     app.include_router(replay_router)
     app.include_router(render_router)
     app.include_router(readiness_router)
+    app.include_router(operator_router)
 
     @app.get("/{spa_path:path}", response_class=HTMLResponse, include_in_schema=False)
     def spa_fallback(spa_path: str) -> str:
         first = spa_path.split("/", 1)[0]
         if first in {"api", "assets", "render", "package-render", "health"}:
             raise HTTPException(status_code=404, detail="not found")
-        if DIST_INDEX.is_file():
-            return DIST_INDEX.read_text(encoding="utf-8")
-        return _FRONTEND_NOT_BUILT_PAGE
+        return index()
     return app

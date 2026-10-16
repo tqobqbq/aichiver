@@ -10,6 +10,7 @@ from aichiver.db.enums import (
     GetUrlErrorKind,
     LlmOperation,
     LlmState,
+    PageLabelSource,
     TopicPageLabel,
 )
 from aichiver.db.models import Base
@@ -21,14 +22,7 @@ from aichiver.db.models.base import (
     SignedInt32,
     SignedInt64,
 )
-from aichiver.db.sequence_policy import (
-    CACHED_IDENTITY_COLUMNS,
-    EXPLICIT_ID_COLUMNS_WITHOUT_SEQUENCE,
-    HIGH_THROUGHPUT_SEQUENCE_CACHE,
-    SEQUENCE_CACHE_BY_COLUMN,
-)
-from tests.unit.db.schema_support import EXPECTED_TABLES, postgresql_table_ddl
-
+from tests.unit.db.schema_support import EXPECTED_TABLES
 
 
 def test_final_schema_object_counts_are_frozen() -> None:
@@ -53,15 +47,16 @@ def test_final_schema_object_counts_are_frozen() -> None:
         "explicit_indexes": sum(len(table.indexes) for table in tables),
     } == {
         "tables": 20,
-        "foreign_keys": 10,
-        "checks": 25,
-        "table_uniques": 8,
-        "explicit_indexes": 13,
+        "foreign_keys": 3,
+        "checks": 0,
+        "table_uniques": 7,
+        "explicit_indexes": 14,
     }
 
 
 EXPECTED_SIGNED_INTEGER_COLUMNS = {
     SignedInt16: {
+        "apex_domains.automatic_authoring_count",
         "content_type_codes.id",
         "crawl_plans.consecutive_failures",
         "get_captures.content_type_code",
@@ -75,9 +70,9 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "post_captures.content_type_code",
         "post_captures.http_status",
         "post_urls.request_content_type_code",
+        "site_ai_authoring_policy.id",
         "sweep_state.id",
-        "topic_keyword_matcher_state.id",
-        "topic_page_labels.source_code",
+        "topic_term_mining_state.id",
     },
     SignedInt32: {
         "apex_blacklist.apex_domain_id",
@@ -108,16 +103,16 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "post_captures.url_id",
         "post_urls.full_domain_id",
         "post_urls.id",
-        "site_ai_frontend_release_manifests.package_id",
+        "site_ai_authoring_policy.failure_weight",
+        "site_ai_authoring_policy.success_weight",
         "site_ai_packages.id",
-        "sweep_state.cursor",
-        "sweep_state.fixed_tail",
         "sweep_state.threshold_round",
         "topic_page_labels.id",
         "topic_page_labels.url_id",
-        "topic_term_candidates.id",
     },
     SignedInt64: {
+        "apex_domains.failure_count",
+        "apex_domains.success_count",
         "artifact_files.written_bytes",
         "artifacts.id",
         "get_captures.artifact_id",
@@ -125,7 +120,13 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "post_captures.id",
         "post_captures.request_artifact_id",
         "post_captures.response_artifact_id",
-        "topic_keyword_matcher_state.generation",
+        "sweep_state.cursor",
+        "sweep_state.fixed_tail",
+        "topic_term_candidates.id",
+        "topic_term_candidates.started_at_units",
+        "topic_term_candidates.updated_at_units",
+        "topic_term_candidates.expires_at_units",
+        "topic_term_mining_state.input_units",
     },
 }
 
@@ -136,6 +137,7 @@ EXPECTED_CODED_ENUM_COLUMNS = {
     "llm_jobs.operation": LlmOperation,
     "llm_jobs.state": LlmState,
     "topic_page_labels.label": TopicPageLabel,
+    "topic_page_labels.source": PageLabelSource,
 }
 
 EXPECTED_PROJECT_SECOND_COLUMNS = {
@@ -147,30 +149,14 @@ EXPECTED_PROJECT_SECOND_COLUMNS = {
         "get_url_states.last_processing_success_at",
         "sweep_state.sweep_started_at",
         "topic_page_labels.created_at",
+        "topic_term_candidates.reviewed_at",
     },
     True: {
         "apex_rate_limit_windows.window_ends_at",
         "crawl_plans.next_run_at",
         "llm_jobs.claim_expires_at",
-        "site_ai_frontend_release_manifests.superseded_until",
     },
 }
-
-EXPECTED_POSTGRESQL_SERIAL_COLUMNS = {
-    "SMALLSERIAL": {"content_type_codes.id"},
-    "SERIAL": {
-        "apex_domains.id",
-        "artifact_files.id",
-        "crawl_plans.id",
-        "full_domains.id",
-        "llm_jobs.id",
-        "site_ai_packages.id",
-        "topic_page_labels.id",
-        "topic_term_candidates.id",
-    },
-    "BIGSERIAL": set(),
-}
-
 
 def test_fresh_schema_contains_only_the_final_table_set() -> None:
     assert set(Base.metadata.tables) == EXPECTED_TABLES
@@ -194,9 +180,9 @@ def test_every_persisted_time_point_uses_project_second() -> None:
     defaults: set[str] = set()
     for table in Base.metadata.sorted_tables:
         for column in table.columns:
-            assert not isinstance(column.type, sa.DateTime), (
-                f"{table.name}.{column.name} stores a timestamp"
-            )
+            assert not isinstance(
+                column.type, sa.DateTime
+            ), f"{table.name}.{column.name} stores a timestamp"
             if isinstance(column.type, ProjectSecond):
                 identity = f"{table.name}.{column.name}"
                 actual[column.type.deadline].add(identity)
@@ -234,7 +220,9 @@ def test_coded_enums_are_reviewed_signed_smallints_not_postgresql_enums() -> Non
     for table in Base.metadata.sorted_tables:
         for column in table.columns:
             if isinstance(column.type, Enum):
-                raise AssertionError(f"{table.name}.{column.name} uses a PostgreSQL enum")
+                raise AssertionError(
+                    f"{table.name}.{column.name} uses a PostgreSQL enum"
+                )
             if isinstance(column.type, SignedInt16Enum):
                 actual[f"{table.name}.{column.name}"] = column.type.enum_type
                 assert type(column.type.impl) is SignedInt16
@@ -253,48 +241,3 @@ def test_integer_foreign_keys_have_the_same_width_as_their_targets() -> None:
                 f"{foreign_key.parent.table.name}.{foreign_key.parent.name} -> "
                 f"{foreign_key.column.table.name}.{foreign_key.column.name}"
             )
-
-
-def test_postgresql_uses_only_the_reviewed_serial_widths() -> None:
-    actual: dict[str, str] = {}
-    for table in Base.metadata.sorted_tables:
-        for line in postgresql_table_ddl(table.name).splitlines():
-            tokens = line.strip().rstrip(",").split()
-            if len(tokens) >= 2 and tokens[1] in EXPECTED_POSTGRESQL_SERIAL_COLUMNS:
-                actual[f"{table.name}.{tokens[0].strip(chr(34))}"] = tokens[1]
-    expected = {
-        column: serial
-        for serial, columns in EXPECTED_POSTGRESQL_SERIAL_COLUMNS.items()
-        for column in columns
-    }
-    assert actual == expected
-
-
-def test_only_get_and_post_url_ids_use_cached_postgresql_identity() -> None:
-    actual: dict[str, int | None] = {}
-    for table in Base.metadata.sorted_tables:
-        for column in table.columns:
-            if column.identity is not None:
-                actual[f"{table.name}.{column.name}"] = column.identity.cache
-
-    assert set(actual) == CACHED_IDENTITY_COLUMNS == {"get_urls.id", "post_urls.id"}
-    assert set(actual.values()) == {HIGH_THROUGHPUT_SEQUENCE_CACHE} == {1024}
-    assert set(SEQUENCE_CACHE_BY_COLUMN) == {
-        "apex_domains.id",
-        "artifact_files.id",
-        "content_type_codes.id",
-        "crawl_plans.id",
-        "full_domains.id",
-        "get_urls.id",
-        "llm_jobs.id",
-        "post_urls.id",
-        "site_ai_packages.id",
-        "topic_page_labels.id",
-        "topic_term_candidates.id",
-    }
-    assert {
-        "artifacts.id",
-        "get_captures.id",
-        "get_url_states.url_id",
-        "post_captures.id",
-    }.issubset(EXPLICIT_ID_COLUMNS_WITHOUT_SEQUENCE)

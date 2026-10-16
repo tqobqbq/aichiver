@@ -1,439 +1,367 @@
 from __future__ import annotations
 
+import json
 import math
+from dataclasses import asdict
 
 import pytest
 
 from aichiver.learning.topic.term_mining import (
-    CORPUS_NOT_READY,
-    INSUFFICIENT_POSITIVE_DOCUMENT_FREQUENCY,
-    LOW_INTERNAL_COHESION,
-    MinedDocument,
-    NOT_OBSERVED,
-    OUTSIDE_TOP_K,
+    INSUFFICIENT_BACKGROUND_EXPOSURE,
+    INSUFFICIENT_POSITIVE_EXPOSURE,
+    INSUFFICIENT_POSITIVE_WEIGHT,
+    LOW_RATE_LIFT,
+    LOW_SUPPORT,
+    QUALIFIED,
+    TermEvidence,
     TermMiningParameters,
-    mine_term_report,
-    weighted_log_odds_z,
+    decay_factor,
+    exposure_increment,
+    score_term,
+    term_lifetime_units,
 )
-from aichiver.extract.primitives.lexical import normalize_text
 
 
-def _doc(text: str, score: int) -> MinedDocument:
-    return MinedDocument(text=text, topic_score=score, document_key=text)
-
-
-def _mine_terms(documents: list[MinedDocument], params: TermMiningParameters):
-    return list(mine_term_report(documents, params).selected_terms)
-
-
-def _outcome(report, term: str):
-    key = normalize_text(term)
-    return next((outcome for outcome in report.outcomes if outcome.term == key), None)
-
-
-def test_weighted_log_odds_positive_when_term_favors_positive_corpus() -> None:
-    z = weighted_log_odds_z(positive_freq=40, background_freq=1, positive_total=50, background_total=50, prior=0.01)
-    assert z > 0
-
-
-def test_weighted_log_odds_symmetry_sign_flips() -> None:
-    forward = weighted_log_odds_z(
-        positive_freq=40,
-        background_freq=2,
-        positive_total=50,
-        background_total=50,
-        prior=0.5,
+def _evidence(term: str = "マリア様がみてる", **values: float) -> TermEvidence:
+    return TermEvidence(
+        term=term,
+        **{
+            "positive_weight": 12.0,
+            "background_weight": 1.0,
+            "positive_exposure": 1024.0,
+            "background_exposure": 1024.0,
+            **values,
+        },
     )
-    reverse = weighted_log_odds_z(
-        positive_freq=2,
-        background_freq=40,
-        positive_total=50,
-        background_total=50,
-        prior=0.5,
+
+
+@pytest.mark.parametrize("half_life", [1.0, 17.0, 100_000.0])
+def test_decay_halves_at_the_half_life(half_life: float) -> None:
+    assert decay_factor(0, half_life) == 1.0
+    assert decay_factor(int(half_life), half_life) == pytest.approx(0.5)
+    assert decay_factor(int(half_life * 2), half_life) == pytest.approx(0.25)
+
+
+def test_exposure_uses_the_end_of_the_block() -> None:
+    assert exposure_increment(3, 1.0) == 1.75
+
+
+@pytest.mark.parametrize("half_life", [1.0, 7.0, 100_000.0])
+def test_batch_exposure_matches_an_independent_per_unit_update(half_life: float) -> None:
+    single_step = 2 ** (-1 / half_life)
+    exposure = 0.0
+    for _ in range(31):
+        exposure = exposure * single_step + 1
+
+    assert exposure_increment(31, half_life) == pytest.approx(exposure)
+
+
+@pytest.mark.parametrize("left,right", [(0, 9), (5, 7), (4096, 3), (4096, 4096)])
+@pytest.mark.parametrize("half_life", [1.0, 128.0, 1e308])
+def test_exposure_is_independent_of_batch_partition(
+    left: int, right: int, half_life: float,
+) -> None:
+    combined = (
+        exposure_increment(left, half_life) * decay_factor(right, half_life)
+        + exposure_increment(right, half_life)
     )
-    assert forward == pytest.approx(-reverse, rel=1e-9)
 
-
-def test_weighted_log_odds_rarer_evidence_has_smaller_magnitude() -> None:
-    strong = weighted_log_odds_z(
-        positive_freq=40,
-        background_freq=1,
-        positive_total=50,
-        background_total=50,
-        prior=0.5,
+    assert combined == pytest.approx(
+        exposure_increment(left + right, half_life), rel=1e-12,
     )
-    weak = weighted_log_odds_z(positive_freq=4, background_freq=1, positive_total=50, background_total=50, prior=0.5)
-    assert abs(strong) > abs(weak)
 
 
-def test_mine_terms_surfaces_word_that_marks_positive_corpus() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=10)
-    docs = [
-        _doc("marimite yamayurikai student council story", 90) for _ in range(6)
-    ]
-    docs += [_doc("generic unrelated shopping cart checkout", 5) for _ in range(6)]
-
-    terms = {t.term: t for t in _mine_terms(docs, params)}
-
-    assert "marimite" in terms
-    assert terms["marimite"].positive_doc_freq >= 3
-    assert terms["marimite"].positive_occurrences == 6
-    assert terms["marimite"].background_occurrences == 0
-    assert terms["marimite"].score > 0
+def test_extreme_half_lives_do_not_break_empty_or_single_unit_inputs() -> None:
+    for half_life in (5e-324, 1e308):
+        assert exposure_increment(0, half_life) == 0.0
+        assert exposure_increment(1, half_life) == 1.0
+        assert decay_factor(0, half_life) == 1.0
+    assert decay_factor(1, 5e-324) == 0.0
+    assert exposure_increment(4096, 5e-324) == 1.0
+    assert decay_factor(1, 1e308) == 1.0
+    assert exposure_increment(4096, 1e308) == pytest.approx(4096)
 
 
-def test_mine_terms_compares_occurrence_counts_in_both_corpora() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=10)
-    docs = [
-        _doc("common common common common topical", 90) for _ in range(6)
-    ]
-    docs += [
-        _doc("common common common common unrelated", 5) for _ in range(6)
-    ]
+@pytest.mark.parametrize("distance", [17, 22, 25, 37, 56])
+def test_lifetime_does_not_prune_a_rounded_exact_threshold_early(distance: int) -> None:
+    parameters = TermMiningParameters(half_life_units=100_000, prune_weight=0.5)
+    support = decay_factor(distance, parameters.half_life_units)
+    expected = 100_000 - distance
 
-    terms = {term.term for term in _mine_terms(docs, params)}
-
-    assert "topical" in terms
-    assert "common" not in terms
+    assert support * decay_factor(expected, parameters.half_life_units) == 0.5
+    assert term_lifetime_units(support, parameters, 2 ** 63 - 1) == expected
+    assert support * decay_factor(expected + 1, parameters.half_life_units) < 0.5
 
 
-def test_mine_terms_requires_rare_background_document_rate() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=10)
-    docs = [_doc("topic topic topic", 90) for _ in range(6)]
-    docs += [_doc("topic topic", 5) for _ in range(6)]
-
-    assert "topic" not in {term.term for term in _mine_terms(docs, params)}
-
-
-def test_mine_terms_needs_background_evidence() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3)
-    docs = [_doc("marimite story", 90) for _ in range(6)]
-
-    assert _mine_terms(docs, params) == []
-
-
-def test_mine_terms_requires_independent_document_support() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=10)
-    docs = [_doc("repeated repeated repeated marimite", 90)]
-    docs += [_doc("marimite yamayurikai", 90) for _ in range(2)]
-    docs += [_doc("noise", 5) for _ in range(3)]
-
-    terms = {term.term: term for term in _mine_terms(docs, params)}
-
-    assert "repeated" not in terms
-    assert "marimite" in terms
-    assert terms["marimite"].positive_doc_freq == 3
-
-
-def test_mine_terms_supports_unicode_words_in_spaced_scripts() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=10)
-    docs = [_doc("маримите розарий история", 90) for _ in range(4)]
-    docs += [_doc("магазин корзина доставка", 5) for _ in range(4)]
-
-    terms = {t.term for t in _mine_terms(docs, params)}
-
-    assert "розарий" in terms
-    assert "корзина" not in terms
-
-
-def test_mine_terms_ignores_documents_in_the_grey_band() -> None:
-    params = TermMiningParameters(positive_threshold=70, background_threshold=20, min_positive_doc_freq=2)
-    docs = [_doc("greyband marimite", 50) for _ in range(5)]  # neither corpus
-    docs += [_doc("marimite yamayurikai", 90) for _ in range(3)]
-    docs += [_doc("noise page", 5) for _ in range(3)]
-
-    terms = {t.term for t in _mine_terms(docs, params)}
-    # greyband-only word never reaches the positive corpus
-    assert "greyband" not in terms
-
-
-def test_mine_terms_discovers_cjk_ngram_with_free_boundaries() -> None:
-    params = TermMiningParameters(
-        min_positive_doc_freq=3,
-        min_grapheme_ngram=2,
-        max_grapheme_ngram=4,
-        min_boundary_entropy=0.5,
-        top_k=20,
+@pytest.mark.parametrize("max_units", [0, 1, 257])
+@pytest.mark.parametrize(
+    "half_life,prune_weight,support",
+    [
+        (1.0, 0.5, 0.0),
+        (1.0, 0.5, math.nextafter(0.5, 0.0)),
+        (1.0, 0.5, 0.5),
+        (0.3, 0.5, 8.0),
+        (7.0, 0.5, 2.0),
+        (1.0, 5e-324, 5e-323),
+    ],
+)
+def test_lifetime_matches_exhaustive_retention_within_the_clock_limit(
+    half_life: float, prune_weight: float, support: float, max_units: int,
+) -> None:
+    parameters = TermMiningParameters(
+        half_life_units=half_life, prune_weight=prune_weight,
     )
-    # 玛丽美帆 appears surrounded by DIFFERENT characters each time -> free boundaries;
-    # its sub-grams (玛丽美, 丽美帆, ...) each have one locked side and must be rejected.
-    positive_bodies = [
-        "今天玛丽美帆很好",
-        "看到玛丽美帆真棒",
-        "喜欢玛丽美帆故事",
-        "阅读玛丽美帆漫画",
-    ]
-    docs = [_doc(body, 90) for body in positive_bodies]
-    docs += [_doc("购物车结账页面", 5) for _ in range(4)]
-
-    terms = {t.term: t for t in _mine_terms(docs, params)}
-
-    assert "玛丽美帆" in terms
-    assert terms["玛丽美帆"].kind == "no_space"
-    # sub-grams have a locked boundary (zero accessor variety) -> rejected
-    assert "玛丽美" not in terms
-    assert "丽美帆" not in terms
-
-
-def test_mine_terms_accepts_standalone_no_space_run() -> None:
-    params = TermMiningParameters(
-        min_positive_doc_freq=3,
-        min_grapheme_ngram=2,
-        max_grapheme_ngram=4,
-        min_boundary_entropy=0.5,
+    expected = max(
+        (
+            units for units in range(max_units + 1)
+            if support * decay_factor(units, half_life) >= prune_weight
+        ),
+        default=-1,
     )
-    docs = [_doc("玛丽美帆", 90) for _ in range(4)]
-    docs += [_doc("购物车结账", 5) for _ in range(4)]
 
-    terms = {term.term: term for term in _mine_terms(docs, params)}
-
-    assert "玛丽美帆" in terms
-    assert terms["玛丽美帆"].boundary_entropy == float("inf")
+    assert term_lifetime_units(support, parameters, max_units) == expected
 
 
-def test_mine_terms_handles_thai_no_space_runs() -> None:
-    params = TermMiningParameters(
-        min_positive_doc_freq=3,
-        min_grapheme_ngram=2,
-        max_grapheme_ngram=4,
+@pytest.mark.parametrize("support", [1.0, 1e308])
+def test_lifetime_handles_subnormal_pruning_and_actual_decay_underflow(
+    support: float,
+) -> None:
+    parameters = TermMiningParameters(half_life_units=1, prune_weight=5e-324)
+
+    assert term_lifetime_units(support, parameters, 2 ** 63 - 1) == 1074
+
+
+def test_lifetime_caps_a_half_life_whose_logarithmic_estimate_would_overflow() -> None:
+    parameters = TermMiningParameters(half_life_units=1e308)
+    limit = 2 ** 63 - 1
+
+    assert term_lifetime_units(2.0, parameters, limit) == limit
+
+
+def test_lifetime_allows_instant_decay_with_a_subnormal_half_life() -> None:
+    parameters = TermMiningParameters(half_life_units=5e-324)
+
+    assert term_lifetime_units(1.0, parameters, 2 ** 63 - 1) == 0
+
+
+@pytest.mark.parametrize("half_life,support", [(1e18, 0.5), (2 ** 60, 1.0)])
+def test_lifetime_finds_the_end_of_floating_point_plateaus(
+    half_life: float, support: float,
+) -> None:
+    parameters = TermMiningParameters(half_life_units=half_life)
+    lifetime = term_lifetime_units(support, parameters, 2 ** 63 - 1)
+
+    assert lifetime > 0
+    assert support * decay_factor(lifetime, half_life) >= parameters.prune_weight
+    assert support * decay_factor(lifetime + 1, half_life) < parameters.prune_weight
+
+
+def test_score_preserves_raw_values_and_reports_descriptive_smoothed_rates() -> None:
+    evidence = _evidence()
+    result = score_term(evidence, TermMiningParameters())
+
+    assert result.term == evidence.term
+    for name in ("positive_weight", "background_weight",
+                 "positive_exposure", "background_exposure"):
+        assert getattr(result, name) == getattr(evidence, name)
+    assert result.positive_rate == pytest.approx(12.5 / 1025)
+    assert result.background_rate == pytest.approx(1.5 / 1025)
+    assert result.rate_lift == pytest.approx(12.5 / 1.5)
+    assert result.score == pytest.approx(math.log2(12.5 / 1.5))
+    assert result.qualified is True
+    assert result.reason == QUALIFIED
+    assert set(asdict(result)) == {
+        "term", "positive_weight", "background_weight",
+        "positive_exposure", "background_exposure",
+        "positive_rate", "background_rate", "rate_lift", "score",
+        "qualified", "reason",
+    }
+
+
+@pytest.mark.parametrize(
+    "field,reason",
+    [
+        ("positive_exposure", INSUFFICIENT_POSITIVE_EXPOSURE),
+        ("background_exposure", INSUFFICIENT_BACKGROUND_EXPOSURE),
+    ],
+)
+@pytest.mark.parametrize("exposure", [0.0, 255.0, 256.0 - 1e-9])
+def test_cold_start_leaves_comparison_rates_absent(
+    field: str, reason: str, exposure: float,
+) -> None:
+    result = score_term(_evidence(**{field: exposure}), TermMiningParameters())
+
+    assert result.qualified is False
+    assert result.reason == reason
+    assert result.positive_rate is None
+    assert result.background_rate is None
+    assert result.rate_lift is None
+    assert result.score is None
+    json.dumps(asdict(result), allow_nan=False)
+
+
+def test_no_evidence_cannot_create_a_topic_association() -> None:
+    result = score_term(TermEvidence("空", 0, 0, 0, 0), TermMiningParameters())
+
+    assert result.qualified is False
+    assert result.reason == LOW_SUPPORT
+    assert result.score is None
+
+
+def test_observed_zero_background_is_smoothed_after_sufficient_exposure() -> None:
+    result = score_term(_evidence(background_weight=0), TermMiningParameters())
+
+    assert result.qualified is True
+    assert result.background_rate == pytest.approx(0.5 / 1025)
+    assert result.rate_lift == pytest.approx(25)
+    assert math.isfinite(result.score)
+
+
+def test_rate_lift_accounts_for_different_corpus_exposure() -> None:
+    evidence = _evidence(
+        positive_weight=9.5,
+        background_weight=0.5,
+        positive_exposure=9999,
+        background_exposure=999,
     )
-    docs = [_doc("ภาษา", 90) for _ in range(4)]
-    docs += [_doc("ร้านค้า", 5) for _ in range(4)]
+    result = score_term(evidence, TermMiningParameters())
 
-    terms = {term.term for term in _mine_terms(docs, params)}
+    assert result.rate_lift == 1
+    assert result.score == 0
+    assert result.qualified is False
+    assert result.reason == LOW_RATE_LIFT
 
-    assert "ภาษา" in terms
 
-
-def test_mine_terms_keeps_mixed_no_space_run_together() -> None:
-    params = TermMiningParameters(
-        min_positive_doc_freq=3,
-        min_grapheme_ngram=3,
-        max_grapheme_ngram=3,
-        min_boundary_entropy=0.0,
-        top_k=20,
+def test_swapping_corpora_reverses_the_log_association() -> None:
+    evidence = _evidence(background_weight=4, background_exposure=2048)
+    opposite = TermEvidence(
+        evidence.term, evidence.background_weight, evidence.positive_weight,
+        evidence.background_exposure, evidence.positive_exposure,
     )
-    docs = [_doc("第2章", 90) for _ in range(4)]
-    docs += [_doc("购物车结账", 5) for _ in range(4)]
+    forward = score_term(evidence, TermMiningParameters())
+    reverse = score_term(opposite, TermMiningParameters())
 
-    terms = {term.term for term in _mine_terms(docs, params)}
-
-    assert "第2章" in terms
-
-
-def test_mine_terms_never_labels_pure_word_ngram_as_no_space() -> None:
-    params = TermMiningParameters(
-        min_positive_doc_freq=3,
-        min_grapheme_ngram=3,
-        max_grapheme_ngram=3,
-        min_boundary_entropy=0.0,
-        top_k=100,
-    )
-    positive = [
-        _doc("甲afoob乙", 90),
-        _doc("丙cfooc丁", 90),
-        _doc("戊efood己", 90),
-        _doc("庚gfooh辛", 90),
-    ]
-    docs = positive + [_doc("购物车结账页面", 5) for _ in range(4)]
-
-    report = mine_term_report(docs, params)
-
-    outcome = _outcome(report, "foo")
-    assert outcome is None or outcome.kind != "no_space"
+    assert forward.score == -reverse.score
+    assert forward.rate_lift == pytest.approx(1 / reverse.rate_lift)
+    assert forward.qualified is True
+    assert reverse.reason == LOW_RATE_LIFT
 
 
-def test_mine_terms_rejects_cjk_ngram_locked_inside_a_fixed_context() -> None:
-    # 美帆 always appears glued inside 玛丽美帆X -> low boundary entropy on the left
-    params = TermMiningParameters(
-        min_positive_doc_freq=3,
-        min_grapheme_ngram=2,
-        max_grapheme_ngram=2,
-        min_boundary_entropy=1.0,
-        top_k=20,
-    )
-    docs = [_doc("玛丽美帆好", 90) for _ in range(3)]
-    docs += [_doc("玛丽美帆棒", 90) for _ in range(3)]
-    docs += [_doc("其它内容", 5) for _ in range(3)]
-
-    terms = {t.term for t in _mine_terms(docs, params)}
-    # 丽美 is always preceded by 玛 and followed by 帆 -> zero-entropy boundaries -> rejected
-    assert "丽美" not in terms
-
-
-def test_mine_terms_treats_complete_cjk_run_edges_as_word_boundaries() -> None:
-    params = TermMiningParameters(
-        min_positive_doc_freq=3,
-        min_grapheme_ngram=2,
-        max_grapheme_ngram=4,
-        min_boundary_entropy=0.5,
-        top_k=20,
-    )
-    docs = [_doc("玛丽美帆", 90) for _ in range(4)]
-    docs += [_doc("购物车结账", 5) for _ in range(4)]
-
-    terms = {term.term for term in _mine_terms(docs, params)}
-
-    assert "玛丽美帆" in terms
-    assert "玛丽美" not in terms
-    assert "丽美帆" not in terms
-    assert "丽美" not in terms
-
-
-def test_mine_terms_is_deterministic_and_top_k_bounded() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=2, top_k=3)
-    docs = [
-        _doc(f"alpha beta gamma delta epsilon term{i % 4}", 90)
-        for i in range(8)
-    ]
-    docs += [_doc("noise", 5) for _ in range(4)]
-
-    first = _mine_terms(docs, params)
-    second = _mine_terms(list(reversed(docs)), params)
-
-    assert [t.term for t in first] == [t.term for t in second]
-    assert len(first) <= 3
-    # sorted by score descending
-    assert all(first[i].score >= first[i + 1].score for i in range(len(first) - 1))
-
-
-def test_mine_terms_empty_positive_corpus_returns_nothing() -> None:
+def test_equal_and_below_threshold_support_are_not_rounded_together() -> None:
     params = TermMiningParameters()
-    docs = [_doc("only background", 5) for _ in range(5)]
-    assert _mine_terms(docs, params) == []
+    below = score_term(_evidence(positive_weight=3 - 1e-9), params)
+    equal = score_term(_evidence(positive_weight=3, background_weight=0), params)
+
+    assert below.reason == INSUFFICIENT_POSITIVE_WEIGHT
+    assert equal.qualified is True
 
 
-def test_mining_report_discovers_word_phrases_with_split_pmi() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=100)
-    docs = [_doc(f"lillian academy story volume{i}", 90) for i in range(6)]
-    docs += [_doc(f"generic checkout shipping page{i}", 5) for i in range(6)]
-
-    outcome = _outcome(mine_term_report(docs, params), "lillian academy")
-
-    assert outcome is not None
-    assert outcome.qualified is True
-    assert outcome.kind == "phrase"
-    assert outcome.evidence is not None
-    assert outcome.evidence.internal_cohesion > 0.0
-
-
-def test_split_pmi_uses_length_matched_sequence_opportunities() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=100)
-    docs = [_doc("alpha beta gamma", 90) for _ in range(3)]
-    docs += [_doc("unrelated checkout shipping", 5) for _ in range(3)]
-
-    outcome = _outcome(mine_term_report(docs, params), "alpha beta")
-
-    assert outcome is not None and outcome.evidence is not None
-    # P(term)=3/6, P(alpha)=P(beta)=3/9, so PMI is log2(4.5).
-    assert outcome.evidence.internal_cohesion == pytest.approx(math.log2(4.5))
-
-
-def test_mining_report_rejects_accidental_phrase_by_internal_cohesion() -> None:
-    params = TermMiningParameters(
-        min_positive_doc_freq=3,
-        min_internal_cohesion=0.0,
-        top_k=100,
+def test_exact_exposure_and_lift_thresholds_are_inclusive() -> None:
+    params = TermMiningParameters()
+    exposure = score_term(
+        _evidence(positive_exposure=256, background_exposure=256), params,
     )
-    docs = [
-        _doc("alpha alpha alpha alpha alpha beta beta beta beta beta topic", 90)
-        for _ in range(4)
-    ]
-    docs += [_doc("unrelated checkout", 5) for _ in range(4)]
-
-    outcome = _outcome(mine_term_report(docs, params), "alpha beta")
-
-    assert outcome is not None
-    assert outcome.qualified is False
-    assert outcome.reason == LOW_INTERNAL_COHESION
-    assert outcome.evidence is not None
-    assert outcome.evidence.internal_cohesion < 0.0
-
-
-def test_mining_report_discovers_eight_grapheme_no_space_term() -> None:
-    term = "甲乙丙丁戊己庚辛"
-    docs = [_doc(term, 90) for _ in range(4)]
-    docs += [_doc("购物车结账页面", 5) for _ in range(4)]
-
-    outcome = _outcome(mine_term_report(
-        docs,
-        TermMiningParameters(min_positive_doc_freq=3, top_k=100),
-    ), term)
-
-    assert outcome is not None
-    assert outcome.qualified is True
-    assert outcome.kind == "no_space"
-    assert outcome.evidence is not None
-    assert outcome.evidence.boundary_entropy == float("inf")
-
-
-def test_top_k_is_queue_selection_not_negative_evidence() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=1)
-    docs = [_doc("alpha beta gamma zeta", 90) for _ in range(5)]
-    docs += [_doc("unrelated checkout", 5) for _ in range(5)]
-
-    report = mine_term_report(docs, params, tracked_terms=("zeta", "missing"))
-    outside = _outcome(report, "zeta")
-    missing = _outcome(report, "missing")
-
-    assert len(report.selected_terms) == 1
-    assert outside is not None
-    assert outside.qualified is True
-    assert outside.selected is False
-    assert outside.reason == OUTSIDE_TOP_K
-    assert missing is not None
-    assert missing.reason == NOT_OBSERVED
-
-
-def test_corpus_not_ready_has_explicit_outcome_without_candidates() -> None:
-    report = mine_term_report(
-        [_doc("rosarium story", 90)],
-        TermMiningParameters(),
-        tracked_terms=("rosarium",),
-    )
-
-    assert report.corpus_ready is False
-    assert report.selected_terms == ()
-    outcome = _outcome(report, "rosarium")
-    assert outcome is not None
-    assert outcome.reason == CORPUS_NOT_READY
-
-
-def test_background_only_vocabulary_is_streamed_except_tracked_terms() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=20)
-    docs = [_doc("signal", 90) for _ in range(4)]
-    docs += [_doc(f"backgroundword{index}", 5) for index in range(200)]
-
-    untracked = mine_term_report(docs, params)
-    tracked = mine_term_report(
-        docs,
+    lift = score_term(
+        _evidence(
+            positive_weight=4, background_weight=1,
+            positive_exposure=511, background_exposure=511,
+        ),
         params,
-        tracked_terms=("backgroundword17",),
     )
 
-    assert untracked.first_pass_candidate_count == 1
-    assert tracked.first_pass_candidate_count == 2
-    outcome = _outcome(tracked, "backgroundword17")
-    assert outcome is not None and outcome.evidence is not None
-    assert outcome.reason == INSUFFICIENT_POSITIVE_DOCUMENT_FREQUENCY
-    assert outcome.evidence.positive_doc_freq == 0
-    assert outcome.evidence.background_doc_freq == 1
+    assert exposure.qualified is True
+    assert lift.rate_lift == 3
+    assert lift.qualified is True
 
 
-def test_fixed_fold_stability_uses_disjoint_document_keys() -> None:
-    params = TermMiningParameters(min_positive_doc_freq=3, top_k=20)
-    docs = [
-        MinedDocument("rosarium story", 90, document_key=f"positive-{index}")
-        for index in range(60)
-    ]
-    docs += [
-        MinedDocument("generic checkout", 5, document_key=f"background-{index}")
-        for index in range(60)
-    ]
+@pytest.mark.parametrize(
+    "positive,background,positive_exposure,background_exposure",
+    [(4, 1, 415, 415), (8.5, 1.5, 623, 415)],
+)
+def test_exact_lift_threshold_survives_non_binary_exposure_denominators(
+    positive: float, background: float,
+    positive_exposure: float, background_exposure: float,
+) -> None:
+    result = score_term(
+        _evidence(
+            positive_weight=positive,
+            background_weight=background,
+            positive_exposure=positive_exposure,
+            background_exposure=background_exposure,
+        ),
+        TermMiningParameters(),
+    )
 
-    outcome = _outcome(mine_term_report(docs, params), "rosarium")
+    assert result.rate_lift == 3
+    assert result.qualified is True
 
-    assert outcome is not None and outcome.evidence is not None
-    assert outcome.evidence.eligible_fold_count == params.fixed_fold_count
-    assert outcome.evidence.qualified_fold_count == params.fixed_fold_count
-    assert outcome.evidence.fixed_fold_stable is True
+
+@pytest.mark.parametrize(
+    "positive,qualified",
+    [(4.0, True), (math.nextafter(4.0, 0.0), False),
+     (math.nextafter(4.0, math.inf), True)],
+)
+def test_one_ulp_boundary_is_compared_without_relaxing_the_lift_threshold(
+    positive: float, qualified: bool,
+) -> None:
+    exposure = 415.0 + 2 ** -43
+    result = score_term(
+        _evidence(
+            positive_weight=positive, background_weight=1,
+            positive_exposure=exposure, background_exposure=exposure,
+        ),
+        TermMiningParameters(),
+    )
+
+    assert result.qualified is qualified
+    assert result.reason == (QUALIFIED if qualified else LOW_RATE_LIFT)
+
+
+def test_thresholds_measure_decayed_mass_instead_of_raw_event_counts() -> None:
+    params = TermMiningParameters()
+    three = exposure_increment(3, params.half_life_units)
+    four = exposure_increment(4, params.half_life_units)
+    first_exposure = exposure_increment(256, params.half_life_units)
+    next_exposure = exposure_increment(257, params.half_life_units)
+
+    assert three < params.min_positive_weight < four
+    assert first_exposure < params.min_exposure_units < next_exposure
+    assert score_term(
+        _evidence(positive_weight=three), params,
+    ).reason == INSUFFICIENT_POSITIVE_WEIGHT
+    assert score_term(
+        _evidence(positive_weight=four, background_weight=0), params,
+    ).qualified is True
+
+
+def test_aging_can_disqualify_a_previously_qualified_term() -> None:
+    params = TermMiningParameters()
+    evidence = _evidence(
+        positive_weight=8, background_weight=0,
+        positive_exposure=4096, background_exposure=4096,
+    )
+    factor = decay_factor(200_000, params.half_life_units)
+    aged = TermEvidence(
+        evidence.term,
+        evidence.positive_weight * factor,
+        evidence.background_weight * factor,
+        evidence.positive_exposure * factor,
+        evidence.background_exposure * factor,
+    )
+
+    assert score_term(evidence, params).qualified is True
+    assert score_term(aged, params).reason == INSUFFICIENT_POSITIVE_WEIGHT
+
+
+def test_extreme_finite_evidence_never_emits_infinity_or_nan() -> None:
+    params = TermMiningParameters()
+    evidence = _evidence(
+        positive_weight=1e308, background_weight=0,
+        positive_exposure=1e308, background_exposure=1e308,
+    )
+    result = score_term(evidence, params)
+
+    assert result.qualified is True
+    assert result.rate_lift is None
+    assert math.isfinite(result.score)
+    json.dumps(asdict(result), allow_nan=False)

@@ -10,7 +10,11 @@ from aichiver.db.roles import (
     quoted_database_role,
     set_sqlalchemy_owner_role,
 )
-from aichiver.settings import get_settings
+from aichiver.infra.database_maintenance import (
+    MIGRATION_BOOTSTRAP_LOCK_ID,
+    acquire_migration_transaction_lock,
+)
+from aichiver.config import get_settings
 
 config = context.config
 settings = get_settings()
@@ -33,6 +37,10 @@ def run_migrations_offline() -> None:
     with context.begin_transaction():
         context.execute(
             f"SET ROLE {quoted_database_role(settings.database_owner_role)}"
+        )
+        context.execute(
+            "SELECT pg_advisory_xact_lock("
+            f"{MIGRATION_BOOTSTRAP_LOCK_ID[0]}, {MIGRATION_BOOTSTRAP_LOCK_ID[1]})"
         )
         context.run_migrations()
 
@@ -59,6 +67,7 @@ def _run_migrations(connection) -> None:
         # SET ROLE executes SQL, so it must be inside the transaction Alembic
         # owns; otherwise SQLAlchemy can leave the migration in an outer tx.
         set_sqlalchemy_owner_role(connection, settings.database_owner_role)
+        acquire_migration_transaction_lock(connection)
         context.run_migrations()
 
 

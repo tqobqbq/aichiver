@@ -1,6 +1,5 @@
 from aichiver.extract import readable_text
 from aichiver.extract.readable_text import (
-    READABLE_TEXT_EXTRACTION_DESCRIPTOR,
     readable_text_and_signal,
     readable_text_preview,
     readability_signal,
@@ -269,14 +268,3 @@ def test_readability_signal_records_boilerpipe_inspired_text_block_density_witho
     }
     assert "digest" not in repr(signal["text_block_density_profile"])
     assert "first useful paragraph" not in str(signal["text_block_density_profile"])
-
-
-def test_readable_text_extraction_descriptor_is_versioned() -> None:
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["extractor"] == "aichiver-readable-html-text-fallback"
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["version"] == "2026-07-29.1"
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["template_noise_policy"] == (
-        "skip_non_content_tags_and_template_regions"
-    )
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["retention_policy"] == "diagnostic_response_only"
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["content_indexing"] == "disabled"
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["search_surface"] == "metadata_only_not_body_index"

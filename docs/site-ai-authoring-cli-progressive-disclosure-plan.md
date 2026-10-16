@@ -1,253 +1,166 @@
-# 主线三：真实 LLM 生成 Site-AI Package 实验计划
+# 主线三：Site-AI Authoring 实验操作计划
 
-> 状态：**当前实验执行入口**，不是package/runtime的上位产品合同。
-> 最近决定：2026-08-31 JST。
-> 上位约束：`requirements-and-framework.md`、`architecture.md`、`site-ai-package-runtime-contract.md`、`script-authoring.md`。
-> 原2000余行候选架构、逐轮日志和废弃checklist已压缩；完整旧正文从Git history读取。
+本文记录实验方法和操作者命令。产品契约以
+[重构决定与执行计划](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md)、
+[Runtime 合同](site-ai-package-runtime-contract.md)为准。
 
-主线三验证：在没有站点特异答案和前轮结果污染的条件下，真实Generator LLM能否使用生产等价数据、工具和Site-AI合同，
-为网站生成小而完整、可验证、可维护的确定性package。实验可以推动通用Prompt、工具和Host改进，但任何单站evaluator都不是
-正式产品的开放式语义审核器。
+2026-09 的代码重构已接入通用 `AuthoringService`、Codex adapter、冻结输入和 Operator HTTP 驱动。
+2026-10-12 开始以当前代码执行真实 CLI 实验，过程和逐轮结论见
+[`local_experiments/site_ai/pixiv/experiment-20261012.md`](../local_experiments/site_ai/pixiv/experiment-20261012.md)。
+历史轮次和单元测试不能代替当前实现的真实站点、质量或成本验收。
 
-## 1. 权威、角色与边界
+## 目标与角色
 
-- **Owner**：用户最新明确指示最高优先，可覆盖任何实验默认、笔记或结论。
-- **实验对话控制LLM**：与Owner对话、规划变量、核对证据、分类失败和维护共享实验笔记。它不充当第二个Generator，也不能把
-  推测写成已取得事实。
-- **Generator LLM**：被测模型，只负责本轮target决定、证据探索、candidate编写和同session validation repair。
-- **Host**：提供direct capabilities、无副作用candidate checker、Git commit/export、静态contract、
-  `prepare -> trial -> rollback`、严格终态和资源结算。
-- **人工package review**：决定是否Accept一个exact candidate commit；它与实验笔记治理是两个独立动作。
-- **站点evaluator**：只在单个实验内提供确定性质量信号；其URL、字段、oracle和答案不得进入下一轮Prompt、共享笔记或正式runtime。
+实验检验模型能否从普通归档和现场证据推导实体、身份、关系、版本、分页与存储行为，生成可维护的完整 package。
+Generator 负责 Discovery、candidate 和 validation repair；宿主负责 Git、真实 lifecycle validation、工作流和资源回收；
+人工审核决定是否接受 exact candidate commit。单站 evaluator 提供实验质量信号，不能替代正式 validation。
 
-package/runtime、事务、发布与安全语义始终以上位合同为准。本文件只拥有实验变量、运行顺序、评价口径、轮次记录和实验笔记治理。
+实验控制器读取完整过程、候选、结果和当前代码，分别判断应修改 Prompt、工具、宿主代码还是共享 notes。
+这项控制逻辑只在 `local_experiments/site_ai/`，不进入生产 AUTO/MANUAL notes 流程。
 
-## 2. 固定实验原则
+## 模型与配置
 
-1. **生产等价能力优先**：Generator获得正式项目数据库应用DSN与完整SQL、原packfile、focused current source/SDK/docs、
-   普通candidate、shell/Python、direct network、Web Search和显式Authoring proxy route。不得用SELECT-only、Apex scope、
-   round-local clone、旧MCP/tool broker或JSON/base64 Artifact投影代替。
-2. **SQL effect真实**：DDL/DML可在package review/activation前永久提交；Reject、validation rollback或package delete不会自动撤销。
-3. **Clean room只防评测污染**：不得暴露前轮candidate、模型输出、评价报告、失败分析、实验目录、站点答案或因前轮结果形成的
-   补丁说明。当前正式通用源码、文档、工具和已纳入baseline的通用改进可以正常可见。
-4. **初始URL只是普通观察**：已有URL/Capture不声明完整站点范围、入口族或逐项coverage义务。模型应抽样page/API/search/
-   pagination/detail/异常变体，再建立可证伪的数据模型假设。
-5. **尽早形成纵向切片**：先完成route、lifecycle、一个真实extraction/storage路径并运行checker；只为具体语义或validation缺口
-   扩大阅读和实现，不先穷举全仓库。
-6. **运行时代码确定性**：生成的package在线运行时不得调用LLM。entity、identity、relation、version、pagination、media、
-   periodic和storage必须从证据推导。
-7. **最小但完整**：不增加无consumer periodic/frontend、compatibility layer、通用abstraction、重复payload或廉价可重建cache。
-8. **基础设施失败与模型质量分开**：provider、网络、权限、进程、cleanup、数据库、validator和evaluator故障不得记为candidate语义失败。
-9. **严格Hash禁令**：Prompt、工具响应、round label、报告、模型比较和笔记不得为便利或“看起来可校验”新增hash/digest/fingerprint。
-   使用模型名、effort、round名、原始结构化字段、exact bytes和已有Git/DB identity。
-10. **Prompt准确而不替模型编排**：只固定真实目标、能力、合同和安全边界；不设置没有平台依据的工具顺序、阅读配额或人为fetch门。
+本轮实验只比较以下模型矩阵；这不是 provider 模型目录的通用限制：
 
-## 3. 模型与 effort 实验矩阵
-
-当前实验只比较：
-
-| 模型 | effort |
-|---|---|
-| `gpt-5.6-luna` | `xhigh`、`max` |
-| `gpt-5.6-terra` | `xhigh`、`max`、`ultra` |
-
-- Luna不使用`ultra`。
-- 首个稳定基线从**Luna / max**开始。
-- 优先使用足够完成任务的更小、更快组合；只有证据表明输出质量受模型或effort限制时才升级。
-- 当前处于实验阶段，**没有产品级默认组合**。实验完成、项目正式上线前，再根据质量、稳定性、时延和成本选择默认与fallback。
-- 代码中的Luna/xhigh临时默认和`Sol` allowlist不是产品决定，也不属于当前比较矩阵。
-- 同一generation conversation内不得悄悄切换模型/effort；切换必须启动新的、可区分round。
-
-## 4. 渐进式披露与直接能力
-
-Generator首先读取`site-ai-authoring-quickstart.md`，再按问题读取：
-
-- `script-authoring.md`：package、context、storage、archive、periodic和frontend；
-- `site-ai-package-runtime-contract.md`：精确operation/recovery边界；
-- `src/aichiver_site_package_sdk/`与`src/site_package_sdk/`：public types/signatures；
-- 明确暴露的Package 0 source；
-- 通过`rg`定位的`src/aichiver/site_ai/`窄实现符号。
-
-直接环境至少包括：
-
-```text
-AICHIVER_DATABASE_URL
-DATABASE_URL
-AICHIVER_ARTIFACT_PACKFILE_ROOT
-AICHIVER_CANDIDATE_ROOT
-AICHIVER_SOURCE_PATHS_JSON
-AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL
-AICHIVER_SITE_AI_AUTHORING_PROXY_TOOL
-AICHIVER_SITE_AI_AUTHORING_PROXY_POOL_JSON
-AICHIVER_GLOBAL_NOTES_PATH
-```
-
-规则：
-
-- `psql --dbname "$DATABASE_URL"`使用同一正式应用数据库；
-- 先用SQL查Artifact/Capture locator，再用普通程序读取packfile精确区间；
-- 网络命令默认direct。需要其他出口时先运行
-  `python3 "$AICHIVER_SITE_AI_AUTHORING_PROXY_TOOL" list`，再显式选择route；provider transport不自动进入模型shell；
-- 每次结构性修改后运行`python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL"`；它只做无副作用static contract检查；
-- Host最终仍对exact Git commit export独立执行完整validation，模型自检不能替代完成门；
-- candidate预置忽略`__pycache__/`与`*.py[cod]`，direct环境设置`PYTHONDONTWRITEBYTECODE=1`，最终contract仍拒绝bytecode cache；
-- Codex JSON事件只进入host-only audit；报告可汇总event/item类型、数量、失败计数和bytes，不复制思考文本、命令参数、session ID或站点数据。
-
-## 5. 实验笔记治理
-
-共享baseline为`scripts/site_packages/knowledge/global-notes.md`；每轮Generator只编辑round-local普通文件`GLOBAL_NOTES.md`。
-笔记只保存可跨站或宽泛站点类型复用、且尚未由Prompt/quickstart/正式文档表达的经验。
-
-流程：
-
-1. fresh round从当前共享baseline创建round-local文件，不读取前轮未采纳文本；
-2. Generator可以重写、合并、删除或提出通用经验；它的编辑不是自动跨轮记忆；
-3. round结束后，**实验对话控制LLM**依据本文件原则、完整过程和当前证据检查差异；
-4. 符合原则且确有新增价值时，控制LLM直接修改共享baseline；不符合时删除、改写或拒绝；
-5. 当前实验**不经过人工笔记审核、knowledge proposal promotion、内容digest复核或package Accept联动**；Owner仍可覆盖判断；
-6. 下一轮只看到控制LLM已写入的共享baseline；Generator原始notes、评价报告和对话不自动继承；
-7. `GLOBAL_NOTES.md`永远排除在candidate Git source、package commit和runtime export之外。
-
-笔记不得保存当前domain、URL、ID、selector、endpoint、字段答案、candidate code、result、cost、模型排名、失败叙事、站点evaluator规则
-或装饰性hash。允许内容必须能脱离本轮坐标独立成立。
-
-当前代码仍把round notes送入human-approved proposal/promotion；这是2026-08-31最新决定下的待执行代码债务，不能反向覆盖本节。
-
-## 6. Candidate、验证与评价
-
-Generator在普通writable candidate中工作，Git metadata对模型不可见。Host是唯一Git writer：
-
-```text
-candidate edits
-→ side-effect-free candidate checker
-→ strict terminal {action: submit|refuse, reason: ...}
-→ host commit exact tree
-→ static contract
-→ prepare(ctx)
-→ trial(ctx)
-→ root ROLLBACK
-→ optional experiment evaluator
-→ same-session repair or terminal result
-```
-
-- candidate revision只使用Git commit OID；不建立`PackageTree`、candidate digest、bytes snapshot或永久attempt ref；
-- validation feedback必须有界、站点中立，只描述candidate-owned且可操作的问题；
-- evaluator/Host自身失败时停止并修基础设施，不要求Generator盲修；
-- repair继续同一Generator session，保留未受影响的已证工作；
-- 最终package必须通过正式static/dynamic validation；单站evaluator通过不能替代正式contract。
-
-Pixiv-only实验可在人工Accept后继续做production activation、bounded live recapture/frontier和table/sample评价；该闭环只验证当前实验目标，
-不成为通用上线流程中的第二个LLM或开放式semantic oracle。
-
-## 7. 单轮执行顺序
-
-1. **冻结输入**：目标、模型/effort、代码revision/dirty baseline、Prompt profile、工具版本、数据库/packfile基线和评价口径。
-   使用exact file copy、Git status/diff和原始结构化配置确认过程中无变化，不新增内容摘要。
-2. **Preflight**：证明provider、CLI、candidate、Git、完整SQL、packfile、direct/network/proxy route和进程结算可用；no-model结果不算质量证据。
-3. **Fresh generation**：不给前轮candidate、答案或report；允许当前正式通用能力。
-4. **Host validation**：区分provider、Host、candidate、evaluator四类failure owner。
-5. **语义评价**：优先source-native identity、fact coverage、relation、version/delete recovery、pagination、正文/media、storage amplification和增量成本。
-6. **Repair或停止**：只有有界、可归因candidate问题进入同session repair；重复问题或基础设施故障停止round。
-7. **控制LLM复核**：整理原始指标、判断结论强度、维护共享notes并决定下一变量。
-8. **清理与验证**：证明model process、cgroup、run root、temporary files和无意DB资源按合同结算；正式SQL已提交effect不伪装成rollback。
-
-实验代码只放`local_experiments/`；已明确属于核心runtime的通用能力才进入`scripts/`与`src/aichiver/`。
-
-## 8. 记录与比较口径
-
-每轮至少记录可读原值：
-
-- 模型、effort、Prompt profile、代码revision/dirty baseline和round名；
-- 是否真正调用模型，Discovery/Authoring/Repair次数，elapsed time；
-- provider报告的input/cache/output/reasoning token与tool-call数量；
-- candidate文件数、Python文件数、源码bytes、表/index/constraint和Artifact使用；
-- static、dynamic、evaluator状态与failure owner；
-- source fact coverage、relation、update/delete recovery、pagination stop、正文/media、storage amplification与maintainability；
-- cleanup和不可自动回滚的数据库effect。
-
-只有目标、输入baseline、评价口径和基础设施相当时才比较。elapsed/token更低但语义不完整不算更优；高effort偶然成功也不能直接固化为产品默认。
-
-## 9. 当前实现检查点
-
-### Direct authoring 收敛
-
-当前dirty working tree已具备或正在收口：
-
-- 完整SQL、raw packfile、focused source、direct network和显式proxy route；
-- quickstart与无副作用candidate checker；
-- clean-room source选择、普通candidate、strict terminal JSON和same-session repair；
-- prompt-before-provider持久化、provider transport与model shell分离；
-- Git commit/export、static contract、rollback validation和notes不进入package source；
-- Pixiv-only `reset → seed captures → real generation → static evaluator → human package Accept → activation → bounded live evaluation`实验闭环。
-
-### 最新真实round
-
-| Round | 结果 | 证据边界 |
+| CLI | 原生 model ID | effort |
 |---|---|---|
-| `luna-max-r01` | Codex子进程被`SIGTERM`中断，无candidate | 基础设施inconclusive，不计模型/Prompt质量 |
-| `luna-max-r02` | 旧Prompt/旧audit下约69分钟首次写出约61KB candidate，主动建立user/work/tag/body/source/media/page/series/search等关系表，并包含detail、正文、media和periodic路径 | 正式输入在运行中变化且旧环境产生`__pycache__`；只证明探索落地过晚和效率问题，不进入模型排序 |
+| Codex | `gpt-6-luna` | `xhigh`、`max` |
+| Codex | `gpt-6.1-sol` | `xhigh`、`max` |
+| `claude1` | `claude-haiku-5-5`（Haiku 5.5） | `xhigh`、`max` |
+| `claude1` | `claude-sonnet-5-5`（Sonnet 5.5） | `xhigh`、`max` |
 
-r02记录形成时仍在90分钟turn内运行；它结束后的任何新事实必须由控制LLM核对原始report后再写入本表，不能仅凭process存在或中间文件推断成功。
+实验入口默认为 Haiku 5.5/max，从小而快的组合开始，依据真实质量选择后续组合。
+这个起点不构成已验证的产品默认。Provider 故障不触发隐式模型降级。
 
-### 尚未完成
+生产 adapter/model/effort 在服务启动时固定，同一会话的后续 turn 续接原 session。
+每个 turn 使用本机 CLI、认证与所选 provider transport，时间预算 18000 秒（5 小时），不向模型披露截止时间；不设工具、token 或累计生成预算。
+Codex 使用匿名隔离 CODEX_HOME；Claude 使用独立 CLAUDE_CONFIG_DIR 和 safe-mode，ultracode=false，
+保留内置工具与网络搜索，排除额外项目指令、历史、hooks 和用户插件。不同轮次不继承 CLI 会话。
 
-- notes代码尚未切换为控制LLM直接维护baseline；
-- model policy尚未与Luna/Terra矩阵对齐；
-- 最新direct/quickstart/checker路径尚无输入稳定的完整真实round；
-- 至少一个合理结果为`none/skip`的目标尚无质量证据；
-- Luna/Terra允许组合的数据不足以选择上线默认；
-- 单站evaluator仍只能证明对应target；
-- strict Hash禁令下的现有未批准用途另见`current-state-and-architecture-debt.md`。
+实验 round 在入口冻结配置、完整 Prompt、当前源码/SDK/工具/文档、初始数据和 GLOBAL_NOTES baseline。
+Discovery、authoring 和 repair 使用同一轮冻结值。改变这些实验变量应准备新 round。
 
-## 10. 历史实验保留的通用结论
+## 输入与比较边界
 
-旧Pixiv/Luna轮次仅支持以下有限结论：
+Generator 使用正式应用 DSN 和完整 SQL、原始 packfile、普通 candidate、shell/Python、网络及显式 proxy route。
+初始数据库行和 packfile 会保存为只读实验基线；运行期间正式数据库、新 capture 和 artifact 仍是可变业务数据。
+它们不被替换为 disposable database。包内 SQL、网络或文件副作用可能在 package review 前发生。
 
-- 零自定义Site-AI MCP的数据面可行；模型能使用普通SQL、packfile、exec和network探索并写candidate；
-- raw packfile直读可行，不需要base64或逐Artifact导出；
-- 初始seed不进Prompt时，模型仍可把数据库观察当普通证据；
-- Generator能自行发现detail/API/media并形成10～13表的关系化模型，Artifact可用于大型bytes；
-- same-session validation repair能改善candidate，但Host误分类和evaluator偏差会制造无效repair；
-- Git current/best比自定义PackageTree checkpoint更直接；
-- 大型单文件、重复listing state、过度表设计和晚落地是主要效率/维护风险。
+冻结源码是真正的模型只读输入，不只是报告副本。Generator 不读取前轮 candidate、输出、evaluator 答案、失败分析或本实验目录。
+初始 URL/Capture 只是已有观察，不代表网站覆盖清单。模型先读
+[quickstart](site-ai-authoring-quickstart.md)，再按问题读取作者指南、SDK、Package 0 和窄源码。
+这两份模型可读指南保持站点中立；模型矩阵、轮次和下面的站点操作命令留在本操作者文档。
 
-这些是设计信号，不是当前代码路径验收。旧round逐项elapsed、token、candidate、evaluator issue和基础设施故障从Git history读取。
+## 准备与运行一轮
 
-## 11. 下一步与实验完成门
+下列命令从仓库根目录执行，路径占位符应替换为实际绝对路径，round ID 必须尚未使用。
+先独立完成选定实验部署的 fresh schema、bootstrap 和初始 capture。Pixiv 输入配置位于
+`local_experiments/site_ai/pixiv/topic-profile.json`；初始 capture 使用正式 `serve` 配合 `seed-topic` 或 `archive-url`。
+准备快照前停止该 serve，并沿用相同数据库、package store 和 artifact 目录。
+`--prepare` 本身不重置数据库、不迁移 schema、不抓取种子，也不调用模型。
 
-当前顺序：
+```bash
+rtk proxy env AICHIVER_APP_ORIGIN=http://localhost:8000 \
+  python3 -m local_experiments.site_ai.pixiv.run_round \
+  --prepare --round-id example-round \
+  --external-root /absolute/experiment-root \
+  --adapter claude --model claude-haiku-5-5 --effort max \
+  --turn-timeout-seconds 18000 \
+  --proxy-url http://127.0.0.1:20171
+```
 
-1. 将notes治理、model矩阵与Prompt/代码对齐；
-2. 等所有旧Generator进程结束，冻结正式输入并运行完整no-model preflight；
-3. 从空数据库、空package state和唯一共享baseline启动Luna/max稳定round；
-4. 独立审查candidate、Host分类、数据库effect、notes差异和cleanup；
-5. 只针对已观察到的通用缺口改进Prompt/quickstart/tool；
-6. 运行至少一个合理`none/skip`目标；
-7. 在同等baseline比较Luna/Terra允许effort；
-8. 删除落败实验实现和被取代compatibility；
-9. 实验结束后才决定产品默认组合，并迁入正式配置/运维文档。
+准备结果包含 `round_config` 的实际路径。该配置在仓库外保存本轮部署环境，权限为 `0600`；不要提交该文件。
+操作者报告、冻结源码与 candidate 位于 `local_experiments/site_ai/pixiv/rounds/example-round/`，轮次产物继续由 Git 忽略。
 
-完成至少要求：
+在终端一启动本轮唯一应用 owner：
 
-- 最新正式generation path真实调用模型并形成可评价candidate；
-- static、`prepare -> trial -> rollback`、same-session repair、Git revision、human package review/activation和current execution有可追溯证据；
-- 完整SQL、packfile、direct/proxy network、candidate checker与严格终态均真实使用；
-- clean-room审计未暴露前轮答案，notes只含控制LLM复核后的通用原则；
-- Generator对至少一个target正确选择不生成；
-- model/effort比较口径一致，足以给出上线默认和fallback政策；
-- 基础设施失败不计模型质量，所有未取得证据的门明确标记未完成。
+```bash
+rtk proxy env \
+  AICHIVER_SITE_AI_ROUND_CONFIG=/absolute/experiment-root/example-round/round-config.json \
+  python3 -m uvicorn local_experiments.site_ai.server:create_application \
+  --factory --workers 1 --host 127.0.0.1 --port 8000
+```
 
-### 10.31 2026-08-31：冻结基线后的真实 Pixiv 结果与模型比较
+该工厂复用正式 lifespan，在 resident coordinator 启动前绑定冻结输入。
+它取得同一 deployment leadership，持有唯一 `AppResources` 和 `PackageRuntime`；不要同时启动另一个普通 serve。
 
-本节由冻结 revision 上的串行 gated benchmark 生成。每轮都从空数据库、空 package state 与唯一人工批准笔记开始；新轮次未读取任何前轮 candidate、输出或站点答案。初始 URL 继续仅按 10.21 作为普通观察。
+在终端二通过 Operator HTTP 提交并查询本轮：
 
-完整 production flow（静态合格、显式 Accept、publication/activation、真实重抓、live evaluator）可用：**False**。
+```bash
+rtk proxy env AICHIVER_APP_ORIGIN=http://localhost:8000 \
+  python3 -m local_experiments.site_ai.pixiv.run_round \
+  --round-id example-round --external-root /absolute/experiment-root \
+  --poll-seconds 3000
+```
 
-| Rank | Round | Model | Effort | Static | Live | Generation seconds | Tokens |
-|---:|---|---|---|---:|---:|---:|---:|
-| 1 | `terra-max-r01` | `gpt-5.6-terra` | `max` | — | — | — | — |
-| 2 | `terra-ultra-r01` | `gpt-5.6-terra` | `ultra` | — | — | — | — |
+客户端认证使用部署的 `AICHIVER_OPERATOR_AUTHORIZATION`。准备时的环境决定本轮配置；运行驱动不会用新命令行模型值覆盖已冻结输入。
+驱动只提交一次 job，随后查询状态并下载 exact candidate，不能在本地创建 Runtime。
+等待超时保留服务端任务，可继续查询；写请求响应丢失时先检查服务端事实，不盲目重新提交。
 
-所有 `GLOBAL_NOTES.md` 仍是待人工审查的 round-local 提案；benchmark 未自动 promotion。候选笔记另存为 review packet，只有去除当前域名、URL、字段答案、代码、结果、成本和轮次叙事，并确认跨站或宽泛站点类型可复用后，才能显式替换批准基线。
+普通 select/create/reuse/change 先运行真实 Discovery，catalog 为空也一样；显式 repair 已知目标，跳过 Discovery。
+每次 authoring 调用只执行一个 turn，宿主验证其 Git commit，再把可操作反馈交给下一 turn。
+最终状态使用正式九状态工作流：
 
-详细静态/live 非通过项、candidate 行数、provider 事件形状和生成指标见 `local_experiments/site_ai/pixiv/rounds/` 与生成的 benchmark JSON/Markdown。
+```text
+queued → generating ⇄ validating → awaiting_review → publishing → succeeded
+终态还包括 failed、cancelled、rejected；modify 回到 generating。
+```
+
+`awaiting_review` 表示候选已提交审核，不表示已接受或上线。完成实验评价和人工决定后，才运行明确的接受命令：
+
+```bash
+rtk proxy env AICHIVER_APP_ORIGIN=http://localhost:8000 \
+  python3 -m local_experiments.site_ai.pixiv.activate_round \
+  --round-id example-round --external-root /absolute/experiment-root \
+  --accept-candidate --max-publication-seconds 300 --poll-seconds 1
+```
+
+该工具通过 HTTP 审核并等待发布，随后可调用正式 capture/run-topic 做有界观察；它不绕过审核或建立第二个 Runtime。
+其他 evaluator/激活选项以各命令的 `--help` 为准。
+
+## Notes：生产与实验各自的规则
+
+生产共享文件是 `scripts/site_packages/knowledge/global-notes.md`。每个正式 authoring turn 从最新共享文本创建可写
+`GLOBAL_NOTES.md`，并在开始时读取模式：AUTO 在 turn 结束后直接原子覆盖有变化的全文，包含 provider 失败后的有效草稿；
+MANUAL 只提供独立文本 diff 和人工 approve/reject。两者都不依赖 package review、validation 或 activation。
+没有应用层文本上限、SHA、版本历史或 merge；并发按最后一次原子替换获胜。
+
+实验开始时冻结 notes baseline，轮内草稿在各 turn 之间累积，失败和取消也留存。它不会自动成为下一轮记忆。
+独立控制器读取全部证据，删除、合并、纠错并完整重写下一轮 baseline；不能只 approve/reject Generator 原文。
+
+```bash
+rtk proxy python3 -m local_experiments.site_ai.global_notes_controller \
+  prepare local_experiments/site_ai/pixiv/rounds/example-round \
+  --workspace /absolute/controller-workspace
+```
+
+把生成的 `prompt-controller.md` 交给独立控制器完成审阅。它输出完整 `global-notes.md`，并把应修改 Prompt/工具/代码的事项写入
+`decisions.md`。确认结果后应用下一轮 baseline：
+
+```bash
+rtk proxy python3 -m local_experiments.site_ai.global_notes_controller \
+  apply /absolute/controller-workspace/global-notes.md
+```
+
+笔记只保留跨站或同类站点可复用、尚未被正式文档表达的经验；不保存本站 URL、ID、字段答案、候选代码、结果排名或轮次叙事。
+实验最终选定的 baseline 成为上线初版 notes，此后使用生产 AUTO/MANUAL。
+
+## 证据与完成门
+
+宿主每个会话只保存 `events.jsonl`、`result.json` 和 `prompt-*.md`；每 turn 一份 `TurnMetrics`。
+实验报告按 job 读取各会话最终的 `turns` 列表，不把反复轮询所得累计指标重复相加。
+报告记录配置、时间、token、工具计数、候选/validation/evaluator 结果及未完成事项。
+使用已有 Git commit 和数据库 ID，不新增装饰性 digest 或另一套持久 round 状态机。
+
+评价至少区分：实体与身份建模、源原生版本与删除、正文/media、增量抓取、存储重复、实际消费者所需的 periodic/frontend，
+以及可维护性和成本。Provider、网络、宿主或 evaluator 故障记为基础设施未完成，不能直接归为模型质量失败。
+
+当前回归入口：
+
+```bash
+rtk proxy python3 -m pytest \
+  tests/unit/authoring tests/unit/infra/process local_experiments/site_ai
+```
+
+这些测试覆盖固定配置与会话续接、空 catalog Discovery、冻结输入、notes、HTTP 驱动、超时/取消与进程清理。
+模型比较结论仍须由重构后的真实实验补齐。

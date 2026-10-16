@@ -7,7 +7,6 @@ dataset or experiment outcome.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import random
@@ -23,7 +22,6 @@ from .dataset import (
     LearningFrontierInputError,
 )
 from .throughput import ThroughputEvidence
-
 
 _MIN_GATES = frozenset(
     {
@@ -145,14 +143,22 @@ def evaluate_metrics_and_gates(
     )
     specifications: dict[str, tuple[str, list[_Unit], Metric]] = {
         "page_strong_auprc_min": ("strong_auprc", page_units, _strong_auprc),
-        "link_direct_ndcg_at_k_lift_min": ("mean_ndcg_at_k_lift", link_units, _mean_first),
+        "link_direct_ndcg_at_k_lift_min": (
+            "mean_ndcg_at_k_lift",
+            link_units,
+            _mean_first,
+        ),
         "one_hop_exact_sample_count_min": ("exact_sample_count", exact_units, _count),
         "weak_expansion_error_delta_max": (
             "mean_absolute_error_delta",
             weak_units,
             _weak_error_delta,
         ),
-        "admission_high_value_recall_min": ("high_value_recall", high_value_units, _final_recall),
+        "admission_high_value_recall_min": (
+            "high_value_recall",
+            high_value_units,
+            _final_recall,
+        ),
         "urgency_never_attempted_starvation_rate_max": (
             "never_attempted_starvation_rate",
             urgency_candidates,
@@ -209,7 +215,9 @@ def evaluate_metrics_and_gates(
             "high_value_count": len(high_value_units),
             "high_value_recall": _final_recall(high_value_units),
             "normal_high_value_recall": _normal_recall(high_value_units),
-            "fast_override_count": sum(bool(unit.payload[2]) for unit in admission_units),
+            "fast_override_count": sum(
+                bool(unit.payload[2]) for unit in admission_units
+            ),
         },
         "urgency": {
             "never_attempted_candidate_count": len(urgency_candidates),
@@ -218,7 +226,6 @@ def evaluate_metrics_and_gates(
             "unreachable_threshold_round_rate": _false_rate(urgency_rounds),
         },
         "throughput": {
-            "evidence_artifact_sha256": throughput_evidence.artifact_sha256,
             "measurement_count": len(throughput_units),
             "candidate_count": throughput_evidence.candidate_count,
             "operation_count_per_sample": throughput_evidence.operation_count_per_sample,
@@ -320,9 +327,11 @@ def _evaluate_gate(
         "comparison": comparison,
         "minimum_slice_size": minimum_slice_size,
         "sample_count": len(units),
-        "confidence_interval": None
-        if not isinstance(overall, dict)
-        else overall.get("confidence_interval"),
+        "confidence_interval": (
+            None
+            if not isinstance(overall, dict)
+            else overall.get("confidence_interval")
+        ),
         "failed_slices": failed_slices,
         "blockers": blockers,
         "slices": slices,
@@ -378,8 +387,10 @@ def _bootstrap_interval(
 ) -> tuple[float, float] | None:
     if not units:
         return None
-    seed_material = hashlib.sha256(salt.encode("utf-8")).digest()
-    rng = random.Random(confidence.seed + int.from_bytes(seed_material[:8], "big"))
+    seed_material = json.dumps([confidence.seed, salt], ensure_ascii=True).encode(
+        "ascii"
+    )
+    rng = random.Random(int.from_bytes(seed_material, "big"))
     strata: dict[tuple[object, ...], list[_Unit]] = defaultdict(list)
     stratum_indexes = tuple(
         REQUIRED_GROUPING_FIELDS.index(field)
@@ -395,9 +406,7 @@ def _bootstrap_interval(
     estimates: list[float] = []
     for _ in range(confidence.resamples):
         sample = [
-            bucket[rng.randrange(len(bucket))]
-            for bucket in ordered
-            for _item in bucket
+            bucket[rng.randrange(len(bucket))] for bucket in ordered for _item in bucket
         ]
         value = metric(sample)
         if value is not None and math.isfinite(value):
@@ -531,31 +540,30 @@ def _throughput(units: Sequence[_Unit]) -> float | None:
     elapsed_ns = sum(int(unit.payload[1]) for unit in units)
     if elapsed_ns <= 0:
         return None
-    return (
-        sum(int(unit.payload[0]) for unit in units)
-        * 1_000_000_000
-        / elapsed_ns
-    )
+    return sum(int(unit.payload[0]) for unit in units) * 1_000_000_000 / elapsed_ns
 
 
 def _absolute_error(units: Sequence[_Unit]) -> float | None:
     if not units:
         return None
-    return sum(abs(float(unit.payload[1]) - float(unit.payload[0])) for unit in units) / len(units)
+    return sum(
+        abs(float(unit.payload[1]) - float(unit.payload[0])) for unit in units
+    ) / len(units)
 
 
 def _lower_bound_violation_rate(units: Sequence[_Unit]) -> float | None:
     if not units:
         return None
-    return sum(float(unit.payload[1]) < float(unit.payload[0]) for unit in units) / len(units)
+    return sum(float(unit.payload[1]) < float(unit.payload[0]) for unit in units) / len(
+        units
+    )
 
 
 def _lower_bound_shortfall(units: Sequence[_Unit]) -> float | None:
     if not units:
         return None
     return sum(
-        max(0.0, float(unit.payload[0]) - float(unit.payload[1]))
-        for unit in units
+        max(0.0, float(unit.payload[0]) - float(unit.payload[1])) for unit in units
     ) / len(units)
 
 

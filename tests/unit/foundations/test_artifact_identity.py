@@ -17,7 +17,7 @@ from aichiver.artifact_identity import (
     pack_artifact_content_key,
 )
 from aichiver.artifact_locator import (
-    ARTIFACT_FILE_ID_LIMIT,
+    ARTIFACT_FILE_ID_BITS,
     ARTIFACT_OFFSET_BITS,
     ARTIFACT_OFFSET_LIMIT,
     MAX_ARTIFACT_ID,
@@ -25,7 +25,6 @@ from aichiver.artifact_locator import (
     artifact_id_wire,
     artifact_offset,
     pack_artifact_id,
-    parse_artifact_id_wire,
     unpack_artifact_id,
 )
 
@@ -180,18 +179,17 @@ def test_all_zero_artifact_locator_is_valid() -> None:
     assert pack_artifact_id(0, 0) == 0
     assert unpack_artifact_id(0) == (0, 0)
     assert artifact_id_wire(0) == "0"
-    assert parse_artifact_id_wire("0") == 0
 
 
 def test_maximum_artifact_locator_fills_signed_bigint() -> None:
     artifact_id = pack_artifact_id(
-        ARTIFACT_FILE_ID_LIMIT - 1,
+        (1 << ARTIFACT_FILE_ID_BITS) - 1,
         ARTIFACT_OFFSET_LIMIT - 1,
     )
 
     assert artifact_id == MAX_ARTIFACT_ID
     assert unpack_artifact_id(artifact_id) == (
-        ARTIFACT_FILE_ID_LIMIT - 1,
+        (1 << ARTIFACT_FILE_ID_BITS) - 1,
         ARTIFACT_OFFSET_LIMIT - 1,
     )
 
@@ -215,25 +213,11 @@ def test_artifact_locator_rejects_unrepresentable_fields(
         pack_artifact_id(file_id, offset)  # type: ignore[arg-type]
 
 
-def test_artifact_locator_does_not_duplicate_the_documented_file_count_limit() -> None:
-    assert pack_artifact_id(ARTIFACT_FILE_ID_LIMIT, 0) == MAX_ARTIFACT_ID + 1
-
-
 @pytest.mark.parametrize("artifact_id", [-1, MAX_ARTIFACT_ID + 1])
 def test_artifact_locator_rejects_foreign_bigint_layouts(artifact_id: int) -> None:
     with pytest.raises(ValueError, match="artifact id"):
         unpack_artifact_id(artifact_id)
 
 
-@pytest.mark.parametrize(
-    "value",
-    ["", "00", "01", "+1", "-1", " 1", "1 ", "1.0", 1, True],
-)
-def test_artifact_wire_rejects_noncanonical_decimal(value: object) -> None:
-    with pytest.raises((TypeError, ValueError), match="artifact id"):
-        parse_artifact_id_wire(value)
-
-
-def test_artifact_wire_round_trips_maximum_id() -> None:
+def test_artifact_wire_renders_maximum_id() -> None:
     assert artifact_id_wire(MAX_ARTIFACT_ID) == str(MAX_ARTIFACT_ID)
-    assert parse_artifact_id_wire(str(MAX_ARTIFACT_ID)) == MAX_ARTIFACT_ID

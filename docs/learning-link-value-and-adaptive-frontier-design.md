@@ -1,22 +1,19 @@
 # 主线二：页面价值、链接价值与自适应 Frontier 设计
 
-> 状态：**机制代码已实施；activation 仍受数据与 rollout gates 阻断**  
-> 当前运行面：版本化 policy 为 `mode: disabled`，因此 production 仍使用 pure-ID fallback，不加载模型或创建 fast lane。  
-> 证据状态：真实 train/validation/frozen-test 数据尚未冻结，F0 与 Gate A–E 均未评估。  
-> 证据机制：受信代码路径内的 path-only freeze、F0 frozen-test non-read、single-use sealed authority、typed runtime
-> trace 与 fail-closed rollout dossier 已实现；当前没有 composition-owned production sealed harness，因此没有产生
-> 真实 sealed output。  
-> 信任边界：上述“gold-blind”只是 trusted-code 数据流属性，不提供同一 OS identity 下的文件机密性，也不能证明
-> `prepare-sealed` 前未预览 gold/frozen-test；真实 unseen-label 时序与权限隔离需要独立 OS principal、sealed service
-> 或只在 durable output/final receipt 后释放解密能力的独立 key authority。  
-> 数据库证据：本机 PostgreSQL 18.6 隔离临时环境已实证 fresh schema/readiness、事务 settlement、learning feedback 与
-> adaptive frontier 并发持久化；该机制证据不等于 production rollout，也不改变 disabled 状态。  
-> 实施方案：`docs/learning-link-value-and-adaptive-frontier-execution-plan.md`
+> 状态：**主要机制、公共 fast 路径与独立 fetch failure 结算已实施；真实数据、F0、sealed replay 和 Gate A–E 仍未评估。**
+> 当前 policy 为 `mode: disabled`，不加载模型或训练。已确认所有模式共用 ID scan + fast feedback 抓取路径；
+> fast 选择和前插不依赖训练或预测可用性；训练证据单独保留，见第 5.1 节。
+> Runtime 与事务以[Package Runtime 合同](site-ai-package-runtime-contract.md)及
+> [Runtime 重构方案](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md)为准。
+> 实施顺序见[Learning 执行方案](learning-link-value-and-adaptive-frontier-execution-plan.md)，验证记录见
+> [当前状态与债务](current-state-and-architecture-debt.md)。历史 PostgreSQL 或 benchmark 测试不代表本轮工作树或 rollout 已通过。
+> 严格 Hash 禁令保持不变：feature/schema/model/checkpoint/sweep 与 G2 benchmark 已改用可逆原值、结构化合同、已有 ID
+> 和原始字节副本。term mining 已替换旧窗口与摘要，采用无页面历史的词级滑动统计；参数决定与历史测量见挖词文档。
+> 第 16 节不为其他摘要用途授权。
 
-本文冻结主线二已经落地的机制语义，并继续定义从 disabled 到 shadow/training/admission/active/expansion-active 的
-activation 边界。它取代此前未定的 learning activation 候选；代码存在只证明机制可用，不证明模型效果、校准、吞吐、
-成本或 rollout gate 已通过。现行 as-built 组合与当前 mode 仍以 `requirements-and-framework.md`、`architecture.md` 和
-`g2-topic-frontier-loop.md` 为准。
+本文保留页面、链接价值和 adaptive sweep 的算法与数据评估门，运行时采用唯一 AppResources、共享 PackageRuntime 与
+单 frontier deque。机制存在不证明模型效果、校准、吞吐、成本或 rollout gate 已通过。真实 sealed replay 的独立权限主体、
+标签 reveal 时序与 production-owned harness 仍需另行建立；trusted-code 数据流检查不能证明同一 OS identity 从未预览 gold。
 
 ## 1. 目标与边界
 
@@ -30,8 +27,8 @@ HTML 链接判断 D̂ / Ê1
 普通 ID sweep
     ↓ 根据 URL 分数、不确定度、抓取历史和时间决定本轮是否抓取
 fast-feedback
-    ↓ 尽快抓取默认辅助流程选出的一个 HTML URL，取得新反馈
-在线学习
+    ↓ 尽快抓取默认辅助流程选出的一个 HTML URL，取得页面结果
+训练开启时消费 X/Y，训练关闭时继续使用同一 fast 抓取路径
 ```
 
 确定边界：
@@ -42,13 +39,16 @@ fast-feedback
 - 页面直接模型、HTML 链接直接模型和 HTML 链接一跳探索模型分别训练。
 - 一跳探索只统计目标页面的**直接 HTML 子页面的直接价值**，不递归使用子页面探索值。
 - URL state 在现有分数字段之外只增加 nullable `one_hop_score` 保存当前 E1 估计；`NULL` 表示未知，`0` 表示当前估计或确认没有一跳价值。
+- 所有模式（包括 disabled/shadow）共用 fast 选择和主队列前插，不按是否训练再开关 fast。
 - 模型可以参与 URL admission；被默认 fast-feedback 辅助流程选中的低分 URL 可以覆盖普通分数门，但仍走同一个 URL 持久化入口。
 - 普通 durable scan 仍按 `get_urls.id ASC`，不建立持久优先队列。
-- fast-feedback lane、ticket 和一跳 frame 都是 bounded、process-local、lossable；使用完成后立即释放，不建立持久 sample ledger。
-- 主协调进程拥有唯一可变学习模型；package 子进程只通过只读 `ctx.learning` 代理请求预测。
+- Frontier 只有一个 process-local deque：ID 扫描右入，fast 左入，统一左出；queued/in-flight URL 互斥。
+- Ticket 与一跳 frame 只保存有界单条学习证据，使用后释放、重启可丢失；不建立独立 fast lane、容量/lease 或持久 sample ledger。
+- Parent 拥有唯一可变学习模型；package Cell 通过只读 SDK `learning` 模块，经该 Cell 的长期连接请求预测。
 - canonical HTTP(S) URL validity、target package `can_admit_url`、显式 blacklist/suppression 与机器学习判断保持独立。
 - learning 故障不能回滚已经成功的 package operation，也不能破坏 cursor recovery。
-- 原始 DOM、无限文本、完整 URL 文本、完整边事件流和自由形状 report 不进入 fast lane 或 worker 私有结果。
+- 学习证据不保存原始 DOM、无限文本、完整 URL 文本或完整边事件流；特征保留有界、可逆的原值表示。
+- Queue 与 Cell 缓存不承诺总内存硬上限；每条证据边界与 `cell_target` 的空闲回收软目标不能冒充 RSS 保证。
 
 默认辅助流程会在**一次完整 helper 调用**中处理整批页面链接，并至多选择一个 fast-feedback URL。项目通过 SDK 注释、文档和 authoring prompt 要求 package 通常每个页面只调用一次完整 helper；fully trusted package 仍可多次调用低层接口，平台不为“整个 `process_url` 永远只有一个 fast URL”建立复杂强制状态机。
 
@@ -84,7 +84,7 @@ X(source → target)
 D̂(source → target) ≈ D(target)
 ```
 
-目标页面由 fast-feedback 抓取并在 known COMMIT 后得到合法页面价值时，立即训练：
+训练已开启且目标页面由 fast-feedback 抓取、在 known COMMIT 后得到合法页面价值时，立即训练：
 
 ```text
 HtmlLinkDirectModel(X) ← D(target)
@@ -304,31 +304,38 @@ top_dominance = q_j^p / Σ TopK(q_i^p)
 
 ### 5.1 一个高层默认接口
 
-新增一个默认完整 helper，概念接口为：
+默认完整 helper 的接口为：
 
 ```text
-ctx.urls.submit_discovered_html(
+urls.submit_discovered_html(
     links,
-    source_page_score=...
 ) -> DiscoverySubmissionResult
 ```
 
-`DirectUrls` 在 operation graph 构造时绑定唯一 learning owner；package 不能为某次 helper call 替换 owner。也可以由 SDK
-`defaults.discovery` 提供同名薄函数并调用上述 host-backed context 能力。目标是让默认 package 一次完成：
+`DirectUrls` 在本次调用的 context 构造时绑定宿主 learning 与跨 package admission，SDK `learning` 只读请求
+使用唯一 learning owner。SDK 的 `defaults.discovery` 调用同一能力，让默认 package 一次完成：
 
 ```text
 解析/规范化全部 HTML links
 → target package can_admit_url
 → 读取提交前 history class
-→ 通过主进程 ctx.learning 批量预测
-→ 普通 learning admission
-→ 固定 fast selector 至多选一个
+→ 模式允许预测时，由宿主唯一 learning owner 批量预测
+→ 模式允许模型准入时执行普通 learning admission，否则沿用 target admission
+→ 独立 fast 概率门，再由固定 selector 至多选一个
 → final_admitted = normal_admitted OR selected_for_fast_feedback
 → 所有 final_admitted 候选调用同一个 DirectUrls 持久化实现
-→ 暂存 selected fast item 到 private operation result
+→ 在本次 context 暂存 fast 选择，package known COMMIT 后由宿主发布并前插主队列
+→ 训练开启时另保留配对证据，目标 completed 且 known COMMIT 后才消费 X/Y
 ```
 
-低分但被选为 fast-feedback 的新 URL 不使用第二套插入代码；它只是把 `final_admitted` 从 false 变为 true，随后与普通高分 URL 一起走同一个 `_persist()`、同一个 identity/target package admission、同一个 transaction 和同一个 `UrlSubmissionResult`。
+低分但被选为 fast-feedback 的新 URL 不使用第二套插入代码；它只是把 `final_admitted` 从 false 变为 true，随后与普通高分 URL 一起走同一个 `_persist_results()`、同一个 identity/target package admission、同一个 transaction 和同一个 `UrlSubmissionResult`。
+
+2026-10-04 已确认：fast feedback 是所有模式共同使用的抓取路径，包括关闭 Learning 或训练时，不增加训练开关判断来停用 fast。
+训练需要链接出现时的特征 X，以及抓到目标页面后才得到的结果 Y；尽快抓到页面可以及时用 X/Y 更新模型并释放 X，
+避免链接特征长期留在内存。训练关闭时仍照常 fast 抓取，但不产生模型更新。
+
+`DirectUrls` 独立暂存 fast URL ID，`CoordinatorLearningRuntime` 在 known COMMIT 后通过同一队列入口前插。
+训练开关、预测可用性与预测合同只约束附加的学习证据，不再约束 fast 选择或抓取。
 
 ### 5.2 固定 selector 语义
 
@@ -341,10 +348,10 @@ ctx.urls.submit_discovered_html(
 默认 helper 对全部已经通过 canonical validity 和 target package admission 的 HTML 候选固定执行：
 
 ```text
-先做一次 uniform exploration 概率判定
-→ 命中：全部候选等概率，有界 uniform reservoir sampling，k=1
-→ 未命中：只选择最高非空历史类别
-→ 类内全部候选等概率，有界 uniform reservoir sampling，k=1
+先以 fast_feedback_probability 判定本次是否选择；未命中直接结束
+→ 命中后独立判定 uniform exploration
+→ 探索分支：全部候选等概率，reservoir sampling，k=1
+→ 非探索分支：选择最高非空历史类别，在类内等概率抽取，k=1
 ```
 
 非探索分支的类别顺序固定为：
@@ -353,7 +360,9 @@ ctx.urls.submit_discovered_html(
 EXISTING_UNFETCHED > NEW > EXISTING_FETCHED
 ```
 
-只要存在合格候选且 fast lane 可以接收，本次 helper 就会选出一个；`uniform_exploration_probability=0` 只关闭跨类别均匀探索，不关闭按历史类别选择的 fast-feedback。探索概率的精确值由 validation replay 冻结。
+`fast_feedback_probability` 必须满足 `0 <= fast_feedback_probability < 1`，为 0 时不选择；通过此门后，有合格候选才选择一个。
+`uniform_exploration_probability=0` 只关闭跨类别探索，仍保留历史优先选择。用户已确认 fast 概率初始默认值为 `0.8`；
+后续实验调参和 rollout 仍需结合 validation replay 冻结。
 
 资产不进入该 selector。
 
@@ -363,7 +372,9 @@ EXISTING_UNFETCHED > NEW > EXISTING_FETCHED
 
 > 对一个页面，优先把全部发现链接一次性交给完整 helper；不要拆成多次调用，否则每次调用都可能各自选择一个 fast-feedback URL。
 
-fully trusted package 可以多次调用 helper 或直接使用低层 `submit_many()`。平台不为此增加 operation-global collector、跨调用强制计数或复杂违规检测；资源安全仍由 lane capacity、frame 字节上限和 worker result 上限保障。
+Fully trusted package 可以多次调用 helper 或直接使用低层 `submit_many()`。平台不增加 operation-global collector、
+跨调用强制计数或违规检测；保留单批候选和单条 feature/frame 的数据边界，运行 deadline 与 soft Cell 回收另由 Runtime 负责。
+这些边界不限制累计队列长度，也不保证总内存上限。
 
 ## 6. 主进程唯一学习单例
 
@@ -381,14 +392,14 @@ CoordinatorLearningRuntime
   checkpoint writer
 ```
 
-它是进程内 singleton，由 composition root 构造并注入，不使用可被多个进程分别 import 的模块级“伪单例”。
+它是进程内 singleton，由唯一 AppResources 构造并注入；API、coordinator 与 package 运行环境共用该 owner。
 
 ### 6.2 Package 只读代理
 
-每个 disposable package worker 获得：
+常驻 package Cell 的每次调用由宿主创建新的 context；Cell 内通过 SDK 模块：
 
 ```text
-ctx.learning
+site_package_sdk.learning
 ```
 
 只提供有界只读方法：
@@ -405,23 +416,34 @@ status/lineage snapshot
 record/update/save/reset/checkpoint writer
 ```
 
-预测必须优先使用 batch RPC，避免每条链接一次跨进程调用。父进程等待 worker 最终 result 时同时服务 operation-local learning RPC；推荐为每个 worker 增加一个 bounded socketpair，并在 coordinator 侧 multiplex RPC、最终 result、timeout 和 process reap。
+预测优先使用 batch 请求，避免每条链接一次跨进程调用。Parent 等待 Cell 返回期间，在该 Cell 的同一条长期连接上处理
+预测等 SDK 请求；跨 package admission、HTTP quota 与已提交 discovery 在宿主内部直接调用，不经过 Cell 连接，
+也不建立独立 learning socketpair 或另一套传输协议。
+请求遵守当前 operation 剩余 deadline；Parent 是唯一可变模型 owner。
 
 ### 6.3 更新与 checkpoint
 
-所有模型更新只在：
+在线 link direct/expansion 更新只在：
 
 ```text
 target operation completed
-AND root transaction known COMMIT
-AND host-private receipt 中带 trust 的 page/discovery facts 与 ticket/frame 合法
+AND package root transaction known COMMIT
+AND 带 authority/trust 的 page/discovery facts 与 ticket/frame 合法
 ```
 
 之后由 coordinator singleton 串行执行。只有该 singleton 写 checkpoint，避免多 worker 覆盖。package operation 保存请求时返回的模型 lineage、feature schema、calibration contract 和冻结预测；弱 expansion frame 可以使用同一兼容 lineage 内的有限陈旧冻结预测，不要求结算时的逐 update counter 与请求时完全相等。lineage/schema 不兼容时丢弃 frame。
 
-public `ProcessUrlResult.page_reward` 不独自构成训练 authority。默认 worker 另产生严格有界、host-private receipt：带显式
-authority/trust 的 `PageRewardObservation`、call-local selected discoveries、bounded child summaries 与 completeness marker。
-deferred/rollback/COMMIT unknown 不发布这些事实；partial/overflow summary fail closed 为 no update，不能冒充 exact gold。
+每个 head 只有一个 checkpoint 文件 `<learning_checkpoint_dir>/{page-direct,link-direct,link-one-hop}.json`，写临时文件、
+fsync 后原子 rename 覆盖。第一行 header 记录 profile/format、family、feature schema、calibration/bootstrap contract、
+超参数与 member 数，以及 lineage、bootstrap phase、sample count 和 member update counts；第二行是 member 权重与
+calibration 状态。文件缺失、contract 与当前 family 不一致或状态不可用时，该 head 以新 lineage 重新开始，不影响其他
+head。Link head 每 `learning_checkpoint_every_updates` 次更新及关闭时保存有变化的 head。Page head 不在线更新：启动时
+先删除旧 page 文件，再从权威页面标签重建，有样本才写新文件。
+
+Public `ProcessUrlResult.page_reward` 不独自构成训练 authority。默认 context 保存带显式 authority/trust 的
+`PageRewardObservation`、本次 selected discoveries、有界 child summaries 与 completeness marker，已知 package COMMIT
+后由宿主直接发布。Deferred 正常返回也提交并可发布 discovery，但不能作为 completed 成功标签；rollback 或 COMMIT unknown
+不发布。Partial/overflow summary 不能冒充 exact gold。调用处之后的 processing/schedule 事务失败，不会撤销已提交 package effects。
 
 learning IPC/模型不可用时：
 
@@ -429,9 +451,12 @@ learning IPC/模型不可用时：
 - 默认 helper 使用高召回冷启动 fallback；
 - 不把模型故障解释为低价值；
 - 不产生需要模型反馈的训练 ticket；
+- fast 选择和前插仍按共同抓取路径进行，不以模型可用性作为抓取开关；
 - package operation 和 URL transaction 仍可完成。
 
 ## 7. 一跳 fast-feedback frame 与释放
+
+本节描述训练开启时附加在 fast 抓取上的学习证据；关闭训练不关闭 fast 抓取，也不保留待训练的 X/frame。
 
 假设：
 
@@ -462,38 +487,38 @@ A --X_AB--> B --X_BC--> C
 ```text
 FastFeedbackTicket
   url_id
-  attempt_id
   current_features
-  served_direct_prediction
-  served_direct_trust
-  model_lineage
-  feature_schema_version
+  direct_prediction
+  expansion_prediction
   parent_frame?
 
-ParentFrame
+OneHopParentFrame
   parent_features
-  frozen_top_predictions
+  frozen_child_values
   selected_index
   selected_was_prediction_top1
   top_dominance
-  parent_feature_trust
-  model_lineage
-  feature_schema_version
+  served_expansion_prediction
+  exact_after_selected
+  existing_exact_trust?
+  grounded_child_values
 ```
 
-不保存原始 HTML、原始 DOM、完整 URL 文本或祖先链。
+Prediction 自身携带 lineage、feature schema 和 calibration 合同，不再用 attempt ID 或 ticket lease 管理队列。
+Ticket 只保存当前边和至多一个一跳 parent frame，不保存原始 HTML/DOM、完整 URL 或 ancestor chain。
 
-所有权：
+所有权随同一主队列和学习结算移动：
 
 ```text
-push 成功        → lane 所有
-after pop        → shared in-flight selection 所有
-known commit 后  → learning settlement 所有
-训练/丢弃结束    → finally 释放 ticket/frame
-restart          → 全部易失状态丢失，只损失训练机会
+source package known COMMIT → Parent 保存 evidence，并将 URL 左插主队列
+queued/in-flight            → URL 互斥，相关 evidence 留在 Parent
+target completed + COMMIT   → 检查标签和合同，再训练或丢弃
+处理结束                    → 释放本次 ticket/frame
+restart                     → 易失 evidence 丢失，只损失训练机会
 ```
 
-completed、skipped、deferred、operation failure、timeout、route cancellation、COMMIT unknown、recovery exclusion、queue full、shutdown 和 rollover barrier 都必须有释放测试。
+重复入队、completed、skipped、deferred、异常、超时、取消、COMMIT unknown、恢复排除、shutdown 和 rollover 都必须覆盖
+证据释放；不恢复 queue-full、capacity 或独立 lane 调度。单条 frame 的大小边界不代表进程总内存有界。
 
 ## 8. 页面标签、LLM 与纠正
 
@@ -515,7 +540,12 @@ reason_codes
 evidence
 ```
 
-人工界面和 LLM worker 走同一个 `TopicReviewService.record_page_label` 写入路径。基础目标：
+人工页面审核和 LLM batch 服务统一使用 `TopicReviewService.record_page_label` 写入路径。
+serve 的 `LLMPageLabelProvider` 已通过通用 LLMAdapter 进行一次性“提示 + JSON schema → 结构化结果”调用，
+沿用启动时固定的 authoring adapter/model/effort、本机 Codex auth/settings、墙钟超时与 cgroup 清理。
+审核页手动触发批次并显式继续游标，不自动标注。输出通过严格 JSON、schema 和标签合同校验，provider/model 等来源由宿主填写；
+无效输出或调用失败不能转换成负标签。人工接口只接收 `url_id`、`observed_capture_id`、`label`，
+其 confidence、reason codes、evidence 和 provenance 由服务端构造。当前验证使用 fake adapter，真实标签质量仍须评估。基础目标：
 
 ```text
 strong      → 1.0
@@ -526,11 +556,14 @@ abstain     → 不持久化、不训练
 
 标签权威顺序固定为：human 永远高于 LLM；同一权威级别内按 `created_at, id` 最新者生效。后写入的 LLM 不能覆盖已有人工判断。`abstain` 只是 provider/UI 本次不判断的返回值，不建立 label row，因此同一 URL 以后仍可能再次进入审核候选。
 
-页面标签继续只绑定 `url_id`，不增加 capture/content digest 绑定。review 写请求携带本次展示的 capture ID 作为瞬时乐观锁；若当前 complete capture 已变化则要求重新 review，capture ID 不写入 label identity。页面训练特征必须来自标签写入前当次可用的页面文本/DOM FeatureVector，并与 label row 一起形成 immutable X；不能从被标签回写修改后的 `GetUrlState.score/topic_score/one_hop_score/uncertainty` 重新构造 X。没有足够页面证据时 provider 必须 abstain；abstain 不读取 capture、不写行。当前 training export 中“先写 100/100/0，再把这些状态值当特征导出”的路径必须删除。
+页面标签继续只绑定 `url_id`，不增加 capture/content digest 绑定。review 写请求携带本次展示的 capture ID 作为瞬时乐观锁；若当前 complete capture 已变化则要求重新 review，capture ID 不写入 label identity。页面训练特征必须来自标签写入前当次可用的页面文本/DOM FeatureVector，并与 label row 一起形成 immutable X；不能从被标签回写修改后的 `GetUrlState.score/topic_score/one_hop_score/uncertainty` 重新构造 X。没有足够页面证据时 provider 必须 abstain；abstain 不读取 capture、不写行。页面模型重建只读取标签对应的 immutable X 与权威 Y，不把 projection 回写后的状态重新当作训练特征。
 
 历史查询同时返回该 URL 的当前有界 review snapshot，使已经退出默认 queue 的页面仍能 append correction；snapshot 仍携带瞬时 capture ID，409 后客户端必须重新读取，不能继续用旧 evidence。blind mode 隐藏关键词、规则理由和模型/投影提示。LLM batch 对 abstain 或无证据页面不写占位行，并用与 queue 相同的 opaque cursor 显式继续后续候选，避免头部候选永久阻挡。
 
 页面模型可以从每个 URL 按上述优先级解析出的最新权威标签重建。link direct/expansion 不保存可重放训练样本，也不承诺对历史 correction 精确撤销旧梯度；不为此增加表、自动反训练或复杂 UI 承诺。必要时 operator 只能在 coordinator 停止后的离线维护流程中显式重置 link heads，从新反馈重新学习；第一版不提供在线 UI reset。
+
+词级挖词仅在新建有效 GET Capture 时按当次证据累计，不保存逐页贡献。用户已确认首次晚到标签不重送旧正文，
+历史标签 correction 不追溯回扣；新标签只影响后续新 Capture 的词统计。
 
 ## 9. 文本、关键词与 DOM 特征
 
@@ -550,7 +583,7 @@ HTML 链接模型特征优先级：
 
 ### 9.2 固定 tokenizer、动态关键词
 
-不引入在线动态 tokenizer。保留固定、版本化 Unicode 层：
+当前模型特征与匹配使用固定、版本化 Unicode 层，不引入在线动态 tokenizer：
 
 - NFKC；
 - casefold；
@@ -558,7 +591,12 @@ HTML 链接模型特征优先级：
 - 固定 word/phrase 边界；
 - 中日韩等无空格文字的 grapheme n-gram。
 
-模型文本特征采用开放词表 feature hashing，不需要 learned vocabulary。关键词匹配作为高精度规则通道：
+挖词的候选边界、有效字素时钟、衰减、审核及存储合同统一见
+[分词与纯词统计方案](2026-09-07-term-mining-tokenization-and-streaming-statistics.md)。
+固定 Unicode 原文候选与词级统计已经实现；真实短语召回、噪声和负载仍需项目语料验证。
+
+模型文本特征采用开放词表的可逆 UTF-8 frame 编码，保留 family/channel 和有界原始 feature value，不使用 feature hashing
+或 learned vocabulary。Extractor/schema/checkpoint 记录结构化合同与显式版本。关键词匹配作为高精度规则通道：
 
 - canonical name、aliases、transliterations；
 - approved terms；
@@ -567,16 +605,30 @@ HTML 链接模型特征优先级：
 关键词集合可以动态增加，但 tokenizer 与 feature schema 不动态变化：
 
 ```text
-页面语料与标签
-→ term_mining 产生 TopicTermCandidate
-→ 人工或 LLM approve/reject/abstain
-→ 新 approved term 进入下一版 immutable matcher snapshot
-→ 原子替换 runtime matcher
+新建有效 GET Capture 的当前正文与当次可用主题证据
+→ term_mining 累积词级增量，更新当前 TopicTermCandidate 统计
+→ 人工 approve/reject（不作决定时不提交写请求）
+→ advisory 事务锁内校验完整词库并提交最新决定
+→ 原子发布同一版 immutable matcher snapshot
 ```
+
+serve 进程内的 runtime matcher 是词表的唯一来源：启动时由 topic profile 与已批准词构建，term 审核用同一 profile
+校验并发布，不再逐次重读 profile 文件。Cell 内默认 SDK 的 page/link feature 与 term mining 都经
+`learning.status_lineage` 首次读取后在当前 operation 内缓存这一快照，apex 视图共享它，下一次调用重新读取。
+审核页的页面证据与标签 `X` 也由它构建，因此页面 head 训练与抓取时预测的
+`X` 使用同一词表映射。profile 缺失时不产生关键词特征，term mining 不计入该正文（Capture 照常归档），
+term 审核返回 503。
+
+词项共享 **255 codepoint / 512 UTF-8 字节**上限。Matcher/page features 接受总计 **4096** 个规范化输入词项，
+对完整词库匹配后，按词项字典序保留每类至多 **256** 个命中证据；截断显式置位。输入容量与输出证据边界分离，
+默认 SDK 不在匹配前截掉词库后部；原有每类 96 个 keyword feature、总 vector 896 个的边界保留。
+
+批准词的独立计数、自动发现预算与当前关联排序不等于完整名称判断，具体边界见上述挖词方案。
 
 ## 10. 模型与可信度
 
-每个可训练 head 默认使用 3 个同构 FTRL 成员和 online bootstrap。异构 challenger 只在 shadow benchmark 中比较，不直接用异构分歧表示可信度。
+每个可训练 head 当前使用 3 个同构 FTRL 成员；样本 multiplicity 由显式 bootstrap phase 和循环规则确定，不依赖 Hash。
+这套在线重采样机制仍需数据评估。异构 challenger 只在 shadow benchmark 中比较，不直接用异构分歧表示可信度。
 
 预测返回至少：
 
@@ -617,9 +669,9 @@ FTRL 更新支持 `sample_weight`：
 ```text
 canonical HTTP(S) validity
 → target package can_admit_url
-→ main singleton batch prediction
-→ ordinary learning admission
-→ fixed fast selector
+→ 模式允许时 main singleton batch prediction
+→ 模式允许时 ordinary learning admission，否则沿用 target admission
+→ 所有模式共用 fixed fast selector
 → final_admitted = ordinary OR selected_for_fast_feedback
 → one shared DirectUrls persistence path
 ```
@@ -650,7 +702,7 @@ optimistic_value =
 
 ### 11.3 Fast override
 
-默认 selector 可以从 target-package-admitted 的全部 HTML 候选中选择，包括普通 learning admission 未通过的候选。被选中的新 URL 与普通高分 URL 一起进入相同 `submit_many/_persist` 代码；被选中的 existing URL 使用现有 URL ID 进入 fast lane。
+默认 selector 可以从 target-package-admitted 的全部 HTML 候选中选择，包括普通 learning admission 未通过的候选。被选中的新 URL 与普通高分 URL 一起进入相同 `_persist_results` 代码；被选中的 existing URL 使用现有 URL ID 左插同一主 deque。
 
 不增加：
 
@@ -709,14 +761,15 @@ urgency = URGENCY_MAX
 fetch_urgency = clamp_fixed_point(urgency, 0, URGENCY_MAX)
 
 fetch_urgency >= threshold_round
-    → 本轮加入普通 process-local queue
+    → 本轮从右端加入主 process-local deque
 否则
     → 本轮软跳过；不写 attempt、不 suppress，下个 sweep 重新计算
 ```
 
 软跳过仍推进 scan/safe cursor，不建立持久 next-run、priority queue、claim 或 outcome row。
 
-`GetUrlState` 新增 `processing_completed_count`，只在 `ProcessUrlResult.completed` known COMMIT 后递增；skipped、deferred 和失败不递增。
+`GetUrlState.processing_completed_count` 只在 package 返回 completed 并已 COMMIT 后，由调用处的独立短事务递增；
+该事务同时结算 processing/apex 计数与自动 job 决策。Skipped、deferred 和失败不递增此 completed count。
 
 ## 13. Sweep 阈值、fixed tail 与重启
 
@@ -729,27 +782,28 @@ sweep_state
   sweep_started_at
   fixed_tail
   threshold_round
-  urgency_policy_version
+  urgency_policy_state
 ```
 
 ### 13.1 轮次开始
 
-- 第一个 sweep 开始时读取当前最大 URL ID 作为 `fixed_tail`。
-- `cursor=0`、`sweep_started_at`、`fixed_tail`、`threshold_round` 和 `urgency_policy_version` 同事务写入。
-- 一个 sweep 内阈值、fixed tail 和 policy version 冻结。
-- 新插入 URL 超过 fixed tail，下一轮再进入普通 scan；fast lane 仍可提前抓取其中一个。
+- 第一个 sweep 开始时读取当前最大 URL ID 作为 `fixed_tail`；空表时取起点哨兵，该轮立即完成。
+- `cursor=-2147483649`（比最小 URL ID 小 1 的起点哨兵）、`sweep_started_at`、`fixed_tail`、`threshold_round` 和 `urgency_policy_state` 同事务写入。
+- 一个 sweep 内阈值、fixed tail 和结构化 policy state 冻结。
+- 新插入 URL 超过 fixed tail，下一轮再进入普通 scan；被 fast 选中时仍可左插同一 deque 提前处理。
 
 ### 13.2 重启
 
-- 同一 policy version 重启时复用持久 cursor/start/fixed-tail/threshold。
+- 相同 policy state 重启时复用持久 cursor/start/fixed-tail/threshold。
 - 不重新读取最新 max ID 扩大当前 round。
-- `urgency_policy_version` 是全部 urgency/threshold 参数的稳定 digest；参数只在下一次正常 rollover 生效，任何参数变化都必须产生新 digest。
-- 若当前程序不支持持久 `urgency_policy_version`，明确开始一个新 round，而不是静默用新公式继续旧 round。
+- `urgency_policy_state` 保存全部 urgency/threshold 参数的 canonical 结构化原值；参数变化按完整字段识别，不计算 digest。
+  正常运行中在下一次 rollover 冻结新 state。
+- 若当前运行 policy 与持久 `urgency_policy_state` 不一致，明确开始新 round，不静默用新公式继续旧 round。
 - recovered round 的 considered/selected 统计不完整，因此其下一次 rollover 保持一次 `threshold_next=threshold_round`。
 
 ### 13.3 自适应阈值
 
-一轮内记录普通 lane：
+一轮内只对 ID scan 记录以下统计；它们不是第二条 queue：
 
 ```text
 considered_count
@@ -762,7 +816,7 @@ selected_count
 target = ceil(considered_count × target_fraction)
 ```
 
-该 target 只用于调节下一轮 threshold，不是每轮抓取预算或硬上限。系统不提供 `max_urls_per_round`；一个 round 的实际 selected count 可以超过 target，并只受 fixed tail、hard eligibility、threshold 和运行并发/内存边界约束。
+该 target 只用于调节下一轮 threshold，不是每轮抓取预算或硬上限。系统不提供 `max_urls_per_round`；一个 round 的实际 selected count 可以超过 target，由 fixed tail、hard eligibility 和 threshold 决定，并发另由运行配置控制；不据此承诺队列或 RSS 硬上限。
 
 更新采用 deadband 和单轮变化上限：
 
@@ -784,13 +838,30 @@ else:
 
 ## 14. 事务与失败语义
 
-训练只发生在：
+Live package 的正常返回先提交自己的 root transaction，包括 completed、skipped、deferred 和 render；异常回滚。
+已知 COMMIT 后才发布 discovery/fast，随后调用处另用短事务结算 processing/schedule/apex/job 事实。两次提交之间崩溃
+可能重复执行，不存在通用 operation ledger；调用处结算失败不能回滚 package 已提交的数据。Validation 始终 rollback，
+activation 的 prepare 与发布事实同事务，详见 Runtime 合同。
+
+标准 selected GET 的 transport failure 已确认必须独立保存：按调用前 fetch baseline 做 CAS，operation 同时异常时与
+processing failure 在同一短事务结算，不能因 package 回滚丢失这次网络失败记录，也不能覆盖较新的 fetch observation。
+Cell 已通过完成的响应传回确认失败，由宿主执行独立 CAS。多次 fetch 的本次成功 baseline 推进、grace 内确认失败及
+未知 COMMIT 的完整边界见
+[持久化决定](persistence-density-decisions.md#113-processingfetch-error-kind)。这类失败仍不构成模型负样本。
+
+词级挖词的持久化与 Capture 要求同事务原子完成，不依赖 known-COMMIT 后的模型训练回调。
+处理期间只累积临时词级增量，根事务提交前统一持久化，SAVEPOINT rollback 丢弃对应增量；
+暂存不保留正文、URL 或 Capture 身份。多 Capture 真实交错、嵌套回滚、提交失败和 Session 复用已有 PostgreSQL 回归。
+全局统计锁在归档写入完成后取得；已有 Artifact 直接复用，同秒 Capture ID 竞争使用非阻塞候选仲裁。
+post-COMMIT 通知或最大 Capture ID 游标不提供不丢不重消费保证。
+
+在线 link 反馈训练只发生在：
 
 ```text
 fast selection 保留合法 ticket/frame
 AND target result == completed
 AND page/aggregate Y 合法
-AND target root transaction known COMMIT
+AND target package root transaction known COMMIT
 AND model lineage/feature schema 兼容
 ```
 
@@ -807,30 +878,39 @@ AND model lineage/feature schema 兼容
 
 learning unavailable：
 
-- 停止需要模型的 fast training；
+- 停止需要模型的 fast training，fast 抓取本身继续；
 - 默认 helper 使用冷启动高召回 fallback；
 - ordinary sweep 继续依据现有分数、history 和持久 threshold 运行；
 - checkpoint 保存失败只使 learning degraded，不回滚已完成 operation。
 
 ## 15. Operator/UI 与观测
 
-主线二审核界面只提供页面主题审核：
+主线二审核界面提供页面主题与词项审核。页面审核包括：
 
 - 页面 URL、可读文本和有界页面证据；
-- 规则分、PageDirectModel 预测和 trust；
+- 规则分、PageDirectModel 预测和 trust（读取进程内已训练的 page head，未训练时不显示）；
 - `strong/weak/irrelevant/abstain`；
 - 人工/LLM来源和历史 correction；
 - blind labeling 模式。
 
-第一版 API/UI 不建立访问 coordinator 进程内 singleton 的实时控制面，也不提供在线 link-head reset。UI 只显示可从数据库或完整 checkpoint manifest 稳定读取的摘要：
+词项审核展示当前正例/背景支持与观察量、平滑频率比、资格原因及最新审核元数据，不展示旧窗口或跨轮历史。
+候选 ID 以十进制字符串传输；词项写接口只接受 `{"decision": "approve" | "reject"}`，可用于纠正；
+不作决定时不提交写请求，自动统计门槛不阻止人工决定。`abstain` 仍是页面标签的合法返回值，不是词项写接口的选项。
+`GET /api/topic-review/term-candidates` 只读取当前投影；旧 `POST /api/topic-review/term-candidates/mine` 和
+`mine-topic-terms-content` CLI 已移除，没有 refresh/mine 替代入口。
+
+`/api/topic-review/status` 与 Learning Status UI 显示启动时加载的 policy、checkpoint header 和数据库 sweep 摘要，
+不读取实时模型权重/未保存 update count，也不提供在线 link-head reset。Header 状态不证明模型 body 已完整恢复。整体 `/api/readiness` 可以另外读取 AppResources 的运行状态，不能混作学习证据。
+Topic review 展示：
 
 - policy 的 disabled/shadow/training/admission/active/expansion_active；
-- 每个 head 最近成功 checkpoint 的 update count、feature schema、lineage/generation；
-- checkpoint manifest 中的 calibration contract；
-- `SweepState` 的 cursor、fixed tail、threshold、policy version、start 与可计算 completion。
+- 每个 head 最近成功 checkpoint 的 update count、feature schema、lineage（只读 checkpoint header，不解析模型状态）；
+- checkpoint header 中的 calibration contract；
+- `SweepState` 的 cursor、fixed tail、threshold、结构化 policy state、start 与可计算 completion。
 
-ordinary considered/selected、admission/feedback count、RPC latency/failure、fast lane live size、frame release 和尚未 checkpoint 的
-update count 没有独立 durable receipt，必须显示 unavailable或只进入coordinator有界日志/metrics sink，不冒充API可实时查询状态。
+ID scan considered/selected、admission/feedback count、Pipe 请求延迟/失败、主队列实时大小、frame release 和尚未 checkpoint
+的 update count 没有独立 durable receipt，必须显示 unavailable 或只进入 coordinator 日志/metrics sink，不冒充 topic-review
+API 的 durable evidence。
 
 不记录无限文本、原始 DOM、完整每边事件流、propensity ledger 或通用 sample ledger。
 
@@ -838,30 +918,44 @@ update count 没有独立 durable receipt，必须显示 unavailable或只进入
 
 ### 16.1 已实现的证据与 sealed authority 机制
 
-本节的 authority 是**应用层内容绑定机制**，不是文件系统保密边界。在受信代码未被绕过，且 registry/authority 文件未被同权限
-principal 篡改的前提下，当前机制只证明 prepare claim、registry/authority 建立之后的 manifest、receipt、split/partition、
-fixed input/gold、output 与 final receipt 是同一组已承诺内容，并且受信 evaluator 只在完成这些校验后打开 gold。
+本节的 authority 使用**原始字节副本和结构化原值绑定**。在受信代码未被绕过，且 registry/authority 文件未被同权限
+principal 篡改的前提下，prepare claim、registry、manifest、receipt、split/partition、fixed input/gold、output 与
+final receipt 必须属于同一次冻结和执行。文件替换通过逐字节比较识别；JSON 原值比较保留类型差异，不把 `true` 当成 `1`。
+不计算内容摘要，也不以 Git HEAD 代替实际 dirty working tree。
 
 这不能证明 authority 建立前的 unseen-label：当前 fixed `frozen-test` 与 `gold` 文件对运行同一代码的 OS identity 可读且
-可替换。已提交的可信 registry/authority 保持不变时，事后替换会被摘要/逐字节校验拒绝；但同一 principal 可以在
-`prepare-sealed` 前读取或替换它们，再建立一组内部一致的 authority。`O_NOFOLLOW`、`O_EXCL`、digest 和 single-use claim
-都无法单独证明“从未预览标签”，也不能阻止拥有同一文件系统权限的 principal 破坏 authority 自身。
+可替换。同一 principal 可以在 `prepare-sealed` 前读取或替换它们，再建立一组内部一致的 authority。
+`O_NOFOLLOW`、`O_EXCL`、私有副本和 single-use claim 都无法单独证明“从未预览标签”，也不能阻止拥有同一文件系统权限的
+principal 破坏 authority 自身。
 
 因此，真实 sealed replay 的 `frozen-test`/gold 必须由独立 external authority 持有：使用与 runner 不同的 OS principal、
 外部不可篡改 sealed service，或加密保管数据且只在 durable output/final receipt 后释放解密能力的独立 key authority。
 单纯的签名 key 不能证明未预览。evaluator 还必须验证身份、内容承诺、解密授权和 reveal 时序。取得这类外部证据前，
 本节只能声称 content binding 与 trusted-code gold-blind mechanism，不能声称已完成真实盲测。
 
-离线 F0 authority 只有两个完整入口：
+冻结与离线 F0 使用以下原值合同：
 
-- `freeze_learning_frontier_inputs(...)` 只接受 manifest/gate/config/policy/receipt 路径，先验证 config、policy 和代码摘要，再严格
-  读取 train、validation、frozen-test 各一次，
-  验证 raw schema、split identity、window 与 leakage groups，再以 `O_EXCL + 0600 + file/dir fsync` 烧录 receipt；短写或
-  fsync 失败后该路径也不能复用。
-- `build_f0_report(...)` 内部重跑 producer，只读取 train/validation；它不对 frozen-test 做 stat/open/read。吞吐来自固定
-  run spec 的同进程 wall-clock 计时，caller 不能注入 elapsed time、metric DTO、bootstrap strata 或 pass/fail。
-- path-only F0 authority decoder 从六个固定路径重新加载 receipt/config/policy/train/validation、重建 producer/workload/gate
-  census 并执行 fresh fixed-workload timing；它成功返回前不会 stat/open/read frozen-test。
+| 对象 | 保存及核对内容 |
+|---|---|
+| Dataset manifest v2 | 每个 split 的 `path`、`record_count`、`window_start`、`window_end`；没有文件摘要 |
+| Gate thresholds v2 | 数值门与完整 `dataset_manifest_snapshot` 元数据，不内嵌数据行 |
+| Freeze receipt v3 | manifest、gate、experiment config、rollout policy、feature schema 的结构化 snapshot |
+| Experiment bindings | config、feature schema、train 输入、去 gold 的 validation 输入、完整 model 状态，以及 model lineage/update count |
+| Experiment result | 另存完整 `validation_records_snapshot`，用于结果重放核对；这些标签不进入 runner bindings |
+| Throughput | bindings、sealed input、workload、run spec、environment、计数和原始 `elapsed_ns_samples` |
+
+`freeze_learning_frontier_inputs(...)` 只接受 manifest/gate/config/policy/receipt 路径，严格读取三个 split 各一次，验证
+raw schema、window 和 leakage groups，再写入 receipt 及其私有 `<receipt>.inputs/` 目录。该目录保存
+`manifest.json`、`gates.json`、`experiment-config.json`、`rollout-policy.json`、`source.json`、`train.jsonl`、
+`validation.jsonl` 和 `frozen_test.jsonl` 的原值。目录权限为 `0700`，文件为 `0600`，使用 `O_EXCL` 和 file/dir fsync；
+短写或 fsync 失败后不复用已占用路径。
+
+Source snapshot 包含相关 Python 原文、实际 route/OpenAPI、PostgreSQL DDL/index 和 dossier 字段清单；后续按完整原值核对。
+`build_f0_report(...)` 内部重跑 producer，仅读取 train/validation 并与冻结副本逐字节比较，不 stat/open/read
+`frozen_test` 原文件或副本。吞吐来自固定 run spec 的同进程 wall-clock 计时，caller 不能注入 elapsed、metric DTO、
+bootstrap strata 或 pass/fail。Path-only F0 decoder 从固定路径重载 authority，重建 producer/workload/gate census，
+并执行独立的 fixed-workload timing；它同样不读取 frozen-test。抽样使用整数 seed 或将可逆原值 framing 转成整数，
+不以字符串 PRNG seed 隐式引入摘要。
 
 最终 rollout 使用另一条单次 authority 链：
 
@@ -869,10 +963,10 @@ fixed input/gold、output 与 final receipt 是同一组已承诺内容，并且
 fixed manifest/receipt/F0/policy/config/run-profile/environment preflight
   → O_EXCL + 0600 + file/dir fsync prepare claim
   → first frozen-test open → deterministic partition → byte-exact fixed input/gold check
-  → write-once single-challenge registry bound to the prepare-claim digest
+  → write-once single-challenge registry bound to the prepare claim's original values
   → claim
   → composition-owned trusted-code gold-blind execution
-  → durable output envelope
+  → verify complete typed trace → durable output envelope and private byte copy
   → durable final receipt
   → evaluator verification
   → reveal authority-indexed gold
@@ -884,98 +978,80 @@ fixed manifest/receipt/F0/policy/config/run-profile/environment preflight
 registry、runner、plugin、input、output 或 gold 替换参数。runner 必须是 composition 私有 factory 签发的 final capability；
 当前没有 production harness 时，`run-sealed` 在 claim 前返回 `sealed_runner_unavailable`，不会消费 challenge 或伪造 evidence。
 
+`ExecutionManifest` v3 只保存 dataset ID、freeze receipt 路径、experiment bindings、rollout policy、environment 和 run profile；
+`ChallengeDescriptor` v3 在其外增加 challenge ID。两者均不包含 frozen-test gold。`sealed-authority/` 单独持有
+prepare claim、registry、input/gold/source 副本、run claim、output 副本和 final receipt；runner 的 manifest、report 和参数
+不接收 gold，受信 evaluator 在持久 output 和 final receipt 完成后才打开它。
+
 runtime trace 只接受预冻结 census 中的 typed primitive facts：paired insertion/dispatch、COMMIT 三态、training/admission、
 完整 sweep scenario/horizon/CAS、queue/resource、RPC、DB typed projection 与一跳 frame terminal matrix。它不接受 generic
 metric、assertion、caller pass/fail、URL/text/DOM/SQL/binds 或 gold bytes；event/byte overflow、缺失、重复、额外 case、scenario
 漂移都会永久 poison/fail closed。DB byte 指标明确只表示 application-visible typed projection bytes，不冒充 wire bytes。
+Trace bindings 使用 challenge ID 和完整 run profile；subject/round/candidate/transition/frame 使用已有 ID，apex/template 使用
+预冻结 group，oracle 与 scenario 直接比较结构化事实。
 
-rollout evaluator 只从已验证的 `SealedEvaluationInput` join、typed trace 和 code-bound conformance 推导 evidence。52 个 metric
+rollout evaluator 只从已验证的 `SealedEvaluationInput` join、typed trace 和 source-bound conformance 推导 evidence。52 个 metric
 family、20 个 assertion、A–E gate census、page slice、样本量、有限置信区间必须完整且唯一；missing/undefined/单类 AUPRC、
 不完整 one-hop denominator 或缺少 terminal path 都不能形成通过 dossier。持久 dossier 的原始字节只在 bounded stable read、
 strict canonical JSON 校验后，与从完整 sealed authority 链 fresh 重建的 evaluator result 逐字节相同时才可复核；raw metric、
-assertion 或 pass 字段不能自行取得 evaluator authority。
+assertion 或 pass 字段不能自行取得 evaluator authority。Dossier v3 绑定 registry ID、challenge ID、output 路径和完整
+execution manifest；`evaluate-rollout` 返回 `dossier_path`，不返回 dossier 自摘要。
 
 这些实现只建立可信测量机制。当前没有真实冻结数据、预冻结数值门、composition-owned production harness 或一次真实 sealed
 replay，所以 F0 与 Gate A–E 仍是未评估、未通过。
 
-### 16.2 已取得的 PostgreSQL 机制证据
+### 16.2 PostgreSQL 机制证据的边界
 
-本机 `5432` 端口的 PostgreSQL 18.6 已通过隔离临时 database/role 的实测。SQLAlchemy 测试路径使用
-`postgresql+psycopg://` DSN，直接 psycopg/bootstrap 路径使用 `postgresql://` DSN，并显式指定临时 owner role；
-这些资源仅用于测试，不代表 production 数据库。各命令集合存在覆盖重叠，结果不能相加：
+旧轮次曾在本机 PostgreSQL 18.6 的隔离 database/role 中验证 fresh schema、learning feedback、cursor safe-prefix、
+fixed-tail rollover、matcher generation 和事务确认丢失；历史命令与数量从 Git history 查阅，只证明当时工作树。
+本次 Runtime 已改为驻留 Cell 和两个事务，不能把旧 execution-gate/worker settlement 结果迁移为当前证明。
 
-| 命令类别 | 结果 |
-|---|---:|
-| fresh migration/schema/status integration | 21 passed |
-| schema readiness integration | 2 passed |
-| DB + PostgreSQL execution-gate integration 回归 | 70 passed |
-| adaptive frontier + learning + matcher PG 组合 | 13 passed（frontier 7 + transaction proof 4 + matcher 2） |
+本轮应分别验证 package known-COMMIT discovery、rollback/COMMIT unknown 不发布、调用处 processing/schedule 结算、
+多线程 safe-prefix、结构化 policy state 的完整 round CAS、restart/rollover 与 evidence 释放。实际结果统一登记于
+[当前状态与债务](current-state-and-architecture-debt.md)，不在此复制易失效的总通过数。
+流式挖词与 Capture 根事务/SAVEPOINT 原子性、多 Capture 并发锁序、阈值相等与过期读取、
+审核和完整词库输入已有历史回归记录；这些记录不替代后续改动的验证，也不代表真实语料质量或容量通过。
 
-真实 PG 组合覆盖：
-
-- known-COMMIT 后 persisted discovery feedback 与 completed fact 生效；
-- root rollback 同时撤销 shared persist、取消 reservation，且不产生学习更新；
-- 数据库实际 COMMIT 后模拟 ACK 丢失，以 COMMIT-unknown readback 恢复 durable success，但不发布 provisional learning feedback；
-- multi-session/thread 乱序完成只允许 contiguous safe-prefix 推进 cursor；
-- fixed-tail rollover、policy version、全部 round facts 的 CAS/readback，以及 stale writer fail-closed。
-- matcher generation 的 durable 发布、跨 session 可见性与原子 snapshot 切换。
-
-这关闭的是 schema 与事务/并发机制证据，不是模型效果或 rollout 证据。production policy 仍为 `mode: disabled`；
-真实数据 F0 与 Gate A–E 仍保持未评估、未通过。
-
-独立的 G2 benchmark authority unit suite 当前为 `253 passed`；它验证 authority 机制回归，不构成真实 F0、sealed replay
-或 rollout gate 证据。
+Benchmark authority unit tests 只验证测量机制，不能证明真实数据、模型收益、F0、sealed replay 或 Gate A–E 通过。
+Production policy 仍为 `mode: disabled`。
 
 ### 16.3 尚未完成的 activation 验证
 
-核心可行性验证必须前置：
+F0 的核心可行性评估必须先于 Gate A，在 train/validation 上完成以下基础离线验证：
 
-1. 当前 pure-ID、关键词规则和 direct-link baseline；
+1. Pure-ID 对照、所有模式共用的 ID scan + fast 路径、关键词规则和 direct-link baseline；
 2. 页面标签/页面模型可行性；
 3. 一跳 expansion 的精确监督、lower-bound 监督各自覆盖率；
 4. “预测第一名纠正”弱标签是否改善 shadow 指标；
 5. URL admission 在 validation replay 上的高价值召回；
 6. urgency/threshold 的离线 round replay。
 
+这些 F0 基础评估不替代后续各阶段的真实验收，也不要求 Gate C–E 的完整验收提前到 Gate A 之前。
+用户已确认分阶段开放：目标模式须通过对应 Gate 及全部前序 Gate，未通过的后续 Gate 只阻止对应阶段能力开放。
+Gate A→shadow、B→training、C→admission、D→active、E→expansion_active；必要证据见
+[执行方案 Gate 表](learning-link-value-and-adaptive-frontier-execution-plan.md#8-gate-ae)。
+目前真实数据、F0 和 Gate 证据仍缺，policy 保持 `disabled`。分阶段开放规则及所有模式共用 fast feedback 的决定
+不表示已通过 Gate，也不直接启用模型。
+
 随后按模式开放：
 
-1. `disabled`：现有行为；
-2. `shadow`：生成特征和预测，不改变 admission/sweep，不训练；
-3. `training`：direct 和合格 one-hop expansion known-COMMIT 更新，决策仍 shadow；
-4. `admission`：默认 helper 的模型 admission/fast override 生效，ordinary sweep 仍保守；
+所有模式都使用相同 fast 概率门、selector 和主队列前插；以下仅区分模型能力：
+
+1. `disabled`：不加载模型、不预测或训练，保留 target admission、ID scan 和 fast 抓取；
+2. `shadow`：生成特征和预测，不让模型改变普通 admission/sweep，不训练；
+3. `training`：开启 direct 和合格 one-hop expansion 的 known-COMMIT 更新；普通 admission/sweep 仍不由模型改变；
+4. `admission`：默认 helper 的模型普通准入生效，公共 fast 路径仍可覆盖低分过滤，ordinary sweep 仍保守；
 5. `active`：自适应 ID-sweep 软门启用；
-6. `expansion-active`：一跳探索头通过预先冻结门槛的 single sealed test replay 后参与总价值。
+6. `expansion_active`：一跳探索头通过预先冻结门槛的 single sealed test replay 后参与总价值。
 
 弱 expansion 样本永远不进入 benchmark gold。每一步都必须能退回前一模式；退回不需要迁移 URL identity、cursor 或 package facts。
 真实 sealed replay 还必须先安装上述独立 OS principal、sealed service 或解密 key authority；应用层的内容绑定不能替代该前置条件。
 
 ## 17. 已固定与仍需评测
 
-已固定：
-
-- 页面判断与链接判断分开，页面服务于链接；
-- D 同时表示主题价值与稳定内容质量，但不吸收临时网络失败、超时或限速；
-- 页面标签只标页面并继续绑定 URL；
-- HTML 与资产分开；
-- 文本为主，DOM 文本/结构为辅；
-- 页面直接头、HTML direct、HTML 一跳 expansion 和资产规则器；
-- exploration 只看直接子页面 D，不递归、不使用 γ；
-- 默认完整 helper 每次至多一个 fast URL，但不强制整个 custom `process_url` 全局只有一个；
-- fast selector 先以 policy 概率在全部候选中均匀探索；未命中时按 `EXISTING_UNFETCHED > NEW > EXISTING_FETCHED`，并在选定类内均匀抽样；
-- 低分 fast-selected URL 与普通高分 URL 共用唯一入表代码；
-- 主进程唯一可变模型 singleton，package 通过只读 `ctx.learning` IPC；
-- ticket 只保留当前 edge 和一个一跳 parent frame，使用后立即释放；
-- URL 增加 nullable `one_hop_score` 保存当前 E1 估计；`NULL` 与 `0` 分离；除此之外不增加 admission provenance/audit 字段；
-- 调度公式读取时 clamp 0..100，不修改所有 SMALLINT 写入合同；
-- 不建立 durable link sample/audit ledger；
-- human 永远高于 LLM、同级最新生效；abstain 不持久化；link correction 不精确撤销旧梯度，必要时只做离线 link-head reset；
-- threshold、fixed tail 和 urgency policy version 随 sweep 持久化；
-- PostgreSQL 18.6 临时环境已证明 fresh schema/readiness、known-COMMIT/rollback/ACK-loss settlement、cursor safe-prefix、
-  fixed-tail rollover 和全 round-fact CAS/stale-writer 边界；该证明不改变 production disabled；
-- 没有每轮 URL 数量预算；失败事实不进入 urgency backoff；
-- 第一版 API/UI 只显示 durable checkpoint/sweep 摘要，不查询 live singleton、不提供在线 reset；
-- 3-member 同构 FTRL online bagging 用于可信度，异构模型只作 challenger；
-- 固定 tokenizer/feature schema，动态批准关键词。
+产品语义由第 1–15 节定义；模型效果及启用证据由第 16 节和[执行方案](learning-link-value-and-adaptive-frontier-execution-plan.md)管理。
+词统计的已确认决定集中在[词统计方案](2026-09-07-term-mining-tokenization-and-streaming-statistics.md#1-已确认边界与实施状态)，
+不在本节重复维护完成清单。
 
 需要项目数据冻结的 policy 常量：
 
@@ -983,7 +1059,7 @@ replay，所以 F0 与 Gate A–E 仍是未评估、未通过。
 - lower-bound expansion 高分饱和门及是否在未来引入 censored loss；
 - weak expansion scale、最低权重和 top-dominance 门；
 - admission threshold/floor 与普通 admission 探索概率；
-- fast lane capacity、uniform exploration 概率和 burst；
+- fast feedback 概率与 uniform exploration 概率；不增加 capacity 或 burst 参数；
 - ensemble member 数是否从 3 增到 5；
 - urgency 的 `ε/η/α/base_interval`；
 - round target fraction、deadband、阈值变化上下限和 adapt rate；

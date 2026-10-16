@@ -5,16 +5,16 @@ Splitting hostnames on ``.split('.')[-2:]`` collapses every ``*.co.uk`` site
 into one bucket and every ``*.github.io`` project into another, which destroys
 per-tenant grouping once the crawler grows beyond a single TLD. These tests pin
 the public-suffix-aware semantics owned by
-``aichiver.scheduler.domain_identity``.
+``aichiver.url_identity``.
 """
 
 from __future__ import annotations
 
 import pytest
 
-import aichiver.scheduler.domain_identity as domain_identity
-from aichiver.scheduler.domain_identity import extract_apex_domain, extract_domain_parts
-from aichiver.settings import Settings
+import aichiver.url_identity as domain_identity
+from aichiver.url_identity import extract_apex_domain, extract_domain_parts
+from aichiver.config import Settings
 
 
 @pytest.mark.parametrize(
