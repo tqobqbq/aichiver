@@ -27,7 +27,6 @@ from aichiver.archive.replay.capture_lookup import (
     ReplayGraphError,
     ReplaySelection,
     capture_selection,
-    validate_integer_id,
 )
 from aichiver.time import (
     PROJECT_EPOCH_UTC,
@@ -37,16 +36,11 @@ from aichiver.time import (
 )
 from aichiver.url_identity import (
     url_identity,
-    reconstruct_persisted_url,
 )
 
 
 _PROJECT_EPOCH_UNIX_SECOND = unix_seconds(PROJECT_EPOCH_UTC)
 _PROJECT_HORIZON_UNIX_SECOND = unix_seconds(PROJECT_SECOND_HORIZON_UTC)
-
-
-class ArchiveQueryError(ValueError):
-    """A persisted archive row could not be represented safely."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +49,6 @@ class UrlIdentityCandidate:
 
     kind: str
     url_id: int
-    original_url: str
     capture_id: int
 
 
@@ -98,21 +91,14 @@ def validate_archive_selection(
     selection: ReplaySelection,
     *,
     url_ids: set[int],
-    original_url: str,
+    original_url: str | None,
 ) -> None:
     """Require a verified selection to match the requested archive identity."""
 
-    if selection.url.id not in url_ids or selection.original_url != original_url:
+    if selection.url.id not in url_ids or (
+        original_url is not None and selection.original_url != original_url
+    ):
         raise ReplayGraphError("Capture belongs to a different URL identity")
-
-
-def validate_archive_integer_id(value: object, label: str) -> int:
-    """Validate an archive graph identifier with the archive error contract."""
-
-    try:
-        return validate_integer_id(value, label)
-    except ValueError as exc:
-        raise ReplayGraphError(str(exc)) from exc
 
 
 def url_identity_candidates(
@@ -140,31 +126,10 @@ def url_identity_candidates(
         to_second=to_second,
         limit=limit,
     )
-    rows = db.execute(statement).all()
-    try:
-        return [
-            UrlIdentityCandidate(
-                kind=kind,
-                url_id=url_id,
-                original_url=reconstruct_persisted_url(
-                    apex_hostname=apex_hostname,
-                    subdomain=subdomain,
-                    is_https=is_https,
-                    path=path,
-                ),
-                capture_id=capture_id,
-            )
-            for (
-                url_id,
-                is_https,
-                path,
-                subdomain,
-                apex_hostname,
-                capture_id,
-            ) in rows
-        ]
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ArchiveQueryError("archive capture graph unavailable") from exc
+    return [
+        UrlIdentityCandidate(kind=kind, url_id=url_id, capture_id=capture_id)
+        for url_id, capture_id in db.execute(statement)
+    ]
 
 
 def url_identity_candidate_statement(
@@ -201,10 +166,6 @@ def url_identity_candidate_statement(
     statement = (
         sa.select(
             url_model.id.label("url_id"),
-            url_model.is_https,
-            url_model.path,
-            FullDomain.subdomain,
-            ApexDomain.apex_hostname,
             latest_capture.c.capture_id,
         )
         .select_from(url_model)
@@ -329,7 +290,6 @@ def capture_filter_expression(
 
 
 __all__ = [
-    "ArchiveQueryError",
     "UrlIdentityCandidate",
     "capture_cursor_filter",
     "capture_filter_expression",
@@ -339,6 +299,5 @@ __all__ = [
     "url_component_search",
     "url_identity_candidate_statement",
     "url_identity_candidates",
-    "validate_archive_integer_id",
     "validate_archive_selection",
 ]

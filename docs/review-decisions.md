@@ -6,6 +6,8 @@
 ## Fresh 与最小事实面
 
 - 项目未投入运行，只维护 PostgreSQL 18 与唯一 `0001_fresh_schema`，不增加迁移兼容、双写或回填层。
+- 平台数据库由当前代码创建，修改 schema 后重建，创建后不随意修改平台定义；删除生产深度 schema 审计。
+  主项目表名由代码注入 authoring prompt，禁止生成脚本及工具改变其结构，package 可管理自建业务表。
 - ProjectSecond、typed GET/POST Capture、完整 XXH3-128 URL identity、packed Artifact locator 是持久化基线。
   浏览器使用 canonical 十进制 Capture/Artifact ID，Capture identity 始终携带 kind。
 - 普通 fetch、process result 和 render 不自动持久化正文；显式 URL/archive/Artifact/SQL/resource 写入才形成 durable effect。
@@ -24,6 +26,8 @@
 
 - 单 worker `serve` 的一个 AppResources 统一拥有 leadership、resident coordinator、workflow、authoring、learning 和
   PackageRuntime；在线 CLI 经 HTTP，不另建资源所有者。
+- 保留候选工具 `--validate` 的短命独立 Runtime/资源。它在模型回合内验证 mutable candidate；提交后的 exact-commit
+  validation 与 activation prepare 继续保留。统一资源是需要比较方案并验证的架构调整，本轮不实施。
 - 同 package 的 router/frontend/periodic 共用常驻 Cell、FIFO、namespace 和长期连接。`cell_target`（默认 16）是空闲回收
   软目标，不保证进程数或 RSS 硬上限；hard cancel 终止该调用所在 Cell，排队中的调用由新 Cell 继续。
 - 固定路由入口为 `router.select(url, function_name, kwargs)`；required lifecycle 提供 prepare/trial；宿主能力通过 SDK 模块函数使用，不传 ctx。
@@ -61,6 +65,7 @@
 - 已有 package 的 authoring、activation 和同步删除共用 drain；先完成已接受 FIFO 并关闭 Cell，更新期间保持持久 inactive。
   人工等待不持有数据库事务；终态释放 drain，关停后 inactive 继续保护恢复窗口。
 - 删除拒绝 Package 0、current/pending apex 引用、enabled plan 和未完成 job；不自动重绑、选择 replacement 或猜测业务表。
+- 归档列表先合并候选、排序、截页，再验证展示条目；落选及 lookahead 的损坏不阻断当前页。
 - CaptureRef(kind, id) 是跨层 Capture identity；render 先验证 URL/Capture graph。Crawl plan 由 package 拥有，apex 为可选 context。
 - Frontend registration 只来自 exact revision 的 `frontend.json`；读取必需的 name/static_root，activation 不运行 build。
   Package frontend 与控制台同源，依赖可信部署及 Origin/CSRF；render 与 archive replay 各用独立 origin。

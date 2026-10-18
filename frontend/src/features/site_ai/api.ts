@@ -1,4 +1,5 @@
 import { deleteJson, getNoStoreJson, patchJson, postJson, queryString } from '@/shared/api/client';
+import { validateSiteAiBytePage, validateSiteAiFilePage } from './pages';
 import type {
   SiteAiAuthoringPolicy,
   SiteAiDeleteReceipt,
@@ -57,18 +58,18 @@ export const siteAiApi = {
   packageFiles: (packageId: number, offset = 0, limit = 100) =>
     getNoStoreJson<SiteAiPackageFilesPayload>(`/api/site-ai/packages/${packageId}/files${queryString({ offset, limit })}`),
   packageFile: (packageId: number, path: string, offset = 0, limit = 65_536) =>
-    getNoStoreJson<SiteAiPackageFilePayload>(`/api/site-ai/packages/${packageId}/files/${path.split('/').map(encodeURIComponent).join('/')}${queryString({ offset, limit })}`),
+    getNoStoreJson<SiteAiPackageFilePayload>(`/api/site-ai/packages/${packageId}/files/${path.split('/').map(encodeURIComponent).join('/')}${queryString({ offset, limit })}`).then(validateSiteAiFilePage),
   jobs: (cursor?: string | null, limit = 50) =>
     getNoStoreJson<SiteAiJobsPayload>(`/api/site-ai/jobs${queryString({ cursor, limit })}`),
   job: (jobId: number) => getNoStoreJson<SiteAiJob>(`/api/site-ai/jobs/${jobId}`),
   startJob: (payload: SiteAiStartJobRequest) =>
     postJson<SiteAiJobReceipt>('/api/site-ai/jobs', payload),
   jobDiff: (jobId: number, candidateCommitOid: string, offset = 0, limit = 65_536) =>
-    getNoStoreJson<SiteAiDiffPayload>(`/api/site-ai/jobs/${jobId}/candidate/diff${queryString({ candidate_commit_oid: candidateCommitOid, offset, limit })}`),
+    getNoStoreJson<SiteAiDiffPayload>(`/api/site-ai/jobs/${jobId}/candidate/diff${queryString({ candidate_commit_oid: candidateCommitOid, offset, limit })}`).then(validateSiteAiBytePage),
   candidateFiles: (jobId: number, candidateCommitOid: string, offset = 0, limit = 100) =>
     getNoStoreJson<SiteAiCandidateFilesPayload>(`/api/site-ai/jobs/${jobId}/candidate/files${queryString({ candidate_commit_oid: candidateCommitOid, offset, limit })}`),
   candidateFile: (jobId: number, candidateCommitOid: string, path: string, offset = 0, limit = 65_536) =>
-    getNoStoreJson<SiteAiCandidateFilePayload>(`/api/site-ai/jobs/${jobId}/candidate/files/${path.split('/').map(encodeURIComponent).join('/')}${queryString({ candidate_commit_oid: candidateCommitOid, offset, limit })}`),
+    getNoStoreJson<SiteAiCandidateFilePayload>(`/api/site-ai/jobs/${jobId}/candidate/files/${path.split('/').map(encodeURIComponent).join('/')}${queryString({ candidate_commit_oid: candidateCommitOid, offset, limit })}`).then(validateSiteAiFilePage),
   reviewJob: (
     jobId: number,
     action: SiteAiReviewAction,

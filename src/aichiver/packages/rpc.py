@@ -2,7 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Mapping
+from functools import wraps
+from typing import Any, Callable, TypedDict
+
+from sqlalchemy.sql import Executable
+from site_package_sdk import FetchedResponse
+
+from aichiver.capture.politeness.policy import DirectRateLimits
+from aichiver.crawl.blacklist import ApexBlacklist
+from aichiver.infra.browser import DirectBrowserClient
+from aichiver.infra.http import DirectHttpClient
+from aichiver.packages.context.archive import DirectArchive
+from aichiver.packages.context.controls import DirectPeriodicControl
+from aichiver.packages.context.packages import DirectPackages
+from aichiver.packages.context.parent import OperationLearning
+from aichiver.packages.context.urls import DirectUrls
 
 from aichiver.packages.contracts import PackageContractError
 
@@ -36,31 +51,47 @@ class RunScope:
         return endpoint(self.context, *args, **kwargs)
 
 
-def _delegate(name: str) -> None:
-    owner, method = name.split(".")
+def _delegate(name: str, implementation: Callable, *, owner: str | None = None) -> None:
+    owner = name.split(".")[0] if owner is None else owner
+    method = implementation.__name__
 
     @register(name)
+    @wraps(implementation)
     def invoke(context, *args, **kwargs):
         return getattr(getattr(context, owner), method)(*args, **kwargs)
 
 
-for _owner, _methods in {
-    "http": ("get", "post"),
-    "browser": ("fetch",),
-    "archive": ("store_response", "store_response_if_changed", "capture", "read", "read_artifact"),
-    "urls": ("submit", "submit_many", "submit_discovered_html", "get_states", "update_scores", "suppress", "unsuppress", "stage_page_reward_observation"),
-    "periodic": ("register", "unregister", "enable", "disable"),
-    "packages": ("can_admit_url",),
-    "url_blacklist": ("matches",),
-    "learning": ("predict_page", "predict_links_batch", "status_lineage"),
+for _owner, (_implementation, _methods) in {
+    "http": (DirectHttpClient, ("get", "post")),
+    "browser": (DirectBrowserClient, ("fetch",)),
+    "archive": (DirectArchive, ("store", "read", "read_artifact")),
+    "urls": (DirectUrls, ("submit", "submit_many", "submit_discovered_html", "get_states", "update_scores", "suppress", "unsuppress", "stage_page_reward_observation")),
+    "periodic": (DirectPeriodicControl, ("get", "list", "register", "unregister", "enable", "disable")),
+    "packages": (DirectPackages, ("can_admit_url",)),
+    "url_blacklist": (ApexBlacklist, ("matches",)),
+    "learning": (OperationLearning, ("predict_page", "predict_links_batch", "status_lineage")),
 }.items():
     for _method in _methods:
-        _delegate(f"{_owner}.{_method}")
+        _delegate(f"{_owner}.{_method}", getattr(_implementation, _method))
+
+_delegate("http.get_rate_limit", DirectRateLimits.get, owner="rate_limits")
+_delegate("http.set_rate_limit", DirectRateLimits.set, owner="rate_limits")
+
+
+class SqlResult(TypedDict):
+    rows: list[dict[str, Any]]
+    rowcount: int
 
 
 @register("db.execute")
-def execute(context, statement, parameters=None):
-    """Execute SQL and materialize rows before returning across the Pipe."""
+def execute(context, statement: str | Executable, parameters: Mapping[str, Any] | None = None) -> SqlResult:
+    """Execute SQL with :name parameters; return {rows: list[dict], rowcount: int}.
+
+    Example: db.execute('SELECT title FROM my_items WHERE id=:id', {'id': 7}).
+    Host commits normal returns and rolls back failures. Do not manage its
+    transaction; after a SQL error propagate it rather than continuing in the
+    failed transaction. Files and network effects cannot be rolled back.
+    """
     result = context.db.execute(statement, parameters)
     try:
         return {
@@ -71,23 +102,15 @@ def execute(context, statement, parameters=None):
         result.close()
 
 
-@register("http.get_rate_limit")
-def get_rate_limit(context, apex_hostname):
-    return context.rate_limits.get(apex_hostname)
-
-
-@register("http.set_rate_limit")
-def set_rate_limit(context, apex_hostname, windows):
-    return context.rate_limits.set(apex_hostname, windows)
-
-
 @register("db.scalar")
-def scalar(context, statement, parameters=None):
+def scalar(context, statement: str | Executable, parameters: Mapping[str, Any] | None = None) -> Any:
+    """Return the first column of the first row, or None. Same transaction as execute."""
     return context.db.scalar(statement, parameters)
 
 
 @register("db.scalars")
-def scalars(context, statement, parameters=None):
+def scalars(context, statement: str | Executable, parameters: Mapping[str, Any] | None = None) -> list[Any]:
+    """Return a materialized list of first-column values. Same transaction as execute."""
     result = context.db.scalars(statement, parameters)
     try:
         return list(result)
@@ -96,17 +119,29 @@ def scalars(context, statement, parameters=None):
 
 
 @register("archive.store_artifact")
-def store_artifact(context, data):
+def store_artifact(context, data: bytes) -> int:
+    """Store content-deduplicated bytes and return their Artifact ID.
+
+    Example: artifact_id = archive.store_artifact(response.body).
+    Persist identity, media type and acquisition facts in your business tables;
+    archive.read_artifact(artifact_id) reads bytes without a URL or Capture.
+    Physical writes are external effects; the Artifact row commits with the call.
+    """
     return context.store_artifact(data)
 
 
 @register("urls.stage_fetch_observation")
-def stage_fetch_observation(context, response):
+def stage_fetch_observation(context, response: FetchedResponse) -> None:
+    """Stage facts only for an actual GET of the currently selected canonical URL.
+
+    Do not relabel API/child responses; business writes alone do not imply a GET.
+    """
     return context.stage_fetch_observation(response)
 
 
 @register("urls.stage_fetch_failure")
-def stage_fetch_failure(context, url, failure):
+def stage_fetch_failure(context, url: str, failure: BaseException) -> None:
+    """Stage a transport failure of the selected GET, not parsing/quota/cancellation."""
     return context.stage_fetch_failure(url, failure)
 
 

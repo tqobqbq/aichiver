@@ -8,7 +8,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 
 from aichiver.api.deps import app_resources, db_session
-from aichiver.api.origin import canonical_origin, request_uses_origin
+from aichiver.api.origin import request_uses_origin
 from aichiver.api.request_body import read_bounded_request_body
 from aichiver.archive.replay import capture_lookup
 from aichiver.archive.replay.rewriter import (
@@ -100,7 +100,6 @@ async def render_archive(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     content_type = selection.response_content_type
     return _payload_response(
-        db,
         selection=selection,
         payload=payload,
         content_type=content_type,
@@ -113,7 +112,6 @@ async def render_archive(
 
 
 def _payload_response(
-    db: Session,
     *,
     selection: capture_lookup.ReplaySelection,
     payload: bytes,
@@ -124,9 +122,8 @@ def _payload_response(
     fetch_destination: str,
     lookup_ms: float,
 ) -> Response:
-    _ = db
     base_url = selection.capture.final_url_override or selection.original_url or original_url
-    decision = decide_replay_rewrite(content_type, decoded_text=payload[:4096].decode("utf-8", errors="ignore"))
+    decision = decide_replay_rewrite(content_type)
     if decision.mode == "html":
         payload = rewrite_replay_html(
             _decode_text(payload, content_type),
@@ -166,7 +163,7 @@ def _payload_response(
         app_origin=app_origin,
         replay_origin=replay_origin,
         lookup_ms=lookup_ms,
-        candidate_count=_probe_candidate_count(selection),
+        candidate_count=selection.probe_candidate_count,
         capture_second=selection.capture_second,
     )
     return Response(
@@ -178,8 +175,6 @@ def _payload_response(
 
 
 def _wrapper_response(*, timestamp: int, original_url: str, app_origin: str, replay_origin: str) -> HTMLResponse:
-    if _configured_origin(app_origin) == _configured_origin(replay_origin):
-        raise HTTPException(status_code=503, detail="APP_ORIGIN and REPLAY_ORIGIN must be different origins")
     payload_url = replay_url(replay_origin, timestamp, original_url)
     title = html.escape(f"Archived replay: {original_url}")
     escaped_payload = html.escape(payload_url, quote=True)
@@ -192,7 +187,7 @@ def _wrapper_response(*, timestamp: int, original_url: str, app_origin: str, rep
         "default-src 'none'; "
         "script-src 'unsafe-inline'; "
         "style-src 'unsafe-inline'; "
-        f"frame-src {_configured_origin(replay_origin)}; "
+        f"frame-src {replay_origin}; "
         "base-uri 'none'; object-src 'none'"
     )
     return HTMLResponse(
@@ -225,16 +220,6 @@ def _payload_headers(
     }
 
 
-def _probe_candidate_count(selection: capture_lookup.ReplaySelection) -> int:
-    count = selection.probe_candidate_count
-    if isinstance(count, bool) or not isinstance(count, int) or count not in {1, 2}:
-        raise HTTPException(
-            status_code=503,
-            detail="nearest replay selection has invalid probe metadata",
-        )
-    return count
-
-
 def _decode_text(payload: bytes, content_type: str | None) -> str:
     charset = "utf-8"
     for parameter in (content_type or "").split(";")[1:]:
@@ -258,7 +243,7 @@ def _is_direct_document_navigation(request: Request) -> bool:
 
 
 def _payload_csp(*, app_origin: str, replay_origin: str) -> str:
-    ancestors = f"{_configured_origin(app_origin)} {_configured_origin(replay_origin)}"
+    ancestors = f"{app_origin} {replay_origin}"
     return (
         "default-src 'self' data: blob:; "
         "script-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; "
@@ -275,15 +260,6 @@ def _payload_csp(*, app_origin: str, replay_origin: str) -> str:
         f"frame-ancestors {ancestors}"
     )
 
-
-def _configured_origin(value: str) -> str:
-    try:
-        return canonical_origin(value)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="invalid replay origin configuration",
-        ) from exc
 
 
 __all__ = ["render_archive", "render_router", "router"]

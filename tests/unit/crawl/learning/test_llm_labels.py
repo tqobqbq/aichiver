@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
-from aichiver.authoring.llm import LLMConfig, LLMError
+from aichiver.authoring.llm import LLMConfig, LLMError, LLMResult, TurnMetrics
 from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
 from aichiver.crawl.learning.providers import PageLabelChoice, PageLabelRequest, ProviderDecisionError
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
@@ -13,17 +15,19 @@ from aichiver.learning.topic.features import extract_page_features
 
 
 def _request(text="Rosarium has sufficient readable primary content for a reliable topic relevance decision."):
-    return PageLabelRequest(7, extract_page_features(f"<main><p>{text}</p></main>"), True)
+    return PageLabelRequest(7, extract_page_features(f"<main><p>{text}</p></main>"))
 
 
 def _provider(tmp_path, run, adapter="codex"):
     contexts = []
-    closed = []
 
     def adapter_factory(name, context):
         assert name == adapter
         contexts.append(context)
-        return SimpleNamespace(run=run, close=lambda: closed.append(True))
+        def invoke(request):
+            result = run(request)
+            return LLMResult(result.value, TurnMetrics(name, request.config.model, request.config.effort, 0.1))
+        return SimpleNamespace(run=invoke)
 
     provider = LLMPageLabelProvider(
         config=LLMConfig(adapter, "fixed-model", "low"),
@@ -31,7 +35,7 @@ def _provider(tmp_path, run, adapter="codex"):
         authoring_cgroup_root=tmp_path / "cgroup", timeout_seconds=30,
         adapter_factory=adapter_factory,
     )
-    return provider, contexts, closed
+    return provider, contexts
 
 
 def _result(**changes):
@@ -51,7 +55,7 @@ def test_provider_uses_fixed_configuration_and_host_provenance(tmp_path, adapter
         assert request.workspace.is_dir()
         return _result()
 
-    provider, contexts, closed = _provider(tmp_path, run, adapter)
+    provider, contexts = _provider(tmp_path, run, adapter)
     decision = provider.label(_request())
     assert decision.label is PageLabelChoice.WEAK
     assert decision.confidence == 0.7
@@ -67,13 +71,12 @@ def test_provider_uses_fixed_configuration_and_host_provenance(tmp_path, adapter
     assert contexts[0].authoring_cgroup_root == tmp_path / "cgroup"
     provider.close()
     assert contexts[0].cancel_event.is_set()
-    assert closed == [True]
     with pytest.raises(ProviderDecisionError, match="closed"):
         provider.label(_request())
 
 
 def test_insufficient_evidence_abstains_without_invoking_the_model(tmp_path):
-    provider, _, _ = _provider(tmp_path, lambda _: pytest.fail("no model call"))
+    provider, _ = _provider(tmp_path, lambda _: pytest.fail("no model call"))
     assert provider.label(_request("tiny")).should_persist is False
 
 
@@ -81,7 +84,7 @@ def test_insufficient_evidence_abstains_without_invoking_the_model(tmp_path):
     {"confidence": 0}, {"confidence": True}, {"evidence": []}, {"source": "human"},
 ])
 def test_invalid_provider_outputs_are_errors_not_training_labels(tmp_path, changes):
-    provider, _, _ = _provider(tmp_path, lambda _: _result(**changes))
+    provider, _ = _provider(tmp_path, lambda _: _result(**changes))
     with pytest.raises(ProviderDecisionError):
         provider.label(_request())
 
@@ -90,6 +93,31 @@ def test_failed_model_call_is_not_an_irrelevant_label(tmp_path):
     def unavailable(request):
         raise LLMError("provider unavailable")
 
-    provider, _, _ = _provider(tmp_path, unavailable)
+    provider, _ = _provider(tmp_path, unavailable)
     with pytest.raises(ProviderDecisionError, match="LLMError"):
         provider.label(_request())
+
+
+def test_close_waits_for_cancelled_label_call_cleanup(tmp_path):
+    started, cancelled, cleanup = Event(), Event(), Event()
+    contexts = []
+
+    def run(request):
+        started.set()
+        assert contexts[0].cancel_event.wait(3)
+        cancelled.set()
+        assert cleanup.wait(3)
+        return _result()
+
+    provider, contexts = _provider(tmp_path, run)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        label = pool.submit(provider.label, _request())
+        try:
+            assert started.wait(3)
+            closing = pool.submit(provider.close)
+            assert cancelled.wait(3)
+            assert not closing.done()
+        finally:
+            cleanup.set()
+        label.result(timeout=3)
+        closing.result(timeout=3)

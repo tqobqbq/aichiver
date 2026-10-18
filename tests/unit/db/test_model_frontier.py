@@ -59,6 +59,7 @@ def test_get_url_state_separates_processing_fetch_capture_and_score_facts() -> N
         "last_http_status",
         "last_processing_error_kind",
         "last_fetch_error_kind",
+        "learning_capture_id",
         "suppression_reason",
     ]
     assert not identity.foreign_keys

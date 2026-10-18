@@ -23,7 +23,6 @@ PRELOAD = (
     "aichiver.packages.cell",
     "site_package_sdk.site",
     "site_package_sdk.pipelines.process_url",
-    "site_package_sdk.defaults.render",
     "site_package_sdk.template_tree",
 )
 _REAP_SECONDS = 1.0
@@ -68,7 +67,10 @@ class TemplateProcess:
                      f"from aichiver.packages.template import serve; serve({child.fileno()})"],
                     pass_fds=[child.fileno()],
                     stdin=subprocess.DEVNULL,
-                    env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+                    cwd="/",
+                    env={**os.environ, "PYTHONPATH": os.pathsep.join(
+                        os.path.abspath(path) for path in sys.path if path
+                    )},
                 )
             except BaseException:
                 host.close()

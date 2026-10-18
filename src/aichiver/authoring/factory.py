@@ -11,6 +11,7 @@ from aichiver.authoring.service import AuthoringService
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.source.exports import CommitExportStore
 from aichiver.paths import DEFAULT_PROJECT_ROOT
+from aichiver.authoring.execution_policy import ExecutionPolicyRepository
 
 
 def build_authoring_service(
@@ -22,7 +23,7 @@ def build_authoring_service(
 ) -> tuple[AuthoringService, dict[str, object]]:
     capabilities = project_direct_authoring_capabilities(settings, project_root=DEFAULT_PROJECT_ROOT)
     preflight = build_site_ai_agent_preflight(
-        adapter=settings.site_ai_llm_adapter,
+        adapter=None,
         authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
         run_root=settings.site_ai_authoring_run_root,
     )
@@ -36,6 +37,10 @@ def build_authoring_service(
         preflight["status"] = "not_ready"
         preflight.setdefault("checks", {})["topic_profile_available"] = False
         preflight.setdefault("reasons", []).append(f"authoring topic profile is unavailable: {type(exc).__name__}")
+    def execution_policy():
+        with session_scope() as db:
+            return ExecutionPolicyRepository().read(db)
+
     service = AuthoringService(
         session_scope=session_scope,
         exports=exports,
@@ -47,5 +52,6 @@ def build_authoring_service(
         turn_timeout_seconds=settings.site_ai_turn_timeout_seconds,
         authoring_subject=topic,
         preflight=preflight,
+        execution_policy=execution_policy,
     )
     return service, preflight

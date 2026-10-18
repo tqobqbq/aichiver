@@ -103,7 +103,6 @@ def _normalize_parsed_body_identity(
     return NormalizedHttpBodyIdentity(
         encode_persisted_content_type_identity(
             _content_type_without_boundary(parsed),
-            has_top_boundary=True,
         ),
         normalized_body,
     )
@@ -131,7 +130,7 @@ def render_http_content_type(content_type: str) -> str:
     else:
         if not marker_present:
             return boundaryless
-        parsed = _parse_content_type(boundaryless, request=False)
+        parsed = _parse_normalized_content_type(boundaryless)
         parameters = list(parsed.parameters)
         parameters.append(("boundary", f'"{MULTIPART_BOUNDARY}"'))
         return _serialize_content_type(parsed.media_type, parameters)
@@ -171,12 +170,13 @@ def _parse_content_type(
     normalized = normalize_header(value)
     if normalized is None:
         raise ValueError("HTTP body content type must not be empty")
+    return _parse_normalized_content_type(normalized, source=value)
 
+
+def _parse_normalized_content_type(normalized: str, *, source: object = None) -> _ParsedContentType:
     message = Message()
     message["content-type"] = normalized
     raw_parameters = message.get_params(header="content-type", unquote=False)
-    if not raw_parameters:
-        raise ValueError("HTTP body content type must not be empty")
     media_type = str(raw_parameters[0][0]).strip().lower()
     parameters = tuple(
         (str(name).strip().lower(), "" if raw is None else str(raw).strip())
@@ -185,11 +185,7 @@ def _parse_content_type(
     boundary_parameters = [item for item in parameters if item[0] == "boundary"]
     boundary = None
     if boundary_parameters:
-        if len(boundary_parameters) != 1:
-            raise ValueError(
-                "Content-Type must include at most one boundary parameter"
-            )
-        boundary = _source_boundary_parameter(value)
+        boundary = _source_boundary_parameter(source)
     return _ParsedContentType(
         normalized=normalized,
         media_type=media_type,

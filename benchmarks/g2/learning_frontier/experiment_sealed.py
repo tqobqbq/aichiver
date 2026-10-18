@@ -56,6 +56,7 @@ from .experiment_replay import (
     _create_models,
     _join_sealed_one_hop,
     _model_snapshot,
+    _same_model_snapshot,
     _replay_sealed_inputs,
     _require_training_coverage,
     _train,
@@ -81,7 +82,7 @@ def run_sealed_learning_frontier_replay(
     )
     frozen_model = _model_snapshot(models)
     output = _replay_sealed_inputs(models, sealed, config=config)
-    if _json_bytes(_model_snapshot(models)) != _json_bytes(frozen_model):
+    if not _same_model_snapshot(_model_snapshot(models), frozen_model):
         raise RuntimeError("sealed replay mutated a frozen training model")
     return _canonical_jsonl(output)
 

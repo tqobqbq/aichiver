@@ -19,56 +19,27 @@ from aichiver.crawl.learning.review import (
     PageEvidenceUnavailable,
     TopicReviewService,
 )
-from aichiver.db.enums import PageLabelSource, TopicPageLabel, TopicTermStatus
+from aichiver.db.enums import PageLabelSource, TopicPageLabel
 from aichiver.db.models import (
     ApexDomain,
     FullDomain,
     GetUrl,
     GetUrlState,
     TopicPageLabelRecord,
-    TopicTermCandidate,
 )
 from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.learning.topic.features import (
-    decode_page_feature_vector,
-    encode_page_feature_vector,
     extract_page_features,
 )
 
 
-def test_term_decision_commits_through_the_vocabulary_gate() -> None:
-    candidate = TopicTermCandidate(
-        id=9,
-        term="福沢祐巳",
-        is_approved=None,
-        reviewed_at=None,
-    )
-    db = _Db({(TopicTermCandidate,): [candidate]})
+def test_term_decision_updates_the_streaming_matcher_without_a_database() -> None:
     service = TopicReviewService(storage=MagicMock())
-    gated: list[bool | None] = []
-
-    def commit(session: _Db) -> None:
-        gated.append(candidate.is_approved)
-        session.commit()
-
-    matcher = SimpleNamespace(commit_review=commit)
-
-    approved = service.record_term_candidate_decision(
-        db, candidate_id=9, approved=True, matcher=matcher,
-    )
-
-    assert approved is candidate
-    assert candidate.status is TopicTermStatus.APPROVED
-    assert isinstance(candidate.reviewed_at, datetime)
-    assert db.committed is True
-
-    rejected = service.record_term_candidate_decision(
-        db, candidate_id=9, approved=False, matcher=matcher,
-    )
-    assert rejected is candidate
-    assert candidate.status is TopicTermStatus.REJECTED
-    assert gated == [True, False]
+    matcher = SimpleNamespace(review=MagicMock(return_value={"term": "福沢祐巳", "decision": "pin"}))
+    result = service.record_term_candidate_decision(term="福沢祐巳", decision="pin", matcher=matcher)
+    assert result == {"term": "福沢祐巳", "decision": "pin"}
+    matcher.review.assert_called_once_with("福沢祐巳", "pin")
 
 
 def test_review_queue_serializes_reviewable_candidates() -> None:
@@ -152,17 +123,16 @@ def test_llm_batch_uses_only_never_labeled_rows(monkeypatch) -> None:
     observed: dict[str, object] = {}
     db = object()
 
-    def queue(db, *, vocabulary, limit, after, unlabeled_only):
+    def queue(db, *, limit, after, unlabeled_only):
         observed.update(
             db=db,
-            vocabulary=vocabulary,
             limit=limit,
             after=after,
             unlabeled_only=unlabeled_only,
         )
-        return {"items": [], "has_more": True, "next_cursor": {"url_id": 9}}
+        return [], {"url_id": 9}
 
-    monkeypatch.setattr(service, "review_queue", queue)
+    monkeypatch.setattr(service, "_review_page", queue)
 
     vocabulary = KeywordMatcherSnapshot(version="test", primary_terms=("topic",))
     result = service.label_pages_with_provider(
@@ -174,7 +144,6 @@ def test_llm_batch_uses_only_never_labeled_rows(monkeypatch) -> None:
 
     assert observed == {
         "db": db,
-        "vocabulary": vocabulary,
         "limit": 7,
         "after": None,
         "unlabeled_only": True,
@@ -206,7 +175,7 @@ def test_review_queue_includes_bounded_page_evidence_and_model_projection(
         topic_review.capture_lookup,
         "capture_selection",
         lambda _db, *, capture_kind, capture_id: SimpleNamespace(
-            capture=SimpleNamespace(url_id=10)
+            capture=SimpleNamespace(url_id=10, http_status=200), response_content_type="text/html",
         ),
     )
     storage = MagicMock()
@@ -228,6 +197,8 @@ def test_review_queue_includes_bounded_page_evidence_and_model_projection(
     predicted_features: list[FeatureVector] = []
 
     def review_page_prediction(features: FeatureVector):
+        # New evidence arriving during serialization must not relabel old X.
+        db.latest_capture_ids[10] = 124
         predicted_features.append(features)
         return prediction
 
@@ -267,7 +238,55 @@ def test_review_queue_includes_bounded_page_evidence_and_model_projection(
     }
 
 
-def test_record_page_label_persists_immutable_x_before_projection(
+def test_llm_batch_reuses_one_evidence_snapshot(monkeypatch) -> None:
+    url, state = _url(10, "https://example.com/topic", path="/topic")
+    service = TopicReviewService(storage=MagicMock())
+    features = _features()
+    evidence = topic_review.PageEvidence(123, features)
+    monkeypatch.setattr(service, "_review_page", lambda *_args, **_kwargs: (
+        [(url, state, None, None)], None,
+    ))
+    load = MagicMock(return_value=evidence)
+    monkeypatch.setattr(service, "page_evidence", load)
+    provider = SimpleNamespace(label=MagicMock(return_value=_decision(
+        PageLabelChoice.WEAK, source=PageLabelSource.LLM,
+    )))
+    record = MagicMock(return_value=SimpleNamespace(id=9))
+    monkeypatch.setattr(service, "record_page_label", record)
+
+    result = service.label_pages_with_provider(
+        object(), provider=provider, vocabulary=None, limit=1,
+    )
+
+    assert result["persisted_count"] == 1
+    assert load.call_count == 1
+    assert provider.label.call_args.args[0].features is features
+    assert record.call_args.kwargs["features"] is features
+    assert record.call_args.kwargs["expected_capture_id"] == 123
+
+
+@pytest.mark.parametrize("evidence", [
+    None,
+    topic_review.PageEvidence(123, extract_page_features("<p>Too short.</p>")),
+])
+def test_llm_batch_skips_missing_or_insufficient_evidence(monkeypatch, evidence) -> None:
+    url, state = _url(10, "https://example.com/topic", path="/topic")
+    service = TopicReviewService(storage=MagicMock())
+    monkeypatch.setattr(service, "_review_page", lambda *_args, **_kwargs: (
+        [(url, state, None, None)], None,
+    ))
+    monkeypatch.setattr(service, "page_evidence", lambda *_args, **_kwargs: evidence)
+    provider = SimpleNamespace(label=MagicMock())
+
+    result = service.label_pages_with_provider(
+        object(), provider=provider, vocabulary=None, limit=1,
+    )
+
+    assert result["skipped_no_evidence_count"] == 1
+    provider.label.assert_not_called()
+
+
+def test_record_page_label_keeps_only_current_metadata_and_consumes_x_after_commit(
     monkeypatch,
 ) -> None:
     _url_row, state = _url(
@@ -284,7 +303,7 @@ def test_record_page_label_persists_immutable_x_before_projection(
     monkeypatch.setattr(
         service,
         "_authoritative_page_label",
-        lambda session, *, url_id: session.added[-1],
+        lambda session, *, url_id: None,
     )
     features = _features()
 
@@ -297,7 +316,8 @@ def test_record_page_label_persists_immutable_x_before_projection(
     )
 
     assert row is db.added[0]
-    assert decode_page_feature_vector(bytes(row.feature_blob)) == features.vector
+    assert not hasattr(row, "feature_blob")
+    assert not hasattr(row, "evidence_json")
     assert row.source is PageLabelSource.HUMAN
     assert row.confidence == 0.75
     assert (state.score, state.topic_score, state.uncertainty) == (70, 0, 20)
@@ -396,7 +416,7 @@ def test_page_label_projection_obeys_d_e1_value_semantics() -> None:
     )
 
 
-def test_later_llm_label_cannot_change_a_human_projection(monkeypatch) -> None:
+def test_latest_valid_label_replaces_human_or_llm_current_state(monkeypatch) -> None:
     _url_row, state = _url(
         10,
         "https://example.com/topic",
@@ -422,14 +442,11 @@ def test_later_llm_label_cannot_change_a_human_projection(monkeypatch) -> None:
         expected_capture_id=123,
     )
 
-    assert row is not None
+    assert row is human
+    assert row.label is TopicPageLabel.IRRELEVANT
     assert row.source is PageLabelSource.LLM
-    assert (state.score, state.topic_score, state.uncertainty, state.score_version) == (
-        100,
-        100,
-        0,
-        0,
-    )
+    assert (state.topic_score, state.score_version) == (0, 1)
+    assert db.added == []
     assert db.committed is True
 
 
@@ -476,44 +493,51 @@ def test_record_page_label_rejects_evidence_from_a_stale_capture() -> None:
     assert (state.score, state.topic_score, state.score_version) == (70, 80, 0)
 
 
-def test_page_model_rebuild_reads_authoritative_feature_blobs_not_url_state() -> None:
-    vector = _features().vector
-    row = _label_row(TopicPageLabel.WEAK, row_id=7, source="llm")
-    row.url_id = 10
-    row.feature_blob = encode_page_feature_vector(vector)
-    row.confidence = 0.75
-    db = _Db({(TopicPageLabelRecord,): [row]})
-
-    (example,) = TopicReviewService(storage=MagicMock()).iter_page_model_rebuild_examples(db)
-
-    assert (example.label_id, example.url_id) == (7, 10)
-    assert example.label is TopicPageLabel.WEAK
-    assert (example.target, example.sample_weight) == (0.4, 0.75)
-    assert example.source is PageLabelSource.LLM
-    assert example.features == vector
-    assert db.queries == [(TopicPageLabelRecord,)]
-
-
-def test_full_page_rebuild_stream_accepts_the_whole_signed_url_id_range() -> None:
-    blob = encode_page_feature_vector(_features().vector)
-    rows = []
-    for url_id in (SIGNED_INT32_MIN, -1, 0, SIGNED_INT32_MAX):
-        row = _label_row(TopicPageLabel.STRONG, row_id=url_id)
-        row.url_id = url_id
-        row.feature_blob = blob
-        rows.append(row)
+@pytest.mark.parametrize("eligible,notify", [(True, True), (False, True), (True, False)])
+def test_online_label_callback_runs_only_after_commit_for_fast_feedback(eligible, notify) -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic")
+    state.learning_capture_id = 123 if eligible else 122
+    db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
     service = TopicReviewService(storage=MagicMock())
+    observed = []
+    features = _features()
+    decision = _decision(PageLabelChoice.WEAK)
 
-    examples = tuple(
-        service.iter_page_model_rebuild_examples(_Db({(TopicPageLabelRecord,): rows}))
-    )
+    def consume(url_id, passed_features, passed_decision):
+        assert db.committed
+        observed.append((url_id, passed_features, passed_decision))
 
-    assert [(example.label_id, example.url_id) for example in examples] == [
-        (SIGNED_INT32_MIN, SIGNED_INT32_MIN),
-        (-1, -1),
-        (0, 0),
-        (SIGNED_INT32_MAX, SIGNED_INT32_MAX),
-    ]
+    service.bind_online_label(consume)
+    service.record_page_label(db, url_id=10, decision=decision, features=features,
+        expected_capture_id=123, notify_learning=notify)
+    assert observed == ([(10, features, decision)] if eligible and notify else [])
+
+
+def test_learning_failure_does_not_turn_a_committed_label_into_an_api_failure(caplog) -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic")
+    db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
+    service = TopicReviewService(storage=MagicMock())
+    service.bind_online_label(MagicMock(side_effect=RuntimeError("learner unavailable")))
+
+    row = service.record_page_label(db, url_id=10, expected_capture_id=123,
+        features=_features(), decision=_decision(PageLabelChoice.WEAK))
+
+    assert row.label is TopicPageLabel.WEAK
+    assert db.committed and not db.rolled_back
+    assert "after the page label committed" in caplog.text
+
+
+@pytest.mark.parametrize("status,media,body", [
+    (500, "text/html", b"<main>Error</main>"),
+    (200, "application/json", b"{}"),
+    (200, "text/html", b"<main>verify you are human</main>"),
+])
+def test_page_evidence_rejects_errors_non_html_and_challenges(monkeypatch, status, media, body) -> None:
+    db = _Db({}, latest_capture_ids={10: 123})
+    monkeypatch.setattr(topic_review.capture_lookup, "capture_selection", lambda *_a, **_k:
+        SimpleNamespace(capture=SimpleNamespace(url_id=10, http_status=status), response_content_type=media))
+    monkeypatch.setattr(topic_review.capture_lookup, "read_selection_bytes", lambda *_a, **_k: body)
+    assert TopicReviewService(storage=MagicMock()).page_evidence(db, url_id=10, vocabulary=None) is None
 
 
 def _url(
@@ -537,6 +561,7 @@ def _url(
         topic_score=topic_score,
         uncertainty=uncertainty,
         score_version=0,
+        learning_capture_id=123,
     )
     return url, state
 

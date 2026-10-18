@@ -72,18 +72,26 @@ export const FileBrowser = ({
         <div>
           <strong>{content?.path ?? selected}</strong>
           <small>
-            {content?.type ?? '…'} · {content?.encoding ?? '…'} · {formatBytes(content?.content_bytes)} / {formatBytes(content?.size)}
+            {content?.type === 'text'
+              ? `UTF-8 text · ${formatBytes(content.content_bytes)} / ${formatBytes(content.size)}`
+              : `Binary file · ${formatBytes(content?.size)}`}
             {content?.executable ? ' · executable' : ''}
           </small>
         </div>
-        <pre className="code-block">{content?.content ?? ''}</pre>
-        <CursorLoadMore
-          hasMore={hasMoreContent}
-          loading={loadingMoreContent}
-          error={null}
-          onLoad={onMoreContent}
-          label="Load next file range"
-        />
+        {content?.type === 'bytes' ? (
+          <div className="state compact-state">Binary file contents are not displayed.</div>
+        ) : content?.type === 'text' ? (
+          <>
+            <pre className="code-block">{content.content}</pre>
+            <CursorLoadMore
+              hasMore={hasMoreContent}
+              loading={loadingMoreContent}
+              error={null}
+              onLoad={onMoreContent}
+              label="Load next file range"
+            />
+          </>
+        ) : null}
       </div>
     ) : (
       <div className="state compact-state">Select a file</div>

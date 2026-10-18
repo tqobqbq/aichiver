@@ -51,7 +51,7 @@ def test_gate_runs_the_deep_audit_and_the_configured_preflight(planes) -> None:
     assert (result["status"], result["degraded"], result["configuration_errors"]) == ("ready", False, {})
     assert planes.calls == [
         ("db", "storage", True),
-        {"adapter": "codex", "authoring_cgroup_root": "/cgroup", "run_root": "/runs"},
+        {"adapter": None, "authoring_cgroup_root": "/cgroup", "run_root": "/runs"},
     ]
 
 

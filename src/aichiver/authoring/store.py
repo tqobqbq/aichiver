@@ -6,11 +6,13 @@ package lifecycle activation uses this repository in the lifecycle Session.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Iterable
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
+from aichiver.db.enums import ApexDomainStatus
 from aichiver.authoring.state import (
     CLAIMABLE_JOB_STATES,
     TERMINAL_JOB_STATES,
@@ -121,8 +123,80 @@ class AuthoringJobRepository:
         # Queuing a repair does not stop its Cell. The service drains it before
         # marking it inactive and beginning the first authoring turn.
         return self._create_job(
-            apex, operation=OP_REPAIR, target=package_id, instruction=instruction
+            apex, operation=OP_REPAIR, target=package_id, instruction=instruction,
+            scene="manual_repair",
         )
+
+    def runtime_failure(
+        self, package_id: int, revision: str, *, apex_domain_id: int | None,
+        context: dict[str, object],
+    ) -> JobSnapshot | None:
+        """Pause the failed release and enqueue one diagnosis in a short transaction."""
+        package = self._get(SiteAiPackage, package_id, "package", lock=True)
+        if package_id != 0 and package.current_commit_oid != revision:
+            return None
+        query = select(ApexDomain).where(ApexDomain.site_ai_package_id == package_id)
+        if apex_domain_id is not None:
+            query = query.where(ApexDomain.id == apex_domain_id)
+        elif package_id == 0:
+            return None  # A deployment-wide call without a site is not a site task.
+        apex = self.db.scalar(query.order_by(ApexDomain.id).limit(1).with_for_update())
+        if apex is None:
+            return None
+        if package_id == 0:
+            # Deployment code is shared and immutable; isolate only this apex.
+            if apex.status == ApexDomainStatus.ACTIVE:
+                apex.status = ApexDomainStatus.PAUSED
+        else:
+            package.runtime_paused = True
+            package.is_active = False
+        predicates = [LlmJob.apex_domain_id == apex.id]
+        if package_id != 0:
+            predicates.append(LlmJob.target_package_id == package_id)
+        job = self.db.scalar(select(LlmJob).where(
+            or_(*predicates), LlmJob.state.in_(UNFINISHED_JOB_STATES),
+        ).with_for_update())
+        if job is None:
+            target = package
+            if package_id == 0:
+                target = SiteAiPackage(is_active=False)
+                self.db.add(target)
+                self.db.flush()
+            created = self._create_job(
+                apex, operation=OP_CREATE if package_id == 0 else OP_REPAIR,
+                target=target.id, instruction=None,
+                scene="runtime_diagnosis",
+            )
+            job = self._get(LlmJob, created.job_id, "job", lock=True)
+        if job.runtime_error is None:
+            job.runtime_error = json.dumps(
+                {**context, "package_id": package_id, "revision": revision, "apex_domain_id": apex.id},
+                ensure_ascii=False, allow_nan=False,
+            )
+            job.generation_scene = "runtime_diagnosis"
+        self.db.flush()
+        return job_snapshot(job)
+
+    def resume_current(self, token: ClaimToken, reason: str) -> JobSnapshot:
+        """Apply an explicit LLM no-code-change decision to the failed current release."""
+        current = self.get_job(token.job_id)
+        if current.runtime_error is None or current.candidate_commit_oid is not None:
+            raise WorkflowConflict("resume requires an unsubmitted runtime-error diagnosis")
+        error = json.loads(current.runtime_error)
+        original = self._get(SiteAiPackage, error["package_id"], "package", lock=True)
+        package = self._get(SiteAiPackage, current.target_package_id, "package", lock=True)
+        apex = self._get(ApexDomain, current.apex_domain_id, "apex", lock=True)
+        job = self._claimed(token, states=(STATE_GENERATING,))
+        if apex.site_ai_package_id != original.id or (
+            original.id != 0 and original.current_commit_oid != error["revision"]
+        ):
+            raise WorkflowConflict("failed release changed before the resume decision")
+        original.runtime_paused = False
+        original.is_active = original.id == 0 or original.current_commit_oid is not None
+        job.resolution = normalize_review_instruction(reason)
+        self._finish(job, apex, package, STATE_SUCCEEDED)
+        self.db.flush()
+        return job_snapshot(job)
 
     def _create_job(
         self,
@@ -131,6 +205,7 @@ class AuthoringJobRepository:
         operation: str,
         instruction: str | None,
         target: int | None = None,
+        scene: str = "initial_generation",
     ) -> JobSnapshot:
         apex.site_ai_package_waiting = True
         apex.pending_site_ai_package_id = target
@@ -146,6 +221,9 @@ class AuthoringJobRepository:
             ),
             candidate_commit_oid=None,
             claim_epoch=0,
+            generation_scene=scene,
+            review_rounds=0,
+            manual_review_required=False,
         )
         self.db.add(row)
         self.db.flush()
@@ -264,6 +342,7 @@ class AuthoringJobRepository:
         expected_commit_oid: str,
         expected_review_epoch: int,
         instruction: str | None = None,
+        automated: bool = False,
     ) -> JobSnapshot:
         preliminary = self.get_job(job_id)
         package = self._get(
@@ -281,16 +360,27 @@ class AuthoringJobRepository:
         if action == "modify":
             job.review_instruction = normalize_review_instruction(instruction)
             job.state = STATE_GENERATING
+            job.generation_scene = "review_revision"
+            job.manual_review_required = False
+            if automated:
+                job.review_scene = job.review_scene or preliminary.generation_scene
+                job.review_rounds += 1
+            else:
+                job.review_scene = None
+                job.review_rounds = 0
         elif action == "accept":
             if package.is_active:
                 raise WorkflowConflict("review target is not inactive")
             job.state = STATE_PUBLISHING
+            job.manual_review_required = False
             job.activation_expected_current_package_id = apex.site_ai_package_id
             job.activation_expected_current_commit_oid = package.current_commit_oid
         elif action == "reject":
             self._finish(job, apex, package, STATE_REJECTED)
         else:
             raise WorkflowInvariantError("unknown review action")
+        if automated:
+            job.resolution = instruction
         self.db.flush()
         return job_snapshot(job)
 
@@ -338,7 +428,7 @@ class AuthoringJobRepository:
             raise WorkflowConflict("apex already has a pending authoring workflow")
         apex.site_ai_package_waiting = True
         apex.pending_site_ai_package_id = package.id
-        package.is_active = package.current_commit_oid is not None
+        package.is_active = package.current_commit_oid is not None and not package.runtime_paused
         job = self._get(LlmJob, job_id, "job", lock=True)
         if job.state != STATE_FAILED:
             raise WorkflowConflict("failed job changed while resuming")
@@ -386,7 +476,11 @@ class AuthoringJobRepository:
     ) -> None:
         self._require_pending(apex, job.target_package_id)
         if package is not None:
-            package.is_active = package.current_commit_oid is not None
+            package.is_active = package.current_commit_oid is not None and not package.runtime_paused
+        if state == STATE_SUCCEEDED and job.runtime_error is not None:
+            error = json.loads(job.runtime_error)
+            if error["package_id"] == 0 and apex.status == ApexDomainStatus.PAUSED:
+                apex.status = ApexDomainStatus.ACTIVE
         apex.pending_site_ai_package_id = None
         apex.site_ai_package_waiting = False
         job.state = state
@@ -416,6 +510,7 @@ class AuthoringJobRepository:
         ):
             raise WorkflowConflict("activation baseline changed")
         package.current_commit_oid = commit_oid
+        package.runtime_paused = False
         package.is_active = True
         apex.site_ai_package_id = package_id
         self._finish(job, apex, package, STATE_SUCCEEDED)

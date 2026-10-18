@@ -71,7 +71,7 @@ def test_bootstrap_restores_missing_rows_without_replacing_existing_ones(
     assert AuthoringPolicyRepository().read(db).thresholds == (50, 200, 500)
     assert db.get(SiteAiPackage, 0).is_active is False
     customized = AuthoringPolicyRepository().update(
-        db, success_weight=9, failure_weight=2, thresholds="", global_notes_auto=False,
+        db, success_weight=9, failure_weight=2, thresholds=(), global_notes_auto=False,
     )
     db.commit()
     bootstrap_database(db, storage=storage)

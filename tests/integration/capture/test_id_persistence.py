@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from threading import Barrier, Lock, Thread
 
 import pytest
@@ -28,6 +29,7 @@ from aichiver.db.models import (
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.db.url_persistence import get_or_create_url
 from aichiver.archive.artifacts.shared import store_artifact
+from aichiver.time import PROJECT_EPOCH_UTC
 
 pytestmark = [
     pytest.mark.integration,
@@ -62,16 +64,11 @@ def test_real_postgres_accepts_zero_in_both_capture_namespaces(
 
 def test_real_postgres_collision_increments_only_duration_and_proves_graph(
     tmp_path,
-    monkeypatch,
     postgres_session: Session,
 ) -> None:
     storage = LocalArtifactStorage(
         str(tmp_path / "artifacts"),
         packfile_max_bytes=1024 * 1024,
-    )
-    monkeypatch.setattr(
-        "aichiver.archive.writer.capture_id_seed",
-        lambda *_args: CaptureIdParts(123, 0, 42),
     )
     postgres_session.add(SiteAiPackage(id=0, is_active=True))
     postgres_session.commit()
@@ -81,9 +78,11 @@ def test_real_postgres_collision_increments_only_duration_and_proves_graph(
         request_body=None, request_content_type=None,
         final_url="https://EXAMPLE.TEST:443/archive", status_code=200,
         content_type="text/plain", body=b"same response",
-    )
-    first = writer.write(response)
-    second = writer.write(response)
+        finished_at=PROJECT_EPOCH_UTC + timedelta(seconds=123, microseconds=456),
+        elapsed_ns=420_123_456,
+    ).with_content(body=b"transformed response")
+    first = writer.store(response).capture
+    second = writer.store(response).capture
     first_parts = unpack_capture_id(first.id)
     second_parts = unpack_capture_id(second.id)
     assert first_parts.finished_project_second == second_parts.finished_project_second == 123

@@ -1,4 +1,4 @@
-"""Read-only projection of durable learning state and the running policy."""
+"""Read-only live learning aggregates beside committed checkpoint facts."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from aichiver.time import unix_seconds
 
 
 class DurableLearningStatusService:
-    """Expose committed checkpoints and sweep state beside the loaded policy."""
+    """Keep current model counters distinct from their committed checkpoints."""
 
     def snapshot(
         self,
@@ -25,6 +25,7 @@ class DurableLearningStatusService:
     ) -> dict[str, object]:
         return {
             "policy": _policy_status(learning),
+            "runtime": learning.status_snapshot(),
             "checkpoints": {
                 "families": [
                     _checkpoint_status(checkpoints, name)
@@ -80,6 +81,14 @@ def _checkpoint_status(
         "bootstrap_phase": summary.bootstrap_phase,
         "sample_count": summary.sample_count,
         "member_update_counts": list(summary.member_update_counts),
+        "independent_updates": summary.independent_updates,
+        "soft_updates": summary.soft_updates,
+        "class_count": summary.class_count,
+        "feature_count": summary.feature_count,
+        "feature_bytes": summary.feature_bytes,
+        "max_features": summary.max_features,
+        "max_feature_bytes": summary.max_feature_bytes,
+        "bytes_kind": "encoded-parameter-accounting",
     }
 
 

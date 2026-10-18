@@ -123,7 +123,7 @@ flowchart TD
 
 另有仅由测试调用的薄包装，可将测试转向现行入口后删除：
 
-- [page_scorer.py](../src/aichiver/learning/topic/page_scorer.py) 的 score_topic_page；生产使用 score_topic_text，保留真实主题评分算法。
+- [page_scorer.py](../src/aichiver/learning/topic/streaming_lexicon.py) 的 score_topic_page；生产使用 score_topic_text，保留真实主题评分算法。
 - [frontier/state.py](../src/aichiver/crawl/frontier/state.py) 的 refresh_in_flight；只在单元测试调用。
 - [template_tree/induce/anchors.py](../src/site_package_sdk/template_tree/induce/anchors.py) 的单数 `_anchor_envelope_template`；生产调用复数版本。这里只清理私有包装。
 - `src/aichiver/packages/frontend/resolver.py`（已删除） 的 current_for_package；实际 endpoint 走其他解析方法。

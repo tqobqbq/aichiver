@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,9 @@ import aichiver.app as application
 from aichiver.infra.postgres_locks import CoordinatorLeadershipUnavailable
 from aichiver.config import Settings
 from aichiver.authoring.llm import LLMConfig
+from aichiver.crawl.learning.keyword_matcher import TopicKeywordMatcherRuntime
+from aichiver.learning.discovery.policy import LearningMode, load_topic_learning_policy
+from aichiver.learning.topic.profile import TopicProfile, TopicSeedUrl
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.runtime import PackageRuntime
 
@@ -23,10 +27,12 @@ class _Authoring:
         self.closed = True
 
 
+@pytest.mark.parametrize("mode", [LearningMode.DISABLED, LearningMode.SHADOW, LearningMode.TRAINING])
 def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership(
     postgres_database_engine: Engine,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: LearningMode,
 ) -> None:
     project_root = Path(__file__).resolve().parents[2]
     layout = PackageLayout(
@@ -50,6 +56,24 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
     )
     authoring: list[_Authoring] = []
     runtimes: list[PackageRuntime] = []
+    profile = TopicProfile(
+        canonical_name="River", aliases=(), transliterations=(), negative_terms=(),
+        seed_urls=(TopicSeedUrl("https://example.com/"),), approved_terms=(),
+    )
+    lexicon_path = Path(settings.learning_checkpoint_dir) / "lexicon.json"
+    matcher = TopicKeywordMatcherRuntime(profile, checkpoint_path=lexicon_path)
+    matcher.review("watershed", "pin")
+    refreshes = []
+    refresh = TopicKeywordMatcherRuntime.refresh
+
+    def restore(matcher):
+        refreshes.append(matcher)
+        return refresh(matcher)
+
+    policy = replace(load_topic_learning_policy(), mode=mode)
+    monkeypatch.setattr("aichiver.crawl.learning.runtime.load_topic_learning_policy", lambda _path: policy)
+    monkeypatch.setattr(application, "load_topic_profile", lambda _settings: profile)
+    monkeypatch.setattr(TopicKeywordMatcherRuntime, "refresh", restore)
 
     def build_authoring(**_kwargs):
         service = _Authoring()
@@ -72,6 +96,10 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
 
     resources = application.build_app_resources(settings)
     try:
+        assert refreshes == [resources.keyword_matcher]
+        assert resources.keyword_matcher.snapshot().domain_terms == ("watershed",)
+        assert (resources.stream_learning is not None) is mode.updates
+        assert resources.topic_page_label_provider is not None
         runtime = resources.package_runtime
         assert runtimes == [runtime]
         assert resources.frontier_runner.package_runtime is runtime
@@ -100,6 +128,7 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
         resources.close()
 
     resources.close()
+    assert (Path(settings.learning_checkpoint_dir) / "sampling.json").exists() is mode.updates
     assert authoring[0].closed
     assert not resources.coordinator.accepting
     assert resources.package_runtime.status_snapshot()["closed"] is True
@@ -110,6 +139,7 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
     replacement = application.build_app_resources(settings)
     try:
         replacement.leadership.assert_held()
+        assert refreshes == [resources.keyword_matcher, replacement.keyword_matcher]
         assert len(runtimes) == 2
         assert replacement.package_runtime is not runtime
     finally:

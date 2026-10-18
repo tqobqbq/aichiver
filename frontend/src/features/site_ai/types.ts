@@ -24,21 +24,23 @@ export interface SiteAiPackageFilesPayload extends SiteAiFilesPage {
   current_commit_oid: string | null;
 }
 export type SiteAiFilesPayload = SiteAiCandidateFilesPayload | SiteAiPackageFilesPayload;
-interface SiteAiFilePage extends SiteAiFileItem {
-  type: 'text' | 'bytes';
+export interface SiteAiTextFilePage extends SiteAiFileItem {
+  type: 'text';
   content: string;
-  encoding: 'utf-8' | 'base64';
+  encoding: 'utf-8';
   offset: number;
   content_bytes: number;
   has_more: boolean;
   next_offset: number | null;
 }
-export interface SiteAiCandidateFilePayload extends SiteAiFilePage {
-  candidate_commit_oid: string;
+interface SiteAiBinaryFile extends SiteAiFileItem {
+  type: 'bytes';
+  has_more: false;
+  next_offset: null;
 }
-export interface SiteAiPackageFilePayload extends SiteAiFilePage {
-  current_commit_oid: string | null;
-}
+type SiteAiFilePage = SiteAiTextFilePage | SiteAiBinaryFile;
+export type SiteAiCandidateFilePayload = SiteAiFilePage & { candidate_commit_oid: string };
+export type SiteAiPackageFilePayload = SiteAiFilePage & { current_commit_oid: string | null };
 export type SiteAiFilePayload = SiteAiCandidateFilePayload | SiteAiPackageFilePayload;
 export type SiteAiPackageStatus = 'active' | 'updating';
 export type SiteAiStartOperation = 'select' | 'repair';
@@ -80,6 +82,10 @@ export interface SiteAiJob {
   review_instruction: string | null;
   candidate_commit_oid: string | null;
   claim_epoch: number;
+  generation_scene: string;
+  review_rounds: number;
+  manual_review_required: boolean;
+  resolution: string | null;
   allowed_actions: SiteAiJobAction[];
 }
 export interface SiteAiJobsPayload {

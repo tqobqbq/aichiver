@@ -8,7 +8,7 @@ observations after a known package transaction COMMIT.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from threading import RLock
 import time
@@ -22,6 +22,13 @@ from site_package_sdk import (
 )
 
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
+from aichiver.learning.discovery.features import FeatureNamespace
+from aichiver.learning.feature_keys import (
+    HTML_LINK_FEATURE_FAMILY,
+    PAGE_FEATURE_FAMILY,
+    decode_feature_key,
+)
+from aichiver.learning.topic.features import PageFeatureChannel
 from aichiver.learning.discovery.policy import (
     LearningMode,
     PolicyError,
@@ -32,12 +39,13 @@ from aichiver.learning.model.checkpoint import FamilyCheckpointStore
 from aichiver.learning.model.families import (
     CALIBRATION_CONTRACT,
     FamilyPrediction,
+    ServedPrediction,
     ModelFamilies,
     ModelFamily,
     ModelFamilyName,
     create_model_family,
 )
-from aichiver.link_value import aggregate_one_hop, correct_one_hop_values
+from aichiver.link_value import aggregate_one_hop
 from aichiver.crawl.learning.discovery_feedback import (
     MAX_DISCOVERY_ELIGIBLE_CHILDREN,
     DiscoveryFeedbackSummary,
@@ -60,17 +68,7 @@ from aichiver.page_reward import (
 
 
 MAX_SERVED_UPDATE_STALENESS = 4_096
-
-
-@dataclass(frozen=True, slots=True)
-class PageDirectRebuildSample:
-    """One authoritative immutable page X/Y fact for a fresh rebuild."""
-
-    label_id: int
-    url_id: int
-    features: FeatureVector
-    target: float
-    sample_weight: float
+MAX_FAST_TICKETS = 4_096
 
 
 class CoordinatorLearningRuntime:
@@ -97,6 +95,9 @@ class CoordinatorLearningRuntime:
         self.checkpoint_every_updates = checkpoint_every_updates
         self._failure = policy_failure
         self._keyword_matcher_snapshot = keyword_matcher_snapshot
+        self._fast_observer = None
+        self._stream_status = None
+        self._lexicon = None
         self._fast_ingress: Callable[[int], bool] | None = None
         self._fast_tickets: dict[int, FastFeedbackTicket] = {}
         self._lock = RLock()
@@ -128,7 +129,16 @@ class CoordinatorLearningRuntime:
             families = self.families
             if families is None or not self.mode.predicts:
                 return LearningPrediction.unavailable()
-            return _public_prediction(families.page_direct.predict(features.indices))
+            prediction = _public_prediction(families.page_direct.predict(features.indices))
+            if self._lexicon is not None:
+                fusion = self._lexicon.fuse_terms(prediction.class_probabilities, _lexical_terms(features))
+                prediction = replace(
+                    prediction, expected_value=sum(fusion.probabilities[:2]),
+                    base_class_probabilities=prediction.class_probabilities,
+                    class_probabilities=fusion.probabilities,
+                    lexical_score=fusion.lexical_score, fusion_weight=fusion.fusion_weight,
+                )
+            return prediction
         finally:
             self._lock.release()
 
@@ -201,6 +211,7 @@ class CoordinatorLearningRuntime:
         summaries_complete: bool = True,
         *,
         outcome: str = "completed",
+        source_capture_id: int | None = None,
     ) -> None:
         """Consume known-COMMIT observations and prepend selected child URLs.
 
@@ -214,11 +225,10 @@ class CoordinatorLearningRuntime:
             parent = self._fast_tickets.pop(source_url_id, None)
             if self.mode.updates and parent is not None:
                 try:
-                    self._update_fast_ticket(
-                        parent,
-                        outcome=outcome,
-                        page_observation=page_reward_observation,
-                    )
+                    if self._fast_observer is None:
+                        self._update_fast_ticket(
+                            parent, outcome=outcome, page_observation=page_reward_observation,
+                        )
                 except Exception as failure:
                     self._degrade(failure)
                 try:
@@ -246,6 +256,12 @@ class CoordinatorLearningRuntime:
                 for feedback in feedbacks
             } if self.mode.updates and ingress is not None else {}
 
+        if self.mode.updates and parent is not None and self._fast_observer is not None and outcome == "completed":
+            try:
+                self._fast_observer(parent, page_reward_observation, source_capture_id)
+            except Exception as failure:
+                with self._lock:
+                    self._degrade(failure)
         if ingress is None:
             return
         for url_id in dict.fromkeys(fast_url_ids):
@@ -253,7 +269,7 @@ class CoordinatorLearningRuntime:
             with self._lock:
                 if self._closed or url_id in self._fast_tickets:
                     continue
-                if ticket is not None:
+                if ticket is not None and len(self._fast_tickets) < MAX_FAST_TICKETS:
                     self._fast_tickets[url_id] = ticket
             accepted = False
             try:
@@ -315,6 +331,7 @@ class CoordinatorLearningRuntime:
                 ticket.parent_frame,
                 page_value=observation.value,
                 page_value_trust=observation.trust,
+                independent_label=observation.authoritative,
             )
 
     def _record_ticket_direct(
@@ -324,9 +341,13 @@ class CoordinatorLearningRuntime:
     ) -> bool:
         """Attempt the direct head without owning expansion control flow."""
 
+        if observation.class_probabilities is None:
+            return False
         try:
             if not self.record_link_direct(DirectUpdateDecision(
-                ticket.current_features, observation.value, observation.trust, ticket.direct_prediction,
+                ticket.current_features, observation.class_probabilities,
+                observation.trust * (1.0 if observation.authoritative else 0.1),
+                ticket.direct_prediction, observation.authoritative,
             )):
                 raise RuntimeError("direct head rejected a valid page-D sample")
         except Exception as failure:
@@ -340,19 +361,13 @@ class CoordinatorLearningRuntime:
         *,
         page_value: float,
         page_value_trust: float,
+        independent_label: bool = True,
     ) -> OneHopSettlementKind | None:
         """Attempt the parent head independently from the direct head."""
 
         value_policy = self.policy.value
         try:
-            corrected = correct_one_hop_values(frame.frozen_child_values, frame.selected_index, page_value)
-            corrected_aggregate = aggregate_one_hop(
-                corrected,
-                top_k=value_policy.aggregate_top_k,
-                power=value_policy.aggregate_power,
-                saturation=value_policy.aggregate_saturation,
-            )
-            grounded_lower_bound = aggregate_one_hop(
+            observed_aggregate = aggregate_one_hop(
                 (*frame.grounded_child_values, page_value),
                 top_k=value_policy.aggregate_top_k,
                 power=value_policy.aggregate_power,
@@ -361,10 +376,11 @@ class CoordinatorLearningRuntime:
             expansion = decide_parent_frame_one_hop(
                 frame,
                 child_page_value_trust=page_value_trust,
-                corrected_aggregate=corrected_aggregate,
-                lower_bound_saturated=grounded_lower_bound >= value_policy.lower_bound_expansion_floor,
+                observed_aggregate=observed_aggregate,
+                lower_bound_saturated=observed_aggregate >= value_policy.lower_bound_expansion_floor,
                 weak_expansion_scale=value_policy.weak_expansion_scale,
                 weak_expansion_min_weight=value_policy.weak_expansion_min_weight,
+                independent_label=independent_label,
             )
             if expansion.updates_model and not self.record_expansion(expansion):
                 raise RuntimeError("expansion head rejected a valid parent sample")
@@ -384,10 +400,6 @@ class CoordinatorLearningRuntime:
             # Only the parent's current edge enters the frame, so no ancestor propagates.
             parent_frame = OneHopParentFrame(
                 parent_features=parent_ticket.current_features,
-                frozen_child_values=discovery.frozen_child_values,
-                selected_index=discovery.selected_frozen_index,
-                selected_was_prediction_top1=discovery.selected_was_prediction_top1,
-                top_dominance=discovery.top_dominance,
                 served_expansion_prediction=parent_ticket.expansion_prediction,
                 exact_after_selected=discovery.exact_after_selected,
                 existing_exact_trust=discovery.existing_exact_trust,
@@ -413,36 +425,71 @@ class CoordinatorLearningRuntime:
                 return None
             return families.page_direct.predict(features.indices)
 
-    def rebuild_page_family(
-        self,
-        sample_source: Callable[[], Iterable[PageDirectRebuildSample]],
-    ) -> bool:
-        """Delete durable page-D, rebuild from authority, then publish."""
+    def bind_stream_learning(self, *, observer, lexicon, status=None) -> None:
+        self._fast_observer = observer
+        self._lexicon = lexicon
+        self._stream_status = status
 
+    def page_feature_novelty(self, features: FeatureVector) -> float:
+        with self._lock:
+            if self.families is None or not features.indices:
+                return 0.0
+            known = self.families.page_direct.ensemble.feature_order
+            return sum(index not in known for index in features.indices) / len(features.indices)
+
+    def sync_lexicon_features(
+        self, previous_terms: Iterable[str], current_terms: Iterable[str],
+    ) -> None:
+        """Reclaim retired neutral domain coordinates from every model head."""
+
+        retired = set(previous_terms).difference(current_terms)
+        if not retired:
+            return
         with self._lock:
             self._require_open()
-            families = self.families
-            store = self.checkpoint_store
-            if families is None or store is None:
-                return False
-            store.delete_family(ModelFamilyName.PAGE_DIRECT)
-            rebuilt = create_model_family(ModelFamilyName.PAGE_DIRECT)
-            for sample in sample_source():
-                rebuilt.update(
-                    sample.features.indices,
-                    sample.target,
-                    sample_weight=sample.sample_weight,
-                    served_prediction=rebuilt.predict(sample.features.indices),
+            if self.families is None:
+                return
+            for family in self.families.all():
+                discarded = tuple(
+                    index for index in family.ensemble.feature_order
+                    if _domain_feature_term(index) in retired
                 )
-            if rebuilt.update_counter:
-                try:
-                    store.save_family(rebuilt)
-                except Exception as failure:
-                    self._degrade(failure)
-                    return False
-            families.page_direct = rebuilt
-            self._checkpoint_counters[ModelFamilyName.PAGE_DIRECT] = rebuilt.update_counter
+                if not discarded:
+                    continue
+                family.discard_features(discarded)
+                # Eviction changes state without advancing the sample counter.
+                # Mark it dirty before saving so a failed save retries at close.
+                self._checkpoint_counters[family.name] = -1
+                self._save_family(family)
+
+    def _current_features(self, indices: tuple[int, ...]) -> tuple[int, ...]:
+        """Prevent in-flight samples from resurrecting a retired domain term."""
+
+        if self._lexicon is None:
+            return indices
+        active = set(self._lexicon.snapshot().domain_terms)
+        return tuple(
+            index for index in indices
+            if (term := _domain_feature_term(index)) is None or term in active
+        )
+
+    def record_page_label(self, features, probabilities, *, weight=1.0, prediction=None) -> bool:
+        """Consume one independent label; no replay or historical feature store."""
+        with self._lock:
+            family = self._updating_family(ModelFamilyName.PAGE_DIRECT)
+            if family is None:
+                return False
+            served = None if prediction is None else self._served_prediction(family, prediction=prediction)
+            family.update(self._current_features(features.indices), probabilities, sample_weight=weight,
+                          served_prediction=served, independent_label=True)
+            self._checkpoint_if_due(family)
             return True
+
+    def finish_fast_observation(self, ticket, observation) -> None:
+        with self._lock:
+            if self._closed or not self.mode.updates:
+                return
+            self._update_fast_ticket(ticket, outcome="completed", page_observation=observation)
 
     def record_link_direct(self, decision: DirectUpdateDecision) -> bool:
         with self._lock:
@@ -451,15 +498,15 @@ class CoordinatorLearningRuntime:
                 return False
             served = self._served_prediction(
                 family,
-                features=decision.features,
                 prediction=decision.served_prediction,
             )
             previous = family.update_counter
             family.update(
-                decision.features,
+                self._current_features(decision.features),
                 decision.target_value,
                 sample_weight=decision.sample_weight,
                 served_prediction=served,
+                independent_label=decision.independent_label,
             )
             if family.update_counter == previous:
                 return False
@@ -478,14 +525,15 @@ class CoordinatorLearningRuntime:
             if family is None:
                 return False
             served = self._served_prediction(
-                family, features=decision.features, prediction=decision.served_prediction,
+                family, prediction=decision.served_prediction,
             )
             previous = family.update_counter
             family.update(
-                decision.features,
+                self._current_features(decision.features),
                 decision.target_value,
                 sample_weight=decision.sample_weight,
                 served_prediction=served,
+                independent_label=decision.independent_label,
             )
             if family.update_counter == previous:
                 return False
@@ -495,11 +543,22 @@ class CoordinatorLearningRuntime:
     def status_snapshot(self) -> dict[str, object]:
         with self._lock:
             failure = self._failure
-            return {
+            status = {
                 "state": "stopped" if self._closed else "ready",
                 "mode": self.mode.value,
                 "error_kind": None if failure is None else type(failure).__name__,
+                "families": [] if self.families is None else [
+                    _family_status(family) for family in self.families.all()
+                ],
+                "pending_fast_tickets": len(self._fast_tickets),
+                "pending_fast_ticket_limit": MAX_FAST_TICKETS,
             }
+            stream_status, lexicon = self._stream_status, self._lexicon
+        # Streaming updates lock stream -> model. Never call back into that
+        # stream while holding the model lock in the opposite order.
+        status["sampling"] = None if stream_status is None else stream_status()
+        status["lexicon"] = None if lexicon is None else lexicon.status_snapshot()
+        return status
 
     def close(self) -> None:
         with self._lock:
@@ -508,6 +567,8 @@ class CoordinatorLearningRuntime:
             self._fast_tickets.clear()
             self._fast_ingress = None
             self._checkpoint_dirty()
+            if self._lexicon is not None:
+                self._lexicon.flush()
             self._closed = True
 
     def _updating_family(
@@ -524,19 +585,21 @@ class CoordinatorLearningRuntime:
         self,
         family: ModelFamily,
         *,
-        features: Iterable[int],
         prediction: LearningPrediction,
-    ) -> FamilyPrediction:
+    ) -> ServedPrediction:
         self._validate_prediction_contract(family, prediction)
-        return replace(
-            family.predict(tuple(features)),
-            mean_expected_value=prediction.expected_value,
+        probabilities = prediction.base_class_probabilities or prediction.class_probabilities
+        return ServedPrediction(
+            family=family.name,
+            mean_expected_value=(
+                sum(probabilities[:2]) if probabilities is not None else prediction.expected_value
+            ),
             model_confidence=prediction.model_confidence,
-            trust=prediction.trust,
             lineage=prediction.model_lineage,
             feature_schema_version=prediction.feature_schema_version,
             calibration_contract=prediction.calibration_contract,
             served_update_counter=prediction.served_update_counter,
+            class_probabilities=probabilities,
         )
 
     def _validate_page_observation(
@@ -552,11 +615,10 @@ class CoordinatorLearningRuntime:
         current = family.update_counter
         if not 0 <= current - prediction.served_update_counter <= MAX_SERVED_UPDATE_STALENESS:
             raise ValueError("served prediction is outside the staleness bound")
-        family_prediction = family.predict(())
         if (
-            prediction.model_lineage != family_prediction.lineage
-            or prediction.feature_schema_version != family_prediction.feature_schema_version
-            or prediction.calibration_contract != family_prediction.calibration_contract
+            prediction.model_lineage != family.lineage
+            or prediction.feature_schema_version != family.ensemble.feature_schema.version
+            or prediction.calibration_contract != CALIBRATION_CONTRACT
         ):
             raise ValueError("served prediction is incompatible with this family")
 
@@ -613,11 +675,10 @@ def build_coordinator_learning_runtime(
     *,
     checkpoint_dir: str | Path,
     checkpoint_every_updates: int,
-    page_rebuild_samples: Callable[[], Iterable[PageDirectRebuildSample]],
     policy_path: str | Path | None = None,
     keyword_matcher_snapshot: Callable[[], KeywordMatcherSnapshot] | None = None,
 ) -> CoordinatorLearningRuntime:
-    """Load link checkpoints and rebuild page-direct from authoritative X/Y."""
+    """Restore current streaming state; never replay historical samples."""
 
     try:
         policy = load_topic_learning_policy(policy_path)
@@ -643,7 +704,7 @@ def build_coordinator_learning_runtime(
         policy=policy,
         checkpoint_store=store,
         families=ModelFamilies(
-            page_direct=create_model_family(ModelFamilyName.PAGE_DIRECT),
+            page_direct=store.load_family(ModelFamilyName.PAGE_DIRECT),
             html_link_direct=store.load_family(
                 ModelFamilyName.HTML_LINK_DIRECT
             ),
@@ -654,10 +715,6 @@ def build_coordinator_learning_runtime(
         checkpoint_every_updates=checkpoint_every_updates,
         keyword_matcher_snapshot=keyword_matcher_snapshot,
     )
-    try:
-        runtime.rebuild_page_family(page_rebuild_samples)
-    except Exception as failure:
-        runtime._degrade(failure)
     return runtime
 
 
@@ -686,6 +743,8 @@ def _public_prediction(prediction: FamilyPrediction) -> LearningPrediction:
         feature_schema_version=prediction.feature_schema_version,
         calibration_contract=prediction.calibration_contract,
         served_update_counter=prediction.served_update_counter,
+        class_probabilities=prediction.class_probabilities,
+        base_class_probabilities=prediction.class_probabilities,
     )
 
 
@@ -714,9 +773,64 @@ def _family_lineage(family: ModelFamily) -> LearningFamilyLineage:
         )
 
 
+def _family_status(family: ModelFamily) -> dict[str, object]:
+    with family.serialization_guard():
+        ensemble = family.ensemble
+        calibration = family.calibration.report()
+        return {
+            "family": family.name.value,
+            "sample_count": family.update_counter,
+            "independent_updates": calibration["independent_updates"],
+            "soft_updates": calibration["soft_updates"],
+            "class_count": ensemble.class_count,
+            "feature_count": ensemble.feature_count,
+            "feature_bytes": ensemble.feature_bytes,
+            "max_features": ensemble.max_features,
+            "max_feature_bytes": ensemble.max_feature_bytes,
+            "bytes_kind": "encoded-parameter-accounting",
+            "calibration": {
+                "independent_only": True,
+                "relevance": (
+                    {key: value for key, value in calibration["reward"].items() if key != "bins"}
+                    if calibration["reward_paired_updates"] else None
+                ),
+                "classes": calibration["classes"] if calibration["classes"]["count"] else None,
+            },
+        }
+
+
 __all__ = [
     "MAX_SERVED_UPDATE_STALENESS",
     "CoordinatorLearningRuntime",
-    "PageDirectRebuildSample",
     "build_coordinator_learning_runtime",
 ]
+
+
+def _lexical_terms(features: FeatureVector) -> tuple[str, ...]:
+    channels = {PageFeatureChannel.TEXT_TOKEN, PageFeatureChannel.NO_SPACE_NGRAM, PageFeatureChannel.DOMAIN_TERM}
+    return tuple(decoded.value for index in features.indices
+                 if (decoded := decode_feature_key(index)) is not None and decoded.channel in channels)
+
+
+def _domain_feature_term(index: int) -> str | None:
+    """Recover only the domain-term portion of a neutral lexical feature."""
+
+    decoded = decode_feature_key(index)
+    if decoded is None:
+        return None
+    if decoded.family == PAGE_FEATURE_FAMILY:
+        return decoded.value if decoded.channel == PageFeatureChannel.DOMAIN_TERM else None
+    if decoded.family != HTML_LINK_FEATURE_FAMILY:
+        return None
+    if decoded.channel in {
+        FeatureNamespace.ANCHOR, FeatureNamespace.CONTEXT_LEFT, FeatureNamespace.CONTEXT_RIGHT,
+    }:
+        return decoded.value[7:] if decoded.value.startswith("domain:") else None
+    if decoded.channel == FeatureNamespace.CONTEXT:
+        for prefix in ("surrounding:domain:", "container:domain:"):
+            if decoded.value.startswith(prefix):
+                return decoded.value[len(prefix):]
+    if decoded.channel == FeatureNamespace.INTERACTION and decoded.value.startswith("region:"):
+        _region, separator, term = decoded.value.partition("|domain:")
+        return term if separator else None
+    return None

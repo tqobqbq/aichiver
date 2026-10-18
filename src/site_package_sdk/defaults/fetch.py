@@ -35,6 +35,10 @@ def fetch_url_hook(
     }
     if request.timeout_seconds is not None:
         kwargs["timeout_seconds"] = request.timeout_seconds
+    if request.proxy_url is not None:
+        kwargs["proxy_url"] = request.proxy_url
+    if request.proxy_route is not None:
+        kwargs["proxy_route"] = request.proxy_route
     if request.method == "POST":
         kwargs["body"] = request.body
         if request.content_type is not None:

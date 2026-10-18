@@ -145,3 +145,13 @@ def test_artifact_packfile_limit_matches_locator_width() -> None:
             _env_file=None,
             local_artifact_packfile_max_bytes=ARTIFACT_OFFSET_LIMIT,
         )
+
+
+def test_browser_origins_are_canonical_before_use_in_replay_headers() -> None:
+    settings = Settings(
+        _env_file=None, app_origin=" HTTPS://Example.COM:443/ ",
+        replay_origin="http://[2001:db8::1]:80/", package_render_origin="https://render.example:8443/",
+    )
+    assert settings.app_origin == "https://example.com"
+    assert settings.replay_origin == "http://[2001:db8::1]"
+    assert settings.package_render_origin == "https://render.example:8443"

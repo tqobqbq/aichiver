@@ -36,7 +36,7 @@ def _runtime(snapshot: RuntimeSnapshot, storage: FrontendReleaseStorage) -> Fron
 def _package(db: Session) -> SiteAiPackage:
     package = SiteAiPackage(
         id=7, is_active=True, current_commit_oid="c" * 40,
-        frontend_registered_name="console", frontend_static_root="browser",
+        frontend_registered_name="console",
     )
     db.add(package)
     db.flush()
@@ -50,11 +50,11 @@ def test_package_zero_is_materialized_again_at_every_start(db: Session, tmp_path
 
     release = runtime.resolve_static(db, "builtin", "deployment")
     assert release == runtime.resolve_current(db, "builtin") == FrontendRelease(0, "deployment")
-    assert b"/frontend/builtin/_rev/deployment/" in runtime.read_asset(release, "").content
+    assert b"/frontend/builtin/_rev/deployment/" in runtime.resolve_asset(release, "").path.read_bytes()
 
     (snapshot.source / "browser" / "index.html").write_text("new deployment")
-    assert b"new deployment" not in runtime.read_asset(release, "").content
-    assert _runtime(snapshot, storage).read_asset(release, "").content == b"new deployment"
+    assert b"new deployment" not in runtime.resolve_asset(release, "").path.read_bytes()
+    assert _runtime(snapshot, storage).resolve_asset(release, "").path.read_bytes() == b"new deployment"
     for revision in ("a" * 40, "../escape", "DEPLOYMENT"):
         with pytest.raises(FrontendReleaseGone):
             runtime.resolve_static(db, "builtin", revision)
@@ -88,7 +88,6 @@ def test_currentness_tracks_activation_drain_and_registration_removal(db: Sessio
         runtime.resolve_static(db, "console", before.revision)
 
     package.frontend_registered_name = None
-    package.frontend_static_root = None
     db.flush()
     with pytest.raises(FrontendNotFound):
         runtime.resolve_current(db, "console")

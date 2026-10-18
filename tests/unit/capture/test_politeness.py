@@ -10,13 +10,13 @@ from aichiver.capture.request_cost import classify_request_kind, request_cost_fo
 from aichiver.config import Settings
 
 
-def test_rate_limit_deferred_round_trips_through_pickle_with_sent_count() -> None:
-    restored = pickle.loads(pickle.dumps(RateLimitDeferred("example.com", 3.5, 10, 2)))
+def test_rate_limit_deferred_round_trips_through_pickle() -> None:
+    restored = pickle.loads(pickle.dumps(RateLimitDeferred("example.com", 3.5, 10)))
 
-    assert (restored.apex_hostname, restored.retry_after_seconds, restored.cost, restored.sent_count) == (
-        "example.com", 3.5, 10, 2,
+    assert (restored.apex_hostname, restored.retry_after_seconds, restored.cost) == (
+        "example.com", 3.5, 10,
     )
-    assert "2 started transport attempt" in str(restored)
+    assert "at cost 10" in str(restored)
 
 
 def test_settings_accept_rate_limit_windows_as_env_json(monkeypatch: pytest.MonkeyPatch) -> None:

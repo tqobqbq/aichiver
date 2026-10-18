@@ -65,11 +65,13 @@ transaction 回滚。Authoring LLM 是受信代码，拥有正式数据库完整
 | 动作 | 结果 |
 |---|---|
 | Request changes | 保存修改意见并回到 generating；新候选须重新完整验证和审核，drain 保留 |
-| Reject | job 进入 rejected，清理 apex pending/waiting；已有 current 保留并恢复 active，无 current 的新 package 保持 inactive |
+| Reject | job 进入 rejected，清理 apex pending/waiting；已有 current 保留，仅在没有运行故障暂停时恢复 active，无 current 的新 package 保持 inactive |
 | Accept | 进入 publishing，冻结原 current/apex binding，按已审核 commit 激活 |
 | Cancel | 停止当前生成并等待退出，再结算取消和释放 drain；publishing 阶段拒绝取消 |
 
-失败与取消也保留原 current 并清理 pending/waiting。新建但未激活的 package 行可以保持 inactive，之后按引用检查删除；
+失败与取消也保留原 current 并清理 pending/waiting，但不解除 `runtime_paused`。
+运行故障只有已审核修复 activation 或 LLM 明确的原版继续决定才能解除，见[运行错误处置](site-ai-package-runtime-contract.md#运行错误处置)。
+新建但未激活的 package 行可以保持 inactive，之后按引用检查删除；
 ID 不复用。GLOBAL_NOTES 的 AUTO/MANUAL 更新独立于以上审核，见[运维指南](operator-console.md)。
 
 ## 激活事务

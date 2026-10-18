@@ -10,7 +10,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.helpers.learning_features import page_features
 from sqlalchemy.orm import Session, sessionmaker
 
 from aichiver.capture.politeness.postgres import PostgresApexThrottle
@@ -22,9 +21,6 @@ from aichiver.db.models import GetUrlState, SiteAiAuthoringPolicy, SiteAiPackage
 from aichiver.learning.discovery.policy import topic_learning_policy_from_json
 from aichiver.learning.model.checkpoint import FamilyCheckpointStore
 from aichiver.learning.model.families import ModelFamilies
-from aichiver.learning.topic.features import (
-    PAGE_FEATURE_SCHEMA_VERSION, PageFeatureVector, encode_page_feature_vector,
-)
 from aichiver.crawl.blacklist import ApexBlacklist
 from aichiver.packages.layout import PackageLayout
 from aichiver.infra.browser import DirectBrowserClient
@@ -233,25 +229,16 @@ def _seed_urls(factory, *urls):
 
 
 def _add_human_label(db: Session, url_id: int) -> None:
-    vector = PageFeatureVector(
-        schema_version=PAGE_FEATURE_SCHEMA_VERSION,
-        indices=page_features(3, 7),
-        readable_char_count=120,
-        token_count=24,
-        truncated=False,
-    )
     db.add(
         TopicPageLabelRecord(
             url_id=url_id,
             label=TopicPageLabel.STRONG,
-            feature_blob=encode_page_feature_vector(vector),
             confidence=1.0,
             source=PageLabelSource.HUMAN,
             provider="postgres-integration",
             model=None,
             prompt_version="postgres-proof-v1",
             reason_codes_json=["authoritative-proof"],
-            evidence_json=[],
         )
     )
 

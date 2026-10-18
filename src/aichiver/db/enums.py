@@ -66,13 +66,7 @@ class TopicPageLabel(CodedStrEnum):
 
 
 class PageLabelSource(CodedStrEnum):
-    """Who decided a page label; a higher code is the stronger authority."""
+    """Who supplied the current page label."""
 
     LLM = ("llm", 1)
     HUMAN = ("human", 2)
-
-
-class TopicTermStatus(str, Enum):
-    PENDING = "pending"
-    APPROVED = "approved"
-    REJECTED = "rejected"

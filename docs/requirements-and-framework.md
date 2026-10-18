@@ -37,7 +37,8 @@ package 拥有站点抓取、发现、自建业务表、归档、render、period
 
 - PostgreSQL 18 与 `migrations/versions/0001_fresh_schema.py` 是唯一数据库基线。ORM metadata 是 schema 单一来源，
   迁移与测试共用 `db/schema.py:create_schema`：`create_all` 加版本检查和 ProjectSecond 函数 SQL。
-  drift 使用 Alembic `compare_metadata`，补充不执行表达式的默认值比较及 PostgreSQL 目录状态检查。
+  平台数据库由当前代码创建，修改 schema 后重建，创建后不随意改动平台定义。不保留生产侧完整 schema 漂移审计或自动修复；
+  建库正确性由建库和数据库行为测试验证，数据库真实约束及必要版本检查继续保留。
 - 平台时间事实使用 ProjectSecond INTEGER，epoch 为 `2026-08-01T00:00:00Z`。
 - GET/POST Capture 是两个 namespace，跨层传递 `CaptureRef(kind, id)`；浏览器 JSON 的 ID 使用 canonical 十进制字符串。
 - Artifact ID 是永久 physical locator `(file_id << 40) | offset`；bootstrap 建立 ArtifactFile 0、空 Artifact 0 和 NUL 开头的 packfile 0。
@@ -52,6 +53,10 @@ package 拥有站点抓取、发现、自建业务表、归档、render、period
 一个 deployment 只有一个单 worker `serve` 应用进程取得 coordinator leadership，拥有 AppResources、resident coordinator
 和唯一 PackageRuntime。HTTP API、workflow、frontier、periodic 共用它；在线 CLI 只请求窄 operator HTTP API，
 不暴露任意函数反射或通用 Runtime HTTP 接口。
+
+提交前 `--validate` 目前保留短命独立 Runtime 和宿主资源，由 authoring turn 的进程树统一回收；不启动第二个 coordinator
+或 Learning owner。它检查可继续编辑的候选目录，不替代提交后的 exact-commit validation。是否统一到 serve 属于需比较请求桥接、
+锁、取消及环境差异后验证的架构调整，不作为可直接删除项，见[第六轮方案](2026-10-16-sixth-simplification-plan.md)。
 
 主流程保留运行监督、共享资源、一致性、必要调度结算和发布；抓取、解析、发现、归档、periodic/frontend 业务尽量由
 package 编排。每个 package 至多一个常驻脚本进程（Cell），从预热的模板进程 fork，加载 exact revision 后按 FIFO
@@ -73,6 +78,10 @@ package 是完全可信应用代码，可取得应用 DSN，导入标准库、�
 通过 prompt 要求脚本使用 SDK，不新增权限或安全校验。SDK 是易用接口；`db` 绑定宿主本次根事务但不构成权限限制。
 进程边界用于执行与清理，不保证秘密、网络或文件隔离。绕过 SDK 的效果不纳入受管理资源的清理保证。
 生成的在线 package 代码不得调用 LLM。
+
+生成脚本及生成过程中的工具调用不得删除、重命名或修改主项目创建的表结构，包括列、约束、索引及其所属序列；
+可管理 package 自建业务表。受保护表名由代码根据 ORM metadata 与迁移表生成并注入现有 prompt，不维护手写表名清单，
+不增加 SQL 拦截或运行时 schema 巡检。数据访问仍遵循现有 SDK 与事务合同。
 
 固定入口为：
 
@@ -135,10 +144,13 @@ Fast feedback 是所有模式共用的抓取路径，不随 Learning/training �
 expansion。应用进程唯一拥有可变模型和 checkpoint writer，SDK `learning` 经 Cell 的 Pipe 只读预测及查询 lineage。
 Template Tree 的 HTML 归纳、抽取、render 和 drift 检查继续保留。
 
-页面标注沿用 human 优先于 LLM、LLM confidence 作为样本权重的权威规则。通用 LLMAdapter 已接通一次性结构化调用，
-由主题审核页手动触发批量标注，复用 authoring 的 model/effort，不新增密钥。人工接口仅提交页面身份、并发校验身份与 label，
-confidence、reason codes、evidence 和 provenance 由服务端填写；term 候选只由人工 approve/reject。
-页面 provider、手动批量按钮和人工接口收窄已实施；机制接线不代表真实模型标签质量或 Learning Gate 已通过。
+页面、链接直接头输出强相关／弱相关／无关，相关概率是前两项之和。一跳发现价值独立预测。
+模型、ICU 领域词表与局部词关联仅消费 fast-feedback 流；不保存训练正文或特征集合，不启动回放重训。
+默认以有界后台队列抽样 LLM，稳定后降低密度，保留随机抽查、未知特征、分歧与漂移补充。
+独立标签训练页面基础模型，未标注页面的基础概率可低权重训练入链视图和词关联；软证据不增加独立校准支持。
+新有效人工或 LLM 标签按 URL 覆盖当前标签，LLM confidence 只作为样本权重；自动词不改写 LLM 的主题定义。
+达到统计门槛的领域词自动启用，人工可 pin/veto/clear。当前标签纠正是新的在线事件，不追溯撤销全部旧梯度。
+具体容量、状态与验收边界见[纯流式协同学习方案](2026-10-17-streaming-learning-and-lexicon.md)。
 
 [Learning policy](../config/topic-learning-policy.json) 当前为 `mode: disabled`，不启用模型准入或训练。
 用户在 2026-10-04 确认按 Gate 分阶段开放：A→shadow、B→training、C→admission、D→active、E→expansion_active。
@@ -153,14 +165,18 @@ confidence、reason codes、evidence 和 provenance 由服务端填写；term �
 普通网络获取本身不隐式创建 Capture。
 
 唯一第一方 CaptureWriter 统一 request/response 规范化、identity、锁、Artifact 和 Capture 写入。
-`store_response` 无条件保存，`store_response_if_changed` 对相同 request identity 的规范化 bytes 与 metadata 比较后
-决定新增或复用。suppression 写入本次 package 根事务，异常随之回滚。
+脚本通过 `archive.store(response, if_changed=False)` 保存已取得的响应；
+`if_changed=True` 对相同 request identity 的规范化 bytes 与 metadata 比较后决定新增或复用。
+HTTP 从发送到读完正文、browser 从导航到取得快照的实测耗时随响应传递，排除配额等待、初始化、后处理和入库；
+纯合成内容网络耗时为零。Capture ID 使用抓取完成时刻，保留 10 ms 精度及碰撞递增带来的近似性。
+默认 hooks 复用同一归档实现，仍可在归档前处理响应或移除归档步骤。suppression 写入本次 package 根事务，异常随之回滚。
 selected canonical GET 的标准 fetch failure 必须在 package 回滚后仍独立保存；宿主使用 selection 冻结的 fetch 四字段
 baseline 做 CAS，并与 processing failure 在独立短事务中原子结算，不能覆盖较新的 fetch 事实。
 RunScope 保留受管理调用已确认的失败观察，宿主独立结算；调用中断不被猜测成 fetch failure。
 正常返回时已提交的 fetch observation，以及 caught failure 后 deferred 的语义见[持久化合同](persistence-density-decisions.md#113-processingfetch-error-kind)。
 
 replay 只读已保存 Capture/Artifact；package render 前验证 URL、Capture 与 graph 绑定，默认未命中不回源。
+归档列表合并候选、排序及截页后，只验证实际展示条目的 Capture graph；落选候选及 lookahead 不触发当前页完整性失败。
 replay、package render 使用独立 origin，不挂载 operator API；package static/action frontend 与 operator console 同源。
 
 `crawl_plans` 由 package ID 拥有，apex 只是可选 context。调度使用内存 reservation，task 返回后独立执行

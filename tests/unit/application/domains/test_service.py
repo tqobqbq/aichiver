@@ -2,6 +2,10 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from aichiver.archive.replay.capture_lookup import ReplayGraphError
+
 from aichiver.application.domains.models import (
     DomainCapturePage,
     DomainCaptureView,
@@ -131,9 +135,9 @@ def test_domain_capture_page_merges_persisted_streams_into_dtos() -> None:
     db.query.return_value.filter.return_value.one_or_none.return_value = apex
     db.get.return_value = _policy()
 
-    with patch(
-        "aichiver.application.domains.service.domain_capture_selections",
-        side_effect=[[selection], []],
+    with (
+        patch("aichiver.application.domains.service.domain_capture_ids", side_effect=[[capture_id], []]),
+        patch("aichiver.application.domains.service.capture_selections", side_effect=[[selection], []]),
     ):
         page = domain_capture_page(
             db,
@@ -168,3 +172,39 @@ def test_domain_capture_page_merges_persisted_streams_into_dtos() -> None:
         next_positions={"get": capture_id - 1, "post": 0},
         has_more=False,
     )
+
+
+@pytest.mark.parametrize("bad_kind,bad_second", [("get", 19), ("post", 19), ("post", 20)])
+def test_domain_capture_page_verifies_only_visible_items(bad_kind: str, bad_second: int) -> None:
+    newest = pack_capture_id(20, 0, 0)
+    older = pack_capture_id(bad_second, 0, 1)
+    apex = _apex(apex_id=3, hostname="example.com")
+    db = MagicMock()
+    db.get.return_value = _policy()
+    rows = {"get": [newest], "post": []}
+    rows[bad_kind].append(older)
+    verified = []
+
+    def candidates(_db, *, capture_kind, max_capture_id, **kwargs):
+        return [value for value in rows[capture_kind] if max_capture_id is None or value <= max_capture_id]
+
+    def selections(_db, *, capture_kind, capture_ids):
+        verified.extend((capture_kind, value) for value in capture_ids)
+        if older in capture_ids:
+            raise ReplayGraphError("corrupt old capture")
+        return [SimpleNamespace(
+            capture=SimpleNamespace(id=value, final_url_override=None, http_status=200),
+            original_url="https://example.com/", capture_second=unix_seconds(datetime(2026, 8, 1, tzinfo=UTC)) + 20,
+        ) for value in capture_ids]
+
+    with (
+        patch("aichiver.application.domains.service._get_domain", return_value=apex),
+        patch("aichiver.application.domains.service.domain_capture_ids", side_effect=candidates),
+        patch("aichiver.application.domains.service.capture_selections", side_effect=selections),
+    ):
+        page = domain_capture_page(db, apex_domain_id=3, positions={}, limit=1)
+        assert [entry.capture_id for entry in page.entries] == [newest]
+        assert page.has_more is True
+        assert verified == [("get", newest)]
+        with pytest.raises(ReplayGraphError, match="corrupt old capture"):
+            domain_capture_page(db, apex_domain_id=3, positions=page.next_positions, limit=1)

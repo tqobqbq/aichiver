@@ -1269,21 +1269,6 @@ def _row_values(
     )
 
 
-def _valid_weak_correction(row: dict[str, object]) -> bool:
-    selected = row.get("selected_was_prediction_top1")
-    eligible = row.get("weak_eligible")
-    if type(selected) is not bool or type(eligible) is not bool:
-        return False
-    weight = _number(row.get("sample_weight"), "weak sample weight")
-    return (
-        row.get("gold_source") == "top1_correction_not_benchmark_gold"
-        and "gold_value" not in row
-        and (
-            (eligible and selected and weight > 0.0) or (not eligible and weight == 0.0)
-        )
-    )
-
-
 def _case_id(prefix: str, row: dict[str, object]) -> str:
     return _json([prefix, _text(row.get("record_id"), "record_id")]).decode("ascii")
 

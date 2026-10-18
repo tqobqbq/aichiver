@@ -17,12 +17,16 @@ def test_llm_jobs_store_only_current_workflow_coordination() -> None:
         "operation",
         "state",
         "review_instruction",
+        "runtime_error",
+        "resolution",
+        "generation_scene",
+        "review_scene",
+        "review_rounds",
+        "manual_review_required",
         "candidate_commit_oid",
-        "claim_owner",
         "activation_expected_current_package_id",
         "activation_expected_current_commit_oid",
         "claim_epoch",
-        "claim_expires_at",
     }
     assert not isinstance(table.c.operation.type, Enum)
     assert not isinstance(table.c.state.type, Enum)

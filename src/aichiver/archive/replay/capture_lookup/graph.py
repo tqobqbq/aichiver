@@ -1,18 +1,10 @@
 """Turn the shared verified graph into replay selections."""
 
 from aichiver.archive.persistence.graph import (
-    CaptureGraph, load_capture_graphs, validate_capture_graph,
+    CaptureGraph, validate_capture_graph,
 )
 from .models import ReplayGraphError, ReplaySelection
 from .validation import capture_second
-
-
-def _get_graphs(db, capture_ids) -> list[CaptureGraph]:
-    return load_capture_graphs(db, "get", capture_ids)
-
-
-def _post_graphs(db, capture_ids) -> list[CaptureGraph]:
-    return load_capture_graphs(db, "post", capture_ids)
 
 
 def _select_nearest_graph(
@@ -35,15 +27,12 @@ def _selection_from_graph(
     *,
     expected_url: str | None,
     probe_candidate_count: int | None = None,
-    expected_request_artifact_id: int | None = None,
 ) -> ReplaySelection:
     try:
-        original_url = validate_capture_graph(
+        original_url, second = validate_capture_graph(
             graph,
             expected_url=expected_url,
-            expected_request_artifact_id=expected_request_artifact_id,
         )
-        second = capture_second(graph.capture)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ReplayGraphError(
             f"archived {graph.kind} capture {getattr(graph.capture, 'id', '?')} graph is invalid"

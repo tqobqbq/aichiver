@@ -40,30 +40,16 @@ from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.db.url_persistence import find_get_url_by_identity
 
 
-class _UnusedArchiveHttp:
-    def __init__(self) -> None:
-        self.calls: list[str] = []
-
-    def get(self, *_args, **_kwargs):
-        self.calls.append("get")
-        raise AssertionError("invalid archive input reached HTTP GET")
-
-    def post(self, *_args, **_kwargs):
-        self.calls.append("post")
-        raise AssertionError("invalid archive input reached HTTP POST")
-
-
 @pytest.fixture()
 def postgres_direct_archive(
     postgres_session: Session,
     tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> DirectArchive:
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
     postgres_session.add(SiteAiPackage(id=0, is_active=True))
     postgres_session.flush()
     return DirectArchive(
-        postgres_session, http=_UnusedArchiveHttp(),
+        postgres_session,
         storage=storage,
     )
 
@@ -71,7 +57,6 @@ def postgres_direct_archive(
 def test_direct_archive_postgresql_get_graph_summary_and_transient_metadata(
     postgres_session: Session,
     postgres_direct_archive: DirectArchive,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     moments = iter(
         (
@@ -80,13 +65,6 @@ def test_direct_archive_postgresql_get_graph_summary_and_transient_metadata(
         )
     )
 
-    class _ArchiveClock:
-        @classmethod
-        def now(cls, timezone):
-            assert timezone is UTC
-            return next(moments)
-
-    monkeypatch.setattr(writer_module, "datetime", _ArchiveClock)
     durable = {
         "requested_url": "https://archive.example/article",
         "request_method": "GET",
@@ -97,20 +75,22 @@ def test_direct_archive_postgresql_get_graph_summary_and_transient_metadata(
         "content_type": "text/plain; charset=UTF-8",
         "final_url": "https://cdn.archive.example/final",
     }
-    first = postgres_direct_archive.store_response(
+    first = postgres_direct_archive.store(
         FetchedResponse(
             **durable,
             headers={"X-Transient": "header-marker-one"},
             cookies=({"name": "cookie-marker-one", "value": "one"},),
+            finished_at=next(moments),
         )
-    )
-    second = postgres_direct_archive.store_response(
+    ).capture
+    second = postgres_direct_archive.store(
         FetchedResponse(
             **durable,
             headers={"X-Transient": "header-marker-two"},
             cookies=({"name": "cookie-marker-two", "value": "two"},),
+            finished_at=next(moments),
         )
-    )
+    ).capture
 
     assert first.kind == second.kind == "get"
     assert first.id > second.id
@@ -200,7 +180,7 @@ def test_direct_archive_postgresql_post_multipart_graph_and_replay(
         response_body,
     )
 
-    capture = postgres_direct_archive.store_response(response)
+    capture = postgres_direct_archive.store(response).capture
 
     assert capture.kind == "post"
     row = postgres_session.get(PostCapture, capture.id)
@@ -264,7 +244,7 @@ def test_direct_archive_postgresql_late_failure_rolls_back_entire_savepoint(
     )
 
     with pytest.raises(RuntimeError, match="forced late failure"):
-        postgres_direct_archive.store_response(response)
+        postgres_direct_archive.store(response).capture
 
     for model in (
         ApexDomain,
@@ -286,10 +266,9 @@ def test_direct_archive_postgresql_late_failure_rolls_back_entire_savepoint(
     assert postgres_session.get(SiteAiPackage, 1) is not None
 
 
-def test_direct_archive_postgresql_store_response_follows_root_rollback(
+def test_direct_archive_postgresql_store_follows_root_rollback(
     postgres_session_factory: sessionmaker[Session],
     tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
     with postgres_session_factory() as setup:
@@ -298,10 +277,10 @@ def test_direct_archive_postgresql_store_response_follows_root_rollback(
 
     with postgres_session_factory() as writer:
         archive = DirectArchive(
-            writer, http=_UnusedArchiveHttp(),
+            writer,
             storage=storage,
         )
-        capture = archive.store_response(
+        capture = archive.store(
             FetchedResponse(
                 requested_url="https://root-rollback.example/article",
                 request_method="GET",
@@ -312,7 +291,7 @@ def test_direct_archive_postgresql_store_response_follows_root_rollback(
                 content_type="text/plain",
                 final_url="https://root-rollback.example/article",
             )
-        )
+        ).capture
         assert writer.get(GetCapture, capture.id) is not None
         writer.rollback()
 

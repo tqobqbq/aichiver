@@ -30,7 +30,7 @@ export const PageReviewCard = ({
     <PageEvidence item={item} blind={blind} />
     {actions}
     <button className="secondary history-button" type="button" onClick={onHistory}>
-      <History size={17} />Label history
+      <History size={17} />Current label
     </button>
   </article>
 );

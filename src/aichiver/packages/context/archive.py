@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable
 
 from sqlalchemy.orm import Session
 
@@ -19,45 +19,31 @@ from aichiver.url_identity import canonical_wire_url
 
 class DirectArchive:
     def __init__(
-        self, session: Session, *, http: object, storage: LocalArtifactStorage,
+        self, session: Session, *, storage: LocalArtifactStorage,
         capture_observer: CaptureObserver | None = None,
+        on_stored: Callable[[FetchedResponse, ArchiveStoreResult], None] | None = None,
     ) -> None:
         self._session = session
-        self._http = http
         self._storage = storage
         self._writer = CaptureWriter(session, storage=storage, capture_observer=capture_observer)
+        self._on_stored = on_stored
 
-    def capture(
-        self,
-        url: str,
-        *,
-        method: str = "GET",
-        body: bytes = b"",
-        content_type: str | None = None,
-        headers: Mapping[str, str] | None = None,
-        cookies: tuple[Mapping[str, object], ...] = (),
-        timeout_seconds: float | None = None,
-        proxy_url: str | None = None,
-    ) -> CaptureRef:
-        options = {
-            "headers": headers, "cookies": cookies,
-            "timeout_seconds": timeout_seconds, "proxy_url": proxy_url,
-        }
-        if method.upper() == "POST":
-            response = self._http.post(url, body=body, content_type=content_type, **options)
-        elif method.upper() == "GET" and not body and content_type is None:
-            response = self._http.get(url, **options)
-        else:
-            raise ValueError("archive capture is a GET without a body or a POST")
-        return self.store_response(response)
+    def store(self, response: FetchedResponse, *, if_changed: bool = False) -> ArchiveStoreResult:
+        """Store a fetched/normalized response and return capture identity + created.
 
-    def store_response(self, response: FetchedResponse) -> CaptureRef:
-        return self._writer.write(response)
-
-    def store_response_if_changed(self, response: FetchedResponse) -> ArchiveStoreResult:
-        return self._writer.write_if_changed(response)
+        Example: archive.store(http.get(url), if_changed=True).
+        if_changed reuses the latest capture when request/response are unchanged.
+        FetchedResponse.with_content preserves acquisition time through processing;
+        third-party acquisition must supply finished_at/elapsed_ns explicitly.
+        SQL commits with this call; physical bytes are external effects.
+        """
+        result = self._writer.store(response, if_changed=if_changed)
+        if self._on_stored is not None:
+            self._on_stored(response, result)
+        return result
 
     def read(self, *, url: str, capture: CaptureRef) -> ArchiveReadResult:
+        """Read retained response bytes/metadata; LookupError for a missing or mismatched Capture."""
         selection = capture_lookup.capture_selection(
             self._session, capture_kind=capture.kind, capture_id=capture.id,
         )
@@ -69,7 +55,6 @@ class DirectArchive:
             status_code=selection.capture.http_status,
             final_url=selection.capture.final_url_override or selection.original_url,
         )
-
 
     def read_artifact(self, artifact_id: int) -> bytes:
         """Read stored bytes by their Artifact identity, without network access."""

@@ -27,7 +27,7 @@ _VALID = {
 
 
 def _request(text: str = _READABLE) -> PageLabelRequest:
-    return PageLabelRequest(url_id=7, features=extract_page_features(text, approved_terms=("rosarium",)), evidence_complete=True)
+    return PageLabelRequest(url_id=7, features=extract_page_features(text, approved_terms=("rosarium",)))
 
 
 def _parse(payload: dict[str, object], text: str = _READABLE) -> PageLabelDecision:

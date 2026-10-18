@@ -16,6 +16,7 @@ from aichiver.packages.source.exports import CommitExportStore
 from aichiver.authoring.state import JobSnapshot, UNFINISHED_JOB_STATES
 
 from .errors import AuthoringError
+from .prompts import platform_schema_policy
 
 
 SessionScope = Callable[[], AbstractContextManager[Session]]
@@ -126,7 +127,7 @@ Supplied URLs/captures are ordinary observations, not a declaration of scope or 
 Available evidence and tools:
 - `python3 "$AICHIVER_SITE_AI_AUTHORING_EVIDENCE_TOOL" captures --apex-domain-id ID --kind all --limit 8`
   uses the apex_domain_id in catalog.json and returns graph-verified URL/status/type/time and exact
-  artifact file, offset, and size. Read needed ranges from AICHIVER_ARTIFACT_PACKFILE_ROOT; do not
+  artifact file, offset, and size. Use the evidence tool's export command for raw bodies; do not
   rediscover the capture schema or print whole packfiles/bodies.
 - Approved knowledge: AICHIVER_APPROVED_KNOWLEDGE_ROOT. Current source/SDK/docs:
   AICHIVER_SOURCE_PATHS_JSON, for concrete reuse-compatibility questions. No full repository inventory.
@@ -144,7 +145,7 @@ Return exactly one JSON object with only action and reason:
 - {"action":"generate","reason":"create"} for a new package.
 - {"action":"generate","reason":"reuse:<id>"} for an eligible catalog package.
 - {"action":"skip","reason":"none"} when evidence establishes no useful viable package.
-SUBJECT_JSON=""" + subject + "\n"
+""" + platform_schema_policy() + "\n\nSUBJECT_JSON=" + subject + "\n"
 
 
 __all__ = [

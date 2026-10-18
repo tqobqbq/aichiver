@@ -186,7 +186,7 @@ def test_activation_and_prepare_effects_share_the_callers_transaction(
     intent = {
         "job_id": job.job_id,
         "claim_epoch": token.epoch,
-        "frontend_registration": {"name": "console", "static_root": "frontend"},
+        "frontend_name": "console",
     }
     with sessions() as db:
         db.execute(text("INSERT INTO prepare_effects VALUES ('prepared')"))
@@ -207,7 +207,6 @@ def test_activation_and_prepare_effects_share_the_callers_transaction(
         assert db.get(SiteAiPackage, 1).current_commit_oid == job.candidate_commit_oid
         assert db.get(SiteAiPackage, 1).is_active
         assert db.get(SiteAiPackage, 1).frontend_registered_name == "console"
-        assert db.get(SiteAiPackage, 1).frontend_static_root == "frontend"
         assert db.get(LlmJob, job.job_id).state == "succeeded"
 
 

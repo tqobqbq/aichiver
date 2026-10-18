@@ -39,14 +39,14 @@ class FrontendReleaseStorage:
             publish_directory(staging, target)
         return target
 
-    def read(self, package_id: int, revision: str, relative_path: str) -> FrontendAsset:
+    def resolve(self, package_id: int, revision: str, relative_path: str) -> FrontendAsset:
         root = self.release_root(package_id, revision)
         if not root.is_dir():
             raise FrontendCurrentUnavailable("current frontend files are missing")
         path, fallback = resolve_frontend_asset(root, relative_path)
         relative = path.relative_to(root).as_posix()
         media_type = mimetypes.guess_type(relative)[0] or "application/octet-stream"
-        return FrontendAsset(path.read_bytes(), media_type, relative, fallback)
+        return FrontendAsset(path, path.stat().st_size, media_type, relative, fallback)
 
     def revisions(self, package_id: int) -> list[str]:
         """Published revisions and interrupted (dot-prefixed) staging of one package."""

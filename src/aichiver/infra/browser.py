@@ -6,12 +6,16 @@ import asyncio
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from threading import Lock, Thread
+import time
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from site_package_sdk import FetchRequest, FetchedResponse
 
 from aichiver.url_identity import canonical_wire_url
+from aichiver.infra.proxy_pool import resolve_proxy
 
 if TYPE_CHECKING:
     from aichiver.packages.cell import RunCancellation
@@ -20,8 +24,12 @@ if TYPE_CHECKING:
 class DirectBrowserClient:
     """One lazy browser and event-loop thread; each request owns its context."""
 
-    def __init__(self, *, timeout_seconds: float = 30.0) -> None:
+    def __init__(
+        self, *, timeout_seconds: float = 30.0,
+        proxy_routes: Mapping[str, str] | None = None,
+    ) -> None:
         self._timeout_seconds = timeout_seconds
+        self._proxy_routes = dict(proxy_routes or {})
         self._manager = None
         self._browser = None
         self._closed = False
@@ -47,8 +55,17 @@ class DirectBrowserClient:
         url: str,
         *,
         headers: Mapping[str, str] | None = None,
+        cookies: tuple[Mapping[str, object], ...] = (),
         timeout_seconds: float | None = None,
+        proxy_url: str | None = None,
+        proxy_route: str | None = None,
     ) -> FetchedResponse:
+        """Navigate GET in an isolated browser context and return rendered HTML.
+
+        Headers, cookies and proxy apply to that context, including subresources.
+        This is a DOM snapshot, not the original response bytes. Use HTTP for
+        APIs/binary media and shared per-apex request accounting.
+        """
         cancellation = self._cancellation.get()
         if cancellation is not None:
             cancellation.raise_if_cancelled()
@@ -56,6 +73,8 @@ class DirectBrowserClient:
             url=url,
             method="GET",
             headers={} if headers is None else headers,
+            cookies=cookies,
+            proxy_url=resolve_proxy(self._proxy_routes, proxy_url=proxy_url, proxy_route=proxy_route),
             timeout_seconds=(
                 self._timeout_seconds if timeout_seconds is None else timeout_seconds
             ),
@@ -123,8 +142,11 @@ class DirectBrowserClient:
             cancellation.raise_if_cancelled()
         context = None
         try:
+            options = {"extra_http_headers": dict(fetch.headers)}
+            if fetch.proxy_url:
+                options["proxy"] = {"server": fetch.proxy_url}
             creation = asyncio.create_task(
-                browser.new_context(extra_http_headers=dict(fetch.headers))
+                browser.new_context(**options)
             )
             try:
                 context = await asyncio.shield(creation)
@@ -133,6 +155,20 @@ class DirectBrowserClient:
                 # Retrieve its handle so the finally block still closes it.
                 context = await asyncio.wait_for(creation, timeout=5)
                 raise
+            if fetch.cookies:
+                cookies = []
+                origin = urlsplit(requested)
+                for item in fetch.cookies:
+                    cookie = dict(item)
+                    if not cookie.get("domain") and "url" not in cookie:
+                        cookie.pop("domain", None)
+                        cookie["url"] = f"{origin.scheme}://{origin.netloc}{cookie.pop('path', '/')}"
+                    else:
+                        cookie.setdefault("path", "/")
+                    if cookie.get("expires") is None:
+                        cookie.pop("expires", None)
+                    cookies.append(cookie)
+                await context.add_cookies(cookies)
             page = await context.new_page()
             timeout = fetch.timeout_seconds
             if cancellation is not None:
@@ -140,12 +176,16 @@ class DirectBrowserClient:
                 remaining = cancellation.remaining_seconds()
                 if remaining is not None:
                     timeout = min(timeout, remaining)
+            started_ns = time.monotonic_ns()
             response = await page.goto(
                 requested, wait_until="networkidle", timeout=max(1, int(timeout * 1000))
             )
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
-            body = (await page.content()).encode("utf-8")
+            document = await page.content()
+            finished_at = datetime.now(UTC)
+            elapsed_ns = time.monotonic_ns() - started_ns
+            body = document.encode("utf-8")
             response_headers = {} if response is None else await response.all_headers()
             content_type = next(
                 (
@@ -165,6 +205,8 @@ class DirectBrowserClient:
                 final_url=canonical_wire_url(page.url),
                 headers=response_headers,
                 cookies=tuple(await context.cookies()),
+                finished_at=finished_at,
+                elapsed_ns=elapsed_ns,
             )
         finally:
             if context is not None:

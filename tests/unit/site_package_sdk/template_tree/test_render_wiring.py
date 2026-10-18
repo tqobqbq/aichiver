@@ -4,6 +4,21 @@ from site_package_sdk.template_tree.model import Hole, Template
 from site_package_sdk.template_tree.plan import clear_plan_cache, compile_codec_html
 
 
+def test_plain_render_skips_span_allocation_but_preserves_rendered_html(monkeypatch):
+    import importlib
+
+    renderer = importlib.import_module("site_package_sdk.template_tree.render")
+    template = Template(parts=["<h1>", Hole(field="title"), "</h1>"])
+    expected, spans = renderer.render_with_spans(template, {"title": "Rendered"})
+    assert spans
+
+    def no_span(*_args):
+        raise AssertionError("plain render must not allocate discarded spans")
+
+    monkeypatch.setattr(renderer, "RenderedSpan", no_span)
+    assert render(template, {"title": "Rendered"}) == expected
+
+
 def _samples(n=6):
     def page(i):
         return f'<html><body><main><h1>Item {i}</h1><p class="price">${10 + i}.00</p></main></body></html>'

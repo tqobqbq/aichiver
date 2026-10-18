@@ -5,6 +5,8 @@ from sqlalchemy.engine import Connection
 
 from aichiver.db.models import Base
 
+FINAL_SCHEMA_REVISION = "0001_fresh_schema"
+
 REQUIRE_POSTGRESQL_18_SQL = """
 DO $aichiver_postgresql_version$
 BEGIN

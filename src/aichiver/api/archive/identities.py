@@ -11,10 +11,9 @@ from aichiver.api.pagination import (
     decode_cursor,
     encode_cursor,
 )
-from aichiver.api.archive.schemas import capture_graph_http_error, verified_capture_page
+from aichiver.api.archive.schemas import verified_capture_page
 from aichiver.archive import queries as archive_queries
 from aichiver.archive.replay.capture_lookup import (
-    ReplayGraphError,
     ReplaySelection,
 )
 from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
@@ -54,21 +53,18 @@ def search_url_identities(
     except CursorError as exc:
         raise cursor_http_error(exc) from exc
     candidates: list[archive_queries.UrlIdentityCandidate] = []
-    try:
-        for kind in ("get", "post"):
-            if capture_kind in {"all", kind}:
-                candidates.extend(
-                    archive_queries.url_identity_candidates(
-                        db, kind=kind, after_id=positions[kind], search=search,
-                        http_status=http_status, from_second=from_second,
-                        to_second=to_second, limit=limit,
-                    )
+    for kind in ("get", "post"):
+        if capture_kind in {"all", kind}:
+            candidates.extend(
+                archive_queries.url_identity_candidates(
+                    db, kind=kind, after_id=positions[kind], search=search,
+                    http_status=http_status, from_second=from_second,
+                    to_second=to_second, limit=limit,
                 )
-    except archive_queries.ArchiveQueryError as exc:
-        raise capture_graph_http_error(exc) from exc
-    selections = _verified_url_candidate_selections(db, candidates)
+            )
     candidates.sort(key=lambda item: (item.url_id, item.kind))
     page = candidates[:limit]
+    selections = _verified_url_candidate_selections(db, page)
     next_positions = dict(positions)
     for item in page:
         next_positions[item.kind] = item.url_id
@@ -118,27 +114,15 @@ def _verified_url_candidate_selections(
     candidates: list[archive_queries.UrlIdentityCandidate],
 ) -> dict[tuple[str, int], ReplaySelection]:
     verified: dict[tuple[str, int], ReplaySelection] = {}
-    try:
-        for kind in ("get", "post"):
-            kind_candidates = [item for item in candidates if item.kind == kind]
-            if not kind_candidates:
-                continue
-            expected = [
-                (
-                    archive_queries.validate_archive_integer_id(candidate.capture_id, "Capture id"),
-                    {archive_queries.validate_archive_integer_id(candidate.url_id, "URL id")},
-                    candidate.original_url,
-                )
-                for candidate in kind_candidates
-            ]
+    for kind in ("get", "post"):
+        expected = [
+            (item.capture_id, {item.url_id}, None)
+            for item in candidates if item.kind == kind
+        ]
+        if expected:
             selections = verified_capture_page(db, kind=kind, expected=expected)
-            for (capture_id, _, _), selection in zip(expected, selections, strict=True):
-                key = kind, capture_id
-                if key in verified:
-                    raise ReplayGraphError("duplicate archive Capture candidate")
-                verified[key] = selection
-        return verified
-    except (ReplayGraphError, TypeError, ValueError, OverflowError) as exc:
-        raise capture_graph_http_error(exc) from exc
+            verified.update(((kind, selection.capture.id), selection) for selection in selections)
+    return verified
+
 
 __all__ = ["router", "search_url_identities"]

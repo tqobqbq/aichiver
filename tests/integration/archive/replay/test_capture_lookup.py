@@ -22,6 +22,7 @@ from aichiver.db.models import (
     GetCapture,
     PostCapture,
     SiteAiPackage,
+    SiteAiAuthoringPolicy,
 )
 from aichiver.archive.replay import capture_lookup
 from aichiver.archive.replay.capture_lookup import selection as capture_selection
@@ -335,7 +336,7 @@ def test_domain_capture_page_filters_before_loading_complete_graph(db: Session) 
     full_domain = db.get(FullDomain, url_row.full_domain_id)
     assert full_domain is not None
 
-    selections = capture_lookup.domain_capture_selections(
+    capture_ids = capture_lookup.domain_capture_ids(
         db,
         capture_kind="get",
         apex_domain_id=int(full_domain.apex_domain_id),
@@ -343,7 +344,8 @@ def test_domain_capture_page_filters_before_loading_complete_graph(db: Session) 
         limit=2,
     )
 
-    assert [selection.capture.id for selection in selections] == [expected.id]
+    assert capture_ids == [expected.id]
+    selections = capture_lookup.capture_selections(db, capture_kind="get", capture_ids=capture_ids)
     assert selections[0].original_url == "https://example.com/domain-page"
 
 
@@ -642,3 +644,33 @@ def test_package_render_reads_graph_and_route_once_before_releasing_transaction(
     assert response.body == b"rendered"
     assert len(statements) == 2  # one complete graph and one current route
     assert not db.in_transaction()
+
+
+@pytest.mark.parametrize("bad_kind,bad_second", [("get", 19), ("post", 19), ("post", 20)])
+def test_domain_page_defers_corrupt_graph_until_it_is_visible(db: Session, bad_kind: str, bad_second: int) -> None:
+    from aichiver.application.domains.service import domain_capture_page
+
+    address = "https://example.com/domain-lookahead"
+    visible = _get_capture(db, address, second_offset=20, duration_tick=1, payload=b"visible")
+    if bad_kind == "get":
+        bad = _get_capture(db, address, second_offset=19, duration_tick=1, payload=b"bad")
+        bad.artifact_id = 999
+    else:
+        post = get_or_create_post_url(db, address, request_content_type="text/plain")
+        bad = PostCapture(
+            id=_capture_id(bad_second), url_id=post.id, request_artifact_id=999,
+            response_artifact_id=999, content_type_code=1, http_status=200,
+        )
+        db.add(bad)
+    db.add(SiteAiAuthoringPolicy(
+        id=1, success_weight=5, failure_weight=1, thresholds="50,200,500", global_notes_auto=True,
+    ))
+    db.commit()
+    url = capture_lookup.get_url_rows(db, address)[0]
+    apex_id = db.get(FullDomain, url.full_domain_id).apex_domain_id
+
+    page = domain_capture_page(db, apex_domain_id=apex_id, positions={}, limit=1)
+    assert [entry.capture_id for entry in page.entries] == [visible.id]
+    assert page.has_more is True
+    with pytest.raises(capture_lookup.ReplayGraphError):
+        domain_capture_page(db, apex_domain_id=apex_id, positions=page.next_positions, limit=1)

@@ -86,6 +86,12 @@ def test_seed_duration_floors_monotonic_elapsed(elapsed_ns: int, tick: int) -> N
     )
 
 
+@pytest.mark.parametrize("elapsed_ns", [True, -1, 1.5, (CAPTURE_DURATION_MAX + 1) * 10_000_000])
+def test_seed_rejects_invalid_or_unrepresentable_elapsed_duration(elapsed_ns) -> None:
+    with pytest.raises(ValueError, match="Capture elapsed"):
+        capture_id_seed(PROJECT_EPOCH_UTC, elapsed_ns)
+
+
 def test_wall_clock_rollback_is_allowed_and_does_not_change_elapsed_duration() -> None:
     elapsed_ns = 1_230_000_000
     later = capture_id_seed(PROJECT_EPOCH_UTC + timedelta(seconds=100), elapsed_ns)

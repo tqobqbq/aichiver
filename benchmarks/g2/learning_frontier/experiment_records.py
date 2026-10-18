@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
 
-from aichiver.crawl.learning.label_authority import authoritative_page_label, page_label_target
+from aichiver.crawl.learning.label_authority import authoritative_page_label, page_label_probabilities
 from aichiver.db.enums import PageLabelSource, TopicPageLabel
 from aichiver.feedback_limits import MAX_FROZEN_CHILD_VALUES
 from aichiver.parsing.primitives.link_context import (
@@ -587,7 +587,7 @@ def _optional_target(
     }
     return _AuthoritativeTarget(
         label=selected.label,
-        value=page_label_target(selected.label),
+        value=sum(page_label_probabilities(selected.label)[:2]),
         trust=selected.sample_weight,
         provenance_snapshot=provenance,
         observations=ordered,

@@ -7,7 +7,7 @@ from aichiver.db.models.captures import (
     PostCapture,
 )
 from aichiver.db.models.codes import ContentTypeCode
-from aichiver.db.models.console import LlmJob
+from aichiver.db.models.console import LlmExecutionPolicy, LlmJob
 from aichiver.db.models.frontier import (
     CrawlPlan,
     FullDomain,
@@ -16,8 +16,6 @@ from aichiver.db.models.frontier import (
     PostUrl,
     SweepState,
     TopicPageLabelRecord,
-    TopicTermCandidate,
-    TopicTermMiningState,
 )
 from aichiver.db.models.site_ai import (
     ApexBlacklistEntry,
@@ -43,12 +41,11 @@ __all__ = [
     "GetUrl",
     "GetUrlState",
     "LlmJob",
+    "LlmExecutionPolicy",
     "PostCapture",
     "PostUrl",
     "SiteAiAuthoringPolicy",
     "SiteAiPackage",
     "SweepState",
     "TopicPageLabelRecord",
-    "TopicTermCandidate",
-    "TopicTermMiningState",
 ]

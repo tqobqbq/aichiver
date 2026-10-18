@@ -27,6 +27,7 @@ raw path 与 query。三个 origin 的 DNS/TLS 配置见启动文档。
 | `/crawl` | Crawl | 手工抓取、frontier retry/suppress、domain 和 crawl plan 管理 |
 | `/site-ai` | Site AI | Apex binding、jobs、candidate 审核、package files、authoring policy 与 GLOBAL_NOTES 审核 |
 | `/review` | Review | 页面主题审核、术语候选和 durable learning 状态 |
+| `/llm-config` | LLM 配置 | CLI 命令模板、可复用配置、各场景候选顺序与会话/审核策略 |
 
 顶栏 Auto refresh 每 30 秒刷新当前页面的数据；页面分别处理 loading、empty、error 和 retry。
 Overview/Crawl 的规模统计共享最长 60 秒的展示缓存，显示采样时刻并可显式刷新；调度、审核和发布判断不使用该缓存。
@@ -97,8 +98,21 @@ deferred 或超时宽限期收到失败观察时只结算 fetch facts。请求�
 
 ## Site AI 与审核
 
+`/llm-config` 先展示 Codex CLI / Claude Code CLI 的新会话与 resume 命令模板，再编辑可复用配置。
+每份配置包含名称、CLI 类型、可执行文件、model、effort、超时和逐项额外参数；命令预览只拼接参数，不运行模型。
+输出协议由宿主固定。每个场景引用有序配置列表，保存后运行中任务的下一次 provider 调用立即读取新配置。
+只有额度不足、限流、模型不可用、服务不可用会顺延；鉴权失败、命令不存在、超时、无效输出等终止调用。
+
+生成和修复场景分别配置新会话或 resume。初始生成续接站点选择；普通返修续接候选的生成会话；新建手动修复和运行诊断
+续接当前发布版本对应的最近生成/修复会话。CLI 命令或其额外参数改变、跨 CLI 或没有历史时，新建会话并保留代码与任务上下文。
+每类生成/修复另选人工审核、LLM 审核或不审核。LLM 审核使用独立场景配置，只读审核已验证的 exact commit，
+输出 accept/modify/reject。modify 自动返修、重新验证并重审，整个自动循环沿用最初选择的审核场景规则。
+最多自动返修轮数及达到上限后转人工或停止均可配置；轮数持久化，重启不重置。
+不审核会在 exact-commit validation 通过后进入 publishing，activation prepare 继续执行。
+
 页面显示 apex current/pending/waiting、job state 和 exact candidate commit，以及 package 的 active/updating 展示状态、
-current revision 与引用数。底层只用 `is_active` 表示可用性，workflows 使用[发布流程](rollout.md)中的九状态。
+current revision 与引用数。底层用 `is_active` 表示可用性，`runtime_paused` 标记尚未解决的运行故障；
+workflows 使用[发布流程](rollout.md)中的九状态。API 还返回 job 的 `runtime_error` 与原版继续依据 `resolution`。
 Package 0 随应用 deployment 更新，不进入 Site-AI 修改或删除。
 
 已有 package 开始 authoring 前取得共享 drain：拒绝新调用，等待该 package 全部已接受调用（含排队）完成并清理、退役 Cell，然后持久 inactive。
@@ -106,13 +120,25 @@ Package 0 随应用 deployment 更新，不进入 Site-AI 修改或删除。
 
 人工审核浏览同一个已验证 commit 的 diff、files 和结果，请求同时携带 candidate commit 与 review epoch：
 
+diff 比较 exact Git 源码，仅读取变化对象；符号链接展示目标路径，子模块引用展示 commit OID，不读取子仓库。
+源码文件浏览和运行仍使用该 commit 的导出目录，因此 `export-ignore` / `export-subst` 只影响导出结果，不改变 Git diff 的内容。
+
+文本文件显示逐行 diff；二进制文件显示新增、修改或删除摘要、文件路径及旧/新字节数，不在 diff 中展开完整 base64 内容。
+源码浏览中的二进制文件只返回路径、大小、执行位和 revision 等元信息，不再传输或展示 base64 正文。
+文本和 diff 的字节长度在收到新响应时检查一次；追加页只核对 revision、页连续性和总长度，不重新编码旧页。
+这属于运维控制台，不影响生成 package 的 frontend 或归档网页。
+
 - Request changes：继续修改并重新完整验证，保持 drain；
-- Reject：保留原 current，清理 pending/waiting；已有 current 恢复 active；
-- Accept：进入 publishing，从该 commit 正式 prepare，并在同一事务发布 current/binding/job/frontend/periodic facts；
+- Reject：保留原 current，清理 pending/waiting；已有 current 仅在没有运行故障暂停时恢复 active；
+- Accept：允许尚未加载完整 diff 时确认接受，界面明确提示未加载内容；进入 publishing，从该 commit 正式 prepare，并在同一事务发布 current/binding/job/frontend/periodic facts；
 - Cancel：停止生成并等待退出后结算；publishing 时不能取消。
 
 过时请求返回 409。源码文件只读；修改必须形成 candidate commit 并重新验证。失败、拒绝或取消的新 package 若没有 current，
 保持 inactive；终态 job 保留，临时 refs/workspace 清理。详细 COMMIT 确认丢失处理以发布流程为准。
+分页或读取错误仍展示并阻止 Accept；允许部分加载不会放宽服务端的 commit/epoch 绑定与发布验证。
+
+运行错误会立即暂停站点并交给 LLM 诊断，失败、拒绝或取消不解除故障暂停。LLM 可提交修复供审核，或在未提交候选时
+明确给出原版继续的依据；后者只恢复原 current，不发布候选修改。共享 Package 0 仅暂停出错 apex，修复生成专用 package。
 
 模型按支持的 authoring 流程编辑 candidate，由宿主提交 Git 和激活。Authoring LLM 同时拥有正式数据库完整 SQL；
 它在生成期间直接提交的 DDL/DML 不会被 Reject、Cancel 或 validation rollback 自动撤销。
@@ -123,7 +149,8 @@ Package 0 随应用 deployment 更新，不进入 Site-AI 修改或删除。
 ## Authoring policy 与 GLOBAL_NOTES
 
 Site AI 的 Authoring policy 可调整 success/failure 权重、自动触发 thresholds 和 GLOBAL_NOTES AUTO/MANUAL。
-空 thresholds 关闭自动 authoring；手工 workflow 不消耗自动次数，自动失败或拒绝也不返还已消耗次数。
+空 thresholds 关闭基于计数的自动 authoring，不关闭运行错误诊断；手工 workflow 与运行错误诊断不消耗自动次数，
+阈值触发的自动失败或拒绝也不返还已消耗次数。
 
 正式 GLOBAL_NOTES 是独立的共享文件：AUTO 在每 turn 结束后直接原子更新，随后验证或 provider 失败不会撤销；
 MANUAL 展示独立 diff，由 Approve notes 或 Reject notes 决定。Package Accept 不隐式接受 notes。
@@ -133,13 +160,13 @@ MANUAL 展示独立 diff，由 Approve notes 或 Reject notes 决定。Package A
 实验控制 LLM 依据证据维护共享 baseline。它与正式 AUTO/MANUAL 分开。
 
 通用运行配置通过 `.env.local` 和部署配置管理；控制台没有通用 Settings 或任意 SQL 页面。
-生产 authoring 使用启动时固定的 adapter/model/effort，修改后重启 serve 生效；实验在 round 开始前冻结输入。
+生产 authoring 每次调用读取 `/llm-config` 保存的最新配置，无需重启；实验在 round 开始前冻结输入和执行策略。
 
 ## 页面主题审核
 
 页面审核从最新完整 GET capture 的正文/DOM 生成有界 FeatureVector，浏览器不能替换训练 X。
-`strong/weak/irrelevant` 连同 immutable X 追加到 `topic_page_labels`，`abstain` 不写行。
-human 高于 LLM，同级按 `(created_at, id)` 最新者生效；纠错追加事实，不追溯撤销旧 link-head 梯度。
+`strong/weak/irrelevant` 按 URL 覆盖当前标签，`abstain` 不写行；训练 X 与正文仅用于当次反馈。
+最新有效人工或 LLM 标签生效；只有当前 Capture 来自 fast-feedback 才在线训练，不追溯撤销旧梯度。
 
 投影语义保持：strong 令 D/V 为 1；weak 的 D 为 0.4；irrelevant 的 D 为 0。已有 E1 时按
 `V=1-(1-D)(1-E1)` 重算；E1 未知时 weak 只保证 V 不低于 0.4，irrelevant 保留旧 V。
@@ -147,9 +174,9 @@ Suppression 是独立动作，weak/irrelevant 也不伪造新的 uncertainty。
 
 卡片提供 readable text、关键词、DOM evidence、预测和当前 D/E1/V；Blind mode 隐藏模型和规则提示。
 人工请求仅提交 `url_id`、`observed_capture_id` 和 `label`；confidence 固定为 1，reason codes、evidence 和 provenance
-由服务端根据当前证据构造。capture ID 是瞬时乐观锁；409 后重新读取证据。历史支持追加 correction。
-人工标签、LLM batch 和术语决定使用严格请求模型；错误字段或类型返回 422。术语决定只接受 `approve/reject`，
-数组或对象等错误输入不会进入业务处理。
+由服务端根据当前证据构造。capture ID 是瞬时乐观锁；409 后重新读取证据。当前标签可直接更正，旧标签不保留。
+人工标签、LLM batch 和术语决定使用严格请求模型；错误字段或类型返回 422。术语决定接受 `pin/veto/clear`，
+数组或对象等错误输入不会进入业务处理。统计达标的领域词自动启用，人工固定与否决也受容量约束。
 
 Learning Status 读取服务已加载的 policy、各 head 持久 checkpoint header 和 SweepState，显示 lineage/schema/calibration、计数和
 sweep 事实。页面预测读取 live learning runtime，与这个只读 checkpoint 摘要的 status 接口不同。
@@ -160,7 +187,7 @@ sweep 事实。页面预测读取 live learning runtime，与这个只读 checkp
 页面显示保存、abstain 和无证据跳过的数量；有后续候选时由 Continue LLM batch 携带 opaque cursor 继续，也可重置扫描。
 不会自动运行下一批。每个已保存标签独立提交，后续调用失败不撤销此前标签，页面会刷新已提交结果。
 
-AppResources 组装页面 provider，复用启动时固定的 authoring adapter/model/effort、本机 Codex 配置和 turn 超时；
+AppResources 组装页面 provider，手动标注与自动抽样分别读取对应场景的最新配置和候选顺序，复用同一 CLI 执行器与本机登录；
 没有可用 topic vocabulary 时不构造 provider，API 返回 503。模型失败或无效输出返回错误，不写成 irrelevant；
 缺少证据时不调用模型。term 候选仍只由人工 approve/reject，接口返回独立的 `reviewed_at` 时间字段。
 

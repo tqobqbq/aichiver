@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 class FrontendRuntimeError(RuntimeError):
@@ -33,7 +34,8 @@ class FrontendRelease:
 
 @dataclass(frozen=True, slots=True)
 class FrontendAsset:
-    content: bytes
+    path: Path
+    size_bytes: int
     media_type: str
     relative_path: str
     spa_fallback: bool

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 import math
 from pathlib import Path
 import runpy
@@ -35,6 +36,7 @@ from site_package_sdk import (
 )
 from site_package_sdk.defaults.archive import archive_response_hook
 from site_package_sdk.defaults.discovery import (
+    _html_references,
     decode_or_parse_hook,
     discover_links_hook,
 )
@@ -44,6 +46,7 @@ from aichiver.learning.discovery.features import FeatureNamespace
 from aichiver.learning.discovery.link_features import link_feature_index
 from aichiver.learning.topic.features import extract_page_features
 from aichiver.page_reward import PageRewardObservation, PageRewardSource
+from aichiver.parsing.links import extract_document_references
 from aichiver.packages.contracts import PackageCallCancelled, PackageCallTimedOut, PackageContractError
 from tests.helpers.sdk_host import capabilities, sdk_call
 
@@ -70,26 +73,70 @@ def test_periodic_retry_delay_must_fit_a_positive_schedule_integer(delay) -> Non
 
 
 @pytest.mark.parametrize("method", ("GET", "POST"))
-def test_default_manual_capture_uses_the_sdk_archive_and_forwards_proxy(method):
+@pytest.mark.parametrize("proxy", [{"proxy_url": "http://localhost:8080"}, {"proxy_route": "sample"}])
+def test_default_manual_capture_uses_the_sdk_archive_and_forwards_proxy(method, proxy):
     calls = []
+    response = _response()
+    stored = ArchiveStoreResult(CaptureRef(method.lower(), 12), created=True)
 
-    def capture(url, **kwargs):
+    def fetch(url, **kwargs):
         calls.append((url, kwargs))
-        return CaptureRef(method.lower(), 12)
+        return response
+
+    def store(value, *, if_changed=False):
+        assert value is response
+        assert if_changed is False
+        return stored
 
     script = DefaultSiteScript()
     body = b"query=example" if method == "POST" else b""
-    with sdk_call({"archive.capture": capture}):
+    with sdk_call({f"http.{method.lower()}": fetch, "archive.store": store}):
         result = script.capture_url(
             "https://example.com/path", method=method, body=body,
-            proxy_url="http://localhost:8080",
+            **proxy,
         )
 
     assert result == CaptureRef(method.lower(), 12)
     assert calls[0][0] == "https://example.com/path"
-    assert calls[0][1]["method"] == method
-    assert calls[0][1]["body"] == body
-    assert calls[0][1]["proxy_url"] == "http://localhost:8080"
+    if method == "POST":
+        assert calls[0][1]["body"] == body
+    assert calls[0][1].items() >= proxy.items()
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"method": "DELETE"}, {"body": b"payload"}, {"content_type": "text/plain"}],
+)
+def test_default_manual_capture_rejects_invalid_request_before_fetch(kwargs):
+    with sdk_call({}), pytest.raises(ValueError, match="GET without a body or a POST"):
+        DefaultSiteScript().capture_url("https://example.com/path", **kwargs)
+
+
+def test_archive_store_preserves_normalized_content_and_acquisition_timing():
+    from site_package_sdk import archive
+
+    finished_at = datetime(2026, 10, 16, tzinfo=UTC)
+    response = replace(_response(), finished_at=finished_at, elapsed_ns=123_456_789)
+    stored = ArchiveStoreResult(CaptureRef("get", 12), created=False)
+    calls = []
+
+    def store(value, *, if_changed):
+        calls.append("store")
+        assert value.body == b"transformed"
+        assert value.finished_at == finished_at
+        assert value.elapsed_ns == 123_456_789
+        assert if_changed is True
+        return stored
+
+    with sdk_call({"archive.store": store}):
+        assert archive.store(response.with_content(body=b"transformed"), if_changed=True) is stored
+    assert calls == ["store"]
+
+
+def test_synthetic_response_uses_construction_time_and_zero_duration():
+    before = datetime.now(UTC)
+    response = _response()
+    assert before <= response.finished_at <= datetime.now(UTC)
+    assert response.elapsed_ns == 0
 
 
 @pytest.mark.parametrize("method", ("GET", "POST"))
@@ -470,7 +517,7 @@ def test_default_discovery_splits_html_features_from_rule_scored_assets() -> Non
     ]
 
 
-def test_default_discovery_deduplicates_canonical_urls_before_batch_limit() -> None:
+def test_default_discovery_preserves_canonical_occurrences_for_host_scoring() -> None:
     class Urls:
         submitted: tuple[HtmlLinkReference, ...] = ()
 
@@ -508,10 +555,23 @@ def test_default_discovery_deduplicates_canonical_urls_before_batch_limit() -> N
     with sdk_call(host):
         discover_links_hook(object(), state)
 
-    assert [item.url for item in urls.submitted] == ["https://example.com/path"]
-    assert state.submission_results == [
-        UrlSubmissionResult("inserted", "https://example.com/path", url_id=1)
-    ]
+    assert len(urls.submitted) == 1_025
+    assert {item.url for item in urls.submitted} == {"https://example.com/path"}
+    assert len(state.submission_results) == 1_025
+
+
+def test_same_target_occurrences_keep_their_own_context_features():
+    document = (
+        '<nav><a href="/story">Details</a></nav>'
+        '<main><a href="/story#characters">Yumi and Sachiko character analysis</a></main>'
+    )
+    extracted = extract_document_references("https://example.com/", document)
+    references = _html_references(
+        extracted.html_links, source_page_score=80, matcher=None, extract_features=True,
+    )
+    assert len(references) == 2
+    assert references[0].url == references[1].url == "https://example.com/story"
+    assert references[0].features.indices != references[1].features.indices
 
 
 def test_default_discovery_consumes_one_operation_keyword_snapshot() -> None:
@@ -613,6 +673,8 @@ def test_page_value_uses_operation_keywords_and_keeps_model_reward_private(
         feature_schema_version=1,
         calibration_contract="calibration-v1",
         served_update_counter=3,
+        class_probabilities=(0.45, 0.2, 0.35),
+        base_class_probabilities=(0.45, 0.2, 0.35),
     )
 
     class LearningContext:
@@ -727,6 +789,10 @@ def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
         lambda *_args, **_kwargs: pytest.fail(
             "disabled page learning extracted features"
         ),
+    )
+    monkeypatch.setattr(
+        page_value, "looks_like_challenge",
+        lambda *_args: pytest.fail("disabled page learning scanned page text"),
     )
     state = UrlProcessState(
         _request(),
@@ -845,18 +911,17 @@ def test_hook_none_and_completed_short_circuit_are_contract_errors() -> None:
 
 def test_default_archive_hook_prefers_conditional_capture_reuse() -> None:
     calls: list[str] = []
+    response = _response()
 
     class Archive:
-        def store_response_if_changed(self, response):
-            assert response == _response()
+        def store(self, value, *, if_changed):
+            assert value is response
+            assert if_changed is True
             calls.append("conditional")
             return ArchiveStoreResult(CaptureRef("get", 12), created=False)
 
-        def store_response(self, _response):
-            raise AssertionError("unconditional archive path was used")
-
     state = UrlProcessState(_request())
-    state.response = _response()
+    state.response = response
 
     with sdk_call(capabilities(archive=Archive())):
         returned = archive_response_hook(object(), state)

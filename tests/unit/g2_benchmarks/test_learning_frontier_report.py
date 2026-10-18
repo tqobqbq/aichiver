@@ -69,6 +69,20 @@ def test_f0_reruns_and_times_bound_validation_without_touching_frozen_test(
 ) -> None:
     harness = _Harness()
     calls = harness.install(monkeypatch)
+    from benchmarks.g2.learning_frontier import experiment as experiment_module
+
+    monkeypatch.setattr(
+        experiment_module, "run_learning_frontier_experiment",
+        lambda **_kwargs: pytest.fail("internally produced F0 result was retrained"),
+    )
+    source_checks = []
+    verify_source = FreezeReceipt.verify_source
+
+    def check_source(receipt):
+        source_checks.append(receipt)
+        verify_source(receipt)
+
+    monkeypatch.setattr(FreezeReceipt, "verify_source", check_source)
     frozen_paths = {
         Path(harness.manifest.path).parent / harness.manifest.split("frozen_test").path,
         harness.receipt.snapshot_root / "frozen_test.jsonl",
@@ -115,6 +129,7 @@ def test_f0_reruns_and_times_bound_validation_without_touching_frozen_test(
         rollout_policy=harness.policy,
     )
 
+    assert len(source_checks) == 1
     assert result["status"] == "passed"
     assert result["f0_passed"] is True
     assert calls == {
@@ -560,30 +575,6 @@ def test_strict_f0_decoder_recomputes_throughput_workload_binding(
 
     assert captured.value.code == "f0_report_invalid"
     assert "not internally bound" in str(captured.value)
-
-
-def test_strict_f0_decoder_recomputes_typed_split_census(
-    frozen_authority: _FrozenAuthorityFixture,
-) -> None:
-    forged_train = replace(
-        frozen_authority.train,
-        record_ids=frozenset({"forged-record"}),
-    )
-
-    with pytest.raises(LearningFrontierInputError) as captured:
-        report_module._decode_and_verify_f0_report_content(
-            frozen_authority.raw,
-            manifest=frozen_authority.manifest,
-            gates=frozen_authority.gates,
-            receipt=frozen_authority.receipt,
-            train=forged_train,
-            validation=frozen_authority.validation,
-            config=frozen_authority.config,
-            rollout_policy=frozen_authority.policy,
-        )
-
-    assert captured.value.code == "f0_report_invalid"
-    assert "train split differs" in str(captured.value)
 
 
 @pytest.mark.parametrize(

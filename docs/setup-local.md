@@ -8,9 +8,12 @@
 依赖直接装进系统 Python，不建立虚拟环境；Ubuntu 的系统 Python 带 PEP 668 标记，因此需要显式允许：
 
 ```bash
+sudo apt-get install libicu-dev pkg-config g++
 python3 -m pip install --break-system-packages -e ".[dev,playwright]"
 python3 -m playwright install chromium
 ```
+
+PyICU 提供中文、日文、泰语等多语基础词界；在线领域词表不需要另装 GPU 模型或语言词典。
 
 启动 PostgreSQL 18。fresh 部署可以使用一个 NOLOGIN owner 和一个应用 LOGIN：
 
@@ -105,7 +108,7 @@ operator 调度先取得 control lock，再在同一 deadline 内等待已派发
 
 `/health` 提供进程 liveness，`/api/readiness` 返回平台检查及同一 resources 的 runtime 状态。
 authoring preflight 不可用不妨碍 Package 0 执行。Learning policy 当前仍为 disabled；readiness 不证明 rollout 已通过。
-`make local-gate` 执行 deep schema/storage/frontier 诊断和 no-model authoring preflight，不替代真实模型实验。
+`make local-gate` 执行 revision、storage/frontier 完整性诊断和 no-model authoring preflight，不替代真实模型实验。
 
 ## Authoring 与前端
 
@@ -114,7 +117,8 @@ authoring preflight 不可用不妨碍 Package 0 执行。Learning policy 当前
 `/api/readiness` 的 `authoring_preflight` 和 `make local-gate` 显示 preflight 状态；它们不运行付费真实 LLM。
 
 配置 `AICHIVER_SITE_AI_LLM_ADAPTER` 为 `codex`（默认）或 `claude`，model 和 effort 分别使用
-`AICHIVER_SITE_AI_LLM_MODEL`、`AICHIVER_SITE_AI_LLM_EFFORT`。配置修改后重启 serve 生效，页面标注共用相同配置。
+`AICHIVER_SITE_AI_LLM_MODEL`、`AICHIVER_SITE_AI_LLM_EFFORT`。这些值仅在首次 bootstrap 时初始化默认 LLM 配置。
+之后在 `/llm-config` 修改可复用配置及场景策略；保存后下一次模型调用生效，无需重启，页面标注可选独立配置。
 Codex 不填写时使用 `gpt-6-luna` / `max`；Claude 必须显式填写，例如：
 
 ```dotenv
@@ -125,7 +129,7 @@ AICHIVER_SITE_AI_LLM_EFFORT=high
 
 model 可使用本机 Claude CLI 接受的完整 ID 或别名；effort 接受 `low/medium/high/xhigh/max`，模型实际能力由 CLI/provider 决定。
 旧 `AICHIVER_SITE_AI_CODEX_MODEL`、`AICHIVER_SITE_AI_CODEX_REASONING_EFFORT` 配置已删除，应改用上述通用名称。
-预检只检查所选 CLI，不要求另一种也安装。
+预检检查宿主 cgroup 和路径；每次调用按场景的当前配置启动 CLI，命令不存在时直接终止，不顺延。
 
 每个 turn 拼接参数列表直接执行 `codex exec` 或 `claude --print --verbose --output-format stream-json`，Prompt 从 stdin 传入。
 两者都使用本机登录与 settings，工具权限应在本机 CLI 中配置为适合无人值守运行；应用不创建独立登录或权限 profile。

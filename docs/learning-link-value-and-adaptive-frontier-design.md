@@ -1,5 +1,8 @@
 # 主线二：页面价值、链接价值与自适应 Frontier 设计
 
+> 2026-10-17：已确认并授权实施[纯流式模型与词表协同方案](2026-10-17-streaming-learning-and-lexicon.md)。
+> 冲突的历史样本重建、词表准入、标签生命周期及相关性输出以该方案为准；实施状态见新方案检查项。
+
 > 状态：**主要机制、公共 fast 路径与独立 fetch failure 结算已实施；真实数据、F0、sealed replay 和 Gate A–E 仍未评估。**
 > 当前 policy 为 `mode: disabled`，不加载模型或训练。已确认所有模式共用 ID scan + fast feedback 抓取路径；
 > fast 选择和前插不依赖训练或预测可用性；训练证据单独保留，见第 5.1 节。
@@ -256,45 +259,17 @@ normalized_uncertainty = clamp(uncertainty, 0, 100) / 100
 
 “确认没有子链接”只对本次成功解析出的有界静态 HTML reference 集成立，不声称覆盖运行 JavaScript 后才生成的链接。
 
-### 4.2 预测第一名被抽中后的弱纠正样本
+### 4.2 部分子页面观察与离线弱纠正对照
 
-增加一个明确的弱监督路径：
+线上一跳目标只聚合实际子页面观察。选中页抓取后，将其直接价值加入 parent frame 的真实观察 Top-K；
+只有 `exact_after_selected` 成立时更新 parent expansion。其余情况只记录 lower-bound telemetry，
+不以未抓取子页的模型预测补齐训练标签，不保存预测排名、dominance 或整批冻结预测。
+页面模型产生的软观察仍受 trust 和低权重约束，不增加独立校准证据。
 
-```text
-页面所有直接子链接得到冻结的 direct prediction q_i
-→ fast selector 选中的链接 j 同时是预测贡献第一名
-→ 抓取后得到真实/高可信 D(child_j)=y_j
-→ 用 y_j 替换冻结的 q_j
-→ 其余链接仍使用同一兼容 model lineage 的冻结 q_i
-→ 重算 E1_corrected
-→ 以低 sample_weight 训练 parent expansion head
-```
-
-只有 selected row 在选择快照中是预测第一名时才允许这一弱纠正路径。原因是探索聚合高分主导，第一名被实测后对整页估计最有信息量。
-
-建议弱标签权重：
-
-```text
-weak_weight =
-    weak_expansion_scale
-  × parent_feature_trust
-  × child_page_value_trust
-  × top_dominance
-```
-
-其中：
-
-```text
-top_dominance = q_j^p / Σ TopK(q_i^p)
-```
-
-分母为零时定义为 `0`，不产生弱 expansion update。`weak_expansion_scale` 必须明显小于 1。
-
-这仍是带模型补全的启发式弱标签，不是独立 gold。它可以帮助在线纠正“模型预测最高链接”的方向，但：
-
-- expansion 首版保持 shadow；
-- benchmark gold 不包含这种弱标签；
-- selected 不是预测第一名且没有精确监督条件时，只训练当前 direct head，不训练 parent expansion head。
+G2 保留旧 `weak_top1` 作为离线对照：预测第一名被实测后，用观察替换该项，其余项使用冻结预测，
+权重含 `weak_expansion_scale × parent_feature_trust × child_page_value_trust × top_dominance`，
+其中 `top_dominance = q_j^p / Σ TopK(q_i^p)`，分母为零时权重为零。
+这类模型补齐标签不进入 benchmark gold，也不代表当前线上结算。
 
 ### 4.3 重复页面处理
 
@@ -431,14 +406,17 @@ AND package root transaction known COMMIT
 AND 带 authority/trust 的 page/discovery facts 与 ticket/frame 合法
 ```
 
-之后由 coordinator singleton 串行执行。只有该 singleton 写 checkpoint，避免多 worker 覆盖。package operation 保存请求时返回的模型 lineage、feature schema、calibration contract 和冻结预测；弱 expansion frame 可以使用同一兼容 lineage 内的有限陈旧冻结预测，不要求结算时的逐 update counter 与请求时完全相等。lineage/schema 不兼容时丢弃 frame。
+之后由应用内唯一 learning owner 更新。package operation 保存实际选中边对应的 X 与服务时预测，结算检查其 lineage、
+feature schema、calibration contract 和允许的陈旧度；parent frame 的 expansion prediction 独立检查。
+不要求整批未选中预测的 lineage 或 update counter 一致，正常的分批模型更新不会因此丢弃选中样本。
 
 每个 head 只有一个 checkpoint 文件 `<learning_checkpoint_dir>/{page-direct,link-direct,link-one-hop}.json`，写临时文件、
 fsync 后原子 rename 覆盖。第一行 header 记录 profile/format、family、feature schema、calibration/bootstrap contract、
 超参数与 member 数，以及 lineage、bootstrap phase、sample count 和 member update counts；第二行是 member 权重与
 calibration 状态。文件缺失、contract 与当前 family 不一致或状态不可用时，该 head 以新 lineage 重新开始，不影响其他
-head。Link head 每 `learning_checkpoint_every_updates` 次更新及关闭时保存有变化的 head。Page head 不在线更新：启动时
-先删除旧 page 文件，再从权威页面标签重建，有样本才写新文件。
+head。Link head 每 `learning_checkpoint_every_updates` 次更新及关闭时保存有变化的 head。
+Page head 恢复 checkpoint 并在线消费新标签，不从历史标签重建。词典由构造器恢复一次；
+词典、sampling 与模型 checkpoint 复用现有持久文件原语，成功写入后才清除 dirty 状态。
 
 Public `ProcessUrlResult.page_reward` 不独自构成训练 authority。默认 context 保存带显式 authority/trust 的
 `PageRewardObservation`、本次 selected discoveries、有界 child summaries 与 completeness marker，已知 package COMMIT
@@ -467,7 +445,7 @@ A --X_AB--> B --X_BC--> C
 ### 7.1 处理 B
 
 1. 得到 `D(B)`，known COMMIT 后训练 `X_AB → D(B)`。
-2. 默认 helper 提取 B 的直接 HTML 子链接并生成冻结 direct predictions。
+2. 默认 helper 提取 B 的直接 HTML 子链接，读取已有页面观察，并按当前模式预测以服务准入与选择。
 3. 若可以直接形成精确 `E1(B)`，训练 `X_AB → E1(B)`，立即释放 `X_AB`。
 4. 否则默认 selector 最多选一个 C。
 5. 创建 ticket，保存当前边 `X_BC` 和一个只用于 B 的 parent frame。
@@ -475,8 +453,8 @@ A --X_AB--> B --X_BC--> C
 ### 7.2 处理 C
 
 1. 得到 `D(C)`，known COMMIT 后训练 `X_BC → D(C)`。
-2. 用 `D(C)`替换 parent frame 中 B→C 的冻结预测。
-3. 若满足精确监督条件，或 C 是预测第一名而满足弱纠正条件，训练 `X_AB → E1(B)`。
+2. 将 `D(C)` 加入 parent frame 的真实子页观察。
+3. 若满足完整精确监督条件，训练 `X_AB → E1(B)`；否则只记录 lower-bound telemetry。
 4. 无论是否产生 expansion update，立即释放 `X_AB` 和 B 的 parent frame。
 5. C 可以作为新的来源页面独立运行一次默认 helper，创建一个新的 C→child 一跳任务；旧的 A/B ancestor 不继续携带。
 
@@ -494,10 +472,6 @@ FastFeedbackTicket
 
 OneHopParentFrame
   parent_features
-  frozen_child_values
-  selected_index
-  selected_was_prediction_top1
-  top_dominance
   served_expansion_prediction
   exact_after_selected
   existing_exact_trust?
@@ -545,7 +519,9 @@ serve 的 `LLMPageLabelProvider` 已通过通用 LLMAdapter 进行一次性“�
 沿用启动时固定的 authoring adapter/model/effort、本机 Codex auth/settings、墙钟超时与 cgroup 清理。
 审核页手动触发批次并显式继续游标，不自动标注。输出通过严格 JSON、schema 和标签合同校验，provider/model 等来源由宿主填写；
 无效输出或调用失败不能转换成负标签。人工接口只接收 `url_id`、`observed_capture_id`、`label`，
-其 confidence、reason codes、evidence 和 provenance 由服务端构造。当前验证使用 fake adapter，真实标签质量仍须评估。基础目标：
+其 confidence、reason codes 和 provenance 由服务端构造，不再构造无人消费的人工摘录。
+LLM 的非 abstain 输出继续要求 evidence excerpts，作为输出质量约束，不持久化该摘录。
+当前验证使用 fake adapter，真实标签质量仍须评估。基础目标：
 
 ```text
 strong      → 1.0
@@ -658,7 +634,7 @@ FTRL 更新支持 `sample_weight`：
 - 经抽检的高可信 LLM 标签：较高；
 - 页面模型给 link direct 的软标签：乘页面模型 trust；
 - 精确 expansion：按标签完整度/trust；lower-bound 不冒充精确标量标签；
-- 预测第一名纠正产生的弱 expansion：再乘 `weak_expansion_scale × top_dominance`。
+- G2 离线对照中的预测第一名纠正：再乘 `weak_expansion_scale × top_dominance`，不进入生产更新。
 
 ## 11. URL admission
 
@@ -1057,7 +1033,7 @@ Gate A→shadow、B→training、C→admission、D→active、E→expansion_acti
 
 - `K`、`p`、`κ`；
 - lower-bound expansion 高分饱和门及是否在未来引入 censored loss；
-- weak expansion scale、最低权重和 top-dominance 门；
+- G2 离线弱纠正对照的 weak expansion scale、最低权重和 top-dominance 门；
 - admission threshold/floor 与普通 admission 探索概率；
 - fast feedback 概率与 uniform exploration 概率；不增加 capacity 或 burst 参数；
 - ensemble member 数是否从 3 增到 5；

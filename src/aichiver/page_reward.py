@@ -21,7 +21,7 @@ class PageRewardSource(str, Enum):
 class PageRewardObservation:
     """One content-valid D with explicit trust and optional model lineage.
 
-    Human/LLM values come from the authoritative append-only page label.
+    Human/LLM values come from the current valid page label.
     Page-model values retain the exact served prediction so settlement can
     apply its trust as sample weight without upgrading a soft label to gold.
     """
@@ -31,6 +31,7 @@ class PageRewardObservation:
     source: PageRewardSource
     served_prediction: LearningPrediction | None = None
     authority_label_id: int | None = None
+    class_probabilities: tuple[float, float, float] | None = None
 
     @property
     def authoritative(self) -> bool:
@@ -43,11 +44,15 @@ class PageRewardObservation:
     ) -> PageRewardObservation | None:
         if not prediction.available or prediction.trust == 0.0:
             return None
+        probabilities = prediction.base_class_probabilities or prediction.class_probabilities
+        if probabilities is None:
+            return None
         return cls(
-            value=prediction.expected_value,
+            value=sum(probabilities[:2]),
             trust=prediction.trust,
             source=PageRewardSource.PAGE_MODEL,
             served_prediction=prediction,
+            class_probabilities=probabilities,
         )
 
 

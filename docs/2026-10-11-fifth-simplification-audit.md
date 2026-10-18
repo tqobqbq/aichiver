@@ -51,7 +51,7 @@
 
 建议删除自生成结果的这些验证，保留生成算法中的 Unicode、词边界、实际长度限制、排序与惰性消费语义。`TokenizationParameters` 的规则若来自配置，应在配置入口检查一次；内部默认构造无需重复检查。
 
-[term_mining.py](../src/aichiver/crawl/learning/term_mining.py) 第 105 行 `observe_terms` 与 tokenizer 第 207 行 `_tracked_vocabulary` 还重复处理 tracked vocabulary。应让内部调用传入已规范化词表，外部新增词条仍在进入词库时处理。
+当时 `term_mining.py` 第 105 行 `observe_terms` 与 tokenizer 第 207 行 `_tracked_vocabulary` 还重复处理 tracked vocabulary。2026-10-17 该 SQL 统计路径已由 [streaming_lexicon.py](../src/aichiver/learning/topic/streaming_lexicon.py) 的纯流式词池替代；此处保留为历史审计记录。
 
 ### S02：模型对相同特征重复解码，并校验自身常量
 

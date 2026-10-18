@@ -3,8 +3,8 @@
 
 This tool exposes the stable capture/artifact graph so each model turn does not
 need to rediscover the application's capture tables or packed-artifact locator.
-It is read-only: payload bytes remain in the host packfile tree and are
-identified by an exact file/offset/size range for focused inspection.
+Source evidence is read-only. Export can copy one verified body's bytes to a
+scratch file without decoding or exposing the packfile layout to the caller.
 """
 
 from __future__ import annotations
@@ -27,7 +27,10 @@ if _SOURCE_ROOT.is_dir() and str(_SOURCE_ROOT) not in sys.path:
 
 from aichiver.artifact_identity import artifact_size_bytes
 from aichiver.artifact_locator import unpack_artifact_id
+from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
+from aichiver.archive.replay import capture_lookup
 from aichiver.capture_identity import capture_finished_at
+from aichiver.request_identity import render_http_content_type
 from aichiver.db.models import (
     ApexDomain,
     Artifact,
@@ -134,6 +137,35 @@ def _captures_payload(*, apex_domain_id: int, capture_kind: str, limit: int) -> 
     }
 
 
+def _export_payload(*, capture_kind: str, capture_id: int, output: Path) -> dict[str, object]:
+    database_url = os.environ.get(_DATABASE_ENV, "").strip()
+    packfiles = os.environ.get("AICHIVER_ARTIFACT_PACKFILE_ROOT", "").strip()
+    if not database_url or not packfiles:
+        raise EvidenceToolError(f"{_DATABASE_ENV} and AICHIVER_ARTIFACT_PACKFILE_ROOT are required")
+    engine = create_engine(database_url, poolclass=NullPool)
+    try:
+        with Session(engine) as db:
+            selection = capture_lookup.capture_selection(db, capture_kind=capture_kind, capture_id=capture_id)
+            if selection is None:
+                raise EvidenceToolError(f"capture {capture_kind}:{capture_id} does not exist")
+            storage = LocalArtifactStorage(Path(packfiles).parent, packfile_max_bytes=1)
+            body = capture_lookup.read_selection_bytes(selection, storage=storage)
+            output.write_bytes(body)
+            return {
+                "status": "ok", "output": str(output.resolve()), "size": len(body),
+                "url": selection.original_url,
+                "final_url": selection.capture.final_url_override or selection.original_url,
+                "capture": {
+                    "kind": capture_kind, "id": capture_id,
+                    "captured_at_utc": f"{capture_finished_at(capture_id):%Y-%m-%dT%H:%M:%SZ}",
+                    "http_status": capture_lookup.response_status(selection),
+                    "content_type": render_http_content_type(selection.response_content_type),
+                },
+            }
+    finally:
+        engine.dispose()
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="List bounded, read-only capture and artifact-range evidence."
@@ -161,13 +193,20 @@ def _parser() -> argparse.ArgumentParser:
         default=8,
         help=f"Newest rows per capture family (1..{_MAX_LIMIT})",
     )
+    export = subparsers.add_parser("export", help="Copy one verified Capture body to a scratch file")
+    export.add_argument("--kind", choices=("get", "post"), required=True)
+    export.add_argument("--capture-id", type=int, required=True)
+    export.add_argument("--output", type=Path, required=True)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        payload = _captures_payload(apex_domain_id=args.apex_domain_id, capture_kind=args.kind, limit=args.limit)
+        if args.command == "export":
+            payload = _export_payload(capture_kind=args.kind, capture_id=args.capture_id, output=args.output)
+        else:
+            payload = _captures_payload(apex_domain_id=args.apex_domain_id, capture_kind=args.kind, limit=args.limit)
     except Exception as exc:
         payload = {"status": "error", "error_type": type(exc).__name__, "message": str(exc)[:2_000]}
         returncode = 1

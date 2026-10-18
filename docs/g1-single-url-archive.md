@@ -52,9 +52,11 @@ Package 0 的 blacklist 路径不会发起 GET/POST 抓取。成功返回 Captur
 唯一第一方 CaptureWriter 负责规范化、identity、URL 锁、Artifact 存储和 Capture 行。一次 package 根事务写入
 对应 domain/URL、response Artifact、GET/POST Capture；POST request Artifact 直接由 Capture 引用，不增加中间实体。
 
-`store_response` 无条件创建历史 Capture；`store_response_if_changed` 对相同 request identity 的规范化 bytes、
-content type、status 和 final URL 比较，相同则复用旧 Capture。Artifact 的内容身份负责跨 Capture byte 复用，
-package 的站点原生 identity 和语义版本仍由 package 自己决定。
+`archive.store(response, *, if_changed=False)` 将已取得的响应交给宿主保存，
+始终返回 `ArchiveStoreResult(capture, created)`。默认创建历史 Capture；`if_changed=True` 对相同 request identity
+的规范化 bytes、content type、status 和 final URL 比较，相同则复用旧 Capture。Capture ID 使用响应携带的获取完成时间和
+SDK HTTP/browser 实测耗时，转换和入库不重新计时。Artifact 的内容身份负责跨 Capture byte 复用，package 的站点原生 identity
+和语义版本仍由 package 自己决定。
 
 API 不在 Runtime 返回后另写一份内容事务。正常返回均提交 package 根事务，异常回滚；返回值在 COMMIT 前完成序列化。
 回包丢失或进程退出不能证明回滚，重试可能重复已有写入；先查询相应业务事实，客户端不自动重发。

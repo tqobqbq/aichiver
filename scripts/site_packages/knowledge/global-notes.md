@@ -1,69 +1,86 @@
 # Global Site-AI authoring notes
 
-Keep conditional reasoning that helps an unfamiliar site. Preserve sound principles,
-merge overlap, and omit prompt/SDK repetition and local narratives. A reusable rule
-must survive a plausible different site where its premise holds but its conclusion
-fails; otherwise narrow its conditions or record a way to investigate, not a recipe.
-No new lesson is required when the existing file is sufficient.
+Keep methods that improve decisions on an unfamiliar site. Preserve sound principles,
+merge overlap and omit prompt/SDK repetition. A working method is not necessarily the
+only valid method. Review inherited advice as well as additions: state its premise,
+look for a different source contract under which the advice would fail or waste work,
+and narrow or remove unsupported requirements. Keep the local reasoning in candidate
+evidence; shared notes contain only the resulting concise, conditional lesson.
+Do not manufacture a lesson when no useful change is supported.
 
-## Evidence and representations
+## Meaning and evidence
 
-Infer entities and relationships before tables. Scope identities by entity namespace.
-Separate identity, content, versions, observations and availability by their lifetimes;
-retain authoritative relationships even when child details are unavailable.
+Infer entities and relationships before tables. Scope identities by the source's entity
+namespace, not the shape of a locator. Separate identity, content, versions, observations
+and availability by their lifetimes; preserve authoritative relations when child details
+are unavailable. Trace excluded fields for dependencies and integrity claims before
+discarding them as presentation noise.
 
-Separate the question answered by an observation from the completeness of an archive.
-Known absence can resolve a source-state question without completing reconstruction.
-Define each completeness claim from verified source semantics and required dependencies;
-unknown is not absent. Check actual stored content against independent evidence, including
-well-formed responses that contradict their declared meaning. Preserve verified portions
-and prior complete versions while unfinished work remains explicit and reachable.
+Define what a completion claim promises to its consumer. Successful transport, declared
+attributes and stored bytes establish different facts; agreement among them alone may
+not establish usable content. Read the retained result through an appropriate independent
+consumer or source contract, including plausible contradictory evidence. Keep expected
+meaning independent of parser-generated fixtures. Known absence can resolve availability
+without completing reconstruction; unknown is not absent. Keep verified portions and
+prior complete versions while unmet dependencies remain explicit and reachable.
 
-A decision based on external evidence has a validity scope, including cached success,
-failure and absence. Establish when it must be revisited and demonstrate that the real
-next invocation observes changed evidence under the same identity. A locator, old status
-or long freshness hint alone does not establish permanent content or unavailability.
+Evidence is comparable only after its identity, units, scope and change semantics are
+established. Different views can share a contract or describe different facts; their
+names or similar values alone do not decide this. Interpret failures under the relevant
+request/access contract, and distinguish environmental failure from source absence.
+Probe alternate context only when evidence makes it relevant.
 
-Model reusable payloads and ordered relationships at their own content identity, apart
-from the versions that select them. Verify physical row and byte growth for unchanged
-observations, metadata edits and return to earlier content; a unique top-level key does
-not establish deduplication of its dependencies. Small ordinary fields can stay inline.
-Normalize presentation only when meaning and relationships remain reconstructible.
+## Changes and storage
 
-## Enumeration and progress
+Cached success, failure and absence each need a validity scope and a reachable way to
+reassess it. Locators and freshness hints alone do not prove permanent content or absence.
+Exercise changed evidence under stable identities through the real next invocation.
+Reassess the facts selecting unfinished dependencies rather than only retrying an old
+action; preserve verified versions when a new path remains incomplete. Invalidate the
+evidence affected by a change, not unrelated children merely because a parent changed.
 
-Preserve confirmed content and relations while collecting a replacement. Reconcile
-absence only within the same complete evidence scope; overlapping enumerations do not
-establish removal outside that scope. Verify interrupted refresh and recovery, not only
-an initial successful collection.
+Give reusable payloads and ordered relationships their own content identity, apart from
+the versions selecting them. Check physical rows and bytes across unchanged observations,
+metadata edits and return to earlier content; top-level uniqueness alone does not prove
+dependency deduplication. Small ordinary fields can stay inline. Remove presentation only
+when meaning and relationships remain reconstructible.
 
-Use independently justified identities, totals or exhaustion evidence to assess a walk.
-First establish their units, visibility and time scope; sources may omit totals or change
-during a scan. Count additivity requires disjoint coverage and comparable semantics.
-Repeated or empty pages and unknown slots are not themselves proof of exhaustion.
-Retain valid siblings while discrepancies remain unresolved.
+## Coverage and progress
 
-For capped or filtered discovery, verify honored ranges and actual boundaries before
-relying on partitions. Keep unresolved work independently of newer progress; a watermark
-cannot erase an older gap. Extend scheduled coverage as the source evolves. Listing
-change hints can guide rechecks, but need a path for changes they do not reveal.
+Choose a coverage proof supported by the source: stable identities, comparable totals,
+authoritative exhaustion or another justified contract. Establish visibility and time
+scope first. Direct count addition requires disjoint coverage; a deduplicated union need
+not. Totals and boundary rereads are not universal prerequisites. Verify that filters or
+ranges are honored before using them to divide a capped listing. An unexplained empty or
+repeated page does not establish exhaustion.
 
-A durable continuation must be reachable and useful in successive real short calls.
-Account for elapsed work, shared waiting and time to commit; forcing a request or merely
-counting requests does not guarantee progress. Preserve progress before normal deferral
-and verify it after the next call. Public outcomes must agree with the retained state.
+Preserve confirmed state while collecting a replacement; reconcile removals only within
+a completed, comparable scope. Keep older gaps independently of newer watermarks, extend
+scheduled coverage with the source, and account for changes listing hints cannot reveal.
+Demonstrate interrupted refresh and recovery while retaining valid independent work.
 
-## Investigation
+Continuation requires a reachable next call that advances durable state. Account for
+elapsed work, shared waiting and time to commit; request counts alone do not prove progress.
+Check independent pending work when one dependency fails or is not yet due. Assess both
+capacity and timeliness against the workload and freshness requirement, including backlog
+and bursts; average throughput alone establishes neither. Public outcomes must match the
+retained state after deferral and the next invocation.
 
-Build a small public path and check it through the real runtime before broad exploration.
-Prefer evidence that distinguishes competing designs and samples that challenge different
-assumptions; larger homogeneous scans can leave the same blind spot. Stop a resolved probe,
-retain concise local evidence, and rerun only what a change can affect. Compare equivalent
-requests when diagnosing transport. Serialize trials that share SQL or storage.
+## Efficient investigation
 
-Trace excluded data for integrity claims and dependencies before calling it noise.
-Evidence from a component transfers to a complete path only when the connecting assumptions
-also hold. Verify from external evidence through the same decisions used in production to
-retained data; a separate successful path cannot certify those connections. Keep expected
-meaning independent of the implementation, and identify what each substituted boundary
-leaves unverified.
+Build a small public path through the real runtime early. Use current focused interface
+help for call shapes, and inspect implementation only for an unanswered semantic question.
+Preserve concise evidence so resolved questions do not trigger repeated large reads.
+Choose probes that distinguish explanations and challenge different assumptions; a larger
+homogeneous scan may add no coverage. Diagnose the failing layer before changing another.
+Serialize trials sharing mutable state and rerun only the scope affected by a change.
+
+Follow evidence through production decisions, deployment transformations and the actual
+consumer's result. When operations share mutable state, validate composed transitions and
+the consumer context each operation promises to preserve.
+A successful substitute path cannot certify the connections it bypasses;
+record what each replaced boundary leaves unverified. For critical correctness mechanisms,
+use a counterexample the check must reject; for optimizations or observability, measure the
+property they claim to improve instead of demanding a functional failure when removed.
+Stop when supported requirements and discriminating checks hold; cosmetic rewrites and
+extra notes are not additional proof.

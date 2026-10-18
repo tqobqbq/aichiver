@@ -46,6 +46,10 @@ const job = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
   review_instruction: null,
   candidate_commit_oid: null,
   claim_epoch: 2,
+  generation_scene: 'initial_generation',
+  review_rounds: 0,
+  manual_review_required: false,
+  resolution: null,
   allowed_actions: [],
   ...overrides,
 });

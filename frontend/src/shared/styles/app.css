@@ -287,3 +287,26 @@ textarea { min-height: 90px; padding: 9px; line-height: 1.45; resize: vertical; 
     .page-label-actions, .term-decision-actions, .model-evidence-grid { grid-template-columns: 1fr; }
   .compact-file-tree { max-height: 240px; border-right: 0; border-bottom: 1px solid var(--border-soft); padding: 0 0 8px; }
 }
+/* LLM profiles and per-scene execution policy. */
+.llm-configuration { display: grid; gap: 1.25rem; padding-bottom: 4rem; }
+.llm-configuration .table-scroll { overflow-x: auto; }
+.llm-configuration .table-scroll table { min-width: 680px; }
+.llm-template-grid, .llm-scene-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 390px), 1fr)); gap: 1.25rem; }
+.llm-template-grid > div, .llm-scene { min-width: 0; }
+.llm-configuration .code-block { white-space: pre-wrap; overflow-wrap: anywhere; }
+.llm-scene { border: 1px solid var(--border); border-radius: 10px; padding: 1rem; }
+.llm-scene h3 { margin-top: 0; }
+.llm-scene > .field { margin-top: 1rem; }
+.llm-profile-chain { padding-left: 0; list-style: none; }
+.llm-chain-order { color: var(--muted); min-width: 1rem; font-variant-numeric: tabular-nums; }
+.llm-profile-chain li { display: flex; gap: .35rem; margin: .5rem 0; align-items: center; }
+.llm-profile-chain select { flex: 1; min-width: 0; }
+.llm-save-bar { display: flex; justify-content: space-between; gap: 1rem; align-items: center; padding: 1rem; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; position: sticky; bottom: 1rem; }
+.llm-dialog-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / .45); z-index: 100; display: grid; place-items: center; padding: 1rem; }
+.llm-dialog { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 12px; padding: 1.5rem; width: min(850px, 100%); max-height: 90vh; overflow-y: auto; box-shadow: 0 20px 80px rgb(0 0 0 / .2); }
+.llm-profile-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 1rem; margin-bottom: 1rem; }
+.llm-dialog .code-block { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .llm-save-bar { flex-wrap: wrap; }
+  .llm-save-bar .section-actions { flex-wrap: wrap; }
+}

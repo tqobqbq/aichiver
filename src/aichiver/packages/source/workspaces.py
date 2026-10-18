@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import shutil
@@ -59,18 +58,14 @@ class CandidateWorkspaceStore:
     def job_ids(self) -> list[int]:
         return sorted(int(path.name) for path in self.layout.candidates.iterdir())
 
-    def mark_recovery(self, job_id: int, *, claim_epoch: int, reason: str) -> None:
+    def mark_recovery(self, job_id: int) -> None:
         """Retain a failed job's workspace for one explicit operator retry."""
         root = self.layout.candidate(job_id)
         root.mkdir(parents=True, exist_ok=True)
-        atomic_replace_bytes(
-            root / "recovery.json",
-            json.dumps({"claim_epoch": claim_epoch, "reason": reason}).encode(),
-            mode=0o600,
-        )
+        atomic_replace_bytes(root / "recovery", b"", mode=0o600)
 
     def recovery_available(self, job_id: int) -> bool:
-        return (self.layout.candidate(job_id) / "recovery.json").is_file()
+        return (self.layout.candidate(job_id) / "recovery").is_file()
 
 
 __all__ = ["CandidateWorkspaceStore"]

@@ -4,6 +4,7 @@ import base64
 import json
 import keyword
 import re
+from dataclasses import dataclass
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -11,7 +12,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from site_package_sdk.results import FrontendActionRequest, FrontendActionResult
+from site_package_sdk.results import FrontendActionResult, JsonValue, RenderResult
 from aichiver.api.deps import app_resources, db_session
 from aichiver.api.origin import same_origin
 from aichiver.api.request_body import read_bounded_request_body
@@ -42,6 +43,12 @@ _ACTION_BODY_MAX_BYTES = 1 * 1024 * 1024
 _HASHED_ASSET_RE = re.compile(r"(?:^|[._-])[0-9a-fA-F]{8,}(?:[._-]|$)")
 
 
+@dataclass(frozen=True)
+class FrontendActionRequest:
+    action: str
+    payload: JsonValue
+
+
 def frontend_runtime(request: Request) -> FrontendRuntime:
     return app_resources(request).frontend_runtime
 
@@ -56,6 +63,50 @@ async def frontend_action(
 ) -> JSONResponse:
     _require_action_origin(request)
     action_request = await _action_request(request)
+    result = await _call_frontend(
+        db, runtime, name, package_revision, action_request.action,
+        {"payload": action_request.payload},
+    )
+    try:
+        response = (
+            JSONResponse(content=result.payload, status_code=result.status_code)
+            if isinstance(result, FrontendActionResult)
+            else JSONResponse(content=result)
+        )
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise HTTPException(status_code=500, detail="frontend_action_failed") from exc
+    _action_headers(response)
+    return response
+
+
+@router.get("/frontend/{name}/_rev/{package_revision}/_read/{path:path}")
+@router.head("/frontend/{name}/_rev/{package_revision}/_read/{path:path}", include_in_schema=False)
+async def frontend_read(
+    name: str,
+    package_revision: str,
+    path: str,
+    request: Request,
+    db: Session = Depends(db_session),
+    runtime: FrontendRuntime = Depends(frontend_runtime),
+) -> Response:
+    """Serve local package data through frontend.read(path=..., query=...)."""
+    result = await _call_frontend(
+        db, runtime, name, package_revision, "read",
+        {"path": path, "query": dict(request.query_params)}, read=True,
+    )
+    if not isinstance(result, RenderResult):
+        raise HTTPException(status_code=500, detail="frontend_read_failed")
+    response = Response(content=result.body, media_type=result.media_type, status_code=result.status_code)
+    _action_headers(response)
+    if request.method == "HEAD":
+        response.body = b""
+    return response
+
+
+async def _call_frontend(
+    db: Session, runtime: FrontendRuntime, name: str, package_revision: str,
+    function_name: str, kwargs: dict, *, read: bool = False,
+) -> object:
     try:
         release = await run_in_threadpool(
             runtime.resolve_action, db, name, package_revision
@@ -73,8 +124,8 @@ async def frontend_action(
             runtime.package_runtime.call,
             release.package_id,
             "frontend",
-            action_request.action,
-            {"payload": action_request.payload},
+            function_name,
+            kwargs,
             expected_revision=release.revision,
         )
     except PackageRevisionChanged as exc:
@@ -85,22 +136,13 @@ async def frontend_action(
     except (PackageDraining, PackageUnavailable) as exc:
         raise HTTPException(status_code=503, detail="frontend_unavailable") from exc
     except (PackageCallFailed, PackageContractError) as exc:
-        raise HTTPException(status_code=500, detail="frontend_action_failed") from exc
+        raise HTTPException(status_code=500, detail="frontend_read_failed" if read else "frontend_action_failed") from exc
     except (PackageCellCrashed, PackageCallTimedOut) as exc:
         raise HTTPException(
             status_code=503,
-            detail="action_outcome_indeterminate",
+            detail="frontend_unavailable" if read else "action_outcome_indeterminate",
         ) from exc
-    try:
-        response = (
-            JSONResponse(content=result.payload, status_code=result.status_code)
-            if isinstance(result, FrontendActionResult)
-            else JSONResponse(content=result)
-        )
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise HTTPException(status_code=500, detail="frontend_action_failed") from exc
-    _action_headers(response)
-    return response
+    return result
 
 
 @router.get("/frontend/{name}/_rev/{package_revision}")
@@ -145,7 +187,7 @@ def revision_frontend_asset(
 ) -> Response:
     try:
         release = runtime.resolve_static(db, name, package_revision)
-        asset = runtime.read_asset(release, asset_path)
+        asset = runtime.resolve_asset(release, asset_path)
     except FrontendReleaseGone as exc:
         raise HTTPException(status_code=410, detail="frontend_release_gone") from exc
     except FrontendCurrentUnavailable as exc:
@@ -163,9 +205,13 @@ def revision_frontend_asset(
         headers["ETag"] = etag
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers=headers)
-    headers["Content-Length"] = str(len(asset.content))
+    headers["Content-Length"] = str(asset.size_bytes)
+    try:
+        content = b"" if request.method == "HEAD" else asset.path.read_bytes()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="frontend_asset_not_found") from exc
     return Response(
-        content=b"" if request.method == "HEAD" else asset.content,
+        content=content,
         media_type=asset.media_type,
         headers=headers,
     )
@@ -260,7 +306,8 @@ async def _action_request(request: Request) -> FrontendActionRequest:
     try:
         parsed = FrontendActionRequest(value["action"], value["payload"])
         if (
-            not parsed.action.isidentifier()
+            not isinstance(parsed.action, str)
+            or not parsed.action.isidentifier()
             or parsed.action.startswith("_")
             or keyword.iskeyword(parsed.action)
         ):
@@ -309,7 +356,7 @@ def _security_headers() -> dict[str, str]:
         "Content-Security-Policy": (
             "default-src 'self'; base-uri 'self'; object-src 'none'; "
             "frame-ancestors 'self'; form-action 'self'; connect-src 'self'; "
-            "img-src 'self' data: blob:; font-src 'self' data:; "
+            "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; "
             "style-src 'self' 'unsafe-inline'; script-src 'self'"
         ),
         "X-Content-Type-Options": "nosniff",

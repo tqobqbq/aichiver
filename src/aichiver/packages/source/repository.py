@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 import io
 import os
 from pathlib import Path
 import subprocess
 import tarfile
+import tempfile
+from typing import BinaryIO
 from uuid import uuid4
 
 from aichiver.authoring.global_notes import GLOBAL_NOTES_FILENAME
@@ -31,6 +34,15 @@ _CONFIG = (("core.fsync", "committed"), ("gc.auto", "0"))
 
 class PackageRepositoryError(RuntimeError):
     """A Git command failed."""
+
+
+@dataclass(frozen=True, slots=True)
+class FileChange:
+    path: str
+    old_mode: str
+    new_mode: str
+    old: bytes
+    new: bytes
 
 
 class PackageRepository:
@@ -98,15 +110,55 @@ class PackageRepository:
     def export_commit(self, commit_oid: str, destination: Path) -> Path:
         """Publish one commit's tree as a new read-only directory."""
 
-        archive = self._git("archive", "--format=tar", commit_oid)
         staging = destination.with_name(f".{destination.name}.{uuid4().hex}")
-        staging.mkdir(parents=True)
-        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-            tar.extractall(staging, filter="data")
+        with tempfile.TemporaryFile() as archive:
+            self._git("archive", "--format=tar", commit_oid, stdout=archive)
+            archive.seek(0)
+            staging.mkdir(parents=True)
+            with tarfile.open(fileobj=archive, mode="r|") as tar:
+                tar.extractall(staging, filter="data")
         for path in (*staging.rglob("*"), staging):
             path.chmod(path.stat().st_mode & ~0o222)
         publish_directory(staging, destination)
         return destination
+
+    def changed_files(self, base_commit_oid: str | None, candidate_commit_oid: str) -> Iterator[FileChange]:
+        """Read only changed blobs between two exact commits (or an empty tree)."""
+        if base_commit_oid is None:
+            changes = []
+            for entry in self._git("ls-tree", "-r", "-z", candidate_commit_oid).split(b"\0")[:-1]:
+                metadata, path = entry.split(b"\t", 1)
+                mode, _kind, oid = metadata.decode("ascii").split()
+                changes.append((path.decode("utf-8"), ["000000", mode, "", oid]))
+        else:
+            listing = self._git(
+                "diff-tree", "--no-commit-id", "--no-renames", "--raw", "-r", "-z",
+                base_commit_oid, candidate_commit_oid,
+            ).split(b"\0")
+            changes = [
+                (listing[index + 1].decode("utf-8"), listing[index][1:].decode("ascii").split()[:4])
+                for index in range(0, len(listing) - 1, 2)
+            ]
+        object_ids = dict.fromkeys(
+            oid for _path, (old_mode, new_mode, old_oid, new_oid) in changes
+            for mode, oid in ((old_mode, old_oid), (new_mode, new_oid))
+            if mode not in {"000000", "160000"}
+        )
+        blobs: dict[str, bytes] = {}
+        if object_ids:
+            batch = self._git("cat-file", "--batch", input="".join(f"{oid}\n" for oid in object_ids).encode())
+            stream = io.BytesIO(batch)
+            for oid in object_ids:
+                _oid, _kind, size = stream.readline().split()
+                blobs[oid] = stream.read(int(size))
+                stream.read(1)  # Git separates each object with a newline.
+        for path, (old_mode, new_mode, old_oid, new_oid) in changes:
+            yield FileChange(
+                path, "absent" if old_mode == "000000" else old_mode,
+                "absent" if new_mode == "000000" else new_mode,
+                f"Subproject commit {old_oid}\n".encode() if old_mode == "160000" else blobs.get(old_oid, b""),
+                f"Subproject commit {new_oid}\n".encode() if new_mode == "160000" else blobs.get(new_oid, b""),
+            )
 
     def collect_garbage(self, *, prune_before: datetime) -> None:
         """Pack unreachable objects into a cruft pack and drop those older than the grace."""
@@ -123,15 +175,16 @@ class PackageRepository:
     def _git(
         self, *arguments: str, input: bytes | None = None, cwd: Path | None = None,
         env: dict[str, str] | None = None, timeout: float | None = 120,
+        stdout: BinaryIO | int = subprocess.PIPE,
     ) -> bytes:
         result = subprocess.run(
             ["git", f"--git-dir={self.path}", *arguments], input=input, cwd=cwd,
-            env={**_ENV, **(env or {})}, capture_output=True, timeout=timeout,
+            env={**_ENV, **(env or {})}, stdout=stdout, stderr=subprocess.PIPE, timeout=timeout,
         )
         if result.returncode:
             detail = result.stderr.decode(errors="replace").strip()[:1000]
             raise PackageRepositoryError(detail or f"git {arguments[0]} failed")
-        return result.stdout
+        return result.stdout or b""
 
 
 __all__ = ["PackageRepository", "PackageRepositoryError"]

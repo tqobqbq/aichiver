@@ -13,7 +13,6 @@ from aichiver.api.deps import app_resources, db_session
 from aichiver.api.origin import canonical_origin, request_uses_origin
 from aichiver.archive import queries as archive_queries
 from aichiver.db.models import ApexDomain, FullDomain, SiteAiPackage
-from aichiver.archive.replay import capture_lookup
 from aichiver.request_identity import render_http_content_type
 from aichiver.config import Settings, get_settings
 from aichiver.packages.contracts import (
@@ -63,10 +62,6 @@ def render_package_capture(
                 capture_kind=capture.kind,
                 capture_id=capture.id,
             )
-        except capture_lookup.ReplayGraphError as exc:
-            raise HTTPException(
-                status_code=503, detail="capture_graph_unavailable"
-            ) from exc
         except Exception as exc:
             raise HTTPException(
                 status_code=503,

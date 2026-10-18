@@ -1,12 +1,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { siteAiApi } from '@/features/site_ai/api';
 import { JobReview } from '@/features/site_ai/components/JobReview';
 import { PackageRegistry } from '@/features/site_ai/components/PackageRegistry';
 import type {
-  SiteAiCandidateFilePayload,
+  SiteAiTextFilePage,
   SiteAiCandidateFilesPayload,
   SiteAiJob,
 } from '@/features/site_ai/types';
@@ -26,6 +27,10 @@ const reviewableJob = (): SiteAiJob => ({
   review_instruction: null,
   candidate_commit_oid: CANDIDATE_OID,
   claim_epoch: 3,
+  generation_scene: 'initial_generation',
+  review_rounds: 0,
+  manual_review_required: false,
+  resolution: null,
   allowed_actions: ['accept', 'reject'],
 });
 
@@ -37,7 +42,7 @@ const fileList: Omit<SiteAiCandidateFilesPayload, 'candidate_commit_oid'> = {
   next_offset: null,
 };
 
-const filePage: Omit<SiteAiCandidateFilePayload, 'candidate_commit_oid'> = {
+const filePage: SiteAiTextFilePage = {
   path: 'site.py',
   size: FILE_CONTENT.length,
   executable: false,
@@ -66,6 +71,29 @@ const renderWith = (ui: ReactNode) => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('review refresh policy', () => {
+  it('allows accepting a partially loaded diff and sends the exact candidate and review epoch', async () => {
+    vi.spyOn(siteAiApi, 'job').mockResolvedValue(reviewableJob());
+    vi.spyOn(siteAiApi, 'jobDiff').mockResolvedValue({
+      candidate_commit_oid: CANDIDATE_OID, base_commit_oid: CURRENT_OID,
+      content: 'part', encoding: 'utf-8', offset: 0, content_bytes: 4, total_bytes: 20,
+      has_more: true, next_offset: 4,
+    });
+    vi.spyOn(siteAiApi, 'candidateFiles').mockResolvedValue({
+      candidate_commit_oid: CANDIDATE_OID, items: [], total: 0, offset: 0,
+      has_more: false, next_offset: null,
+    });
+    const accept = vi.spyOn(siteAiApi, 'reviewJob').mockResolvedValue({ job_id: 7, state: 'publishing' });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    renderWith(<JobReview jobId={7} onJobSelected={() => undefined} />);
+
+    expect(await screen.findByText(/16 B of this diff has not been loaded/)).toBeVisible();
+    const button = screen.getByRole('button', { name: 'Accept' });
+    expect(button).toBeEnabled();
+    await userEvent.setup().click(button);
+
+    await waitFor(() => expect(accept).toHaveBeenCalledWith(7, 'accept', CANDIDATE_OID, 3, undefined));
+  });
+
   it('re-reads job facts without re-reading content pinned to the candidate commit', async () => {
     const job = vi.spyOn(siteAiApi, 'job').mockResolvedValue(reviewableJob());
     const diff = vi.spyOn(siteAiApi, 'jobDiff').mockResolvedValue({

@@ -3,11 +3,10 @@ from __future__ import annotations
 import sqlalchemy as sa
 
 from aichiver.config import get_settings
-from aichiver.db.schema_status import build_schema_status, reset_schema
+from aichiver.db.reset import reset_schema
 from aichiver.integer_limits import (
     SIGNED_INT16_MIN,
     SIGNED_INT32_MIN,
-    SIGNED_INT64_MIN,
 )
 
 
@@ -76,8 +75,6 @@ def test_fresh_baseline_installs_exact_identity_sequences(
     status = _reset(postgres_engine)
 
     assert status["status"] == "ready", status
-    assert not status["sequence_policy_drift"]
-    assert status["sequence_policy_drift"] == []
     int32 = ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1)
     with postgres_engine.begin() as connection:
         assert _owned_sequence_policy(connection) == {
@@ -97,13 +94,6 @@ def test_fresh_baseline_installs_exact_identity_sequences(
             "post_urls.id": ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1024),
             "site_ai_packages.id": int32,
             "topic_page_labels.id": int32,
-            "topic_term_candidates.id": (
-                "i",
-                "d",
-                SIGNED_INT64_MIN,
-                SIGNED_INT64_MIN,
-                1024,
-            ),
         }
         assert connection.scalar(
             sa.text(
@@ -116,22 +106,3 @@ def test_fresh_baseline_installs_exact_identity_sequences(
                 "INSERT INTO artifact_files (written_bytes) VALUES (0) RETURNING id"
             )
         ) == 1
-
-
-def test_schema_status_rejects_cached_identity_and_low_rate_cache_drift(
-    postgres_engine: sa.Engine,
-) -> None:
-    _reset(postgres_engine)
-    with postgres_engine.begin() as connection:
-        connection.execute(sa.text("ALTER SEQUENCE get_urls_id_seq CACHE 1"))
-        connection.execute(sa.text("ALTER SEQUENCE content_type_codes_id_seq CACHE 1024"))
-
-    status = build_schema_status(postgres_engine)
-
-    assert status["status"] == "not_ready"
-    assert status["sequence_policy_drift"]
-    assert status["sequence_policy_drift"] == [
-        "content_type_codes.id sequence cache is 1024; expected 1",
-        "get_urls.id sequence cache is 1; expected 1024",
-    ]
-    assert any("sequence_policy_drift" in reason for reason in status["reasons"])

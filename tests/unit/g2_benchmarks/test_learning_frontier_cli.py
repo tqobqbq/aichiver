@@ -563,7 +563,18 @@ def test_fixed_sealed_cli_runs_once_and_writes_a_fail_closed_dossier(
     assert (paths.authority_root / "claim.json").is_file()
     assert (paths.authority_root / "final-receipt.json").is_file()
 
+    compare_snapshot = sealed_module._compare_snapshot
+    reads = []
+
+    def observe_read(path, expected, *, label, maximum):
+        reads.append(label)
+        return compare_snapshot(path, expected, label=label, maximum=maximum)
+
+    monkeypatch.setattr(sealed_module, "_compare_snapshot", observe_read)
     assert cli.main(["evaluate-rollout"]) == 1
+    # Loading reads then verifies the output; opening the evaluation verifies it
+    # once more at the later evidence-consumption boundary, before revealing gold.
+    assert reads == ["sealed output"] * 3 + ["sealed input", "sealed gold"]
     console = json.loads(capsys.readouterr().out)
     dossier = json.loads(paths.dossier.read_text(encoding="ascii"))
     assert console["status"] == "failed"

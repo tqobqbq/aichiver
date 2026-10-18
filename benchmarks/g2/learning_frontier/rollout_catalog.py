@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import stat
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
 from typing import TypeVar
 
 from aichiver.learning.scheduling import URGENCY_MAX
@@ -551,10 +548,6 @@ def decode_rollout_policy_json(raw: bytes | str) -> FrozenRolloutPolicy:
     return policy
 
 
-def load_rollout_policy_json(path: str | Path) -> FrozenRolloutPolicy:
-    return decode_rollout_policy_json(_read_policy(path))
-
-
 def _validate_policy(policy: FrozenRolloutPolicy, *, code: str) -> None:
     if (
         type(policy) is not FrozenRolloutPolicy
@@ -799,44 +792,6 @@ def _check_json_depth(value: object, *, code: str) -> None:
             pending.extend((item, depth + 1) for item in current)
 
 
-def _read_policy(path: str | Path) -> bytes:
-    target = Path(path)
-    if target.is_symlink():
-        _error("rollout_policy_missing", "rollout_policy must be a regular non-symlink file")
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(target, flags)
-    except FileNotFoundError:
-        _error("rollout_policy_missing", "rollout_policy must be a regular non-symlink file")
-    except OSError as exc:
-        _error("rollout_policy_unreadable", f"cannot read rollout_policy: {exc}")
-    try:
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            _error("rollout_policy_missing", "rollout_policy must be a regular file")
-        if before.st_size > MAX_ROLLOUT_POLICY_BYTES:
-            _error("rollout_policy_too_large", "rollout_policy exceeds its byte bound")
-        chunks: list[bytes] = []
-        remaining = MAX_ROLLOUT_POLICY_BYTES + 1
-        while remaining:
-            chunk = os.read(descriptor, min(1024 * 1024, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        payload = b"".join(chunks)
-        after = os.fstat(descriptor)
-        if len(payload) > MAX_ROLLOUT_POLICY_BYTES:
-            _error("rollout_policy_too_large", "rollout_policy exceeds its byte bound")
-        if before.st_size != after.st_size or len(payload) != after.st_size:
-            _error("rollout_policy_unreadable", "rollout_policy changed while being read")
-        return payload
-    except OSError as exc:
-        _error("rollout_policy_unreadable", f"cannot read rollout_policy: {exc}")
-    finally:
-        os.close(descriptor)
-
-
 _EnumT = TypeVar("_EnumT", bound=Enum)
 
 
@@ -954,6 +909,5 @@ __all__ = [
     "ThresholdDirection",
     "decode_rollout_policy_json",
     "encode_rollout_policy_json",
-    "load_rollout_policy_json",
     "validate_rollout_policy",
 ]

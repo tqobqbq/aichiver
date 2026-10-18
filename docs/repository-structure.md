@@ -27,10 +27,10 @@ Python cache、frontend dist、build 和测试缓存都是可重建产物。
 
 ## 应用与调用链
 
-[src/aichiver/app.py](../src/aichiver/app.py) 是唯一生产资源 owner：serve lifespan 构造 AppResources，先取得
+[src/aichiver/app.py](../src/aichiver/app.py) 是常驻服务资源 owner：serve lifespan 构造 AppResources，先取得
 leadership，再启动共享 Runtime 与 resident coordinator，负责统一关闭。组装函数随 owner 放在
 `src/aichiver/packages/factory.py`、`src/aichiver/authoring/factory.py` 和 `src/aichiver/crawl/learning/runtime.py`，
-不另建组合根或第二个 Runtime。
+常驻服务不另建资源所有者；候选工具 `--validate` 的短命资源例外见本文末尾。
 
 | 路径 | 职责 |
 |---|---|
@@ -90,9 +90,9 @@ Package 0 的 `router.py` 导出 `select(url, function_name, kwargs)`，`lifecyc
 
 ## 数据、网络与文件
 
-`src/aichiver/db/` 拥有 ORM models、codebooks、Session factory、bootstrap、角色和只读 schema drift 检查。
+`src/aichiver/db/` 拥有 ORM models、codebooks、Session factory、bootstrap、角色、建库与显式重建。
 `src/aichiver/db/models/` 保留内聚子包，`models/__init__.py` 聚合 metadata；`db/schema.py` 是迁移与测试共用的建表入口，
-`db/schema_status/` 组合 Alembic 比较与 PostgreSQL 补充检查，不再维护第二份 DDL/metadata 签名。数据库维护互斥位于 `src/aichiver/infra/database_maintenance.py`，
+`db/reset.py` 负责显式重建；生产不扫描 schema 漂移，修改定义后按当前代码重建。数据库维护互斥位于 `src/aichiver/infra/database_maintenance.py`，
 通用持久文件原语位于 `src/aichiver/infra/durable_fs.py`：可信文件树使用临时文件、fsync、rename 与父目录 fsync，
 不使用文件锁、ready marker，也不逐层验证发布树的 inode/fingerprint。
 
@@ -127,3 +127,7 @@ Runtime 重构已在行为完成门通过后独立迁移路径、import 和导�
 [Runtime 历史](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md)。CLI、`db.models`、package `context/`
 与 `source/` 保留内聚子包；组装函数进入对应 owner，不创建转发模块。第二轮合并已落实到当前路径，
 实施与验证记录见[第二轮精简审计](2026-09-24-second-simplification-audit-and-decisions.md#5-执行阶段与状态)。
+
+候选工具 `scripts/site_ai_authoring_candidate_tool.py --validate` 通过
+`src/aichiver/authoring/candidate_validation.py` 创建短命独立 Runtime/HostResources，保留模型回合内真实预验证。
+它不创建第二个 coordinator 或 learning owner；统一资源需要另行比较方案并验证。

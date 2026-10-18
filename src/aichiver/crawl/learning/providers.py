@@ -8,7 +8,6 @@ LLM output is validated once, when it is parsed.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from collections.abc import Mapping
@@ -65,14 +64,11 @@ class PageLabelRequest:
 
     url_id: int
     features: PageFeatureExtraction
-    evidence_complete: bool
+    automatic: bool = False
 
     @property
     def has_sufficient_evidence(self) -> bool:
-        return (
-            self.evidence_complete
-            and self.features.vector.has_sufficient_label_evidence
-        )
+        return self.features.vector.has_sufficient_label_evidence
 
     def prompt_payload(self) -> dict[str, object]:
         """Return the bounded provider view, excluding URL and frontier state."""
@@ -99,7 +95,6 @@ class PageLabelRequest:
                 "region_counts": dict(dom.region_counts),
                 "language": dom.language,
             },
-            "evidence_complete": self.evidence_complete,
         }
 
 
@@ -165,25 +160,8 @@ def page_label_decision_from_payload(
     )
 
 
-def human_page_label_decision(
-    label: PageLabelChoice,
-    features: PageFeatureExtraction | None = None,
-) -> PageLabelDecision:
-    """The operator supplies only the choice; evidence and identity are host facts."""
-    evidence = ()
-    if label is not PageLabelChoice.ABSTAIN:
-        if features is None:
-            raise ProviderDecisionError("a persisted page label requires current evidence")
-        excerpt = " ".join(features.readable_text.split())[:MAX_EVIDENCE_EXCERPT_CHARS]
-        code = "readable_text"
-        if not excerpt:
-            code = "page_dom"
-            excerpt = json.dumps({
-                "paragraph_count": features.dom.paragraph_count,
-                "content_block_count": features.dom.content_block_count,
-                "region_counts": dict(features.dom.region_counts),
-            }, ensure_ascii=False)[:MAX_EVIDENCE_EXCERPT_CHARS]
-        evidence = (ProviderEvidence(code=code, excerpt=excerpt),)
+def human_page_label_decision(label: PageLabelChoice) -> PageLabelDecision:
+    """Record the operator's choice; review validates current evidence and identity."""
     return PageLabelDecision(
         label=label,
         confidence=1.0,
@@ -192,7 +170,7 @@ def human_page_label_decision(
             prompt_version=PAGE_LABEL_PROMPT_VERSION,
         ),
         reason_codes=("human_abstain" if label is PageLabelChoice.ABSTAIN else "human_review",),
-        evidence=evidence,
+        evidence=(),
     )
 
 

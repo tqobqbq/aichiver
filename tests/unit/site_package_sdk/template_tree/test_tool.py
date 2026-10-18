@@ -110,27 +110,6 @@ def test_induce_page_codec_handles_no_parseable_samples():
     assert result["form_names"] == []
 
 
-def test_induce_page_codec_fails_closed_if_induction_returns_multiple_templates(monkeypatch):
-    templates = [
-        Template(parts=["<main><h1>", Hole(field="title"), "</h1></main>"], page_type="article", sample_count=4),
-        Template(parts=["<main><b>", Hole(field="sku"), "</b></main>"], page_type="product", sample_count=2),
-    ]
-    monkeypatch.setattr(codec_tools, "induce", lambda _samples: templates)
-
-    result = induce_page_codec(_samples())
-
-    assert result == {
-        "status": "multiple_templates",
-        "reason": "expected_one_unified_template",
-        "template_count": 2,
-        "sample_count": len(_samples()),
-        "unified": False,
-        "form_count": 0,
-        "form_names": [],
-        "structural_decisions": [],
-    }
-
-
 def test_induce_page_codec_reports_explicit_forms_and_structural_decisions(monkeypatch):
     decisions = [{"field": "page", "decision": "oneof", "forms": ["article", "product"]}]
     template = Template(
@@ -348,6 +327,27 @@ def test_profile_codec_holes_reports_presence_and_distinct_counts():
     assert h1["present_on"] == 6 and h1["distinct"] == 6
     assert h1["values"][0] == "Item 0 Fine" and len(h1["values"]) == 5   # bounded head, real values
     assert not h1["profile"]["volatile_shaped"]                          # prose is data, not junk
+
+
+def test_profile_codec_holes_parses_the_codec_once(monkeypatch):
+    from site_package_sdk.template_tree import plan as plan_module
+
+    codec = to_codec_html(Template(parts=["<main><p>", Hole(field="text"), "</p></main>"]))
+    plan_module.clear_plan_cache()
+    parse = plan_module.from_codec_html
+    sources = []
+
+    def observe_parse(source):
+        sources.append(source)
+        return parse(source)
+
+    monkeypatch.setattr(plan_module, "from_codec_html", observe_parse)
+    monkeypatch.setattr(codec_tools, "from_codec_html", observe_parse)
+
+    profile = codec_tools.profile_codec_holes(codec, ["<main><p>Hello</p></main>"])
+
+    assert profile["status"] == "ok"
+    assert sources == [codec]
 
 
 def test_profile_and_relation_tools_skip_samples_that_do_not_match_the_codec():

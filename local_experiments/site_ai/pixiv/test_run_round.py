@@ -703,7 +703,7 @@ def test_prepare_preserves_seed_storage_and_writes_private_round_configuration(
     assert descriptor["environment"]["AICHIVER_LOCAL_ARTIFACT_ROOT"] == str(artifacts)
     assert descriptor["environment"]["AICHIVER_SITE_AI_PACKAGE_STORE_ROOT"] == str(package_store)
     assert descriptor["environment"]["AICHIVER_SITE_AI_AUTHORING_RUN_ROOT"] == str(tmp_path / "external" / "test-round" / "agent-runs")
-    assert descriptor["llm"] == {"adapter": "codex", "model": "gpt-6-luna", "effort": "max"}
+    assert descriptor["llm"] == {"adapter": "codex", "model": "gpt-6-luna", "effort": "max", "command": None, "extra_args": []}
     assert descriptor["codex_environment"]["CODEX_HOME"] == str(tmp_path / "external" / "test-round" / "codex-home")
     assert descriptor_path.stat().st_mode & 0o777 == 0o600
     assert "secret" not in json.dumps(report)

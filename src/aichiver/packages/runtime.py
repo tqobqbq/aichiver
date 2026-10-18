@@ -17,12 +17,14 @@ from aichiver.packages.cell import CURRENT_CANCELLATION, Cell, RunCancellation
 from aichiver.packages.contracts import (
     CallObservations, CancellationSignal, Invocation, PackageCallCancelled,
     PackageCallCycle, PackageDraining, PackageRevisionChanged, PackageRuntimeError,
+    PackageUnavailable,
 )
 from aichiver.packages.source.contracts import RuntimeSnapshot
 from aichiver.packages.template import TemplateProcess
 
 SourceResolver = Callable[[int], RuntimeSnapshot]
 EnvironmentFactory = Callable[[RuntimeSnapshot, "PackageRuntime"], object]
+FailureHandler = Callable[[RuntimeSnapshot, Invocation, Exception], None]
 _CALL_STACK: ContextVar[tuple[int, ...]] = ContextVar("aichiver_package_call_stack", default=())
 _POLL_SECONDS = 0.02
 _LOG = logging.getLogger(__name__)
@@ -68,9 +70,11 @@ class PackageRuntime:
     def __init__(self, source_resolver: SourceResolver, *, environment_factory: EnvironmentFactory,
                  pycache: Path | None = None, cell_target: int = 16,
                  startup_timeout: float = 30.0, shutdown_timeout: float = 5.0,
-                 default_timeout: float | None = 300.0, lifecycle_timeout: float = 300.0):
+                 default_timeout: float | None = 300.0, lifecycle_timeout: float = 300.0,
+                 failure_handler: FailureHandler | None = None):
         self._source_resolver = source_resolver
         self._environment_factory = environment_factory
+        self._failure_handler = failure_handler
         self._owned_pycache = TemporaryDirectory(prefix="aichiver-pycache-") if pycache is None else None
         self._pycache = Path(self._owned_pycache.name) if pycache is None else Path(pycache)
         self._cell_target = cell_target
@@ -236,16 +240,27 @@ class PackageRuntime:
         run.control.raise_if_cancelled()
         if expected_revision is not None and snapshot.revision != expected_revision:
             raise PackageRevisionChanged("package current source changed before the call")
-        cell = slot.cell
-        if cell is not None and (not cell.alive or cell.revision != snapshot.revision):
-            slot.cell = None
-            self._retire(cell, run)
-            cell = None
-        if cell is None:
-            cell = self._start(snapshot, run)
-            slot.cell = cell
-        run.cell = cell
-        return self._run_on(cell, snapshot, invocation, run, observations)
+        try:
+            cell = slot.cell
+            if cell is not None and (not cell.alive or cell.revision != snapshot.revision):
+                slot.cell = None
+                self._retire(cell, run)
+                cell = None
+            if cell is None:
+                cell = self._start(snapshot, run)
+                slot.cell = cell
+            run.cell = cell
+            return self._run_on(cell, snapshot, invocation, run, observations)
+        except (PackageCallCancelled, PackageDraining, PackageUnavailable, PackageRevisionChanged):
+            raise
+        except Exception as failure:
+            # Only diagnose an unhandled task failure, after its outer transaction
+            # exits. A nested admission error propagates to that task (or to
+            # lifecycle validation); reporting it here could lock its parent's rows.
+            # Persist the pause before releasing the outer task's FIFO slot.
+            if self._failure_handler is not None and len(_CALL_STACK.get()) == 1:
+                self._failure_handler(snapshot, invocation, failure)
+            raise
 
     def _lifecycle(self, snapshot: RuntimeSnapshot, function_name: str, *, commit: bool,
                    kwargs: Mapping[str, object], deadline_monotonic: float | None,

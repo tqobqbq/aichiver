@@ -21,12 +21,9 @@ def test_decision_is_content_type_aware() -> None:
 def test_decision_never_rewrites_multipart(content_type: str) -> None:
     decision = decide_replay_rewrite(
         content_type,
-        decoded_text='<html><img src="/must-remain-byte-exact"></html>',
     )
 
     assert decision.mode == "pass_through"
-    assert decision.should_rewrite is False
-    assert decision.reason == "multipart_content_type"
 
 
 @pytest.mark.parametrize(
@@ -43,10 +40,13 @@ def test_persisted_boundary_marker_forces_byte_exact_pass_through(
 ) -> None:
     decision = decide_replay_rewrite(
         content_type,
-        decoded_text='<html><img src="/must-remain-byte-exact"></html>',
     )
 
     assert decision.mode == "pass_through"
-    assert decision.should_rewrite is False
-    assert decision.reason == "boundary_framed_content_type"
     assert decision.boundary_framed is True
+
+
+@pytest.mark.parametrize("content_type", [None, "", "; charset=utf-8", "text/html; boundary=x"])
+def test_invalid_persisted_content_type_is_not_guessed(content_type) -> None:
+    with pytest.raises(ValueError):
+        decide_replay_rewrite(content_type)

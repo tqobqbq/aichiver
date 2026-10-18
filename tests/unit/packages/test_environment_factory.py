@@ -64,9 +64,7 @@ def test_runs_share_host_resources_but_own_separate_environments(
             assert first_session is not second_session
         assert resources.storage.root == tmp_path / "artifacts"
         assert resources.storage.packfile_max_bytes == 4096
-        from aichiver.crawl.learning.term_mining import observe_capture_terms
-
-        assert first.observe_capture is observe_capture_terms
+        assert first.observe_capture is None
         # Without a quota backend the environment fails closed on its first request.
         assert first.reserve_http is None
         assert resources.http._client.timeout.read == 37.0

@@ -16,9 +16,9 @@ def test_package_and_apex_models_are_minimal_routing_state() -> None:
     assert set(package.c.keys()) == {
         "id",
         "is_active",
+        "runtime_paused",
         "current_commit_oid",
         "frontend_registered_name",
-        "frontend_static_root",
     }
     assert index_columns("site_ai_packages") == {("frontend_registered_name",)}
 

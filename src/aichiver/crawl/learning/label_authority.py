@@ -1,9 +1,4 @@
-"""Page-label targets and the authority order of append-only label rows.
-
-Consumers never treat the last physical row as truth: every human decision
-outranks every LLM decision, then ``(created_at, id)`` breaks ties within the
-same source. SQL readers order rows by the same key.
-"""
+"""Current page-label classification and its separate operational utility."""
 
 from __future__ import annotations
 
@@ -26,7 +21,16 @@ def page_label_target(label: TopicPageLabel | str) -> float:
 def authoritative_page_label(facts: Iterable[_Fact]) -> _Fact | None:
     """Select the authoritative label fact, or ``None`` without labels."""
 
-    return max(facts, key=lambda fact: (fact.source.code, fact.created_at, fact.id), default=None)
+    return max(facts, key=lambda fact: (fact.created_at, fact.id), default=None)
+
+
+def page_label_probabilities(label: TopicPageLabel | str) -> tuple[float, float, float]:
+    """Independent categorical target in strong, weak, irrelevant order."""
+
+    selected = TopicPageLabel(label)
+    return tuple(float(selected is item) for item in (
+        TopicPageLabel.STRONG, TopicPageLabel.WEAK, TopicPageLabel.IRRELEVANT,
+    ))
 
 
 __all__ = [
@@ -34,4 +38,5 @@ __all__ = [
     "PageLabelSource",
     "authoritative_page_label",
     "page_label_target",
+    "page_label_probabilities",
 ]

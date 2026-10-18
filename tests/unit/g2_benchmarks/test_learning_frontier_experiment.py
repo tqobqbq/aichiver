@@ -26,7 +26,6 @@ from benchmarks.g2.learning_frontier.experiment import (
     run_learning_frontier_experiment,
     run_sealed_learning_frontier_replay,
     validate_experiment_records,
-    verify_experiment_result,
 )
 from benchmarks.g2.learning_frontier.experiment_records import (
     _partition_sealed_records as partition_sealed_records,
@@ -72,6 +71,12 @@ def test_producer_trains_then_replays_every_wp01_family_from_raw_evidence(
     assert result.validation_records_snapshot == validation
     assert dict(result.bindings.model_update_counts)["one_hop_weak"] == (
         dict(result.bindings.model_update_counts)["one_hop_shadow"] + 1
+    )
+    snapshots = result.bindings.model_snapshot
+    assert snapshots["page_direct"]["class_count"] == snapshots["html_link_direct"]["class_count"] == 3
+    assert snapshots["one_hop_weak"]["calibration"]["soft_updates"] == 1
+    assert snapshots["one_hop_weak"]["calibration"]["reward"]["count"] == (
+        snapshots["one_hop_shadow"]["calibration"]["reward"]["count"]
     )
 
     by_kind: dict[str, list[dict[str, object]]] = {}
@@ -201,7 +206,7 @@ def test_prediction_and_replay_outcome_fields_cannot_be_injected() -> None:
     assert "unknown=prediction" in result.reasons[0][1]
 
 
-def test_authoritative_targets_resolve_human_then_latest_and_keep_pairing() -> None:
+def test_authoritative_targets_resolve_latest_and_keep_pairing() -> None:
     train, validation = _complete_inputs()
     changed = list(deepcopy(validation))
     page = next(row for row in changed if row["kind"] == "page")
@@ -236,8 +241,8 @@ def test_authoritative_targets_resolve_human_then_latest_and_keep_pairing() -> N
 
     assert result.status == "complete", result.reasons
     metric = next(row for row in result.metric_records if row["kind"] == "page")
-    assert metric["gold_label"] == "weak"
-    assert metric["strong_gold"] is False
+    assert metric["gold_label"] == "strong"
+    assert metric["strong_gold"] is True
     assert metric["human_label"] == "weak"
     assert metric["llm_label"] == "strong"
 
@@ -474,32 +479,13 @@ def test_config_json_is_strict_complete_and_keeps_original_values() -> None:
         experiment_config_from_json(encoded.replace('"alpha":0.05', '"alpha":NaN'))
 
 
-def test_public_record_validator_and_result_environment_verifier_fail_closed() -> None:
+def test_public_record_validator_enforces_split_names() -> None:
     train, validation = _complete_inputs()
-    config = _config()
-    result = run_learning_frontier_experiment(
-        train_records=train,
-        validation_records=validation,
-        config=config,
-    )
-
     assert validate_experiment_records(train, split="train") == (
         canonical_experiment_input_snapshot(train)
     )
     assert validate_experiment_records(validation, split="frozen_test") == (
         canonical_experiment_input_snapshot(validation)
-    )
-    assert verify_experiment_result(
-        result,
-        train_records=train,
-        validation_records=validation,
-        config=config,
-    )
-    assert not verify_experiment_result(
-        result,
-        train_records=train,
-        validation_records=validation,
-        config=_config(seed="changed"),
     )
     with pytest.raises(ValueError, match="split must be"):
         validate_experiment_records(validation, split="test")  # type: ignore[arg-type]
@@ -560,7 +546,10 @@ def test_validation_gold_stays_in_evaluator_result_and_snapshots_are_detached() 
     assert not result.verify_inputs(train_records=train, validation_records=validation)
 
 
-@pytest.mark.parametrize("changed", ("calibration", "member_parameter_type"))
+@pytest.mark.parametrize(
+    "changed",
+    ("calibration", "member_parameter_type", "integer_type", "signed_zero", "nonfinite", "weights"),
+)
 def test_validation_replay_must_leave_all_frozen_model_state_unchanged(
     monkeypatch: pytest.MonkeyPatch,
     changed: str,
@@ -574,8 +563,17 @@ def test_validation_replay_must_leave_all_frozen_model_state_unchanged(
         output = original(models, records, config=config)
         if changed == "calibration":
             models.page.calibration.direction.absolute_error_sum += 1.0
+        elif changed == "integer_type":
+            models.page.ensemble.members[0].coordinates[0].beta = 1
+        elif changed == "signed_zero":
+            models.page.ensemble.members[0].coordinates[0].l1 = -0.0
+        elif changed == "nonfinite":
+            models.page.ensemble.members[0].coordinates[0].beta = float("nan")
+        elif changed == "weights":
+            weights = models.page.ensemble.members[0].coordinates[0].z
+            weights[next(iter(weights))] += 1.0
         else:
-            models.page.ensemble.members[0].beta = True
+            models.page.ensemble.members[0].coordinates[0].beta = True
         return output
 
     monkeypatch.setattr(module, "_replay", mutating_replay)
@@ -962,7 +960,7 @@ def test_throughput_rebuild_rejects_wrong_model_and_detects_later_mutation(chang
     if changed == "calibration":
         workload._models.page.calibration.direction.absolute_error_sum += 1.0
     else:
-        workload._models.page.ensemble.members[0].beta = True
+        workload._models.page.ensemble.members[0].coordinates[0].beta = True
     with pytest.raises(RuntimeError, match="mutated the frozen model"):
         workload.assert_frozen()
 
@@ -983,7 +981,7 @@ def test_throughput_freeze_checks_feature_schema_of_every_model_member() -> None
         config=config,
         expected_bindings=experiment.bindings,
     )
-    member = workload._models.direct.ensemble.members[1]
+    member = workload._models.direct.ensemble.members[1].coordinates[2]
     member.feature_schema = replace(member.feature_schema, contract="another-extractor")
 
     with pytest.raises(RuntimeError, match="inconsistent feature schemas"):
@@ -1006,7 +1004,7 @@ def test_sealed_replay_rejects_type_changes_to_frozen_model_values(
 
     def mutating_replay(models, records, *, config):
         output = original(models, records, config=config)
-        models.page.ensemble.members[0].beta = True
+        models.page.ensemble.members[0].coordinates[0].beta = True
         return output
 
     monkeypatch.setattr(module, "_replay_sealed_inputs", mutating_replay)
@@ -1125,7 +1123,7 @@ def _complete_inputs() -> tuple[tuple[dict[str, object], ...], tuple[dict[str, o
             "kind": "one_hop",
             "parent_link": _link(positive=True),
             "children": [
-                _child("selected-alpha", positive=True, value=0.4),
+                _child("selected-alpha", positive=True, value=0.0),
                 _child("unknown-noise", positive=False, value=None),
             ],
             "selected_child_id": _target_id("selected-alpha"),
@@ -1192,7 +1190,7 @@ def _complete_inputs() -> tuple[tuple[dict[str, object], ...], tuple[dict[str, o
             "kind": "one_hop",
             "parent_link": _link(positive=True),
             "children": [
-                _child("weak-selected", positive=True, value=0.4),
+                _child("weak-selected", positive=True, value=0.0),
                 _child("weak-unknown", positive=False, value=None),
             ],
             "selected_child_id": _target_id("weak-selected"),

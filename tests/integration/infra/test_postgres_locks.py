@@ -10,6 +10,7 @@ _HOLDER = text(
     " JOIN pg_catalog.pg_stat_activity AS activity USING (pid)"
     " WHERE locks.locktype = 'advisory' AND locks.classid = 1463897539"
     " AND locks.objid = 1 AND locks.objsubid = 2 AND locks.granted"
+    " AND locks.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())"
 )
 
 

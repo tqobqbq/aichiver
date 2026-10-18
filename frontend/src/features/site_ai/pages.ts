@@ -23,7 +23,7 @@ interface SiteAiFileList {
 
 interface BytePage {
   content: string;
-  encoding: 'utf-8' | 'base64';
+  encoding: 'utf-8';
   offset: number;
   content_bytes: number;
   has_more: boolean;
@@ -34,13 +34,6 @@ interface MergedBytes {
   content: string;
   contentBytes: number;
 }
-
-export const isCompleteSiteAiDiff = (diff: SiteAiDiffPayload | undefined): boolean => (
-  diff !== undefined
-  && !diff.has_more
-  && diff.next_offset === null
-  && diff.content_bytes === diff.total_bytes
-);
 
 const failed = <T>(message: string): PageMerge<T> => ({
   error: new Error(message),
@@ -115,19 +108,21 @@ export const mergeSiteAiPackageFileLists = (
   expectedCommitOid?: string | null,
 ): PageMerge<SiteAiFileList> => mergeSiteAiFileLists(pages, expectedCommitOid);
 
-const encodedByteLength = (content: string, encoding: 'utf-8' | 'base64'): number | null => {
-  if (encoding === 'utf-8') return new TextEncoder().encode(content).byteLength;
-  try {
-    return atob(content).length;
-  } catch {
-    return null;
+export const validateSiteAiBytePage = <T extends BytePage>(page: T): T => {
+  if (
+    page.encoding !== 'utf-8'
+    || !Number.isInteger(page.content_bytes)
+    || page.content_bytes < 0
+    || new TextEncoder().encode(page.content).byteLength !== page.content_bytes
+  ) {
+    throw new Error('The response contains malformed UTF-8 content. Reload it.');
   }
+  return page;
 };
 
-const validBytePage = (page: BytePage): boolean => {
-  if (!Number.isInteger(page.content_bytes) || page.content_bytes < 0) return false;
-  if (page.encoding === 'base64' && page.has_more && page.content.includes('=')) return false;
-  return encodedByteLength(page.content, page.encoding) === page.content_bytes;
+export const validateSiteAiFilePage = <T extends SiteAiFilePayload>(page: T): T => {
+  if (page.type === 'text') validateSiteAiBytePage(page);
+  return page;
 };
 
 const mergeBytePages = <T extends BytePage>(
@@ -142,8 +137,8 @@ const mergeBytePages = <T extends BytePage>(
     if (!sameIdentity(page, first)) {
       return new Error(`The ${subject} changed between pages. Reload it.`);
     }
-    if (page.offset !== loaded || !validBytePage(page)) {
-      return new Error(`The ${subject} contains a missing, overlapping, or malformed page. Reload it.`);
+    if (page.offset !== loaded) {
+      return new Error(`The ${subject} contains a missing or overlapping page. Reload it.`);
     }
     loaded += page.content_bytes;
     if (loaded > totalBytes) {
@@ -184,9 +179,14 @@ const mergeSiteAiFilePages = (
   if (expectedCommitOid !== undefined && commitOid !== expectedCommitOid) {
     return failed('The file no longer belongs to this review. Reload it.');
   }
+  if (first.type === 'bytes') return merged(first);
+  const textPages = pages.filter((page) => page.type === 'text');
+  if (textPages.length !== pages.length) {
+    return failed('The file changed between pages. Reload it.');
+  }
 
   const content = mergeBytePages(
-    pages,
+    textPages,
     first.size,
     (page, identity) => fileRevision(page) === commitOid
       && page.path === identity.path

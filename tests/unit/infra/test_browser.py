@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from datetime import UTC, datetime
 from threading import Event
 import time
 from types import SimpleNamespace
@@ -40,6 +41,10 @@ class _Context:
     def __init__(self):
         self.page = _Page()
         self.closed = False
+        self.input_cookies = []
+
+    async def add_cookies(self, cookies):
+        self.input_cookies = cookies
 
     async def new_page(self):
         return self.page
@@ -54,11 +59,83 @@ class _Context:
 class _Browser:
     def __init__(self):
         self.contexts = []
+        self.options = []
 
     async def new_context(self, **_kwargs):
+        self.options.append(_kwargs)
         context = _Context()
         self.contexts.append(context)
         return context
+
+
+def test_browser_applies_named_route_and_cookies_only_to_one_context(monkeypatch):
+    browser = _Browser()
+    async def require_browser():
+        return browser
+    with DirectBrowserClient(proxy_routes={"sample": "http://127.0.0.1:4567"}) as direct:
+        monkeypatch.setattr(direct, "_require_browser", require_browser)
+        direct.fetch("https://example.com/item", proxy_route="sample", headers={"X-Test": "yes"},
+                     cookies=({"name": "token", "value": "a", "path": "/", "expires": None},))
+        direct.fetch("https://example.com/item", proxy_route="direct")
+        assert browser.options == [
+            {"extra_http_headers": {"X-Test": "yes"}, "proxy": {"server": "http://127.0.0.1:4567"}},
+            {"extra_http_headers": {}},
+        ]
+        assert browser.contexts[0].input_cookies == [{"name": "token", "value": "a", "url": "https://example.com/"}]
+        assert browser.contexts[1].input_cookies == []
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            direct.fetch("https://example.com/", proxy_route="direct", proxy_url="http://example.test")
+        assert len(browser.contexts) == 2
+
+
+def test_browser_timing_covers_navigation_and_snapshot_only(monkeypatch) -> None:
+    clock = SimpleNamespace(now=0)
+    finished_at = datetime(2026, 10, 16, tzinfo=UTC)
+    monkeypatch.setattr(
+        "aichiver.infra.browser.time", SimpleNamespace(monotonic_ns=lambda: clock.now),
+    )
+    monkeypatch.setattr(
+        "aichiver.infra.browser.datetime", SimpleNamespace(now=lambda _tz: finished_at),
+    )
+
+    class Page(_Page):
+        async def goto(self, url, **kwargs):
+            clock.now += 2_000_000_000
+            return await super().goto(url, **kwargs)
+
+        async def content(self):
+            clock.now += 1_000_000_000
+            return await super().content()
+
+    class Context(_Context):
+        async def new_page(self):
+            clock.now += 7_000_000_000
+            return Page()
+
+        async def cookies(self):
+            clock.now += 5_000_000_000
+            return []
+
+        async def close(self):
+            clock.now += 11_000_000_000
+            await super().close()
+
+    class Browser:
+        async def new_context(self, **_kwargs):
+            clock.now += 13_000_000_000
+            return Context()
+
+    async def require_browser():
+        clock.now += 17_000_000_000
+        return Browser()
+
+    with DirectBrowserClient() as direct:
+        monkeypatch.setattr(direct, "_require_browser", require_browser)
+        response = direct.fetch("https://example.com/")
+
+    assert clock.now == 56_000_000_000
+    assert response.finished_at == finished_at
+    assert response.elapsed_ns == 3_000_000_000
 
 
 @pytest.mark.parametrize("requested, expected_ms", [(None, 17_000), (2.5, 2500)])

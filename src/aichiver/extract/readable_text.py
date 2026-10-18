@@ -7,6 +7,11 @@ from aichiver.extract.primitives.lexical import lexical_tokens
 
 READABILITY_SIGNAL_VERSION = "2026-07-29.1"
 TEXT_BLOCK_DENSITY_PROFILE = "boilerpipe-inspired-readable-text-block-density-v1"
+MAX_REGION_COUNT = 65_535
+_REGION_TAGS = (
+    "article", "aside", "footer", "form", "header", "main",
+    "nav", "ol", "section", "table", "ul",
+)
 
 
 def readable_text_preview(value: str) -> str:
@@ -42,6 +47,7 @@ def readability_signal(value: str) -> dict[str, object]:
             "score": score,
             "template_noise_text_length": 0,
             "template_noise_ratio": 0.0,
+            "region_counts": dict.fromkeys(_REGION_TAGS, 0),
         }
         signal["text_block_density_profile"] = _text_block_density_profile([text], [])
         if has_surrogate_input:
@@ -152,12 +158,17 @@ class _ReadabilitySignalParser(HTMLParser):
         self._heading_stack: list[dict[str, object]] = []
         self._leading_heading: str | None = None
         self._metadata: dict[str, str] = {}
+        self._region_counts = dict.fromkeys(_REGION_TAGS, 0)
 
     def handle_starttag(self, tag: str, attrs) -> None:
         self._text_parser.handle_starttag(tag, attrs)
         if self._readable_text_parser is not None:
             self._readable_text_parser.handle_starttag(tag, attrs)
         tag_name = tag.lower()
+        if tag_name in self._region_counts:
+            self._region_counts[tag_name] = min(
+                MAX_REGION_COUNT, self._region_counts[tag_name] + 1,
+            )
         if tag_name == "html":
             self._record_html_language(attrs)
         if tag_name == "meta":
@@ -253,6 +264,7 @@ class _ReadabilitySignalParser(HTMLParser):
             "score": score,
             "template_noise_text_length": template_noise_text_length,
             "template_noise_ratio": _template_noise_ratio(text_length, template_noise_text_length),
+            "region_counts": dict(self._region_counts),
         }
         signal["text_block_density_profile"] = _text_block_density_profile(
             self._content_blocks,

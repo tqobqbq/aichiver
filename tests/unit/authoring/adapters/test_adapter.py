@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -84,8 +87,6 @@ def test_turn_runs_the_local_codex_command_and_resumes_its_session(tmp_path: Pat
             config=LLMConfig("codex", "gpt-5.6-luna", "max"),
         )
     )
-    adapter.close()
-
     fresh, resumed = (call["argv"] for call in calls)
     assert fresh[:2] == ["codex", "exec"] and "resume" not in fresh
     assert fresh[fresh.index("--model") + 1] == "gpt-5.6-luna"
@@ -115,9 +116,6 @@ def test_turn_runs_the_local_codex_command_and_resumes_its_session(tmp_path: Pat
         model_invoked=True,
     )
     assert [event for event in events if "type" in event] == [*_EVENTS, *_EVENTS]
-    recorded = [event for event in events if event.get("event") == "codex_attempt_completed"]
-    assert len(recorded) == 2
-    assert all(event["metrics"]["usage_status"] == "complete" for event in recorded)
 
 
 def test_discovery_requests_the_discovery_envelope(tmp_path: Path, monkeypatch):
@@ -149,12 +147,37 @@ def test_discovery_requests_the_discovery_envelope(tmp_path: Path, monkeypatch):
     assert schemas == [discovery_envelope_schema()]
 
 
+def test_codex_events_are_decoded_once_for_sessions_and_metrics(tmp_path: Path, monkeypatch):
+    calls, decoded = [], []
+    decode = cli.strict_json_loads
+
+    def record(raw):
+        decoded.append(raw)
+        return decode(raw)
+
+    monkeypatch.setattr(cli, "strict_json_loads", record)
+    monkeypatch.setattr(cli, "run_process_tree", _completed(calls))
+    result = create_llm_adapter("codex", _context(tmp_path)).run(LLMRequest(
+        workspace=tmp_path,
+        prompt="author",
+        deadline=time.monotonic() + 30,
+        schema=control_envelope_schema(),
+        config=LLMConfig("codex", "fixed-model", "low"),
+    ))
+
+    assert len(decoded) == len(_EVENTS)
+    assert result.continuation == "thread-1"
+    assert result.metrics.input_tokens == 40
+
+
 @pytest.mark.parametrize(
     ("returncode", "stderr", "final", "message", "category"),
     (
         (1, "ERROR: rate limit reached", None, "exited with status 1", "rate_limit"),
         (1, "boom", None, "exited with status 1", None),
-        (0, "", "not json", "no valid final message", None),
+        (0, "", "not json", "no valid final message", "invalid_output"),
+        (1, "model_not_found", None, "exited with status 1", "model_unavailable"),
+        (1, "model_not_found: authentication failed", None, "exited with status 1", "authentication"),
     ),
 )
 def test_failed_turns_raise_with_their_measurements(
@@ -182,9 +205,23 @@ def test_failed_turns_raise_with_their_measurements(
     assert raised.value.metrics.failure_category == category
 
 
+def test_invalid_json_after_a_provider_error_is_still_a_terminal_protocol_error(tmp_path, monkeypatch):
+    failed = json.dumps({"type": "turn.failed", "error": {"code": "rate_limit"}}) + "\nnot-json\n"
+    monkeypatch.setattr(cli, "run_process_tree", _completed([], stdout=failed, returncode=1))
+    with pytest.raises(LLMError) as raised:
+        create_llm_adapter("codex", _context(tmp_path)).run(LLMRequest(
+            workspace=tmp_path, prompt="task", deadline=time.monotonic() + 60,
+            schema=control_envelope_schema(), config=LLMConfig("codex", "model", "max"),
+        ))
+    assert raised.value.metrics.failure_category == "invalid_output"
+    assert not raised.value.recoverable
+
+
 def test_timeout_and_cancellation_keep_partial_measurements(tmp_path: Path, monkeypatch):
     def timed_out(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=_STDOUT, stderr="")
+        for line in _STDOUT.splitlines(keepends=True):
+            kwargs["stdout_line_observer"](line)
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], stderr="")
 
     monkeypatch.setattr(cli, "run_process_tree", timed_out)
     adapter = create_llm_adapter("codex", _context(tmp_path))
@@ -202,8 +239,9 @@ def test_timeout_and_cancellation_keep_partial_measurements(tmp_path: Path, monk
     assert raised.value.metrics.tool_call_count == 2
 
     def cancelled(argv, **kwargs):
+        for line in _STDOUT.splitlines(keepends=True):
+            kwargs["stdout_line_observer"](line)
         error = AuthoringProcessCancelled("authoring command was cancelled")
-        error.output = _STDOUT
         raise error
 
     monkeypatch.setattr(cli, "run_process_tree", cancelled)
@@ -286,7 +324,7 @@ def _rollout(home: Path, session: str, **usage: int) -> None:
         )
 
 
-def test_encrypted_history_failure_recovers_in_place_with_remaining_time_and_partial_cost(
+def test_encrypted_history_failure_stops_and_keeps_partial_cost_and_work(
     tmp_path: Path,
     monkeypatch,
 ):
@@ -314,35 +352,20 @@ def test_encrypted_history_failure_recovers_in_place_with_remaining_time_and_par
         return _completed(calls)(argv, **kwargs)
 
     monkeypatch.setattr(cli, "run_process_tree", run)
-    result = create_llm_adapter("codex", context).run(
-        LLMRequest(
-            workspace=workspace,
-            prompt="Original project task",
-            deadline=time.monotonic() + 5400,
-            continuation="damaged",
-            schema=control_envelope_schema(),
+    with pytest.raises(LLMError) as caught:
+        create_llm_adapter("codex", context).run(LLMRequest(
+            workspace=workspace, prompt="Original project task", deadline=time.monotonic() + 5400,
+            continuation="damaged", schema=control_envelope_schema(),
             config=LLMConfig("codex", "gpt-6-luna", "max"),
-        )
-    )
-    assert len(calls) == 2
-    assert "resume" in calls[0]["argv"] and "resume" not in calls[1]["argv"]
-    assert calls[0]["cwd"] == calls[1]["cwd"] == str(workspace)
-    assert calls[0]["env"] == calls[1]["env"]
-    assert calls[1]["timeout"] <= calls[0]["timeout"] <= 5400
-    assert calls[1]["input"].startswith("Original project task\n\n")
-    assert "same workspace" in calls[1]["input"]
-    assert result.continuation == "thread-1"
-    assert result.metrics.input_tokens == 100  # (160 - 100) + 40
-    assert result.metrics.cached_input_tokens == 80
-    assert result.metrics.output_tokens == 11
-    assert result.metrics.usage_status == "partial"
-    assert result.metrics.attempt_count == 2
-    assert result.metrics.failure_category is None
-    attempts = [event for event in events if event.get("event") == "codex_attempt_completed"]
-    assert [event["status"] for event in attempts] == ["failed", "completed"]
-    assert attempts[0]["metrics"]["input_tokens"] == 60
-    assert attempts[0]["metrics"]["failure_category"] == "invalid_encrypted_content"
-    assert attempts[1]["metrics"]["input_tokens"] == 40
+        ))
+    assert len(calls) == 1
+    assert "resume" in calls[0]["argv"]
+    assert draft.read_text() == "completed work"
+    assert caught.value.metrics.input_tokens == 60
+    assert caught.value.metrics.cached_input_tokens == 50
+    assert caught.value.metrics.output_tokens == 7
+    assert caught.value.metrics.failure_category == "invalid_encrypted_content"
+    assert caught.value.recoverable is False
 
 
 @pytest.mark.parametrize("category", ["invalid_encrypted_content", "rate_limit"])
@@ -365,7 +388,7 @@ def test_provider_recovery_is_specific_and_does_not_loop(tmp_path: Path, monkeyp
                 config=LLMConfig("codex", "gpt-6-luna", "max"),
             )
         )
-    assert len(calls) == (2 if category == "invalid_encrypted_content" else 1)
+    assert len(calls) == 1
     assert caught.value.metrics.failure_category == category
     assert caught.value.metrics.usage_status == "unavailable"
 
@@ -385,3 +408,110 @@ def test_expired_turn_does_not_start_a_fresh_provider_session(tmp_path: Path, mo
             )
         )
     assert len(calls) == 0
+
+
+def test_rollout_usage_reads_only_the_latest_counter_and_skips_truncated_tail(tmp_path, monkeypatch):
+    _rollout(tmp_path, "session", input_tokens=10)
+    _rollout(tmp_path, "session", input_tokens=17, output_tokens=3)
+    paths = codex_cli._rollout_paths({"CODEX_HOME": str(tmp_path)}, "session")
+    with paths[0].open("a") as stream:
+        stream.write(json.dumps({"type": "response_item", "payload": "x" * 20000}) + "\n")
+        stream.write('{"type":"event_msg","payload":{"type":"token_count"')
+    decoded = []
+    original = json.loads
+
+    def record(line):
+        decoded.append(line)
+        return original(line)
+
+    monkeypatch.setattr(codex_cli.json, "loads", record)
+    assert codex_cli._rollout_usage(paths) == {"input_tokens": 17, "output_tokens": 3}
+    # Only the incomplete token event and latest valid counter are decoded;
+    # the long message and earlier counters are not parsed.
+    assert len(decoded) == 2
+
+
+def test_rollout_usage_skips_utf8_truncated_tail(tmp_path):
+    _rollout(tmp_path, "session", input_tokens=17, output_tokens=3)
+    paths = codex_cli._rollout_paths({"CODEX_HOME": str(tmp_path)}, "session")
+    with paths[0].open("ab") as stream:
+        stream.write(b'{"type":"event_msg","payload":{"type":"token_count","label":"')
+        stream.write("中".encode("utf-8")[:2])
+
+    assert codex_cli._rollout_usage(paths) == {"input_tokens": 17, "output_tokens": 3}
+
+
+def test_resumed_attempt_locates_its_rollout_once_and_reports_usage_delta(tmp_path, monkeypatch):
+    _rollout(tmp_path, "thread-1", input_tokens=100, output_tokens=10)
+    context = _context(tmp_path)
+    context.environment["CODEX_HOME"] = str(tmp_path)
+    located = []
+    locate = codex_cli._rollout_paths
+
+    def record(environment, session):
+        located.append(session)
+        return locate(environment, session)
+
+    def run(argv, **kwargs):
+        _rollout(tmp_path, "thread-1", input_tokens=140, output_tokens=14)
+        return _completed([])(argv, **kwargs)
+
+    monkeypatch.setattr(codex_cli, "_rollout_paths", record)
+    monkeypatch.setattr(cli, "run_process_tree", run)
+    result = create_llm_adapter("codex", context).run(LLMRequest(
+        workspace=tmp_path, prompt="continue", continuation="thread-1", deadline=time.monotonic() + 5,
+        schema=control_envelope_schema(), config=LLMConfig("codex", "model", "low"),
+    ))
+    assert located == ["thread-1"]
+    assert result.metrics.input_tokens == 40 and result.metrics.output_tokens == 4
+
+
+def test_codex_collector_releases_command_event_payload(tmp_path):
+    class Event(dict):
+        pass
+
+    request = LLMRequest(
+        workspace=tmp_path, prompt="author", deadline=time.monotonic() + 5,
+        schema=control_envelope_schema(), config=LLMConfig("codex", "model", "low"),
+    )
+    events = codex_cli._CodexEvents(request, time.monotonic())
+    event = Event(type="item.completed", item={"type": "command_execution", "aggregated_output": "x" * 65536})
+    reference = weakref.ref(event)
+    events.consume(event)
+    del event
+    assert reference() is None
+    assert events.metrics(False, None, None).tool_call_count == 1
+
+
+def test_audit_error_still_drains_later_usage_without_retaining_stdout(tmp_path, monkeypatch):
+    from aichiver.infra.process.tree import run_process_tree
+
+    context = _context(tmp_path)
+    audit = []
+
+    def record(event):
+        audit.append(event)
+        if event.get("type") == "thread.started":
+            raise OSError("audit write failed")
+
+    context.on_event = record
+    # The controlled subprocess emits one pipe write before sleeping. No CLI
+    # or real cgroup is involved; run_process_tree still owns termination/drain.
+    command = "import os,time; os.write(1," + repr(_STDOUT.encode()) + "); time.sleep(30)"
+
+    def run(_argv, **kwargs):
+        return run_process_tree(
+            [sys.executable, "-u", "-c", command], input="", timeout=5, env=os.environ,
+            stdout_line_observer=kwargs["stdout_line_observer"],
+        )
+
+    monkeypatch.setattr(cli, "run_process_tree", run)
+    with pytest.raises(LLMError, match="CLI execution failed") as caught:
+        create_llm_adapter("codex", context).run(LLMRequest(
+            workspace=tmp_path, prompt="author", deadline=time.monotonic() + 5,
+            schema=control_envelope_schema(), config=LLMConfig("codex", "model", "low"),
+        ))
+    assert caught.value.metrics.input_tokens == 40
+    assert caught.value.metrics.tool_call_count == 2
+    assert [event for event in audit if "type" in event] == list(_EVENTS)
+    assert caught.value.__cause__.output == ""

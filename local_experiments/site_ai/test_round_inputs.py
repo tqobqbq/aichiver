@@ -29,6 +29,7 @@ def _inputs(tmp_path: Path):
     knowledge = scripts / "site_packages" / "knowledge"
     knowledge.mkdir(parents=True)
     knowledge.joinpath("global-notes.md").write_text("Frozen notes\r\n", newline="")
+    knowledge.joinpath("script-design-principles.md").write_text("Frozen design principles\n")
     baseline = tmp_path / "baseline"
     shutil.copytree(repo, baseline)
     packfiles = tmp_path / "data" / "packfiles"
@@ -45,7 +46,9 @@ def _inputs(tmp_path: Path):
     )
     deployment = {"model": "first-model", "effort": "high"}
     service = SimpleNamespace(
-        llm_config=LLMConfig("fake", **deployment),
+        llm_config=LLMConfig("codex", **deployment),
+        _turn_timeout_seconds=30,
+        executor=SimpleNamespace(),
         direct_capabilities=capabilities,
         build_prompt="First authoring prompt",
         repair_prompt="First repair prompt",
@@ -71,7 +74,7 @@ def test_round_uses_frozen_configuration_sources_tools_and_notes(tmp_path: Path)
     live_capabilities.artifact_packfile_root.joinpath("1.pack").write_bytes(b"new capture")
     data["captures"][0]["capture_id"] = 2
 
-    assert service.llm_config == LLMConfig("fake", "first-model", "high")
+    assert service.llm_config == LLMConfig("codex", "first-model", "high")
     assert service.build_prompt == "First authoring prompt"
     assert service.repair_prompt == "First repair prompt"
     assert service.discovery_prompt() == "First discovery prompt"
@@ -191,7 +194,7 @@ def test_restart_rejects_mismatched_round(tmp_path: Path, changed: str) -> None:
     freeze_round_inputs(service, **options)
     service.direct_capabilities = capabilities
     if changed == "model":
-        service.llm_config = LLMConfig("fake", "different-model", "high")
+        service.llm_config = LLMConfig("codex", "different-model", "high")
     elif changed == "prompt":
         service.build_prompt = "Changed prompt"
     else:
@@ -296,7 +299,6 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
     class Adapter:
         def __init__(self, context):
             self.context = context
-            self.closed = False
 
         def run(self, request):
             turn = {"workspace": request.workspace, "prompt": request.prompt, "continuation": request.continuation,
@@ -323,16 +325,13 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
             return LLMResult(
                 value=value, continuation=continuation,
                 metrics=TurnMetrics(
-                    adapter="fake", model=turn["model"], effort=turn["effort"],
+                    adapter="codex", model=turn["model"], effort=turn["effort"],
                     elapsed_seconds=0.01, model_invoked=True,
                 ),
             )
 
-        def close(self):
-            self.closed = True
-
     def adapter_factory(name, context):
-        assert name == "fake"
+        assert name == "codex"
         adapter = Adapter(context)
         adapters.append(adapter)
         return adapter
@@ -397,12 +396,11 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
     assert calls[2]["draft"] == "Round-local improvement\n"
     assert calls[1]["continuation"] is None
     assert calls[2]["continuation"] == "authoring-session"
-    assert len(adapters) == 2
-    assert all(adapter.closed for adapter in adapters)
+    assert not service._open_sessions
     assert not service.pending_global_notes_reviews
     assert setup.direct_capabilities.approved_knowledge_root.joinpath("global-notes.md").read_text() == "New shared baseline\n"
     audit_root = tmp_path / "controller-evidence"
     assert len(_copy_agent_audit(tmp_path / "runs", audit_root)) == 2
     assert len(list(audit_root.rglob("prompt-*.md"))) == 3
     assert len(list(audit_root.rglob("result.json"))) == 2
-    assert _provider_event_summary(audit_root)["event_type_counts"] == {"turn_completed": 3}
+    assert _provider_event_summary(audit_root)["event_type_counts"] == {"turn_completed": 3, "llm_profile_started": 3}

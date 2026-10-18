@@ -8,7 +8,7 @@ from threading import Lock
 import time
 from typing import Literal
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from aichiver.db.enums import ApexDomainStatus
@@ -31,7 +31,10 @@ _DUE = (
     .outerjoin(ApexDomain, ApexDomain.id == CrawlPlan.apex_domain_id)
     .where(
         SiteAiPackage.is_active.is_(True),
-        or_(CrawlPlan.apex_domain_id.is_(None), ApexDomain.status == ApexDomainStatus.ACTIVE),
+        or_(CrawlPlan.apex_domain_id.is_(None), and_(
+            ApexDomain.status == ApexDomainStatus.ACTIVE,
+            ApexDomain.site_ai_package_waiting.is_(False),
+        )),
         CrawlPlan.enabled.is_(True),
         CrawlPlan.next_run_at <= DATABASE_PROJECT_SECOND,
     )

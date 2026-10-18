@@ -56,8 +56,8 @@ class FrontendRuntime:
     def resolve_action(self, session: Session, name: str, revision: str) -> FrontendRelease:
         return self._at_revision(session, name, revision, FrontendRevisionChanged)
 
-    def read_asset(self, release: FrontendRelease, asset_path: str) -> FrontendAsset:
-        return self.storage.read(release.package_id, release.revision, asset_path)
+    def resolve_asset(self, release: FrontendRelease, asset_path: str) -> FrontendAsset:
+        return self.storage.resolve(release.package_id, release.revision, asset_path)
 
     def _at_revision(
         self, session: Session, name: str, revision: str, stale: type[Exception],

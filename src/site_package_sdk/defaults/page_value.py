@@ -31,11 +31,11 @@ def observe_page_value_hook(
     """
 
     del script
-    document = _eligible_html_document(state)
-    if document is None:
-        return state
     snapshot = operation_learning_snapshot()
     if not operation_predicts(snapshot):
+        return state
+    document = _eligible_html_document(state)
+    if document is None:
         return state
     try:
         extraction = extract_vocabulary_page_features(

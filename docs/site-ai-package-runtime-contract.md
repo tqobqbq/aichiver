@@ -11,6 +11,10 @@
 一个单 worker `serve` 进程的 `AppResources` 拥有唯一 `PackageRuntime`。resident coordinator、HTTP routes、
 workflow 共用它，在线 CLI 只请求窄 operator HTTP API，不创建自己的 Runtime。
 
+模型回合内的候选工具 `--validate` 保留短命独立 Runtime/Engine/HostResources，真实执行 import、prepare、trial
+并回滚根事务。它与提交后的 exact-commit validation、activation prepare 分别覆盖不同阶段，不互相替代。
+工具不持有第二个 coordinator 或 learning model，资源统一属于需要比较方案并验证的架构调整。
+
 | 源文件 | 入口 | 加载与执行 |
 |---|---|---|
 | `router.py`，必需 | `select(url, function_name, kwargs)` | Cell 启动时导入；选择 package 内对象并直接执行 |
@@ -53,6 +57,9 @@ job refs 与 immutable package revision refs 只维持 Git 对象可达性。com
 最小验证检查 source root、必需固定文件和存在的可选固定文件为普通路径，然后在一次性 Cell 真实 import router、
 lifecycle 及存在的 frontend/periodic，执行 `prepare → trial`。未被这些入口 import 的文件不单独扫描。
 `frontend.json` 存在时解析实际需要的 `name` 和 `static_root`；缺失表示不注册 frontend。
+
+平台表定义由当前代码创建，修改 schema 后重建。生成脚本和工具不得删除、重命名或修改主项目表结构
+（包括列、约束、索引与所属序列）；当前表名由 metadata 与迁移表自动注入 prompt。package 可管理自建业务表。
 
 package 可以直接 import 标准库、第三方依赖和 `aichiver.*`。推荐通过 `site_package_sdk` 使用稳定接口；内部导入
 由 package 自行承担变更成本。平台不建立 AST import 闭包、静态签名适配或逐文件注册表。
@@ -171,7 +178,8 @@ package 的 Cell，并持续保留 blocked 状态。整个上下文期间该 pac
 activation、delete 复用此边界。
 
 已有 package 的 change/reuse/repair 在开始 authoring 前持久化为 inactive，并持续持有 drain 到 review 结束。
-重启后也不能因内存标记消失而加载旧代码。reject/cancel 恢复旧 current，activation 提交新 current；退出 drain 后
+重启后也不能因内存标记消失而加载旧代码。普通更新的 reject/cancel 恢复旧 current；运行错误暂停不因此解除。
+activation 提交新 current 并解除故障暂停；退出 drain 后
 下一次运行才按数据库事实加载 source。activation 不在旧解释器内 reload，也不混跑 revision。
 
 activation 预先物化 exact reviewed source 的 frontend bytes；一次性 Cell 只运行 `prepare`，其宿主根事务内的 SQL 效果、
@@ -187,9 +195,9 @@ package 自建业务表不会被平台猜测性删除。
 停止排队中的调用时直接把它移出队列，不产生任何效果。运行中调用的 deadline 或外部停止由每个 Cell 的监督线程处理，
 不排在普通 RPC 后面：先标记本次调用停止并拒绝新请求和未获准提交，立即向该 Cell 的进程组发送 SIGTERM，按 shutdown
 timeout 收尾，必要时 SIGKILL；不存在先让脚本继续执行的额外宽限期。宿主取消本次 PostgreSQL driver 操作和 browser
-异步请求；嵌套跨 package 调用继承上层取消信号。其他 package 的调用不随之取消；同 package 队列中后续调用由新 Cell 执行。
-Pipe EOF、异常退出或无效消息同样进入本次调用的清理路径，并使该 Cell 退役。package 代码抛出的普通异常只失败本次调用，
-Cell 继续服务后续调用。
+异步请求；嵌套跨 package 调用继承上层取消信号。其他 package 的调用不随之取消；同 package 恢复可用后由新 Cell 执行。
+Pipe EOF、异常退出或无效消息同样进入本次调用的清理路径，并使该 Cell 退役。普通脚本异常不强制退役 Cell；
+未处理的任务错误进入下述持久暂停与诊断流程，不能仅因 Cell 仍存活就继续任务。
 
 宿主必须等受管理操作退出，再回滚未提交事务、关闭本次 browser context、归还连接和删除 scratch；清理完成才报告停止。
 不能在操作仍使用 Session 时由另一线程强行关闭它。同步 HTTP 在发送、重定向、读取正文时检查取消，并约束各阶段 timeout；
@@ -202,6 +210,28 @@ Cell 继续服务后续调用。
 可能存活到 Cell 结束。这是可信代码的生命周期管理，不是权限边界。
 不新增沙箱或权限校验；prompt 约定使用 SDK，绕过 SDK 的额外效果不纳入受管理清理保证。
 
+## 运行错误处置
+
+生产 Runtime 在最外层任务事务退出、释放 FIFO 执行位置之前，将未处理异常及调用的 entry/function、URL/URL ID、
+错误类型、消息、traceback 和 source revision 保存到 `LlmJob.runtime_error`，立即排队或合并到已有未完成 workflow。
+保留首次错误证据，不受成功/失败次数阈值限制，也不消耗阈值自动生成次数。跨包调用错误若未被处理，随外层任务
+进入诊断，避免另开诊断事务等待尚未结束的父事务；validation/prepare 的错误仍走候选验证和发布错误流程。
+主动取消、drain、不可用或 revision 改变不触发新的运行错误诊断。
+
+非零 package 设置 `runtime_paused=true, is_active=false`，其绑定站点的 URL、定时任务和前端动作都不可继续。
+共享 Package 0 不停用部署代码，只暂停实际出错的 apex；该 apex 的排队调用也在执行前检查状态。
+Package 0 的修复走新专用 package，原部署代码不由 LLM 修改；没有站点身份的 Package 0 调用只向调用者报告错误。
+暂停和诊断在独立短事务中保存；已提交数据保留，本次失败事务回滚，文件/网络等外部效果不回滚。
+
+LLM 获得实际错误后可以：
+
+- `submit`：修复候选，沿 exact-commit validation、人工审核、activation 生效后解除暂停。
+- `resume`：仅限尚未提交候选的运行错误诊断，说明原发布版无需改代码的依据，恢复同一个 current；候选修改丢弃，
+  理由保存到 `LlmJob.resolution`。这不是跳过候选验证的发布入口。
+- `refuse`：无法证明可修复或继续时保持暂停。provider 失败、Reject 和 Cancel 同样不解除故障暂停。
+
+修复失败可经现有显式重试继续；重启、释放 drain 或一次 LLM 调用结束都不代表原错误已解决。
+
 ## URL、discovery、Learning 与 frontier
 
 URL 使用唯一 `canonical_wire_url` identity。GET 的冷身份存入 `get_urls`，processing、fetch、suppression 和 score
@@ -209,7 +239,7 @@ URL 使用唯一 `canonical_wire_url` identity。GET 的冷身份存入 `get_url
 skipped/deferred/cancel 不增加这两个计数。计数与自动 authoring 判断在调用方同一短事务内、apex 行锁下完成。
 
 自动策略默认使用 `5 * success + 1 * failure` 和阈值 `50,200,500`。只有自动创建增加 automatic count；人工 job
-不消耗次数。已有未完成 job 或等待 package 更新时不重复创建。
+不消耗次数。已有未完成 job 或等待 package 更新时不重复创建。该阈值策略与上述立即运行错误诊断分开。
 
 标准 fetch hook 只观察 selected frontier URL 的 canonical GET。成功观察随 package 根事务保存；其他 URL、POST、
 自建 client、browser 和后续解析异常不自动成为该 GET 的标准 fetch 事实。`urls.suppress/unsuppress` 仍写本次根事务。
@@ -269,9 +299,15 @@ Capture 内容由 package 显式调用 SDK `archive`（含 `archive.store_artifa
 `capture_url` 执行，package 可以抓取、改变保存方式或不保存；Package 0 的 blacklist 路径不发起抓取。
 API、CLI、seed 不直接构造正文持久化流程。
 
-`archive.store_response` 无条件新增 Capture；`store_response_if_changed` 在相同 URL/request identity 下加锁，
-比较规范化后的 request/response bytes、content type、status 和 final URL；相同则返回原 `CaptureRef` 与
-`created=False`。两者共享唯一第一方 `CaptureWriter`，Artifact bytes 按内容身份去重并在数据库提交前满足存储持久化要求。
+`archive.store(response, *, if_changed=False)` 接受 `FetchedResponse`，
+由宿主唯一第一方 `CaptureWriter` 保存。它始终返回 `ArchiveStoreResult(capture, created)`，默认无条件新增 Capture；
+`if_changed=True` 在相同 URL/request identity 下加锁，比较规范化后的 request/response bytes、content type、status
+和 final URL，相同则返回原 `CaptureRef` 与 `created=False`。默认 process 的 fetch 和 archive hooks 分开执行，
+archive hook 复用同一保存入口；移除 archive hook 即不创建 Capture。Artifact bytes 按内容身份去重并在数据库提交前满足存储持久化要求。
+
+`FetchedResponse.finished_at/elapsed_ns` 由 SDK HTTP 的实际请求至完整 body 读取、或 browser 的导航至页面快照完成测得，
+不包含配额等待、解析、转换和入库。获取后的处理或 postprocess hook 使用 `with_content()` 转换内容并保留获取时的时间，writer 由此编码 Capture ID。
+合成响应默认使用构造时刻和零耗时；第三方网络库不会自动提供测量结果。默认 `capture_url` 仍返回结果中的 `CaptureRef`。
 
 Capture 去重比较的是保存表示，站点自己的无价值动态字段应先被规范化。站点原生对象/版本 identity 和 Capture identity
 各有职责；不为每条业务记录另造 source digest。GET/POST 始终使用 `CaptureRef(kind="get" | "post", id=...)`，
@@ -288,6 +324,9 @@ activation 不运行构建。没有 release manifest 表、旧版本保留期或
 页面保持同源，普通地址重定向到 revision 地址。action 的受控名称对应 frontend 模块公开函数，以 `payload` 传入
 JSON 参数，可返回普通 JSON 值或 `FrontendActionResult`，action 在该 package 的 Cell 中按 FIFO 执行。非 current 静态请求返回 410，
 action 返回 409；失败或 action outcome indeterminate 不触发自动重试。激活结果明确后清理非 current 文件，失败遗留由显式维护回收。
+GET/HEAD `/_read/{path}` 直接调用 `frontend.read(path=..., query=...)`，返回 `RenderResult` 的本地 HTML/JSON/媒体字节。
+不要求 Capture；业务表与 Artifact 可直接服务前端。read 与 action 共用 revision/FIFO/事务生命周期，read 约定不修改数据、不回源；
+非 current read 返回 409。动态结果使用 no-store，资源保留路径包含 `_read`。
 Package 0 使用 `deployment`，应用取得 leadership 后在启动时重新物化文件；静态响应使用 `no-store` 且不发送 ETag，避免跨部署复用旧内容。
 
 SDK 的 HTML、JSON、text 默认管线和

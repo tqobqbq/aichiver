@@ -94,3 +94,31 @@ def test_link_feature_identity_is_reversible_and_collision_free() -> None:
     assert decoded.channel == int(FeatureNamespace.ANCHOR)
     assert decoded.value == "word:river"
     assert index != link_feature_index(FeatureNamespace.ANCHOR, "word:stream")
+
+
+def test_dynamic_name_is_added_as_neutral_evidence_on_the_next_extraction() -> None:
+    evidence = _link('<main><a href="/story">福沢祐巳の紹介</a></main>')
+    old = KeywordMatcherSnapshot(version="old")
+    new = KeywordMatcherSnapshot(version="new", domain_terms=("福沢祐巳",))
+    served = extract_html_link_features(evidence, matcher=old)
+    updated = extract_html_link_features(evidence, matcher=new)
+    base_words = {index for index in served.indices if decode_feature_key(index).value.startswith("word:")}
+
+    assert base_words.issubset(updated.indices)
+    assert link_feature_index(FeatureNamespace.ANCHOR, "domain:福沢祐巳") in updated.indices
+    assert link_feature_index(FeatureNamespace.ANCHOR, "domain:福沢祐巳") not in served.indices
+    assert extract_html_link_features(evidence, matcher=old) == served
+
+
+def test_long_anchor_keeps_fallback_lengths_and_tail_content() -> None:
+    text = "".join(chr(0x4e00 + offset) for offset in range(100)) + "福沢祐巳"
+    evidence = _link(f'<main><a href="/story">{text}</a></main>')
+    vector = extract_html_link_features(evidence)
+    values = {
+        decoded.value for index in vector.indices
+        if (decoded := decode_feature_key(index)).channel == FeatureNamespace.ANCHOR
+    }
+    fallback = {value.removeprefix("ngram:") for value in values if value.startswith("ngram:")}
+
+    assert {len(value) for value in fallback} == {2, 3, 4}
+    assert any("祐巳" in value for value in values)

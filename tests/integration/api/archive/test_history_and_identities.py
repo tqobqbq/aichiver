@@ -302,3 +302,24 @@ def test_archive_history_validates_cursor_and_filters(client_and_session) -> Non
     ]
     assert invalid.status_code == 400
     assert missing.status_code == 404
+
+
+@pytest.mark.parametrize("endpoint, params", [
+    ("/api/archive/history", {"url": "https://example.com/page?x=1"}),
+    ("/api/archive/urls", {"q": "example.com"}),
+])
+def test_corrupt_next_page_does_not_block_the_displayed_page(client_and_session, endpoint, params):
+    client, db = client_and_session
+    _seed_history(db)
+    db.get(PostCapture, POST_1_ID).request_artifact_id = pack_artifact_id(9, 0)
+    db.commit()
+
+    first = client.get(endpoint, params={**params, "limit": 1})
+    assert first.status_code == 200
+    page = first.json()
+    assert [item["kind"] for item in page["items"]] == ["get"]
+    assert page["has_more"] is True
+
+    next_page = client.get(endpoint, params={**params, "limit": 1, "cursor": page["next_cursor"]})
+    assert next_page.status_code == 503
+    assert next_page.json()["detail"] == "archive capture graph unavailable"

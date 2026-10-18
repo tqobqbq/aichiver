@@ -15,14 +15,13 @@ from heapq import merge
 
 import regex
 
-from aichiver.extract.primitives.lexical import normalize_text, term_occurrence_spans
+from aichiver.extract.primitives.lexical import grapheme_spans, normalize_text, term_occurrence_spans
 from aichiver.extract.primitives.unicode_scripts import has_no_space_content
 
 
 MAX_TERM_CODEPOINTS = 255
 MAX_TERM_BYTES = 512
 
-_GRAPHEME = regex.compile(r"\X")
 _LETTER_OR_NUMBER = regex.compile(r"[\p{L}\p{N}]")
 _LINE_BREAK = regex.compile(r"\R")
 _CONNECTORS = frozenset(("-", "‐", "'", "’", "_", "・", "·"))
@@ -44,7 +43,7 @@ class TermOccurrence:
 
 @dataclass(frozen=True, slots=True)
 class TokenizedText:
-    """Text exposure and the tokenizer's lazy, ordered occurrence stream."""
+    """Text exposure and a repeatable, lazy, ordered occurrence iterable."""
 
     units: int
     occurrences: Iterable[TermOccurrence]
@@ -59,6 +58,23 @@ class _Atom:
     join: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class _Occurrences:
+    text: str
+    atoms: list[_Atom]
+    parameters: TokenizationParameters
+    tracked_terms: tuple[str, ...]
+
+    def __iter__(self) -> Iterator[TermOccurrence]:
+        automatic = _occurrences(self.text, self.atoms, self.parameters)
+        if not self.tracked_terms or not self.atoms:
+            return automatic
+        return _unique_occurrences(merge(
+            automatic, _tracked_occurrences(self.text, self.atoms, self.tracked_terms),
+            key=lambda occurrence: occurrence.end_unit,
+        ))
+
+
 def _normalize(text: str) -> str:
     return normalize_text(text, preserve_newlines=True)
 
@@ -66,18 +82,18 @@ def _normalize(text: str) -> str:
 def _atoms(text: str) -> tuple[int, list[_Atom]]:
     atoms: list[_Atom] = []
     units = 0
-    for match in _GRAPHEME.finditer(text):
-        grapheme = match.group()
+    for start, end in grapheme_spans(text):
+        grapheme = text[start:end]
         if not _LETTER_OR_NUMBER.search(grapheme):
             continue
         units += 1
         no_space = has_no_space_content(grapheme)
         previous = atoms[-1] if atoms else None
-        gap = text[previous.end : match.start()] if previous else None
+        gap = text[previous.end : start] if previous else None
         if previous and not no_space and not previous.no_space and gap == "":
             atoms[-1] = _Atom(
                 previous.start,
-                match.end(),
+                end,
                 previous.graphemes + 1,
                 units,
                 False,
@@ -86,8 +102,8 @@ def _atoms(text: str) -> tuple[int, list[_Atom]]:
         else:
             atoms.append(
                 _Atom(
-                    match.start(),
-                    match.end(),
+                    start,
+                    end,
                     1,
                     units,
                     no_space,
@@ -210,14 +226,7 @@ def tokenize_text(
     tracked = _tracked_vocabulary(tracked_terms)
     normalized = _normalize(text)
     units, atoms = _atoms(normalized)
-    automatic = _occurrences(normalized, atoms, params)
-    if not tracked or not units:
-        return TokenizedText(units, automatic)
-    combined = merge(
-        automatic, _tracked_occurrences(normalized, atoms, tracked),
-        key=lambda occurrence: occurrence.end_unit,
-    )
-    return TokenizedText(units, _unique_occurrences(combined))
+    return TokenizedText(units, _Occurrences(normalized, atoms, params, tracked))
 
 
 __all__ = [

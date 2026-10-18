@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+import weakref
 from dataclasses import replace
 
 import pytest
 
-from aichiver.authoring.adapters import cli
+from aichiver.authoring.adapters import claude_cli, cli
 from aichiver.authoring.generation.terminal import control_envelope_schema
 from aichiver.authoring.llm import AdapterContext, LLMConfig, LLMError, LLMRequest, create_llm_adapter
 from aichiver.infra.process.tree import AuthoringProcessCancelled
@@ -127,6 +128,8 @@ def test_claude_uses_local_settings_stdin_schema_and_explicit_session(turn, tmp_
     "result",
     [
         {**_RESULT, "structured_output": {"action": "finish", "reason": "wrong"}},
+        {**_RESULT, "structured_output": {"action": "submit", "reason": " \t\n"}},
+        {**_RESULT, "structured_output": {"action": "submit", "reason": "ready", "extra": True}},
         {**_RESULT, "structured_output": []},
         {key: value for key, value in _RESULT.items() if key != "structured_output"},
         {**_RESULT, "subtype": "error_during_execution", "is_error": True},
@@ -154,7 +157,7 @@ def test_provider_failures_keep_usage_and_shared_recovery_classification(
     adapter, *_ = _adapter(tmp_path, monkeypatch, [*_EVENTS[:-1], error], returncode=code)
     with pytest.raises(LLMError) as caught:
         adapter.run(turn)
-    assert caught.value.recoverable
+    assert caught.value.recoverable is (category != "authentication")
     assert caught.value.metrics.failure_category == category
     assert caught.value.metrics.input_tokens == 45
 
@@ -166,12 +169,11 @@ def test_interruption_retains_partial_measurements_without_duplicate_tools(
     adapter, *_ = _adapter(tmp_path, monkeypatch)
 
     def interrupted(argv, **kwargs):
-        output = _stdout(_EVENTS[:-1])
+        for line in _stdout(_EVENTS[:-1]).splitlines(keepends=True):
+            kwargs["stdout_line_observer"](line)
         if cancelled:
-            error = AuthoringProcessCancelled("cancelled")
-            error.output = output
-            raise error
-        raise subprocess.TimeoutExpired(argv, 1, output=output)
+            raise AuthoringProcessCancelled("cancelled")
+        raise subprocess.TimeoutExpired(argv, 1)
 
     monkeypatch.setattr(cli, "run_process_tree", interrupted)
     with pytest.raises(AuthoringProcessCancelled if cancelled else LLMError) as caught:
@@ -180,6 +182,51 @@ def test_interruption_retains_partial_measurements_without_duplicate_tools(
     assert metrics.input_tokens == 45 and metrics.cached_input_tokens == 30
     assert metrics.output_tokens == 0 and metrics.usage_status == "partial"
     assert metrics.tool_call_count == 1 and metrics.timed_out is not cancelled
+
+
+def test_cli_events_are_decoded_once_for_callbacks_metrics_and_final_value(turn, tmp_path, monkeypatch):
+    adapter, *_ = _adapter(tmp_path, monkeypatch)
+    decoded = []
+    decode = cli.strict_json_loads
+
+    def record(raw):
+        decoded.append(raw)
+        return decode(raw)
+
+    monkeypatch.setattr(cli, "strict_json_loads", record)
+    result = adapter.run(turn)
+
+    assert len(decoded) == len(_EVENTS)
+    assert result.value == _RESULT["structured_output"]
+    assert result.metrics.tool_call_count == 1
+
+
+def test_interrupted_stream_does_not_reparse_observed_prefix(turn, tmp_path, monkeypatch):
+    adapter, *_ = _adapter(tmp_path, monkeypatch)
+    decoded = []
+    decode = cli.strict_json_loads
+
+    def record(raw):
+        decoded.append(raw)
+        return decode(raw)
+
+    def interrupted(argv, **kwargs):
+        for line in _stdout(_EVENTS[:-1]).splitlines(keepends=True):
+            kwargs["stdout_line_observer"](line)
+        # The process drain delivers the truncated tail, then timeout wins
+        # over that parser error after the process and its pipes are reclaimed.
+        with pytest.raises(LLMError, match="invalid JSON event"):
+            kwargs["stdout_line_observer"]('{"type":')
+        raise subprocess.TimeoutExpired(argv, 1)
+
+    monkeypatch.setattr(cli, "strict_json_loads", record)
+    monkeypatch.setattr(cli, "run_process_tree", interrupted)
+    with pytest.raises(LLMError) as caught:
+        adapter.run(turn)
+
+    assert len(decoded) == len(_EVENTS)
+    assert caught.value.metrics.input_tokens == 45
+    assert caught.value.metrics.tool_call_count == 1
 
 
 def test_recovered_api_retry_is_not_reported_as_a_failed_turn(turn, tmp_path, monkeypatch):
@@ -215,3 +262,34 @@ def test_claude_requires_containment_and_does_not_launch_expired_or_cancelled_tu
     context.cancel_event.set()
     with pytest.raises(AuthoringProcessCancelled):
         adapter.run(turn)
+
+
+def test_claude_collector_releases_assistant_payload_but_keeps_deduplication(turn):
+    class Event(dict):
+        pass
+
+    events = claude_cli._ClaudeEvents(turn)
+    event = Event(_ASSISTANT)
+    event["message"] = {**_ASSISTANT["message"], "content": [
+        *_ASSISTANT["message"]["content"], {"type": "text", "text": "x" * 65536},
+    ]}
+    reference = weakref.ref(event)
+    events.consume(event)
+    events.consume(event)
+    del event
+    assert reference() is None
+    metrics = events.metrics(False, None)
+    assert metrics.input_tokens == 45 and metrics.tool_call_count == 1
+    assert metrics.output_tokens == 0 and metrics.usage_status == "partial"
+
+
+def test_subagent_tools_keep_usage_partial_and_terminal_ignores_session_totals(turn, tmp_path, monkeypatch):
+    child = {**_ASSISTANT, "parent_tool_use_id": "parent", "message": {
+        "id": "child", "usage": {"input_tokens": 900},
+        "content": [{"type": "tool_use", "id": "child-tool", "name": "Read", "input": {}}],
+    }}
+    adapter, *_ = _adapter(tmp_path, monkeypatch, [*_EVENTS[:-1], child, child, _RESULT])
+    result = adapter.run(turn)
+    assert result.metrics.input_tokens == 45 and result.metrics.output_tokens == 12
+    assert result.metrics.tool_name_counts == {"Bash": 1, "Read": 1}
+    assert result.metrics.usage_status == "partial"

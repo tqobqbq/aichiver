@@ -27,6 +27,16 @@ def bootstrap_database(db: Session, *, storage: LocalArtifactStorage) -> dict[st
     storage.ensure_empty_packfile()
     for model, values in _REQUIRED_ROWS:
         db.execute(insert(model).values(**values).on_conflict_do_nothing())
+    from aichiver.authoring.execution_policy import default_execution_policy
+    from aichiver.config import get_settings
+    from aichiver.db.models import LlmExecutionPolicy
+
+    settings = get_settings()
+    db.execute(insert(LlmExecutionPolicy).values(
+        id=1, document=default_execution_policy(
+            settings.site_ai_llm, settings.site_ai_turn_timeout_seconds,
+        ).model_dump(mode="json"),
+    ).on_conflict_do_nothing())
     db.commit()
     return {"default_package_id": 0, "empty_artifact_file_id": 0, "empty_artifact_id": 0}
 

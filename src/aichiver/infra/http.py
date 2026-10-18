@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from http.cookiejar import Cookie
 import math
 from threading import Lock
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from site_package_sdk import FetchRequest, FetchedResponse
+from aichiver.infra.proxy_pool import resolve_proxy
 
 from aichiver.capture.politeness.contracts import RateLimitDeferred
 from aichiver.capture.request_cost import request_cost_for_url
@@ -136,15 +138,7 @@ class DirectHttpClient:
         return client
 
     def _resolve_proxy(self, proxy_url: str | None, proxy_route: str | None) -> str | None:
-        if proxy_route is None:
-            return proxy_url
-        if proxy_url is not None:
-            raise ValueError("proxy_route and proxy_url are mutually exclusive")
-        if proxy_route == "direct":
-            return ""
-        if not isinstance(proxy_route, str) or proxy_route not in self._proxy_routes:
-            raise ValueError(f"unknown proxy route: {proxy_route!r}")
-        return self._proxy_routes[proxy_route]
+        return resolve_proxy(self._proxy_routes, proxy_url=proxy_url, proxy_route=proxy_route)
 
     def get(
         self,
@@ -223,12 +217,13 @@ class DirectHttpClient:
             cookies=_request_cookies(fetch.cookies, requested_url=requested),
             **request_kwargs,
         )
-        sent_count = 0
+        first_request = True
+        started_ns = 0
 
         def before_send(outbound: httpx.Request) -> None:
-            nonlocal sent_count
+            nonlocal first_request, started_ns
             self._bound_timeout(outbound)
-            if state.reserve_request is not None and sent_count == 0:
+            if state.reserve_request is not None and first_request:
                 url = canonical_wire_url(str(outbound.url))
                 while True:
                     self._bound_timeout(outbound)
@@ -245,7 +240,7 @@ class DirectHttpClient:
                         or retry_after >= remaining
                     ):
                         raise RateLimitDeferred(
-                            extract_apex_domain(url), retry_after, request_cost_for_url(url), sent_count,
+                            extract_apex_domain(url), retry_after, request_cost_for_url(url),
                         )
                     # A denied reservation has already released its database
                     # lock. Wait locally, then compete for admission again;
@@ -257,7 +252,10 @@ class DirectHttpClient:
                         if delay <= 0:
                             break
                         time.sleep(min(delay, 0.05))
-            sent_count += 1
+            if first_request:
+                # Quota waiting precedes the measured transfer; redirects share its clock.
+                started_ns = time.monotonic_ns()
+                first_request = False
 
         hooks = client.event_hooks["request"]
         hooks.append(before_send)
@@ -273,6 +271,8 @@ class DirectHttpClient:
                 chunks.append(chunk)
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
+            finished_at = datetime.now(UTC)
+            elapsed_ns = time.monotonic_ns() - started_ns
             return _fetched_response(
                 response,
                 body=b"".join(chunks),
@@ -280,6 +280,8 @@ class DirectHttpClient:
                 method=fetch.method,
                 request_body=fetch.body if fetch.method == "POST" else None,
                 request_content_type=fetch.content_type,
+                finished_at=finished_at,
+                elapsed_ns=elapsed_ns,
             )
         finally:
             response.close()
@@ -309,15 +311,9 @@ def _request_cookies(
     *,
     requested_url: str,
 ) -> httpx.Cookies:
-    if type(cookies) is not tuple:
-        raise TypeError("cookies must be a tuple")
     request_host = httpx.URL(requested_url).host
-    if request_host is None:
-        raise ValueError("cookie request URL has no host")
     result = httpx.Cookies()
     for index, item in enumerate(cookies):
-        if not isinstance(item, Mapping):
-            raise TypeError(f"cookie {index} must be a mapping")
         name = _cookie_text(item.get("name"), f"cookie {index} name")
         value = _cookie_text(
             item.get("value"),
@@ -421,6 +417,8 @@ def _fetched_response(
     method: str,
     request_body: bytes | None,
     request_content_type: str | None,
+    finished_at: datetime,
+    elapsed_ns: int,
 ) -> FetchedResponse:
     cookies = tuple(_response_cookie(cookie) for cookie in response.cookies.jar)
     return FetchedResponse(
@@ -434,6 +432,8 @@ def _fetched_response(
         final_url=canonical_wire_url(str(response.url)),
         headers=dict(response.headers),
         cookies=cookies,
+        finished_at=finished_at,
+        elapsed_ns=elapsed_ns,
     )
 
 

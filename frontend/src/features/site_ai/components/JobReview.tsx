@@ -3,7 +3,6 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 import { siteAiApi, siteAiKeys } from '../api';
 import type { SiteAiReviewAction } from '../types';
 import {
-  isCompleteSiteAiDiff,
   mergeSiteAiCandidateFileLists,
   mergeSiteAiCandidateFilePages,
   mergeSiteAiDiffPages,
@@ -164,6 +163,9 @@ export const JobReview = ({
         >
           {currentJob ? (
             <>
+              {currentJob.manual_review_required ? <p role="status">自动审核已达到返修上限，已转人工审核。</p> : null}
+              {currentJob.review_rounds > 0 ? <p className="muted">自动返修轮数：{currentJob.review_rounds}</p> : null}
+              {currentJob.resolution ? <p className="muted">最新审核 / 处置依据：{currentJob.resolution}</p> : null}
               <dl className="kv-grid"><dt>Operation</dt><dd>{currentJob.operation}</dd><dt>Apex</dt><dd>{currentJob.apex_domain_id}</dd><dt>Target</dt><dd>{currentJob.target_package_id ?? 'not selected'}</dd><dt>Candidate commit</dt><dd><code>{currentJob.candidate_commit_oid ?? 'not validated'}</code></dd><dt>Claim epoch</dt><dd>{currentJob.claim_epoch}</dd><dt>Latest instruction</dt><dd>{currentJob.review_instruction ?? 'none'}</dd></dl>
               {candidateCommitOid ? <details className="detail-section" open><summary>Candidate diff</summary><QueryState loading={jobDiff.isPending} error={diffContent.error ?? (!jobDiff.data ? jobDiff.error : null)} onRetry={() => void jobDiff.refetch()}><div className="package-file-heading"><span>{formatBytes(diffContent.value?.content_bytes)} / {formatBytes(diffContent.value?.total_bytes)} · base {diffContent.value?.base_commit_oid?.slice(0, 12) ?? 'empty'}</span></div><pre className="diff-block">{diffContent.value?.content ?? ''}</pre><CursorLoadMore hasMore={jobDiff.hasNextPage} loading={jobDiff.isFetchingNextPage} error={cursorLoadError(jobDiff)} onLoad={() => void jobDiff.fetchNextPage()} onRetry={() => void jobDiff.fetchNextPage()} label="Load next diff range" /></QueryState></details> : null}
               {candidateCommitOid ? <QueryState loading={candidateFiles.isPending} error={fileList.error ?? (!candidateFiles.data ? candidateFiles.error : null)} empty={fileList.value?.total === 0} emptyLabel="Candidate has no files" onRetry={() => void candidateFiles.refetch()}><div className="package-file-heading"><h3>Candidate files</h3><span>{fileList.value?.loaded ?? 0} / {fileList.value?.total ?? 0} · commit {fileList.value?.commitOid?.slice(0, 12) ?? '…'}</span></div><FileBrowser items={fileItems} selected={selectedFile} onSelect={setSelectedFile} content={fileContent.value} loading={candidateFile.isPending} hasMoreItems={candidateFiles.hasNextPage} loadingMoreItems={candidateFiles.isFetchingNextPage} itemsError={cursorLoadError(candidateFiles)} onMoreItems={() => void candidateFiles.fetchNextPage()} hasMoreContent={candidateFile.hasNextPage} loadingMoreContent={candidateFile.isFetchingNextPage} contentError={fileContent.error ?? candidateFile.error} onMoreContent={() => void candidateFile.fetchNextPage()} onRetryContent={() => void candidateFile.refetch()} /></QueryState> : null}
@@ -171,9 +173,14 @@ export const JobReview = ({
                 {allowed.has('modify') ? <label className="field grow"><span>Modification instruction</span><input value={reviewInstruction} onChange={(event) => setReviewInstruction(event.target.value)} /></label> : null}
                 {allowed.has('modify') ? <button type="button" disabled={reviewJob.isPending || !reviewInstruction.trim()} onClick={() => reviewJob.mutate({ action: 'modify' })}>Request changes</button> : null}
                 {allowed.has('reject') ? <button className="secondary" type="button" disabled={reviewJob.isPending} onClick={() => window.confirm('Reject this candidate?') && reviewJob.mutate({ action: 'reject' })}>Reject</button> : null}
-                {allowed.has('accept') ? <button type="button" disabled={reviewJob.isPending || !isCompleteSiteAiDiff(diffContent.value) || Boolean(diffContent.error || jobDiff.error)} onClick={() => window.confirm('Accept this candidate and begin publication?') && reviewJob.mutate({ action: 'accept' })}>Accept</button> : null}
+                {allowed.has('accept') ? <button type="button" disabled={reviewJob.isPending || Boolean(diffContent.error || jobDiff.error)} onClick={() => window.confirm('Accept this candidate and begin publication?') && reviewJob.mutate({ action: 'accept' })}>Accept</button> : null}
                 {allowed.has('cancel') ? <button className="secondary" type="button" disabled={cancelJob.isPending} onClick={() => cancelJob.mutate()}>Cancel</button> : null}
               </div>
+              {allowed.has('accept') && !diffContent.error && !jobDiff.error && (!diffContent.value || diffContent.value.has_more) ? (
+                <p role="status">{diffContent.value
+                  ? `${formatBytes(diffContent.value.total_bytes - diffContent.value.content_bytes)} of this diff has not been loaded. You can accept the candidate now or load the remaining changes.`
+                  : 'The diff has not been loaded. You can accept the candidate or wait to review the changes.'}</p>
+              ) : null}
             </>
           ) : null}
         </QueryState>

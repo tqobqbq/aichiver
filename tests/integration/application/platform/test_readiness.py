@@ -10,7 +10,8 @@ from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.config import get_settings
 from aichiver.db.bootstrap import bootstrap_database
 from aichiver.db.models import ApexDomain, FullDomain, GetUrl, SiteAiPackage
-from aichiver.db.schema_status import FINAL_SCHEMA_REVISION, reset_schema
+from aichiver.db.schema import FINAL_SCHEMA_REVISION
+from aichiver.db.reset import reset_schema
 from aichiver.url_identity import path_digest
 
 
@@ -45,7 +46,7 @@ def test_light_and_deep_readiness_of_a_bootstrapped_schema(postgres_engine: sa.E
         "checks": {"db_schema_ready": True, "artifact_bootstrap_ready": True, "default_package_active": True},
     }
     assert "storage" not in light
-    assert deep["db_schema"]["structure_ready"] is True
+    assert deep["db_schema"] == light["db_schema"]
     assert deep["storage"]["status"] == "healthy"
     assert deep["execution_readiness"]["status"] == "ready"
     assert deep["execution_readiness"]["checks"]["frontier_state_complete"] is True

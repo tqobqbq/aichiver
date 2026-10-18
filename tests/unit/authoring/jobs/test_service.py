@@ -228,6 +228,17 @@ def test_cancel_interrupts_generation_before_restoring_old_package(
 
     env = workflow
     started, cancelled = Event(), Event()
+    finishes, discards = [], []
+    finish = AuthoringJobRepository.finish
+    discard = env.workspaces.discard_job
+
+    def finish_once(store, job_id, **kwargs):
+        finishes.append(job_id)
+        return finish(store, job_id, **kwargs)
+
+    def discard_once(job_id):
+        discards.append(job_id)
+        return discard(job_id)
 
     def blocking_turn(request):
         started.set()
@@ -239,6 +250,8 @@ def test_cancel_interrupts_generation_before_restoring_old_package(
 
     monkeypatch.setattr(env.generator, "generate", blocking_turn)
     monkeypatch.setattr(env.generator, "cancel", lambda job_id: cancelled.set())
+    monkeypatch.setattr(AuthoringJobRepository, "finish", finish_once)
+    monkeypatch.setattr(env.workspaces, "discard_job", discard_once)
     job = env.begin()
     with ThreadPoolExecutor(max_workers=1) as pool:
         running = pool.submit(env.service.run_once, job.job_id)
@@ -252,6 +265,100 @@ def test_cancel_interrupts_generation_before_restoring_old_package(
         assert db.get(SiteAiPackage, 1).is_active
         assert not db.get(ApexDomain, 1).site_ai_package_waiting
     assert not env.runtime.blocked
+    assert finishes == discards == [job.job_id]
+    assert env.runtime.events == [("drain", 1, True), ("release", 1)]
+
+
+@pytest.mark.parametrize("failure", ["finish", "commit_ack", "cleanup"])
+def test_cancel_recovers_failed_worker_settlement(workflow, monkeypatch, failure):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from aichiver.authoring.job_models import CoordinationCommitOutcomeUnknown
+
+    env = workflow
+    started, cancelled = Event(), Event()
+    finishes, discards = [], []
+    finish = AuthoringJobRepository.finish
+    commit = env.sessions.class_.commit
+    discard = env.workspaces.discard_job
+
+    def blocking_turn(request):
+        started.set()
+        assert cancelled.wait(5)
+        with env.sessions() as db:
+            assert not db.get(SiteAiPackage, 1).is_active
+        raise RuntimeError("authoring turn cancelled")
+
+    def interrupted_finish(store, job_id, **kwargs):
+        finishes.append(job_id)
+        if len(finishes) == 1 and failure == "finish":
+            raise RuntimeError("finish temporarily unavailable")
+        result = finish(store, job_id, **kwargs)
+        if len(finishes) == 1 and failure == "commit_ack":
+            store.db.info["lose_cancel_ack"] = True
+        return result
+
+    def interrupted_commit(db):
+        commit(db)
+        if db.info.pop("lose_cancel_ack", False):
+            raise ConnectionError("commit acknowledgement lost")
+
+    def interrupted_discard(job_id):
+        discards.append(job_id)
+        if len(discards) == 1 and failure == "cleanup":
+            raise OSError("workspace temporarily unavailable")
+        return discard(job_id)
+
+    monkeypatch.setattr(env.generator, "generate", blocking_turn)
+    monkeypatch.setattr(env.generator, "cancel", lambda job_id: cancelled.set())
+    monkeypatch.setattr(AuthoringJobRepository, "finish", interrupted_finish)
+    monkeypatch.setattr(env.sessions.class_, "commit", interrupted_commit)
+    monkeypatch.setattr(env.workspaces, "discard_job", interrupted_discard)
+    job = env.begin()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(env.service.run_once, job.job_id)
+        assert started.wait(5)
+        result = env.service.cancel(job.job_id)
+        if failure == "cleanup":
+            assert running.result(timeout=2)
+        else:
+            error = CoordinationCommitOutcomeUnknown if failure == "commit_ack" else RuntimeError
+            with pytest.raises(error):
+                running.result(timeout=2)
+
+    assert result.state == "cancelled"
+    assert len(finishes) == (1 if failure == "cleanup" else 2)
+    assert len(discards) == (2 if failure == "cleanup" else 1)
+    assert env.runtime.events == [("drain", 1, True), ("release", 1)]
+    assert not env.repository.job_claim_refs(job.job_id)
+    assert not env.workspaces.layout.candidate(job.job_id).exists()
+    with env.sessions() as db:
+        assert db.get(SiteAiPackage, 1).is_active
+        assert db.get(SiteAiPackage, 1).current_commit_oid == env.initial
+        assert not db.get(ApexDomain, 1).site_ai_package_waiting
+
+
+@pytest.mark.parametrize("restore_drain", [False, True])
+def test_reconcile_reuses_review_snapshot_without_point_reads(
+    workflow, monkeypatch, restore_drain,
+):
+    env = workflow
+    job = env.begin()
+    env.service.run_once(job.job_id)
+    if restore_drain:
+        env.service._release_drain(job.job_id)
+    events = len(env.runtime.events)
+
+    def unnecessary_read(*args, **kwargs):
+        pytest.fail("stable review needs neither a point read nor run_once")
+
+    monkeypatch.setattr(AuthoringJobRepository, "get_job", unnecessary_read)
+    monkeypatch.setattr(env.service, "run_once", unnecessary_read)
+    env.service.reconcile()
+    env.service.reconcile()
+    assert env.runtime.blocked == {1}
+    assert len(env.runtime.events) == events + int(restore_drain)
 
 
 def test_reconcile_finishes_cancel_that_committed_before_process_exit(workflow):
@@ -429,7 +536,6 @@ def test_publication_reclaims_only_noncurrent_frontend_bytes(
     with env.sessions() as db:
         package = db.get(SiteAiPackage, 1)
         package.frontend_registered_name = "console"
-        package.frontend_static_root = "frontend"
         db.commit()
     generate = env.generator.generate
 

@@ -74,30 +74,42 @@ def url_capture_history(
         )
     except CursorError as exc:
         raise cursor_http_error(exc) from exc
-    items: list[dict[str, object]] = []
+    candidates: list[tuple[int, int, int]] = []
+    url_ids_by_kind: dict[str, set[int]] = {}
     for kind_order, (kind, urls) in enumerate((("get", get_urls), ("post", post_urls))):
         if not urls or capture_kind not in {"all", kind}:
             continue
         url_ids = {int(row.id) for row in urls}
+        url_ids_by_kind[kind] = url_ids
         capture_ids = archive_queries.history_capture_ids(
             db, kind=kind, url_ids=url_ids, kind_order=kind_order,
             http_status=http_status, from_second=from_second,
             to_second=to_second, before=cursor_key, limit=limit,
         )
-        selections = verified_capture_page(
-            db, kind=kind,
-            expected=[(capture_id, url_ids, original_url) for capture_id in capture_ids],
+        candidates.extend(
+            (unpack_capture_id(capture_id).finished_project_second, kind_order, capture_id)
+            for capture_id in capture_ids
         )
-        items.extend(_history_items(selections))
-    for item in items:
-        second = item.get("finished_at")
-        item["replay_url"] = (
-            replay_url(get_settings().app_origin, int(second), original_url)
-            if isinstance(second, int)
-            else None
-        )
-    items.sort(key=_history_key, reverse=True)
-    page = items[:limit]
+    candidates.sort(reverse=True)
+    selected = candidates[:limit]
+    selections_by_id: dict[tuple[str, int], ReplaySelection] = {}
+    for kind_order, kind in enumerate(("get", "post")):
+        expected = [
+            (capture_id, url_ids_by_kind[kind], original_url)
+            for _, order, capture_id in selected if order == kind_order
+        ]
+        if expected:
+            selections = verified_capture_page(db, kind=kind, expected=expected)
+            selections_by_id.update(
+                ((kind, selection.capture.id), selection) for selection in selections
+            )
+    page = _history_items([
+        selections_by_id[("get" if order == 0 else "post", capture_id)]
+        for _, order, capture_id in selected
+    ])
+    app_origin = get_settings().app_origin
+    for item in page:
+        item["replay_url"] = replay_url(app_origin, item["finished_at"], original_url)
     return {
         "url": original_url,
         "identities": {
@@ -105,14 +117,14 @@ def url_capture_history(
             "post_url_ids": sorted(row.id for row in post_urls),
         },
         "items": page,
-        "has_more": len(items) > limit,
+        "has_more": len(candidates) > limit,
         "next_cursor": (
             encode_cursor(
                 _CURSOR_SCOPE,
                 _history_cursor(page[-1]),
                 filters=filters,
             )
-            if len(items) > limit and page
+            if len(candidates) > limit and page
             else None
         ),
     }
@@ -163,7 +175,7 @@ def _history_items(
 
 def _history_key(item: dict[str, object]) -> tuple[int, int, int]:
     return (
-        int(item.get("finished_at") or -1),
+        item["finished_at"],
         1 if item["kind"] == "post" else 0,
         int(item["id"]),
     )

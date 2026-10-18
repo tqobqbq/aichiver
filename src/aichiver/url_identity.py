@@ -115,13 +115,13 @@ def reconstruct_persisted_url(
 
 
 def replay_url(origin: str, timestamp: int, original_url: str) -> str:
+    """Build a replay link using an origin already normalized at configuration."""
     if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
         raise ValueError("timestamp must be a non-negative Unix-seconds integer")
-    base = _validated_origin(origin)
     parts = urlsplit(original_url)
     fragment = parts.fragment
     original = canonical_wire_url(urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, "")))
-    rendered = f"{base}/render/{timestamp}/{original}"
+    rendered = f"{origin}/render/{timestamp}/{original}"
     return f"{rendered}#{_wire_fragment(fragment)}" if fragment else rendered
 
 
@@ -173,11 +173,15 @@ def _validated_url(value: str) -> SplitResult:
     return parts
 
 
-def _validated_origin(value: str) -> str:
-    parts = _validated_url(value)
-    if parts.path not in {"", "/"} or parts.query or parts.fragment:
-        raise ValueError("replay origin must not contain a path, query, or fragment")
-    return canonical_wire_url(value).rstrip("/")
+def canonical_origin(value: str) -> str:
+    """Normalize one HTTP origin with the same host rules as stored URLs."""
+    try:
+        parts = urlsplit(value)
+        if parts.path not in {"", "/"} or parts.query or parts.fragment:
+            raise ValueError("origin must not contain a path, query, or fragment")
+        return canonical_wire_url(value).rstrip("/")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid HTTP origin") from exc
 
 
 def _canonical_host(host: str) -> str:

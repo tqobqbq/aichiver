@@ -38,66 +38,6 @@ def import_edges(
     }
 
 
-def strongly_connected_components(
-    edges: dict[str, frozenset[str]],
-) -> tuple[tuple[str, ...], ...]:
-    next_index = 0
-    indices: dict[str, int] = {}
-    lowlinks: dict[str, int] = {}
-    stack: list[str] = []
-    on_stack: set[str] = set()
-    components: list[tuple[str, ...]] = []
-
-    def visit(module: str) -> None:
-        nonlocal next_index
-        indices[module] = next_index
-        lowlinks[module] = next_index
-        next_index += 1
-        stack.append(module)
-        on_stack.add(module)
-
-        for imported in sorted(edges[module]):
-            if imported not in indices:
-                visit(imported)
-                lowlinks[module] = min(lowlinks[module], lowlinks[imported])
-            elif imported in on_stack:
-                lowlinks[module] = min(lowlinks[module], indices[imported])
-
-        if lowlinks[module] != indices[module]:
-            return
-        component: list[str] = []
-        while True:
-            imported = stack.pop()
-            on_stack.remove(imported)
-            component.append(imported)
-            if imported == module:
-                break
-        components.append(tuple(sorted(component)))
-
-    for module in sorted(edges):
-        if module not in indices:
-            visit(module)
-    return tuple(sorted(components))
-
-
-def transitive_imports(
-    module: str,
-    edges: dict[str, frozenset[str]] | None = None,
-) -> frozenset[str]:
-    graph = import_edges() if edges is None else edges
-    if module not in graph:
-        raise KeyError(module)
-    reached: set[str] = set()
-    pending = list(graph[module])
-    while pending:
-        imported = pending.pop()
-        if imported == module or imported in reached:
-            continue
-        reached.add(imported)
-        pending.extend(graph[imported])
-    return frozenset(reached)
-
-
 def _module_imports(
     module: SourceModule,
     known: dict[str, SourceModule],

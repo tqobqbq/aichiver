@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager
 import logging
-from threading import Event, Lock, RLock
 import time
+from collections.abc import Callable
+from concurrent.futures import Future
+from contextlib import AbstractContextManager
+from threading import Event, Lock, RLock
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
+from aichiver.authoring.execution_policy import (
+    ExecutionPolicy,
+    Scene,
+    default_execution_policy,
+)
 from aichiver.authoring.feedback import ValidationFeedback, validation_feedback
 from aichiver.authoring.job_models import (
     CoordinationCommitOutcomeUnknown,
     GenerationDisposition,
     GenerationRequest,
     PublicationOutcomeUnknown,
+    ResumeUnchanged,
     SessionScope,
     TargetKind,
 )
@@ -71,6 +78,7 @@ class WorkflowService:
         exports: CommitExportStore,
         frontend_storage: FrontendReleaseStorage,
         generator: AuthoringService,
+        execution_policy: Callable[[], ExecutionPolicy] = default_execution_policy,
     ) -> None:
         self.session_scope = session_scope
         self.package_runtime = package_runtime
@@ -79,11 +87,12 @@ class WorkflowService:
         self.exports = exports
         self.frontend_storage = frontend_storage
         self.generator = generator
+        self.execution_policy = execution_policy
         self._operations = RLock()
         self._drains: dict[int, tuple[int, AbstractContextManager[None]]] = {}
         self._closed = False
         self._running_lock = Lock()
-        self._running: tuple[int, Event, Event] | None = None
+        self._running: tuple[int, Event, Future[tuple[JobSnapshot, bool] | None]] | None = None
 
     def run_once(self, job_id: int, *, deadline_monotonic: float | None = None) -> bool:
         self._require_open()
@@ -91,12 +100,14 @@ class WorkflowService:
         if not self._operations.acquire(timeout=timeout):
             raise TimeoutError("authoring operation deadline expired while waiting")
         try:
-            cancellation, finished = Event(), Event()
+            cancellation = Event()
+            finished: Future[tuple[JobSnapshot, bool] | None] = Future()
             with self._running_lock:
                 self._running = (job_id, cancellation, finished)
             try:
                 return self._advance(job_id, deadline_monotonic, cancellation)
             finally:
+                settled = None
                 try:
                     if (
                         cancellation.is_set()
@@ -104,13 +115,13 @@ class WorkflowService:
                     ):
                         # The authoring/lifecycle process scopes have exited.
                         # Only now may the durable old package become active.
-                        terminal = self._write(lambda store: store.finish(job_id, state=STATE_CANCELLED))
-                        self._cleanup_job(terminal)
-                        self._release_drain(job_id)
+                        settled = self._finish_cancel(job_id)
                 finally:
                     with self._running_lock:
                         self._running = None
-                    finished.set()
+                    # None lets a waiting canceller recover a failed settlement;
+                    # the original exception still propagates to the worker.
+                    finished.set_result(settled)
         finally:
             self._operations.release()
 
@@ -126,7 +137,7 @@ class WorkflowService:
                 ))
                 self._release_drain(job_id)
             return False
-        if job.state == STATE_AWAITING_REVIEW:
+        if job.state == STATE_AWAITING_REVIEW and not self._automatic_review(job):
             self._hold_job_drain(job)
             return False
         self._check_deadline(deadline)
@@ -135,13 +146,27 @@ class WorkflowService:
             if job.state == STATE_PUBLISHING:
                 self._publish(job, token, deadline)
             else:
-                terminal_state = self._generate(job, token, deadline, cancellation)
-                if terminal_state is not None:
+                if job.state == STATE_AWAITING_REVIEW:
+                    job = self._decide_review(job, token, deadline, cancellation)
+                    if job.state != STATE_GENERATING:
+                        if job.state in TERMINAL_JOB_STATES:
+                            self._cleanup_job(job)
+                            self._release_drain(job_id)
+                        return True
+                result = self._generate(job, token, deadline, cancellation)
+                if result is not None:
                     terminal = self._write(
-                        lambda store: store.finish(job_id, state=terminal_state, token=token)
+                        lambda store: store.resume_current(token, result.reason)
+                        if isinstance(result, ResumeUnchanged)
+                        else store.finish(job_id, state=result, token=token)
                     )
                     self._cleanup_job(terminal)
                     self._release_drain(job_id)
+                else:
+                    observed = self._read(lambda store: store.get_job(job_id))
+                    if observed.state in TERMINAL_JOB_STATES:
+                        self._cleanup_job(observed)
+                        self._release_drain(job_id)
         except (CoordinationCommitOutcomeUnknown, PublicationOutcomeUnknown):
             raise
         except WorkflowConflict:
@@ -156,10 +181,7 @@ class WorkflowService:
             recover = isinstance(exc, LLMError) and exc.recoverable
             terminal = self._write(lambda store: store.finish(job_id, state=STATE_FAILED, token=token))
             if recover:
-                self.workspaces.mark_recovery(
-                    job_id, claim_epoch=terminal.claim_epoch,
-                    reason=exc.metrics.failure_category if exc.metrics else type(exc).__name__,
-                )
+                self.workspaces.mark_recovery(job_id)
             self._cleanup_job(terminal, discard_workspace=not recover)
             self._release_drain(job_id)
             raise
@@ -167,7 +189,7 @@ class WorkflowService:
 
     def _generate(
         self, job: JobSnapshot, token: ClaimToken, deadline: float | None, cancellation: Event,
-    ) -> str | None:
+    ) -> str | ResumeUnchanged | None:
         if job.state == STATE_QUEUED:
             job = self._write(lambda store: store.start_generation(token))
         if job.operation == OP_SELECT:
@@ -188,7 +210,7 @@ class WorkflowService:
                     self._release_drain(job.job_id)
                     raise
         self._hold_job_drain(job)
-        self._write(lambda store: store.begin_update(token))
+        job = self._write(lambda store: store.begin_update(token))
         package_id = job.target_package_id
         with package_lock(package_id):
             base_commit = job.candidate_commit_oid or self._read(lambda store: store.current_commit(package_id))
@@ -212,6 +234,8 @@ class WorkflowService:
                         ))
                         if disposition is GenerationDisposition.STOP:
                             return STATE_FAILED
+                        if isinstance(disposition, ResumeUnchanged):
+                            return disposition
                         committed = self.repository.commit_candidate(
                             job_id=job.job_id, claim_epoch=token.epoch, base_commit=base_commit,
                         )
@@ -227,10 +251,54 @@ class WorkflowService:
                         if (commit, feedback) in failures:
                             return STATE_FAILED
                         failures.add((commit, feedback))
-                        job = self._write(lambda store: store.start_generation(token))
+                        job = self._write(lambda store: store.transition(token,
+                            states=(STATE_VALIDATING,), values={
+                                "state": STATE_GENERATING, "generation_scene": Scene.VALIDATION_REPAIR.value,
+                            }))
                         continue
-                    self._write(lambda store: store.mark_awaiting_review(token, commit))
+                    job = self._write(lambda store: store.mark_awaiting_review(token, commit))
+                    job = self._decide_review(job, token, deadline, cancellation)
+                    if job.state == STATE_GENERATING:
+                        feedback = None
+                        continue
                     return None
+
+    def _automatic_review(self, job: JobSnapshot) -> bool:
+        rule = self.execution_policy().scenes[Scene(job.review_scene or job.generation_scene)]
+        return not job.manual_review_required and rule.review_mode != "manual"
+
+    def _decide_review(
+        self, job: JobSnapshot, token: ClaimToken, deadline: float | None, cancellation: Event,
+    ) -> JobSnapshot:
+        rule = self.execution_policy().scenes[Scene(job.review_scene or job.generation_scene)]
+        if job.manual_review_required or rule.review_mode == "manual":
+            return job
+        if rule.review_mode == "none":
+            action, reason = "accept", "Review is disabled for this scene; exact-commit validation passed."
+        else:
+            snapshot = self.exports.materialize(package_id=job.target_package_id, commit_oid=job.candidate_commit_oid)
+            base_commit = self._read(lambda store: store.current_commit(job.target_package_id))
+            base = None if base_commit is None else self.exports.materialize(
+                package_id=job.target_package_id, commit_oid=base_commit,
+            ).source
+            decision = self.generator.review(job, source=snapshot.source, base_source=base,
+                deadline_monotonic=deadline, cancel_event=cancellation)
+            action, reason = decision.action, decision.reason
+            if action == "modify" and job.review_rounds >= rule.max_revision_rounds:
+                def reached_limit(store: AuthoringJobRepository) -> JobSnapshot:
+                    if rule.on_limit == "stop":
+                        store.finish(job.job_id, state=STATE_FAILED, token=token)
+                    return store.transition(token, states=(
+                        STATE_FAILED if rule.on_limit == "stop" else STATE_AWAITING_REVIEW,
+                    ), values={
+                        "manual_review_required": rule.on_limit == "manual",
+                        "resolution": f"Automatic revision limit ({rule.max_revision_rounds}) reached. {reason}",
+                    })
+
+                return self._write(reached_limit)
+        return self._write(lambda store: store.review(job.job_id, action=action,
+            expected_commit_oid=job.candidate_commit_oid, expected_review_epoch=job.claim_epoch,
+            instruction=reason, automated=True))
 
     def _publish(self, job: JobSnapshot, token: ClaimToken, deadline: float | None) -> None:
         package_id, commit = job.target_package_id, job.candidate_commit_oid
@@ -250,9 +318,7 @@ class WorkflowService:
                     activation={
                         "job_id": job.job_id,
                         "claim_epoch": token.epoch,
-                        "frontend_registration": None if registration is None else {
-                            "name": registration.name, "static_root": registration.static_root,
-                        },
+                        "frontend_name": None if registration is None else registration.name,
                     },
                     deadline_monotonic=deadline,
                 )
@@ -288,6 +354,9 @@ class WorkflowService:
                     values={
                         "state": STATE_GENERATING,
                         "review_instruction": instruction,
+                        "generation_scene": Scene.ACTIVATION_REPAIR.value,
+                        "review_scene": None,
+                        "review_rounds": 0,
                         "activation_expected_current_package_id": None,
                         "activation_expected_current_commit_oid": None,
                     },
@@ -336,20 +405,25 @@ class WorkflowService:
             self._require_open()
             running = self._running
             if running is None or running[0] != job_id:
-                return self._finish_cancel(job_id)
+                return self._finish_cancel(job_id)[0]
             result = self._write(lambda store: store.request_cancel(job_id))
             if result.state == STATE_CANCELLED:
                 running[1].set()
                 self.generator.cancel(job_id)
-        running[2].wait()
+        settled = running[2].result()
         with self._running_lock:
-            return self._finish_cancel(job_id)
+            if settled is None:
+                return self._finish_cancel(job_id)[0]
+            result, cleaned = settled
+            if not cleaned:
+                self._cleanup_job(result)
+            return result
 
-    def _finish_cancel(self, job_id: int) -> JobSnapshot:
+    def _finish_cancel(self, job_id: int) -> tuple[JobSnapshot, bool]:
         result = self._write(lambda store: store.finish(job_id, state=STATE_CANCELLED))
-        self._cleanup_job(result)
+        cleaned = self._cleanup_job(result)
         self._release_drain(job_id)
-        return result
+        return result, cleaned
 
     def delete_package(self, package_id: int) -> dict[str, object]:
         with self._operations:
@@ -385,13 +459,21 @@ class WorkflowService:
 
     def reconcile(self, *, deadline_monotonic: float | None = None) -> None:
         self._require_open()
-        jobs = self._read(lambda store: (
-            *store.cancelled_pending_jobs(), *store.list_jobs(states=UNFINISHED_JOB_STATES),
-        ))
+        with self._running_lock:
+            jobs = self._read(lambda store: (
+                *store.cancelled_pending_jobs(), *store.list_jobs(states=UNFINISHED_JOB_STATES),
+            ))
+            awaiting = {job.job_id for job in jobs
+                if job.state == STATE_AWAITING_REVIEW and not self._automatic_review(job)}
+            for job in jobs:
+                if job.job_id in awaiting:
+                    self._hold_job_drain(job)
+            job_ids = dict.fromkeys((*(job.job_id for job in jobs), *self._drains))
         # A terminal COMMIT can succeed while its acknowledgement is lost.
         # Finish releasing any process-local drains from those committed facts.
-        job_ids = dict.fromkeys((*(job.job_id for job in jobs), *self._drains))
         for job_id in job_ids:
+            if job_id in awaiting:
+                continue
             try:
                 self.run_once(job_id, deadline_monotonic=deadline_monotonic)
             except (WorkflowConflict, WorkflowNotFound):
@@ -441,15 +523,17 @@ class WorkflowService:
         if value is not None:
             value[1].__exit__(None, None, None)
 
-    def _cleanup_job(self, job: JobSnapshot, *, discard_workspace: bool = True) -> None:
+    def _cleanup_job(self, job: JobSnapshot, *, discard_workspace: bool = True) -> bool:
         try:
             if job.target_package_id is not None:
                 self._cleanup_frontend(job.target_package_id)
             self.repository.delete_refs(ref for ref, _ in self.repository.job_claim_refs(job.job_id))
             if discard_workspace:
                 self.workspaces.discard_job(job.job_id)
+            return True
         except Exception:
             _LOG.exception("finished authoring job %s has cache garbage", job.job_id)
+            return False
 
     def _cleanup_frontend(self, package_id: int) -> None:
         # Read the committed current fact, including an inactive current kept

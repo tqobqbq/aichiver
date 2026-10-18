@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import random
 
 import pytest
@@ -39,14 +38,10 @@ def _prediction(*, trust: float = 0.8) -> LearningPrediction:
 
 
 def _frame(
-    *, selected_top1: bool = True, dominance: float = 0.5, exact: bool = False, prediction_trust: float = 0.8,
+    *, exact: bool = False, prediction_trust: float = 0.8,
 ) -> OneHopParentFrame:
     return OneHopParentFrame(
         parent_features=link_features(3, 7),
-        frozen_child_values=(0.8, 0.3),
-        selected_index=0,
-        selected_was_prediction_top1=selected_top1,
-        top_dominance=dominance,
         served_expansion_prediction=_prediction(trust=prediction_trust),
         exact_after_selected=exact,
         existing_exact_trust=0.25 if exact else None,
@@ -114,7 +109,7 @@ def test_immediate_exact_one_hop_supports_a_confirmed_zero_and_ignores_model_tru
 
 def _parent(frame: OneHopParentFrame, **overrides: object):
     arguments = {
-        "child_page_value_trust": 0.5, "corrected_aggregate": 0.7, "lower_bound_saturated": False,
+        "child_page_value_trust": 0.5, "observed_aggregate": 0.7, "lower_bound_saturated": False,
         "weak_expansion_scale": 0.1, "weak_expansion_min_weight": 0.01,
     } | overrides
     return decide_parent_frame_one_hop(frame, **arguments)
@@ -134,16 +129,19 @@ def test_saturated_lower_bound_is_telemetry_only() -> None:
     assert decision.target_value is None and not decision.updates_model
 
 
-def test_top1_correction_uses_the_bounded_weak_weight_with_an_inclusive_minimum() -> None:
-    weight = 0.1 * 0.8 * 0.5 * 0.5
-
-    decision = _parent(_frame(), weak_expansion_min_weight=weight)
-    assert decision.kind is OneHopSettlementKind.WEAK_TOP1_UPDATE
-    assert decision.sample_weight == pytest.approx(weight)
-    above = _parent(_frame(), weak_expansion_min_weight=math.nextafter(weight, math.inf))
-    assert above.kind is OneHopSettlementKind.NO_UPDATE
+def test_unobserved_children_never_become_training_targets() -> None:
+    decision = _parent(_frame())
+    assert decision.kind is OneHopSettlementKind.NO_UPDATE
+    assert decision.target_value is None
 
 
-def test_non_top1_or_zero_dominance_never_updates_expansion() -> None:
-    assert _parent(_frame(selected_top1=False)).kind is OneHopSettlementKind.NO_UPDATE
-    assert _parent(_frame(dominance=0.0), weak_expansion_min_weight=0.0).kind is OneHopSettlementKind.NO_UPDATE
+def test_fetched_page_model_value_is_soft_and_never_independent_calibration() -> None:
+    decision = _parent(_frame(exact=True), independent_label=False)
+    assert decision.kind is OneHopSettlementKind.SOFT_OBSERVED_UPDATE
+    assert decision.sample_weight == pytest.approx(0.1 * 0.25)
+    assert decision.target_value == 0.7
+    assert decision.independent_label is False
+    too_weak = _parent(
+        _frame(exact=True), independent_label=False, weak_expansion_min_weight=0.03,
+    )
+    assert too_weak.kind is OneHopSettlementKind.NO_UPDATE

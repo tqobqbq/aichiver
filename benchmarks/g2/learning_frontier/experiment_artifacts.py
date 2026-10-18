@@ -301,32 +301,6 @@ def experiment_config_from_json(raw: str | bytes) -> ExperimentConfig:
     )
 
 
-def verify_experiment_result(
-    result: ExperimentResult,
-    *,
-    train_records: tuple[Mapping[str, object], ...],
-    validation_records: tuple[Mapping[str, object], ...],
-    config: ExperimentConfig,
-) -> bool:
-    """Rebuild the result and compare its complete state and caller's inputs."""
-
-    if type(result) is not ExperimentResult or type(config) is not ExperimentConfig:
-        return False
-    try:
-        verified = experiment_result_from_json(_json_bytes(result.as_dict()))
-        bindings = verified.bindings
-        if bindings is None or not verified.verify_inputs(
-            train_records=train_records,
-            validation_records=validation_records,
-        ):
-            return False
-        return _json_bytes(bindings.config_snapshot) == _json_bytes(
-            canonical_experiment_config_snapshot(config)
-        )
-    except (OSError, TypeError, ValueError, RecursionError):
-        return False
-
-
 def experiment_result_from_json(raw: str | bytes) -> ExperimentResult:
     """Decode strict JSON and reproduce the bound models and replay output."""
 
@@ -716,5 +690,4 @@ __all__ = [
     "experiment_config_from_json",
     "experiment_config_to_json",
     "experiment_result_from_json",
-    "verify_experiment_result",
 ]

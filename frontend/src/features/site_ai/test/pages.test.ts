@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import type { SiteAiCandidateFilePayload, SiteAiCandidateFilesPayload, SiteAiDiffPayload } from '@/features/site_ai/types';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SiteAiCandidateFilePayload, SiteAiCandidateFilesPayload, SiteAiDiffPayload, SiteAiTextFilePage } from '@/features/site_ai/types';
 import {
-  isCompleteSiteAiDiff,
   mergeSiteAiDiffPages,
   mergeSiteAiCandidateFileLists,
   mergeSiteAiCandidateFilePages,
+  validateSiteAiBytePage,
+  validateSiteAiFilePage,
 } from '@/features/site_ai/pages';
 
 const commitOid = 'a'.repeat(40);
@@ -20,7 +21,7 @@ const fileListPage = (overrides: Partial<SiteAiCandidateFilesPayload> = {}): Sit
   ...overrides,
 });
 
-const filePage = (overrides: Partial<SiteAiCandidateFilePayload> = {}): SiteAiCandidateFilePayload => ({
+const filePage = (overrides: Partial<SiteAiTextFilePage> = {}): SiteAiCandidateFilePayload => ({
   candidate_commit_oid: commitOid,
   path: 'router.py',
   size: 5,
@@ -47,6 +48,8 @@ const diffPage = (overrides: Partial<SiteAiDiffPayload> = {}): SiteAiDiffPayload
   next_offset: 3,
   ...overrides,
 });
+
+afterEach(() => vi.restoreAllMocks());
 
 describe('Site-AI offset pagination', () => {
   it('merges a contiguous file list bound to one commit', () => {
@@ -89,31 +92,31 @@ describe('Site-AI offset pagination', () => {
     ], commitOid);
 
     expect(result.error).toBeNull();
-    expect(result.value?.content).toBe('hello');
-    expect(mergeSiteAiCandidateFilePages([filePage({ content_bytes: 2 })], commitOid).error).not.toBeNull();
+    expect(result.value).toMatchObject({ content: 'hello' });
+    expect(() => validateSiteAiFilePage(filePage({ content_bytes: 2 }))).toThrow(/malformed/);
     expect(mergeSiteAiCandidateFilePages([filePage({ offset: 1 })], commitOid).error).not.toBeNull();
   });
 
-  it('joins independently encoded binary pages only when boundaries are safe', () => {
-    const result = mergeSiteAiCandidateFilePages([
-      filePage({ type: 'bytes', size: 5, encoding: 'base64', content: 'AAEC', content_bytes: 3 }),
-      filePage({
-        type: 'bytes',
-        size: 5,
-        encoding: 'base64',
-        content: '/wA=',
-        offset: 3,
-        content_bytes: 2,
-        has_more: false,
-        next_offset: null,
-      }),
-    ], commitOid);
-
+  it('returns binary metadata without requiring or decoding content', () => {
+    const page: SiteAiCandidateFilePayload = {
+      candidate_commit_oid: commitOid, path: 'image.png', size: 5, executable: false,
+      type: 'bytes', has_more: false, next_offset: null,
+    };
+    const result = mergeSiteAiCandidateFilePages([validateSiteAiFilePage(page)], commitOid);
     expect(result.error).toBeNull();
-    expect(atob(result.value?.content ?? '')).toBe('\x00\x01\x02\xff\x00');
-    expect(mergeSiteAiCandidateFilePages([
-      filePage({ type: 'bytes', encoding: 'base64', content: 'AA==', content_bytes: 1 }),
-    ], commitOid).error).not.toBeNull();
+    expect(result.value).toEqual(page);
+  });
+
+  it('checks UTF-8 bytes once on receipt, without re-encoding previous pages when appending', () => {
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+    const first = validateSiteAiBytePage(diffPage({ content: 'π', content_bytes: 2, next_offset: 2 }));
+    expect(mergeSiteAiDiffPages([first], commitOid).error).toBeNull();
+    const second = validateSiteAiBytePage(diffPage({
+      content: 'abc', offset: 2, content_bytes: 3, has_more: false, next_offset: null,
+    }));
+    expect(mergeSiteAiDiffPages([first, second], commitOid).value?.content).toBe('πabc');
+    expect(encode).toHaveBeenCalledTimes(2);
+    expect(() => validateSiteAiBytePage(diffPage({ content: 'π', content_bytes: 1 }))).toThrow(/malformed/);
   });
 
   it('binds a contiguous diff to the requested candidate', () => {
@@ -124,8 +127,8 @@ describe('Site-AI offset pagination', () => {
 
     expect(result.error).toBeNull();
     expect(result.value?.content).toBe('abcde');
-    expect(isCompleteSiteAiDiff(result.value)).toBe(true);
-    expect(isCompleteSiteAiDiff(mergeSiteAiDiffPages([diffPage()], commitOid).value)).toBe(false);
+    expect(result.value?.has_more).toBe(false);
+    expect(mergeSiteAiDiffPages([diffPage()], commitOid).value?.has_more).toBe(true);
     expect(mergeSiteAiDiffPages([diffPage()], otherCommitOid).error).not.toBeNull();
     expect(mergeSiteAiDiffPages([diffPage({ next_offset: 4 })], commitOid).error).not.toBeNull();
   });

@@ -12,7 +12,7 @@ def archive_response_hook(
     del script
     if state.response is None:
         raise HookContractError("archive-response requires a response")
-    state.capture_refs.append(archive.store_response_if_changed(state.response).capture)
+    state.capture_refs.append(archive.store(state.response, if_changed=True).capture)
     return state
 
 

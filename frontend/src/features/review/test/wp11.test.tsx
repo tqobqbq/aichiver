@@ -48,38 +48,13 @@ const page = (urlId: number, name: string): TopicReviewItem => ({
 });
 
 const termCandidate = (): TermCandidate => ({
-  id: '7',
-  term: 'web archive',
-  status: 'pending',
-  evidence: {
-    positive_weight: 0.8,
-    background_weight: 0.1,
-    positive_exposure: 1000,
-    background_exposure: 1000,
-    positive_rate: 0.0013,
-    background_rate: 0.0006,
-    rate_lift: 2.167,
-    score: 1.115,
-    qualified: false,
-    reason: 'insufficient_support',
-  },
-  reviewed_at: null,
+  term: 'web archive', status: 'candidate', support: 0.8, occurrences: 2,
+  independent_support: 0, soft_support: 0.8, cohesion: 0.9,
+  boundary_entropy: 0.5, direct_score: 0.1, score: 0.2,
 });
 
 const termWithoutStatistics = (): TermCandidate => ({
-  ...termCandidate(),
-  evidence: {
-    positive_weight: 0,
-    background_weight: 0,
-    positive_exposure: 0,
-    background_exposure: 0,
-    positive_rate: null,
-    background_rate: null,
-    rate_lift: null,
-    score: null,
-    qualified: false,
-    reason: 'insufficient_exposure',
-  },
+  ...termCandidate(), support: 0, occurrences: 0, soft_support: 0,
 });
 
 const renderPage = () => {
@@ -97,7 +72,7 @@ const renderPage = () => {
 };
 
 const mockBase = () => {
-  vi.spyOn(reviewApi, 'topicHistory').mockResolvedValue({ subject: { url_id: 1, url: 'https://example.com/history' }, review_item: null, items: [], authoritative: null, latest: null, latest_append: null, has_more: false, next_cursor: null });
+  vi.spyOn(reviewApi, 'currentLabel').mockResolvedValue({ subject: { url_id: 1, url: 'https://example.com/history' }, review_item: null, label: null });
 };
 
 afterEach(() => vi.restoreAllMocks());
@@ -127,7 +102,7 @@ describe('WP-11 page review', () => {
     const user = userEvent.setup();
     expect(await screen.findByText('first readable archive content')).toBeInTheDocument();
     expect(screen.getByText('62%')).toBeInTheDocument();
-    expect(screen.getByText(/Existing link gradients are not retroactively undone/i)).toBeInTheDocument();
+    expect(screen.getByText(/The latest valid label replaces the previous label/i)).toBeInTheDocument();
 
     await user.click(screen.getByLabelText('Blind mode'));
     expect(screen.queryByText('62%')).not.toBeInTheDocument();
@@ -148,22 +123,17 @@ describe('WP-11 page review', () => {
   it('appends a correction from a fresh history snapshot after reload', async () => {
     mockBase();
     vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
-    vi.mocked(reviewApi.topicHistory).mockResolvedValue({
+    vi.mocked(reviewApi.currentLabel).mockResolvedValue({
       subject: { url_id: 7, url: 'https://example.com/corrected' },
       review_item: page(7, 'corrected'),
-      items: [],
-      authoritative: null,
-      latest: null,
-      latest_append: null,
-      has_more: false,
-      next_cursor: null,
+      label: null,
     });
     const append = vi.spyOn(reviewApi, 'topicLabel').mockResolvedValue({ persisted: true, id: 12, url_id: 7, label: 'weak', source: 'human' });
 
     renderPage();
     const user = userEvent.setup();
     await user.type(await screen.findByLabelText('Open existing subject by ID'), '7');
-    await user.click(screen.getByRole('button', { name: 'Open history' }));
+    await user.click(screen.getByRole('button', { name: 'Open label' }));
     const correct = await screen.findByRole('button', { name: 'Correct to weak' });
     await waitFor(() => expect(correct).toBeEnabled());
     await user.click(correct);
@@ -180,21 +150,16 @@ describe('WP-11 page review', () => {
     vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [page(1, 'queued')], has_more: false, next_cursor: null });
     const fresh = page(1, 'fresh-history');
     fresh.observed_capture_id = '202';
-    vi.mocked(reviewApi.topicHistory).mockResolvedValue({
+    vi.mocked(reviewApi.currentLabel).mockResolvedValue({
       subject: { url_id: 1, url: fresh.url },
       review_item: fresh,
-      items: [],
-      authoritative: null,
-      latest: null,
-      latest_append: null,
-      has_more: false,
-      next_cursor: null,
+      label: null,
     });
     const append = vi.spyOn(reviewApi, 'topicLabel').mockResolvedValue({ persisted: true, id: 12, url_id: 1, label: 'strong', source: 'human' });
 
     renderPage();
     const user = userEvent.setup();
-    await user.click(await screen.findByRole('button', { name: 'Label history' }));
+    await user.click(await screen.findByRole('button', { name: 'Current label' }));
     await user.click(await screen.findByRole('button', { name: 'Correct to strong' }));
 
     await waitFor(() => expect(append).toHaveBeenCalledWith(expect.objectContaining({
@@ -207,19 +172,14 @@ describe('WP-11 page review', () => {
     mockBase();
     vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
     let historyGeneration = 0;
-    const history = vi.mocked(reviewApi.topicHistory).mockImplementation(async () => {
+    const history = vi.mocked(reviewApi.currentLabel).mockImplementation(async () => {
       historyGeneration += 1;
       const snapshot = page(7, `corrected-${historyGeneration}`);
       snapshot.observed_capture_id = historyGeneration === 1 ? '208' : '309';
       return {
         subject: { url_id: 7, url: snapshot.url },
         review_item: snapshot,
-        items: [],
-        authoritative: null,
-        latest: null,
-        latest_append: null,
-        has_more: false,
-        next_cursor: null,
+        label: null,
       };
     });
     const append = vi.spyOn(reviewApi, 'topicLabel')
@@ -229,7 +189,7 @@ describe('WP-11 page review', () => {
     renderPage();
     const user = userEvent.setup();
     await user.type(await screen.findByLabelText('Open existing subject by ID'), '7');
-    await user.click(screen.getByRole('button', { name: 'Open history' }));
+    await user.click(screen.getByRole('button', { name: 'Open label' }));
     await user.click(await screen.findByRole('button', { name: 'Correct to strong' }));
 
     await waitFor(() => expect(history.mock.calls.length).toBeGreaterThanOrEqual(2));
@@ -273,9 +233,9 @@ describe('WP-11 page review', () => {
     await user.click(await screen.findByRole('tab', { name: 'Term Candidates' }));
     const candidate = await screen.findByText('web archive');
     expect(screen.getByText('Current word statistics')).toBeInTheDocument();
-    await user.click(within(candidate.closest('article') as HTMLElement).getByRole('button', { name: 'Approve' }));
+    await user.click(within(candidate.closest('article') as HTMLElement).getByRole('button', { name: 'Pin' }));
 
-    await waitFor(() => expect(decide).toHaveBeenCalledWith('7', { decision: 'approve' }));
+    await waitFor(() => expect(decide).toHaveBeenCalledWith('web archive', { decision: 'pin' }));
   });
 
   it('runs LLM batches only on request and continues past abstained or missing evidence', async () => {
@@ -304,8 +264,7 @@ describe('WP-11 page review', () => {
     vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [], has_more: false, next_cursor: null });
     const term: TermCandidate = {
       ...termWithoutStatistics(),
-      status: 'approved',
-      reviewed_at: 123,
+      status: 'pin',
     };
     vi.spyOn(reviewApi, 'termCandidates').mockResolvedValue({ items: [term] });
     const decide = vi.spyOn(reviewApi, 'termDecision').mockResolvedValue({});
@@ -314,11 +273,11 @@ describe('WP-11 page review', () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole('tab', { name: 'Term Candidates' }));
     const article = (await screen.findByText('web archive')).closest('article') as HTMLElement;
-    expect(within(article).getByText('Latest review')).toBeInTheDocument();
+    expect(within(article).getByText('pin')).toBeInTheDocument();
     expect(within(article).queryByRole('button', { name: 'Abstain' })).not.toBeInTheDocument();
-    await user.click(within(article).getByRole('button', { name: 'Reject' }));
+    await user.click(within(article).getByRole('button', { name: 'Exclude' }));
 
-    await waitFor(() => expect(decide).toHaveBeenCalledWith('7', { decision: 'reject' }));
+    await waitFor(() => expect(decide).toHaveBeenCalledWith('web archive', { decision: 'veto' }));
     expect(await screen.findByText('Term decision recorded')).toBeInTheDocument();
   });
 });

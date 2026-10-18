@@ -14,6 +14,8 @@ store；benchmark 输入中的 link graph 也不构成产品持久化需求。
 
 Capture 的 GET/POST 查询、投影与验证统一由 `src/aichiver/archive/persistence/graph.py` 承担，replay 只适配选择结果，
 writer 额外比较本次写入 intent。后续 API 不重新验证同一次查询已保证的 JOIN 等式和字段形状。
+归档 URL 列表和 history 先合并、排序、截页，再验证展示条目；只用于判断 has_more 的 lookahead
+及落选分支不触发当前页失败，翻到损坏条目所在页时仍报错。
 Package render 在同一事务内验证 Capture 并投影 current package 路由，结束事务后只携带普通值调用 Runtime，
 不让 ORM 对象跨过 rollback 再触发查询。package 内的 archive read 属于另一个读取边界，仍独立验证。
 

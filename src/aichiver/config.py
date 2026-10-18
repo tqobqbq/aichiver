@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from typing import Literal
-from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -120,32 +119,16 @@ class Settings(ClientSettings):
 
     @model_validator(mode="after")
     def _validate_browser_origins(self) -> "Settings":
+        from aichiver.url_identity import canonical_origin
+
         origins = []
-        for field_name in (
-            "app_origin",
-            "replay_origin",
-            "package_render_origin",
-        ):
-            raw = str(getattr(self, field_name)).strip().rstrip("/")
-            parsed = urlsplit(raw)
-            if (
-                parsed.scheme not in {"http", "https"}
-                or not parsed.hostname
-                or parsed.username is not None
-                or parsed.password is not None
-                or parsed.path
-                or parsed.query
-                or parsed.fragment
-            ):
-                raise ValueError(f"{field_name} must be an absolute HTTP(S) origin without a path")
-            setattr(self, field_name, raw)
-            origins.append(
-                (
-                    parsed.scheme.casefold(),
-                    parsed.hostname.casefold(),
-                    parsed.port or (443 if parsed.scheme == "https" else 80),
-                )
-            )
+        for field_name in ("app_origin", "replay_origin", "package_render_origin"):
+            try:
+                normalized = canonical_origin(getattr(self, field_name).strip())
+            except ValueError as exc:
+                raise ValueError(f"{field_name} must be an absolute HTTP(S) origin without a path") from exc
+            setattr(self, field_name, normalized)
+            origins.append(normalized)
         if len(set(origins)) != len(origins):
             raise ValueError("browser origins must be pairwise distinct")
         return self

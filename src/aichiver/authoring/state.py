@@ -25,7 +25,7 @@ STATE_CANCELLED = LlmState.CANCELLED
 STATE_REJECTED = LlmState.REJECTED
 TERMINAL_JOB_STATES = frozenset({STATE_SUCCEEDED, STATE_FAILED, STATE_CANCELLED, STATE_REJECTED})
 UNFINISHED_JOB_STATES = frozenset(LlmState) - TERMINAL_JOB_STATES
-CLAIMABLE_JOB_STATES = frozenset({STATE_QUEUED, STATE_GENERATING, STATE_VALIDATING, STATE_PUBLISHING})
+CLAIMABLE_JOB_STATES = frozenset({STATE_QUEUED, STATE_GENERATING, STATE_VALIDATING, STATE_PUBLISHING, STATE_AWAITING_REVIEW})
 ACTION_MODIFY = "modify"
 ACTION_REJECT = "reject"
 ACTION_ACCEPT = "accept"
@@ -60,6 +60,12 @@ class JobSnapshot:
     claim_epoch: int
     activation_expected_current_package_id: int | None = None
     activation_expected_current_commit_oid: str | None = None
+    runtime_error: str | None = None
+    resolution: str | None = None
+    generation_scene: str = "initial_generation"
+    review_scene: str | None = None
+    review_rounds: int = 0
+    manual_review_required: bool = False
 
 
 @dataclass(frozen=True, slots=True)

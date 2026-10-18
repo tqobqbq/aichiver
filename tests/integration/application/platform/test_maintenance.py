@@ -77,7 +77,7 @@ def _seed_database(session_factory: sessionmaker[Session], store: _Store) -> Non
         db.add(SiteAiPackage(id=0, is_active=True))
         db.add(SiteAiPackage(
             id=PACKAGE_ID, is_active=True, current_commit_oid=store.current,
-            frontend_registered_name="console", frontend_static_root="frontend/dist",
+            frontend_registered_name="console",
         ))
         apexes = [ApexDomain(apex_hostname=name, site_ai_package_id=0) for name in ("a.example", "b.example")]
         db.add_all(apexes)

@@ -116,9 +116,8 @@ def test_update_uses_declared_cyclic_sample_weights() -> None:
         for index in range(ensemble.member_count)
     )
 
-    before = ensemble.update(link_features(11), 1.0, sample_weight=2.0)
+    ensemble.update(link_features(11), 1.0, sample_weight=2.0)
 
-    assert before.mean_expected_value == pytest.approx(0.5)
     assert ensemble.sample_count == 1
     for member, multiplicity in zip(ensemble.members, multiplicities, strict=True):
         assert member.update_count == int(multiplicity > 0)
@@ -136,11 +135,34 @@ def test_zero_weight_does_not_advance_bootstrap_sequence() -> None:
     )
     before = tuple(_member_state(member) for member in ensemble.members)
 
-    prediction = ensemble.update(link_features(5), 1.0, sample_weight=0.0)
+    ensemble.update(link_features(5), 1.0, sample_weight=0.0)
 
-    assert prediction.mean_expected_value == pytest.approx(0.5)
     assert ensemble.sample_count == 0
     assert tuple(_member_state(member) for member in ensemble.members) == before
+
+
+def test_update_only_predicts_once_per_member_for_its_gradient(monkeypatch) -> None:
+    ensemble = OnlineBootstrapEnsemble.create(feature_schema=HTML_LINK_EXTRACTOR_SCHEMA)
+    original = SparseFtrlModel._predict_unlocked
+    predictions = []
+
+    def predict(member, indices):
+        predictions.append(member)
+        return original(member, indices)
+
+    def no_confidence(*_args):
+        pytest.fail("training must not compute confidence or feature support")
+
+    monkeypatch.setattr(SparseFtrlModel, "_predict_unlocked", predict)
+    monkeypatch.setattr(SparseFtrlModel, "_predict_grouped", no_confidence)
+
+    ensemble.update(link_features(5), 1.0)
+
+    assert len(predictions) == ensemble.member_count
+    assert all(observed is member for observed, member in zip(predictions, ensemble.members, strict=True))
+    predictions.clear()
+    ensemble.update(link_features(5), 1.0, sample_weight=0.0)
+    assert predictions == []
 
 
 def test_member_updates_are_transactional_when_a_later_weight_overflows(

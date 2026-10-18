@@ -37,6 +37,10 @@ def _hide_first_query_result(monkeypatch, db: Session, model: type) -> None:
                 self.actual = actual.filter(*criteria)
                 return self
 
+            def with_for_update(self):
+                self.actual = self.actual.with_for_update()
+                return self
+
             def one_or_none(self):
                 nonlocal hidden
                 if not hidden:

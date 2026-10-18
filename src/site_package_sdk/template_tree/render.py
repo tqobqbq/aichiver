@@ -23,7 +23,10 @@ class RenderedSpan:
 
 
 def render(template: Template | Plan, record: dict) -> str:
-    return render_with_spans(template, record)[0]
+    plan = template if isinstance(template, Plan) else compile_template(template)
+    out: list[str] = []
+    _render_plan_into(plan, plan.render_ops, record or {}, out, None, 0)
+    return "".join(out)
 
 
 def render_with_spans(template: Template | Plan, record: dict) -> tuple[str, list[RenderedSpan]]:
@@ -34,14 +37,15 @@ def render_with_spans(template: Template | Plan, record: dict) -> tuple[str, lis
     return "".join(out), spans
 
 
-def _render_plan_into(plan: Plan, ops: tuple[RenderStep, ...], record: dict, out: list[str], spans: list[RenderedSpan], pos: int) -> int:
+def _render_plan_into(plan: Plan, ops: tuple[RenderStep, ...], record: dict, out: list[str], spans: list[RenderedSpan] | None, pos: int) -> int:
     for step in ops:
         if step.kind == "literal":
             out.append(step.value)
             pos += len(step.value)
             continue
         if step.kind == "opaque":
-            spans.append(RenderedSpan(step.field, "opaque", pos, pos))
+            if spans is not None:
+                spans.append(RenderedSpan(step.field, "opaque", pos, pos))
             continue
         if step.kind == "iter":
             for index, item in enumerate(record.get(step.field) or []):
@@ -62,7 +66,7 @@ def _render_plan_into(plan: Plan, ops: tuple[RenderStep, ...], record: dict, out
         elif step.kind == "scope":
             start = pos
             pos = _render_plan_into(plan, step.child, record, out, spans, pos)
-            if step.assert_depth != "deep" or not step.extract:
+            if spans is not None and (step.assert_depth != "deep" or not step.extract):
                 spans.append(RenderedSpan(step.field, "scope", start, pos))
         elif step.kind == "field":
             start = pos
@@ -76,5 +80,6 @@ def _render_plan_into(plan: Plan, ops: tuple[RenderStep, ...], record: dict, out
                     value = derive_plan.evaluate(record) if derive_plan is not None else str(record.get(step.field, ""))
                 out.append(value)
                 pos += len(value)
-            spans.append(RenderedSpan(step.field, step.span_kind, start, pos))
+            if spans is not None:
+                spans.append(RenderedSpan(step.field, step.span_kind, start, pos))
     return pos

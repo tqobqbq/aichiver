@@ -40,13 +40,13 @@ def test_storage_reuses_revision_and_reads_assets_with_spa_fallback(tmp_path: Pa
     (source / "frontend" / "dist" / "app.js").write_text("changed", encoding="utf-8")
 
     assert _materialize(storage, source, revision) == root == storage.release_root(7, revision)
-    asset = storage.read(7, revision, "app.js")
-    assert (asset.content, asset.media_type, asset.spa_fallback) == (
+    asset = storage.resolve(7, revision, "app.js")
+    assert (asset.path.read_bytes(), asset.media_type, asset.spa_fallback) == (
         b"console.log(1)", "text/javascript", False
     )
-    fallback = storage.read(7, revision, "settings/profile")
+    fallback = storage.resolve(7, revision, "settings/profile")
     assert (fallback.relative_path, fallback.spa_fallback) == ("index.html", True)
-    assert f"/frontend/console/_rev/{revision}/".encode() in fallback.content
+    assert f"/frontend/console/_rev/{revision}/".encode() in fallback.path.read_bytes()
     assert [path.name for path in root.parent.iterdir()] == [revision]
 
 
@@ -54,12 +54,12 @@ def test_storage_read_requires_a_published_release(tmp_path: Path) -> None:
     source = _source(tmp_path)
     storage = FrontendReleaseStorage(tmp_path / "browser")
     with pytest.raises(FrontendCurrentUnavailable):
-        storage.read(7, "a" * 40, "index.html")
+        storage.resolve(7, "a" * 40, "index.html")
 
     root = _materialize(storage, source, "a" * 40)
     (root / "index.html").unlink()
     with pytest.raises(FileNotFoundError):
-        storage.read(7, "a" * 40, "missing")
+        storage.resolve(7, "a" * 40, "missing")
 
 
 def test_maintenance_lists_and_discards_revisions_and_packages(tmp_path: Path) -> None:

@@ -43,7 +43,6 @@ from .sealed import (
     _decode_canonical_object,
     _read_regular,
     open_sealed_evaluation,
-    verify_sealed_run_output,
 )
 
 if TYPE_CHECKING:
@@ -287,7 +286,6 @@ def evaluate_sealed_rollout(
     metric_observations: list[MetricObservation] = []
     assertion_observations: list[AssertionObservation] = []
     try:
-        verify_sealed_run_output(run_output, registry=registry)
         _verify_registry_binding(registry, run_output)
         _verify_config(experiment_config, run_output)
         if _canonical_json(

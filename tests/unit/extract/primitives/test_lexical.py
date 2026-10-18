@@ -100,8 +100,8 @@ def test_term_spans_only_overlap_when_requested_and_counts_stay_nonoverlapping(
         ("中art文", "art", "word", ((1, 4),)),
         ("foo_bar", "bar", "word", ((4, 7),)),
         ("a,b a b a-b", "a b", "phrase", ((4, 7),)),
-        ("中abc", "中a", "no_space", ((0, 2),)),
-        ("qwa猫", "a猫", "no_space", ((2, 4),)),
+        ("中abc", "中a", "no_space", ()),
+        ("qwa猫", "a猫", "no_space", ()),
         ("xc++ c++_ 中c++ c++中 c++", "c++", "literal", ((20, 23),)),
         ("c c ++ c++", "c ++", "literal", ((2, 6),)),
         ("foo bar foo. bar", "foo. bar", "literal", ((8, 16),)),
@@ -210,3 +210,52 @@ def test_han_extension_g_uses_no_space_spans_and_can_overlap() -> None:
         TermSpan(term, 0, 13),
         TermSpan(term, 1, 14),
     ]
+
+
+@pytest.mark.parametrize("text", [
+    "中文分词可以识别自然语言中的基本词语",
+    "福沢祐巳と小笠原祥子の関係について解説します",
+    "ภาษาไทยเป็นภาษาที่ใช้เขียนเรื่องราวต่างๆ",
+])
+def test_icu_words_segment_unspaced_languages_and_keep_original_spans(text: str) -> None:
+    normalized = normalize_text(text)
+    words = lexical_words(text)
+
+    assert len(words) >= 5
+    assert all(word.value == normalized[word.start:word.end] for word in words)
+    assert "".join(word.value for word in words) == normalized
+
+
+def test_domain_names_add_complete_spans_without_replacing_base_words() -> None:
+    text = "福沢祐巳とQwen喵Cloud-v9βの紹介"
+    base = lexical_words(text)
+    expanded = lexical_words(text, domain_terms=("福沢祐巳", "Qwen喵Cloud-v9β"))
+
+    assert set(base).issubset(expanded)
+    assert {"福沢祐巳", "qwen喵cloud-v9β"}.issubset(word.value for word in expanded)
+    assert lexical_words(text) == base
+
+
+def test_icu_utf16_offsets_return_python_offsets_after_non_bmp_graphemes() -> None:
+    text = "𠀀𠀁 👩‍🔬 中文hello"
+    words = lexical_words(text)
+
+    assert all(text[word.start:word.end] == word.value for word in words)
+    assert list(term_occurrence_spans(text, ("中文", "hello"))) == [
+        TermSpan("中文", 7, 9), TermSpan("hello", 9, 14),
+    ]
+
+
+def test_counts_and_spans_share_complete_mixed_atom_boundaries() -> None:
+    text = "qwa猫 a猫 中abc 中a 甲\ufe00乙"
+    terms = ("a猫", "中a", "甲")
+
+    assert term_occurrence_counts(text, terms) == {"a猫": 1, "中a": 1, "甲": 0}
+    assert [span.term for span in term_occurrence_spans(text, terms)] == ["a猫", "中a"]
+
+
+def test_preserved_newlines_keep_word_and_domain_offsets_on_the_mining_text() -> None:
+    text = "\n\n福沢祐巳\n\nalpha beta"
+    words = lexical_words(text, domain_terms=("福沢祐巳",), preserve_newlines=True)
+    assert all(text[word.start:word.end] == word.value for word in words)
+    assert next(word.start for word in words if word.value == "alpha") == text.index("alpha")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import timedelta
 from threading import Barrier
 
 import pytest
@@ -19,21 +20,13 @@ from aichiver.request_identity import MULTIPART_BOUNDARY
 pytestmark = pytest.mark.integration
 
 
-class _NoHttp:
-    def get(self, *_args, **_kwargs):
-        raise AssertionError("stored responses must not trigger HTTP GET")
-
-    def post(self, *_args, **_kwargs):
-        raise AssertionError("stored responses must not trigger HTTP POST")
-
-
 @pytest.fixture
 def archive(postgres_session, tmp_path):
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
     postgres_session.add(SiteAiPackage(id=0, is_active=True))
     postgres_session.flush()
     return DirectArchive(
-        postgres_session, http=_NoHttp(), storage=storage,
+        postgres_session, storage=storage,
     )
 
 
@@ -50,7 +43,7 @@ def _response(**changes):
 @pytest.mark.parametrize("payload", [b"", b"\x00\xffsource bytes\n"])
 def test_artifact_readback_needs_no_capture_or_network(postgres_session, tmp_path, payload):
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
-    archive = DirectArchive(postgres_session, http=_NoHttp(), storage=storage)
+    archive = DirectArchive(postgres_session, storage=storage)
     first = store_artifact(postgres_session, payload, storage=storage)
     repeated = store_artifact(postgres_session, payload, storage=storage)
     postgres_session.flush()
@@ -63,22 +56,16 @@ def test_artifact_readback_needs_no_capture_or_network(postgres_session, tmp_pat
         archive.read_artifact(-1)
 
 
-@pytest.mark.parametrize("method, body, content_type", (
-    ("GET", b"body", None),
-    ("GET", b"", "text/plain"),
-    ("PUT", b"", None),
-))
-def test_invalid_capture_request_is_rejected_before_http(archive, method, body, content_type):
-    with pytest.raises(ValueError, match="GET without a body or a POST"):
-        archive.capture("https://archive.example/", method=method, body=body, content_type=content_type)
-
-
 def test_unchanged_capture_ignores_transient_response_metadata(archive, postgres_session):
-    first = archive.store_response_if_changed(_response())
-    repeated = archive.store_response_if_changed(_response(
+    response = _response()
+    first = archive.store(response, if_changed=True)
+    repeated = archive.store(replace(
+        response,
         headers={"X-Transient": "different"},
         cookies=({"name": "session", "value": "different"},),
-    ))
+        finished_at=response.finished_at + timedelta(seconds=60),
+        elapsed_ns=123_456_789,
+    ), if_changed=True)
     assert first.created
     assert repeated == ArchiveStoreResult(first.capture, created=False)
     assert postgres_session.scalar(select(func.count(GetCapture.id))) == 1
@@ -92,8 +79,8 @@ def test_unchanged_capture_ignores_transient_response_metadata(archive, postgres
     {"final_url": "https://cdn.archive.example/final"},
 ))
 def test_changed_bytes_or_persisted_metadata_create_a_capture(archive, postgres_session, changes):
-    first = archive.store_response_if_changed(_response())
-    second = archive.store_response_if_changed(_response(**changes))
+    first = archive.store(_response(), if_changed=True)
+    second = archive.store(_response(**changes), if_changed=True)
     assert first.created and second.created
     assert second.capture != first.capture
     assert postgres_session.scalar(select(func.count(GetCapture.id))) == 2
@@ -103,7 +90,7 @@ def test_changed_response_hashes_its_body_once(archive, monkeypatch):
     from aichiver.archive import writer
     from aichiver.archive.artifacts import shared
 
-    first = archive.store_response_if_changed(_response())
+    first = archive.store(_response(), if_changed=True)
     hashed = []
     content_key = writer.artifact_content_key
 
@@ -113,7 +100,7 @@ def test_changed_response_hashes_its_body_once(archive, monkeypatch):
 
     monkeypatch.setattr(writer, "artifact_content_key", tracked_content_key)
     monkeypatch.setattr(shared, "artifact_content_key", tracked_content_key)
-    second = archive.store_response_if_changed(_response(body=b"changed"))
+    second = archive.store(_response(body=b"changed"), if_changed=True)
 
     assert second.created and second.capture != first.capture
     assert hashed == [b"changed"]
@@ -130,8 +117,8 @@ def test_multipart_wire_boundaries_do_not_create_new_versions(archive):
             ).encode(),
             content_type=f"multipart/form-data; boundary={boundary}",
         )
-    first = archive.store_response_if_changed(response("wire-one"))
-    second = archive.store_response_if_changed(response("wire-two"))
+    first = archive.store(response("wire-one"), if_changed=True)
+    second = archive.store(response("wire-two"), if_changed=True)
     assert second == ArchiveStoreResult(first.capture, created=False)
     replay = archive.read(url="https://archive.example/resource", capture=first.capture)
     assert MULTIPART_BOUNDARY.encode() in replay.body
@@ -143,9 +130,9 @@ def test_post_deduplication_tracks_each_exact_request_identity(archive, postgres
         request_method="POST", request_body=b'{"id":1}',
         request_content_type="application/json",
     )
-    first = archive.store_response_if_changed(response)
-    another_request = archive.store_response_if_changed(replace(response, request_body=b'{"id":2}'))
-    repeated = archive.store_response_if_changed(response)
+    first = archive.store(response, if_changed=True)
+    another_request = archive.store(replace(response, request_body=b'{"id":2}'), if_changed=True)
+    repeated = archive.store(response, if_changed=True)
     assert first.created and another_request.created
     assert first.capture != another_request.capture
     assert repeated == ArchiveStoreResult(first.capture, created=False)
@@ -153,22 +140,28 @@ def test_post_deduplication_tracks_each_exact_request_identity(archive, postgres
 
 
 def test_unconditional_write_and_conditional_write_use_the_same_normalization(archive, postgres_session):
-    first = archive.store_response(_response())
-    same = archive.store_response_if_changed(_response())
+    first = archive.store(_response()).capture
+    same = archive.store(_response(), if_changed=True)
     assert same == ArchiveStoreResult(first, created=False)
-    second = archive.store_response(_response())
+    second = archive.store(_response()).capture
     assert second != first
     assert postgres_session.scalar(select(func.count(GetCapture.id))) == 2
 
 
+@pytest.mark.parametrize("method", ["GET", "POST"])
 def test_concurrent_conditional_writes_create_one_capture(
-    postgres_session_factory, tmp_path,
+    postgres_session_factory, tmp_path, method,
 ):
     with postgres_session_factory() as db:
         db.add(SiteAiPackage(id=0, is_active=True))
         db.commit()
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
     barrier = Barrier(2)
+    response = _response(
+        request_method=method,
+        request_body=b"request" if method == "POST" else None,
+        request_content_type="text/plain" if method == "POST" else None,
+    )
 
     def write():
         with postgres_session_factory() as db:
@@ -176,7 +169,7 @@ def test_concurrent_conditional_writes_create_one_capture(
                 db, storage=storage,
             )
             barrier.wait(timeout=5)
-            result = writer.write_if_changed(_response())
+            result = writer.store(response, if_changed=True)
             db.commit()
             return result
 
@@ -186,4 +179,5 @@ def test_concurrent_conditional_writes_create_one_capture(
     assert sorted(result.created for result in results) == [False, True]
     assert results[0].capture == results[1].capture
     with postgres_session_factory() as db:
-        assert db.scalar(select(func.count(GetCapture.id))) == 1
+        model = GetCapture if method == "GET" else PostCapture
+        assert db.scalar(select(func.count(model.id))) == 1

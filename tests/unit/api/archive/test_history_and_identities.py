@@ -115,7 +115,7 @@ def _pure_selection(
     )
 
 
-def test_archive_history_batch_verifies_each_kind_including_lookahead(
+def test_archive_history_verifies_only_the_merged_display_page(
     monkeypatch,
 ) -> None:
     url = "https://example.com/page"
@@ -176,7 +176,7 @@ def test_archive_history_batch_verifies_each_kind_including_lookahead(
     )
 
     assert loader_calls == [
-        ("get", (get_new, get_lookahead)),
+        ("get", (get_new,)),
         ("post", (post_id,)),
     ]
     assert [(item["kind"], item["id"]) for item in payload["items"]] == [
@@ -350,14 +350,13 @@ def test_archive_history_maps_invalid_persisted_capture_id_to_503(
     assert raised.value.status_code == 503
 
 
-def test_archive_url_search_batch_verifies_all_bounded_candidates(
+def test_archive_url_search_verifies_only_displayed_candidates(
     monkeypatch,
 ) -> None:
     get_candidates = [
         archive_queries.UrlIdentityCandidate(
             kind="get",
             url_id=url_id,
-            original_url=f"https://example.com/get-{url_id}",
             capture_id=pack_capture_id(2_000 + url_id, 0, 1),
         )
         for url_id in (1, 3)
@@ -366,7 +365,6 @@ def test_archive_url_search_batch_verifies_all_bounded_candidates(
         archive_queries.UrlIdentityCandidate(
             kind="post",
             url_id=url_id,
-            original_url=f"https://example.com/post-{url_id}",
             capture_id=pack_capture_id(2_000 + url_id, 0, 1),
         )
         for url_id in (2, 4)
@@ -377,7 +375,7 @@ def test_archive_url_search_batch_verifies_all_bounded_candidates(
             candidate.kind,
             capture_id=candidate.capture_id,
             url_id=candidate.url_id,
-            path=candidate.original_url.removeprefix("https://example.com"),
+            path=f"/{candidate.kind}-{candidate.url_id}",
         )
         for candidate in all_candidates
     }
@@ -406,8 +404,8 @@ def test_archive_url_search_batch_verifies_all_bounded_candidates(
     )
 
     assert loader_calls == [
-        ("get", tuple(item.capture_id for item in get_candidates)),
-        ("post", tuple(item.capture_id for item in post_candidates)),
+        ("get", (get_candidates[0].capture_id,)),
+        ("post", (post_candidates[0].capture_id,)),
     ]
     assert [(item["kind"], item["id"]) for item in payload["items"]] == [
         ("get", 1),
@@ -465,7 +463,6 @@ def test_archive_url_search_pages_from_int32_minimum_and_keeps_idle_kind_open(
         archive_queries.UrlIdentityCandidate(
             kind=kind,
             url_id=url_id,
-            original_url=f"https://example.com/{kind}{url_id}",
             capture_id=pack_capture_id(3_000 + index, 0, 1),
         )
         for index, (kind, url_id) in enumerate(
@@ -477,7 +474,7 @@ def test_archive_url_search_pages_from_int32_minimum_and_keeps_idle_kind_open(
             item.kind,
             capture_id=item.capture_id,
             url_id=item.url_id,
-            path=item.original_url.removeprefix("https://example.com"),
+            path=f"/{item.kind}{item.url_id}",
         )
         for item in candidates
     }
@@ -540,14 +537,13 @@ def test_archive_url_search_cursor_rejects_non_int32_url_ids(position) -> None:
     assert raised.value.detail["reason"] == "invalid_cursor"
 
 
-def test_archive_url_search_fails_closed_when_lookahead_graph_is_missing(
+def test_archive_url_search_ignores_missing_lookahead_graph(
     monkeypatch,
 ) -> None:
     candidates = [
         archive_queries.UrlIdentityCandidate(
             kind="get",
             url_id=url_id,
-            original_url=f"https://example.com/get-{url_id}",
             capture_id=pack_capture_id(2_000 + url_id, 0, 1),
         )
         for url_id in (1, 2)
@@ -566,24 +562,17 @@ def test_archive_url_search_fails_closed_when_lookahead_graph_is_missing(
                 "get",
                 capture_id=first.capture_id,
                 url_id=first.url_id,
-                path=first.original_url.removeprefix("https://example.com"),
+                path=f"/get-{first.url_id}",
             )
         ],
     )
 
-    with pytest.raises(HTTPException) as raised:
-        archive_identities.search_url_identities(
-            q="",
-            capture_kind="get",
-            http_status=None,
-            from_second=None,
-            to_second=None,
-            cursor=None,
-            limit=1,
-            db=object(),
-        )
-
-    assert raised.value.status_code == 503
+    payload = archive_identities.search_url_identities(
+        q="", capture_kind="get", http_status=None, from_second=None,
+        to_second=None, cursor=None, limit=1, db=object(),
+    )
+    assert [item["id"] for item in payload["items"]] == [first.url_id]
+    assert payload["has_more"] is True
 
 
 def _post_candidate_sql(after_id: int | None) -> str:

@@ -41,7 +41,8 @@ def test_takeover_removes_only_other_claims(store) -> None:
 
 def test_recovery_marker_survives_for_an_explicit_retry(store) -> None:
     assert not store.workspaces.recovery_available(7)
-    store.workspaces.mark_recovery(7, claim_epoch=2, reason="validation failed")
+    store.workspaces.mark_recovery(7)
     assert store.workspaces.recovery_available(7)
+    assert (store.layout.candidate(7) / "recovery").read_bytes() == b""
     assert store.workspaces.discard_job(7) is True
     assert not store.workspaces.recovery_available(7)

@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 
 FRONTEND_BASE_PLACEHOLDER = "__SITE_AI_FRONTEND_BASE__/"
-RESERVED_FRONTEND_SEGMENTS = frozenset({"_rev", "_action"})
+RESERVED_FRONTEND_SEGMENTS = frozenset({"_rev", "_action", "_read"})
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}\Z")
 _TEXT_SUFFIXES = frozenset(
     {".css", ".html", ".js", ".json", ".map", ".mjs", ".svg", ".txt", ".webmanifest", ".xml"}

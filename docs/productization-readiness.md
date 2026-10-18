@@ -15,7 +15,7 @@ make productize
 
 - `make test`：默认 Python 测试集；
 - `make local-readiness`：经 HTTP 读取正在运行服务的 readiness；
-- `make local-gate`：统一离线诊断入口，覆盖 deep schema/storage/execution 与 no-model authoring preflight。
+- `make local-gate`：统一离线诊断入口，覆盖 revision、storage/frontier 完整性与 execution 与 no-model authoring preflight。
 
 任一步非零退出都不能宣称通过。前端和 PostgreSQL integration 是独立检查：
 
@@ -30,12 +30,12 @@ Integration 需要显式设置 `AICHIVER_TEST_POSTGRES_URL`。目标站点、浏
 
 ## Productization gate 的范围
 
-`python3 -m aichiver.main productization-gate` 直接采样数据库和 storage，复用一次 deep schema 检查结果。
-只有 schema 与 execution readiness 两个硬门都通过，才返回 `status: "ready"` 并以 0 退出。
+`python3 -m aichiver.main productization-gate` 直接采样 revision、数据库执行事实和 storage。
+execution readiness 通过时返回 `status: "ready"` 并以 0 退出；不扫描数据库结构漂移。
 
 Execution 检查包括：
 
-- 当前 Alembic revision 与受管 schema；
+- 当前 Alembic revision；
 - 空 Artifact bootstrap 和 packfile 深度完整性检查；
 - frontier identity/state 一致性（URL 与 state 的全表盘点，只在 gate 的 deep 检查中执行）；
 - Package 0 存在且已启用。“active 非零 package 必有 current commit、Package 0 没有 commit”由 writer 在 package

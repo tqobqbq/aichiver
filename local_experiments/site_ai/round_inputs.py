@@ -10,10 +10,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from aichiver.authoring.execution_policy import (
+    ExecutionPolicy,
+    default_execution_policy,
+)
 from aichiver.authoring.generation.prompts import PROMPT_PROFILE
-from aichiver.authoring.llm import LLMConfig
 from aichiver.authoring.global_notes import read_shared_global_notes
-
+from aichiver.authoring.llm import LLMConfig
 from local_experiments.site_ai.notes import frozen_notes_turn
 
 if TYPE_CHECKING:
@@ -23,6 +26,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class FrozenRoundInputs:
     llm: LLMConfig
+    execution_policy: ExecutionPolicy
     build_prompt: str
     repair_prompt: str
     discovery_prompt: Callable[..., str]
@@ -63,6 +67,7 @@ def freeze_round_inputs(
     sources = root / "source"
     data = root / "initial-data"
     config = service.llm_config
+    execution_policy = default_execution_policy(config, service._turn_timeout_seconds)
     capabilities = service.direct_capabilities
     initial_data_json = json.dumps(
         dict(initial_data), ensure_ascii=False, allow_nan=False, indent=2,
@@ -74,6 +79,7 @@ def freeze_round_inputs(
         "model": config.model,
         "effort": config.effort,
         "prompt_profile": PROMPT_PROFILE,
+        "execution_policy": execution_policy.model_dump(mode="json"),
     }
     if resuming:
         # A restart may change a transient proxy endpoint, but cannot silently
@@ -118,6 +124,7 @@ def freeze_round_inputs(
     )
     frozen = FrozenRoundInputs(
         llm=config,
+        execution_policy=execution_policy,
         build_prompt=service.build_prompt,
         repair_prompt=service.repair_prompt,
         discovery_prompt=service.discovery_prompt,
@@ -139,6 +146,7 @@ def freeze_round_inputs(
         )
         _make_read_only(root)
     service.llm_config = frozen.llm
+    service.executor.policy = lambda: frozen.execution_policy
     service.build_prompt = frozen.build_prompt
     service.repair_prompt = frozen.repair_prompt
     service.discovery_prompt = frozen.discovery_prompt

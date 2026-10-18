@@ -10,14 +10,14 @@ from aichiver.learning.topic.profile import load_topic_profile
 
 
 def build_productization_gate() -> dict[str, object]:
-    """The offline check: deep schema and execution audits, the no-model authoring
+    """The offline check: storage and execution audits, the no-model authoring
     preflight and the topic configuration files. Only execution gates the exit status."""
 
     settings = get_settings()
     with SessionLocal() as db:
         readiness = build_readiness_snapshot(db, storage=build_artifact_storage(), deep=True)
     authoring = build_site_ai_agent_preflight(
-        adapter=settings.site_ai_llm_adapter,
+        adapter=None,
         authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
         run_root=settings.site_ai_authoring_run_root,
     )

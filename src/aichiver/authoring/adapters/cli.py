@@ -6,10 +6,17 @@ import os
 import subprocess
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 
 from jsonschema import ValidationError, validate
 
-from aichiver.authoring.llm import AdapterContext, LLMError, LLMRequest, LLMResult, TurnMetrics
+from aichiver.authoring.llm import (
+    AdapterContext,
+    LLMError,
+    LLMRequest,
+    LLMResult,
+    TurnMetrics,
+)
 from aichiver.infra.process.tree import AuthoringProcessCancelled, run_process_tree
 from aichiver.strict_json import strict_json_loads
 
@@ -19,8 +26,9 @@ def run_cli(
     context: AdapterContext,
     argv: list[str],
     *,
-    read_value: Callable[[str], object],
-    measure: Callable[[object, bool, str | None], TurnMetrics],
+    consume: Callable[[Mapping[str, object]], None],
+    read_value: Callable[[], object],
+    measure: Callable[[bool, str | None], TurnMetrics],
     session_id: Callable[[Mapping[str, object]], str | None],
 ) -> LLMResult:
     """Contain, cancel, measure and validate one invocation for either CLI."""
@@ -30,7 +38,7 @@ def run_cli(
     if context.cancel_event.is_set():
         raise AuthoringProcessCancelled("LLM call was cancelled")
     if request.deadline <= time.monotonic():
-        raise LLMError(f"{name} turn timed out", metrics=measure("", True, None))
+        raise LLMError(f"{name} turn timed out", metrics=measure(True, None))
     continuation = request.continuation
 
     def observe(line: str) -> None:
@@ -43,6 +51,7 @@ def run_cli(
                 raise ValueError("event must be an object")
         except ValueError as exc:
             raise LLMError(f"{name} emitted an invalid JSON event") from exc
+        consume(event)
         identity = session_id(event)
         if identity is not None and identity != continuation:
             continuation = identity
@@ -70,41 +79,30 @@ def run_cli(
             cancel_event=context.cancel_event,
         )
     except AuthoringProcessCancelled as exc:
-        exc.metrics = measure(getattr(exc, "output", ""), False, None)
+        exc.metrics = measure(False, None)
         raise
     except subprocess.TimeoutExpired as exc:
         raise LLMError(
             f"{name} turn timed out",
-            metrics=measure(exc.output, True, None),
+            metrics=measure(True, None),
         ) from exc
     except (OSError, LLMError) as exc:
         raise LLMError(
             f"{name} CLI execution failed: {type(exc).__name__}",
-            metrics=measure(getattr(exc, "output", ""), False, str(exc)),
+            metrics=replace(measure(False, str(exc)), failure_category=(
+                "invalid_output" if isinstance(exc, LLMError) else "execution"
+            )),
         ) from exc
-    metrics = measure(proc.stdout, False, proc.stderr if proc.returncode else None)
+    metrics = measure(False, proc.stderr if proc.returncode else None)
     if proc.returncode:
         raise LLMError(f"{name} exited with status {proc.returncode}", metrics=metrics)
     try:
-        value = read_value(proc.stdout)
+        value = read_value()
         if not isinstance(value, dict):
             raise ValueError("structured output must be an object")
         validate(value, dict(request.schema))
     except (OSError, ValueError, ValidationError) as exc:
+        if isinstance(exc, (OSError, ValidationError)) or metrics.failure_category is None:
+            metrics = replace(metrics, failure_category="invalid_output")
         raise LLMError(f"{name} returned no valid final message", metrics=metrics) from exc
     return LLMResult(value=value, metrics=metrics, continuation=continuation)
-
-
-def json_events(stdout: object) -> list[dict[str, object]]:
-    """Read complete records, including the usable prefix of an interrupted stream."""
-    if isinstance(stdout, bytes):
-        stdout = stdout.decode("utf-8", errors="replace")
-    events = []
-    for line in str(stdout or "").splitlines():
-        try:
-            event = strict_json_loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict):
-            events.append(event)
-    return events

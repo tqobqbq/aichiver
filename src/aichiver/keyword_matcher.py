@@ -23,6 +23,7 @@ class KeywordMatch:
     primary_hits: tuple[str, ...] = ()
     approved_hits: tuple[str, ...] = ()
     negative_hits: tuple[str, ...] = ()
+    domain_hits: tuple[str, ...] = ()
 
     @property
     def has_positive(self) -> bool:
@@ -37,6 +38,7 @@ class KeywordMatcherSnapshot:
     primary_terms: tuple[str, ...] = ()
     approved_terms: tuple[str, ...] = ()
     negative_terms: tuple[str, ...] = ()
+    domain_terms: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         version = _version(self.version)
@@ -47,17 +49,21 @@ class KeywordMatcherSnapshot:
         )
         positive = primary_set | set(approved)
         negative = _normalize_terms(self.negative_terms)
+        domain = tuple(
+            term for term in _normalize_terms(self.domain_terms)
+            if term not in positive and term not in negative
+        )
         overlap = positive.intersection(negative)
         if overlap:
             raise ValueError(
                 "positive and negative matcher terms overlap: "
                 + ", ".join(sorted(overlap))
             )
-        if len(primary) + len(approved) + len(negative) > MAX_MATCHER_TERMS:
+        if len(primary) + len(approved) + len(negative) + len(domain) > MAX_MATCHER_TERMS:
             raise ValueError(f"matcher snapshot exceeds {MAX_MATCHER_TERMS} terms")
         encoded_size = sum(
             len(term.encode("utf-8")) + 1
-            for term in (*primary, *approved, *negative)
+            for term in (*primary, *approved, *negative, *domain)
         )
         if encoded_size > MAX_MATCHER_SNAPSHOT_BYTES:
             raise ValueError(
@@ -68,6 +74,7 @@ class KeywordMatcherSnapshot:
         object.__setattr__(self, "primary_terms", primary)
         object.__setattr__(self, "approved_terms", approved)
         object.__setattr__(self, "negative_terms", negative)
+        object.__setattr__(self, "domain_terms", domain)
 
     @classmethod
     def from_terms(
@@ -79,17 +86,19 @@ class KeywordMatcherSnapshot:
         transliterations: Iterable[str] = (),
         approved_terms: Iterable[str] = (),
         negative_terms: Iterable[str] = (),
+        domain_terms: Iterable[str] = (),
     ) -> KeywordMatcherSnapshot:
         return cls(
             version=version,
             primary_terms=(canonical_name, *aliases, *transliterations),
             approved_terms=tuple(approved_terms),
             negative_terms=tuple(negative_terms),
+            domain_terms=tuple(domain_terms),
         )
 
     def match(self, text: str | None) -> KeywordMatch:
         bounded = (text or "")[:MAX_MATCH_TEXT_CHARS]
-        all_terms = (*self.primary_terms, *self.approved_terms, *self.negative_terms)
+        all_terms = (*self.primary_terms, *self.approved_terms, *self.negative_terms, *self.domain_terms)
         if not bounded or not all_terms:
             return KeywordMatch()
         counts = term_occurrence_counts(bounded, all_terms)
@@ -97,6 +106,7 @@ class KeywordMatcherSnapshot:
             primary_hits=tuple(term for term in self.primary_terms if counts[term] > 0),
             approved_hits=tuple(term for term in self.approved_terms if counts[term] > 0),
             negative_hits=tuple(term for term in self.negative_terms if counts[term] > 0),
+            domain_hits=tuple(term for term in self.domain_terms if counts[term] > 0),
         )
 
 

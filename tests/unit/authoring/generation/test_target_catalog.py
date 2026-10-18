@@ -29,7 +29,7 @@ def test_discovery_prompt_describes_read_only_data_plane_without_site_answers() 
         'AICHIVER_SITE_AI_AUTHORING_EVIDENCE_TOOL" captures',
         "--apex-domain-id ID --kind all --limit 8",
         "artifact file, offset, and size",
-        "AICHIVER_ARTIFACT_PACKFILE_ROOT",
+        "Use the evidence tool's export command for raw bodies",
         'AICHIVER_SITE_AI_AUTHORING_PROXY_TOOL" list',
         'python3 "$AICHIVER_SITE_AI_AUTHORING_PROXY_TOOL" run --route NAME -- COMMAND',
         "AICHIVER_SOURCE_PATHS_JSON",
@@ -38,6 +38,9 @@ def test_discovery_prompt_describes_read_only_data_plane_without_site_answers() 
         "released packages perform deterministic extraction without",
         "ordinary observations",
         "only action and reason",
+        "Generated package code and all authoring tool calls must not drop, rename or alter",
+        '"alembic_version"',
+        "when the current turn permits writes",
     ):
         assert fragment in prompt
 

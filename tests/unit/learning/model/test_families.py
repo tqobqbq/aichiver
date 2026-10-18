@@ -85,7 +85,7 @@ def test_family_updates_and_calibration_are_independent() -> None:
     page = families.page_direct
     served = page.predict(page_features(1))
 
-    page.update(page_features(1), 1.0, sample_weight=0.75, served_prediction=served)
+    page.update(page_features(1), (1.0, 0.0, 0.0), sample_weight=0.75, served_prediction=served)
 
     assert page.update_counter == 1
     assert page.calibration.report()["total_updates"] == 1
@@ -97,7 +97,7 @@ def test_family_prediction_exposes_trust_and_model_contract() -> None:
     family = create_model_family(ModelFamilyName.PAGE_DIRECT)
     for _ in range(40):
         served = family.predict(page_features(17))
-        family.update(page_features(17), 1.0, served_prediction=served)
+        family.update(page_features(17), (1.0, 0.0, 0.0), served_prediction=served)
 
     prediction = family.predict(page_features(17))
 
@@ -118,7 +118,7 @@ def test_page_dom_channel_contributes_evidence_and_trust() -> None:
     )
     for _ in range(40):
         served = family.predict((dom_text,))
-        family.update((dom_text,), 1.0, served_prediction=served)
+        family.update((dom_text,), (1.0, 0.0, 0.0), served_prediction=served)
 
     prediction = family.predict((dom_text,))
 
@@ -130,8 +130,8 @@ def test_same_lineage_allows_a_finitely_stale_served_prediction() -> None:
     family = create_model_family(ModelFamilyName.HTML_LINK_DIRECT)
     stale = family.predict(link_features(9))
 
-    family.update(link_features(9), 1.0, served_prediction=stale)
-    family.update(link_features(9), 0.0, served_prediction=stale)
+    family.update(link_features(9), (1.0, 0.0, 0.0), served_prediction=stale)
+    family.update(link_features(9), (0.0, 0.0, 1.0), served_prediction=stale)
 
     assert family.update_counter == 2
     assert family.calibration.report()["total_updates"] == 2
@@ -142,7 +142,7 @@ def test_incompatible_served_prediction_is_rejected_before_update() -> None:
     incompatible = replace(family.predict(link_features(9)), lineage="different-lineage")
 
     with pytest.raises(ValueError, match="incompatible"):
-        family.update(link_features(9), 1.0, served_prediction=incompatible)
+        family.update(link_features(9), (1.0, 0.0, 0.0), served_prediction=incompatible)
 
     assert family.update_counter == 0
     assert family.calibration.report()["total_updates"] == 0

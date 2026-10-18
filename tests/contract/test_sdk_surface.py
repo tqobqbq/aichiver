@@ -43,10 +43,10 @@ def test_every_declared_sdk_export_is_available():
         assert getattr(sdk, name) is not None
     assert {
         "DefaultSiteScript", "archive", "browser", "current", "db", "http",
-        "learning", "packages", "periodic", "url_blacklist", "urls", "store_artifact",
+        "learning", "packages", "periodic", "url_blacklist", "urls",
         "ProcessUrlResult", "CaptureRef", "HookChain", "template_tree",
         "parse_html", "strict_json_loads", "readable_text_preview",
-        "submit_discovered_html", "normalize_request_identity",
+        "normalize_request_identity",
     } <= set(sdk.__all__)
     # Host capabilities are module functions of the current call; there is no ctx.
     assert not {

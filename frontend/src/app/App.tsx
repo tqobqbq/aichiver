@@ -10,6 +10,7 @@ import {
   Moon,
   RefreshCw,
   Sun,
+  Settings2,
 } from 'lucide-react';
 import { ArchivePage } from '@/features/archive/Page';
 import { archiveKeys } from '@/features/archive/api';
@@ -20,6 +21,8 @@ import { overviewKeys } from '@/features/overview/api';
 import { ReviewPage } from '@/features/review/Page';
 import { reviewKeys } from '@/features/review/api';
 import { SiteAiPage } from '@/features/site_ai/Page';
+import { LLMConfigurationPage } from '@/features/llm_config/Page';
+import { llmConfigKey } from '@/features/llm_config/api';
 import { siteAiKeys } from '@/features/site_ai/api';
 import { domainKeys } from '@/shared/api/domains';
 import { isLiveQuery, queryRecompute } from '@/shared/api/refresh';
@@ -33,6 +36,7 @@ const ROUTES = [
   { path: '/crawl', label: 'Crawl', icon: Bot, queryRoots: [crawlKeys.all[0], domainKeys.all[0]], page: <CrawlPage /> },
   { path: '/site-ai', label: 'Site AI', icon: Braces, queryRoots: [siteAiKeys.all[0], domainKeys.all[0]], page: <SiteAiPage /> },
   { path: '/review', label: 'Review', icon: CheckSquare, queryRoots: [reviewKeys.all[0]], page: <ReviewPage /> },
+  { path: '/llm-config', label: 'LLM 配置', icon: Settings2, queryRoots: [llmConfigKey[0]], page: <LLMConfigurationPage /> },
 ] as const;
 
 type AppRoute = (typeof ROUTES)[number];

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import logging
 from typing import Protocol
 
 import sqlalchemy as sa
@@ -23,7 +24,6 @@ from aichiver.crawl.learning.review_payloads import (
     is_reviewable_url,
     serialize_review_candidate,
 )
-from aichiver.crawl.learning.term_mining import list_term_candidates
 from aichiver.archive.persistence import (
     latest_get_capture_id,
     lock_get_url_state_and_latest_capture,
@@ -36,15 +36,11 @@ from aichiver.db.models import (
     GetUrl,
     GetUrlState,
     TopicPageLabelRecord,
-    TopicTermCandidate,
 )
-from aichiver.extract.document_text import decode_artifact_document
+from aichiver.extract.document_text import decode_artifact_document, looks_like_challenge
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.learning.topic.features import (
     PageFeatureExtraction,
-    PageFeatureVector,
-    decode_page_feature_vector,
-    encode_page_feature_vector,
     extract_vocabulary_page_features,
 )
 from aichiver.learning.model.families import FamilyPrediction
@@ -53,19 +49,17 @@ from aichiver.link_value import url_value
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.archive.replay import capture_lookup
 from aichiver.archive.replay.capture_lookup import ReplayGraphError, ReplayStorageError
-from aichiver.time import unix_microseconds, unix_seconds
+from aichiver.time import unix_seconds
 from aichiver.url_identity import reconstruct_persisted_url
 
 
+_LOG = logging.getLogger(__name__)
+
+
 @dataclass(frozen=True, slots=True)
-class PageTrainingExample:
-    label_id: int
-    url_id: int
-    label: TopicPageLabel
-    target: float
-    sample_weight: float
-    source: PageLabelSource
-    features: PageFeatureVector
+class PageEvidence:
+    capture_id: int
+    features: PageFeatureExtraction
 
 
 class PageReviewPredictor(Protocol):
@@ -84,6 +78,12 @@ class PageEvidenceUnavailable(RuntimeError):
 class TopicReviewService:
     def __init__(self, *, storage: LocalArtifactStorage) -> None:
         self._storage = storage
+        self._online_label: Callable[[int, PageFeatureExtraction, PageLabelDecision], None] | None = None
+
+    def bind_online_label(
+        self, callback: Callable[[int, PageFeatureExtraction, PageLabelDecision], None],
+    ) -> None:
+        self._online_label = callback
 
     def review_queue(
         self,
@@ -95,6 +95,28 @@ class TopicReviewService:
         predictor: PageReviewPredictor | None = None,
         unlabeled_only: bool = False,
     ) -> dict[str, object]:
+        page, next_cursor = self._review_page(
+            db, limit=limit, after=after, unlabeled_only=unlabeled_only,
+        )
+        return {
+            "items": [
+                self._serialize_review_item(
+                    db, row=row, vocabulary=vocabulary, predictor=predictor,
+                )
+                for row in page
+            ],
+            "has_more": next_cursor is not None,
+            "next_cursor": next_cursor,
+        }
+
+    def _review_page(
+        self,
+        db: Session,
+        *,
+        limit: int,
+        after: tuple[int, int, int, int] | None,
+        unlabeled_only: bool,
+    ):
         query = self._review_subject_query(db)
         if unlabeled_only:
             query = query.outerjoin(
@@ -110,7 +132,10 @@ class TopicReviewService:
                     human_label.source == PageLabelSource.HUMAN,
                 ),
             ).filter(human_label.id.is_(None))
-        query = query.filter(GetUrlState.suppression_reason.is_(None))
+        query = query.filter(
+            GetUrlState.suppression_reason.is_(None),
+            GetUrlState.learning_capture_id.is_not(None),
+        )
         if after is not None:
             topic_score, uncertainty, priority, url_id = after
             query = query.filter(
@@ -144,16 +169,6 @@ class TopicReviewService:
             .all()
         )
         page = rows[:limit]
-        items = [
-            self._serialize_review_item(
-                db,
-                row=row,
-                vocabulary=vocabulary,
-                predictor=predictor,
-            )
-            for row in page
-            if is_reviewable_url(row[1])
-        ]
         next_cursor = None
         if len(rows) > limit and page:
             last_url, last_state = page[-1][:2]
@@ -163,11 +178,7 @@ class TopicReviewService:
                 "priority": int(last_state.score),
                 "url_id": int(last_url.id),
             }
-        return {
-            "items": items,
-            "has_more": len(rows) > limit,
-            "next_cursor": next_cursor,
-        }
+        return [row for row in page if is_reviewable_url(row[1])], next_cursor
 
     def review_item(
         self,
@@ -179,9 +190,8 @@ class TopicReviewService:
     ) -> dict[str, object]:
         """Return a fresh review snapshot for an exact persisted URL.
 
-        History lookup uses this path so a previously labeled page can append
-        a correction with current immutable evidence and the same capture CAS
-        used by queue labeling.
+        Current-label lookup uses the same fresh evidence and capture CAS as
+        queue labeling when replacing a previous judgment.
         """
 
         row = (
@@ -212,19 +222,12 @@ class TopicReviewService:
         )
         if state is None:
             raise LookupError("Topic review URL not found.")
-        if latest_get_capture_id(db, url_id) is None:
+        evidence = self.page_evidence(db, url_id=url_id, vocabulary=vocabulary)
+        if evidence is None:
             raise PageEvidenceUnavailable(
                 "page has no complete current GET capture evidence"
             )
-        features = self._page_features_from_state(
-            db,
-            state=state,
-            vocabulary=vocabulary,
-            required=True,
-        )
-        if features is None:
-            raise AssertionError("required page evidence disappeared")
-        return features
+        return evidence.features
 
     def label_pages_with_provider(
         self,
@@ -237,17 +240,17 @@ class TopicReviewService:
     ) -> dict[str, object]:
         """Run a bounded LLM batch through the exact human write path."""
 
-        queue = self.review_queue(
+        page, next_cursor = self._review_page(
             db,
-            vocabulary=vocabulary,
             limit=limit,
             after=after,
             unlabeled_only=True,
         )
         results: list[dict[str, object]] = []
-        for item in queue["items"]:
-            url_id = int(item["url_id"])
-            if item.get("evidence_complete") is not True:
+        for url, _state, _domain, _apex in page:
+            url_id = int(url.id)
+            evidence = self.page_evidence(db, url_id=url_id, vocabulary=vocabulary)
+            if evidence is None or not evidence.features.vector.has_sufficient_label_evidence:
                 results.append(
                     {
                         "url_id": url_id,
@@ -258,8 +261,8 @@ class TopicReviewService:
                     }
                 )
                 continue
-            features = self.page_features(db, url_id=url_id, vocabulary=vocabulary)
-            decision = provider.label(PageLabelRequest(url_id=url_id, features=features, evidence_complete=True))
+            features = evidence.features
+            decision = provider.label(PageLabelRequest(url_id=url_id, features=features))
             if decision.provenance.source is not PageLabelSource.LLM:
                 raise ProviderDecisionError(
                     "LLM batch provider returned non-LLM provenance"
@@ -269,7 +272,7 @@ class TopicReviewService:
                 url_id=url_id,
                 decision=decision,
                 features=features,
-                expected_capture_id=int(item["observed_capture_id"]),
+                expected_capture_id=evidence.capture_id,
             )
             results.append(
                 {
@@ -294,40 +297,19 @@ class TopicReviewService:
                 for item in results
             ),
             "items": results,
-            "has_more": bool(queue.get("has_more")),
-            "next_cursor": queue.get("next_cursor"),
+            "has_more": next_cursor is not None,
+            "next_cursor": next_cursor,
         }
 
     def list_term_candidates(
-        self,
-        db: Session,
-        *,
-        vocabulary: KeywordMatcherSnapshot | None,
-        limit: int = 50,
+        self, *, matcher: TopicKeywordMatcherRuntime, limit: int = 50,
     ) -> list[dict[str, object]]:
-        return list_term_candidates(db, vocabulary=vocabulary, limit=limit)
+        return matcher.candidates(limit=limit)
 
     def record_term_candidate_decision(
-        self,
-        db: Session,
-        *,
-        candidate_id: int,
-        approved: bool,
-        matcher: TopicKeywordMatcherRuntime,
-    ) -> TopicTermCandidate | None:
-        candidate = (
-            db.query(TopicTermCandidate)
-            .filter(TopicTermCandidate.id == candidate_id)
-            .with_for_update()
-            .populate_existing()
-            .one_or_none()
-        )
-        if candidate is None:
-            return None
-        candidate.is_approved = approved
-        candidate.reviewed_at = datetime.now(UTC)
-        matcher.commit_review(db)
-        return candidate
+        self, *, term: str, decision: str, matcher: TopicKeywordMatcherRuntime,
+    ) -> dict[str, object]:
+        return matcher.review(term, decision)
 
     def record_page_label(
         self,
@@ -337,14 +319,14 @@ class TopicReviewService:
         decision: PageLabelDecision,
         features: PageFeatureExtraction,
         expected_capture_id: int,
+        notify_learning: bool = True,
     ) -> TopicPageLabelRecord | None:
-        """Append one label with its pre-projection immutable page ``X``."""
+        """Replace the current label, then consume transient online evidence."""
 
         validate_page_label_decision(
             PageLabelRequest(
                 url_id=url_id,
                 features=features,
-                evidence_complete=True,
             ),
             decision,
         )
@@ -352,45 +334,43 @@ class TopicReviewService:
             return None
         capture_id = unpack_capture_id(expected_capture_id).capture_id
         provenance = decision.provenance
-        row = TopicPageLabelRecord(
-            url_id=url_id,
-            label=decision.persistent_label,
-            feature_blob=encode_page_feature_vector(features.vector),
-            confidence=decision.confidence,
-            source=provenance.source,
-            provider=provenance.provider,
-            model=provenance.model,
-            prompt_version=provenance.prompt_version,
-            reason_codes_json=list(decision.reason_codes),
-            evidence_json=[
-                {"code": item.code, "excerpt": item.excerpt}
-                for item in decision.evidence
-            ],
-        )
         try:
             state, current_capture_id = lock_get_url_state_and_latest_capture(db, url_id)
             if current_capture_id != capture_id:
                 raise PageEvidenceUnavailable(
                     "page evidence changed after review; reload before labeling"
                 )
-            db.add(row)
+            row = self._authoritative_page_label(db, url_id=url_id)
+            if row is None:
+                row = TopicPageLabelRecord(url_id=url_id)
+                db.add(row)
+            row.label = decision.persistent_label
+            row.confidence = decision.confidence
+            row.source = provenance.source
+            row.provider = provenance.provider
+            row.model = provenance.model
+            row.prompt_version = provenance.prompt_version
+            row.reason_codes_json = list(decision.reason_codes)
+            row.created_at = datetime.now(UTC)
             db.flush()
-            authoritative = self._authoritative_page_label(db, url_id=url_id)
-            if authoritative.id == row.id:
-                self._apply_authoritative_page_label(state, authoritative)
+            self._apply_authoritative_page_label(state, row)
+            eligible = state.learning_capture_id == current_capture_id
             db.commit()
         except Exception:
             db.rollback()
             raise
+        if notify_learning and eligible and self._online_label is not None:
+            try:
+                self._online_label(url_id, features, decision)
+            except Exception:
+                _LOG.exception("Online learning failed after the page label committed", extra={"url_id": url_id})
         return row
 
-    def page_label_history(
+    def current_page_label(
         self,
         db: Session,
         *,
         url_id: int,
-        before: tuple[datetime, int] | None,
-        limit: int,
     ) -> dict[str, object]:
         identity = (
             db.query(GetUrl, FullDomain, ApexDomain)
@@ -402,73 +382,12 @@ class TopicReviewService:
         if identity is None:
             raise LookupError("Topic review URL not found.")
         url, full_domain, apex = identity
-        query = db.query(TopicPageLabelRecord).filter(
-            TopicPageLabelRecord.url_id == url_id
-        )
-        latest_append = query.order_by(
-            TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc()
-        ).first()
-        authoritative = self._authoritative_page_label(db, url_id=url_id)
-        if before is not None:
-            created_at, label_id = before
-            query = query.filter(
-                sa.or_(
-                    TopicPageLabelRecord.created_at < created_at,
-                    sa.and_(
-                        TopicPageLabelRecord.created_at == created_at,
-                        TopicPageLabelRecord.id < label_id,
-                    ),
-                )
-            )
-        rows = (
-            query.order_by(
-                TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc()
-            )
-            .limit(limit + 1)
-            .all()
-        )
-        page = rows[:limit]
-        next_cursor = None
-        if len(rows) > limit and page:
-            next_cursor = {
-                "created_us": unix_microseconds(page[-1].created_at),
-                "id": int(page[-1].id),
-            }
+        current = self._authoritative_page_label(db, url_id=url_id)
+        payload = None if current is None else self._page_label(current)
         return {
-            "subject": {
-                "url_id": url.id,
-                "url": _original_url(url, full_domain, apex),
-            },
-            "items": [self._page_label(row) for row in page],
-            "authoritative": (
-                self._page_label(authoritative) if authoritative is not None else None
-            ),
-            "latest": (
-                self._page_label(authoritative) if authoritative is not None else None
-            ),
-            "latest_append": (
-                self._page_label(latest_append) if latest_append is not None else None
-            ),
-            "has_more": len(rows) > limit,
-            "next_cursor": next_cursor,
+            "subject": {"url_id": url.id, "url": _original_url(url, full_domain, apex)},
+            "label": payload,
         }
-
-    def iter_page_model_rebuild_examples(
-        self,
-        db: Session,
-        *,
-        batch_size: int = 512,
-    ) -> Iterator[PageTrainingExample]:
-        """Stream every authoritative immutable X/Y pair in stable URL order."""
-
-        rows = (
-            authoritative_page_labels_query(db)
-            .order_by(TopicPageLabelRecord.url_id.asc())
-            .execution_options(stream_results=True)
-            .yield_per(batch_size)
-        )
-        for row in rows:
-            yield _page_training_example(row)
 
     @staticmethod
     def _review_subject_query(db: Session):
@@ -488,12 +407,8 @@ class TopicReviewService:
         predictor: PageReviewPredictor | None,
     ) -> dict[str, object]:
         url, state, full_domain, apex = row
-        features = self._page_features_from_state(
-            db,
-            state=state,
-            vocabulary=vocabulary,
-            required=False,
-        )
+        evidence = self.page_evidence(db, url_id=int(url.id), vocabulary=vocabulary)
+        features = None if evidence is None else evidence.features
         prediction = (
             None
             if features is None or predictor is None
@@ -505,7 +420,7 @@ class TopicReviewService:
             url,
             state,
             original_url=_original_url(url, full_domain, apex),
-            observed_capture_id=latest_get_capture_id(db, int(state.url_id)),
+            observed_capture_id=None if evidence is None else evidence.capture_id,
             page_features=features,
             page_prediction=prediction,
         )
@@ -555,20 +470,15 @@ class TopicReviewService:
             url_ids=(url_id,),
         ).one_or_none()
 
-    def _page_features_from_state(
+    def page_evidence(
         self,
         db: Session,
         *,
-        state: GetUrlState,
+        url_id: int,
         vocabulary: KeywordMatcherSnapshot | None,
-        required: bool,
-    ) -> PageFeatureExtraction | None:
-        capture_id = latest_get_capture_id(db, int(state.url_id))
+    ) -> PageEvidence | None:
+        capture_id = latest_get_capture_id(db, url_id)
         if capture_id is None:
-            if required:
-                raise PageEvidenceUnavailable(
-                    "page has no complete current GET capture evidence"
-                )
             return None
         try:
             selection = capture_lookup.capture_selection(
@@ -578,20 +488,28 @@ class TopicReviewService:
             )
             if (
                 selection is None
-                or int(selection.capture.url_id) != int(state.url_id)
+                or int(selection.capture.url_id) != url_id
             ):
                 raise ReplayGraphError(
                     "page capture is missing or belongs to another URL"
                 )
+            status = selection.capture.http_status
+            if status is None or not 200 <= status < 300 or status in {204, 205}:
+                return None
+            media_type = selection.response_content_type.partition(";")[0].strip().casefold()
+            if media_type not in {"text/html", "application/xhtml+xml"}:
+                return None
             raw = capture_lookup.read_selection_bytes(selection, storage=self._storage)
-        except (ReplayGraphError, ReplayStorageError) as exc:
-            if required:
-                raise PageEvidenceUnavailable(
-                    "current page capture evidence is unavailable"
-                ) from exc
+        except (ReplayGraphError, ReplayStorageError):
             return None
-        return extract_vocabulary_page_features(
-            decode_artifact_document(raw), vocabulary,
+        document = decode_artifact_document(raw)
+        if looks_like_challenge(document):
+            return None
+        return PageEvidence(
+            capture_id=capture_id,
+            features=extract_vocabulary_page_features(
+                document, vocabulary,
+            ),
         )
 
     @staticmethod
@@ -608,8 +526,6 @@ class TopicReviewService:
             "prompt_version": row.prompt_version,
             "confidence": row.confidence,
             "reason_codes": row.reason_codes_json,
-            "evidence": row.evidence_json,
-            "feature_schema_version": decode_page_feature_vector(bytes(row.feature_blob)).schema_version,
             "created_at": unix_seconds(row.created_at),
         }
 
@@ -620,18 +536,6 @@ def _original_url(url: GetUrl, full_domain: FullDomain, apex: ApexDomain) -> str
         subdomain=full_domain.subdomain,
         is_https=bool(url.is_https),
         path=str(url.path),
-    )
-
-
-def _page_training_example(row: TopicPageLabelRecord) -> PageTrainingExample:
-    return PageTrainingExample(
-        label_id=row.id,
-        url_id=row.url_id,
-        label=row.label,
-        target=page_label_target(row.label),
-        sample_weight=_page_label_sample_weight(row),
-        source=row.source,
-        features=decode_page_feature_vector(bytes(row.feature_blob)),
     )
 
 

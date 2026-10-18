@@ -83,7 +83,7 @@ def test_primary_channel_familiarity_cannot_hide_an_unseen_anchor() -> None:
 
 
 def test_channel_support_is_not_weighted_by_feature_count() -> None:
-    model = _model(update_count=40, correct_count=40)
+    model = _model(update_count=40, independent_count=40, correct_count=40)
     structure_many = tuple(
         encode_feature_key(
             family=HTML_LINK_FEATURE_FAMILY,

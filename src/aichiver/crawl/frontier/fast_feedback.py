@@ -9,8 +9,7 @@ import random
 
 from site_package_sdk import LearningPrediction
 
-from aichiver.feedback_limits import MAX_FROZEN_CHILD_VALUES
-from aichiver.link_value import exact_expansion_weight, weak_expansion_weight
+from aichiver.link_value import exact_expansion_weight
 
 
 class FastFeedbackHistory(str, Enum):
@@ -61,19 +60,13 @@ def select_fast_feedback(
 
 @dataclass(frozen=True, slots=True)
 class OneHopParentFrame:
-    """Exactly one parent edge and one bounded frozen child snapshot.
+    """Exactly one parent edge and bounded, observed child values.
 
-    ``frozen_child_values`` contains the values required to recompute the
-    parent's aggregate after replacing the selected child.  It is never a
-    child expansion value and this type has no ancestor, recursive frame, or
-    path-decay field.
+    Only ``grounded_child_values`` may contribute to a training target.
+    This type has no ancestor, recursive frame, or path-decay field.
     """
 
     parent_features: tuple[int, ...]
-    frozen_child_values: tuple[float, ...]
-    selected_index: int
-    selected_was_prediction_top1: bool
-    top_dominance: float
     served_expansion_prediction: LearningPrediction
     exact_after_selected: bool = False
     existing_exact_trust: float | None = None
@@ -94,15 +87,16 @@ class FastFeedbackTicket:
 @dataclass(frozen=True, slots=True)
 class DirectUpdateDecision:
     features: tuple[int, ...]
-    target_value: float
+    target_value: tuple[float, float, float]
     sample_weight: float
     served_prediction: LearningPrediction
+    independent_label: bool = True
 
 
 class OneHopSettlementKind(str, Enum):
     EXACT_UPDATE = "exact_update"
     LOWER_BOUND_TELEMETRY = "lower_bound_telemetry"
-    WEAK_TOP1_UPDATE = "weak_top1_update"
+    SOFT_OBSERVED_UPDATE = "soft_observed_update"
     NO_UPDATE = "no_update"
 
 
@@ -113,10 +107,11 @@ class OneHopSettlementDecision:
     target_value: float | None = None
     sample_weight: float = 0.0
     served_prediction: LearningPrediction | None = None
+    independent_label: bool = True
 
     @property
     def updates_model(self) -> bool:
-        return self.kind in {OneHopSettlementKind.EXACT_UPDATE, OneHopSettlementKind.WEAK_TOP1_UPDATE}
+        return self.kind in {OneHopSettlementKind.EXACT_UPDATE, OneHopSettlementKind.SOFT_OBSERVED_UPDATE}
 
 
 def decide_immediate_exact_one_hop(
@@ -137,45 +132,43 @@ def decide_parent_frame_one_hop(
     frame: OneHopParentFrame,
     *,
     child_page_value_trust: float,
-    corrected_aggregate: float,
+    observed_aggregate: float,
     lower_bound_saturated: bool,
     weak_expansion_scale: float,
     weak_expansion_min_weight: float,
+    independent_label: bool = True,
 ) -> OneHopSettlementDecision:
-    """Classify exact, censored telemetry, weak-top1, or no-update settlement.
+    """Train only when every child has an actually observed value.
 
-    The caller computes aggregates with the frozen policy primitive.  A
-    saturated lower bound remains telemetry-only; it is never passed off as a
-    scalar target when the model has no censored loss. Weak top-1 samples must
-    meet the configured full sample-weight floor; exact samples do not use it.
+    A fetched child's page-model output is a low-weight soft observation, not
+    independent calibration evidence. Partial observations remain telemetry:
+    the scalar head has no censored loss for a lower-bound target.
     """
 
     features = frame.parent_features
-    if frame.exact_after_selected:
-        kind = OneHopSettlementKind.EXACT_UPDATE
-        weight = exact_expansion_weight(frame.existing_exact_trust, child_page_value_trust)
-    elif lower_bound_saturated:
-        return OneHopSettlementDecision(OneHopSettlementKind.LOWER_BOUND_TELEMETRY, features)
-    elif not frame.selected_was_prediction_top1:
-        return OneHopSettlementDecision(OneHopSettlementKind.NO_UPDATE, features)
-    else:
-        kind = OneHopSettlementKind.WEAK_TOP1_UPDATE
-        weight = weak_expansion_weight(
-            frame.served_expansion_prediction.trust, child_page_value_trust,
-            frame.top_dominance, weak_expansion_scale,
+    if not frame.exact_after_selected:
+        kind = (
+            OneHopSettlementKind.LOWER_BOUND_TELEMETRY
+            if lower_bound_saturated else OneHopSettlementKind.NO_UPDATE
         )
+        return OneHopSettlementDecision(kind, features)
+    weight = exact_expansion_weight(frame.existing_exact_trust, child_page_value_trust)
+    kind = OneHopSettlementKind.EXACT_UPDATE
+    if not independent_label:
+        kind = OneHopSettlementKind.SOFT_OBSERVED_UPDATE
+        weight *= weak_expansion_scale
         if weight < weak_expansion_min_weight:
             weight = 0.0
     if weight == 0.0:
         return OneHopSettlementDecision(OneHopSettlementKind.NO_UPDATE, features)
     return OneHopSettlementDecision(
-        kind, features, target_value=corrected_aggregate, sample_weight=weight,
+        kind, features, target_value=observed_aggregate, sample_weight=weight,
         served_prediction=frame.served_expansion_prediction,
+        independent_label=independent_label,
     )
 
 
 __all__ = [
-    "MAX_FROZEN_CHILD_VALUES",
     "DirectUpdateDecision",
     "FastFeedbackCandidate",
     "FastFeedbackHistory",

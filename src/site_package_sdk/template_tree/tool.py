@@ -23,7 +23,7 @@ from site_package_sdk.template_tree.induce import induce
 from site_package_sdk.template_tree.lex import Tok, tokenize
 from site_package_sdk.template_tree.markup_audit import markup_profile
 from site_package_sdk.template_tree.model import Hole, Template
-from site_package_sdk.template_tree.plan import compile_codec_html
+from site_package_sdk.template_tree.plan import Plan, compile_codec_html
 from site_package_sdk.template_tree.relations import (
     aligned_scalar_fields,
     exact_equal_pairs,
@@ -43,17 +43,6 @@ def induce_page_codec(samples: list[dict]) -> dict:
         return {
             "status": "no_template",
             "reason": "no_parseable_samples",
-            "sample_count": len(samples),
-            "unified": False,
-            "form_count": 0,
-            "form_names": [],
-            "structural_decisions": [],
-        }
-    if len(templates) != 1:
-        return {
-            "status": "multiple_templates",
-            "reason": "expected_one_unified_template",
-            "template_count": len(templates),
             "sample_count": len(samples),
             "unified": False,
             "form_count": 0,
@@ -144,8 +133,9 @@ def profile_codec_holes(codec_html: str, samples: list) -> dict:
 
     Read-only — whether a hole becomes {{@volatile:}} or opaque is the LLM's decision;
     this reports the quantities that decision needs, it never writes them."""
-    sample_values, sample_reports = _sample_field_values(codec_html, samples)
-    template = from_codec_html(codec_html)
+    plan = compile_codec_html(codec_html)
+    sample_values, sample_reports = _sample_field_values(plan, samples)
+    template = plan.template
     embedded_origins = _embedded_value_origins(template)
     non_dom_origins = _non_dom_value_origins(template)
     names = sorted({name for values in sample_values for name in values})
@@ -410,7 +400,7 @@ def scan_codec_relations(
     extraction can contain hundreds or thousands of scalar paths even though
     the codec itself has only a small number of holes.
     """
-    sample_values, sample_reports = _sample_field_values(codec_html, samples)
+    sample_values, sample_reports = _sample_field_values(compile_codec_html(codec_html), samples)
     aligned = aligned_scalar_fields(sample_values)
     names = sorted(aligned)
     requested = {
@@ -544,9 +534,8 @@ def _relation_holds(spec: list, sources: dict[str, tuple[str, ...]], expected: t
     return True
 
 
-def _sample_field_values(codec_html: str, samples: list) -> tuple[list[dict[str, list[str]]], list[dict[str, object]]]:
+def _sample_field_values(plan: Plan, samples: list) -> tuple[list[dict[str, list[str]]], list[dict[str, object]]]:
     """Assert each sample once and retain every complete or partially extracted record."""
-    plan = compile_codec_html(codec_html)
     out: list[dict[str, list[str]]] = []
     reports: list[dict[str, object]] = []
     for index, sample in enumerate(samples):

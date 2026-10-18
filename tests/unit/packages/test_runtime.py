@@ -17,6 +17,7 @@ from aichiver.packages.contracts import (
     PackageContractError,
     PackageDraining,
     PackageRevisionChanged,
+    PackageUnavailable,
 )
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.source.contracts import RuntimeSnapshot
@@ -172,7 +173,7 @@ def _package(
 
 
 def _runtime(snapshots, *, cell_target: int = 16, default_timeout: float = 10.0,
-             **options) -> PackageRuntime:
+             failure_handler=None, **options) -> PackageRuntime:
     return PackageRuntime(
         snapshots.__getitem__ if isinstance(snapshots, dict) else snapshots,
         environment_factory=environment(**options),
@@ -180,6 +181,7 @@ def _runtime(snapshots, *, cell_target: int = 16, default_timeout: float = 10.0,
         startup_timeout=10.0,
         shutdown_timeout=2.0,
         default_timeout=default_timeout,
+        failure_handler=failure_handler,
     )
 
 
@@ -234,6 +236,54 @@ def test_calls_of_one_package_reuse_one_resident_cell(tmp_path: Path) -> None:
         assert runtime.runs == {}
         assert _cells(runtime) == [(1, "idle", 2)]
     finally:
+        runtime.close()
+
+
+def test_failure_is_reported_after_rollback_before_the_next_queued_call(tmp_path: Path):
+    entered, release = Event(), Event()
+    snapshots = {
+        1: _package(tmp_path, 1, router=_ROUTER.replace(
+            'raise LookupError("boom")', 'host("gate")\n        assert False, "ordering contradicted"',
+        )),
+        2: _package(tmp_path, 2),
+    }
+    paused, reports, events = set(), [], []
+    def resolve(package_id):
+        if package_id in paused:
+            raise PackageUnavailable("paused after runtime failure")
+        return snapshots[package_id]
+    def host(package_id, name):
+        entered.set()
+        assert release.wait(5)
+    def report(snapshot, invocation, failure):
+        assert events[-1] == "release"
+        reports.append((snapshot, invocation, failure))
+        paused.add(snapshot.package_id)
+    runtime = _runtime(resolve, host=host, record=events.append, failure_handler=report)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(_call, runtime, 1, "boom")
+            assert entered.wait(5)
+            second = pool.submit(_call, runtime, 1, "count")
+            _wait_for(lambda: len(runtime.runs) == 2)
+            release.set()
+            with pytest.raises(PackageCallFailed, match="ordering contradicted"):
+                first.result(timeout=10)
+            with pytest.raises(PackageUnavailable, match="paused"):
+                second.result(timeout=10)
+        assert len(reports) == 1
+        assert reports[0][2].error_kind == "AssertionError"
+        assert "router.py" in reports[0][2].remote_traceback
+        assert _call(runtime, 2, "count")["count"] == 1
+        # Validation errors use the existing authoring repair path, not runtime diagnosis.
+        (snapshots[2].source / "lifecycle.py").write_text(
+            'def prepare(): pass\ndef trial(): assert False, "trial failure"\n'
+        )
+        with pytest.raises(PackageCallFailed, match="trial failure"):
+            runtime.validate(snapshots[2])
+        assert len(reports) == 1
+    finally:
+        release.set()
         runtime.close()
 
 

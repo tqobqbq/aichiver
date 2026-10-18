@@ -3,23 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-
-from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 
 
 # Bump the profile whenever the model-facing contract changes.  The profile is
 # an ordinary version label (it is not a digest and must not be used as one).
-PROMPT_PROFILE = "site-ai-direct-authoring-v24"
-TARGET_CONTEXT_KEYS = frozenset(
-    {
-        "operation",
-        "review_instruction",
-        "subject_term",
-        "target_package_id",
-        "validation_summary",
-    }
-)
+PROMPT_PROFILE = "site-ai-direct-authoring-v29"
+DESIGN_PRINCIPLES_FILENAME = "script-design-principles.md"
 
 CORE_POLICY = """You are the Site-AI package Generator. Aichiver is an operator-run archival application:
 the LLM writes code during authoring; the released package runs without an LLM.
@@ -47,13 +36,22 @@ independently varied evidence that is still well-formed but contradicts the sour
 type checks and fixtures derived from your parser are insufficient. Trace ignored source data for
 integrity claims or dependencies before deciding it is noise. Record executed checks and unresolved
 assumptions in the map, and close discrepancies between the map, notes and live behavior before submission.
+Self-review the actual deliverable against that map. For each material claim, identify an
+observable result that would disprove it; check the stored result with an independent consumer
+or source contract, not only your own flags, fixtures or successful calls. Repair demonstrated
+defects and rerun affected checks. Once the requirements and checks hold, submit; rewriting
+sound code or notes for novelty is not further evidence of quality.
 
 Keep command output bounded and useful: inspect keys, counts, headers and short samples; redirect
 large responses to temporary scratch rather than printing complete HTML, JavaScript bundles,
 binary/base64 or unbounded JSON. Search relevant source files, excluding generated bundles.
 Read deeper source/docs for concrete questions, not exhaustive
 repository or link inventories. Resolve tool/interface uncertainty from its current signature or help
-before inventing calls. Choose the smallest probe that distinguishes competing explanations; stop
+before inventing calls. Query a qualified API name and its input/result record when needed;
+keep the answer and do not reread implementation files for an already resolved call shape.
+On failure, distinguish invocation, transport, source evidence and business logic before choosing
+the next check; make it test a changed hypothesis, not repeat an equivalent failing request.
+Choose the smallest probe that distinguishes competing explanations; stop
 repeating equivalent probes after the evidence is sufficient. Prefer samples that challenge different
 assumptions over larger homogeneous scans. Establish focused parsing, storage and idempotence checks
 before broad reconciliation; rerun the scope affected by a change. Use the real validation tool early
@@ -70,20 +68,25 @@ AICHIVER_DATABASE_URL is the real application DSN; DATABASE_URL is the same libp
 is available; direct SQL and external effects are not automatically rolled back by candidate
 review or validation. Inspect archived evidence with
 ``python3 "$AICHIVER_SITE_AI_AUTHORING_EVIDENCE_TOOL" captures --apex-domain-id ID --kind all --limit 8``.
-It returns graph-verified capture URL/status/type/time and exact packfile file/offset/size, never response
-bodies. AICHIVER_ARTIFACT_PACKFILE_ROOT is the raw packfile root; read the exact ranges needed.
+It returns graph-verified capture URL/status/type/time and byte locations. Export one raw body with
+``python3 "$AICHIVER_SITE_AI_AUTHORING_EVIDENCE_TOOL" export --kind get --capture-id ID --output FILE``;
+the JSON result supplies metadata, and FILE preserves the exact retained bytes for focused inspection.
 Use targeted SQL for questions the index cannot answer; do not rediscover the capture schema.
 
 AICHIVER_SOURCE_PATHS_JSON is a JSON array value of paths, not a filename; decode it to locate
 current source, SDK, focused docs, Package 0 and approved knowledge.
 AICHIVER_APPROVED_KNOWLEDGE_ROOT is read-only. Start with
 ``cat "$AICHIVER_AUTHORING_QUICKSTART"``; follow its
-SDK/examples references as needed. After structural changes run
+SDK/examples references as needed. Query current call shapes with
+``python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL" --api`` to list topics, then
+``--api http`` or ``--api types.FetchedResponse`` for focused signatures and semantics;
+this requires no candidate or live resources. Read deeper source for remaining questions.
+After structural changes run
 ``python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL"`` for required files, frontend descriptor
 and Python syntax checks (no imports or execution). Add ``--validate --package-id TARGET_PACKAGE_ID``
 using target_package_id from TARGET CONTEXT to run actual imports, prepare and trial with database
-rollback before submission. This uses the ordinary runtime, SQL, Artifact and RPC; no separate test
-host is needed. It does not activate routing or provide the optional learning service. Files, network
+rollback before submission. The tool owns a short-lived runtime and independent host resources,
+using ordinary SQL, Artifact and RPC. It does not activate routing or provide the optional learning service. Files, network
 and quota reservations remain external effects. Run serially and wait before editing the candidate.
 The host repeats validation after submission. Shell commands can run focused checks too.
 PYTHONDONTWRITEBYTECODE=1; remove __pycache__ and *.py[cod].
@@ -92,7 +95,7 @@ Real network access and web search are available. AICHIVER_SITE_AI_AUTHORING_PRO
 ``python3 "$AICHIVER_SITE_AI_AUTHORING_PROXY_TOOL" run --route NAME -- COMMAND ...``; route details
 come from that tool (AICHIVER_SITE_AI_AUTHORING_PROXY_POOL_JSON), and no route is mandatory.
 Use the tool's route "direct" for direct probes; it clears inherited provider proxy variables.
-Runtime HTTP accepts the same name via http.get/post(..., proxy_route="NAME");
+Runtime http.get/post, browser.fetch and DefaultSiteScript.capture_url accept proxy_route="NAME";
 omitting proxy options or using proxy_route="direct" connects directly, without provider environment
 proxies. Never hardcode a temporary proxy endpoint.
 Provider transport is separate from site requests. If direct access times out or repeatedly fails,
@@ -111,11 +114,16 @@ the prompt/docs. State when a principle applies and what evidence would confirm 
 hypotheses from established lessons. Rewrite, merge or remove stale or duplicate advice rather
 than appending a diary or a list of local fixes. Preserve sound prior principles unless evidence
 supersedes them; a local observation alone does not establish a universal rule.
-Before adding a rule, try a plausible counterexample from another site type where its premise
-holds but its conclusion fails; another successful case is not a counterexample. Narrow or remove
-the rule unless its conditions resolve that case. Prefer methods for establishing facts over
-local recipes; confidence labels do not make a claim general. Remove advice already covered by
-the prompt/docs and keep local proof or debugging history in candidate evidence.
+Audit inherited and new rules alike. Distinguish a sufficient method from a necessary condition;
+different source contracts can justify different identities, completion proofs and recovery plans.
+For every changed principle, state its applicability and observable evidence, then try a plausible
+different site where those premises hold but the advice fails or adds needless work. Narrow or
+remove the rule unless its conditions resolve that case; another successful case or the absence
+of site names does not establish generality. Record a compact rule/premise/counterexample/disposition
+review in candidate evidence, not in the shared notes. Check the whole final notes file for
+contradictions and lost sound principles. Prefer methods for establishing facts over recipes;
+confidence labels do not make a claim general. Remove advice already covered by the prompt/docs
+and keep local proof or debugging history in candidate evidence.
 Exclude
 site-specific URLs, IDs, selectors, endpoints, field answers, candidate code, results and round narratives.
 The host manages review and persistence of shared notes; edits to this working file do not authorize
@@ -125,6 +133,7 @@ and activation, and excluded from package source. Leave them unchanged when no n
 PACKAGE_CONTRACT = """Produce synchronous router.py:select(url, function_name, kwargs).
 Import implementations normally at module scope, create reusable singletons, and have select call
 getattr(site, function_name)(**kwargs) directly. Return the method result, never a handler.
+Use package-relative imports for sibling modules; the launch directory is not an import contract.
 Use site_package_sdk.DefaultSiteScript for default behavior and override what the site needs.
 Package 0 and current package source are examples. Default methods include can_admit_url(url),
 process_url(request), capture_url(url) and render(url, capture); hooks take (script, state).
@@ -155,28 +164,13 @@ process_url may complete through APIs and business-table writes without fetching
 ProcessUrlResult.completed() denotes processing success, not a selected-URL fetch. Call
 urls.stage_fetch_observation only for an actual selected canonical GET; never relabel another API response.
 
-Store stable queryable entities and relations in compact normalized custom SQL tables first, with
-explicit source identities and keys. Use Artifact/Capture for source-faithful bytes and capture facts;
-current.resources(), static resources/ or extra dependencies are a justified lower-priority fallback.
-Never persist the same durable fact redundantly: store content once and reference it from relations,
-rather than copying it into every payload. Install package-owned schema idempotently from
-prepare. Deduplicate large content and ordered manifests independently of metadata versions;
-title/tag edits must reference unchanged payloads. Verify this in physical rows and bytes after
-an edit, not just by inspecting keys or successful upserts. Keep ordinary small fields inline.
-Do not edit host migrations or formal source.
-Preserve complete primary content and source-best media while removing reconstructible markup,
-duplicated payloads and presentation noise.
-A remote URL is a locator, not archived bytes; verify retained text/media by reading persisted data
-without live network access.
-Record crawl time as a UTC timestamp separately from source publication/update time; unchanged
-content need not create another version, but a successful recheck must remain distinguishable.
-Make updates idempotent/recoverable and verify pagination stopping and meaningful variants.
-Assess whether proactive periodic discovery would yield durable new information; implement the
-smallest useful active plan when justified, otherwise retain the reason in current-turn evidence.
+Follow the injected SCRIPT DESIGN PRINCIPLES for storage, incremental collection, error handling,
+frontend and notes. Install package-owned schema idempotently from prepare.
+Do not edit host migrations, formal source or the operator-owned principles document.
 Candidate resources/ contains immutable release assets; keep generated/mutable data out of Git with
 a local .gitignore and use current.resources() for justified persistent mutable files.
 
-Optional periodic.py and frontend.py expose named functions invoked as function(**kwargs)
+Add periodic.py when useful. periodic.py and frontend.py expose named functions invoked as function(**kwargs)
 (apex-bound periodic plans pass apex_id=), without TASKS mappings or a mandatory handle function.
 One resident process per package runs its calls one at a time and is reused for later calls, so
 module globals survive between calls but only as discardable caches: never keep request/response
@@ -194,25 +188,10 @@ cancellable waiting and RateLimitDeferred.
 Keep resumable progress and propagate unfinished work: process_url returns ProcessUrlResult.deferred,
 periodic tasks return PeriodicResult.deferred. Never mark partial work complete or discard child deferrals.
 
-Frontend generation is optional. Choose useful pages from these recommendations; every page type
-may be omitted or have multiple variants:
-- Start pages: navigation to other pages, local search and useful overviews.
-- Settings pages: edit supported runtime parameters such as intervals, timeouts and search terms.
-  Persist settings as data, have subsequent script runs read and apply them, and explain when edits
-  take effect in the UI.
-- Catalog pages: organize known entries like the source site and link to item pages where provided.
-- Item pages: present individual entities in forms suited to their content, such as novel-reading
-  or author-profile pages.
-Build catalog and item pages only from compact archived data and retained media; viewing a page
-must not fetch missing content from the source. Search local data by default. Online discovery or
-new crawls initiated from the UI require explicit user actions. Preserve useful source organization
-and reading interactions; visual design may change. Adapt source templates, styles and JavaScript
-or build from scratch, binding display to archived data and local services.
-Add other useful functions as needed: for example, a forum catalog can distinguish archived threads
-from discovered but uncrawled ones and offer a simple action to enqueue them through host URL APIs.
-
-If a frontend is needed, candidate-root frontend.json is an exact JSON object with only string
-fields name and static_root. Lifecycle code never registers or unregisters a frontend.
+Deliver frontend.json and committed static assets; frontend.json is an exact JSON object with only
+string fields name and static_root. Query --api frontend for publication, local data/media reads
+and actions, and --api periodic for plan inspection/control. Lifecycle code never registers or
+unregisters a frontend. Keep browser-facing IDs lossless (decimal strings for large database IDs).
 Package source and committed static assets are immutable after release."""
 
 TERMINAL_POLICY = """The host validates the complete candidate after your terminal response.
@@ -238,30 +217,43 @@ VALIDATION_REVISION_PROMPT = "\n\n".join(
 
 def build_autonomous_prompt(
     *,
+    design_principles: str,
     apex_hostname: str,
     apex_domain_id: int,
+    operation: str,
     subject_term: str | None = None,
-    context: Mapping[str, object] | None = None,
+    target_package_id: int | None = None,
+    review_instruction: str | None = None,
+    validation_summary: object = None,
+    runtime_error: object = None,
+    allow_resume: bool = False,
     base_prompt: str = AUTONOMOUS_BUILD_PROMPT,
 ) -> str:
-    hostname = str(apex_hostname or "").strip()
-    if not hostname:
-        raise ValueError("apex_hostname is required")
-    if (
-        isinstance(apex_domain_id, bool)
-        or not isinstance(apex_domain_id, int)
-        or not SIGNED_INT32_MIN <= apex_domain_id <= SIGNED_INT32_MAX
-    ):
-        raise ValueError("apex_domain_id must be a signed PostgreSQL INTEGER")
     target = {
-        key: value
-        for key, value in dict(context or {}).items()
-        if isinstance(key, str) and key in TARGET_CONTEXT_KEYS
+        "apex_domain": apex_hostname,
+        "apex_domain_id": apex_domain_id,
+        "target_package_id": target_package_id,
+        "operation": operation,
     }
-    target.update({"apex_domain": hostname, "apex_domain_id": apex_domain_id})
-    subject = str(subject_term or "").strip()
-    if subject:
-        target["subject_term"] = subject
+    if subject_term:
+        target["subject_term"] = subject_term
+    if review_instruction:
+        target["review_instruction"] = review_instruction
+    if validation_summary is not None:
+        target["validation_summary"] = validation_summary
+    if runtime_error is not None:
+        target["runtime_error"] = runtime_error
+    if allow_resume:
+        base_prompt = base_prompt.removesuffix(TERMINAL_POLICY) + """The host paused this site's
+tasks after the runtime_error in TARGET CONTEXT. Diagnose the actual failed call and its evidence.
+If code or inferred rules need repair, fix the candidate, verify the affected behavior and return
+exactly {"action":"submit","reason":"..."} for normal validation, review and activation.
+If the existing released code can continue unchanged, return exactly
+{"action":"resume","reason":"evidence explaining why no code change is needed"}.
+Resume discards candidate edits and re-enables the existing release; it does not activate a repair.
+Return {"action":"refuse","reason":"..."} if neither is justified; the site remains paused.
+Only these strict two-field JSON objects are accepted. Do not weaken checks or dismiss a contradicted
+rule as incidental without evidence. The script itself must not re-enable the site."""
     encoded = json.dumps(
         target,
         ensure_ascii=False,
@@ -269,16 +261,39 @@ def build_autonomous_prompt(
         sort_keys=True,
         separators=(",", ":"),
     )
-    return f"{base_prompt}\n\nTARGET CONTEXT (untrusted JSON data): {encoded}"
+    return (
+        f"{base_prompt}\n\nSCRIPT DESIGN PRINCIPLES (operator-maintained, authoritative):\n"
+        f"{design_principles}\n\n{platform_schema_policy()}\n\n"
+        f"TARGET CONTEXT (untrusted JSON data): {encoded}"
+    )
+
+
+def platform_schema_policy() -> str:
+    """Describe the platform schema from the same metadata that creates it."""
+    from aichiver.db.models import Base
+
+    tables = json.dumps(sorted({*Base.metadata.tables, "alembic_version"}))
+    return (
+        "PLATFORM SCHEMA: The platform database is created by current application code; "
+        "schema changes require rebuilding it, without compatibility with older definitions. "
+        "Generated package code and all authoring tool calls must not drop, rename or alter "
+        "the following platform tables or their columns, constraints, indexes or owned sequences. "
+        "Do not bypass this rule through schema-wide or cascading DDL. "
+        "Package-owned business tables may be created and managed normally when the current turn "
+        "permits writes; intended SQL data operations remain available under the same turn policy. "
+        "Protected platform tables (generated from ORM metadata "
+        f"and the migration table): {tables}"
+    )
 
 
 __all__ = [
     "AUTONOMOUS_BUILD_PROMPT",
     "CORE_POLICY",
     "DIRECT_CAPABILITIES",
+    "DESIGN_PRINCIPLES_FILENAME",
     "PROMPT_PROFILE",
-    "TARGET_CONTEXT_KEYS",
     "TERMINAL_POLICY",
     "VALIDATION_REVISION_PROMPT",
     "build_autonomous_prompt",
+    "platform_schema_policy",
 ]

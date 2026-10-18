@@ -41,7 +41,6 @@ from site_package_sdk.template_tree.lex import Tok, tokenize
 from site_package_sdk.template_tree.model import Hole, Template
 from site_package_sdk.template_tree.relations import collapse_exact_equal_fields
 
-_CONSERVATIVE_HOLE_THRESHOLD = 128
 _INDUCTION_GC_LOCK = RLock()
 
 
@@ -87,7 +86,6 @@ def induce(samples: Iterable[dict | str]) -> list[Template]:
             ordered_urls,
             members,
             lcs=_indexed_lcs,
-            include_alternatives=False,
             allow_nway_hybrids=True,
         )
         template = _unified_certified_fallback(
@@ -160,7 +158,6 @@ def _certified_candidates(
     members: tuple[int, ...],
     *,
     lcs: _Lcs = _lcs,
-    include_alternatives: bool = True,
     allow_nway_hybrids: bool = False,
 ) -> list[tuple[tuple[int, ...], Template]]:
     member_pages = [pages[index] for index in members]
@@ -179,19 +176,11 @@ def _certified_candidates(
                 urls,
                 members,
                 lcs=_lcs,
-                include_alternatives=include_alternatives,
                 allow_nway_hybrids=allow_nway_hybrids,
             )
         raise
     if template is not None and _candidate_is_self_consistent(template, member_pages):
-        return _with_conservative_candidate(
-            members,
-            template,
-            member_pages,
-            member_urls,
-            include_alternatives=include_alternatives,
-            allow_nway_hybrids=allow_nway_hybrids,
-        )
+        return [(members, template)]
     try:
         without_iterators = _build_template(
             member_pages,
@@ -207,19 +196,11 @@ def _certified_candidates(
                 urls,
                 members,
                 lcs=_lcs,
-                include_alternatives=include_alternatives,
                 allow_nway_hybrids=allow_nway_hybrids,
             )
         raise
     if without_iterators is not None and _candidate_is_self_consistent(without_iterators, member_pages):
-        return _with_conservative_candidate(
-            members,
-            without_iterators,
-            member_pages,
-            member_urls,
-            include_alternatives=include_alternatives,
-            allow_nway_hybrids=allow_nway_hybrids,
-        )
+        return [(members, without_iterators)]
     dense, conservative = _anchor_envelope_templates(member_pages, member_urls)
     if len(member_pages) == 2:
         hybrids = _hybrid_structural_templates(member_pages, member_urls, dense=dense)
@@ -248,7 +229,6 @@ def _certified_candidates(
             urls,
             left,
             lcs=lcs,
-            include_alternatives=include_alternatives,
             allow_nway_hybrids=allow_nway_hybrids,
         ),
         *_certified_candidates(
@@ -256,7 +236,6 @@ def _certified_candidates(
             urls,
             right,
             lcs=lcs,
-            include_alternatives=include_alternatives,
             allow_nway_hybrids=allow_nway_hybrids,
         ),
     ]
@@ -266,18 +245,10 @@ def _unified_certified_fallback(
     pages: list[list[Tok]],
     urls: list[str],
     *,
-    certified: list[tuple[tuple[int, ...], Template]] | None = None,
+    certified: list[tuple[tuple[int, ...], Template]],
 ) -> Template:
     """Last-resort unification after the maximal local merge could not certify."""
     members = tuple(range(len(pages)))
-    certified = certified or _certified_candidates(
-        pages,
-        urls,
-        members,
-        lcs=_lcs,
-        include_alternatives=False,
-        allow_nway_hybrids=True,
-    )
     by_members: dict[tuple[int, ...], Template] = {}
     for candidate_members, template in certified:
         by_members.setdefault(candidate_members, template)
@@ -336,28 +307,3 @@ def _unified_certified_fallback(
     if envelope is not None and _candidate_is_self_consistent(envelope, pages):
         return envelope
     raise RuntimeError("unified template induction failed self-consistency")
-
-
-def _with_conservative_candidate(
-    members: tuple[int, ...],
-    primary: Template,
-    pages: list[list[Tok]],
-    urls: list[str],
-    *,
-    include_alternatives: bool = True,
-    allow_nway_hybrids: bool = False,
-) -> list[tuple[tuple[int, ...], Template]]:
-    candidates = [primary]
-    if not include_alternatives:
-        return [(members, primary)]
-    if (
-        (primary.sample_count == 2 or allow_nway_hybrids)
-        and len(list(primary.walk_holes())) >= _CONSERVATIVE_HOLE_THRESHOLD
-    ):
-        dense, conservative = _anchor_envelope_templates(pages, urls)
-        if conservative is not None and _candidate_is_lossless(conservative, pages):
-            candidates.append(conservative)
-        for hybrid in _hybrid_structural_templates(pages, urls, dense=dense):
-            if _candidate_is_lossless(hybrid, pages):
-                candidates.append(hybrid)
-    return [(members, template) for template in _unique_templates(candidates)]

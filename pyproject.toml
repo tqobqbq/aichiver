@@ -22,6 +22,7 @@ dependencies = [
   "jsonschema>=4.23,<5.0",
   "xxhash>=3.5,<4.0",
   "regex>=2024.11,<2027",
+  "PyICU>=2.13,<3",
   "tldextract>=5.1,<6.0",
   "brotli>=1.1,<2.0",
   "charset-normalizer>=3.3,<4.0",

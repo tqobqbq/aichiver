@@ -32,53 +32,6 @@ def test_unit_and_integration_service_boundaries() -> None:
             postgres_fixture_consumers.append(str(path.relative_to(ROOT)))
     assert postgres_fixture_consumers == []
 
-    mixed_integration_modules: list[str] = []
-    for path in (tests_root / "integration").rglob("test*.py"):
-        tree = parse_python(path)
-        functions = {
-            node.name: node
-            for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-
-        def depends_on_postgres(name: str, seen: set[str]) -> bool:
-            if name in postgres_fixtures:
-                return True
-            if name in seen or name not in functions:
-                return False
-            seen.add(name)
-            function = functions[name]
-            dependencies = [
-                argument.arg
-                for argument in (
-                    *function.args.posonlyargs,
-                    *function.args.args,
-                    *function.args.kwonlyargs,
-                )
-            ]
-            dependencies.extend(
-                node.args[0].value
-                for node in ast.walk(function)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "request"
-                and node.func.attr == "getfixturevalue"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-            )
-            return any(
-                depends_on_postgres(dependency, seen) for dependency in dependencies
-            )
-
-        tests = {name for name in functions if name.startswith("test_")}
-        postgres_tests = {name for name in tests if depends_on_postgres(name, set())}
-        if postgres_tests and postgres_tests != tests:
-            mixed_integration_modules.append(str(path.relative_to(ROOT)))
-
-    assert mixed_integration_modules == []
-
     root_conftest = tests_root / "conftest.py"
     integration_conftest = tests_root / "integration/conftest.py"
     assert integration_conftest.is_file()

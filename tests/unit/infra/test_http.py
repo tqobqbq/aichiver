@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from threading import Barrier, Event
@@ -58,10 +59,43 @@ def quota_clock(monkeypatch):
         clock.on_sleep()
 
     clock.monotonic = lambda: clock.now
+    clock.monotonic_ns = lambda: round(clock.now * 1_000_000_000)
     clock.sleep = sleep
     monkeypatch.setattr("aichiver.infra.http.time", clock)
     monkeypatch.setattr("aichiver.packages.cell.time", clock)
     return clock
+
+
+def test_transfer_timing_includes_redirect_and_stream_but_excludes_quota_wait(
+    monkeypatch, quota_clock,
+) -> None:
+    finished_at = datetime(2026, 10, 16, tzinfo=UTC)
+    monkeypatch.setattr("aichiver.infra.http.datetime", SimpleNamespace(now=lambda _tz: finished_at))
+    reservations = iter((5.0, None))
+
+    class Body(httpx.SyncByteStream):
+        def __iter__(self):
+            quota_clock.now += 0.5
+            yield b"response"
+
+    def respond(request):
+        quota_clock.now += 0.25
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"location": "/final"})
+        return httpx.Response(200, stream=Body())
+
+    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as raw:
+        direct = DirectHttpClient(raw)
+        with direct.operation(
+            _cancellation(deadline=120), reserve_request=lambda _url: next(reservations),
+        ):
+            response = direct.get("https://example.com/start")
+
+    assert response.body == b"response"
+    assert response.final_url == "https://example.com/final"
+    assert quota_clock.now == pytest.approx(106.0)
+    assert response.finished_at == finished_at
+    assert response.elapsed_ns == 1_000_000_000
 
 
 @pytest.mark.parametrize("requested, expected", [(None, 17.0), (2.5, 2.5)])
@@ -234,7 +268,6 @@ def test_denied_quota_prevents_transport_and_reports_original_cost() -> None:
                 direct.get("https://news.example.co.uk/article")
 
     assert sends == []
-    assert caught.value.sent_count == 0
     assert caught.value.apex_hostname == "example.co.uk"
     assert caught.value.cost == 10
     assert caught.value.retry_after_seconds == 3.5
@@ -282,7 +315,6 @@ def test_zero_delay_denial_defers_without_spinning_or_starting_transport(quota_c
     assert reservations == ["https://example.com/"]
     assert sends == []
     assert quota_clock.now == 100.0
-    assert caught.value.sent_count == 0
     assert caught.value.retry_after_seconds == 0.0
 
 
@@ -318,7 +350,6 @@ def test_quota_delay_without_sufficient_finite_operation_time_defers(deadline, q
 
     assert quota_clock.now == 100.0
     assert sends == []
-    assert caught.value.sent_count == 0
     assert caught.value.retry_after_seconds == 3.5
 
 

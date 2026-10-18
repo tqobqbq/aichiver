@@ -27,11 +27,7 @@ def _selected_feedback(**overrides: object) -> SelectedDiscoveryFeedback:
         "features": FeatureVector(link_features(1, 3)),
         "direct_prediction": prediction,
         "expansion_prediction": LearningPrediction.unavailable(),
-        "frozen_child_values": (0.6, 0.9, 0.2),
         "grounded_child_values": (),
-        "selected_frozen_index": 0,
-        "selected_was_prediction_top1": False,
-        "top_dominance": 0.2,
     }
     values.update(overrides)
     return SelectedDiscoveryFeedback(**values)  # type: ignore[arg-type]

@@ -1,4 +1,4 @@
-"""Provider-neutral turns, configuration, and session identity for authoring."""
+"""Provider-neutral CLI requests, configuration, session identity and metrics."""
 
 from __future__ import annotations
 
@@ -8,12 +8,26 @@ from pathlib import Path
 from threading import Event
 from typing import Protocol
 
+FALLBACK_CATEGORIES = frozenset({
+    "usage_limit", "rate_limit", "provider_unavailable", "model_unavailable",
+})
+
 
 @dataclass(frozen=True, slots=True)
 class LLMConfig:
     adapter: str
     model: str
     effort: str
+    command: str | None = None
+    extra_args: tuple[str, ...] = ()
+
+    @property
+    def executable(self) -> str:
+        return self.command or {"codex": "codex", "claude": "claude1"}[self.adapter]
+
+    def can_resume(self, other: LLMConfig) -> bool:
+        return (self.adapter == other.adapter and self.executable == other.executable
+                and self.extra_args == other.extra_args)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,19 +80,11 @@ class LLMError(RuntimeError):
 
     @property
     def recoverable(self) -> bool:
-        return self.metrics is not None and self.metrics.failure_category in {
-            "usage_limit",
-            "rate_limit",
-            "provider_unavailable",
-            "authentication",
-            "invalid_encrypted_content",
-        }
+        return self.metrics is not None and self.metrics.failure_category in FALLBACK_CATEGORIES
 
 
 class LLMAdapter(Protocol):
     def run(self, request: LLMRequest) -> LLMResult: ...
-
-    def close(self) -> None: ...
 
 
 @dataclass(slots=True)

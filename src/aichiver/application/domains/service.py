@@ -12,15 +12,15 @@ from aichiver.application.domains.models import (
     DomainStatus,
     DomainView,
 )
-from aichiver.capture_identity import capture_finished_at
+from aichiver.capture_identity import unpack_capture_id
 from aichiver.db.enums import ApexDomainStatus as StoredDomainStatus
 from aichiver.db.models import ApexDomain
 from aichiver.archive.replay.capture_lookup import (
     ReplaySelection,
-    domain_capture_selections,
+    capture_selections,
+    domain_capture_ids,
 )
 from aichiver.authoring.policy import AuthoringPolicy, AuthoringPolicyRepository
-from aichiver.time import unix_microseconds
 
 
 _CAPTURE_SOURCES = (("get", 1), ("post", 0))
@@ -107,10 +107,10 @@ def domain_capture_page(
 
     next_positions = dict(positions)
     candidates: list[
-        tuple[tuple[int, int, int], str, ReplaySelection]
+        tuple[tuple[int, int, int], str, int]
     ] = []
     for source, kind_order in _CAPTURE_SOURCES:
-        selections = domain_capture_selections(
+        capture_ids = domain_capture_ids(
             db,
             capture_kind=source,
             apex_domain_id=apex_domain_id,
@@ -119,25 +119,33 @@ def domain_capture_page(
         )
         if source not in next_positions:
             next_positions[source] = (
-                int(selections[0].capture.id) if selections else 0
+                capture_ids[0] if capture_ids else 0
             )
         candidates.extend(
-            (_domain_capture_key(selection, kind_order), source, selection)
-            for selection in selections
+            (_domain_capture_key(capture_id, kind_order), source, capture_id)
+            for capture_id in capture_ids
         )
 
     candidates.sort(key=lambda candidate: candidate[0], reverse=True)
     selected = candidates[:limit]
-    for _key, source, selection in selected:
+    for _key, source, capture_id in selected:
         next_positions[source] = min(
             next_positions[source],
-            int(selection.capture.id) - 1,
+            capture_id - 1,
         )
+    verified = {
+        (source, selection.capture.id): selection
+        for source, _ in _CAPTURE_SOURCES
+        for selection in capture_selections(
+            db, capture_kind=source,
+            capture_ids=[capture_id for _, kind, capture_id in selected if kind == source],
+        )
+    }
     return DomainCapturePage(
         domain=_domain_view(apex, AuthoringPolicyRepository().read(db)),
         entries=tuple(
-            _domain_capture_view(source, selection)
-            for _key, source, selection in selected
+            _domain_capture_view(source, verified[source, capture_id])
+            for _key, source, capture_id in selected
         ),
         next_positions=next_positions,
         has_more=len(candidates) > limit,
@@ -179,12 +187,11 @@ def _domain_capture_view(
 
 
 def _domain_capture_key(
-    selection: ReplaySelection,
+    capture_id: int,
     kind_order: int,
 ) -> tuple[int, int, int]:
-    capture_id = int(selection.capture.id)
     return (
-        unix_microseconds(capture_finished_at(capture_id)),
+        unpack_capture_id(capture_id).finished_project_second,
         kind_order,
         capture_id,
     )

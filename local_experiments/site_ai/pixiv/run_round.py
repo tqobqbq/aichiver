@@ -289,8 +289,39 @@ def _codex_transport_snapshot() -> dict[str, Any]:
     }
 
 
+_AUTH_IDENTITIES: list[object] = []
+
+
+def _codex_auth_identity_label(path: Path) -> str | None:
+    """Compare stable principals in this driver; persist no identity/credential value.
+
+    OAuth access/refresh tokens and last_refresh normally rotate during long runs.
+    The label is process-local and must not be compared between separate drivers.
+    Unrecognized auth shapes retain the conservative file-metadata comparison.
+    """
+    try:
+        data = json.loads(path.read_text())
+        mode = data.get("auth_mode")
+        tokens = data.get("tokens") or {}
+        if mode == "chatgpt" and tokens.get("account_id") and tokens.get("id_token"):
+            segment = tokens["id_token"].split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+            if not claims.get("sub") or not claims.get("iss"):
+                return None
+            identity = (mode, tokens["account_id"], claims["sub"], claims["iss"], claims.get("aud"))
+        elif data.get("OPENAI_API_KEY"):
+            identity = (mode, data["OPENAI_API_KEY"])
+        else:
+            return None
+    except (ValueError, TypeError, IndexError, AttributeError):
+        return None
+    if identity not in _AUTH_IDENTITIES:
+        _AUTH_IDENTITIES.append(identity)
+    return f"{os.getpid()}:{_AUTH_IDENTITIES.index(identity)}"
+
+
 def _codex_auth_snapshot() -> dict[str, Any]:
-    """Record auth-file presence/metadata without reading credential bytes."""
+    """Record metadata and an opaque process-local principal comparison label."""
 
     home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
     path = home.expanduser().resolve() / "auth.json"
@@ -299,12 +330,16 @@ def _codex_auth_snapshot() -> dict[str, Any]:
     if path.is_symlink() or not path.is_file():
         raise RuntimeError("source Codex auth file is invalid")
     metadata = path.stat()
-    return {
+    result = {
         "present": True,
         "bytes": metadata.st_size,
         "mtime_ns": metadata.st_mtime_ns,
         "ctime_ns": metadata.st_ctime_ns,
     }
+    label = _codex_auth_identity_label(path)
+    if label is not None:
+        result["identity_label"] = label
+    return result
 
 
 def _codex_source_state_snapshot() -> dict[str, Any]:
@@ -337,10 +372,25 @@ def _codex_source_state_changed_components(
     if not isinstance(before, dict) or not isinstance(after, dict):
         return ()
     missing = object()
+    left_auth, right_auth = before.get("auth"), after.get("auth")
+    local_labels = (
+        isinstance(left_auth, dict) and isinstance(right_auth, dict)
+        and left_auth.get("identity_label") and right_auth.get("identity_label")
+        and left_auth["identity_label"].split(":")[0] == right_auth["identity_label"].split(":")[0]
+    )
+
+    def comparable(component: str, state: dict) -> object:
+        value = state.get(component, missing)
+        if component == "auth" and isinstance(value, dict):
+            if local_labels:
+                return {"present": value["present"], "identity_label": value["identity_label"]}
+            return {k: v for k, v in value.items() if k != "identity_label"}
+        return value
+
     return tuple(
         component
         for component in _CODEX_SOURCE_STATE_COMPONENTS
-        if before.get(component, missing) != after.get(component, missing)
+        if comparable(component, before) != comparable(component, after)
     )
 
 
@@ -1011,7 +1061,7 @@ def _finalize_report_artifacts(
                 reason="formal_input_changed_during_round",
             )
     try:
-        codex_before = report.get("codex_source_state_before")
+        codex_before = report.get("codex_source_state_run_before", report.get("codex_source_state_before"))
         codex_after = _codex_source_state_snapshot()
         report["codex_source_state_after"] = codex_after
         changed_components = _codex_source_state_changed_components(
@@ -1318,9 +1368,11 @@ def _check_pre_model_inputs(output_root: Path, report: dict[str, Any]) -> None:
     paths = sorted(set(_formal_authoring_input_changes(before, current) + _formal_authoring_input_content_changes(output_root / FORMAL_INPUT_BASELINE_DIRNAME)))
     report["formal_inputs_changed_before_model"] = bool(paths)
     report["formal_inputs_changed_before_model_paths"] = paths
-    components = _codex_source_state_changed_components(report["codex_source_state_before"], _codex_source_state_snapshot())
+    run_before = _codex_source_state_snapshot()
+    components = _codex_source_state_changed_components(report["codex_source_state_before"], run_before)
     report["codex_source_state_changed_before_model"] = bool(components)
     report["codex_source_state_changed_before_model_components"] = list(components)
+    report["codex_source_state_run_before"] = run_before
     _checkpoint_report(output_root, report)
     if paths or components:
         _classify_exception_status(report)

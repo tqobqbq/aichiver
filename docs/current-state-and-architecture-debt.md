@@ -1,16 +1,34 @@
 # 当前状态与架构债务
 
-核对日期：2026-10-12。本文以当前工作树为实现基线；**代码存在、历史测试通过、当前验证通过和产品要求已完成是不同事实**。
+核对日期：2026-10-16。本文以当前工作树为实现基线；**代码存在、历史测试通过、当前验证通过和产品要求已完成是不同事实**。
 产品要求见[需求与框架](requirements-and-framework.md)，当前精简工作与用户决定见
 [第二轮审计](2026-09-24-second-simplification-audit-and-decisions.md)及
 [常驻 Cell 运行时](2026-10-07-resident-cell-runtime-design.md)。旧 Runtime 重构完成不代表后续阶段已完成。
+
+## 已实施：追加审计的 18 项精简（2026-10-16）
+
+按用户授权完成[代码与流程审计](2026-10-16-code-and-workflow-audit.md#18-项实施结果)的全部 18 项：
+补齐域名列表先截页后验证，删除遗留 claim lease 与 frontend static root 列、无消费者 helper、死分支和结构快照；
+精简模型更新、sealed evaluation、codec、origin 与 POST identity 的重复工作，改为流式汇总 authoring 输出，
+复用不可变源码 revision 的分页数据，并避免 HEAD/304 读取正文。二进制 diff 已改为路径、变更类型和旧/新大小摘要。
+
+提交前独立候选 `--validate`、提交后 exact-commit validation、activation prepare，以及真实完整性、并发和资源清理边界继续保留。
+另已实现统一 `archive.store(response, if_changed=False)` 与真实网络计时；源码冷缓存、Package 0 和时间精度的限制见本文后续记录。
+
+## 已实施：第六轮精简（2026-10-16）
+
+按[第六轮方案](2026-10-16-sixth-simplification-plan.md)删除生产深度 schema 审计，平台定义由当前代码创建、变更后重建；
+现有生成 prompt 自动注入主项目表名和结构保护规则。保留候选 `--validate` 的独立短命资源；资源统一需要另行比较并验证。
+归档列表只验证展示页，并保留翻页后的完整性失败。Learning 审核共用同次 Capture 证据、反馈去掉无用预测；
+G2 内部实验不重复训练自证，外部 artifact 仍重建核对。Authoring terminal、事件解析、默认 SDK、Template Tree 与 HTTP
+删除重复工作。实际验证及有理由保留的边界见方案执行记录。
 
 ## 已实施：第五轮精简（2026-10-12）
 
 按[第五轮审计](2026-10-11-fifth-simplification-audit.md)删除无消费者的 authoring 字段、asset 评分明细与参数，
 精简内部结果验证与反射兜底；分词、模型特征解码、残差统计各复用本次输入的处理结果。
 条件归档复用正文摘要，并在一条 SQL 中查询最新 Capture 及完整 graph；发布成功路径省去一次重复读回，
-COMMIT 不确定时的加锁确认保留。审核 API 与模型重建复用应用注入的 storage。
+COMMIT 不确定时的加锁确认保留。审核 API 与 fast-feedback 当次证据读取复用应用注入的 storage；页面模型不再历史重建。
 实际改动、对照测量、回归范围和保留项见[实施记录](2026-10-12-fifth-simplification-results.md)。
 实验冻结输入工具的过时导入及测试接口也已修复，冻结输入、实验启动与相关服务回归 82 项通过。
 
@@ -18,6 +36,7 @@ COMMIT 不确定时的加锁确认保留。审核 API 与模型重建复用应�
 
 用户确认按[第四轮审计](2026-10-10-fourth-simplification-audit-and-decisions.md)全部实施：热路径修复、存储层收缩、
 frontier/periodic 由唯一 leader 普通写入、删除 authoring claim lease、错误码与 Pipe 返回值白名单收缩。执行状态见该文第 5 节。
+其中 claim lease 行为先前已删除，遗漏的 `claim_owner`、`claim_expires_at` ORM 列由 2026-10-16 追加审计实施时补删。
 
 ## 已实施：常驻 Cell 与无 ctx SDK
 
@@ -38,7 +57,7 @@ discovery admission 按目标 package 批量。嵌套跨 package 调用在 FIFO 
 ## 已落地的结构
 
 - 单 worker `serve` 的 AppResources 唯一拥有 leadership、resident coordinator、PackageRuntime、workflow、authoring 和 learning；
-  在线 CLI 经 operator HTTP API，API routes 不创建第二个 Runtime。
+  在线 CLI 经 operator HTTP API，API routes 不创建第二个 Runtime；候选 `--validate` 保留短命独立 Runtime/资源。
 - 事务语义保留 live 正常返回提交、validation 回滚、activation 与发布事实原子提交；
   每 package FIFO 与常驻 Cell、空闲 LRU 软目标；取消按 run_id 定位一次调用，drain 等待该 package 已接受调用（含排队）
   全部清理并退役 Cell。
@@ -60,14 +79,16 @@ discovery admission 按目标 package 批量。嵌套跨 package 调用在 FIFO 
 
 ## 最近已完成的精简
 
+2026-10-16 的[第六轮方案与执行记录](2026-10-16-sixth-simplification-plan.md)涵盖平台表 prompt 保护、
+保留独立候选 `--validate`、归档展示页验证，以及 Authoring/Learning/Template Tree/HTTP 的重复工作清理。
+
 [第二轮审计第 5 节](2026-09-24-second-simplification-audit-and-decisions.md#5-执行阶段与状态)记录了阶段 1–5 和 10 月 4 日修订：
 
 - 删除不可达 transport、无消费者的接口/计数器、训练样本导出及 LLM term 决策；保留公共 SDK、Learning 和 Template Tree。
-- term 审核提交后刷新父进程唯一 matcher；不确定 COMMIT 后在同一 advisory lock 下新连接读回，再发布实际词表。
-  脚本通过父进程读取 vocabulary，不再逐 Capture 解析 profile/查询批准词。
-- 人工页面标注只提交 URL、capture 并发身份和 label，其余元数据由服务端构造；term 最新审核时间存入 `reviewed_at` 列。
-- AppResources 已组装 LLM 页面 provider；通用 LLMAdapter 的一次性结构化调用复用启动时的 authoring 配置，
-  审核页手动触发批次并显式继续游标。fake adapter 测试覆盖写入、样本权重与 capture CAS，真实模型标签质量仍未验收。
+- [纯流式学习](2026-10-17-streaming-learning-and-lexicon.md)替换原 SQL term mining 和页面样本重建：ICU、多语领域词、有界模型状态共同在线更新。
+- 人工页面标注只提交 URL、capture 并发身份和 label，其余元数据由服务端构造；当前有效标签按 URL 覆盖。
+- AppResources 组装自动稀疏抽样 LLM 与人工入口，复用 authoring 配置；自动词不扩大 LLM 主题定义。
+  机制测试不代表真实标签质量、召回改善或 Learning Gate 已验收。
 - 持久文件操作已收缩为临时文件、fsync、rename 与父目录 fsync；2026-10-10 起不再使用文件锁、ready marker、不确定结果读回或发布树逐层 fingerprint 重验。
   Artifact 使用唯一 `LocalArtifactStorage`，byte API 直接传 packed ID 与长度；通用 Provider/Protocol、version_id 和字符串 locator 往返已删除。
 - 每个 Learning family 一个原子替换的 checkpoint 文件；删除 generation/manifest，配置使用 `AICHIVER_LEARNING_CHECKPOINT_DIR`。
@@ -80,8 +101,8 @@ discovery admission 按目标 package 批量。嵌套跨 package 调用在 FIFO 
 ## 本轮结构与行为改造
 
 - **Schema 单一来源：** ORM metadata 经 `db/schema.py:create_schema` 供迁移与测试共用。
-  常规漂移采用 Alembic 比较；保留 PostgreSQL 的列/PK 顺序、默认值文本、函数、索引选项/有效性、约束生效、owner 与序列检查。
-  删除重复手写 DDL、metadata 签名及无人使用的 `aichiver_control` schema。
+  平台数据库由当前代码创建，修改 schema 后重建，创建后不随意改动定义。生产侧深度 schema 审计已删除；
+  保留 revision readiness、显式重建、版本门、真实数据库约束与隔离数据库行为测试。
 - **Frontend 仅 current：** 删除 release manifest、retention 与编码 token；URL 使用 Git OID，Package 0 使用 `deployment`。
   旧 static 返回 410，旧 action 返回 409。发布结果确认后回收非 current 文件，COMMIT 不确定时先读回事实。
 - **单一运行数据与入口：** source 统一使用 `RuntimeSnapshot`，repository 改为具体类；每次调用只构造一个 operation context。
@@ -111,6 +132,10 @@ fast feedback 仍是各模式共同的抓取路径，开启训练时才消费相
 
 ## 验证记录与证据边界
 
+2026-10-16 追加审计的实施结果与历史探针见[代码与流程审计](2026-10-16-code-and-workflow-audit.md#验证记录)。
+本轮 unit/contract **2,756 项通过**（含完整 G2）；隔离 PostgreSQL **397 项已覆盖**，首轮 3 处旧测试经修正后相关 69 项重跑全部通过；
+前端 **66 项通过**且生产构建通过，`git diff --check` 通过。审计阶段与各子任务的重叠定向测试不累加为总数。
+
 2026-10-12 的精简回归与同机小样本测量见[第五轮实施记录](2026-10-12-fifth-simplification-results.md)；
 函数耗时改善不等于产品 Gate、真实 LLM 质量或整体吞吐已验收。
 
@@ -121,10 +146,37 @@ fast feedback 仍是各模式共同的抓取路径，开启训练时才消费相
 更早的 Runtime、目录迁移、流式挖词及精简测量保留各自输入、环境和日期。
 
 早期 native sandbox canary 只证明当时的 adapter；该机制已删除，不能用旧结果证明当前 CLI/provider 能力。
-本轮未触发真实付费模型、启用 Learning 或重置应用数据库；自动测试、真实模型质量与容量验证是不同证据。
+本轮未触发真实付费模型或启用 Learning。fresh schema 已在隔离集成库验证；用户确认停止 Pixiv 实验后，
+应用库 `webarchiver` 已清空重建并完成 bootstrap。三个无消费者列已移除，Capture/job 为空，仅有 active Package 0，
+readiness 检查通过；服务保持停止。自动测试、真实模型质量与容量验证是不同证据。
 
 Learning Frontier 测试会比较冻结前后的工作树源码；运行期间修改源码会报 `rollout_source_mismatch`，完整门应在源码静止时运行。
 本机代理环境可能影响回环连接测试，integration 应按环境设置 `NO_PROXY=127.0.0.1,localhost`。
+
+## 2026-10-16 追加精简的限制与未完成事项
+
+源码正文分页已改成 stat/seek/有界读取，但第一次文本/二进制分类仍可能扫描完整文件。
+2026-10-18 已将冷 diff 改为读取 exact Git commits 的变化 blobs，不再物化并遍历两棵源码树；Git archive 经临时文件流式解包，
+避免完整 tar 驻留内存。二进制差异仍保留旧新大小与模式摘要。
+文件列表、类型与 diff 的 LRU 分别以 32、256、8 项为上限，键包含文件系统路径与 Git OID；这是条目数上限，不是总字节上限，
+并发冷缓存不保证只计算一次。Package 0 没有不可变 Git OID，绕过文件列表和类型缓存。
+Authoring 不再保留完整 stdout/events，但 Claude 消息及工具去重状态仍随实际消息数量增长。
+
+**已实施：真实网络计时与统一归档接口。** SDK `archive.store(response, if_changed=False)` 接受已取得的响应，
+宿主通过唯一 CaptureWriter 完成 ID 分配与写入。HTTP 计首次发送到完整读完正文（含重定向），browser 计导航到取得快照；
+排除配额等待、初始化、解析和入库。`FetchedResponse` 携带完成时刻与耗时，`with_content()` 保留它们；
+纯合成响应使用构造时刻及零网络耗时，第三方抓取库需提供自己的测量值。
+默认 hooks 的独立处理顺序保留，旧归档 API 已移除，动态 authoring 帮助同步新公开接口。
+Capture ID 的完成时间为整秒，耗时为 10 ms ticks，低位仍可因同秒碰撞递增，因此 started_at 是近似值。
+
+2026-10-18 用户确认后已删除源码二进制 base64 浏览，保留元信息；Accept 允许部分加载，明确显示尚未加载的内容，
+保留原确认、错误提示和 exact commit/epoch 检查。源码分页只在新响应入口校验正文，不重新编码旧页。
+候选 `--validate` 统一到 serve 仍须比较请求桥接、FIFO/锁、取消、环境差异与资源生命周期，本轮不删除独立短命资源。
+
+本轮还删除生产 one-hop 的预测补齐残留、旧挖词解析器与内部重复自证，合并 HTML region 扫描、词候选输入准备、
+Template Tree 重复认证和取消结算，减少稳定待审核轮询；disabled/shadow 不创建在线学习线程，词典启动只恢复一次，
+checkpoint 统一现有持久文件原语。G2 内部模型快照直接构造分离容器并按类型比较，外部 artifact 核对与评估门保持。
+逐项决定、保留边界与本轮验证见[2026-10-18 审查实施记录](2026-10-18-code-and-workflow-audit.md)。
 
 ## 尚未取得的产品与容量证据
 

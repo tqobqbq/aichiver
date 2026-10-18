@@ -28,7 +28,8 @@ def _trained_families() -> ModelFamilies:
             served = family.predict(features)
             family.update(
                 features,
-                float(sample % 2),
+                float(sample % 2) if family.name is ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION
+                else (float(sample % 2), 0.0, float(1 - sample % 2)),
                 sample_weight=0.5 + offset / 4,
                 served_prediction=served,
             )
@@ -46,12 +47,16 @@ def _assert_family_equal(left: ModelFamily, right: ModelFamily) -> None:
         right.ensemble.members,
         strict=True,
     ):
-        assert right_member.z == left_member.z
-        assert right_member.n == left_member.n
-        assert right_member.feature_observations == left_member.feature_observations
+        for left_coordinate, right_coordinate in zip(left_member.coordinates, right_member.coordinates, strict=True):
+            assert right_coordinate.z == left_coordinate.z
+            assert right_coordinate.n == left_coordinate.n
+            assert right_coordinate.feature_observations == left_coordinate.feature_observations
+            assert right_coordinate.correct_count == left_coordinate.correct_count
+            assert right_coordinate.absolute_error_sum == left_coordinate.absolute_error_sum
         assert right_member.update_count == left_member.update_count
-        assert right_member.correct_count == left_member.correct_count
-        assert right_member.absolute_error_sum == left_member.absolute_error_sum
+        assert right_member.independent_count == left_member.independent_count
+    assert list(left.ensemble.feature_order) == list(right.ensemble.feature_order)
+    assert left.ensemble.feature_bytes == right.ensemble.feature_bytes
     feature_keys = page_features if left.name is ModelFamilyName.PAGE_DIRECT else link_features
     assert right.predict(feature_keys(1, 2, 101)) == left.predict(feature_keys(1, 2, 101))
 
@@ -92,11 +97,24 @@ def test_each_family_roundtrips_through_one_file(tmp_path) -> None:
         _assert_family_equal(family, store.load_family(family.name))
 
 
+def test_summary_does_not_construct_models(tmp_path, monkeypatch) -> None:
+    from aichiver.learning.model import checkpoint
+
+    store = FamilyCheckpointStore(tmp_path / "learning")
+    family = _trained_families().page_direct
+    expected = store.save_family(family)
+    monkeypatch.setattr(checkpoint, "create_model_family", lambda *_args: pytest.fail(
+        "reading checkpoint metadata constructed a model",
+    ))
+
+    assert store.read_summary(family.name) == expected
+
+
 def test_a_new_save_replaces_the_previous_checkpoint(tmp_path) -> None:
     store = FamilyCheckpointStore(tmp_path / "learning")
     family = _trained_families().html_link_direct
     store.save_family(family)
-    family.update(link_features(7), 1.0)
+    family.update(link_features(7), (1.0, 0.0, 0.0))
 
     store.save_family(family)
 
@@ -112,8 +130,8 @@ def test_loaded_family_continues_the_same_deterministic_bootstrap_sequence(
     store.save_family(original)
     first = store.load_family(original.name)
 
-    original.update(page_features(77), 1.0, sample_weight=0.8)
-    first.update(page_features(77), 1.0, sample_weight=0.8)
+    original.update(page_features(77), (1.0, 0.0, 0.0), sample_weight=0.8)
+    first.update(page_features(77), (1.0, 0.0, 0.0), sample_weight=0.8)
 
     _assert_family_equal(original, first)
 
@@ -191,7 +209,7 @@ def test_unusable_state_resets_only_its_family(tmp_path, damage: str) -> None:
         elif damage == "calibration-total":
             payload["calibration"]["total_updates"] += 1
         else:
-            member = next(item for item in payload["members"] if item["records"])
+            member = next(item for coordinates in payload["members"] for item in coordinates if item["records"])
             member["records"][0][0] = -1
         state = json.dumps(payload).encode()
     path.write_bytes(header + b"\n" + state)

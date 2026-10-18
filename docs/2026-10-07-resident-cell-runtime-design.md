@@ -97,7 +97,7 @@ lifecycle validation/activation 为 exact commit 启动一次性 Cell，不进�
 |---|---|
 | `db` | `execute`、`scalar`、`scalars`，使用本次根事务，结果已物化 |
 | `http`、`browser` | `get`/`post`、`fetch`，返回 `FetchedResponse` |
-| `archive` | `store_response`、`store_response_if_changed`、`capture`、`read`、`store_artifact` |
+| `archive` | `capture(fetch, if_changed=...)`、`read`、`store_artifact`、`read_artifact` |
 | `urls` | URL 提交、状态更新、page reward 与 selected GET 的 fetch observation |
 | `periodic`、`packages`、`url_blacklist`、`learning` | 定时注册、目标 admission、黑名单、只读预测与 lineage |
 | `current` | 本次 call 的 `package_id()`、`scratch()`、`resources()`、`deadline()`、`remaining_seconds()`，不经过 RPC |

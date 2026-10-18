@@ -83,7 +83,8 @@ def test_create_diff_is_commit_bound_and_fully_pageable(api) -> None:
     assert len(content) == pages[0]["total_bytes"]
     assert all(page["candidate_commit_oid"] == commit_oid for page in pages)
     assert b"--- /dev/null" in content
-    assert base64.b64encode(binary) in content
+    assert base64.b64encode(binary) not in content
+    assert f"+++ b/payload.bin (binary; size={len(binary)})\nBinary file added.\n".encode() in content
 
     stale = client.get(
         f"/api/site-ai/jobs/{job.id}/candidate/diff",
@@ -158,7 +159,14 @@ def test_candidate_files_are_losslessly_range_pageable(api) -> None:
         ("c.txt", False),
     ]
     assert _read_file_pages(client, job.id, commit_oid, "a.txt") == text
-    assert _read_file_pages(client, job.id, commit_oid, "b.bin") == binary
+    metadata = client.get(
+        f"/api/site-ai/jobs/{job.id}/candidate/files/b.bin",
+        params={"candidate_commit_oid": commit_oid},
+    ).json()
+    assert metadata == {
+        "candidate_commit_oid": commit_oid, "path": "b.bin", "size": len(binary),
+        "executable": True, "type": "bytes", "has_more": False, "next_offset": None,
+    }
 
 
 def _committed_job(
@@ -219,11 +227,7 @@ def _read_file_pages(
         )
         assert response.status_code == 200
         page = response.json()
-        chunks.append(
-            str(page["content"]).encode()
-            if page["encoding"] == "utf-8"
-            else base64.b64decode(page["content"], validate=True)
-        )
+        chunks.append(str(page["content"]).encode())
         if not page["has_more"]:
             break
         assert page["next_offset"] > offset

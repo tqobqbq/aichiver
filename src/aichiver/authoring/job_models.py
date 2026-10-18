@@ -33,6 +33,13 @@ class GenerationDisposition(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class ResumeUnchanged:
+    """An explicit runtime-error diagnosis; discard candidate edits and resume current."""
+
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class TargetDecision:
     kind: TargetKind
     package_id: int | None = None

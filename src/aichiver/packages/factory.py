@@ -38,13 +38,14 @@ def build_host_resources(*, session_factory, layout, settings) -> HostResources:
     with session_factory() as session:
         blacklist = ApexBlacklist.load(session)
     timeout = settings.default_request_timeout_seconds
+    proxy_routes = parse_proxy_pool(settings.site_ai_authoring_proxy_pool_json.get_secret_value())
     return HostResources(
         session_factory, layout,
         DirectHttpClient(
             timeout_seconds=timeout,
-            proxy_routes=parse_proxy_pool(settings.site_ai_authoring_proxy_pool_json.get_secret_value()),
+            proxy_routes=proxy_routes,
         ),
-        DirectBrowserClient(timeout_seconds=timeout),
+        DirectBrowserClient(timeout_seconds=timeout, proxy_routes=proxy_routes),
         build_artifact_storage(settings),
         blacklist,
     )
@@ -52,7 +53,6 @@ def build_host_resources(*, session_factory, layout, settings) -> HostResources:
 
 def production_environment_factory(resources: HostResources, *, learning=None, throttle=None):
     """Return the Runtime's factory of one production environment per call."""
-    from aichiver.crawl.learning.term_mining import observe_capture_terms
 
     reserve_http = None if throttle is None else apex_quota_reservation(throttle)
 
@@ -64,7 +64,6 @@ def production_environment_factory(resources: HostResources, *, learning=None, t
             page_rewards=resolve_authoritative_page_rewards,
             learning=learning, reserve_http=reserve_http,
             rate_limit_windows=None if throttle is None else throttle.windows,
-            observe_capture=observe_capture_terms,
         )
 
     return build

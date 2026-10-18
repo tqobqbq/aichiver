@@ -10,7 +10,7 @@ from pydantic import SecretStr
 from sqlalchemy.orm import sessionmaker
 
 from aichiver.capture.politeness.postgres import PostgresApexThrottle
-from aichiver.db.models import ApexRateLimitWindow
+from aichiver.db.models import ApexDomain, ApexRateLimitWindow
 from aichiver.packages.factory import build_host_resources, production_environment_factory
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.runtime import PackageRuntime
@@ -69,6 +69,8 @@ def test_calls_share_quota_and_http_pool_but_never_cookies(
         for package_id in (1, 2)
     }
     engine = postgres_database_engine
+    with sessionmaker(engine).begin() as setup:
+        setup.add(ApexDomain(id=1, apex_hostname="127.0.0.1"))
     resources = build_host_resources(
         session_factory=sessionmaker(engine, expire_on_commit=False),
         layout=PackageLayout(tmp_path / "state", source),

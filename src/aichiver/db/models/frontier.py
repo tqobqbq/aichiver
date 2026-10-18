@@ -7,7 +7,6 @@ from sqlalchemy import (
     Boolean,
     ForeignKey,
     Index,
-    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -21,7 +20,6 @@ from aichiver.db.enums import (
     GetUrlErrorKind,
     PageLabelSource,
     TopicPageLabel,
-    TopicTermStatus,
 )
 from aichiver.db.models.base import (
     Base,
@@ -134,6 +132,7 @@ class GetUrlState(Base):
         SignedInt16Enum(GetUrlErrorKind),
         nullable=True,
     )
+    learning_capture_id: Mapped[int | None] = mapped_column(SignedInt64, nullable=True)
     suppression_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
@@ -251,6 +250,7 @@ class FullDomain(Base):
 
 class TopicPageLabelRecord(Base):
     __tablename__ = "topic_page_labels"
+    __table_args__ = (UniqueConstraint("url_id", name="uq_topic_page_labels_url"),)
 
     created_at: Mapped[datetime] = mapped_column(
         ProjectSecond,
@@ -263,115 +263,16 @@ class TopicPageLabelRecord(Base):
         SignedInt16Enum(TopicPageLabel),
         nullable=False,
     )
-    feature_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     confidence: Mapped[float] = mapped_column(DOUBLE_PRECISION, nullable=False)
     source: Mapped[PageLabelSource] = mapped_column(SignedInt16Enum(PageLabelSource), nullable=False)
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
     model: Mapped[str | None] = mapped_column(String(120), nullable=True)
     prompt_version: Mapped[str] = mapped_column(String(80), nullable=False)
     reason_codes_json: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
-    evidence_json: Mapped[list[dict[str, str]]] = mapped_column(JSONB, nullable=False)
 
 
-Index(
-    "ix_topic_page_labels_url_history",
-    TopicPageLabelRecord.url_id,
-    TopicPageLabelRecord.created_at.desc(),
-    TopicPageLabelRecord.id.desc(),
-)
 Index(
     "ix_topic_page_labels_recent",
     TopicPageLabelRecord.created_at.desc(),
     TopicPageLabelRecord.id.desc(),
 )
-Index(
-    "ix_topic_page_labels_url_authority",
-    TopicPageLabelRecord.url_id,
-    TopicPageLabelRecord.source.desc(),
-    TopicPageLabelRecord.created_at.desc(),
-    TopicPageLabelRecord.id.desc(),
-)
-
-
-class TopicTermCandidate(Base):
-    """One term's current streaming statistics and optional review decision."""
-
-    __tablename__ = "topic_term_candidates"
-    __table_args__ = (UniqueConstraint("term", name="uq_topic_term_candidates_term"),)
-
-    id: Mapped[int] = surrogate_id(
-        SignedInt64,
-        cache=HIGH_THROUGHPUT_SEQUENCE_CACHE,
-    )
-    is_approved: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    term: Mapped[str] = mapped_column(String(255), nullable=False)
-    positive_weight: Mapped[float] = mapped_column(
-        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
-    )
-    background_weight: Mapped[float] = mapped_column(
-        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
-    )
-    start_positive_total: Mapped[float] = mapped_column(
-        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
-    )
-    start_background_total: Mapped[float] = mapped_column(
-        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
-    )
-    started_at_units: Mapped[int] = mapped_column(
-        SignedInt64, default=0, server_default=text("0"), nullable=False,
-    )
-    updated_at_units: Mapped[int] = mapped_column(
-        SignedInt64, default=0, server_default=text("0"), nullable=False,
-    )
-    expires_at_units: Mapped[int] = mapped_column(
-        SignedInt64, default=0, server_default=text("0"), nullable=False,
-    )
-    reviewed_at: Mapped[datetime | None] = mapped_column(ProjectSecond, nullable=True)
-
-    @property
-    def status(self) -> TopicTermStatus:
-        if self.is_approved is None:
-            return TopicTermStatus.PENDING
-        return TopicTermStatus.APPROVED if self.is_approved else TopicTermStatus.REJECTED
-
-    @status.setter
-    def status(self, value: TopicTermStatus | str) -> None:
-        normalized = value if isinstance(value, TopicTermStatus) else TopicTermStatus(value)
-        self.is_approved = (
-            None
-            if normalized is TopicTermStatus.PENDING
-            else normalized is TopicTermStatus.APPROVED
-        )
-
-
-Index(
-    "ix_topic_term_candidates_approval_term",
-    TopicTermCandidate.is_approved,
-    TopicTermCandidate.term,
-    TopicTermCandidate.id,
-)
-
-
-Index(
-    "ix_topic_term_candidates_expiry",
-    TopicTermCandidate.expires_at_units,
-    postgresql_where=text("is_approved IS NULL"),
-)
-
-
-class TopicTermMiningState(Base):
-    """Global text clock and exposure totals, without any document identity."""
-
-    __tablename__ = "topic_term_mining_state"
-
-    id: Mapped[int] = mapped_column(SignedInt16, primary_key=True, autoincrement=False)
-    input_units: Mapped[int] = mapped_column(
-        SignedInt64, default=0, server_default=text("0"), nullable=False,
-    )
-    positive_total: Mapped[float] = mapped_column(
-        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
-    )
-    background_total: Mapped[float] = mapped_column(
-        DOUBLE_PRECISION, default=0.0, server_default=text("0"), nullable=False,
-    )
-    parameters_json: Mapped[dict] = mapped_column(JSONB, nullable=False)

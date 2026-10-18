@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 _DIRECT_PROXY_POOL = '{"routes":[]}'
@@ -69,4 +70,19 @@ def parse_proxy_pool(raw: str) -> dict[str, str]:
     return {route["name"]: route["url"] for route in normalized}
 
 
-__all__ = ["parse_proxy_pool"]
+def resolve_proxy(
+    routes: Mapping[str, str], *, proxy_url: str | None, proxy_route: str | None,
+) -> str | None:
+    """Resolve a named route; empty text means explicit direct transport."""
+    if proxy_route is None:
+        return proxy_url
+    if proxy_url is not None:
+        raise ValueError("proxy_route and proxy_url are mutually exclusive")
+    if proxy_route == "direct":
+        return ""
+    if not isinstance(proxy_route, str) or proxy_route not in routes:
+        raise ValueError(f"unknown proxy route: {proxy_route!r}")
+    return routes[proxy_route]
+
+
+__all__ = ["parse_proxy_pool", "resolve_proxy"]

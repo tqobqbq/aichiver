@@ -54,15 +54,10 @@ describe('Capture ID wire contract', () => {
       has_more: false,
       next_cursor: null,
     });
-    const topicHistory = vi.spyOn(reviewApi, 'topicHistory').mockResolvedValue({
+    const currentLabel = vi.spyOn(reviewApi, 'currentLabel').mockResolvedValue({
       subject: { url_id: -1, url: 'https://example.com/signed' },
       review_item: null,
-      items: [],
-      authoritative: null,
-      latest: null,
-      latest_append: null,
-      has_more: false,
-      next_cursor: null,
+      label: null,
     });
 
     renderReviewPage();
@@ -70,8 +65,8 @@ describe('Capture ID wire contract', () => {
     const input = await screen.findByLabelText('Open existing subject by ID');
     expect(input).toHaveAttribute('pattern', '-?(0|[1-9][0-9]*)');
     await user.type(input, '-1');
-    await user.click(screen.getByRole('button', { name: 'Open history' }));
-    await waitFor(() => expect(topicHistory).toHaveBeenCalledWith(-1, null));
+    await user.click(screen.getByRole('button', { name: 'Open label' }));
+    await waitFor(() => expect(currentLabel).toHaveBeenCalledWith(-1));
 
   });
 });

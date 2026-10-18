@@ -672,7 +672,10 @@ def test_next_anchor_resync_is_bounded_by_k_miss_budget():
     canon = canonicalize("E")
     parts = ["A", "B", "C", "D", "E"]
 
-    assert _next_anchor(parts, 0, canon, 0, len(canon), None) == len(canon)
+    from site_package_sdk.template_tree.model import Template
+    from site_package_sdk.template_tree.plan import compile_template
+
+    assert _next_anchor(parts, 0, canon, 0, len(canon), compile_template(Template(parts=parts))) == len(canon)
 
 
 def test_oneof_boundary_probes_all_arms_as_one_miss_budget_group():
@@ -684,4 +687,6 @@ def test_oneof_boundary_probes_all_arms_as_one_miss_budget_group():
     boundary = Hole(field="block", kind="oneof", arms=arms)
     canon = canonicalize('<section data-form="5">')
 
-    assert _next_anchor([boundary], 0, canon, 0, len(canon), None) == 0
+    from site_package_sdk.template_tree.plan import compile_template
+
+    assert _next_anchor([boundary], 0, canon, 0, len(canon), compile_template(Template(parts=[boundary]))) == 0

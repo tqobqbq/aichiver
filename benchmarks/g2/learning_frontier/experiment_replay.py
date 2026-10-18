@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from math import copysign, isfinite
 import random
 
 from aichiver.admission import assess_admission_values, sample_admission_probability
 from aichiver.crawl.frontier.state import SWEEP_START_CURSOR
 from aichiver.db.enums import PageLabelSource, TopicPageLabel
+from aichiver.crawl.learning.label_authority import page_label_probabilities
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.learning.discovery.link_features import (
     LinkFeatureVector,
@@ -47,8 +49,6 @@ from .experiment_artifacts import (
     SEALED_OUTPUT_ROW_PROFILE,
     ExperimentConfig,
     _Unavailable,
-    _json_clone,
-    _json_bytes,
 )
 from .experiment_records import (
     _AdmissionRecord,
@@ -112,7 +112,7 @@ class PreparedThroughputWorkload:
                 self._models.expansion_weak.predict(vector.indices)
 
     def assert_frozen(self) -> None:
-        if _json_bytes(_model_snapshot(self._models)) != _json_bytes(self._frozen_model_snapshot):
+        if not _same_model_snapshot(_model_snapshot(self._models), self._frozen_model_snapshot):
             raise RuntimeError("throughput workload mutated the frozen model")
 
 
@@ -300,7 +300,7 @@ def _train(
         served = models.page.predict(vector.indices)
         models.page.update(
             vector.indices,
-            record.target.value,
+            page_label_probabilities(record.target.label),
             sample_weight=record.target.trust,
             served_prediction=served,
         )
@@ -310,7 +310,7 @@ def _train(
         served = models.direct.predict(vector.indices)
         models.direct.update(
             vector.indices,
-            record.target.value,
+            page_label_probabilities(record.target.label),
             sample_weight=record.target.trust,
             served_prediction=served,
         )
@@ -402,6 +402,7 @@ def _train(
             target,
             sample_weight=weight,
             served_prediction=served,
+            independent_label=False,
         )
         counts["weak_top1_updates"] += 1
     return {
@@ -452,7 +453,7 @@ def _replay(
         if isinstance(record, _PageRecord):
             assert record.target is not None
             vector = _page_vector(record.document, config=config)
-            prediction = models.page.predict(vector.indices).mean_expected_value
+            prediction = models.page.predict(vector.indices).class_probabilities[0]
             output.append(
                 {
                     **_common_output(record.common),
@@ -549,7 +550,7 @@ def _replay_sealed_inputs(
                 _sealed_output(
                     record.common.record_id,
                     kind="page",
-                    prediction=models.page.predict(vector.indices).mean_expected_value,
+                    prediction=models.page.predict(vector.indices).class_probabilities[0],
                 )
             )
         elif isinstance(record, _DirectRecord):
@@ -1342,8 +1343,9 @@ def _model_snapshot(models: _Models) -> dict[str, object]:
         with family.serialization_guard():
             feature_schema = family.ensemble.feature_schema
             if any(
-                member.feature_schema != feature_schema
+                coordinate.feature_schema != feature_schema
                 for member in family.ensemble.members
+                for coordinate in member.coordinates
             ):
                 raise RuntimeError("frozen model members have inconsistent feature schemas")
             payload[name] = {
@@ -1352,34 +1354,53 @@ def _model_snapshot(models: _Models) -> dict[str, object]:
                 "feature_schema": feature_schema.payload(),
                 "sample_count": family.ensemble.sample_count,
                 "bootstrap_phase": family.ensemble.bootstrap_phase,
-                "calibration": {
-                    "bin_count": family.calibration.bin_count,
-                    "total_updates": family.calibration.total_updates,
-                    "reward_unpaired_updates": family.calibration.reward_unpaired_updates,
-                    "direction_unpaired_updates": family.calibration.direction_unpaired_updates,
-                    "last_model_update_count": family.calibration.last_model_update_count,
-                    "reward": family.calibration.reward.payload(),
-                    "direction": family.calibration.direction.payload(),
-                },
+                "class_count": family.ensemble.class_count,
+                "max_features": family.ensemble.max_features,
+                "max_feature_bytes": family.ensemble.max_feature_bytes,
+                "feature_order": list(family.ensemble.feature_order),
+                "calibration": family.calibration.payload(),
                 "members": [
-                    {
-                        "alpha": member.alpha,
-                        "beta": member.beta,
-                        "l1": member.l1,
-                        "l2": member.l2,
-                        "z": sorted(member.z.items()),
-                        "n": sorted(member.n.items()),
-                        "feature_observations": sorted(
-                            member.feature_observations.items()
-                        ),
-                        "update_count": member.update_count,
-                        "correct_count": member.correct_count,
-                        "absolute_error_sum": member.absolute_error_sum,
-                    }
+                    [{
+                        "alpha": coordinate.alpha,
+                        "beta": coordinate.beta,
+                        "l1": coordinate.l1,
+                        "l2": coordinate.l2,
+                        "z": [[key, value] for key, value in sorted(coordinate.z.items())],
+                        "n": [[key, value] for key, value in sorted(coordinate.n.items())],
+                        "feature_observations": [
+                            [key, value]
+                            for key, value in sorted(coordinate.feature_observations.items())
+                        ],
+                        "update_count": coordinate.update_count,
+                        "independent_count": coordinate.independent_count,
+                        "correct_count": coordinate.correct_count,
+                        "absolute_error_sum": coordinate.absolute_error_sum,
+                    } for coordinate in member.coordinates]
                     for member in family.ensemble.members
                 ],
             }
-    return _json_clone(payload)
+    return payload
+
+
+def _same_model_snapshot(left: object, right: object) -> bool:
+    """Compare detached model state with canonical JSON's scalar semantics."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_model_snapshot(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same_model_snapshot(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, float):
+        return (
+            isfinite(left)
+            and left == right
+            and (left != 0.0 or copysign(1.0, left) == copysign(1.0, right))
+        )
+    return left == right
 
 
 def _update_counts(models: _Models) -> tuple[tuple[str, int], ...]:

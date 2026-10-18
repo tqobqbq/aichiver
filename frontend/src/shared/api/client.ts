@@ -69,6 +69,8 @@ export const postJson = <T>(url: string, payload: unknown = {}): Promise<T> =>
 export const deleteJson = <T>(url: string): Promise<T> => request<T>(url, { method: 'DELETE' });
 export const patchJson = <T>(url: string, payload: unknown): Promise<T> =>
   request<T>(url, { method: 'PATCH', body: JSON.stringify(payload) });
+export const putJson = <T>(url: string, payload: unknown): Promise<T> =>
+  request<T>(url, { method: 'PUT', body: JSON.stringify(payload) });
 
 export const queryString = (
   values: Record<string, string | number | null | undefined>,

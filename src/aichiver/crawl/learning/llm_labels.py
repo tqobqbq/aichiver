@@ -1,4 +1,4 @@
-"""Manual page labels through the application's fixed authoring LLM adapter."""
+"""Manual and sampled page labels through the live scene-based CLI executor."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
-from time import monotonic
 
 from aichiver.authoring.llm import AdapterContext, AdapterFactory, LLMConfig, LLMError, LLMRequest, create_llm_adapter
+from aichiver.authoring.execution import SceneExecutor
+from aichiver.authoring.execution_policy import Scene, default_execution_policy
 from aichiver.db.enums import PageLabelSource
 from aichiver.crawl.learning.providers import (
     PAGE_LABEL_PROMPT_VERSION, PageLabelChoice, PageLabelDecision, PageLabelRequest,
@@ -28,12 +29,14 @@ class LLMPageLabelProvider:
         authoring_cgroup_root: Path,
         timeout_seconds: float,
         adapter_factory: AdapterFactory = create_llm_adapter,
+        executor: SceneExecutor | None = None,
     ) -> None:
         self.config = config
         self._vocabulary = vocabulary
-        self._timeout_seconds = timeout_seconds
         self._context = AdapterContext({}, authoring_cgroup_root=authoring_cgroup_root)
-        self._adapter = adapter_factory(config.adapter, self._context)
+        self._executor = executor or SceneExecutor(
+            lambda: default_execution_policy(config, timeout_seconds), adapter_factory=adapter_factory,
+        )
         self._lock = Lock()
         self._provenance = ProviderProvenance(
             source=PageLabelSource.LLM, provider=config.adapter, model=config.model,
@@ -70,13 +73,17 @@ class LLMPageLabelProvider:
                 raise ProviderDecisionError("page label provider is closed")
             try:
                 with TemporaryDirectory(prefix="aichiver-page-label-") as workspace:
-                    result = self._adapter.run(LLMRequest(
+                    result = self._executor.run(
+                        Scene.AUTO_LABELS if request.automatic else Scene.MANUAL_LABELS, LLMRequest(
                         workspace=Path(workspace), prompt=prompt, schema=page_label_output_schema(),
                         config=self.config,
-                        deadline=monotonic() + self._timeout_seconds,
-                    ))
+                        deadline=float("inf"),
+                    ), self._context)
                 return page_label_decision_from_payload(
-                    result.value, provenance=self._provenance, request=request,
+                    result.value, provenance=ProviderProvenance(
+                        source=PageLabelSource.LLM, provider=result.metrics.adapter,
+                        model=result.metrics.model, prompt_version=PAGE_LABEL_PROMPT_VERSION,
+                    ), request=request,
                 )
             except (LLMError, OSError, TypeError, ValueError) as exc:
                 raise ProviderDecisionError(f"page label provider failed: {type(exc).__name__}") from exc
@@ -84,4 +91,4 @@ class LLMPageLabelProvider:
     def close(self) -> None:
         self._context.cancel_event.set()
         with self._lock:
-            self._adapter.close()
+            pass  # Wait for the running label call to finish reclaiming its process tree.

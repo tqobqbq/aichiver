@@ -15,7 +15,7 @@ def capture_graph_http_error(_exc: Exception) -> HTTPException:
 
 
 def verified_capture_page(
-    db: Session, *, kind: str, expected: list[tuple[int, set[int], str]]
+    db: Session, *, kind: str, expected: list[tuple[int, set[int], str | None]]
 ) -> list[ReplaySelection]:
     """Verify a bounded page against the identities selected by its SQL query."""
     try:

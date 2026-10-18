@@ -1,5 +1,7 @@
 # 挖词分词选型与纯词统计方案
 
+> 2026-10-17：当前实现改按[纯流式协同学习方案](2026-10-17-streaming-learning-and-lexicon.md)。下文保留为历史选型记录；普通 Capture 挖词、SQL 词统计与仅人工准入已被替换。
+
 日期：2026-09-07。本文记录选型依据、已确认的流式词统计合同、实现与验证边界。
 对应[Runtime 主计划](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md)、
 [Learning 设计](learning-link-value-and-adaptive-frontier-design.md)与

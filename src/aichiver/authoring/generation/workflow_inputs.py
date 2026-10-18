@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 from sqlalchemy.orm import Session
 
@@ -21,8 +20,9 @@ SessionScope = Callable[[], AbstractContextManager[Session]]
 class AuthoringInputs:
     """Target identity and prompt context loaded from the application DB."""
 
-    apex: SimpleNamespace
-    model_context: dict[str, object]
+    apex_domain_id: int
+    apex_hostname: str
+    subject_term: str
 
 
 def load_authoring_inputs(
@@ -36,14 +36,11 @@ def load_authoring_inputs(
         apex = db.get(ApexDomain, apex_domain_id)
         if apex is None:
             raise AuthoringError("generation apex is unavailable")
-        detached = SimpleNamespace(
-            id=apex.id,
+        return AuthoringInputs(
+            apex_domain_id=apex.id,
             apex_hostname=apex.apex_hostname,
+            subject_term=subject_term,
         )
-    return AuthoringInputs(
-        apex=detached,
-        model_context={"subject_term": subject_term},
-    )
 
 
 __all__ = ["AuthoringInputs", "SessionScope", "load_authoring_inputs"]

@@ -6,14 +6,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_only_serve_constructs_the_live_package_runtime() -> None:
+def test_runtime_is_owned_by_serve_or_short_lived_candidate_validation() -> None:
     constructors = []
     for path in (ROOT / "src/aichiver").rglob("*.py"):
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "PackageRuntime":
                 constructors.append(path.relative_to(ROOT).as_posix())
-    assert constructors == ["src/aichiver/app.py"]
+    assert sorted(constructors) == [
+        "src/aichiver/app.py",
+        "src/aichiver/authoring/candidate_validation.py",
+    ]
 
 
 def test_capture_writer_is_invoked_only_by_the_package_context() -> None:

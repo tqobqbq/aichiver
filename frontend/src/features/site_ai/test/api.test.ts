@@ -28,7 +28,10 @@ describe('Site-AI API', () => {
   });
 
   it('encodes candidate commits, paths, and no-store reads', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+      JSON.stringify({ type: 'text', encoding: 'utf-8', content: 'π', content_bytes: 2 }),
+      { status: 200 },
+    ));
     const commitOid = 'a'.repeat(40);
 
     await siteAiApi.jobDiff(7, commitOid, 128, 4096);

@@ -15,7 +15,6 @@ def test_packed_artifact_readers_expose_one_wire_identity() -> None:
 
     assert artifact_is_complete(
         artifact,
-        artifact_file_id=artifact_file.id,
         written_bytes=artifact_file.written_bytes,
     ) is True
     assert unpack_artifact_id(artifact.id) == (artifact.file_id, artifact.offset)

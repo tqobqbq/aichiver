@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import TYPE_CHECKING
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from site_package_sdk import FetchedResponse, ProcessUrlRequest, ProcessUrlResult
@@ -20,7 +20,8 @@ from site_package_sdk import FetchedResponse, ProcessUrlRequest, ProcessUrlResul
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.archive.artifacts.shared import store_artifact
 from aichiver.capture.politeness.policy import DirectRateLimits
-from aichiver.db.models import GetUrlState
+from aichiver.db.models import ApexDomain, GetUrlState
+from aichiver.db.enums import ApexDomainStatus
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
 from aichiver.packages.context.archive import DirectArchive
@@ -35,6 +36,7 @@ from aichiver.packages.contracts import (
     FetchSuccessObservation,
     Invocation,
     PackageContractError,
+    PackageUnavailable,
 )
 from aichiver.packages.failures import exception_error_kind
 from aichiver.packages.layout import PackageLayout
@@ -157,8 +159,22 @@ class ProductionRunEnvironment:
         request = invocation.kwargs.get("request")
         if type(request) is not ProcessUrlRequest:
             request = None
+        apex_id = request.apex_domain_id if request is not None else invocation.kwargs.get("apex_id")
+        if apex_id is not None and invocation.entry != "lifecycle":
+            available = session.scalar(select(ApexDomain.id).where(
+                ApexDomain.id == apex_id,
+                ApexDomain.status == ApexDomainStatus.ACTIVE,
+                ApexDomain.site_ai_package_waiting.is_(False),
+            ))
+            if available is None:
+                raise PackageUnavailable("site is paused or awaiting authoring")
         source_url_id = None if request is None else request.url_id
         self._fetch_success: FetchSuccessObservation | None = None
+        self._source_capture_id: int | None = None
+
+        def archive_stored(response, result) -> None:
+            if request is not None and response.request_method == "GET" and canonical_wire_url(response.requested_url) == request.url:
+                self._source_capture_id = result.capture.id
 
         def fetch_observation(response: FetchedResponse) -> None:
             if request is None:
@@ -200,7 +216,8 @@ class ProductionRunEnvironment:
             http=self.http,
             browser=self.browser,
             archive=DirectArchive(
-                session, http=self.http, storage=self.storage,
+                session, storage=self.storage,
+                on_stored=archive_stored,
                 capture_observer=None if observe is None else partial(
                     observe, vocabulary=lambda: learning.status_lineage().keyword_matcher,
                 ),
@@ -235,6 +252,7 @@ class ProductionRunEnvironment:
                 page_reward_observation=observation,
                 summaries_complete=urls.discovery_summaries_complete,
                 outcome=self._outcome,
+                source_capture_id=self._source_capture_id,
             )
         except Exception:
             # Learning/queue state is losable. A failed ingress cannot undo COMMIT
@@ -256,9 +274,7 @@ def _activate(session: Session, snapshot: RuntimeSnapshot, intent: Mapping[str, 
         intent["job_id"], intent["claim_epoch"], package_id=snapshot.package_id, commit_oid=snapshot.revision,
     )
     # The workflow parsed this declaration from the reviewed immutable snapshot.
-    registration = intent["frontend_registration"]
-    package.frontend_registered_name = None if registration is None else registration["name"]
-    package.frontend_static_root = None if registration is None else registration["static_root"]
+    package.frontend_registered_name = intent["frontend_name"]
     session.flush()
 
 

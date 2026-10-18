@@ -82,7 +82,7 @@ class HookChain:
 
     def __iter__(self) -> Iterator[HookEntry]:
         self.freeze()
-        return iter(tuple(self._entries))
+        return iter(self._entries)
 
     def __len__(self) -> int:
         return len(self._entries)

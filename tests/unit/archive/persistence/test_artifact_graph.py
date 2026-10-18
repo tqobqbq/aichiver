@@ -7,7 +7,6 @@ from aichiver.db.models import Artifact, ArtifactFile
 def _is_complete(artifact: Artifact | None, artifact_file: ArtifactFile) -> bool:
     return artifact_is_complete(
         artifact,
-        artifact_file_id=artifact_file.id,
         written_bytes=artifact_file.written_bytes,
     )
 
@@ -37,4 +36,10 @@ def test_capture_persistence_rejects_artifact_beyond_written_pack_range() -> Non
         _is_complete(artifact, ArtifactFile(id=3, written_bytes=11 + len(payload) - 1))
         is False
     )
-    assert _is_complete(artifact, ArtifactFile(id=4, written_bytes=100)) is False
+
+
+def test_capture_persistence_rejects_missing_packfile_and_invalid_locator() -> None:
+    artifact = Artifact(id=0, content_key=artifact_content_key(b""))
+    assert artifact_is_complete(artifact, written_bytes=None) is False
+    artifact.id = -1
+    assert artifact_is_complete(artifact, written_bytes=100) is False

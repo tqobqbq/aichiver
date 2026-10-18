@@ -5,7 +5,7 @@ import json
 from aichiver.api.inventory import route_inventory
 from aichiver.cli.gate import build_productization_gate
 from aichiver.cli.output import _public_settings_payload
-from aichiver.db.schema_status import reset_schema
+from aichiver.db.reset import reset_schema
 from aichiver.db.session import SessionLocal
 from aichiver.infra.database_maintenance import migration_bootstrap_lock
 

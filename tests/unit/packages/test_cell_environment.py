@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import os
+import sqlite3
 from pathlib import Path
 from threading import Event
 import time
@@ -37,6 +38,13 @@ from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.source.contracts import RuntimeSnapshot
 
 _HOST: dict[str, object] = {}
+
+
+class _CancellableSqliteConnection(sqlite3.Connection):
+    """Give this test driver the production psycopg cancellation interface."""
+
+    def cancel(self):
+        self.interrupt()
 
 
 @register("tests.production_host")
@@ -151,9 +159,12 @@ def trial():
     db.execute("INSERT INTO effects VALUES ('trial')")
 """)
     database_url = f"sqlite:///{tmp_path / 'cell.sqlite'}"
-    engine = create_engine(database_url)
+    engine = create_engine(database_url, connect_args={"factory": _CancellableSqliteConnection})
+    from aichiver.db.models import ApexDomain
+    ApexDomain.__table__.create(engine)
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE effects (value TEXT NOT NULL)"))
+        connection.execute(ApexDomain.__table__.insert().values(id=3, apex_hostname="example.org"))
     http_client = httpx.Client(transport=httpx.MockTransport(_no_network))
     resources = SimpleNamespace(
         engine=engine,

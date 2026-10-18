@@ -58,17 +58,33 @@ def test_streaming_drains_large_stdin_stdout_and_stderr_without_deadlock():
 
 
 def test_stdout_observer_can_stop_and_reap_a_live_process():
+    observed = []
+
     def observe(line):
+        observed.append(line)
         if line == "two\n":
             raise ValueError("observer failed")
 
     with pytest.raises(ValueError, match="observer failed") as raised:
         run_process_tree(
-            [sys.executable, "-u", "-c", "import time; print('one'); print('two'); time.sleep(30)"],
+            [sys.executable, "-u", "-c", "import sys,time; sys.stdout.write('one\\ntwo\\nthree\\n'); time.sleep(30)"],
             input="", timeout=5, env=os.environ, stdout_line_observer=observe,
         )
-    assert raised.value.output == "one\ntwo\n"
+    assert observed == ["one\n", "two\n", "three\n"]
+    assert raised.value.output == ""
     assert raised.value.stderr == ""
+
+
+def test_observer_owns_stdout_including_the_final_unterminated_line():
+    observed = []
+    payload = "x" * 65536
+    result = run_process_tree(
+        [sys.executable, "-c", "import sys; print(sys.stdin.read(), end='')"],
+        input=payload, timeout=5, env=os.environ, stdout_line_observer=observed.append,
+    )
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert observed == [payload]
 
 
 def test_timeout_kills_process_group_and_reaps_the_direct_child():

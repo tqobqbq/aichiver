@@ -22,7 +22,7 @@ from aichiver.authoring.global_notes import GlobalNotesMode, read_shared_global_
 from aichiver.authoring.service import AuthoringService
 from aichiver.infra.process.tree import AuthoringProcessCancelled, run_process_tree
 from aichiver.authoring.feedback import ValidationFeedback
-from aichiver.authoring.job_models import GenerationDisposition, GenerationRequest, TargetKind
+from aichiver.authoring.job_models import GenerationDisposition, GenerationRequest, ResumeUnchanged, TargetKind
 from aichiver.authoring.state import JobSnapshot, OP_CREATE, OP_SELECT, STATE_GENERATING
 
 
@@ -34,6 +34,7 @@ def authoring(tmp_path: Path):
     knowledge = repo / "knowledge"
     knowledge.mkdir()
     knowledge.joinpath("global-notes.md").write_text("baseline\n")
+    knowledge.joinpath("script-design-principles.md").write_text("# Shared design\n唯一设计原则。\n")
     tools = [source / f"{name}.py" for name in ("proxy", "candidate", "evidence")]
     for path in tools:
         path.write_text("# authoring tool\n")
@@ -57,6 +58,7 @@ def authoring(tmp_path: Path):
         calls=[],
         adapters=[],
         callback=None,
+        result={"action": "submit", "reason": "saved candidate implementation"},
     )
 
     class Adapter:
@@ -64,7 +66,6 @@ def authoring(tmp_path: Path):
             self.name = name
             self.context = context
             self.identity = f"session-{len(state.adapters) + 1}"
-            self.closed = False
 
         def run(self, turn):
             state.calls.append(turn)
@@ -73,8 +74,8 @@ def authoring(tmp_path: Path):
             return LLMResult(
                 value={"action": "generate", "reason": "create"}
                 if turn.schema == discovery_envelope_schema()
-                else {"action": "submit", "reason": "saved candidate implementation"},
-                continuation=self.identity,
+                else state.result,
+                continuation=turn.continuation or self.identity,
                 metrics=TurnMetrics(
                     self.name, turn.config.model, turn.config.effort, 0.1,
                     input_tokens=20, cached_input_tokens=5, output_tokens=10,
@@ -82,9 +83,6 @@ def authoring(tmp_path: Path):
                     model_invoked=True,
                 ),
             )
-
-        def close(self):
-            self.closed = True
 
     def factory(name, context):
         adapter = Adapter(name, context)
@@ -99,7 +97,7 @@ def authoring(tmp_path: Path):
         authoring_cgroup_root=tmp_path / "cgroup",
         direct_capabilities=capabilities,
         authoring_subject="subject",
-        llm_config=LLMConfig("provider", "model", "high"),
+        llm_config=LLMConfig("codex", "model", "high"),
         turn_timeout_seconds=60,
         adapter_factory=factory,
         global_notes_mode=lambda: state.mode,
@@ -138,8 +136,43 @@ def test_conversation_resumes_one_provider_session_with_repair_feedback(authorin
     assert repair.schema == control_envelope_schema()
     assert "validation_summary" in repair.prompt
     assert "Preserve the media captions" in repair.prompt
-    assert len(authoring.adapters) == 1
-    assert authoring.adapters[0].closed
+    principles = (authoring.knowledge / "script-design-principles.md").read_text()
+    assert first.prompt.count(principles) == repair.prompt.count(principles) == 1
+    assert not authoring.service._open_sessions
+
+
+def test_runtime_diagnosis_receives_evidence_and_can_resume_unchanged(authoring):
+    error = {"type": "AssertionError", "message": "ordering reversed", "traceback": "source-frame"}
+    job = replace(authoring.job, runtime_error=json.dumps(error))
+    reason = "Temporary upstream inconsistency; released code is still correct."
+    authoring.result = {"action": "resume", "reason": reason}
+
+    result = authoring.service.generate(replace(authoring.request, job=job))
+
+    assert result == ResumeUnchanged(reason)
+    turn = authoring.calls[-1]
+    assert turn.schema == control_envelope_schema(allow_resume=True)
+    assert all(value in turn.prompt for value in error.values())
+    assert turn.prompt.count((authoring.knowledge / "script-design-principles.md").read_text()) == 1
+
+
+@pytest.mark.parametrize("stage", ["normal", "validation", "submitted"])
+def test_resume_is_unavailable_outside_initial_runtime_diagnosis(authoring, stage):
+    from aichiver.authoring.service import AuthoringError
+
+    job = authoring.job if stage == "normal" else replace(
+        authoring.job, runtime_error='{"type":"AssertionError"}',
+        candidate_commit_oid="a" * 40 if stage == "submitted" else None,
+    )
+    request = replace(
+        authoring.request, job=job,
+        validation_feedback=ValidationFeedback("ValueError", "candidate failed")
+        if stage == "validation" else None,
+    )
+    authoring.result = {"action": "resume", "reason": "skip"}
+    with pytest.raises(AuthoringError, match="resume is only available"):
+        authoring.service.generate(request)
+    assert authoring.calls[-1].schema == control_envelope_schema()
 
 
 def test_auto_notes_publish_at_turn_end_even_when_the_provider_fails(authoring):
@@ -202,6 +235,69 @@ def test_empty_catalog_runs_real_discovery_with_a_separate_session(authoring):
     assert authoring_turn["AICHIVER_CANDIDATE_ROOT"] == str(authoring.request.workspace.resolve())
 
 
+def test_initial_generation_can_resume_the_completed_discovery_session(authoring):
+    from aichiver.authoring.execution_policy import Scene, default_execution_policy
+
+    policy = default_execution_policy(authoring.service.llm_config)
+    policy.scenes[Scene.INITIAL_GENERATION].session_mode = "resume"
+    authoring.service.executor.policy = lambda: policy
+    authoring.service._catalog.snapshot = lambda _apex: TargetCatalogSnapshot("example.test", ())
+    selection = replace(authoring.job, operation=OP_SELECT, target_package_id=None)
+    authoring.service.select_target(selection)
+    authoring.service.generate(authoring.request)
+    assert authoring.calls[0].continuation is None
+    assert authoring.calls[1].continuation == "session-1"
+    assert authoring.calls[1].workspace == authoring.request.workspace
+
+
+def test_session_policy_edits_apply_to_the_next_repair_in_an_open_conversation(authoring):
+    from aichiver.authoring.execution_policy import Scene, default_execution_policy
+
+    policy = default_execution_policy(authoring.service.llm_config)
+    authoring.service.executor.policy = lambda: policy
+    repair = replace(authoring.request, validation_feedback=ValidationFeedback("ValueError", "repair it"))
+    with authoring.service.generation_conversation(authoring.job):
+        authoring.service.generate(authoring.request)
+        policy.scenes[Scene.VALIDATION_REPAIR].session_mode = "new"
+        authoring.service.generate(repair)
+        policy.scenes[Scene.VALIDATION_REPAIR].session_mode = "resume"
+        authoring.service.generate(repair)
+    assert [turn.continuation for turn in authoring.calls] == [None, None, "session-2"]
+
+
+def test_manual_repair_resumes_the_session_for_the_current_published_commit(authoring, tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from aichiver.authoring.execution_policy import Scene, default_execution_policy
+    from aichiver.authoring.service import _Session
+    from aichiver.authoring.state import OP_REPAIR, STATE_SUCCEEDED
+    from aichiver.db.models import ApexDomain, Base, LlmJob, SiteAiPackage
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'sessions.sqlite'}")
+    Base.metadata.create_all(engine, tables=[model.__table__ for model in (ApexDomain, LlmJob, SiteAiPackage)])
+    sessions = sessionmaker(engine)
+    with sessions() as db:
+        db.add(ApexDomain(id=3, apex_hostname="example.test", site_ai_package_id=2))
+        db.add(SiteAiPackage(id=2, is_active=False, current_commit_oid="a" * 40))
+        for job_id, commit in ((90, "a"), (91, "b")):
+            db.add(LlmJob(id=job_id, apex_domain_id=3, target_package_id=2, operation=OP_CREATE,
+                state=STATE_SUCCEEDED, candidate_commit_oid=commit * 40))
+            saved = _Session(job_id, 2, authoring.service._run_root / f"job-{job_id}-authoring-source",
+                llm_config=authoring.service.llm_config, continuation=f"source-session-{job_id}")
+            saved.checkpoint(state="completed")
+        db.commit()
+    policy = default_execution_policy(authoring.service.llm_config)
+    policy.scenes[Scene.MANUAL_REPAIR].session_mode = "resume"
+    authoring.service.executor.policy = lambda: policy
+    authoring.service._database = sessions
+    try:
+        job = replace(authoring.job, operation=OP_REPAIR, generation_scene="manual_repair")
+        authoring.service.generate(replace(authoring.request, job=job))
+        assert authoring.calls[0].continuation == "source-session-90"
+    finally:
+        engine.dispose()
+
+
 def test_authoring_audit_contains_only_prompts_events_and_one_result(authoring, tmp_path):
     with authoring.service.generation_conversation(authoring.job):
         authoring.service.generate(authoring.request)
@@ -235,7 +331,7 @@ def test_checkpoint_recovers_without_provider_events_and_keeps_notes(authoring, 
             {
                 "job_id": authoring.job.job_id,
                 "package_id": authoring.job.target_package_id,
-                "config": {"adapter": "provider", "model": "model", "effort": "high"},
+                "config": {"adapter": "codex", "model": "model", "effort": "high"},
                 "turns": [],
                 "state": "running",
                 "phase": "authoring",
@@ -276,8 +372,8 @@ def test_checkpoint_recovers_without_provider_events_and_keeps_notes(authoring, 
 @pytest.mark.parametrize("new_config", [
     None,
     LLMConfig("claude", "sonnet", "high"),
-    LLMConfig("provider", "different-model", "high"),
-    LLMConfig("provider", "model", "max"),
+    LLMConfig("codex", "different-model", "high"),
+    LLMConfig("codex", "model", "max"),
 ])
 def test_interrupted_repair_wins_over_prior_result_and_config_switch_keeps_work(authoring, new_config):
     service = authoring.service
@@ -308,7 +404,7 @@ def test_interrupted_repair_wins_over_prior_result_and_config_switch_keeps_work(
     started = time.monotonic()
     service.generate(authoring.request)
     resumed = authoring.calls[-1]
-    assert resumed.continuation == ("interrupted-session" if new_config is None else None)
+    assert resumed.continuation == (None if new_config is not None and new_config.adapter == "claude" else "interrupted-session")
     assert "preserve this repair feedback" in resumed.prompt
     assert resumed.deadline <= started + before["remaining_seconds"] + 0.1
     assert workspace.joinpath("site.py").read_text() == "completed work"
@@ -334,7 +430,7 @@ def test_retryable_failure_resumes_with_partial_cost_and_original_task(authoring
     def unavailable(turn):
         authoring.adapters[-1].context.on_session("pending-session")
         raise LLMError("quota", metrics=TurnMetrics(
-            "provider", "model", "high", 0.1, input_tokens=7, usage_status="partial", failure_category="usage_limit",
+            "codex", "model", "high", 0.1, input_tokens=7, usage_status="partial", failure_category="usage_limit",
         ))
 
     authoring.callback = unavailable
@@ -362,7 +458,7 @@ def test_job_deadline_bounds_each_turn_and_expired_jobs_do_not_call_the_provider
     assert len(authoring.calls) == 2
 
 
-def test_cancel_stops_the_active_process_before_closing_its_adapter(authoring):
+def test_cancel_reaps_the_active_process_before_finishing_its_session(authoring):
     started = Event()
     pids = []
     authoring.service.notes_turn = lambda *_args, **_kwargs: nullcontext()
@@ -389,7 +485,6 @@ def test_cancel_stops_the_active_process_before_closing_its_adapter(authoring):
                 future.result(timeout=3)
         finally:
             authoring.service.cancel(authoring.job.job_id)
-    assert authoring.adapters[-1].closed
     assert not authoring.service._open_sessions
     assert not Path(f"/proc/{pids[0]}").exists()
 

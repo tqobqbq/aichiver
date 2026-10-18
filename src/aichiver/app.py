@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 import logging
@@ -22,12 +22,12 @@ from aichiver.crawl.coordinator import ResidentCoordinator
 from aichiver.crawl.frontier.pool import CrawlPool
 from aichiver.crawl.frontier.runner import FrontierRunner
 from aichiver.crawl.periodic.runner import PeriodicTaskRunner
+from aichiver.authoring.runtime_failures import runtime_failure_handler
 from aichiver.crawl.learning.keyword_matcher import TopicKeywordMatcherRuntime
 from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
 from aichiver.crawl.learning.review import TopicReviewService
 from aichiver.crawl.learning.runtime import (
     CoordinatorLearningRuntime,
-    PageDirectRebuildSample,
     build_coordinator_learning_runtime,
 )
 from aichiver.capture.politeness.postgres import PostgresApexThrottle
@@ -81,6 +81,7 @@ class AppResources:
     coordinator: ResidentCoordinator
     script_resources: HostResources
     topic_review: TopicReviewService
+    stream_learning: object | None = None
     keyword_matcher: TopicKeywordMatcherRuntime | None = None
     topic_page_label_provider: LLMPageLabelProvider | None = None
     # Display-only operator counts; never consulted by a decision path.
@@ -101,6 +102,8 @@ class AppResources:
             self.authoring.close,
             self.learning.close, self.leadership.close, self.engine.dispose,
         ]
+        if self.stream_learning is not None:
+            cleanups.insert(-3, self.stream_learning.close)
         if self.topic_page_label_provider is not None:
             cleanups.insert(0, self.topic_page_label_provider.close)
         cleanups.insert(-2, self.script_resources.close)
@@ -127,7 +130,6 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
     from aichiver.infra.process.resources import settle_all_authoring_cgroups
     from aichiver.authoring.jobs import WorkflowService
     from aichiver.packages.console.service import SiteAiConsoleService
-    from site_package_sdk import FeatureVector
 
     settings = settings or get_settings()
     require_single_worker()
@@ -154,8 +156,10 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         current = CurrentReleaseReader(layout, exports, sessions)
         keyword_matcher = None
         try:
-            keyword_matcher = TopicKeywordMatcherRuntime(load_topic_profile(settings), sessions)
-            keyword_matcher.refresh()
+            keyword_matcher = TopicKeywordMatcherRuntime(
+                load_topic_profile(settings),
+                checkpoint_path=Path(settings.learning_checkpoint_dir) / "lexicon.json",
+            )
         except Exception:
             # A missing profile disables keyword features; an unreadable
             # vocabulary keeps the profile-only snapshot until the next review.
@@ -165,20 +169,10 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         cleanup.callback(script_resources.close)
         topic_review = TopicReviewService(storage=script_resources.storage)
 
-        def rebuild_samples() -> Iterator[PageDirectRebuildSample]:
-            with sessions() as db:
-                for example in topic_review.iter_page_model_rebuild_examples(db):
-                    yield PageDirectRebuildSample(
-                        label_id=example.label_id, url_id=example.url_id,
-                        features=FeatureVector(example.features.indices),
-                        target=example.target, sample_weight=example.sample_weight,
-                    )
-
         learning = build_coordinator_learning_runtime(
             checkpoint_dir=settings.learning_checkpoint_dir,
             checkpoint_every_updates=settings.learning_checkpoint_every_updates,
             keyword_matcher_snapshot=None if keyword_matcher is None else keyword_matcher.snapshot,
-            page_rebuild_samples=rebuild_samples,
         )
         cleanup.callback(learning.close)
         throttle = PostgresApexThrottle(
@@ -187,6 +181,7 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         )
         runtime = PackageRuntime(
             current.current,
+            failure_handler=runtime_failure_handler(sessions),
             environment_factory=production_environment_factory(
                 script_resources, learning=learning, throttle=throttle,
             ),
@@ -216,15 +211,41 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         page_label_provider = None
         if keyword_matcher is not None:
             page_label_provider = LLMPageLabelProvider(
-                config=authoring.llm_config, vocabulary=keyword_matcher.snapshot,
+                config=authoring.llm_config, vocabulary=keyword_matcher.base_snapshot,
                 authoring_cgroup_root=authoring_cgroups,
                 timeout_seconds=settings.site_ai_turn_timeout_seconds,
+                executor=authoring.executor,
             )
             cleanup.callback(page_label_provider.close)
+        from aichiver.crawl.learning.stream import FastFeedbackLearner
+
+        stream_learning = None
+        if learning.mode.updates:
+            stream_learning = FastFeedbackLearner(
+                learning=learning, matcher=keyword_matcher, review=topic_review,
+                sessions=sessions, provider=page_label_provider,
+                checkpoint_path=Path(settings.learning_checkpoint_dir) / "sampling.json",
+            )
+
+            def close_stream_on_startup_failure() -> None:
+                if page_label_provider is not None:
+                    page_label_provider.close()
+                stream_learning.close()
+
+            cleanup.callback(close_stream_on_startup_failure)
+            topic_review.bind_online_label(stream_learning.observe_label)
+        learning.bind_stream_learning(
+            observer=None if stream_learning is None else stream_learning.observe_fast,
+            lexicon=keyword_matcher,
+            status=None if stream_learning is None else stream_learning.status_snapshot,
+        )
+        if keyword_matcher is not None:
+            keyword_matcher.bind_terms_changed(learning.sync_lexicon_features)
         workflow = WorkflowService(
             session_scope=session_scope, package_runtime=runtime, workspaces=workspaces,
             repository=repository, exports=exports, frontend_storage=frontend_storage,
             generator=authoring,
+            execution_policy=lambda: authoring.executor.policy(),
         )
         cleanup.callback(workflow.close)
         console = SiteAiConsoleService(layout=layout, exports=exports, workflow=workflow)
@@ -243,6 +264,7 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
             learning=learning, authoring=authoring, authoring_preflight=preflight,
             workflow=workflow, console=console, coordinator=coordinator,
             keyword_matcher=keyword_matcher,
+            stream_learning=stream_learning,
             topic_page_label_provider=page_label_provider,
             script_resources=script_resources,
             topic_review=topic_review,

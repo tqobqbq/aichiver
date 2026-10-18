@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import Request
+
+from aichiver.url_identity import canonical_origin
 
 
 type OriginKey = tuple[str, str, int]
@@ -30,20 +32,10 @@ def same_origin(value: str, expected: str) -> bool:
     return actual == configured
 
 
-def canonical_origin(value: str) -> str:
-    """Validate and render an absolute HTTP origin in canonical wire form."""
-
-    scheme, hostname, port = _bare_origin_key(value, allow_trailing_slash=True)
-    default_port = 443 if scheme == "https" else 80
-    host = f"[{hostname}]" if ":" in hostname else hostname
-    suffix = f":{port}" if port != default_port else ""
-    return f"{scheme}://{host}{suffix}"
-
-
 def _url_origin_key(value: str) -> OriginKey:
     try:
         parts = urlsplit(value)
-        return _origin_key(parts.scheme, parts.hostname, parts.port)
+        return _origin_key(canonical_origin(urlunsplit((parts.scheme, parts.netloc, "", "", ""))))
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid HTTP origin") from exc
 
@@ -62,20 +54,15 @@ def _bare_origin_key(value: str, *, allow_trailing_slash: bool) -> OriginKey:
             raise ValueError(
                 "origin must not contain credentials, a path, query, or fragment"
             )
-        return _origin_key(parts.scheme, parts.hostname, parts.port)
+        return _origin_key(canonical_origin(value))
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid HTTP origin") from exc
 
 
-def _origin_key(scheme: str, hostname: str | None, port: int | None) -> OriginKey:
-    normalized_scheme = scheme.casefold()
-    if normalized_scheme not in {"http", "https"} or not hostname:
-        raise ValueError("origin must use HTTP(S) and include a host")
-    return (
-        normalized_scheme,
-        hostname.casefold(),
-        port if port is not None else (443 if normalized_scheme == "https" else 80),
-    )
+def _origin_key(canonical: str) -> OriginKey:
+    parts = urlsplit(canonical)
+    port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
+    return parts.scheme, parts.hostname, port
 
 
 __all__ = ["canonical_origin", "request_uses_origin", "same_origin"]

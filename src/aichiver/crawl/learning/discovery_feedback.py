@@ -35,11 +35,7 @@ class SelectedDiscoveryFeedback:
     features: FeatureVector
     direct_prediction: LearningPrediction
     expansion_prediction: LearningPrediction
-    frozen_child_values: tuple[float, ...]
     grounded_child_values: tuple[float, ...]
-    selected_frozen_index: int
-    selected_was_prediction_top1: bool
-    top_dominance: float
     exact_after_selected: bool = False
     existing_exact_trust: float | None = None
 

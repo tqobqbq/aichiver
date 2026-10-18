@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from aichiver.crawl.frontier.state import SWEEP_START_CURSOR
 from aichiver.crawl.learning.runtime import CoordinatorLearningRuntime
 from aichiver.crawl.learning.status import DurableLearningStatusService
 from aichiver.db.models import SweepState
-from aichiver.learning.discovery.policy import PolicyError, load_topic_learning_policy
+from aichiver.learning.discovery.policy import LearningMode, PolicyError, load_topic_learning_policy
 from aichiver.learning.model.checkpoint import FamilyCheckpointStore
 from aichiver.learning.model.families import (
     CALIBRATION_CONTRACT,
@@ -33,7 +34,7 @@ def _learning(*, failure: PolicyError | None = None) -> CoordinatorLearningRunti
     )
 
 
-def test_status_contains_only_committed_checkpoint_and_sweep_facts(
+def test_status_separates_live_state_from_committed_checkpoint_and_sweep_facts(
     tmp_path: Path,
 ) -> None:
     sweep = SweepState(
@@ -48,7 +49,7 @@ def test_status_contains_only_committed_checkpoint_and_sweep_facts(
     families = ModelFamilies.fresh()
     for family in families.all():
         features = page_features(1, 2) if family is families.page_direct else link_features(1, 2)
-        family.update(features, 1.0)
+        family.update(features, (1.0, 0.0, 0.0) if family.ensemble.class_count == 3 else 1.0)
         store.save_family(family)
 
     result = DurableLearningStatusService().snapshot(
@@ -85,6 +86,14 @@ def test_status_contains_only_committed_checkpoint_and_sweep_facts(
         "bootstrap_phase": page.ensemble.bootstrap_phase,
         "sample_count": 1,
         "member_update_counts": list(page.ensemble.member_update_counts),
+        "independent_updates": 1,
+        "soft_updates": 0,
+        "class_count": 3,
+        "feature_count": page.ensemble.feature_count,
+        "feature_bytes": page.ensemble.feature_bytes,
+        "max_features": page.ensemble.max_features,
+        "max_feature_bytes": page.ensemble.max_feature_bytes,
+        "bytes_kind": "encoded-parameter-accounting",
     }
     assert [row["family"] for row in rows] == [
         name.value for name in MODEL_FAMILY_NAMES
@@ -166,6 +175,34 @@ def test_status_reports_the_policy_failure_the_coordinator_started_with(
         "mode": "disabled",
         "error_kind": "PolicyError",
     }
+
+
+def test_status_distinguishes_soft_updates_from_independent_probability_calibration(tmp_path) -> None:
+    store = FamilyCheckpointStore(tmp_path)
+    families = ModelFamilies.fresh()
+    direct = families.html_link_direct
+    features = link_features(3, 7)
+    served = direct.predict(features)
+    direct.update(features, (0.0, 1.0, 0.0), served_prediction=served)
+    store.save_family(direct)
+    direct.update(features, (0.3, 0.5, 0.2), served_prediction=direct.predict(features), independent_label=False)
+    runtime = CoordinatorLearningRuntime(
+        policy=replace(load_topic_learning_policy(), mode=LearningMode.TRAINING),
+        checkpoint_store=store, families=families, checkpoint_every_updates=100,
+    )
+    result = DurableLearningStatusService().snapshot(_Db(None), checkpoints=store, learning=runtime)
+    committed = result["checkpoints"]["families"][1]
+    current = result["runtime"]["families"][1]
+    assert (committed["sample_count"], committed["independent_updates"], committed["soft_updates"]) == (1, 1, 0)
+    assert (current["sample_count"], current["independent_updates"], current["soft_updates"]) == (2, 1, 1)
+    assert current["feature_count"] <= current["max_features"]
+    assert current["feature_bytes"] <= current["max_feature_bytes"]
+    assert current["calibration"]["independent_only"] is True
+    assert current["calibration"]["classes"]["count"] == 1
+    means = current["calibration"]["classes"]["per_class"]
+    assert means["weak"]["outcome_mean"] == 1.0
+    assert tuple(means[label]["prediction_mean"] for label in ("strong", "weak", "irrelevant")) == pytest.approx(served.class_probabilities)
+    runtime.close()
 
 
 class _Db:

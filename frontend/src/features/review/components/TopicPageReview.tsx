@@ -8,7 +8,7 @@ import { useToast } from '@/shared/lib/toast';
 import { reviewApi, reviewKeys } from '../api';
 import { canPersistPageLabel, pageLabelPayload } from '../pagePayload';
 import type { PageLabel, TopicReviewItem } from '../types';
-import { LabelHistory } from './LabelHistory';
+import { CurrentLabel } from './CurrentLabel';
 import { PageLabelActions } from './PageLabelActions';
 import { PageReviewCard } from './PageReviewCard';
 
@@ -46,10 +46,10 @@ export const TopicPageReview = () => {
       setCorrectionItem(variables.item);
       pushToast({
         kind: 'success',
-        title: result.persisted === false || variables.value === 'abstain' ? 'Abstained; moved to next page' : 'Page label appended',
+        title: result.persisted === false || variables.value === 'abstain' ? 'Abstained; moved to next page' : 'Page label updated',
       });
       await queryClient.invalidateQueries({ queryKey: reviewKeys.topicQueue });
-      await queryClient.invalidateQueries({ queryKey: reviewKeys.topicHistory(variables.item.url_id) });
+      await queryClient.invalidateQueries({ queryKey: reviewKeys.currentLabel(variables.item.url_id) });
     },
     onError: async (error, variables) => {
       pushError('Page label failed', error);
@@ -57,7 +57,7 @@ export const TopicPageReview = () => {
         setCorrectionItem((item) => item?.url_id === variables.item.url_id ? null : item);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: reviewKeys.topicQueue }),
-          queryClient.invalidateQueries({ queryKey: reviewKeys.topicHistory(variables.item.url_id) }),
+          queryClient.invalidateQueries({ queryKey: reviewKeys.currentLabel(variables.item.url_id) }),
         ]);
       }
     },
@@ -137,7 +137,7 @@ export const TopicPageReview = () => {
           label="Load more pages"
         />
       </PageSection>
-      <LabelHistory
+      <CurrentLabel
         urlId={historyUrlId}
         correctionItem={correctionItem}
         onUrlIdChange={(urlId) => { setHistoryUrlId(urlId); setCorrectionItem(null); }}

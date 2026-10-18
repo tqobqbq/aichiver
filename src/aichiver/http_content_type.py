@@ -117,52 +117,23 @@ def _raw_parameter_names(value: str) -> tuple[str, ...]:
 
 
 def encode_persisted_content_type_identity(
-    content_type_without_boundary: object,
-    *,
-    has_top_boundary: bool,
+    content_type_without_boundary: str,
 ) -> str:
-    """Encode boundary presence without persisting its deployment-local value.
-
-    ``content_type_without_boundary`` must already represent the header after
-    source-boundary removal.  A caller may not use a naked marker as a shortcut:
-    only the explicit boolean can add the internal ``; boundary`` marker.  This
-    keeps an untrusted empty or naked source parameter from becoming a valid
-    archival boundary by accident.
-    """
-
-    if not isinstance(has_top_boundary, bool):
-        raise TypeError("has_top_boundary must be a boolean")
-    normalized, marker_present = _normalize_persisted_content_type_identity(
-        content_type_without_boundary,
-        allow_marker=False,
-    )
-    if normalized is None:
-        raise ValueError("persisted Content-Type identity must not be empty")
-    assert marker_present is False
-    if not has_top_boundary:
-        return normalized
-    return _append_persisted_boundary_marker(normalized)
+    """Mark a parsed, normalized header after removing its valid source boundary."""
+    marked = f"{content_type_without_boundary}; {_PERSISTED_TOP_BOUNDARY_MARKER}"
+    if len(marked.encode("utf-8")) > CONTENT_TYPE_MAX_BYTES:
+        raise ValueError(
+            "Content-Type must be at most "
+            f"{CONTENT_TYPE_MAX_BYTES} UTF-8 bytes after normalization"
+        )
+    return marked
 
 
 def split_persisted_content_type_identity(value: object) -> tuple[str, bool]:
     """Return the boundaryless header name and top-level-boundary presence."""
 
-    normalized, marker_present = _normalize_persisted_content_type_identity(
-        value,
-        allow_marker=True,
-    )
-    if normalized is None:
-        raise ValueError("persisted Content-Type identity must not be empty")
-    return normalized, marker_present
-
-
-def _normalize_persisted_content_type_identity(
-    value: object,
-    *,
-    allow_marker: bool,
-) -> tuple[str | None, bool]:
     if not isinstance(value, str) or not value.strip():
-        return None, False
+        raise ValueError("persisted Content-Type identity must not be empty")
     # Validate the original bytes-as-text before removing the internal marker;
     # otherwise CR/LF surrounding the marker could disappear during ``strip``
     # and turn an invalid external-looking value into a trusted identity.
@@ -188,23 +159,10 @@ def _normalize_persisted_content_type_identity(
         raise ValueError(
             "persisted Content-Type identity must contain at most one boundary marker"
         )
-    if marker_count and not allow_marker:
-        raise ValueError(
-            "boundary marker may only be added through the explicit presence flag"
-        )
-
     normalized = normalize_content_type_header(";".join(ordinary_segments))
+    if normalized is None:
+        raise ValueError("persisted Content-Type identity must not be empty")
     return normalized, marker_count == 1
-
-
-def _append_persisted_boundary_marker(normalized: str) -> str:
-    marked = f"{normalized}; {_PERSISTED_TOP_BOUNDARY_MARKER}"
-    if len(marked.encode("utf-8")) > CONTENT_TYPE_MAX_BYTES:
-        raise ValueError(
-            "Content-Type must be at most "
-            f"{CONTENT_TYPE_MAX_BYTES} UTF-8 bytes after normalization"
-        )
-    return marked
 
 
 def normalize_request_content_type_header(value: object) -> str | None:

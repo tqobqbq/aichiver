@@ -435,33 +435,6 @@ def open_sealed_evaluation(
     )
 
 
-def verify_sealed_evaluation(
-    evaluation: SealedEvaluationInput, *, registry: SealedRegistry
-) -> None:
-    if type(evaluation) is not SealedEvaluationInput:
-        _raise("sealed_evaluation_invalid", "evaluation has the wrong type")
-    verify_sealed_run_output(evaluation.run_output, registry=registry)
-    root = Path(registry.root)
-    for value, name, maximum in (
-        (evaluation.sealed_input, _INPUT_SNAPSHOT, MAX_SEALED_INPUT_BYTES),
-        (evaluation.gold, _GOLD_SNAPSHOT, MAX_SEALED_GOLD_BYTES),
-    ):
-        if type(value) is not bytes or value != _read_regular(
-            root / name, label=name, maximum=maximum, code="sealed_evaluation_invalid"
-        ):
-            _raise(
-                "sealed_evaluation_invalid",
-                "evaluation input/gold differs from private snapshots",
-            )
-    if _canonical_json(evaluation.source_snapshot) != _canonical_json(
-        _source_snapshot(root)
-    ):
-        _raise(
-            "sealed_evaluation_invalid",
-            "evaluation source differs from private snapshot",
-        )
-
-
 def _claim_document(registry: SealedRegistry) -> dict[str, object]:
     return {
         "profile": SEALED_CLAIM_PROFILE,
@@ -959,6 +932,5 @@ __all__ = [
     "load_sealed_registry",
     "load_sealed_run_output",
     "open_sealed_evaluation",
-    "verify_sealed_evaluation",
     "verify_sealed_run_output",
 ]

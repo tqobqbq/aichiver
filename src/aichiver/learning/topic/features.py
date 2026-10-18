@@ -1,27 +1,20 @@
-"""Versioned, bounded page features built only from page content.
-
-The page model deliberately has no URL or mutable frontier-state input.  A
-label writer can therefore encode this value before applying the label's
-operational score projection and later rebuild the page head from the exact
-same immutable ``X``.
-"""
+"""Bounded transient page features built only from page content."""
 
 from __future__ import annotations
 
-import struct
 from dataclasses import dataclass
 from enum import IntEnum
-from html.parser import HTMLParser
 from types import MappingProxyType
 from typing import Iterable, Literal
 
 from aichiver.extract.primitives.lexical import (
-    grapheme_clusters,
+    balanced_tokens,
     lexical_words,
+    no_space_ngrams,
     normalize_text,
     term_occurrence_counts,
 )
-from aichiver.extract.readable_text import readable_text_and_signal
+from aichiver.extract.readable_text import MAX_REGION_COUNT, readable_text_and_signal
 from aichiver.keyword_matcher import (
     MAX_MATCHER_TERMS as PAGE_MAX_INPUT_KEYWORDS,
     KeywordMatcherSnapshot,
@@ -32,15 +25,14 @@ from aichiver.learning.feature_keys import (
     PAGE_FEATURE_FAMILY,
     decode_feature_key,
     encode_feature_key,
-    feature_index_size,
 )
 from aichiver.learning.topic.term_tokens import (
     MAX_TERM_CODEPOINTS as PAGE_MAX_KEYWORD_CHARS,
 )
 
 
-PAGE_FEATURE_SCHEMA_VERSION = 2
-PAGE_FEATURE_TOKENIZER_VERSION = "nfkc-casefold-uax29-v1"
+PAGE_FEATURE_SCHEMA_VERSION = 3
+PAGE_FEATURE_TOKENIZER_VERSION = "nfkc-casefold-icu-words-v2"
 PAGE_FEATURE_INDEX_LIMIT = FEATURE_INDEX_LIMIT
 
 PAGE_MAX_DOCUMENT_CHARS = 262_144
@@ -52,19 +44,14 @@ PAGE_MIN_LABEL_TEXT_CHARS = 40
 PAGE_MIN_LABEL_TOKENS = 5
 
 _MAX_TEXT_TOKEN_FEATURES = 256
-_MAX_TEXT_BIGRAM_FEATURES = 192
+_MAX_TEXT_BIGRAM_FEATURES = 128
 _MAX_NO_SPACE_NGRAM_FEATURES = 128
+_MAX_DOMAIN_TERM_FEATURES = 64
 _MAX_KEYWORD_FEATURES_PER_KIND = 96
 _MAX_DOM_TEXT_FEATURES = 64
 _MAX_DOM_REGION_FEATURES = 32
 _MAX_LAYOUT_FEATURES = 32
 _MAX_DOM_TEXT_CHARS_PER_FIELD = 1_024
-_MAX_REGION_COUNT = 65_535
-
-_BLOB_MAGIC = b"APFV"
-_BLOB_TRUNCATED = 1
-_BLOB_HEADER = struct.Struct(">4sHHIIH")
-_BLOB_INDEX_LENGTH = struct.Struct(">H")
 
 PageKeywordKind = Literal["approved", "negative"]
 
@@ -80,6 +67,7 @@ class PageFeatureChannel(IntEnum):
     DOM_TEXT = 5
     DOM_REGION = 6
     LAYOUT = 7
+    DOMAIN_TERM = 8
 
 
 PAGE_FEATURE_SCHEMA = MappingProxyType(
@@ -97,7 +85,7 @@ PAGE_FEATURE_SCHEMA = MappingProxyType(
         "max_keyword_matches_per_kind": PAGE_MAX_KEYWORDS_PER_KIND,
         "max_keyword_chars": PAGE_MAX_KEYWORD_CHARS,
         "max_dom_text_chars_per_field": _MAX_DOM_TEXT_CHARS_PER_FIELD,
-        "max_region_count": _MAX_REGION_COUNT,
+        "max_region_count": MAX_REGION_COUNT,
         "channel_budgets": (
             (PageFeatureChannel.TEXT_TOKEN.name.lower(), _MAX_TEXT_TOKEN_FEATURES),
             (
@@ -119,6 +107,7 @@ PAGE_FEATURE_SCHEMA = MappingProxyType(
             (PageFeatureChannel.DOM_TEXT.name.lower(), _MAX_DOM_TEXT_FEATURES),
             (PageFeatureChannel.DOM_REGION.name.lower(), _MAX_DOM_REGION_FEATURES),
             (PageFeatureChannel.LAYOUT.name.lower(), _MAX_LAYOUT_FEATURES),
+            (PageFeatureChannel.DOMAIN_TERM.name.lower(), _MAX_DOMAIN_TERM_FEATURES),
         ),
     }
 )
@@ -146,7 +135,7 @@ class PageDomEvidence:
 
 @dataclass(frozen=True, slots=True)
 class PageFeatureVector:
-    """Immutable reversible page ``X`` suitable for persistence and rebuild."""
+    """One immutable page observation consumed by online prediction and updates."""
 
     schema_version: int
     indices: tuple[int, ...]
@@ -169,6 +158,7 @@ class PageFeatureExtraction:
     readable_text: str
     keyword_matches: tuple[PageKeywordMatch, ...]
     dom: PageDomEvidence
+    domain_terms: tuple[str, ...] = ()
 
 
 def extract_page_features(
@@ -176,12 +166,14 @@ def extract_page_features(
     *,
     approved_terms: Iterable[str] = (),
     negative_terms: Iterable[str] = (),
+    domain_terms: Iterable[str] = (),
 ) -> PageFeatureExtraction:
     """Extract a bounded page observation without consulting URL/state facts."""
 
     approved = _bounded_terms(approved_terms, label="approved_terms")
     negative = _bounded_terms(negative_terms, label="negative_terms")
-    if len(approved) + len(negative) > PAGE_MAX_INPUT_KEYWORDS:
+    domain = _bounded_terms(domain_terms, label="domain_terms")
+    if len(set((*approved, *negative, *domain))) > PAGE_MAX_INPUT_KEYWORDS:
         raise ValueError("keyword vocabulary exceeds its term-count bound")
 
     bounded_document = document[:PAGE_MAX_DOCUMENT_CHARS]
@@ -195,13 +187,16 @@ def extract_page_features(
     token_truncated = len(all_words) > len(words)
 
     keyword_matches, keyword_truncated = _keyword_matches(readable_text, approved, negative)
-    dom = _dom_evidence(bounded_document, signal)
+    domain_counts = term_occurrence_counts(readable_text, domain)
+    matched_domain = tuple(sorted(term for term, count in domain_counts.items() if count))
+    dom = _dom_evidence(signal)
     indices, feature_truncated = _feature_indices(
         readable_text,
         words,
         keyword_matches,
         signal,
         dom,
+        matched_domain,
     )
     vector = PageFeatureVector(
         schema_version=PAGE_FEATURE_SCHEMA_VERSION,
@@ -221,6 +216,7 @@ def extract_page_features(
         readable_text=readable_text,
         keyword_matches=keyword_matches,
         dom=dom,
+        domain_terms=matched_domain,
     )
 
 
@@ -241,45 +237,7 @@ def extract_vocabulary_page_features(
         document,
         approved_terms=(*vocabulary.primary_terms, *vocabulary.approved_terms),
         negative_terms=vocabulary.negative_terms,
-    )
-
-
-def encode_page_feature_vector(vector: PageFeatureVector) -> bytes:
-    flags = _BLOB_TRUNCATED if vector.truncated else 0
-    blob = bytearray(
-        _BLOB_HEADER.pack(
-            _BLOB_MAGIC,
-            vector.schema_version,
-            flags,
-            vector.readable_char_count,
-            vector.token_count,
-            len(vector.indices),
-        )
-    )
-    for index in vector.indices:
-        raw = index.to_bytes(feature_index_size(index), "big")
-        blob += _BLOB_INDEX_LENGTH.pack(len(raw))
-        blob += raw
-    return bytes(blob)
-
-
-def decode_page_feature_vector(blob: bytes) -> PageFeatureVector:
-    magic, schema_version, flags, char_count, token_count, feature_count = _BLOB_HEADER.unpack_from(blob)
-    if magic != _BLOB_MAGIC or schema_version != PAGE_FEATURE_SCHEMA_VERSION:
-        raise ValueError("unsupported page feature blob")
-    offset = _BLOB_HEADER.size
-    indices = []
-    for _index in range(feature_count):
-        (size,) = _BLOB_INDEX_LENGTH.unpack_from(blob, offset)
-        offset += _BLOB_INDEX_LENGTH.size
-        indices.append(int.from_bytes(blob[offset : offset + size], "big"))
-        offset += size
-    return PageFeatureVector(
-        schema_version=schema_version,
-        indices=tuple(indices),
-        readable_char_count=char_count,
-        token_count=token_count,
-        truncated=bool(flags & _BLOB_TRUNCATED),
+        domain_terms=vocabulary.domain_terms,
     )
 
 
@@ -297,58 +255,52 @@ def _feature_indices(
     keyword_matches: tuple[PageKeywordMatch, ...],
     signal: dict[str, object],
     dom: PageDomEvidence,
+    domain_terms: tuple[str, ...],
 ) -> tuple[tuple[int, ...], bool]:
     channels = {channel: set() for channel in PageFeatureChannel}
     truncated = False
 
-    for word in words:
+    text_tokens = tuple(dict.fromkeys(word.value for word in words if _feature_index(PageFeatureChannel.TEXT_TOKEN, word.value) is not None))
+    truncated |= len(text_tokens) > _MAX_TEXT_TOKEN_FEATURES
+    for token in balanced_tokens(text_tokens, _MAX_TEXT_TOKEN_FEATURES):
         if not _add_feature(
             channels[PageFeatureChannel.TEXT_TOKEN],
-            _feature_index(PageFeatureChannel.TEXT_TOKEN, word.value),
+            _feature_index(PageFeatureChannel.TEXT_TOKEN, token),
             _MAX_TEXT_TOKEN_FEATURES,
         ):
             truncated = True
             break
 
+    bigrams: list[str] = []
     for left, right in zip(words, words[1:]):
         gap = readable_text[left.end : right.start]
         if not gap or not all(char.isspace() for char in gap):
             continue
+        token = f"{left.value}\0{right.value}"
+        if _feature_index(PageFeatureChannel.TEXT_BIGRAM, token) is not None:
+            bigrams.append(token)
+    truncated |= len(set(bigrams)) > _MAX_TEXT_BIGRAM_FEATURES
+    for token in balanced_tokens(bigrams, _MAX_TEXT_BIGRAM_FEATURES):
         if not _add_feature(
             channels[PageFeatureChannel.TEXT_BIGRAM],
             _feature_index(
                 PageFeatureChannel.TEXT_BIGRAM,
-                f"{left.value}\0{right.value}",
+                token,
             ),
             _MAX_TEXT_BIGRAM_FEATURES,
         ):
             truncated = True
             break
 
-    no_space_full = False
-    for word in words:
-        if not word.no_space:
-            continue
-        clusters = grapheme_clusters(word.value)
-        for size in (2, 3, 4):
-            if len(clusters) < size:
-                break
-            for start in range(len(clusters) - size + 1):
-                if not _add_feature(
-                    channels[PageFeatureChannel.NO_SPACE_NGRAM],
-                    _feature_index(
-                        PageFeatureChannel.NO_SPACE_NGRAM,
-                        "".join(clusters[start : start + size]),
-                    ),
-                    _MAX_NO_SPACE_NGRAM_FEATURES,
-                ):
-                    no_space_full = True
-                    truncated = True
-                    break
-            if no_space_full:
-                break
-        if no_space_full:
-            break
+    ngrams = no_space_ngrams(readable_text, limit=_MAX_NO_SPACE_NGRAM_FEATURES + 1)
+    truncated |= len(ngrams) > _MAX_NO_SPACE_NGRAM_FEATURES
+    for token in balanced_tokens(ngrams, _MAX_NO_SPACE_NGRAM_FEATURES):
+        _add_feature(channels[PageFeatureChannel.NO_SPACE_NGRAM], _feature_index(PageFeatureChannel.NO_SPACE_NGRAM, token), _MAX_NO_SPACE_NGRAM_FEATURES)
+
+    valid_domain = tuple(term for term in domain_terms if _feature_index(PageFeatureChannel.DOMAIN_TERM, term) is not None)
+    truncated |= len(valid_domain) > _MAX_DOMAIN_TERM_FEATURES
+    for term in balanced_tokens(valid_domain, _MAX_DOMAIN_TERM_FEATURES):
+        _add_feature(channels[PageFeatureChannel.DOMAIN_TERM], _feature_index(PageFeatureChannel.DOMAIN_TERM, term), _MAX_DOMAIN_TERM_FEATURES)
 
     for match in keyword_matches:
         channel = (
@@ -460,50 +412,16 @@ def _bounded_terms(values: Iterable[str], *, label: str) -> tuple[str, ...]:
     return tuple(terms)
 
 
-def _dom_evidence(document: str, signal: dict[str, object]) -> PageDomEvidence:
-    parser = _RegionCounter()
-    parser.feed(document)
-    parser.close()
+def _dom_evidence(signal: dict[str, object]) -> PageDomEvidence:
     return PageDomEvidence(
         is_probably_readable=signal["is_probably_readable"],
         paragraph_count=signal["paragraph_count"],
         content_block_count=signal["content_block_count"],
         candidate_content_block_count=signal.get("text_block_density_profile", {}).get("candidate_content_block_count", 0),
         template_noise_ratio=signal["template_noise_ratio"],
-        region_counts=tuple(sorted(parser.counts.items())),
+        region_counts=tuple(sorted(signal["region_counts"].items())),
         language=signal.get("derived_metadata", {}).get("language"),
     )
-
-
-class _RegionCounter(HTMLParser):
-    TRACKED_TAGS = frozenset(
-        {
-            "article",
-            "aside",
-            "footer",
-            "form",
-            "header",
-            "main",
-            "nav",
-            "ol",
-            "section",
-            "table",
-            "ul",
-        }
-    )
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.counts = {tag: 0 for tag in sorted(self.TRACKED_TAGS)}
-
-    def handle_starttag(self, tag: str, attrs) -> None:
-        del attrs
-        normalized = tag.casefold()
-        if normalized in self.counts:
-            self.counts[normalized] = min(
-                _MAX_REGION_COUNT,
-                self.counts[normalized] + 1,
-            )
 
 
 def _feature_index(channel: PageFeatureChannel, value: str) -> int | None:
@@ -566,8 +484,6 @@ __all__ = [
     "PageFeatureVector",
     "PageKeywordKind",
     "PageKeywordMatch",
-    "decode_page_feature_vector",
-    "encode_page_feature_vector",
     "extract_page_features",
     "extract_vocabulary_page_features",
     "page_feature_channel",

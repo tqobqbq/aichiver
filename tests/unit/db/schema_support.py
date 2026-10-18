@@ -13,29 +13,6 @@ from aichiver.db.models import Base
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 MIGRATION_PATH = PROJECT_ROOT / "migrations" / "versions" / "0001_fresh_schema.py"
 
-EXPECTED_TABLES = {
-    "apex_blacklist",
-    "apex_domains",
-    "apex_rate_limit_windows",
-    "artifact_files",
-    "artifacts",
-    "content_type_codes",
-    "crawl_plans",
-    "full_domains",
-    "get_captures",
-    "get_url_states",
-    "get_urls",
-    "llm_jobs",
-    "post_captures",
-    "post_urls",
-    "site_ai_authoring_policy",
-    "site_ai_packages",
-    "sweep_state",
-    "topic_page_labels",
-    "topic_term_candidates",
-    "topic_term_mining_state",
-}
-
 
 def foreign_keys(table_name: str) -> dict[str, tuple[str, str | None]]:
     table = Base.metadata.tables[table_name]
@@ -65,9 +42,7 @@ def postgresql_table_ddl(table_name: str) -> str:
     return str(CreateTable(table).compile(dialect=postgresql.dialect()))
 
 
-
 __all__ = [
-    "EXPECTED_TABLES",
     "MIGRATION_PATH",
     "PROJECT_ROOT",
     "foreign_keys",

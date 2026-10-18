@@ -215,26 +215,19 @@ class Plan:
         return self.template.walk_holes()
 
     def anchor_for(self, literal: str) -> AnchorPlan:
-        cached = self.anchors.get(id(literal))
-        if cached is not None:
-            return cached
-        canonical = canon_literal(literal)
-        return AnchorPlan(canonical, canonical[:64], False, False, anchor_pattern(literal))
+        return self.anchors[id(literal)]
 
     def dynamic_anchor_for(self, literal: str) -> DynamicAnchorPlan | None:
         return self.dynamic_anchors.get(id(literal))
 
-    def structure_skeleton_for(self, hole: Hole) -> tuple[tuple, ...] | None:
-        return self.structure_skeletons.get(id(hole))
+    def structure_skeleton_for(self, hole: Hole) -> tuple[tuple, ...]:
+        return self.structure_skeletons[id(hole)]
 
     def json_carrier_for(self, hole: Hole) -> JsonCarrierPlan | None:
         return self.json_carriers.get(id(hole))
 
-    def volatile_for(self, field: str) -> VolatilePlan | None:
-        return self.volatiles.get(field)
-
-    def derive_for_hole(self, hole: Hole) -> DerivePlan | None:
-        return self.derives_by_hole.get(id(hole))
+    def derive_for_hole(self, hole: Hole) -> DerivePlan:
+        return self.derives_by_hole[id(hole)]
 
 
 def compile_codec_html(codec_html: str, *, cache: bool = True) -> Plan:
@@ -519,8 +512,6 @@ def _compile_anchors(template: Template) -> dict[int, AnchorPlan]:
             scope_counts[ident] = local_counts
     out: dict[int, AnchorPlan] = {}
     for ident, value in canonical.items():
-        if not value:
-            continue
         prefix = value[:64]
         out[ident] = AnchorPlan(
             value,
@@ -816,7 +807,7 @@ def _compile_derives(template: Template) -> tuple[dict[str, DerivePlan], dict[in
     by_field: dict[str, DerivePlan] = {}
     by_hole: dict[int, DerivePlan] = {}
     for hole in holes:
-        rule = rules.get(hole.field) if isinstance(rules.get(hole.field), dict) else {}
+        rule = rules.get(hole.field, {})
         if "fn" in rule and rule["fn"] != hole.derive:
             raise ValueError(
                 f"derive rule for {hole.field} conflicts with its hole expression"
@@ -971,10 +962,10 @@ def _volatile_plan(field: str, spec: dict[str, object]) -> VolatilePlan:
         type=typ,
         spec=spec,
         pattern=pattern,
-        min_len=spec.get("min_len") if isinstance(spec.get("min_len"), int) else None,
-        max_len=spec.get("max_len") if isinstance(spec.get("max_len"), int) else None,
-        number_range=_number_range(rng),
-        digits=spec.get("digits") if isinstance(spec.get("digits"), int) and spec.get("digits") >= 0 else None,
+        min_len=spec.get("min_len"),
+        max_len=spec.get("max_len"),
+        number_range=tuple(float(str(value).strip()) for value in rng) if rng is not None else None,
+        digits=spec.get("digits"),
     )
 
 
@@ -1030,16 +1021,6 @@ def _volatile_pattern(charset: str) -> Pattern[str] | None:
     if charset in {"digit", "digits"}:
         return re.compile(r"[0-9]+")
     return None
-
-
-def _number_range(value: object) -> tuple[float, float] | None:
-    if not isinstance(value, list) or len(value) != 2:
-        return None
-    low = _number(value[0])
-    high = _number(value[1])
-    if low is None or high is None:
-        return None
-    return (low, high)
 
 
 def _number(value: object) -> float | None:

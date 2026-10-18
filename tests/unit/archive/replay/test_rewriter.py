@@ -141,3 +141,25 @@ def test_javascript_rewriter_maps_only_proven_module_url_specifiers() -> None:
     assert 'import "/inside-string.js"' in rewritten
     assert '/import "\\/inside-regex.js"/' in rewritten
     assert '// import "/inside-comment.js"' in rewritten
+
+
+def test_rewriter_reuses_configured_origin_for_every_link(monkeypatch) -> None:
+    from aichiver.config import Settings
+    from aichiver import url_identity
+
+    origin = Settings(replay_origin="https://BÜCHER.example:443/").replay_origin
+    observed = []
+    validate = url_identity._validated_url
+
+    def record(value):
+        observed.append(value)
+        return validate(value)
+
+    monkeypatch.setattr(url_identity, "_validated_url", record)
+    result = rewrite_replay_html(
+        '<html><a href="/a">a</a><img src="/b"><link rel="stylesheet" href="/c"></html>',
+        base_url="https://example.com/", parent_timestamp=123, replay_origin=origin,
+    )
+    assert origin == "https://xn--bcher-kva.example"
+    assert all(f"{origin}/render/123/https://example.com/{path}" in result for path in "abc")
+    assert origin not in observed

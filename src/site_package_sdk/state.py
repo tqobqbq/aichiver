@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Literal
 
@@ -30,6 +31,8 @@ class FetchRequest:
     headers: Mapping[str, str] = field(default_factory=dict)
     cookies: tuple[Mapping[str, object], ...] = ()
     timeout_seconds: float | None = None
+    proxy_url: str | None = None
+    proxy_route: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "content_type", normalize_request_content_type_header(self.content_type))
@@ -49,6 +52,8 @@ class FetchedResponse:
     final_url: str
     headers: Mapping[str, str] = field(default_factory=dict)
     cookies: tuple[Mapping[str, object], ...] = ()
+    finished_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    elapsed_ns: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -75,6 +80,8 @@ class FetchedResponse:
             final_url=self.final_url,
             headers=self.headers,
             cookies=self.cookies,
+            finished_at=self.finished_at,
+            elapsed_ns=self.elapsed_ns,
         )
 
 
@@ -104,6 +111,10 @@ class LearningPrediction:
     feature_schema_version: int | None
     calibration_contract: str | None
     served_update_counter: int | None
+    class_probabilities: tuple[float, float, float] | None = None
+    base_class_probabilities: tuple[float, float, float] | None = None
+    lexical_score: float = 0.0
+    fusion_weight: float = 0.0
 
     @classmethod
     def unavailable(cls) -> LearningPrediction:

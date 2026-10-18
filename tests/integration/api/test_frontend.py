@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from site_package_sdk import FrontendActionResult
+from site_package_sdk import FrontendActionResult, RenderResult
 from aichiver.api.app import create_app
 from aichiver.api.deps import db_session
 from aichiver.db.models import SiteAiPackage
@@ -92,7 +92,6 @@ def _fixture(
             is_active=True,
             current_commit_oid=commit,
             frontend_registered_name=registration.name,
-            frontend_static_root=registration.static_root,
         )
     )
     db.flush()
@@ -448,8 +447,42 @@ def test_noncurrent_static_is_gone_and_action_returns_reload_conflict(
         )
         assert action.status_code == 409
         assert action.json()["detail"] == "frontend_revision_changed"
+        assert client.get(root + "/_read/items/7").status_code == 409
         assert package_runtime.calls == []
 
+    finally:
+        client.close()
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("result", [
+    RenderResult.html("<p>本地内容</p>"),
+    RenderResult.json({"id": "9007199254740993"}),
+    RenderResult(b"\x00\xff\x01", "image/png"),
+    RenderResult.empty(status_code=404),
+])
+def test_read_serves_local_bytes_with_revision_and_query_contract(
+    tmp_path: Path, postgres_database_engine: Engine, result: RenderResult,
+) -> None:
+    engine, db, manifest, package_runtime, client = _fixture(tmp_path, postgres_database_engine)
+    package_runtime.result = result
+    try:
+        # Stable public URL redirects into the same revision-bound read route.
+        response = client.get("/frontend/console/_read/items/7?tab=old&tab=body")
+        assert response.status_code == result.status_code
+        assert response.content == result.body
+        assert response.headers["content-type"].startswith(result.media_type)
+        assert response.headers["cache-control"] == "no-store"
+        assert package_runtime.calls == [(
+            manifest.package_id, "frontend", "read",
+            {"path": "items/7", "query": {"tab": "body"}}, manifest.revision,
+        )]
+        head = client.head(str(response.request.url))
+        assert head.content == b""
+        assert head.headers["content-length"] == str(len(result.body))
+        package_runtime.result = {"wrong": "return type"}
+        assert client.get(str(response.request.url)).json() == {"detail": "frontend_read_failed"}
     finally:
         client.close()
         db.close()

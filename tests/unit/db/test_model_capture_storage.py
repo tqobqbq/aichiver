@@ -58,10 +58,8 @@ def test_fresh_schema_keeps_only_query_backed_archive_indexes() -> None:
         ("request_artifact_id", "url_id", "id"),
     }
     assert ("subdomain",) not in index_columns("full_domains")
-    assert index_columns("topic_term_candidates") == {
-        ("is_approved", "term", "id"),
-        ("expires_at_units",),
-    }
+    assert "topic_term_candidates" not in Base.metadata.tables
+    assert "topic_term_mining_state" not in Base.metadata.tables
 
 
 def test_artifact_identity_uses_one_native_fixed_width_uuid() -> None:

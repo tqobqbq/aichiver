@@ -5,15 +5,17 @@ interface PanelProps {
   title: string;
   pill?: string;
   pillTone?: StatusTone | null;
+  actions?: ReactNode;
   children: ReactNode;
 }
 
-export const Panel = ({ title, pill, pillTone, children }: PanelProps) => (
+export const Panel = ({ title, pill, pillTone, actions, children }: PanelProps) => (
   <article className="panel">
     <div className="section-heading">
       <h2>{title}</h2>
       <div className="heading-actions">
         {pill !== undefined ? <span className={`pill ${pillTone ?? ''}`.trim()}>{pill}</span> : null}
+        {actions}
       </div>
     </div>
     {children}

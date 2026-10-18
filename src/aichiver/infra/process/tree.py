@@ -40,6 +40,12 @@ def run_process_tree(
     authoring_cgroup_root: str | Path | None = None,
     cancel_event: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run and reap a command; an observer owns stdout instead of retaining it.
+
+    Every line is delivered, including the final unterminated line and lines
+    drained after an observer error. The first error stops the process tree and
+    is raised only after its pipes have been drained.
+    """
     if package_id is not None and authoring_cgroup_root is None:
         raise CliRuntimeConfigError("package authoring requires cgroup containment")
     if timeout is not None and (isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0):
@@ -83,17 +89,22 @@ def _communicate(
     observer: Callable[[str], None] | None,
     cancel_event: threading.Event | None,
 ) -> subprocess.CompletedProcess[str]:
-    stdout: list[str] = []
+    stdout: list[str] | None = [] if observer is None else None
     stderr: list[str] = []
     failures: list[BaseException] = []
 
-    def drain(stream, chunks: list[str], callback=None) -> None:
+    def drain(stream, chunks: list[str] | None, callback=None) -> None:
         try:
             with stream:
                 for line in stream:
-                    chunks.append(line)
-                    if callback is not None and not failures:
-                        callback(line)
+                    if chunks is not None:
+                        chunks.append(line)
+                    if callback is not None:
+                        try:
+                            callback(line)
+                        except BaseException as exc:
+                            if not failures:
+                                failures.append(exc)
         except BaseException as exc:
             failures.append(exc)
 
@@ -141,7 +152,7 @@ def _communicate(
                     thread.join(timeout=2)
     if any(thread.is_alive() for thread in threads):
         raise AuthoringProcessResourceError("authoring output pipes remained open after cleanup")
-    output, errors = "".join(stdout), "".join(stderr)
+    output, errors = "".join(stdout or ()), "".join(stderr)
     if cancelled or cancel_event is not None and cancel_event.is_set():
         error = AuthoringProcessCancelled("authoring command was cancelled")
         error.output = output

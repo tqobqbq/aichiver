@@ -129,13 +129,9 @@ def test_conservative_envelope_does_not_freeze_two_page_coincidences():
     assert assert_extract(plan, heldout.replace("</body>", "</section>")).status == "drift"
 
 
-def test_public_induce_keeps_one_maximal_candidate_when_a_conservative_alternative_exists(monkeypatch):
-    from importlib import import_module
-
+def test_public_induce_keeps_one_maximal_candidate_when_a_conservative_alternative_exists():
     from site_package_sdk.template_tree.plan import compile_codec_html
 
-    induce_mod = import_module("site_package_sdk.template_tree.induce.api")
-    monkeypatch.setattr(induce_mod, "_CONSERVATIVE_HOLE_THRESHOLD", 0)
     training = [_structural_envelope_page(0), _structural_envelope_page(1)]
 
     forward = induce(training)

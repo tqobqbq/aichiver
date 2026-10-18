@@ -9,13 +9,13 @@ describe('review API', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"items": []}', { status: 200 }));
 
     await reviewApi.topicQueue('topic/cursor', 15);
-    await reviewApi.topicHistory(7, 'history/cursor');
+    await reviewApi.currentLabel(7);
 
     expect(fetchMock.mock.calls[0][0]).toBe(
       '/api/topic-review/queue?cursor=topic%2Fcursor&limit=15',
     );
     expect(fetchMock.mock.calls[1][0]).toBe(
-      '/api/topic-review/labels/7/history?cursor=history%2Fcursor',
+      '/api/topic-review/labels/7',
     );
   });
 
@@ -26,21 +26,21 @@ describe('review API', () => {
       observed_capture_id: '123',
       label: 'weak',
     };
-    const termPayload: TermDecisionPayload = { decision: 'approve' };
+    const termPayload: TermDecisionPayload = { decision: 'pin' };
 
     await reviewApi.topicLabel(pagePayload);
     await reviewApi.termCandidates();
-    await reviewApi.termDecision('9007199254740993', termPayload);
+    await reviewApi.termDecision('福沢祐巳', termPayload);
     await reviewApi.learningStatus();
 
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       '/api/topic-review/labels',
       '/api/topic-review/term-candidates',
-      '/api/topic-review/term-candidates/9007199254740993/decision',
+      '/api/topic-review/term-candidates/decision',
       '/api/topic-review/status',
     ]);
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual(pagePayload);
-    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual(termPayload);
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({ term: '福沢祐巳', ...termPayload });
   });
 
   it('posts a manual LLM batch with its opaque continuation cursor', async () => {

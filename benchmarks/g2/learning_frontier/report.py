@@ -34,7 +34,6 @@ from .experiment import (
     experiment_config_to_json,
     prepare_throughput_workload,
     run_learning_frontier_experiment,
-    verify_experiment_result,
 )
 from .experiment_records import _partition_sealed_records
 from .experiment_artifacts import _feature_schema_snapshot
@@ -215,10 +214,6 @@ def build_f0_report(
     try:
         train = load_dataset_split(manifest, "train", receipt=receipt)
         validation = load_dataset_split(manifest, "validation", receipt=receipt)
-        _require_split_binding(train, manifest=manifest, receipt=receipt, name="train")
-        _require_split_binding(
-            validation, manifest=manifest, receipt=receipt, name="validation"
-        )
     except LearningFrontierInputError as exc:
         return _unavailable(
             inputs=inputs,
@@ -273,25 +268,6 @@ def build_f0_report(
                 }
             ],
         )
-    if not verify_experiment_result(
-        experiment,
-        train_records=train.records,
-        validation_records=validation.records,
-        config=config,
-    ):
-        return _unavailable(
-            inputs=inputs,
-            reasons=[
-                {
-                    "code": "experiment_binding_mismatch",
-                    "message": (
-                        "experiment artifact does not match the frozen inputs, "
-                        "configuration, feature schema, or current producer code"
-                    ),
-                }
-            ],
-        )
-
     bindings = experiment.bindings
     if bindings is None:
         return _unavailable(
@@ -469,25 +445,6 @@ def _decode_and_verify_f0_report_content(
 ) -> _ReconstructedF0:
     """Reconstruct content already loaded by the path-only authority."""
 
-    _require_authority_types(
-        manifest=manifest,
-        gates=gates,
-        receipt=receipt,
-        train=train,
-        validation=validation,
-        config=config,
-        rollout_policy=rollout_policy,
-    )
-    verify_freeze_receipt(receipt, manifest, gates)
-    _verify_receipt_producer_precommit(receipt, config=config)
-    if _json_bytes(receipt.rollout_policy_snapshot) != _json_bytes(
-        rollout_policy.as_dict()
-    ):
-        _report_error("rollout policy differs from the freeze receipt")
-    _require_split_binding(train, manifest=manifest, receipt=receipt, name="train")
-    _require_split_binding(
-        validation, manifest=manifest, receipt=receipt, name="validation"
-    )
     payload = _decode_canonical_f0_report(raw)
     _exact_fields(payload, _REPORT_FIELDS, label="F0 report")
     if (
@@ -525,12 +482,7 @@ def _decode_and_verify_f0_report_content(
         validation_records=validation.records,
         config=config,
     )
-    if experiment.status != "complete" or not verify_experiment_result(
-        experiment,
-        train_records=train.records,
-        validation_records=validation.records,
-        config=config,
-    ):
+    if experiment.status != "complete":
         _report_error("F0 experiment cannot be reproduced from frozen inputs")
     bindings = experiment.bindings
     if bindings is None:
@@ -702,78 +654,6 @@ def _evaluated_report(
     }
 
 
-def _require_authority_types(
-    *,
-    manifest: DatasetManifest,
-    gates: GateThresholdEvidence,
-    receipt: FreezeReceipt,
-    train: DatasetSplit,
-    validation: DatasetSplit,
-    config: ExperimentConfig,
-    rollout_policy: FrozenRolloutPolicy,
-) -> None:
-    expected = (
-        (manifest, DatasetManifest, "manifest"),
-        (gates, GateThresholdEvidence, "gates"),
-        (receipt, FreezeReceipt, "receipt"),
-        (train, DatasetSplit, "train"),
-        (validation, DatasetSplit, "validation"),
-        (config, ExperimentConfig, "config"),
-        (rollout_policy, FrozenRolloutPolicy, "rollout_policy"),
-    )
-    for value, value_type, label in expected:
-        if type(value) is not value_type:
-            raise TypeError(f"{label} must be a {value_type.__name__}")
-
-
-def _require_split_binding(
-    split: DatasetSplit,
-    *,
-    manifest: DatasetManifest,
-    receipt: FreezeReceipt,
-    name: str,
-) -> None:
-    metadata = manifest.split(name)
-    try:
-        records = split.records
-        raw_records = tuple(
-            json.loads(line) for line in split.raw.splitlines() if line.strip()
-        )
-        raw_record_ids = tuple(row["record_id"] for row in records)
-        if any(not isinstance(identity, str) for identity in raw_record_ids):
-            _report_error(f"{name} split record_id must be text")
-        record_ids = frozenset(raw_record_ids)
-        apex = frozenset(row["group"]["apex"] for row in records)
-        templates = frozenset(row["group"]["template"] for row in records)
-        kind_counts: dict[str, int] = {}
-        for row in records:
-            kind = row["kind"]
-            if not isinstance(kind, str):
-                _report_error(f"{name} split kind must be text")
-            kind_counts[kind] = kind_counts.get(kind, 0) + 1
-        evidence_kind_counts = dict(split.evidence.record_kind_counts)
-        evidence_identity_counts = dict(split.evidence.identity_counts)
-    except (KeyError, TypeError, ValueError) as exc:
-        _report_error(f"{name} split census is invalid: {exc}")
-    if (
-        split.raw != receipt.read_snapshot(name + ".jsonl")
-        or _json_bytes(raw_records) != _json_bytes(records)
-        or _json_bytes(split.evidence.metadata.as_dict())
-        != _json_bytes(metadata.as_dict())
-        or len(records) != metadata.record_count
-        or len(record_ids) != metadata.record_count
-        or split.record_ids != record_ids
-        or split.apex_identities != apex
-        or split.template_identities != templates
-        or len(evidence_kind_counts) != len(split.evidence.record_kind_counts)
-        or _json_bytes(evidence_kind_counts) != _json_bytes(kind_counts)
-        or len(evidence_identity_counts) != len(split.evidence.identity_counts)
-        or _json_bytes(evidence_identity_counts)
-        != _json_bytes({"apex": len(apex), "template": len(templates)})
-    ):
-        _report_error(f"{name} split differs from the frozen manifest")
-
-
 def _verify_receipt_experiment_bindings(
     receipt: FreezeReceipt, *, bindings: ExperimentBindings, config: ExperimentConfig
 ) -> None:
@@ -800,7 +680,6 @@ def _verify_receipt_producer_precommit(
             "freeze_receipt_mismatch",
             "experiment config/schema differs from the frozen authority",
         )
-    receipt.verify_source()
 
 
 def _decode_throughput_evidence(

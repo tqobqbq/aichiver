@@ -33,11 +33,13 @@ def test_batch_resolver_preserves_order_missing_and_exact_label_trust() -> None:
     assert len(result) == 4
     assert result[1] is None
     assert result[0] is result[3]
-    assert result[0].value == 0.4
+    assert result[0].value == 1.0
+    assert result[0].class_probabilities == (0.0, 1.0, 0.0)
     assert result[0].trust == 0.65
     assert result[0].source is PageRewardSource.LLM
     assert result[0].authority_label_id == 10
     assert result[2].value == 1.0
+    assert result[2].class_probabilities == (1.0, 0.0, 0.0)
     assert result[2].trust == 1.0
     assert result[2].source is PageRewardSource.HUMAN
 
@@ -71,6 +73,7 @@ def test_authoritative_reward_accepts_non_positive_label_ids(label_id: int) -> N
         trust=1.0,
         source=PageRewardSource.HUMAN,
         authority_label_id=label_id,
+        class_probabilities=(1.0, 0.0, 0.0),
     )
 
     assert observation.authority_label_id == label_id
@@ -90,12 +93,10 @@ def _row(
         label=label,
         source=PageLabelSource(source),
         confidence=sample_weight,
-        feature_blob=b"placeholder feature blob",
         provider="test",
         model=None if source == "human" else "test-model",
         prompt_version="test-v1",
         reason_codes_json=["test"],
-        evidence_json=[],
         created_at=datetime(2026, 8, 23, tzinfo=UTC),
     )
 

@@ -27,16 +27,16 @@ from aichiver.admission import (
     sample_admission_probability,
 )
 from aichiver.db.models import GetUrl, GetUrlState
-from aichiver.link_value import top_dominance, url_value
+from aichiver.link_value import url_value
 from aichiver.fixed_point import unit_to_url_score
 from aichiver.crawl.learning.discovery_feedback import (
+    MAX_DISCOVERY_ELIGIBLE_CHILDREN,
     MAX_DISCOVERY_FEEDBACK_SUMMARIES,
     MAX_SELECTED_DISCOVERY_FEEDBACKS,
     DiscoveryFeedbackSummary,
     SelectedDiscoveryFeedback,
 )
 from aichiver.crawl.frontier.fast_feedback import (
-    MAX_FROZEN_CHILD_VALUES,
     FastFeedbackCandidate,
     FastFeedbackHistory,
     select_fast_feedback,
@@ -173,17 +173,13 @@ class DirectUrls:
             submissions = self._persist_results(prepared, target_accepted)
             return DiscoverySubmissionResult(tuple(submissions))
 
-        features = {
-            item.canonical_url: references[index].features
-            for index, item in indexed_unique
-        }
         histories = self._read_histories(
             [item for _index, item in target_items]
         )
         feedback_items = [
             (index, item)
             for index, item in target_items
-            if not histories[item.canonical_url].suppressed
+            if sidecars_enabled and not histories[item.canonical_url].suppressed
         ]
         feedback_url_ids: list[int] = []
         for _index, item in feedback_items:
@@ -193,7 +189,7 @@ class DirectUrls:
         feedback_observations = (
             self._resolve_authoritative_page_rewards(tuple(feedback_url_ids))
             if sidecars_enabled
-            else tuple(None for _url_id in feedback_url_ids)
+            else ()
         )
         observations_by_url = {
             url_id: observation
@@ -220,26 +216,38 @@ class DirectUrls:
                     authoritative_children=tuple(authoritative_children),
                 )
             )
-        unavailable = LearningPrediction.unavailable()
-        predictions = (
-            learning.predict_links_batch(features[item.canonical_url] for _index, item in target_items)
-            if policy.predicts
-            else [(unavailable, unavailable)] * len(target_items)
-        )
-        prediction_by_url = {
-            item.canonical_url: prediction
-            for (_index, item), prediction in zip(target_items, predictions, strict=True)
-        }
-        scored = _project_candidates(
-            prepared,
-            prediction_by_url,
-            expansion_active=policy.uses_expansion_value,
-        )
+        prediction_by_url = {}
+        decision_predictions = {}
+        scored = prepared
+        if policy.predicts:
+            occurrences = [
+                (index, item)
+                for index, item in enumerate(prepared)
+                if target_accepted[item.canonical_url]
+            ]
+            for start in range(0, len(occurrences), MAX_DISCOVERY_ELIGIBLE_CHILDREN):
+                batch = occurrences[start:start + MAX_DISCOVERY_ELIGIBLE_CHILDREN]
+                predictions = learning.predict_links_batch(
+                    tuple(references[index].features for index, _item in batch)
+                )
+                for (_index, item), pair in zip(batch, predictions, strict=True):
+                    canonical = item.canonical_url
+                    # The first occurrence is the frozen training sample. Its
+                    # own prediction stays paired with its original features.
+                    prediction_by_url.setdefault(canonical, pair)
+                    previous = decision_predictions.get(canonical)
+                    if previous is None or _decision_rank(pair, policy) > _decision_rank(previous, policy):
+                        decision_predictions[canonical] = pair
+            scored = _project_candidates(
+                prepared,
+                decision_predictions,
+                expansion_active=policy.uses_expansion_value,
+            )
 
         if policy.changes_admission:
             ordinary = {item.canonical_url: False for item in unique}
             for _index, item in target_items:
-                direct, expansion = prediction_by_url[item.canonical_url]
+                direct, expansion = decision_predictions[item.canonical_url]
                 total, trust = _prediction_total(
                     direct,
                     expansion,
@@ -290,24 +298,16 @@ class DirectUrls:
         self._fast_url_ids.append(selected.url_id)
         if not (
             sidecars_enabled
-            and _consistent_direct_contract([
-                prediction_by_url[item.canonical_url][0]
-                for _index, item in feedback_items
-            ])
+            and prediction_by_url[selected_item.canonical_url][0].available
         ):
             if discovery_summary is not None:
                 self._discovery_summaries.append(discovery_summary)
             return DiscoverySubmissionResult(tuple(submissions), selected_index=selected_index)
         feedback = _selected_feedback(
             url_id=selected.url_id,
-            features=features[selected_item.canonical_url],
+            features=references[selected_index].features,
             selected_predictions=prediction_by_url[selected_item.canonical_url],
-            canonical_targets=tuple(item.canonical_url for _index, item in feedback_items),
-            predictions=tuple(
-                prediction_by_url[item.canonical_url][0]
-                for _index, item in feedback_items
-            ),
-            selected_prediction_index=next(
+            selected_index=next(
                 position
                 for position, (_index, item) in enumerate(feedback_items)
                 if item.canonical_url == selected_item.canonical_url
@@ -317,7 +317,6 @@ class DirectUrls:
                 for _index, item in feedback_items
             ),
             top_k=policy.aggregate_top_k,
-            power=policy.aggregate_power,
         )
         if discovery_summary is not None:
             self._discovery_summaries.append(discovery_summary)
@@ -662,6 +661,14 @@ def _prediction_total(
     return direct_value, direct.trust
 
 
+def _decision_rank(
+    pair: tuple[LearningPrediction, LearningPrediction],
+    policy: LearningDecisionPolicy,
+) -> float:
+    value, _trust = _prediction_total(*pair, expansion_active=policy.uses_expansion_value)
+    return -1.0 if value is None else value
+
+
 def _project_candidates(
     prepared: list[_PreparedCandidate],
     predictions: dict[str, tuple[LearningPrediction, LearningPrediction]],
@@ -698,133 +705,39 @@ def _project_candidates(
     return projected
 
 
-def _consistent_direct_contract(
-    predictions: list[LearningPrediction],
-) -> bool:
-    if not predictions or any(not item.available for item in predictions):
-        return False
-    first = predictions[0]
-    expected = (
-        first.model_lineage,
-        first.feature_schema_version,
-        first.calibration_contract,
-        first.served_update_counter,
-    )
-    return all(
-        (
-            item.model_lineage,
-            item.feature_schema_version,
-            item.calibration_contract,
-            item.served_update_counter,
-        )
-        == expected
-        for item in predictions[1:]
-    )
-
-
-
 def _selected_feedback(
     *,
     url_id: int,
     features: FeatureVector,
     selected_predictions: tuple[LearningPrediction, LearningPrediction],
-    canonical_targets: tuple[str, ...],
-    predictions: tuple[LearningPrediction, ...],
-    selected_prediction_index: int,
+    selected_index: int,
     authoritative_observations: tuple[PageRewardObservation | None, ...],
     top_k: int,
-    power: float,
 ) -> SelectedDiscoveryFeedback:
-    values = tuple(float(item.expected_value) for item in predictions)
-    ranked = sorted(
-        range(len(values)),
-        key=lambda index: (-values[index], canonical_targets[index]),
-    )
-    selected_dominance = top_dominance(
-        values,
-        selected_prediction_index,
-        top_k=top_k,
-        power=power,
-    )
-
     non_selected_observations = tuple(
         observation
         for index, observation in enumerate(authoritative_observations)
-        if index != selected_prediction_index and observation is not None
+        if index != selected_index and observation is not None
     )
-    exact_after_selected = len(non_selected_observations) == len(values) - 1
-    if exact_after_selected:
-        # All non-selected D values are authoritative.  The selected slot plus
-        # the strongest K of those values is a sufficient exact aggregate
-        # frame even when the eligible child set is larger than K+1.
-        non_selected_ranked = sorted(
-            (
-                index
-                for index in range(len(values))
-                if index != selected_prediction_index
-            ),
-            key=lambda index: (
-                -authoritative_observations[index].value,  # type: ignore[union-attr]
-                canonical_targets[index],
-            ),
-        )
-        retained = [
-            selected_prediction_index,
-            *non_selected_ranked[:top_k],
-        ]
-        frozen = tuple(
-            (
-                values[index]
-                if index == selected_prediction_index
-                else authoritative_observations[index].value  # type: ignore[union-attr]
-            )
-            for index in retained
-        )
-        grounded = tuple(sorted(frozen[1:], reverse=True))
-    else:
-        # Any selected y may fall below the current cutoff.  Retaining the
-        # selected slot plus the K strongest non-selected request-time q values
-        # is both sufficient and minimal for weak corrected Top-K.  Partial
-        # authoritative D observations remain separate lower-bound evidence;
-        # mixing them into this model-completed snapshot would bias the target.
-        non_selected_ranked = sorted(
-            (
-                index
-                for index in range(len(values))
-                if index != selected_prediction_index
-            ),
-            key=lambda index: (-values[index], canonical_targets[index]),
-        )
-        retained = [
-            selected_prediction_index,
-            *non_selected_ranked[:top_k],
-        ]
-        frozen = tuple(values[index] for index in retained)
-        grounded = tuple(
-            sorted(
-                (
-                    observation.value
-                    for observation in non_selected_observations
-                ),
-                reverse=True,
-            )[:MAX_FROZEN_CHILD_VALUES]
-        )
-    selected_frozen_index = retained.index(selected_prediction_index)
+    exact_after_selected = (
+        len(non_selected_observations) == len(authoritative_observations) - 1
+    )
+    # Only actual observations contribute. The strongest K remain sufficient
+    # after the selected child's new value is added to the aggregate.
+    grounded = tuple(sorted(
+        (observation.value for observation in non_selected_observations),
+        reverse=True,
+    )[:top_k])
     existing_exact_trust = (
-        min(observation.trust for observation in non_selected_observations)
-        if exact_after_selected and non_selected_observations
-        else (1.0 if exact_after_selected else None)
+        min((observation.trust for observation in non_selected_observations), default=1.0)
+        if exact_after_selected else None
     )
     return SelectedDiscoveryFeedback(
         url_id=url_id,
         features=features,
         direct_prediction=selected_predictions[0],
         expansion_prediction=selected_predictions[1],
-        frozen_child_values=frozen,
         grounded_child_values=grounded,
-        selected_frozen_index=selected_frozen_index,
-        selected_was_prediction_top1=(selected_prediction_index == ranked[0]),
-        top_dominance=selected_dominance,
         exact_after_selected=exact_after_selected,
         existing_exact_trust=existing_exact_trust,
     )

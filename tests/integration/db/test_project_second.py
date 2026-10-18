@@ -7,7 +7,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from aichiver.db.models.base import ProjectSecond
-from aichiver.db.schema_status import PROJECT_SECOND_FUNCTION_SQL
+from aichiver.db.schema import PROJECT_SECOND_FUNCTION_SQL
 from aichiver.time import (
     PROJECT_EPOCH_UTC,
     PROJECT_SECOND_HORIZON_UTC,

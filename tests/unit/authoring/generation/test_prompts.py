@@ -6,7 +6,7 @@ import pytest
 
 from aichiver.authoring.generation.prompts import (
     AUTONOMOUS_BUILD_PROMPT,
-    TARGET_CONTEXT_KEYS,
+    VALIDATION_REVISION_PROMPT,
     build_autonomous_prompt,
 )
 
@@ -19,7 +19,7 @@ def test_prompt_states_irreversible_full_sql_and_clean_room_boundary() -> None:
         "dml",
         "ddl",
         "not automatically rolled back",
-        "raw packfile",
+        "export one raw body",
         "aichiver_site_ai_authoring_evidence_tool",
         "graph-verified capture url/status/type/time",
         "do not rediscover the capture schema",
@@ -51,7 +51,7 @@ def test_prompt_guides_evidence_backed_build_and_progressive_disclosure() -> Non
     assert "127.0.0.1:20171" not in AUTONOMOUS_BUILD_PROMPT
 
 
-def test_prompt_keeps_exploration_bounded_and_prioritizes_durable_storage() -> None:
+def test_prompt_keeps_exploration_bounded_and_references_injected_principles() -> None:
     folded = " ".join(AUTONOMOUS_BUILD_PROMPT.casefold().split())
 
     for phrase in (
@@ -61,14 +61,8 @@ def test_prompt_keeps_exploration_bounded_and_prioritizes_durable_storage() -> N
         "unbounded json",
         "redirect large responses to temporary scratch",
         "switch to a named route promptly",
-        "compact normalized custom sql tables first",
-        "lower-priority fallback",
-        "never persist the same durable fact redundantly",
+        "follow the injected script design principles",
         "install package-owned schema idempotently from prepare",
-        "assess whether proactive periodic discovery would yield durable new information",
-        "store content once and reference it from relations",
-        "a remote url is a locator, not archived bytes",
-        "without live network access",
     ):
         assert phrase in folded
     assert "pixiv" not in folded
@@ -106,11 +100,7 @@ def test_prompt_covers_round_notes_storage_and_observation_semantics() -> None:
         "the host manages review and persistence of shared notes",
         "do not authorize unreviewed cross-round inheritance",
         "notes are independent of candidate validation, package review, and activation",
-        "artifact/capture",
-        "utc timestamp",
-        "durable new information",
         "route details",
-        "successful recheck must remain distinguishable",
         "local .gitignore",
     ):
         assert phrase in folded
@@ -119,17 +109,14 @@ def test_prompt_covers_round_notes_storage_and_observation_semantics() -> None:
     assert "auto atomically replaces" not in folded
 
 
-def test_target_context_is_filtered_and_encoded_as_untrusted_json() -> None:
+def test_target_context_is_encoded_as_untrusted_json() -> None:
     prompt = build_autonomous_prompt(
+        design_principles="A single operator document.",
         apex_hostname="example.test",
         apex_domain_id=7,
-        context={
-            "operation": "create",
-            "review_instruction": "repair the parser",
-            "ignored_secret": "must-not-appear",
-            "tool_call_limit": 1,
-            "uncached_token_limit": 1,
-        },
+        target_package_id=9,
+        operation="create",
+        review_instruction='repair the "parser"\n保留内容',
     )
     encoded = prompt.rsplit(": ", 1)[1]
     payload = json.loads(encoded)
@@ -137,19 +124,32 @@ def test_target_context_is_filtered_and_encoded_as_untrusted_json() -> None:
     assert set(payload) == {
         "apex_domain",
         "apex_domain_id",
+        "target_package_id",
         "operation",
         "review_instruction",
     }
-    assert "must-not-appear" not in prompt
-    assert "ignored_secret" not in TARGET_CONTEXT_KEYS
-    assert "tool_call_limit" not in TARGET_CONTEXT_KEYS
-    assert "uncached_token_limit" not in TARGET_CONTEXT_KEYS
+    assert payload["review_instruction"] == 'repair the "parser"\n保留内容'
 
 
-@pytest.mark.parametrize("apex_domain_id", (True, 1 << 31, -(1 << 31) - 1))
-def test_target_context_rejects_invalid_database_identity(apex_domain_id: object) -> None:
-    with pytest.raises(ValueError, match="signed PostgreSQL INTEGER"):
-        build_autonomous_prompt(
+@pytest.mark.parametrize("base_prompt", (AUTONOMOUS_BUILD_PROMPT, VALIDATION_REVISION_PROMPT))
+def test_platform_protection_tracks_metadata_in_build_and_repair_prompts(base_prompt: str) -> None:
+    from sqlalchemy import Table
+
+    from aichiver.db.models import Base
+
+    added = Table("test_new_platform_table", Base.metadata, schema="platform_test")
+    try:
+        prompt = build_autonomous_prompt(
+            design_principles="A single operator document.",
             apex_hostname="example.test",
-            apex_domain_id=apex_domain_id,  # type: ignore[arg-type]
+            apex_domain_id=7,
+            operation="create",
+            base_prompt=base_prompt,
         )
+        for name in (*Base.metadata.tables, "alembic_version"):
+            assert json.dumps(name) in prompt
+        assert "Generated package code and all authoring tool calls must not drop, rename or alter" in prompt
+        assert "columns, constraints, indexes or owned sequences" in prompt
+        assert "Package-owned business tables may be created and managed normally" in prompt
+    finally:
+        Base.metadata.remove(added)

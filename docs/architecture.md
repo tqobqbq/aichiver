@@ -2,7 +2,7 @@
 
 Aichiver 在一个单 worker 的 `serve` 进程中运行 HTTP API、resident coordinator 和唯一的
 `PackageRuntime`。每个 package 至多一个常驻脚本进程（Cell），同 package 的调用按 FIFO 串行，不同 package 并行。
-共享资源由宿主唯一持有，脚本通过统一 SDK/RPC 使用；数据库保存可恢复的业务事实。
+常驻服务的共享资源由宿主持有，脚本通过统一 SDK/RPC 使用；数据库保存可恢复的业务事实。
 
 产品范围见 [需求](requirements-and-framework.md)，执行细节见
 [Package Runtime 合同](site-ai-package-runtime-contract.md)。本文描述当前已实施的架构；实施清单见
@@ -27,7 +27,7 @@ serve lifespan
     └── AuthoringService / LLM adapter
 ```
 
-[src/aichiver/app.py](../src/aichiver/app.py) 是应用资源的唯一组合入口。启动先取得 PostgreSQL session
+[src/aichiver/app.py](../src/aichiver/app.py) 是常驻应用资源的组合入口。启动先取得 PostgreSQL session
 advisory leadership 并清理遗留 authoring 进程，再构造资源并启动 coordinator。第二个连接到同一数据库的
 `serve` 不能取得 leadership；多 Uvicorn worker 配置被拒绝。停止时先停止接收新调度，收尾调用与子进程，最后释放
 leadership 和数据库资源。
@@ -35,6 +35,11 @@ leadership 和数据库资源。
 API route 只使用 `app.state.resources`。`archive-url`、`seed-topic`、`periodic-run` 和 `run-topic`
 通过 HTTP 请求该进程；operator API 也提供按 run_id 停止脚本的入口。数据库 bootstrap/reset、migration 和离线 replay
 保留独立命令。bootstrap/reset 要求服务停止，migration 使用独立的 exclusive lock。
+
+提交前候选工具的 `--validate` 是明确保留的例外：它在 authoring cgroup 内创建短命 Runtime、Engine 和
+HostResources，使用相同数据库与 artifact 根目录执行真实 `prepare → trial → ROLLBACK`，不创建 coordinator
+或 Learning owner。它供模型回合内修复候选，不能被提交后的 exact-commit validation 替代。资源统一需要比较
+请求桥接、锁、取消和环境差异并验证，见[第六轮方案](2026-10-16-sixth-simplification-plan.md)。
 
 resident coordinator 与有界 operator 调度共用 control lock，frontier 和 periodic 每次选择及恢复前检查 leadership。
 leadership 不确定时停止新调度。资源状态由同一 `AppResources` 提供给 `/health` 和 `/api/readiness`。
@@ -47,7 +52,7 @@ leadership 不确定时停止新调度。资源状态由同一 `AppResources` �
 Cell 总数超过软目标（默认 16）时按 LRU 退役空闲 Cell，忙的 Cell 不退役；此外只在取消/超时、崩溃、drain、
 revision 变化和关闭时结束。lifecycle 使用 exact commit 的一次性 Cell。抓取、解析、发现、归档及业务编排尽量留在脚本。
 
-宿主唯一拥有数据库 Engine/session factory、HTTP transport/连接池、browser 管理器和 Artifact storage；
+常驻服务宿主拥有数据库 Engine/session factory、HTTP transport/连接池、browser 管理器和 Artifact storage；
 `HostResources` 由 AppResources 组装，借用应用唯一 Engine/session factory；每次调用新建 `ProductionRunEnvironment`，
 它的 close 不关闭共享资源。HTTP 每次调用的轻量 client 借用同一 transport 池，cookie 与配额回调独立；browser 在专用
 asyncio 线程共享一个按需启动的浏览器，每次 fetch 独立创建和关闭 context/page。Session、根事务、deadline/cancellation、
@@ -70,12 +75,16 @@ scratch 和调用令牌按调用分配并清理，同一 Cell 的前后调用也
 SIGTERM 该 Cell 的进程组，必要时 SIGKILL；宿主取消本次 PostgreSQL driver 操作与 browser 异步请求，嵌套跨 package
 调用继承取消信号。同步 HTTP 检查取消并约束 I/O 阶段 timeout；已阻塞的 I/O 需要先返回或超时，不能承诺瞬时中断或严格
 总墙钟截止。宿主等待受管理操作退出，回滚未提交事务并清理资源后才报告停止完成；清理失败传播错误，其他 package 不受影响，
-同 package 的后续调用由新 Cell 执行。package 代码的普通异常只失败本次调用，Cell 继续服务。提交与取消有明确先后裁决；
+同 package 恢复可用后的调用由新 Cell 执行。未处理的任务异常在根事务退出后持久暂停对应站点并排队 LLM 诊断；
+普通异常不强制销毁 Cell，但暂停期间不继续任务。提交与取消有明确先后裁决；
 不能在其他线程仍使用 Session 时并发关闭，也不能把脚本退出当成宿主操作已停止。
 
 FIFO 下两个 package 的嵌套跨 package 调用可能互相等待，当前不加处理，两个调用在各自 deadline 到期后失败。
 
 ## 事务与持久化
+
+平台数据库由当前代码创建，修改 schema 后重建，创建后不随意修改平台定义。生产只核对 revision，
+不进行深度 schema 漂移审计。生成 prompt 动态列出主项目表并禁止更改其结构，package 可管理自建业务表。
 
 所有 live package 调用正常返回均 COMMIT，包括 `completed`、`skipped`、`deferred` 和 render；异常 ROLLBACK。
 validation 使用一次性 Cell 执行 `prepare → trial`，根事务始终 ROLLBACK。activation 使用 exact reviewed commit
@@ -107,18 +116,28 @@ activation 绑定 exact commit，commit export 可由 Git 重建，Git refs 只�
 
 已有 package 的 authoring、activation 和删除共用 `runtime.drain(package_id)`：停止新调用，等待该 package 全部已接受
 调用（包括排队中的）完成及清理，退役其 Cell，然后保持 blocked。authoring 前将 package 持久化为 inactive，重启也不能重新加载旧代码。
-reject/cancel 恢复旧 current；activation 切换新 current；退出 drain 后新调用才由新 Cell 加载对应 revision。
+普通更新的 reject/cancel 恢复旧 current；运行错误导致的 `runtime_paused` 保持暂停，直到 LLM 明确决定原版继续，
+或修复通过验证、审核和 activation。activation 切换新 current；退出 drain 后新调用才加载对应 revision。
+
+运行错误诊断不等待自动生成阈值。非零 package 暂停其全部绑定站点；共享 Package 0 只暂停出错 apex，修复生成专用
+package，不能修改部署代码。错误与调用上下文写入 `LlmJob.runtime_error`；明确原版继续的依据写入 `resolution`，
+不发布候选修改。拒绝、取消或 provider 失败不解除故障暂停。详见[运行错误处置](site-ai-package-runtime-contract.md#运行错误处置)。
 
 删除在 drain 内同步检查 current/pending apex、enabled plan 和 unfinished job 引用。满足条件后删除数据库事实，
 再清理 refs、缓存和 package resources。数据库删除已提交后，文件清理失败只留下待清理文件，不恢复 package，
 也不自动迁移或删除 package 自建业务表。
 
 Workflow 只有 queued、generating、validating、awaiting_review、publishing、succeeded、failed、cancelled、rejected
-九个状态。`AuthoringService` 使用启动时固定的 adapter/model/effort；通过统一 `LLMRequest` 提供工作目录、Prompt、
+九个状态。`llm_execution_policy` 保存 CLI profiles 和各场景有序候选、session/review 策略，`/llm-config` 可实时编辑。
+`SceneExecutor` 在每次 provider 调用前读取最新策略，只对额度不足、限流、模型/服务不可用顺延。
+`AuthoringService` 通过统一 `LLMRequest` 提供工作目录、Prompt、
 输出 schema、deadline 和可选 continuation。Codex 与 Claude adapter 分别构造本机 `codex exec` 和 `claude --print`
-命令，复用同一个 CLI 执行器完成 cgroup 清理、取消、超时、事件转发和 JSON schema 校验；页面标注使用同一接口。
+命令，复用同一个 CLI 执行器完成 cgroup 清理、取消、超时和事件解析；terminal 合同在 adapter 边界统一校验一次，
+JSON schema 从该合同生成。页面标注使用同一调用接口。
 适配器以独立回调报告 provider session ID，原始事件只用于审计。`session.json` 是恢复的唯一依据，优先于之前 turn 的
-`result.json`；无需回放原始事件。重启后配置相同则续接 session，配置改变则保留候选代码、Prompt 和剩余时间并开新会话。
+`result.json`；无需回放原始事件。各生成/修复场景分别选择新会话或续接前序；跨 CLI 环境时保留候选代码与任务上下文并开新会话。
+`llm_jobs` 持久记录当前生成场景、自动审核循环来源/轮数和转人工标志。LLM 审核对 exact candidate commit 只读，
+modify 进入修复、重新验证和重审；轮数达到配置上限后转人工或停止。不审核仍保留 exact-commit validation 和 activation prepare。
 正式共享 GLOBAL_NOTES 的 AUTO 在 turn 后直接替换，MANUAL 只做独立的 approve/reject。实验 round 的冻结输入及跨轮
 notes 控制位于 `local_experiments/`；实验服务复用正式 lifespan，在 coordinator 启动前冻结配置。
 

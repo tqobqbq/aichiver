@@ -9,13 +9,13 @@ from aichiver.archive.artifacts.health import build_artifact_storage_health
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.db.bootstrap import bootstrap_complete
 from aichiver.db.models import GetUrl, GetUrlState, SiteAiPackage
-from aichiver.db.schema_status import FINAL_SCHEMA_REVISION, build_schema_status
+from aichiver.db.schema import FINAL_SCHEMA_REVISION
 
 
 def build_readiness_snapshot(
     db: Session, *, storage: LocalArtifactStorage, deep: bool = False,
 ) -> dict[str, object]:
-    db_schema = build_schema_status(db.connection()) if deep else _revision_status(db)
+    db_schema = _revision_status(db)
     snapshot: dict[str, object] = {"db_schema": db_schema}
     checks = {"db_schema_ready": db_schema["status"] == "ready"}
     if checks["db_schema_ready"]:

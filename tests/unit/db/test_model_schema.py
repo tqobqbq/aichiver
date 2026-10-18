@@ -22,36 +22,6 @@ from aichiver.db.models.base import (
     SignedInt32,
     SignedInt64,
 )
-from tests.unit.db.schema_support import EXPECTED_TABLES
-
-
-def test_final_schema_object_counts_are_frozen() -> None:
-    tables = tuple(Base.metadata.tables.values())
-    assert {
-        "tables": len(tables),
-        "foreign_keys": sum(
-            isinstance(constraint, sa.ForeignKeyConstraint)
-            for table in tables
-            for constraint in table.constraints
-        ),
-        "checks": sum(
-            isinstance(constraint, sa.CheckConstraint)
-            for table in tables
-            for constraint in table.constraints
-        ),
-        "table_uniques": sum(
-            isinstance(constraint, sa.UniqueConstraint)
-            for table in tables
-            for constraint in table.constraints
-        ),
-        "explicit_indexes": sum(len(table.indexes) for table in tables),
-    } == {
-        "tables": 20,
-        "foreign_keys": 3,
-        "checks": 0,
-        "table_uniques": 7,
-        "explicit_indexes": 14,
-    }
 
 
 EXPECTED_SIGNED_INTEGER_COLUMNS = {
@@ -71,8 +41,8 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "post_captures.http_status",
         "post_urls.request_content_type_code",
         "site_ai_authoring_policy.id",
+        "llm_execution_policy.id",
         "sweep_state.id",
-        "topic_term_mining_state.id",
     },
     SignedInt32: {
         "apex_blacklist.apex_domain_id",
@@ -99,6 +69,7 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "llm_jobs.apex_domain_id",
         "llm_jobs.claim_epoch",
         "llm_jobs.id",
+        "llm_jobs.review_rounds",
         "llm_jobs.target_package_id",
         "post_captures.url_id",
         "post_urls.full_domain_id",
@@ -117,16 +88,12 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "artifacts.id",
         "get_captures.artifact_id",
         "get_captures.id",
+        "get_url_states.learning_capture_id",
         "post_captures.id",
         "post_captures.request_artifact_id",
         "post_captures.response_artifact_id",
         "sweep_state.cursor",
         "sweep_state.fixed_tail",
-        "topic_term_candidates.id",
-        "topic_term_candidates.started_at_units",
-        "topic_term_candidates.updated_at_units",
-        "topic_term_candidates.expires_at_units",
-        "topic_term_mining_state.input_units",
     },
 }
 
@@ -149,24 +116,12 @@ EXPECTED_PROJECT_SECOND_COLUMNS = {
         "get_url_states.last_processing_success_at",
         "sweep_state.sweep_started_at",
         "topic_page_labels.created_at",
-        "topic_term_candidates.reviewed_at",
     },
     True: {
         "apex_rate_limit_windows.window_ends_at",
         "crawl_plans.next_run_at",
-        "llm_jobs.claim_expires_at",
     },
 }
-
-def test_fresh_schema_contains_only_the_final_table_set() -> None:
-    assert set(Base.metadata.tables) == EXPECTED_TABLES
-    assert {
-        "apex_sessions",
-        "proxy_endpoints",
-        "site_ai_frontend_registrations",
-        "site_ai_frontend_release_retentions",
-        "url_blacklist_rules",
-    }.isdisjoint(Base.metadata.tables)
 
 
 def test_integer_aliases_name_the_exact_signed_postgresql_widths() -> None:

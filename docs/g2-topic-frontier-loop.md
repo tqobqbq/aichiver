@@ -102,9 +102,19 @@ fast probability 必须满足 `0 <= p < 1`。先独立抽样，再按
 
 可变模型与 checkpoint writer 在应用进程唯一持有；SDK `learning` 经该 Cell 的连接请求只读预测及 lineage。
 page direct、link direct、one-hop expansion 与 asset scorer 分开，一跳不递归使用 child expansion。
+
+page/link direct 输出 `strong, weak, irrelevant` 三类概率；相关性取 `strong + weak`，因此弱相关
+标签的相关目标也是 1。强相关评测单独使用 `p(strong)`。线上 one-hop 只用已经观察到的子页面值，
+子页面未全部观察时保留 lower-bound telemetry，不用其他链接预测补齐训练标签。实际抓取后得到的
+页面模型软观察按低权重学习，不增加独立校准证据。
+
+`benchmarks/g2/learning_frontier` 仍保留旧 `weak_top1` 作为离线对照分支；该分支的预测补齐样本
+明确标为软样本，不计入独立校准。它用于比较候选方案，不代表当前线上 partial settlement。
 训练开启时，fast 尽快取得目标页面结果 Y，与链接特征 X 配对后更新并释放 X，避免特征长期驻留。
 训练关闭时仍 fast 抓取，但不消费 X/Y 训练。completed 的学习标签与 skipped/deferred 区分，COMMIT 本身不构成成功标签；
 post-commit feedback 失败不撤销已提交数据。
+disabled/shadow 不创建在线标注 worker、队列或 sampling checkpoint；词典快照、人工标注 provider 及 shadow 预测继续可用。
+生产 parent frame 只保存实际消费的选中边及真实子页观察，不保存整批预测排名，也不要求未选中预测的 update counter 一致。
 
 active/expansion_active 模式的 adaptive sweep 用 score、uncertainty、完成次数及 processing/fetch 时间计算 urgency。
 低于本轮 threshold 只软跳过该轮，不改 suppression 或 processing；恢复过的轮次不使用不完整的内存统计调整阈值。

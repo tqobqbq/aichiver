@@ -6,8 +6,6 @@ from dataclasses import dataclass
 
 from aichiver.db.models import Artifact, GetCapture, GetUrl, PostCapture, PostUrl
 
-MAX_CAPTURE_SELECTION_BATCH_SIZE = 256
-
 
 class ReplayStorageError(RuntimeError):
     """A selected archive graph or its immutable payload is unavailable."""

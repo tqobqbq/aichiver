@@ -27,11 +27,11 @@ def test_page_label_targets_are_fixed_and_abstain_is_not_gold() -> None:
         page_label_target("abstain")
 
 
-def test_human_always_outranks_a_newer_llm_label() -> None:
+def test_latest_valid_label_replaces_old_label_regardless_of_source() -> None:
     human = _Fact(1, _NOW, TopicPageLabel.WEAK, PageLabelSource.HUMAN)
     newer_llm = _Fact(2, _NOW + timedelta(days=30), TopicPageLabel.STRONG, PageLabelSource.LLM)
 
-    assert authoritative_page_label((newer_llm, human)) is human
+    assert authoritative_page_label((newer_llm, human)) is newer_llm
 
 
 def test_same_authority_uses_created_at_then_id() -> None:

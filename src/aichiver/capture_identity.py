@@ -85,8 +85,13 @@ def parse_capture_id_wire(value: object) -> int:
 def capture_id_seed(finished_at: datetime, elapsed_ns: int) -> CaptureIdParts:
     """Build the first production candidate from wall and monotonic clocks."""
 
+    if type(elapsed_ns) is not int or elapsed_ns < 0:
+        raise ValueError("Capture elapsed_ns must be a non-negative integer")
+    duration_tick = elapsed_ns // CAPTURE_DURATION_TICK_NS
+    if duration_tick > CAPTURE_DURATION_MAX:
+        raise ValueError("Capture elapsed duration exceeds the 24-bit field")
     return CaptureIdParts(
-        encode_project_second(finished_at), CAPTURE_GENERATOR_SLOT, elapsed_ns // CAPTURE_DURATION_TICK_NS,
+        encode_project_second(finished_at), CAPTURE_GENERATOR_SLOT, duration_tick,
     )
 
 

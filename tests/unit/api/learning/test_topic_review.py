@@ -14,7 +14,6 @@ from aichiver.learning.model.checkpoint import FamilyCheckpointStore
 app = create_app()
 from aichiver.api.deps import db_session
 from aichiver.crawl.learning.review import PageEvidenceUnavailable, TopicReviewService
-from aichiver.db.enums import TopicTermStatus
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.learning.topic.features import extract_page_features
 
@@ -94,7 +93,7 @@ def test_topic_review_label_endpoint_returns_serialized_row(monkeypatch) -> None
     def record(db, *, url_id, decision, features, expected_capture_id):
         assert decision.confidence == 1
         assert decision.reason_codes == ("human_review",)
-        assert decision.evidence[0].excerpt == features.readable_text
+        assert decision.evidence == ()
         assert decision.provenance.provider == "operator-ui"
         assert decision.provenance.model is None
         assert expected_capture_id == 123
@@ -186,15 +185,10 @@ def test_topic_review_history_includes_fresh_correction_snapshot(
 ) -> None:
     client = TestClient(app)
     monkeypatch.setattr(
-        app.state.resources.topic_review, "page_label_history",
-        lambda db, *, url_id, before, limit: {
+        app.state.resources.topic_review, "current_page_label",
+        lambda db, *, url_id: {
             "subject": {"url_id": url_id, "url": "https://example.com/topic"},
-            "items": [],
-            "authoritative": None,
-            "latest": None,
-            "latest_append": None,
-            "has_more": False,
-            "next_cursor": None,
+            "label": None,
         },
     )
 
@@ -213,7 +207,7 @@ def test_topic_review_history_includes_fresh_correction_snapshot(
         review_item,
     )
 
-    response = client.get("/api/topic-review/labels/11/history")
+    response = client.get("/api/topic-review/labels/11")
 
     assert response.status_code == 200
     assert response.json()["review_item"] == {
@@ -302,165 +296,51 @@ def test_topic_review_llm_batch_requires_an_injected_provider(monkeypatch) -> No
     assert observed_after == [None, (80, 20, 70, 11)]
 
 
-def test_topic_review_term_candidates_endpoint_returns_items(monkeypatch) -> None:
-    client = TestClient(app)
-    candidate = {
-        "id": "9007199254740993",
-        "term": "福沢祐巳",
-        "status": "pending",
-        "evidence": {"positive_weight": 8.0, "qualified": True},
-        "review": None,
-    }
-
-    monkeypatch.setattr(
-        app.state.resources.topic_review, "list_term_candidates",
-        lambda db, *, vocabulary, limit=50: [candidate] if vocabulary is _VOCABULARY else [],
-    )
-
-    response = client.get("/api/topic-review/term-candidates")
-
+def test_topic_review_term_candidates_reads_resident_state(monkeypatch) -> None:
+    candidate = {"term": "福沢祐巳", "status": "active", "support": 8.0}
+    monkeypatch.setattr(app.state.resources.topic_review, "list_term_candidates",
+        lambda *, matcher, limit=50: [candidate] if matcher is app.state.resources.keyword_matcher else [])
+    response = TestClient(app).get("/api/topic-review/term-candidates")
     assert response.status_code == 200
     assert response.json() == {"items": [candidate]}
 
 
-@pytest.mark.parametrize("candidate_id", [9, 9_007_199_254_740_993])
-def test_topic_review_term_candidate_decision_endpoint_returns_updated_candidate(
-    monkeypatch, candidate_id: int,
-) -> None:
-    client = TestClient(app)
-
-    def fake_decision(db, *, candidate_id, approved, matcher):
-        assert isinstance(candidate_id, int)
-        assert approved is True
+@pytest.mark.parametrize("decision", ["pin", "veto", "clear"])
+def test_term_decision_uses_the_exact_term_without_a_database_id(monkeypatch, decision) -> None:
+    def record(*, term, decision, matcher):
+        assert term == "Qwen喵Cloud-v9β"
         assert matcher is app.state.resources.keyword_matcher
-        return SimpleNamespace(
-            id=candidate_id,
-            term="福沢祐巳",
-            status=TopicTermStatus.APPROVED,
-        )
-
-    monkeypatch.setattr(
-        app.state.resources.topic_review, "record_term_candidate_decision",
-        fake_decision,
-    )
-
-    response = client.post(
-        f"/api/topic-review/term-candidates/{candidate_id}/decision",
-        json={"decision": "approve"},
-    )
-
+        return {"term": term, "decision": decision}
+    monkeypatch.setattr(app.state.resources.topic_review, "record_term_candidate_decision", record)
+    response = TestClient(app).post("/api/topic-review/term-candidates/decision",
+        json={"term": "Qwen喵Cloud-v9β", "decision": decision})
     assert response.status_code == 200
-    assert response.json() == {
-        "id": str(candidate_id),
-        "term": "福沢祐巳",
-        "status": "approved",
-    }
+    assert response.json() == {"term": "Qwen喵Cloud-v9β", "decision": decision}
 
 
-@pytest.mark.parametrize("candidate_id", [-(1 << 63) - 1, 1 << 63])
-def test_term_candidate_decision_rejects_id_outside_bigint_before_db_lookup(
-    monkeypatch, candidate_id: int,
-) -> None:
-    client = TestClient(app)
-    lookup = MagicMock()
-    monkeypatch.setattr(
-        app.state.resources.topic_review, "record_term_candidate_decision",
-        lookup,
-    )
-
-    response = client.post(
-        f"/api/topic-review/term-candidates/{candidate_id}/decision",
-        json={"decision": "approve"},
-    )
-
+@pytest.mark.parametrize("payload", [
+    {"term": "foo", "decision": "approve"},
+    {"term": "", "decision": "pin"},
+    {"term": "foo", "decision": "pin", "confidence": 1.0},
+    {"decision": "pin"},
+])
+def test_term_decision_rejects_invalid_payload(payload) -> None:
+    response = TestClient(app).post("/api/topic-review/term-candidates/decision", json=payload)
     assert response.status_code == 422
-    assert response.json()["detail"][0]["loc"] == ["path", "candidate_id"]
-    lookup.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("payload", "field"),
-    [
-        ({"decision": "abstain"}, "decision"),
-        ({"decision": []}, "decision"),
-        ({"decision": {}}, "decision"),
-        ({"decision": "approve", "confidence": 1.0}, "confidence"),
-        ({}, "decision"),
-    ],
-)
-def test_topic_review_term_candidate_decision_accepts_only_approve_or_reject(
-    monkeypatch, payload: dict[str, object], field: str,
-) -> None:
-    client = TestClient(app, raise_server_exceptions=False)
-    record = MagicMock()
-    monkeypatch.setattr(
-        app.state.resources.topic_review, "record_term_candidate_decision",
-        record,
-    )
-
-    response = client.post("/api/topic-review/term-candidates/9/decision", json=payload)
-
-    assert response.status_code == 422
-    assert response.json()["detail"][0]["loc"] == ["body", field]
-    record.assert_not_called()
-
-
-def test_topic_review_term_candidate_decision_maps_vocabulary_conflicts_to_400(
-    monkeypatch,
-) -> None:
-    client = TestClient(app, raise_server_exceptions=False)
-
-    def conflict(db, *, candidate_id, approved, matcher):
-        raise ValueError("approved terms overlap negative terms")
-
-    monkeypatch.setattr(
-        app.state.resources.topic_review, "record_term_candidate_decision",
-        conflict,
-    )
-
-    response = client.post(
-        "/api/topic-review/term-candidates/9/decision",
-        json={"decision": "approve"},
-    )
-
+def test_term_decision_returns_capacity_errors(monkeypatch) -> None:
+    def conflict(**_kwargs):
+        raise ValueError("manual word decisions exceed their capacity")
+    monkeypatch.setattr(app.state.resources.topic_review, "record_term_candidate_decision", conflict)
+    response = TestClient(app).post("/api/topic-review/term-candidates/decision", json={"term": "foo", "decision": "pin"})
     assert response.status_code == 400
-    assert response.json() == {"detail": "approved terms overlap negative terms"}
 
 
-def test_topic_review_term_candidate_decision_returns_404_for_missing_candidate(monkeypatch) -> None:
-    client = TestClient(app, raise_server_exceptions=False)
-
-    monkeypatch.setattr(
-        app.state.resources.topic_review, "record_term_candidate_decision",
-        lambda db, *, candidate_id, approved, matcher: None,
-    )
-
-    response = client.post(
-        "/api/topic-review/term-candidates/9/decision",
-        json={"decision": "reject"},
-    )
-
-    assert response.status_code == 404
-    assert response.json() == {"detail": "term candidate not found"}
-
-
-def test_term_candidate_decision_requires_the_resident_keyword_matcher(monkeypatch) -> None:
-    client = TestClient(app, raise_server_exceptions=False)
-    record = MagicMock()
-    monkeypatch.setattr(
-        app.state.resources.topic_review, "record_term_candidate_decision",
-        record,
-    )
+def test_term_decision_requires_the_resident_matcher() -> None:
     app.state.resources.keyword_matcher = None
-
-    response = client.post(
-        "/api/topic-review/term-candidates/9/decision",
-        json={"decision": "approve"},
-    )
-
+    response = TestClient(app).post("/api/topic-review/term-candidates/decision", json={"term": "foo", "decision": "pin"})
     assert response.status_code == 503
-    assert response.json() == {"detail": "topic keyword vocabulary is unavailable"}
-    record.assert_not_called()
 
 
 def test_topic_review_does_not_expose_batch_term_mining() -> None:

@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from aichiver.packages.contracts import PackageUnavailable
 
-class PackageReleaseError(RuntimeError):
+
+class PackageReleaseError(PackageUnavailable):
     """A current source revision cannot be resolved safely."""
 
 

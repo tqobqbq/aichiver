@@ -13,7 +13,7 @@ validation walk.
 
 from __future__ import annotations
 
-from site_package_sdk.template_tree.model import literal_html, default_value
+from site_package_sdk.template_tree.model import default_value
 
 import re
 from dataclasses import dataclass, field
@@ -23,12 +23,10 @@ from site_package_sdk.template_tree.canon import (
     AnchorMatch,
     Canon,
     TagAnchor,
-    anchor_pattern,
-    canon_literal,
     canonicalize,
     tag_matches,
 )
-from site_package_sdk.template_tree.derive import enforce, matches, resolve
+from site_package_sdk.template_tree.derive import matches
 from site_package_sdk.template_tree.lex import tokenize
 from site_package_sdk.template_tree.model import Template
 from site_package_sdk.template_tree.plan import (
@@ -172,7 +170,7 @@ def assert_extract(template: Template | Plan, html: str) -> AssertResult:
     if routed and page_pos < len(canon):
         state.op(rendered_len, rendered_len, canon.raw(page_pos, len(canon)))
     if routed:
-        _check_relations(template.meta, record, drift, plan=plan)
+        _check_relations(record, drift, plan=plan)
     return _result(state, rendered_len, "route_mismatch" if not routed else _status(drift), drift, record)
 
 
@@ -186,7 +184,7 @@ def extract(template: Template | Plan, html: str) -> dict:
     return record
 
 
-def _route_gate(template: Template, plan: Plan | None, canon: Canon) -> DriftItem | None:
+def _route_gate(template: Template, plan: Plan, canon: Canon) -> DriftItem | None:
     """Root route check (§3.1/§4.3-⑤): the first top-level anchor must be on the page.
 
     A template opening with a oneof generalizes the check to *any arm lead present*;
@@ -262,42 +260,28 @@ def _status(drift: list[DriftItem]) -> str:
     return "ok"
 
 
-def _check_relations(meta: dict, record: dict, drift: list[DriftItem], *, plan: Plan | None = None) -> None:
-    """Cross-field relation asserts (§3.3b): the LLM declares two extracted values must be equal."""
-    if plan is not None:
-        for relation in plan.record_asserts:
-            missing = [field for field in relation.fields if field not in record]
-            if missing:
-                drift.append(DriftItem(relation.label, "equal", "assert_field_missing", missing))
-                continue
-            vals = [str(record[field]) for field in relation.fields]
-            if not all(matches(vals[0], value, mode=relation.tol) for value in vals[1:]):
-                drift.append(DriftItem(relation.label, "equal", "values_differ", vals))
-        return
-    for spec in meta.get("record_asserts", []) or []:
-        if spec.get("assert") != "equal":
+def _check_relations(record: dict, drift: list[DriftItem], *, plan: Plan) -> None:
+    """Cross-field relation asserts (§3.3b): declared extracted values must be equal."""
+    for relation in plan.record_asserts:
+        missing = [field for field in relation.fields if field not in record]
+        if missing:
+            drift.append(DriftItem(relation.label, "equal", "assert_field_missing", missing))
             continue
-        fields = spec.get("fields", [])
-        missing = [f for f in fields if f not in record]
-        if missing:                          # a declared field never extracted is a failure, not a vacuous pass
-            drift.append(DriftItem("=".join(fields), "equal", "assert_field_missing", missing))
-            continue
-        vals = [str(record[f]) for f in fields]
-        tol = spec.get("tol", "exact")
-        if len(vals) >= 2 and not all(matches(vals[0], v, mode=tol) for v in vals[1:]):
-            drift.append(DriftItem("=".join(fields), "equal", "values_differ", vals))
+        vals = [str(record[field]) for field in relation.fields]
+        if not all(matches(vals[0], value, mode=relation.tol) for value in vals[1:]):
+            drift.append(DriftItem(relation.label, "equal", "values_differ", vals))
 
 
-def _fold_embedded(p, obj, record: dict, drift: list[DriftItem], name: str, meta: dict, *, store: bool = True, align: dict | None = None, plan: Plan | None = None) -> None:
+def _fold_embedded(p, obj, record: dict, drift: list[DriftItem], name: str, *, store: bool = True, align: dict | None = None, plan: Plan) -> None:
     """Assert the carrier's constant JSON paths and project only its variable paths (§4.3).
     Double-encoded leaves (align's ``decode`` set) are decoded one more level (§2)."""
     align = align if align is not None else p.embedded_align
     decode = frozenset(align.get("decode", ())) if align else frozenset()
     leaves = dict(embedded.flatten(obj, decode))
-    _fold_embedded_leaves(p, leaves, record, drift, name, meta, store=store, align=align, plan=plan)
+    _fold_embedded_leaves(p, leaves, record, drift, name, store=store, align=align, plan=plan)
 
 
-def _fold_embedded_leaves(p, leaves: dict[str, object], record: dict, drift: list[DriftItem], name: str, meta: dict, *, store: bool = True, align: dict | None = None, plan: Plan | None = None) -> None:
+def _fold_embedded_leaves(p, leaves: dict[str, object], record: dict, drift: list[DriftItem], name: str, *, store: bool = True, align: dict | None = None, plan: Plan) -> None:
     align = align if align is not None else p.embedded_align
     if not align:
         drift.append(DriftItem(name, "json", "json_alignment_missing"))
@@ -310,7 +294,7 @@ def _fold_embedded_leaves(p, leaves: dict[str, object], record: dict, drift: lis
         if path not in leaves:
             drift.append(DriftItem(f"{name}.{path}", "volatile", "volatile_absent", observed="<missing>"))
             continue
-        _assert_volatile(str(volatile_name), str(leaves[path]), meta, drift, f"{name}.{path}", plan)
+        _assert_volatile(str(volatile_name), str(leaves[path]), drift, f"{name}.{path}", plan)
     for path in align.get("data_paths", ()):
         if store and path in leaves:         # projection: only the variable paths enter the record
             _store_json_path(p, path, leaves[path], record, align, drift, name)
@@ -385,7 +369,7 @@ def _extract(
     path: str = "",
     mode=None,
     *,
-    plan: Plan | None,
+    plan: Plan,
     rpos: int,
 ):
     """Returns (record, end_pos, routed); ``routed`` flips False once K anchors miss in a row.
@@ -401,7 +385,7 @@ def _extract(
             skipped -= 1
             continue
         if isinstance(p, str):
-            dynamic = plan.dynamic_anchor_for(p) if plan is not None else None
+            dynamic = plan.dynamic_anchor_for(p)
             if dynamic is not None:
                 rstart = rpos
                 match = _match_dynamic_anchor(dynamic, canon, pos, end)
@@ -635,13 +619,13 @@ def _extract(
             chunk = canon.raw(pos, nb)
             rstart = rpos
             if p.volatile:
-                _assert_volatile(p.field, chunk.strip(), meta, drift, name, plan)
+                _assert_volatile(p.field, chunk.strip(), drift, name, plan)
                 rendered = ""
                 state.span(name, "volatile", rstart, rstart)
                 state.op(rstart, rstart, chunk)
             elif p.embedded:
                 folded = not chunk.strip() and not _requires_present_value(p)
-                carrier_plan = plan.json_carrier_for(p) if plan is not None else None
+                carrier_plan = plan.json_carrier_for(p)
                 carrier_align = carrier_plan.align_dict() if carrier_plan is not None else p.embedded_align
                 if not folded and carrier_align:
                     leaves = embedded.project_named(
@@ -652,12 +636,12 @@ def _extract(
                         decoded_projection_targets=carrier_plan.decoded_projection_targets if carrier_plan is not None else None,
                     )
                     if leaves is not None:
-                        _fold_embedded_leaves(p, leaves, record, drift, name, meta, store=(mode != "no_store"), align=carrier_align, plan=plan)
+                        _fold_embedded_leaves(p, leaves, record, drift, name, store=(mode != "no_store"), align=carrier_align, plan=plan)
                         folded = True
                 if not folded:
                     obj = embedded.parse_named(p.embedded, chunk)
                     if obj is not None:
-                        _fold_embedded(p, obj, record, drift, name, meta, store=(mode != "no_store"), align=carrier_align, plan=plan)
+                        _fold_embedded(p, obj, record, drift, name, store=(mode != "no_store"), align=carrier_align, plan=plan)
                         folded = True
                 if not folded and mode is None:
                     drift.append(DriftItem(name, "json", "json_carrier_unparseable"))
@@ -681,11 +665,10 @@ def _extract(
                 rendered = default_value(meta, p.field)
                 state.span(name, "default", rstart, rstart + len(rendered))
             elif p.derive is not None:
-                _assert_derived(p, value, record, meta, drift, name, store=(mode != "no_store"), plan=plan)
-                rendered = resolve(p, record)
+                rendered = _assert_derived(p, value, record, drift, name, store=(mode != "no_store"), plan=plan)
                 state.span(name, "source_spelling", rstart, rstart + len(rendered))
             elif p.volatile:
-                _assert_volatile(p.field, value, meta, drift, name, plan)
+                _assert_volatile(p.field, value, drift, name, plan)
                 rendered = ""
                 state.span(name, "volatile", rstart, rstart)
             elif mode != "no_store":
@@ -763,11 +746,10 @@ def _consume_dynamic_value(
         rendered = default_value(meta, hole.field)
         state.span(name, "default", rpos, rpos + len(rendered))
     elif hole.derive is not None:
-        _assert_derived(hole, value, record, meta, drift, name, store=(mode != "no_store"), plan=plan)
-        rendered = resolve(hole, record)
+        rendered = _assert_derived(hole, value, record, drift, name, store=(mode != "no_store"), plan=plan)
         state.span(name, "source_spelling", rpos, rpos + len(rendered))
     elif hole.volatile:
-        _assert_volatile(hole.field, value, meta, drift, name, plan)
+        _assert_volatile(hole.field, value, drift, name, plan)
         rendered = ""
         state.span(name, "volatile", rpos, rpos)
     elif mode != "no_store":
@@ -831,7 +813,7 @@ def _render_dynamic_anchor(
             out.append(default_value(meta, part.field))
         elif part.derive is not None:
             compiled = plan.derive_for_hole(part)
-            out.append(compiled.evaluate(record) if compiled is not None else resolve(part, record))
+            out.append(compiled.evaluate(record))
         elif not part.volatile and mode != "no_store":
             out.append(str(record.get(part.field, "")))
     return "".join(out)
@@ -848,7 +830,7 @@ def _items(
     base: str,
     mode=None,
     *,
-    plan: Plan | None,
+    plan: Plan,
     rpos: int,
 ) -> tuple[list[dict], int, bool]:
     lead = _first_literal(item.parts, plan)
@@ -919,7 +901,7 @@ def _separated_items(
     base: str,
     mode=None,
     *,
-    plan: Plan | None,
+    plan: Plan,
     rpos: int,
 ) -> tuple[list[dict], int, bool]:
     separator_lead = _first_literal(separator.parts, plan)
@@ -1031,7 +1013,7 @@ def _separated_items(
     return out, rpos, True
 
 
-def _find_item_lead(lead: str, plan: Plan | None, canon: Canon, pos: int, end: int, current_token) -> AnchorMatch | None:
+def _find_item_lead(lead: str, plan: Plan, canon: Canon, pos: int, end: int, current_token) -> AnchorMatch | None:
     """Find the next iterator item lead at the current item depth.
 
     Nested iterators may legitimately reuse the same lead literal (for example
@@ -1044,7 +1026,7 @@ def _find_item_lead(lead: str, plan: Plan | None, canon: Canon, pos: int, end: i
 
 def _find_peer_anchor(
     lead: str,
-    plan: Plan | None,
+    plan: Plan,
     canon: Canon,
     pos: int,
     end: int,
@@ -1066,10 +1048,8 @@ def _anchor_token_at(canon: Canon, start: int):
     return token if token is not None and token.kind in {"open", "void"} else None
 
 
-def _assert_structure_scope(scope: object, canon: Canon, start: int, end: int, drift: list[DriftItem], name: str, plan: Plan | None) -> None:
-    expected = plan.structure_skeleton_for(scope) if plan is not None else None
-    if expected is None:
-        expected = tuple(_tag_skeleton(literal_html(scope.body.parts)))
+def _assert_structure_scope(scope: object, canon: Canon, start: int, end: int, drift: list[DriftItem], name: str, plan: Plan) -> None:
+    expected = plan.structure_skeleton_for(scope)
     if not expected:
         return
     observed = tuple(_tag_skeleton(canon.raw(start, end)))
@@ -1081,7 +1061,7 @@ def _tag_skeleton(html: str) -> list[tuple]:
     return [tok.key for tok in tokenize(html) if tok.kind in {"open", "close", "void"}]
 
 
-def _scope_node_end(scope: object, canon: Canon, pos: int, end: int, plan: Plan | None) -> int | None:
+def _scope_node_end(scope: object, canon: Canon, pos: int, end: int, plan: Plan) -> int | None:
     """End of the live node wrapped by a data-wa-- scope, using the depth index (§5.0).
 
     Scope markers are inserted before the scoped node's opening tag. If that node is
@@ -1098,98 +1078,28 @@ def _scope_node_end(scope: object, canon: Canon, pos: int, end: int, plan: Plan 
     return first_tag.matching_close_end if first_tag is not None else None
 
 
-def _assert_volatile(field: str, value: str, meta: dict, drift: list[DriftItem], name: str, plan: Plan | None) -> None:
-    compiled = plan.volatile_for(field) if plan is not None else None
-    spec = compiled.spec if compiled is not None else _volatile_spec(meta, field)
+def _assert_volatile(field: str, value: str, drift: list[DriftItem], name: str, plan: Plan) -> None:
+    compiled = plan.volatiles[field]
     if not value:
-        drift.append(DriftItem(name, "volatile", "volatile_absent", observed=value, expected=spec or {"present": True}))
+        drift.append(DriftItem(name, "volatile", "volatile_absent", observed=value, expected=compiled.spec))
         return
-    reason = compiled.shape_error(value) if compiled is not None else _volatile_shape_error(value, spec)
+    reason = compiled.shape_error(value)
     if reason is not None:
-        drift.append(DriftItem(name, "volatile", reason, observed=value, expected=spec))
+        drift.append(DriftItem(name, "volatile", reason, observed=value, expected=compiled.spec))
 
 
-def _assert_derived(p, observed: str, record: dict, meta: dict, drift: list[DriftItem], name: str, *, store: bool = True, plan: Plan | None = None) -> None:
-    compiled = plan.derive_for_hole(p) if plan is not None else None
-    if compiled is not None:
-        expected = compiled.evaluate(record)
-        action = "ok" if matches(expected, observed, mode=compiled.match) else compiled.policy
-        spec = {"fn": compiled.fn, "match": compiled.match, "on_fail": compiled.policy}
-    else:
-        expected = None
-        spec = _derive_rule(meta, p.field)
-        action = enforce(p, record, observed, mode=str(spec.get("match") or "exact"), policy=str(spec.get("on_fail") or "hard_fail"))
-    if action not in {"ok", "hard_fail", "fallback_store", "warn", "re_derive"}:
-        action = "hard_fail"
-    if action == "ok":
-        return
+def _assert_derived(p, observed: str, record: dict, drift: list[DriftItem], name: str, *, store: bool = True, plan: Plan) -> str:
+    compiled = plan.derive_for_hole(p)
+    expected = compiled.evaluate(record)
+    action = "ok" if matches(expected, observed, mode=compiled.match) else compiled.policy
     if action == "fallback_store" and store:
         record[p.field] = observed
-        return
-    if action == "fallback_store":
-        return
-    if action == "warn":
-        return
-    drift.append(DriftItem(name, "derive", "derive_mismatch", observed=observed, expected=expected if expected is not None else spec.get("fn") or p.derive))
-
-def _derive_rule(meta: dict, field: str) -> dict[str, object]:
-    derives = meta.get("derives") if isinstance(meta, dict) else None
-    spec = derives.get(field) if isinstance(derives, dict) else None
-    if isinstance(spec, dict):
-        return spec
-    return {"match": "exact", "on_fail": "hard_fail"}
+    elif action not in {"ok", "fallback_store", "warn"}:
+        drift.append(DriftItem(name, "derive", "derive_mismatch", observed=observed, expected=expected))
+    return expected
 
 
-def _volatile_spec(meta: dict, field: str) -> dict[str, object]:
-    specs = meta.get("volatiles") if isinstance(meta, dict) else None
-    spec = specs.get(field) if isinstance(specs, dict) else None
-    return dict(spec) if isinstance(spec, dict) else {"type": "string"}
-
-
-def _volatile_shape_error(value: str, spec: dict[str, object]) -> str | None:
-    typ = str(spec.get("type") or "string")
-    if typ == "number":
-        if _number(value) is None:
-            return "volatile_shape_mismatch"
-        rng = spec.get("range", spec.get("value_range"))
-        if isinstance(rng, list) and len(rng) == 2:
-            number = _number(value)
-            low = _number(rng[0])
-            high = _number(rng[1])
-            if number is not None and low is not None and high is not None and not (low <= number <= high):
-                return "volatile_shape_mismatch"
-        digits = spec.get("digits")
-        if isinstance(digits, int) and digits >= 0 and len(re.sub(r"\D", "", value)) != digits:
-            return "volatile_shape_mismatch"
-        return None
-    if typ != "string":
-        return "volatile_shape_mismatch"
-    min_len = spec.get("min_len")
-    max_len = spec.get("max_len")
-    if isinstance(min_len, int) and len(value) < min_len:
-        return "volatile_shape_mismatch"
-    if isinstance(max_len, int) and len(value) > max_len:
-        return "volatile_shape_mismatch"
-    charset = str(spec.get("charset") or "")
-    if charset == "hex" and re.fullmatch(r"[0-9A-Fa-f]+", value) is None:
-        return "volatile_shape_mismatch"
-    if charset in {"token", "base64"} and re.fullmatch(r"[A-Za-z0-9_\-+/=.:]+", value) is None:
-        return "volatile_shape_mismatch"
-    if charset in {"digit", "digits"} and re.fullmatch(r"[0-9]+", value) is None:
-        return "volatile_shape_mismatch"
-    return None
-
-
-def _number(value: object) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        return float(str(value).strip())
-    except ValueError:
-        return None
-
-
-def _next_anchor(parts: list, start: int, canon: Canon, pos: int, end: int, plan: Plan | None) -> int:
+def _next_anchor(parts: list, start: int, canon: Canon, pos: int, end: int, plan: Plan) -> int:
     """Canonical index of the next present literal or structured-hole lead."""
     checked = 0
     for p in parts[start:]:
@@ -1212,7 +1122,7 @@ def _next_anchor(parts: list, start: int, canon: Canon, pos: int, end: int, plan
     return end
 
 
-def _structured_leads(hole, plan: Plan | None) -> tuple[str, ...]:
+def _structured_leads(hole, plan: Plan) -> tuple[str, ...]:
     if hole.kind == "oneof":
         return tuple(
             lead
@@ -1226,7 +1136,7 @@ def _structured_leads(hole, plan: Plan | None) -> tuple[str, ...]:
     return (lead,) if lead is not None else ()
 
 
-def _find_scoped_boundary_anchor(literal: str, anchor: str, canon: Canon, pos: int, end: int, plan: Plan | None) -> int:
+def _find_scoped_boundary_anchor(literal: str, anchor: str, canon: Canon, pos: int, end: int, plan: Plan) -> int:
     if anchor.startswith("</"):
         close = canon.depth.close_start_after(pos)
         if close is not None and close >= pos and close < end:
@@ -1236,7 +1146,7 @@ def _find_scoped_boundary_anchor(literal: str, anchor: str, canon: Canon, pos: i
     return _find_anchor(literal, plan, canon, pos, end)
 
 
-def _first_literal(parts: list, plan: Plan | None = None) -> str | None:
+def _first_literal(parts: list, plan: Plan) -> str | None:
     for p in parts:
         if isinstance(p, str):
             lit = _literal_anchor(p, plan)
@@ -1245,27 +1155,27 @@ def _first_literal(parts: list, plan: Plan | None = None) -> str | None:
     return None
 
 
-def _literal_anchor(literal: str, plan: Plan | None) -> str:
-    return plan.anchor_for(literal).canonical if plan is not None else canon_literal(literal)
+def _literal_anchor(literal: str, plan: Plan) -> str:
+    return plan.anchor_for(literal).canonical
 
 
-def _find_anchor(literal: str, plan: Plan | None, canon: Canon, pos: int, end: int) -> int:
+def _find_anchor(literal: str, plan: Plan, canon: Canon, pos: int, end: int) -> int:
     match = _match_anchor(literal, plan, canon, pos, end)
     return match.start if match is not None else -1
 
 
 def _match_anchor(
     literal: str,
-    plan: Plan | None,
+    plan: Plan,
     canon: Canon,
     pos: int,
     end: int,
 ) -> AnchorMatch | _DynamicAnchorMatch | None:
-    dynamic = plan.dynamic_anchor_for(literal) if plan is not None else None
+    dynamic = plan.dynamic_anchor_for(literal)
     if dynamic is not None:
         return _match_dynamic_anchor(dynamic, canon, pos, end)
-    compiled = plan.anchor_for(literal) if plan is not None else None
-    canonical = compiled.canonical if compiled is not None else canon_literal(literal)
+    compiled = plan.anchor_for(literal)
+    canonical = compiled.canonical
     if len(literal) >= 4096:
         raw_start = canon.raw_offset(pos)
         raw_end = canon.raw_offset(end)
@@ -1274,7 +1184,7 @@ def _match_anchor(
     idx = _find_exact_anchor(canonical, compiled, canon, pos, end)
     if idx != -1:
         return AnchorMatch(idx, idx + len(canonical))
-    pattern = compiled.pattern if compiled is not None else anchor_pattern(literal)
+    pattern = compiled.pattern
     return canon.find_equivalent(pattern, pos, end) if pattern is not None else None
 
 
@@ -1372,8 +1282,8 @@ def _match_dynamic_tag(
     return captures
 
 
-def _find_exact_anchor(canonical: str, compiled: AnchorPlan | None, canon: Canon, pos: int, end: int) -> int:
-    if compiled is None or not compiled.unique_in_scope or not compiled.prefix or compiled.prefix == canonical:
+def _find_exact_anchor(canonical: str, compiled: AnchorPlan, canon: Canon, pos: int, end: int) -> int:
+    if not compiled.unique_in_scope or not compiled.prefix or compiled.prefix == canonical:
         return _find_anchor_text(canonical, canon, pos, end)
     idx = canon.find(compiled.prefix, pos, end)
     while idx != -1:

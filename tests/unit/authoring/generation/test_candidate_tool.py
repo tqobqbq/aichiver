@@ -8,9 +8,46 @@ from pathlib import Path
 
 import pytest
 
-
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCRIPT = REPO_ROOT / "scripts" / "site_ai_authoring_candidate_tool.py"
+
+
+def test_sdk_reference_uses_current_host_signatures_and_function_contracts() -> None:
+    from aichiver.authoring.sdk_reference import sdk_reference
+
+    store = sdk_reference("archive.store")
+    assert set(store["interfaces"]) == {"archive.store"}
+    assert "response:" in store["interfaces"]["archive.store"]
+    assert "if_changed:" in store["interfaces"]["archive.store"]
+    assert "archive.store(http.get(url)" in store["details"]["archive.store"]
+    archive = sdk_reference("archive")["interfaces"]
+    assert archive["archive.store"] == store["interfaces"]["archive.store"]
+    assert "archive.read" in archive
+    assert "archive.capture" not in archive
+    assert "timeout_seconds:" in sdk_reference("http.get")["interfaces"]["http.get"]
+    with pytest.raises(ValueError, match="Unknown API topic"):
+        sdk_reference("archive.capture")
+    assert "capacity_in_cost_units" in sdk_reference("http.set_rate_limit")["details"]["http.set_rate_limit"]
+    assert "SqlResult" in sdk_reference("db.execute")["interfaces"]["db.execute"]
+    assert "rows:" in sdk_reference("types.SqlResult")["interfaces"]["types.SqlResult"]
+    assert "frontend.read" in sdk_reference("frontend")["interfaces"]
+    assert "periodic.list" in sdk_reference("periodic")["interfaces"]
+
+
+def test_sdk_help_describes_host_owned_return_records_without_importing_them() -> None:
+    from aichiver.authoring.sdk_reference import sdk_reference
+
+    register = sdk_reference("periodic.register")["interfaces"]["periodic.register"]
+    assert "PeriodicPlanView" in register
+    record = sdk_reference("types.PeriodicPlanView")
+    fields = record["interfaces"]["types.PeriodicPlanView"]
+    assert "plan_id:" in fields and "next_run_at:" in fields and "schedule_version:" in fields
+    assert "without importing host code" in record["semantics"]
+    # Other public result records follow the same mechanism, rather than a
+    # special case for the record encountered in the experiment.
+    assert "types.PageRewardObservation" in sdk_reference("types.PageRewardObservation")["interfaces"]
+    with pytest.raises(ValueError, match="available:.*PeriodicPlanView"):
+        sdk_reference("types.MissingRecord")
 
 
 def _run(candidate: Path) -> subprocess.CompletedProcess[str]:
@@ -23,8 +60,7 @@ def _run(candidate: Path) -> subprocess.CompletedProcess[str]:
         cwd=REPO_ROOT,
         env=environment,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         check=False,
         timeout=20,
     )

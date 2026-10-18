@@ -2,10 +2,13 @@
 
 Package 是完整、fully trusted 的 Python 包，业务模块、SQL、解析器和静态资源由作者组织。
 先读 [quickstart](site-ai-authoring-quickstart.md)，再按具体问题查本文与 [Runtime 契约](site-ai-package-runtime-contract.md)。
+设计偏好统一维护在[站点脚本设计原则](../scripts/site_packages/knowledge/script-design-principles.md)，
+由程序原样注入生成和修复 prompt；本文仅解释接口与运行方式。
 
 ## 最小源码与 Router
 
-源码根必须有 `router.py`、`lifecycle.py`；`frontend.py`、`periodic.py` 可选。固定入口必须是普通文件。
+源码根必须有 `router.py`、`lifecycle.py`；动态前端读写使用 `frontend.py`，定时任务使用 `periodic.py`。固定入口必须是普通文件。
+设计原则要求交付前端；前端是否需要 Python 动态接口取决于实现方式。
 最小包可由以下三个文件组成：
 
 ```python
@@ -43,7 +46,8 @@ def trial() -> None:
 | `render(url, capture)` | `RenderResult` |
 
 `request` 是宿主构造的 `ProcessUrlRequest`，包含 URL、URL ID 和 apex identity。
-处理结果使用 `completed(page_reward=...)`、`skipped(reason_code)` 或 `deferred(reason_code, retry_after_seconds=...)`。
+处理结果使用 `completed()`、`skipped(reason_code)` 或 `deferred(reason_code, retry_after_seconds=...)`。
+页面 reward 观察通过 `urls.stage_page_reward_observation(...)` 单独提交，不作为 `completed` 的参数。
 `page_reward` 仅可用于 completed，省略或使用有限的 `0..1` 数值；`None` 不是 process_url 的成功结果。
 
 `completed()` 表示处理成功，不要求抓取 selected URL 的 HTML 壳：脚本可以只请求业务 API、解析并存入业务表。
@@ -69,7 +73,7 @@ revision 变化、取消/超时或崩溃将其结束。共享资源在宿主，�
 |---|---|
 | `db` | `execute`、`scalar`、`scalars`，使用本次根事务 |
 | `http`、`browser` | 获得 `FetchedResponse` |
-| `archive` | Capture、读取、`store_artifact(data)` 字节归档与 `read_artifact(artifact_id)` 离线读回 |
+| `archive` | `store(response, if_changed=...)`、`read`、`store_artifact(data)` 字节归档与 `read_artifact(artifact_id)` 离线读回 |
 | `urls`、`packages` | URL 提交、状态更新、fetch observation 和目标 package admission |
 | `learning` | page/link prediction 与 lineage；模型更新由宿主拥有 |
 | `periodic` | 定时注册 |
@@ -111,14 +115,15 @@ validation 也总在一次性进程中运行。
 HTTP GET 接受 `headers`、`cookies`、`timeout_seconds`、`proxy_url`；POST 还必须传
 `body: bytes`，可传 `content_type`。查询参数编码进 URL；接口不接受 requests 风格的
 `params`、`json` 或 `timeout`。`FetchedResponse` 提供 `body: bytes`、`status_code`、
-`content_type`、`headers`、`requested_url` 和 `final_url`；解析 JSON 使用
+`content_type`、`headers`、`requested_url`、`final_url`，以及获取完成时间 `finished_at` 和耗时 `elapsed_ns`；解析 JSON 使用
 `json.loads(response.body)`，不是 `response.json()`。完整实现见
 [HTTP transport](../src/aichiver/infra/http.py)。
 
 SDK HTTP 对宿主限速进行可取消等待；等待时长无法容纳在本次调用剩余 deadline 内时，抛出
 `from site_package_sdk import RateLimitDeferred`，延迟在 `exc.retry_after_seconds`。
 脚本应保留可续跑进度，并在适当的调用边界返回延期结果；不要把限速误记为源内容消失或抓取成功。
-`http.get/post(..., proxy_route="NAME")` 从宿主同一代理池解析名称；`proxy_route="direct"`
+`http.get/post`、`browser.fetch`、`DefaultSiteScript.capture_url` 和默认 fetch hook 的 `FetchRequest`
+均支持 `proxy_route="NAME"`，从宿主同一代理池解析名称；`proxy_route="direct"`
 明确直连并忽略环境代理。不传代理参数也直连；`proxy_route` 与 `proxy_url` 不能同时传入。
 
 SDK 模块内部就是显式声明，导入时不通信：
@@ -159,6 +164,8 @@ ids = db.scalars("SELECT entry_id FROM my_entries ORDER BY entry_id LIMIT 100")
 
 函数正常返回且结果可序列化时，宿主先取得冻结返回值，再裁决 COMMIT，然后返回结果；completed、skipped、deferred、render 都遵守此规则。
 调用或返回值序列化异常使 root transaction ROLLBACK。业务结果和 HTTP status 不决定事务是否提交。
+未处理的线上任务错误随后触发[整站暂停与 LLM 诊断](site-ai-package-runtime-contract.md#运行错误处置)，
+LLM 可提交修复，或在诊断 schema 允许时以 `resume` 和依据明确恢复未修改的原发布版；普通生成和候选验证修复不接受 `resume`。
 宿主负责 root transaction，`db` 不提供 commit/rollback 方法。网络、文件、sequence、subprocess 和额外数据库连接的效果不随回滚撤销。
 
 `current.scratch()` 是本次调用的临时目录，调用结束即删除；`current.resources()` 是按 package 持久化的可写目录。
@@ -189,16 +196,23 @@ UTC observation time 与源 publication/update time 分开；实体或规范化�
 但仍应保留最近成功检查的时间。完整正文与最佳源媒体优先保留，重复 payload 和可重建展示结构应去除。
 
 ```python
-from site_package_sdk import archive
+from site_package_sdk import archive, http
 
-capture = archive.store_response(response)
-stored = archive.store_response_if_changed(response)
+stored = archive.store(http.get(request.url), if_changed=True)
 capture, created = stored.capture, stored.created
 saved = archive.read(url=request.url, capture=capture)
 ```
 
-`store_response` 总是创建 Capture；`store_response_if_changed` 比较同一请求的规范化 bytes、Content-Type、status 和 final URL。
-完全相同时复用已有 Capture，不生成新 capture time。默认 archive hook 使用条件写入；网站的语义去重仍由包负责。
+`archive.store(response, *, if_changed=False)` 将 `FetchedResponse` 交给宿主唯一 writer。在获取后可使用
+`response.with_content(body=..., content_type=...)` 转换保存表示，无需手工构造 Capture ID 或时间。
+调用始终返回 `ArchiveStoreResult(capture, created)`。默认无条件创建 Capture；`if_changed=True` 比较同一请求的
+规范化 bytes、Content-Type、status 和 final URL，完全相同时复用已有 Capture，不生成新 capture time。
+默认 archive hook 使用条件写入；网站的语义去重仍由包负责。
+
+SDK HTTP 在取得限速配额后，从实际发送请求计时到完整响应 body 读完；browser 从导航开始计时到页面内容快照完成。
+响应携带这次获取的 `finished_at` 和 `elapsed_ns`，Capture ID 使用这两个值，排队、限速等待、解析、转换与入库不计入耗时。
+自写获取函数或 postprocess hook 应使用 `with_content()` 保留原响应的获取时间。
+合成 `FetchedResponse` 默认记录构造时刻和零耗时；第三方网络库的耗时不会自动测量。
 Capture 必须保留 `kind` 与 `id`；浏览器 JSON 的 ID 是十进制字符串，不能转换成 JavaScript number。
 
 ```python
@@ -213,7 +227,7 @@ Render 同样是普通调用，正常返回时提交其数据库事务；不要�
 
 ## Lifecycle 与 Periodic
 
-`prepare()` 幂等安装或更新包的数据、schema、schedule；`trial()` 检查当前候选。两者同步执行，必须返回 exact `None`。
+`prepare()` 幂等安装或更新包的数据、自建业务表 schema、schedule；`trial()` 检查当前候选。两者同步执行，必须返回 exact `None`。
 宿主对精确源码启动独立 validation 进程，真实导入全部存在的固定模块，在同一 root transaction 中执行 `prepare → trial → ROLLBACK`。
 activation 另起进程运行 `prepare`，成功后连同发布状态提交。两阶段都可能重新运行 prepare，外部效果仍需按可能重派设计。
 activation 不为验证而额外导入 frontend/periodic；`prepare` 需要的代码由 lifecycle 显式 import。
@@ -239,11 +253,15 @@ def prepare() -> None:
 
 任务按 package 归属，宿主直接调用 `periodic.refresh()`，不经过 Router，也不读取任务字典。
 `register` 可传 `apex_id`；绑定 apex 的 plan 以 `refresh(apex_id=...)` 调用。只注册有消费者和实际工作的任务。
+`get(name, apex_id=...)` 返回本包的计划或 None；`list()` 返回本包全部计划（含禁用计划）。
+`register` 更新已有计划的间隔，不改变启用状态或 next_run_at；`enable(run_now=False)` 按新间隔从现在重排，
+`enable(run_now=True)` 请求立即运行；`disable` 保留计划。设置页据此读回并验证设置；恢复默认值由脚本提供的默认配置决定。
 
 周期函数返回 `None` 或 `PeriodicResult.completed()` 表示完成，正常提交业务事务，下次按完成时间加固定间隔运行。
 返回 `PeriodicResult.deferred(reason_code, retry_after_seconds=...)` 也提交已完成业务，但只将本次下一运行时间设为
 完成时间加延期秒数，保留原 `interval_seconds`；延期不计失败，并清除旧失败计数和错误。延期必须为正整数秒。
 宿主在提交前验证返回类型；异常或无效返回值回滚本次业务，再按原间隔结算失败。
+运行故障暂停会阻止后续计划执行；结算出的 next_run_at 不解除暂停。
 结算重试保留延期结果，只重试计划写入，不重复执行已经返回的周期函数。
 
 周期任务应保存游标/待办，捕获 `RateLimitDeferred`，或检查子 `process_url` 的 `deferred` 后返回自己的周期延期。
@@ -268,19 +286,10 @@ def refresh():
 
 ## Package Frontend
 
-前端按需生成。以下是可选的页面建议，每种页面都可以没有，也可以按内容类型或用途提供多种：
+页面建议、本地数据约束和设置生效统一见
+[设计原则 §6](../scripts/site_packages/knowledge/script-design-principles.md#6-前端)，此处不维护第二份规则。
 
-- 起始页：提供其他页面的导航、本地搜索和有用的概览。
-- 设置页：修改脚本支持的运行间隔、超时、搜索词等参数；设置作为数据持久化，由后续脚本运行实际读取和应用，页面说明何时生效。
-- 目录页：参考原站的内容组织方式展示已知条目，并链接到对应的主项页（若有）。
-- 主项页：按实体或内容类型展示归档信息，例如小说阅读页、作者页。
-
-目录页和主项页只使用已爬取、精简保存的数据和已归档媒体构建；打开页面不向原站请求缺失内容。
-搜索默认查询本地归档，由界面发起的在线发现或新增抓取须通过明确的用户操作触发。
-保留适合内容的组织和阅读方式，外观可以重新设计；可以改造复用原站模板、样式和 JavaScript，也可以从头实现，展示绑定本地归档数据和服务。
-其他功能按需添加，例如论坛目录区分已归档帖子与已发现但未爬取的帖子，并提供通过宿主 URL 接口加入抓取队列的简单操作。
-
-需要前端时，在源码根写可选 `frontend.json`，只配置 `name`、`static_root` 两个字符串：
+在源码根写 `frontend.json`，只配置 `name`、`static_root` 两个字符串：
 
 ```json
 {"name":"workspace","static_root":"frontend/dist"}
@@ -289,7 +298,14 @@ def refresh():
 宿主从精确源码解析 registration；缺少该文件表示没有 frontend。名称与静态目录必须符合安全路径规则，不在 prepare 中动态注册。
 构建在 Authoring 阶段完成，产物进入 candidate。通过构建配置、相对路径或 `__SITE_AI_FRONTEND_BASE__/` 占位符，
 将包内资源指向本次 revision 的目录；activation 按精确 revision 替换占位符并物化浏览器目录。
-宿主不对 HTML、JS、CSS、JSON 等文本做 URL 正则扫描；发布仍检查路径边界、普通文件及保留路径，顶层 `_rev`、`_action` 不可占用。
+宿主不对 HTML、JS、CSS、JSON 等文本做 URL 正则扫描；发布仍检查路径边界、普通文件及保留路径，顶层 `_rev`、`_action`、`_read` 不可占用。
+
+`--api frontend` 提供精简契约。GET/HEAD `/frontend/{name}/_rev/{revision}/_read/{path}` 调用
+`frontend.read(path=path, query=dict[str,str])`，重复查询参数保留末值。返回 `RenderResult.html/json(...)`
+或 `RenderResult(body=bytes, media_type=...)`，可直接读业务表和 `archive.read_artifact(id)`，不需要伪造 Capture。
+该入口仅执行本地读取，不修改数据或发起网络；返回 404 表示缺失，错误状态不能用占位内容冒充成功。
+业务操作使用下述 POST action。两种入口均在 package 当前 revision 的普通事务中执行，正常返回提交。
+前端 CSP 允许本地脚本、同源连接、data/blob 图片和本地/blob 媒体；JavaScript 放入独立 `.js`，不使用内联脚本。
 
 ```python
 # frontend.py
@@ -301,6 +317,23 @@ def refresh(payload) -> FrontendActionResult:
 
 浏览器 POST `/frontend/{name}/_rev/{revision}/_action`，body 为 `{"action":"refresh","payload":{}}`。
 宿主直接调用 `frontend.refresh(payload=...)`，不经过 Router；payload 与示例结果都必须是严格 JSON。
+完整的同源调用示例（占位符包含末尾 `/`，响应正文就是 action 的 JSON payload）：
+
+```javascript
+const base = '__SITE_AI_FRONTEND_BASE__/';
+async function action(name, payload = {}) {
+  const response = await fetch(base + '_action', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action: name, payload}),
+  });
+  if (!response.ok) throw new Error(`Action failed: ${response.status}`);
+  return response.json();
+}
+```
+
+检查前端时使用实际物化后的路径和浏览器可见结果；语法检查或直接调用 Python 函数只验证各自的局部。
+`--api frontend.materialize_frontend` 给出实际物化函数的签名、导入路径和临时目录用法，无需读取实现。
+该函数只转换静态文件；若 read/action 使用替身，明确尚未验证的宿主连接。
 入口校验当前 revision，旧页面不能驱动新代码；package frontend 与 operator console 同源，只适合可信运维页面。
 
 ## Authoring、Notes 与审核
@@ -325,3 +358,7 @@ Package 0 随应用 deployment 更新。共享同一 package ID 的 apex 一起�
 
 当前入口示例见 [Package 0 router](../scripts/site_packages/0/router.py) 与 [lifecycle](../scripts/site_packages/0/lifecycle.py)。
 类型与能力见 [SDK exports](../src/site_package_sdk/__init__.py)、[当前调用](../src/site_package_sdk/current.py)、[results](../src/site_package_sdk/results.py)。
+
+平台数据库由当前代码创建，修改 schema 后重建，创建后不随意修改平台定义。生成脚本及生成过程中的工具调用
+不得删除、重命名或修改主项目创建的表、列、约束、索引及所属序列；package 可管理自己的业务表。受保护的平台表名
+由代码根据 ORM metadata 和迁移表生成，注入现有 prompt，不维护手写清单，也不新增 SQL 权限拦截。

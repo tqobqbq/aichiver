@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path as PathParam, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
 from aichiver.api.deps import app_resources, db_session
 from aichiver.api.pagination import (
     CursorError,
-    cursor_datetime,
     cursor_http_error,
     cursor_int,
     decode_cursor,
@@ -32,8 +30,6 @@ from aichiver.config import get_settings
 from aichiver.integer_limits import (
     SIGNED_INT32_MAX,
     SIGNED_INT32_MIN,
-    SIGNED_INT64_MAX,
-    SIGNED_INT64_MIN,
 )
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.learning.model.checkpoint import FamilyCheckpointStore
@@ -64,7 +60,8 @@ class PageLabelBatchRequest(_ReviewRequest):
 
 
 class TermDecisionRequest(_ReviewRequest):
-    decision: Literal["approve", "reject"]
+    term: str = Field(min_length=1, max_length=255)
+    decision: Literal["pin", "veto", "clear"]
 
 
 def _vocabulary(request: Request) -> KeywordMatcherSnapshot | None:
@@ -117,7 +114,7 @@ def record_label(
         features = app_resources(request).topic_review.page_features(
             db, url_id=url_id, vocabulary=_vocabulary(request),
         )
-        decision = human_page_label_decision(choice, features)
+        decision = human_page_label_decision(choice)
         row = app_resources(request).topic_review.record_page_label(
             db,
             url_id=url_id,
@@ -186,61 +183,36 @@ def label_pages_with_llm(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/labels/{url_id}/history")
-def page_label_history(
+@router.get("/labels/{url_id}")
+def current_page_label(
     url_id: int,
     request: Request,
-    cursor: str | None = None,
-    limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
+    service = app_resources(request).topic_review
     try:
-        before = _history_cursor(decode_cursor(cursor, "topic-label-history")) if cursor else None
-        result = app_resources(request).topic_review.page_label_history(
-            db,
-            url_id=url_id,
-            before=before,
-            limit=limit,
-        )
-        review_item = (
-            app_resources(request).topic_review.review_item(
-                db,
-                url_id=url_id,
-                vocabulary=_vocabulary(request),
-                predictor=request.app.state.resources.learning,
-            )
-            if before is None
-            else None
-        )
-    except CursorError as exc:
-        raise cursor_http_error(exc) from exc
+        result = service.current_page_label(db, url_id=url_id)
+        item = service.review_item(db, url_id=url_id, vocabulary=_vocabulary(request),
+            predictor=request.app.state.resources.learning)
     except LookupError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=http_failure_detail(
-                error_kind="not_found",
-                reason="topic_review_url_not_found",
-                next_action="fix_request",
-                extras={"message": str(exc)},
-            ),
-        ) from exc
-    next_key = result["next_cursor"]
-    return {
-        **result,
-        "review_item": review_item,
-        "next_cursor": encode_cursor("topic-label-history", next_key) if next_key is not None else None,
-    }
+        raise HTTPException(status_code=404, detail=http_failure_detail(
+            error_kind="not_found", reason="topic_review_url_not_found", next_action="fix_request",
+            extras={"message": str(exc)},
+        )) from exc
+    return {**result, "review_item": item}
 
 
 @router.get("/term-candidates")
 def term_candidates(
     request: Request,
     limit: int = Query(default=50, ge=1, le=1000),
-    db: Session = Depends(db_session),
 ) -> dict[str, object]:
+    matcher = request.app.state.resources.keyword_matcher
+    if matcher is None:
+        raise HTTPException(status_code=503, detail="topic keyword vocabulary is unavailable")
     return {
         "items": app_resources(request).topic_review.list_term_candidates(
-            db, vocabulary=_vocabulary(request), limit=limit,
+            matcher=matcher, limit=limit,
         )
     }
 
@@ -259,12 +231,10 @@ def durable_learning_status(
     )
 
 
-@router.post("/term-candidates/{candidate_id}/decision")
+@router.post("/term-candidates/decision")
 def decide_term_candidate(
     request: Request,
-    candidate_id: Annotated[int, PathParam(ge=SIGNED_INT64_MIN, le=SIGNED_INT64_MAX)],
     payload: TermDecisionRequest,
-    db: Session = Depends(db_session),
 ) -> dict[str, object]:
     matcher = request.app.state.resources.keyword_matcher
     if matcher is None:
@@ -274,16 +244,13 @@ def decide_term_candidate(
         )
     try:
         row = app_resources(request).topic_review.record_term_candidate_decision(
-            db,
-            candidate_id=candidate_id,
-            approved=payload.decision == "approve",
+            term=payload.term,
+            decision=payload.decision,
             matcher=matcher,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if row is None:
-        raise HTTPException(status_code=404, detail="term candidate not found")
-    return {"id": str(row.id), "term": row.term, "status": row.status.value}
+    return row
 
 
 def _review_cursor(key: dict[str, object]) -> tuple[int, int, int, int]:
@@ -297,13 +264,4 @@ def _review_cursor(key: dict[str, object]) -> tuple[int, int, int, int]:
             minimum=SIGNED_INT32_MIN,
             maximum=SIGNED_INT32_MAX,
         ),
-    )
-
-
-def _history_cursor(key: dict[str, object]) -> tuple[datetime, int]:
-    return cursor_datetime(key, "created_us"), cursor_int(
-        key,
-        "id",
-        minimum=SIGNED_INT32_MIN,
-        maximum=SIGNED_INT32_MAX,
     )

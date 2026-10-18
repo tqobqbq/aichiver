@@ -23,14 +23,12 @@ from .experiment_artifacts import (
     ExperimentResult,
     _Unavailable,
     _feature_schema_snapshot,
-    _json_bytes,
     _unavailable,
     canonical_experiment_config_snapshot,
     canonical_experiment_input_snapshot,
     experiment_config_from_json,
     experiment_config_to_json,
     experiment_result_from_json,
-    verify_experiment_result,
 )
 from .experiment_records import (
     _parse_rows,
@@ -43,6 +41,7 @@ from .experiment_replay import (
     PreparedThroughputWorkload,
     _create_models,
     _model_snapshot,
+    _same_model_snapshot,
     _replay,
     _require_training_coverage,
     _require_validation_coverage,
@@ -88,7 +87,7 @@ def run_learning_frontier_experiment(
             config=config,
         )
         if (
-            _json_bytes(_model_snapshot(models)) != _json_bytes(frozen_model)
+            not _same_model_snapshot(_model_snapshot(models), frozen_model)
             or _update_counts(models) != frozen_updates
         ):
             raise RuntimeError("validation replay mutated a frozen training model")
@@ -153,5 +152,4 @@ __all__ = [
     "run_learning_frontier_experiment",
     "run_sealed_learning_frontier_replay",
     "validate_experiment_records",
-    "verify_experiment_result",
 ]

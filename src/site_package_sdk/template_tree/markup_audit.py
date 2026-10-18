@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 from site_package_sdk.template_tree.lex import tokenize
 
@@ -157,95 +157,5 @@ def _longest_balanced_chain(
     return reference[block_start:block_end]
 
 
-def row_markup_profile(row: Mapping[str, object]) -> dict[str, object]:
-    aggregate = row.get("markup")
-    if isinstance(aggregate, Mapping):
-        common_tags = aggregate.get("common_tags")
-        raw_common_shape = aggregate.get("common_shape")
-        common_shape = (
-            [dict(item) for item in raw_common_shape if isinstance(item, Mapping)]
-            if isinstance(raw_common_shape, list)
-            else []
-        )
-        common_shape_total = int(
-            aggregate.get("common_shape_total") or len(common_shape)
-        )
-        profile = {
-            "profiled_values": int(aggregate.get("profiled_values") or 0),
-            "tagged_values": int(aggregate.get("tagged_values") or 0),
-            "shape_count": int(aggregate.get("shape_count") or 0),
-            "common_tags": (
-                [str(tag) for tag in common_tags]
-                if isinstance(common_tags, list)
-                else []
-            ),
-            "common_shape": common_shape,
-            "common_shape_total": common_shape_total,
-            "common_shape_truncated": bool(
-                aggregate.get("common_shape_truncated")
-            ) or common_shape_total > len(common_shape),
-            "must_lift_shared_markup": bool(
-                aggregate.get("must_lift_shared_markup")
-            ),
-        }
-        excluded_reason = aggregate.get("excluded_reason")
-        if isinstance(excluded_reason, str) and excluded_reason:
-            profile["excluded_reason"] = excluded_reason
-        return profile
-    values = row.get("values")
-    return markup_profile(values if isinstance(values, list) else [])
 
-
-def shared_markup_candidate(
-    row: Mapping[str, object],
-) -> dict[str, object] | None:
-    markup = row_markup_profile(row)
-    if int(markup["tagged_values"]) < 2 or markup.get("excluded_reason"):
-        return None
-    return {
-        "field": str(row.get("field") or ""),
-        "present_on": int(row.get("present_on") or 0),
-        "occurrences": int(row.get("occurrences") or 0),
-        "distinct": int(row.get("distinct") or 0),
-        "markup_values": int(markup["tagged_values"]),
-        "shape_count": int(markup["shape_count"]),
-        "common_tags": list(markup["common_tags"]),
-        "common_shape": list(markup["common_shape"]),
-        "common_shape_total": int(markup["common_shape_total"]),
-        "common_shape_truncated": bool(markup["common_shape_truncated"]),
-        "must_lift_shared_markup": bool(markup["must_lift_shared_markup"]),
-    }
-
-
-def shared_markup_candidates(
-    rows: Sequence[Mapping[str, object]],
-) -> list[dict[str, object]]:
-    return [
-        candidate
-        for row in rows
-        if (candidate := shared_markup_candidate(row)) is not None
-    ]
-
-
-def shared_markup_candidate_page(
-    candidates: Sequence[dict[str, object]],
-    *,
-    offset: int,
-    limit: int,
-) -> tuple[list[dict[str, object]], int | None]:
-    if offset < 0:
-        raise ValueError("shared markup offset must be non-negative")
-    if limit < 1:
-        raise ValueError("shared markup page size must be positive")
-    end = min(offset + limit, len(candidates))
-    page = list(candidates[offset:end])
-    return page, end if end < len(candidates) else None
-
-
-__all__ = [
-    "markup_profile",
-    "row_markup_profile",
-    "shared_markup_candidate",
-    "shared_markup_candidate_page",
-    "shared_markup_candidates",
-]
+__all__ = ["markup_profile"]

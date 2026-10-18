@@ -68,6 +68,8 @@ class PersistedUrl:
 def get_or_create_urls(
     db: Session,
     creations: Sequence[UrlCreation],
+    *,
+    lock_state: bool = False,
 ) -> list[PersistedUrl]:
     """Resolve every canonical GET URL, returning rows aligned to ``creations``.
 
@@ -96,9 +98,9 @@ def get_or_create_urls(
     rows = _select_get_urls(db, keys)
     missing = [key for key in dict.fromkeys(keys) if key not in rows]
     resolved = (
-        _insert_and_settle(db, ordered, keys, rows, missing)
+        _insert_and_settle(db, ordered, keys, rows, missing, lock_state=lock_state)
         if missing
-        else _settle(db, ordered, keys, rows, frozenset())
+        else _settle(db, ordered, keys, rows, frozenset(), lock_state=lock_state)
     )
 
     by_url = {
@@ -284,6 +286,8 @@ def _insert_and_settle(
     keys: Sequence[tuple[int, bool, UUID]],
     rows: dict[tuple[int, bool, UUID], GetUrl],
     missing: Sequence[tuple[int, bool, UUID]],
+    *,
+    lock_state: bool,
 ) -> list[PersistedUrl]:
     """Insert missing GET URLs and seed their state as one atomic unit.
 
@@ -317,7 +321,8 @@ def _insert_and_settle(
         if len(created) < len(missing):
             rows |= _select_get_urls(db, [key for key in missing if key not in rows])
         return _settle(
-            db, creations, keys, rows, frozenset(int(row.id) for row in created)
+            db, creations, keys, rows, frozenset(int(row.id) for row in created),
+            lock_state=lock_state,
         )
 
 
@@ -327,6 +332,8 @@ def _settle(
     keys: Sequence[tuple[int, bool, UUID]],
     rows: dict[tuple[int, bool, UUID], GetUrl],
     inserted_ids: frozenset[int],
+    *,
+    lock_state: bool,
 ) -> list[PersistedUrl]:
     """Verify every resolved row, then seed state for the ones just inserted."""
 
@@ -342,11 +349,10 @@ def _settle(
         int(persisted.row.id) for persisted in resolved if not persisted.inserted
     ]
     if existing:
-        present = set(
-            db.scalars(
-                select(GetUrlState.url_id).where(GetUrlState.url_id.in_(existing))
-            )
-        )
+        statement = select(GetUrlState.url_id).where(GetUrlState.url_id.in_(existing))
+        if lock_state:
+            statement = statement.order_by(GetUrlState.url_id).with_for_update()
+        present = set(db.scalars(statement))
         orphan = next((url_id for url_id in existing if url_id not in present), None)
         if orphan is not None:
             raise UrlStateMissingError(
@@ -435,14 +441,15 @@ def find_post_url_by_identity(
         )
 
 
-def get_or_create_url(db, url: str | UrlIdentity) -> GetUrl:
-    """Get-or-create the canonical GET row for an HTTP(S) URL."""
+def get_or_create_url(db, url: str | UrlIdentity, *, lock_state: bool = False) -> GetUrl:
+    """Resolve a GET identity, optionally locking state before Capture writes."""
 
-    return get_or_create_urls(db, (UrlCreation(url if isinstance(url, UrlIdentity) else url_identity(url)),))[0].row
+    identity = url if isinstance(url, UrlIdentity) else url_identity(url)
+    return get_or_create_urls(db, (UrlCreation(identity),), lock_state=lock_state)[0].row
 
 
 def get_or_create_post_url(db, url: str | UrlIdentity, *, request_content_type: str) -> PostUrl:
-    """Persist a POST endpoint with its already-normalized Content-Type identity."""
+    """Resolve and lock a POST endpoint for request-specific Capture writing."""
 
     identity = url if isinstance(url, UrlIdentity) else url_identity(url)
     full_domain = get_or_create_full_domains(db, (identity,))[0]
@@ -458,6 +465,7 @@ def get_or_create_post_url(db, url: str | UrlIdentity, *, request_content_type: 
                 PostUrl.path == identity.path,
                 PostUrl.request_content_type_code == request_code,
             )
+            .with_for_update()
             .one_or_none()
         )
 

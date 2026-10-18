@@ -153,12 +153,6 @@ class RenderResult:
 
 
 @dataclass(frozen=True, slots=True)
-class FrontendActionRequest:
-    action: str
-    payload: JsonValue
-
-
-@dataclass(frozen=True, slots=True)
 class FrontendActionResult:
     payload: JsonValue
     status_code: int = 200
@@ -174,7 +168,6 @@ __all__ = [
     "ArchiveReadResult",
     "ArchiveStoreResult",
     "CaptureRef",
-    "FrontendActionRequest",
     "FrontendActionResult",
     "JsonValue",
     "PeriodicResult",

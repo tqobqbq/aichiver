@@ -430,6 +430,15 @@ def test_tracked_terms_cannot_cut_latin_or_numeric_atoms(
     assert Counter(result.occurrences) == Counter(automatic.occurrences)
 
 
+def test_candidate_matching_uses_the_same_icu_graphemes_after_non_bmp_text() -> None:
+    text = "𠀀👩‍🔬Qwen喵Cloud-v9β\n甲\ufe00乙"
+    result = _tokenized(text, tracked_terms=("Qwen喵Cloud-v9β", "甲\ufe00乙", "甲"))
+
+    assert "qwen喵cloud-v9β" in _terms(result)
+    assert "甲\ufe00乙" in _terms(result)
+    assert "甲" not in _terms(result)
+
+
 def test_tracked_vocabulary_changes_leave_all_automatic_counts_unchanged() -> None:
     long_term = "z" * 33
     text = f"qwa猫 a猫 中abc 中a alpha, beta 甲甲甲\n{long_term}"
@@ -568,3 +577,34 @@ def test_tokenized_text_consumes_a_custom_iterable_only_when_advanced() -> None:
     assert consumed == [expected[0]]
     assert tuple(iterator) == expected[1:]
     assert consumed == list(expected)
+
+
+def test_occurrences_are_lazy_and_repeatable_without_repreparing_text(monkeypatch) -> None:
+    from aichiver.learning.topic import term_tokens
+
+    atom_calls = []
+    emitted = []
+    atoms = term_tokens._atoms
+    occurrences = term_tokens._occurrences
+
+    def prepare(text):
+        atom_calls.append(text)
+        return atoms(text)
+
+    def generate(*args):
+        for occurrence in occurrences(*args):
+            emitted.append(occurrence)
+            yield occurrence
+
+    monkeypatch.setattr(term_tokens, "_atoms", prepare)
+    monkeypatch.setattr(term_tokens, "_occurrences", generate)
+    tokenized = tokenize_text("Fox cat", tracked_terms=("fox cat",))
+    assert emitted == []
+    first = iter(tokenized.occurrences)
+    assert next(first) == TermOccurrence("fox", 3)
+    assert len(emitted) < 3
+    remaining = tuple(first)
+    second = tuple(tokenized.occurrences)
+    assert second == (TermOccurrence("fox", 3), *remaining)
+    assert atom_calls == ["fox cat"]
+    assert len(emitted) == 6

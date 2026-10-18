@@ -49,7 +49,6 @@ _HYBRID_STRUCTURAL_ATTRS = frozenset({
     "lang", "rel", "role", "rowspan", "scope", "type", "valign",
     "width", "xml:lang",
 })
-_HYBRID_KEYED_ROW_CANDIDATE_LIMIT = 1
 _HYBRID_LOCAL_MIN_ANCHOR = 48
 _HYBRID_LOCAL_ANCHOR_LIMIT = 4
 _HYBRID_LOCAL_DOMINANT_PRESENCE = 0.8
@@ -115,10 +114,10 @@ def _hybrid_structural_template(
         )
         for index in range(1, len(anchors))
     ]
-    keyed_targets: dict[int, tuple[str, ...]] = {}
+    keyed_targets: dict[int, dict[str, tuple[_HybridKeyedRow, ...]]] = {}
     if keyed_row:
         keyed_targets = {
-            index: tuple(variants)
+            index: variants
             for index, samples in enumerate(gap_samples, 1)
             if (variants := _hybrid_keyed_row_variants(samples))
         }
@@ -180,8 +179,7 @@ def _hybrid_structural_templates(
         _hybrid_structural_template(pages, urls, refined_gaps=frozenset({index}))
         for index in range(1, len(_ENVELOPE_INTERIOR_FRACTIONS) + 2)
     )
-    if _HYBRID_KEYED_ROW_CANDIDATE_LIMIT:
-        proposed.append(_hybrid_structural_template(pages, urls, keyed_row=True))
+    proposed.append(_hybrid_structural_template(pages, urls, keyed_row=True))
     return _unique_templates([template for template in proposed if template is not None])
 
 
@@ -222,10 +220,11 @@ def _refine_hybrid_envelope(
         if not indexes:
             return
         trial_indexes = accepted | set(indexes)
-        trial = _compose_hybrid_refinement(template, replacements, trial_indexes)
-        if _candidate_round_trips(trial, pages):
-            accepted.update(indexes)
-            return
+        if trial_indexes != all_indexes:
+            trial = _compose_hybrid_refinement(template, replacements, trial_indexes)
+            if _candidate_round_trips(trial, pages):
+                accepted.update(indexes)
+                return
         if len(indexes) == 1:
             return
         middle = len(indexes) // 2
@@ -283,9 +282,8 @@ def _hybrid_contextual_keyed_replacement(
         len(left),
     ):
         return None
-    candidate = _hybrid_keyed_rows_template(samples)
-    pages = [tokenize(sample) for sample in samples]
-    if candidate is None or not _candidate_round_trips(candidate, pages):
+    candidate = _hybrid_keyed_rows_template(samples, variants=variants)
+    if candidate is None:
         return None
     parts = copy.deepcopy(candidate.parts)
     if not parts or not isinstance(parts[0], str) or not parts[0].startswith(left):
@@ -386,13 +384,16 @@ def _hybrid_local_template(
             )
         if _template_literal_bytes(candidate) > 0:
             candidates.append(candidate)
-    keyed = _hybrid_keyed_rows_template(samples)
+    keyed = _hybrid_keyed_rows_template(samples, pages=pages)
     if keyed is not None:
         candidates.append(keyed)
     candidates = _unique_templates(candidates)
     candidates.sort(key=_hybrid_candidate_key, reverse=True)
     certified = next(
-        (candidate for candidate in candidates if _candidate_round_trips(candidate, pages)),
+        (
+            candidate for candidate in candidates
+            if candidate == keyed or _candidate_round_trips(candidate, pages)
+        ),
         None,
     )
     if certified is not None:
@@ -555,30 +556,33 @@ def _hybrid_keyed_row_variants(
     return variants
 
 
-def _hybrid_keyed_rows_template(samples: tuple[str, ...]) -> Template | None:
-    variants = _hybrid_keyed_row_variants(samples)
+def _hybrid_keyed_rows_template(
+    samples: tuple[str, ...],
+    *,
+    variants: dict[str, tuple[_HybridKeyedRow, ...]] | None = None,
+    pages: list[list[Tok]] | None = None,
+) -> Template | None:
+    if variants is None:
+        variants = _hybrid_keyed_row_variants(samples)
     if not variants:
         return None
     namer = _Namer()
-    parts = _hybrid_keyed_rows_gap(samples, namer, tuple(variants))
+    parts = _hybrid_keyed_rows_gap(samples, namer, variants)
     if parts is None or not any(isinstance(part, Hole) for part in parts):
         return None
     template = Template(parts=parts, page_type="region", sample_count=len(samples))
-    pages = [tokenize(sample) for sample in samples]
+    if pages is None:
+        pages = [tokenize(sample) for sample in samples]
     return template if _candidate_round_trips(template, pages) else None
 
 
 def _hybrid_keyed_rows_gap(
     samples: tuple[str, ...],
     namer: _Namer,
-    labels: tuple[str, ...],
+    variants: dict[str, tuple[_HybridKeyedRow, ...]],
 ) -> list | None:
-    variants = _hybrid_keyed_row_variants(samples)
-    labels = tuple(label for label in labels if label in variants)
-    if not labels:
-        return None
     orders = [
-        tuple(sorted(labels, key=lambda label: len(variants[label][sample_index].prefix)))
+        tuple(sorted(variants, key=lambda label: len(variants[label][sample_index].prefix)))
         for sample_index in range(len(samples))
     ]
     if any(order != orders[0] for order in orders[1:]):

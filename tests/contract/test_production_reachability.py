@@ -44,7 +44,11 @@ def _roots(modules: dict[str, SourceModule]) -> set[str]:
     # The SDK is the stable package namespace: its public modules are entry
     # points by contract, so only private SDK helpers must be reached.
     roots.update(name for name in modules if _is_public_sdk(name))
-    for pattern in ("migrations/**/*.py", "scripts/site_packages/0/*.py"):
+    for pattern in (
+        "migrations/**/*.py",
+        "scripts/site_packages/0/*.py",
+        "scripts/site_ai_authoring_*_tool.py",
+    ):
         for path in sorted(ROOT.glob(pattern)):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             roots.update(_referenced_modules(tree, modules))

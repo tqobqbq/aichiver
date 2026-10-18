@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check structure; optionally execute the actual rollback lifecycle on local source."""
+"""Query SDK interfaces, check structure, or execute the rollback lifecycle."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ if _SOURCE_ROOT.is_dir() and str(_SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(_SOURCE_ROOT))
 
 from aichiver.packages.contract import REQUIRED_FILES, read_frontend_registration
+from aichiver.packages.contracts import PackageCallFailed
 
 
 def _payload() -> dict[str, object]:
@@ -39,13 +40,21 @@ def _payload() -> dict[str, object]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--validate", action="store_true", help="run actual prepare and trial with SQL rollback")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--api", nargs="?", const="", metavar="TOPIC", help="list SDK topics, or show current signatures for one topic/function/record; does not execute candidate code")
+    action.add_argument("--validate", action="store_true", help="run actual prepare and trial with SQL rollback")
     parser.add_argument("--package-id", type=int, help="target_package_id from TARGET CONTEXT; required with --validate")
     args = parser.parse_args()
     if args.validate and args.package_id is None:
         parser.error("--validate requires --package-id")
     try:
-        payload, returncode = _payload(), 0
+        returncode = 0
+        if args.api is not None:
+            from aichiver.authoring.sdk_reference import sdk_reference
+
+            payload = sdk_reference(args.api)
+        else:
+            payload = _payload()
         if args.validate:
             from aichiver.authoring.candidate_validation import validate_candidate
             from aichiver.config import Settings
@@ -64,7 +73,10 @@ def main() -> int:
         payload = {"status": "error", "error_type": type(exc).__name__, "message": str(exc)[:2_000]}
         returncode = 1
         if args.validate:
-            traceback.print_exc(file=sys.stderr)
+            if isinstance(exc, PackageCallFailed) and exc.remote_traceback:
+                print(exc.remote_traceback, file=sys.stderr)
+            else:
+                traceback.print_exc(file=sys.stderr)
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     return returncode
 

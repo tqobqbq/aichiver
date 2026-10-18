@@ -154,13 +154,12 @@ class SiteAiConsoleService:
     def candidate_diff(
         self, db: Session, *, job_id: int, expected_commit_oid: str, offset: int, limit: int,
     ) -> dict[str, object]:
-        candidate = self._candidate_source(db, job_id, expected_commit_oid)
         row = queries.require_job(db, job_id)
-        base, base_commit = (None, None) if row.operation == OP_CREATE else self._package_source(
-            db, row.target_package_id,
-        )
+        if row.candidate_commit_oid != expected_commit_oid or row.target_package_id is None:
+            raise WorkflowConflict("candidate commit changed; reload the review")
+        base_commit = None if row.operation == OP_CREATE else self._package_commit(db, row.target_package_id)
         return payloads.candidate_diff_payload(
-            base, candidate, candidate_commit_oid=expected_commit_oid,
+            self.exports.repository, candidate_commit_oid=expected_commit_oid,
             base_commit_oid=base_commit, offset=offset, limit=limit,
         )
 
@@ -175,10 +174,14 @@ class SiteAiConsoleService:
     def _package_source(self, db: Session, package_id: int) -> tuple[Path, str | None]:
         if package_id == 0:
             return self.layout.default_package_root, None
+        commit = self._package_commit(db, package_id)
+        return self.exports.materialize(package_id=package_id, commit_oid=commit).source, commit
+
+    def _package_commit(self, db: Session, package_id: int) -> str:
         commit = queries.require_package(db, package_id).current_commit_oid
         if commit is None:
             raise WorkflowConflict("package has no current commit")
-        return self.exports.materialize(package_id=package_id, commit_oid=commit).source, commit
+        return commit
 
 
 __all__ = ["SiteAiConsoleService"]

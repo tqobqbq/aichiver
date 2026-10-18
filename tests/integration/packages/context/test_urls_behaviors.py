@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -33,6 +34,7 @@ from aichiver.packages.context.urls import (
     _selected_feedback,
 )
 from aichiver.crawl.learning.discovery_feedback import (
+    MAX_DISCOVERY_ELIGIBLE_CHILDREN,
     MAX_DISCOVERY_FEEDBACK_SUMMARIES,
     DiscoverySummaryKind,
 )
@@ -136,12 +138,17 @@ def _seed_page_label(
     db.execute(
         sa.text(
             "INSERT INTO topic_page_labels "
-            "(url_id, label, feature_blob, confidence, source, provider, "
-            "model, prompt_version, reason_codes_json, evidence_json, created_at) "
-            "VALUES (:url_id, :label, :feature_blob, :confidence, :source_code, "
+            "(url_id, label, confidence, source, provider, "
+            "model, prompt_version, reason_codes_json, created_at) "
+            "VALUES (:url_id, :label, :confidence, :source_code, "
             ":provider, :model, :prompt_version, "
-            "CAST(:reason_codes_json AS jsonb), CAST(:evidence_json AS jsonb), "
-            ":created_at)"
+            "CAST(:reason_codes_json AS jsonb), :created_at) "
+            "ON CONFLICT (url_id) DO UPDATE SET "
+            "label = excluded.label, confidence = excluded.confidence, "
+            "source = excluded.source, provider = excluded.provider, "
+            "model = excluded.model, prompt_version = excluded.prompt_version, "
+            "reason_codes_json = excluded.reason_codes_json, "
+            "created_at = excluded.created_at"
         ),
         {
             "url_id": url_id,
@@ -149,12 +156,10 @@ def _seed_page_label(
             "source_code": source_code,
             "created_at": created_at,
             "confidence": 1.0 if source_code == 2 else sample_weight,
-            "feature_blob": b"x" * 18,
             "provider": "test",
             "model": None if source_code == 2 else "test-model",
             "prompt_version": "test-v1",
             "reason_codes_json": '["test"]',
-            "evidence_json": "[]",
         },
     )
 
@@ -192,6 +197,8 @@ def _prediction(
         feature_schema_version=1,
         calibration_contract="calibration-v1",
         served_update_counter=7,
+        class_probabilities=(value, 0.0, 1.0 - value),
+        base_class_probabilities=(value, 0.0, 1.0 - value),
     )
 
 
@@ -578,6 +585,42 @@ def test_complete_discovery_reports_exact_zero_for_no_static_html_children(
     assert urls.take_discovery_summaries() == ()
 
 
+@pytest.mark.parametrize("occurrences", [2, MAX_DISCOVERY_ELIGIBLE_CHILDREN + 1])
+def test_duplicate_targets_use_max_for_capture_and_original_sample_for_training(
+    direct_adapter_session: Session, occurrences: int,
+) -> None:
+    db = direct_adapter_session
+    _seed_default_package(db)
+    first_x = FeatureVector(link_features(1))
+    later_x = FeatureVector(link_features(2))
+    first_prediction = _prediction(0.1)
+    best_prediction = _prediction(0.95)
+    learning = _Learning(
+        [(first_prediction, LearningPrediction.unavailable())] * (occurrences - 1)
+        + [(best_prediction, LearningPrediction.unavailable())],
+        policy=_policy("training"),
+    )
+    urls, _registry = _direct_urls(db, learning=learning, rng=_Rng([0.0, 0.5]))
+    result = urls.submit_discovered_html(tuple(
+        HtmlLinkReference(
+            "https://example.com/shared" if index == 0 else "https://EXAMPLE.com:443/shared#body",
+            first_x if index == 0 else later_x,
+        ) for index in range(occurrences)
+    ))
+    assert all(len(batch) <= MAX_DISCOVERY_ELIGIBLE_CHILDREN for batch in learning.batches)
+    assert sum(map(len, learning.batches)) == occurrences
+    assert result.selected_index == 0
+    assert len(result.submissions) == occurrences
+    assert all(item.duplicate_of == 0 for item in result.submissions[1:])
+    state = db.get(GetUrlState, result.submissions[0].url_id)
+    assert state.score == state.topic_score == 95
+    (feedback,) = urls.take_selected_feedbacks()
+    assert feedback.features == first_x
+    assert feedback.direct_prediction == first_prediction
+    (summary,) = urls.take_discovery_summaries()
+    assert summary.eligible_child_count == 1
+
+
 def test_complete_discovery_reports_exact_zero_when_target_rejects_every_child(
     direct_adapter_session: Session,
 ) -> None:
@@ -619,7 +662,7 @@ def test_complete_discovery_distinguishes_fully_and_partially_observed_children(
         url_id=int(first.id),
         label=TopicPageLabel.WEAK,
         source="human",
-        created_at=10,
+        created_at=40,
     )
     _seed_page_label(
         db,
@@ -649,7 +692,7 @@ def test_complete_discovery_distinguishes_fully_and_partially_observed_children(
     assert fully_observed.kind is DiscoverySummaryKind.EXACT
     assert fully_observed.eligible_child_count == 2
     assert fully_observed.authoritative_child_count == 2
-    assert fully_observed.authoritative_child_values == (0.4, 0.0)
+    assert fully_observed.authoritative_child_values == (1.0, 0.0)
 
     third = get_or_create_url(db, "https://example.com/third")
     urls.submit_discovered_html(
@@ -664,7 +707,7 @@ def test_complete_discovery_distinguishes_fully_and_partially_observed_children(
     assert partial.kind is DiscoverySummaryKind.GROUNDED_LOWER_BOUND
     assert partial.eligible_child_count == 2
     assert partial.authoritative_child_count == 1
-    assert partial.authoritative_child_values == (0.4,)
+    assert partial.authoritative_child_values == (1.0,)
 
 
 def test_complete_discovery_never_promotes_persisted_scores_to_gold(
@@ -700,7 +743,7 @@ def test_complete_discovery_never_promotes_persisted_scores_to_gold(
     assert summary.authoritative_child_values == ()
 
 
-def test_authoritative_page_reward_prefers_human_then_latest_same_source(
+def test_authoritative_page_reward_uses_current_label_regardless_of_source(
     direct_adapter_session: Session,
 ) -> None:
     db = direct_adapter_session
@@ -727,20 +770,14 @@ def test_authoritative_page_reward_prefers_human_then_latest_same_source(
         source="llm",
         created_at=30,
     )
-    _seed_page_label(
-        db,
-        url_id=int(current.id),
-        label=TopicPageLabel.STRONG,
-        source="human",
-        created_at=20,
-    )
     urls, _registry = _direct_urls(db, current_url_id=int(current.id))
 
     observation = urls.stage_page_reward_observation(_prediction(0.9))
 
     assert observation is not None
     assert observation.value == 1.0
-    assert observation.source is PageRewardSource.HUMAN
+    assert observation.source is PageRewardSource.LLM
+    assert observation.class_probabilities == (1.0, 0.0, 0.0)
     assert observation.authority_label_id is not None
     assert urls.take_page_reward_observation() == observation
     assert urls.take_page_reward_observation() is None
@@ -870,10 +907,7 @@ def test_training_selector_uses_bulk_pre_submit_history_and_drains_private_data(
     assert feedback.features == FeatureVector(link_features(2))
     assert feedback.direct_prediction.model_lineage == "direct-v1"
     assert feedback.expansion_prediction.model_lineage == "expansion-v1"
-    assert feedback.frozen_child_values == (0.9, 0.7, 0.2)
     assert feedback.grounded_child_values == ()
-    assert feedback.selected_frozen_index == 0
-    assert feedback.selected_was_prediction_top1 is True
     assert feedback.exact_after_selected is False
     assert feedback.existing_exact_trust is None
     assert urls.take_selected_feedbacks() == ()
@@ -948,7 +982,7 @@ def test_no_fast_choice_keeps_complete_ordinary_discovery(
     assert urls.discovery_summaries_complete is True
 
 
-def test_selected_feedback_replaces_known_nonselected_children_and_marks_exact(
+def test_selected_feedback_uses_known_nonselected_children_and_marks_exact(
     direct_adapter_session: Session,
 ) -> None:
     db = direct_adapter_session
@@ -997,16 +1031,12 @@ def test_selected_feedback_replaces_known_nonselected_children_and_marks_exact(
     assert result.selected_index == 0
     (feedback,) = urls.take_selected_feedbacks()
     assert feedback.url_id == int(selected.id)
-    assert feedback.frozen_child_values == (0.2, 0.4, 0.0)
-    assert feedback.grounded_child_values == (0.4, 0.0)
-    assert feedback.selected_frozen_index == 0
-    assert feedback.selected_was_prediction_top1 is False
-    assert feedback.top_dominance == pytest.approx(0.2**4 / (0.9**4 + 0.7**4 + 0.2**4))
+    assert feedback.grounded_child_values == (1.0, 0.0)
     assert feedback.exact_after_selected is True
     assert feedback.existing_exact_trust == 1.0
 
 
-def test_top1_correction_snapshot_retains_the_rank_k_plus_one_replacement(
+def test_unobserved_children_are_not_retained_as_feedback_values(
     direct_adapter_session: Session,
 ) -> None:
     db = direct_adapter_session
@@ -1035,27 +1065,48 @@ def test_top1_correction_snapshot_retains_the_rank_k_plus_one_replacement(
 
     assert result.selected_index == 0
     (feedback,) = urls.take_selected_feedbacks()
-    assert feedback.frozen_child_values == (0.9, 0.8, 0.7)
-    corrected = list(feedback.frozen_child_values)
-    corrected[feedback.selected_frozen_index] = 0.0
-    assert sorted(corrected, reverse=True)[:2] == [0.8, 0.7]
-    assert feedback.selected_was_prediction_top1 is True
+    assert feedback.grounded_child_values == ()
     assert feedback.exact_after_selected is False
 
 
-def test_partial_authority_never_contaminates_the_weak_prediction_snapshot() -> None:
+@pytest.mark.parametrize("other_prediction", [
+    LearningPrediction.unavailable(),
+    replace(_prediction(0.8), served_update_counter=8),
+    _prediction(0.8, lineage="direct-v2"),
+])
+def test_selected_feedback_keeps_its_own_prediction_when_other_predictions_change(
+    direct_adapter_session: Session, other_prediction: LearningPrediction,
+) -> None:
+    db = direct_adapter_session
+    _seed_default_package(db)
+    features = FeatureVector(link_features(1))
+    selected_prediction = _prediction(0.2)
+    learning = _Learning([
+        (selected_prediction, LearningPrediction.unavailable()),
+        (other_prediction, LearningPrediction.unavailable()),
+    ], policy=_policy("training"))
+    urls, _registry = _direct_urls(db, learning=learning, rng=_Rng([0.0, 0.5], [0]))
+
+    result = urls.submit_discovered_html((
+        HtmlLinkReference("https://example.com/selected", features),
+        HtmlLinkReference("https://example.com/other", FeatureVector(link_features(2))),
+    ))
+
+    assert result.selected_index == 0
+    (feedback,) = urls.take_selected_feedbacks()
+    assert feedback.features == features
+    assert feedback.direct_prediction is selected_prediction
+    assert feedback.grounded_child_values == ()
+    assert feedback.exact_after_selected is False
+
+
+def test_partial_authority_retains_only_observed_child_values() -> None:
     predictions = (_prediction(0.9), _prediction(0.8), _prediction(0.7))
     feedback = _selected_feedback(
         url_id=1,
         features=FeatureVector(link_features(1)),
         selected_predictions=(predictions[0], LearningPrediction.unavailable()),
-        canonical_targets=(
-            "https://example.com/top",
-            "https://example.com/second",
-            "https://example.com/third",
-        ),
-        predictions=predictions,
-        selected_prediction_index=0,
+        selected_index=0,
         authoritative_observations=(
             None,
             PageRewardObservation(
@@ -1067,16 +1118,11 @@ def test_partial_authority_never_contaminates_the_weak_prediction_snapshot() -> 
             None,
         ),
         top_k=2,
-        power=4.0,
     )
 
-    assert feedback.frozen_child_values == (0.9, 0.8, 0.7)
     assert feedback.grounded_child_values == (0.1,)
     assert feedback.exact_after_selected is False
     assert feedback.existing_exact_trust is None
-    corrected = list(feedback.frozen_child_values)
-    corrected[feedback.selected_frozen_index] = 0.0
-    assert sorted(corrected, reverse=True)[:2] == [0.8, 0.7]
 
 
 def test_exact_snapshot_larger_than_frame_keeps_only_sufficient_top_k() -> None:
@@ -1097,100 +1143,16 @@ def test_exact_snapshot_larger_than_frame_keeps_only_sufficient_top_k() -> None:
         url_id=1,
         features=FeatureVector(link_features(1)),
         selected_predictions=(predictions[0], LearningPrediction.unavailable()),
-        canonical_targets=tuple(
-            f"https://example.com/{index:03d}" for index in range(66)
-        ),
-        predictions=predictions,
-        selected_prediction_index=0,
+        selected_index=0,
         authoritative_observations=observations,
         top_k=64,
-        power=4.0,
     )
 
     assert feedback.exact_after_selected is True
-    assert len(feedback.frozen_child_values) == 65
-    assert feedback.frozen_child_values[0] == 0.9
     assert feedback.grounded_child_values == tuple(
         index / 65 for index in range(65, 1, -1)
     )
     assert feedback.existing_exact_trust == pytest.approx(0.935)
-
-
-def test_prediction_top1_ties_use_canonical_snapshot_order(
-    direct_adapter_session: Session,
-) -> None:
-    db = direct_adapter_session
-    _seed_default_package(db)
-    first_learning = _Learning(
-        [
-            (_prediction(0.9), LearningPrediction.unavailable()),
-            (_prediction(0.9), LearningPrediction.unavailable()),
-        ],
-        policy=_policy("training", top_k=1),
-    )
-    first_urls, _registry = _direct_urls(
-        db,
-        learning=first_learning,
-        rng=_Rng([0.0, 0.5], [1]),
-    )
-
-    first_result = first_urls.submit_discovered_html(
-        (
-            HtmlLinkReference("https://example.com/tie-z-1", FeatureVector(link_features(1))),
-            HtmlLinkReference("https://example.com/tie-a-1", FeatureVector(link_features(2))),
-        ),
-    )
-
-    assert first_result.selected_index == 1
-    (canonical_feedback,) = first_urls.take_selected_feedbacks()
-    assert canonical_feedback.frozen_child_values == (0.9, 0.9)
-    assert canonical_feedback.selected_was_prediction_top1 is True
-
-    second_learning = _Learning(
-        [
-            (_prediction(0.9), LearningPrediction.unavailable()),
-            (_prediction(0.9), LearningPrediction.unavailable()),
-        ],
-        policy=_policy("training", top_k=1),
-    )
-    second_urls, _registry = _direct_urls(
-        db,
-        learning=second_learning,
-        rng=_Rng([0.0, 0.5], [0]),
-    )
-    second_result = second_urls.submit_discovered_html(
-        (
-            HtmlLinkReference("https://example.com/tie-a-1", FeatureVector(link_features(2))),
-            HtmlLinkReference("https://example.com/tie-z-1", FeatureVector(link_features(1))),
-        ),
-    )
-
-    assert second_result.selected_index == 0
-    (reordered_feedback,) = second_urls.take_selected_feedbacks()
-    assert reordered_feedback.selected_was_prediction_top1 is True
-
-    third_learning = _Learning(
-        [
-            (_prediction(0.9), LearningPrediction.unavailable()),
-            (_prediction(0.9), LearningPrediction.unavailable()),
-        ],
-        policy=_policy("training", top_k=1),
-    )
-    third_urls, _registry = _direct_urls(
-        db,
-        learning=third_learning,
-        rng=_Rng([0.0, 0.5], [1]),
-    )
-    third_result = third_urls.submit_discovered_html(
-        (
-            HtmlLinkReference("https://example.com/tie-a-1", FeatureVector(link_features(2))),
-            HtmlLinkReference("https://example.com/tie-z-1", FeatureVector(link_features(1))),
-        ),
-    )
-
-    assert third_result.selected_index == 1
-    (noncanonical_feedback,) = third_urls.take_selected_feedbacks()
-    assert noncanonical_feedback.selected_was_prediction_top1 is False
 
 
 def test_admission_fast_override_persists_low_and_high_in_one_shared_path(

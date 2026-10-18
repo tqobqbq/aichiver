@@ -1,11 +1,6 @@
 export type PageLabel = 'strong' | 'weak' | 'irrelevant' | 'abstain';
 type PersistedPageLabel = Exclude<PageLabel, 'abstain'>;
 
-export interface PageEvidenceItem {
-  code: string;
-  excerpt: string;
-}
-
 export interface KeywordMatch {
   term: string;
   kind: string;
@@ -87,42 +82,28 @@ export interface TopicLabelRecord {
   provider: string;
   model: string | null;
   reason_codes: string[];
-  evidence: PageEvidenceItem[];
   created_at: number;
 }
 
-export interface TopicLabelHistoryPayload {
+export interface TopicCurrentLabelPayload {
   subject: { url_id: number; url: string };
   review_item: TopicReviewItem | null;
-  items: TopicLabelRecord[];
-  authoritative: TopicLabelRecord | null;
-  latest: TopicLabelRecord | null;
-  latest_append: TopicLabelRecord | null;
-  has_more: boolean;
-  next_cursor: string | null;
+  label: TopicLabelRecord | null;
 }
 
-export type TermDecision = 'approve' | 'reject';
-
-export interface TermStatistics {
-  positive_weight: number;
-  background_weight: number;
-  positive_exposure: number;
-  background_exposure: number;
-  positive_rate: number | null;
-  background_rate: number | null;
-  rate_lift: number | null;
-  score: number | null;
-  qualified: boolean;
-  reason: string;
-}
+export type TermDecision = 'pin' | 'veto' | 'clear';
 
 export interface TermCandidate {
-  id: string;
   term: string;
-  status: 'pending' | 'approved' | 'rejected';
-  evidence: TermStatistics;
-  reviewed_at: number | null;
+  status: string;
+  support: number;
+  occurrences: number;
+  independent_support: number;
+  soft_support: number;
+  cohesion: number;
+  boundary_entropy: number;
+  direct_score: number;
+  score: number;
 }
 
 export interface TermCandidatesPayload { items: TermCandidate[] }

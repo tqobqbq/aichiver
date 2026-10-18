@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
 from urllib.parse import urljoin, urlsplit
 
 from selectolax.parser import HTMLParser
@@ -26,7 +25,6 @@ from .learning_status import (
 )
 from .page_value import source_page_score as _source_page_score
 from ..state import (
-    DiscoverySubmissionResult,
     FeatureVector,
     HtmlLinkReference,
     UrlCandidate,
@@ -69,14 +67,6 @@ def decode_or_parse_hook(
     return state
 
 
-def submit_discovered_html(
-    links: Iterable[HtmlLinkReference],
-) -> DiscoverySubmissionResult:
-    """Thin SDK wrapper around the host-backed complete discovery helper."""
-
-    return urls.submit_discovered_html(tuple(links))
-
-
 def discover_links_hook(
     script: object,
     state: UrlProcessState,
@@ -103,7 +93,7 @@ def discover_links_hook(
         matcher=matcher,
         extract_features=operation_predicts(snapshot),
     )
-    discovery = submit_discovered_html(html)
+    discovery = urls.submit_discovered_html(html)
     state.submission_results.extend(discovery.submissions)
 
     assets = _asset_candidates(
@@ -124,12 +114,10 @@ def _html_references(
     extract_features: bool,
 ) -> tuple[HtmlLinkReference, ...]:
     result: list[HtmlLinkReference] = []
-    seen: set[str] = set()
     for link in links:
         canonical = _canonical_or_none(link.target_url)
-        if canonical is None or canonical in seen:
+        if canonical is None:
             continue
-        seen.add(canonical)
         features = FeatureVector(())
         if extract_features:
             extracted = extract_html_link_features(
@@ -210,5 +198,4 @@ __all__ = [
     "decode_or_parse_hook",
     "discover_links_hook",
     "response_postprocess_hook",
-    "submit_discovered_html",
 ]

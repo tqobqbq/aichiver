@@ -144,10 +144,12 @@ class SiteAiPackage(Base):
         String(64),
         nullable=True,
     )
+    runtime_paused: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False,
+    )
     frontend_registered_name: Mapped[str | None] = mapped_column(
         String(120), nullable=True
     )
-    frontend_static_root: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
 class ApexBlacklistEntry(Base):

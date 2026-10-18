@@ -17,8 +17,13 @@ from aichiver.learning.model.calibration import (
 )
 from aichiver.learning.model.ensemble import (
     DEFAULT_MEMBER_COUNT,
+    DEFAULT_MAX_FEATURES,
+    DEFAULT_MAX_FEATURE_BYTES,
     EnsemblePrediction,
     OnlineBootstrapEnsemble,
+)
+from aichiver.learning.model.ftrl import (
+    DEFAULT_ALPHA, DEFAULT_BETA, DEFAULT_L1, DEFAULT_L2,
 )
 from aichiver.learning.model.schemas import (
     HTML_LINK_EXTRACTOR_SCHEMA,
@@ -26,13 +31,14 @@ from aichiver.learning.model.schemas import (
     ExtractorFeatureSchema,
 )
 from aichiver.fixed_point import clamp_unit_interval
+from aichiver.learning.model.softmax import CLASS_NAMES, ClassProbabilities, validate_class_target
 
 
 CALIBRATION_CONTRACT = f"calibration-telemetry-v{CALIBRATION_FORMAT_VERSION}"
 _READINESS_SCALE = 32.0
 _CALIBRATION_EVIDENCE_SCALE = 32.0
 _MODEL_SCHEMA_CONTRACT_PROFILE = "aichiver-model-schema-contract"
-_MODEL_SCHEMA_CONTRACT_VERSION = 3
+_MODEL_SCHEMA_CONTRACT_VERSION = 4
 _LINEAGE_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 
 
@@ -69,6 +75,7 @@ def model_schema_contract() -> dict[str, object]:
             {
                 "family": name.value,
                 "feature_schema": schema.payload(),
+                "output_classes": list(CLASS_NAMES) if name is not ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION else None,
             }
         )
     return {
@@ -79,17 +86,22 @@ def model_schema_contract() -> dict[str, object]:
 
 
 @dataclass(frozen=True, slots=True)
-class FamilyPrediction:
+class ServedPrediction:
     family: ModelFamilyName
     mean_expected_value: float
-    member_disagreement: float
-    evidence_count: int
     model_confidence: float
-    trust: float
     lineage: str
     feature_schema_version: int
     calibration_contract: str
     served_update_counter: int
+    class_probabilities: ClassProbabilities | None = field(default=None, kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class FamilyPrediction(ServedPrediction):
+    member_disagreement: float
+    evidence_count: int
+    trust: float
 
 
 @dataclass(slots=True)
@@ -107,6 +119,9 @@ class ModelFamily:
         expected_schema = feature_schema_for_family(self.name)
         if self.ensemble.feature_schema != expected_schema:
             raise ValueError("ensemble feature schema does not match model family")
+        expected_classes = 1 if self.name is ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION else 3
+        if self.ensemble.class_count != expected_classes:
+            raise ValueError("ensemble class count does not match model family")
         _require_lineage(
             self.lineage,
             name=self.name,
@@ -125,28 +140,30 @@ class ModelFamily:
         with self._lock:
             prediction = self.ensemble.predict(features)
             return self._family_prediction(
-                prediction, readiness=_default_global_readiness(self.ensemble.sample_count),
+                prediction, readiness=_default_global_readiness(self.calibration.independent_updates),
             )
 
     def update(
         self,
         x: Iterable[int],
-        reward: float,
+        reward: float | ClassProbabilities,
         *,
         sample_weight: float = 1.0,
-        served_prediction: FamilyPrediction | None = None,
-    ) -> EnsemblePrediction:
+        served_prediction: ServedPrediction | None = None,
+        independent_label: bool = True,
+    ) -> None:
         features = tuple(x)
         with self._lock:
             if served_prediction is not None:
                 self._require_compatible_prediction(served_prediction)
-            prediction = self.ensemble.update(
+            self.ensemble.update(
                 features,
                 reward,
                 sample_weight=sample_weight,
+                independent_label=independent_label,
             )
             if sample_weight == 0.0:
-                return prediction
+                return
             self.calibration.observe_update(
                 expected_reward=(
                     None
@@ -158,10 +175,16 @@ class ModelFamily:
                     if served_prediction is None
                     else served_prediction.model_confidence
                 ),
-                reward=reward,
+                reward=reward[0] + reward[1] if self.ensemble.class_count == 3 else reward,
                 model_update_count=self.ensemble.sample_count,
+                independent_label=independent_label,
+                class_probabilities=None if served_prediction is None else served_prediction.class_probabilities,
+                class_target=reward if self.ensemble.class_count == 3 else None,
             )
-            return prediction
+
+    def discard_features(self, indices: Iterable[int]) -> None:
+        with self._lock:
+            self.ensemble.discard_features(indices)
 
     @contextmanager
     def serialization_guard(self) -> Iterator[None]:
@@ -192,9 +215,10 @@ class ModelFamily:
             feature_schema_version=self.ensemble.feature_schema.version,
             calibration_contract=CALIBRATION_CONTRACT,
             served_update_counter=self.ensemble.sample_count,
+            class_probabilities=prediction.class_probabilities,
         )
 
-    def _require_compatible_prediction(self, prediction: FamilyPrediction) -> None:
+    def _require_compatible_prediction(self, prediction: ServedPrediction) -> None:
         if (
             prediction.family is not self.name
             or prediction.lineage != self.lineage
@@ -203,6 +227,8 @@ class ModelFamily:
             or prediction.calibration_contract != CALIBRATION_CONTRACT
         ):
             raise ValueError("served prediction is incompatible with this family")
+        if prediction.class_probabilities is not None:
+            validate_class_target(prediction.class_probabilities)
 
 
 @dataclass(slots=True)
@@ -228,6 +254,11 @@ class ModelFamilies:
     def all(self) -> tuple[ModelFamily, ...]:
         return tuple(self.get(name) for name in MODEL_FAMILY_NAMES)
 
+    def discard_features(self, indices: Iterable[int]) -> None:
+        indices = tuple(indices)
+        for family in self.all():
+            family.discard_features(indices)
+
 
 def create_model_family(
     name: ModelFamilyName,
@@ -235,10 +266,12 @@ def create_model_family(
     member_count: int = DEFAULT_MEMBER_COUNT,
     lineage_token: str | None = None,
     bootstrap_phase: int | None = None,
-    alpha: float = 0.05,
-    beta: float = 1.0,
-    l1: float = 0.0,
-    l2: float = 1.0,
+    alpha: float = DEFAULT_ALPHA,
+    beta: float = DEFAULT_BETA,
+    l1: float = DEFAULT_L1,
+    l2: float = DEFAULT_L2,
+    max_features: int = DEFAULT_MAX_FEATURES,
+    max_feature_bytes: int = DEFAULT_MAX_FEATURE_BYTES,
 ) -> ModelFamily:
     feature_schema = feature_schema_for_family(name)
     return ModelFamily(
@@ -255,6 +288,9 @@ def create_model_family(
             beta=beta,
             l1=l1,
             l2=l2,
+            class_count=1 if name is ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION else 3,
+            max_features=max_features,
+            max_feature_bytes=max_feature_bytes,
         ),
         calibration=CalibrationTelemetry(),
         lineage=_model_lineage(
@@ -282,13 +318,11 @@ def _default_global_readiness(sample_count: int) -> float:
 
 
 def _calibration_reliability(telemetry: CalibrationTelemetry) -> float:
-    report = telemetry.report()
-    direction = report["direction"]
-    count = direction["count"]
+    count, error = telemetry.direction_calibration()
     if count == 0:
         return 0.0
     evidence = 1.0 - math.exp(-count / _CALIBRATION_EVIDENCE_SCALE)
-    return clamp_unit_interval(evidence * (1.0 - direction["ece"]))
+    return clamp_unit_interval(evidence * (1.0 - error))
 
 
 def _model_lineage(
@@ -324,6 +358,7 @@ __all__ = [
     "CALIBRATION_CONTRACT",
     "MODEL_FAMILY_NAMES",
     "FamilyPrediction",
+    "ServedPrediction",
     "ModelFamilies",
     "ModelFamily",
     "ModelFamilyName",

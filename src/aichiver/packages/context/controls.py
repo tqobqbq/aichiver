@@ -49,6 +49,11 @@ class DirectPeriodicControl:
         self._package_id = package_id
 
     def register(self, name: str, interval_seconds: int, *, apex_id: int | None = None) -> PeriodicPlanView:
+        """Create enabled, or update interval without changing enabled/next_run_at.
+
+        Changes commit with this call. Use enable(run_now=False) to reschedule
+        from now using the interval, or enable(run_now=True) to request a run now.
+        """
         current = self._read(name, apex_id)
         if current is None:
             return _view(self._session.execute(
@@ -63,6 +68,19 @@ class DirectPeriodicControl:
         if current.interval_seconds == interval_seconds:
             return current
         return self._update(current, interval_seconds=interval_seconds)
+
+    def get(self, name: str, *, apex_id: int | None = None) -> PeriodicPlanView | None:
+        """Read this package's exact plan identity; None means not registered."""
+        return self._read(name, apex_id)
+
+    def list(self) -> list[PeriodicPlanView]:
+        """List all plans owned by this package, including disabled/apex-bound plans."""
+        self._session.flush()
+        return [_view(row) for row in self._session.execute(
+            select(*_PLAN_COLUMNS)
+            .where(CrawlPlan.site_ai_package_id == self._package_id)
+            .order_by(CrawlPlan.id)
+        )]
 
     def unregister(self, name: str, *, apex_id: int | None = None) -> None:
         current = self._read(name, apex_id)

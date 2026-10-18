@@ -18,15 +18,15 @@ _REASONS = {
 
 def build_site_ai_agent_preflight(
     *,
-    adapter: str,
+    adapter: str | None,
     authoring_cgroup_root: str | Path,
     run_root: str | Path,
 ) -> dict[str, object]:
-    """Check the selected local CLI and host resources without a model call."""
+    """Check host resources and optionally a selected CLI without a model call."""
 
     command = {"codex": "codex", "claude": "claude1"}.get(adapter)
     checks = {
-        "cli_available": command is not None and shutil.which(command) is not None,
+        **({"cli_available": command is not None and shutil.which(command) is not None} if adapter is not None else {}),
         "authoring_cgroup_operational": _cgroup_operational(Path(authoring_cgroup_root)),
         "run_root_outside_repo": not Path(run_root).resolve().is_relative_to(DEFAULT_PROJECT_ROOT),
     }

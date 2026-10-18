@@ -7,10 +7,8 @@ from types import MappingProxyType
 from typing import Protocol
 
 from aichiver.extract.primitives.lexical import (
-    grapheme_clusters,
-    lexical_words,
-    normalize_text,
-    word_phrases,
+    balanced_tokens,
+    lexical_feature_tokens,
 )
 from aichiver.learning.discovery.features import FEATURE_INDEX_LIMIT, FeatureNamespace
 from aichiver.learning.feature_keys import (
@@ -22,7 +20,7 @@ from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.parsing.primitives.link_context import LinkDomContext
 
 
-HTML_LINK_FEATURE_SCHEMA_VERSION = 2
+HTML_LINK_FEATURE_SCHEMA_VERSION = 3
 MAX_FEATURE_TEXT_CHARS = 512
 
 _NAMESPACE_BUDGET = {
@@ -39,7 +37,7 @@ MAX_HTML_LINK_FEATURES = sum(_NAMESPACE_BUDGET.values())
 HTML_LINK_FEATURE_SCHEMA = MappingProxyType(
     {
         "version": HTML_LINK_FEATURE_SCHEMA_VERSION,
-        "normalization": "nfkc-casefold-lexical-v1",
+        "normalization": "nfkc-casefold-icu-words-v2",
         "identity": "reversible-utf8-frame-v1",
         "feature_index_limit": FEATURE_INDEX_LIMIT,
         "max_feature_value_bytes": FEATURE_KEY_MAX_VALUE_BYTES,
@@ -67,21 +65,6 @@ class HtmlLinkEvidence(Protocol):
 class LinkFeatureVector:
     indices: tuple[int, ...]
     schema_version: int = HTML_LINK_FEATURE_SCHEMA_VERSION
-
-    def __post_init__(self) -> None:
-        if self.schema_version != HTML_LINK_FEATURE_SCHEMA_VERSION:
-            raise ValueError("unsupported HTML link feature schema")
-        if tuple(sorted(set(self.indices))) != self.indices:
-            raise ValueError("feature indices must be sorted and unique")
-        if len(self.indices) > MAX_HTML_LINK_FEATURES:
-            raise ValueError("HTML link feature vector exceeds its fixed budget")
-        if any(
-            isinstance(index, bool)
-            or not isinstance(index, int)
-            or not 0 <= index < FEATURE_INDEX_LIMIT
-            for index in self.indices
-        ):
-            raise ValueError("feature indices are outside the fixed hash space")
 
 
 def extract_html_link_features(
@@ -117,22 +100,23 @@ def extract_html_link_features(
         f"path:{depth}:{tag}" for depth, tag in enumerate(dom.tag_path)
     )
 
-    anchor_tokens = _text_features(evidence.anchor_text)
+    domain_terms = () if matcher is None else matcher.domain_terms
+    anchor_tokens = _text_features(evidence.anchor_text, domain_terms=domain_terms)
     by_namespace[FeatureNamespace.ANCHOR].extend(anchor_tokens)
     by_namespace[FeatureNamespace.CONTEXT_LEFT].extend(
-        _text_features(getattr(evidence, "left_context", None))
+        _text_features(evidence.left_context, domain_terms=domain_terms)
     )
     by_namespace[FeatureNamespace.CONTEXT_RIGHT].extend(
-        _text_features(getattr(evidence, "right_context", None))
+        _text_features(evidence.right_context, domain_terms=domain_terms)
     )
     context = by_namespace[FeatureNamespace.CONTEXT]
     context.extend(
         f"surrounding:{feature}"
-        for feature in _text_features(evidence.surrounding_text)
+        for feature in _text_features(evidence.surrounding_text, domain_terms=domain_terms)
     )
     context.extend(
         f"container:{feature}"
-        for feature in _text_features(getattr(evidence, "container_text", None))
+        for feature in _text_features(evidence.container_text, domain_terms=domain_terms)
     )
 
     interactions = by_namespace[FeatureNamespace.INTERACTION]
@@ -156,7 +140,7 @@ def extract_html_link_features(
                 part
                 for part in (
                     evidence.surrounding_text,
-                    getattr(evidence, "container_text", None),
+                    evidence.container_text,
                 )
                 if part
             ),
@@ -164,11 +148,9 @@ def extract_html_link_features(
 
     indices: set[int] = set()
     for namespace, values in by_namespace.items():
-        for value in _unique(values)[: _NAMESPACE_BUDGET[namespace]]:
-            try:
-                indices.add(link_feature_index(namespace, value))
-            except ValueError:
-                continue
+        valid = (value for value in values if len(value.encode("utf-8")) <= FEATURE_KEY_MAX_VALUE_BYTES)
+        for value in balanced_tokens(valid, _NAMESPACE_BUDGET[namespace]):
+            indices.add(link_feature_index(namespace, value))
     return LinkFeatureVector(tuple(sorted(indices)))
 
 
@@ -186,26 +168,13 @@ def link_feature_index(namespace: FeatureNamespace, value: str) -> int:
     )
 
 
-def _text_features(value: str | None) -> list[str]:
-    normalized = normalize_text((value or "")[:MAX_FEATURE_TEXT_CHARS])
-    if not normalized:
-        return []
-    features: list[str] = []
-    words = lexical_words(normalized)
-    features.extend(f"word:{word.value}" for word in words)
-    features.extend(f"phrase:{phrase}" for phrase in word_phrases(normalized))
-    for word in words:
-        if not word.no_space:
-            continue
-        clusters = grapheme_clusters(word.value)
-        for size in range(2, 5):
-            if len(clusters) < size:
-                break
-            features.extend(
-                "ngram:" + "".join(clusters[start : start + size])
-                for start in range(len(clusters) - size + 1)
-            )
-    return _unique(features)
+def _text_features(value: str | None, *, domain_terms: tuple[str, ...] = ()) -> tuple[str, ...]:
+    return lexical_feature_tokens(
+        (value or "")[:MAX_FEATURE_TEXT_CHARS],
+        domain_terms=domain_terms,
+        limit=64,
+        max_token_bytes=FEATURE_KEY_MAX_VALUE_BYTES - len("surrounding:"),
+    )
 
 
 def _append_keyword_features(
@@ -240,10 +209,6 @@ def _source_direct_bucket(value: int | None) -> str:
     if bounded <= 80:
         return "61-80"
     return "81-100"
-
-
-def _unique(values: list[str]) -> list[str]:
-    return list(dict.fromkeys(values))
 
 
 __all__ = [

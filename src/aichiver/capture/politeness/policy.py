@@ -1,6 +1,8 @@
 """Per-apex quota policy, changed in the caller's transaction."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
@@ -39,6 +41,7 @@ class DirectRateLimits:
         self.defaults = defaults
 
     def get(self, apex_hostname: str) -> dict:
+        """Return source, windows (capacity/used_cost/remaining_cost/resets_in_seconds), and request_costs."""
         if self.defaults is None:
             raise RuntimeError("HTTP quota backend is unavailable")
         apex = extract_apex_domain(f"https://{apex_hostname}/")
@@ -61,7 +64,15 @@ class DirectRateLimits:
         return {"apex_hostname": apex, "source": "default" if override is None else "override", "windows": result,
                 "request_costs": {"document_or_extensionless": DOCUMENT_REQUEST_COST, "known_asset_extension": OTHER_REQUEST_COST}}
 
-    def set(self, apex_hostname: str, windows) -> dict:
+    def set(self, apex_hostname: str, windows: Sequence[tuple[int, int]] | None) -> dict:
+        """Set [(duration_seconds, capacity_in_cost_units), ...]; None restores defaults.
+
+        Example: http.set_rate_limit('example.org', [(60, 100)]) permits ten
+        document requests per minute (document cost 10, known asset cost 1).
+        Use 1..16 unique positive durations and capacities >= 10, else ValueError.
+        Returns get_rate_limit's policy/usage view. Changes apply after this call
+        commits; current counters persist. RuntimeError if quota is unavailable.
+        """
         if self.defaults is None:
             raise RuntimeError("HTTP quota backend is unavailable")
         apex = extract_apex_domain(f"https://{apex_hostname}/")

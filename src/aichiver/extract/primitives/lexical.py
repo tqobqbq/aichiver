@@ -1,16 +1,8 @@
-"""Shared, language-neutral lexical primitives for visible text.
+"""Shared ICU words, graphemes and exact domain-term spans for visible text.
 
-The crawler does not need a language-specific tokenizer in its hot path.  It
-does need one stable Unicode boundary layer, though: all consumers must agree
-on normalization, word boundaries and what a character means for scripts that
-do not use spaces.  This module deliberately exposes small deterministic
-building blocks rather than a learned vocabulary.
-
-``regex`` is used for UAX #29 extended grapheme clusters (``\\X``).  Word
-boundaries are deliberately punctuation-safe; a separate compact-run view is
-available for mixed scripts such as ``第2章`` without allowing ``foo-bar`` to
-become one n-gram stream.  No URL or HTML attribute is ever passed through
-this module.
+ICU supplies multilingual base words. Domain terms add complete phrases without
+removing the base words, so changing the lexicon never rewrites existing feature
+identities. All offsets refer to normalized Python text, including non-BMP text.
 """
 
 from __future__ import annotations
@@ -21,6 +13,7 @@ from heapq import merge
 from typing import Iterable, Iterator, Literal
 
 import regex
+from icu import BreakIterator, Locale
 
 from aichiver.extract.primitives.unicode_scripts import has_no_space_content
 
@@ -30,7 +23,6 @@ TermMatchMode = Literal["word", "phrase", "no_space", "literal"]
 _WHITESPACE_RE = regex.compile(r"\s+", regex.VERSION1)
 _HORIZONTAL_SPACE_RE = regex.compile(r"\h+", regex.VERSION1)
 _LINE_BREAK_RE = regex.compile(r"\R", regex.VERSION1)
-_GRAPHEME_RE = regex.compile(r"\X", regex.VERSION1)
 _WORD_RE = regex.compile(r"[^\W_]+", regex.VERSION1)
 
 
@@ -68,19 +60,53 @@ def grapheme_clusters(value: str | None) -> tuple[str, ...]:
     """Return UAX #29 extended grapheme clusters after normalization."""
 
     normalized = normalize_text(value)
-    return tuple(_GRAPHEME_RE.findall(normalized))
+    return tuple(normalized[start:end] for start, end in grapheme_spans(normalized))
 
 
-def lexical_words(value: str | None) -> tuple[LexicalWord, ...]:
-    """Extract bounded word-like runs, splitting adjacent scripts safely.
+def _icu_spans(text: str, *, words: bool = False) -> Iterator[tuple[int, int]]:
+    iterator = (
+        BreakIterator.createWordInstance(Locale.getRoot())
+        if words else BreakIterator.createCharacterInstance(Locale.getRoot())
+    )
+    iterator.setText(text)
+    # ICU offsets use UTF-16 code units. BMP-only text needs no offset map.
+    offsets = None
+    if any(ord(char) > 0xFFFF for char in text):
+        offsets = [0]
+        for index, char in enumerate(text):
+            if ord(char) > 0xFFFF:
+                offsets.append(index)
+            offsets.append(index + 1)
+    start = iterator.first()
+    for end in iterator:
+        if not words or iterator.getRuleStatus() >= 100:
+            yield (start, end) if offsets is None else (offsets[start], offsets[end])
+        start = end
 
-    ``regex`` may return a single run for ``中文hello``.  Splitting that run
-    by grapheme cluster rather than code point keeps combining marks and ZWJ
-    sequences attached to their base while still giving the model separate
-    script evidence.
-    """
 
-    return _lexical_words_normalized(normalize_text(value))
+def grapheme_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Yield complete ICU grapheme spans without normalizing or changing offsets."""
+
+    yield from _icu_spans(text)
+
+
+def lexical_words(
+    value: str | None, *, domain_terms: Iterable[str] = (), preserve_newlines: bool = False,
+) -> tuple[LexicalWord, ...]:
+    """Return ICU base words and optional complete, overlapping domain terms."""
+
+    normalized = normalize_text(value, preserve_newlines=preserve_newlines)
+    base = _lexical_words_normalized(normalized)
+    terms = tuple(domain_terms)
+    if not terms:
+        return base
+    indexed = {(word.start, word.end): word for word in base}
+    for span in term_occurrence_spans(normalized, terms, overlapping=True, preserve_newlines=preserve_newlines):
+        indexed.setdefault(
+            (span.start, span.end),
+            LexicalWord(span.term, span.start, span.end, has_no_space_content(span.term)),
+        )
+    return tuple(indexed[key] for key in sorted(indexed))
 
 
 def _lexical_words_normalized(normalized: str) -> tuple[LexicalWord, ...]:
@@ -88,37 +114,101 @@ def _lexical_words_normalized(normalized: str) -> tuple[LexicalWord, ...]:
         return ()
 
     words: list[LexicalWord] = []
-    for match in _WORD_RE.finditer(normalized):
-        value = match.group(0)
-        if not any(char.isalnum() for char in value):
-            continue
-        clusters = _GRAPHEME_RE.finditer(value)
-        run_start = match.start()
-        run_kind = has_no_space_content(next(clusters).group(0))
-        for cluster in clusters:
-            next_kind = has_no_space_content(cluster.group(0))
-            if next_kind == run_kind:
+    clusters = iter(grapheme_spans(normalized))
+    cluster = next(clusters, None)
+    for start, end in _icu_spans(normalized, words=True):
+        # Keep punctuation a hard feature boundary even where ICU treats an
+        # apostrophe or connector as part of an alphabetic word.
+        for match in _WORD_RE.finditer(normalized, start, end):
+            if not any(char.isalnum() for char in match.group()):
                 continue
-            end = match.start() + cluster.start()
-            words.append(
-                LexicalWord(
-                    value=normalized[run_start:end],
-                    start=run_start,
-                    end=end,
-                    no_space=run_kind,
-                )
-            )
-            run_start = end
-            run_kind = next_kind
-        words.append(
-            LexicalWord(
-                value=normalized[run_start:match.end()],
-                start=run_start,
-                end=match.end(),
-                no_space=run_kind,
-            )
-        )
+            while cluster is not None and cluster[1] <= match.start():
+                cluster = next(clusters, None)
+            run_start = match.start()
+            run_kind = has_no_space_content(normalized[cluster[0]:cluster[1]])
+            while cluster is not None and cluster[0] < match.end():
+                left, right = cluster
+                next_kind = has_no_space_content(normalized[left:right])
+                if next_kind != run_kind:
+                    words.append(LexicalWord(normalized[run_start:left], run_start, left, run_kind))
+                    run_start, run_kind = left, next_kind
+                cluster = next(clusters, None)
+            words.append(LexicalWord(normalized[run_start:match.end()], run_start, match.end(), run_kind))
     return tuple(words)
+
+
+def balanced_tokens(values: Iterable[str], limit: int) -> tuple[str, ...]:
+    """Select distinct tokens across the complete span, with deterministic ends."""
+
+    distinct = tuple(dict.fromkeys(values))
+    if len(distinct) <= limit:
+        return distinct
+    if limit <= 0:
+        return ()
+    if limit == 1:
+        return (distinct[len(distinct) // 2],)
+    return tuple(distinct[index * (len(distinct) - 1) // (limit - 1)] for index in range(limit))
+
+
+def no_space_ngrams(value: str | None, *, limit: int) -> tuple[str, ...]:
+    """Balanced 2–4 grapheme fallback across words, sizes and text positions."""
+
+    normalized = normalize_text(value)
+    streams: dict[int, list[str]] = {2: [], 3: [], 4: []}
+    run: list[str] = []
+
+    def flush() -> None:
+        for size, tokens in streams.items():
+            tokens.extend("".join(run[start:start + size]) for start in range(len(run) - size + 1))
+        run.clear()
+
+    for start, end in grapheme_spans(normalized):
+        cluster = normalized[start:end]
+        if has_no_space_content(cluster):
+            run.append(cluster)
+        else:
+            flush()
+    flush()
+    # Equal slots for each length; unused slots are offered to the remaining
+    # streams. Sampling within a stream sees the entire text, not just its head.
+    distinct = {size: tuple(dict.fromkeys(tokens)) for size, tokens in streams.items()}
+    budgets = {size: 0 for size in streams}
+    while sum(budgets.values()) < limit:
+        progressed = False
+        for size, tokens in distinct.items():
+            if budgets[size] < len(tokens) and sum(budgets.values()) < limit:
+                budgets[size] += 1
+                progressed = True
+        if not progressed:
+            break
+    return tuple(token for size, tokens in distinct.items() for token in balanced_tokens(tokens, budgets[size]))
+
+
+def lexical_feature_tokens(
+    value: str | None, *, domain_terms: Iterable[str] = (), limit: int = 64,
+    max_token_bytes: int = 112,
+) -> tuple[str, ...]:
+    """One bounded word/phrase/domain/fallback contract shared by text fields."""
+
+    normalized = normalize_text(value)
+    channels = (
+        tuple(f"word:{word.value}" for word in lexical_words(normalized)),
+        tuple(f"phrase:{phrase}" for phrase in word_phrases(normalized)),
+        tuple(f"domain:{span.term}" for span in term_occurrence_spans(normalized, domain_terms)),
+        tuple(f"ngram:{gram}" for gram in no_space_ngrams(normalized, limit=limit)),
+    )
+    channels = tuple(tuple(dict.fromkeys(token for token in tokens if len(token.encode('utf-8')) <= max_token_bytes)) for tokens in channels)
+    budgets = [0] * len(channels)
+    while sum(budgets) < limit:
+        progressed = False
+        for index, tokens in enumerate(channels):
+            if budgets[index] < len(tokens) and sum(budgets) < limit:
+                budgets[index] += 1
+                progressed = True
+        if not progressed:
+            break
+    selected = tuple(balanced_tokens(tokens, count) for tokens, count in zip(channels, budgets))
+    return tuple(tokens[position] for position in range(max(budgets, default=0)) for tokens in selected if position < len(tokens))
 
 
 
@@ -200,14 +290,10 @@ def term_occurrence_counts(
     )
     if not normalized_terms:
         return {}
-    normalized_text = normalize_text(text)
-    if not normalized_text:
-        return {term: 0 for term in normalized_terms}
-    words = lexical_words(normalized_text)
-    return {
-        term: sum(1 for _ in _term_spans_normalized(normalized_text, term, words))
-        for term in normalized_terms
-    }
+    counts = {term: 0 for term in normalized_terms}
+    for span in term_occurrence_spans(text, normalized_terms):
+        counts[span.term] += 1
+    return counts
 
 
 def term_occurrence_spans(
@@ -235,11 +321,11 @@ def term_occurrence_spans(
         raise ValueError("terms must contain no line breaks")
     if not normalized_text or not normalized_terms:
         return
-    words = _lexical_words_normalized(normalized_text)
-    boundaries = bytearray(len(normalized_text) + 1)
-    boundaries[0] = 1
-    for match in _GRAPHEME_RE.finditer(normalized_text):
-        boundaries[match.end()] = 1
+    words = (
+        _lexical_words_normalized(normalized_text)
+        if preserve_newlines else lexical_words(normalized_text)
+    )
+    boundaries = _term_boundaries(normalized_text)
 
     def matches(term: str) -> Iterator[TermSpan]:
         previous_end = -1
@@ -263,20 +349,18 @@ def term_occurrence_spans(
     )
 
 
-def any_terms_match(text: str | None, terms: tuple[str, ...] | list[str]) -> bool:
-    """Match many terms while tokenizing the input text only once."""
-
-    normalized_text = normalize_text(text)
-    if not normalized_text:
-        return False
-    words = lexical_words(normalized_text)
-    for term in terms:
-        normalized_term = normalize_text(term)
-        if normalized_term and next(
-            _term_spans_normalized(normalized_text, normalized_term, words), None,
-        ) is not None:
-            return True
-    return False
+def _term_boundaries(text: str) -> bytearray:
+    boundaries = bytearray(len(text) + 1)
+    boundaries[0] = 1
+    previous_alpha = False
+    for start, end in grapheme_spans(text):
+        cluster = text[start:end]
+        alphabetic = any(char.isalnum() for char in cluster) and not has_no_space_content(cluster)
+        if alphabetic and previous_alpha:
+            boundaries[start] = 0
+        boundaries[end] = 1
+        previous_alpha = alphabetic
+    return boundaries
 
 
 def lexical_tokens(
@@ -288,30 +372,30 @@ def lexical_tokens(
 ) -> list[str]:
     """Compact token stream used by readable-text density evidence.
 
-    The default emits each full run plus bigrams.
+    The default emits ICU base words plus adjacent no-space bigrams, including
+    unknown characters that ICU necessarily emits as separate words.
     """
 
     if min_no_space_n < 1 or max_no_space_n < min_no_space_n:
         raise ValueError("no-space n-gram bounds are invalid")
-    result: list[str] = []
-    for word in lexical_words(value):
-        result.append(word.value)
-        if not include_no_space_ngrams or not word.no_space:
-            continue
-        clusters = tuple(_GRAPHEME_RE.findall(word.value))
-        if len(clusters) > max_no_space_n:
-            result.extend(
-                _ngrams_for_word(
-                    word.value,
-                    min_n=min_no_space_n,
-                    max_n=max_no_space_n,
-                )
-            )
+    normalized = normalize_text(value)
+    result = [word.value for word in lexical_words(normalized)]
+    if not include_no_space_ngrams:
+        return result
+    base_values = set(result)
+    run: list[str] = []
+    for start, end in (*grapheme_spans(normalized), (len(normalized), len(normalized))):
+        cluster = normalized[start:end]
+        if has_no_space_content(cluster):
+            run.append(cluster)
+        elif run:
+            result.extend(token for token in _ngrams_for_word("".join(run), min_n=min_no_space_n, max_n=max_no_space_n) if token not in base_values)
+            run.clear()
     return result
 
 
 def _ngrams_for_word(value: str, *, min_n: int, max_n: int) -> Iterator[str]:
-    clusters = tuple(_GRAPHEME_RE.findall(value))
+    clusters = grapheme_clusters(value)
     if min_n < 1 or max_n < min_n:
         raise ValueError("grapheme n-gram bounds are invalid")
     for n in range(min_n, max_n + 1):
@@ -393,11 +477,14 @@ __all__ = [
     "LexicalWord",
     "TermMatchMode",
     "TermSpan",
-    "any_terms_match",
+    "balanced_tokens",
     "grapheme_clusters",
+    "grapheme_spans",
     "lexical_tokens",
+    "lexical_feature_tokens",
     "lexical_words",
     "normalize_text",
+    "no_space_ngrams",
     "term_match_mode",
     "term_occurrence_counts",
     "term_occurrence_spans",
