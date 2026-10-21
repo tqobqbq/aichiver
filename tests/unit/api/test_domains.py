@@ -16,6 +16,7 @@ def _domain_view(*, apex_id: int, hostname: str) -> DomainView:
         site_ai_package_id=0,
         pending_site_ai_package_id=None,
         site_ai_package_waiting=False,
+        route_state="ready",
         success_count=40,
         failure_count=5,
         automatic_authoring_count=1,

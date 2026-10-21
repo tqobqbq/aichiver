@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from aichiver.archive.artifacts.factory import build_artifact_storage
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.capture.request_cost import request_cost_for_url
-from aichiver.crawl.blacklist import ApexBlacklist
 from aichiver.crawl.learning.page_rewards import resolve_authoritative_page_rewards
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
@@ -25,7 +24,6 @@ class HostResources:
     http: DirectHttpClient
     browser: DirectBrowserClient
     storage: LocalArtifactStorage
-    url_blacklist: ApexBlacklist
 
     def close(self) -> None:
         try:
@@ -35,8 +33,6 @@ class HostResources:
 
 
 def build_host_resources(*, session_factory, layout, settings) -> HostResources:
-    with session_factory() as session:
-        blacklist = ApexBlacklist.load(session)
     timeout = settings.default_request_timeout_seconds
     proxy_routes = parse_proxy_pool(settings.site_ai_authoring_proxy_pool_json.get_secret_value())
     return HostResources(
@@ -47,7 +43,6 @@ def build_host_resources(*, session_factory, layout, settings) -> HostResources:
         ),
         DirectBrowserClient(timeout_seconds=timeout, proxy_routes=proxy_routes),
         build_artifact_storage(settings),
-        blacklist,
     )
 
 
@@ -60,7 +55,7 @@ def production_environment_factory(resources: HostResources, *, learning=None, t
         return ProductionRunEnvironment(
             snapshot, runtime=runtime, session_factory=resources.session_factory,
             layout=resources.layout, http=resources.http, browser=resources.browser,
-            storage=resources.storage, url_blacklist=resources.url_blacklist,
+            storage=resources.storage,
             page_rewards=resolve_authoritative_page_rewards,
             learning=learning, reserve_http=reserve_http,
             rate_limit_windows=None if throttle is None else throttle.windows,

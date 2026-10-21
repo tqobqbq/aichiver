@@ -173,7 +173,7 @@ def _compatible_header(file: BinaryIO, name: ModelFamilyName) -> dict[str, objec
         "bootstrap_contract": BOOTSTRAP_CONTRACT,
         "hyperparameters": [DEFAULT_ALPHA, DEFAULT_BETA, DEFAULT_L1, DEFAULT_L2],
         "member_count": DEFAULT_MEMBER_COUNT,
-        "class_count": 1 if name is ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION else 3,
+        "class_count": name.class_count,
     }
     if any(header[key] != value for key, value in expected.items()):
         raise ValueError("checkpoint contract does not match the current family")

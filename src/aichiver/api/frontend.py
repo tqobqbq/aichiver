@@ -18,6 +18,7 @@ from aichiver.api.origin import same_origin
 from aichiver.api.request_body import read_bounded_request_body
 from aichiver.config import get_settings
 from aichiver.packages.contracts import (
+    CallDeferred,
     PackageCallFailed,
     PackageCallTimedOut,
     PackageCellCrashed,
@@ -142,6 +143,10 @@ async def _call_frontend(
             status_code=503,
             detail="frontend_unavailable" if read else "action_outcome_indeterminate",
         ) from exc
+    if isinstance(result, CallDeferred):
+        if read:
+            return RenderResult(body=b"Script maintenance in progress.", media_type="text/plain", status_code=503)
+        return FrontendActionResult(payload={"status": "maintenance", "route_state": result.state}, status_code=503)
     return result
 
 
@@ -197,7 +202,7 @@ def revision_frontend_asset(
 
     etag = _asset_etag(package_revision, asset.relative_path)
     headers = _static_headers(asset.relative_path, asset.spa_fallback)
-    if release.package_id == 0:
+    if release.package_id == 0 and release.revision == "deployment":
         # A deployment revision is constant across restarts; it cannot validate
         # cached bytes from a previous application deployment.
         headers["Cache-Control"] = "no-store"
@@ -310,6 +315,8 @@ async def _action_request(request: Request) -> FrontendActionRequest:
             or not parsed.action.isidentifier()
             or parsed.action.startswith("_")
             or keyword.iskeyword(parsed.action)
+            # frontend.read serves GET reads; an action of that name would run as a read.
+            or parsed.action == "read"
         ):
             raise ValueError("action must name a public Python function")
         return parsed

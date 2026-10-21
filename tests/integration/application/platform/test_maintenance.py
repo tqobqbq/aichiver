@@ -74,9 +74,9 @@ def store(tmp_path: Path) -> _Store:
 
 def _seed_database(session_factory: sessionmaker[Session], store: _Store) -> None:
     with session_factory() as db:
-        db.add(SiteAiPackage(id=0, is_active=True))
+        db.add(SiteAiPackage(id=0))
         db.add(SiteAiPackage(
-            id=PACKAGE_ID, is_active=True, current_commit_oid=store.current,
+            id=PACKAGE_ID, current_commit_oid=store.current,
             frontend_registered_name="console",
         ))
         apexes = [ApexDomain(apex_hostname=name, site_ai_package_id=0) for name in ("a.example", "b.example")]
@@ -88,7 +88,7 @@ def _seed_database(session_factory: sessionmaker[Session], store: _Store) -> Non
                 operation=LlmOperation.CHANGE, state=LlmState.AWAITING_REVIEW, candidate_commit_oid=store.candidate,
             ),
             LlmJob(
-                id=FINISHED_JOB_ID, apex_domain_id=apexes[1].id, target_package_id=None, claim_epoch=1,
+                id=FINISHED_JOB_ID, apex_domain_id=apexes[1].id, target_package_id=PACKAGE_ID, claim_epoch=1,
                 operation=LlmOperation.CREATE, state=LlmState.SUCCEEDED, candidate_commit_oid=store.finished,
             ),
         ])
@@ -148,3 +148,27 @@ def test_a_failed_step_is_reported_and_the_rerun_finishes(
 
     assert (rerun["status"], rerun["failed"]) == ("completed", [])
     assert _export_revisions(store) == sorted((store.current, store.candidate))
+
+
+def test_published_zero_is_retained_and_its_deployment_cache_is_reclaimed(
+    store: _Store, postgres_session_factory: sessionmaker[Session], tmp_path: Path,
+) -> None:
+    _seed_database(postgres_session_factory, store)
+    store.repository.retain_revision(0, store.finished)
+    published = store.exports.materialize(package_id=0, commit_oid=store.finished)
+    source = tmp_path / "zero-static"
+    source.mkdir()
+    (source / "index.html").write_text("published zero")
+    store.frontend.materialize(
+        package_id=0, source_root=tmp_path,
+        registration=FrontendRegistrationIdentity("shared", "zero-static"),
+        package_revision=store.finished,
+    )
+    with postgres_session_factory.begin() as db:
+        package = db.get(SiteAiPackage, 0)
+        package.current_commit_oid = store.finished
+        package.frontend_registered_name = "shared"
+    assert _run(store, postgres_session_factory)["status"] == "completed"
+    assert published.source.is_dir()
+    assert store.frontend.revisions(0) == [store.finished]
+    assert store.frontend.resolve(0, store.finished, "").path.read_text() == "published zero"

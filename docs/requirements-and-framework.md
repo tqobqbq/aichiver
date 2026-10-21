@@ -59,23 +59,24 @@ package 拥有站点抓取、发现、自建业务表、归档、render、period
 锁、取消及环境差异后验证的架构调整，不作为可直接删除项，见[第六轮方案](2026-10-16-sixth-simplification-plan.md)。
 
 主流程保留运行监督、共享资源、一致性、必要调度结算和发布；抓取、解析、发现、归档、periodic/frontend 业务尽量由
-package 编排。每个 package 至多一个常驻脚本进程（Cell），从预热的模板进程 fork，加载 exact revision 后按 FIFO
-一次执行一个调用；不同 package 并行。Cell 总数超过软目标时按 LRU 退役空闲 Cell，忙的 Cell 不退役；此外只在取消/超时、
-崩溃、drain、revision 变化和关闭时结束。AppResources 唯一持有 Engine/session factory、HTTP transport/连接池、
-browser 管理器、Artifact storage 和 Learning 模型；Session、根事务、cookie、browser context、scratch 和 cancellation
-属于每次调用。
+package 编排；默认流程的通用页面分析在宿主处理。每个 package 至多一个常驻脚本进程（Cell），从预热的模板进程 fork，加载 exact revision 后按 FIFO
+启动写入口：process_url 并发上限为 router.PROCESS_URL_CONCURRENCY（默认 1），periodic 与 frontend action 独占执行。render、admission
+与 frontend.read 是只读入口，不进入 FIFO，可与该 package 的任何调用并行。revision 只在启动 Cell 时解析，activation 与删除都在 drain
+内退役 Cell。Cell 总数超过软目标时按 LRU 退役空闲 Cell，忙的 Cell 不退役；此外只在无响应取消/超时、崩溃、drain 和关闭时结束。AppResources 唯一持有 Engine/session factory、HTTP transport/连接池、
+browser 管理器、Artifact storage 和 Learning 模型；Session 与阶段控制、cookie、browser context、scratch 和 cancellation
+按并发任务隔离；子任务共用入口调用的 scratch。
 
 宿主以 `register("name")` 注册接口，统一 SDK 以 `f = expose("name")` 声明代理；导入不通信，Cell 绑定进程的 client，
 每次调用绑定调用令牌，宿主只接受当前调用的请求。package 没有 `ctx`：入口只收关键字业务参数，宿主能力全部是自动作用于
 当前调用的 SDK 模块函数，`site_package_sdk.current` 提供本次调用的 scratch/resources/deadline。
-每条 Pipe 使用单次 pickle 编码及 `send_bytes/recv_bytes`，一个同步调用栈；固定 admission callback 一次带整批 URL，
-可在栈内继续调用 SDK，不并发多路复用，不同 Cell 的连接并发处理。模块全局变量会在同一 Cell 的调用之间存活，
+每条连接使用单次 pickle 编码及 `send_bytes/recv_bytes`，按调用、任务和请求标识多路复用；固定 admission callback 一次带整批 URL，
+可在原任务的事务上下文中继续调用 SDK，其他任务的请求独立处理。模块全局变量会在同一 Cell 的调用之间存活，
 只能作为删除后不影响结果的缓存。
 本轮不使用共享内存，不生成 `.pyi`；接口签名与说明服务于模型文档。纯计算保留在脚本侧。
 详细决定及实施清单见[常驻脚本进程与无 ctx SDK](2026-10-07-resident-cell-runtime-design.md)。
 
 package 是完全可信应用代码，可取得应用 DSN，导入标准库、第三方和 `aichiver.*`，访问网络、文件并创建额外连接或进程。
-通过 prompt 要求脚本使用 SDK，不新增权限或安全校验。SDK 是易用接口；`db` 绑定宿主本次根事务但不构成权限限制。
+通过 prompt 要求脚本使用 SDK，不新增权限或安全校验。SDK 是易用接口；`db` 使用宿主阶段事务但不构成权限限制。
 进程边界用于执行与清理，不保证秘密、网络或文件隔离。绕过 SDK 的效果不纳入受管理资源的清理保证。
 生成的在线 package 代码不得调用 LLM。
 
@@ -87,8 +88,8 @@ package 是完全可信应用代码，可取得应用 DSN，导入标准库、�
 
 | 文件 | 合同 |
 |---|---|
-| `router.py` | 同步 `select(url, function_name, kwargs)`，在 Cell 内选择对象并执行 |
-| `lifecycle.py` | 同步 `prepare()`、`trial()`，返回 `None` |
+| `router.py` | `select(url, function_name, kwargs)`，可返回协程，在 Cell 内选择对象并执行 |
+| `lifecycle.py` | `prepare()`、`trial()`，可为协程，返回 `None` |
 | `frontend.py`，可选 | 调用指定的公开模块函数 |
 | `periodic.py`，可选 | 调用 plan 指定的公开模块函数；绑定 apex 的 plan 传入 `apex_id` |
 | `frontend.json`，可选 | 解析 `name/static_root` 字符串，缺失即不注册 frontend |
@@ -99,12 +100,13 @@ router 在 Cell 启动时真实导入，需要的可选模块首次使用时导�
 
 ## 事务、source 与更新
 
-所有 live 正常返回均 COMMIT，包括 completed/skipped/deferred 和 render；异常 ROLLBACK。返回值须能在宿主 pickle 解码
-（builtin 与 SDK 值），在 COMMIT 前完整传回；不设类型白名单。业务调用处直接消费结果，再用自己的事务结算 processing/schedule。
+普通 live 运行按 SDK 阶段提交，包括 process_url、render、frontend 与 periodic；异常只回滚未完成阶段。
+validation/admission/lifecycle 保留外层事务。返回值须能在宿主 pickle 解码（builtin 与 SDK 值），在最终确认前完整传回；
+不设类型白名单，返回失败不撤销此前阶段。业务调用处直接消费结果，再用自己的事务结算 processing/schedule。
 
 package 提交与宿主后续结算之间允许崩溃，系统接受至少一次执行。package 使用站点原生 identity、唯一约束和幂等写法；
 不建立通用 operation ledger。COMMIT acknowledgement 不确定不能当作零副作用；网络、文件、sequence、subprocess、
-额外连接及持久 `current.resources()` 不随标准根事务回滚。
+额外连接及持久 `current.resources()` 不随数据库事务回滚。
 
 Package 0 属于主项目 deployment，revision 固定为 `deployment`，不配置或计算源码摘要。非零 source 使用共享 bare `packages.git`；数据库
 `site_ai_packages.current_commit_oid` 是 current source 唯一事实。candidate、review、activation 绑定 exact commit，
@@ -130,8 +132,8 @@ ID scanner 始终遍历 GET URL 表；队列只有一个 deque，ID 右入、已
 仅跳过当前轮。内存队列、fast evidence 丢失不丢失持久 URL。
 
 URL 只有通过目标 package 的 exact `True` admission 才可写入 frontier，未知 apex 先使用 Package 0。
-admission 按目标 package 批量：同 package 一次回调到本 Cell，跨 package 每个目标一次调用；目标事务与源调用事务独立。
-FIFO 下两个 package 的嵌套调用可能互相等待到 deadline，当前只记录不处理。
+admission 按目标 package 批量：同 package 一次回调到本 Cell，跨 package 每个目标一次只读调用；目标事务与源调用事务独立。
+只读调用不等待目标 package 的写调用，嵌套跨 package 调用因此不会在 FIFO 中互相等待。
 默认 HTML discovery 批量完成去重、admission、预测、普通准入和至多一次 fast 选择，assets 使用独立评分路径。
 
 fast selection 要求 `0 <= fast_feedback_probability < 1`，先独立抽样，再按 history priority 或均匀探索选择。
@@ -161,7 +163,7 @@ Template Tree 的 HTML 归纳、抽取、render 和 drift 检查继续保留。
 ## Capture、Periodic 与 Frontend
 
 内容只由 package 显式调用 SDK `archive`（含 `store_artifact`）保存。API、在线命令和 seed 必须经过 package，不能
-绕过 package 写正文。默认 manual GET/POST 调用 `capture_url`，package 可以调整保存行为或不保存。
+绕过 package 写正文。manual GET/POST 与自动调度统一调用 `process_url(request)`。package 按站点规则处理并返回处理状态和归档引用。
 普通网络获取本身不隐式创建 Capture。
 
 唯一第一方 CaptureWriter 统一 request/response 规范化、identity、锁、Artifact 和 Capture 写入。
@@ -169,7 +171,10 @@ Template Tree 的 HTML 归纳、抽取、render 和 drift 检查继续保留。
 `if_changed=True` 对相同 request identity 的规范化 bytes 与 metadata 比较后决定新增或复用。
 HTTP 从发送到读完正文、browser 从导航到取得快照的实测耗时随响应传递，排除配额等待、初始化、后处理和入库；
 纯合成内容网络耗时为零。Capture ID 使用抓取完成时刻，保留 10 ms 精度及碰撞递增带来的近似性。
-默认 hooks 复用同一归档实现，仍可在归档前处理响应或移除归档步骤。suppression 写入本次 package 根事务，异常随之回滚。
+默认 hooks 在 fetch 后立即归档原始响应，再后处理、解码和发现链接。归档、suppression 等数据库型 SDK 操作各自阶段提交，
+后续异常只回滚未完成阶段。相关业务 SQL 与进度用 `db.transaction()` 原子提交；块内不放 HTTP/archive，不嵌套。
+validation 整体回滚，activation prepare 与发布事实原子提交。失败回执在 SDK 返回前保存，本次已新建的 Capture 标记失败，
+复用的历史成功不改写；每个失败尝试只累计相应 apex 一次。
 selected canonical GET 的标准 fetch failure 必须在 package 回滚后仍独立保存；宿主使用 selection 冻结的 fetch 四字段
 baseline 做 CAS，并与 processing failure 在独立短事务中原子结算，不能覆盖较新的 fetch 事实。
 RunScope 保留受管理调用已确认的失败观察，宿主独立结算；调用中断不被猜测成 fetch failure。
@@ -186,6 +191,13 @@ Package 0 使用 `deployment`，启动时替换其物化文件，静态响应禁
 写操作失败或 outcome unknown 不自动重试。激活结果明确后回收非 current 文件；清理失败交给显式维护入口重试。
 
 `apex_blacklist` 保留独立表，不合并到 `apex_domains.status`。2026-10-04 用户撤回此前合并决定；现有 `banned` 状态仍保留。
+黑名单 API 按已有主域 ID 添加：先通过正常流程取消该主域的未完成生成任务，再将主域指向 package 0、清除等待绑定，
+停用绑定该主域的定时任务；原包已无其他主域使用时也停用其定时任务。不会删除脚本、归档或修改共享包源码。
+黑名单实时查询，添加后不需重启。发现链接的准入返回 false、sweep 跳过、显式 GET/POST 请求返回 skipped，
+不发请求、不增加失败计数；已开始的调用可完成。宿主路由不再把黑名单主域的调用交给任何 package，其归档的 package render 返回 404。移除只解除黑名单，不恢复原脚本绑定、定时计划或已取消任务。
+Discovery 首先判断网站是否涵盖主题内容或有助于发现相关页面；输出 `action`（create、reuse、wait、skip、blacklist）、
+`package_id`（仅 reuse）、`apex_id`（仅 wait）和理由。每个决定的理由都写入 job.resolution，create/reuse 的理由同时交给
+Authoring。充分证据表明整个主域无帮助时输出 blacklist：宿主结束该任务并加入黑名单，不生成候选。网络失败、单页无关和证据不足不能作为整域封禁依据。黑名单同时阻止人工/自动重新发起生成；须先解除。
 这些确认来源及阶段见[第二轮精简决定](2026-09-24-second-simplification-audit-and-decisions.md#3-本轮用户决定)。
 
 ## 自动 Authoring 与共享笔记
@@ -194,14 +206,29 @@ Package 0 使用 `deployment`，启动时替换其物化文件，静态响应禁
 计数事务在 apex 行锁下判断阈值，每次最多创建一个 job；已有未完成 job 时不重复创建。只有自动创建消耗 automatic count，
 失败/reject 不返还；人工 job 不受自动次数限制。空阈值关闭自动创建，修改策略不全表扫描。
 
-Workflow 状态只有 queued、generating、validating、awaiting_review、publishing、succeeded、failed、cancelled、rejected。
-AuthoringService 通过通用 LLMAdapter 工作，adapter/model/effort 在服务启动时固定，修改后重启 serve 生效。
+LLM 名额按严格优先级分配：运行故障修复（Package 0 最先）、已有候选的返修与人工修复、Discovery、新生成；同级按任务 ID。
+
+Workflow 状态与含义见[发布流程](rollout.md#current-与工作流事实)。
+AuthoringService 通过通用 LLMAdapter 工作，SceneExecutor 在每次 provider 调用前读取已保存的 profiles 和场景策略。
 LLM agent 就是本机 CLI：每个 turn 构造 argv，直接运行 `codex exec` 或 `claude --print`，Prompt 从 stdin 传入。
 两者使用各自本机 auth 与 settings，只附加 model、effort、输出 schema、事件格式和续接 session 等必要参数；
 Codex 另附模型 shell 的代理排除设置。不设工具调用或 token 上限，每个 turn 只有墙钟超时。
-统一配置为 `AICHIVER_SITE_AI_LLM_ADAPTER/MODEL/EFFORT`；默认 Codex/Luna/max，Claude 必须显式填写 model 和 effort。
+`AICHIVER_SITE_AI_LLM_ADAPTER/MODEL/EFFORT` 提供初始化默认值，实际调用使用数据库保存的完整执行策略。
 业务层提供 schema，CLI adapter 负责协议解析，共用进程管理和结果校验。恢复以宿主 checkpoint 为唯一依据；
 重启后 adapter/model/effort 改变时保留候选代码、任务 Prompt 和剩余时间，在新 CLI 会话继续，不跨 provider 传 session ID。
+
+生成与修复的规则正文按来源分工：prompt 写角色、访问边界、交付格式与终止合同，设计原则写设计与验收偏好，quickstart
+写步骤、命令与示例，`--api` 写接口及运行语义；模型输入不含编写指南与 Runtime 合同。确实续接同一 provider 会话时只发送场景说明、终止合同和
+TARGET CONTEXT，新会话总是收到完整 prompt。非 Package 0 候选根目录必须有固定小节的 `SITE_NOTES.md`；submit 的理由写明改动、
+验证与已知缺口。验证失败反馈包含错误类型、消息和限长的包内 traceback 帧；同一候选重复出现相同失败，或单回合超时，
+任务失败并保留工作区供显式续接。
+完整恢复上下文与实际发往适配器的请求分开保存，记录格式见[请求审计](rollout.md#prompt-与请求审计)。
+
+创建或复用 package 的 submit 可在 `bind_apexes` 声明同一业务的其他注册域。宿主在提交时按当前归属生成计划并保存到
+`llm_jobs.apex_bindings`；规范化后重复、本 job 自己的 apex 和已经属于目标包的项忽略，
+黑名单、有进行中生成任务或所在包有未完成 writer 的主域退回模型。activation 在同一事务中逐项核对：
+归属未变的绑定到本包，同时结束该主域排队或等待中的 Discovery；已变化的项跳过并记入 resolution。从其他生成包迁移主域只能经人工审核，
+迁出的包停用该主域的定时任务，不再绑定任何主域时一并停用包级定时任务；其业务表数据不迁移也不删除。
 
 正式 GLOBAL_NOTES 是唯一共享文件，无应用层大小上限、SHA、manifest 或版本历史，并且不进入 package source。
 默认 AUTO 在 LLM turn 后直接替换，不等待 validation 或 package review；MANUAL 只提供独立文本 diff 和 approve/reject。

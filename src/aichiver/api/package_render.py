@@ -12,16 +12,17 @@ from site_package_sdk import CaptureRef, RenderResult
 from aichiver.api.deps import app_resources, db_session
 from aichiver.api.origin import canonical_origin, request_uses_origin
 from aichiver.archive import queries as archive_queries
-from aichiver.db.models import ApexDomain, FullDomain, SiteAiPackage
+from aichiver.db.models import ApexBlacklistEntry, ApexDomain, FullDomain, SiteAiPackage
 from aichiver.request_identity import render_http_content_type
 from aichiver.config import Settings, get_settings
 from aichiver.packages.contracts import (
+    CallDeferred,
     PackageCallFailed,
     PackageRevisionChanged,
     PackageRuntimeError,
 )
-from aichiver.packages.context.packages import APEX_ROUTABLE
 from aichiver.packages.runtime import PackageRuntime
+from aichiver.packages.source.current import PACKAGE_ZERO_REVISION
 from aichiver.url_identity import canonical_wire_url
 
 router = APIRouter(tags=["site-ai-render"])
@@ -77,10 +78,12 @@ def render_package_capture(
                 select(
                     ApexDomain.site_ai_package_id,
                     SiteAiPackage.current_commit_oid,
+                    ApexBlacklistEntry.apex_domain_id.is_not(None).label("blacklisted"),
                 )
                 .join(FullDomain, FullDomain.apex_domain_id == ApexDomain.id)
                 .join(SiteAiPackage, SiteAiPackage.id == ApexDomain.site_ai_package_id)
-                .where(FullDomain.id == selection.url.full_domain_id, APEX_ROUTABLE)
+                .outerjoin(ApexBlacklistEntry, ApexBlacklistEntry.apex_domain_id == ApexDomain.id)
+                .where(FullDomain.id == selection.url.full_domain_id)
             ).one_or_none()
         except Exception as exc:
             raise HTTPException(
@@ -88,6 +91,9 @@ def render_package_capture(
             ) from exc
     finally:
         db.rollback()
+    # Blacklisted apexes keep their archive but render nothing.
+    if route is not None and route.blacklisted:
+        raise HTTPException(status_code=404, detail="capture_not_found")
     # A non-default package without a current commit cannot pin the revision a
     # cached Cell is serving, so it is not a render binding.
     if route is None or (
@@ -103,7 +109,7 @@ def render_package_capture(
             {"url": canonical, "capture": capture},
             url=canonical,
             expected_revision=(
-                None if route.site_ai_package_id == 0 else route.current_commit_oid
+                route.current_commit_oid or PACKAGE_ZERO_REVISION
             ),
         )
     except PackageRevisionChanged as exc:
@@ -118,6 +124,11 @@ def render_package_capture(
         raise HTTPException(
             status_code=503, detail="package_render_unavailable"
         ) from exc
+    if isinstance(result, CallDeferred):
+        result = RenderResult(
+            body=settings.package_render_maintenance_body.encode("utf-8"),
+            media_type="text/plain; charset=utf-8", status_code=503,
+        )
     if not isinstance(result, RenderResult):
         raise HTTPException(status_code=500, detail="invalid_package_render_result")
 

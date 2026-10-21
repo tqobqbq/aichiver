@@ -6,8 +6,9 @@ repair inject its complete text directly into their prompts. Independent accepta
 uses the same frozen version. The generator does not edit this document.
 
 [`global-notes.md`](global-notes.md) contains reusable cross-site or broad
-site-type lessons that supplement the prompt and authoring guide. Keep only
-lessons not already expressed there; prior-round candidates, reports and
+site-type lessons that supplement the design principles. Their maintenance requirements
+are defined by the principles; tool procedure and runtime semantics belong to the
+quickstart and SDK reference. Prior-round candidates, reports and
 site-specific answer caches are not authoring input.
 
 The generator edits only the working `GLOBAL_NOTES.md` at

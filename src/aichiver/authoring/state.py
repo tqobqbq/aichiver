@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from aichiver.db.enums import LlmOperation, LlmState
+from aichiver.db.enums import LlmOperation, LlmState, TERMINAL_LLM_STATES
 
-PACKAGE_ACTIVE = "active"
-PACKAGE_UPDATING = "updating"
 OP_SELECT = LlmOperation.SELECT
 OP_CREATE = LlmOperation.CREATE
 OP_REUSE = LlmOperation.REUSE
@@ -23,9 +21,13 @@ STATE_SUCCEEDED = LlmState.SUCCEEDED
 STATE_FAILED = LlmState.FAILED
 STATE_CANCELLED = LlmState.CANCELLED
 STATE_REJECTED = LlmState.REJECTED
-TERMINAL_JOB_STATES = frozenset({STATE_SUCCEEDED, STATE_FAILED, STATE_CANCELLED, STATE_REJECTED})
+STATE_DRAINING = LlmState.DRAINING
+STATE_CANCELLING = LlmState.CANCELLING
+STATE_WAITING_DEPENDENCY = LlmState.WAITING_DEPENDENCY
+TERMINAL_JOB_STATES = TERMINAL_LLM_STATES
 UNFINISHED_JOB_STATES = frozenset(LlmState) - TERMINAL_JOB_STATES
-CLAIMABLE_JOB_STATES = frozenset({STATE_QUEUED, STATE_GENERATING, STATE_VALIDATING, STATE_PUBLISHING, STATE_AWAITING_REVIEW})
+CLAIMABLE_JOB_STATES = UNFINISHED_JOB_STATES - {STATE_CANCELLING, STATE_WAITING_DEPENDENCY}
+WRITING_JOB_STATES = frozenset({STATE_GENERATING, STATE_VALIDATING, STATE_AWAITING_REVIEW, STATE_PUBLISHING, STATE_CANCELLING})
 ACTION_MODIFY = "modify"
 ACTION_REJECT = "reject"
 ACTION_ACCEPT = "accept"
@@ -44,6 +46,10 @@ class WorkflowConflict(WorkflowError):
     """A claim epoch, package binding or exact review identity changed."""
 
 
+class PackageWriterBusy(WorkflowConflict):
+    """Another unfinished job currently owns the target package."""
+
+
 class WorkflowInvariantError(WorkflowError):
     pass
 
@@ -51,7 +57,7 @@ class WorkflowInvariantError(WorkflowError):
 @dataclass(frozen=True, slots=True)
 class JobSnapshot:
     job_id: int
-    apex_domain_id: int
+    apex_domain_id: int | None
     target_package_id: int | None
     operation: LlmOperation
     state: LlmState
@@ -66,6 +72,13 @@ class JobSnapshot:
     review_scene: str | None = None
     review_rounds: int = 0
     manual_review_required: bool = False
+    wait_for_apex_id: int | None = None
+    apex_bindings: list[dict] | None = None
+
+    @property
+    def moves_apexes(self) -> bool:
+        """Whether its bindings take an apex from another generated package."""
+        return any(entry["from_package_id"] not in (None, 0) for entry in self.apex_bindings or ())
 
 
 @dataclass(frozen=True, slots=True)

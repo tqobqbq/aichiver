@@ -48,7 +48,7 @@ Operator action 与 resident coordinator 复用一个 control lock。请求持�
 
 本次 Operator 调用依次执行可选 seed、有界 frontier/periodic 调度、处理本次触发的自动 authoring job；
 独立 workflow 线程可能使 authoring 与抓取并发。
-Seed 使用当前包的 Router `capture_url`，通过唯一 `CaptureWriter` 建立普通 URL/Capture/Artifact 事实。
+Seed 使用当前包的 Router `process_url(request, analyze=True)`，通过唯一 `CaptureWriter` 建立普通 URL/Capture/Artifact 事实。
 `archive-url` 对应 `POST /api/archive/captures`；`seed-topic` 和 `periodic-run` 同样调用各自的窄 Operator endpoint。
 
 Frontier 按 ID 扫描把普通项放到 deque 尾部，fast-feedback 项放到头部；topic score 用于准入，不能重新排序已经准入的 URL。

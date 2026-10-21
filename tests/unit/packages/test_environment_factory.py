@@ -30,7 +30,6 @@ def test_runs_share_host_resources_but_own_separate_environments(
         "aichiver.db.session.build_session_factory",
         lambda *args, **kwargs: pytest.fail("runs must use the host database pool"),
     )
-    monkeypatch.setattr(package_runtime.ApexBlacklist, "load", classmethod(lambda _cls, _session: object()))
     monkeypatch.setattr(
         "aichiver.archive.artifacts.factory.get_settings",
         lambda: pytest.fail("host storage must use explicit settings"),
@@ -56,7 +55,7 @@ def test_runs_share_host_resources_but_own_separate_environments(
     first, second = (build(snapshot, runtime) for _ in range(2))
     try:
         assert first is not second
-        for name in ("session_factory", "layout", "http", "browser", "storage", "url_blacklist"):
+        for name in ("session_factory", "layout", "http", "browser", "storage"):
             assert getattr(first, name) is getattr(second, name) is getattr(resources, name)
         assert first.runtime is second.runtime is runtime
         assert first.learning_runtime is second.learning_runtime is learning

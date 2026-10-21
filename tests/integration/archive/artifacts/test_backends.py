@@ -46,7 +46,7 @@ def test_appends_and_reads_packfile_bytes(tmp_path, factory) -> None:
         second = storage.put_bytes(b"beta", db=db)
         db.commit()
 
-    assert (first, second) == (pack_artifact_id(1, 0), pack_artifact_id(1, 5))
+    assert (first, second) == (pack_artifact_id(0, 0), pack_artifact_id(0, 5))
     assert storage.get_bytes(first, 5) == b"alpha"
     assert storage.get_bytes(second, 4) == b"beta"
 
@@ -85,8 +85,8 @@ def test_each_dirty_packfile_is_synced_once_at_root_commit(tmp_path, factory, sy
         db.commit()
         db.commit()  # a later no-write commit syncs nothing
 
-    packfile = first_storage.path(1)
-    assert artifact_file_id(first) == artifact_file_id(second) == 1
+    packfile = first_storage.path(0)
+    assert artifact_file_id(first) == artifact_file_id(second) == 0
     assert syncs == {"files": [packfile], "directories": [packfile.parent]}
 
 
@@ -100,9 +100,9 @@ def test_rollback_leaves_an_unsynced_orphan_and_the_next_file_gets_a_new_id(tmp_
         adopted = storage.put_bytes(b"committed", db=db)
         db.commit()
 
-    assert (artifact_file_id(orphan), artifact_file_id(adopted)) == (1, 2)
-    assert storage.path(1).read_bytes() == b"rollback orphan"
-    assert syncs == {"files": [storage.path(2)], "directories": [storage.packfiles]}
+    assert (artifact_file_id(orphan), artifact_file_id(adopted)) == (0, 1)
+    assert storage.path(0).read_bytes() == b"rollback orphan"
+    assert syncs == {"files": [storage.path(1)], "directories": [storage.packfiles]}
 
 
 def test_nested_rollback_keeps_the_parents_pending_sync(tmp_path, factory, syncs) -> None:
@@ -113,7 +113,7 @@ def test_nested_rollback_keeps_the_parents_pending_sync(tmp_path, factory, syncs
         db.begin_nested().rollback()
         db.commit()
 
-    assert syncs["files"] == [storage.path(1)]
+    assert syncs["files"] == [storage.path(0)]
 
 
 @pytest.mark.parametrize("failure", ["files", "directories"])
@@ -145,7 +145,7 @@ def test_content_addressed_reuse_writes_the_payload_once(tmp_path, factory) -> N
         assert first.id == second.id
         assert db.query(Artifact).count() == 1
         assert db.query(ArtifactFile).one().written_bytes == len(b"same payload")
-    assert storage.packfile_sizes() == {1: len(b"same payload")}
+    assert storage.packfile_sizes() == {0: len(b"same payload")}
 
 
 def test_committed_reuse_does_not_wait_for_the_content_allocation_lock(tmp_path, factory) -> None:
@@ -184,7 +184,7 @@ def test_a_content_key_hit_reuses_the_identity_without_reading_the_packfile(tmp_
     with factory() as db:
         artifact = store_artifact(db, b"trusted payload", storage=storage)
         db.commit()
-        storage.path(1).unlink()
+        storage.path(artifact.file_id).unlink()
 
         assert store_artifact(db, b"trusted payload", storage=storage).id == artifact.id
         assert db.query(Artifact).count() == 1
@@ -210,7 +210,7 @@ def test_packfiles_roll_over_without_scanning_older_space(tmp_path, factory) -> 
         db.commit()
 
     assert ids == [
-        pack_artifact_id(1, 0), pack_artifact_id(2, 0), pack_artifact_id(2, 4),
-        pack_artifact_id(3, 0), pack_artifact_id(4, 0), pack_artifact_id(5, 0),
+        pack_artifact_id(0, 0), pack_artifact_id(1, 0), pack_artifact_id(1, 4),
+        pack_artifact_id(2, 0), pack_artifact_id(3, 0), pack_artifact_id(4, 0),
     ]
     assert storage.get_bytes(ids[-1], 13) == b"larger-than-8"

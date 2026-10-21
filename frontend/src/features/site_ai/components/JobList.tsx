@@ -10,7 +10,7 @@ import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/li
 import { humanizeStatus, statusTone } from '@/shared/lib/status';
 
 export const ACTIVE_JOB_STATES = new Set<SiteAiJobState>([
-  'queued', 'generating', 'validating', 'publishing',
+  'queued', 'waiting_dependency', 'draining', 'cancelling', 'generating', 'validating', 'publishing',
 ]);
 
 export const JobList = ({
@@ -67,7 +67,8 @@ export const JobList = ({
             >
               <div>
                 <strong>#{row.job_id} · {row.operation}</strong>
-                <small>apex {row.apex_domain_id} · package {row.target_package_id ?? 'undecided'}</small>
+                <small>apex {row.apex_domain_id ?? 'package scope'} · package {row.target_package_id ?? 'undecided'}</small>
+                {row.wait_for_apex_id != null && <small>Waiting for apex {row.wait_for_apex_id}</small>}
               </div>
               <span className={`pill ${statusTone(row.state)}`}>{humanizeStatus(row.state)}</span>
             </button>

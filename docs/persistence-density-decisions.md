@@ -46,7 +46,7 @@
 | URL 热冷 | `get_urls` 身份表 + `get_url_states` 1:1 状态表，已采用 |
 | Artifact ID | `(file_id << 40) | offset`；23-bit file ID + 40-bit offset，位置永久不变 |
 | 零号哨兵 | 一次性创建 ArtifactFile 0、空 Artifact 0 和 1-byte pack 0；容量允许时 file 0 从 offset 1 继续普通使用 |
-| 通用 ID | 不要求大于 0；代理主键 sequence 从列类型最小值起分配，`artifact_files` 例外从 1 起 |
+| 通用 ID | 不要求大于 0；代理主键 sequence 从列类型最小值起分配，`artifact_files/site_ai_packages` 例外从 0 起 |
 | 约束 | 0 条 CHECK；4 条 FK、8 个 UNIQUE，各有唯一职责，见[持久化原则](persistence-principles.md#约束边界) |
 | Sequence | 全部为 ORM 显式 Identity；`get_urls/post_urls/topic_term_candidates` 为 `CACHE 1024`，其余为 1；Capture/Artifact 无 sequence |
 | 物理参数 | 不分区，不固定 fillfactor，不全局启用 LZ4，不加默认 BRIN |
@@ -59,10 +59,10 @@ PostgreSQL 的 `SMALLINT`、`INTEGER` 和 `BIGINT` 都是有符号类型。项�
 | 身份 | 当前契约 |
 |---|---|
 | URL、FullDomain、ApexDomain、Job、Plan、Label、Term candidate、Content-Type code | 接受各自 PostgreSQL signed 类型的完整范围，包括 0 和负数；sequence 从类型最小值起分配 |
-| Site-AI package | signed `INTEGER`；默认 package 0 由 bootstrap 显式插入，sequence 从类型最小值起；非默认 workflow 只排除 0，允许负数 |
+| Site-AI package | signed `INTEGER` 的非负范围；bootstrap 由 sequence 取得默认 package 0，后续从 1 起递增；非默认 workflow 排除 0 |
 | Capture | 31/8/24 frozen layout，必须非负，但 0 合法 |
 | Artifact | 23/40 frozen locator，必须非负，但 0 合法 |
-| ArtifactFile/file ID 与 offset | locator 组成部分，语义上非负；file 0 由 bootstrap 显式插入，sequence 从 1 起，当前 packfile 取最大 file ID；23-bit 上限只作文档/运维不变量 |
+| ArtifactFile/file ID 与 offset | locator 组成部分，语义上非负；bootstrap 由 sequence 取得 file 0，后续从 1 起递增，当前 packfile 取最大 file ID；23-bit 上限只作文档/运维不变量 |
 | singleton、epoch、PID、timeout、容量、interval、code | 保留各自算法所需的零值、正值或有界域；它们不是通用实体 ID 规则 |
 
 应用/API/文件名/cursor 等边界必须保持上述 signed 范围，不能用 `> 0`、只匹配 `\d+` 或前端
@@ -303,7 +303,7 @@ Artifact → ArtifactFile FK 全部删除。时间事实由引用它的 Capture 
 唯一 byte storage 是 `LocalArtifactStorage`：`put_bytes(data, db=...)` 返回 packed Artifact ID，
 `get_bytes(artifact_id, size_bytes)` 直接读取对应范围。writer、replay 和 bootstrap 使用这个具体实现；
 不保留 Provider/Storage Protocol、`StoredArtifact.version_id`、backend capability 分支或 `storage_path` 字符串往返。
-pending packfile fsync 由根事务提交触发，SAVEPOINT release 不提前完成 durability；数据库分配锁、短写与物理截断检查继续保留。
+pending packfile fsync 由所在阶段的根事务提交触发，SAVEPOINT release 不提前完成 durability；数据库分配锁、短写与物理截断检查继续保留。
 
 Artifact 位置是当前持久格式的永久不变量：创建后不得在不改 ID 的情况下移动内容。
 未来若要 relocation、repack、compaction 或跨存储层迁移，必须另立格式设计（例如引入
@@ -336,6 +336,9 @@ pack 0，fsync 文件与目录，再于数据库事务中建立/核对两行。�
 不一致时 fail closed。Artifact 0 不保存独立创建时间；重入只核对 identity/packfile 三事实，不改写它们。
 初始化后 file 0 是普通 packfile；其 `written_bytes` 和物理长度可随后续 payload 增大，但字节 0
 必须永远为 NUL，且物理长度不得小于已 commit 的 `written_bytes`。
+`artifact_files` 与 `site_ai_packages` 的 identity 均从 0 开始：初始化省略 `id`，由 sequence 分配 file 0
+与默认 package 0，后续分配 1、2、3……。重复初始化在 0 行已存在时跳过取号；仅空表允许重置 sequence
+状态来重试未提交的首次初始化，已有数据却缺少 0 行时报错。package 因此使用 signed int32 的非负半区。
 
 ### 10.3 容量与溢出责任
 
@@ -359,7 +362,8 @@ file ID。这是运维/格式不变量，按当前容量不可能逼近，故不
 同时删除 GET/POST Capture `id > 0`、Artifact `created_at >= 0`，以及
 `get_url_states` processing/fetch time 与五个 error/counter/version domain CHECK；这些范围由中央
 ID/ProjectSecond codec 或写入边界保证。不建立“所有 ID 必须为正”的数据库
-或应用层通用 validator；普通 sequence 从列类型最小值起分配，负数与 0 都是合法 ID。
+或应用层通用 validator；普通 sequence 从列类型最小值起分配，负数与 0 都是合法 ID；
+file 与 package identity 因 bootstrap 约定从 0 起分配。
 Capture 只按 31/8/24 位布局产生非负 ID，`id=0` 不禁止；公开 wire
 因此使用 canonical nonnegative decimal string。
 
@@ -398,7 +402,7 @@ Capture graph 等语义检查；raw SQL 写入的越界值属于运维错误，�
 ### 11.2 transient outcome
 
 当前 frontier 对普通 `deferred` 返回延后调度；对取消、超时、draining 或 unavailable 异常重排，
-不把这些结果结算成 processing success/failure。`deferred` 是正常返回，仍提交 package 根事务，
+不把这些结果结算成 processing success/failure。package 按 SDK 阶段提交，`deferred` 保留已完成进度，
 因此不能笼统声称它不会保存 fetch observation。旧 `routing_indeterminate`、`platform_persistence_failed`
 专用 outcome 名称不再是现行 Runtime 协议。
 
@@ -411,7 +415,7 @@ Capture graph 等语义检查；raw SQL 写入的越界值属于运维错误，�
 processing failure 经统一 failure-kind normalization 写 `last_processing_error_kind`；completed/skipped、operator retry 和
 workflow reset 清空它。
 
-默认 selected canonical GET 的 success 随 package 根事务写 fetch attempted/success/status 并清
+默认 selected canonical GET 的 success 在其 SDK 阶段写 fetch attempted/success/status 并清
 `last_fetch_error_kind`。
 
 **2026-10-04 用户确认并已实现独立保存 fetch failure 与 CAS。**
@@ -420,8 +424,9 @@ transport failure 使用选中 URL 实际调用前冻结的 attempted/success/st
 fetch failure 在同一独立短事务原子提交；caught failure 后返回 deferred 时只写 fetch failure。stale baseline 使整个对应
 transaction rollback，不能覆盖并发新 observation。其他 URL、POST、自建 client 或后续解析异常不自动写 fetch fact。
 
-同次调用先成功再失败，且根 COMMIT 已确认时，failure CAS 的 baseline 只推进为该次成功实际写入的四字段；
-因此最后失败不会与自己的成功记录冲突，也不覆盖随后外部写入的新观察。根事务回滚或 COMMIT 未知时不推进 baseline。
+同次调用先成功再失败，且成功观察阶段的 COMMIT 已确认时，failure CAS 的 baseline 推进为实际写入的四字段；
+因此最后失败不会与自己的成功记录冲突，也不覆盖随后外部写入的新观察。后续阶段回滚不撤销已确认的成功；
+成功观察自身回滚或 COMMIT 未知时不推进 baseline。
 
 [Cell environment](../src/aichiver/packages/environment.py) 将确认失败暂存在 operation 内，通过完成的 Cell 响应传给
 宿主；[FrontierRunner](../src/aichiver/crawl/frontier/runner.py) 执行独立 CAS 结算。取消/超时 grace 收到确认的 transport

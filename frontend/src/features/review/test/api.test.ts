@@ -24,7 +24,7 @@ describe('review API', () => {
     const pagePayload: PageLabelPayload = {
       url_id: 17,
       observed_capture_id: '123',
-      label: 'weak',
+      label: 'weak', discovery: 'unknown',
     };
     const termPayload: TermDecisionPayload = { decision: 'pin' };
 

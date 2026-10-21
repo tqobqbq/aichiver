@@ -31,6 +31,7 @@ def _apex(*, apex_id: int, hostname: str) -> SimpleNamespace:
         site_ai_package_id=0,
         pending_site_ai_package_id=None,
         site_ai_package_waiting=False,
+        route_state="ready",
         success_count=9,
         failure_count=5,
         automatic_authoring_count=0,
@@ -72,10 +73,11 @@ def test_list_domains_returns_page_and_has_more_from_limit_plus_one_query() -> N
             site_ai_package_id=0,
             pending_site_ai_package_id=None,
             site_ai_package_waiting=False,
+        route_state="ready",
             success_count=9,
             failure_count=5,
             automatic_authoring_count=0,
-            score=50,
+            score=45,
             next_threshold=50,
         )
     ]
@@ -85,8 +87,10 @@ def test_list_domains_returns_page_and_has_more_from_limit_plus_one_query() -> N
     assert query.filter.call_count == 3
 
 
-def test_update_domain_status_commits_and_returns_domain() -> None:
+@pytest.mark.parametrize(("package_id", "expected_score"), [(0, 45), (1, 50)])
+def test_update_domain_status_commits_and_returns_domain(package_id, expected_score) -> None:
     apex = _apex(apex_id=7, hostname="a.example")
+    apex.site_ai_package_id = package_id
     db = MagicMock()
     db.query.return_value.filter.return_value.one_or_none.return_value = apex
     db.get.return_value = _policy()
@@ -97,13 +101,14 @@ def test_update_domain_status_commits_and_returns_domain() -> None:
         id=7,
         apex_hostname="a.example",
         status=DomainStatus.PAUSED,
-        site_ai_package_id=0,
+        site_ai_package_id=package_id,
         pending_site_ai_package_id=None,
         site_ai_package_waiting=False,
+        route_state="ready",
         success_count=9,
         failure_count=5,
         automatic_authoring_count=0,
-        score=50,
+        score=expected_score,
         next_threshold=50,
     )
     assert apex.status is ApexDomainStatus.PAUSED
@@ -154,10 +159,11 @@ def test_domain_capture_page_merges_persisted_streams_into_dtos() -> None:
             site_ai_package_id=0,
             pending_site_ai_package_id=None,
             site_ai_package_waiting=False,
+        route_state="ready",
             success_count=9,
             failure_count=5,
             automatic_authoring_count=0,
-            score=50,
+            score=45,
             next_threshold=50,
         ),
         entries=(
@@ -208,3 +214,10 @@ def test_domain_capture_page_verifies_only_visible_items(bad_kind: str, bad_seco
         assert verified == [("get", newest)]
         with pytest.raises(ReplayGraphError, match="corrupt old capture"):
             domain_capture_page(db, apex_domain_id=3, positions=page.next_positions, limit=1)
+
+
+@pytest.fixture(autouse=True)
+def routes(monkeypatch):
+    from aichiver.packages.routing import ApexRoute
+    monkeypatch.setattr("aichiver.application.domains.service.apex_routes",
+                        lambda db, hosts: {host: ApexRoute(0, "ready") for host in hosts})

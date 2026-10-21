@@ -29,8 +29,9 @@ from aichiver.artifact_identity import artifact_size_bytes
 from aichiver.artifact_locator import unpack_artifact_id
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.archive.replay import capture_lookup
+from aichiver.application.domains.discovery import search_apexes
 from aichiver.capture_identity import capture_finished_at
-from aichiver.request_identity import render_http_content_type
+from aichiver.http_content_type import encode_response_content_type_identity
 from aichiver.db.models import (
     ApexDomain,
     Artifact,
@@ -46,6 +47,7 @@ from aichiver.url_identity import reconstruct_persisted_url
 
 _DATABASE_ENV = "AICHIVER_DATABASE_URL"
 _MAX_LIMIT = 32
+_STDOUT_PATHS = {Path("-"), Path("/dev/stdout")}
 _FAMILIES = {
     "get": (GetCapture, GetUrl, GetCapture.artifact_id),
     "post": (PostCapture, PostUrl, PostCapture.response_artifact_id),
@@ -137,6 +139,18 @@ def _captures_payload(*, apex_domain_id: int, capture_kind: str, limit: int) -> 
     }
 
 
+def _apexes_payload(*, query: str, limit: int) -> dict[str, object]:
+    database_url = os.environ.get(_DATABASE_ENV, "").strip()
+    if not database_url:
+        raise EvidenceToolError(f"{_DATABASE_ENV} is required")
+    engine = create_engine(database_url, poolclass=NullPool)
+    try:
+        with Session(engine) as db:
+            return {"status": "ok", **search_apexes(db, query=query, limit=limit)}
+    finally:
+        engine.dispose()
+
+
 def _export_payload(*, capture_kind: str, capture_id: int, output: Path) -> dict[str, object]:
     database_url = os.environ.get(_DATABASE_ENV, "").strip()
     packfiles = os.environ.get("AICHIVER_ARTIFACT_PACKFILE_ROOT", "").strip()
@@ -150,16 +164,22 @@ def _export_payload(*, capture_kind: str, capture_id: int, output: Path) -> dict
                 raise EvidenceToolError(f"capture {capture_kind}:{capture_id} does not exist")
             storage = LocalArtifactStorage(Path(packfiles).parent, packfile_max_bytes=1)
             body = capture_lookup.read_selection_bytes(selection, storage=storage)
-            output.write_bytes(body)
+            to_stdout = output in _STDOUT_PATHS
+            if to_stdout:
+                sys.stdout.buffer.write(body)
+            else:
+                output.write_bytes(body)
             return {
-                "status": "ok", "output": str(output.resolve()), "size": len(body),
+                "status": "ok", "output": "-" if to_stdout else str(output.resolve()), "size": len(body),
                 "url": selection.original_url,
                 "final_url": selection.capture.final_url_override or selection.original_url,
                 "capture": {
                     "kind": capture_kind, "id": capture_id,
                     "captured_at_utc": f"{capture_finished_at(capture_id):%Y-%m-%dT%H:%M:%SZ}",
                     "http_status": capture_lookup.response_status(selection),
-                    "content_type": render_http_content_type(selection.response_content_type),
+                    "content_type": encode_response_content_type_identity(
+                        selection.response_content_type, selection.response_content_encoding,
+                    ),
                 },
             }
     finally:
@@ -171,6 +191,9 @@ def _parser() -> argparse.ArgumentParser:
         description="List bounded, read-only capture and artifact-range evidence."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+    apexes = subparsers.add_parser("apexes", help="Search domain names and see current/in-progress packages")
+    apexes.add_argument("--query", required=True, help="Case-insensitive literal substring of an apex hostname")
+    apexes.add_argument("--limit", type=_integer_argument(1, _MAX_LIMIT), default=20)
     captures = subparsers.add_parser(
         "captures",
         help="List recent graph-verified captures for one apex domain",
@@ -196,7 +219,10 @@ def _parser() -> argparse.ArgumentParser:
     export = subparsers.add_parser("export", help="Copy one verified Capture body to a scratch file")
     export.add_argument("--kind", choices=("get", "post"), required=True)
     export.add_argument("--capture-id", type=int, required=True)
-    export.add_argument("--output", type=Path, required=True)
+    export.add_argument(
+        "--output", type=Path, required=True,
+        help="Raw body file; '-' or /dev/stdout writes bytes to stdout and JSON metadata to stderr",
+    )
     return parser
 
 
@@ -205,6 +231,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "export":
             payload = _export_payload(capture_kind=args.kind, capture_id=args.capture_id, output=args.output)
+        elif args.command == "apexes":
+            payload = _apexes_payload(query=args.query, limit=args.limit)
         else:
             payload = _captures_payload(apex_domain_id=args.apex_domain_id, capture_kind=args.kind, limit=args.limit)
     except Exception as exc:
@@ -212,7 +240,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         returncode = 1
     else:
         returncode = 0
-    print(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    stream = sys.stderr if args.command == "export" and args.output in _STDOUT_PATHS else sys.stdout
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")), file=stream)
     return returncode
 
 

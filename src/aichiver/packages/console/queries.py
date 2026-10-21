@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from aichiver.authoring.state import OP_REPAIR, UNFINISHED_JOB_STATES
+from aichiver.packages.routing import PACKAGE_STATE, PACKAGE_WRITER, package_state
 from aichiver.db.models.console import LlmJob
 from aichiver.db.models.site_ai import ApexDomain, SiteAiPackage
 
@@ -26,41 +28,42 @@ class PackageRecord:
     row: SiteAiPackage
     current_count: int
     pending_count: int
+    state: str
+    has_writer: bool
 
 
 def list_package_records(
     db: Session,
     *,
-    active: bool | None,
+    status: str | None,
     before_id: int | None,
     limit: int,
 ) -> RowPage[PackageRecord]:
-    query = db.query(SiteAiPackage)
-    if active is not None:
-        query = query.filter(SiteAiPackage.is_active.is_(active))
+    query = db.query(SiteAiPackage, PACKAGE_STATE.label("state"), PACKAGE_WRITER.label("has_writer"))
+    if status is not None:
+        query = query.filter(PACKAGE_STATE == status)
     if before_id is not None:
         query = query.filter(SiteAiPackage.id < before_id)
     rows = query.order_by(SiteAiPackage.id.desc()).limit(limit + 1).all()
     page = rows[:limit]
-    package_ids = [int(row.id) for row in page]
+    package_ids = [int(row.id) for row, _state, _writer in page]
     current_counts = _binding_counts(
         db,
         ApexDomain.site_ai_package_id,
         package_ids,
     )
-    pending_counts = _binding_counts(
-        db,
-        ApexDomain.pending_site_ai_package_id,
-        package_ids,
-    )
+    pending_counts = dict(db.query(LlmJob.target_package_id, func.count(LlmJob.id)).filter(
+        LlmJob.target_package_id.in_(package_ids), LlmJob.operation != OP_REPAIR,
+        LlmJob.state.in_(UNFINISHED_JOB_STATES),
+    ).group_by(LlmJob.target_package_id).all())
     return RowPage(
         rows=[
             PackageRecord(
-                row=row,
+                row=row, state=state, has_writer=writer,
                 current_count=current_counts.get(int(row.id), 0),
                 pending_count=pending_counts.get(int(row.id), 0),
             )
-            for row in page
+            for row, state, writer in page
         ],
         has_more=len(rows) > limit,
     )
@@ -69,15 +72,17 @@ def list_package_records(
 def package_record(db: Session, package_id: int) -> PackageRecord:
     row = require_package(db, package_id)
     return PackageRecord(
-        row=row,
+        row=row, state=package_state(db, package_id),
+        has_writer=bool(db.scalar(select(PACKAGE_WRITER).where(SiteAiPackage.id == package_id))),
         current_count=(
             db.query(ApexDomain)
             .filter(ApexDomain.site_ai_package_id == package_id)
             .count()
         ),
         pending_count=(
-            db.query(ApexDomain)
-            .filter(ApexDomain.pending_site_ai_package_id == package_id)
+            db.query(LlmJob)
+            .filter(LlmJob.target_package_id == package_id, LlmJob.operation != OP_REPAIR,
+                    LlmJob.state.in_(UNFINISHED_JOB_STATES))
             .count()
         ),
     )

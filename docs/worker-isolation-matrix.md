@@ -10,7 +10,7 @@ package 是完全可信的应用代码。每 package 的常驻 Cell、调用 tok
 | 应用所有权 | 单 worker serve 的一个 AppResources 和一个 PackageRuntime | 第二个 serve 不取得 leadership；在线 CLI 只走 HTTP |
 | Source | Package 0 使用随应用发布的源码，revision 为 `deployment`；非零 package 使用数据库 current commit | Cell 生命周期内 revision 固定；review/activation 绑定 exact commit |
 | 导入 | 模板进程只预导入 runtime/SDK；Cell 首次使用时导入所需入口 | 模块状态在同一 Cell 的调用间保留；validation 真实导入全部固定入口 |
-| 并行与通信 | 每 package 一条 FIFO 和至多一个 Cell；每 Cell 一条连接、一个同步调用栈；admission callback 可继续调用 SDK | 同 package 串行、不同 package 并行；LRU 超过软目标时只退役空闲 Cell；停止一个调用不影响其他 package |
+| 并行与通信 | 每 package 一条写调用 FIFO 和至多一个 Cell；render、admission、frontend.read 只读且不排队；每 Cell 一条多路复用连接；admission callback 可继续调用 SDK | process_url 按并发上限并行，periodic 与 frontend action 独占；只读入口与任何调用并行，跨 package admission 不互相等待；LRU 超过软目标时只退役空闲 Cell；停止一个调用不影响其他 package |
 | 统一 SDK | 宿主 register，SDK expose；单次 pickle 与 send_bytes/recv_bytes；无 ctx | 导入不连接，Cell 绑定 client；调用 token 拒绝已结束调用的请求；无 .pyi 或共享内存 |
 | 值边界 | 返回值须能在宿主 pickle 解码 | 自定义实例解码失败则本次调用回滚；父进程不导入动态 package |
 | 资源 | 宿主唯一 Engine/HTTP pool/browser 管理器/storage/model | 每次调用独立 Session/事务/cookie/context/scratch；正常、失败、取消均清理 |

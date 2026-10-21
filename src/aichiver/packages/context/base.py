@@ -1,4 +1,4 @@
-"""Operation-local context values bound to one root database session."""
+"""Operation-local context values sharing a session managed by SDK stages."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 class DatabaseSession:
-    """SQL text or statements executed in the operation's root transaction."""
+    """SQL text or statements executed in the current host-managed stage."""
 
     __slots__ = ("_session",)
 
@@ -42,11 +42,12 @@ def _executable(statement: object) -> object:
 class DirectOperationContext:
     """The host side of one package call, used by the registered SDK functions.
 
-    Every capability is bound to the one root transaction and scratch
-    directory created for this call.
+    Capabilities share this call's session and scratch directory. SDK dispatch
+    commits stages; validation and lifecycle prepare remain atomic.
     """
 
     db: DatabaseSession
+    auth: object
     url_blacklist: object
     http: object
     browser: object
@@ -62,6 +63,7 @@ class DirectOperationContext:
     stage_fetch_failure: Callable[[str, BaseException], None]
     cancellation: RunCancellation
     rate_limits: object | None = None
+    stages: object | None = None
 
 
 __all__ = ["DatabaseSession", "DirectOperationContext"]

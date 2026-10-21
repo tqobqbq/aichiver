@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-import time
 
 from site_package_sdk import FeatureVector, LearningLineageSnapshot, LearningPrediction
+from aichiver.packages.contracts import CallDeferred
 
 
 class OperationLearning:
@@ -30,13 +30,13 @@ class OperationLearning:
 
     def predict_links_batch(
         self, features: Iterable[FeatureVector],
-    ) -> list[tuple[LearningPrediction, LearningPrediction]]:
+    ) -> list[tuple[LearningPrediction, LearningPrediction, LearningPrediction]]:
         features = tuple(features)
         try:
             return list(self._runtime.predict_links_batch(features, deadline=self._deadline))
         except Exception:
             unavailable = LearningPrediction.unavailable()
-            return [(unavailable, unavailable)] * len(features)
+            return [(unavailable, unavailable, unavailable)] * len(features)
 
     def status_lineage(self) -> LearningLineageSnapshot:
         if self._lineage is None:
@@ -73,8 +73,9 @@ def foreign_admission(runtime: object, deadline: float | None) -> Callable[[int,
     """Run another package's admission for a batch as one call of that package."""
 
     def admit(package_id: int, urls: list[str]) -> list[bool]:
-        remaining = None if deadline is None else deadline - time.monotonic()
-        return runtime.call(package_id, "admission", "can_admit_url", {"urls": urls}, timeout=remaining)
+        result = runtime.call(package_id, "admission", "can_admit_url", {"urls": urls},
+                              deadline_monotonic=deadline)
+        return [True] * len(urls) if isinstance(result, CallDeferred) else result
 
     return admit
 

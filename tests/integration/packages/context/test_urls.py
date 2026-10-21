@@ -62,7 +62,6 @@ def _seed_default_package(db: Session, *other_ids: int) -> None:
     db.add_all(
         SiteAiPackage(
             id=package_id,
-            is_active=True,
             current_commit_oid=(
                 None if package_id == 0 else f"package-{package_id}-commit"
             ),

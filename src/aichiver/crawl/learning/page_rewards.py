@@ -35,7 +35,7 @@ def resolve_authoritative_page_rewards(
             authority_label_id=row.id,
             class_probabilities=page_label_probabilities(row.label),
         )
-        for row in rows
+        for row in rows if row.label is not None
     }
     return tuple(observations.get(url_id) for url_id in url_ids)
 

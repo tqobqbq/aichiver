@@ -1,4 +1,4 @@
-"""The bare Git object store holding every non-zero package revision."""
+"""The bare Git object store holding every published package revision."""
 
 from __future__ import annotations
 

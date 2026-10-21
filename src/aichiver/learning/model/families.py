@@ -38,7 +38,7 @@ CALIBRATION_CONTRACT = f"calibration-telemetry-v{CALIBRATION_FORMAT_VERSION}"
 _READINESS_SCALE = 32.0
 _CALIBRATION_EVIDENCE_SCALE = 32.0
 _MODEL_SCHEMA_CONTRACT_PROFILE = "aichiver-model-schema-contract"
-_MODEL_SCHEMA_CONTRACT_VERSION = 4
+_MODEL_SCHEMA_CONTRACT_VERSION = 5
 _LINEAGE_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 
 
@@ -46,6 +46,11 @@ class ModelFamilyName(str, Enum):
     PAGE_DIRECT = "page_direct"
     HTML_LINK_DIRECT = "html_link_direct"
     HTML_LINK_ONE_HOP_EXPANSION = "html_link_one_hop_expansion"
+    HTML_LINK_DISCOVERY = "html_link_discovery"
+
+    @property
+    def class_count(self) -> int:
+        return 3 if self in {self.PAGE_DIRECT, self.HTML_LINK_DIRECT} else 1
 
     @property
     def artifact_slug(self) -> str:
@@ -53,6 +58,7 @@ class ModelFamilyName(str, Enum):
             ModelFamilyName.PAGE_DIRECT: "page-direct",
             ModelFamilyName.HTML_LINK_DIRECT: "link-direct",
             ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION: "link-one-hop",
+            ModelFamilyName.HTML_LINK_DISCOVERY: "link-discovery",
         }[self]
 
 
@@ -75,7 +81,7 @@ def model_schema_contract() -> dict[str, object]:
             {
                 "family": name.value,
                 "feature_schema": schema.payload(),
-                "output_classes": list(CLASS_NAMES) if name is not ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION else None,
+                "output_classes": list(CLASS_NAMES) if name.class_count == 3 else None,
             }
         )
     return {
@@ -119,7 +125,7 @@ class ModelFamily:
         expected_schema = feature_schema_for_family(self.name)
         if self.ensemble.feature_schema != expected_schema:
             raise ValueError("ensemble feature schema does not match model family")
-        expected_classes = 1 if self.name is ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION else 3
+        expected_classes = self.name.class_count
         if self.ensemble.class_count != expected_classes:
             raise ValueError("ensemble class count does not match model family")
         _require_lineage(
@@ -233,11 +239,12 @@ class ModelFamily:
 
 @dataclass(slots=True)
 class ModelFamilies:
-    """The three explicit model heads owned later by one coordinator runtime."""
+    """The independent model heads owned later by one coordinator runtime."""
 
     page_direct: ModelFamily
     html_link_direct: ModelFamily
     html_link_one_hop_expansion: ModelFamily
+    html_link_discovery: ModelFamily
 
     @classmethod
     def fresh(cls, *, member_count: int = DEFAULT_MEMBER_COUNT) -> ModelFamilies:
@@ -288,7 +295,7 @@ def create_model_family(
             beta=beta,
             l1=l1,
             l2=l2,
-            class_count=1 if name is ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION else 3,
+            class_count=name.class_count,
             max_features=max_features,
             max_feature_bytes=max_feature_bytes,
         ),

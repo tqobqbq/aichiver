@@ -27,7 +27,6 @@ def _add_url(
     apex = ApexDomain(
         apex_hostname=apex_hostname,
         site_ai_package_id=0,
-        site_ai_package_waiting=False,
     )
     db.add(apex)
     db.flush()
@@ -57,7 +56,7 @@ def test_display_counts_separate_suppressed_failed_and_eligible_urls(
     postgres_database_engine: Engine,
 ) -> None:
     with Session(postgres_database_engine) as db:
-        db.add(SiteAiPackage(id=0, is_active=True))
+        db.add(SiteAiPackage(id=0))
         db.commit()
         assert compute_display_counts(db).to_payload()["frontier"] == {
             "total": 0,
@@ -103,13 +102,13 @@ def test_display_counts_track_only_unfinished_jobs_when_terminal_jobs_are_retain
         (LlmState.REJECTED, False),
     )
     with Session(postgres_database_engine) as db:
-        db.add(SiteAiPackage(id=0, is_active=True))
+        db.add(SiteAiPackage(id=0))
         db.commit()
         assert compute_display_counts(db).unfinished_job_count == 0
 
         unfinished_count = 0
         for identifier, (state, unfinished) in enumerate(states, start=1):
-            db.add(SiteAiPackage(id=identifier, is_active=False))
+            db.add(SiteAiPackage(id=identifier))
             db.flush()
             db.add(
                 ApexDomain(id=identifier, apex_hostname=f"job-{identifier}.example")

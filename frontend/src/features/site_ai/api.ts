@@ -47,10 +47,10 @@ export const siteAiApi = {
     patchJson<SiteAiAuthoringPolicy>('/api/site-ai/authoring-policy', payload),
   globalNotesReviews: () =>
     getNoStoreJson<SiteAiGlobalNotesReviews>('/api/site-ai/global-notes/reviews'),
-  approveGlobalNotes: (jobId: number, turnId: string) =>
-    postJson<SiteAiGlobalNotesDecision>('/api/site-ai/global-notes/reviews/approve', { job_id: jobId, turn_id: turnId }),
-  rejectGlobalNotes: (jobId: number, turnId: string) =>
-    postJson<SiteAiGlobalNotesDecision>('/api/site-ai/global-notes/reviews/reject', { job_id: jobId, turn_id: turnId }),
+  approveGlobalNotes: (jobId: number, turnId: string, revision: number) =>
+    postJson<SiteAiGlobalNotesDecision>('/api/site-ai/global-notes/reviews/approve', { job_id: jobId, turn_id: turnId, expected_revision: revision }),
+  rejectGlobalNotes: (jobId: number, turnId: string, revision: number) =>
+    postJson<SiteAiGlobalNotesDecision>('/api/site-ai/global-notes/reviews/reject', { job_id: jobId, turn_id: turnId, expected_revision: revision }),
   packages: (cursor?: string | null, status?: SiteAiPackageStatus | null, limit = 50) =>
     getNoStoreJson<SiteAiPackagesPayload>(`/api/site-ai/packages${queryString({ cursor, status, limit })}`),
   package: (packageId: number) =>
@@ -84,6 +84,8 @@ export const siteAiApi = {
   }),
   cancelJob: (jobId: number) =>
     postJson<SiteAiJobReceipt>(`/api/site-ai/jobs/${jobId}/cancel`),
+  resumeJob: (jobId: number) =>
+    postJson<SiteAiJobReceipt>(`/api/site-ai/jobs/${jobId}/resume`),
   deletePackage: (packageId: number) =>
     deleteJson<SiteAiDeleteReceipt>(`/api/site-ai/packages/${packageId}`),
 };

@@ -39,31 +39,23 @@ export const ApexWorkflow = ({ onJobStarted }: { onJobStarted: (jobId: number) =
   const currentPackage = currentPackageQuery.data?.id === currentPackageId
     ? currentPackageQuery.data
     : null;
-  const routingCanceled = Boolean(
-    selectedApex?.site_ai_package_waiting || currentPackage?.status === 'updating',
-  );
+  const routeState = selectedApex?.route_state;
+  const routingDeferred = routeState !== undefined && routeState !== 'ready';
   const packageStateUnknown = selectedApex !== null && currentPackage === null;
-  const routingMessage = routingCanceled
-    ? 'Routed requests are canceled while the apex is waiting or its current package is updating. Scheduler cursors still advance without recording an attempt.'
-    : packageStateUnknown
-      ? currentPackageQuery.isError
-        ? 'The current package state is unavailable. New workflows remain disabled until it can be verified.'
-        : 'Checking the current package state before enabling new workflows.'
-      : 'Only the current active package handles requests. A pending package never runs before activation.';
-
-  useEffect(() => {
-    if (
-      operation === 'repair'
-      && (selectedApex?.site_ai_package_id === 0 || currentPackage?.status === 'updating')
-    ) setOperation('select');
-  }, [currentPackage?.status, operation, selectedApex?.site_ai_package_id]);
+  const workflowBusy = operation === 'repair' ? currentPackage?.has_writer : selectedApex?.site_ai_package_waiting;
+  const routingMessage = packageStateUnknown
+    ? 'Checking the current package state before enabling new workflows.'
+    : routeState === 'modifying'
+      ? 'Collection waits. Admission defaults to allow; render returns a maintenance response until modification finishes.'
+      : routeState === 'waiting'
+        ? 'Collection waits; already running calls can finish. Admission and render use the current release.'
+        : routeState === 'unavailable'
+          ? 'The current route is unavailable.'
+          : 'The current release handles requests. A pending package runs only after activation.';
 
   const startJob = useMutation({
     mutationFn: () => {
       if (!selectedApex) throw new Error('Select an apex');
-      if (operation === 'repair' && selectedApex.site_ai_package_id === 0) {
-        throw new Error('The default package must be repaired in the main project');
-      }
       return siteAiApi.startJob({
         apex_domain_id: selectedApex.id,
         operation,
@@ -87,8 +79,8 @@ export const ApexWorkflow = ({ onJobStarted }: { onJobStarted: (jobId: number) =
   return (
     <Panel
       title="Apex workflow"
-      pill={routingCanceled ? 'Routing canceled' : packageStateUnknown ? 'Checking' : 'Ready'}
-      pillTone={routingCanceled || packageStateUnknown ? 'warn' : 'ok'}
+      pill={packageStateUnknown ? 'Checking' : routeState ?? 'Ready'}
+      pillTone={routingDeferred || packageStateUnknown ? 'warn' : 'ok'}
     >
       <QueryState
         loading={domains.isPending}
@@ -98,10 +90,10 @@ export const ApexWorkflow = ({ onJobStarted }: { onJobStarted: (jobId: number) =
       >
         <form className="inline-form" onSubmit={submit}>
           <label className="field grow"><span>Apex</span><select value={apexId ?? ''} onChange={(event) => setApexId(Number(event.target.value))}>{domainItems.map((row) => <option key={row.id} value={row.id}>{row.apex_hostname}</option>)}</select></label>
-          <label className="field"><span>Workflow</span><select value={operation} onChange={(event) => setOperation(event.target.value as SiteAiStartOperation)}><option value="select">LLM decide: keep, reuse, or create</option><option value="repair" disabled={selectedApex?.site_ai_package_id === 0 || currentPackage?.status === 'updating'}>Repair current package</option></select></label>
+          <label className="field"><span>Workflow</span><select value={operation} onChange={(event) => setOperation(event.target.value as SiteAiStartOperation)}><option value="select">LLM decide: keep, reuse, or create</option><option value="repair" disabled={currentPackage?.has_writer}>Repair current package</option></select></label>
           {operation === 'repair' ? <label className="field"><span>Target package</span><output>#{selectedApex?.site_ai_package_id}</output></label> : null}
           <label className="field grow"><span>Instruction</span><input value={instruction} onChange={(event) => setInstruction(event.target.value)} placeholder="Optional generation context" /></label>
-          <button type="submit" disabled={startJob.isPending || routingCanceled || packageStateUnknown}>{startJob.isPending ? 'Starting' : 'Start'}</button>
+          <button type="submit" disabled={startJob.isPending || workflowBusy || packageStateUnknown}>{startJob.isPending ? 'Starting' : 'Start'}</button>
         </form>
         {selectedApex ? <>
           <dl className="kv-grid site-ai-binding">

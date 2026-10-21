@@ -31,7 +31,7 @@ def test_http_waits_for_postgres_window_without_charging_denied_attempts(
 
     def respond(request):
         sent.append(request.content)
-        return httpx.Response(200, request=request)
+        return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
         with DirectHttpClient(raw).operation(cancellation, reserve_request=reserve) as direct:

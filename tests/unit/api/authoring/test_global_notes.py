@@ -40,7 +40,7 @@ def test_notes_reviews_do_not_require_job_state_or_database(notes_api) -> None:
     assert response.status_code == 200
     assert response.json() == {
         "items": [
-            {"job_id": job_id, "turn_id": turn_id, "diff": review.diff}
+            {"job_id": job_id, "turn_id": turn_id, "diff": review.diff, "conflicted": False, "revision": 0}
             for (job_id, turn_id), review in owner.pending_global_notes_reviews.items()
         ]
     }
@@ -50,6 +50,7 @@ def test_notes_reviews_do_not_require_job_state_or_database(notes_api) -> None:
         json={
             "job_id": 7,
             "turn_id": "turn-one",
+            "expected_revision": 0,
         },
     )
     assert approved.status_code == 200
@@ -67,6 +68,7 @@ def test_notes_reviews_do_not_require_job_state_or_database(notes_api) -> None:
         json={
             "job_id": 7,
             "turn_id": "turn-two",
+            "expected_revision": 0,
         },
     )
     assert rejected.status_code == 200
@@ -76,7 +78,7 @@ def test_notes_reviews_do_not_require_job_state_or_database(notes_api) -> None:
     assert client.get("/api/site-ai/global-notes/reviews").json() == {"items": []}
 
 
-def test_approval_is_last_writer_wins_and_preserves_complete_text(notes_api) -> None:
+def test_stale_approval_keeps_candidate_and_refreshes_review_diff(notes_api) -> None:
     client, owner, shared_root = notes_api
     content = "完整共享笔记\n" * 10000
     owner.pending_global_notes_reviews[(7, "turn-one")].after = content
@@ -88,9 +90,20 @@ def test_approval_is_last_writer_wins_and_preserves_complete_text(notes_api) -> 
         json={
             "job_id": 7,
             "turn_id": "turn-one",
+            "expected_revision": 0,
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 409
+    assert read_shared_global_notes(shared_root) == "Concurrent update\n"
+    assert (7, "turn-one") in owner.pending_global_notes_reviews
+    pending = client.get("/api/site-ai/global-notes/reviews").json()["items"][0]
+    assert pending["conflicted"]
+    assert pending["revision"] == 1
+    assert "-Concurrent update\n" in pending["diff"]
+    assert client.post(
+        "/api/site-ai/global-notes/reviews/approve",
+        json={"job_id": 7, "turn_id": "turn-one", "expected_revision": pending["revision"]},
+    ).status_code == 200
     assert read_shared_global_notes(shared_root) == content
 
 
@@ -103,6 +116,7 @@ def test_concurrent_decisions_apply_once(notes_api) -> None:
             json={
                 "job_id": 7,
                 "turn_id": "turn-one",
+                "expected_revision": 0,
             },
         ).status_code
 
@@ -112,16 +126,36 @@ def test_concurrent_decisions_apply_once(notes_api) -> None:
     assert (7, "turn-two") in owner.pending_global_notes_reviews
 
 
+def test_concurrent_stale_approvals_cannot_approve_a_refreshed_diff(notes_api) -> None:
+    client, owner, shared_root = notes_api
+    (shared_root / "global-notes.md").write_text("Concurrent update\n", encoding="utf-8")
+
+    def approve(_):
+        return client.post(
+            "/api/site-ai/global-notes/reviews/approve",
+            json={"job_id": 7, "turn_id": "turn-one", "expected_revision": 0},
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(approve, range(2))) == [409, 409]
+    assert read_shared_global_notes(shared_root) == "Concurrent update\n"
+    assert owner.pending_global_notes_reviews[(7, "turn-one")].after == "First edit\n"
+    assert owner.pending_global_notes_reviews[(7, "turn-one")].revision == 1
+
+
 @pytest.mark.parametrize(
     "payload",
     [
-        {"job_id": 7, "turn_id": "turn-one", "manifest_sha256": "unused"},
-        {"job_id": True, "turn_id": "turn-one"},
-        {"job_id": 7, "turn_id": ""},
-        {"job_id": 7},
+        {"job_id": 7, "turn_id": "turn-one", "expected_revision": 0, "manifest_sha256": "unused"},
+        {"job_id": True, "turn_id": "turn-one", "expected_revision": 0},
+        {"job_id": 7, "turn_id": "", "expected_revision": 0},
+        {"job_id": 7, "expected_revision": 0},
+        {"job_id": 7, "turn_id": "turn-one"},
+        {"job_id": 7, "turn_id": "turn-one", "expected_revision": True},
+        {"job_id": 7, "turn_id": "turn-one", "expected_revision": -1},
     ],
 )
-def test_review_identity_is_only_job_and_turn(notes_api, payload) -> None:
+def test_decision_requires_exact_review_identity(notes_api, payload) -> None:
     client, owner, _shared_root = notes_api
     assert (
         client.post(

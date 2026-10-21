@@ -23,18 +23,13 @@ SITE_AI_AUTHORING_EVIDENCE_TOOL_ENV = (
 )
 SITE_AI_GLOBAL_NOTES_PATH_ENV = "AICHIVER_GLOBAL_NOTES_PATH"
 _DIRECT_PROXY_POOL = '{"routes":[]}'
+# Model-facing references: the procedure and the Template Tree API. Interface
+# semantics come from ``--api``; the human runtime documents are not inputs.
 _CURRENT_AUTHORING_DOCUMENTS = (
     "site-ai-authoring-quickstart.md",
-    "script-authoring.md",
-    "site-ai-package-runtime-contract.md",
     "template-tree-codec-contract-reference.md",
 )
-_PACKAGE_ZERO_SOURCE_FILES = (
-    "default_site.py",
-    "lifecycle.py",
-    "no_fetch_site.py",
-    "router.py",
-)
+_PACKAGE_ZERO_SOURCE_FILES = ("default_site.py", "lifecycle.py", "router.py")
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +55,7 @@ class DirectAuthoringCapabilities:
             self, "proxy_pool_json", _normalized_proxy_pool_json(self.proxy_pool_json)
         )
 
-    def environment(self, candidate: Path | None = None) -> dict[str, str]:
+    def environment(self, candidate: Path | None = None, evidence: Path | None = None) -> dict[str, str]:
         """Return one turn's model-visible inputs; Discovery has no candidate."""
 
         sources = (
@@ -92,6 +87,8 @@ class DirectAuthoringCapabilities:
         if candidate is not None:
             environment["AICHIVER_CANDIDATE_ROOT"] = str(candidate)
             environment[SITE_AI_GLOBAL_NOTES_PATH_ENV] = str(candidate / GLOBAL_NOTES_FILENAME)
+        if evidence is not None:
+            environment["AICHIVER_EVIDENCE_DIR"] = str(evidence)
         if self.validation_settings_json is not None:
             environment["AICHIVER_AUTHORING_VALIDATION_SETTINGS_JSON"] = self.validation_settings_json
         return environment

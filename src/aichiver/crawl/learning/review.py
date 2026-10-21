@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import logging
@@ -29,7 +30,7 @@ from aichiver.archive.persistence import (
     lock_get_url_state_and_latest_capture,
 )
 from aichiver.capture_identity import unpack_capture_id
-from aichiver.db.enums import PageLabelSource, TopicPageLabel
+from aichiver.db.enums import PageDiscoveryLabel, PageLabelSource, TopicPageLabel
 from aichiver.db.models import (
     ApexDomain,
     FullDomain,
@@ -44,11 +45,12 @@ from aichiver.learning.topic.features import (
     extract_vocabulary_page_features,
 )
 from aichiver.learning.model.families import FamilyPrediction
-from aichiver.fixed_point import clamp_fixed_point, normalize_one_hop_score
-from aichiver.link_value import url_value
+from aichiver.fixed_point import normalize_one_hop_score
+from aichiver.link_value import scheduling_value
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.archive.replay import capture_lookup
 from aichiver.archive.replay.capture_lookup import ReplayGraphError, ReplayStorageError
+from aichiver.http_content_encoding import ContentDecodingError
 from aichiver.time import unix_seconds
 from aichiver.url_identity import reconstruct_persisted_url
 
@@ -247,6 +249,7 @@ class TopicReviewService:
             unlabeled_only=True,
         )
         results: list[dict[str, object]] = []
+        pending = []
         for url, _state, _domain, _apex in page:
             url_id = int(url.id)
             evidence = self.page_evidence(db, url_id=url_id, vocabulary=vocabulary)
@@ -261,28 +264,45 @@ class TopicReviewService:
                     }
                 )
                 continue
-            features = evidence.features
-            decision = provider.label(PageLabelRequest(url_id=url_id, features=features))
-            if decision.provenance.source is not PageLabelSource.LLM:
-                raise ProviderDecisionError(
-                    "LLM batch provider returned non-LLM provenance"
-                )
-            row = self.record_page_label(
-                db,
-                url_id=url_id,
-                decision=decision,
-                features=features,
-                expected_capture_id=evidence.capture_id,
-            )
-            results.append(
-                {
-                    "url_id": url_id,
-                    "label": decision.label.value,
-                    "persisted": row is not None,
-                    "label_id": None if row is None else int(row.id),
-                    "outcome": "persisted" if row is not None else "abstained",
-                }
-            )
+            pending.append((len(results), url_id, evidence))
+            results.append({})
+        if pending:
+            # Only immutable evidence crosses threads. The provider shares its
+            # live limit with automatic labels; this Session stays on its caller.
+            with ThreadPoolExecutor(max_workers=len(pending), thread_name_prefix="manual-page-label") as pool:
+                calls = {}
+                next_index = 0
+                try:
+                    while next_index < len(pending) or calls:
+                        concurrency = getattr(provider, "concurrency_limit", lambda: 5)()
+                        while next_index < len(pending) and len(calls) < concurrency:
+                            item = pending[next_index]
+                            next_index += 1
+                            _, url_id, evidence = item
+                            call = pool.submit(provider.label, PageLabelRequest(
+                                url_id, evidence.features, capture_id=evidence.capture_id,
+                            ))
+                            calls[call] = item
+                        completed, _ = wait(calls, timeout=0.1, return_when=FIRST_COMPLETED)
+                        for call in completed:
+                            index, url_id, evidence = calls.pop(call)
+                            decision = call.result()
+                            if decision.provenance.source is not PageLabelSource.LLM:
+                                raise ProviderDecisionError("LLM batch provider returned non-LLM provenance")
+                            row = self.record_page_label(
+                                db, url_id=url_id, decision=decision, features=evidence.features,
+                                expected_capture_id=evidence.capture_id,
+                            )
+                            results[index] = {
+                                "url_id": url_id, "label": decision.label.value,
+                                "discovery": decision.discovery.value,
+                                "persisted": row is not None,
+                                "label_id": None if row is None else int(row.id),
+                                "outcome": "persisted" if row is not None else "abstained",
+                            }
+                finally:
+                    for call in calls:
+                        call.cancel()
         return {
             "requested_limit": limit,
             "processed_count": len(results),
@@ -345,6 +365,8 @@ class TopicReviewService:
                 row = TopicPageLabelRecord(url_id=url_id)
                 db.add(row)
             row.label = decision.persistent_label
+            row.discovery = decision.discovery
+            row.capture_id = capture_id
             row.confidence = decision.confidence
             row.source = provenance.source
             row.provider = provenance.provider
@@ -431,26 +453,19 @@ class TopicReviewService:
         row: TopicPageLabelRecord,
     ) -> None:
         label = row.label
-        target = page_label_target(label)
+        target = state.topic_score / 100 if label is None else page_label_target(label)
         topic_score = round(target * 100)
         one_hop_score = state.one_hop_score
         normalized_one_hop = normalize_one_hop_score(one_hop_score)
-        if label is TopicPageLabel.STRONG:
-            score = 100
-            uncertainty = 0
-        elif normalized_one_hop is not None:
-            score = clamp_fixed_point(
-                100 * url_value(target, normalized_one_hop),
-                minimum=0,
-                maximum=100,
-            )
-            uncertainty = int(state.uncertainty)
-        elif label is TopicPageLabel.WEAK:
-            score = max(int(state.score), 40)
-            uncertainty = int(state.uncertainty)
-        else:
-            score = int(state.score)
-            uncertainty = int(state.uncertainty)
+        uncertainty = 0 if label is TopicPageLabel.STRONG else int(state.uncertainty)
+        discovery = row.discovery or PageDiscoveryLabel.UNKNOWN
+        state.discovery_score = (
+            None if discovery is PageDiscoveryLabel.UNKNOWN
+            else 100 if discovery is PageDiscoveryLabel.USEFUL else 0
+        )
+        score = round(100 * scheduling_value(
+            target, normalized_one_hop or 0.0, (state.discovery_score or 0) / 100,
+        ))
         (
             state.score,
             state.topic_score,
@@ -494,13 +509,13 @@ class TopicReviewService:
                     "page capture is missing or belongs to another URL"
                 )
             status = selection.capture.http_status
-            if status is None or not 200 <= status < 300 or status in {204, 205}:
+            if selection.capture.error_kind is not None or status is None or not 200 <= status < 300 or status in {204, 205}:
                 return None
             media_type = selection.response_content_type.partition(";")[0].strip().casefold()
             if media_type not in {"text/html", "application/xhtml+xml"}:
                 return None
-            raw = capture_lookup.read_selection_bytes(selection, storage=self._storage)
-        except (ReplayGraphError, ReplayStorageError):
+            raw = capture_lookup.read_decoded_selection_bytes(selection, storage=self._storage)
+        except (ReplayGraphError, ReplayStorageError, ContentDecodingError):
             return None
         document = decode_artifact_document(raw)
         if looks_like_challenge(document):
@@ -517,8 +532,10 @@ class TopicReviewService:
         return {
             "id": row.id,
             "url_id": row.url_id,
-            "label": row.label.value,
-            "target": page_label_target(row.label),
+            "label": "abstain" if row.label is None else row.label.value,
+            "discovery": (row.discovery or PageDiscoveryLabel.UNKNOWN).value,
+            "capture_id": None if row.capture_id is None else str(row.capture_id),
+            "target": None if row.label is None else page_label_target(row.label),
             "sample_weight": _page_label_sample_weight(row),
             "source": row.source.value,
             "provider": row.provider,

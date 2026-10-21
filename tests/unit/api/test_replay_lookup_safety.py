@@ -33,6 +33,8 @@ def test_capture_payload_omits_unpersisted_completion_status() -> None:
         http_status=200,
         content_type_code=2,
         artifact_id=9,
+        error_kind=None,
+        error_message=None,
     )
     url = SimpleNamespace()
 
@@ -45,4 +47,19 @@ def test_capture_payload_omits_unpersisted_completion_status() -> None:
         "captured_at": unix_seconds(PROJECT_EPOCH_UTC) + 2_097_152,
         "content_type_code": 2,
         "artifact_id": "9",
+        "error_kind": None,
+        "error_message": None,
     }
+
+
+def test_failed_capture_payload_preserves_absent_artifact_and_error() -> None:
+    capture = SimpleNamespace(
+        id=pack_capture_id(2_097_152, 0, 2), url_id=3,
+        final_url_override=None, http_status=None, content_type_code=2,
+        artifact_id=None, error_kind="network_error", error_message="connection refused",
+    )
+    payload = _capture_payload(capture, "get", SimpleNamespace(), "https://example.com/page")
+    assert payload["artifact_id"] is None
+    assert payload["http_status"] is None
+    assert payload["error_kind"] == "network_error"
+    assert payload["error_message"] == "connection refused"

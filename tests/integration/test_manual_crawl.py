@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import sleep
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
@@ -35,6 +36,10 @@ class _UnusedAuthoring:
 
     def __init__(self) -> None:
         self.closed = False
+        self.executor = SimpleNamespace(
+            submit=lambda *args, **kwargs: pytest.fail("unexpected LLM work"),
+            policy=lambda: SimpleNamespace(concurrency=SimpleNamespace(labeling=1, authoring=1)),
+        )
 
     def close(self) -> None:
         self.closed = True
@@ -111,11 +116,10 @@ def test_disabled_background_crawl_preserves_manual_frontier_and_periodic_work(
             assert policy is not None
             policy.thresholds = ""
             policy.global_notes_auto = False
-            db.add(SiteAiPackage(id=7, is_active=True, current_commit_oid=commit))
+            db.add(SiteAiPackage(id=7, current_commit_oid=commit))
             db.flush()
             apex = ApexDomain(
                 apex_hostname="example.com", site_ai_package_id=7,
-                site_ai_package_waiting=False,
             )
             db.add(apex)
             db.flush()

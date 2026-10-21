@@ -22,6 +22,8 @@ export const crawlKeys = {
 };
 
 export const crawlApi = {
+  captureRequest: (id: number) =>
+    getJson<CaptureExecuteResult>(`/api/archive/capture-requests/${id}`),
   capture: (
     url: string,
     proxyUrl: string | null,

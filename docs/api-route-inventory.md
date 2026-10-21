@@ -4,6 +4,7 @@
 
 ```text
 GET    /
+GET    /api/archive/capture-requests/{request_id}
 POST   /api/archive/captures
 GET    /api/archive/history
 GET    /api/archive/urls
@@ -11,6 +12,10 @@ GET    /api/captures/{capture_kind}/{capture_id}
 GET    /api/crawl-plans
 PATCH  /api/crawl-plans/{plan_id}
 GET    /api/domains
+GET    /api/domains/blacklist
+GET    /api/domains/search
+DELETE /api/domains/{apex_domain_id}/blacklist
+POST   /api/domains/{apex_domain_id}/blacklist
 GET    /api/domains/{apex_domain_id}/captures
 POST   /api/domains/{apex_domain_id}/status
 GET    /api/frontier/page
@@ -48,6 +53,7 @@ GET    /api/site-ai/packages/{package_id}/files/{relative_path:path}
 POST   /api/topic-review/labels
 GET    /api/topic-review/labels/{url_id}
 POST   /api/topic-review/llm-labels/batch
+GET    /api/topic-review/llm-labels/usage
 GET    /api/topic-review/queue
 GET    /api/topic-review/status
 GET    /api/topic-review/term-candidates

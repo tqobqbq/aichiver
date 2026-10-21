@@ -7,9 +7,7 @@ from aichiver.extract.document_text import looks_like_challenge
 from aichiver.learning.topic.features import extract_vocabulary_page_features
 from aichiver.fixed_point import unit_to_url_score
 
-from .. import learning, urls
-from ..hooks import HookContractError
-from ..state import FeatureVector, LearningPrediction, UrlProcessState
+from site_package_sdk.state import FeatureVector, LearningPrediction, UrlProcessState
 from .learning_status import (
     operation_keyword_matcher,
     operation_learning_snapshot,
@@ -17,8 +15,8 @@ from .learning_status import (
 )
 
 
-def observe_page_value_hook(
-    script: object,
+def observe_page_value(
+    context: object,
     state: UrlProcessState,
 ) -> UrlProcessState:
     """Resolve D only for one valid content observation.
@@ -30,8 +28,7 @@ def observe_page_value_hook(
     to no observation rather than inventing D=0.
     """
 
-    del script
-    snapshot = operation_learning_snapshot()
+    snapshot = operation_learning_snapshot(context.learning)
     if not operation_predicts(snapshot):
         return state
     document = _eligible_html_document(state)
@@ -43,14 +40,16 @@ def observe_page_value_hook(
         )
     except Exception:
         return state
+    state.page_extraction = extraction
     if not extraction.vector.has_sufficient_label_evidence:
         return state
 
     features = FeatureVector(extraction.vector.indices)
     state.page_features = features
-    state.page_prediction = _predict_page(features)
+    state.page_prediction = _predict_page(context.learning, features)
 
-    observation = urls.stage_page_reward_observation(state.page_prediction)
+    observation = context.stages.call("urls.stage_page_reward_observation",
+                                    lambda: context.urls.stage_page_reward_observation(state.page_prediction))
     if observation is not None and observation.authoritative:
         state.page_reward = observation.value
     return state
@@ -69,8 +68,7 @@ def source_page_score(state: UrlProcessState) -> int | None:
 
 def _eligible_html_document(state: UrlProcessState) -> str | None:
     response = state.response
-    if response is None:
-        raise HookContractError("page-value requires a response")
+    assert response is not None
     status = response.status_code
     if status is None or not 200 <= status < 300 or status in {204, 205}:
         return None
@@ -84,11 +82,11 @@ def _eligible_html_document(state: UrlProcessState) -> str | None:
     return document
 
 
-def _predict_page(features: FeatureVector) -> LearningPrediction:
+def _predict_page(learning, features: FeatureVector) -> LearningPrediction:
     try:
         return learning.predict_page(features)
     except Exception:
         return LearningPrediction.unavailable()
 
 
-__all__ = ["observe_page_value_hook", "source_page_score"]
+__all__ = ["observe_page_value", "source_page_score"]

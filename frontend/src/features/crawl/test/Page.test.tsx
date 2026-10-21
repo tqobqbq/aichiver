@@ -8,6 +8,7 @@ import { frontierApi, type FrontierSummaryPayload } from '@/shared/api/frontier'
 import { formatTimestamp } from '@/shared/lib/format';
 import { ToastProvider } from '@/shared/lib/toast';
 import { CrawlPage } from '@/features/crawl/Page';
+import { ManualCapture } from '@/features/crawl/components/ManualCapture';
 
 const renderCrawlPage = () => {
   const queryClient = new QueryClient({
@@ -45,6 +46,37 @@ const frontierSummary = (): FrontierSummaryPayload => ({
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+it('keeps a queued POST and checks its status without submitting it again', async () => {
+  const capture = vi.spyOn(crawlApi, 'capture').mockResolvedValue({ status: 'pending', request_id: 42 });
+  const check = vi.spyOn(crawlApi, 'captureRequest').mockResolvedValue({ status: 'running', request_id: 42 });
+  render(<QueryClientProvider client={new QueryClient()}><ToastProvider><ManualCapture /></ToastProvider></QueryClientProvider>);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: 'POST' }));
+  await user.type(screen.getByLabelText('URL'), 'https://example.com/post');
+  await user.type(screen.getByLabelText('Request body'), 'saved body');
+  await user.click(screen.getByRole('button', { name: 'Capture' }));
+  expect(await screen.findByText('Capture queued')).toBeVisible();
+  expect(screen.queryByText('No capture was produced')).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Check request #42' }));
+  expect(await screen.findByText('Capture in progress')).toBeVisible();
+  expect(check).toHaveBeenCalledWith(42);
+  expect(capture).toHaveBeenCalledTimes(1);
+  expect(capture).toHaveBeenCalledWith('https://example.com/post', null,
+    { method: 'post', body: 'saved body', contentType: 'application/json' });
+});
+
+it('accepts completed site work without a page capture', async () => {
+  const capture = vi.spyOn(crawlApi, 'capture').mockResolvedValue({ status: 'completed', request_id: 43 });
+  render(<QueryClientProvider client={new QueryClient()}><ToastProvider><ManualCapture /></ToastProvider></QueryClientProvider>);
+  const user = userEvent.setup();
+  await user.type(screen.getByLabelText('URL'), 'https://example.com/item');
+  await user.click(screen.getByRole('button', { name: 'Capture' }));
+  expect(await screen.findByText('Processing completed')).toBeVisible();
+  expect(screen.queryByText('No capture was produced')).not.toBeInTheDocument();
+  expect(capture).toHaveBeenCalledWith('https://example.com/item', null,
+    { method: 'get', body: '', contentType: 'application/json' });
 });
 
 describe('crawl plans', () => {
@@ -142,7 +174,7 @@ describe('domain captures', () => {
         status: 'active',
         site_ai_package_id: 0,
         pending_site_ai_package_id: null,
-        site_ai_package_waiting: false,
+        site_ai_package_waiting: false, route_state: 'ready',
         success_count: 1,
         failure_count: 0,
         automatic_authoring_count: 0,

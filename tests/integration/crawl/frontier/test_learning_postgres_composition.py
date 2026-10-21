@@ -21,7 +21,6 @@ from aichiver.db.models import GetUrlState, SiteAiAuthoringPolicy, SiteAiPackage
 from aichiver.learning.discovery.policy import topic_learning_policy_from_json
 from aichiver.learning.model.checkpoint import FamilyCheckpointStore
 from aichiver.learning.model.families import ModelFamilies
-from aichiver.crawl.blacklist import ApexBlacklist
 from aichiver.packages.layout import PackageLayout
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
@@ -116,7 +115,6 @@ def build_environment(snapshot, runtime, config):
         http=resources.http,
         browser=resources.browser,
         storage=resources.storage,
-        url_blacklist=ApexBlacklist(),
         page_rewards=resolve_authoritative_page_rewards,
     )
 
@@ -160,7 +158,7 @@ def _deployment(engine, factory, root, *, probability=0.5, mode="training", **fa
         if "transport_outcomes" not in faults:
             return (_transport_timeout if faults.get("transport_failure") else _no_network)(request)
         if next(outcomes) == "success":
-            return httpx.Response(200, content=b"ok", request=request)
+            return httpx.Response(200, stream=httpx.ByteStream(b"ok"), request=request)
         return _transport_timeout(request)
 
     raw_http = httpx.Client(transport=httpx.MockTransport(transport))
@@ -171,7 +169,7 @@ def _deployment(engine, factory, root, *, probability=0.5, mode="training", **fa
         session_factory=sessionmaker(
             engine,
             expire_on_commit=False,
-            class_=_CommitAckLost if faults.get("lose_commit_ack") else Session,
+            class_=faults.get("session_class") or (_CommitAckLost if faults.get("lose_commit_ack") else Session),
         ),
         layout=layout,
         http=DirectHttpClient(raw_http),
@@ -215,7 +213,7 @@ def _deployment(engine, factory, root, *, probability=0.5, mode="training", **fa
 def _seed_urls(factory, *urls):
     with factory() as db:
         if db.get(SiteAiPackage, 0) is None:
-            db.add(SiteAiPackage(id=0, is_active=True))
+            db.add(SiteAiPackage(id=0))
             db.flush()
         if db.get(SiteAiAuthoringPolicy, 1) is None:
             db.add(SiteAiAuthoringPolicy(
@@ -306,7 +304,7 @@ def test_known_commit_fast_uses_the_same_queue_without_training(
             assert all(family.update_counter == 0 for family in learning.families.all())
 
 
-def test_rollback_discards_url_writes_and_never_prepends(
+def test_late_failure_preserves_submitted_urls_without_prepending_fast_feedback(
     postgres_database_engine, postgres_session_factory, tmp_path,
 ):
     source_url = "https://learning.example/rollback-source"
@@ -319,7 +317,9 @@ def test_rollback_discards_url_writes_and_never_prepends(
         assert learning._fast_tickets == {}
         assert runner.status()["queue_size"] == 0
         with postgres_session_factory() as db:
-            assert find_get_url_by_identity(db, "https://learning.example/rollback-target") is None
+            target = find_get_url_by_identity(db, "https://learning.example/rollback-target")
+            assert target is not None
+            assert db.get(GetUrlState, target.id).last_processing_attempted_at is None
             source = find_get_url_by_identity(db, source_url)
             state = db.get(GetUrlState, source.id)
             assert state.processing_completed_count == 0
@@ -335,7 +335,9 @@ def test_lost_post_commit_ingress_leaves_durable_url_for_a_fresh_id_scan(
         postgres_database_engine, postgres_session_factory, tmp_path, **{fault: True},
     ) as (runner, learning, runtime):
         with postgres_session_factory() as db:
-            assert runner.run_next(db)["status"] == "failed"
+            # A missing commit acknowledgement cannot be classified as a confirmed failure.
+            expected = "settlement_failed" if fault == "lose_commit_ack" else "failed"
+            assert runner.run_next(db)["status"] == expected
         assert learning._fast_tickets == {}
         assert runner.status()["queue_size"] == 0
         with postgres_session_factory() as db:
@@ -345,7 +347,7 @@ def test_lost_post_commit_ingress_leaves_durable_url_for_a_fresh_id_scan(
             assert target_id > runner.status()["fixed_tail"]
             state = db.get(GetUrlState, source_id)
             assert state.processing_completed_count == 0
-            assert state.processing_consecutive_failures == 1
+            assert state.processing_consecutive_failures == (0 if fault == "lose_commit_ack" else 1)
         restarted = FrontierRunner(
             package_runtime=runtime, session_factory=postgres_session_factory,
             min_sweep_interval_seconds=0,

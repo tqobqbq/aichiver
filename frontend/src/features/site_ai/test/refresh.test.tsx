@@ -30,7 +30,9 @@ const reviewableJob = (): SiteAiJob => ({
   generation_scene: 'initial_generation',
   review_rounds: 0,
   manual_review_required: false,
+  apex_bindings: [],
   resolution: null,
+  wait_for_apex_id: null,
   allowed_actions: ['accept', 'reject'],
 });
 
@@ -128,7 +130,7 @@ describe('review refresh policy', () => {
     vi.spyOn(siteAiApi, 'packages').mockResolvedValue({
       items: [{
         id: 0,
-        status: 'active',
+        status: 'ready', has_writer: false, runtime_paused: false,
         current_commit_oid: null,
         current_binding_count: 1,
         pending_binding_count: 0,
@@ -154,7 +156,7 @@ describe('review refresh policy', () => {
     vi.spyOn(siteAiApi, 'packages').mockResolvedValue({
       items: [{
         id: 4,
-        status: 'active',
+        status: 'ready', has_writer: false, runtime_paused: false,
         current_commit_oid: CURRENT_OID,
         current_binding_count: 1,
         pending_binding_count: 0,

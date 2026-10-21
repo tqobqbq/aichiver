@@ -1,9 +1,34 @@
 from aichiver.extract import readable_text
 from aichiver.extract.readable_text import (
+    page_text_views,
     readable_text_and_signal,
     readable_text_preview,
     readability_signal,
 )
+
+
+def test_label_text_preserves_title_blocks_and_link_text_without_targets() -> None:
+    document = (
+        '<html><head><title>Topic directory</title><style>private css</style></head><body>'
+        '<main><h1>Topic</h1><p>Introductory text.</p><ul><li>'
+        '<a href="https://example.com/private" title="attribute secret">Related <b>article</b></a>'
+        '</li></ul></main><script>tracking secret</script></body></html>'
+    )
+    plain, label, signal = page_text_views(document)
+    assert plain == readable_text_preview(document)
+    assert signal == readability_signal(document)
+    assert label == 'Title: Topic directory\nTopic\nIntroductory text.\n<a> Related article </a>'
+    assert not any(value in label for value in ('private', 'secret', 'https://'))
+
+
+def test_label_text_does_not_present_named_or_script_anchors_as_discovery_links() -> None:
+    _, label, _ = page_text_views(
+        '<p><a name="section">Section heading</a></p><a href="#section">Jump</a>'
+        '<a href="javascript:run()">Action</a><a href="/article">Article</a>'
+    )
+    assert label.count('<a>') == 1
+    assert '<a> Article </a>' in label
+    assert 'Section heading' in label
 
 
 def test_readable_text_preview_returns_plain_text_unchanged() -> None:

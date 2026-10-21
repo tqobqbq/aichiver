@@ -7,7 +7,8 @@ import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/li
 import { useToast } from '@/shared/lib/toast';
 import { reviewApi, reviewKeys } from '../api';
 import { canPersistPageLabel, pageLabelPayload } from '../pagePayload';
-import type { PageLabel, TopicReviewItem } from '../types';
+import type { DiscoveryLabel, PageLabel, TopicReviewItem } from '../types';
+import { DiscoveryLabelSelect } from './DiscoveryLabelSelect';
 import { CurrentLabel } from './CurrentLabel';
 import { PageLabelActions } from './PageLabelActions';
 import { PageReviewCard } from './PageReviewCard';
@@ -16,6 +17,7 @@ export const TopicPageReview = () => {
   const queryClient = useQueryClient();
   const { pushError, pushToast } = useToast();
   const [blind, setBlind] = useState(false);
+  const [discoveryChoice, setDiscoveryChoice] = useState<{ urlId: number; value: DiscoveryLabel } | null>(null);
   const [reviewedIds, setReviewedIds] = useState<readonly number[]>([]);
   const [selectedUrlId, setSelectedUrlId] = useState<number | null>(null);
   const [historyUrlId, setHistoryUrlId] = useState<number | null>(null);
@@ -34,10 +36,11 @@ export const TopicPageReview = () => {
   const available = items.filter((item) => !reviewedIds.includes(item.url_id));
   const current = available.find((item) => item.url_id === selectedUrlId) ?? available[0] ?? null;
   const hasEvidence = canPersistPageLabel(current);
+  const discovery = discoveryChoice?.urlId === current?.url_id ? discoveryChoice?.value ?? 'unknown' : 'unknown';
 
   const label = useMutation({
-    mutationFn: ({ item, value }: { item: TopicReviewItem; value: PageLabel }) => (
-      reviewApi.topicLabel(pageLabelPayload(item, value))
+    mutationFn: ({ item, value, discovery }: { item: TopicReviewItem; value: PageLabel; discovery: DiscoveryLabel }) => (
+      reviewApi.topicLabel(pageLabelPayload(item, value, discovery))
     ),
     onSuccess: async (result, variables) => {
       setReviewedIds((ids) => ids.includes(variables.item.url_id) ? ids : [...ids, variables.item.url_id]);
@@ -46,7 +49,7 @@ export const TopicPageReview = () => {
       setCorrectionItem(variables.item);
       pushToast({
         kind: 'success',
-        title: result.persisted === false || variables.value === 'abstain' ? 'Abstained; moved to next page' : 'Page label updated',
+        title: result.persisted === false ? 'Abstained; moved to next page' : 'Page label updated',
       });
       await queryClient.invalidateQueries({ queryKey: reviewKeys.topicQueue });
       await queryClient.invalidateQueries({ queryKey: reviewKeys.currentLabel(variables.item.url_id) });
@@ -118,11 +121,16 @@ export const TopicPageReview = () => {
               onHistory={openCurrentHistory}
               actions={<>
                 {!hasEvidence ? <p className="evidence-warning">Current page evidence is incomplete. Abstain is the only valid decision.</p> : null}
+                <DiscoveryLabelSelect
+                  value={discovery}
+                  disabled={!hasEvidence || label.isPending || batch.isPending}
+                  onChange={(value) => setDiscoveryChoice({ urlId: current.url_id, value })}
+                />
                 <PageLabelActions
                   keyboard
                   canPersist={hasEvidence}
                   disabled={label.isPending || batch.isPending}
-                  onLabel={(value) => label.mutate({ item: current, value })}
+                  onLabel={(value) => label.mutate({ item: current, value, discovery })}
                 />
               </>}
             />

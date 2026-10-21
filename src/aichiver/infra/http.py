@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from http.cookiejar import Cookie
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 import math
 from threading import Lock
 import time
@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from site_package_sdk import FetchRequest, FetchedResponse
+from site_package_sdk import FetchError, FetchRequest, FetchedResponse
+from aichiver.http_content_type import normalize_response_content_type_header
 from aichiver.infra.proxy_pool import resolve_proxy
 
 from aichiver.capture.politeness.contracts import RateLimitDeferred
@@ -44,11 +45,13 @@ class _BorrowedTransport(httpx.BaseTransport):
 class _Operation:
     cancellation: RunCancellation | None
     reserve_request: Callable[[str], float | None] | None
+    wait_for_quota: bool
+    on_response: Callable[[FetchedResponse], None] | None = None
     clients: dict[str | None, httpx.Client] = field(default_factory=dict)
 
 
 class DirectHttpClient:
-    """Host-owned connection pools with separate cookies for every run."""
+    """Fetch raw HTTP entities using shared pools and per-run cookie sessions."""
 
     def __init__(
         self,
@@ -82,8 +85,10 @@ class DirectHttpClient:
         cancellation: RunCancellation | None,
         *,
         reserve_request: Callable[[str], float | None] | None = None,
+        wait_for_quota: bool = True,
+        on_response: Callable[[FetchedResponse], None] | None = None,
     ):
-        state = _Operation(cancellation, reserve_request)
+        state = _Operation(cancellation, reserve_request, wait_for_quota, on_response)
         token = self._operation.set(state)
         try:
             yield self
@@ -107,7 +112,8 @@ class DirectHttpClient:
 
     def _session(self, proxy_url: str | None) -> httpx.Client:
         state = self._operation.get()
-        assert state is not None
+        if state is None:
+            raise RuntimeError("HTTP cookie sessions require an active operation")
         client = state.clients.get(proxy_url)
         if client is not None:
             return client
@@ -130,15 +136,52 @@ class DirectHttpClient:
             client = httpx.Client(
                 transport=_BorrowedTransport(owner),
                 follow_redirects=owner.follow_redirects,
+                max_redirects=owner.max_redirects,
                 headers=owner.headers,
                 timeout=owner.timeout,
                 trust_env=False,
             )
+            client.cookies.jar.set_policy(_cookie_policy())
         state.clients[proxy_url] = client
         return client
 
     def _resolve_proxy(self, proxy_url: str | None, proxy_route: str | None) -> str | None:
         return resolve_proxy(self._proxy_routes, proxy_url=proxy_url, proxy_route=proxy_route)
+
+    def get_cookies(
+        self, *, proxy_url: str | None = None, proxy_route: str | None = None,
+    ) -> list[dict[str, object]]:
+        """Snapshot this operation's active cookies for the selected proxy.
+
+        Includes cookies from every response and redirect, with explicit domain,
+        path and hostOnly scope. This performs no request and requires an active
+        operation. The returned dictionaries are detached from the session.
+        """
+        client = self._session(self._resolve_proxy(proxy_url, proxy_route))
+        client.cookies.jar.clear_expired_cookies()
+        return [
+            {**_response_cookie(cookie), "hostOnly": not cookie.domain_specified}
+            for cookie in client.cookies.jar
+        ]
+
+    def set_cookies(
+        self,
+        cookies: Sequence[Mapping[str, object]],
+        *,
+        proxy_url: str | None = None,
+        proxy_route: str | None = None,
+    ) -> None:
+        """Replace this operation's selected proxy cookie jar without a request.
+
+        Pass a full snapshot, or [] to clear it before switching accounts. Every
+        cookie requires name, value and domain; path defaults to /. hostOnly
+        defaults to whether domain lacks a leading dot. Requires an active
+        operation; changes are local until the script explicitly persists them.
+        """
+        client = self._session(self._resolve_proxy(proxy_url, proxy_route))
+        replacement = _request_cookies(cookies)
+        replacement.jar.clear_expired_cookies()
+        client.cookies.jar = replacement.jar
 
     def get(
         self,
@@ -198,6 +241,9 @@ class DirectHttpClient:
             cancellation.raise_if_cancelled()
         requested = canonical_wire_url(fetch.url)
         request_headers = dict(fetch.headers)
+        if not any(name.casefold() == "accept-encoding" for name in request_headers):
+            # Keep negotiation stable across optional HTTPX decoder installs.
+            request_headers["Accept-Encoding"] = "gzip, deflate, br"
         request_kwargs: dict[str, object] = {}
         if fetch.method == "POST":
             request_headers = {
@@ -210,13 +256,21 @@ class DirectHttpClient:
         if fetch.timeout_seconds is not None:
             request_kwargs["timeout"] = float(fetch.timeout_seconds)
         client = self._session(proxy_url)
+        request_cookies = _request_cookies(fetch.cookies, requested_url=requested)
         request = client.build_request(
             fetch.method,
             requested,
             headers=request_headers,
-            cookies=_request_cookies(fetch.cookies, requested_url=requested),
+            cookies=request_cookies,
             **request_kwargs,
         )
+        if "cookie" not in client.headers and not any(
+            name.casefold() == "cookie" for name in request_headers
+        ):
+            merged_cookies = _cookie_jar()
+            merged_cookies.update(client.cookies)
+            merged_cookies.update(request_cookies)
+            _set_cookie_header(request, merged_cookies)
         first_request = True
         started_ns = 0
 
@@ -234,7 +288,8 @@ class DirectHttpClient:
                         break
                     remaining = None if cancellation is None else cancellation.remaining_seconds()
                     if (
-                        retry_after <= 0
+                        not state.wait_for_quota
+                        or retry_after <= 0
                         or remaining is None
                         or not math.isfinite(remaining)
                         or retry_after >= remaining
@@ -259,20 +314,11 @@ class DirectHttpClient:
 
         hooks = client.event_hooks["request"]
         hooks.append(before_send)
-        try:
-            response = client.send(request, stream=True)
-        finally:
-            hooks.remove(before_send)
-        try:
-            chunks = []
-            for chunk in response.iter_bytes():
-                if cancellation is not None:
-                    cancellation.raise_if_cancelled()
-                chunks.append(chunk)
-            if cancellation is not None:
-                cancellation.raise_if_cancelled()
-            finished_at = datetime.now(UTC)
-            elapsed_ns = time.monotonic_ns() - started_ns
+        response = None
+        chunks: list[bytes] = []
+
+        def received_response() -> FetchedResponse:
+            assert response is not None
             return _fetched_response(
                 response,
                 body=b"".join(chunks),
@@ -280,11 +326,56 @@ class DirectHttpClient:
                 method=fetch.method,
                 request_body=fetch.body if fetch.method == "POST" else None,
                 request_content_type=fetch.content_type,
-                finished_at=finished_at,
-                elapsed_ns=elapsed_ns,
+                finished_at=datetime.now(UTC),
+                elapsed_ns=time.monotonic_ns() - started_ns,
             )
+
+        try:
+            history = []
+            while True:
+                if len(history) > client.max_redirects:
+                    raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
+                # HTTPX's automatic redirect handling calls Response.read(),
+                # which decompresses intermediate bodies even with stream=True.
+                # A new hop must not inherit the prior redirect's response if
+                # its connection fails before receiving headers.
+                response = None
+                chunks = []
+                response = client.send(request, stream=True, follow_redirects=False)
+                response.history = list(history)
+                redirect = client.follow_redirects and response.next_request is not None
+                # Transport framing (e.g. HTTP/1.1 chunks) is already removed;
+                # these are entity bytes, still carrying Content-Encoding.
+                for chunk in response.iter_raw():
+                    if cancellation is not None:
+                        cancellation.raise_if_cancelled()
+                    chunks.append(chunk)
+                if not redirect:
+                    break
+                response.close()
+                history.append(response)
+                request = response.next_request
+                # HTTPX copies CookieJar without its policy when constructing
+                # redirects. Reapply host-only scope before sending each hop.
+                _set_cookie_header(request, client.cookies)
+            if cancellation is not None:
+                cancellation.raise_if_cancelled()
+            fetched = received_response()
+            if state.on_response is not None:
+                state.on_response(fetched)
+            return fetched
+        except httpx.TransportError as failure:
+            partial = None if response is None else received_response()
+            if partial is not None and state.on_response is not None:
+                state.on_response(partial)
+            raise FetchError(
+                failure,
+                partial_response=partial,
+            ) from failure
         finally:
-            response.close()
+            hooks.remove(before_send)
+            if response is not None:
+                response.close()
 
     def close(self) -> None:
         with self._pool_lock:
@@ -306,13 +397,26 @@ class DirectHttpClient:
         self.close()
 
 
+def _cookie_policy() -> DefaultCookiePolicy:
+    return DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+
+
+def _cookie_jar() -> httpx.Cookies:
+    return httpx.Cookies(CookieJar(policy=_cookie_policy()))
+
+
+def _set_cookie_header(request: httpx.Request, cookies: httpx.Cookies) -> None:
+    request.headers.pop("cookie", None)
+    cookies.set_cookie_header(request)
+
+
 def _request_cookies(
-    cookies: tuple[Mapping[str, object], ...],
+    cookies: Sequence[Mapping[str, object]],
     *,
-    requested_url: str,
+    requested_url: str | None = None,
 ) -> httpx.Cookies:
-    request_host = httpx.URL(requested_url).host
-    result = httpx.Cookies()
+    request_host = None if requested_url is None else httpx.URL(requested_url).host
+    result = _cookie_jar()
     for index, item in enumerate(cookies):
         name = _cookie_text(item.get("name"), f"cookie {index} name")
         value = _cookie_text(
@@ -321,13 +425,19 @@ def _request_cookies(
             allow_empty=True,
         )
         raw_domain = item.get("domain")
-        domain_specified = raw_domain not in {None, ""}
+        supplied_domain = raw_domain not in {None, ""}
+        if not supplied_domain and request_host is None:
+            raise ValueError(f"cookie {index} domain is required for a stored session")
         domain = (
             request_host
-            if not domain_specified
+            if not supplied_domain
             else _cookie_text(raw_domain, f"cookie {index} domain").casefold()
         )
-        if not _cookie_domain_matches(domain, request_host):
+        host_only = _cookie_boolean(
+            item.get("hostOnly", not domain.startswith(".")), f"cookie {index} hostOnly",
+        )
+        domain = domain.lstrip(".") if host_only else f".{domain.lstrip('.')}"
+        if request_host is not None and not _cookie_domain_matches(domain, request_host):
             continue
         path = _cookie_text(
             item.get("path", "/"),
@@ -359,7 +469,7 @@ def _request_cookies(
                 port=None,
                 port_specified=False,
                 domain=domain,
-                domain_specified=domain_specified,
+                domain_specified=not host_only,
                 domain_initial_dot=domain.startswith("."),
                 path=path,
                 path_specified=True,
@@ -428,9 +538,10 @@ def _fetched_response(
         request_content_type=request_content_type,
         body=body,
         status_code=response.status_code,
-        content_type=response.headers.get("content-type"),
+        content_type=normalize_response_content_type_header(response.headers.get("content-type")),
         final_url=canonical_wire_url(str(response.url)),
         headers=dict(response.headers),
+        content_encoding=response.headers.get("content-encoding"),
         cookies=cookies,
         finished_at=finished_at,
         elapsed_ns=elapsed_ns,
@@ -438,17 +549,22 @@ def _fetched_response(
 
 
 def _response_cookie(cookie: Cookie) -> dict[str, object]:
+    attributes = {name.casefold(): value for name, value in cookie._rest.items()}
     value: dict[str, object] = {
         "name": cookie.name,
         "value": cookie.value,
         "domain": cookie.domain,
         "path": cookie.path,
         "secure": bool(cookie.secure),
-        "httpOnly": cookie.has_nonstandard_attr("HttpOnly"),
+        "httpOnly": "httponly" in attributes,
     }
     if cookie.expires is not None:
         value["expires"] = cookie.expires
-    same_site = cookie.get_nonstandard_attr("SameSite")
+    same_site = attributes.get("samesite")
+    if isinstance(same_site, str):
+        # These attributes are case-insensitive; unknown SameSite values are
+        # ignored by browsers and must not make a saved snapshot unrestorable.
+        same_site = {"strict": "Strict", "lax": "Lax", "none": "None"}.get(same_site.casefold())
     if same_site is not None:
         value["sameSite"] = same_site
     return value

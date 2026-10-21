@@ -87,7 +87,8 @@ def claude_argv(request: LLMRequest) -> list[str]:
         request.config.effort,
         "--json-schema",
         json.dumps(dict(request.schema), ensure_ascii=False, allow_nan=False),
-        *(("--resume", request.continuation) if request.continuation else ()),
+        *(("--resume", request.fork_from, "--fork-session") if request.fork_from else
+          ("--resume", request.continuation) if request.continuation else ()),
     ]
 
 

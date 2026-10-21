@@ -1,4 +1,6 @@
 from aichiver.db.models.base import Base
+from aichiver.db.models.auth import SiteAccount
+from aichiver.db.models.capture_requests import CaptureRequest
 
 from aichiver.db.models.captures import (
     Artifact,
@@ -8,6 +10,7 @@ from aichiver.db.models.captures import (
 )
 from aichiver.db.models.codes import ContentTypeCode
 from aichiver.db.models.console import LlmExecutionPolicy, LlmJob
+from aichiver.db.models.runtime_failures import RuntimeFailureEvent
 from aichiver.db.models.frontier import (
     CrawlPlan,
     FullDomain,
@@ -35,6 +38,7 @@ __all__ = [
     "ArtifactFile",
     "Base",
     "ContentTypeCode",
+    "CaptureRequest",
     "CrawlPlan",
     "FullDomain",
     "GetCapture",
@@ -44,6 +48,8 @@ __all__ = [
     "LlmExecutionPolicy",
     "PostCapture",
     "PostUrl",
+    "RuntimeFailureEvent",
+    "SiteAccount",
     "SiteAiAuthoringPolicy",
     "SiteAiPackage",
     "SweepState",

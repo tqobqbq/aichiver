@@ -90,6 +90,16 @@ def test_missing_database_url_is_a_json_error(monkeypatch, capsys) -> None:
     }
 
 
+@pytest.mark.parametrize("output", ["-", "/dev/stdout"])
+def test_stdout_export_errors_do_not_pollute_body_stream(monkeypatch, capsys, output: str) -> None:
+    monkeypatch.delenv("AICHIVER_DATABASE_URL", raising=False)
+
+    assert tool.main(["export", "--kind", "get", "--capture-id", "1", "--output", output]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert json.loads(captured.err)["error_type"] == "EvidenceToolError"
+
+
 def test_help_does_not_require_full_application_settings() -> None:
     completed = subprocess.run(
         [sys.executable, str(Path(tool.__file__).resolve()), "--help"],

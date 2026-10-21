@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Lock
@@ -12,11 +13,10 @@ import anyio
 import httpx
 import pytest
 
-from site_package_sdk import CaptureRef
 from aichiver.api import operator
 from aichiver.learning.topic.profile import TopicSeedUrl
 from aichiver.packages.contracts import PackageUnavailable
-from aichiver.authoring.state import STATE_AWAITING_REVIEW, STATE_PUBLISHING, STATE_QUEUED
+from aichiver.authoring.state import STATE_AWAITING_REVIEW, STATE_DRAINING, STATE_PUBLISHING, STATE_QUEUED
 
 
 class Db:
@@ -65,22 +65,23 @@ def test_seeding_calls_the_existing_package_runtime_inside_the_control_lock(
 ) -> None:
     resources, db, client = setup_operator
     calls = []
-    monkeypatch.setattr(operator, "url_package_id", lambda session, url: 17)
 
     def capture(*args, **kwargs):
         assert resources.coordinator.control_lock.locked()
         calls.append((args, kwargs))
-        return CaptureRef("get", 5)
+        return {"status": "completed", "capture_id": "5"}
 
-    resources.package_runtime = SimpleNamespace(call=capture)
+    resources.capture_requests = SimpleNamespace(submit=lambda db, **kwargs: kwargs, execute=capture)
+    before = time.monotonic()
     response = client.post("/api/operator/topic/seed", json={"max_seconds": 10.0})
 
     assert response.status_code == 200
-    assert response.json()["seeds"][0]["result"] == {"kind": "get", "id": "5"}
+    assert response.json()["seeds"][0]["result"] == {"status": "completed", "capture_id": "5"}
     args, kwargs = calls[0]
-    assert args == (17, "router", "capture_url", {"url": "https://example.com/"})
-    assert kwargs["url"] == "https://example.com/"
-    assert 0 < kwargs["timeout"] <= 10.0
+    assert before + 10 <= kwargs["deadline_monotonic"] <= time.monotonic() + 10
+    assert args[0] is db
+    assert args[1]["url"] == "https://example.com/"
+    assert 0 < args[1]["max_seconds"] <= 10.0
     assert not resources.coordinator.control_lock.locked()
     assert not db.committed
 
@@ -113,11 +114,12 @@ def test_periodic_run_uses_the_resident_runner_and_excludes_already_run_tasks(se
     assert not resources.coordinator.control_lock.locked()
 
 
+@pytest.mark.parametrize("initial_state", [STATE_QUEUED, STATE_DRAINING])
 def test_run_topic_only_advances_jobs_created_by_this_slice_and_stops_at_review(
-    setup_operator, monkeypatch: pytest.MonkeyPatch,
+    setup_operator, monkeypatch: pytest.MonkeyPatch, initial_state,
 ) -> None:
     resources, _, client = setup_operator
-    state = STATE_QUEUED
+    state = initial_state
     calls = []
 
     def run_next(_db, *, deadline_monotonic):
@@ -169,6 +171,20 @@ def test_operator_never_advances_a_job_into_publication(setup_operator, monkeypa
     assert result == [{"job_id": 42, "state": "publishing"}]
 
 
+def test_topic_run_collects_jobs_created_while_processing_seeds(setup_operator, monkeypatch):
+    resources, _, client = setup_operator
+    resources.capture_requests = SimpleNamespace(
+        submit=lambda db, **kwargs: 1,
+        execute=lambda db, identity, **kwargs: {"status": "completed", "automatic_authoring_job_id": 42},
+    )
+    monkeypatch.setattr(operator, "_crawl", lambda *args, **kwargs: {})
+    seen = []
+    monkeypatch.setattr(operator, "_authoring", lambda resources, jobs, **kwargs: seen.append(jobs) or [])
+    response = client.post("/api/operator/topic/run", json={"seed": True, "max_iterations": 1})
+    assert response.status_code == 200
+    assert seen == [{42}]
+
+
 def test_run_topic_preserves_frontier_and_periodic_failure_details(setup_operator) -> None:
     resources, _, client = setup_operator
     frontier_outcomes = [
@@ -217,12 +233,11 @@ def test_failed_package_call_releases_the_shared_coordinator_lock(
     setup_operator, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     resources, _, client = setup_operator
-    monkeypatch.setattr(operator, "url_package_id", lambda *_args: 17)
 
     def unavailable(*_args, **_kwargs):
         raise PackageUnavailable("package updating")
 
-    resources.package_runtime = SimpleNamespace(call=unavailable)
+    resources.capture_requests = SimpleNamespace(submit=lambda db, **kwargs: 1, execute=unavailable)
     response = client.post("/api/operator/topic/seed", json={})
     assert response.status_code == 503
     assert not resources.coordinator.control_lock.locked()
@@ -246,7 +261,6 @@ def test_resident_work_finishes_before_reset_or_capture_and_consumes_the_deadlin
     clock = [100.0]
     events = []
     monkeypatch.setattr(operator, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(operator, "url_package_id", lambda *_args: 0)
 
     def wait_idle(*, deadline_monotonic):
         assert resources.coordinator.control_lock.locked()
@@ -260,15 +274,16 @@ def test_resident_work_finishes_before_reset_or_capture_and_consumes_the_deadlin
         assert db.committed
         events.append("reset")
 
-    def capture(*_args, timeout, **_kwargs):
+    def capture(db, saved, *, deadline_monotonic):
         assert events == ["idle", "reset"]
-        assert timeout == 6.0
+        assert saved["max_seconds"] == 6.0
+        assert deadline_monotonic == 110.0
         events.append("capture")
-        return CaptureRef("get", 5)
+        return {"status": "completed", "capture_kind": "get", "capture_id": "5"}
 
     resources.coordinator.pool.wait_idle = wait_idle
     resources.frontier_runner = SimpleNamespace(reset=reset_memory)
-    resources.package_runtime = SimpleNamespace(call=capture)
+    resources.capture_requests = SimpleNamespace(submit=lambda db, **kwargs: kwargs, execute=capture)
     response = client.post("/api/operator/topic/seed", json={"reset": True, "max_seconds": 10.0})
 
     assert response.status_code == 200

@@ -21,9 +21,9 @@ from aichiver.crawl.learning.providers import (
 from aichiver.crawl.learning.review import TopicReviewService
 from aichiver.crawl.learning.review import PageEvidence, PageEvidenceUnavailable
 from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
-from aichiver.authoring.llm import LLMConfig
+from aichiver.authoring.llm import LLMConfig, LLMResult, TurnMetrics
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
-from aichiver.db.enums import TopicPageLabel
+from aichiver.db.enums import PageDiscoveryLabel, TopicPageLabel
 from aichiver.db.models import (
     ApexDomain,
     FullDomain,
@@ -60,16 +60,15 @@ def test_llm_batch_persists_current_metadata_and_checks_capture(
                 concurrent.add(GetCapture(
                     id=124, url_id=10, artifact_id=1, content_type_code=1, http_status=200,
                 ))
-        return SimpleNamespace(value={
-            "label": "weak", "confidence": 0.6, "reason_codes": ["partial_topic"],
-            "evidence": [{"code": "primary_content", "excerpt": "Bounded current content."}],
-        })
+        return LLMResult(value={
+            "direct": "weak", "discovery": "useful",
+        }, metrics=TurnMetrics('codex', 'fake-model', 'low', 0.1))
 
     provider = LLMPageLabelProvider(
         config=LLMConfig("codex", "fake-model", "low"),
         vocabulary=lambda: KeywordMatcherSnapshot(version="test", primary_terms=("topic",)),
         authoring_cgroup_root=tmp_path / "cgroup", timeout_seconds=30,
-        adapter_factory=lambda *args: SimpleNamespace(run=structured),
+        executor=SimpleNamespace(run=lambda scene, request, context, **kwargs: structured(request)),
     )
     with postgres_session_factory() as db:
         if change_capture:
@@ -80,7 +79,9 @@ def test_llm_batch_persists_current_metadata_and_checks_capture(
             result = service.label_pages_with_provider(db, provider=provider, vocabulary=None, limit=5)
             assert result["persisted_count"] == 1
             current = db.query(TopicPageLabelRecord).one()
-            assert current.confidence == 0.6
+            assert current.confidence == 1.0
+            assert current.discovery is PageDiscoveryLabel.USEFUL
+            assert current.capture_id == 123
             assert current.source is PageLabelSource.LLM
             assert not hasattr(current, "feature_blob")
             again = service.label_pages_with_provider(db, provider=provider, vocabulary=None, limit=5)
@@ -189,8 +190,40 @@ def test_later_valid_label_replaces_the_single_current_label(
             state.one_hop_score,
             state.uncertainty,
             state.score_version,
-        ) == (100, 0, None, 0, 2)
+        ) == (0, 0, None, 0, 2)
         assert readback.query(TopicPageLabelRecord).count() == 1
+
+
+def test_new_capture_with_unknown_discovery_removes_previous_useful_projection(
+    postgres_session_factory,
+) -> None:
+    _seed_review_subject(postgres_session_factory)
+    service = TopicReviewService(storage=MagicMock())
+    with postgres_session_factory() as db:
+        service.record_page_label(
+            db, url_id=10, expected_capture_id=123, features=_page_features(),
+            decision=_page_decision(
+                PageLabelChoice.IRRELEVANT, discovery=PageDiscoveryLabel.USEFUL,
+            ),
+        )
+        state = db.get(GetUrlState, 10)
+        assert (state.score, state.topic_score, state.discovery_score) == (50, 0, 100)
+
+        db.add(GetCapture(id=124, url_id=10, artifact_id=1, content_type_code=1, http_status=200))
+        db.commit()
+        service.record_page_label(
+            db, url_id=10, expected_capture_id=124, features=_page_features(),
+            decision=_page_decision(PageLabelChoice.IRRELEVANT),
+        )
+
+    with postgres_session_factory() as db:
+        state = db.get(GetUrlState, 10)
+        assert (state.score, state.topic_score, state.discovery_score) == (0, 0, None)
+        assert state.one_hop_score is None
+        assert state.score_version == 2
+        row = db.query(TopicPageLabelRecord).one()
+        assert row.capture_id == 124
+        assert row.discovery is PageDiscoveryLabel.UNKNOWN
 
 
 def test_online_feedback_requires_the_current_capture_to_be_fast_feedback(
@@ -285,7 +318,7 @@ def _seed_review_subject(
     score_version: int = 0,
 ) -> None:
     with postgres_session_factory.begin() as setup:
-        setup.add(SiteAiPackage(id=0, is_active=True))
+        setup.add(SiteAiPackage(id=0))
         setup.flush()
         setup.add(ApexDomain(id=1, apex_hostname="example.com"))
         setup.flush()
@@ -334,9 +367,11 @@ def _page_decision(
     label: PageLabelChoice,
     *,
     source: PageLabelSource = PageLabelSource.HUMAN,
+    discovery: PageDiscoveryLabel = PageDiscoveryLabel.UNKNOWN,
 ) -> PageLabelDecision:
     return PageLabelDecision(
         label=label,
+        discovery=discovery,
         confidence=0.9,
         provenance=ProviderProvenance(
             source=source,

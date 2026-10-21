@@ -84,14 +84,15 @@ def _capture_payload(
         "http_status": capture.http_status,
         "captured_at": unix_seconds(capture_finished_at(int(capture.id))),
         "content_type_code": capture.content_type_code,
+        "error_kind": capture.error_kind,
+        "error_message": capture.error_message,
     }
     if kind == "get":
-        payload["artifact_id"] = artifact_id_wire(int(capture.artifact_id))
+        payload["artifact_id"] = None if capture.artifact_id is None else artifact_id_wire(int(capture.artifact_id))
         return payload
     post = capture
-    payload["response_artifact_id"] = artifact_id_wire(
-        int(post.response_artifact_id)
-    )
+    payload["response_artifact_id"] = (None if post.response_artifact_id is None
+                                       else artifact_id_wire(int(post.response_artifact_id)))
     payload["request_artifact_id"] = artifact_id_wire(
         int(post.request_artifact_id)
     )

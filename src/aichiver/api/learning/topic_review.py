@@ -27,6 +27,7 @@ from aichiver.crawl.learning.status import DurableLearningStatusService
 from aichiver.api.failures import http_failure_detail
 from aichiver.capture_identity import parse_capture_id_wire
 from aichiver.config import get_settings
+from aichiver.db.enums import PageDiscoveryLabel
 from aichiver.integer_limits import (
     SIGNED_INT32_MAX,
     SIGNED_INT32_MIN,
@@ -46,10 +47,11 @@ class HumanLabelRequest(_ReviewRequest):
     url_id: int = Field(ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX)
     observed_capture_id: Annotated[int, BeforeValidator(parse_capture_id_wire)] | None
     label: PageLabelChoice = Field(strict=False)
+    discovery: PageDiscoveryLabel = Field(default=PageDiscoveryLabel.UNKNOWN, strict=False)
 
     @model_validator(mode="after")
     def require_capture(self) -> HumanLabelRequest:
-        if self.label is not PageLabelChoice.ABSTAIN and self.observed_capture_id is None:
+        if (self.label is not PageLabelChoice.ABSTAIN or self.discovery is not PageDiscoveryLabel.UNKNOWN) and self.observed_capture_id is None:
             raise ValueError("a persisted label requires observed_capture_id")
         return self
 
@@ -103,18 +105,19 @@ def record_label(
     try:
         url_id = payload.url_id
         choice = payload.label
-        if choice is PageLabelChoice.ABSTAIN:
+        if choice is PageLabelChoice.ABSTAIN and payload.discovery is PageDiscoveryLabel.UNKNOWN:
             return {
                 "persisted": False,
                 "id": None,
                 "url_id": url_id,
                 "label": choice.value,
+                "discovery": payload.discovery.value,
                 "source": "human",
             }
         features = app_resources(request).topic_review.page_features(
             db, url_id=url_id, vocabulary=_vocabulary(request),
         )
-        decision = human_page_label_decision(choice)
+        decision = human_page_label_decision(choice, discovery=payload.discovery)
         row = app_resources(request).topic_review.record_page_label(
             db,
             url_id=url_id,
@@ -133,6 +136,7 @@ def record_label(
         "id": None if row is None else int(row.id),
         "url_id": url_id,
         "label": decision.label.value,
+        "discovery": decision.discovery.value,
         "source": decision.provenance.source.value,
     }
 
@@ -181,6 +185,21 @@ def label_pages_with_llm(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/llm-labels/usage")
+def label_usage(
+    request: Request,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict:
+    provider = app_resources(request).topic_page_label_provider
+    if provider is None:
+        return {"items": [], "next_offset": offset}
+    try:
+        return provider.usage_events(offset=offset, limit=limit)
+    except (ValueError, UnicodeError) as exc:
+        raise HTTPException(status_code=400, detail="invalid usage log offset") from exc
 
 
 @router.get("/labels/{url_id}")

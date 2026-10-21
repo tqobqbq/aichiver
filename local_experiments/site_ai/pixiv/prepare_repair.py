@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 
-from aichiver.authoring.generation.prompts import AUTONOMOUS_BUILD_PROMPT, VALIDATION_REVISION_PROMPT
+from aichiver.authoring.generation.prompts import PROMPT_SECTIONS
 from local_experiments.site_ai.pixiv import run_round as generation
 
 
@@ -35,8 +35,7 @@ def main() -> None:
         source_baseline=str(baseline),
         inputs_root=str(external / f"frozen-inputs-{args.revision_id}"),
         resume_notes=True,
-        build_prompt=AUTONOMOUS_BUILD_PROMPT,
-        repair_prompt=VALIDATION_REVISION_PROMPT,
+        prompt_sections=PROMPT_SECTIONS,
     )
     config_path = external / f"round-config-{args.revision_id}.json"
     with open(config_path, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:

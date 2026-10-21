@@ -20,7 +20,7 @@ def client_and_session(postgres_database_engine: Engine):
     from aichiver.api.deps import db_session
 
     with session_factory() as db:
-        db.add(SiteAiPackage(id=0, is_active=True))
+        db.add(SiteAiPackage(id=0))
         db.flush()
         apex = ApexDomain(apex_hostname="plans.example", site_ai_package_id=0)
         db.add(apex)

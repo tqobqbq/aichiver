@@ -18,7 +18,7 @@ class ReplaySelection:
     kind: str
     capture: GetCapture | PostCapture
     url: GetUrl | PostUrl
-    artifact: Artifact
+    artifact: Artifact | None
     original_url: str
     capture_second: int
     response_content_type: str
@@ -27,3 +27,4 @@ class ReplaySelection:
     probe_candidate_count: int | None = None
     request_artifact: Artifact | None = None
     request_content_type: str | None = None
+    response_content_encoding: str | None = None

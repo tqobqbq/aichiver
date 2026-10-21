@@ -18,15 +18,15 @@ def test_package_list_uses_stable_keyset_and_includes_default(api) -> None:
     assert second["next_cursor"] is None
 
 
-def test_package_status_filter_is_the_fresh_two_state_vocabulary(api) -> None:
+def test_package_status_filter_uses_the_shared_route_vocabulary(api) -> None:
     client, _db, _console = api
 
     assert (
-        client.get("/api/site-ai/packages", params={"status": "active"}).status_code
+        client.get("/api/site-ai/packages", params={"status": "ready"}).status_code
         == 200
     )
     assert (
-        client.get("/api/site-ai/packages", params={"status": "updating"}).status_code
+        client.get("/api/site-ai/packages", params={"status": "modifying"}).status_code
         == 200
     )
     assert (

@@ -9,22 +9,15 @@ from aichiver.packages.console.contracts import (
     MAX_FILE_LIST_PAGE,
 )
 
-def _nonzero_package_id(value: int) -> int:
-    if value == 0:
-        raise ValueError("target package ID must not be the built-in package 0")
-    return value
-
-
-PackageStatus = Literal["active", "updating"]
+PackageStatus = Literal["ready", "waiting", "modifying", "unavailable"]
 StartOperation = Literal["select", "repair"]
 ReviewAction = Literal["modify", "reject", "accept"]
 RequestApexId = Annotated[
     int, Field(strict=True, ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX)
 ]
-RequestNonzeroPackageId = Annotated[
+RequestPackageId = Annotated[
     int,
     Field(strict=True, ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX),
-    AfterValidator(_nonzero_package_id),
 ]
 PackageId = Annotated[int, Path(ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX)]
 JobId = Annotated[int, Path(ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX)]
@@ -53,7 +46,7 @@ class StartJobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     apex_domain_id: RequestApexId
     operation: StartOperation
-    target_package_id: RequestNonzeroPackageId | None = None
+    target_package_id: RequestPackageId | None = None
     instruction: Instruction | None = None
 
 

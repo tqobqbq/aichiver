@@ -51,14 +51,17 @@ def test_module_functions_act_on_the_current_call_and_name_its_token():
     host, child = Pipe()
     client = RpcClient(child)
     bind_client(client)
-    client.active = 7
+    client.active = {7}
     try:
         with bind_call(_call(deadline=12.0)):
-            send(host, ("ok", "result"))
+            def answer():
+                request = receive(host)
+                assert request == ("service", 7, 0, 1, "http.get", ("https://example.com",), {"timeout_seconds": 3})
+                client.resolve(request[3], ("ok", "result"))
+            responder = Thread(target=answer)
+            responder.start()
             assert http.get("https://example.com", timeout_seconds=3) == "result"
-            assert receive(host) == (
-                "service", "http.get", ("https://example.com",), {"timeout_seconds": 3}, 7,
-            )
+            responder.join(timeout=5)
             assert current.package_id() == 2
             assert current.scratch() == Path("/tmp/run")
             assert current.resources() == Path("/tmp/resources")
@@ -81,59 +84,17 @@ def test_learning_lineage_is_read_once_per_call():
     assert fake.names() == ["learning.status_lineage"]
 
 
-def test_admission_callback_can_make_nested_rpc_without_deadlock():
-    host, child = Pipe()
-    callback_batches = []
-    failures = []
-
-    def host_run():
-        try:
-            assert receive(host) == ("service", "packages.can_admit_url", ("https://example.com",), {}, 7)
-            send(host, ("callback", ["https://example.com", "https://example.com/blocked"]))
-            assert receive(host)[:2] == ("service", "url_blacklist.matches")
-            send(host, ("ok", False))
-            assert receive(host)[:2] == ("service", "url_blacklist.matches")
-            send(host, ("ok", True))
-            assert receive(host) == ("ok", [True, False])
-            send(host, ("ok", "admitted"))
-        except BaseException as failure:
-            failures.append(failure)
-        finally:
-            host.close()
-
-    matches = expose("url_blacklist.matches")
-
-    def callback(urls):
-        callback_batches.append(urls)
-        return [not matches(url) for url in urls]
-
-    thread = Thread(target=host_run, daemon=True)
-    thread.start()
-    client = RpcClient(child, callback=callback)
-    client.active = 7
-    bind_client(client)
-    try:
-        with bind_call(_call()):
-            assert expose("packages.can_admit_url")("https://example.com") == "admitted"
-    finally:
-        child.close()
-        thread.join(timeout=5)
-    assert not thread.is_alive()
-    assert not failures
-    assert callback_batches == [["https://example.com", "https://example.com/blocked"]]
-
-
 def test_threads_of_one_call_cannot_mix_requests_and_replies():
     host, child = Pipe()
     client = RpcClient(child)
-    client.active = 7
+    client.active = {7}
     bind_client(client)
 
     def host_run():
         try:
             for _ in range(30):
                 request = receive(host)
-                send(host, ("ok", request[2][0] * 2))
+                client.resolve(request[3], ("ok", request[5][0] * 2))
         finally:
             host.close()
 
@@ -160,10 +121,10 @@ def test_requests_left_over_from_a_finished_call_fail_locally():
     bind_client(client)
     try:
         with bind_call(_call(token=3)):
-            client.active = 4
+            client.active = {4}
             with pytest.raises(RuntimeError, match="finished package call"):
                 http.get("https://example.com")
-            client.active = None
+            client.active = set()
             with pytest.raises(RuntimeError, match="finished package call"):
                 http.get("https://example.com")
         assert not host.poll(0)

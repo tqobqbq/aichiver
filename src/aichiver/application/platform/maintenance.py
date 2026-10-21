@@ -18,6 +18,7 @@ from aichiver.db.models import LlmJob, SiteAiPackage
 from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.layout import default_package_layout
 from aichiver.packages.source.exports import CommitExportStore
+from aichiver.packages.source.current import PACKAGE_ZERO_REVISION
 from aichiver.packages.source.repository import PackageRepository
 from aichiver.packages.source.workspaces import CandidateWorkspaceStore
 
@@ -42,14 +43,17 @@ class PackageStoreMaintenance:
         with self._session_factory() as db:
             current = dict(db.execute(
                 select(SiteAiPackage.id, SiteAiPackage.current_commit_oid).where(
-                    SiteAiPackage.id != 0, SiteAiPackage.current_commit_oid.is_not(None)
+                    SiteAiPackage.current_commit_oid.is_not(None)
                 )
             ).all())
             frontends = dict(db.execute(
                 select(SiteAiPackage.id, SiteAiPackage.current_commit_oid).where(
-                    SiteAiPackage.id != 0, SiteAiPackage.frontend_registered_name.is_not(None)
+                    SiteAiPackage.frontend_registered_name.is_not(None)
                 )
             ).all())
+            package_zero = db.get(SiteAiPackage, 0)
+            if package_zero is not None and package_zero.current_commit_oid is None:
+                frontends[0] = PACKAGE_ZERO_REVISION
             unfinished = dict(db.execute(
                 select(LlmJob.id, LlmJob.claim_epoch).where(LlmJob.state.not_in(TERMINAL_JOB_STATES))
             ).all())
@@ -103,10 +107,9 @@ class PackageStoreMaintenance:
                     self._cleaned.append(f"source export {path}")
 
     def _reclaim_frontends(self, current: dict[int, str]) -> None:
-        # Package 0's deployment frontend is replaced at every application start.
         for package_id in self._frontend.package_ids():
             for revision in self._frontend.revisions(package_id):
-                if package_id != 0 and current.get(package_id) != revision:
+                if current.get(package_id) != revision:
                     with self._step(f"frontend {package_id}/{revision}"):
                         self._frontend.discard(package_id, revision)
                         self._cleaned.append(f"frontend {package_id}/{revision}")

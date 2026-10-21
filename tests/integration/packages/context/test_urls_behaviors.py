@@ -78,9 +78,9 @@ class _UnavailableLearning:
     def predict_links_batch(
         self,
         features: tuple[FeatureVector, ...],
-    ) -> list[tuple[LearningPrediction, LearningPrediction]]:
+    ) -> list[tuple[LearningPrediction, ...]]:
         return [
-            (LearningPrediction.unavailable(), LearningPrediction.unavailable())
+            (LearningPrediction.unavailable(), LearningPrediction.unavailable(), LearningPrediction.unavailable())
             for _feature in tuple(features)
         ]
 
@@ -117,7 +117,6 @@ def _seed_default_package(db: Session, *other_ids: int) -> None:
     db.add_all(
         SiteAiPackage(
             id=package_id,
-            is_active=True,
             current_commit_oid=None if package_id == 0 else "c" * 40,
         )
         for package_id in (0, *other_ids)
@@ -205,11 +204,11 @@ def _prediction(
 class _Learning:
     def __init__(
         self,
-        values: list[tuple[LearningPrediction, LearningPrediction]],
+        values: list[tuple[LearningPrediction, ...]],
         *,
         policy: LearningDecisionPolicy,
     ) -> None:
-        self._values = values
+        self._values = [value if len(value) == 3 else (*value, LearningPrediction.unavailable()) for value in values]
         self.policy = policy
         self.batches: list[tuple[FeatureVector, ...]] = []
         self.status_calls = 0
@@ -217,7 +216,7 @@ class _Learning:
     def predict_links_batch(
         self,
         features: tuple[FeatureVector, ...],
-    ) -> list[tuple[LearningPrediction, LearningPrediction]]:
+    ) -> list[tuple[LearningPrediction, ...]]:
         features = tuple(features)
         self.batches.append(features)
         offset = sum(len(batch) for batch in self.batches[:-1])
@@ -383,7 +382,7 @@ def test_submit_many_uses_target_admission_and_first_canonical_item(
     ("package_active", "apex_waiting"),
     [(False, False), (True, True)],
 )
-def test_submit_many_blocks_an_unavailable_target_binding(
+def test_submit_many_keeps_discovery_when_target_is_waiting_or_modifying(
     direct_adapter_session: Session,
     *,
     package_active: bool,
@@ -392,10 +391,9 @@ def test_submit_many_blocks_an_unavailable_target_binding(
     db = direct_adapter_session
     db.add_all(
         (
-            SiteAiPackage(id=0, is_active=True),
+            SiteAiPackage(id=0),
             SiteAiPackage(
                 id=7,
-                is_active=package_active,
                 current_commit_oid="c" * 40 if package_active else None,
             ),
         )
@@ -405,17 +403,38 @@ def test_submit_many_blocks_an_unavailable_target_binding(
         ApexDomain(
             apex_hostname="updating.example",
             site_ai_package_id=7,
-            site_ai_package_waiting=apex_waiting,
         )
     )
     db.flush()
+    from tests.helpers.routing import binding
+    from sqlalchemy import select
+    if apex_waiting:
+        binding(db, db.scalar(select(ApexDomain.id).where(ApexDomain.apex_hostname == "updating.example")))
     urls, registry = _direct_urls(db)
 
-    with pytest.raises(PackageUnavailable, match="package is unavailable"):
-        urls.submit(UrlCandidate("https://updating.example/page"))
+    urls.submit(UrlCandidate("https://updating.example/page"))
 
+    assert registry.calls == ([(7, "https://updating.example/page")] if package_active else [])
+    assert find_get_url_by_identity(db, "https://updating.example/page") is not None
+
+
+def test_blacklisted_link_is_rejected_even_when_target_script_is_waiting(direct_adapter_session):
+    from aichiver.db.models import ApexBlacklistEntry
+    from aichiver.packages.context.packages import DirectPackages
+    db = direct_adapter_session
+    _seed_default_package(db)
+    db.add(ApexDomain(id=101, apex_hostname='blocked.com'))
+    db.flush()
+    db.add(ApexBlacklistEntry(apex_domain_id=101))
+    db.flush()
+    urls, registry = _direct_urls(db)
+    result = urls.submit(UrlCandidate('https://sub.blocked.com/page'))
+    assert result.outcome == 'rejected'
     assert registry.calls == []
-    assert find_get_url_by_identity(db, "https://updating.example/page") is None
+    assert not DirectPackages(db, admission=registry).can_admit_url('https://sub.blocked.com/page')
+    assert find_get_url_by_identity(db, 'https://sub.blocked.com/page') is None
+    allowed = urls.submit(UrlCandidate('https://allowed.com/page'))
+    assert allowed.outcome == 'inserted'
 
 
 def test_score_cas_and_suppression_share_the_package_transaction(
@@ -520,7 +539,7 @@ def test_complete_discovery_disabled_still_selects_fast_without_predictions(
         def predict_links_batch(
             self,
             features: tuple[FeatureVector, ...],
-        ) -> list[tuple[LearningPrediction, LearningPrediction]]:
+        ) -> list[tuple[LearningPrediction, ...]]:
             raise AssertionError(f"disabled discovery predicted links {features}")
 
         def status_lineage(self) -> LearningLineageSnapshot:
@@ -1105,7 +1124,7 @@ def test_partial_authority_retains_only_observed_child_values() -> None:
     feedback = _selected_feedback(
         url_id=1,
         features=FeatureVector(link_features(1)),
-        selected_predictions=(predictions[0], LearningPrediction.unavailable()),
+        selected_predictions=(predictions[0], LearningPrediction.unavailable(), LearningPrediction.unavailable()),
         selected_index=0,
         authoritative_observations=(
             None,
@@ -1142,7 +1161,7 @@ def test_exact_snapshot_larger_than_frame_keeps_only_sufficient_top_k() -> None:
     feedback = _selected_feedback(
         url_id=1,
         features=FeatureVector(link_features(1)),
-        selected_predictions=(predictions[0], LearningPrediction.unavailable()),
+        selected_predictions=(predictions[0], LearningPrediction.unavailable(), LearningPrediction.unavailable()),
         selected_index=0,
         authoritative_observations=observations,
         top_k=64,
@@ -1242,3 +1261,28 @@ def test_learning_exception_uses_cold_recall_without_model_feedback(
         None,
         100,
     )
+
+
+def test_discovery_prediction_changes_admission_and_priority_without_changing_e1(direct_adapter_session):
+    from dataclasses import replace
+    db = direct_adapter_session
+    _seed_default_package(db)
+    policy = replace(_policy('active'), fast_feedback_probability=0)
+    direct = _prediction(0.1)
+    expansion = _prediction(0.8, lineage='one-hop')
+    learning = _Learning([
+        (direct, expansion, _prediction(0, lineage='discovery')),
+        (direct, expansion, _prediction(1, lineage='discovery')),
+    ], policy=policy)
+    urls, _ = _direct_urls(db, learning=learning, rng=_Rng([0.5, 0.5, 0.9]))
+    result = urls.submit_discovered_html((
+        HtmlLinkReference('https://example.com/unhelpful', FeatureVector(())),
+        HtmlLinkReference('https://example.com/directory', FeatureVector(())),
+    ))
+    assert [row.outcome for row in result.submissions] == ['rejected', 'inserted']
+    state = db.get(GetUrlState, result.submissions[1].url_id)
+    assert state.score == 55
+    assert state.topic_score == 10
+    assert state.discovery_score == 100
+    assert state.one_hop_score == 80
+    assert not urls.take_selected_feedbacks()

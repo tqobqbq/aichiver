@@ -20,6 +20,7 @@ from aichiver.archive.replay.capture_lookup import (
     capture_selections,
     domain_capture_ids,
 )
+from aichiver.packages.routing import ApexRoute, apex_routes
 from aichiver.authoring.policy import AuthoringPolicy, AuthoringPolicyRepository
 
 
@@ -60,7 +61,8 @@ def list_domains(
     if not rows:
         return [], False
     policy = AuthoringPolicyRepository().read(db)
-    return [_domain_view(row, policy) for row in rows[:limit]], len(rows) > limit
+    routes = apex_routes(db, (row.apex_hostname for row in rows[:limit]))
+    return [_domain_view(row, policy, routes[row.apex_hostname]) for row in rows[:limit]], len(rows) > limit
 
 
 def _get_domain(db: Session, apex_domain_id: int) -> ApexDomain | None:
@@ -89,7 +91,7 @@ def update_domain_status(
         return None
     apex.status = StoredDomainStatus(status.value)
     db.commit()
-    return _domain_view(apex, AuthoringPolicyRepository().read(db))
+    return _domain_view(apex, AuthoringPolicyRepository().read(db), apex_routes(db, (apex.apex_hostname,))[apex.apex_hostname])
 
 
 def domain_capture_page(
@@ -142,7 +144,7 @@ def domain_capture_page(
         )
     }
     return DomainCapturePage(
-        domain=_domain_view(apex, AuthoringPolicyRepository().read(db)),
+        domain=_domain_view(apex, AuthoringPolicyRepository().read(db), apex_routes(db, (apex.apex_hostname,))[apex.apex_hostname]),
         entries=tuple(
             _domain_capture_view(source, verified[source, capture_id])
             for _key, source, capture_id in selected
@@ -152,22 +154,21 @@ def domain_capture_page(
     )
 
 
-def _domain_view(row: ApexDomain, policy: AuthoringPolicy) -> DomainView:
+def _domain_view(row: ApexDomain, policy: AuthoringPolicy, route: ApexRoute) -> DomainView:
     return DomainView(
         id=int(row.id),
         apex_hostname=str(row.apex_hostname),
         status=DomainStatus(row.status.value),
         site_ai_package_id=int(row.site_ai_package_id),
-        pending_site_ai_package_id=(
-            int(row.pending_site_ai_package_id)
-            if row.pending_site_ai_package_id is not None
-            else None
-        ),
-        site_ai_package_waiting=bool(row.site_ai_package_waiting),
+        pending_site_ai_package_id=route.pending_package_id,
+        site_ai_package_waiting=route.binding_pending,
+        route_state=route.state,
         success_count=row.success_count,
         failure_count=row.failure_count,
         automatic_authoring_count=row.automatic_authoring_count,
-        score=policy.score(successes=row.success_count, failures=row.failure_count),
+        score=policy.score(
+            package_id=row.site_ai_package_id, successes=row.success_count, failures=row.failure_count,
+        ),
         next_threshold=policy.threshold_for(row.automatic_authoring_count),
     )
 

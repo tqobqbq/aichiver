@@ -68,6 +68,26 @@ class _Browser:
         return context
 
 
+def test_browser_preserves_invalid_external_content_type_without_losing_snapshot(monkeypatch):
+    headers = {"content-type": "image/gif, image/gif", "etag": '"original"'}
+    async def goto(self, url, **kwargs):
+        async def all_headers():
+            return headers
+        return SimpleNamespace(status=200, all_headers=all_headers)
+    monkeypatch.setattr(_Page, "goto", goto)
+    browser = _Browser()
+    async def require_browser():
+        return browser
+    with DirectBrowserClient() as direct:
+        monkeypatch.setattr(direct, "_require_browser", require_browser)
+        response = direct.fetch("https://example.com/")
+    assert response.content_type is None
+    assert response.headers == headers
+    assert response.body == b"<html>page</html>"
+    assert response.status_code == 200
+    assert browser.contexts[0].closed
+
+
 def test_browser_applies_named_route_and_cookies_only_to_one_context(monkeypatch):
     browser = _Browser()
     async def require_browser():

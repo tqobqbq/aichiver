@@ -36,9 +36,9 @@ def select(url: str, function_name: str, kwargs: dict[str, object]):
 ```
 
 有多个站点实现时，用 `url` 选择相应单例。不要向宿主返回单例本身。默认 SDK 方法包括 `can_admit_url`、
-`process_url`、`capture_url`、`render`，只接收业务参数；宿主能力通过 `site_package_sdk` 模块函数使用。
+`process_url(request)`、`render`，只接收业务参数；宿主能力通过 `site_package_sdk` 模块函数使用。
 
-`lifecycle.py` 必须定义两个同步函数，并返回 `None`：
+`lifecycle.py` 必须定义两个函数或协程，并返回 `None`：
 
 ```python
 def prepare() -> None:
@@ -72,12 +72,11 @@ lifecycle 不提供动态 frontend register/unregister。
 scripts/site_packages/0/
 ├── router.py
 ├── lifecycle.py
-├── default_site.py
-└── no_fetch_site.py
+└── default_site.py
 ```
 
-Package 0 随主项目 Git 与应用 deployment 发布。router 根据 blacklist 选择默认单例或 no-fetch 单例；
-no-fetch 不准入 URL，manual GET/POST 不发起网络抓取。Site-AI workflow 不修改或删除 Package 0。
+Package 0 随主项目 Git 与应用 deployment 发布，router 把每个调用交给默认单例；宿主不把黑名单主域的调用路由给任何 package。
+Site-AI workflow 不修改该目录：Package 0 的经审核原位修复以新 commit 发布为其 current revision。
 
 ## 非零 package 的 source 与运行数据
 

@@ -50,12 +50,17 @@ class _Workflow:
     def __init__(self, *, blocking: bool = False) -> None:
         self.started = Event()
         self.release = Event()
+        self.stopped = Event()
         if not blocking:
             self.release.set()
 
     def reconcile(self) -> None:
         self.started.set()
         assert self.release.wait(5)
+
+    def request_stop(self) -> None:
+        self.stopped.set()
+        self.release.set()
 
 
 def _pool(frontier: _Frontier) -> CrawlPool:
@@ -105,8 +110,11 @@ def test_operator_pauses_dispatch_while_workers_and_long_authoring_finish() -> N
 
 @pytest.mark.parametrize("nested", [False, True])
 def test_grouped_leadership_loss_stops_resident_dispatch(nested: bool) -> None:
+    workflow = _Workflow(blocking=True)
+
     class UnavailableFrontier(_Frontier):
         def reserve_next(self, _db):
+            assert workflow.started.wait(2)
             failure = CoordinatorLeadershipUnavailable("leadership lost")
             if nested:
                 raise ExceptionGroup("selection failed", [ValueError("scan"), failure])
@@ -117,15 +125,66 @@ def test_grouped_leadership_loss_stops_resident_dispatch(nested: bool) -> None:
             raise CoordinatorLeadershipUnavailable("leadership lost")
 
     frontier = UnavailableFrontier(count=0)
-    coordinator = ResidentCoordinator(_pool(frontier), _Workflow())
+    coordinator = ResidentCoordinator(_pool(frontier), workflow)
     coordinator.start()
     try:
-        assert coordinator._stop.wait(2)
+        assert workflow.stopped.wait(2)
         assert not coordinator.accepting
         assert coordinator.error == "leadership lost"
     finally:
         coordinator.stop()
     assert frontier.flushes == 1
+
+
+@pytest.mark.parametrize("failure", [
+    CoordinatorLeadershipUnavailable("leadership lost"),
+    ExceptionGroup("worker failed", [CoordinatorLeadershipUnavailable("leadership lost")]),
+    KeyboardInterrupt(),
+    BaseExceptionGroup("worker failed", [SystemExit(1)]),
+])
+def test_fatal_workflow_failure_stops_all_dispatched_work(failure: BaseException) -> None:
+    class Workflow(_Workflow):
+        def reconcile(self) -> None:
+            raise failure
+
+    workflow = Workflow()
+    coordinator = ResidentCoordinator(
+        _pool(_Frontier(count=0)), workflow, background_crawl_enabled=False,
+    )
+    coordinator.start()
+    try:
+        assert workflow.stopped.wait(2)
+        assert not coordinator.accepting
+        assert coordinator.workflow_error is not None
+    finally:
+        coordinator.stop()
+
+
+def test_ordinary_workflow_failure_does_not_stop_other_work() -> None:
+    recovered = Event()
+
+    class Workflow(_Workflow):
+        attempts = 0
+
+        def reconcile(self) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise ValueError("one job failed")
+            recovered.set()
+
+    workflow = Workflow()
+    coordinator = ResidentCoordinator(
+        _pool(_Frontier(count=0)), workflow,
+        background_crawl_enabled=False, reconcile_interval_seconds=0.01,
+    )
+    coordinator.start()
+    try:
+        assert recovered.wait(2)
+        assert coordinator.accepting
+        assert not workflow.stopped.is_set()
+    finally:
+        coordinator.stop()
+    assert coordinator.workflow_error is None
 
 
 def test_workflow_reconcile_uses_the_configured_interval() -> None:
@@ -196,3 +255,24 @@ def test_manual_mode_keeps_workflow_active_without_frontier_or_periodic_dispatch
     assert not coordinator.accepting
     with pytest.raises(RuntimeError, match="already started or stopped"):
         coordinator.start()
+
+
+def test_runtime_failure_batches_flush_before_workflow_dispatch_without_crawling() -> None:
+    calls = []
+    reconciled = Event()
+
+    class Workflow(_Workflow):
+        def reconcile(self):
+            calls.append("dispatch")
+            reconciled.set()
+
+    coordinator = ResidentCoordinator(
+        _pool(_Frontier(count=0)), Workflow(), background_crawl_enabled=False,
+        runtime_failure_flush=lambda: calls.append("flush"),
+    )
+    coordinator.start()
+    try:
+        assert reconciled.wait(1)
+    finally:
+        coordinator.stop()
+    assert calls[:2] == ["flush", "dispatch"]

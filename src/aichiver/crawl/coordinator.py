@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from threading import Event, RLock, Thread
 from typing import TYPE_CHECKING
 
@@ -20,11 +21,13 @@ class ResidentCoordinator:
         self, pool: CrawlPool, workflow: WorkflowService, *,
         background_crawl_enabled: bool = True,
         reconcile_interval_seconds: float = 1.0,
+        runtime_failure_flush: Callable[[], object] | None = None,
     ) -> None:
         self.pool = pool
         self.workflow = workflow
         self._background_crawl_enabled = background_crawl_enabled
         self._reconcile_interval_seconds = reconcile_interval_seconds
+        self._runtime_failure_flush = runtime_failure_flush
         self.control_lock = RLock()
         self._stop = Event()
         self._thread: Thread | None = None
@@ -76,6 +79,8 @@ class ResidentCoordinator:
     def _run_workflow(self) -> None:
         while not self._stop.is_set():
             try:
+                if self._runtime_failure_flush is not None:
+                    self._runtime_failure_flush()
                 self.workflow.reconcile()
                 self.workflow_error = None
             except BaseException as failure:
@@ -91,6 +96,7 @@ class ResidentCoordinator:
             self.error = message
         if leadership_failure is not None or not isinstance(failure, Exception):
             self.request_stop()
+            self.workflow.request_stop()
         _LOG.exception(
             "Coordinator leadership lost; scheduling stopped" if leadership_failure is not None
             else "Resident workflow failed" if workflow else "Coordinator iteration failed"

@@ -13,6 +13,7 @@ LearningFamily: TypeAlias = Literal[
     "page_direct",
     "html_link_direct",
     "html_link_one_hop_expansion",
+    "html_link_discovery",
 ]
 LearningRuntimeMode: TypeAlias = Literal[
     "disabled",

@@ -19,13 +19,16 @@ def test_runtime_is_owned_by_serve_or_short_lived_candidate_validation() -> None
     ]
 
 
-def test_capture_writer_is_invoked_only_by_the_package_context() -> None:
+def test_capture_writer_is_owned_by_package_context_and_failure_receipts() -> None:
     consumers = []
     for path in (ROOT / "src/aichiver").rglob("*.py"):
         tree = ast.parse(path.read_text())
         if any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "CaptureWriter" for node in ast.walk(tree)):
             consumers.append(path.relative_to(ROOT).as_posix())
-    assert consumers == ["src/aichiver/packages/context/archive.py"]
+    assert sorted(consumers) == [
+        "src/aichiver/packages/context/archive.py",
+        "src/aichiver/packages/failure_receipts.py",
+    ]
 
 
 def test_live_cli_does_not_construct_or_import_an_application_runtime() -> None:

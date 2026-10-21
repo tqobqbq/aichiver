@@ -17,8 +17,7 @@ def _configuration(tmp_path: Path) -> dict:
     return {
         "environment": {"AICHIVER_SITE_AI_AUTHORING_PROXY_POOL_JSON": '{"routes": []}'},
         "llm": {"adapter": "fake", "model": "frozen", "effort": "high"},
-        "build_prompt": "Frozen authoring prompt",
-        "repair_prompt": "Frozen repair prompt",
+        "prompt_sections": {"role": "Frozen authoring prompt"},
         "round_output": str(tmp_path),
         "repo_root": str(tmp_path / "repo"),
         "source_baseline": str(tmp_path / "source"),
@@ -52,7 +51,6 @@ def test_experimental_server_freezes_before_the_single_formal_coordinator_starts
     monkeypatch.setenv("AICHIVER_SITE_AI_AUTHORING_PROXY_POOL_JSON", '{"routes": []}')
     get_settings.cache_clear()
     assert get_settings().site_ai_authoring_proxy_pool_json.get_secret_value() == '{"routes": []}'
-    monkeypatch.setattr(factory.ApexBlacklist, "load", lambda session: factory.ApexBlacklist(()))
     authoring = SimpleNamespace()
 
     def start():
@@ -86,8 +84,7 @@ def test_experimental_server_freezes_before_the_single_formal_coordinator_starts
         events.append("inputs_frozen")
         assert service is authoring
         assert service.llm_config.model == "frozen"
-        assert service.build_prompt == "Frozen authoring prompt"
-        assert service.repair_prompt == "Frozen repair prompt"
+        assert service.prompt_sections == {"role": "Frozen authoring prompt"}
         assert inputs["initial_data"] == {"captures": [1]}
         assert inputs["initial_packfile_root"] == tmp_path / "packfiles"
         assert inputs["notes_draft_root"] == tmp_path / "notes"

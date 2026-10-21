@@ -14,6 +14,7 @@ from aichiver.crawl.blacklist import ApexBlacklist
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
 from aichiver.packages.context.archive import DirectArchive
+from aichiver.packages.context.auth import DirectAuth
 from aichiver.packages.context.controls import DirectPeriodicControl
 from aichiver.packages.context.packages import DirectPackages
 from aichiver.packages.context.parent import OperationLearning
@@ -48,7 +49,9 @@ class RunScope:
         endpoint = ENDPOINTS.get(method)
         if endpoint is None:
             raise PackageContractError(f"unknown host function: {method}")
-        return endpoint(self.context, *args, **kwargs)
+        invoke = lambda: endpoint(self.context, *args, **kwargs)
+        stages = getattr(self.context, "stages", None)
+        return invoke() if stages is None else stages.call(method, invoke)
 
 
 def _delegate(name: str, implementation: Callable, *, owner: str | None = None) -> None:
@@ -62,9 +65,10 @@ def _delegate(name: str, implementation: Callable, *, owner: str | None = None) 
 
 
 for _owner, (_implementation, _methods) in {
-    "http": (DirectHttpClient, ("get", "post")),
+    "http": (DirectHttpClient, ("get", "post", "get_cookies", "set_cookies")),
+    "auth": (DirectAuth, ("list_accounts", "get_credentials", "set_credentials", "get_cookies", "set_cookies", "delete_account")),
     "browser": (DirectBrowserClient, ("fetch",)),
-    "archive": (DirectArchive, ("store", "read", "read_artifact")),
+    "archive": (DirectArchive, ("store", "read", "read_artifact", "stage_failure")),
     "urls": (DirectUrls, ("submit", "submit_many", "submit_discovered_html", "get_states", "update_scores", "suppress", "unsuppress", "stage_page_reward_observation")),
     "periodic": (DirectPeriodicControl, ("get", "list", "register", "unregister", "enable", "disable")),
     "packages": (DirectPackages, ("can_admit_url",)),
@@ -83,14 +87,30 @@ class SqlResult(TypedDict):
     rowcount: int
 
 
+@register("db.begin")
+def begin(context) -> None:
+    return context.stages.begin()
+
+
+@register("db.commit")
+def commit(context) -> None:
+    return context.stages.commit()
+
+
+@register("db.rollback")
+def rollback(context) -> None:
+    return context.stages.rollback()
+
+
 @register("db.execute")
 def execute(context, statement: str | Executable, parameters: Mapping[str, Any] | None = None) -> SqlResult:
     """Execute SQL with :name parameters; return {rows: list[dict], rowcount: int}.
 
     Example: db.execute('SELECT title FROM my_items WHERE id=:id', {'id': 7}).
-    Host commits normal returns and rolls back failures. Do not manage its
-    transaction; after a SQL error propagate it rather than continuing in the
-    failed transaction. Files and network effects cannot be rolled back.
+    Each SQL call commits before returning unless grouped in db.transaction().
+    Leave a failed block to roll it back before continuing. Do not send raw
+    transaction-control SQL. Earlier stages, files and network effects remain.
+    Validation and lifecycle prepare retain their enclosing atomic transaction.
     """
     result = context.db.execute(statement, parameters)
     try:
@@ -125,7 +145,8 @@ def store_artifact(context, data: bytes) -> int:
     Example: artifact_id = archive.store_artifact(response.body).
     Persist identity, media type and acquisition facts in your business tables;
     archive.read_artifact(artifact_id) reads bytes without a URL or Capture.
-    Physical writes are external effects; the Artifact row commits with the call.
+    The Artifact row commits before this SDK call returns in normal runtime;
+    validation and lifecycle prepare keep it in their enclosing transaction.
     """
     return context.store_artifact(data)
 

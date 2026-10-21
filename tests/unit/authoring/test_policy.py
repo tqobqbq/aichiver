@@ -24,20 +24,29 @@ def test_thresholds_have_no_arbitrary_length_or_int64_limit() -> None:
     assert parse_thresholds(format_thresholds(values)) == values
 
 
-def test_policy_uses_only_weighted_counters_and_next_threshold() -> None:
+def test_nonzero_policy_uses_weighted_counters_and_next_threshold() -> None:
     policy = AuthoringPolicy(5, 1, (50, 200, 500), True)
-    assert policy.score(successes=9, failures=5) == 50
+    assert policy.score(package_id=1, successes=9, failures=5) == 50
     assert policy.should_author(
+        package_id=1,
         successes=9,
         failures=5,
         automatic_authoring_count=0,
     ) is True
     assert policy.should_author(
+        package_id=1,
         successes=9,
         failures=5,
         automatic_authoring_count=1,
     ) is False
     assert policy.threshold_for(3) is None
+
+
+def test_default_package_site_selection_depends_only_on_successes() -> None:
+    policy = AuthoringPolicy(5, 100, (50,), True)
+    assert policy.score(package_id=0, successes=9, failures=10_000) == 45
+    assert not policy.should_author(package_id=0, successes=9, failures=10_000, automatic_authoring_count=0)
+    assert policy.should_author(package_id=0, successes=10, failures=10_000, automatic_authoring_count=0)
 
 
 def test_repository_reads_the_singleton_row() -> None:

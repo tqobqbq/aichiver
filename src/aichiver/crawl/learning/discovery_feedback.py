@@ -10,7 +10,7 @@ is known to have committed.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 from site_package_sdk import FeatureVector, LearningPrediction
@@ -38,6 +38,7 @@ class SelectedDiscoveryFeedback:
     grounded_child_values: tuple[float, ...]
     exact_after_selected: bool = False
     existing_exact_trust: float | None = None
+    discovery_prediction: LearningPrediction = field(default_factory=LearningPrediction.unavailable)
 
 
 @dataclass(frozen=True, slots=True)

@@ -47,6 +47,7 @@ class InitialUrlState:
     topic_score: int
     one_hop_score: int | None
     uncertainty: int
+    discovery_score: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,6 +386,7 @@ def _state_row(url_id: int, initial: InitialUrlState | None) -> GetUrlState:
         score=initial.score,
         topic_score=initial.topic_score,
         one_hop_score=initial.one_hop_score,
+        discovery_score=initial.discovery_score,
         uncertainty=initial.uncertainty,
     )
 

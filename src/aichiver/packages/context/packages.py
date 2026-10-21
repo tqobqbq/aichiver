@@ -4,36 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from sqlalchemy import and_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aichiver.db.enums import ApexDomainStatus
-from aichiver.db.models import ApexDomain, SiteAiPackage
+from aichiver.db.models import ApexDomain
 from aichiver.packages.context.parent import PackageAdmission
-from aichiver.packages.contracts import PackageUnavailable
+from aichiver.packages.routing import apex_routes
 from aichiver.url_identity import canonical_wire_url, extract_domain_parts
 
 
-# An apex routes to its package only while both are active and no authoring
-# job is replacing the package. Queries join ``SiteAiPackage`` for this.
-APEX_ROUTABLE = and_(
-    ApexDomain.status == ApexDomainStatus.ACTIVE,
-    ApexDomain.site_ai_package_waiting.is_(False),
-    SiteAiPackage.is_active.is_(True),
-)
-
-
 def apex_packages(session: Session, hostnames: Iterable[str]) -> dict[str, int]:
-    """Map known apexes to their routable package; unknown apexes route to Package 0."""
+    """Resolve identities without imposing a business operation's state policy."""
 
     rows = session.execute(
-        select(ApexDomain.apex_hostname, ApexDomain.site_ai_package_id, APEX_ROUTABLE.label("routable"))
-        .join(SiteAiPackage, SiteAiPackage.id == ApexDomain.site_ai_package_id)
+        select(ApexDomain.apex_hostname, ApexDomain.site_ai_package_id)
         .where(ApexDomain.apex_hostname.in_(set(hostnames)))
     ).all()
-    for row in rows:
-        if not row.routable:
-            raise PackageUnavailable(f"target apex package is unavailable: {row.apex_hostname}")
     return {row.apex_hostname: row.site_ai_package_id for row in rows}
 
 
@@ -53,8 +39,14 @@ class DirectPackages:
 
     def can_admit_url(self, url: str) -> bool:
         canonical = canonical_wire_url(url)
-        package_id = url_package_id(self._session, canonical)
+        hostname, _ = extract_domain_parts(canonical)
+        route = apex_routes(self._session, (hostname,)).get(hostname)
+        if route is not None and route.blacklisted:
+            return False
+        if route is not None and route.state in {"modifying", "unavailable"}:
+            return True
+        package_id = 0 if route is None else route.package_id
         return self._admission.can_admit_many(package_id=package_id, urls=[canonical])[0]
 
 
-__all__ = ["APEX_ROUTABLE", "DirectPackages", "apex_packages", "url_package_id"]
+__all__ = ["DirectPackages", "apex_packages", "url_package_id"]

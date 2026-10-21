@@ -20,12 +20,14 @@ def test_get_url_error_kind_codec_round_trips_only_frozen_codes() -> None:
     assert {kind.value: kind.code for kind in GetUrlErrorKind} == {
         "network_error": 0, "timeout": 1, "not_found": 2,
         "validation_error": 3, "permission_denied": 4, "runtime_error": 5,
+        "content_decoding_error": 6,
     }
     for column_name in ("last_processing_error_kind", "last_fetch_error_kind"):
         codec = GetUrlState.__table__.c[column_name].type
 
-        assert codec.process_bind_param("timeout", None) == 1
-        assert codec.process_result_value(1, None) is GetUrlErrorKind.TIMEOUT
+        for kind in GetUrlErrorKind:
+            assert codec.process_bind_param(kind.value, None) == kind.code
+            assert codec.process_result_value(kind.code, None) is kind
         for invalid in ("new-unreviewed-kind", "unknown"):
             with pytest.raises(ValueError):
                 codec.process_bind_param(invalid, None)
@@ -36,6 +38,7 @@ def test_frontier_api_projects_the_coded_kind_as_plain_wire_text() -> None:
         SimpleNamespace(id=7, is_https=True, path="/failed"),
         SimpleNamespace(
             topic_score=10,
+            discovery_score=15,
             one_hop_score=0,
             uncertainty=20,
             score=30,
@@ -59,6 +62,7 @@ def test_frontier_api_projects_the_coded_kind_as_plain_wire_text() -> None:
     assert payload["last_processing_error_kind"] == "timeout"
     assert payload["last_fetch_error_kind"] == "network_error"
     assert payload["one_hop_score"] == 0
+    assert payload["discovery_score"] == 15
     assert payload["processing_completed_count"] == 7
     assert payload["last_complete_get_capture"] is None
     assert "last_error_kind" not in payload
@@ -97,6 +101,7 @@ def test_retry_resets_only_processing_eligibility(monkeypatch) -> None:
     state = SimpleNamespace(
         score=1,
         topic_score=2,
+        discovery_score=5,
         one_hop_score=None,
         uncertainty=3,
         score_version=4,
@@ -131,6 +136,7 @@ def test_retry_resets_only_processing_eligibility(monkeypatch) -> None:
     assert state.last_processing_success_at is observed_at
     assert state.processing_completed_count == 8
     assert state.one_hop_score is None
+    assert state.discovery_score == 5
     assert state.last_fetch_attempted_at is observed_at
     assert state.last_fetch_success_at is observed_at
     assert state.last_fetch_error_kind is GetUrlErrorKind.NETWORK_ERROR
@@ -184,6 +190,7 @@ def _page_row(url_id: int) -> tuple[object, ...]:
         SimpleNamespace(
             score=1,
             topic_score=2,
+            discovery_score=5,
             one_hop_score=None,
             uncertainty=3,
             score_version=4,
@@ -213,6 +220,7 @@ def test_frontier_page_costs_one_latest_capture_query_for_any_row_count() -> Non
     assert db.query_count == 1
     assert len(db.executed) == 1
     assert [item["id"] for item in payload["items"]] == [10, 11, 12]
+    assert [item["discovery_score"] for item in payload["items"]] == [5, 5, 5]
     assert [item["last_complete_get_capture"] for item in payload["items"]] == [
         {"kind": "get", "id": capture_id_wire(41)},
         None,

@@ -50,6 +50,7 @@ def serialize_review_candidate(
         "current_projection": {
             "d": normalize_url_score(topic_score),
             "e1": normalize_one_hop_score(state.one_hop_score),
+            "discovery": normalize_one_hop_score(state.discovery_score),
             "v": normalize_url_score(state.score),
             "uncertainty": normalize_url_uncertainty(uncertainty_score),
         },

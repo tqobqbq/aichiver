@@ -1,4 +1,14 @@
-"""Create and control the current package's periodic tasks."""
+"""Create and control the current package's periodic tasks.
+
+The host calls ``periodic.NAME(**kwargs)`` with ``apex_id`` for an apex-bound plan.
+``register`` creates a plan or changes its interval without touching its enabled state
+or next run; ``list`` includes disabled plans; ``enable`` runs a plan now by default and
+reschedules one interval from now with ``run_now=False``; ``disable`` keeps the plan.
+A task returning None or ``PeriodicResult.completed()`` runs again after its interval;
+``PeriodicResult.deferred(reason_code, retry_after_seconds=...)`` commits progress and
+runs again after that delay, keeping the interval. Catch RateLimitDeferred, or check a
+child process_url result, and return the matching deferral.
+"""
 
 from .rpc import expose
 

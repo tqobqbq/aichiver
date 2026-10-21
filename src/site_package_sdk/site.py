@@ -1,6 +1,34 @@
-from __future__ import annotations
+"""Package entrypoints, resident execution and SDK invocation.
 
-from collections.abc import Mapping
+router.select(url, function_name, kwargs) dispatches can_admit_url(url) -> exact bool,
+process_url(request) -> ProcessUrlResult and render(url, capture) -> RenderResult.
+It may return a result or coroutine. DefaultSiteScript is an optional implementation;
+its process_url fetches and archives for host-side analysis, and its render reads a
+saved Capture. Use package-relative imports and module-level site instances.
+
+One resident Cell serves each package. Up to router.PROCESS_URL_CONCURRENCY (a positive
+integer, default 1) process_url calls run together. Render, admission and frontend.read
+may run beside any call and must only read; periodic tasks and frontend actions exclude
+other writers. Module globals are discardable caches, never per-call data, self-created
+clients or changed process settings. Cancellation may restart the Cell and interrupt
+its other calls. Published source and its resources/ release assets are immutable;
+see --api current for writable call and package directories.
+
+SDK modules act on the current call; no ctx is passed. Synchronous code imports them
+from site_package_sdk; coroutines import from site_package_sdk.aio and await the same
+functions. current remains synchronous. Await all child tasks before returning;
+transaction ownership is documented by --api db. Return only builtin or SDK values.
+
+process_url handles automatic and explicit requests, including GET and POST inputs.
+ProcessUrlResult.completed(*captures) means processing succeeded; it does not claim
+that the selected URL was fetched, and business-table work may complete without a
+Capture. Other results are skipped, failed(error_kind), or deferred(reason_code,
+retry_after_seconds=...). Propagate child deferrals instead of returning completed.
+Selected-GET observations and link submission are explicit capabilities (--api urls);
+acquisition failure receipts are documented by --api archive.
+"""
+
+from __future__ import annotations
 
 from .hooks import HookChain, run_process_hooks
 from .results import CaptureRef, ProcessUrlResult, RenderResult
@@ -16,42 +44,26 @@ class DefaultSiteScript:
     def can_admit_url(self, url: str) -> bool:
         return True
 
-    def process_url(self, request: ProcessUrlRequest) -> ProcessUrlResult:
-        state = create_url_process_state(request)
-        return run_process_hooks(self, state, self.process_hooks) or ProcessUrlResult.completed()
-
-    def capture_url(
-        self,
-        url: str,
-        *,
-        method: str = "GET",
-        body: bytes = b"",
-        content_type: str | None = None,
-        headers: Mapping[str, str] | None = None,
-        cookies: tuple[Mapping[str, object], ...] = (),
-        timeout_seconds: float | None = None,
-        proxy_url: str | None = None,
-        proxy_route: str | None = None,
-    ) -> CaptureRef | None:
-        from . import archive, http
-
-        options = {
-            "headers": headers, "cookies": cookies, "timeout_seconds": timeout_seconds,
-            "proxy_url": proxy_url, "proxy_route": proxy_route,
-        }
-        if method.upper() == "POST":
-            response = http.post(url, body=body, content_type=content_type, **options)
-        elif method.upper() == "GET" and not body and content_type is None:
-            response = http.get(url, **options)
-        else:
-            raise ValueError("archive capture is a GET without a body or a POST")
-        return archive.store(response).capture
+    async def process_url(self, request: ProcessUrlRequest) -> ProcessUrlResult:
+        """Fetch and archive; the host consumes the returned response."""
+        return await run_process_hooks(self, create_url_process_state(request), self.process_hooks)
 
     def render(self, url: str, capture: CaptureRef) -> RenderResult:
+        from aichiver.http_content_encoding import ContentDecodingError
         from . import archive
 
         saved = archive.read(url=url, capture=capture)
-        return RenderResult(body=saved.body, media_type=saved.content_type, status_code=200)
+        if saved.error_kind is not None or saved.body is None:
+            return RenderResult.json({
+                "error": saved.error_kind or "acquisition_failed", "message": saved.error_message,
+            }, status_code=502)
+        try:
+            body = saved.decoded_body()
+        except ContentDecodingError as error:
+            return RenderResult.json({
+                "error": "content_decoding_error", "message": str(error),
+            }, status_code=502)
+        return RenderResult(body=body, media_type=saved.content_type, status_code=200)
 
 
 __all__ = [

@@ -15,7 +15,6 @@ from aichiver.authoring.state import (
     ACTION_REJECT,
     OP_CREATE,
     OP_SELECT,
-    PACKAGE_ACTIVE,
     WorkflowConflict,
     WorkflowInvariantError,
 )
@@ -41,13 +40,13 @@ class SiteAiConsoleService:
         self, db: Session, *, status: str | None, before_id: int | None, limit: int,
     ) -> payloads.Page:
         result = queries.list_package_records(
-            db, active=None if status is None else status == PACKAGE_ACTIVE,
+            db, status=status,
             before_id=before_id, limit=limit,
         )
         return payloads.Page(
             items=[
                 payloads.package_payload(
-                    record.row, current_count=record.current_count, pending_count=record.pending_count,
+                    record.row, current_count=record.current_count, pending_count=record.pending_count, state=record.state, has_writer=record.has_writer,
                 )
                 for record in result.rows
             ],
@@ -58,7 +57,7 @@ class SiteAiConsoleService:
     def package(self, db: Session, package_id: int) -> dict[str, object]:
         record = queries.package_record(db, package_id)
         return payloads.package_payload(
-            record.row, current_count=record.current_count, pending_count=record.pending_count,
+            record.row, current_count=record.current_count, pending_count=record.pending_count, state=record.state, has_writer=record.has_writer,
         )
 
     def list_jobs(self, db: Session, *, before_id: int | None, limit: int) -> payloads.Page:
@@ -172,14 +171,14 @@ class SiteAiConsoleService:
         ).source
 
     def _package_source(self, db: Session, package_id: int) -> tuple[Path, str | None]:
-        if package_id == 0:
-            return self.layout.default_package_root, None
         commit = self._package_commit(db, package_id)
+        if commit is None:
+            return self.layout.default_package_root, None
         return self.exports.materialize(package_id=package_id, commit_oid=commit).source, commit
 
-    def _package_commit(self, db: Session, package_id: int) -> str:
+    def _package_commit(self, db: Session, package_id: int) -> str | None:
         commit = queries.require_package(db, package_id).current_commit_oid
-        if commit is None:
+        if commit is None and package_id != 0:
             raise WorkflowConflict("package has no current commit")
         return commit
 

@@ -27,58 +27,6 @@ _LIGHT_READINESS = {
 }
 
 
-class _QueryStub:
-    def __init__(self, db: "_OverviewDb") -> None:
-        self.db = db
-        self.limit_value: int | None = None
-
-    def outerjoin(self, *_args: object) -> "_QueryStub":
-        return self
-
-    def group_by(self, *_args: object) -> "_QueryStub":
-        return self
-
-    def order_by(self, *_args: object) -> "_QueryStub":
-        return self
-
-    def limit(self, value: int) -> "_QueryStub":
-        self.limit_value = value
-        return self
-
-    def all(self) -> list[object]:
-        rows = [
-            (
-                package,
-                sum(
-                    domain.site_ai_package_id == package.id
-                    for domain in self.db.domains
-                ),
-                sum(
-                    domain.pending_site_ai_package_id == package.id
-                    for domain in self.db.domains
-                ),
-            )
-            for package in self.db.packages
-        ]
-        return rows if self.limit_value is None else rows[: self.limit_value]
-
-
-class _OverviewDb:
-    def __init__(
-        self,
-        *,
-        packages: list[object],
-        domains: list[object] | None = None,
-    ) -> None:
-        self.packages = packages
-        self.domains = domains or []
-        self.query_count = 0
-
-    def query(self, *_models: object) -> _QueryStub:
-        self.query_count += 1
-        return _QueryStub(self)
-
-
 class _CountsCache:
     def __init__(self, counts: DisplayCounts) -> None:
         self.counts = counts
@@ -108,17 +56,18 @@ def _request(cache: _CountsCache) -> SimpleNamespace:
     return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(resources=resources)))
 
 
-def _fixture_db() -> _OverviewDb:
-    packages = [
-        SimpleNamespace(id=7, is_active=False),
-        SimpleNamespace(id=6, is_active=True),
-        SimpleNamespace(id=0, is_active=True),
-    ]
-    domains = [
-        SimpleNamespace(id=9, site_ai_package_id=6, pending_site_ai_package_id=7),
-        SimpleNamespace(id=8, site_ai_package_id=6, pending_site_ai_package_id=None),
-    ]
-    return _OverviewDb(packages=packages, domains=domains)
+def _fixture_db():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from aichiver.db.models import Base, SiteAiPackage, ApexDomain, LlmJob
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[model.__table__ for model in (SiteAiPackage, ApexDomain, LlmJob)])
+    db = Session(engine)
+    db.add_all([SiteAiPackage(id=i, current_commit_oid="a" * 40 if i else None) for i in (0, 6, 7)])
+    db.add_all([ApexDomain(id=i, apex_hostname=f"example{i}.com", site_ai_package_id=6) for i in (8, 9)])
+    db.add(LlmJob(apex_domain_id=9, target_package_id=7, operation="reuse", state="generating"))
+    db.commit()
+    return db
 
 
 def test_operator_dashboard_joins_live_readiness_with_shared_display_counts() -> None:
@@ -148,7 +97,6 @@ def test_operator_dashboard_joins_live_readiness_with_shared_display_counts() ->
     assert package["current_binding_count"] == 2
     assert package["pending_binding_count"] == 0
     assert cache.reads == [False]
-    assert db.query_count == 1
 
 
 def test_operator_dashboard_forwards_an_explicit_refresh_to_the_cache() -> None:
@@ -168,16 +116,18 @@ def test_operator_dashboard_forwards_an_explicit_refresh_to_the_cache() -> None:
 
 
 def test_site_ai_package_rows_list_the_newest_packages_without_scale_counts() -> None:
-    packages = [SimpleNamespace(id=package_id, is_active=package_id % 3 != 0) for package_id in range(15, 0, -1)]
-    db = _OverviewDb(packages=packages)
+    from aichiver.db.models import SiteAiPackage
+    db = _fixture_db()
+    db.add_all([SiteAiPackage(id=i, current_commit_oid="a" * 40 if i % 3 else None)
+                for i in range(8, 16)])
+    db.commit()
 
     rows = site_ai_package_rows(db)  # type: ignore[arg-type]
 
     assert len(rows) == SITE_AI_PACKAGE_ROW_LIMIT
     assert rows[0] == {
         "id": 15,
-        "status": "active" if 15 % 3 else "updating",
+        "status": "unavailable",
         "current_binding_count": 0,
         "pending_binding_count": 0,
     }
-    assert db.query_count == 1

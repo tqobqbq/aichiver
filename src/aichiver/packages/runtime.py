@@ -1,11 +1,11 @@
-"""The application's package runtime: one resident Cell per package, calls in order."""
+"""The application's package runtime: one resident Cell per package, bounded concurrent calls."""
 from __future__ import annotations
 
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,9 +15,9 @@ from uuid import uuid4
 
 from aichiver.packages.cell import CURRENT_CANCELLATION, Cell, RunCancellation
 from aichiver.packages.contracts import (
-    CallObservations, CancellationSignal, Invocation, PackageCallCancelled,
+    CallDeferred, CallObservations, CancellationSignal, Invocation, PackageCallCancelled, RouteState,
     PackageCallCycle, PackageDraining, PackageRevisionChanged, PackageRuntimeError,
-    PackageUnavailable,
+    PackageUnavailable, PackageSettlementFailed, ValidationReport,
 )
 from aichiver.packages.source.contracts import RuntimeSnapshot
 from aichiver.packages.template import TemplateProcess
@@ -26,29 +26,46 @@ SourceResolver = Callable[[int], RuntimeSnapshot]
 EnvironmentFactory = Callable[[RuntimeSnapshot, "PackageRuntime"], object]
 FailureHandler = Callable[[RuntimeSnapshot, Invocation, Exception], None]
 _CALL_STACK: ContextVar[tuple[int, ...]] = ContextVar("aichiver_package_call_stack", default=())
-_POLL_SECONDS = 0.02
 _LOG = logging.getLogger(__name__)
+# Read-only entries neither wait behind nor block their package's other calls.
+_READS = frozenset({("router", "render"), ("admission", "can_admit_url"), ("frontend", "read")})
+
+
+def _kind(entry: str, function_name: str) -> str:
+    if (entry, function_name) in _READS:
+        return "read"
+    return "parallel" if (entry, function_name) == ("router", "process_url") else "exclusive"
 
 
 @dataclass(eq=False)
 class _Run:
-    """One accepted call: queued in its package FIFO, then running on a Cell."""
+    """One accepted call: a writer waits in its package FIFO, a read starts at once."""
 
     run_id: str
     package_id: int
     entry: str
     control: RunCancellation
+    function_name: str = ""
+    url: str | None = None
+    kind: str = "exclusive"
+    accepted_at: float = field(default_factory=time.monotonic)
+    started_at: float | None = None
     state: str = "queued"
     cell: Cell | None = None
     finished: Event = field(default_factory=Event)
     failures: list[BaseException] = field(default_factory=list)
     cleanup_error: BaseException | None = None
+    deferred: CallDeferred | None = None
 
     def status(self) -> dict[str, object]:
         cell = self.cell
+        now = time.monotonic()
         return {
             "run_id": self.run_id, "package_id": self.package_id, "entry": self.entry,
+            "function_name": self.function_name, "url": self.url,
             "state": self.state,
+            "queue_seconds": (now if self.started_at is None else self.started_at) - self.accepted_at,
+            "execution_seconds": None if self.started_at is None else now - self.started_at,
             "revision": None if cell is None else cell.revision,
             "pid": None if cell is None else cell.pid,
         }
@@ -57,13 +74,17 @@ class _Run:
 @dataclass(eq=False)
 class _Package:
     queue: deque[_Run] = field(default_factory=deque)
-    running: _Run | None = None
+    running: set[_Run] = field(default_factory=set)
+    starting: _Run | None = None
     cell: Cell | None = None
     blocked: bool = False
 
     @property
     def empty(self) -> bool:
-        return self.cell is None and self.running is None and not self.queue and not self.blocked
+        return self.cell is None and not self.running and not self.queue and not self.blocked
+
+    def writers(self) -> list[_Run]:
+        return [run for run in self.running if run.kind != "read"]
 
 
 class PackageRuntime:
@@ -71,10 +92,12 @@ class PackageRuntime:
                  pycache: Path | None = None, cell_target: int = 16,
                  startup_timeout: float = 30.0, shutdown_timeout: float = 5.0,
                  default_timeout: float | None = 300.0, lifecycle_timeout: float = 300.0,
-                 failure_handler: FailureHandler | None = None):
+                 failure_handler: FailureHandler | None = None,
+                 route_reader: Callable[[Invocation], RouteState] | None = None):
         self._source_resolver = source_resolver
         self._environment_factory = environment_factory
         self._failure_handler = failure_handler
+        self._route_reader = route_reader
         self._owned_pycache = TemporaryDirectory(prefix="aichiver-pycache-") if pycache is None else None
         self._pycache = Path(self._owned_pycache.name) if pycache is None else Path(pycache)
         self._cell_target = cell_target
@@ -92,30 +115,44 @@ class PackageRuntime:
 
     def call(self, package_id: int, entry: str, function_name: str,
              kwargs: Mapping[str, object], *, url: str | None = None,
-             timeout: float | None = None, expected_revision: str | None = None,
+             timeout: float | None = None, deadline_monotonic: float | None = None, expected_revision: str | None = None,
              observations: CallObservations | None = None) -> object:
-        """Queue one call in its package FIFO and run it on that package's Cell."""
+        """Run a read at once or queue a writer in FIFO.
+
+        timeout budgets execution; deadline_monotonic bounds the whole call.
+        """
         seconds = self._default_timeout if timeout is None else timeout
         stack = _CALL_STACK.get()
         if package_id in stack:
             raise PackageCallCycle(f"cross-package call cycle: {(*stack, package_id)}")
         control = RunCancellation(CURRENT_CANCELLATION.get())
-        control.deadline = None if seconds is None else time.monotonic() + seconds
+        control.deadline = deadline_monotonic
         invocation = Invocation(package_id, entry, function_name, kwargs, url=url, deadline=control.deadline)
         control.raise_if_cancelled()
-        run = _Run(uuid4().hex, package_id, entry, control)
+        run = _Run(uuid4().hex, package_id, entry, control, function_name=function_name, url=url,
+                   kind=_kind(entry, function_name))
         with self._condition:
             self._require_open()
             slot = self._packages.setdefault(package_id, _Package())
-            if slot.blocked:
-                raise PackageDraining(f"package {package_id} is draining")
-            slot.queue.append(run)
+            # While a drain waits for writers, reads may still use the old Cell.
+            if slot.blocked and not (run.kind == "read" and slot.writers()):
+                return CallDeferred("waiting" if slot.running else "modifying")
+            if run.kind != "read":
+                slot.queue.append(run)
             self._idle.pop(package_id, None)
             self.runs[run.run_id] = run
         token = _CALL_STACK.set((*stack, package_id))
         try:
-            self._wait_turn(slot, run)
-            result = self._execute(slot, run, invocation, expected_revision, observations or CallObservations())
+            deferred = self._wait_turn(slot, run, invocation)
+            if deferred is not None:
+                result = deferred
+            else:
+                if seconds is not None:
+                    execution_deadline = run.started_at + seconds
+                    control.deadline = (execution_deadline if deadline_monotonic is None else
+                                        min(execution_deadline, deadline_monotonic))
+                invocation = replace(invocation, deadline=control.deadline)
+                result = self._execute(slot, run, invocation, expected_revision, observations or CallObservations())
         except BaseException as failure:
             cleanup = self._finish(slot, run)
             if cleanup is not None:
@@ -141,8 +178,8 @@ class PackageRuntime:
         return True
 
     @contextmanager
-    def drain(self, package_id: int) -> Iterator[None]:
-        """Refuse new calls, finish every accepted call, then retire the Cell."""
+    def drain(self, package_id: int, *, on_wait: Callable[[], None] | None = None) -> Iterator[None]:
+        """Fence new calls, discard queued calls, finish the running call and retire."""
         if package_id in _CALL_STACK.get():
             raise PackageCallCycle("cannot drain a package in the current call stack")
         with self._condition:
@@ -151,10 +188,16 @@ class PackageRuntime:
             if slot.blocked:
                 raise PackageDraining(f"package {package_id} is already draining")
             slot.blocked = True
+            for run in slot.queue:
+                run.deferred = CallDeferred("waiting")
+            self._condition.notify_all()
             self._idle.pop(package_id, None)
+            waiting = bool(slot.running)
         try:
+            if waiting and on_wait is not None:
+                on_wait()
             with self._condition:
-                self._condition.wait_for(lambda: slot.running is None and not slot.queue)
+                self._condition.wait_for(lambda: not slot.running and not slot.queue)
                 cell, slot.cell = slot.cell, None
             if cell is not None:
                 cell.close()
@@ -167,10 +210,12 @@ class PackageRuntime:
                 self._condition.notify_all()
 
     def validate(self, snapshot: RuntimeSnapshot, *, deadline_monotonic: float | None = None,
-                 cancellation: CancellationSignal | None = None) -> None:
+                 cancellation: CancellationSignal | None = None) -> ValidationReport:
         """Import every fixed entry of an exact source and run prepare → trial → ROLLBACK."""
-        self._lifecycle(snapshot, "validate", commit=False, kwargs={},
-                        deadline_monotonic=deadline_monotonic, cancellation=cancellation)
+        started = time.monotonic()
+        observations = self._lifecycle(snapshot, "validate", commit=False, kwargs={},
+                                       deadline_monotonic=deadline_monotonic, cancellation=cancellation)
+        return ValidationReport(time.monotonic() - started, observations.sdk_calls)
 
     def prepare(self, snapshot: RuntimeSnapshot, *, activation: Mapping[str, object] | None = None,
                 deadline_monotonic: float | None = None) -> None:
@@ -223,35 +268,70 @@ class PackageRuntime:
                 ],
             }
 
-    def _wait_turn(self, slot: _Package, run: _Run) -> None:
+    def _route_state(self, invocation: Invocation) -> RouteState:
+        return "ready" if self._route_reader is None else self._route_reader(invocation)
+
+    def _wait_turn(self, slot: _Package, run: _Run, invocation: Invocation) -> CallDeferred | None:
         with self._condition:
-            while slot.running is not None or slot.queue[0] is not run:
-                run.control.raise_if_cancelled()
-                self._condition.wait(_POLL_SECONDS)
-            run.control.raise_if_cancelled()
+            while not self._take_turn(slot, run):
+                if run.deferred is not None:
+                    return run.deferred
+                self._condition.wait(0.25)
+        # Route once the call holds its turn, so a queued call sees the latest
+        # state. No DB transaction or runtime lock spans script I/O.
+        state = self._route_state(invocation)
+        if state == "ready" or run.kind == "read" and state == "waiting":
+            return None
+        return CallDeferred(state)
+
+    def _take_turn(self, slot: _Package, run: _Run) -> bool:
+        """Start ``run`` when its kind allows; only a call alone may (re)start the Cell."""
+        run.control.raise_if_cancelled()
+        if run.deferred is not None or slot.starting is not None:
+            return False
+        writers = slot.writers()
+        if run.kind == "read":
+            if slot.blocked and not writers:
+                run.deferred = CallDeferred("modifying")
+                return False
+        elif slot.queue[0] is not run or writers and not (
+            run.kind == "parallel" and all(other.kind == "parallel" for other in writers)
+            and len(writers) < slot.cell.concurrency
+        ):
+            return False
+        if slot.cell is None or not slot.cell.reusable:
+            if slot.running:
+                return False
+            slot.starting = run
+        if run.kind != "read":
             slot.queue.popleft()
-            slot.running = run
-            run.state = "running"
+        slot.running.add(run)
+        run.started_at = time.monotonic()
+        run.state = "running"
+        return True
 
     def _execute(self, slot: _Package, run: _Run, invocation: Invocation,
                  expected_revision: str | None, observations: CallObservations) -> object:
-        # Database and export I/O must not hold the runtime lock.
-        snapshot = self._source_resolver(run.package_id)
+        # Activation and deletion drain the package, which retires its Cell, so
+        # a running Cell's revision is current. Resolve source only to start one;
+        # its database and export I/O must not hold the runtime lock.
+        starting = slot.starting is run
+        snapshot = self._source_resolver(run.package_id) if starting else slot.cell.snapshot
         run.control.raise_if_cancelled()
         if expected_revision is not None and snapshot.revision != expected_revision:
             raise PackageRevisionChanged("package current source changed before the call")
         try:
-            cell = slot.cell
-            if cell is not None and (not cell.alive or cell.revision != snapshot.revision):
-                slot.cell = None
-                self._retire(cell, run)
-                cell = None
-            if cell is None:
+            if starting:
+                stale, slot.cell = slot.cell, None
+                if stale is not None:
+                    self._retire(stale, run)
                 cell = self._start(snapshot, run)
-                slot.cell = cell
-            run.cell = cell
-            return self._run_on(cell, snapshot, invocation, run, observations)
-        except (PackageCallCancelled, PackageDraining, PackageUnavailable, PackageRevisionChanged):
+                with self._condition:
+                    slot.cell, slot.starting = cell, None
+                    self._condition.notify_all()
+            run.cell = slot.cell
+            return self._run_on(run.cell, snapshot, invocation, run, observations)
+        except (PackageCallCancelled, PackageDraining, PackageUnavailable, PackageRevisionChanged, PackageSettlementFailed):
             raise
         except Exception as failure:
             # Only diagnose an unhandled task failure, after its outer transaction
@@ -264,7 +344,7 @@ class PackageRuntime:
 
     def _lifecycle(self, snapshot: RuntimeSnapshot, function_name: str, *, commit: bool,
                    kwargs: Mapping[str, object], deadline_monotonic: float | None,
-                   cancellation: CancellationSignal | None) -> None:
+                   cancellation: CancellationSignal | None) -> CallObservations:
         control = RunCancellation(cancellation if cancellation is not None else CURRENT_CANCELLATION.get())
         deadline = time.monotonic() + self._lifecycle_timeout
         control.deadline = deadline if deadline_monotonic is None else min(deadline, deadline_monotonic)
@@ -273,16 +353,19 @@ class PackageRuntime:
             snapshot.package_id, "lifecycle", function_name, kwargs,
             commit=commit, deadline=control.deadline,
         )
-        run = _Run(uuid4().hex, snapshot.package_id, "lifecycle", control, state="running")
+        run = _Run(uuid4().hex, snapshot.package_id, "lifecycle", control,
+                   function_name=function_name, state="running")
+        run.started_at = run.accepted_at
         with self._condition:
             self._require_open()
             self.runs[run.run_id] = run
         token = _CALL_STACK.set((*_CALL_STACK.get(), snapshot.package_id))
         cell = None
+        observations = CallObservations()
         try:
             cell = self._start(snapshot, run)
             run.cell = cell
-            self._run_on(cell, snapshot, invocation, run, CallObservations())
+            self._run_on(cell, snapshot, invocation, run, observations)
         except BaseException as failure:
             cleanup = self._finish_lifecycle(run, cell)
             if cleanup is not None:
@@ -293,6 +376,7 @@ class PackageRuntime:
         cleanup = self._finish_lifecycle(run, cell)
         if cleanup is not None:
             raise cleanup
+        return observations
 
     def _start(self, snapshot: RuntimeSnapshot, run: _Run) -> Cell:
         cell = Cell(
@@ -313,6 +397,7 @@ class PackageRuntime:
         environment = self._environment_factory(snapshot, self)
         token = CURRENT_CANCELLATION.set(run.control)
         try:
+            observations.started = True
             return cell.run(invocation, environment, run.control, observations)
         finally:
             CURRENT_CANCELLATION.reset(token)
@@ -322,13 +407,18 @@ class PackageRuntime:
         with self._condition:
             if run in slot.queue:
                 slot.queue.remove(run)
-            if slot.running is run:
-                slot.running = None
-                if slot.cell is not None and not slot.cell.reusable:
+            if run in slot.running:
+                slot.running.remove(run)
+                if slot.starting is run:
+                    slot.starting = None
+                if slot.blocked:
+                    for queued in slot.queue:
+                        queued.deferred = CallDeferred("modifying")
+                if not slot.running and slot.cell is not None and not slot.cell.reusable:
                     retire.append(slot.cell)
                     slot.cell = None
             self.runs.pop(run.run_id, None)
-            if slot.cell is not None and slot.running is None and not slot.queue and not slot.blocked:
+            if slot.cell is not None and not slot.running and not slot.queue and not slot.blocked:
                 self._idle[run.package_id] = None
                 self._idle.move_to_end(run.package_id)
             evicted = self._trim()

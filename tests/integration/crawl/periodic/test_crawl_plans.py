@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+import time
 
 import pytest
 from sqlalchemy import Engine
@@ -10,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from aichiver.crawl.periodic.runner import PeriodicTaskRunner
 from aichiver.db.models import ApexDomain, CrawlPlan, SiteAiPackage
-from aichiver.packages.contracts import PackageCallFailed
+from aichiver.packages.contracts import PackageCallFailed, PackageCallTimedOut
 
 _NOW = datetime.now(UTC).replace(microsecond=0)
 
@@ -20,24 +22,23 @@ def db(postgres_database_engine: Engine) -> Iterable[Session]:
     with Session(postgres_database_engine, expire_on_commit=False) as session:
         session.add_all(
             [
-                SiteAiPackage(id=0, is_active=True),
+                SiteAiPackage(id=0),
                 SiteAiPackage(
                     id=7,
-                    is_active=True,
                     current_commit_oid="package-7-commit",
                 ),
-                SiteAiPackage(id=8, is_active=False),
+                SiteAiPackage(id=8),
             ]
         )
         session.commit()
         yield session
 
 
-def _apex(db: Session, *, identifier: int = 11) -> ApexDomain:
+def _apex(db: Session, *, identifier: int = 11, package_id: int = 7) -> ApexDomain:
     apex = ApexDomain(
         id=identifier,
         apex_hostname=f"site-{identifier}.example",
-        site_ai_package_id=0,
+        site_ai_package_id=package_id,
     )
     db.add(apex)
     db.commit()
@@ -76,7 +77,7 @@ class _Runtime:
         self.actions = deque(actions)
         self.calls = []
 
-    def call(self, package_id, entry, function_name, kwargs, *, timeout=None):
+    def call(self, package_id, entry, function_name, kwargs, *, timeout=None, deadline_monotonic=None, observations=None):
         self.calls.append((package_id, entry, function_name, kwargs, timeout))
         action = self.actions.popleft()
         if isinstance(action, BaseException):
@@ -103,6 +104,19 @@ def test_runner_selects_due_plans_of_active_owners_by_id(db: Session) -> None:
     assert [call[2:4] for call in runtime.calls] == [("package_refresh", {}), ("apex_refresh", {"apex_id": apex.id})]
 
 
+def test_a_plan_whose_apex_is_routed_elsewhere_neither_runs_nor_blocks_later_plans(db: Session) -> None:
+    # Routing calls such a plan "unavailable": selected first by id, it would stall every later plan.
+    moved = _apex(db, identifier=12, package_id=0)
+    _plan(db, identifier=10, apex_id=moved.id, task_name="moved_refresh")
+    _plan(db, identifier=20, task_name="package_refresh")
+    runtime = _Runtime([None])
+    runner = PeriodicTaskRunner(package_runtime=runtime)
+
+    assert runner.run_next_due(db).plan_id == 20
+    assert runner.run_next_due(db) is None
+    assert [call[2] for call in runtime.calls] == ["package_refresh"]
+
+
 @pytest.mark.parametrize(
     "failure",
     [RuntimeError("lost Cell connection"), PackageCallFailed("RuntimeError", "package failed")],
@@ -119,6 +133,31 @@ def test_failed_package_call_advances_the_plan_once(db: Session, failure: Except
     assert (row.schedule_version, row.consecutive_failures) == (1, 1)
     assert str(failure) in row.last_error
     assert len(runtime.calls) == 1
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_deadline_advances_plan_only_if_execution_started(db: Session, started: bool) -> None:
+    plan = _plan(db, identifier=10)
+    original_due = plan.next_run_at
+    deadline = time.monotonic() + 10
+
+    def expire(*args, deadline_monotonic, observations):
+        assert deadline_monotonic == deadline
+        observations.started = started
+        raise PackageCallTimedOut("deadline expired")
+
+    runner = PeriodicTaskRunner(package_runtime=SimpleNamespace(call=expire))
+    result = runner.run_next_due(db, deadline_monotonic=deadline)
+    assert result.status == ("failed" if started else "stale")
+    db.refresh(plan)
+    assert plan.schedule_version == plan.consecutive_failures == int(started)
+    assert (plan.last_run_at is not None) is started
+    if started:
+        assert "deadline expired" in plan.last_error
+        assert plan.next_run_at > original_due
+    else:
+        assert plan.last_error is None
+        assert plan.next_run_at == original_due
 
 
 def test_concurrent_plan_edit_is_not_overwritten_after_the_package_returns(db: Session) -> None:

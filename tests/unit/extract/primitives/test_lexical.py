@@ -5,6 +5,7 @@ import pytest
 from aichiver.extract.primitives.lexical import (
     TermSpan,
     grapheme_clusters,
+    lexical_feature_tokens,
     lexical_words,
     normalize_text,
     term_match_mode,
@@ -42,6 +43,39 @@ def test_word_phrases_require_whitespace_and_word_terms_use_boundaries() -> None
         "cart art article climate change climate-change",
         ("art", "climate change"),
     ) == {"art": 1, "climate change": 1}
+
+
+@pytest.mark.parametrize(("text", "terms", "limit", "max_bytes", "expected"), [
+    (
+        "Alpha beta, gamma delta! alpha beta", (), 64, 112,
+        ("word:alpha", "phrase:alpha beta", "word:beta", "phrase:gamma delta", "word:gamma", "word:delta"),
+    ),
+    (
+        "Ｆｕｋｕｚａｗａ Yumi, 祐巳𠀀𠀁。福沢祐巳", ("Fukuzawa Yumi", "福沢祐巳", "祐巳"), 64, 112,
+        (
+            "word:fukuzawa", "phrase:fukuzawa yumi", "domain:fukuzawa yumi", "ngram:祐巳",
+            "word:yumi", "domain:祐巳", "ngram:巳𠀀", "word:祐", "domain:福沢祐巳", "ngram:𠀀𠀁",
+            "word:巳", "ngram:福沢", "word:𠀀", "ngram:沢祐", "word:𠀁", "ngram:祐巳𠀀",
+            "word:福沢", "ngram:巳𠀀𠀁", "ngram:福沢祐", "ngram:沢祐巳", "ngram:祐巳𠀀𠀁", "ngram:福沢祐巳",
+        ),
+    ),
+    (
+        "中文 hello world 日本語", ("hello world",), 7, 112,
+        ("word:中文", "phrase:中文 hello", "domain:hello world", "ngram:中文",
+         "word:日本語", "phrase:hello world 日本語", "ngram:日本語"),
+    ),
+    ("中文 hello world 日本語", ("hello world",), 64, 10, ("word:hello", "word:world")),
+    ("中文 hello world 日本語", ("hello world",), 0, 112, ()),
+    (
+        "e\u0301 cafe\u0301 q\u0301 𠀀𠀁 👩‍💻", (), 64, 112,
+        ("word:é", "phrase:é café", "ngram:𠀀𠀁", "word:café", "phrase:café q́", "word:q́",
+         "phrase:q́ 𠀀", "word:𠀀", "phrase:é café q́", "word:𠀁", "phrase:café q́ 𠀀"),
+    ),
+])
+def test_feature_tokens_preserve_order_boundaries_and_channel_budgets(text, terms, limit, max_bytes, expected) -> None:
+    assert lexical_feature_tokens(
+        text, domain_terms=iter(terms), limit=limit, max_token_bytes=max_bytes,
+    ) == expected
 
 
 def test_bulk_term_occurrences_normalize_deduplicate_and_keep_zero_counts() -> None:

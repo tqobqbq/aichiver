@@ -43,7 +43,9 @@ def run_replay_capture(args: object, *, session_factory: SessionFactory) -> None
         selection = capture_lookup.capture_selection(db, capture_kind=kind, capture_id=capture_id)
         if selection is None:
             raise LookupError(f"archive capture not found: {kind}:{capture_id}")
-        payload = capture_lookup.read_selection_bytes(selection, storage=build_artifact_storage())
+        if selection.capture.error_kind is not None:
+            raise ValueError(f"archived capture failed: {selection.capture.error_kind}: {selection.capture.error_message}")
+        payload = capture_lookup.read_decoded_selection_bytes(selection, storage=build_artifact_storage())
     rendered = payload.decode("utf-8", errors="replace")
     if getattr(args, "output"):
         output_path = Path(getattr(args, "output"))

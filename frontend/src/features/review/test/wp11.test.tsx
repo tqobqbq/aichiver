@@ -44,7 +44,7 @@ const page = (urlId: number, name: string): TopicReviewItem => ({
     lineage: 'page-lineage',
     served_update_counter: 31,
   },
-  current_projection: { d: 0.6, e1: 0.2, v: 0.68 },
+  current_projection: { discovery: null, d: 0.6, e1: 0.2, v: 0.68 },
 });
 
 const termCandidate = (): TermCandidate => ({
@@ -78,6 +78,23 @@ const mockBase = () => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('WP-11 page review', () => {
+  it('submits a discovery-only judgment independently of direct content', async () => {
+    mockBase();
+    const item = page(1, 'directory');
+    vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [item], has_more: false, next_cursor: null });
+    const save = vi.spyOn(reviewApi, 'topicLabel').mockResolvedValue({
+      persisted: true, id: 11, url_id: 1, label: 'abstain', discovery: 'useful', source: 'human',
+    });
+    renderPage();
+    const user = userEvent.setup();
+    await user.selectOptions(await screen.findByLabelText('Discovery value'), 'useful');
+    await user.click(screen.getByRole('button', { name: /^abstain$/ }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith({
+      url_id: 1, observed_capture_id: '101', label: 'abstain', discovery: 'useful',
+    }));
+    expect(screen.getByText('Page label updated')).toBeInTheDocument();
+  });
+
   it('maps all documented page-label keyboard shortcuts', async () => {
     const onLabel = vi.fn();
     render(<PageLabelActions keyboard onLabel={onLabel} />);
@@ -96,7 +113,7 @@ describe('WP-11 page review', () => {
   it('supports blind keyboard labeling, strict evidence payloads, and automatic advance', async () => {
     mockBase();
     vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({ items: [page(1, 'first'), page(2, 'second')], has_more: false, next_cursor: null });
-    const append = vi.spyOn(reviewApi, 'topicLabel').mockResolvedValue({ persisted: true, id: 11, url_id: 1, label: 'strong', source: 'human' });
+    const append = vi.spyOn(reviewApi, 'topicLabel').mockResolvedValue({ persisted: true, id: 11, url_id: 1, label: 'strong', discovery: 'unknown', source: 'human' });
 
     renderPage();
     const user = userEvent.setup();
@@ -115,7 +132,7 @@ describe('WP-11 page review', () => {
     expect(append.mock.calls[0][0]).toEqual({
       url_id: 1,
       observed_capture_id: '101',
-      label: 'strong',
+      label: 'strong', discovery: 'unknown',
     });
     expect(await screen.findByText('second readable archive content')).toBeInTheDocument();
   });
@@ -128,7 +145,7 @@ describe('WP-11 page review', () => {
       review_item: page(7, 'corrected'),
       label: null,
     });
-    const append = vi.spyOn(reviewApi, 'topicLabel').mockResolvedValue({ persisted: true, id: 12, url_id: 7, label: 'weak', source: 'human' });
+    const append = vi.spyOn(reviewApi, 'topicLabel').mockResolvedValue({ persisted: true, id: 12, url_id: 7, label: 'weak', discovery: 'unknown', source: 'human' });
 
     renderPage();
     const user = userEvent.setup();
@@ -141,7 +158,7 @@ describe('WP-11 page review', () => {
     await waitFor(() => expect(append).toHaveBeenCalledWith({
       url_id: 7,
       observed_capture_id: '107',
-      label: 'weak',
+      label: 'weak', discovery: 'unknown',
     }));
   });
 
@@ -155,7 +172,7 @@ describe('WP-11 page review', () => {
       review_item: fresh,
       label: null,
     });
-    const append = vi.spyOn(reviewApi, 'topicLabel').mockResolvedValue({ persisted: true, id: 12, url_id: 1, label: 'strong', source: 'human' });
+    const append = vi.spyOn(reviewApi, 'topicLabel').mockResolvedValue({ persisted: true, id: 12, url_id: 1, label: 'strong', discovery: 'unknown', source: 'human' });
 
     renderPage();
     const user = userEvent.setup();
@@ -184,7 +201,7 @@ describe('WP-11 page review', () => {
     });
     const append = vi.spyOn(reviewApi, 'topicLabel')
       .mockRejectedValueOnce(new ApiError(409, 'Conflict', 'page evidence changed'))
-      .mockResolvedValueOnce({ persisted: true, id: 13, url_id: 7, label: 'strong', source: 'human' });
+      .mockResolvedValueOnce({ persisted: true, id: 13, url_id: 7, label: 'strong', discovery: 'unknown', source: 'human' });
 
     renderPage();
     const user = userEvent.setup();

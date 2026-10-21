@@ -70,7 +70,7 @@ def test_readiness_reports_missing_bootstrap_and_inactive_default_package(
     with Session(postgres_engine) as db:
         missing = build_readiness_snapshot(db, storage=storage)
         bootstrap_database(db, storage=storage)
-        db.get(SiteAiPackage, 0).is_active = False
+        db.get(SiteAiPackage, 0).runtime_paused = True
         db.commit()
         inactive = build_readiness_snapshot(db, storage=storage)
 
@@ -87,7 +87,7 @@ def test_only_deep_readiness_inventories_a_url_without_its_state_row(
     storage = _storage(tmp_path)
     with Session(postgres_engine) as db:
         bootstrap_database(db, storage=storage)
-        apex = ApexDomain(apex_hostname="stateless.example", site_ai_package_id=0, site_ai_package_waiting=False)
+        apex = ApexDomain(apex_hostname="stateless.example", site_ai_package_id=0)
         db.add(apex)
         db.flush()
         domain = FullDomain(apex_domain_id=apex.id, subdomain=None)

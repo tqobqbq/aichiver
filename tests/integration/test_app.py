@@ -6,12 +6,16 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
 
 import aichiver.app as application
 from aichiver.infra.postgres_locks import CoordinatorLeadershipUnavailable
 from aichiver.config import Settings
+from aichiver.authoring.execution import SceneExecutor
+from aichiver.authoring.execution_policy import default_execution_policy
 from aichiver.authoring.llm import LLMConfig
 from aichiver.crawl.learning.keyword_matcher import TopicKeywordMatcherRuntime
+from aichiver.db.models import SiteAiPackage
 from aichiver.learning.discovery.policy import LearningMode, load_topic_learning_policy
 from aichiver.learning.topic.profile import TopicProfile, TopicSeedUrl
 from aichiver.packages.layout import PackageLayout
@@ -22,6 +26,7 @@ class _Authoring:
     def __init__(self) -> None:
         self.closed = False
         self.llm_config = LLMConfig("codex", "fake-model", "low")
+        self.executor = SceneExecutor(default_execution_policy)
 
     def close(self) -> None:
         self.closed = True
@@ -41,6 +46,9 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
     )
     with postgres_database_engine.connect() as connection:
         owner_role = connection.scalar(text("SELECT current_user"))
+    with Session(postgres_database_engine) as db:  # bootstrap's Package 0 row; calls route through it
+        db.add(SiteAiPackage(id=0))
+        db.commit()
     settings = Settings(
         _env_file=None,
         database_url=postgres_database_engine.url.render_as_string(hide_password=False),

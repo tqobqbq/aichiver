@@ -142,9 +142,11 @@ def _history_item(selection: ReplaySelection) -> dict[str, object]:
         "started_at": unix_seconds(finished_at - capture_duration(int(row.id))),
         "finished_at": selection.capture_second,
         "content_type_code": row.content_type_code,
+        "error_kind": row.error_kind,
+        "error_message": row.error_message,
     }
     if selection.kind == "get":
-        item["artifact_id"] = artifact_id_wire(int(row.artifact_id))
+        item["artifact_id"] = None if row.artifact_id is None else artifact_id_wire(int(row.artifact_id))
         return item
     request_artifact = selection.request_artifact
     request_content_type = selection.request_content_type
@@ -152,7 +154,8 @@ def _history_item(selection: ReplaySelection) -> dict[str, object]:
         raise ReplayGraphError("POST request graph is incomplete")
     item.update(
         {
-            "response_artifact_id": artifact_id_wire(int(row.response_artifact_id)),
+            "response_artifact_id": (None if row.response_artifact_id is None
+                                     else artifact_id_wire(int(row.response_artifact_id))),
             "request_artifact_id": artifact_id_wire(int(row.request_artifact_id)),
             "request_content_type": request_content_type,
             "request_body_digest": artifact_content_hash_hex(

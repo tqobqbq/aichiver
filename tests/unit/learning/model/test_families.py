@@ -40,10 +40,11 @@ def test_fresh_model_families_are_distinct_three_member_heads() -> None:
         "page-direct",
         "link-direct",
         "link-one-hop",
+        "link-discovery",
     )
     assert all(family.ensemble.member_count == 3 for family in families.all())
-    assert len({family.lineage for family in families.all()}) == 3
-    assert len({family.ensemble.bootstrap_phase for family in families.all()}) == 3
+    assert len({family.lineage for family in families.all()}) == 4
+    assert len({family.ensemble.bootstrap_phase for family in families.all()}) == 4
     assert families.page_direct.ensemble.feature_schema == PAGE_EXTRACTOR_SCHEMA
     assert families.html_link_direct.ensemble.feature_schema == (
         HTML_LINK_EXTRACTOR_SCHEMA

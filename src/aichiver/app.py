@@ -22,7 +22,9 @@ from aichiver.crawl.coordinator import ResidentCoordinator
 from aichiver.crawl.frontier.pool import CrawlPool
 from aichiver.crawl.frontier.runner import FrontierRunner
 from aichiver.crawl.periodic.runner import PeriodicTaskRunner
+from aichiver.crawl.capture_requests import CaptureRequestRunner
 from aichiver.authoring.runtime_failures import runtime_failure_handler
+from aichiver.authoring.runtime_failure_batches import enqueue_due_package_zero_failures
 from aichiver.crawl.learning.keyword_matcher import TopicKeywordMatcherRuntime
 from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
 from aichiver.crawl.learning.review import TopicReviewService
@@ -48,6 +50,7 @@ from aichiver.packages.layout import default_package_layout
 from aichiver.packages.frontend.service import FrontendRuntime
 from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.runtime import PackageRuntime
+from aichiver.packages.routing import RouteReader
 from aichiver.packages.factory import (
     HostResources, build_host_resources, production_environment_factory,
 )
@@ -73,6 +76,7 @@ class AppResources:
     frontend_runtime: FrontendRuntime
     frontier_runner: FrontierRunner
     periodic_runner: PeriodicTaskRunner
+    capture_requests: CaptureRequestRunner
     learning: CoordinatorLearningRuntime
     authoring: AuthoringService
     authoring_preflight: dict[str, object]
@@ -98,15 +102,20 @@ class AppResources:
         # Leadership stays held until resource cleanup has finished.
         cleanups = [
             self.coordinator.request_stop, self.workflow.request_stop,
-            self.package_runtime.close, self.coordinator.stop, self.workflow.close,
-            self.authoring.close,
-            self.learning.close, self.leadership.close, self.engine.dispose,
         ]
         if self.stream_learning is not None:
-            cleanups.insert(-3, self.stream_learning.close)
+            cleanups.append(self.stream_learning.request_stop)
         if self.topic_page_label_provider is not None:
-            cleanups.insert(0, self.topic_page_label_provider.close)
-        cleanups.insert(-2, self.script_resources.close)
+            cleanups.append(self.topic_page_label_provider.close)
+        cleanups.extend([
+            self.package_runtime.close, self.coordinator.stop, self.workflow.close,
+            self.authoring.close,
+        ])
+        if self.stream_learning is not None:
+            cleanups.append(self.stream_learning.close)
+        cleanups.extend([
+            self.learning.close, self.script_resources.close, self.leadership.close, self.engine.dispose,
+        ])
         for close in cleanups:
             try:
                 close()
@@ -181,6 +190,7 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         )
         runtime = PackageRuntime(
             current.current,
+            route_reader=RouteReader(sessions),
             failure_handler=runtime_failure_handler(sessions),
             environment_factory=production_environment_factory(
                 script_resources, learning=learning, throttle=throttle,
@@ -194,6 +204,9 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
             sweep_policy=_frontier_sweep_policy(learning.policy), fast_feedback=learning,
         )
         periodic = PeriodicTaskRunner(package_runtime=runtime, leadership=leadership)
+        capture_requests = CaptureRequestRunner(runtime)
+        with sessions() as db:
+            capture_requests.recover(db)
         frontend_storage = FrontendReleaseStorage(layout.frontend_releases)
         frontend = FrontendRuntime(
             package_runtime=runtime, package_zero=current.package_zero(), storage=frontend_storage,
@@ -215,6 +228,8 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
                 authoring_cgroup_root=authoring_cgroups,
                 timeout_seconds=settings.site_ai_turn_timeout_seconds,
                 executor=authoring.executor,
+                concurrency=lambda: authoring.executor.policy().concurrency.labeling,
+                usage_log=layout.state_root / "label-usage.jsonl",
             )
             cleanup.callback(page_label_provider.close)
         from aichiver.crawl.learning.stream import FastFeedbackLearner
@@ -228,9 +243,12 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
             )
 
             def close_stream_on_startup_failure() -> None:
-                if page_label_provider is not None:
-                    page_label_provider.close()
-                stream_learning.close()
+                stream_learning.request_stop()
+                try:
+                    if page_label_provider is not None:
+                        page_label_provider.close()
+                finally:
+                    stream_learning.close()
 
             cleanup.callback(close_stream_on_startup_failure)
             topic_review.bind_online_label(stream_learning.observe_label)
@@ -252,15 +270,18 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         pool = CrawlPool(
             frontier, session_factory=sessions, workers=settings.crawl_workers,
             periodic_runner=periodic, periodic_workers=settings.periodic_workers,
+            capture_requests=capture_requests,
         )
         coordinator = ResidentCoordinator(
             pool, workflow,
             background_crawl_enabled=settings.background_crawl_enabled,
             reconcile_interval_seconds=settings.site_ai_workflow_reconcile_interval_seconds,
+            runtime_failure_flush=lambda: enqueue_due_package_zero_failures(sessions),
         )
         resources = AppResources(
             engine=engine, session_factory=sessions, leadership=leadership,
             package_runtime=runtime, frontend_runtime=frontend, frontier_runner=frontier, periodic_runner=periodic,
+            capture_requests=capture_requests,
             learning=learning, authoring=authoring, authoring_preflight=preflight,
             workflow=workflow, console=console, coordinator=coordinator,
             keyword_matcher=keyword_matcher,

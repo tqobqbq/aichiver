@@ -22,6 +22,7 @@ from site_package_sdk import (
 )
 
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
+from aichiver.db.enums import PageDiscoveryLabel
 from aichiver.learning.discovery.features import FeatureNamespace
 from aichiver.learning.feature_keys import (
     HTML_LINK_FEATURE_FAMILY,
@@ -72,7 +73,7 @@ MAX_FAST_TICKETS = 4_096
 
 
 class CoordinatorLearningRuntime:
-    """Serialized owner of all three online model families.
+    """Serialized owner of all independent online model families.
 
     A valid ``disabled`` policy deliberately leaves ``families``, checkpoint
     storage unconstructed.  A malformed/unreadable policy
@@ -147,7 +148,7 @@ class CoordinatorLearningRuntime:
         features: tuple[FeatureVector, ...],
         *,
         deadline: float | None = None,
-    ) -> tuple[tuple[LearningPrediction, LearningPrediction], ...]:
+    ) -> tuple[tuple[LearningPrediction, LearningPrediction, LearningPrediction], ...]:
         # Prediction cost is bounded per call; larger batches go unpredicted.
         if len(features) > MAX_DISCOVERY_ELIGIBLE_CHILDREN or not _acquire_before(self._lock, deadline):
             return _unavailable_link_batch(len(features))
@@ -158,8 +159,10 @@ class CoordinatorLearningRuntime:
                 return _unavailable_link_batch(len(features))
             direct = families.html_link_direct
             expansion = families.html_link_one_hop_expansion
+            discovery = families.html_link_discovery
             return tuple(
-                (_public_prediction(direct.predict(item.indices)), _public_prediction(expansion.predict(item.indices)))
+                (_public_prediction(direct.predict(item.indices)), _public_prediction(expansion.predict(item.indices)),
+                 _public_prediction(discovery.predict(item.indices)))
                 for item in features
             )
         finally:
@@ -212,6 +215,7 @@ class CoordinatorLearningRuntime:
         *,
         outcome: str = "completed",
         source_capture_id: int | None = None,
+        source_page_features: object | None = None,
     ) -> None:
         """Consume known-COMMIT observations and prepend selected child URLs.
 
@@ -258,7 +262,7 @@ class CoordinatorLearningRuntime:
 
         if self.mode.updates and parent is not None and self._fast_observer is not None and outcome == "completed":
             try:
-                self._fast_observer(parent, page_reward_observation, source_capture_id)
+                self._fast_observer(parent, page_reward_observation, source_capture_id, source_page_features)
             except Exception as failure:
                 with self._lock:
                     self._degrade(failure)
@@ -411,6 +415,7 @@ class CoordinatorLearningRuntime:
             direct_prediction=discovery.direct_prediction,
             expansion_prediction=discovery.expansion_prediction,
             parent_frame=parent_frame,
+            discovery_prediction=discovery.discovery_prediction,
         )
 
     def review_page_prediction(
@@ -482,6 +487,23 @@ class CoordinatorLearningRuntime:
             served = None if prediction is None else self._served_prediction(family, prediction=prediction)
             family.update(self._current_features(features.indices), probabilities, sample_weight=weight,
                           served_prediction=served, independent_label=True)
+            self._checkpoint_if_due(family)
+            return True
+
+    def record_link_discovery(self, ticket: FastFeedbackTicket, label: PageDiscoveryLabel) -> bool:
+        """Teach navigation usefulness independently of realized one-hop yield."""
+        if label is PageDiscoveryLabel.UNKNOWN or not ticket.discovery_prediction.available:
+            return False
+        with self._lock:
+            family = self._updating_family(ModelFamilyName.HTML_LINK_DISCOVERY)
+            if family is None:
+                return False
+            served = self._served_prediction(family, prediction=ticket.discovery_prediction)
+            family.update(
+                self._current_features(ticket.current_features),
+                float(label is PageDiscoveryLabel.USEFUL),
+                served_prediction=served, independent_label=True,
+            )
             self._checkpoint_if_due(family)
             return True
 
@@ -711,6 +733,7 @@ def build_coordinator_learning_runtime(
             html_link_one_hop_expansion=store.load_family(
                 ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION
             ),
+            html_link_discovery=store.load_family(ModelFamilyName.HTML_LINK_DISCOVERY),
         ),
         checkpoint_every_updates=checkpoint_every_updates,
         keyword_matcher_snapshot=keyword_matcher_snapshot,
@@ -757,9 +780,9 @@ def _acquire_before(lock: RLock, deadline: float | None) -> bool:
 
 def _unavailable_link_batch(
     count: int,
-) -> tuple[tuple[LearningPrediction, LearningPrediction], ...]:
+) -> tuple[tuple[LearningPrediction, LearningPrediction, LearningPrediction], ...]:
     unavailable = LearningPrediction.unavailable
-    return tuple((unavailable(), unavailable()) for _index in range(count))
+    return tuple((unavailable(), unavailable(), unavailable()) for _index in range(count))
 
 
 def _family_lineage(family: ModelFamily) -> LearningFamilyLineage:

@@ -70,7 +70,7 @@ def test_real_postgres_collision_increments_only_duration_and_proves_graph(
         str(tmp_path / "artifacts"),
         packfile_max_bytes=1024 * 1024,
     )
-    postgres_session.add(SiteAiPackage(id=0, is_active=True))
+    postgres_session.add(SiteAiPackage(id=0))
     postgres_session.commit()
     writer = CaptureWriter(postgres_session, storage=storage)
     response = FetchedResponse(
@@ -139,7 +139,7 @@ def test_two_postgres_transactions_coordinate_the_same_candidate_with_the_pk(
         packfile_max_bytes=1024 * 1024,
     )
     with postgres_session_factory() as setup:
-        setup.add(SiteAiPackage(id=0, is_active=True))
+        setup.add(SiteAiPackage(id=0))
         setup.flush()
         url = get_or_create_url(setup, "https://example.test/concurrent")
         artifact = store_artifact(setup, b"concurrent", storage=storage)

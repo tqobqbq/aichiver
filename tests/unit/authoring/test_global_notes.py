@@ -12,6 +12,7 @@ from aichiver.authoring.global_notes import (
     GLOBAL_NOTES_FILENAME,
     SHARED_GLOBAL_NOTES_FILENAME,
     GlobalNotesError,
+    GlobalNotesConflict,
     GlobalNotesMode,
     finish_global_notes_turn,
     prepare_global_notes_turn,
@@ -82,7 +83,7 @@ def test_unchanged_turn_does_not_revert_another_turn(tmp_path: Path) -> None:
     assert read_shared_global_notes(root) == "Another turn finished\n"
 
 
-def test_manual_approval_uses_frozen_turn_edit_and_last_writer_wins(tmp_path: Path) -> None:
+def test_manual_approval_preserves_a_concurrent_update_until_reviewed_again(tmp_path: Path) -> None:
     root = _baseline_root(tmp_path)
     turn = prepare_global_notes_turn(root, _workspace(tmp_path))
     turn.path.write_text("Reviewed lesson\n", encoding="utf-8")
@@ -94,10 +95,41 @@ def test_manual_approval_uses_frozen_turn_edit_and_last_writer_wins(tmp_path: Pa
     assert "-# Baseline\n+Reviewed lesson\n" in review.diff
     turn.path.write_text("Later workspace mutation\n", encoding="utf-8")
     replace_shared_global_notes(root, "A concurrent writer\n")
+    with pytest.raises(GlobalNotesConflict):
+        review.approve()
+    assert read_shared_global_notes(root) == "A concurrent writer\n"
+    assert review.decision is None
+    assert review.conflicted
+    assert "-A concurrent writer\n+Reviewed lesson\n" in review.diff
     assert review.approve()
     assert read_shared_global_notes(root) == "Reviewed lesson\n"
     with pytest.raises(GlobalNotesError, match="already decided"):
         review.reject()
+
+
+def test_parallel_auto_edits_keep_the_losing_candidate_for_manual_review(tmp_path: Path) -> None:
+    root = _baseline_root(tmp_path)
+    turns = [prepare_global_notes_turn(root, _workspace(tmp_path, str(i))) for i in range(2)]
+    for i, turn in enumerate(turns):
+        turn.path.write_text(f"Lesson {i}\n", encoding="utf-8")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(finish_global_notes_turn, turns))
+    assert results.count(None) == 1
+    review = next(result for result in results if result is not None)
+    assert review.conflicted
+    assert review.before == read_shared_global_notes(root)
+    assert {review.before, review.after} == {"Lesson 0\n", "Lesson 1\n"}
+    review.reject()
+    assert read_shared_global_notes(root) == review.before
+
+
+def test_identical_auto_edits_are_reused_without_a_conflict(tmp_path: Path) -> None:
+    root = _baseline_root(tmp_path)
+    turns = [prepare_global_notes_turn(root, _workspace(tmp_path, str(i))) for i in range(2)]
+    for turn in turns:
+        turn.path.write_text("Same lesson\n", encoding="utf-8")
+    assert all(finish_global_notes_turn(turn) is None for turn in turns)
+    assert read_shared_global_notes(root) == "Same lesson\n"
 
 
 def test_manual_rejection_discards_only_the_edit(tmp_path: Path) -> None:

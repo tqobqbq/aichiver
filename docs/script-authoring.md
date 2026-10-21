@@ -1,9 +1,10 @@
 # Site-AI Package 编写指南
 
 Package 是完整、fully trusted 的 Python 包，业务模块、SQL、解析器和静态资源由作者组织。
-先读 [quickstart](site-ai-authoring-quickstart.md)，再按具体问题查本文与 [Runtime 契约](site-ai-package-runtime-contract.md)。
+本文面向维护者解释接口与运行方式；生成模型不读取本文与 [Runtime 契约](site-ai-package-runtime-contract.md)，只使用 prompt、
+[quickstart](site-ai-authoring-quickstart.md) 与 `--api`，接口语义以宿主函数和 SDK 模块的 docstring 为准。
 设计偏好统一维护在[站点脚本设计原则](../scripts/site_packages/knowledge/script-design-principles.md)，
-由程序原样注入生成和修复 prompt；本文仅解释接口与运行方式。
+由程序原样注入生成和修复 prompt。
 
 ## 最小源码与 Router
 
@@ -35,43 +36,56 @@ def trial() -> None:
     return None
 ```
 
-`select(url, function_name, kwargs)` 根据 URL 选择合适对象，并直接返回同步方法调用结果。入口参数一律按关键字传递。
+`select(url, function_name, kwargs)` 根据 URL 选择合适对象，并直接返回方法调用结果或协程，宿主等待协程完成。入口参数一律按关键字传递。
 业务可自写对象，也可扩展 `DefaultSiteScript`；签名以 [SDK 实现](../src/site_package_sdk/site.py) 为准：
 
 | 方法 | 返回值 |
 |---|---|
 | `can_admit_url(url)` | exact `bool` |
-| `process_url(request)` | `ProcessUrlResult` |
-| `capture_url(url, *, method="GET", body=b"", ...)` | `CaptureRef`，或不抓取时返回 `None` |
+| `process_url(request)` | `ProcessUrlResult`：处理状态与 `captures` |
 | `render(url, capture)` | `RenderResult` |
 
-`request` 是宿主构造的 `ProcessUrlRequest`，包含 URL、URL ID 和 apex identity。
-处理结果使用 `completed()`、`skipped(reason_code)` 或 `deferred(reason_code, retry_after_seconds=...)`。
+`request` 是宿主构造的 `ProcessUrlRequest`，继承 `FetchRequest` 的 URL、GET/POST、body、content_type、
+headers、cookies、timeout_seconds 和代理选项，并包含 URL ID 与 apex identity。构造时使用关键字参数。
+GET 的 url_id 指向 GetUrl，POST 的 url_id 指向 PostUrl，不能混用两者的 ID 操作 GET 状态。
+自动调度与“添加即抓取”API 都调用此入口。
+这些参数描述宿主传入形式；专用脚本的采集方式和支持范围遵循
+[设计原则 §2](../scripts/site_packages/knowledge/script-design-principles.md#2-外部命令与内部任务)。
+处理结果使用 `completed(*capture_refs)`、`skipped(reason_code)`、`failed(error_kind)`
+或 `deferred(reason_code, retry_after_seconds=...)`；`captures` 可携带已保存的归档引用，延期时也可保留部分结果。
 页面 reward 观察通过 `urls.stage_page_reward_observation(...)` 单独提交，不作为 `completed` 的参数。
-`page_reward` 仅可用于 completed，省略或使用有限的 `0..1` 数值；`None` 不是 process_url 的成功结果。
+预测通过 `learning.predict_page` 取得，链接通过 `urls.submit_discovered_html` 或 `urls.submit_many` 提交。
+把评分或链接放进最终返回值不会触发这些操作；`None` 不是 process_url 的成功结果。
 
 `completed()` 表示处理成功，不要求抓取 selected URL 的 HTML 壳：脚本可以只请求业务 API、解析并存入业务表。
 processing 与 selected GET 的 fetch observation 相互独立。`urls.stage_fetch_observation(response)`
 只用于实际发出的 selected canonical GET，必须保留真实请求身份；不能改写另一 API 响应的 URL 来冒充。
 
-默认 process hooks 依次执行构造请求、fetch、postprocess、decode/parse、page-value、discovery 和 archive。
+`DefaultSiteScript` 构造请求、fetch、archive 后执行 response postprocess；
+`archive.store(..., if_changed=True)` 复用未变化的成功 Capture，失败尝试仍独立记录。
+默认流程的通用解析、页面特征与链接发现由宿主处理。专用脚本自行完成业务步骤和所需 SDK 提交。
+特化处理需要哪些解析、价值评估和链接发现，以注入的 [脚本设计原则](../scripts/site_packages/knowledge/script-design-principles.md) 为准。
 每个脚本对象持有自己的 `HookChain`，可按证据替换、增删 hook。hook 签名为 `hook(script, state)`，
-返回 `UrlProcessState` 继续，或 skipped/deferred 提前结束；
-默认脚本在完整执行后返回 completed。替换 response 使用 `state.replace_response(...)`，同时使派生解析结果失效。
+返回 `UrlProcessState` 继续，或 skipped/deferred/failed 提前结束；
+默认脚本将 `state.capture_refs` 带入返回结果。替换 response 使用 `state.replace_response(...)`，同时使派生解析结果失效。
 
 ## 常驻进程、统一 SDK 与事务
 
-每个 package 有一个常驻脚本进程（Cell），加载一个 exact source revision 后依次执行该 package 的 Router、Frontend、
-Periodic 调用；同一 package 的调用按到达顺序排队，一次只执行一个。Cell 会被复用，直到宿主因 LRU、drain、
-revision 变化、取消/超时或崩溃将其结束。共享资源在宿主，脚本通过 SDK 使用。运行期 package 代码确定性执行，不调用 LLM。
-返回值使用 builtin 和 `site_package_sdk` 值；宿主无法导入 package 自定义类，返回这类对象或 handler、Session、文件等
-活对象会使本次调用回滚。
+每个 package 有一个常驻 Cell 和事件循环。`router.py` 可声明正整数 `PROCESS_URL_CONCURRENCY`（默认 1），
+宿主按 FIFO 启动最多该数量的 `process_url`，其他写调用排队；periodic 与 frontend action 独占执行。
+render、admission 与 frontend.read 是只读入口，不排队，可与任何调用并行，只能读取数据。
+每个并发 asyncio 任务拥有独立的宿主 Session、事务与取消信号；连接池共享，子任务共用本次入口的临时目录。
+调用上限不限制脚本内部的子任务数，内部并发按需另外限制，使用 TaskGroup 等等待全部子任务结束。
+异步入口使用 `from site_package_sdk.aio import http, db, archive`，以 `await http.get(...)`、
+`await db.execute(...)` 和 `async with db.transaction():` 调用；同步入口仍可使用普通 SDK。
+validation/prepare/admission 的 SDK 工作在入口任务中顺序执行，保留 validation 整体回滚和 prepare 原子提交。
+运行期 package 代码确定性执行，不调用 LLM。
 
 没有 `ctx`。宿主能力全部是 SDK 模块函数，自动作用于当前调用：
 
 | 模块 | 用途 |
 |---|---|
-| `db` | `execute`、`scalar`、`scalars`，使用本次根事务 |
+| `db` | `execute`、`scalar`、`scalars`；`transaction()` 将相关 SQL 组成一个阶段 |
 | `http`、`browser` | 获得 `FetchedResponse` |
 | `archive` | `store(response, if_changed=...)`、`read`、`store_artifact(data)` 字节归档与 `read_artifact(artifact_id)` 离线读回 |
 | `urls`、`packages` | URL 提交、状态更新、fetch observation 和目标 package admission |
@@ -84,7 +98,7 @@ revision 变化、取消/超时或崩溃将其结束。共享资源在宿主，�
 统一 SDK 的远程函数采用 `f = expose("name")` 声明，宿主注册同名实现。导入 SDK 不连接或通信；Cell 启动时绑定本进程的
 RpcClient，每次调用开始时绑定本次调用，真正调用时才通过 Pipe 发送方法名和参数。package 直接导入 SDK，不需要逐脚本注册
 或编写通信代码。不生成 `.pyi`，模型根据 SDK 模块说明、对应宿主实现的签名/docstring 与本文使用能力。
-接口返回普通数据，不返回数据库连接、Session 或 browser。默认 hooks、解析和 Template Tree 等纯计算仍在脚本本地执行；
+接口返回普通数据，不返回数据库连接、Session 或 browser。站点自定义解析和 Template Tree 等纯计算仍在脚本本地执行；
 批量能力优先一次提交，减少 RPC 往返。
 
 ```python
@@ -99,6 +113,11 @@ count = db.scalar(
 
 ### 跨调用状态
 
+多账号凭据与 Cookie 使用 `site_package_sdk.auth`（协程使用 `site_package_sdk.aio.auth`）。
+`--api auth` 是账户标识、存储、登录回调和验证事务语义的来源；
+[quickstart](site-ai-authoring-quickstart.md#account-storage-and-login-example) 给出检查页面元素、登录并复核的组合示例。
+平台只提供 SDK 与存储，账号管理界面和站点登录规则由 package 实现。
+
 常驻 Cell 中，模块级对象（常量、单例及其属性、`lru_cache`、类属性）在同一 Cell 的所有调用之间存活；它们不是宿主传入的，
 只是还留在进程内存里。规则：模块全局只能放删除后不影响任何结果的东西，因为任何调用都可能落在新启动的 Cell 上，
 validation 也总在一次性进程中运行。
@@ -109,8 +128,8 @@ validation 也总在一次性进程中运行。
   自建 HTTP client、数据库连接、浏览器或线程池、修改 cwd、环境变量、`sys.path`、全局 socket timeout、logging 配置
   或给第三方库打补丁。
 
-调用结束后仍在运行的线程或任务再调用 SDK 会直接报错，不会作用到下一个调用。在调用内另起线程使用 SDK 时，
-用 `contextvars.copy_context().run(...)` 启动线程目标函数。
+调用结束后再调用 SDK 会直接报错。SDK 并发使用 asyncio 子任务；同一任务中的辅助线程继承该任务的事务，
+不能让多个线程交错执行独立的事务块。阻塞的本地工作可用 `asyncio.to_thread`，调用返回前等待它完成。
 
 HTTP GET 接受 `headers`、`cookies`、`timeout_seconds`、`proxy_url`；POST 还必须传
 `body: bytes`，可传 `content_type`。查询参数编码进 URL；接口不接受 requests 风格的
@@ -119,12 +138,16 @@ HTTP GET 接受 `headers`、`cookies`、`timeout_seconds`、`proxy_url`；POST �
 `json.loads(response.body)`，不是 `response.json()`。完整实现见
 [HTTP transport](../src/aichiver/infra/http.py)。
 
-SDK HTTP 对宿主限速进行可取消等待；等待时长无法容纳在本次调用剩余 deadline 内时，抛出
+自动和显式 process_url 的 SDK HTTP 遇到限流立即延期，释放 Cell，由调用方安排下次运行。
+其他入口仍可在 deadline 内进行可取消等待；限流不能继续时抛出
 `from site_package_sdk import RateLimitDeferred`，延迟在 `exc.retry_after_seconds`。
 脚本应保留可续跑进度，并在适当的调用边界返回延期结果；不要把限速误记为源内容消失或抓取成功。
-`http.get/post`、`browser.fetch`、`DefaultSiteScript.capture_url` 和默认 fetch hook 的 `FetchRequest`
+`http.get/post`、`browser.fetch`、`ProcessUrlRequest` 和默认 fetch hook 的 `FetchRequest`
 均支持 `proxy_route="NAME"`，从宿主同一代理池解析名称；`proxy_route="direct"`
 明确直连并忽略环境代理。不传代理参数也直连；`proxy_route` 与 `proxy_url` 不能同时传入。
+显式请求持久保存 POST 正文和下次尝试时间，等待或限流期间返回 HTTP 202。
+确认延期才自动重试；异常或进程中断后的 POST 不自动重放。特化脚本必须持久保存续跑进度，防止重复副作用。
+API 的完整 GET 处理与自动调度共用处理事实、主域计数和自动生成判断；仅归档不会被标记为完整处理成功。
 
 SDK 模块内部就是显式声明，导入时不通信：
 
@@ -139,7 +162,7 @@ post = expose("http.post")
 package 也可 `from site_package_sdk import expose` 后声明 `fetch = expose("http.get")`，为已有宿主接口取本地名字；
 它不会在宿主新建实现。通常直接导入现成模块即可。
 
-每次调用在宿主建立独立数据库 Session 和 root transaction，`db` 使用它；字符串 SQL 使用 `:name` 参数，
+每次调用在宿主建立独立数据库 Session，按 SDK 操作提交短事务；字符串 SQL 使用 `:name` 参数，
 也支持可序列化的 SQLAlchemy statement。SQL 返回值已经在宿主读取并关闭结果对象：
 
 | 调用 | 返回值 |
@@ -162,19 +185,48 @@ ids = db.scalars("SELECT entry_id FROM my_entries ORDER BY entry_id LIMIT 100")
 `execute` 返回普通字典，不是 SQLAlchemy Result，不能再调用 `.mappings()`、`.fetchall()` 或 `.scalar()`。
 大查询应在 SQL 中分页，结果会一次性物化；同构写入可给 `execute` 一次传入参数字典列表。
 
-函数正常返回且结果可序列化时，宿主先取得冻结返回值，再裁决 COMMIT，然后返回结果；completed、skipped、deferred、render 都遵守此规则。
-调用或返回值序列化异常使 root transaction ROLLBACK。业务结果和 HTTP status 不决定事务是否提交。
+普通运行中，每个数据库型 SDK 调用（归档、URL、计划、SQL 等）在返回前提交。相关业务 SQL 用以下方式组成一个原子阶段：
+
+```python
+with db.transaction():
+    db.execute("UPDATE my_items SET title=:title WHERE id=:id", {"id": item_id, "title": title})
+    db.execute("UPDATE my_progress SET cursor=:id WHERE name='items'", {"id": item_id})
+```
+
+块内仅允许 `db` 调用，不可嵌套；HTTP、归档等放在块外。SQL 错误必须先退出块完成回滚，再继续其他操作。
+异常、取消或返回值序列化失败只回滚当前未完成阶段，不能撤销此前成功的 SDK 调用。
+宿主接收完整返回值后确认本次调用结束；completed、skipped、deferred、render 都保留已提交进度。
+重试需要读回进度并使用幂等写入；不能把调用失败当作此前无效果。validation 仍整体回滚，prepare 与 activation 仍原子提交。
 未处理的线上任务错误随后触发[整站暂停与 LLM 诊断](site-ai-package-runtime-contract.md#运行错误处置)，
 LLM 可提交修复，或在诊断 schema 允许时以 `resume` 和依据明确恢复未修改的原发布版；普通生成和候选验证修复不接受 `resume`。
-宿主负责 root transaction，`db` 不提供 commit/rollback 方法。网络、文件、sequence、subprocess 和额外数据库连接的效果不随回滚撤销。
+Discovery / Authoring 的未处理异常将类型与原因摘要保存到任务 `resolution`，列表和详情直接可见。
+失败且尚未选择目标包的 Discovery 可在控制台点击“重新排队”，或调用
+`POST /api/site-ai/jobs/{job_id}/resume`，复用原任务重新进入 Discovery，无需候选工作区。
+重新排队清空上次结果说明；原会话事件仍保留。黑名单或已有另一未结束任务的主域拒绝重排。
+已进入 Authoring 的失败任务仍只允许从保留的恢复工作区续接；失败任务不会自行无限重试。
+
+选包前可通过 `GET /api/domains/search?q=关键词&limit=20` 或 evidence tool 的
+`apexes --query 关键词 --limit 20` 搜索业务相关域名（字面子串、不区分大小写，最多 32 条）。
+返回当前 package 与状态、最新/未结束的域名建包任务及当前包的 writer；package 0 表示当前尚未绑定生成包，
+不代表没有在建任务。可复用包的 catalog 同时给出已绑定的主域名。
+Discovery 输出 `action`、`package_id`、`apex_id` 和理由；`{"action":"wait","package_id":null,"apex_id":<id>,"reason":"..."}`
+把依赖原子写入当前任务的
+`wait_for_apex_id` 与 `waiting_dependency` 状态，不另建关系表、不占 LLM 名额、不抢占目标包。
+协调器在正常推进与重启后检查目标：发布、失败、拒绝、取消、删除或停用/拉黑后重新进入 Discovery；
+仍须经过正式复用、验证和发布流程才能绑定。自依赖及循环依赖被拒绝，并发登记使用短事务 advisory lock
+避免同时 A→B / B→A。控制台可见等待目标并可取消。此列与状态属于 schema 变更，按项目规则备份后重建，
+不对旧平台结构在线补列。
+
+事务由宿主管理，通过 `db.transaction()` 分组，不发送原始 BEGIN/COMMIT/ROLLBACK。
+网络、文件、sequence、subprocess 和额外数据库连接的效果不随数据库回滚撤销。
 
 `current.scratch()` 是本次调用的临时目录，调用结束即删除；`current.resources()` 是按 package 持久化的可写目录。
 提交源码中的 `resources/` 是不可变发布资产；可变文件写入 `current.resources()`。包自行处理这些文件的并发写入、原子替换、迁移和恢复。
 通过 prompt 约定使用 SDK，不新增权限或安全校验。包仍可以使用内部库、数据库、网络和普通 Python 能力；
 SDK、静态文件检查和 validation rollback 都不是安全边界，绕过 SDK 的额外效果不纳入受管理资源的清理保证。
 
-外部停止排队中的调用时直接将其移出队列；停止运行中的调用会拒绝它的新 SDK 操作，并立即向该 Cell 的进程组发送 SIGTERM，
-必要时升级到 SIGKILL，同 package 后续调用由新 Cell 执行。不要依赖脚本的 finally 完成宿主资源清理。
+外部停止排队中的调用时直接将其移出队列；停止运行中的调用会拒绝它的新 SDK 操作，并取消对应协程。
+0.5 秒后仍未退出则终止整个 Cell，必要时升级到 SIGKILL，同时中断其其他运行任务；排队任务由新 Cell 接续。不要依赖脚本的 finally 完成宿主资源清理。
 宿主同时负责取消本次数据库和 browser 操作，其他 package 的调用继续执行。
 同步 HTTP 已经阻塞的 I/O 需要先返回或达到其有界阶段 timeout；进程退出不等于 HTTP 操作已结束。
 宿主等受管理操作退出、回滚未提交事务并清理资源后才报告停止完成；清理失败返回错误。
@@ -189,7 +241,7 @@ SDK、静态文件检查和 validation rollback 都不是安全边界，绕过 S
 Learning 特征使用默认提取器或正式 family/channel 编码，`FeatureVector` 不接受任意整数编号；页面与链接特征不能混用。
 URL score 更新使用 `get_states` 与 `update_scores(expected_score_version=...)`；遇到 `UrlScoreConflict` 使用其 current state。
 
-稳定、可查询的实体和关系优先放紧凑 SQL 表。源原生 bytes 使用 Artifact/Capture，同一内容只保存一次，
+稳定、可查询的实体和关系优先放紧凑 SQL 表。文件存储优先采用契合站点的高效自建方案，适合时复用 Artifact/Capture，同一内容只保存一次，
 关系引用内容身份，避免在多个 payload 中复制正文或媒体。远程 URL 只是 locator，不等于已经保存媒体 bytes；
 应从持久化数据离线读回正文和媒体，确认归档无需再次依赖网站可用性。
 UTC observation time 与源 publication/update time 分开；实体或规范化内容未变时避免制造新版本，
@@ -203,11 +255,15 @@ capture, created = stored.capture, stored.created
 saved = archive.read(url=request.url, capture=capture)
 ```
 
-`archive.store(response, *, if_changed=False)` 将 `FetchedResponse` 交给宿主唯一 writer。在获取后可使用
-`response.with_content(body=..., content_type=...)` 转换保存表示，无需手工构造 Capture ID 或时间。
+`archive.store(response, *, if_changed=False)` 将原始 `FetchedResponse` 交给宿主唯一 writer，正文保持未解压字节。
+默认在 fetch 后、postprocess 与解析前归档。后续可用 `response.with_content(...)` 转换工作副本，派生内容另存，不能替换源正文。
 调用始终返回 `ArchiveStoreResult(capture, created)`。默认无条件创建 Capture；`if_changed=True` 比较同一请求的
 规范化 bytes、Content-Type、status 和 final URL，完全相同时复用已有 Capture，不生成新 capture time。
 默认 archive hook 使用条件写入；网站的语义去重仍由包负责。
+整个归档 helper 内的锁、Artifact 与 Capture 写入属于同一事务，成功返回时已提交；后续分析失败不撤销它。
+`archive.stage_failure(...)` 在返回前保存真实失败事实及已收到正文，仅累计相应 apex 的 failure_count。
+本次获取已新建的 Capture 会被标记失败；复用的历史 Capture 不改写，另建本次失败事实。每次失败只报告一次。
+validation 与 lifecycle 的失败回执不独立落库。
 
 SDK HTTP 在取得限速配额后，从实际发送请求计时到完整响应 body 读完；browser 从导航开始计时到页面内容快照完成。
 响应携带这次获取的 `finished_at` 和 `elapsed_ns`，Capture ID 使用这两个值，排队、限速等待、解析、转换与入库不计入耗时。
@@ -223,18 +279,18 @@ def render(self, url, capture):
     return RenderResult(body=saved.body, media_type=saved.content_type, status_code=200)
 ```
 
-Render 同样是普通调用，正常返回时提交其数据库事务；不要假定 GET/render 自动只读或 rollback-only。
+Render 同样按 SDK 阶段提交；不要假定 GET/render 自动只读或 rollback-only。
 
 ## Lifecycle 与 Periodic
 
-`prepare()` 幂等安装或更新包的数据、自建业务表 schema、schedule；`trial()` 检查当前候选。两者同步执行，必须返回 exact `None`。
+`prepare()` 幂等安装或更新包的数据、自建业务表 schema、schedule；`trial()` 检查当前候选。两者顺序执行，可为协程，必须返回 exact `None`。
 宿主对精确源码启动独立 validation 进程，真实导入全部存在的固定模块，在同一 root transaction 中执行 `prepare → trial → ROLLBACK`。
 activation 另起进程运行 `prepare`，成功后连同发布状态提交。两阶段都可能重新运行 prepare，外部效果仍需按可能重派设计。
 activation 不为验证而额外导入 frontend/periodic；`prepare` 需要的代码由 lifecycle 显式 import。
 
 `trial` 应用代表性输入执行实际解析、PostgreSQL 写入、读回和重复观察断言，覆盖关键内容、关系与幂等性；
 表存在性检查不能替代这条路径。直接使用宿主管理的 PostgreSQL 事务，无需另造 SQLite 适配层或测试专用存储。
-作者通过独立连接自测时可显式开启事务并在结束时回滚；这与禁止提交或回滚宿主 `db` 根事务不同。
+作者通过独立连接自测时可显式开启事务并在结束时回滚；宿主 SDK 的业务分组只使用 `db.transaction()`。
 
 有实际定时工作时，直接在可选 `periodic.py` 导出任务名，并在 prepare 注册：
 
@@ -260,7 +316,7 @@ def prepare() -> None:
 周期函数返回 `None` 或 `PeriodicResult.completed()` 表示完成，正常提交业务事务，下次按完成时间加固定间隔运行。
 返回 `PeriodicResult.deferred(reason_code, retry_after_seconds=...)` 也提交已完成业务，但只将本次下一运行时间设为
 完成时间加延期秒数，保留原 `interval_seconds`；延期不计失败，并清除旧失败计数和错误。延期必须为正整数秒。
-宿主在提交前验证返回类型；异常或无效返回值回滚本次业务，再按原间隔结算失败。
+宿主验证返回类型；异常或无效返回值回滚未完成阶段，保留此前阶段，再按原间隔结算失败。
 运行故障暂停会阻止后续计划执行；结算出的 next_run_at 不解除暂停。
 结算重试保留延期结果，只重试计划写入，不重复执行已经返回的周期函数。
 
@@ -304,7 +360,7 @@ def refresh():
 `frontend.read(path=path, query=dict[str,str])`，重复查询参数保留末值。返回 `RenderResult.html/json(...)`
 或 `RenderResult(body=bytes, media_type=...)`，可直接读业务表和 `archive.read_artifact(id)`，不需要伪造 Capture。
 该入口仅执行本地读取，不修改数据或发起网络；返回 404 表示缺失，错误状态不能用占位内容冒充成功。
-业务操作使用下述 POST action。两种入口均在 package 当前 revision 的普通事务中执行，正常返回提交。
+业务操作使用下述 POST action。两种入口均在 package 当前 revision 中按 SDK 阶段提交。
 前端 CSP 允许本地脚本、同源连接、data/blob 图片和本地/blob 媒体；JavaScript 放入独立 `.js`，不使用内联脚本。
 
 ```python
@@ -341,11 +397,15 @@ async function action(name, payload = {}) {
 Authoring 使用正式数据库 SQL、原 packfile、只读源码/SDK/知识、可写 candidate 及真实网络能力。
 其直接 SQL 提交和外部效果可早于 package review；Reject 不撤销这些效果。已有 URL/Capture 是观察证据，不是完整站点范围清单。
 先完成小而完整的路径，再按证据扩展；每次结构性修改运行 `python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL"`。
-该工具检查普通固定文件、frontend descriptor 和 Python 语法，不导入或执行包；
-作者可用 shell/Python 自测解析、存储和幂等性，宿主负责真实导入、lifecycle validation 和 Repair。
+该工具检查普通固定文件、frontend descriptor、Python 语法与 `SITE_NOTES.md` 是否存在，不导入或执行包；
+`--validate` 成功时额外报告整个生命周期的耗时和 prepare/trial 合计的 SDK 请求计数，不代表 trial 的独立覆盖。作者可用 shell/Python 自测解析、存储和幂等性，
+宿主负责真实导入、lifecycle validation 和 Repair。非 Package 0 候选根目录必须有 `SITE_NOTES.md`
+（实体与身份、存储图、发现与复查、假设与断言、已验证与未验证、设计原则逐节审查）；截图与探测输出写入
+`$AICHIVER_EVIDENCE_DIR`，不进入 package。创建或复用 package 的 submit 可用 `bind_apexes` 声明同一业务的其他注册域，
+宿主规划为 `llm_jobs.apex_bindings` 并在 activation 时逐项核对后绑定，详见[运行合同](site-ai-package-runtime-contract.md#drain更新和取消)。
 
-adapter/model/effort 在服务启动时固定；repair turn 续接同一 provider session，并使用当前验证反馈。
-反馈只包含脱敏、限长后的错误类型和消息，由 prompt 统一序列化；不提供未采集的 stage、frames 或多诊断协议。
+adapter/model/effort 来自每次调用前读取的已保存场景策略；repair turn 续接同一 provider session 时只收到场景说明、终止合同与包含当前验证反馈的
+TARGET CONTEXT。反馈是脱敏、限长后的错误类型和消息，脚本失败另附只含包内帧、路径相对候选根的 traceback（约 4 KB）。
 宿主提供完整 UTF-8 工作文件 `$AICHIVER_GLOBAL_NOTES_PATH`，并管理共享 baseline 的审核和持久化。
 只写可跨站或同类站复用的经验；具体 URL、ID、selector、字段答案和本次过程留在候选或调用证据中。
 修改工作文件不授权未经审核的跨轮继承；只保留超出已有 prompt/docs 的经验，没有新经验时保持原文。
@@ -354,7 +414,7 @@ Notes 与 validation、package Accept/Reject、activation 独立；`GLOBAL_NOTES
 
 Candidate 是 Git 外普通工作目录，源码及发布资源由宿主提交为 Git commit。验证与审核固定到 candidate OID；修改 OID 后需要新的验证/审核。
 Accept 后 `site_ai_packages.current_commit_oid` 在 activation transaction 中切换；Git ref 只保留可达性，Runtime 从精确 commit export 加载。
-Package 0 随应用 deployment 更新。共享同一 package ID 的 apex 一起升级；需要独立演进时使用新 package。
+Package 0 首次修复发布前使用应用部署源码，随后可沿同一流程原位修复。共享同一 package ID 的 apex 一起升级；需要独立演进时使用新 package。
 
 当前入口示例见 [Package 0 router](../scripts/site_packages/0/router.py) 与 [lifecycle](../scripts/site_packages/0/lifecycle.py)。
 类型与能力见 [SDK exports](../src/site_package_sdk/__init__.py)、[当前调用](../src/site_package_sdk/current.py)、[results](../src/site_package_sdk/results.py)。

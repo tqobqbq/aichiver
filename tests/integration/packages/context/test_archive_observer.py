@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import gzip
 from threading import Barrier
 
 import pytest
@@ -14,7 +15,6 @@ from aichiver.archive.replay import capture_lookup
 from aichiver.archive.writer import CaptureWriter
 from aichiver.db.models import GetCapture, GetUrl, SiteAiPackage
 from aichiver.packages.context.archive import DirectArchive
-from aichiver.request_identity import MULTIPART_BOUNDARY
 
 
 def _response(**changes):
@@ -45,7 +45,7 @@ def _count(db):
 
 @pytest.fixture
 def observer_storage(postgres_session, tmp_path):
-    postgres_session.add(SiteAiPackage(id=0, is_active=True))
+    postgres_session.add(SiteAiPackage(id=0))
     postgres_session.execute(text("CREATE TABLE observer_counter (amount INTEGER NOT NULL)"))
     postgres_session.execute(text("INSERT INTO observer_counter VALUES (0)"))
     postgres_session.commit()
@@ -85,7 +85,7 @@ def test_changed_and_unconditional_captures_each_supply_one_observation(postgres
     assert postgres_session.scalar(select(func.count(GetCapture.id))) == 3
 
 
-def test_observer_receives_verified_normalized_bytes_in_the_same_session(postgres_session, observer_storage):
+def test_observer_receives_entity_content_in_the_same_session(postgres_session, observer_storage):
     received = []
 
     def observe(db, *, url_id, body, content_type, status_code):
@@ -106,10 +106,21 @@ def test_observer_receives_verified_normalized_bytes_in_the_same_session(postgre
         content_type="multipart/mixed; boundary=wire-boundary",
     )).capture
     assert len(received) == 1
-    assert MULTIPART_BOUNDARY.encode() in received[0][0]
-    assert b"wire-boundary" not in received[0][0]
-    assert received[0][1:] == ("multipart/mixed; boundary", 200)
+    assert b"wire-boundary" in received[0][0]
+    assert received[0][1:] == ('multipart/mixed; boundary="wire-boundary"', 200)
     assert _count(postgres_session) == 1
+
+
+def test_observer_decodes_copies_and_skips_invalid_encoding(postgres_session, observer_storage):
+    bodies = []
+    archive = _archive(postgres_session, observer_storage, lambda db, **values: bodies.append(values["body"]))
+    original = b"page text"
+    entity = gzip.compress(original)
+    first = archive.store(_response(body=entity, content_encoding="gzip"))
+    second = archive.store(_response(body=original, content_encoding="gzip"))
+    assert bodies == [original]
+    assert archive.read(url="https://observer.example/article", capture=first.capture).body == entity
+    assert archive.read(url="https://observer.example/article", capture=second.capture).body == original
 
 
 def test_observer_failure_rolls_back_capture_and_its_statistics(postgres_session, observer_storage):

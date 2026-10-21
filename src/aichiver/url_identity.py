@@ -333,6 +333,19 @@ def extract_apex_domain(url: str) -> str:
     return _bare_hostname(url)
 
 
+def registrable_apex(hostname: str) -> str | None:
+    """The public-suffix apex of a bare hostname; None for IPs, ``localhost``, unlisted or invalid hosts."""
+
+    if not hostname or any(character in hostname for character in "/:?#@%\\ \t"):
+        return None
+    try:
+        url = canonical_wire_url(f"https://{hostname}/")
+    except ValueError:
+        return None
+    apex, _subdomain = _psl_components(url)
+    return apex or None
+
+
 def extract_domain_parts(url: str) -> tuple[str | None, str | None]:
     """Return ``(apex_domain, subdomain_or_none)`` for ``url``.
 

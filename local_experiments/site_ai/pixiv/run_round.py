@@ -25,9 +25,8 @@ from collections import Counter
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from enum import Enum
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -37,6 +36,8 @@ if str(REPO_ROOT) not in sys.path:
 from aichiver.cli.http_client import OperatorHttpClient, OperatorHttpError
 from aichiver.db.enums import LlmState
 from aichiver.integer_limits import SIGNED_INT32_MIN, SIGNED_INT32_MAX
+from aichiver.packages.layout import PackageLayout
+from aichiver.packages.source.repository import PackageRepository
 from local_experiments.site_ai.codex_home import prepare_codex_home
 from local_experiments.site_ai.claude_home import prepare_claude_home
 from local_experiments.site_ai.wait_for_result import TurnResults
@@ -75,8 +76,8 @@ def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--round-id", required=True)
     parser.add_argument("--prepare", action="store_true", help="freeze initial inputs after seed capture, with the server stopped")
-    parser.add_argument("--adapter", choices=("codex", "claude"), default="claude")
-    parser.add_argument("--model", default="claude-haiku-5-5")
+    parser.add_argument("--adapter", choices=("codex", "claude"), default="codex")
+    parser.add_argument("--model", default="gpt-6.1-sol")
     parser.add_argument("--effort", choices=("xhigh", "max"), default="max")
     parser.add_argument("--proxy-url", default="http://127.0.0.1:20171")
     parser.add_argument("--proxy-route", default="capture-proxy")
@@ -167,7 +168,6 @@ def _configure_environment(
     model_proxy_url: str | None = None,
 ) -> dict[str, str]:
     required = (
-        "AICHIVER_APPLICATION_DEPLOYMENT_REVISION",
         "AICHIVER_DATABASE_URL",
         "AICHIVER_DATABASE_OWNER_ROLE",
     )
@@ -686,7 +686,8 @@ def _copy_agent_audit(run_root: Path, destination: Path) -> list[str]:
         for source in sorted(run.iterdir()):
             if source.is_symlink() or not source.is_file():
                 continue
-            if source.name not in {"events.jsonl", "result.json"} and not source.match("prompt-*.md"):
+            if (source.name not in {"events.jsonl", "result.json"}
+                    and not source.match("prompt-*.md") and not source.match("request-*.json")):
                 continue
             target.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target / source.name)
@@ -1177,7 +1178,9 @@ def _wait_for_authoring(
     timeline = report.setdefault("timeline", [])
     with ExitStack() as stack:
         runs = Path(report["external_state"]) / "agent-runs" if report.get("external_state") else None
-        watcher = stack.enter_context(TurnResults(runs)) if runs and runs.is_dir() else None
+        if runs is not None:
+            runs.mkdir(parents=True, exist_ok=True)
+        watcher = stack.enter_context(TurnResults(runs)) if runs is not None else None
         while True:
             final = _require_job(client.request(
                 "GET", f"/api/site-ai/jobs/{job_id}", operation_seconds=30.0,
@@ -1202,31 +1205,17 @@ def _wait_for_authoring(
     return final
 
 
-def _candidate_pages(client: OperatorHttpClient, path: str, *, commit: str, limit: int):
-    offset = 0
-    while True:
-        value = client.request("GET", path + "?" + urlencode({
-            "candidate_commit_oid": commit, "offset": offset, "limit": limit,
-        }))
-        if not isinstance(value, dict) or value.get("candidate_commit_oid") != commit or value.get("offset") != offset:
-            raise RuntimeError("server returned an inconsistent candidate page")
-        yield value
-        next_offset = value.get("next_offset")
-        if not value.get("has_more"):
-            if next_offset is not None:
-                raise RuntimeError("server returned an inconsistent candidate page boundary")
-            return
-        if type(next_offset) is not int or next_offset <= offset:
-            raise RuntimeError("server returned a non-advancing candidate page")
-        offset = next_offset
-
-
 def _collect_candidate(
     *,
-    client: OperatorHttpClient,
+    repository: PackageRepository,
     snapshot: dict[str, Any],
     output_root: Path,
 ) -> dict[str, Any]:
+    """Export the submitted Git commit, including binary fixtures.
+
+    The operator source API is a text viewer: binary entries are metadata only.
+    This local observer uses the same repository export as production releases.
+    """
     commit = snapshot.get("candidate_commit_oid")
     if not isinstance(commit, str) or not commit:
         raise RuntimeError("awaiting-review job has no candidate commit")
@@ -1236,8 +1225,7 @@ def _collect_candidate(
     output_root.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="candidate-export-", dir=output_root) as temporary:
         staging = Path(temporary) / "source"
-        staging.mkdir()
-        _download_candidate(client, snapshot=snapshot, commit=commit, candidate_root=staging)
+        repository.export_commit(commit, staging)
         staging.rename(candidate_root)
     notes = output_root / "notes" / "global-notes.md"
     return {
@@ -1245,50 +1233,8 @@ def _collect_candidate(
         "tree": _tree_inventory(candidate_root),
         "global_notes_path": str(notes) if notes.is_file() else None,
         "global_notes_scope": "round_local_only",
+        "export_method": "PackageRepository.export_commit",
     }
-
-
-def _download_candidate(
-    client: OperatorHttpClient,
-    *,
-    snapshot: dict[str, Any],
-    commit: str,
-    candidate_root: Path,
-) -> None:
-    path = f"/api/site-ai/jobs/{snapshot['job_id']}/candidate/files"
-    entries: list[dict[str, Any]] = []
-    for page in _candidate_pages(client, path, commit=commit, limit=100):
-        items = page.get("items")
-        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
-            raise RuntimeError("server returned an invalid candidate file list")
-        entries.extend(items)
-    for entry in entries:
-        relative = entry.get("path")
-        if not isinstance(relative, str) or not relative or "\\" in relative or "\x00" in relative:
-            raise RuntimeError("server returned an unsafe candidate path")
-        relative_path = PurePosixPath(relative)
-        if relative_path.is_absolute() or relative_path.as_posix() != relative or any(part in {".", ".."} for part in relative_path.parts):
-            raise RuntimeError("server returned an unsafe candidate path")
-        destination = candidate_root / relative_path
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        size = 0
-        with destination.open("xb") as stream:
-            for page in _candidate_pages(client, path + "/" + quote(relative, safe="/"), commit=commit, limit=65536):
-                if page.get("path") != relative or page.get("size") != entry.get("size") or page.get("offset") != size:
-                    raise RuntimeError("server returned a different candidate file")
-                if page.get("encoding") == "utf-8":
-                    data = page["content"].encode("utf-8")
-                elif page.get("encoding") == "base64":
-                    data = base64.b64decode(page["content"], validate=True)
-                else:
-                    raise RuntimeError("server returned an unsupported candidate encoding")
-                if len(data) != page.get("content_bytes"):
-                    raise RuntimeError("server returned incomplete candidate bytes")
-                stream.write(data)
-                size += len(data)
-        if size != entry.get("size"):
-            raise RuntimeError("server returned incomplete candidate contents")
-        destination.chmod(0o755 if entry.get("executable") else 0o644)
 
 
 def _prepare(args: argparse.Namespace) -> dict[str, Any]:
@@ -1303,7 +1249,7 @@ def _prepare(args: argparse.Namespace) -> dict[str, Any]:
     from aichiver.db.models.site_ai import ApexDomain
     from aichiver.db.session import SessionLocal
     from aichiver.config import Settings
-    from aichiver.authoring.generation.prompts import AUTONOMOUS_BUILD_PROMPT, VALIDATION_REVISION_PROMPT
+    from aichiver.authoring.generation.prompts import PROMPT_SECTIONS
 
     settings = Settings()
     # These paths must remain the paths used by reset and initial seed capture.
@@ -1332,7 +1278,7 @@ def _prepare(args: argparse.Namespace) -> dict[str, Any]:
         "environment": environment, "llm": dataclasses.asdict(config),
         "codex_environment": codex_environment,
         "claude_environment": claude_environment,
-        "build_prompt": AUTONOMOUS_BUILD_PROMPT, "repair_prompt": VALIDATION_REVISION_PROMPT,
+        "prompt_sections": PROMPT_SECTIONS,
         "round_output": str(output_root), "repo_root": str(REPO_ROOT),
         "source_baseline": str(baseline), "inputs_root": str(external_round / "frozen-inputs"),
         "initial_data_path": str(initial_data_path), "initial_packfile_root": str(initial_packfiles),
@@ -1413,8 +1359,14 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     with OperatorHttpClient.from_environment() as client:
         report["app_origin"] = client.origin
         final = _wait_for_authoring(client, args=args, report=report, output_root=output_root)
-        if final["state"] == "awaiting_review":
-            report["candidate"] = _collect_candidate(client=client, snapshot=final, output_root=output_root)
+        if final["state"] in {"awaiting_review", "succeeded"} and final.get("candidate_commit_oid"):
+            layout = PackageLayout(
+                Path(configuration["environment"]["AICHIVER_SITE_AI_PACKAGE_STORE_ROOT"]),
+                Path(configuration["source_baseline"]) / "scripts/site_packages/0",
+            )
+            report["candidate"] = _collect_candidate(
+                repository=PackageRepository(layout), snapshot=final, output_root=output_root,
+            )
         else:
             report["candidate"] = None
     _checkpoint_audit_metrics(output_root, report, external_round / "agent-runs")

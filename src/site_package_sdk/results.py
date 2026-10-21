@@ -2,33 +2,50 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from typing import Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias
+
+if TYPE_CHECKING:
+    from .state import FetchedResponse
 
 from aichiver.http_content_type import normalize_content_type_header
+from aichiver.http_content_encoding import decode_http_body
 from aichiver.integer_limits import SIGNED_INT32_MAX
+from aichiver.db.enums import GetUrlErrorKind
 
 JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 
 @dataclass(frozen=True, slots=True)
 class ProcessUrlResult:
-    """How the frontier settles a URL: processed, skipped, or deferred for a delay."""
+    """Processing outcome and retained captures, shared by every URL caller."""
 
-    outcome: Literal["completed", "skipped", "deferred"]
+    outcome: Literal["completed", "skipped", "deferred", "failed"]
     reason_code: str | None = None
     retry_after_seconds: int | None = None
+    error_kind: str | None = None
+    captures: tuple[CaptureRef, ...] = ()
+    page: FetchedResponse | None = None
 
     def __post_init__(self) -> None:
         # The frontier schedules from these fields, so a malformed result fails here.
-        _require_retry(self.outcome, self.retry_after_seconds, {"completed", "skipped"}, 86_400)
+        _require_retry(self.outcome, self.retry_after_seconds, {"completed", "skipped", "failed"}, 86_400)
+        if self.outcome == "failed":
+            GetUrlErrorKind(self.error_kind)
+        elif self.error_kind is not None:
+            raise ValueError("error_kind is only valid for a failed result")
 
     @classmethod
-    def completed(cls) -> ProcessUrlResult:
-        return cls("completed")
+    def completed(cls, *captures: CaptureRef, page: FetchedResponse | None = None) -> ProcessUrlResult:
+        return cls("completed", captures=captures, page=page)
 
     @classmethod
     def skipped(cls, reason_code: str) -> ProcessUrlResult:
         return cls("skipped", reason_code=reason_code)
+
+    @classmethod
+    def failed(cls, error_kind: str, *, reason_code: str | None = None) -> ProcessUrlResult:
+        """Settle a handled failure; stage its retained evidence through archive.stage_failure."""
+        return cls("failed", reason_code=reason_code, error_kind=error_kind)
 
     @classmethod
     def deferred(cls, reason_code: str, *, retry_after_seconds: int) -> ProcessUrlResult:
@@ -95,10 +112,19 @@ class ArchiveStoreResult:
 
 @dataclass(frozen=True, slots=True)
 class ArchiveReadResult:
-    body: bytes
+    """Retained entity bytes and the metadata needed to interpret them."""
+    body: bytes | None
     content_type: str
     status_code: int | None
     final_url: str
+    content_encoding: str | None = None
+    error_kind: str | None = None
+    error_message: str | None = None
+
+    def decoded_body(self) -> bytes:
+        if self.body is None:
+            raise LookupError("this failed capture received no response body")
+        return decode_http_body(self.body, self.content_encoding)
 
 
 @dataclass(frozen=True, slots=True)

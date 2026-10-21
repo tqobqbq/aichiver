@@ -1,4 +1,10 @@
-"""Facts about the package call being executed, read without a host round trip."""
+"""Facts about the package call being executed, read without a host round trip.
+
+Values belong to the active host call. ``deadline()`` is ``time.monotonic()`` time.
+``scratch()`` is temporary; ``resources()`` is the package's persistent mutable
+directory, outside its source, whose concurrent writes, atomic replacement and
+recovery the package owns.
+"""
 
 from __future__ import annotations
 
@@ -13,8 +19,10 @@ def package_id() -> int:
 
 
 def scratch() -> Path:
-    """This call's temporary directory; the host deletes it after the call."""
-    return current_call().scratch
+    """This call's temporary directory, created on first use; the host deletes it after the call."""
+    path = current_call().scratch
+    path.mkdir(mode=0o700, exist_ok=True)
+    return path
 
 
 def resources() -> Path:

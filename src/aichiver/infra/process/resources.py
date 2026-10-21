@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-_GROUP_NAME = re.compile(r"authoring-(?:p-?[1-9][0-9]*|discovery)-[0-9a-f]{32}")
+_GROUP_NAME = re.compile(r"authoring-(?:p(?:0|-?[1-9][0-9]*)|discovery)-[0-9a-f]{32}")
 
 
 class AuthoringProcessResourceError(RuntimeError):

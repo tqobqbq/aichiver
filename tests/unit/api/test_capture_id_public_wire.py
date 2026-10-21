@@ -63,6 +63,8 @@ def test_capture_serializers_preserve_bigint_and_keep_other_scalars_numeric() ->
         http_status=200,
         content_type_code=3,
         artifact_id=ARTIFACT_ID,
+        error_kind=None,
+        error_message=None,
     )
     url = SimpleNamespace(
         is_https=True,
@@ -97,37 +99,32 @@ def test_archive_create_response_uses_lossless_id_strings_and_unix_second(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db = MagicMock()
-    runtime = MagicMock()
-
-    def capture(*_args, **_kwargs):
-        db.rollback.assert_called_once_with()
-        return CaptureRef("get", CAPTURE_ID)
-
-    runtime.call.side_effect = capture
-    monkeypatch.setattr(archive_routes, "url_package_id", lambda *_args: 0)
+    from aichiver.crawl.processing import process_result
+    from site_package_sdk import ProcessUrlResult
+    captures = MagicMock()
+    captures.submit.return_value = 42
+    captures.execute.return_value = {
+        **process_result(ProcessUrlResult.completed(CaptureRef("get", CAPTURE_ID))), "request_id": 42, "url": "https://example.com/page",
+    }
     app = _wire_app()
     app.include_router(archive_routes.router)
     app.dependency_overrides[db_session] = lambda: db
     app.state.resources = SimpleNamespace(
-        coordinator=SimpleNamespace(accepting=True), package_runtime=runtime,
+        coordinator=SimpleNamespace(accepting=True), capture_requests=captures,
     )
     with TestClient(app) as client:
         response = client.post("/api/archive/captures", json={"url": "https://example.com/page"})
 
     assert response.status_code == 201
-    runtime.call.assert_called_once_with(
-        0, "router", "capture_url", {
-            "url": "https://example.com/page", "method": "GET",
-            "body": b"", "content_type": None,
-        },
-        url="https://example.com/page", timeout=300.0,
-    )
+    captures.execute.assert_called_once_with(db, 42)
     assert response.json() == {
-        "status": "captured",
+        "request_id": 42,
+        "status": "completed",
         "url": "https://example.com/page",
         "capture_kind": "get",
         "capture_id": CAPTURE_ID_TEXT,
         "finished_at": CAPTURE_SECOND,
+        "captures": [{"capture_kind": "get", "capture_id": CAPTURE_ID_TEXT, "finished_at": CAPTURE_SECOND}],
     }
     db.commit.assert_not_called()
 

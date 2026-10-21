@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aichiver.artifact_identity import artifact_content_key
+from aichiver.http_content_encoding import decode_http_body
 from aichiver.db.models import GetCapture, PostCapture
 from aichiver.request_identity import NormalizedRequestIdentity
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
@@ -178,6 +179,9 @@ def nearest_post_capture(
     )
 
 def read_selection_bytes(selection: ReplaySelection, *, storage: LocalArtifactStorage) -> bytes:
+    """Read and verify the exact retained entity, without content decoding."""
+    if selection.artifact is None:
+        raise ReplayStorageError("this failed capture received no response body")
     try:
         payload = storage.get_bytes(selection.artifact.id, selection.artifact.size_bytes)
     except OSError as exc:
@@ -189,6 +193,13 @@ def read_selection_bytes(selection: ReplaySelection, *, storage: LocalArtifactSt
             f"archived {selection.kind} capture {selection.capture.id} payload digest is invalid"
         )
     return payload
+
+
+def read_decoded_selection_bytes(selection: ReplaySelection, *, storage: LocalArtifactStorage) -> bytes:
+    """Decode verified entity bytes for parsing; leave retained bytes untouched."""
+    return decode_http_body(
+        read_selection_bytes(selection, storage=storage), selection.response_content_encoding,
+    )
 
 def response_status(selection: ReplaySelection) -> int:
     value = selection.capture.http_status

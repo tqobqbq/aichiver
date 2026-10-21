@@ -1,36 +1,25 @@
 """Strict, bounded contracts for human/LLM learning decisions.
 
-Provider failures are exceptions, never synthetic negative labels.  ``abstain``
-is a valid decision but exposes ``should_persist = False`` so the application
-write path cannot accidentally turn missing evidence into training gold.
+Provider failures are exceptions, never synthetic negative labels. Unknown
+labels never enter their corresponding training target. Only two short enums
+are requested from the LLM; provenance is supplied by the host.
 LLM output is validated once, when it is parsed.
 """
 
 from __future__ import annotations
 
-import math
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
-from aichiver.db.enums import PageLabelSource, TopicPageLabel
+from aichiver.db.enums import PageDiscoveryLabel, PageLabelSource, TopicPageLabel
 from aichiver.learning.topic.features import PageFeatureExtraction
 
 
-PAGE_LABEL_DECISION_SCHEMA_VERSION = "page-label-decision-v1"
-PAGE_LABEL_PROMPT_VERSION = "page-label-rubric-v1"
-
-MAX_REASON_CODES = 16
-MAX_REASON_CODE_CHARS = 64
-MAX_EVIDENCE_ITEMS = 16
-MAX_EVIDENCE_EXCERPT_CHARS = 512
-MAX_TOTAL_EVIDENCE_CHARS = 4_096
-
-_CODE_RE = re.compile(r"[a-z][a-z0-9_.-]*")
-_PAGE_DECISION_FIELDS = frozenset({"label", "confidence", "reason_codes", "evidence"})
-_EVIDENCE_FIELDS = frozenset({"code", "excerpt"})
+PAGE_LABEL_DECISION_SCHEMA_VERSION = "page-label-decision-v2"
+PAGE_LABEL_PROMPT_VERSION = "page-label-rubric-v2"
+_PAGE_DECISION_FIELDS = frozenset({"direct", "discovery"})
 
 
 class PageLabelChoice(str, Enum):
@@ -42,6 +31,10 @@ class PageLabelChoice(str, Enum):
 
 class ProviderDecisionError(ValueError):
     """A provider returned data outside the versioned decision contract."""
+
+
+class PageLabelProviderClosed(ProviderDecisionError):
+    """A label request reached a provider whose shutdown has started."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,37 +58,19 @@ class PageLabelRequest:
     url_id: int
     features: PageFeatureExtraction
     automatic: bool = False
+    capture_id: int | None = None
 
     @property
     def has_sufficient_evidence(self) -> bool:
         return self.features.vector.has_sufficient_label_evidence
 
     def prompt_payload(self) -> dict[str, object]:
-        """Return the bounded provider view, excluding URL and frontier state."""
-
-        dom = self.features.dom
+        """Inline extracted text, with anchor text but no link targets or state."""
         return {
-            "schema_version": PAGE_LABEL_DECISION_SCHEMA_VERSION,
-            "feature_schema_version": self.features.vector.schema_version,
-            "readable_text": self.features.readable_text,
-            "keyword_matches": [
-                {
-                    "term": match.term,
-                    "kind": match.kind,
-                    "occurrences": match.occurrences,
-                }
-                for match in self.features.keyword_matches
-            ],
-            "dom": {
-                "is_probably_readable": dom.is_probably_readable,
-                "paragraph_count": dom.paragraph_count,
-                "content_block_count": dom.content_block_count,
-                "candidate_content_block_count": dom.candidate_content_block_count,
-                "template_noise_ratio": dom.template_noise_ratio,
-                "region_counts": dict(dom.region_counts),
-                "language": dom.language,
-            },
+            "text": self.features.label_text or self.features.readable_text,
+            "truncated": self.features.label_text_truncated,
         }
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,14 +80,15 @@ class PageLabelDecision:
     provenance: ProviderProvenance
     reason_codes: tuple[str, ...]
     evidence: tuple[ProviderEvidence, ...]
+    discovery: PageDiscoveryLabel = PageDiscoveryLabel.UNKNOWN
 
     @property
     def should_persist(self) -> bool:
-        return self.label is not PageLabelChoice.ABSTAIN
+        return self.label is not PageLabelChoice.ABSTAIN or self.discovery is not PageDiscoveryLabel.UNKNOWN
 
     @property
     def persistent_label(self) -> TopicPageLabel | None:
-        return TopicPageLabel(self.label.value) if self.should_persist else None
+        return TopicPageLabel(self.label.value) if self.label is not PageLabelChoice.ABSTAIN else None
 
 
 class PageLabelProvider(Protocol):
@@ -137,30 +113,28 @@ def page_label_decision_from_payload(
 
     body = _strict_object(payload, fields=_PAGE_DECISION_FIELDS, label="page decision")
     try:
-        choice = PageLabelChoice(body["label"])
+        choice = PageLabelChoice(body["direct"])
+        discovery = PageDiscoveryLabel(body["discovery"])
     except (TypeError, ValueError) as exc:
-        raise ProviderDecisionError("page decision label is invalid") from exc
-    confidence = body["confidence"]
-    if (
-        isinstance(confidence, bool) or not isinstance(confidence, (int, float))
-        or not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0
-    ):
-        raise ProviderDecisionError("confidence must be finite and in 0..1")
-    codes = body["reason_codes"]
-    if (
-        not isinstance(codes, list) or not 1 <= len(codes) <= MAX_REASON_CODES
-        or len(set(map(str, codes))) != len(codes) or not all(_is_code(code) for code in codes)
-    ):
-        raise ProviderDecisionError("reason_codes must be 1..16 unique bounded lowercase codes")
-    evidence = _evidence(body["evidence"])
-    if choice is not PageLabelChoice.ABSTAIN and (not evidence or confidence <= 0.0):
-        raise ProviderDecisionError("a persisted page label requires evidence and positive confidence")
+        raise ProviderDecisionError("page decision direct or discovery label is invalid") from exc
+    # A clipped view cannot establish absence across the whole page. Positive
+    # evidence is still useful, but missing evidence must not become negative gold.
+    if request.features.label_text_truncated:
+        if choice is PageLabelChoice.IRRELEVANT:
+            choice = PageLabelChoice.ABSTAIN
+        if discovery is PageDiscoveryLabel.NOT_USEFUL:
+            discovery = PageDiscoveryLabel.UNKNOWN
     return validate_page_label_decision(
-        request, PageLabelDecision(choice, float(confidence), provenance, tuple(codes), evidence),
+        request, PageLabelDecision(
+            label=choice, confidence=1.0, provenance=provenance,
+            reason_codes=(), evidence=(), discovery=discovery,
+        ),
     )
 
 
-def human_page_label_decision(label: PageLabelChoice) -> PageLabelDecision:
+def human_page_label_decision(
+    label: PageLabelChoice, discovery: PageDiscoveryLabel = PageDiscoveryLabel.UNKNOWN,
+) -> PageLabelDecision:
     """Record the operator's choice; review validates current evidence and identity."""
     return PageLabelDecision(
         label=label,
@@ -170,33 +144,17 @@ def human_page_label_decision(label: PageLabelChoice) -> PageLabelDecision:
             prompt_version=PAGE_LABEL_PROMPT_VERSION,
         ),
         reason_codes=("human_abstain" if label is PageLabelChoice.ABSTAIN else "human_review",),
-        evidence=(),
+        evidence=(), discovery=discovery,
     )
 
 
 def page_label_output_schema() -> dict[str, object]:
-    code = {"type": "string", "pattern": f"^{_CODE_RE.pattern}$", "maxLength": MAX_REASON_CODE_CHARS}
     return {
         "type": "object", "additionalProperties": False,
-        "required": ["label", "confidence", "reason_codes", "evidence"],
+        "required": ["direct", "discovery"],
         "properties": {
-            "label": {"type": "string", "enum": [item.value for item in PageLabelChoice]},
-            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-            "reason_codes": {
-                "type": "array", "items": code, "minItems": 1,
-                "maxItems": MAX_REASON_CODES, "uniqueItems": True,
-            },
-            "evidence": {
-                "type": "array", "maxItems": MAX_EVIDENCE_ITEMS,
-                "items": {
-                    "type": "object", "additionalProperties": False,
-                    "required": ["code", "excerpt"],
-                    "properties": {
-                        "code": code,
-                        "excerpt": {"type": "string", "minLength": 1, "maxLength": MAX_EVIDENCE_EXCERPT_CHARS},
-                    },
-                },
-            },
+            "direct": {"type": "string", "enum": [item.value for item in PageLabelChoice]},
+            "discovery": {"type": "string", "enum": [item.value for item in PageDiscoveryLabel]},
         },
     }
 
@@ -222,33 +180,13 @@ def _strict_object(
     return value
 
 
-def _evidence(value: object) -> tuple[ProviderEvidence, ...]:
-    if not isinstance(value, list) or len(value) > MAX_EVIDENCE_ITEMS:
-        raise ProviderDecisionError("evidence must be an array of at most 16 items")
-    result = []
-    for index, item in enumerate(value):
-        body = _strict_object(item, fields=_EVIDENCE_FIELDS, label=f"evidence[{index}]")
-        code, excerpt = body["code"], body["excerpt"]
-        excerpt = " ".join(excerpt.split()) if isinstance(excerpt, str) else ""
-        if not _is_code(code) or not excerpt or len(excerpt) > MAX_EVIDENCE_EXCERPT_CHARS:
-            raise ProviderDecisionError(f"evidence[{index}] needs a bounded code and a non-empty excerpt")
-        result.append(ProviderEvidence(code, excerpt))
-    if sum(len(item.code) + len(item.excerpt) for item in result) > MAX_TOTAL_EVIDENCE_CHARS:
-        raise ProviderDecisionError("total evidence text exceeds its bound")
-    return tuple(result)
-
-
-def _is_code(value: object) -> bool:
-    return isinstance(value, str) and len(value) <= MAX_REASON_CODE_CHARS and _CODE_RE.fullmatch(value) is not None
-
-
 __all__ = [
-    "MAX_EVIDENCE_EXCERPT_CHARS",
     "PAGE_LABEL_DECISION_SCHEMA_VERSION",
     "PAGE_LABEL_PROMPT_VERSION",
     "PageLabelChoice",
     "PageLabelDecision",
     "PageLabelProvider",
+    "PageLabelProviderClosed",
     "PageLabelRequest",
     "ProviderDecisionError",
     "ProviderEvidence",

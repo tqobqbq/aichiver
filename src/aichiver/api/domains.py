@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
+from sqlalchemy import select
 
 from aichiver.api.deps import db_session
 from aichiver.api.failures import raise_http_failure
+from aichiver.api.packages.dependencies import console_errors, console_service
+from aichiver.packages.console.service import SiteAiConsoleService
+from aichiver.db.models import ApexBlacklistEntry, ApexDomain
 from aichiver.api.pagination import (
     CursorError,
     cursor_http_error,
@@ -14,6 +18,7 @@ from aichiver.api.pagination import (
     encode_cursor,
 )
 from aichiver.application.domains.models import DomainCaptureView, DomainStatus, DomainView
+from aichiver.application.domains.discovery import search_apexes
 from aichiver.application.domains.service import (
     domain_capture_page,
     list_domains,
@@ -76,6 +81,46 @@ def list_apex_domains(
         "has_more": has_more,
         "next_cursor": next_cursor,
     }
+
+
+@router.get("/search")
+def search_authoring_domains(
+    q: str = Query(min_length=1, max_length=255),
+    limit: int = Query(default=20, ge=1, le=32),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return search_apexes(db, query=q, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/blacklist")
+def list_blacklisted_domains(db: Session = Depends(db_session)) -> dict[str, object]:
+    rows = db.execute(select(ApexDomain.id, ApexDomain.apex_hostname, ApexDomain.site_ai_package_id)
+                      .join(ApexBlacklistEntry, ApexBlacklistEntry.apex_domain_id == ApexDomain.id)
+                      .order_by(ApexDomain.apex_hostname))
+    return {"items": [dict(row._mapping) for row in rows]}
+
+
+@router.post("/{apex_domain_id}/blacklist")
+def blacklist_domain(
+    apex_domain_id: int,
+    service: SiteAiConsoleService = Depends(console_service),
+) -> dict[str, object]:
+    with console_errors():
+        return service.workflow.blacklist_apex(apex_domain_id)
+
+
+@router.delete("/{apex_domain_id}/blacklist")
+def unblacklist_domain(apex_domain_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    if db.get(ApexDomain, apex_domain_id) is None:
+        raise HTTPException(status_code=404, detail="apex domain not found")
+    entry = db.get(ApexBlacklistEntry, apex_domain_id)
+    if entry is not None:
+        db.delete(entry)
+    db.commit()
+    return {"id": apex_domain_id, "blacklisted": False}
 
 
 @router.post("/{apex_domain_id}/status")
@@ -162,6 +207,7 @@ def _domain_item(domain: DomainView) -> dict[str, object]:
         "site_ai_package_id": domain.site_ai_package_id,
         "pending_site_ai_package_id": domain.pending_site_ai_package_id,
         "site_ai_package_waiting": domain.site_ai_package_waiting,
+        "route_state": domain.route_state,
         "success_count": domain.success_count,
         "failure_count": domain.failure_count,
         "automatic_authoring_count": domain.automatic_authoring_count,

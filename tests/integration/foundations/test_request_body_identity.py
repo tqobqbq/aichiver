@@ -112,7 +112,7 @@ class _PackStorage:
 def request_identity_db(postgres_database_engine: Engine):
     storage = _PackStorage()
     with Session(postgres_database_engine) as db:
-        db.add(models.SiteAiPackage(id=0, is_active=True))
+        db.add(models.SiteAiPackage(id=0))
         db.flush()
         db.add(models.ArtifactFile(id=1, written_bytes=0))
         db.commit()
@@ -232,7 +232,7 @@ def test_concurrent_get_identity_creates_exactly_one_url_state_chain(
     start = Barrier(workers)
 
     with postgres_session_factory.begin() as db:
-        db.add(models.SiteAiPackage(id=0, is_active=True))
+        db.add(models.SiteAiPackage(id=0))
 
     def create() -> int:
         with postgres_session_factory() as db:

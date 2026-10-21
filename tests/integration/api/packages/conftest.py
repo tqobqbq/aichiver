@@ -46,7 +46,7 @@ def api(
     exports = CommitExportStore(layout, repository)
     workflow = WorkflowService(
         session_scope=postgres_session_factory,
-        package_runtime=SimpleNamespace(drain=lambda _package_id: nullcontext()),
+        package_runtime=SimpleNamespace(drain=lambda _package_id, **kwargs: nullcontext()),
         workspaces=workspaces,
         repository=repository,
         exports=exports,
@@ -56,8 +56,8 @@ def api(
     console = SiteAiConsoleService(layout=layout, exports=exports, workflow=workflow)
     db.add_all(
         [
-            SiteAiPackage(id=0, is_active=True),
-            SiteAiPackage(id=1, is_active=True, current_commit_oid=initial),
+            SiteAiPackage(id=0),
+            SiteAiPackage(id=1, current_commit_oid=initial),
         ]
     )
     db.flush()

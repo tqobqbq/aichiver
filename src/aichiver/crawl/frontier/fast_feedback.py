@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import random
 
@@ -82,6 +82,7 @@ class FastFeedbackTicket:
     direct_prediction: LearningPrediction
     expansion_prediction: LearningPrediction
     parent_frame: OneHopParentFrame | None = None
+    discovery_prediction: LearningPrediction = field(default_factory=LearningPrediction.unavailable)
 
 
 @dataclass(frozen=True, slots=True)

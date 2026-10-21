@@ -30,6 +30,8 @@ def insert_capture(
         "http_status": intent.http_status,
         "content_type_code": intent.content_type_code,
         "final_url_override": intent.final_url_override,
+        "error_kind": intent.error_kind,
+        "error_message": intent.error_message,
     }
     if intent.capture_kind == "post":
         values.update(

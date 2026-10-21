@@ -36,7 +36,7 @@ _RESULT = {
     "session_id": "claude-session",
     "duration_api_ms": 12,
     "result": "display text is not the structured result",
-    "structured_output": {"action": "submit", "reason": "ready"},
+    "structured_output": {"action": "submit", "reason": "ready", "bind_apexes": []},
     "usage": {
         "input_tokens": 10,
         "cache_creation_input_tokens": 5,
@@ -124,12 +124,32 @@ def test_claude_uses_local_settings_stdin_schema_and_explicit_session(turn, tmp_
     assert repair.metrics.usage_status == "complete"
 
 
+def test_claude_forks_the_fixed_base_and_returns_only_the_child_identity(turn, tmp_path, monkeypatch):
+    adapter, _, calls, _, sessions = _adapter(tmp_path, monkeypatch)
+    outcome = adapter.run(replace(turn, fork_from='shared-base'))
+    assert calls[0]['argv'][-3:] == ['--resume', 'shared-base', '--fork-session']
+    assert outcome.continuation == 'claude-session'
+    assert sessions == ['claude-session']
+    assert outcome.metrics.input_tokens == 45 and outcome.metrics.cached_input_tokens == 30
+
+
+@pytest.mark.parametrize('identity', [None, 'shared-base'])
+def test_fork_requires_a_distinct_child_identity(turn, tmp_path, monkeypatch, identity):
+    events = [*_EVENTS[1:]] if identity is None else [
+        {'type': 'system', 'subtype': 'init', 'session_id': identity}, *_EVENTS[1:],
+    ]
+    adapter, *_ = _adapter(tmp_path, monkeypatch, events)
+    with pytest.raises(LLMError) as caught:
+        adapter.run(replace(turn, fork_from='shared-base'))
+    assert caught.value.metrics.failure_category == 'invalid_output'
+
+
 @pytest.mark.parametrize(
     "result",
     [
-        {**_RESULT, "structured_output": {"action": "finish", "reason": "wrong"}},
-        {**_RESULT, "structured_output": {"action": "submit", "reason": " \t\n"}},
-        {**_RESULT, "structured_output": {"action": "submit", "reason": "ready", "extra": True}},
+        {**_RESULT, "structured_output": {"action": "finish", "reason": "wrong", "bind_apexes": []}},
+        {**_RESULT, "structured_output": {"action": "submit", "reason": " \t\n", "bind_apexes": []}},
+        {**_RESULT, "structured_output": {"action": "submit", "reason": "ready", "bind_apexes": [], "extra": True}},
         {**_RESULT, "structured_output": []},
         {key: value for key, value in _RESULT.items() if key != "structured_output"},
         {**_RESULT, "subtype": "error_during_execution", "is_error": True},

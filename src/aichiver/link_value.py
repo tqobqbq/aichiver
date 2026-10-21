@@ -15,6 +15,15 @@ def url_value(direct: float, one_hop_expansion: float) -> float:
     return _unit(1.0 - (1.0 - _unit(direct)) * (1.0 - _unit(one_hop_expansion)))
 
 
+DISCOVERY_SCHEDULING_WEIGHT = 0.5
+
+
+def scheduling_value(direct: float, one_hop: float = 0.0, discovery: float = 0.0) -> float:
+    """A useful entrance adds bounded scheduling value, never observed E1."""
+
+    return url_value(url_value(direct, one_hop), DISCOVERY_SCHEDULING_WEIGHT * _unit(discovery))
+
+
 def aggregate_one_hop(values: Iterable[float], *, top_k: int, power: float, saturation: float) -> float:
     """Aggregate canonical-deduplicated direct-child values into E1."""
 
@@ -63,6 +72,8 @@ def exact_expansion_weight(*label_trusts: float) -> float:
 
 
 __all__ = [
+    "DISCOVERY_SCHEDULING_WEIGHT",
+    "scheduling_value",
     "aggregate_one_hop",
     "correct_one_hop_values",
     "exact_expansion_weight",

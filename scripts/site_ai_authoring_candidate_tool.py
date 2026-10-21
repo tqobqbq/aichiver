@@ -35,6 +35,8 @@ def _payload() -> dict[str, object]:
         "frontend": None if frontend is None else {
             "name": frontend.name, "static_root": frontend.static_root,
         },
+        # Required by the host for every generated package (not package 0).
+        "site_notes": (root / "SITE_NOTES.md").is_file(),
     }
 
 
@@ -67,8 +69,8 @@ def main() -> int:
                 scripts_root=str(_REPO_ROOT / "scripts"),
                 site_ai_authoring_proxy_pool_json=os.environ["AICHIVER_SITE_AI_AUTHORING_PROXY_POOL_JSON"],
             )
-            validate_candidate(Path(os.environ["AICHIVER_CANDIDATE_ROOT"]), args.package_id, settings)
-            payload["validation"] = "prepare_and_trial_rolled_back"
+            report = validate_candidate(Path(os.environ["AICHIVER_CANDIDATE_ROOT"]), args.package_id, settings)
+            payload["validation"] = {"result": "prepare_and_trial_rolled_back", **report.as_dict()}
     except Exception as exc:
         payload = {"status": "error", "error_type": type(exc).__name__, "message": str(exc)[:2_000]}
         returncode = 1

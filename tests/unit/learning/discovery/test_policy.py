@@ -57,14 +57,14 @@ def _payload() -> dict[str, object]:
     }
 
 
-def test_default_policy_is_explicitly_disabled() -> None:
+def test_default_policy_enables_active_learning_and_sweep() -> None:
     policy = load_topic_learning_policy()
 
-    assert policy.mode is LearningMode.DISABLED
-    assert not policy.mode.predicts
-    assert not policy.mode.updates
-    assert not policy.mode.changes_admission
-    assert not policy.mode.gates_sweep
+    assert policy.mode is LearningMode.ACTIVE
+    assert policy.mode.predicts
+    assert policy.mode.updates
+    assert policy.mode.changes_admission
+    assert policy.mode.gates_sweep
     assert not policy.mode.uses_expansion_value
 
 

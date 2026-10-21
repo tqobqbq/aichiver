@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Boolean, Index, String, Text, text
+from sqlalchemy import JSON, Boolean, CheckConstraint, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from aichiver.db.enums import LlmOperation, LlmState
+from aichiver.db.enums import LlmOperation, LlmState, TERMINAL_LLM_STATES
 from aichiver.db.models.base import (
     Base,
     SignedInt16Enum,
@@ -23,6 +23,11 @@ class LlmExecutionPolicy(Base):
     document: Mapped[dict] = mapped_column(JSONB, nullable=False)
 
 
+_unfinished = ','.join(str(state.code) for state in LlmState if state not in TERMINAL_LLM_STATES)
+_apex_writer = text(f"state IN ({_unfinished}) AND operation != {LlmOperation.REPAIR.code}")
+_package_writer = text(f"state IN ({_unfinished}) AND target_package_id IS NOT NULL")
+
+
 class LlmJob(Base):
     """The coordination state and final result of one package authoring job."""
 
@@ -33,18 +38,36 @@ class LlmJob(Base):
             "target_package_id",
             postgresql_where=text("target_package_id IS NOT NULL"),
         ),
+        Index("uq_llm_jobs_apex_workflow", "apex_domain_id", unique=True,
+              postgresql_where=_apex_writer, sqlite_where=_apex_writer),
+        Index("uq_llm_jobs_package_writer", "target_package_id", unique=True,
+              postgresql_where=_package_writer, sqlite_where=_package_writer),
+        CheckConstraint(
+            f"(operation = {LlmOperation.SELECT.code} AND target_package_id IS NULL) OR "
+            f"(operation != {LlmOperation.SELECT.code} AND target_package_id IS NOT NULL)",
+            name="ck_llm_jobs_target_scope",
+        ),
+        CheckConstraint(f"operation = {LlmOperation.REPAIR.code} OR apex_domain_id IS NOT NULL",
+                        name="ck_llm_jobs_apex_scope"),
+        CheckConstraint(
+            f"(state = {LlmState.WAITING_DEPENDENCY.code} AND operation = {LlmOperation.SELECT.code} "
+            "AND wait_for_apex_id IS NOT NULL AND wait_for_apex_id != apex_domain_id) OR "
+            f"(state != {LlmState.WAITING_DEPENDENCY.code} AND wait_for_apex_id IS NULL)",
+            name="ck_llm_jobs_discovery_dependency",
+        ),
     )
 
     id: Mapped[int] = surrogate_id(SignedInt32)
-    apex_domain_id: Mapped[int] = mapped_column(
+    apex_domain_id: Mapped[int | None] = mapped_column(
         SignedInt32,
-        nullable=False,
+        nullable=True,
         index=True,
     )
     target_package_id: Mapped[int | None] = mapped_column(
         SignedInt32,
         nullable=True,
     )
+    wait_for_apex_id: Mapped[int | None] = mapped_column(SignedInt32, nullable=True)
     claim_epoch: Mapped[int] = mapped_column(
         SignedInt32,
         default=0,
@@ -67,6 +90,8 @@ class LlmJob(Base):
     review_rounds: Mapped[int] = mapped_column(SignedInt32, default=0, server_default=text("0"))
     manual_review_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     candidate_commit_oid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Additional apexes the candidate routes to its package, as planned when it was submitted.
+    apex_bindings: Mapped[list[dict] | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     activation_expected_current_package_id: Mapped[int | None] = mapped_column(
         SignedInt32,
         nullable=True,

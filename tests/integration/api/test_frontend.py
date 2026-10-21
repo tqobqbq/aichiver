@@ -51,6 +51,7 @@ class _PackageRuntime:
         kwargs: dict[str, object],
         *,
         expected_revision: str,
+        allow_waiting: bool = False,
     ) -> object:
         self.calls.append((package_id, entry, function_name, kwargs, expected_revision))
         if self.failure is not None:
@@ -89,7 +90,6 @@ def _fixture(
     db.add(
         SiteAiPackage(
             id=package_id,
-            is_active=True,
             current_commit_oid=commit,
             frontend_registered_name=registration.name,
         )
@@ -180,12 +180,14 @@ def test_current_url_redirects_to_revision_and_revision_serves_one_tree(
         engine.dispose()
 
 
-def test_package_zero_frontend_is_published_without_database_facts(
+def test_package_zero_frontend_uses_deployment_before_first_publication(
     tmp_path: Path,
     postgres_database_engine: Engine,
 ) -> None:
     engine = postgres_database_engine
     db = Session(engine)
+    db.add(SiteAiPackage(id=0))
+    db.flush()
     source = tmp_path / "deployment"
     browser = source / "browser"
     browser.mkdir(parents=True)
@@ -228,6 +230,21 @@ def test_package_zero_frontend_is_published_without_database_facts(
         assert f"/_rev/{deployment.revision}/" in page.text
         assert page.headers["cache-control"] == "no-store"
         assert "etag" not in page.headers
+
+        commit = "a" * 40
+        storage.materialize(package_id=0, source_root=source,
+                            registration=FrontendRegistrationIdentity("builtin", "browser"),
+                            package_revision=commit)
+        package = db.get(SiteAiPackage, 0)
+        package.current_commit_oid = commit
+        package.frontend_registered_name = "builtin"
+        db.flush()
+        published = client.get(f"/frontend/builtin/_rev/{commit}/")
+        assert published.status_code == 200
+        assert "etag" in published.headers
+        assert client.get(f"/frontend/builtin/_rev/{commit}/",
+                          headers={"If-None-Match": published.headers["etag"]}).status_code == 304
+        assert client.get(redirect.headers["location"]).status_code == 410
 
     finally:
         client.close()
@@ -304,7 +321,7 @@ def test_action_requires_strict_same_origin_json_and_calls_named_function(
         engine.dispose()
 
 
-@pytest.mark.parametrize("action", ["_private", "reload.page", "reload-page", "class"])
+@pytest.mark.parametrize("action", ["_private", "reload.page", "reload-page", "class", "read"])
 def test_action_rejects_names_that_are_not_public_python_functions(
     tmp_path: Path,
     postgres_database_engine: Engine,

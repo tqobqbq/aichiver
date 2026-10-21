@@ -40,6 +40,13 @@ class LLMRequest:
     config: LLMConfig
     deadline: float
     continuation: str | None = None
+    fork_from: str | None = None
+    # Sent instead of ``prompt`` when the provider continues ``continuation``.
+    resume_prompt: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.continuation is not None and self.fork_from is not None:
+            raise ValueError("a turn cannot resume and fork a conversation together")
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +88,10 @@ class LLMError(RuntimeError):
     @property
     def recoverable(self) -> bool:
         return self.metrics is not None and self.metrics.failure_category in FALLBACK_CATEGORIES
+
+    @property
+    def timed_out(self) -> bool:
+        return self.metrics is not None and self.metrics.timed_out
 
 
 class LLMAdapter(Protocol):

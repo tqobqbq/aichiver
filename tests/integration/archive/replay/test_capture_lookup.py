@@ -39,7 +39,7 @@ def db(postgres_database_engine: Engine) -> Iterator[Session]:
     with Session(postgres_database_engine) as session:
         session.add_all(
             [
-                SiteAiPackage(id=0, is_active=True),
+                SiteAiPackage(id=0),
                 ContentTypeCode(id=1, name="application/octet-stream"),
             ]
         )
@@ -187,7 +187,7 @@ def test_target_second_uses_right_probe_and_requires_no_same_second_id_contract(
 
 
 def test_response_content_type_is_loaded_with_selected_graph(db: Session) -> None:
-    content_type = ContentTypeCode(name="text/html; charset=utf-8; boundary")
+    content_type = ContentTypeCode(name='text/html; charset="utf-8"; boundary="source"; content-encoding:"gzip"')
     db.add(content_type)
     db.flush()
     capture = _get_capture(
@@ -208,8 +208,9 @@ def test_response_content_type_is_loaded_with_selected_graph(db: Session) -> Non
 
     assert selection is not None
     assert selection.response_content_type == (
-        "text/html; charset=utf-8; boundary"
+        'text/html; boundary="source"; charset="utf-8"'
     )
+    assert selection.response_content_encoding == "gzip"
 
 
 def test_dangling_nearest_capture_fails_closed_without_falling_back(db: Session) -> None:

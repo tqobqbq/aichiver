@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 
 from aichiver.authoring.execution_policy import (
     ExecutionPolicy,
-    default_execution_policy,
 )
 from aichiver.authoring.generation.prompts import PROMPT_PROFILE
 from aichiver.authoring.global_notes import read_shared_global_notes
@@ -27,8 +26,7 @@ if TYPE_CHECKING:
 class FrozenRoundInputs:
     llm: LLMConfig
     execution_policy: ExecutionPolicy
-    build_prompt: str
-    repair_prompt: str
+    prompt_sections: Mapping[str, str]
     discovery_prompt: Callable[..., str]
     prompt_profile: str
     source_root: Path
@@ -67,11 +65,14 @@ def freeze_round_inputs(
     sources = root / "source"
     data = root / "initial-data"
     config = service.llm_config
-    execution_policy = default_execution_policy(config, service._turn_timeout_seconds)
+    execution_policy = service.executor.policy().model_copy(deep=True)
     capabilities = service.direct_capabilities
     initial_data_json = json.dumps(
         dict(initial_data), ensure_ascii=False, allow_nan=False, indent=2,
         sort_keys=True,
+    ) + "\n"
+    prompt_sections_json = json.dumps(
+        dict(service.prompt_sections), ensure_ascii=False, indent=2, sort_keys=True,
     ) + "\n"
 
     descriptor = {
@@ -87,8 +88,7 @@ def freeze_round_inputs(
         try:
             matches = (
                 json.loads((root / "configuration.json").read_text()) == descriptor
-                and (root / "prompt-authoring.md").read_text() == service.build_prompt
-                and (root / "prompt-repair.md").read_text() == service.repair_prompt
+                and (root / "prompt-sections.json").read_text() == prompt_sections_json
                 and (data / "inputs.json").read_text() == initial_data_json
                 and sources.is_dir()
                 and (data / "packfiles").is_dir()
@@ -108,8 +108,7 @@ def freeze_round_inputs(
         else:
             (data / "packfiles").mkdir()
         (data / "inputs.json").write_text(initial_data_json, encoding="utf-8")
-        (root / "prompt-authoring.md").write_text(service.build_prompt, encoding="utf-8")
-        (root / "prompt-repair.md").write_text(service.repair_prompt, encoding="utf-8")
+        (root / "prompt-sections.json").write_text(prompt_sections_json, encoding="utf-8")
 
     def source_path(path: Path) -> Path:
         return sources / path.relative_to(repo_root)
@@ -125,8 +124,7 @@ def freeze_round_inputs(
     frozen = FrozenRoundInputs(
         llm=config,
         execution_policy=execution_policy,
-        build_prompt=service.build_prompt,
-        repair_prompt=service.repair_prompt,
+        prompt_sections=dict(service.prompt_sections),
         discovery_prompt=service.discovery_prompt,
         prompt_profile=PROMPT_PROFILE,
         source_root=sources,
@@ -147,8 +145,7 @@ def freeze_round_inputs(
         _make_read_only(root)
     service.llm_config = frozen.llm
     service.executor.policy = lambda: frozen.execution_policy
-    service.build_prompt = frozen.build_prompt
-    service.repair_prompt = frozen.repair_prompt
+    service.prompt_sections = frozen.prompt_sections
     service.discovery_prompt = frozen.discovery_prompt
     service.direct_capabilities = frozen_capabilities
     service.notes_turn = frozen_notes_turn(

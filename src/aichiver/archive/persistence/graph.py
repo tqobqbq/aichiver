@@ -76,7 +76,7 @@ def load_capture_graphs(
     # Avoid loading scheduling/authoring facts that are irrelevant to a proof.
     options = [
         load_only(capture.id, capture.url_id, capture.content_type_code,
-                  capture.http_status, capture.final_url_override,
+                  capture.http_status, capture.final_url_override, capture.error_kind, capture.error_message,
                   *([capture.request_artifact_id, capture.response_artifact_id]
                     if is_post else [capture.artifact_id])),
         load_only(url.id, url.full_domain_id, url.is_https, url.path,
@@ -122,8 +122,14 @@ def validate_capture_graph(
     )
     if expected_url is not None and original_url != expected_url:
         raise ValueError("Capture belongs to a different URL identity")
-    _validate_body(graph.response_artifact, graph.response_written_bytes,
-                   graph.response_content_type_name)
+    response_id = (graph.capture.response_artifact_id if graph.kind == "post"
+                   else graph.capture.artifact_id)
+    if response_id is None and graph.capture.error_kind is not None:
+        if not graph.response_content_type_name:
+            raise ValueError("Content-Type is missing or empty")
+    else:
+        _validate_body(graph.response_artifact, graph.response_written_bytes,
+                       graph.response_content_type_name)
     if graph.kind == "post":
         _validate_body(graph.request_artifact, graph.request_written_bytes,
                        graph.request_content_type_name)

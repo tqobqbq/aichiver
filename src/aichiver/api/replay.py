@@ -25,8 +25,8 @@ from aichiver.url_identity import (
 )
 from aichiver.request_identity import (
     normalize_http_body_identity,
-    render_http_content_type,
 )
+from aichiver.http_content_encoding import ContentDecodingError
 from aichiver.config import get_settings
 
 
@@ -92,12 +92,21 @@ async def render_archive(
     lookup_ms = (perf_counter() - lookup_started) * 1000
     if selection is None:
         raise HTTPException(status_code=404, detail="no archived capture matches this request")
+    if selection.capture.error_kind is not None:
+        raise HTTPException(status_code=422, detail={
+            "reason": "archived_capture_failed",
+            "error_kind": selection.capture.error_kind,
+            "message": selection.capture.error_message,
+            "has_body": selection.artifact is not None,
+        })
     try:
-        payload = capture_lookup.read_selection_bytes(
+        payload = capture_lookup.read_decoded_selection_bytes(
             selection, storage=app_resources(request).script_resources.storage,
         )
     except capture_lookup.ReplayStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ContentDecodingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     content_type = selection.response_content_type
     return _payload_response(
         selection=selection,
@@ -157,8 +166,6 @@ def _payload_response(
         if rewritten != source:
             payload = rewritten.encode("utf-8")
             content_type = "text/javascript; charset=utf-8"
-    if content_type is not None:
-        content_type = render_http_content_type(content_type)
     headers = _payload_headers(
         app_origin=app_origin,
         replay_origin=replay_origin,

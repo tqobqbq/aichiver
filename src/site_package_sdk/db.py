@@ -1,19 +1,41 @@
-"""Execute SQL in the current call's host-owned root transaction.
+"""Execute SQL in short host-owned transactions.
 
-Query results are materialized before crossing the Pipe; no live cursor or
-database connection is transferred to a package process.
+Statements are SQL text with ``:name`` parameters or serializable SQLAlchemy
+statements. Results are materialized before crossing the Pipe: ``execute`` returns
+``{"rows": list[dict], "rowcount": int}`` (``rows`` is empty without returned rows),
+``scalar`` the first column of the first row or None, ``scalars`` a list of first
+column values. No cursor, connection or Session reaches the package; page large
+queries in SQL, and pass a list of parameter dicts to ``execute`` for uniform writes.
 
-``execute(statement, parameters=None)`` returns an ordinary dictionary:
-``{"rows": list[dict], "rowcount": int}``. Each row maps column names to values;
-statements without returned rows produce an empty list. ``scalar`` returns the
-first column of the first row (or ``None``); ``scalars`` returns a list of first
-column values. SQL strings and serializable SQLAlchemy statements are accepted.
+In normal runtime each SQL call commits before returning. ``transaction()`` (``async
+with`` under ``site_package_sdk.aio``) groups related SQL and its progress into one
+stage: SQL only, no nesting, HTTP and archive outside. An error rolls back only that
+stage; leave the block before continuing. Earlier stages, files and network effects
+remain. Never send BEGIN/COMMIT/ROLLBACK or close the host session. Each concurrent
+task has its own Session.
+Validation rolls back as a whole; lifecycle prepare commits atomically with
+activation, transaction() blocks included; lifecycle and admission SDK work stays
+sequential in the entry task.
 """
 
 from .rpc import expose
+from contextlib import contextmanager
 
 execute = expose("db.execute")
 scalar = expose("db.scalar")
 scalars = expose("db.scalars")
 
-__all__ = ["execute", "scalar", "scalars"]
+
+@contextmanager
+def transaction():
+    """Group SQL using the transaction semantics documented by this module."""
+    expose("db.begin")()
+    try:
+        yield
+    except BaseException:
+        expose("db.rollback")()
+        raise
+    else:
+        expose("db.commit")()
+
+__all__ = ["execute", "scalar", "scalars", "transaction"]

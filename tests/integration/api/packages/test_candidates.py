@@ -177,8 +177,6 @@ def _committed_job(
     files: tuple[FileSpec, ...],
 ) -> tuple[LlmJob, str]:
     apex = db.get(ApexDomain, 1)
-    apex.pending_site_ai_package_id = 1
-    apex.site_ai_package_waiting = True
     job = LlmJob(
         apex_domain_id=1,
         target_package_id=1,

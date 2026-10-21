@@ -95,8 +95,13 @@ def run_cli(
         ) from exc
     metrics = measure(False, proc.stderr if proc.returncode else None)
     if proc.returncode:
-        raise LLMError(f"{name} exited with status {proc.returncode}", metrics=metrics)
+        category = f" ({metrics.failure_category})" if metrics.failure_category else ""
+        raise LLMError(f"{name} exited with status {proc.returncode}{category}", metrics=metrics)
     try:
+        if request.fork_from is not None and (
+            continuation is None or continuation == request.fork_from
+        ):
+            raise ValueError("fork did not return an independent child session")
         value = read_value()
         if not isinstance(value, dict):
             raise ValueError("structured output must be an object")

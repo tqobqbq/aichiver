@@ -52,7 +52,7 @@ def _completed(calls: list[dict[str, object]], *, returncode=0, stdout=_STDOUT, 
             kwargs["stdout_line_observer"](line)
         message = Path(argv[argv.index("--output-last-message") + 1])
         message.write_text(
-            json.dumps({"action": "submit", "reason": "ready"}) if final is None else final,
+            json.dumps({"action": "submit", "reason": "ready", "bind_apexes": []}) if final is None else final,
             encoding="utf-8",
         )
         return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
@@ -88,6 +88,7 @@ def test_turn_runs_the_local_codex_command_and_resumes_its_session(tmp_path: Pat
         )
     )
     fresh, resumed = (call["argv"] for call in calls)
+    assert "--ephemeral" not in fresh and "--ephemeral" not in resumed
     assert fresh[:2] == ["codex", "exec"] and "resume" not in fresh
     assert fresh[fresh.index("--model") + 1] == "gpt-5.6-luna"
     assert 'model_reasoning_effort="max"' in fresh
@@ -101,7 +102,7 @@ def test_turn_runs_the_local_codex_command_and_resumes_its_session(tmp_path: Pat
     assert calls[0]["package_id"] == 17
     assert calls[0]["authoring_cgroup_root"] == tmp_path / "cgroup"
     assert calls[0]["cancel_event"] is context.cancel_event
-    assert first.value == second.value == {"action": "submit", "reason": "ready"}
+    assert first.value == second.value == {"action": "submit", "reason": "ready", "bind_apexes": []}
     assert first.continuation == second.continuation == "thread-1"
     assert first.metrics == TurnMetrics(
         "codex",
@@ -118,9 +119,12 @@ def test_turn_runs_the_local_codex_command_and_resumes_its_session(tmp_path: Pat
     assert [event for event in events if "type" in event] == [*_EVENTS, *_EVENTS]
 
 
+_SKIP = {"action": "skip", "package_id": None, "apex_id": None, "reason": "no subject value"}
+
+
 def test_discovery_requests_the_discovery_envelope(tmp_path: Path, monkeypatch):
     calls: list[dict[str, object]] = []
-    final = json.dumps({"action": "skip", "reason": "none"})
+    final = json.dumps(_SKIP)
     monkeypatch.setattr(cli, "run_process_tree", _completed(calls, final=final))
     schemas: list[object] = []
     original = codex_cli.codex_argv
@@ -143,8 +147,116 @@ def test_discovery_requests_the_discovery_envelope(tmp_path: Path, monkeypatch):
         )
     )
 
-    assert result.value == {"action": "skip", "reason": "none"}
+    assert result.value == _SKIP
     assert schemas == [discovery_envelope_schema()]
+
+
+@pytest.mark.parametrize("extra_args", [(), ("--ephemeral",)])
+def test_codex_forks_the_fixed_base_and_reports_the_new_child(tmp_path, monkeypatch, extra_args):
+    calls, sessions = [], []
+    monkeypatch.setattr(cli, "run_process_tree", _completed(calls))
+    context = _context(tmp_path)
+    context.on_session = sessions.append
+    outcome = create_llm_adapter("codex", context).run(LLMRequest(
+        workspace=tmp_path, prompt="page evidence", deadline=time.monotonic() + 5,
+        fork_from="shared-base", schema=control_envelope_schema(),
+        config=LLMConfig("codex", "model", "low", extra_args=extra_args),
+    ))
+    argv = calls[0]["argv"]
+    assert Path(argv[3]).name == "codex_fork.py"
+    assert argv[argv.index("--fork-from") + 1] == "shared-base"
+    assert json.loads(argv[argv.index("--server-args") + 1]) == []
+    assert outcome.continuation == "thread-1" and sessions == ["thread-1"]
+
+
+def test_a_request_cannot_resume_and_fork_together(tmp_path):
+    with pytest.raises(ValueError, match="resume and fork"):
+        LLMRequest(tmp_path, "page", {}, LLMConfig("codex", "model", "low"),
+                   time.monotonic() + 5, continuation="child", fork_from="base")
+
+
+@pytest.mark.parametrize('base_known,child_total', [(True, 140), (True, 40), (False, 140)])
+@pytest.mark.parametrize("child_persisted", [True, False])
+def test_fork_usage_never_charges_the_parent_history_again(
+    tmp_path, monkeypatch, base_known, child_total, child_persisted,
+):
+    if base_known:
+        _rollout(tmp_path, 'base', input_tokens=100, cached_input_tokens=80, output_tokens=10)
+    context = _context(tmp_path)
+    context.environment['CODEX_HOME'] = str(tmp_path)
+
+    def run(argv, **kwargs):
+        usage = dict(input_tokens=child_total, cached_input_tokens=child_total // 2, output_tokens=14)
+        if child_persisted:
+            _rollout(tmp_path, 'thread-1', **usage)
+        events = [*_EVENTS[:-1], {"type": "turn.completed", "usage": usage}]
+        stdout = "".join(json.dumps(event) + "\n" for event in events)
+        return _completed([], stdout=stdout)(argv, **kwargs)
+
+    monkeypatch.setattr(cli, 'run_process_tree', run)
+    outcome = create_llm_adapter('codex', context).run(LLMRequest(
+        workspace=tmp_path, prompt='page', schema=control_envelope_schema(),
+        config=LLMConfig('codex', 'model', 'low'), deadline=time.monotonic() + 5,
+        fork_from='base',
+    ))
+    assert outcome.metrics.input_tokens == 0
+    assert outcome.metrics.cached_input_tokens == 0
+    assert outcome.metrics.output_tokens == 0
+    assert outcome.metrics.usage_status == 'unavailable'
+
+
+@pytest.mark.parametrize("ending,status", [("complete", "complete"), ("cancel", "partial"), ("timeout", "partial")])
+def test_fork_sums_native_responses_and_keeps_first_response_without_reading_parent(
+    tmp_path, monkeypatch, ending, status,
+):
+    # Inherited totals deliberately disagree with last; only last is chargeable.
+    def usage(total, *, thread="thread-1", turn="own-turn", last=None):
+        return {"method": "thread/tokenUsage/updated", "params": {
+            "threadId": thread, "turnId": turn, "tokenUsage": {
+                "total": {"inputTokens": total},
+                "last": last or {"inputTokens": 40, "cachedInputTokens": 30,
+                                 "outputTokens": 4, "reasoningOutputTokens": 2},
+            },
+        }}
+    first = usage(1040)
+    records = [
+        _EVENTS[0], {"type": "turn.started", "turn_id": "own-turn"},
+        usage(400, thread="base"), usage(400, turn="parent-turn"),
+        first, first,  # duplicate notification is counted once
+        _EVENTS[2], usage(1080),  # identical last counts from another model response
+    ]
+    if ending == "complete":
+        records.append({"type": "turn.completed"})
+    stdout = "".join(json.dumps(event) + "\n" for event in records)
+
+    def run(argv, **kwargs):
+        result = _completed([], stdout=stdout)(argv, **kwargs)
+        if ending == "cancel":
+            raise AuthoringProcessCancelled("cancelled")
+        if ending == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return result
+
+    monkeypatch.setattr(cli, "run_process_tree", run)
+    # Native fork accounting must never look for a parent or child rollout.
+    monkeypatch.setattr(codex_cli, "_rollout_usage", lambda _: pytest.fail("parent baseline read"))
+    events = []
+    adapter = create_llm_adapter("codex", _context(tmp_path, events))
+    request = LLMRequest(tmp_path, "page", control_envelope_schema(),
+                         LLMConfig("codex", "model", "low"), time.monotonic() + 30, fork_from="base")
+    if ending == "complete":
+        metrics = adapter.run(request).metrics
+    else:
+        with pytest.raises((AuthoringProcessCancelled, LLMError)) as caught:
+            adapter.run(request)
+        metrics = caught.value.metrics
+    assert (metrics.input_tokens, metrics.cached_input_tokens, metrics.output_tokens, metrics.reasoning_output_tokens) == (80, 60, 8, 4)
+    assert metrics.usage_status == status
+    receipt = events[-1]
+    assert receipt["normalization"] == "native_response_usage"
+    assert receipt["response_count"] == 2
+    assert receipt["first_response_usage"]["input_tokens"] == 40
+    assert receipt["first_response_usage"]["cached_input_tokens"] == 30
 
 
 def test_codex_events_are_decoded_once_for_sessions_and_metrics(tmp_path: Path, monkeypatch):
@@ -215,6 +327,26 @@ def test_invalid_json_after_a_provider_error_is_still_a_terminal_protocol_error(
         ))
     assert raised.value.metrics.failure_category == "invalid_output"
     assert not raised.value.recoverable
+
+
+def test_schema_rejection_in_json_events_is_visible_without_stderr(tmp_path, monkeypatch):
+    failed = json.dumps({
+        "type": "turn.failed",
+        "error": {"message": json.dumps({"error": {
+            "code": "invalid_json_schema",
+            "message": "Invalid schema for response_format: uniqueItems is not permitted.",
+        }})},
+    }) + "\n"
+    calls = []
+    monkeypatch.setattr(cli, "run_process_tree", _completed(calls, stdout=failed, returncode=1))
+    with pytest.raises(LLMError, match=r"status 1 \(invalid_schema\)") as raised:
+        create_llm_adapter("codex", _context(tmp_path)).run(LLMRequest(
+            workspace=tmp_path, prompt="label", deadline=time.monotonic() + 60,
+            schema=control_envelope_schema(), config=LLMConfig("codex", "model", "max"),
+        ))
+    assert raised.value.metrics.failure_category == "invalid_schema"
+    assert not raised.value.recoverable
+    assert len(calls) == 1
 
 
 def test_timeout_and_cancellation_keep_partial_measurements(tmp_path: Path, monkeypatch):

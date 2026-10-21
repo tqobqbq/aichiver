@@ -28,7 +28,7 @@ def _trained_families() -> ModelFamilies:
             served = family.predict(features)
             family.update(
                 features,
-                float(sample % 2) if family.name is ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION
+                float(sample % 2) if family.name.class_count == 1
                 else (float(sample % 2), 0.0, float(1 - sample % 2)),
                 sample_weight=0.5 + offset / 4,
                 served_prediction=served,
@@ -81,6 +81,7 @@ def test_each_family_roundtrips_through_one_file(tmp_path) -> None:
 
     assert sorted(path.name for path in store.directory.iterdir()) == [
         "link-direct.json",
+        "link-discovery.json",
         "link-one-hop.json",
         "page-direct.json",
     ]

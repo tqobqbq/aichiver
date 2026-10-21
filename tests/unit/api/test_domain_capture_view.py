@@ -26,6 +26,7 @@ def test_domain_capture_items_do_not_repeat_constant_completion_status() -> None
         site_ai_package_id=0,
         pending_site_ai_package_id=None,
         site_ai_package_waiting=False,
+        route_state="ready",
         success_count=0,
         failure_count=0,
         automatic_authoring_count=0,

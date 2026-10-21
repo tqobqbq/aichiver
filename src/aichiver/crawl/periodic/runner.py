@@ -16,8 +16,9 @@ from aichiver.db.models import ApexDomain, CrawlPlan, SiteAiPackage
 from aichiver.db.models.base import DATABASE_PROJECT_SECOND
 from aichiver.infra.postgres_locks import CoordinatorLeadership
 from aichiver.integer_limits import SIGNED_INT16_MAX
-from aichiver.packages.contracts import PackageCallCancelled, PackageDraining, PackageUnavailable
+from aichiver.packages.contracts import CallDeferred, CallObservations, call_failure
 from aichiver.packages.runtime import PackageRuntime
+from aichiver.packages.routing import APEX_NOT_BLACKLISTED, APEX_WAITING, PACKAGE_PROCESSABLE
 from aichiver.time import decode_project_second
 
 PeriodicTaskStatus = Literal["committed", "deferred", "failed", "stale", "settlement_failed"]
@@ -30,10 +31,13 @@ _DUE = (
     .join(SiteAiPackage, SiteAiPackage.id == CrawlPlan.site_ai_package_id)
     .outerjoin(ApexDomain, ApexDomain.id == CrawlPlan.apex_domain_id)
     .where(
-        SiteAiPackage.is_active.is_(True),
+        PACKAGE_PROCESSABLE,
         or_(CrawlPlan.apex_domain_id.is_(None), and_(
+            # An apex rebound to another package no longer runs this package's plan.
+            ApexDomain.site_ai_package_id == CrawlPlan.site_ai_package_id,
             ApexDomain.status == ApexDomainStatus.ACTIVE,
-            ApexDomain.site_ai_package_waiting.is_(False),
+            APEX_NOT_BLACKLISTED,
+            ~APEX_WAITING,
         )),
         CrawlPlan.enabled.is_(True),
         CrawlPlan.next_run_at <= DATABASE_PROJECT_SECOND,
@@ -91,6 +95,7 @@ class PeriodicTaskRunner:
 
     def _run(self, db: Session, plan, deadline_monotonic: float | None) -> PeriodicTaskOutcome:
         error = result = None
+        observations = CallObservations()
         try:
             timeout = None if deadline_monotonic is None else deadline_monotonic - time.monotonic()
             if timeout is not None and timeout <= 0:
@@ -98,11 +103,13 @@ class PeriodicTaskRunner:
             # A plan bound to an apex names it; package-wide plans take no input.
             kwargs = {} if plan.apex_domain_id is None else {"apex_id": plan.apex_domain_id}
             result = self.package_runtime.call(
-                plan.site_ai_package_id, "periodic", plan.task_name, kwargs, timeout=timeout,
+                plan.site_ai_package_id, "periodic", plan.task_name, kwargs, deadline_monotonic=deadline_monotonic, observations=observations,
             )
-        except (PackageCallCancelled, PackageDraining, PackageUnavailable) as failure:
-            return _outcome(plan, "stale", _bounded_error(failure))
+            if isinstance(result, CallDeferred):
+                return _outcome(plan, "stale", None, result.state)
         except Exception as failure:
+            if call_failure(failure, observations) == "interrupted":
+                return _outcome(plan, "stale", _bounded_error(failure))
             error = _bounded_error(failure)
         retry_after = None if result is None else result.retry_after_seconds
         reason_code = None if result is None else result.reason_code

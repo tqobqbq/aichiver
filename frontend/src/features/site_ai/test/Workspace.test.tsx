@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { siteAiApi } from '@/features/site_ai/api';
@@ -17,7 +17,7 @@ const domain = (overrides: Partial<DomainItem> = {}): DomainItem => ({
   status: 'active',
   site_ai_package_id: 0,
   pending_site_ai_package_id: null,
-  site_ai_package_waiting: false,
+  site_ai_package_waiting: false, route_state: 'ready',
   success_count: 40,
   failure_count: 5,
   automatic_authoring_count: 1,
@@ -30,7 +30,7 @@ const packageSummary = (
   overrides: Partial<SiteAiPackageSummary> = {},
 ): SiteAiPackageSummary => ({
   id: 0,
-  status: 'active',
+  status: 'ready', has_writer: false, runtime_paused: false,
   current_commit_oid: null,
   current_binding_count: 1,
   pending_binding_count: 0,
@@ -49,7 +49,9 @@ const job = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
   generation_scene: 'initial_generation',
   review_rounds: 0,
   manual_review_required: false,
+  apex_bindings: [],
   resolution: null,
+  wait_for_apex_id: null,
   allowed_actions: [],
   ...overrides,
 });
@@ -149,7 +151,7 @@ describe('fresh Site-AI workspace', () => {
     const user = userEvent.setup();
 
     await screen.findByText(
-      'Only the current active package handles requests. A pending package never runs before activation.',
+      'The current release handles requests. A pending package runs only after activation.',
     );
     await user.type(screen.getByLabelText('Instruction'), 'Prefer the shared package');
     await user.click(screen.getByRole('button', { name: 'Start' }));
@@ -161,42 +163,44 @@ describe('fresh Site-AI workspace', () => {
     }));
   });
 
-  it('explains waiting cancellation and cursor settlement', async () => {
+  it('explains waiting without creating acquisition failures', async () => {
     mockApi({
-      domains: [domain({ pending_site_ai_package_id: 2, site_ai_package_waiting: true })],
+      domains: [domain({ pending_site_ai_package_id: 2, site_ai_package_waiting: true, route_state: 'waiting' })],
     });
     renderWorkspace();
 
     expect(await screen.findByText(
-      'Routed requests are canceled while the apex is waiting or its current package is updating. Scheduler cursors still advance without recording an attempt.',
+      'Collection waits; already running calls can finish. Admission and render use the current release.',
     )).toBeVisible();
     expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
   });
 
   it('reads current package state independently of the registry page', async () => {
     mockApi({
-      domains: [domain({ site_ai_package_id: 41 })],
+      domains: [domain({ site_ai_package_id: 41, route_state: 'modifying' })],
       packages: [packageSummary()],
-      packageDetails: [packageSummary({ id: 41, status: 'updating' })],
+      packageDetails: [packageSummary({ id: 41, status: 'modifying', has_writer: true })],
     });
     renderWorkspace();
 
     expect(await screen.findByText(
-      'Routed requests are canceled while the apex is waiting or its current package is updating. Scheduler cursors still advance without recording an attempt.',
+      'Collection waits. Admission defaults to allow; render returns a maintenance response until modification finishes.',
     )).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled();
+    expect(screen.getByRole('option', { name: 'Repair current package' })).toBeDisabled();
   });
 
   it('shows terminal failure without offering stale review actions', async () => {
-    const recovery = job();
+    const reason = '模型拒绝生成：无法获取可验证的视频或字幕来源。';
+    const recovery = job({ resolution: reason });
     mockApi({
       domains: [domain({
         site_ai_package_id: 1,
         pending_site_ai_package_id: 1,
-        site_ai_package_waiting: true,
+        site_ai_package_waiting: true, route_state: 'ready',
       })],
       packages: [
-        packageSummary({ id: 1, status: 'updating' }),
+        packageSummary({ id: 1, status: 'modifying', has_writer: true }),
         packageSummary(),
       ],
       jobs: [recovery],
@@ -204,7 +208,51 @@ describe('fresh Site-AI workspace', () => {
     renderWorkspace();
 
     expect(await screen.findByText('Workflow #7')).toBeVisible();
+    expect(await screen.findByText(`生成 / 审核 / 处置说明：${reason}`)).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Request changes' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+  });
+
+  it('shows the discovery failure reason and requeues the same job', async () => {
+    const reason = 'LLMError: Selected model is at capacity.';
+    const failed = job({ operation: 'select', target_package_id: null, resolution: reason, allowed_actions: ['resume'] });
+    mockApi({ jobs: [failed] });
+    const resume = vi.spyOn(siteAiApi, 'resumeJob').mockImplementation(async (jobId) => {
+      Object.assign(failed, { state: 'queued', resolution: null, allowed_actions: ['cancel'] });
+      return { job_id: jobId, state: 'queued' };
+    });
+    renderWorkspace();
+
+    expect(await screen.findByText(`生成 / 审核 / 处置说明：${reason}`)).toBeVisible();
+    await userEvent.setup().click(screen.getByRole('button', { name: '重新排队' }));
+    expect(resume).toHaveBeenCalledWith(7);
+    await waitFor(() => expect(screen.queryByRole('button', { name: '重新排队' })).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeVisible();
+  });
+
+  it('lists each additional apex binding with its source package for review', async () => {
+    mockApi({ jobs: [job({ state: 'awaiting_review', apex_bindings: [
+      { apex_hostname: 'pximg.net', apex_domain_id: 4, from_package_id: 9 },
+      { apex_hostname: 'new-host.net', apex_domain_id: null, from_package_id: null },
+    ] })] });
+    renderWorkspace();
+
+    const bindings = await screen.findByRole('region', { name: 'Additional apex bindings' });
+    expect(within(bindings).getByText('pximg.net')).toBeVisible();
+    expect(within(bindings).getByText(/从 package 9 迁移，需人工审核/)).toBeVisible();
+    expect(within(bindings).getByText(/新主域/)).toBeVisible();
+  });
+
+  it('shows the persisted dependency and lets the operator cancel waiting', async () => {
+    const waiting = job({ operation: 'select', target_package_id: null, state: 'waiting_dependency',
+      wait_for_apex_id: -17, allowed_actions: ['cancel'] });
+    mockApi({ jobs: [waiting] });
+    const cancel = vi.spyOn(siteAiApi, 'cancelJob').mockResolvedValue({ job_id: 7, state: 'cancelled' });
+    renderWorkspace();
+
+    expect(await screen.findByText('等待域名 #-17 的任务结束后重新选包；等待期间不占 LLM 名额。')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Accept' })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(cancel).toHaveBeenCalledWith(7);
   });
 });

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.helpers.sdk_host import run
+
 import time
 
 import httpx
@@ -53,9 +55,9 @@ def test_default_process_defers_without_staging_a_failed_fetch(delay, expected) 
         http = DirectHttpClient(raw)
         host = {**capabilities(http=http), "urls.stage_fetch_failure": lambda *args: failures.append(args)}
         with http.operation(None, reserve_request=lambda _url: delay), sdk_call(host):
-            result = DefaultSiteScript().process_url(
-                ProcessUrlRequest("https://example.com/", 1, 1, "example.com")
-            )
+            result = run(DefaultSiteScript().process_url(
+                ProcessUrlRequest("https://example.com/", url_id=1, apex_domain_id=1, apex_hostname="example.com")
+            ))
 
     assert result == ProcessUrlResult.deferred("rate_limited", retry_after_seconds=expected)
     assert failures == []

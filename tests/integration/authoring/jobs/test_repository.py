@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.helpers.routing import route, state
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -22,9 +23,9 @@ def sessions(postgres_session_factory):
     with postgres_session_factory() as db:
         db.add_all(
             [
-                SiteAiPackage(id=0, is_active=True),
-                SiteAiPackage(id=1, is_active=True, current_commit_oid="1" * 40),
-                SiteAiPackage(id=2, is_active=True, current_commit_oid="2" * 40),
+                SiteAiPackage(),
+                SiteAiPackage(current_commit_oid="1" * 40),
+                SiteAiPackage(current_commit_oid="2" * 40),
             ]
         )
         db.flush()
@@ -84,7 +85,11 @@ def test_row_locks_admit_one_unfinished_writer_per_apex_and_package(
             db.commit()
 
     with sessions() as first:
-        AuthoringJobRepository(first).begin_repair(1, 1)
+        store = AuthoringJobRepository(first)
+        if message.startswith("apex"):
+            store.begin_apex_workflow(1)
+        else:
+            store.begin_repair(1, 1)
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(second_writer)
             try:
@@ -195,7 +200,7 @@ def test_activation_and_prepare_effects_share_the_callers_transaction(
     with sessions() as db:
         assert db.scalar(text("SELECT count(*) FROM prepare_effects")) == 0
         assert db.get(SiteAiPackage, 1).current_commit_oid == "1" * 40
-        assert not db.get(SiteAiPackage, 1).is_active
+        assert not (state(db.get(SiteAiPackage, 1)) == "ready")
         assert db.get(SiteAiPackage, 1).frontend_registered_name is None
         assert db.get(LlmJob, job.job_id).state == "publishing"
     with sessions() as db:
@@ -205,7 +210,7 @@ def test_activation_and_prepare_effects_share_the_callers_transaction(
     with sessions() as db:
         assert db.scalar(text("SELECT count(*) FROM prepare_effects")) == 1
         assert db.get(SiteAiPackage, 1).current_commit_oid == job.candidate_commit_oid
-        assert db.get(SiteAiPackage, 1).is_active
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
         assert db.get(SiteAiPackage, 1).frontend_registered_name == "console"
         assert db.get(LlmJob, job.job_id).state == "succeeded"
 

@@ -1,9 +1,17 @@
 import type { CaptureId } from '@/shared/api/wire';
 
 export interface CaptureExecuteResult {
+  request_id?: number;
+  state?: string;
+  route_state?: string;
+  error?: string | null;
   url?: string;
   status?: string;
   reason?: string;
+  reason_code?: string;
+  error_kind?: string;
+  retry_after_seconds?: number;
+  captures?: { capture_kind: string; capture_id: CaptureId; finished_at: number }[];
   next_action?: string;
   capture_kind?: string | null;
   capture_id?: CaptureId | null;

@@ -37,6 +37,7 @@ class GetUrlErrorKind(CodedStrEnum):
     VALIDATION_ERROR = ("validation_error", 3)
     PERMISSION_DENIED = ("permission_denied", 4)
     RUNTIME_ERROR = ("runtime_error", 5)
+    CONTENT_DECODING_ERROR = ("content_decoding_error", 6)
 
 
 class LlmOperation(CodedStrEnum):
@@ -57,6 +58,12 @@ class LlmState(CodedStrEnum):
     FAILED = ("failed", 6)
     CANCELLED = ("cancelled", 7)
     REJECTED = ("rejected", 8)
+    DRAINING = ("draining", 9)
+    CANCELLING = ("cancelling", 10)
+    WAITING_DEPENDENCY = ("waiting_dependency", 11)
+
+
+TERMINAL_LLM_STATES = frozenset({LlmState.SUCCEEDED, LlmState.FAILED, LlmState.CANCELLED, LlmState.REJECTED})
 
 
 class TopicPageLabel(CodedStrEnum):
@@ -70,3 +77,11 @@ class PageLabelSource(CodedStrEnum):
 
     LLM = ("llm", 1)
     HUMAN = ("human", 2)
+
+
+class PageDiscoveryLabel(CodedStrEnum):
+    """Whether a page offers useful routes to the configured topic."""
+
+    UNKNOWN = ("unknown", 0)
+    NOT_USEFUL = ("not_useful", 1)
+    USEFUL = ("useful", 2)

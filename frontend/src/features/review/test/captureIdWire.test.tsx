@@ -49,7 +49,7 @@ describe('Capture ID wire contract', () => {
         evidence_complete: false,
         page_evidence: null,
         page_direct_model: null,
-        current_projection: { d: 0, e1: null, v: 0 },
+        current_projection: { discovery: null, d: 0, e1: null, v: 0 },
       }],
       has_more: false,
       next_cursor: null,

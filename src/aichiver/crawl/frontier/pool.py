@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from aichiver.crawl.frontier.runner import FrontierRunner
 from aichiver.crawl.periodic.runner import PeriodicTaskRunner
+from aichiver.crawl.capture_requests import CaptureRequestRunner
 
 _T = TypeVar("_T")
 
@@ -35,6 +36,7 @@ class CrawlPool:
         periodic_runner: PeriodicTaskRunner | None = None,
         periodic_workers: int = 1,
         periodic_poll_seconds: float = 1.0,
+        capture_requests: CaptureRequestRunner | None = None,
     ) -> None:
         self.runner = runner
         self.workers = workers
@@ -43,6 +45,7 @@ class CrawlPool:
         self._session_factory = session_factory
         self._idle_sleep_seconds = idle_sleep_seconds
         self._periodic_poll_seconds = periodic_poll_seconds
+        self.capture_requests = capture_requests
         self._idle = Condition()
         self._in_flight = 0
 
@@ -65,13 +68,18 @@ class CrawlPool:
 
         frontier: set[Future] = set()
         periodic: set[Future] = set()
+        captures: set[Future] = set()
+        next_capture_poll = 0.0
         next_poll = 0.0
         failures: list[BaseException] = []
-        executor = ThreadPoolExecutor(max_workers=self.workers + self.periodic_workers)
+        executor = ThreadPoolExecutor(max_workers=self.workers + self.periodic_workers + (self.capture_requests is not None))
         try:
             while not stop_requested():
                 if control_lock is None or control_lock.acquire(blocking=False):
                     try:
+                        if self.capture_requests is not None and not captures and time.monotonic() >= next_capture_poll:
+                            next_capture_poll = time.monotonic() + self._periodic_poll_seconds
+                            captures.add(self._submit(executor, self.capture_requests.run_next_due))
                         if len(periodic) < self.periodic_workers and time.monotonic() >= next_poll:
                             next_poll = time.monotonic() + self._periodic_poll_seconds
                             periodic.add(self._submit(executor, self.periodic_runner.run_next_due))
@@ -83,14 +91,20 @@ class CrawlPool:
                     finally:
                         if control_lock is not None:
                             control_lock.release()
-                if not frontier and not periodic:
+                if not frontier and not periodic and not captures:
                     time.sleep(self._idle_sleep_seconds)
                     continue
-                done, _ = wait(frontier | periodic, timeout=self._idle_sleep_seconds, return_when=FIRST_COMPLETED)
+                done, _ = wait(frontier | periodic | captures, timeout=self._idle_sleep_seconds, return_when=FIRST_COMPLETED)
                 for future in done:
-                    if future in periodic:
+                    if future in captures:
+                        captures.remove(future)
+                        outcome = future.result()
+                        if outcome is not None and outcome["status"] not in {"pending", "running"}:
+                            next_capture_poll = 0.0
+                    elif future in periodic:
                         periodic.remove(future)
-                        if future.result() is not None:
+                        outcome = future.result()
+                        if outcome is not None and outcome.status != "stale":
                             next_poll = 0.0  # A task ran, so another may be due.
                     else:
                         frontier.remove(future)
@@ -100,7 +114,7 @@ class CrawlPool:
         finally:
             executor.shutdown(wait=True)
             failures.extend(
-                failure for future in frontier | periodic if (failure := future.exception()) is not None
+                failure for future in frontier | periodic | captures if (failure := future.exception()) is not None
             )
             try:
                 with control_lock or nullcontext():

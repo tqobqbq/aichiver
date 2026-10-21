@@ -7,6 +7,7 @@ the call is answered by the ``host`` handler given to the environment.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -67,6 +68,12 @@ class BasicEnvironment:
 
     def cancel(self) -> None:
         self._cancel()
+
+    def fork(self):
+        return copy(self)
+
+    def join(self, child, child_observations, observations):
+        pass
 
 
 def environment(**options):

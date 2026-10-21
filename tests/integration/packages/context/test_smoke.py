@@ -50,7 +50,6 @@ def _seed_default_package(db: Session, *other_ids: int) -> None:
     db.add_all(
         SiteAiPackage(
             id=package_id,
-            is_active=True,
             current_commit_oid=(
                 None if package_id == 0 else f"package-{package_id}-commit"
             ),
@@ -87,5 +86,10 @@ def test_direct_adapters_postgresql_smoke(postgres_session: Session) -> None:
     assert state.one_hop_score is None
     assert state.score_version == 1
 
-    blacklist = ApexBlacklist(("postgres.com",))
+    from aichiver.db.models import ApexDomain, ApexBlacklistEntry
+    db.add(ApexDomain(id=101, apex_hostname="postgres.com"))
+    db.flush()
+    db.add(ApexBlacklistEntry(apex_domain_id=101))
+    db.flush()
+    blacklist = ApexBlacklist(db)
     assert blacklist.matches("https://sub.postgres.com/blocked") is True

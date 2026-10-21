@@ -46,11 +46,13 @@ leadership 不确定时停止新调度。资源状态由同一 `AppResources` �
 
 ## Package 执行
 
-`PackageRuntime` 按 package 维护 FIFO、至多一个常驻 Cell 和 drain 状态。Cell 从模板进程 fork：模板是全新解释器，
-预加载 runtime、SDK 和常用依赖后冻结 GC，只负责 fork，从不执行 package 代码。Cell 加载一个 exact source revision，
-一次执行一个调用；同 package 的 router/frontend/periodic 调用按到达顺序排队，不同 package 的 Cell 并行。
-Cell 总数超过软目标（默认 16）时按 LRU 退役空闲 Cell，忙的 Cell 不退役；此外只在取消/超时、崩溃、drain、
-revision 变化和关闭时结束。lifecycle 使用 exact commit 的一次性 Cell。抓取、解析、发现、归档及业务编排尽量留在脚本。
+`PackageRuntime` 按 package 维护写调用 FIFO、至多一个常驻 Cell 和 drain 状态。Cell 从模板进程 fork：模板是全新解释器，
+预加载 runtime、SDK 和常用依赖后冻结 GC，只负责 fork，从不执行 package 代码。Cell 加载一个 exact source revision。
+写入口按到达顺序排队：process_url 至多并行 `router.PROCESS_URL_CONCURRENCY` 个，periodic 与 frontend action 独占执行；
+render、admission 与 frontend.read 是只读入口，不排队，可与该 package 的任何调用并行。不同 package 的 Cell 并行。
+调用取得执行位时读取一次路由状态；revision 只在启动 Cell 时解析，activation 与删除都在 drain 内退役 Cell。
+Cell 总数超过软目标（默认 16）时按 LRU 退役空闲 Cell，忙的 Cell 不退役；此外只在取消/超时、崩溃、drain 和关闭时结束。
+空闲 Cell 的监督线程不轮询。lifecycle 使用 exact commit 的一次性 Cell。抓取、解析、发现、归档及业务编排尽量留在脚本。
 
 常驻服务宿主拥有数据库 Engine/session factory、HTTP transport/连接池、browser 管理器和 Artifact storage；
 `HostResources` 由 AppResources 组装，借用应用唯一 Engine/session factory；每次调用新建 `ProductionRunEnvironment`，
@@ -79,7 +81,8 @@ SIGTERM 该 Cell 的进程组，必要时 SIGKILL；宿主取消本次 PostgreSQ
 普通异常不强制销毁 Cell，但暂停期间不继续任务。提交与取消有明确先后裁决；
 不能在其他线程仍使用 Session 时并发关闭，也不能把脚本退出当成宿主操作已停止。
 
-FIFO 下两个 package 的嵌套跨 package 调用可能互相等待，当前不加处理，两个调用在各自 deadline 到期后失败。
+嵌套跨 package 调用只有 admission，它是只读入口，不等待目标 package 的写调用，因此不会在 FIFO 中互相等待。
+宿主不把黑名单主域的调用路由给任何 package。
 
 ## 事务与持久化
 
@@ -108,27 +111,28 @@ namespace。回放读取已存数据，package render 前验证 URL、Capture �
 
 ## Source、更新与 Authoring
 
-Package 0 位于 `scripts/site_packages/0/`，随应用发布，revision 固定为 `deployment`。非零 package 的 source 保存在共享 bare
+Package 0 首次原位修复前使用 `scripts/site_packages/0/` 的部署源码与 `deployment` revision；修复发布后也使用 commit。
+生成和修复的 package source 保存在共享 bare
 `packages.git`；`site_ai_packages.current_commit_oid` 是 current revision 的唯一业务事实。candidate、review 和
 activation 绑定 exact commit，commit export 可由 Git 重建，Git refs 只维持对象可达性。导出、验证和 Runtime 共用
 `RuntimeSnapshot`。Frontend URL 直接使用 source revision，只保留 current 的物化文件；旧静态请求返回 410、旧 action
 返回 409。请求不自动补建缺失文件，Package 0 的文件在应用启动时重建。没有 release manifest 或保留期，见[发布流程](rollout.md)。
 
-已有 package 的 authoring、activation 和删除共用 `runtime.drain(package_id)`：停止新调用，等待该 package 全部已接受
-调用（包括排队中的）完成及清理，退役其 Cell，然后保持 blocked。authoring 前将 package 持久化为 inactive，重启也不能重新加载旧代码。
+已有 package 的 authoring、activation 和删除共用 `runtime.drain(package_id)`：排队写调用退回调用端，等待已运行调用
+完成及清理，退役其 Cell，然后保持 blocked；等待写调用结束期间只读入口仍可使用旧 Cell。
+持久化的 job 阶段派生修改状态，重启后也维持该阻塞。
 普通更新的 reject/cancel 恢复旧 current；运行错误导致的 `runtime_paused` 保持暂停，直到 LLM 明确决定原版继续，
 或修复通过验证、审核和 activation。activation 切换新 current；退出 drain 后新调用才加载对应 revision。
 
-运行错误诊断不等待自动生成阈值。非零 package 暂停其全部绑定站点；共享 Package 0 只暂停出错 apex，修复生成专用
-package，不能修改部署代码。错误与调用上下文写入 `LlmJob.runtime_error`；明确原版继续的依据写入 `resolution`，
-不发布候选修改。拒绝、取消或 provider 失败不解除故障暂停。详见[运行错误处置](site-ai-package-runtime-contract.md#运行错误处置)。
+运行错误诊断不等待自动生成阈值。非零 package 暂停其全部绑定站点；共享 Package 0 不暂停，未知错误按约一小时的批次
+原位修复共享默认实现，批次证据按错误签名聚合并限长。错误与调用上下文写入 `LlmJob.runtime_error`；明确原版继续的依据写入
+`resolution`，不发布候选修改。拒绝、取消或 provider 失败不解除故障暂停。详见[运行错误处置](site-ai-package-runtime-contract.md#运行错误处置)。
 
 删除在 drain 内同步检查 current/pending apex、enabled plan 和 unfinished job 引用。满足条件后删除数据库事实，
 再清理 refs、缓存和 package resources。数据库删除已提交后，文件清理失败只留下待清理文件，不恢复 package，
 也不自动迁移或删除 package 自建业务表。
 
-Workflow 只有 queued、generating、validating、awaiting_review、publishing、succeeded、failed、cancelled、rejected
-九个状态。`llm_execution_policy` 保存 CLI profiles 和各场景有序候选、session/review 策略，`/llm-config` 可实时编辑。
+Workflow 状态见[发布流程](rollout.md#current-与工作流事实)。`llm_execution_policy` 保存 CLI profiles 和各场景有序候选、session/review 策略，`/llm-config` 可实时编辑。
 `SceneExecutor` 在每次 provider 调用前读取最新策略，只对额度不足、限流、模型/服务不可用顺延。
 `AuthoringService` 通过统一 `LLMRequest` 提供工作目录、Prompt、
 输出 schema、deadline 和可选 continuation。Codex 与 Claude adapter 分别构造本机 `codex exec` 和 `claude --print`
@@ -136,6 +140,13 @@ Workflow 只有 queued、generating、validating、awaiting_review、publishing�
 JSON schema 从该合同生成。页面标注使用同一调用接口。
 适配器以独立回调报告 provider session ID，原始事件只用于审计。`session.json` 是恢复的唯一依据，优先于之前 turn 的
 `result.json`；无需回放原始事件。各生成/修复场景分别选择新会话或续接前序；跨 CLI 环境时保留候选代码与任务上下文并开新会话。
+完整上下文与每次实际请求分别保存，见[请求审计](rollout.md#prompt-与请求审计)。
+LLM 名额按严格优先级分配：运行故障修复（Package 0 最先）、已有候选的返修与人工修复、Discovery、新生成。
+Discovery 输出 action、package_id、apex_id 与理由，理由交给随后的 Authoring。生成 prompt 由 `prompts.py` 的固定段落、
+全文注入的设计原则、平台表清单和 TARGET CONTEXT 组成；续接同一 provider 会话时只发送场景说明、终止合同和 TARGET CONTEXT。
+提交前宿主要求非 Package 0 候选有 `SITE_NOTES.md`，并把 `bind_apexes` 规划为 `llm_jobs.apex_bindings`；验证成功返回耗时与
+prepare 与 trial 合计的 SDK 请求计数，失败反馈附限长的包内 traceback 帧。activation 在同一事务中逐项核对并应用附加主域绑定，
+从其他生成包迁移主域只能经人工审核。
 `llm_jobs` 持久记录当前生成场景、自动审核循环来源/轮数和转人工标志。LLM 审核对 exact candidate commit 只读，
 modify 进入修复、重新验证和重审；轮数达到配置上限后转人工或停止。不审核仍保留 exact-commit validation 和 activation prepare。
 正式共享 GLOBAL_NOTES 的 AUTO 在 turn 后直接替换，MANUAL 只做独立的 approve/reject。实验 round 的冻结输入及跨轮

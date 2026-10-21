@@ -1,4 +1,6 @@
+from tests.helpers.routing import route, state
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import Engine, func, select
@@ -47,7 +49,7 @@ def test_bootstrap_seeds_required_rows_once(db: Session, storage: LocalArtifactS
         }
 
     assert bootstrap_complete(db, storage=storage) is True
-    assert db.get(SiteAiPackage, 0).is_active is True
+    assert (state(db.get(SiteAiPackage, 0)) == "ready") is True
     assert AuthoringPolicyRepository().read(db) == AuthoringPolicy(
         success_weight=5, failure_weight=1, thresholds=(50, 200, 500), global_notes_auto=True,
     )
@@ -62,20 +64,81 @@ def test_bootstrap_restores_missing_rows_without_replacing_existing_ones(
 ) -> None:
     bootstrap_database(db, storage=storage)
     db.delete(db.get(SiteAiAuthoringPolicy, 1))
-    db.get(SiteAiPackage, 0).is_active = False
+    db.get(SiteAiPackage, 0).runtime_paused = True
     db.commit()
 
     bootstrap_database(db, storage=storage)
     db.expire_all()
 
     assert AuthoringPolicyRepository().read(db).thresholds == (50, 200, 500)
-    assert db.get(SiteAiPackage, 0).is_active is False
+    assert (state(db.get(SiteAiPackage, 0)) == "ready") is False
     customized = AuthoringPolicyRepository().update(
         db, success_weight=9, failure_weight=2, thresholds=(), global_notes_auto=False,
     )
     db.commit()
     bootstrap_database(db, storage=storage)
     assert AuthoringPolicyRepository().read(db) == customized
+
+
+def test_bootstrap_does_not_consume_or_rewind_generated_ids(db: Session, tmp_path) -> None:
+    storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1)
+    bootstrap_database(db, storage=storage)
+    bootstrap_database(db, storage=storage)
+
+    for expected_id in (1, 2):
+        package = SiteAiPackage()
+        db.add(package)
+        artifact = store_artifact(db, bytes([expected_id]), storage=storage)
+        db.commit()
+
+        assert package.id == expected_id
+        assert artifact.file_id == expected_id
+        assert storage.get_bytes(artifact.id, artifact.size_bytes) == bytes([expected_id])
+        bootstrap_database(db, storage=storage)
+
+    assert _count(db, SiteAiPackage) == 3
+    assert _count(db, ArtifactFile) == 3
+
+
+def test_bootstrap_can_retry_after_its_first_transaction_rolls_back(
+    db: Session, storage: LocalArtifactStorage,
+) -> None:
+    with patch.object(db, "commit", side_effect=RuntimeError("interrupted bootstrap")):
+        with pytest.raises(RuntimeError, match="interrupted bootstrap"):
+            bootstrap_database(db, storage=storage)
+    db.rollback()
+
+    bootstrap_database(db, storage=storage)
+
+    assert bootstrap_complete(db, storage=storage) is True
+    assert db.get(SiteAiPackage, 0) is not None
+    package = SiteAiPackage()
+    file = ArtifactFile(written_bytes=0)
+    db.add_all([package, file])
+    db.flush()
+    assert package.id == file.id == 1
+
+
+@pytest.mark.parametrize("model", [ArtifactFile, SiteAiPackage])
+def test_bootstrap_does_not_reset_a_populated_table_missing_zero(
+    db: Session, storage: LocalArtifactStorage, model: type,
+) -> None:
+    bootstrap_database(db, storage=storage)
+    db.delete(db.get(model, 0))
+    values = {"written_bytes": 0} if model is ArtifactFile else {}
+    first = model(**values)
+    db.add(first)
+    db.commit()
+    assert first.id == 1
+
+    with pytest.raises(RuntimeError, match="row 0 is missing from a populated table"):
+        bootstrap_database(db, storage=storage)
+    db.rollback()
+
+    second = model(**values)
+    db.add(second)
+    db.flush()
+    assert second.id == 2
 
 
 def test_bootstrap_keeps_payloads_appended_to_file_zero(db: Session, storage: LocalArtifactStorage) -> None:
@@ -98,11 +161,12 @@ def test_bootstrap_is_incomplete_without_its_packfile(db: Session, storage: Loca
     assert bootstrap_complete(db, storage=storage) is False
 
 
-def test_deleted_package_ids_are_not_reused(db: Session) -> None:
+def test_deleted_package_ids_are_not_reused(db: Session, storage: LocalArtifactStorage) -> None:
+    bootstrap_database(db, storage=storage)
     first = SiteAiPackage()
     db.add(first)
     db.commit()
-    assert first.id == SIGNED_INT32_MIN
+    assert first.id == 1
 
     db.delete(first)
     db.commit()
@@ -110,7 +174,7 @@ def test_deleted_package_ids_are_not_reused(db: Session) -> None:
     db.add(second)
     db.commit()
 
-    assert second.id == SIGNED_INT32_MIN + 1
+    assert second.id == 2
 
 
 def test_apex_defaults_to_package_zero(db: Session, storage: LocalArtifactStorage) -> None:
@@ -121,13 +185,13 @@ def test_apex_defaults_to_package_zero(db: Session, storage: LocalArtifactStorag
 
     assert apex.id == SIGNED_INT32_MIN
     assert apex.site_ai_package_id == 0
-    assert apex.pending_site_ai_package_id is None
-    assert apex.site_ai_package_waiting is False
+    assert route(apex).pending_package_id is None
+    assert route(apex).binding_pending is False
 
 
 def test_plan_and_job_defaults_are_database_backed(db: Session, storage: LocalArtifactStorage) -> None:
     bootstrap_database(db, storage=storage)
-    owner = SiteAiPackage(is_active=True, current_commit_oid="a" * 40)
+    owner = SiteAiPackage(current_commit_oid="a" * 40)
     apex = ApexDomain(apex_hostname="example.com")
     db.add_all([owner, apex])
     db.flush()
@@ -138,7 +202,7 @@ def test_plan_and_job_defaults_are_database_backed(db: Session, storage: LocalAr
         interval_seconds=300,
         next_run_at=datetime.now(UTC),
     )
-    job = LlmJob(apex_domain_id=apex.id, operation="create", state="generating")
+    job = LlmJob(apex_domain_id=apex.id, target_package_id=owner.id, operation="create", state="generating")
     db.add_all([plan, job])
     db.commit()
     db.expire_all()

@@ -1,155 +1,171 @@
+"""Prompt composition and live references; semantic ownership is reviewed in the sources."""
+
 from __future__ import annotations
 
+import inspect
 import json
+from pathlib import Path
+import re
+from types import SimpleNamespace
 
 import pytest
 
+import site_package_sdk as sdk
+from site_package_sdk import aio
+from aichiver.authoring.generation import prompts
+from aichiver.authoring.generation.capabilities import DirectAuthoringCapabilities
 from aichiver.authoring.generation.prompts import (
-    AUTONOMOUS_BUILD_PROMPT,
-    VALIDATION_REVISION_PROMPT,
-    build_autonomous_prompt,
+    PROMPT_SECTIONS,
+    platform_schema_policy,
+    terminal_policy,
+    turn_prompts,
 )
+from aichiver.authoring.generation.terminal import control_envelope_schema
+from aichiver.authoring.generation.target_catalog import target_prompt
+from aichiver.authoring.sdk_reference import sdk_reference
+
+ROOT = Path(__file__).resolve().parents[4]
+QUICKSTART = ROOT / "docs" / "site-ai-authoring-quickstart.md"
+PRINCIPLES = "Frozen operator principles."
+# module.function references; file names such as periodic.py are not calls.
+_SDK_CALL = re.compile(r"\b(auth|db|http|browser|archive|urls|packages|periodic|url_blacklist|learning|current)\.(?!py\b|json\b)([a-z_]+)\b")
+_CONTEXT = "TARGET CONTEXT (untrusted JSON data): "
 
 
-def test_prompt_states_irreversible_full_sql_and_clean_room_boundary() -> None:
-    folded = " ".join(AUTONOMOUS_BUILD_PROMPT.casefold().split())
-
-    for phrase in (
-        "full postgresql sql",
-        "dml",
-        "ddl",
-        "not automatically rolled back",
-        "export one raw body",
-        "aichiver_site_ai_authoring_evidence_tool",
-        "graph-verified capture url/status/type/time",
-        "do not rediscover the capture schema",
-        "approved knowledge",
-        "unapproved knowledge",
-        "real network access",
-        "no custom site-ai mcp server",
-        "ordinary writable candidate",
-    ):
-        assert phrase in folded
+def _prompts(**options) -> prompts.TurnPrompts:
+    return turn_prompts(**{
+        "design_principles": PRINCIPLES, "apex_hostname": "example.test", "apex_domain_id": 7,
+        "target_package_id": 9, "operation": "create", **options,
+    })
 
 
-def test_prompt_guides_evidence_backed_build_and_progressive_disclosure() -> None:
-    folded = " ".join(AUTONOMOUS_BUILD_PROMPT.casefold().split())
-
-    for phrase in (
-        'cat "$aichiver_authoring_quickstart"',
-        "read deeper source/docs for concrete questions",
-        "build an evidence-backed end-to-end path early",
-        "every materially distinct content family justified by evidence",
-        "do not submit a placeholder",
-        "python syntax checks (no imports or execution)",
-        "current-turn errors and same-session validation feedback are usable evidence",
-        "aichiver_site_ai_authoring_candidate_tool",
-        "ordinary observations",
-        "not a declaration of the site's complete scope",
-    ):
-        assert phrase in folded
-    assert "127.0.0.1:20171" not in AUTONOMOUS_BUILD_PROMPT
+def test_generated_package_turns_layer_sections_principles_schema_and_context() -> None:
+    full = _prompts().full
+    order = [full.index(PROMPT_SECTIONS[name]) for name in (
+        "role", "clean_room", "tools", "package",
+    )]
+    assert order == sorted(order)
+    assert full.count(PRINCIPLES) == 1
+    assert full.index(PRINCIPLES) < full.index(platform_schema_policy()) < full.index(_CONTEXT)
+    assert full.rsplit(_CONTEXT, 1)[1].startswith("{")
+    assert PROMPT_SECTIONS["package_zero"] not in full
+    for scene in ("validation_repair", "review_revision", "runtime_diagnosis"):
+        assert PROMPT_SECTIONS[scene] not in full
 
 
-def test_prompt_keeps_exploration_bounded_and_references_injected_principles() -> None:
-    folded = " ".join(AUTONOMOUS_BUILD_PROMPT.casefold().split())
-
-    for phrase in (
-        "keep command output bounded",
-        "rather than printing complete html",
-        "javascript bundles",
-        "unbounded json",
-        "redirect large responses to temporary scratch",
-        "switch to a named route promptly",
-        "follow the injected script design principles",
-        "install package-owned schema idempotently from prepare",
-    ):
-        assert phrase in folded
-    assert "pixiv" not in folded
+@pytest.mark.parametrize(("options", "scene"), [
+    ({"validation_summary": {"type": "ValueError", "message": "m"}}, "validation_repair"),
+    ({"review_instruction": "Keep the captions."}, "review_revision"),
+    ({"runtime_error": {"type": "KeyError"}, "allow_resume": True}, "runtime_diagnosis"),
+])
+def test_a_continued_session_receives_only_its_scene_terminal_and_context(options, scene) -> None:
+    turn = _prompts(**options)
+    assert turn.resume.startswith(PROMPT_SECTIONS[scene])
+    assert PRINCIPLES not in turn.resume and PROMPT_SECTIONS["tools"] not in turn.resume
+    for part in turn.resume.split("\n\n"):
+        assert part in turn.full
+    context = json.loads(turn.resume.split(_CONTEXT, 1)[1])
+    assert set(options) - {"allow_resume"} <= set(context)
 
 
-def test_prompt_distinguishes_processing_from_fetch_and_requires_storage_readback() -> None:
-    folded = " ".join(AUTONOMOUS_BUILD_PROMPT.casefold().split())
-
-    for phrase in (
-        "process_url may complete through apis and business-table writes",
-        "without fetching an html shell",
-        "processurlresult.completed() denotes processing success",
-        "urls.stage_fetch_observation only for an actual selected canonical get",
-        "never relabel another api response",
-        "actual postgresql writes and readback",
-        "complete → partial/unavailable → recovered observations",
-        "checking table existence alone is insufficient",
-    ):
-        assert phrase in folded
+def test_terminal_policy_names_exactly_the_schema_actions() -> None:
+    for allow_resume in (False, True):
+        actions = tuple(control_envelope_schema(allow_resume=allow_resume)["properties"]["action"]["enum"])
+        text = terminal_policy(actions, bindings=True)
+        assert all(f"- {action} " in text for action in actions)
+        assert all(field in text for field in control_envelope_schema()["properties"])
+    assert "- resume " not in _prompts().full
+    assert "- resume " in _prompts(runtime_error={"type": "KeyError"}, allow_resume=True).full
 
 
-def test_prompt_uses_strict_declarative_frontend_manifest() -> None:
-    folded = " ".join(AUTONOMOUS_BUILD_PROMPT.casefold().split())
-
-    assert "frontend.json" in folded
-    assert "name and static_root" in folded
-    assert "lifecycle code never registers or unregisters" in folded
-    assert "ctx.frontend" not in folded
+@pytest.mark.parametrize(("operation", "binds"), [("create", True), ("reuse", True), ("repair", False)])
+def test_only_creation_and_reuse_may_bind_apexes(operation: str, binds: bool) -> None:
+    assert ("bind_apexes is always empty" in _prompts(operation=operation).full) is not binds
 
 
-def test_prompt_covers_round_notes_storage_and_observation_semantics() -> None:
-    folded = " ".join(AUTONOMOUS_BUILD_PROMPT.casefold().split())
-
-    for phrase in (
-        "the host manages review and persistence of shared notes",
-        "do not authorize unreviewed cross-round inheritance",
-        "notes are independent of candidate validation, package review, and activation",
-        "route details",
-        "local .gitignore",
-    ):
-        assert phrase in folded
-    assert "human-approved baseline" not in folded
-    assert "experiment-controller" not in folded
-    assert "auto atomically replaces" not in folded
+def test_package_zero_repair_keeps_its_shared_scope() -> None:
+    full = _prompts(target_package_id=0, operation="repair", runtime_error={"type": "RuntimeFailureBatch"},
+                    allow_resume=True).full
+    assert full.startswith(PROMPT_SECTIONS["package_zero"])
+    for generic in ("role", "package"):
+        assert PROMPT_SECTIONS[generic] not in full
+    assert "bind_apexes is always empty" in full
+    assert full.count(PRINCIPLES) == 1
 
 
-def test_target_context_is_encoded_as_untrusted_json() -> None:
-    prompt = build_autonomous_prompt(
-        design_principles="A single operator document.",
-        apex_hostname="example.test",
-        apex_domain_id=7,
-        target_package_id=9,
-        operation="create",
-        review_instruction='repair the "parser"\n保留内容',
-    )
-    encoded = prompt.rsplit(": ", 1)[1]
-    payload = json.loads(encoded)
-
-    assert set(payload) == {
-        "apex_domain",
-        "apex_domain_id",
-        "target_package_id",
-        "operation",
-        "review_instruction",
+def test_target_context_is_the_untrusted_json_tail() -> None:
+    full = _prompts(review_instruction='repair the "parser"\n保留内容', discovery_reason="media host").full
+    payload = json.loads(full.rsplit(_CONTEXT, 1)[1])
+    assert payload == {
+        "apex_domain": "example.test", "apex_domain_id": 7, "target_package_id": 9, "operation": "create",
+        "review_instruction": 'repair the "parser"\n保留内容', "discovery_reason": "media host",
     }
-    assert payload["review_instruction"] == 'repair the "parser"\n保留内容'
 
 
-@pytest.mark.parametrize("base_prompt", (AUTONOMOUS_BUILD_PROMPT, VALIDATION_REVISION_PROMPT))
-def test_platform_protection_tracks_metadata_in_build_and_repair_prompts(base_prompt: str) -> None:
+@pytest.mark.parametrize("package_id", (0, 9))
+def test_platform_protection_tracks_metadata(package_id: int) -> None:
     from sqlalchemy import Table
 
     from aichiver.db.models import Base
 
     added = Table("test_new_platform_table", Base.metadata, schema="platform_test")
     try:
-        prompt = build_autonomous_prompt(
-            design_principles="A single operator document.",
-            apex_hostname="example.test",
-            apex_domain_id=7,
-            operation="create",
-            base_prompt=base_prompt,
-        )
+        full = _prompts(target_package_id=package_id).full
         for name in (*Base.metadata.tables, "alembic_version"):
-            assert json.dumps(name) in prompt
-        assert "Generated package code and all authoring tool calls must not drop, rename or alter" in prompt
-        assert "columns, constraints, indexes or owned sequences" in prompt
-        assert "Package-owned business tables may be created and managed normally" in prompt
+            assert json.dumps(name) in full
     finally:
         Base.metadata.remove(added)
+
+
+def _model_texts() -> dict[str, str]:
+    return {
+        **PROMPT_SECTIONS,
+        "quickstart": QUICKSTART.read_text(encoding="utf-8"),
+        "principles": (ROOT / "scripts/site_packages/knowledge/script-design-principles.md").read_text(encoding="utf-8"),
+        "discovery": target_prompt(SimpleNamespace(review_instruction=None, resolution=None), "example.test"),
+    }
+
+
+def test_model_facing_api_references_resolve_and_module_topics_use_their_source_docs() -> None:
+    topics = {
+        topic for text in _model_texts().values()
+        for topic in re.findall(r"--api\s+([a-z][a-z_]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*)", text)
+    }
+    assert {"site", "lifecycle", "db", "auth", "http"} <= topics
+    for topic in topics:
+        assert sdk_reference(topic)["interfaces"], topic
+    for topic in ("site", "db", "archive", "auth", "http", "periodic", "current"):
+        reference = sdk_reference(topic)
+        assert reference["semantics"] == inspect.getdoc(getattr(sdk, topic))
+
+
+def test_model_facing_texts_name_only_real_sdk_functions() -> None:
+    for name, text in _model_texts().items():
+        for module, function in _SDK_CALL.findall(text):
+            assert hasattr(getattr(sdk, module), function), f"{name}: {module}.{function}"
+
+
+def test_model_facing_texts_name_only_real_environment_variables(tmp_path: Path) -> None:
+    capabilities = DirectAuthoringCapabilities(
+        application_dsn="postgresql://localhost/authoring",
+        artifact_packfile_root=tmp_path, approved_knowledge_root=tmp_path,
+        source_read_paths=(tmp_path / "site-ai-authoring-quickstart.md",),
+        proxy_tool_path=tmp_path / "proxy.py", candidate_tool_path=tmp_path / "candidate.py",
+        evidence_tool_path=tmp_path / "evidence.py",
+    )
+    provided = set(capabilities.environment(tmp_path / "candidate", tmp_path / "evidence"))
+    for name, text in _model_texts().items():
+        for variable in re.findall(r"\b(?:AICHIVER_[A-Z_]+|DATABASE_URL|PYTHONDONTWRITEBYTECODE)\b", text):
+            assert variable in provided, f"{name}: {variable}"
+
+
+def test_quickstart_python_blocks_compile_and_import_real_names() -> None:
+    blocks = re.findall(r"```python\n(.*?)```", QUICKSTART.read_text(encoding="utf-8"), re.DOTALL)
+    assert blocks
+    for block in blocks:
+        source = inspect.cleandoc("\n" + block)
+        compile(source, "quickstart", "exec")
+        for module, names in re.findall(r"^from (site_package_sdk(?:\.aio)?) import (.+)$", source, re.MULTILINE):
+            owner = aio if module.endswith(".aio") else sdk
+            for imported in names.split(","):
+                assert hasattr(owner, imported.strip()), f"{module}.{imported.strip()}"

@@ -100,7 +100,7 @@ def test_calls_share_quota_and_http_pool_but_never_cookies(
         assert observed[0][0] == observed[1][0]
         assert observed[0][1] is observed[1][1] is None
 
-        request = ProcessUrlRequest(url, 1, 1, "127.0.0.1")
+        request = ProcessUrlRequest(url, url_id=1, apex_domain_id=1, apex_hostname="127.0.0.1")
         deferred = runtime.call(
             2, "router", "process_url", {"request": request}, url=url, timeout=15
         )

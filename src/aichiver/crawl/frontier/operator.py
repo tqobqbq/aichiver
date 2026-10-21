@@ -38,6 +38,7 @@ def _serialize_url(
         "score": state.score,
         "topic_score": state.topic_score,
         "one_hop_score": state.one_hop_score,
+        "discovery_score": state.discovery_score,
         "uncertainty": state.uncertainty,
         "score_version": state.score_version,
         "suppression_reason": state.suppression_reason,

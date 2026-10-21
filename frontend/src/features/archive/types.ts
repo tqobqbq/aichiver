@@ -17,6 +17,8 @@ export interface ArchiveCaptureItem {
   kind: 'get' | 'post';
   id: CaptureId;
   http_status?: number | null;
+  error_kind?: string | null;
+  error_message?: string | null;
   final_url?: string | null;
   finished_at?: number | null;
   request_content_type?: string | null;

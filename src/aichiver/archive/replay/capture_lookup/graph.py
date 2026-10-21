@@ -3,6 +3,7 @@
 from aichiver.archive.persistence.graph import (
     CaptureGraph, validate_capture_graph,
 )
+from aichiver.http_content_type import split_response_content_type_identity
 from .models import ReplayGraphError, ReplaySelection
 from .validation import capture_second
 
@@ -33,6 +34,7 @@ def _selection_from_graph(
             graph,
             expected_url=expected_url,
         )
+        content_type, content_encoding = split_response_content_type_identity(graph.response_content_type_name)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ReplayGraphError(
             f"archived {graph.kind} capture {getattr(graph.capture, 'id', '?')} graph is invalid"
@@ -44,7 +46,8 @@ def _selection_from_graph(
         artifact=graph.response_artifact,
         original_url=original_url,
         capture_second=second,
-        response_content_type=graph.response_content_type_name.strip(),
+        response_content_type=content_type,
+        response_content_encoding=content_encoding,
         request_artifact=graph.request_artifact,
         request_content_type=(
             graph.request_content_type_name.strip()

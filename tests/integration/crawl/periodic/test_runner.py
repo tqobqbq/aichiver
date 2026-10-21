@@ -20,7 +20,7 @@ _DUE = datetime(2026, 9, 1, tzinfo=UTC)
 
 def _seed(session_factory):
     with session_factory.begin() as db:
-        db.add(SiteAiPackage(id=7, is_active=True, current_commit_oid="a" * 40))
+        db.add(SiteAiPackage(id=7, current_commit_oid="a" * 40))
         db.flush()
         db.add(CrawlPlan(id=1, site_ai_package_id=7, task_name="refresh", interval_seconds=60, next_run_at=_DUE))
         db.execute(text("CREATE TABLE periodic_test_effects (value integer NOT NULL)"))
@@ -38,7 +38,7 @@ class _Runtime:
         self.reschedule = reschedule
         self.calls = 0
 
-    def call(self, package_id, entry, function_name, kwargs, *, timeout=None):
+    def call(self, package_id, entry, function_name, kwargs, *, timeout=None, deadline_monotonic=None, observations=None):
         assert (package_id, entry, function_name, kwargs) == (7, "periodic", "refresh", {})
         self.calls += 1
         with self.session_factory.begin() as db:
@@ -103,7 +103,7 @@ def test_real_periodic_deferral_commits_progress_and_uses_its_retry_delay(
 
 
 @pytest.mark.parametrize("ending", ["raise RuntimeError('failed work')", "return {'status':'deferred'}"])
-def test_real_periodic_exception_or_invalid_result_rolls_back_progress(
+def test_real_periodic_exception_or_invalid_result_preserves_completed_stage(
     real_periodic_runtime, postgres_session_factory, ending,
 ):
     source, runtime = real_periodic_runtime
@@ -117,7 +117,7 @@ def test_real_periodic_exception_or_invalid_result_rolls_back_progress(
         outcome = PeriodicTaskRunner(package_runtime=runtime).run_next_due(db)
 
     assert outcome.status == "failed"
-    assert _effects(postgres_session_factory) == 0
+    assert _effects(postgres_session_factory) == 1
     with postgres_session_factory() as db:
         plan = db.get(CrawlPlan, 1)
         assert plan.consecutive_failures == 1

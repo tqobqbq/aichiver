@@ -1,11 +1,98 @@
 from __future__ import annotations
+from tests.helpers.routing import route, state
 import time
 import pytest
 from sqlalchemy import select, text
 from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
 from aichiver.authoring.job_models import TargetDecision, TargetKind
+
+
+def test_discovery_blacklist_finishes_without_generating_and_prevents_reauthoring(workflow):
+    from aichiver.authoring.store import AuthoringJobRepository
+    from aichiver.authoring.state import WorkflowConflict
+    from aichiver.db.models import ApexBlacklistEntry, ApexDomain
+    import pytest
+
+    env = workflow
+    reason = "Observed technical reference has no topic pages or useful discovery paths."
+    env.generator.target = TargetDecision(TargetKind.BLACKLIST, reason=reason)
+    job = env.begin()
+    assert env.service.run_once(job.job_id)
+    ended = env.job(job.job_id)
+    assert ended.state == "cancelled" and reason in ended.resolution
+    assert not env.generator.requests and not env.runtime.validations
+    with env.sessions() as db:
+        apex = db.get(ApexDomain, 1)
+        assert db.get(ApexBlacklistEntry, 1) is not None
+        assert apex.site_ai_package_id == 0 and not route(apex).binding_pending
+        assert route(apex).pending_package_id is None
+        apex.success_count = 100
+        assert AuthoringJobRepository(db).maybe_create_automatic(apex) is None
+        with pytest.raises(WorkflowConflict, match="blacklisted"):
+            AuthoringJobRepository(db).begin_apex_workflow(1)
+
+
+def test_blacklist_api_cancels_candidate_and_rebinds_without_altering_shared_package(workflow):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from aichiver.api.domains import router
+    from aichiver.api.deps import db_session
+    from aichiver.api.packages.dependencies import console_service
+    from aichiver.db.models import ApexDomain, ApexBlacklistEntry, SiteAiPackage
+    from types import SimpleNamespace
+
+    env = workflow
+    job = env.begin()
+    env.service.run_once(job.job_id)
+    assert env.job(job.job_id).state == "awaiting_review"
+    app = FastAPI()
+    app.include_router(router)
+    def session():
+        with env.sessions() as db:
+            yield db
+    app.dependency_overrides[db_session] = session
+    app.dependency_overrides[console_service] = lambda: SimpleNamespace(workflow=env.service)
+    with TestClient(app) as client:
+        response = client.post('/api/domains/1/blacklist')
+        assert response.status_code == 200, response.text
+        assert response.json()['site_ai_package_id'] == 0
+        assert client.get('/api/domains/blacklist').json()['items'][0]['apex_hostname'] == 'example.com'
+        assert env.job(job.job_id).state == 'cancelled'
+        with env.sessions() as db:
+            apex = db.get(ApexDomain, 1)
+            assert apex.site_ai_package_id == 0 and not route(apex).binding_pending
+            assert db.get(SiteAiPackage, 1).current_commit_oid == env.initial
+            assert (state(db.get(SiteAiPackage, 1)) == "ready")
+            assert db.get(ApexBlacklistEntry, 1) is not None
+        assert client.post('/api/domains/1/blacklist').status_code == 200
+        assert client.delete('/api/domains/1/blacklist').status_code == 200
+        assert client.get('/api/domains/blacklist').json() == {'items': []}
+        assert client.post('/api/domains/999/blacklist').status_code == 404
 from aichiver.authoring.state import WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
+
+
+def test_refusal_reason_survives_cleanup_and_is_visible_in_console_payloads(workflow):
+    from aichiver.packages.console.service import SiteAiConsoleService
+
+    workflow.generator.stop = True
+    job = workflow.begin()
+    workflow.service.run_once(job.job_id)
+    result = workflow.job(job.job_id)
+    assert result.state == "failed"
+    assert result.resolution == "模型拒绝生成：No verifiable source is available."
+    assert result.candidate_commit_oid is None
+    assert workflow.runtime.blocked == set()
+    assert not workflow.runtime.validations
+    console = SiteAiConsoleService(layout=None, exports=None, workflow=workflow.service)
+    with workflow.sessions() as db:
+        assert console.job(db, job.job_id)["resolution"] == result.resolution
+        assert console.list_jobs(db, before_id=None, limit=20).items[0]["resolution"] == result.resolution
+        # A later terminal cleanup cannot overwrite the first outcome.
+        repeated = AuthoringJobRepository(db).finish(job.job_id, state="failed", reason="later")
+        assert repeated.resolution == result.resolution
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
+        assert not route(db.get(ApexDomain, 1)).binding_pending
 
 
 def test_existing_authoring_drains_before_inactive_and_retains_boundary_until_reject(
@@ -17,7 +104,7 @@ def test_existing_authoring_drains_before_inactive_and_retains_boundary_until_re
     env.service.run_once(initial.job_id)
     review = env.job(initial.job_id)
     assert review.state == "awaiting_review"
-    assert env.runtime.events == [("drain", 1, True)]
+    assert env.runtime.events == [("drain", 1, "waiting")]
     assert env.runtime.blocked == {1}
     assert env.lifecycle.validations[0].revision == review.candidate_commit_oid
     assert env.lifecycle.validations[0].source != env.generator.requests[0].workspace
@@ -30,10 +117,10 @@ def test_existing_authoring_drains_before_inactive_and_retains_boundary_until_re
     assert env.runtime.blocked == set()
     with env.sessions() as db:
         package = db.get(SiteAiPackage, 1)
-        assert package.is_active and package.current_commit_oid == env.initial
+        assert (state(package) == "ready") and package.current_commit_oid == env.initial
         apex = db.get(ApexDomain, 1)
         assert (
-            not apex.site_ai_package_waiting and apex.pending_site_ai_package_id is None
+            not route(apex).binding_pending and route(apex).pending_package_id is None
         )
 
 
@@ -54,7 +141,7 @@ def test_modify_reuses_drain_and_requires_new_exact_review(workflow):
         after.state == "awaiting_review"
         and after.candidate_commit_oid != before.candidate_commit_oid
     )
-    assert env.runtime.events == [("drain", 1, True)]
+    assert env.runtime.events == [("drain", 1, "waiting")]
     with pytest.raises(WorkflowConflict, match="review identity"):
         env.service.accept(
             job.job_id,
@@ -81,11 +168,11 @@ def test_activation_commits_exact_review_and_readback_recovers_lost_ack(
     env.service.run_once(job.job_id)
     assert env.job(job.job_id).state == "succeeded"
     assert env.lifecycle.prepares[0].revision == review.candidate_commit_oid
-    assert env.runtime.events == [("drain", 1, True), ("release", 1)]
+    assert env.runtime.events == [("drain", 1, "waiting"), ("release", 1)]
     with env.sessions() as db:
         package = db.get(SiteAiPackage, 1)
         assert (
-            package.is_active
+            (state(package) == "ready")
             and package.current_commit_oid == review.candidate_commit_oid
         )
         assert db.scalar(text("SELECT count(*) FROM lifecycle_effects")) == 1
@@ -139,7 +226,7 @@ def test_repair_skips_discovery_and_cancel_restores_current_source(workflow):
     assert env.generator.discovery == []
     env.service.cancel(job.job_id)
     with env.sessions() as db:
-        assert db.get(SiteAiPackage, 1).is_active
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
     assert env.job(job.job_id).state == "cancelled"
 
 
@@ -152,8 +239,8 @@ def test_new_package_is_inactive_without_an_old_cell_to_drain(workflow):
     assert review.operation == "create"
     assert env.runtime.events == []
     with env.sessions() as db:
-        assert not db.get(SiteAiPackage, review.target_package_id).is_active
-        assert db.get(SiteAiPackage, 1).is_active
+        assert not (state(db.get(SiteAiPackage, review.target_package_id)) == "ready")
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
 
 
 def test_shutdown_preserves_durable_inactive_update(workflow):
@@ -163,7 +250,7 @@ def test_shutdown_preserves_durable_inactive_update(workflow):
     env.service.close()
     assert env.runtime.blocked == set()
     with env.sessions() as db:
-        assert not db.get(SiteAiPackage, 1).is_active
+        assert not (state(db.get(SiteAiPackage, 1)) == "ready")
     assert env.job(job.job_id).state == "awaiting_review"
 
 
@@ -185,11 +272,11 @@ def test_automatic_authoring_and_counter_are_one_transaction(workflow):
 
 def test_delete_rejects_current_apex_after_draining_then_restores_callability(workflow):
     env = workflow
-    with pytest.raises(WorkflowConflict, match="current or pending apex"):
+    with pytest.raises(WorkflowConflict, match="current apex"):
         env.service.delete_package(1)
-    assert env.runtime.events == [("drain", 1, True), ("release", 1)]
+    assert env.runtime.events == [("drain", 1, "ready"), ("release", 1)]
     with env.sessions() as db:
-        assert db.get(SiteAiPackage, 1).is_active
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
 
 
 def test_delete_unreferenced_package_cleans_facts_after_drain(workflow):
@@ -200,7 +287,7 @@ def test_delete_unreferenced_package_cleans_facts_after_drain(workflow):
     assert env.service.delete_package(1) == {"package_id": 1, "deleted": True}
     with env.sessions() as db:
         assert db.get(SiteAiPackage, 1) is None
-    assert env.runtime.events == [("drain", 1, True), ("release", 1)]
+    assert env.runtime.events == [("drain", 1, "ready"), ("release", 1)]
     assert env.repository.revision_refs(1) == []
 
 
@@ -244,8 +331,8 @@ def test_cancel_interrupts_generation_before_restoring_old_package(
         started.set()
         assert cancelled.wait(5)
         with env.sessions() as db:
-            assert db.get(LlmJob, request.job.job_id).state == "cancelled"
-            assert db.get(SiteAiPackage, 1).is_active is False
+            assert db.get(LlmJob, request.job.job_id).state == "cancelling"
+            assert (state(db.get(SiteAiPackage, 1)) == "ready") is False
         raise RuntimeError("authoring turn cancelled")
 
     monkeypatch.setattr(env.generator, "generate", blocking_turn)
@@ -262,11 +349,11 @@ def test_cancel_interrupts_generation_before_restoring_old_package(
         assert running.result(timeout=2)
     assert result.state == "cancelled"
     with env.sessions() as db:
-        assert db.get(SiteAiPackage, 1).is_active
-        assert not db.get(ApexDomain, 1).site_ai_package_waiting
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
+        assert not route(db.get(ApexDomain, 1)).binding_pending
     assert not env.runtime.blocked
     assert finishes == discards == [job.job_id]
-    assert env.runtime.events == [("drain", 1, True), ("release", 1)]
+    assert env.runtime.events == [("drain", 1, "waiting"), ("release", 1)]
 
 
 @pytest.mark.parametrize("failure", ["finish", "commit_ack", "cleanup"])
@@ -287,7 +374,7 @@ def test_cancel_recovers_failed_worker_settlement(workflow, monkeypatch, failure
         started.set()
         assert cancelled.wait(5)
         with env.sessions() as db:
-            assert not db.get(SiteAiPackage, 1).is_active
+            assert not (state(db.get(SiteAiPackage, 1)) == "ready")
         raise RuntimeError("authoring turn cancelled")
 
     def interrupted_finish(store, job_id, **kwargs):
@@ -330,17 +417,17 @@ def test_cancel_recovers_failed_worker_settlement(workflow, monkeypatch, failure
     assert result.state == "cancelled"
     assert len(finishes) == (1 if failure == "cleanup" else 2)
     assert len(discards) == (2 if failure == "cleanup" else 1)
-    assert env.runtime.events == [("drain", 1, True), ("release", 1)]
+    assert env.runtime.events == [("drain", 1, "waiting"), ("release", 1)]
     assert not env.repository.job_claim_refs(job.job_id)
     assert not env.workspaces.layout.candidate(job.job_id).exists()
     with env.sessions() as db:
-        assert db.get(SiteAiPackage, 1).is_active
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
         assert db.get(SiteAiPackage, 1).current_commit_oid == env.initial
-        assert not db.get(ApexDomain, 1).site_ai_package_waiting
+        assert not route(db.get(ApexDomain, 1)).binding_pending
 
 
 @pytest.mark.parametrize("restore_drain", [False, True])
-def test_reconcile_reuses_review_snapshot_without_point_reads(
+def test_reconcile_only_rereads_review_when_restoring_its_drain(
     workflow, monkeypatch, restore_drain,
 ):
     env = workflow
@@ -350,15 +437,23 @@ def test_reconcile_reuses_review_snapshot_without_point_reads(
         env.service._release_drain(job.job_id)
     events = len(env.runtime.events)
 
-    def unnecessary_read(*args, **kwargs):
-        pytest.fail("stable review needs neither a point read nor run_once")
+    reads = []
+    get_job = AuthoringJobRepository.get_job
 
-    monkeypatch.setattr(AuthoringJobRepository, "get_job", unnecessary_read)
-    monkeypatch.setattr(env.service, "run_once", unnecessary_read)
-    env.service.reconcile()
-    env.service.reconcile()
+    def read_job(store, job_id):
+        reads.append(job_id)
+        return get_job(store, job_id)
+
+    def unnecessary_run(*args, **kwargs):
+        pytest.fail("stable review does not use the synchronous runner")
+
+    monkeypatch.setattr(AuthoringJobRepository, "get_job", read_job)
+    monkeypatch.setattr(env.service, "run_once", unnecessary_run)
+    env.reconcile()
+    env.reconcile()
     assert env.runtime.blocked == {1}
     assert len(env.runtime.events) == events + int(restore_drain)
+    assert reads == ([job.job_id] if restore_drain else [])
 
 
 def test_reconcile_finishes_cancel_that_committed_before_process_exit(workflow):
@@ -368,11 +463,11 @@ def test_reconcile_finishes_cancel_that_committed_before_process_exit(workflow):
     with env.sessions() as db:
         AuthoringJobRepository(db).request_cancel(job.job_id)
         db.commit()
-    assert env.job(job.job_id).state == "cancelled"
-    env.service.reconcile()
+    assert env.job(job.job_id).state == "cancelling"
+    env.reconcile()
     with env.sessions() as db:
-        assert db.get(SiteAiPackage, 1).is_active
-        assert not db.get(ApexDomain, 1).site_ai_package_waiting
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
+        assert not route(db.get(ApexDomain, 1)).binding_pending
     assert not env.runtime.blocked
 
 
@@ -393,11 +488,11 @@ def test_reconcile_releases_a_drain_after_terminal_commit_acknowledgement_loss(
         )
         db.commit()
     assert env.runtime.blocked == {1}
-    env.service.reconcile()
+    env.reconcile()
     assert env.job(job.job_id).state == "rejected"
     assert not env.runtime.blocked
     with env.sessions() as db:
-        assert db.get(SiteAiPackage, 1).is_active
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
 
 
 def test_generator_stop_restores_package_after_conversation_exit(workflow, monkeypatch):
@@ -413,7 +508,7 @@ def test_generator_stop_restores_package_after_conversation_exit(workflow, monke
             yield
         finally:
             with env.sessions() as db:
-                assert not db.get(SiteAiPackage, 1).is_active
+                assert not (state(db.get(SiteAiPackage, 1)) == "ready")
             assert env.runtime.blocked == {1}
             exited.append(True)
 
@@ -423,7 +518,7 @@ def test_generator_stop_restores_package_after_conversation_exit(workflow, monke
     assert exited == [True]
     assert env.job(job.job_id).state == "failed"
     with env.sessions() as db:
-        assert db.get(SiteAiPackage, 1).is_active
+        assert (state(db.get(SiteAiPackage, 1)) == "ready")
     assert not env.runtime.blocked
 
 
@@ -471,8 +566,8 @@ def test_shutdown_signals_generation_and_leaves_job_resumable(workflow, monkeypa
     env.service.close()
     assert env.job(job.job_id).state == "generating"
     with env.sessions() as db:
-        assert not db.get(SiteAiPackage, 1).is_active
-        assert db.get(ApexDomain, 1).site_ai_package_waiting
+        assert not (state(db.get(SiteAiPackage, 1)) == "ready")
+        assert route(db.get(ApexDomain, 1)).binding_pending
     with pytest.raises(WorkflowConflict, match="closed"):
         env.service.run_once(job.job_id)
     assert not env.runtime.blocked

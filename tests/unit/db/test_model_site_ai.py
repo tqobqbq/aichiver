@@ -15,7 +15,6 @@ def test_package_and_apex_models_are_minimal_routing_state() -> None:
     package = Base.metadata.tables["site_ai_packages"]
     assert set(package.c.keys()) == {
         "id",
-        "is_active",
         "runtime_paused",
         "current_commit_oid",
         "frontend_registered_name",
@@ -26,9 +25,7 @@ def test_package_and_apex_models_are_minimal_routing_state() -> None:
     assert set(apex.c.keys()) == {
         "id",
         "site_ai_package_id",
-        "pending_site_ai_package_id",
         "status",
-        "site_ai_package_waiting",
         "apex_hostname",
         "success_count",
         "failure_count",
@@ -37,7 +34,6 @@ def test_package_and_apex_models_are_minimal_routing_state() -> None:
     assert foreign_keys("apex_domains") == {}
     indexed_columns = index_columns("apex_domains")
     assert ("site_ai_package_id",) in indexed_columns
-    assert ("pending_site_ai_package_id",) in indexed_columns
     assert ("apex_hostname",) not in indexed_columns
 
 

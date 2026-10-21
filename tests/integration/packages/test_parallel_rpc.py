@@ -39,6 +39,33 @@ def write(*, name, marker, seconds):
     return backend
 """
 
+_ROUTER = """
+import json
+from os import getpid
+from pathlib import Path
+from site_package_sdk import current
+from site_package_sdk.aio import db
+
+PROCESS_URL_CONCURRENCY = 2
+
+async def process_url(*, name, marker, seconds):
+    await db.execute("INSERT INTO parallel_rpc_probe (name) VALUES (:name)", {"name": name})
+    async with db.transaction():
+        backend = await db.scalar("SELECT pg_backend_pid()")
+        await db.execute("INSERT INTO parallel_rpc_probe (name) VALUES (:name)", {"name": name + ":pending"})
+        path = Path(marker)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({
+            "pid": getpid(), "backend": backend, "scratch": str(current.scratch()),
+        }))
+        temporary.replace(path)
+        await db.scalar("SELECT pg_sleep(:seconds)", {"seconds": seconds})
+    return backend
+
+def select(url, function_name, kwargs):
+    return process_url(**kwargs)
+"""
+
 
 def _wait_for(predicate, *, timeout=5):
     deadline = monotonic() + timeout
@@ -50,8 +77,9 @@ def _wait_for(predicate, *, timeout=5):
     pytest.fail("parallel RPC did not reach the expected state before its deadline")
 
 
-def test_cancel_postgres_rpc_rolls_back_only_its_call_and_returns_shared_pool(
-    postgres_database_engine, tmp_path: Path,
+@pytest.mark.parametrize("same_cell", [False, True])
+def test_cancel_postgres_rpc_preserves_prior_stage_and_returns_shared_pool(
+    postgres_database_engine, tmp_path: Path, same_cell,
 ) -> None:
     # The fixture's NullPool is a control connection; both calls use this one pool.
     engine = sa.create_engine(postgres_database_engine.url, pool_size=2, max_overflow=0)
@@ -60,7 +88,7 @@ def test_cancel_postgres_rpc_rolls_back_only_its_call_and_returns_shared_pool(
         connection.execute(sa.text("CREATE TABLE parallel_rpc_probe (name text PRIMARY KEY)"))
     source = tmp_path / "source"
     source.mkdir()
-    (source / "router.py").write_text("def select(url, function_name, kwargs): return True\n")
+    (source / "router.py").write_text(_ROUTER if same_cell else "def select(url, function_name, kwargs): return True\n")
     (source / "frontend.py").write_text(_FRONTEND)
     resources = build_host_resources(
         session_factory=sessions,
@@ -72,7 +100,6 @@ def test_cancel_postgres_rpc_rolls_back_only_its_call_and_returns_shared_pool(
             site_ai_authoring_proxy_pool_json=SecretStr('{"routes":[]}'),
         ),
     )
-    # Two packages run concurrently, each in its own resident Cell.
     runtime = PackageRuntime(
         lambda package: RuntimeSnapshot(package, source, "parallel-rpc-postgres"),
         environment_factory=production_environment_factory(resources),
@@ -81,7 +108,8 @@ def test_cancel_postgres_rpc_rolls_back_only_its_call_and_returns_shared_pool(
     )
 
     def execute(name, seconds, package=0):
-        return runtime.call(package, "frontend", "write", {
+        entry, function = ("router", "process_url") if same_cell else ("frontend", "write")
+        return runtime.call(0 if same_cell else package, entry, function, {
             "name": name, "seconds": seconds, "marker": str(tmp_path / f"{name}.json"),
         })
 
@@ -105,7 +133,7 @@ def test_cancel_postgres_rpc_rolls_back_only_its_call_and_returns_shared_pool(
             completed = executor.submit(execute, "completed", 1, 1)
             second = _wait_for(lambda: observation("completed"))
             _wait_for(lambda: sleeping(second["backend"]))
-            assert first["pid"] != second["pid"]
+            assert (first["pid"] == second["pid"]) == same_cell
             assert first["backend"] != second["backend"]
             assert engine.pool.checkedout() == 2
             assert runtime.status_snapshot()["active_count"] == 2
@@ -119,18 +147,20 @@ def test_cancel_postgres_rpc_rolls_back_only_its_call_and_returns_shared_pool(
 
         assert runtime.status_snapshot()["active_count"] == 0
         cells = runtime.status_snapshot()["cells"]
-        assert [(cell["package_id"], cell["state"]) for cell in cells] == [(1, "idle")]
+        expected_cells = [(0, "idle")] if same_cell else [(0, "idle"), (1, "idle")]
+        assert [(cell["package_id"], cell["state"]) for cell in cells] == expected_cells
         assert engine.pool.checkedout() == 0
         assert engine.pool.checkedin() == 2
         assert not Path(first["scratch"]).exists()
         assert not Path(second["scratch"]).exists()
         with engine.connect() as connection:
-            assert connection.scalars(sa.text("SELECT name FROM parallel_rpc_probe")).all() == ["completed"]
+            expected = ["cancelled", "completed", "completed:pending"] if same_cell else ["cancelled", "completed"]
+            assert connection.scalars(sa.text("SELECT name FROM parallel_rpc_probe ORDER BY name")).all() == expected
             assert connection.scalar(sa.text("SELECT 1")) == 1
         assert engine.pool.checkedout() == 0
-        # The cancelled package's next call gets a new Cell and commits normally.
+        # Cooperative cancellation leaves the Cell available for its next call.
         execute("after", 0)
-        assert observation("after")["pid"] not in {first["pid"], second["pid"]}
+        assert observation("after")["pid"] == first["pid"]
     finally:
         runtime.close()
         resources.close()

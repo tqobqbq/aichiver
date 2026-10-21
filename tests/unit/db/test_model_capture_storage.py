@@ -28,6 +28,8 @@ def test_archive_capture_rows_store_only_finalized_capture_facts() -> None:
         "content_type_code",
         "http_status",
         "final_url_override",
+        "error_kind",
+        "error_message",
     ]
     post_capture = Base.metadata.tables["post_captures"]
     assert list(post_capture.c.keys()) == [
@@ -38,6 +40,8 @@ def test_archive_capture_rows_store_only_finalized_capture_facts() -> None:
         "content_type_code",
         "http_status",
         "final_url_override",
+        "error_kind",
+        "error_message",
     ]
     for table in (get_capture, post_capture):
         assert {"status", "trigger_type", "created_at", "updated_at"}.isdisjoint(
@@ -46,6 +50,9 @@ def test_archive_capture_rows_store_only_finalized_capture_facts() -> None:
         assert table.c.id.autoincrement is False
         assert table.c.id.server_default is None
         assert not table.foreign_keys
+    assert get_capture.c.artifact_id.nullable
+    assert post_capture.c.response_artifact_id.nullable
+    assert not post_capture.c.request_artifact_id.nullable
 
 
 def test_fresh_schema_keeps_only_query_backed_archive_indexes() -> None:

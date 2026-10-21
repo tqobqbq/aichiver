@@ -1,12 +1,11 @@
-"""Read-only learning status projections shared by default package hooks."""
+"""Read-only learning status projections for host webpage analysis."""
 
 from __future__ import annotations
 
-from .. import learning
-from ..learning import KeywordMatcherSnapshot, LearningLineageSnapshot
+from site_package_sdk.learning import KeywordMatcherSnapshot, LearningLineageSnapshot
 
 
-def operation_learning_snapshot() -> LearningLineageSnapshot | None:
+def operation_learning_snapshot(learning) -> LearningLineageSnapshot | None:
     """Read the call-frozen learning status, failing open when unavailable."""
 
     try:

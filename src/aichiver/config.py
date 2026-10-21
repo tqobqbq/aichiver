@@ -62,6 +62,7 @@ class Settings(ClientSettings):
     port: int = 8000
     replay_origin: str = "http://replay.localhost:8000"
     package_render_origin: str = "http://package-render.localhost:8000"
+    package_render_maintenance_body: str = "This page is temporarily unavailable while its script is being updated."
 
     database_url: str = (
         "postgresql+psycopg://aichiver_app:change-me@localhost:5432/aichiver"

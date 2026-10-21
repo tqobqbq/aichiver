@@ -26,7 +26,7 @@ _POLICY_STATE = '{"profile":"policy-test-v1"}'
 
 def _learning(*, failure: PolicyError | None = None) -> CoordinatorLearningRuntime:
     return CoordinatorLearningRuntime(
-        policy=None if failure else load_topic_learning_policy(),
+        policy=None if failure else replace(load_topic_learning_policy(), mode=LearningMode.DISABLED),
         checkpoint_store=None,
         families=None,
         checkpoint_every_updates=1,
@@ -158,6 +158,7 @@ def test_status_distinguishes_missing_and_invalid_checkpoints(tmp_path: Path) ->
             "error_kind": "JSONDecodeError",
         },
         {"family": "html_link_one_hop_expansion", "state": "missing"},
+        {"family": "html_link_discovery", "state": "missing"},
     ]
 
 

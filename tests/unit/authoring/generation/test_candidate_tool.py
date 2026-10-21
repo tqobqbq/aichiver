@@ -50,6 +50,23 @@ def test_sdk_help_describes_host_owned_return_records_without_importing_them() -
         sdk_reference("types.MissingRecord")
 
 
+def test_auth_help_exposes_storage_types_and_local_login_callbacks() -> None:
+    from aichiver.authoring.sdk_reference import sdk_reference
+
+    assert "auth" in sdk_reference()["topics"]
+    methods = sdk_reference("auth")["interfaces"]
+    assert set(methods) == {
+        "auth.list_accounts", "auth.get_credentials", "auth.set_credentials",
+        "auth.get_cookies", "auth.set_cookies", "auth.delete_account", "auth.ensure_login",
+    }
+    assert "username:" in methods["auth.set_credentials"]
+    assert "check_login:" in methods["auth.ensure_login"]
+    assert "password:" in sdk_reference("types.Credentials")["interfaces"]["types.Credentials"]
+    assert "has_password:" in sdk_reference("types.AccountInfo")["interfaces"]["types.AccountInfo"]
+    for method in ("http.get_cookies", "http.set_cookies"):
+        assert "proxy_route:" in sdk_reference(method)["interfaces"][method]
+
+
 def _run(candidate: Path) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     environment["AICHIVER_CANDIDATE_ROOT"] = str(candidate)
@@ -85,8 +102,10 @@ def test_candidate_tool_checks_entry_files_without_executing_package_code(tmp_pa
 
     assert completed.returncode == 0
     assert completed.stderr == ""
-    assert payload == {"status": "ok", "frontend": None}
+    assert payload == {"status": "ok", "frontend": None, "site_notes": False}
     assert not list(candidate.rglob("__pycache__"))
+    (candidate / "SITE_NOTES.md").write_text("# Notes\n", encoding="utf-8")
+    assert json.loads(_run(candidate).stdout)["site_notes"] is True
 
 
 @pytest.mark.parametrize(

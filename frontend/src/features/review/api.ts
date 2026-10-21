@@ -28,6 +28,7 @@ export const reviewApi = {
       id: number | null;
       url_id: number;
       label: PageLabelPayload['label'];
+      discovery: PageLabelPayload['discovery'];
       source: 'human';
     }>('/api/topic-review/labels', payload),
   llmLabelsBatch: (cursor: string | null = null, limit = 25) =>

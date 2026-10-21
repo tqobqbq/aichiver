@@ -20,7 +20,7 @@ def committed_intents(tmp_path, postgres_session_factory):
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
     intents = {}
     with postgres_session_factory.begin() as db:
-        db.add(SiteAiPackage(id=0, is_active=True))
+        db.add(SiteAiPackage(id=0))
         db.flush()
         artifact = store_artifact(db, b"capture lock reference", storage=storage)
         text_plain = content_type_code(db, "text/plain")

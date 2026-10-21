@@ -87,8 +87,8 @@ completed/failed 的 apex 计数与自动 authoring 阈值判断共用调用方�
 ## Discovery、Learning 与 fast selection
 
 `urls.submit/submit_many` 先规范化和去重，再由目标 package 返回 exact bool admission。同 package 的 URL 由宿主
-一次回调本 Cell 批量判断；跨 package 时宿主为每个目标 package 发起一次 `admission` 调用，进入其 FIFO 并在其 Cell
-中执行，目标事务独立。未知 apex 先由 Package 0 准入。
+一次回调本 Cell 批量判断；跨 package 时宿主为每个目标 package 发起一次只读 `admission` 调用，不等待其写调用的 FIFO，
+在其 Cell 中执行，目标事务独立。未知 apex 先由 Package 0 准入，黑名单主域直接拒绝。
 
 默认 HTML helper 将整页 references 一次交给 `submit_discovered_html`，完成 target admission、批量预测、普通准入、
 至多一次 fast 选择和统一持久化。assets 使用单独评分。disabled 模式保留目标准入的高召回路径，不调用模型；

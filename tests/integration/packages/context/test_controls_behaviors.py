@@ -36,7 +36,6 @@ def direct_control_session(
         session.add(
             SiteAiPackage(
                 id=7,
-                is_active=True,
                 current_commit_oid="c" * 40,
             )
         )

@@ -18,6 +18,7 @@ from aichiver.request_identity import render_http_content_type
 from aichiver.config import Settings
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.contracts import (
+    CallDeferred,
     PackageCellCrashed,
     PackageCallFailed,
     PackageRevisionChanged,
@@ -83,7 +84,7 @@ def _client(
     monkeypatch.setattr(routes_package_render, "get_settings", lambda: settings)
     session = MagicMock()
     session.execute.return_value.one_or_none.return_value = SimpleNamespace(
-        site_ai_package_id=12, current_commit_oid="a" * 40
+        site_ai_package_id=12, current_commit_oid="a" * 40, blacklisted=False,
     )
     app = FastAPI()
     app.state.resources = SimpleNamespace(package_runtime=runtime)
@@ -94,6 +95,33 @@ def _client(
 
     app.dependency_overrides[db_session] = override_session
     return TestClient(app, base_url=base_url), session
+
+
+def test_modifying_route_returns_custom_maintenance_body(monkeypatch):
+    runtime = _Runtime(CallDeferred("modifying"))
+    client, _ = _client(monkeypatch, runtime=runtime, base_url="http://package.example:8000")
+    monkeypatch.setattr(routes_package_render, "get_settings", lambda: _settings(
+        package_render_maintenance_body="脚本维护中，请稍后访问。",
+    ))
+    monkeypatch.setattr(archive_queries, "execution_selection", lambda *a, **kw: _selection(kind="get", capture_id=7))
+    response = client.get("/package-render/get/7", params={"url": URL})
+    assert response.status_code == 503
+    assert response.content == "脚本维护中，请稍后访问。".encode()
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("commit", [None, "b" * 40])
+def test_package_zero_render_pins_deployment_or_published_revision(monkeypatch, commit):
+    runtime = _Runtime(RenderResult.html("rendered"))
+    client, session = _client(monkeypatch, runtime=runtime, base_url="http://package.example:8000")
+    session.execute.return_value.one_or_none.return_value = SimpleNamespace(
+        site_ai_package_id=0, current_commit_oid=commit, blacklisted=False,
+    )
+    monkeypatch.setattr(archive_queries, "execution_selection",
+                        lambda *a, **kw: _selection(kind="get", capture_id=7))
+    response = client.get("/package-render/get/7", params={"url": URL})
+    assert response.status_code == 200
+    assert runtime.calls[0]["expected_revision"] == (commit or "deployment")
 
 
 def test_app_origin_returns_cross_origin_sandbox_wrapper_without_dispatch(
@@ -394,7 +422,7 @@ def test_render_rejects_active_package_without_current_commit(
         base_url="http://package.example:8000",
     )
     session.execute.return_value.one_or_none.return_value = SimpleNamespace(
-        site_ai_package_id=-5, current_commit_oid=None
+        site_ai_package_id=-5, current_commit_oid=None, blacklisted=False,
     )
     monkeypatch.setattr(
         archive_queries,
@@ -406,4 +434,29 @@ def test_render_rejects_active_package_without_current_commit(
 
     assert response.status_code == 409
     assert response.json() == {"detail": "render_binding_changed"}
+    assert runtime.calls == []
+
+
+def test_blacklisted_apex_keeps_its_archive_but_renders_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _Runtime(RenderResult.html("unused"))
+    client, session = _client(
+        monkeypatch,
+        runtime=runtime,
+        base_url="http://package.example:8000",
+    )
+    session.execute.return_value.one_or_none.return_value = SimpleNamespace(
+        site_ai_package_id=0, current_commit_oid=None, blacklisted=True,
+    )
+    monkeypatch.setattr(
+        archive_queries,
+        "capture_selection",
+        lambda *_args, **_kwargs: _selection(kind="get", capture_id=7),
+    )
+
+    response = client.get("/package-render/get/7", params={"url": URL})
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "capture_not_found"}
     assert runtime.calls == []

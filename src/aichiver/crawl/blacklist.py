@@ -1,8 +1,6 @@
-"""Apex-domain blacklist loaded once from PostgreSQL at startup."""
+"""Live apex-domain blacklist, read in the current SDK operation."""
 
 from __future__ import annotations
-
-from collections.abc import Iterable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -12,22 +10,18 @@ from aichiver.url_identity import canonical_wire_url, extract_apex_domain
 
 
 class ApexBlacklist:
-    """Immutable set of blocked apex hostnames; database edits apply on restart."""
+    """Committed changes apply to the next check, including resident packages."""
 
-    __slots__ = ("_apexes",)
+    __slots__ = ("_session",)
 
-    def __init__(self, apexes: Iterable[str] = ()) -> None:
-        self._apexes = frozenset(apexes)
-
-    @classmethod
-    def load(cls, db: Session) -> ApexBlacklist:
-        return cls(db.scalars(
-            select(ApexDomain.apex_hostname)
-            .join(ApexBlacklistEntry, ApexBlacklistEntry.apex_domain_id == ApexDomain.id)
-        ))
+    def __init__(self, session: Session) -> None:
+        self._session = session
 
     def matches(self, url: str) -> bool:
-        return extract_apex_domain(canonical_wire_url(url)) in self._apexes
+        hostname = extract_apex_domain(canonical_wire_url(url))
+        return self._session.scalar(select(ApexBlacklistEntry.apex_domain_id).join(
+            ApexDomain, ApexDomain.id == ApexBlacklistEntry.apex_domain_id,
+        ).where(ApexDomain.apex_hostname == hostname)) is not None
 
 
 __all__ = ["ApexBlacklist"]

@@ -78,14 +78,14 @@
 | 位置 | 证据 | 建议 |
 | --- | --- | --- |
 | 原 `src/aichiver/authoring/inputs.py` 第 13 行 `forbidden_terms`；[factory.py](../src/aichiver/authoring/factory.py) 第 35 行 | 字段仅被组装、规范化、去重和测试，没有 Prompt 或其它业务读取者 | 删除字段、组装逻辑和专门维持该字段的测试；剩下仅承载 subject 的包装类也可合并到输入组装处 |
-| [packages/context/urls.py](../src/aichiver/packages/context/urls.py) 第 116、135 行的 `source_page_score` 参数；[SDK discovery](../src/site_package_sdk/defaults/discovery.py) 第 71 行附近的包装 | 宿主 `submit_discovered_html` 接收并继续传递该值，内部算法不使用它 | 删除这一段宿主/RPC 参数。链接特征和 asset 评分使用的 source score 仍保留 |
+| [packages/context/urls.py](../src/aichiver/packages/context/urls.py) 第 116、135 行的 `source_page_score` 参数；[SDK discovery](../src/aichiver/crawl/analysis/discovery.py) 第 71 行附近的包装 | 宿主 `submit_discovered_html` 接收并继续传递该值，内部算法不使用它 | 删除这一段宿主/RPC 参数。链接特征和 asset 评分使用的 source score 仍保留 |
 | [lexical.py](../src/aichiver/extract/primitives/lexical.py) 第 324、330 行 | `_cluster_has_word_content`、`_compact_run` 在当前仓库无调用者 | 直接删除两个函数及随后确实无用的局部辅助定义 |
 
 “无消费者”结论来自生产代码、测试、脚本、benchmark 和未忽略实验代码的引用检索。没有把 SDK 延迟导出的公共函数或 benchmark 在用的能力误算为死代码。
 
 ### S05：Asset 评分保留了没人使用的扩展参数与结果明细
 
-位置：[asset_scoring.py](../src/aichiver/learning/discovery/asset_scoring.py) 第 38、55、132 行；调用者是 [discovery.py](../src/site_package_sdk/defaults/discovery.py) 的 `_asset_candidates`。
+位置：[asset_scoring.py](../src/aichiver/learning/discovery/asset_scoring.py) 第 38、55、132 行；调用者是 [discovery.py](../src/aichiver/crawl/analysis/discovery.py) 的 `_asset_candidates`。
 
 所有生产调用都省略 `estimated_bytes`，因此 `_size_penalty` 及该参数的验证只由测试触发。`AssetScore` 返回八个字段，生产只读取 `.score`；`raw_score`、各分项与 `scorer_version` 没有业务消费者。其 `__post_init__` 还重新 clamp，验证刚刚由同一函数算出的结果。
 
@@ -106,7 +106,7 @@
 | 位置 | 当前问题 | 精简方式 |
 | --- | --- | --- |
 | [review_payloads.py](../src/aichiver/crawl/learning/review_payloads.py) 第 16–102 行 | 参数普遍标成 `object`，对实际 `GetUrl`、`GetUrlState`、`PageFeatureExtraction` 大量 `getattr`、`int(... or 0)`、`str`、`bool`；内部字段漏接时静默变成零或空值 | 改成实际类型和直接字段访问；保留 `page_features is None`、nullable one-hop score 等真实可选值 |
-| [SDK discovery.py](../src/site_package_sdk/defaults/discovery.py) 第 184 行 `_validate_submission_batch` | `urls.submit_many` 的唯一宿主实现已经创建 `UrlSubmissionResult` 列表，SDK 再查列表、长度和逐项精确类型 | 删除对宿主自身返回值的验证；不会因此删除网页 URL 或 Package admission 语义检查 |
+| [SDK discovery.py](../src/aichiver/crawl/analysis/discovery.py) 第 184 行 `_validate_submission_batch` | `urls.submit_many` 的唯一宿主实现已经创建 `UrlSubmissionResult` 列表，SDK 再查列表、长度和逐项精确类型 | 删除对宿主自身返回值的验证；不会因此删除网页 URL 或 Package admission 语义检查 |
 | 同文件第 196 行 `_document_base` | 对已知 parser 对象检查 `css_first` 是否可调用、attributes 是否 dict | 使用实际 parser 类型；保留没有 `<base>`、空 href、非 HTTP scheme 等外部 HTML 分支 |
 | [infra/browser.py](../src/aichiver/infra/browser.py) 第 190 行附近 | 已取得 Playwright 对象，仍反射检查 `chromium.launch` 是否存在且可调用 | 直接调用标准 API；保留启动失败、取消和资源清理 |
 | [topic/features.py](../src/aichiver/learning/topic/features.py) 第 464 行 `_dom_evidence`；[model/families.py](../src/aichiver/learning/model/families.py) 第 284 行 `_calibration_reliability` | 检查自己生成的 DOM/telemetry 结构，缺字段再提供默认值 | 明确内部数据形状，直接消费；无数据分支按业务条件表达 |

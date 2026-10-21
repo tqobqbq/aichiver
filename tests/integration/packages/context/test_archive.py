@@ -25,9 +25,7 @@ from aichiver.db.models import (
 )
 
 from aichiver.request_identity import (
-    normalize_http_body_identity,
     normalize_request_identity,
-    render_http_content_type,
 )
 
 from aichiver.packages.context.archive import DirectArchive
@@ -46,7 +44,7 @@ def postgres_direct_archive(
     tmp_path,
 ) -> DirectArchive:
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
-    postgres_session.add(SiteAiPackage(id=0, is_active=True))
+    postgres_session.add(SiteAiPackage(id=0))
     postgres_session.flush()
     return DirectArchive(
         postgres_session,
@@ -175,10 +173,6 @@ def test_direct_archive_postgresql_post_multipart_graph_and_replay(
         response.request_content_type or "application/octet-stream",
         request_body,
     )
-    expected_response = normalize_http_body_identity(
-        response.content_type or "application/octet-stream",
-        response_body,
-    )
 
     capture = postgres_direct_archive.store(response).capture
 
@@ -204,16 +198,14 @@ def test_direct_archive_postgresql_post_multipart_graph_and_replay(
         storage.get_bytes(selection.request_artifact.id, selection.request_artifact.size_bytes)
         == expected_request.body
     )
-    assert storage.get_bytes(selection.artifact.id, selection.artifact.size_bytes) == expected_response.body
+    assert storage.get_bytes(selection.artifact.id, selection.artifact.size_bytes) == response_body
 
     replayed = postgres_direct_archive.read(
         url="https://forms.example/search",
         capture=capture,
     )
-    assert replayed.body == expected_response.body
-    assert replayed.content_type == render_http_content_type(
-        expected_response.content_type,
-    )
+    assert replayed.body == response_body
+    assert replayed.content_type == response.content_type
     assert replayed.status_code == 201
     assert replayed.final_url == "https://forms.example/results"
     assert "headers" not in PostCapture.__table__.c
@@ -260,7 +252,7 @@ def test_direct_archive_postgresql_late_failure_rolls_back_entire_savepoint(
             postgres_session.scalar(sa.select(sa.func.count()).select_from(model)) == 0
         )
     postgres_session.add(
-        SiteAiPackage(id=1, is_active=True, current_commit_oid="package-1-commit")
+        SiteAiPackage(id=1, current_commit_oid="package-1-commit")
     )
     postgres_session.flush()
     assert postgres_session.get(SiteAiPackage, 1) is not None
@@ -272,7 +264,7 @@ def test_direct_archive_postgresql_store_follows_root_rollback(
 ) -> None:
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
     with postgres_session_factory() as setup:
-        setup.add(SiteAiPackage(id=0, is_active=True))
+        setup.add(SiteAiPackage(id=0))
         setup.commit()
 
     with postgres_session_factory() as writer:

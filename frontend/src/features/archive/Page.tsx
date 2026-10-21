@@ -162,7 +162,7 @@ export const ArchivePage = () => {
                   <button type="button" key={`${capture.kind}-${capture.id}`} className={selectedCapture?.kind === capture.kind && selectedCapture.id === capture.id ? 'selected' : ''} onClick={() => setSelectedCapture(capture)}>
                     <span className="timeline-dot" />
                     <span className="timeline-main"><strong>{formatTimestamp(capture.finished_at)}</strong><small>{capture.final_url ?? selectedUrl}</small>{capture.kind === 'post' ? <small>{capture.request_content_type ?? 'Unknown Content-Type'} · {capture.request_body_digest ?? 'No request digest'}</small> : null}</span>
-                    <span className="timeline-meta"><span>{capture.kind.toUpperCase()} #{capture.id}</span><span>HTTP {capture.http_status ?? 'n/a'}</span></span>
+                    <span className="timeline-meta"><span>{capture.kind.toUpperCase()} #{capture.id}</span><span>HTTP {capture.http_status ?? 'n/a'}</span>{capture.error_kind ? <span>Failed: {capture.error_kind}</span> : null}</span>
                   </button>
                 ))}
               </div>

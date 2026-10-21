@@ -79,7 +79,7 @@ def test_fresh_baseline_installs_exact_identity_sequences(
     with postgres_engine.begin() as connection:
         assert _owned_sequence_policy(connection) == {
             "apex_domains.id": int32,
-            "artifact_files.id": ("i", "d", 1, 1, 1),
+            "artifact_files.id": ("i", "d", 0, 0, 1),
             "content_type_codes.id": (
                 "i",
                 "d",
@@ -87,12 +87,14 @@ def test_fresh_baseline_installs_exact_identity_sequences(
                 SIGNED_INT16_MIN,
                 1,
             ),
+            "capture_requests.id": int32,
+            "runtime_failure_events.id": ("i", "d", -(1 << 63), -(1 << 63), 1),
             "crawl_plans.id": int32,
             "full_domains.id": int32,
             "get_urls.id": ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1024),
             "llm_jobs.id": int32,
             "post_urls.id": ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1024),
-            "site_ai_packages.id": int32,
+            "site_ai_packages.id": ("i", "d", 0, 0, 1),
             "topic_page_labels.id": int32,
         }
         assert connection.scalar(
@@ -105,4 +107,7 @@ def test_fresh_baseline_installs_exact_identity_sequences(
             sa.text(
                 "INSERT INTO artifact_files (written_bytes) VALUES (0) RETURNING id"
             )
-        ) == 1
+        ) == 0
+        assert connection.scalar(
+            sa.text("INSERT INTO site_ai_packages DEFAULT VALUES RETURNING id")
+        ) == 0

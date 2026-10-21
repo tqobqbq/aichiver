@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+import asyncio
+import inspect
+from types import SimpleNamespace
 
 from site_package_sdk.rpc import Call, bind_call, bind_client
 
@@ -19,6 +22,9 @@ class FakeHost:
     def call(self, name: str, /, *args: object, **kwargs: object) -> object:
         self.calls.append((name, args, kwargs))
         return self.handlers[name](*args, **kwargs)
+
+    async def acall(self, name, /, *args, **kwargs):
+        return self.call(name, *args, **kwargs)
 
     def names(self) -> list[str]:
         return [name for name, _args, _kwargs in self.calls]
@@ -51,3 +57,13 @@ def sdk_call(
             yield host
     finally:
         bind_client(None)
+
+
+def run(value):
+    return asyncio.run(value) if inspect.isawaitable(value) else value
+
+
+def analysis_context():
+    from site_package_sdk import archive, learning, urls
+    return SimpleNamespace(archive=archive, learning=learning, urls=urls,
+                           stages=SimpleNamespace(call=lambda method, invoke: invoke()))

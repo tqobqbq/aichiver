@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 from aichiver.archive.artifacts.health import build_artifact_storage_health
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.db.bootstrap import bootstrap_complete
-from aichiver.db.models import GetUrl, GetUrlState, SiteAiPackage
+from aichiver.db.models import GetUrl, GetUrlState
+from aichiver.packages.routing import package_state
 from aichiver.db.schema import FINAL_SCHEMA_REVISION
 
 
@@ -20,9 +21,7 @@ def build_readiness_snapshot(
     checks = {"db_schema_ready": db_schema["status"] == "ready"}
     if checks["db_schema_ready"]:
         checks["artifact_bootstrap_ready"] = bootstrap_complete(db, storage=storage)
-        checks["default_package_active"] = db.scalar(
-            select(SiteAiPackage.is_active).where(SiteAiPackage.id == 0)
-        ) is True
+        checks["default_package_active"] = package_state(db, 0) == "ready"
         if deep:
             checks["frontier_state_complete"] = not db.scalar(
                 select(

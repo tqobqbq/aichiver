@@ -89,7 +89,8 @@ def test_schema_reset_refuses_to_run_when_serve_owns_leadership(
 
 def test_replay_capture_remains_an_offline_read(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     db = object()
-    selection = object()
+    from types import SimpleNamespace
+    selection = SimpleNamespace(capture=SimpleNamespace(error_kind=None))
 
     @contextmanager
     def sessions():
@@ -104,7 +105,7 @@ def test_replay_capture_remains_an_offline_read(monkeypatch: pytest.MonkeyPatch,
         lambda session, **identity: lookups.append((session, identity)) or selection,
     )
     monkeypatch.setattr(
-        "aichiver.archive.replay.capture_lookup.read_selection_bytes",
+        "aichiver.archive.replay.capture_lookup.read_decoded_selection_bytes",
         lambda chosen, *, storage: b"<html>archived</html>" if (chosen, storage) == (selection, "storage") else b"",
     )
 

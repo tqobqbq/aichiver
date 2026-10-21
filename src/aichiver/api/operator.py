@@ -14,14 +14,13 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import delete, text, update
 
-from site_package_sdk import CaptureRef
 from aichiver.api.origin import same_origin
 from aichiver.db.models import GetUrlState, SweepState
 from aichiver.learning.topic.profile import TopicProfile, load_topic_profile
 from aichiver.config import get_settings
-from aichiver.packages.context.packages import url_package_id
 from aichiver.packages.contracts import PackageRuntimeError
 from aichiver.authoring.state import (
+    STATE_DRAINING,
     STATE_GENERATING,
     STATE_QUEUED,
     STATE_VALIDATING,
@@ -146,11 +145,14 @@ def run_topic(payload: RunTopicRequest, request: Request) -> dict[str, object]:
     with _controlled(request, payload.max_seconds) as (resources, deadline):
         profile = load_topic_profile(get_settings())
         phases: dict[str, object] = {}
+        jobs: set[int] = set()
         if payload.seed:
             phases["seed"] = _seed(
                 resources, profile, reset=payload.reset, deadline=deadline
             )
-        jobs: set[int] = set()
+            jobs.update(int(item["result"]["automatic_authoring_job_id"])
+                        for item in phases["seed"]["seeds"]
+                        if item["result"].get("automatic_authoring_job_id") is not None)
         phases["crawl"] = _crawl(
             resources, deadline=deadline, max_iterations=payload.max_iterations,
             automatic_jobs=jobs,
@@ -186,15 +188,11 @@ def _seed(
             break
         url = canonical_wire_url(seed.url)
         with resources.session_factory() as db:
-            package_id = url_package_id(db, url)
-        result = resources.package_runtime.call(
-            package_id, "router", "capture_url", {"url": url},
-            url=url, timeout=_remaining(deadline),
-        )
+            identity = resources.capture_requests.submit(db, url=url, max_seconds=_remaining(deadline))
+            result = resources.capture_requests.execute(db, identity, deadline_monotonic=deadline)
         results.append({
             **seed.metadata(),
-            "result": result.to_public_json() if isinstance(result, CaptureRef)
-            else jsonable_encoder(result),
+            "result": jsonable_encoder(result),
         })
     return {
         "topic": profile.canonical_name, "reset": reset,
@@ -273,7 +271,7 @@ def _authoring(
         while True:
             with resources.session_factory() as db:
                 job = AuthoringJobRepository(db).get_job(job_id)
-            if job.state not in {STATE_QUEUED, STATE_GENERATING, STATE_VALIDATING}:
+            if job.state not in {STATE_QUEUED, STATE_DRAINING, STATE_GENERATING, STATE_VALIDATING}:
                 break
             if time.monotonic() >= deadline:
                 break
@@ -293,6 +291,7 @@ def _remaining(deadline: float) -> float:
 _RESET_URL_STATE_VALUES = {
     "score": 0,
     "topic_score": 0,
+    "discovery_score": None,
     "uncertainty": 100,
     "suppression_reason": None,
     "last_processing_attempted_at": None,

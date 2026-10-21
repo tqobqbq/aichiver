@@ -10,6 +10,7 @@ from aichiver.db.enums import (
     GetUrlErrorKind,
     LlmOperation,
     LlmState,
+    PageDiscoveryLabel,
     PageLabelSource,
     TopicPageLabel,
 )
@@ -32,6 +33,7 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "get_captures.content_type_code",
         "get_captures.http_status",
         "get_url_states.last_http_status",
+        "get_url_states.discovery_score",
         "get_url_states.one_hop_score",
         "get_url_states.processing_consecutive_failures",
         "get_url_states.score",
@@ -45,9 +47,11 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "sweep_state.id",
     },
     SignedInt32: {
+        "capture_requests.id",
+        "capture_requests.url_id",
+        "capture_requests.full_domain_id",
         "apex_blacklist.apex_domain_id",
         "apex_domains.id",
-        "apex_domains.pending_site_ai_package_id",
         "apex_domains.site_ai_package_id",
         "apex_rate_limit_windows.duration_seconds",
         "apex_rate_limit_windows.used_cost",
@@ -71,9 +75,13 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "llm_jobs.id",
         "llm_jobs.review_rounds",
         "llm_jobs.target_package_id",
+        "llm_jobs.wait_for_apex_id",
         "post_captures.url_id",
         "post_urls.full_domain_id",
         "post_urls.id",
+        "runtime_failure_events.apex_domain_id",
+        "runtime_failure_events.diagnosis_job_id",
+        "runtime_failure_events.package_id",
         "site_ai_authoring_policy.failure_weight",
         "site_ai_authoring_policy.success_weight",
         "site_ai_packages.id",
@@ -92,8 +100,10 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "post_captures.id",
         "post_captures.request_artifact_id",
         "post_captures.response_artifact_id",
+        "runtime_failure_events.id",
         "sweep_state.cursor",
         "sweep_state.fixed_tail",
+        "topic_page_labels.capture_id",
     },
 }
 
@@ -101,20 +111,27 @@ EXPECTED_CODED_ENUM_COLUMNS = {
     "apex_domains.status": ApexDomainStatus,
     "get_url_states.last_fetch_error_kind": GetUrlErrorKind,
     "get_url_states.last_processing_error_kind": GetUrlErrorKind,
+    "get_captures.error_kind": GetUrlErrorKind,
+    "post_captures.error_kind": GetUrlErrorKind,
     "llm_jobs.operation": LlmOperation,
     "llm_jobs.state": LlmState,
     "topic_page_labels.label": TopicPageLabel,
+    "topic_page_labels.discovery": PageDiscoveryLabel,
     "topic_page_labels.source": PageLabelSource,
 }
 
 EXPECTED_PROJECT_SECOND_COLUMNS = {
     False: {
+        "capture_requests.created_at",
+        "capture_requests.next_attempt_at",
         "crawl_plans.last_run_at",
         "get_url_states.last_fetch_attempted_at",
         "get_url_states.last_fetch_success_at",
         "get_url_states.last_processing_attempted_at",
         "get_url_states.last_processing_success_at",
         "sweep_state.sweep_started_at",
+        "runtime_failure_events.occurred_at",
+        "runtime_failure_events.superseded_at",
         "topic_page_labels.created_at",
     },
     True: {
@@ -146,7 +163,7 @@ def test_every_persisted_time_point_uses_project_second() -> None:
                     defaults.add(identity)
 
     assert actual == EXPECTED_PROJECT_SECOND_COLUMNS
-    assert defaults == {"topic_page_labels.created_at"}
+    assert defaults == {"topic_page_labels.created_at", "runtime_failure_events.occurred_at", "capture_requests.created_at"}
 
 
 def test_generic_soft_delete_columns_are_absent() -> None:

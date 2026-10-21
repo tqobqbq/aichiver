@@ -42,12 +42,13 @@ frontier/periodic 由唯一 leader 普通写入、删除 authoring claim lease�
 
 2026-10-07 用户确认并授权本轮重构，替代 10-04 的每 run 独立进程模型（记录保留在
 [并行脚本与统一 RPC](2026-10-04-parallel-script-rpc-design.md)）。每个 package 至多一个常驻 Cell，绑定 exact revision；
-宿主按 apex 路由到 package，Cell 内 `router.py` 再路由。每个 package 一条 FIFO，空闲 Cell 按 LRU 软目标（默认 16）退役。
+宿主按 apex 路由到 package，Cell 内 `router.py` 再路由。每个 package 一条写调用 FIFO，空闲 Cell 按 LRU 软目标（默认 16）退役。
 Cell 从预导入 runtime/SDK 并 `gc.freeze()` 的专用模板进程 fork，宿主持有 pidfd；package 字节码写入 `runtime/pycache`。
 
 package 没有 ctx：入口只收关键字参数，宿主能力全部是作用于当前调用的 SDK 模块函数，调用 token 使已结束调用的请求被拒绝。
 脚本可调用的宿主函数只有一张 `@register` 表；learning、HTTP quota、跨 package admission 由宿主内部直接调用。
-discovery admission 按目标 package 批量。嵌套跨 package 调用在 FIFO 下的相互等待只在文档说明，不增加代码。
+discovery admission 按目标 package 批量。2026-10-21 起 render、admission 与 frontend.read 作为只读入口不进入 FIFO，
+嵌套跨 package 调用不再互相等待，见[宿主调用与生成流程决定](2026-10-21-host-call-authoring-and-prompt-decisions.md)。
 重资源仍只由宿主持有；事务、提交与停止语义不变，可信代码仍只通过 prompt 约定使用 SDK。
 
 取消立即开始 Cell 终止与宿主操作收尾；PostgreSQL/browser 可主动取消，同步 HTTP 等当前有界 I/O 结束后才能完成清理。
@@ -59,8 +60,8 @@ discovery admission 按目标 package 批量。嵌套跨 package 调用在 FIFO 
 - 单 worker `serve` 的 AppResources 唯一拥有 leadership、resident coordinator、PackageRuntime、workflow、authoring 和 learning；
   在线 CLI 经 operator HTTP API，API routes 不创建第二个 Runtime；候选 `--validate` 保留短命独立 Runtime/资源。
 - 事务语义保留 live 正常返回提交、validation 回滚、activation 与发布事实原子提交；
-  每 package FIFO 与常驻 Cell、空闲 LRU 软目标；取消按 run_id 定位一次调用，drain 等待该 package 已接受调用（含排队）
-  全部清理并退役 Cell。
+  每 package 写调用 FIFO 与常驻 Cell、只读入口并行、空闲 LRU 软目标；取消按 run_id 定位一次调用，drain 等待该 package
+  已接受调用（含排队）全部清理并退役 Cell。
 - 非零 source 以数据库 current commit 为准，Git refs 保持可达。Package 0 随应用发布，revision 固定为 `deployment`，没有源码摘要。
 - CaptureWriter 统一写入；manual GET/POST 和 seed 经 package，离线 replay 只读验证过的 Capture/Artifact。
 - frontier 为单 deque，ID 右入、fast 左入；fixed-tail adaptive sweep 保留。apex 计数与自动 authoring 判断在同一短事务结算。

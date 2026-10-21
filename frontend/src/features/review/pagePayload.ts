@@ -1,5 +1,6 @@
 import type {
   PageLabel,
+  DiscoveryLabel,
   PageLabelPayload,
   TopicReviewItem,
 } from './types';
@@ -11,16 +12,17 @@ export const canPersistPageLabel = (item: TopicReviewItem | null | undefined): b
   && item.page_evidence
 );
 
-export const pageLabelPayload = (item: TopicReviewItem, label: PageLabel): PageLabelPayload => {
+export const pageLabelPayload = (item: TopicReviewItem, label: PageLabel, discovery: DiscoveryLabel = 'unknown'): PageLabelPayload => {
   const observedCaptureId = item.observed_capture_id === null
     ? null
     : captureIdFromWire(item.observed_capture_id);
-  if (label !== 'abstain' && !canPersistPageLabel(item)) {
+  if ((label !== 'abstain' || discovery !== 'unknown') && !canPersistPageLabel(item)) {
     throw new Error('A persisted page label requires current bounded capture evidence.');
   }
   return {
     url_id: item.url_id,
     observed_capture_id: observedCaptureId,
     label,
+    discovery,
   };
 };

@@ -6,15 +6,22 @@ from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from aichiver.authoring.generation.capabilities import DirectAuthoringCapabilities
+from aichiver.authoring.generation.prompts import PROMPT_SECTIONS
 from aichiver.authoring.llm import LLMConfig, LLMResult, TurnMetrics
+from aichiver.authoring.execution_policy import default_execution_policy, Scene
 from aichiver.authoring.global_notes import GlobalNotesError
 from local_experiments.site_ai.round_inputs import freeze_round_inputs
 from local_experiments.site_ai.notes import frozen_notes_turn
+
+
+_SECTIONS = {
+    **PROMPT_SECTIONS, "role": "First authoring prompt", "validation_repair": "First repair prompt",
+}
 
 
 def _inputs(tmp_path: Path):
@@ -48,13 +55,26 @@ def _inputs(tmp_path: Path):
     service = SimpleNamespace(
         llm_config=LLMConfig("codex", **deployment),
         _turn_timeout_seconds=30,
-        executor=SimpleNamespace(),
+        executor=SimpleNamespace(policy=lambda: default_execution_policy(LLMConfig("codex", **deployment), 30)),
         direct_capabilities=capabilities,
-        build_prompt="First authoring prompt",
-        repair_prompt="First repair prompt",
+        prompt_sections=_SECTIONS,
         discovery_prompt=lambda *args, **kwargs: "First discovery prompt",
     )
     return repo, baseline, service, deployment
+
+
+def test_freeze_preserves_saved_scene_settings_and_profiles(tmp_path):
+    repo, baseline, service, _ = _inputs(tmp_path)
+    policy = service.executor.policy()
+    policy.scenes[Scene.INITIAL_GENERATION].session_mode = "resume"
+    policy.scenes[Scene.VALIDATION_REPAIR].review_mode = "none"
+    policy.profiles[0].extra_args = ["--full-auto"]
+    service.executor.policy = lambda: policy
+    frozen = freeze_round_inputs(service, repo_root=repo, source_baseline=baseline,
+                                 inputs_root=tmp_path / "inputs", initial_data={})
+    assert frozen.execution_policy == policy
+    policy.scenes[Scene.VALIDATION_REPAIR].review_mode = "manual"
+    assert service.executor.policy().scenes[Scene.VALIDATION_REPAIR].review_mode == "none"
 
 
 def test_round_uses_frozen_configuration_sources_tools_and_notes(tmp_path: Path) -> None:
@@ -75,8 +95,7 @@ def test_round_uses_frozen_configuration_sources_tools_and_notes(tmp_path: Path)
     data["captures"][0]["capture_id"] = 2
 
     assert service.llm_config == LLMConfig("codex", "first-model", "high")
-    assert service.build_prompt == "First authoring prompt"
-    assert service.repair_prompt == "First repair prompt"
+    assert service.prompt_sections == _SECTIONS
     assert service.discovery_prompt() == "First discovery prompt"
     capabilities = service.direct_capabilities
     assert all(frozen.source_root in path.parents for path in capabilities.source_read_paths)
@@ -196,7 +215,7 @@ def test_restart_rejects_mismatched_round(tmp_path: Path, changed: str) -> None:
     if changed == "model":
         service.llm_config = LLMConfig("codex", "different-model", "high")
     elif changed == "prompt":
-        service.build_prompt = "Changed prompt"
+        service.prompt_sections = {"role": "Changed prompt"}
     else:
         options["initial_data"] = {"captures": [2]}
     with pytest.raises(ValueError, match="do not match"):
@@ -274,7 +293,7 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
     from aichiver.authoring.service import AuthoringService
     from aichiver.authoring.feedback import ValidationFeedback
     from aichiver.authoring.job_models import (
-        GenerationDisposition,
+        Submission,
         GenerationRequest,
         TargetKind,
     )
@@ -292,7 +311,9 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
     repo, baseline, setup, deployment = _inputs(tmp_path)
     database = Mock()
     database.get.return_value = SimpleNamespace(id=1, apex_hostname="example.test")
+    database.execute.return_value = MagicMock()
     database.execute.return_value.all.return_value = []
+    database.execute.return_value.__iter__.return_value = iter(())
     calls: list[dict[str, object]] = []
     adapters = []
 
@@ -303,7 +324,7 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
         def run(self, request):
             turn = {"workspace": request.workspace, "prompt": request.prompt, "continuation": request.continuation,
                     "model": request.config.model, "effort": request.config.effort,
-                    "phase": "discovery" if request.schema["properties"]["action"]["enum"] == ["generate", "skip"] else "authoring"}
+                    "phase": "discovery" if "blacklist" in request.schema["properties"]["action"]["enum"] else "authoring"}
             access = self.context
             sources = json.loads(access.environment["AICHIVER_SOURCE_PATHS_JSON"])
             notes = Path(access.environment["AICHIVER_APPROVED_KNOWLEDGE_ROOT"])
@@ -314,13 +335,13 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
                 "tool": Path(access.environment["AICHIVER_SITE_AI_AUTHORING_EVIDENCE_TOOL"]).read_text(),
             })
             if turn["phase"] == "discovery":
-                value = {"action": "generate", "reason": "create"}
+                value = {"action": "create", "package_id": None, "apex_id": None, "reason": "create"}
                 continuation = "discovery-session"
             else:
                 path = turn["workspace"] / "GLOBAL_NOTES.md"
                 calls[-1]["draft"] = path.read_text()
                 path.write_text("Round-local improvement\n")
-                value = {"action": "submit", "reason": "ready"}
+                value = {"action": "submit", "reason": "ready", "bind_apexes": []}
                 continuation = "authoring-session"
             return LLMResult(
                 value=value, continuation=continuation,
@@ -347,8 +368,7 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
         llm_config=setup.llm_config,
         turn_timeout_seconds=30,
         adapter_factory=adapter_factory,
-        build_prompt=setup.build_prompt,
-        repair_prompt=setup.repair_prompt,
+        prompt_sections=setup.prompt_sections,
         discovery_prompt=setup.discovery_prompt,
     )
     freeze_round_inputs(
@@ -376,11 +396,11 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
             deadline_monotonic=None,
         )
         with service.generation_conversation(authoring):
-            assert service.generate(request) is GenerationDisposition.READY
+            assert service.generate(request) == Submission()
             deployment.update(model="another-model", effort="medium")
             assert service.generate(replace(
                 request, validation_feedback=ValidationFeedback("RuntimeError", "validation failed"),
-            )) is GenerationDisposition.READY
+            )) == Submission()
     finally:
         service.close()
 
@@ -403,4 +423,8 @@ def test_service_discovery_authoring_and_repair_share_frozen_round_inputs(
     assert len(_copy_agent_audit(tmp_path / "runs", audit_root)) == 2
     assert len(list(audit_root.rglob("prompt-*.md"))) == 3
     assert len(list(audit_root.rglob("result.json"))) == 2
-    assert _provider_event_summary(audit_root)["event_type_counts"] == {"turn_completed": 3, "llm_profile_started": 3}
+    requests = [json.loads(path.read_text()) for path in audit_root.rglob("request-*.json")]
+    assert sorted(request["prompt"] for request in requests) == sorted(call["prompt"] for call in calls)
+    assert _provider_event_summary(audit_root)["event_type_counts"] == {
+        "turn_completed": 3, "llm_profile_started": 3, "llm_request_prepared": 3,
+    }

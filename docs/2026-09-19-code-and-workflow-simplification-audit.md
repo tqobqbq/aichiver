@@ -282,7 +282,7 @@ flowchart TD
 
 ### 20. 复用 HTML 解析，但保留不同文本算法的语义
 
-**证据：** SDK [defaults/discovery.py](../src/site_package_sdk/defaults/discovery.py) 的 decode_or_parse_hook 已产生 decoded_text 和 document；[defaults/page_value.py](../src/site_package_sdk/defaults/page_value.py) 又把字符串交给 [extract_page_features](../src/aichiver/learning/topic/features.py)，后续文本/DOM 特征会重新解析。
+**证据：** SDK [defaults/discovery.py](../src/aichiver/crawl/analysis/discovery.py) 的 decode_or_parse_hook 已产生 decoded_text 和 document；[defaults/page_value.py](../src/aichiver/crawl/analysis/page_value.py) 又把字符串交给 [extract_page_features](../src/aichiver/learning/topic/features.py)，后续文本/DOM 特征会重新解析。
 
 **建议：** 对输入范围和语义一致的解析，提供可复用的解析结果或明确的内部 extraction 入口。页面特征有 PAGE_MAX_DOCUMENT_CHARS 截断规则，不能直接把完整 DOM 替换进去并悄悄改变特征。
 

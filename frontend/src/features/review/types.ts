@@ -1,5 +1,5 @@
 export type PageLabel = 'strong' | 'weak' | 'irrelevant' | 'abstain';
-type PersistedPageLabel = Exclude<PageLabel, 'abstain'>;
+export type DiscoveryLabel = 'useful' | 'not_useful' | 'unknown';
 
 export interface KeywordMatch {
   term: string;
@@ -10,6 +10,7 @@ export interface KeywordMatch {
 interface PageProjection {
   d: number;
   e1: number | null;
+  discovery: number | null;
   v: number;
 }
 
@@ -63,6 +64,7 @@ export interface PageLabelPayload {
   url_id: number;
   observed_capture_id: string | null;
   label: PageLabel;
+  discovery: DiscoveryLabel;
 }
 
 export interface LLMBatchResult {
@@ -77,7 +79,8 @@ export interface LLMBatchResult {
 
 export interface TopicLabelRecord {
   id: number;
-  label: PersistedPageLabel;
+  label: PageLabel;
+  discovery: DiscoveryLabel;
   source: 'human' | 'llm';
   provider: string;
   model: string | null;

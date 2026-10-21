@@ -4,6 +4,8 @@ from unittest.mock import MagicMock
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from threading import Barrier, Event, get_ident
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from site_package_sdk import FeatureVector
@@ -83,7 +85,7 @@ def test_review_queue_serializes_reviewable_candidates() -> None:
                 "page_direct_model": None,
                 "current_projection": {
                     "d": 0.8,
-                    "e1": None,
+                    "e1": None, "discovery": None,
                     "v": 0.7,
                     "uncertainty": 0.2,
                 },
@@ -153,6 +155,89 @@ def test_llm_batch_uses_only_never_labeled_rows(monkeypatch) -> None:
     assert result["next_cursor"] == {"url_id": 9}
 
 
+def test_manual_llm_batch_parallelizes_only_provider_calls_and_keeps_output_order(monkeypatch):
+    service = TopicReviewService(storage=MagicMock())
+    caller = get_ident()
+    barrier = Barrier(3)
+    features = extract_page_features('<article><p>Enough primary page evidence to classify its direct relevance to our topic.</p></article>')
+    decision = PageLabelDecision(
+        PageLabelChoice.WEAK, 0.8,
+        ProviderProvenance(PageLabelSource.LLM, 'test', 'test', 'test'),
+        ('partial',), (ProviderEvidence('content', 'Enough primary page evidence'),),
+    )
+    page = [(SimpleNamespace(id=index), None, None, None) for index in range(3)]
+    monkeypatch.setattr(service, '_review_page', lambda *args, **kwargs: (page, None))
+    database_threads = []
+    def evidence(*args, **kwargs):
+        database_threads.append(get_ident())
+        return SimpleNamespace(capture_id=42, features=features)
+    def record(*args, **kwargs):
+        database_threads.append(get_ident())
+        return SimpleNamespace(id=kwargs['url_id'] + 100)
+    def label(request):
+        assert get_ident() != caller
+        barrier.wait(timeout=3)
+        return decision
+    monkeypatch.setattr(service, 'page_evidence', evidence)
+    monkeypatch.setattr(service, 'record_page_label', record)
+    result = service.label_pages_with_provider(
+        object(), provider=SimpleNamespace(label=label, concurrency_limit=lambda: 3),
+        vocabulary=None, limit=3,
+    )
+    assert result['persisted_count'] == 3
+    assert [row['url_id'] for row in result['items']] == [0, 1, 2]
+    assert database_threads == [caller] * 6
+
+
+def test_manual_batch_applies_live_dispatch_limits_without_starting_all_rows(monkeypatch):
+    service = TopicReviewService(storage=MagicMock())
+    limit = [1]
+    lowered = Event()
+    entered = [Event() for _ in range(4)]
+    release = [Event() for _ in range(4)]
+    features = extract_page_features('<article><p>Enough primary page evidence to classify its direct relevance to our topic.</p></article>')
+    decision = PageLabelDecision(
+        PageLabelChoice.WEAK, 0.8,
+        ProviderProvenance(PageLabelSource.LLM, 'test', 'test', 'test'),
+        ('partial',), (ProviderEvidence('content', 'Enough primary page evidence'),),
+    )
+    page = [(SimpleNamespace(id=index), None, None, None) for index in range(4)]
+    monkeypatch.setattr(service, '_review_page', lambda *args, **kwargs: (page, None))
+    monkeypatch.setattr(service, 'page_evidence', lambda *args, **kwargs: SimpleNamespace(capture_id=42, features=features))
+    monkeypatch.setattr(service, 'record_page_label', lambda *args, **kwargs: SimpleNamespace(id=kwargs['url_id'] + 100))
+    def concurrency_limit():
+        if limit[0] == 1 and entered[2].is_set():
+            lowered.set()
+        return limit[0]
+    def label(request):
+        entered[request.url_id].set()
+        assert release[request.url_id].wait(5)
+        return decision
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        batch = pool.submit(service.label_pages_with_provider, object(),
+                            provider=SimpleNamespace(label=label, concurrency_limit=concurrency_limit),
+                            vocabulary=None, limit=4)
+        try:
+            assert entered[0].wait(3)
+            assert not entered[1].wait(0.1)
+            limit[0] = 3
+            assert entered[2].wait(3)
+            limit[0] = 1
+            assert lowered.wait(3)
+            release[0].set()
+            release[1].set()
+            assert not entered[3].wait(0.2)
+            release[2].set()
+            assert entered[3].wait(3)
+            release[3].set()
+            result = batch.result(timeout=3)
+        finally:
+            for event in release:
+                event.set()
+    assert [row['url_id'] for row in result['items']] == [0, 1, 2, 3]
+    assert result['persisted_count'] == 4
+
+
 def test_review_queue_includes_bounded_page_evidence_and_model_projection(
     monkeypatch,
 ) -> None:
@@ -175,7 +260,7 @@ def test_review_queue_includes_bounded_page_evidence_and_model_projection(
         topic_review.capture_lookup,
         "capture_selection",
         lambda _db, *, capture_kind, capture_id: SimpleNamespace(
-            capture=SimpleNamespace(url_id=10, http_status=200), response_content_type="text/html",
+            capture=SimpleNamespace(url_id=10, http_status=200, error_kind=None), response_content_type="text/html",
         ),
     )
     storage = MagicMock()
@@ -184,7 +269,7 @@ def test_review_queue_includes_bounded_page_evidence_and_model_projection(
         b"page evidence is readable.</p></main>"
     ))
     monkeypatch.setattr(
-        topic_review.capture_lookup, "read_selection_bytes", read_bytes,
+        topic_review.capture_lookup, "read_decoded_selection_bytes", read_bytes,
     )
     prediction = SimpleNamespace(
         mean_expected_value=0.61,
@@ -232,7 +317,7 @@ def test_review_queue_includes_bounded_page_evidence_and_model_projection(
     }
     assert item["current_projection"] == {
         "d": 0.4,
-        "e1": 0.3,
+        "e1": 0.3, "discovery": None,
         "v": 0.58,
         "uncertainty": 0.3,
     }
@@ -320,7 +405,7 @@ def test_record_page_label_keeps_only_current_metadata_and_consumes_x_after_comm
     assert not hasattr(row, "evidence_json")
     assert row.source is PageLabelSource.HUMAN
     assert row.confidence == 0.75
-    assert (state.score, state.topic_score, state.uncertainty) == (70, 0, 20)
+    assert (state.score, state.topic_score, state.uncertainty) == (0, 0, 20)
     assert state.suppression_reason == "operator-policy"
     assert state.score_version == 1
     assert db.flushed is True
@@ -362,7 +447,7 @@ def test_page_label_projection_obeys_d_e1_value_semantics() -> None:
         weak_unknown.topic_score,
         weak_unknown.one_hop_score,
         weak_unknown.uncertainty,
-    ) == (70, 40, None, 31)
+    ) == (40, 40, None, 31)
 
     _url_row, weak_known = _url(
         2, "https://example.com/weak-e1", path="/weak-e1", score=5, uncertainty=32
@@ -535,8 +620,8 @@ def test_learning_failure_does_not_turn_a_committed_label_into_an_api_failure(ca
 def test_page_evidence_rejects_errors_non_html_and_challenges(monkeypatch, status, media, body) -> None:
     db = _Db({}, latest_capture_ids={10: 123})
     monkeypatch.setattr(topic_review.capture_lookup, "capture_selection", lambda *_a, **_k:
-        SimpleNamespace(capture=SimpleNamespace(url_id=10, http_status=status), response_content_type=media))
-    monkeypatch.setattr(topic_review.capture_lookup, "read_selection_bytes", lambda *_a, **_k: body)
+        SimpleNamespace(capture=SimpleNamespace(url_id=10, http_status=status, error_kind=None), response_content_type=media))
+    monkeypatch.setattr(topic_review.capture_lookup, "read_decoded_selection_bytes", lambda *_a, **_k: body)
     assert TopicReviewService(storage=MagicMock()).page_evidence(db, url_id=10, vocabulary=None) is None
 
 

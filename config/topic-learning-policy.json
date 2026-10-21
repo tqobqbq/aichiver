@@ -1,6 +1,6 @@
 {
   "version": "topic-learning-policy-v2",
-  "mode": "disabled",
+  "mode": "active",
   "value": {
     "aggregate_top_k": 8,
     "aggregate_power": 4.0,

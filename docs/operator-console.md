@@ -73,7 +73,7 @@ HTML/CSS/module 和常见动态请求改写到 REPLAY origin；缺失归档资�
 
 ## Crawl 与调度
 
-Manual Capture 经当前 package router 选择并执行 `capture_url`，完成显式 GET/POST，不从 frontier 选项。POST 需要 Content-Type
+Manual Capture 经当前 package router 选择并执行 `process_url(request, analyze=True)`，完成显式 GET/POST；可选择仅归档模式。完整 GET 与 frontier 共用完成记录、计数和自动生成判断。POST 需要 Content-Type
 和 UTF-8 request body；GET 不带 body。页面显示返回的 capture、skipped 或失败结果，按钮 pending 时禁用重复提交。
 POST 不进入 GET sweep，也不由框架自动重试。
 
@@ -103,20 +103,33 @@ deferred 或超时宽限期收到失败观察时只结算 fetch facts。请求�
 输出协议由宿主固定。每个场景引用有序配置列表，保存后运行中任务的下一次 provider 调用立即读取新配置。
 只有额度不足、限流、模型不可用、服务不可用会顺延；鉴权失败、命令不存在、超时、无效输出等终止调用。
 
+Codex 公共前缀仍由一个持久父会话初始化，每个页面通过同一 Codex 可执行文件的 App Server 创建独立临时分叉。
+子会话按当前 thread/turn 的 `thread/tokenUsage/updated.last` 累加原生响应计数，重复通知去重；
+`llm_usage` 记录 `native_response_usage`、响应数和 `first_response_usage`，可直接统计首个响应的缓存量与比例。
+缺少计数标记 unavailable，中断或不完整计数标记 partial，不再扣减父会话计数来估算子会话成本。
+旧实验的 `inherited_delta_unverified` 记录保留原口径，不能混入新的精确响应统计。
+分叉支持附加参数 `--ephemeral`、`--enable`、`--disable`、`--strict-config` 和显式绕过沙箱参数；
+不能映射到 App Server 的 exec 参数会明确报错，不静默忽略。普通生成与 resume 继续使用 exec。
+
 生成和修复场景分别配置新会话或 resume。初始生成续接站点选择；普通返修续接候选的生成会话；新建手动修复和运行诊断
 续接当前发布版本对应的最近生成/修复会话。CLI 命令或其额外参数改变、跨 CLI 或没有历史时，新建会话并保留代码与任务上下文。
 每类生成/修复另选人工审核、LLM 审核或不审核。LLM 审核使用独立场景配置，只读审核已验证的 exact commit，
 输出 accept/modify/reject。modify 自动返修、重新验证并重审，整个自动循环沿用最初选择的审核场景规则。
 最多自动返修轮数及达到上限后转人工或停止均可配置；轮数持久化，重启不重置。
 不审核会在 exact-commit validation 通过后进入 publishing，activation prepare 继续执行。
+候选声明从其他生成包迁移主域时，任何场景都转人工审核。LLM 名额按严格优先级分配：运行故障修复（Package 0 最先）、
+已有候选的返修与人工修复、Discovery、新生成；同级按任务 ID。
 
-页面显示 apex current/pending/waiting、job state 和 exact candidate commit，以及 package 的 active/updating 展示状态、
-current revision 与引用数。底层用 `is_active` 表示可用性，`runtime_paused` 标记尚未解决的运行故障；
-workflows 使用[发布流程](rollout.md)中的九状态。API 还返回 job 的 `runtime_error` 与原版继续依据 `resolution`。
-Package 0 随应用 deployment 更新，不进入 Site-AI 修改或删除。
+页面显示 apex 当前绑定、由 job 派生的 pending/waiting，以及统一 route_state。package 展示
+ready / waiting / modifying / unavailable、runtime_paused、has_writer、current revision 与引用数。
+运行故障暂停属于整个包；有无域名参数的调度都读取相同状态。故障暂停且没有 writer 时仍允许人工发起修复。
+任务详情提供 runtime_error 和 resolution；Discovery 的选择理由、拒绝或失败原因在临时目录清理后仍可读取。
+候选声明附加主域绑定时，审核页逐项列出主域及其提交时所属的 package（新主域、package 0 或待迁移的生成包）；
+发布时逐项核对，归属已变的项跳过并写入 resolution。
+失败的 Discovery 可通过重新排队按钮继续。package 0 可以原位修复，不允许删除。
 
-已有 package 开始 authoring 前取得共享 drain：拒绝新调用，等待该 package 全部已接受调用（含排队）完成并清理、退役 Cell，然后持久 inactive。
-生成、验证和人工等待期间保留该 drain；不占用数据库事务。服务关停释放进程内 drain，持久 inactive 继续阻止旧代码冷启动。
+排队等待与修改阶段见[发布流程](rollout.md)。只有已经开始的业务调用继续；排队调用退回，
+取消任务先等待生成进程退出再释放阻塞。重启按持久 job 阶段恢复，不依赖另一份 inactive 标志。
 
 人工审核浏览同一个已验证 commit 的 diff、files 和结果，请求同时携带 candidate commit 与 review epoch：
 
@@ -187,9 +200,13 @@ sweep 事实。页面预测读取 live learning runtime，与这个只读 checkp
 页面显示保存、abstain 和无证据跳过的数量；有后续候选时由 Continue LLM batch 携带 opaque cursor 继续，也可重置扫描。
 不会自动运行下一批。每个已保存标签独立提交，后续调用失败不撤销此前标签，页面会刷新已提交结果。
 
-AppResources 组装页面 provider，手动标注与自动抽样分别读取对应场景的最新配置和候选顺序，复用同一 CLI 执行器与本机登录；
+AppResources 组装页面 provider，手动标注与自动标注分别读取对应场景的最新配置和候选顺序，复用同一 CLI 执行器与本机登录；
 没有可用 topic vocabulary 时不构造 provider，API 返回 503。模型失败或无效输出返回错误，不写成 irrelevant；
 缺少证据时不调用模型。term 候选仍只由人工 approve/reject，接口返回独立的 `reviewed_at` 时间字段。
+
+自动标注沿用 fast-feedback 候选范围和现有综合评分（不确定度、信任度、新颖度、漂移、冷启动），
+取消随机抽样，改为容量 32 的最大优先堆；每次取最高分，同分按入队顺序。并发度仍由 LLM 配置控制。
+队列已满时沿用原行为：新事件继续软反馈学习，不进入本次标注队列，也不替换已排队候选。
 
 ## 检查与排障
 

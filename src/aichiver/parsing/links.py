@@ -296,7 +296,7 @@ def _attribute_tokens(node: Node) -> set[str]:
 
 
 def _region_from_attributes(node: Node) -> str | None:
-    role = node.attributes.get("role", "").lower()
+    role = (node.attributes.get("role") or "").lower()
     if role in ROLE_REGIONS:
         return ROLE_REGIONS[role]
 
@@ -612,11 +612,38 @@ def _asset_attributes(node: Node) -> tuple[tuple[str, str], ...]:
 
 
 def _srcset_references(value: str) -> tuple[str, ...]:
+    """Read srcset URL tokens; commas within a URL also belong to that URL.
+
+    HTML separates a URL from its descriptors with ASCII whitespace. Only
+    trailing URL commas or commas outside descriptor parentheses end a
+    candidate, so a data URI must stay intact until HTTP filtering.
+    """
     references: list[str] = []
-    for candidate in value.split(","):
-        fields = candidate.strip().split()
-        if fields:
-            references.append(fields[0])
+    whitespace = " \t\n\f\r"
+    position = 0
+    size = len(value)
+    while position < size:
+        while position < size and value[position] in whitespace + ",":
+            position += 1
+        start = position
+        while position < size and value[position] not in whitespace:
+            position += 1
+        url = value[start:position]
+        if not url:
+            break
+        references.append(url.rstrip(","))
+        if url.endswith(","):
+            continue
+        parentheses = False
+        while position < size:
+            character = value[position]
+            position += 1
+            if character == "(":
+                parentheses = True
+            elif character == ")":
+                parentheses = False
+            elif character == "," and not parentheses:
+                break
     return tuple(references)
 
 

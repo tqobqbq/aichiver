@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from aichiver.app import create_serve_application, require_single_worker
+from aichiver.app import AppResources, create_serve_application, require_single_worker
 
 
 class _Resources:
@@ -55,6 +55,37 @@ def test_failed_coordinator_start_closes_the_allocated_resources() -> None:
             pass
     assert events == ["coordinator:start", "resources:close"]
     assert app.state.resources is None
+
+
+def test_resource_shutdown_stops_label_admission_before_cancellation_and_joins_before_learning_close():
+    events = []
+
+    def resource(name, *methods):
+        return SimpleNamespace(**{
+            method: lambda method=method: events.append(f'{name}:{method}')
+            for method in methods
+        })
+
+    resources = AppResources(
+        engine=resource('engine', 'dispose'), session_factory=lambda: None,
+        leadership=resource('leadership', 'close'),
+        package_runtime=resource('package', 'close'), frontend_runtime=None,
+        frontier_runner=None, periodic_runner=None, capture_requests=None,
+        learning=resource('learning', 'close'), authoring=resource('authoring', 'close'),
+        authoring_preflight={}, workflow=resource('workflow', 'request_stop', 'close'),
+        console=None, coordinator=resource('coordinator', 'request_stop', 'stop'),
+        script_resources=resource('scripts', 'close'), topic_review=None,
+        stream_learning=resource('stream', 'request_stop', 'close'),
+        topic_page_label_provider=resource('provider', 'close'),
+    )
+    resources.close()
+    resources.close()
+    assert events[:4] == [
+        'coordinator:request_stop', 'workflow:request_stop', 'stream:request_stop', 'provider:close',
+    ]
+    assert events.index('stream:close') < events.index('learning:close')
+    assert events.index('learning:close') < events.index('engine:dispose')
+    assert events.count('stream:close') == events.count('provider:close') == 1
 
 
 def test_cancelled_start_waits_for_the_builder_and_closes_its_resources() -> None:

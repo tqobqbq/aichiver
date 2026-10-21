@@ -11,10 +11,11 @@ from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.source.contracts import RuntimeSnapshot
 from aichiver.packages.source.current import CurrentReleaseReader
 from aichiver.packages.source.exports import CommitExportStore
+from aichiver.packages.contracts import ValidationReport
 from aichiver.packages.source.repository import PackageRepository
 
 
-def validate_candidate(root: Path, package_id: int, settings: Settings) -> None:
+def validate_candidate(root: Path, package_id: int, settings: Settings) -> ValidationReport:
     """Validate local source without submitting, activating or committing its SQL.
 
     The caller must wait for this check before editing source or running other SQL
@@ -37,4 +38,4 @@ def validate_candidate(root: Path, package_id: int, settings: Settings) -> None:
             current.current, environment_factory=production_environment_factory(resources, throttle=throttle),
         )
         cleanup.callback(runtime.close)
-        runtime.validate(RuntimeSnapshot(package_id, root.resolve(), "authoring-checkpoint"))
+        return runtime.validate(RuntimeSnapshot(package_id, root.resolve(), "authoring-checkpoint"))

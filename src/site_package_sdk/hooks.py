@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import inspect
 from typing import TypeAlias
 
 from .results import ProcessUrlResult
@@ -111,27 +112,30 @@ class HookChain:
         )
 
 
-def run_process_hooks(
+async def run_process_hooks(
     script: object,
     state: UrlProcessState,
     hooks: HookChain,
-) -> ProcessUrlResult | None:
+) -> ProcessUrlResult:
     current = state
     for entry in hooks:
         returned = entry.hook(script, current)
+        if inspect.isawaitable(returned):
+            returned = await returned
         if type(returned) is UrlProcessState:
             current = returned
             continue
         if type(returned) is ProcessUrlResult and returned.outcome in {
             "skipped",
             "deferred",
+            "failed",
         }:
-            return returned
+            return replace(returned, captures=(*current.capture_refs, *returned.captures))
         raise HookContractError(
             f"hook {entry.id!r} returned an invalid value: "
             f"{type(returned).__name__}"
         )
-    return None
+    return ProcessUrlResult.completed(*current.capture_refs, page=current.response)
 
 
 __all__ = [

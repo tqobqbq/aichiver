@@ -54,8 +54,7 @@ def _build_frozen_resources(
         service = resources.authoring
         config = LLMConfig(**configuration["llm"])
         service.llm_config = config
-        service.build_prompt = configuration["build_prompt"]
-        service.repair_prompt = configuration["repair_prompt"]
+        service.prompt_sections = configuration["prompt_sections"]
         output = Path(configuration["round_output"])
         frozen = freeze_round_inputs(
             service,

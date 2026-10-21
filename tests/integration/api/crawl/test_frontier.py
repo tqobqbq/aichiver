@@ -36,11 +36,10 @@ def test_retry_wakes_only_its_url_after_the_sweep_has_finished(
         ))
 
     with sessions() as db:
-        db.add(SiteAiPackage(id=0, is_active=True))
+        db.add(SiteAiPackage(id=0))
         db.flush()
         apex = ApexDomain(
             apex_hostname="retry.example", site_ai_package_id=0,
-            site_ai_package_waiting=False,
         )
         db.add(apex)
         db.flush()

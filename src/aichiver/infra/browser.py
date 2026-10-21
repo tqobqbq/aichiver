@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from site_package_sdk import FetchRequest, FetchedResponse
 
+from aichiver.http_content_type import normalize_response_content_type_header
 from aichiver.url_identity import canonical_wire_url
 from aichiver.infra.proxy_pool import resolve_proxy
 
@@ -201,7 +202,7 @@ class DirectBrowserClient:
                 request_content_type=None,
                 body=body,
                 status_code=None if response is None else response.status,
-                content_type=content_type,
+                content_type=normalize_response_content_type_header(content_type),
                 final_url=canonical_wire_url(page.url),
                 headers=response_headers,
                 cookies=tuple(await context.cookies()),

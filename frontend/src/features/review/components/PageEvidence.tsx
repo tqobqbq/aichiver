@@ -38,6 +38,7 @@ const ModelProjection = ({ item }: { item: TopicReviewItem }) => {
         <h4>Current projection</h4>
         <dl className="metric-row">
           <div><dt>D</dt><dd>{formatPercent(projection?.d)}</dd></div>
+          <div><dt>Discovery</dt><dd>{formatPercent(projection?.discovery)}</dd></div>
           <div><dt>E1</dt><dd>{formatPercent(projection?.e1)}</dd></div>
           <div><dt>V</dt><dd>{formatPercent(projection?.v)}</dd></div>
         </dl>

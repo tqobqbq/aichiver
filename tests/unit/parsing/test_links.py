@@ -1,3 +1,5 @@
+import pytest
+
 from aichiver.parsing.links import (
     MAX_ANCHOR_TEXT_LENGTH,
     MAX_ASSET_TEXT_LENGTH,
@@ -156,6 +158,36 @@ def test_extract_links_detects_role_class_and_id_regions() -> None:
     links = _html_links("https://example.com/", html)
 
     assert [link.dom.region for link in links] == ["nav", "aside", "sidebar", "comment", "related"]
+
+
+@pytest.mark.parametrize("attributes, region", [
+    ("role", "body"),
+    ("id", "body"),
+    ("class", "body"),
+    ("role id class", "body"),
+    ('role="" id="" class=""', "body"),
+    ('role id class="sidebar"', "sidebar"),
+    ('role class id="comments"', "comment"),
+    ('role="navigation" id class', "nav"),
+])
+def test_valueless_region_attributes_preserve_links_context_and_landmark_fallback(attributes, region):
+    links = _html_links(
+        "https://example.com/",
+        f'<div {attributes}>before <a href="/article">link</a> after</div>',
+    )
+    assert len(links) == 1
+    assert links[0].target_url == "https://example.com/article"
+    assert links[0].surrounding_text == "before link after"
+    assert links[0].dom.region == region
+
+
+def test_valueless_region_attributes_do_not_end_body_level_sibling_context():
+    links = _html_links(
+        "https://example.com/",
+        '<body><span role id class>before</span> <span><a href="/article">link</a></span> after</body>',
+    )
+    assert links[0].surrounding_text == "before link after"
+    assert links[0].dom.region == "body"
 
 
 def test_extract_links_avoids_false_positive_region_substring_matches() -> None:
@@ -370,6 +402,46 @@ def test_extract_document_references_strictly_splits_html_and_assets() -> None:
     html_targets = {link.target_url for link in references.html_links}
     asset_targets = {asset.target_url for asset in references.assets}
     assert html_targets.isdisjoint(asset_targets)
+
+
+@pytest.mark.parametrize("tag", ["img", "source"])
+@pytest.mark.parametrize("srcset, expected", [
+    ("data:image/png;base64,iVBORw0KGgo", []),
+    ("data:image/png;base64,iVBORw0KGgo 1x, /large.png 2x", ["/large.png"]),
+    ("data:image/svg+xml,%3Csvg%3E,a,b%3C/svg%3E, /large.png", ["/large.png"]),
+    ("/small.png, /large.png,", ["/small.png", "/large.png"]),
+    ("/crop,small.png 1x, /crop,large.png 2x", ["/crop,small.png", "/crop,large.png"]),
+    ("/one.png,/two.png", ["/one.png,/two.png"]),
+    (",, \t/small.png\t1x,\n/large.png\r\n2x,\f/wide.png 640w", [
+        "/small.png", "/large.png", "/wide.png",
+    ]),
+    ("/image.png future(a,b), /large.png 2x", ["/image.png", "/large.png"]),
+    ("/non\u00a0breaking.png 1x", ["/non\u00a0breaking.png"]),
+    (" ,\t,\n ", []),
+])
+def test_srcset_keeps_url_commas_and_skips_complete_descriptors(tag, srcset, expected):
+    references = extract_document_references(
+        "https://example.com/start", f'<{tag} srcset="{srcset}">',
+    )
+
+    assert [asset.raw_reference for asset in references.assets] == expected
+    assert [asset.target_url for asset in references.assets] == [
+        "https://example.com" + path for path in expected
+    ]
+    assert not references.html_links
+
+
+def test_long_inline_srcset_image_never_becomes_a_relative_http_url():
+    # The live page contained a 133,766-character inline PNG in srcset.
+    payload = "iVBORw0KGgo" + "A" * 133_734 + "="
+    html = f'<img srcset="data:image/png;base64,{payload} 1x, /fallback.png 2x">'
+
+    references = extract_document_references("http://tohoichi.fc2web.com/top.htm", html)
+
+    assert [(asset.raw_reference, asset.target_url) for asset in references.assets] == [
+        ("/fallback.png", "http://tohoichi.fc2web.com/fallback.png"),
+    ]
+    assert not references.html_links
 
 
 def test_extracted_reference_text_and_dom_evidence_are_bounded() -> None:

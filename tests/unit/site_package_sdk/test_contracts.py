@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from tests.helpers.sdk_host import analysis_context, run
+
 from dataclasses import replace
 from datetime import UTC, datetime
 import math
-from pathlib import Path
-import runpy
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from site_package_sdk import (
@@ -15,6 +16,7 @@ from site_package_sdk import (
     CaptureRef,
     DefaultSiteScript,
     DiscoverySubmissionResult,
+    FetchError,
     FetchRequest,
     FetchedResponse,
     FeatureVector,
@@ -35,13 +37,13 @@ from site_package_sdk import (
     UrlProcessState,
 )
 from site_package_sdk.defaults.archive import archive_response_hook
-from site_package_sdk.defaults.discovery import (
+from aichiver.crawl.analysis.discovery import (
     _html_references,
-    decode_or_parse_hook,
-    discover_links_hook,
+    decode_page,
+    discover_links,
 )
 from site_package_sdk.defaults.fetch import fetch_url_hook
-from site_package_sdk.defaults.page_value import observe_page_value_hook
+from aichiver.crawl.analysis.page_value import observe_page_value
 from aichiver.learning.discovery.features import FeatureNamespace
 from aichiver.learning.discovery.link_features import link_feature_index
 from aichiver.learning.topic.features import extract_page_features
@@ -74,9 +76,9 @@ def test_periodic_retry_delay_must_fit_a_positive_schedule_integer(delay) -> Non
 
 @pytest.mark.parametrize("method", ("GET", "POST"))
 @pytest.mark.parametrize("proxy", [{"proxy_url": "http://localhost:8080"}, {"proxy_route": "sample"}])
-def test_default_manual_capture_uses_the_sdk_archive_and_forwards_proxy(method, proxy):
+def test_process_modes_share_archive_policy_and_forward_request_options(method, proxy):
     calls = []
-    response = _response()
+    response = replace(_response(), request_method=method)
     stored = ArchiveStoreResult(CaptureRef(method.lower(), 12), created=True)
 
     def fetch(url, **kwargs):
@@ -85,18 +87,19 @@ def test_default_manual_capture_uses_the_sdk_archive_and_forwards_proxy(method, 
 
     def store(value, *, if_changed=False):
         assert value is response
-        assert if_changed is False
+        assert if_changed is True
         return stored
 
     script = DefaultSiteScript()
     body = b"query=example" if method == "POST" else b""
-    with sdk_call({f"http.{method.lower()}": fetch, "archive.store": store}):
-        result = script.capture_url(
-            "https://example.com/path", method=method, body=body,
-            **proxy,
-        )
+    with sdk_call({f"http.{method.lower()}": fetch, "archive.store": store,
+                   "urls.stage_fetch_observation": lambda response: None,
+                   "learning.status_lineage": lambda: LearningLineageSnapshot()}):
+        result = run(script.process_url(
+            replace(_request(), method=method, body=body, **proxy),
+        ))
 
-    assert result == CaptureRef(method.lower(), 12)
+    assert result == ProcessUrlResult.completed(CaptureRef(method.lower(), 12), page=response)
     assert calls[0][0] == "https://example.com/path"
     if method == "POST":
         assert calls[0][1]["body"] == body
@@ -108,7 +111,7 @@ def test_default_manual_capture_uses_the_sdk_archive_and_forwards_proxy(method, 
 )
 def test_default_manual_capture_rejects_invalid_request_before_fetch(kwargs):
     with sdk_call({}), pytest.raises(ValueError, match="GET without a body or a POST"):
-        DefaultSiteScript().capture_url("https://example.com/path", **kwargs)
+        run(DefaultSiteScript().process_url(replace(_request(), **kwargs)))
 
 
 def test_archive_store_preserves_normalized_content_and_acquisition_timing():
@@ -137,16 +140,6 @@ def test_synthetic_response_uses_construction_time_and_zero_duration():
     response = _response()
     assert before <= response.finished_at <= datetime.now(UTC)
     assert response.elapsed_ns == 0
-
-
-@pytest.mark.parametrize("method", ("GET", "POST"))
-def test_package_zero_no_fetch_skips_manual_capture_without_an_archive_capability(method):
-    source = Path(__file__).resolve().parents[3] / "scripts/site_packages/0/no_fetch_site.py"
-    site = runpy.run_path(str(source))["NO_FETCH_SITE"]
-
-    assert site.capture_url(
-        "https://blocked.example/", method=method, body=b"query",
-    ) is None
 
 
 def _request() -> ProcessUrlRequest:
@@ -211,6 +204,28 @@ def test_process_result_enforces_its_retry_contract() -> None:
     ):
         with pytest.raises(ValueError, match="retry_after_seconds"):
             invalid()
+
+
+def test_handled_failure_requires_an_error_kind_and_stops_hooks() -> None:
+    result = ProcessUrlResult.failed("network_error", reason_code="source-unavailable")
+    with pytest.raises(ValueError):
+        ProcessUrlResult("failed")
+    with pytest.raises(ValueError):
+        ProcessUrlResult.failed("misspelled-error")
+    with pytest.raises(ValueError):
+        ProcessUrlResult("completed", error_kind="network_error")
+    with pytest.raises(ValueError):
+        ProcessUrlResult("failed", error_kind="network_error", retry_after_seconds=10)
+
+    def should_not_run(script, state):
+        raise AssertionError("failed hook must stop discovery and success processing")
+
+    script = DefaultSiteScript()
+    script.process_hooks = HookChain([
+        ("handled-failure", lambda script, state: result),
+        ("after-failure", should_not_run),
+    ])
+    assert run(script.process_url(_request())) == result
 
 
 def test_learning_protocol_and_new_types_are_exported_by_public_facade() -> None:
@@ -280,6 +295,17 @@ def test_fetched_response_with_content_preserves_content_type_for_none() -> None
     assert replaced.content_type == "application/octet-stream"
 
 
+def test_caller_content_type_contracts_remain_strict():
+    with pytest.raises(ValueError, match="type/subtype"):
+        FetchRequest("https://example.com/", method="POST", content_type="image")
+    with pytest.raises(ValueError, match="type/subtype"):
+        _response(content_type="image")
+    with pytest.raises(ValueError, match="type/subtype"):
+        _response().with_content(body=b"replacement", content_type="image")
+    with pytest.raises(ValueError, match="type/subtype"):
+        replace(_response(), request_content_type="image")
+
+
 @pytest.mark.parametrize(
     ("fetch_request", "expected_observations"),
     (
@@ -332,7 +358,7 @@ def test_default_fetch_stages_only_the_selected_frontier_get(
     state = UrlProcessState(_request(), fetch_request=fetch_request)
 
     with sdk_call(host):
-        returned = fetch_url_hook(object(), state)
+        returned = run(fetch_url_hook(object(), state))
 
     assert returned is state
     assert state.response is not None
@@ -355,11 +381,13 @@ def test_default_fetch_stages_only_the_selected_frontier_get(
         ),
     ),
 )
+@pytest.mark.parametrize("wrapped", [False, True])
 def test_default_fetch_stages_only_selected_frontier_get_failures(
     fetch_request: FetchRequest,
     expected_failures: int,
+    wrapped: bool,
 ) -> None:
-    failure = TimeoutError("fetch timeout")
+    failure = FetchError(httpx.ReadTimeout("fetch timeout")) if wrapped else TimeoutError("fetch timeout")
 
     class Http:
         @staticmethod
@@ -371,16 +399,19 @@ def test_default_fetch_stages_only_selected_frontier_get_failures(
             raise failure
 
     failures: list[tuple[str, BaseException]] = []
+    receipts = []
     host = {
         **capabilities(http=Http()),
         "urls.stage_fetch_failure": lambda url, error: failures.append((url, error)),
+        "archive.stage_failure": lambda request, **evidence: receipts.append((request, evidence)),
     }
     state = UrlProcessState(_request(), fetch_request=fetch_request)
 
-    with sdk_call(host), pytest.raises(TimeoutError, match="fetch timeout"):
-        fetch_url_hook(object(), state)
+    with sdk_call(host), pytest.raises(type(failure), match="fetch timeout"):
+        run(fetch_url_hook(object(), state))
 
     assert len(failures) == expected_failures
+    assert receipts == [(fetch_request, {"error_kind": "timeout", "error_message": "fetch timeout", "response": None})]
     if failures:
         assert failures == [(fetch_request.url, failure)]
 
@@ -394,7 +425,7 @@ def test_default_fetch_does_not_report_host_failures_as_transport_failure(failur
     host = {"http.get": cancelled, "urls.stage_fetch_failure": lambda *args: observed.append(args)}
     state = UrlProcessState(_request(), fetch_request=FetchRequest(_request().url))
     with sdk_call(host), pytest.raises(failure_type):
-        fetch_url_hook(object(), state)
+        run(fetch_url_hook(object(), state))
     assert observed == []
 
 
@@ -413,7 +444,7 @@ def test_invalid_http_parameters_are_not_staged_as_transport_failure():
             _request().url, cookies=({"name": "session", "value": "v", "path": "relative"},),
         ))
         with sdk_call(host), pytest.raises(ValueError, match="cookie 0 path"):
-            fetch_url_hook(object(), state)
+            run(fetch_url_hook(object(), state))
     assert sent == []
     assert observed == []
 
@@ -482,9 +513,9 @@ def test_default_discovery_splits_html_features_from_rule_scored_assets() -> Non
     )
     state = UrlProcessState(_request(), response=response)
 
-    decode_or_parse_hook(object(), state)
+    decode_page(analysis_context(), state)
     with sdk_call(host):
-        returned = discover_links_hook(object(), state)
+        returned = discover_links(analysis_context(), state)
 
     assert returned is state
     assert [item.url for item in urls.html] == [
@@ -551,9 +582,9 @@ def test_default_discovery_preserves_canonical_occurrences_for_host_scoring() ->
     state = UrlProcessState(_request(), response=response)
 
     host = capabilities(urls=urls, learning=object())
-    decode_or_parse_hook(object(), state)
+    decode_page(analysis_context(), state)
     with sdk_call(host):
-        discover_links_hook(object(), state)
+        discover_links(analysis_context(), state)
 
     assert len(urls.submitted) == 1_025
     assert {item.url for item in urls.submitted} == {"https://example.com/path"}
@@ -628,9 +659,9 @@ def test_default_discovery_consumes_one_operation_keyword_snapshot() -> None:
         ),
     )
 
-    decode_or_parse_hook(object(), state)
+    decode_page(analysis_context(), state)
     with sdk_call(host):
-        discover_links_hook(object(), state)
+        discover_links(analysis_context(), state)
 
     expected = link_feature_index(
         FeatureNamespace.LEXICON,
@@ -713,10 +744,10 @@ def test_page_value_uses_operation_keywords_and_keeps_model_reward_private(
             content_type="text/html; charset=utf-8",
         ),
     )
-    decode_or_parse_hook(object(), state)
+    decode_page(analysis_context(), state)
 
     with sdk_call(host):
-        returned = observe_page_value_hook(object(), state)
+        returned = observe_page_value(analysis_context(), state)
 
     assert returned is state
     assert state.page_features == expected
@@ -765,10 +796,10 @@ def test_page_value_exposes_only_authoritative_reward() -> None:
             content_type="text/html; charset=utf-8",
         ),
     )
-    decode_or_parse_hook(object(), state)
+    decode_page(analysis_context(), state)
 
     with sdk_call(host):
-        observe_page_value_hook(object(), state)
+        observe_page_value(analysis_context(), state)
 
     assert state.page_reward == 0.4
 
@@ -776,7 +807,7 @@ def test_page_value_exposes_only_authoritative_reward() -> None:
 def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from site_package_sdk.defaults import page_value
+    from aichiver.crawl.analysis import page_value
 
     class LearningContext:
         @staticmethod
@@ -805,10 +836,10 @@ def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
             content_type="text/html; charset=utf-8",
         ),
     )
-    decode_or_parse_hook(object(), state)
+    decode_page(analysis_context(), state)
 
     with sdk_call(capabilities(learning=LearningContext())):
-        returned = observe_page_value_hook(object(), state)
+        returned = observe_page_value(analysis_context(), state)
 
     assert returned is state
     assert state.page_features is None
@@ -818,7 +849,7 @@ def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
 def test_disabled_default_discovery_uses_empty_link_features(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from site_package_sdk.defaults import discovery
+    from aichiver.crawl.analysis import discovery
 
     class LearningContext:
         @staticmethod
@@ -856,10 +887,10 @@ def test_disabled_default_discovery_uses_empty_link_features(
             content_type="text/html; charset=utf-8",
         ),
     )
-    decode_or_parse_hook(object(), state)
+    decode_page(analysis_context(), state)
 
     with sdk_call(host):
-        discover_links_hook(object(), state)
+        discover_links(analysis_context(), state)
 
     assert len(urls.submitted) == 1
     assert urls.submitted[0].features == FeatureVector(())
@@ -879,9 +910,9 @@ def test_render_result_has_explicit_http_semantics() -> None:
 def test_each_default_handler_gets_an_independent_chain() -> None:
     first = DefaultSiteScript()
     second = DefaultSiteScript()
-    first.process_hooks.remove("page-value")
-    assert "page-value" not in first.process_hooks.ids
-    assert "page-value" in second.process_hooks.ids
+    first.process_hooks.remove("response-postprocess")
+    assert "response-postprocess" not in first.process_hooks.ids
+    assert "response-postprocess" in second.process_hooks.ids
 
 
 def test_hook_chain_freezes_on_first_execution() -> None:
@@ -893,7 +924,7 @@ def test_hook_chain_freezes_on_first_execution() -> None:
     script = DefaultSiteScript()
     script.process_hooks = chain
 
-    assert script.process_url(_request()) == ProcessUrlResult.completed()
+    assert run(script.process_url(_request())) == ProcessUrlResult.completed()
     assert chain.frozen is True
     with pytest.raises(HookContractError):
         chain.remove("done")
@@ -906,7 +937,7 @@ def test_hook_none_and_completed_short_circuit_are_contract_errors() -> None:
             [("invalid", lambda script, state, value=returned: value)]
         )
         with pytest.raises(HookContractError):
-            script.process_url(_request())
+            run(script.process_url(_request()))
 
 
 def test_default_archive_hook_prefers_conditional_capture_reuse() -> None:
@@ -924,7 +955,7 @@ def test_default_archive_hook_prefers_conditional_capture_reuse() -> None:
     state.response = response
 
     with sdk_call(capabilities(archive=Archive())):
-        returned = archive_response_hook(object(), state)
+        returned = run(archive_response_hook(object(), state))
 
     assert returned is state
     assert state.capture_refs == [CaptureRef("get", 12)]

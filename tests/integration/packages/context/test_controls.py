@@ -17,7 +17,7 @@ def test_direct_controls_execute_against_postgresql(
 ) -> None:
     db = postgres_session
     db.add(
-        SiteAiPackage(id=7, is_active=True, current_commit_oid="package-7-commit")
+        SiteAiPackage(id=7, current_commit_oid="package-7-commit")
     )
     db.flush()
     database_now = decode_project_second(db.scalar(select(DATABASE_PROJECT_SECOND)))
@@ -38,7 +38,7 @@ def test_direct_controls_execute_against_postgresql(
 
 def test_plan_queries_are_package_scoped_and_reflect_committed_settings(postgres_session: Session) -> None:
     db = postgres_session
-    db.add_all([SiteAiPackage(id=i, is_active=True, current_commit_oid=f"p{i}") for i in (7, 8)])
+    db.add_all([SiteAiPackage(id=i, current_commit_oid=f"p{i}") for i in (7, 8)])
     db.flush()
     first, other = DirectPeriodicControl(db, 7), DirectPeriodicControl(db, 8)
     assert first.get("refresh") is None

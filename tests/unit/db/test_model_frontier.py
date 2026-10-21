@@ -53,6 +53,7 @@ def test_get_url_state_separates_processing_fetch_capture_and_score_facts() -> N
         "score",
         "topic_score",
         "one_hop_score",
+        "discovery_score",
         "uncertainty",
         "processing_completed_count",
         "processing_consecutive_failures",
@@ -72,6 +73,9 @@ def test_get_url_state_separates_processing_fetch_capture_and_score_facts() -> N
     assert state.c.one_hop_score.nullable is True
     assert state.c.one_hop_score.server_default is None
     assert type(state.c.one_hop_score.type) is SignedInt16
+    assert state.c.discovery_score.nullable is True
+    assert state.c.discovery_score.server_default is None
+    assert type(state.c.discovery_score.type) is SignedInt16
     assert str(state.c.processing_completed_count.server_default.arg) == "0"
     assert type(state.c.processing_completed_count.type) is SignedInt32
 

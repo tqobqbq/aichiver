@@ -5,6 +5,7 @@ from urllib.parse import urljoin, urlsplit
 from selectolax.parser import HTMLParser
 
 from aichiver.capture.base import is_html_content_type
+from aichiver.http_content_encoding import ContentDecodingError
 from aichiver.learning.discovery.asset_scoring import score_asset
 from aichiver.learning.discovery.link_features import extract_html_link_features
 from aichiver.parsing.html import parse_html
@@ -15,16 +16,15 @@ from aichiver.parsing.links import (
 )
 from aichiver.url_identity import canonical_wire_url
 
-from .. import urls
-from ..hooks import HookContractError
-from ..learning import KeywordMatcherSnapshot
+from site_package_sdk.learning import KeywordMatcherSnapshot
+from site_package_sdk.results import ProcessUrlResult
 from .learning_status import (
     operation_keyword_matcher,
     operation_learning_snapshot,
     operation_predicts,
 )
 from .page_value import source_page_score as _source_page_score
-from ..state import (
+from site_package_sdk.state import (
     FeatureVector,
     HtmlLinkReference,
     UrlCandidate,
@@ -32,49 +32,40 @@ from ..state import (
 )
 
 
-def response_postprocess_hook(
-    script: object,
+def decode_page(
+    context: object,
     state: UrlProcessState,
-) -> UrlProcessState:
-    del script
-    if state.response is None:
-        raise HookContractError("response-postprocess requires a response")
-    return state
-
-
-def decode_or_parse_hook(
-    script: object,
-    state: UrlProcessState,
-) -> UrlProcessState:
-    del script
+) -> UrlProcessState | ProcessUrlResult:
     response = state.response
-    if response is None:
-        raise HookContractError("decode-parse requires a response")
+    assert response is not None
     if not is_html_content_type(response.content_type):
         state.decoded_text = None
         state.document = None
         return state
     charset = _charset(response.content_type) or "utf-8"
     try:
-        decoded = response.body.decode(charset)
-    except (LookupError, UnicodeDecodeError):
-        decoded = response.body.decode("utf-8", errors="replace")
-    state.decoded_text = decoded
+        body = response.decoded_body()
+    except ContentDecodingError as exc:
+        context.stages.call("archive.stage_failure", lambda: context.archive.stage_failure(
+            state.fetch_request, error_kind="content_decoding_error",
+            error_message=str(exc), response=response,
+        ))
+        return ProcessUrlResult.failed("content_decoding_error")
     try:
-        state.document = parse_html(decoded)
-    except Exception:
-        state.document = None
+        decoded = body.decode(charset)
+    except (LookupError, UnicodeDecodeError):
+        decoded = body.decode("utf-8", errors="replace")
+    state.decoded_text = decoded
+    state.document = parse_html(decoded)
     return state
 
 
-def discover_links_hook(
-    script: object,
+def discover_links(
+    context: object,
     state: UrlProcessState,
 ) -> UrlProcessState:
-    del script
     response = state.response
-    if response is None:
-        raise HookContractError("discover-links requires a response")
+    assert response is not None
     if state.document is None or state.decoded_text is None:
         return state
 
@@ -85,7 +76,7 @@ def discover_links_hook(
         state.decoded_text,
         document=state.document,
     )
-    snapshot = operation_learning_snapshot()
+    snapshot = operation_learning_snapshot(context.learning)
     matcher = operation_keyword_matcher(snapshot)
     html = _html_references(
         extracted.html_links,
@@ -93,7 +84,7 @@ def discover_links_hook(
         matcher=matcher,
         extract_features=operation_predicts(snapshot),
     )
-    discovery = urls.submit_discovered_html(html)
+    discovery = context.stages.call("urls.submit_discovered_html", lambda: context.urls.submit_discovered_html(html))
     state.submission_results.extend(discovery.submissions)
 
     assets = _asset_candidates(
@@ -102,7 +93,7 @@ def discover_links_hook(
         matcher=matcher,
     )
     if assets:
-        state.submission_results.extend(urls.submit_many(assets))
+        state.submission_results.extend(context.stages.call("urls.submit_many", lambda: context.urls.submit_many(assets)))
     return state
 
 
@@ -195,7 +186,6 @@ def _charset(content_type: str | None) -> str | None:
 
 
 __all__ = [
-    "decode_or_parse_hook",
-    "discover_links_hook",
-    "response_postprocess_hook",
+    "decode_page",
+    "discover_links",
 ]

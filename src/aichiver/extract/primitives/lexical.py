@@ -191,9 +191,10 @@ def lexical_feature_tokens(
     """One bounded word/phrase/domain/fallback contract shared by text fields."""
 
     normalized = normalize_text(value)
+    words = lexical_words(normalized)
     channels = (
-        tuple(f"word:{word.value}" for word in lexical_words(normalized)),
-        tuple(f"phrase:{phrase}" for phrase in word_phrases(normalized)),
+        tuple(f"word:{word.value}" for word in words),
+        tuple(f"phrase:{phrase}" for phrase in _word_phrases(normalized, words)),
         tuple(f"domain:{span.term}" for span in term_occurrence_spans(normalized, domain_terms)),
         tuple(f"ngram:{gram}" for gram in no_space_ngrams(normalized, limit=limit)),
     )
@@ -234,7 +235,14 @@ def word_phrases(
     if min_words < 2 or max_words < min_words:
         raise ValueError("word phrase bounds are invalid")
     normalized = normalize_text(value)
-    words = lexical_words(normalized)
+    return _word_phrases(normalized, lexical_words(normalized), min_words=min_words, max_words=max_words)
+
+
+def _word_phrases(
+    normalized: str, words: tuple[LexicalWord, ...], *, min_words: int = 2, max_words: int = 3,
+) -> list[str]:
+    """Build phrases from existing word spans without repeating ICU segmentation."""
+
     phrases: list[str] = []
     for size in range(min_words, max_words + 1):
         if len(words) < size:

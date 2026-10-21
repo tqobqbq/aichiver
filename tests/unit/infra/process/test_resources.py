@@ -67,9 +67,11 @@ def test_each_command_gets_one_leaf_with_its_package_or_discovery_identity(cgrou
     assert not any(path.is_dir() for path in package.path.iterdir())
 
 
-def test_recovery_settles_every_authoring_group_but_leaves_runtime_groups(cgroup):
+def test_recovery_settles_every_authoring_group_including_zero_but_leaves_runtime_groups(cgroup):
     first = AuthoringProcessResources.create(cgroup, package_id=4)
-    second = AuthoringProcessResources.create(cgroup, package_id=5)
+    second = AuthoringProcessResources.create(cgroup, package_id=0)
+    assert second.path.name.startswith("authoring-p0-")
+    (second.path / "cgroup.events").write_text("populated 1\n", encoding="ascii")
     discovery = AuthoringProcessResources.create(cgroup, package_id=None)
     cell = cgroup / "aichiver-cell-999"
     cell.mkdir()

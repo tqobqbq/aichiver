@@ -16,6 +16,9 @@ from sqlalchemy import create_engine, text
 
 from aichiver.cli.http_client import OperatorHttpClient
 from aichiver.db.roles import set_sqlalchemy_owner_role
+from local_experiments.site_ai.llm_configuration import (
+    experiment_policy, export_saved_policy, restore_and_verify,
+)
 from local_experiments.site_ai.pixiv.run_round import (
     DEFAULT_EXTERNAL_ROOT, DEFAULT_TURN_TIMEOUT_SECONDS, PROFILE_PATH,
     REPO_ROOT, SEED_URLS, positive_seconds,
@@ -60,8 +63,8 @@ def reset_package_schemas(environment: dict[str, str]) -> dict[str, object]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--round-id", required=True)
-    parser.add_argument("--adapter", choices=("codex", "claude"), default="claude")
-    parser.add_argument("--model", default="claude-haiku-5-5")
+    parser.add_argument("--adapter", choices=("codex", "claude"), default="codex")
+    parser.add_argument("--model", default="gpt-6.1-sol")
     parser.add_argument("--effort", choices=("xhigh", "max"), default="max")
     parser.add_argument(
         "--turn-timeout-seconds", type=positive_seconds,
@@ -78,19 +81,38 @@ def main() -> None:
         probe.bind(("127.0.0.1", 8000))
     state = args.external_root.resolve() / (args.round_id + "-deployment")
     state.mkdir(parents=True, exist_ok=False)
+    saved_policy = export_saved_policy(dict(os.environ))
+    effective_policy = experiment_policy(
+        saved_policy, adapter=args.adapter, model=args.model, effort=args.effort,
+        timeout_seconds=args.turn_timeout_seconds,
+    )
+    deployment_names = {
+        "AICHIVER_DATABASE_URL", "AICHIVER_DATABASE_OWNER_ROLE",
+        "AICHIVER_OPERATOR_AUTHORIZATION", "AICHIVER_SITE_AI_AUTHORING_CGROUP_ROOT",
+        "AICHIVER_REPLAY_ORIGIN", "AICHIVER_PACKAGE_RENDER_ORIGIN",
+    }
     environment = {
-        **os.environ,
+        **{name: value for name, value in os.environ.items()
+           if not name.startswith("AICHIVER_") or name in deployment_names},
         "AICHIVER_APP_ORIGIN": "http://localhost:8000",
         "AICHIVER_LOCAL_ARTIFACT_ROOT": str(state / "artifacts"),
         "AICHIVER_SITE_AI_PACKAGE_STORE_ROOT": str(state / "package-store"),
+        "AICHIVER_LEARNING_CHECKPOINT_DIR": str(state / "learning"),
+        "AICHIVER_SITE_AI_AUTHORING_RUN_ROOT": str(state / "seed-agent-runs"),
         "AICHIVER_TOPIC_PROFILE_PATH": str(PROFILE_PATH),
         "AICHIVER_BACKGROUND_CRAWL_ENABLED": "false",
         "AICHIVER_SITE_AI_TURN_TIMEOUT_SECONDS": f"{args.turn_timeout_seconds:g}",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
-    os.environ.update(environment)
     log_root = REPO_ROOT / "local_experiments" / "site_ai" / "pixiv" / "preparation" / args.round_id
     log_root.mkdir(parents=True, exist_ok=False)
+    (log_root / "saved-llm-policy.json").write_text(json.dumps(saved_policy, ensure_ascii=False, indent=2) + "\n")
+    (log_root / "effective-llm-policy.json").write_text(json.dumps(effective_policy, ensure_ascii=False, indent=2) + "\n")
+    # Discard inherited runtime overrides before constructing any Settings.
+    for name in list(os.environ):
+        if name.startswith("AICHIVER_"):
+            os.environ.pop(name)
+    os.environ.update(environment)
     reset_receipt = reset_package_schemas(environment)
     (log_root / "reset-package-schemas.json").write_text(
         json.dumps(reset_receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
@@ -116,6 +138,10 @@ def main() -> None:
                     pass
                 time.sleep(0.2)
             with OperatorHttpClient.from_environment() as client:
+                restored = restore_and_verify(client, saved_policy)
+                (log_root / "restored-llm-api.json").write_text(json.dumps(restored, ensure_ascii=False, indent=2) + "\n")
+                effective = restore_and_verify(client, effective_policy)
+                (log_root / "effective-llm-api.json").write_text(json.dumps(effective, ensure_ascii=False, indent=2) + "\n")
                 client.request("PATCH", "/api/site-ai/authoring-policy", payload={
                     "thresholds": "", "global_notes_auto": False,
                 })

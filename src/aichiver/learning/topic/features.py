@@ -14,7 +14,7 @@ from aichiver.extract.primitives.lexical import (
     normalize_text,
     term_occurrence_counts,
 )
-from aichiver.extract.readable_text import MAX_REGION_COUNT, readable_text_and_signal
+from aichiver.extract.readable_text import MAX_REGION_COUNT, page_text_views
 from aichiver.keyword_matcher import (
     MAX_MATCHER_TERMS as PAGE_MAX_INPUT_KEYWORDS,
     KeywordMatcherSnapshot,
@@ -37,6 +37,7 @@ PAGE_FEATURE_INDEX_LIMIT = FEATURE_INDEX_LIMIT
 
 PAGE_MAX_DOCUMENT_CHARS = 262_144
 PAGE_MAX_READABLE_CHARS = 65_536
+PAGE_MAX_LABEL_CHARS = 32_768
 PAGE_MAX_TOKENS = 4_096
 PAGE_MAX_FEATURES = 896
 PAGE_MAX_KEYWORDS_PER_KIND = 256
@@ -159,6 +160,8 @@ class PageFeatureExtraction:
     keyword_matches: tuple[PageKeywordMatch, ...]
     dom: PageDomEvidence
     domain_terms: tuple[str, ...] = ()
+    label_text: str = ""
+    label_text_truncated: bool = False
 
 
 def extract_page_features(
@@ -178,7 +181,7 @@ def extract_page_features(
 
     bounded_document = document[:PAGE_MAX_DOCUMENT_CHARS]
     document_truncated = len(document) > len(bounded_document)
-    raw_readable, signal = readable_text_and_signal(bounded_document)
+    raw_readable, raw_label_text, signal = page_text_views(bounded_document)
     readable = normalize_text(raw_readable)
     readable_text = readable[:PAGE_MAX_READABLE_CHARS].strip()
     readable_truncated = len(readable) > len(readable_text)
@@ -217,6 +220,8 @@ def extract_page_features(
         keyword_matches=keyword_matches,
         dom=dom,
         domain_terms=matched_domain,
+        label_text=raw_label_text[:PAGE_MAX_LABEL_CHARS].strip(),
+        label_text_truncated=document_truncated or len(raw_label_text) > PAGE_MAX_LABEL_CHARS,
     )
 
 

@@ -17,9 +17,9 @@ from sqlalchemy.orm import sessionmaker
 
 from site_package_sdk import FetchedResponse, ProcessUrlRequest, ProcessUrlResult
 
+from aichiver.capture.politeness.contracts import RateLimitDeferred
 from aichiver.db.enums import GetUrlErrorKind
 from aichiver.db.models import GetUrlState
-from aichiver.crawl.blacklist import ApexBlacklist
 from aichiver.packages.layout import PackageLayout
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
@@ -62,9 +62,9 @@ def build_test_environment(snapshot, runtime, config, *, learning=None):
         http=resources.http,
         browser=resources.browser,
         storage=resources.storage,
-        url_blacklist=ApexBlacklist(),
         page_rewards=lambda _session, ids: tuple(None for _ in ids),
         learning=learning,
+        reserve_http=resources.reserve_http,
     )
     resources.environments.append(environment)
     return environment
@@ -108,7 +108,12 @@ class _Learning:
 
 
 @pytest.fixture
-def production_cell(tmp_path):
+def production_cell(tmp_path, monkeypatch):
+    # These SQLite tests exercise the call/rollback boundary; PostgreSQL receipt
+    # durability is covered by integration/packages/test_failure_receipts.py.
+    failure_receipts = []
+    monkeypatch.setattr("aichiver.packages.environment.persist_failure_receipts",
+                        lambda *args, receipts, **kwargs: failure_receipts.extend(receipts))
     source = tmp_path / "package"
     source.mkdir()
     (source / "router.py").write_text(
@@ -123,29 +128,31 @@ count = 0
 def write(*, outcome='completed'):
     global count
     count += 1
-    db.execute('INSERT INTO effects VALUES (:value)', {'value': outcome})
-    if outcome == 'raise':
-        raise RuntimeError('package failure')
-    if outcome == 'invalid':
-        return object()
-    if outcome == 'cancel':
-        time.sleep(10)
-        return None
-    if outcome == 'deferred':
-        return ProcessUrlResult.deferred('retry', retry_after_seconds=1)
-    if outcome == 'skipped':
-        return ProcessUrlResult.skipped('skip')
-    return {'pid': os.getpid(), 'scratch': str(current.scratch()), 'count': count,
-            'visible': db.scalar('SELECT COUNT(*) FROM effects')}
+    with db.transaction():
+        db.execute('INSERT INTO effects VALUES (:value)', {'value': outcome})
+        if outcome == 'raise':
+            raise RuntimeError('package failure')
+        if outcome == 'invalid':
+            return object()
+        if outcome == 'cancel':
+            time.sleep(10)
+            return None
+        if outcome == 'deferred':
+            return ProcessUrlResult.deferred('retry', retry_after_seconds=1)
+        if outcome == 'skipped':
+            return ProcessUrlResult.skipped('skip')
+        return {'pid': os.getpid(), 'scratch': str(current.scratch()), 'count': count,
+                'visible': db.scalar('SELECT COUNT(*) FROM effects')}
 
 def hang():
-    db.execute("INSERT INTO effects VALUES ('uncommitted')")
-    (current.resources() / 'running').write_text(str(current.scratch()))
-    while True:
-        pass
+    with db.transaction():
+        db.execute("INSERT INTO effects VALUES ('uncommitted')")
+        (current.resources() / 'running').write_text(str(current.scratch()))
+        while True:
+            pass
 
 def pause():
-    db.execute("INSERT INTO effects VALUES ('uncommitted')")
+    db.execute("INSERT INTO effects VALUES ('completed stage')")
     host('pause')
     db.execute("INSERT INTO effects VALUES ('too late')")
 """)
@@ -167,12 +174,14 @@ def trial():
         connection.execute(ApexDomain.__table__.insert().values(id=3, apex_hostname="example.org"))
     http_client = httpx.Client(transport=httpx.MockTransport(_no_network))
     resources = SimpleNamespace(
+        failure_receipts=failure_receipts,
         engine=engine,
         session_factory=sessionmaker(engine, expire_on_commit=False),
         http=DirectHttpClient(http_client),
         browser=DirectBrowserClient(),
         storage=SimpleNamespace(put_bytes=_no_storage, get_bytes=_no_storage),
         environments=[],
+        reserve_http=None,
     )
     snapshot = RuntimeSnapshot(7, source, "test-commit")
     config = {"resources": resources, "state_root": str(tmp_path / "state")}
@@ -304,16 +313,24 @@ def test_stop_waits_for_host_operation_before_releasing_transaction(production_c
         assert stopped.result(timeout=10)
         with pytest.raises(PackageCallCancelled):
             call.result(timeout=5)
-    assert commits == []
+    assert commits == [True]
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT COUNT(*) FROM effects")) == 0
+        assert connection.scalars(text("SELECT value FROM effects")).all() == ["completed stage"]
 
 
-def test_commit_that_already_won_is_preserved_when_stop_races(
+def test_stage_that_already_committed_is_preserved_but_call_can_still_be_stopped(
     production_cell, monkeypatch,
 ):
     snapshot, config, engine = production_cell
     committing, release, stopping = Event(), Event(), Event()
+    (snapshot.source / "frontend.py").write_text("""
+from site_package_sdk import db
+import time
+
+def write():
+    db.execute("INSERT INTO effects VALUES ('completed')")
+    time.sleep(30)  # The operation is still running after the first stage.
+""")
 
     @event.listens_for(config["resources"].session_factory, "before_commit")
     def pause_commit(_session):
@@ -337,7 +354,8 @@ def test_commit_that_already_won_is_preserved_when_stop_races(
             assert not stopped.done()
         finally:
             release.set()
-        assert call.result(timeout=10)["visible"] == 1
+        with pytest.raises(PackageCallCancelled):
+            call.result(timeout=10)
         assert stopped.result(timeout=5)
     with engine.connect() as connection:
         assert connection.execute(text("SELECT value FROM effects")).scalars().all() == ["completed"]
@@ -389,14 +407,18 @@ def test_admission_uses_this_cell_for_its_package_and_the_runtime_for_others(
     foreign = []
 
     class Runtime:
-        def call(self, package_id, entry, function_name, kwargs, *, timeout):
-            foreign.append((package_id, entry, function_name, kwargs, timeout))
+        def call(self, package_id, entry, function_name, kwargs, *, deadline_monotonic):
+            foreign.append((package_id, entry, function_name, kwargs, deadline_monotonic))
             return [False]
 
     monkeypatch.setattr(
         "aichiver.packages.context.packages.url_package_id",
         lambda _session, url: 7 if url == "https://example.org/" else 8,
     )
+    from aichiver.packages.routing import ApexRoute
+    monkeypatch.setattr("aichiver.packages.context.packages.apex_routes", lambda db, hosts: {
+        host: ApexRoute(7 if host == "example.org" else 8, "ready") for host in hosts
+    })
     environment = build_test_environment(snapshot, Runtime(), config)
     local = []
     with environment.operation(
@@ -422,6 +444,107 @@ def test_missing_quota_backend_fails_closed(production_cell):
             ctx.http.get("https://example.org/")
 
 
+@pytest.mark.parametrize("entry, function_name, deferred", [
+    ("router", "process_url", True),
+    ("frontend", "process_url", False),
+    ("periodic", "run", False),
+    ("lifecycle", "prepare", False),
+])
+def test_all_url_operations_defer_quota_without_waiting(
+    production_cell, entry, function_name, deferred,
+):
+    snapshot, config, _ = production_cell
+    reservations, sends = [], []
+
+    def reserve(url, deadline):
+        reservations.append((url, deadline))
+        return 0.005 if len(reservations) == 1 else None
+
+    def respond(request):
+        sends.append(str(request.url))
+        return httpx.Response(200, stream=httpx.ByteStream(b"accepted"))
+
+    config["resources"].reserve_http = reserve
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw, DirectHttpClient(raw) as http:
+        config["resources"].http = http
+        environment = build_test_environment(snapshot, None, config)
+        cancellation = RunCancellation()
+        cancellation.deadline = time.monotonic() + 5
+        kwargs = {}
+        with environment.operation(
+            Invocation(7, entry, function_name, kwargs),
+            cancellation, _admit_all, CallObservations(),
+        ) as ctx:
+            if deferred:
+                with pytest.raises(RateLimitDeferred):
+                    ctx.http.get("https://example.org/")
+            else:
+                assert ctx.http.get("https://example.org/").body == b"accepted"
+    assert len(reservations) == (1 if deferred else 2)
+    assert all(deadline == cancellation.deadline for _, deadline in reservations)
+    assert sends == ([] if deferred else ["https://example.org/"])
+
+
+def test_quota_deferred_url_releases_same_cell_to_another_apex_without_fetch_failure(production_cell):
+    snapshot, config, _ = production_cell
+    (snapshot.source / "router.py").write_text("""
+from site_package_sdk import DefaultSiteScript
+script = DefaultSiteScript()
+def select(url, function_name, kwargs):
+    return getattr(script, function_name)(**kwargs)
+""")
+    with (snapshot.source / "frontend.py").open("a") as stream:
+        stream.write("""
+def fetch(url):
+    from site_package_sdk import http
+    return {'body': http.get(url).body, 'pid': os.getpid()}
+""")
+    reserved, release = Event(), Event()
+    reservations, sends = [], []
+
+    def reserve(url, deadline):
+        reservations.append(url)
+        if url == "https://example.org/limited":
+            reserved.set()
+            assert release.wait(timeout=5)
+            return 5.0
+        return None
+
+    def respond(request):
+        sends.append(str(request.url))
+        return httpx.Response(200, stream=httpx.ByteStream(b"other apex"))
+
+    config["resources"].reserve_http = reserve
+    request = ProcessUrlRequest("https://example.org/limited", url_id=12, apex_domain_id=3, apex_hostname="example.org")
+    observations = CallObservations()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw, DirectHttpClient(raw) as http:
+        config["resources"].http = http
+        with ThreadPoolExecutor(max_workers=2) as workers, closing(_runtime(snapshot, config)) as runtime:
+            initial = runtime.call(7, "frontend", "write", {})
+            limited = workers.submit(
+                runtime.call, 7, "router", "process_url", {"request": request},
+                url=request.url, observations=observations,
+            )
+            try:
+                assert reserved.wait(timeout=3)
+                other = workers.submit(
+                    runtime.call, 7, "frontend", "fetch", {"url": "https://example.net/ready"},
+                )
+                deadline = time.monotonic() + 3
+                while len(runtime.runs) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                assert sorted(run["state"] for run in runtime.status_snapshot()["runs"]) == ["queued", "running"]
+                release.set()
+                assert limited.result(timeout=2) == ProcessUrlResult.deferred("rate_limited", retry_after_seconds=5)
+                assert other.result(timeout=2) == {"body": b"other apex", "pid": initial["pid"]}
+            finally:
+                release.set()
+    assert reservations == [request.url, "https://example.net/ready"]
+    assert sends == ["https://example.net/ready"]
+    assert observations.fetch_failure is None
+    assert observations.committed_fetch_success is None
+
+
 def test_fetch_summary_uses_the_package_transaction(production_cell):
     snapshot, config, engine = production_cell
     GetUrlState.__table__.create(engine)
@@ -429,7 +552,7 @@ def test_fetch_summary_uses_the_package_transaction(production_cell):
         connection.execute(GetUrlState.__table__.insert().values(url_id=12))
 
     environment = build_test_environment(snapshot, None, config)
-    request = ProcessUrlRequest("https://example.org/", 12, 3, "example.org")
+    request = ProcessUrlRequest("https://example.org/", url_id=12, apex_domain_id=3, apex_hostname="example.org")
     invocation = Invocation(
         7, "router", "process_url", {"request": request}, url=request.url
     )
@@ -483,7 +606,7 @@ def select(url, function_name, kwargs):
         return ProcessUrlResult.deferred('retry', retry_after_seconds=1)
     raise failure
 """)
-    request = ProcessUrlRequest("https://example.org/", 12, 3, "example.org")
+    request = ProcessUrlRequest("https://example.org/", url_id=12, apex_domain_id=3, apex_hostname="example.org")
     observations = CallObservations()
     with closing(_runtime(snapshot, config)) as runtime:
         def invoke():
@@ -522,7 +645,7 @@ def select(url, function_name, kwargs):
         raise RuntimeError('rollback')
     return ProcessUrlResult.deferred('retry', retry_after_seconds=1)
 """)
-    request = ProcessUrlRequest("https://example.org/", 12, 3, "example.org")
+    request = ProcessUrlRequest("https://example.org/", url_id=12, apex_domain_id=3, apex_hostname="example.org")
     observations = CallObservations()
     with closing(_runtime(snapshot, config)) as runtime:
         def invoke():
@@ -536,9 +659,9 @@ def select(url, function_name, kwargs):
             with pytest.raises(PackageCallFailed, match="rollback"):
                 invoke()
     assert observations.fetch_failure.error_kind == "timeout"
-    assert (observations.committed_fetch_success is not None) == committed
+    assert observations.committed_fetch_success is not None
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT last_http_status FROM get_url_states")) == (200 if committed else None)
+        assert connection.scalar(text("SELECT last_http_status FROM get_url_states")) == 200
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -624,7 +747,7 @@ def latest():
     with closing(_runtime(snapshot, config)) as runtime:
         assert runtime.call(7, "frontend", "write", {}) == {"phase": "before"}
         assert runtime.call(7, "frontend", "latest", {}) == {"phase": "before"}
-    assert committing_pids == [os.getpid(), os.getpid()]
+    assert committing_pids == [os.getpid()]
     with engine.connect() as connection:
         assert connection.execute(
             text("SELECT value FROM effects")

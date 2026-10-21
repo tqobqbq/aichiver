@@ -116,6 +116,14 @@ def test_an_idle_periodic_poll_waits_for_its_cadence() -> None:
     assert len(periodic.calls) == 1
 
 
+def test_waiting_route_does_not_create_a_periodic_busy_loop() -> None:
+    periodic = _Periodic([PeriodicTaskOutcome(1, 0, None, "refresh", "stale", reason_code="waiting")])
+    pool = CrawlPool(_Frontier(), session_factory=_Sessions(), idle_sleep_seconds=0.001,
+                     periodic_runner=periodic, periodic_poll_seconds=60)
+    _crawl_until(pool, lambda: False, timeout=0.2)
+    assert len(periodic.calls) == 1
+
+
 def test_periodic_capacity_is_disabled_without_a_runner() -> None:
     assert CrawlPool(_Frontier(), session_factory=_Sessions(), periodic_workers=3).periodic_workers == 0
 

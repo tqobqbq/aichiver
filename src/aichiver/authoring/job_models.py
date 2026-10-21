@@ -23,13 +23,24 @@ class PublicationOutcomeUnknown(RuntimeError):
 
 class TargetKind(str, Enum):
     NONE = "none"
+    BLACKLIST = "blacklist"
     CREATE = "create"
     EXISTING = "existing"
+    WAIT = "wait"
 
 
-class GenerationDisposition(str, Enum):
-    READY = "ready"
-    STOP = "stop"
+@dataclass(frozen=True, slots=True)
+class Submission:
+    """A candidate ready for host validation and the extra apexes it routes to its package."""
+
+    bind_apexes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationRefused:
+    """The model declined generation and supplied an operator-visible reason."""
+
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,9 +51,18 @@ class ResumeUnchanged:
 
 
 @dataclass(frozen=True, slots=True)
+class RepeatedValidationFailure:
+    """The same candidate failed validation identically twice; keep it for an explicit retry."""
+
+    feedback: ValidationFeedback
+
+
+@dataclass(frozen=True, slots=True)
 class TargetDecision:
     kind: TargetKind
     package_id: int | None = None
+    reason: str = ""
+    apex_domain_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +71,7 @@ class GenerationRequest:
     workspace: Path
     validation_feedback: ValidationFeedback | None
     deadline_monotonic: float | None = None
+    discovery_reason: str | None = None
 
 
 SessionScope = Callable[[], AbstractContextManager[Any]]

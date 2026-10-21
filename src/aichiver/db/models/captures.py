@@ -16,11 +16,13 @@ from aichiver.artifact_identity import (
     artifact_size_bytes,
 )
 from aichiver.artifact_locator import artifact_file_id, artifact_offset
+from aichiver.db.enums import GetUrlErrorKind
 from aichiver.db.models.base import (
     Base,
     SignedInt16,
     SignedInt32,
     SignedInt64,
+    SignedInt16Enum,
 )
 
 
@@ -28,12 +30,11 @@ class ArtifactFile(Base):
     __tablename__ = "artifact_files"
 
     written_bytes: Mapped[int] = mapped_column(SignedInt64, default=0, nullable=False)
-    # File numbers are packed into non-negative Artifact locators, file 0 is
-    # the bootstrap file, and the highest ID is the current packfile, so new
-    # files count up from 1.
+    # File numbers are packed into non-negative Artifact locators. Bootstrap
+    # consumes file 0; subsequent files count upward from 1.
     id: Mapped[int] = mapped_column(
         SignedInt32,
-        Identity(start=1, minvalue=1),
+        Identity(start=0, minvalue=0),
         primary_key=True,
     )
 
@@ -86,15 +87,17 @@ class _CaptureColumns:
     content_type_code: Mapped[int] = mapped_column(SignedInt16, nullable=False, sort_order=20)
     http_status: Mapped[int | None] = mapped_column(SignedInt16, nullable=True, sort_order=30)
     final_url_override: Mapped[str | None] = mapped_column(Text, nullable=True, sort_order=40)
+    error_kind: Mapped[GetUrlErrorKind | None] = mapped_column(SignedInt16Enum(GetUrlErrorKind), nullable=True, sort_order=50)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True, sort_order=60)
 
 
 class GetCapture(_CaptureColumns, Base):
     __tablename__ = "get_captures"
     __table_args__ = (Index("ix_get_captures_url_id", "url_id", "id"),)
 
-    artifact_id: Mapped[int] = mapped_column(
+    artifact_id: Mapped[int | None] = mapped_column(
         SignedInt64,
-        nullable=False,
+        nullable=True,
     )
 
 
@@ -116,7 +119,7 @@ class PostCapture(_CaptureColumns, Base):
         SignedInt64,
         nullable=False,
     )
-    response_artifact_id: Mapped[int] = mapped_column(
+    response_artifact_id: Mapped[int | None] = mapped_column(
         SignedInt64,
-        nullable=False,
+        nullable=True,
     )

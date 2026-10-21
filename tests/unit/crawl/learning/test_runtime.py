@@ -114,7 +114,7 @@ def _discovery(
     direct_prediction: LearningPrediction | None = None,
     expansion_prediction: LearningPrediction | None = None,
 ) -> SelectedDiscoveryFeedback:
-    predicted_direct, predicted_expansion = runtime.predict_links_batch(
+    predicted_direct, predicted_expansion, predicted_discovery = runtime.predict_links_batch(
         (features,)
     )[0]
     direct = predicted_direct if direct_prediction is None else direct_prediction
@@ -128,6 +128,7 @@ def _discovery(
         features=features,
         direct_prediction=direct,
         expansion_prediction=expansion,
+        discovery_prediction=predicted_discovery,
         grounded_child_values=(),
     )
 
@@ -137,7 +138,7 @@ def _ticket_with_exact_parent(
     *,
     features: FeatureVector,
 ) -> FastFeedbackTicket:
-    direct, expansion = runtime.predict_links_batch((features,))[0]
+    direct, expansion, discovery = runtime.predict_links_batch((features,))[0]
     return FastFeedbackTicket(
         url_id=51,
         current_features=features.indices,
@@ -167,10 +168,10 @@ def test_mode_matrix_controls_prediction_update_and_decision_policy(
     assert decision_policy.changes_admission is mode.changes_admission
     assert decision_policy.gates_sweep is mode.gates_sweep
     assert decision_policy.uses_expansion_value is mode.uses_expansion_value
-    assert len(snapshot.families) == (0 if mode is LearningMode.DISABLED else 3)
+    assert len(snapshot.families) == (0 if mode is LearningMode.DISABLED else 4)
 
     page = runtime.predict_page(FeatureVector(page_features(1, 3)))
-    direct, expansion = runtime.predict_links_batch((features,))[0]
+    direct, expansion, discovery = runtime.predict_links_batch((features,))[0]
     assert page.available is mode.predicts
     assert direct.available is mode.predicts
     assert expansion.available is mode.predicts
@@ -249,7 +250,7 @@ def test_batch_prediction_is_bounded_ordered_and_family_independent(
     assert len(expansion_lineages) == 1
     assert direct_lineages.isdisjoint(expansion_lineages)
     oversized = runtime.predict_links_batch((FeatureVector(()),) * (MAX_DISCOVERY_ELIGIBLE_CHILDREN + 1))
-    assert not any(direct.available or expansion.available for direct, expansion in oversized)
+    assert not any(direct.available or expansion.available for direct, expansion, discovery in oversized)
     runtime.close()
 
 
@@ -269,6 +270,7 @@ def test_direct_and_expansion_accept_their_own_independent_lineage(
             ModelFamilyName.HTML_LINK_ONE_HOP_EXPANSION,
             lineage_token="expansion-lineage",
         ),
+        html_link_discovery=create_model_family(ModelFamilyName.HTML_LINK_DISCOVERY),
     )
     runtime = _runtime(
         tmp_path,
@@ -276,7 +278,7 @@ def test_direct_and_expansion_accept_their_own_independent_lineage(
         families=families,
     )
     features = FeatureVector(link_features(7, 11))
-    direct, expansion = runtime.predict_links_batch((features,))[0]
+    direct, expansion, discovery = runtime.predict_links_batch((features,))[0]
 
     assert direct.model_lineage == families.html_link_direct.lineage
     assert expansion.model_lineage == (
@@ -606,7 +608,7 @@ def test_invalid_page_does_not_block_independent_exact_e1_settlement(
     runtime = _runtime(tmp_path, LearningMode.TRAINING)
     runtime.bind_fast_ingress(lambda url_id: True)
     features = FeatureVector(link_features(33))
-    direct, expansion = runtime.predict_links_batch((features,))[0]
+    direct, expansion, discovery = runtime.predict_links_batch((features,))[0]
     child = _discovery(
         runtime, url_id=42, features=features,
         expansion_prediction=replace(expansion, trust=0.5),
@@ -684,7 +686,7 @@ def test_private_page_observation_controls_direct_target_and_weight(
 ) -> None:
     runtime = _runtime(tmp_path, LearningMode.TRAINING)
     features = FeatureVector(link_features(37))
-    direct, expansion = runtime.predict_links_batch((features,))[0]
+    direct, expansion, discovery = runtime.predict_links_batch((features,))[0]
     ticket = FastFeedbackTicket(
         url_id=43,
         current_features=features.indices,
@@ -821,7 +823,7 @@ def test_page_model_observation_must_match_the_page_family_contract(
         expected_value=0.6,
         trust=0.4,
     )
-    direct, expansion = runtime.predict_links_batch((features,))[0]
+    direct, expansion, discovery = runtime.predict_links_batch((features,))[0]
     ticket = FastFeedbackTicket(
         url_id=47,
         current_features=features.indices,
@@ -851,7 +853,7 @@ def test_only_one_complete_helper_summary_can_be_exact_expansion_gold(
 ) -> None:
     runtime = _runtime(tmp_path, LearningMode.TRAINING)
     features = FeatureVector(link_features(41))
-    direct, expansion = runtime.predict_links_batch((features,))[0]
+    direct, expansion, discovery = runtime.predict_links_batch((features,))[0]
     ticket = FastFeedbackTicket(
         url_id=53,
         current_features=features.indices,
@@ -916,7 +918,7 @@ def test_parent_frame_uses_known_children_for_exact_and_lower_settlement(
 ) -> None:
     runtime = _runtime(tmp_path, LearningMode.TRAINING)
     features = FeatureVector(link_features(43))
-    direct, expansion = runtime.predict_links_batch((features,))[0]
+    direct, expansion, discovery = runtime.predict_links_batch((features,))[0]
     trusted_expansion = replace(expansion, trust=0.8)
     decisions: list[OneHopSettlementDecision] = []
 
@@ -1048,13 +1050,16 @@ def test_retired_domain_coordinates_are_reclaimed_and_stale_samples_cannot_resto
     page = FeatureVector(tuple(sorted((page_domain, page_word))))
     link = FeatureVector(tuple(sorted((*link_domains, link_word))))
     runtime.record_page_label(page, (1.0, 0.0, 0.0))
-    direct, expansion = runtime.predict_links_batch((link,))[0]
+    direct, expansion, discovery = runtime.predict_links_batch((link,))[0]
     runtime.record_link_direct(_direct_decision(direct, features=link.indices))
     decision = OneHopSettlementDecision(
         OneHopSettlementKind.EXACT_UPDATE, link.indices, target_value=0.8,
         sample_weight=1.0, served_prediction=expansion,
     )
     runtime.record_expansion(decision)
+    from aichiver.db.enums import PageDiscoveryLabel
+    discovery_ticket = FastFeedbackTicket(7, link.indices, direct, expansion, discovery_prediction=discovery)
+    runtime.record_link_discovery(discovery_ticket, PageDiscoveryLabel.USEFUL)
     runtime.bind_stream_learning(observer=None, lexicon=SimpleNamespace(
         snapshot=lambda: KeywordMatcherSnapshot(version="empty"), flush=lambda: None,
     ))
@@ -1064,10 +1069,11 @@ def test_retired_domain_coordinates_are_reclaimed_and_stale_samples_cannot_resto
         assert not removed.intersection(family.ensemble.feature_order)
         restored = runtime.checkpoint_store.load_family(family.name)
         assert restored.ensemble.feature_order == family.ensemble.feature_order
-    # All three old in-flight feature vectors contain the retired term.
+    # All old in-flight feature vectors contain the retired term.
     runtime.record_page_label(page, (1.0, 0.0, 0.0))
     runtime.record_link_direct(_direct_decision(direct, features=link.indices))
     runtime.record_expansion(decision)
+    runtime.record_link_discovery(discovery_ticket, PageDiscoveryLabel.USEFUL)
     for family in runtime.families.all():
         expected = page_word if family.name is ModelFamilyName.PAGE_DIRECT else link_word
         assert set(family.ensemble.feature_order) == {expected}

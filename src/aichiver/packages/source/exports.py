@@ -1,4 +1,4 @@
-"""Commit-addressed runtime exports: a rebuildable cache of non-zero package source."""
+"""Commit-addressed runtime exports: a rebuildable cache of published package source."""
 
 from __future__ import annotations
 

@@ -19,8 +19,11 @@ class AuthoringPolicy:
     thresholds: tuple[int, ...]
     global_notes_auto: bool
 
-    def score(self, *, successes: int, failures: int) -> int:
-        return successes * self.success_weight + failures * self.failure_weight
+    def score(self, *, package_id: int, successes: int, failures: int) -> int:
+        """Default-package failures belong to shared repair, not site selection."""
+        return successes * self.success_weight + (
+            0 if package_id == 0 else failures * self.failure_weight
+        )
 
     def threshold_for(self, automatic_authoring_count: int) -> int | None:
         count = automatic_authoring_count
@@ -29,12 +32,14 @@ class AuthoringPolicy:
     def should_author(
         self,
         *,
+        package_id: int,
         successes: int,
         failures: int,
         automatic_authoring_count: int,
     ) -> bool:
         threshold = self.threshold_for(automatic_authoring_count)
         return threshold is not None and self.score(
+            package_id=package_id,
             successes=successes,
             failures=failures,
         ) >= threshold

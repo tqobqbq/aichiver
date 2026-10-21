@@ -37,9 +37,9 @@ def test_start_job_request_rejects_non_signed_int32_apex_values(
 
 @pytest.mark.parametrize(
     "package_id",
-    [-(1 << 31), -1, 1, (1 << 31) - 1],
+    [-(1 << 31), -1, 0, 1, (1 << 31) - 1],
 )
-def test_start_job_request_accepts_full_nonzero_package_range(
+def test_start_job_request_accepts_full_package_range(
     package_id: int,
 ) -> None:
     request = StartJobRequest.model_validate(

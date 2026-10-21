@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import base64
 
 import httpx
 import pytest
@@ -41,7 +40,7 @@ def test_cli_defaults_only_limit_each_cli_turn(monkeypatch) -> None:
     args = run_round._arguments()
 
     assert args.turn_timeout_seconds == 18000
-    assert (args.adapter, args.model, args.effort) == ("claude", "claude-haiku-5-5", "max")
+    assert (args.adapter, args.model, args.effort) == ("codex", "gpt-6.1-sol", "max")
     assert args.poll_seconds == 3000
     assert not hasattr(args, "max_authoring_seconds")
 
@@ -467,55 +466,36 @@ def test_provider_event_summary_counts_combined_failure_record_once(
     assert result["failed_event_count"] == 1
 
 
-def test_collect_candidate_exports_exact_paginated_utf8_and_binary_over_http(tmp_path: Path) -> None:
-    commit = "a" * 40
-    notes = tmp_path / "report" / "notes" / "global-notes.md"
+def test_collect_candidate_exports_exact_commit_with_binary_files(tmp_path: Path) -> None:
+    from aichiver.packages.layout import PackageLayout
+    from aichiver.packages.source.repository import PackageRepository
+
+    layout = PackageLayout(tmp_path / "store", tmp_path / "package-zero")
+    repository = PackageRepository(layout)
+    repository.ensure()
+    work = layout.candidate_workspace(7, 2)
+    work.joinpath("assets").mkdir(parents=True)
+    text, binary = "你好\n".encode(), b"\x00\xffimage"
+    work.joinpath("router.py").write_bytes(text)
+    work.joinpath("router.py").chmod(0o755)
+    work.joinpath("assets/image.bin").write_bytes(binary)
+    commit = repository.commit_candidate(job_id=7, claim_epoch=2, base_commit=None)
+    work.joinpath("router.py").write_text("unsubmitted change")
+    notes = tmp_path / "report/notes/global-notes.md"
     notes.parent.mkdir(parents=True)
-    notes.write_text("Round draft", encoding="utf-8")
-    text = "你好\n".encode()
-    binary = b"\x00\xffimage"
-    files = {"router.py": text, "assets/image.bin": binary}
-    seen: list[httpx.Request] = []
-
-    def handler(request: httpx.Request):
-        seen.append(request)
-        assert request.method == "GET"
-        assert request.url.params["candidate_commit_oid"] == commit
-        offset = int(request.url.params["offset"])
-        common = {"candidate_commit_oid": commit, "offset": offset}
-        if request.url.path.endswith("/candidate/files"):
-            relative = tuple(files)[offset]
-            return httpx.Response(200, json={
-                **common, "items": [{"path": relative, "size": len(files[relative]), "executable": relative == "router.py"}],
-                "total": 2, "has_more": offset == 0, "next_offset": 1 if offset == 0 else None,
-            })
-        relative = request.url.path.split("/candidate/files/", 1)[1]
-        data = files[relative]
-        end = min(offset + (3 if relative == "router.py" else 2), len(data))
-        chunk = data[offset:end]
-        return httpx.Response(200, json={
-            **common, "path": relative, "size": len(data),
-            "encoding": "utf-8" if relative == "router.py" else "base64",
-            "content": chunk.decode() if relative == "router.py" else base64.b64encode(chunk).decode(),
-            "content_bytes": len(chunk), "has_more": end < len(data),
-            "next_offset": end if end < len(data) else None,
-        })
-
-    with OperatorHttpClient("http://test", transport=httpx.MockTransport(handler)) as client:
-        result = _collect_candidate(
-            client=client,
-            snapshot={"candidate_commit_oid": commit, "claim_epoch": 2, "job_id": 7},
-            output_root=tmp_path / "report",
-        )
-
-    candidate = tmp_path / "report" / "candidate"
+    notes.write_text("Round draft")
+    result = _collect_candidate(
+        repository=repository, snapshot={"candidate_commit_oid": commit},
+        output_root=tmp_path / "report",
+    )
+    candidate = tmp_path / "report/candidate"
     assert candidate.joinpath("router.py").read_bytes() == text
     assert candidate.joinpath("assets/image.bin").read_bytes() == binary
     assert candidate.joinpath("router.py").stat().st_mode & 0o111
     assert not candidate.joinpath("assets/image.bin").stat().st_mode & 0o111
     assert result["global_notes_path"] == str(notes)
     assert result["global_notes_scope"] == "round_local_only"
-    assert len(seen) == 9
+    assert result["commit_oid"] == commit
 
 
 def _job(state: str, job_id: int = 7) -> dict:
@@ -623,31 +603,23 @@ def test_authoring_resumes_known_job_without_another_post(tmp_path: Path) -> Non
     assert "inconclusive_reason" not in report
 
 
-def test_interrupted_candidate_download_can_be_repeated_without_partial_files(tmp_path: Path) -> None:
+def test_interrupted_candidate_export_can_be_repeated_without_partial_files(tmp_path: Path) -> None:
     interrupted = True
 
-    def handler(request):
+    def export(commit, destination):
         nonlocal interrupted
-        common = {"candidate_commit_oid": "a" * 40, "offset": 0, "has_more": False, "next_offset": None}
-        if request.url.path.endswith("/candidate/files"):
-            return httpx.Response(200, json={
-                **common, "total": 1,
-                "items": [{"path": "router.py", "size": 4, "executable": False}],
-            })
+        destination.mkdir()
+        destination.joinpath("router.py").write_text("pass")
         if interrupted:
             interrupted = False
-            raise httpx.ReadError("download interrupted", request=request)
-        return httpx.Response(200, json={
-            **common, "path": "router.py", "size": 4, "encoding": "utf-8",
-            "content": "pass", "content_bytes": 4,
-        })
+            raise RuntimeError("export interrupted")
 
-    with OperatorHttpClient("http://test", transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(OperatorHttpError):
-            _collect_candidate(client=client, snapshot=_job("awaiting_review"), output_root=tmp_path)
-        assert list(tmp_path.iterdir()) == []
-        _collect_candidate(client=client, snapshot=_job("awaiting_review"), output_root=tmp_path)
-    assert tmp_path.joinpath("candidate", "router.py").read_text() == "pass"
+    repository = SimpleNamespace(export_commit=export)
+    with pytest.raises(RuntimeError, match="export interrupted"):
+        _collect_candidate(repository=repository, snapshot=_job("awaiting_review"), output_root=tmp_path)
+    assert list(tmp_path.iterdir()) == []
+    _collect_candidate(repository=repository, snapshot=_job("awaiting_review"), output_root=tmp_path)
+    assert tmp_path.joinpath("candidate/router.py").read_text() == "pass"
 
 
 @pytest.mark.parametrize("turn_timeout_seconds", [10800, 14400])
@@ -710,18 +682,3 @@ def test_prepare_preserves_seed_storage_and_writes_private_round_configuration(
     assert json.loads(Path(descriptor["initial_data_path"]).read_text())["tables"] == {"public.capture": [{"id": 1}]}
 
 
-@pytest.mark.parametrize("relative", ["../outside.py", "/absolute.py", "a/../../outside.py", "a\\b.py"])
-def test_candidate_export_rejects_paths_outside_its_root(tmp_path: Path, relative: str) -> None:
-    def handler(request):
-        return httpx.Response(200, json={
-            "candidate_commit_oid": "a" * 40, "offset": 0,
-            "items": [{"path": relative, "size": 0, "executable": False}],
-            "total": 1, "has_more": False, "next_offset": None,
-        })
-
-    with OperatorHttpClient("http://test", transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(RuntimeError, match="unsafe candidate path"):
-            _collect_candidate(
-                client=client, snapshot=_job("awaiting_review"), output_root=tmp_path,
-            )
-    assert not tmp_path.parent.joinpath("outside.py").exists()

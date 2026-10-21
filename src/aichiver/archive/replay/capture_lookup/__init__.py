@@ -13,6 +13,7 @@ from .selection import (
     nearest_get_capture,
     nearest_post_capture,
     read_selection_bytes,
+    read_decoded_selection_bytes,
     response_status,
 )
 from .validation import capture_second
@@ -30,5 +31,6 @@ __all__ = [
     "nearest_get_capture",
     "nearest_post_capture",
     "read_selection_bytes",
+    "read_decoded_selection_bytes",
     "response_status",
 ]

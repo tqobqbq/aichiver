@@ -30,7 +30,7 @@ def package_lock(package_id: int) -> Iterator[None]:
 
 @dataclass(frozen=True, slots=True)
 class PackageLayout:
-    """``state_root`` holds non-zero package state; Package 0 ships with the deployment."""
+    """``state_root`` holds revisions; package 0 initially uses deployment source."""
 
     state_root: Path
     default_package_root: Path

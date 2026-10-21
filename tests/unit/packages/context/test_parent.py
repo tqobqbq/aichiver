@@ -26,7 +26,7 @@ def test_learning_fails_open_without_or_after_a_failing_owner():
         learning = OperationLearning(runtime, None)
         assert learning.predict_page(FeatureVector(())) == LearningPrediction.unavailable()
         assert learning.predict_links_batch([FeatureVector(())]) == [
-            (LearningPrediction.unavailable(), LearningPrediction.unavailable()),
+            (LearningPrediction.unavailable(), LearningPrediction.unavailable(), LearningPrediction.unavailable()),
         ]
         assert learning.status_lineage() == LearningLineageSnapshot()
 

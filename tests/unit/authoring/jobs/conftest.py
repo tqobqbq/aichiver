@@ -1,12 +1,15 @@
 from __future__ import annotations
+from tests.helpers.routing import route, state
 from contextlib import contextmanager
 from types import SimpleNamespace
+from threading import Lock
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from aichiver.db.models import (
     Base,
     ApexDomain,
+    ApexBlacklistEntry,
     CrawlPlan,
     LlmJob,
     SiteAiPackage,
@@ -18,8 +21,10 @@ from aichiver.packages.source.exports import CommitExportStore
 from aichiver.packages.source.repository import PackageRepository
 from aichiver.packages.source.workspaces import CandidateWorkspaceStore
 from aichiver.packages.environment import _activate
+from aichiver.packages.contracts import PackageDraining, ValidationReport
 from aichiver.authoring.job_models import (
-    GenerationDisposition,
+    Submission,
+    GenerationRefused,
     TargetDecision,
     TargetKind,
 )
@@ -42,27 +47,32 @@ class Runtime:
         self.validation_failures = 0
         self.acknowledgement_lost = False
         self.prepare_failure = False
+        self._lock = Lock()
 
     @contextmanager
-    def drain(self, package_id):
-        assert package_id not in self.blocked, "nested package drain"
-        with self.session_factory() as db:
-            package = db.get(SiteAiPackage, package_id)
-            self.events.append(
-                ("drain", package_id, None if package is None else package.is_active)
-            )
-        self.blocked.add(package_id)
+    def drain(self, package_id, *, on_wait=None):
+        with self._lock:
+            if package_id in self.blocked:
+                raise PackageDraining("package is already draining")
+            self.blocked.add(package_id)
         try:
+            with self.session_factory() as db:
+                package = db.get(SiteAiPackage, package_id)
+                self.events.append(
+                    ("drain", package_id, None if package is None else state(package))
+                )
             yield
         finally:
-            self.blocked.remove(package_id)
-            self.events.append(("release", package_id))
+            with self._lock:
+                self.blocked.remove(package_id)
+                self.events.append(("release", package_id))
 
     def validate(self, snapshot, *, deadline_monotonic=None, cancellation=None):
         self.validations.append(snapshot)
         if self.validation_failures:
             self.validation_failures -= 1
             raise ValueError("candidate trial needs repair")
+        return ValidationReport(0.01, {"db.execute": 1})
 
     def prepare(self, snapshot, *, activation, deadline_monotonic=None):
         self.prepares.append(snapshot)
@@ -85,6 +95,8 @@ class Generator:
         self.target = TargetDecision(TargetKind.EXISTING, 1)
         self.requests = []
         self.discovery = []
+        self.validations = []
+        self.bind_apexes = ()
         self.stop = False
 
     @contextmanager
@@ -98,20 +110,24 @@ class Generator:
     def cancel(self, job_id):
         pass
 
+    def record_validation(self, commit_oid, outcome):
+        self.validations.append((commit_oid, outcome))
+
     def generate(self, request):
         with self.session_factory() as db:
             package = db.get(SiteAiPackage, request.job.target_package_id)
-            assert package.is_active is False
+            assert state(package) == "modifying"
         if request.job.operation != "create":
             assert request.job.target_package_id in self.runtime.blocked
         self.requests.append(request)
         if self.stop:
-            return GenerationDisposition.STOP
+            return GenerationRefused("No verifiable source is available.")
         (request.workspace / "router.py").write_text(
             ROUTER + f"revision = {len(self.requests)}\n"
         )
         (request.workspace / "lifecycle.py").write_text(LIFECYCLE)
-        return GenerationDisposition.READY
+        (request.workspace / "SITE_NOTES.md").write_text("# Site notes\n")
+        return Submission(self.bind_apexes)
 
 
 @pytest.fixture
@@ -120,6 +136,7 @@ def workflow(tmp_path):
     tables = [
         SiteAiPackage,
         ApexDomain,
+    ApexBlacklistEntry,
         LlmJob,
         CrawlPlan,
         SiteAiAuthoringPolicy,
@@ -145,8 +162,8 @@ def workflow(tmp_path):
     with sessions() as db:
         db.add_all(
             [
-                SiteAiPackage(id=0, is_active=True),
-                SiteAiPackage(id=1, is_active=True, current_commit_oid=initial),
+                SiteAiPackage(id=0),
+                SiteAiPackage(id=1, current_commit_oid=initial),
             ]
         )
         db.flush()
@@ -184,6 +201,17 @@ def workflow(tmp_path):
         with sessions() as db:
             return AuthoringJobRepository(db).get_job(job_id)
 
+    def wait_for_workers():
+        with service._running_lock:
+            threads = tuple(service._threads)
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive(), "authoring worker did not finish"
+
+    def reconcile():
+        service.reconcile()
+        wait_for_workers()
+
     yield SimpleNamespace(
         service=service,
         sessions=sessions,
@@ -195,6 +223,8 @@ def workflow(tmp_path):
         initial=initial,
         begin=begin,
         job=job,
+        reconcile=reconcile,
+        wait_for_workers=wait_for_workers,
     )
     service.close()
     engine.dispose()

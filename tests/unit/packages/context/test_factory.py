@@ -39,7 +39,7 @@ def test_direct_http_returns_typed_response_and_keeps_localhost_reachable() -> N
         return httpx.Response(
             200,
             headers={"Content-Type": "text/plain"},
-            content=b"local",
+            stream=httpx.ByteStream(b"local"),
             request=request,
         )
 
@@ -58,7 +58,7 @@ def test_direct_http_none_timeout_preserves_client_default() -> None:
 
     def respond(request: httpx.Request) -> httpx.Response:
         observed.append(request.extensions["timeout"])
-        return httpx.Response(200, request=request)
+        return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
 
     raw = httpx.Client(
         transport=httpx.MockTransport(respond),
@@ -93,7 +93,7 @@ def test_direct_http_request_cookies_keep_scope_and_duplicate_names() -> None:
 
     def respond(request: httpx.Request) -> httpx.Response:
         observed.append(request.headers.get("cookie", ""))
-        return httpx.Response(200, request=request)
+        return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
 
     cookies = (
         {
@@ -160,6 +160,7 @@ def test_direct_http_response_cookies_keep_duplicate_name_scopes() -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
+            stream=httpx.ByteStream(b""),
             headers=[
                 (
                     "Set-Cookie",

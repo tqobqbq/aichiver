@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import json
 import re
 from email.message import Message
 
 
 CONTENT_TYPE_MAX_BYTES = 1_024
+# Internal response metadata has its own budget; a maximal valid HTTP
+# Content-Type still has room for Content-Encoding in the indexed codebook.
+RESPONSE_CONTENT_TYPE_IDENTITY_MAX_BYTES = 2_048
 REQUEST_CONTENT_TYPE_MAX_LENGTH = 255
 _HTTP_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _RFC2231_PARAMETER_RE = re.compile(r"^.+\*(?:[0-9]+\*?)?$")
 _PERSISTED_TOP_BOUNDARY_MARKER = "boundary"
+_RESPONSE_ENCODING_MARKER = "content-encoding:"
 
 
 def normalize_content_type_header(value: object) -> str | None:
@@ -165,6 +170,55 @@ def split_persisted_content_type_identity(value: object) -> tuple[str, bool]:
     return normalized, marker_count == 1
 
 
+def encode_response_content_type_identity(content_type: str, content_encoding: str | None) -> str:
+    """Store entity metadata in the existing Content-Type codebook.
+
+    Unlike request identities, response boundaries remain unchanged. The
+    colon marks internal metadata that cannot collide with a valid external
+    parameter name; JSON quoting preserves even malformed encoding values.
+    """
+    normalized = normalize_content_type_header(content_type)
+    if normalized is None:
+        raise ValueError("response Content-Type must not be empty")
+    if content_encoding is None:
+        return normalized
+    identity = f"{normalized}; {_RESPONSE_ENCODING_MARKER}{json.dumps(content_encoding)}"
+    _validate_response_identity(identity)
+    return identity
+
+
+def split_response_content_type_identity(value: str) -> tuple[str, str | None]:
+    """Return an HTTP Content-Type and its separately declared content coding."""
+    _validate_response_identity(value)
+    segments = _raw_parameter_segments(value)
+    ordinary = [segments[0]]
+    encodings = []
+    for segment in segments[1:]:
+        stripped = segment.strip()
+        if stripped.casefold().startswith(_RESPONSE_ENCODING_MARKER):
+            encoding = json.loads(stripped[len(_RESPONSE_ENCODING_MARKER):])
+            if not isinstance(encoding, str):
+                raise ValueError("response content encoding metadata must be text")
+            encodings.append(encoding)
+        else:
+            ordinary.append(segment)
+    if len(encodings) > 1:
+        raise ValueError("response Content-Type has duplicate encoding metadata")
+    normalized = normalize_content_type_header(";".join(ordinary))
+    if normalized is None:
+        raise ValueError("response Content-Type must not be empty")
+    return normalized, encodings[0] if encodings else None
+
+
+def _validate_response_identity(value: str) -> None:
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        raise ValueError("response Content-Type identity must not contain control characters")
+    if len(value.encode("utf-8")) > RESPONSE_CONTENT_TYPE_IDENTITY_MAX_BYTES:
+        raise ValueError(
+            f"response Content-Type identity must be at most {RESPONSE_CONTENT_TYPE_IDENTITY_MAX_BYTES} UTF-8 bytes"
+        )
+
+
 def normalize_request_content_type_header(value: object) -> str | None:
     """Normalize a caller-controlled request Content-Type for persistence."""
 
@@ -177,11 +231,27 @@ def normalize_request_content_type_header(value: object) -> str | None:
     return normalized
 
 
+def normalize_response_content_type_header(value: object) -> str | None:
+    """Treat an invalid external response header as unknown, without guessing.
+
+    Transport adapters retain the original value in FetchedResponse.headers.
+    Caller-supplied request and replacement-content metadata remain strict.
+    """
+    try:
+        return normalize_content_type_header(value)
+    except ValueError:
+        return None
+
+
 __all__ = [
     "CONTENT_TYPE_MAX_BYTES",
     "REQUEST_CONTENT_TYPE_MAX_LENGTH",
+    "RESPONSE_CONTENT_TYPE_IDENTITY_MAX_BYTES",
     "encode_persisted_content_type_identity",
+    "encode_response_content_type_identity",
     "normalize_content_type_header",
     "normalize_request_content_type_header",
+    "normalize_response_content_type_header",
     "split_persisted_content_type_identity",
+    "split_response_content_type_identity",
 ]

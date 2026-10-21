@@ -78,6 +78,8 @@ def test_package_schema_reset_disposes_engine_after_failure(monkeypatch) -> None
 
 @pytest.mark.parametrize("timeout", [None, "14400"])
 def test_prepare_freezes_turn_timeout_and_records_schema_cleanup(tmp_path, monkeypatch, timeout) -> None:
+    from aichiver.authoring.execution_policy import default_execution_policy
+
     argv = [
         "prepare_live", "--round-id", "test-round", "--reset-development-data",
         "--external-root", str(tmp_path / "external"),
@@ -89,6 +91,8 @@ def test_prepare_freezes_turn_timeout_and_records_schema_cleanup(tmp_path, monke
     monkeypatch.setattr(prepare_live, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(prepare_live.socket, "socket", lambda: nullcontext(SimpleNamespace(bind=lambda address: None)))
     events = []
+    policy = default_execution_policy().model_dump(mode="json")
+    monkeypatch.setattr(prepare_live, "export_saved_policy", lambda environment: policy)
     receipt = {"owner_role": "app_owner", "dropped_schemas": ["old_package"]}
 
     def reset(environment):
@@ -104,7 +108,17 @@ def test_prepare_freezes_turn_timeout_and_records_schema_cleanup(tmp_path, monke
         poll=lambda: None, terminate=lambda: None, wait=lambda timeout: None,
     ))
     monkeypatch.setattr(prepare_live.httpx, "get", lambda *args, **kwargs: httpx.Response(200))
-    client = SimpleNamespace(request=lambda *args, **kwargs: {"ok": True})
+    current_policy = policy
+
+    def request(method, path, **kwargs):
+        nonlocal current_policy
+        if path == "/api/site-ai/llm-config":
+            if method == "PUT":
+                current_policy = kwargs["payload"]
+            return {"policy": current_policy}
+        return {"ok": True}
+
+    client = SimpleNamespace(request=request)
     monkeypatch.setattr(prepare_live.OperatorHttpClient, "from_environment", lambda: nullcontext(client))
 
     prepare_live.main()
@@ -116,8 +130,12 @@ def test_prepare_freezes_turn_timeout_and_records_schema_cleanup(tmp_path, monke
     assert command[command.index("--turn-timeout-seconds") + 1] == expected_timeout
     assert environment["AICHIVER_SITE_AI_TURN_TIMEOUT_SECONDS"] == expected_timeout
     assert environment["AICHIVER_BACKGROUND_CRAWL_ENABLED"] == "false"
+    assert environment["AICHIVER_LEARNING_CHECKPOINT_DIR"] == str(tmp_path / "external/test-round-deployment/learning")
     report = tmp_path / "local_experiments/site_ai/pixiv/preparation/test-round/reset-package-schemas.json"
     assert json.loads(report.read_text()) == receipt
+    assert json.loads(report.with_name("saved-llm-policy.json").read_text()) == policy
+    assert json.loads(report.with_name("restored-llm-api.json").read_text())["policy"] == policy
+    assert current_policy["profiles"][0]["model"] == "gpt-6.1-sol"
 
 
 @pytest.mark.parametrize("duration", ["0", "nan", "inf", "-1"])

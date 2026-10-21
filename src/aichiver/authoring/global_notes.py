@@ -8,15 +8,23 @@ import stat
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from threading import Lock
 
 from aichiver.infra.durable_fs import atomic_replace_bytes
 
 GLOBAL_NOTES_FILENAME = "GLOBAL_NOTES.md"
 SHARED_GLOBAL_NOTES_FILENAME = "global-notes.md"
+_WRITE_LOCK = Lock()
 
 
 class GlobalNotesError(ValueError):
     """Notes must be a regular UTF-8 text file."""
+
+
+class GlobalNotesConflict(GlobalNotesError):
+    def __init__(self, current: str) -> None:
+        super().__init__("Global notes changed; review the refreshed diff before approving")
+        self.current = current
 
 
 class GlobalNotesMode(StrEnum):
@@ -39,6 +47,8 @@ class GlobalNotesReview:
     before: str
     after: str
     decision: str | None = None
+    conflicted: bool = False
+    revision: int = 0
 
     @property
     def diff(self) -> str:
@@ -54,7 +64,13 @@ class GlobalNotesReview:
 
     def approve(self) -> bool:
         self._require_pending()
-        changed = replace_shared_global_notes(self.shared_root, self.after)
+        try:
+            changed = replace_shared_global_notes(self.shared_root, self.after, expected=self.before)
+        except GlobalNotesConflict as exc:
+            self.before = exc.current
+            self.conflicted = True
+            self.revision += 1
+            raise
         self.decision = "approved"
         return changed
 
@@ -93,15 +109,18 @@ def finish_global_notes_turn(
     turn: GlobalNotesTurn,
     mode: GlobalNotesMode = GlobalNotesMode.AUTO,
 ) -> GlobalNotesReview | None:
-    """Apply AUTO immediately, or return a standalone MANUAL review if edited."""
+    """Apply an uncontested AUTO edit; retain concurrent edits for review."""
 
     mode = GlobalNotesMode(mode)
     after = read_global_notes(turn.path)
     if after == turn.before:
         return None
     if mode is GlobalNotesMode.AUTO:
-        replace_shared_global_notes(turn.shared_root, after)
-        return None
+        try:
+            replace_shared_global_notes(turn.shared_root, after, expected=turn.before)
+            return None
+        except GlobalNotesConflict as exc:
+            return GlobalNotesReview(turn.shared_root, exc.current, after, conflicted=True)
     return GlobalNotesReview(turn.shared_root, turn.before, after)
 
 
@@ -120,20 +139,27 @@ def read_shared_global_notes(shared_root: str | os.PathLike[str]) -> str:
     return read_global_notes(Path(shared_root) / SHARED_GLOBAL_NOTES_FILENAME)
 
 
-def replace_shared_global_notes(shared_root: str | os.PathLike[str], content: str) -> bool:
-    """Atomically replace the whole baseline; concurrent writers are last-wins."""
+def replace_shared_global_notes(
+    shared_root: str | os.PathLike[str], content: str, *, expected: str | None = None,
+) -> bool:
+    """Serialize the short compare/write operation, never the authoring turn."""
 
     target = Path(shared_root) / SHARED_GLOBAL_NOTES_FILENAME
-    if target.exists() and read_global_notes(target) == content:
-        return False
-    atomic_replace_bytes(target, content.encode("utf-8"))
-    return True
+    with _WRITE_LOCK:
+        current = read_global_notes(target) if target.exists() else None
+        if current == content:
+            return False
+        if expected is not None and current != expected:
+            raise GlobalNotesConflict(current or "")
+        atomic_replace_bytes(target, content.encode("utf-8"))
+        return True
 
 
 __all__ = [
     "GLOBAL_NOTES_FILENAME",
     "SHARED_GLOBAL_NOTES_FILENAME",
     "GlobalNotesError",
+    "GlobalNotesConflict",
     "GlobalNotesMode",
     "GlobalNotesReview",
     "GlobalNotesTurn",

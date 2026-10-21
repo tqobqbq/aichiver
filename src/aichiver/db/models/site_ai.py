@@ -5,6 +5,7 @@ from datetime import datetime
 from sqlalchemy import (
     Boolean,
     ForeignKey,
+    Identity,
     Index,
     PrimaryKeyConstraint,
     String,
@@ -31,11 +32,6 @@ class ApexDomain(Base):
     __tablename__ = "apex_domains"
     __table_args__ = (
         UniqueConstraint("apex_hostname", name="uq_apex_domain_host"),
-        Index(
-            "ix_apex_domains_pending_site_ai_package_id",
-            "pending_site_ai_package_id",
-            postgresql_where=text("pending_site_ai_package_id IS NOT NULL"),
-        ),
     )
 
     success_count: Mapped[int] = mapped_column(
@@ -58,10 +54,6 @@ class ApexDomain(Base):
         nullable=False,
         index=True,
     )
-    pending_site_ai_package_id: Mapped[int | None] = mapped_column(
-        SignedInt32,
-        nullable=True,
-    )
     automatic_authoring_count: Mapped[int] = mapped_column(
         SignedInt16,
         default=0,
@@ -72,12 +64,6 @@ class ApexDomain(Base):
         SignedInt16Enum(ApexDomainStatus),
         default=ApexDomainStatus.ACTIVE,
         server_default=text(str(ApexDomainStatus.ACTIVE.code)),
-        nullable=False,
-    )
-    site_ai_package_waiting: Mapped[bool] = mapped_column(
-        Boolean,
-        default=False,
-        server_default=text("false"),
         nullable=False,
     )
     apex_hostname: Mapped[str] = mapped_column(String(255))
@@ -133,12 +119,9 @@ class SiteAiPackage(Base):
         ),
     )
 
-    id: Mapped[int] = surrogate_id(SignedInt32)
-    is_active: Mapped[bool] = mapped_column(
-        Boolean,
-        default=False,
-        server_default=text("false"),
-        nullable=False,
+    # Bootstrap consumes 0 for the default package before normal allocation.
+    id: Mapped[int] = mapped_column(
+        SignedInt32, Identity(start=0, minvalue=0), primary_key=True,
     )
     current_commit_oid: Mapped[str | None] = mapped_column(
         String(64),

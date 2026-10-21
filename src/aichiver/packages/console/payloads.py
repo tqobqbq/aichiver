@@ -11,11 +11,13 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from aichiver.authoring.state import (
-    PACKAGE_ACTIVE,
-    PACKAGE_UPDATING,
+    OP_SELECT,
     STATE_AWAITING_REVIEW,
+    STATE_FAILED,
     STATE_GENERATING,
     STATE_QUEUED,
+    STATE_WAITING_DEPENDENCY,
+    STATE_DRAINING,
     STATE_VALIDATING,
     allowed_review_actions,
 )
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
     from aichiver.db.models.console import LlmJob
     from aichiver.db.models.site_ai import SiteAiPackage
 
-_CANCELABLE_STATES = frozenset({STATE_GENERATING, STATE_QUEUED, STATE_VALIDATING, STATE_AWAITING_REVIEW})
+_CANCELABLE_STATES = frozenset({STATE_GENERATING, STATE_DRAINING, STATE_QUEUED, STATE_VALIDATING, STATE_AWAITING_REVIEW, STATE_WAITING_DEPENDENCY})
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,11 +41,12 @@ class Page:
         return {"items": self.items, "has_more": self.has_more}
 
 
-def package_payload(row: SiteAiPackage, *, current_count: int, pending_count: int) -> dict[str, object]:
+def package_payload(row: SiteAiPackage, *, current_count: int, pending_count: int, state: str, has_writer: bool) -> dict[str, object]:
     return {
         "id": row.id,
-        "status": PACKAGE_ACTIVE if row.is_active else PACKAGE_UPDATING,
+        "status": state,
         "runtime_paused": row.runtime_paused,
+        "has_writer": has_writer,
         "current_commit_oid": row.current_commit_oid,
         "current_binding_count": current_count,
         "pending_binding_count": pending_count,
@@ -54,10 +57,13 @@ def job_payload(row: LlmJob) -> dict[str, object]:
     actions = set(allowed_review_actions(row.operation, row.state, row.candidate_commit_oid))
     if row.state in _CANCELABLE_STATES:
         actions.add("cancel")
+    if row.state == STATE_FAILED and row.operation == OP_SELECT:
+        actions.add("resume")
     return {
         "job_id": row.id,
         "apex_domain_id": row.apex_domain_id,
         "target_package_id": row.target_package_id,
+        "wait_for_apex_id": row.wait_for_apex_id,
         "operation": row.operation,
         "state": row.state,
         "review_instruction": row.review_instruction,
@@ -68,6 +74,7 @@ def job_payload(row: LlmJob) -> dict[str, object]:
         "generation_scene": row.generation_scene,
         "review_rounds": row.review_rounds,
         "manual_review_required": row.manual_review_required,
+        "apex_bindings": row.apex_bindings or [],
         "allowed_actions": sorted(actions),
     }
 

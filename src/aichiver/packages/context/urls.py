@@ -27,7 +27,7 @@ from aichiver.admission import (
     sample_admission_probability,
 )
 from aichiver.db.models import GetUrl, GetUrlState
-from aichiver.link_value import url_value
+from aichiver.link_value import scheduling_value
 from aichiver.fixed_point import unit_to_url_score
 from aichiver.crawl.learning.discovery_feedback import (
     MAX_DISCOVERY_ELIGIBLE_CHILDREN,
@@ -45,7 +45,7 @@ from aichiver.page_reward import (
     AuthoritativePageRewardResolver,
     PageRewardObservation,
 )
-from aichiver.packages.context.packages import apex_packages
+from aichiver.packages.routing import apex_routes
 from aichiver.packages.context.parent import OperationLearning, PackageAdmission
 from aichiver.db.url_persistence import InitialUrlState, UrlCreation, UrlIdentityCollisionError, UrlStateMissingError, get_or_create_urls, resolve_full_domains
 from aichiver.url_identity import UrlIdentity, url_identity
@@ -74,7 +74,7 @@ class _HistoryObservation:
 
 
 class DirectUrls:
-    """Host-backed SDK URLs implementation bound to one root transaction."""
+    """Host-backed URL helpers, each executed in a complete SDK stage."""
 
     def __init__(
         self,
@@ -247,10 +247,11 @@ class DirectUrls:
         if policy.changes_admission:
             ordinary = {item.canonical_url: False for item in unique}
             for _index, item in target_items:
-                direct, expansion = decision_predictions[item.canonical_url]
+                direct, expansion, discovery = decision_predictions[item.canonical_url]
                 total, trust = _prediction_total(
                     direct,
                     expansion,
+                    discovery,
                     expansion_active=policy.uses_expansion_value,
                 )
                 if total is None or trust is None:
@@ -330,6 +331,25 @@ class DirectUrls:
         self._selected_feedback.clear()
         return drained
 
+    def absorb(self, other: DirectUrls) -> None:
+        """Merge completed task observations before the invocation publishes once."""
+        self._selected_feedback.extend(other.take_selected_feedbacks())
+        self._fast_url_ids.extend(other.take_fast_url_ids())
+        self._discovery_summaries.extend(other.take_discovery_summaries())
+        self._discovery_summaries_complete &= other.discovery_summaries_complete
+        observation = other.take_page_reward_observation()
+        if observation is not None:
+            self._page_reward_observation = observation
+
+    def discard_pending_feedback(self) -> None:
+        """A failed stage cannot publish speculative learning or fast-queue hints."""
+        self._selected_feedback.clear()
+        self._fast_url_ids.clear()
+        self._discovery_summaries.clear()
+        self._discovery_summaries_complete = False
+        self._page_reward_observation = None
+        self._page_reward_staged = False
+
     def take_fast_url_ids(self) -> tuple[int, ...]:
         """Drain committed fast choices independently of optional learning X/Y."""
 
@@ -389,11 +409,17 @@ class DirectUrls:
     ) -> dict[str, bool]:
         """Ask each target package once for all of its candidate URLs."""
         self._session.flush()
-        packages = apex_packages(self._session, {item.apex_hostname for item in unique})
+        routes = apex_routes(self._session, {item.apex_hostname for item in unique})
         targets: dict[int, list[str]] = {}
-        for item in unique:
-            targets.setdefault(packages.get(item.apex_hostname, 0), []).append(item.canonical_url)
         accepted: dict[str, bool] = {}
+        for item in unique:
+            route = routes.get(item.apex_hostname)
+            if route is not None and route.blacklisted:
+                accepted[item.canonical_url] = False
+            elif route is not None and route.state in {"modifying", "unavailable"}:
+                accepted[item.canonical_url] = True
+            else:
+                targets.setdefault(0 if route is None else route.package_id, []).append(item.canonical_url)
         for package_id, urls in targets.items():
             decisions = self._packages.can_admit_many(package_id=package_id, urls=urls)
             accepted.update(zip(urls, decisions, strict=True))
@@ -464,6 +490,7 @@ class DirectUrls:
                 GetUrlState.score,
                 GetUrlState.topic_score,
                 GetUrlState.one_hop_score,
+                GetUrlState.discovery_score,
                 GetUrlState.uncertainty,
                 GetUrlState.score_version,
             ).where(GetUrlState.url_id.in_(set(normalized)))
@@ -502,6 +529,7 @@ class DirectUrls:
                 GetUrlState.score,
                 GetUrlState.topic_score,
                 GetUrlState.one_hop_score,
+                GetUrlState.discovery_score,
                 GetUrlState.uncertainty,
                 GetUrlState.score_version,
             )
@@ -516,6 +544,7 @@ class DirectUrls:
                 GetUrlState.score,
                 GetUrlState.topic_score,
                 GetUrlState.one_hop_score,
+                GetUrlState.discovery_score,
                 GetUrlState.uncertainty,
                 GetUrlState.score_version,
             ).where(GetUrlState.url_id == normalized_id)
@@ -646,23 +675,21 @@ class DirectUrls:
 def _prediction_total(
     direct: LearningPrediction,
     expansion: LearningPrediction,
+    discovery: LearningPrediction,
     *,
     expansion_active: bool,
 ) -> tuple[float | None, float | None]:
     if not direct.available:
         return None, None
     direct_value = float(direct.expected_value)  # guarded by available
-    if expansion_active and expansion.available:
-        expansion_value = float(expansion.expected_value)
-        return (
-            url_value(direct_value, expansion_value),
-            min(direct.trust, expansion.trust),
-        )
-    return direct_value, direct.trust
+    discovery_value = float(discovery.expected_value) * discovery.trust if discovery.available else 0.0
+    expansion_value = float(expansion.expected_value) if expansion_active and expansion.available else 0.0
+    trust = min(direct.trust, expansion.trust) if expansion_active and expansion.available else direct.trust
+    return scheduling_value(direct_value, expansion_value, discovery_value), trust
 
 
 def _decision_rank(
-    pair: tuple[LearningPrediction, LearningPrediction],
+    pair: tuple[LearningPrediction, LearningPrediction, LearningPrediction],
     policy: LearningDecisionPolicy,
 ) -> float:
     value, _trust = _prediction_total(*pair, expansion_active=policy.uses_expansion_value)
@@ -671,7 +698,7 @@ def _decision_rank(
 
 def _project_candidates(
     prepared: list[_PreparedCandidate],
-    predictions: dict[str, tuple[LearningPrediction, LearningPrediction]],
+    predictions: dict[str, tuple[LearningPrediction, LearningPrediction, LearningPrediction]],
     *,
     expansion_active: bool,
 ) -> list[_PreparedCandidate]:
@@ -681,10 +708,11 @@ def _project_candidates(
         if pair is None or not pair[0].available:
             projected.append(item)
             continue
-        direct, expansion = pair
+        direct, expansion, discovery = pair
         total, trust = _prediction_total(
             direct,
             expansion,
+            discovery,
             expansion_active=expansion_active,
         )
         if total is None or trust is None:
@@ -699,6 +727,10 @@ def _project_candidates(
                 if expansion.available
                 else None
             ),
+            discovery_score=(
+                unit_to_url_score(float(discovery.expected_value) * discovery.trust)
+                if discovery.available else None
+            ),
             uncertainty=unit_to_url_score(1.0 - trust),
         )
         projected.append(replace(item, candidate=candidate))
@@ -709,7 +741,7 @@ def _selected_feedback(
     *,
     url_id: int,
     features: FeatureVector,
-    selected_predictions: tuple[LearningPrediction, LearningPrediction],
+    selected_predictions: tuple[LearningPrediction, LearningPrediction, LearningPrediction],
     selected_index: int,
     authoritative_observations: tuple[PageRewardObservation | None, ...],
     top_k: int,
@@ -737,6 +769,7 @@ def _selected_feedback(
         features=features,
         direct_prediction=selected_predictions[0],
         expansion_prediction=selected_predictions[1],
+        discovery_prediction=selected_predictions[2],
         grounded_child_values=grounded,
         exact_after_selected=exact_after_selected,
         existing_exact_trust=existing_exact_trust,
@@ -769,6 +802,7 @@ def _initial_state(candidate: UrlCandidate) -> InitialUrlState:
         score=candidate.score,
         topic_score=candidate.topic_score,
         one_hop_score=candidate.one_hop_score,
+        discovery_score=candidate.discovery_score,
         uncertainty=candidate.uncertainty,
     )
 
@@ -777,7 +811,7 @@ def _score_state(row: object) -> UrlScoreState:
     return UrlScoreState(
         url_id=row.url_id, score=row.score, topic_score=row.topic_score,
         one_hop_score=row.one_hop_score, uncertainty=row.uncertainty,
-        score_version=row.score_version,
+        score_version=row.score_version, discovery_score=row.discovery_score,
     )
 
 

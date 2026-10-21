@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from email.message import Message
 
-from aichiver.http_content_type import split_persisted_content_type_identity
+from aichiver.http_content_type import normalize_content_type_header
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,8 +15,13 @@ class ReplayRewriteDecision:
 
 
 def decide_replay_rewrite(content_type: str) -> ReplayRewriteDecision:
-    boundaryless, boundary_framed = split_persisted_content_type_identity(content_type)
-    media_type = boundaryless.split(";", 1)[0]
+    normalized = normalize_content_type_header(content_type)
+    if normalized is None:
+        raise ValueError("response Content-Type must not be empty")
+    message = Message()
+    message["content-type"] = normalized
+    boundary_framed = message.get_param("boundary") is not None
+    media_type = normalized.split(";", 1)[0]
     if boundary_framed or media_type.startswith("multipart/"):
         return ReplayRewriteDecision("pass_through", boundary_framed=boundary_framed)
     if "html" in media_type:

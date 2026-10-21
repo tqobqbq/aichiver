@@ -65,7 +65,7 @@ def client_and_session(postgres_database_engine: Engine):
 
 def _seed_history(db) -> None:
     request_payload = b"{}"
-    db.add(SiteAiPackage(id=0, is_active=True))
+    db.add(SiteAiPackage(id=0))
     db.flush()
     db.add_all(
         [
@@ -162,7 +162,7 @@ def test_archive_url_search_pages_url_ids_from_int32_minimum(
 ) -> None:
     client, db = client_and_session
     html, json_code = SIGNED_INT16_MIN, SIGNED_INT16_MIN + 1
-    db.add(SiteAiPackage(id=0, is_active=True))
+    db.add(SiteAiPackage(id=0))
     db.flush()
     db.add_all(
         [

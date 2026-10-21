@@ -140,8 +140,6 @@ def test_project_capabilities_have_one_startup_and_preflight_definition(
         if path.parent == project / "docs"
     } == {
         "site-ai-authoring-quickstart.md",
-        "script-authoring.md",
-        "site-ai-package-runtime-contract.md",
         "template-tree-codec-contract-reference.md",
     }
     assert capabilities.proxy_tool_path == proxy_tool
@@ -151,7 +149,7 @@ def test_project_capabilities_have_one_startup_and_preflight_definition(
     assert package_zero not in capabilities.source_read_paths
     assert {
         path.name for path in capabilities.source_read_paths if path.parent == package_zero
-    } == {"default_site.py", "lifecycle.py", "no_fetch_site.py", "router.py"}
+    } == {"default_site.py", "lifecycle.py", "router.py"}
 
 
 def test_proxy_pool_rejects_malformed_authority_without_urlsplit_traceback(

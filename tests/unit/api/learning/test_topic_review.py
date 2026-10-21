@@ -116,6 +116,7 @@ def test_topic_review_label_endpoint_returns_serialized_row(monkeypatch) -> None
         "url_id": 11,
         "label": "strong",
         "source": "human",
+        "discovery": "unknown",
     }
 
 
@@ -240,6 +241,7 @@ def test_topic_review_abstain_needs_no_capture_or_page_evidence(monkeypatch) -> 
         "url_id": 11,
         "label": "abstain",
         "source": "human",
+        "discovery": "unknown",
     }
 
 
@@ -401,3 +403,23 @@ def _page_label_payload() -> dict[str, object]:
         "observed_capture_id": "123",
         "label": "strong",
     }
+
+
+@pytest.mark.parametrize('discovery', ['useful', 'not_useful'])
+def test_discovery_only_human_label_requires_current_capture_and_reaches_storage(monkeypatch, discovery):
+    client = TestClient(app)
+    payload = {**_page_label_payload(), 'label': 'abstain', 'discovery': discovery}
+    assert client.post('/api/topic-review/labels', json={**payload, 'observed_capture_id': None}).status_code == 422
+    monkeypatch.setattr(app.state.resources.topic_review, 'page_features', lambda *args, **kwargs: _page_features())
+    calls = []
+    def record(db, **kwargs):
+        calls.append(kwargs)
+        assert kwargs['decision'].persistent_label is None
+        assert kwargs['decision'].discovery.value == discovery
+        return SimpleNamespace(id=5)
+    monkeypatch.setattr(app.state.resources.topic_review, 'record_page_label', record)
+    response = client.post('/api/topic-review/labels', json=payload)
+    assert response.status_code == 200
+    assert response.json()['persisted'] is True
+    assert response.json()['discovery'] == discovery
+    assert calls[0]['expected_capture_id'] == 123

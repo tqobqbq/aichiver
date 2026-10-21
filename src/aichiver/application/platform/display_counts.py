@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from aichiver.authoring.state import TERMINAL_JOB_STATES
 from aichiver.db.models import ApexDomain, GetUrl, GetUrlState, LlmJob, SiteAiPackage
+from aichiver.packages.routing import APEX_WAITING, PACKAGE_PROCESSABLE
 from aichiver.time import unix_seconds
 
 DISPLAY_COUNTS_TTL_SECONDS = 60.0
@@ -87,9 +88,9 @@ def compute_display_counts(db: Session) -> DisplayCounts:
             frontier.c.suppressed,
             frontier.c.failed,
             _scalar_count(SiteAiPackage),
-            _scalar_count(SiteAiPackage, SiteAiPackage.is_active.is_(True)),
-            _scalar_count(SiteAiPackage, SiteAiPackage.is_active.is_(False)),
-            _scalar_count(ApexDomain, ApexDomain.site_ai_package_waiting.is_(True)),
+            _scalar_count(SiteAiPackage, PACKAGE_PROCESSABLE),
+            _scalar_count(SiteAiPackage, ~PACKAGE_PROCESSABLE),
+            _scalar_count(ApexDomain, APEX_WAITING),
             _scalar_count(LlmJob, LlmJob.state.not_in(TERMINAL_JOB_STATES)),
         )
     ).one()

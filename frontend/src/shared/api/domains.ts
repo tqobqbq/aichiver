@@ -11,6 +11,7 @@ export interface DomainItem {
   site_ai_package_id: number;
   pending_site_ai_package_id: number | null;
   site_ai_package_waiting: boolean;
+  route_state: 'ready' | 'waiting' | 'modifying' | 'unavailable';
   success_count: number;
   failure_count: number;
   automatic_authoring_count: number;

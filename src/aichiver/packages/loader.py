@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import asyncio
+import inspect
 import sys
 from types import ModuleType
 
@@ -25,34 +27,34 @@ class PackageLoader:
         self.router = self._load("router")
         if not callable(getattr(self.router, "select", None)):
             raise PackageContractError("router.py must define select(url, function_name, kwargs)")
+        self.concurrency = getattr(self.router, "PROCESS_URL_CONCURRENCY", 1)
+        if type(self.concurrency) is not int or self.concurrency < 1:
+            raise PackageContractError("PROCESS_URL_CONCURRENCY must be a positive integer")
 
-    def invoke(self, invocation: Invocation) -> object:
+    async def invoke(self, invocation: Invocation) -> object:
         if invocation.entry == "lifecycle":
             lifecycle = self._load("lifecycle")
             if invocation.function_name == "validate":
-                # Validation imports every fixed entry the source contains.
                 read_frontend_registration(self.root)
                 for name in ("periodic", "frontend"):
                     if (self.root / f"{name}.py").exists():
                         self._load(name)
-                lifecycle.prepare()
-                lifecycle.trial()
-            else:
-                lifecycle.prepare()
+            await _invoke(lifecycle.prepare)
+            if invocation.function_name == "validate":
+                await _invoke(lifecycle.trial)
             return None
         if invocation.entry == "router":
-            return self.router.select(invocation.url, invocation.function_name, dict(invocation.kwargs))
+            return await _invoke(self.router.select, invocation.url, invocation.function_name, dict(invocation.kwargs))
         if invocation.entry == "admission":
-            return self.admit(invocation.kwargs["urls"])
-        result = getattr(self._load(invocation.entry), invocation.function_name)(**invocation.kwargs)
+            return await self.admit(invocation.kwargs["urls"])
+        result = await _invoke(getattr(self._load(invocation.entry), invocation.function_name), **invocation.kwargs)
         if invocation.entry == "periodic" and result is not None and type(result) is not PeriodicResult:
             raise PackageContractError("periodic function must return None or PeriodicResult")
         return result
 
-    def admit(self, urls: list[str]) -> list[bool]:
-        """Run the package's own admission for every URL of one batch."""
-        decisions = [self.router.select(url, "can_admit_url", {"url": url}) for url in urls]
-        if any(type(decision) is not bool for decision in decisions):
+    async def admit(self, urls: list[str]) -> list[bool]:
+        decisions = [await _invoke(self.router.select, url, "can_admit_url", {"url": url}) for url in urls]
+        if any(type(value) is not bool for value in decisions):
             raise PackageContractError("can_admit_url must return exact bool")
         return decisions
 
@@ -62,3 +64,17 @@ class PackageLoader:
 
 
 __all__ = ["PackageLoader"]
+
+
+async def _invoke(function, *args, **kwargs):
+    if inspect.iscoroutinefunction(function):
+        return await function(*args, **kwargs)
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        result = await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # A cancelled Future does not stop a synchronous Python thread. Keep
+        # the invocation alive until it exits or the host retires this Cell.
+        await worker
+        raise
+    return await result if inspect.isawaitable(result) else result

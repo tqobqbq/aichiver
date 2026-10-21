@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.helpers.routing import route, state
 
 from datetime import UTC, datetime
 
@@ -27,16 +28,18 @@ def test_delete_is_synchronous_and_does_not_create_a_job(api) -> None:
 def test_delete_rejects_current_or_pending_bindings(api, binding: str) -> None:
     client, db, _console = api
     apex = db.get(ApexDomain, 1)
-    setattr(apex, binding, 1)
     if binding == "pending_site_ai_package_id":
-        apex.site_ai_package_waiting = True
+        from tests.helpers.routing import writer
+        writer(db, 1, apex_id=apex.id, operation="reuse", state="draining")
+    else:
+        apex.site_ai_package_id = 1
     db.commit()
     response = client.delete("/api/site-ai/packages/1")
     assert response.status_code == 409
     db.refresh(apex)
-    assert getattr(apex, binding) == 1
-    assert db.get(SiteAiPackage, 1).is_active
-    assert db.query(LlmJob).count() == 0
+    assert (route(apex).pending_package_id if binding == "pending_site_ai_package_id" else apex.site_ai_package_id) == 1
+    assert state(db.get(SiteAiPackage, 1)) == ("waiting" if binding == "pending_site_ai_package_id" else "ready")
+    assert db.query(LlmJob).count() == int(binding == "pending_site_ai_package_id")
 
 
 def test_delete_requires_enabled_plan_to_be_disabled_first(api) -> None:
@@ -98,5 +101,5 @@ def test_delete_rejects_default_and_missing_packages(api) -> None:
     client, db, _console = api
     assert client.delete("/api/site-ai/packages/0").status_code == 409
     assert client.delete("/api/site-ai/packages/99").status_code == 404
-    assert db.get(SiteAiPackage, 0).is_active
-    assert db.get(SiteAiPackage, 1).is_active
+    assert (state(db.get(SiteAiPackage, 0)) == "ready")
+    assert (state(db.get(SiteAiPackage, 1)) == "ready")

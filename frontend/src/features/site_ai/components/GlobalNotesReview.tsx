@@ -16,8 +16,8 @@ export const GlobalNotesReview = () => {
   const decide = useMutation({
     mutationFn: ({ review, approve }: { review: SiteAiGlobalNotesReview; approve: boolean }) =>
       approve
-        ? siteAiApi.approveGlobalNotes(review.job_id, review.turn_id)
-        : siteAiApi.rejectGlobalNotes(review.job_id, review.turn_id),
+        ? siteAiApi.approveGlobalNotes(review.job_id, review.turn_id, review.revision)
+        : siteAiApi.rejectGlobalNotes(review.job_id, review.turn_id, review.revision),
     onSuccess: (receipt) => {
       queryClient.setQueryData<SiteAiGlobalNotesReviews>(siteAiKeys.globalNotesReviews, (current) => ({
         items: (current?.items ?? []).filter((review) =>
@@ -46,6 +46,7 @@ export const GlobalNotesReview = () => {
         {reviews.data?.items.map((review, index) => (
           <details className="detail-section" key={`${review.job_id}:${review.turn_id}`} open>
             <summary>Workflow #{review.job_id} · notes update {index + 1}</summary>
+            {review.conflicted ? <p className="muted">检测到并发修改，候选已保留。请检查它相对当前共享笔记的完整差异后再决定。</p> : null}
             <pre className="diff-block" aria-label={`GLOBAL_NOTES diff for workflow #${review.job_id}`}>{review.diff}</pre>
             <div className="site-ai-review-actions">
               <button type="button" disabled={decide.isPending || Boolean(reviews.error)}

@@ -50,11 +50,11 @@ describe('Site-AI API', () => {
   it('uses the fresh select operation and opaque package cursors', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"job_id": 9}', { status: 200 }));
 
-    await siteAiApi.packages('package/cursor', 'active', 10);
+    await siteAiApi.packages('package/cursor', 'ready', 10);
     await siteAiApi.startJob({ apex_domain_id: 7, operation: 'select' });
 
     expect(fetchMock.mock.calls[0][0]).toBe(
-      '/api/site-ai/packages?cursor=package%2Fcursor&status=active&limit=10',
+      '/api/site-ai/packages?cursor=package%2Fcursor&status=ready&limit=10',
     );
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
       apex_domain_id: 7,
@@ -62,13 +62,13 @@ describe('Site-AI API', () => {
     });
   });
 
-  it('reviews notes with only job and turn identity', async () => {
+  it('reviews notes with job, turn and the displayed revision', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(
       async () => new Response('{}', { status: 200 }),
     );
     await siteAiApi.globalNotesReviews();
-    await siteAiApi.approveGlobalNotes(7, 'turn/one');
-    await siteAiApi.rejectGlobalNotes(7, 'turn/two');
+    await siteAiApi.approveGlobalNotes(7, 'turn/one', 2);
+    await siteAiApi.rejectGlobalNotes(7, 'turn/two', 3);
 
     expect(fetchMock.mock.calls[0][0]).toBe(
       '/api/site-ai/global-notes/reviews',
@@ -78,9 +78,9 @@ describe('Site-AI API', () => {
       '/api/site-ai/global-notes/reviews/approve',
     );
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
-      job_id: 7, turn_id: 'turn/one',
+      job_id: 7, turn_id: 'turn/one', expected_revision: 2,
     });
     expect(fetchMock.mock.calls[2][0]).toBe('/api/site-ai/global-notes/reviews/reject');
-    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({ job_id: 7, turn_id: 'turn/two' });
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({ job_id: 7, turn_id: 'turn/two', expected_revision: 3 });
   });
 });

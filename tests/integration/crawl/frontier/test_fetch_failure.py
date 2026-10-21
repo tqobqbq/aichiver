@@ -1,10 +1,15 @@
-"""Confirmed transport facts survive package rollback without stale overwrites."""
+"""Confirmed transport facts survive later package failures without stale overwrites.
+
+Each database-backed SDK call commits its own stage, so the package's opening
+INSERT and a confirmed success observation persist whatever follows.
+"""
 
 from datetime import UTC, datetime
 import time
 
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.orm import Session
 
 from site_package_sdk import ProcessUrlResult
 
@@ -30,23 +35,24 @@ def db(postgres_session_factory):
 
 _FETCH_ROUTER = """
 import time
-from site_package_sdk import FetchRequest, ProcessUrlResult, UrlProcessState, db
+from site_package_sdk import FetchRequest, ProcessUrlResult, UrlProcessState
+from site_package_sdk.aio import db
 from site_package_sdk.defaults.fetch import fetch_url_hook
 
-def select(url, function_name, kwargs):
+async def select(url, function_name, kwargs):
     request = kwargs['request']
-    db.execute("INSERT INTO package_effects VALUES ('attempt')")
+    await db.execute("INSERT INTO package_effects VALUES ('attempt')")
     state = UrlProcessState(request, fetch_request=FetchRequest(request.url))
     if '/success-first/' in request.url:
-        fetch_url_hook(None, state)
+        await fetch_url_hook(None, state)
     try:
-        fetch_url_hook(None, state)
+        await fetch_url_hook(None, state)
     except Exception:
         if '/success-last/' in request.url:
-            fetch_url_hook(None, state)
+            await fetch_url_hook(None, state)
             return ProcessUrlResult.completed()
         if request.url.endswith('/deadline'):
-            # The host stops this call's Cell when the deadline expires.
+            # Blocking the loop leaves the host no cooperative stop: it ends this Cell.
             time.sleep(60)
         if request.url.endswith('/caught'):
             return ProcessUrlResult.deferred('retry', retry_after_seconds=30)
@@ -86,7 +92,7 @@ def test_real_cell_fetch_failure_is_independent_of_package_transaction(
             assert state.last_fetch_error_kind == GetUrlErrorKind.TIMEOUT
             assert (state.last_processing_attempted_at is None) == caught
             assert state.processing_consecutive_failures == (0 if caught else 1)
-            assert session.scalar(text("SELECT count(*) FROM package_effects")) == int(caught)
+            assert session.scalar(text("SELECT count(*) FROM package_effects")) == 1
 
 
 @pytest.mark.parametrize("order,outcome", [
@@ -126,12 +132,14 @@ def test_multiple_fetch_attempts_and_confirmed_failure_during_deadline(
                 session, selected,
                 deadline_monotonic=time.monotonic() + 1 if outcome == "deadline" else None,
             )
-            expected = {"caught": "deferred", "raised": "failed", "deadline": "cancelled"}.get(outcome, outcome)
+            # A call that started and then timed out is a processing failure.
+            expected = {"caught": "deferred", "raised": "failed", "deadline": "failed"}.get(outcome, outcome)
             assert result["status"] == expected, result
         with postgres_session_factory() as session:
             state = session.get(GetUrlState, url_id)
             assert state.last_fetch_attempted_at > previous_success
-            if outcome in {"raised", "deadline"}:
+            # A confirmed success stage stays recorded, even when the call fails afterwards.
+            if order == "failure-only":
                 assert state.last_fetch_success_at == previous_success
             else:
                 assert state.last_fetch_success_at > previous_success
@@ -141,8 +149,8 @@ def test_multiple_fetch_attempts_and_confirmed_failure_during_deadline(
             else:
                 assert state.last_http_status is None
                 assert state.last_fetch_error_kind == GetUrlErrorKind.TIMEOUT
-            assert (state.last_processing_attempted_at is None) == (outcome in {"caught", "deadline"})
-            assert session.scalar(text("SELECT count(*) FROM package_effects")) == int(outcome in {"caught", "completed"})
+            assert (state.last_processing_attempted_at is None) == (outcome == "caught")
+            assert session.scalar(text("SELECT count(*) FROM package_effects")) == 1
 
 
 class _ObservedFailure:
@@ -165,23 +173,53 @@ class _ObservedFailure:
         raise TimeoutError("transport failed")
 
 
+_ACK_LOST_ROUTER = """
+from site_package_sdk import FetchRequest, ProcessUrlResult, UrlProcessState
+from site_package_sdk.defaults.fetch import fetch_url_hook
+
+async def select(url, function_name, kwargs):
+    state = UrlProcessState(kwargs['request'], fetch_request=FetchRequest(url))
+    try:
+        await fetch_url_hook(None, state)  # success: its stage lands, the acknowledgement is lost
+    except OSError:
+        pass
+    try:
+        await fetch_url_hook(None, state)  # transport failure
+    except Exception:
+        return ProcessUrlResult.deferred('retry', retry_after_seconds=30)
+"""
+
+
+def _first_commit_ack_lost() -> type[Session]:
+    """The package's first COMMIT, its success stage, lands but loses its acknowledgement."""
+
+    class FirstCommitAckLost(Session):
+        lost = False
+
+        def commit(self):
+            super().commit()
+            if not FirstCommitAckLost.lost:
+                FirstCommitAckLost.lost = True
+                raise OSError("COMMIT acknowledgement lost")
+
+    return FirstCommitAckLost
+
+
 def test_unknown_package_commit_cannot_advance_to_its_unconfirmed_success(
     postgres_database_engine, postgres_session_factory, tmp_path,
 ):
     (url_id,) = _seed_urls(postgres_session_factory, "https://fetch.example/success-first/caught")
-    with postgres_session_factory() as session:
-        session.execute(text("CREATE TABLE package_effects (value TEXT NOT NULL)"))
-        session.commit()
     with _deployment(
         postgres_database_engine, postgres_session_factory, tmp_path,
-        mode="disabled", transport_outcomes=("success", "failure"), lose_commit_ack=True,
+        mode="disabled", transport_outcomes=("success", "failure"), session_class=_first_commit_ack_lost(),
     ) as (runner, _learning, _runtime):
-        (tmp_path / "source" / "router.py").write_text(_FETCH_ROUTER)
+        (tmp_path / "source" / "router.py").write_text(_ACK_LOST_ROUTER)
         with postgres_session_factory() as session:
             result = runner.run_next(session)
-            # The package's own success committed despite the lost ack, so
-            # the failure CAS refuses to overwrite it; a later scan retries.
+            # The success landed without a confirmed COMMIT, so it cannot advance
+            # the baseline and the failure CAS refuses to overwrite it; a later scan retries.
             assert result["status"] == "settlement_failed", result
+            assert "fetch facts changed during the call" in result["error"]
             state = session.get(GetUrlState, url_id, populate_existing=True)
             assert state.last_http_status == 200
             assert state.last_fetch_error_kind is None

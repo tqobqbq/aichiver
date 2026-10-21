@@ -46,7 +46,7 @@ def _direct_urls(db: Session, *, decision=lambda _url: True) -> DirectUrls:
 
 
 def _seed_default_package(db: Session) -> None:
-    db.add(SiteAiPackage(id=0, is_active=True))
+    db.add(SiteAiPackage(id=0))
     db.commit()
 
 

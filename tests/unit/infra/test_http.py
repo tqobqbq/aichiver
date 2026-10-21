@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from threading import Barrier, Event
@@ -9,6 +11,7 @@ import time
 from types import SimpleNamespace
 
 import httpx
+import brotli
 import pytest
 
 from aichiver.capture.politeness.contracts import RateLimitDeferred
@@ -21,6 +24,38 @@ def _cancellation(deadline=None, signal=None):
     cancellation = RunCancellation(signal)
     cancellation.deadline = deadline
     return cancellation
+
+
+@pytest.mark.parametrize("header, normalized", [
+    ("image", None),
+    ("image/gif, image/gif", None),
+    ("text/plain; charset=UTF-8; CHARSET=ascii", None),
+    ("text/plain; title*=utf-8''source", None),
+    ("Text/HTML; Charset=UTF-8", 'text/html; charset="UTF-8"'),
+])
+def test_external_response_content_type_preserves_bytes_and_raw_header(header, normalized):
+    body = b"\x00\xffsource bytes\n"
+    def respond(request):
+        return httpx.Response(200, headers={"Content-Type": header, "ETag": '"original"'},
+                              stream=httpx.ByteStream(body), request=request)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+        response = DirectHttpClient(raw).get("https://example.com/asset")
+    assert response.content_type == normalized
+    assert response.headers["content-type"] == header
+    assert response.headers["etag"] == '"original"'
+    assert response.status_code == 200
+    assert response.body == body
+
+
+def test_invalid_caller_post_content_type_is_rejected_before_transport():
+    observed = []
+    def respond(request):
+        observed.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+        with pytest.raises(ValueError, match="type/subtype"):
+            DirectHttpClient(raw).post("https://example.com/", body=b"request", content_type="image")
+    assert observed == []
 
 
 def test_default_capture_transport_does_not_inherit_provider_proxy(monkeypatch) -> None:
@@ -48,6 +83,148 @@ def test_default_capture_transport_does_not_inherit_provider_proxy(monkeypatch) 
         finally:
             server.shutdown()
             worker.join()
+
+
+def test_http_transport_removes_chunk_framing_but_preserves_compressed_entity():
+    original = b"<!DOCTYPE html><h1>raw entity</h1>"
+    entity = gzip.compress(original)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for offset in range(0, len(entity), 5):
+                chunk = entity[offset:offset + 5]
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with DirectHttpClient() as client:
+                response = client.get(f"http://127.0.0.1:{server.server_port}/")
+            assert response.body == entity
+            assert response.content_encoding == "gzip"
+            assert response.decoded_body() == original
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+@contextmanager
+def _mock_http_routes(monkeypatch, respond):
+    client_type = httpx.Client
+
+    def proxy_client(**kwargs):
+        if "proxy" in kwargs:
+            kwargs.pop("proxy")
+            kwargs["transport"] = httpx.MockTransport(respond)
+        return client_type(**kwargs)
+
+    with client_type(transport=httpx.MockTransport(respond)) as raw:
+        with DirectHttpClient(raw) as client:
+            monkeypatch.setattr(httpx, "Client", proxy_client)
+            yield client
+
+
+@pytest.mark.parametrize("route", [{}, {"proxy_url": "http://proxy.example:8080"}, {"proxy_route": "direct"}])
+@pytest.mark.parametrize("encoding, compress", [("gzip", gzip.compress), ("br", brotli.compress)])
+def test_compressed_entities_are_returned_unchanged_across_transport_chunks(monkeypatch, route, encoding, compress):
+    body = b"compressed response split across transport chunks" * 20
+    compressed = compress(body)
+    observed = []
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            for offset in range(0, len(compressed), 3):
+                yield compressed[offset:offset + 3]
+
+    def respond(request):
+        accepted = request.headers["Accept-Encoding"]
+        observed.append((request.method, accepted))
+        assert "zstd" not in accepted
+        assert encoding in {value.strip() for value in accepted.split(",")}
+        return httpx.Response(200, headers={"Content-Encoding": encoding}, stream=Stream())
+
+    with _mock_http_routes(monkeypatch, respond) as client:
+        for response in (
+            client.get("https://example.com/", **route),
+            client.post("https://example.com/", body=b"request", **route),
+        ):
+            assert response.body == compressed
+            assert response.headers["content-encoding"] == encoding
+    assert observed == [("GET", "gzip, deflate, br"), ("POST", "gzip, deflate, br")]
+
+
+@pytest.mark.parametrize("follow_redirects", [False, True])
+def test_mislabeled_gzip_is_not_decoded_for_redirects_or_final_response(follow_redirects):
+    body = b"<!DOCTYPE html><title>not gzip</title>"
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        headers = {"Content-Encoding": "gzip", "Content-Type": "text/html"}
+        if len(requests) == 1:
+            headers.update({"Location": "/final", "Set-Cookie": "sid=redirect; Path=/"})
+        return httpx.Response(
+            302 if len(requests) == 1 else 404,
+            headers=headers,
+            stream=httpx.ByteStream(body),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=follow_redirects) as raw:
+        response = DirectHttpClient(raw).get("https://example.com/initial")
+    assert response.body == body
+    assert response.headers["content-encoding"] == "gzip"
+    assert response.status_code == (404 if follow_redirects else 302)
+    assert len(requests) == (2 if follow_redirects else 1)
+    if follow_redirects:
+        assert requests[1].headers["cookie"] == "sid=redirect"
+
+
+def test_raw_redirects_keep_the_redirect_limit_and_close_streams():
+    streams = []
+
+    class Stream(httpx.ByteStream):
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    def respond(request):
+        stream = Stream(b"not gzip")
+        streams.append(stream)
+        return httpx.Response(302, headers={"Location": "/again", "Content-Encoding": "gzip"}, stream=stream)
+
+    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True, max_redirects=2) as raw:
+        with pytest.raises(httpx.TooManyRedirects):
+            DirectHttpClient(raw).get("https://example.com/initial")
+        assert len(streams) == raw.max_redirects + 1
+    assert all(stream.closed for stream in streams)
+
+
+@pytest.mark.parametrize("route", [{}, {"proxy_url": "http://proxy.example:8080"}, {"proxy_route": "direct"}])
+def test_explicit_accept_encoding_is_preserved_without_case_sensitive_duplicates(monkeypatch, route):
+    observed = []
+
+    def respond(request):
+        observed.append(request.headers.get_list("accept-encoding"))
+        return httpx.Response(200, stream=httpx.ByteStream(b"uncompressed"))
+
+    with _mock_http_routes(monkeypatch, respond) as client:
+        for name, value in [("Accept-Encoding", "identity"), ("accept-encoding", ""), ("aCcEpT-EnCoDiNg", "zstd")]:
+            assert client.get("https://example.com/", headers={name: value}, **route).body == b"uncompressed"
+    assert observed == [["identity"], [""], ["zstd"]]
 
 
 @pytest.fixture
@@ -81,7 +258,7 @@ def test_transfer_timing_includes_redirect_and_stream_but_excludes_quota_wait(
     def respond(request):
         quota_clock.now += 0.25
         if request.url.path == "/start":
-            return httpx.Response(302, headers={"location": "/final"})
+            return httpx.Response(302, stream=httpx.ByteStream(b""), headers={"location": "/final"})
         return httpx.Response(200, stream=Body())
 
     with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as raw:
@@ -104,7 +281,7 @@ def test_long_operation_preserves_the_request_timeout(requested, expected) -> No
 
     def respond(request):
         observed.append(request.extensions["timeout"])
-        return httpx.Response(200, request=request)
+        return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
 
     with httpx.Client(transport=httpx.MockTransport(respond), timeout=17.0) as raw:
         direct = DirectHttpClient(raw)
@@ -119,7 +296,7 @@ def test_operation_deadline_only_shortens_each_timeout_phase() -> None:
 
     def respond(request):
         observed.append(request.extensions["timeout"])
-        return httpx.Response(200, request=request)
+        return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
 
     with httpx.Client(
         transport=httpx.MockTransport(respond),
@@ -140,7 +317,8 @@ def test_operations_clear_response_cookies_without_closing_the_client() -> None:
     def respond(request):
         observed.append(request.headers.get("cookie"))
         return httpx.Response(
-            200, headers={"Set-Cookie": "sid=current; Path=/"}, request=request
+            200, stream=httpx.ByteStream(b""),
+                 headers={"Set-Cookie": "sid=current; Path=/"}, request=request
         )
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
@@ -163,7 +341,8 @@ def test_proxy_client_reuses_connections_and_clears_operation_cookies(monkeypatc
     def respond(request):
         observed.append((request.headers.get("cookie"), request.extensions["timeout"]["read"]))
         return httpx.Response(
-            200, headers={"Set-Cookie": "sid=current; Path=/"}, request=request
+            200, stream=httpx.ByteStream(b""),
+                 headers={"Set-Cookie": "sid=current; Path=/"}, request=request
         )
 
     def proxy_client(**kwargs):
@@ -200,12 +379,12 @@ def test_explicit_direct_route_ignores_environment_proxy_and_keeps_default(monke
         if "proxy" in kwargs:
             assert kwargs.pop("proxy") is None
             assert kwargs["trust_env"] is False
-            kwargs["transport"] = httpx.MockTransport(lambda _request: httpx.Response(200, content=b"direct"))
+            kwargs["transport"] = httpx.MockTransport(lambda _request: httpx.Response(200, stream=httpx.ByteStream(b"direct")))
             created.append(kwargs)
         return client_type(**kwargs)
 
     monkeypatch.setenv("HTTPS_PROXY", "http://environment-proxy.test:8080")
-    with client_type(transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=b"default"))) as raw:
+    with client_type(transport=httpx.MockTransport(lambda _request: httpx.Response(200, stream=httpx.ByteStream(b"default")))) as raw:
         with DirectHttpClient(raw) as direct:
             monkeypatch.setattr(httpx, "Client", make_client)
             assert direct.get("https://example.com/").body == b"default"
@@ -242,7 +421,7 @@ def test_cancelled_request_never_reaches_transport(cancel_before_reservation) ->
 
     def respond(request):
         sends.append(request)
-        return httpx.Response(200, request=request)
+        return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
 
     if cancel_before_reservation:
         signal.set()
@@ -284,7 +463,7 @@ def test_quota_wait_rechecks_admission_and_sends_once_with_remaining_timeout(quo
 
     def respond(request):
         sends.append((request.content, dict(request.extensions["timeout"])))
-        return httpx.Response(200, content=b"accepted", request=request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"accepted"), request=request)
 
     with httpx.Client(transport=httpx.MockTransport(respond), timeout=17.0) as raw:
         direct = DirectHttpClient(raw)
@@ -295,6 +474,34 @@ def test_quota_wait_rechecks_admission_and_sends_once_with_remaining_timeout(quo
     assert reservations == ["https://example.com/submit"] * 3
     assert quota_clock.now == pytest.approx(105.0)
     assert sends == [(b"once", dict.fromkeys(("connect", "read", "write", "pool"), 7.0))]
+
+
+def test_quota_wait_policy_is_local_to_each_operation_and_restored_after_nesting(quota_clock):
+    reservations, sends = [], []
+
+    def reserve(url):
+        reservations.append(url)
+        return 0.5 if reservations.count(url) == 1 else None
+
+    def respond(request):
+        sends.append(str(request.url))
+        return httpx.Response(200, stream=httpx.ByteStream(b"accepted"))
+
+    cancellation = _cancellation(deadline=110.0)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw, DirectHttpClient(raw) as direct:
+        with direct.operation(cancellation, reserve_request=reserve, wait_for_quota=False):
+            with pytest.raises(RateLimitDeferred):
+                direct.get("https://example.com/outer-before")
+            with direct.operation(cancellation, reserve_request=reserve):
+                assert direct.post("https://example.com/inner", body=b"once").body == b"accepted"
+            with pytest.raises(RateLimitDeferred):
+                direct.post("https://example.com/outer-after", body=b"once")
+    assert reservations == [
+        "https://example.com/outer-before", "https://example.com/inner",
+        "https://example.com/inner", "https://example.com/outer-after",
+    ]
+    assert sends == ["https://example.com/inner"]
+    assert quota_clock.now == pytest.approx(100.5)
 
 
 def test_zero_delay_denial_defers_without_spinning_or_starting_transport(quota_clock) -> None:
@@ -382,7 +589,7 @@ def test_quota_wait_does_not_hold_the_shared_http_pool_lock() -> None:
         requests.append(request.url.path)
         if request.url.path == "/other":
             other_sent.set()
-        return httpx.Response(200, request=request)
+        return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
 
     def run(path):
         with direct.operation(_cancellation(deadline=time.monotonic() + 5), reserve_request=reserve):
@@ -407,9 +614,10 @@ def test_redirects_keep_one_initial_reservation() -> None:
         sends.append(str(request.url))
         if len(sends) == 1:
             return httpx.Response(
-                302, headers={"Location": "https://other.example/final"}, request=request
+                302, stream=httpx.ByteStream(b""),
+                     headers={"Location": "https://other.example/final"}, request=request
             )
-        return httpx.Response(200, request=request)
+        return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
 
     with httpx.Client(
         transport=httpx.MockTransport(respond), follow_redirects=True
@@ -432,7 +640,8 @@ def test_redirect_stops_when_the_operation_is_cancelled() -> None:
         sends.append(request)
         signal.set()
         return httpx.Response(
-            302, headers={"Location": "https://example.com/next"}, request=request
+            302, stream=httpx.ByteStream(b""),
+                 headers={"Location": "https://example.com/next"}, request=request
         )
 
     with httpx.Client(
@@ -455,7 +664,8 @@ def test_concurrent_operations_share_pool_but_isolate_cookies_and_cancellation()
         run = request.url.path.split("/")[1]
         observed.setdefault(run, []).append(request.headers.get("cookie"))
         return httpx.Response(
-            200, headers={"Set-Cookie": f"sid={run}; Path=/"}, request=request
+            200, stream=httpx.ByteStream(b""),
+                 headers={"Set-Cookie": f"sid={run}; Path=/"}, request=request
         )
 
     def run(name):

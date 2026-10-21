@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.helpers.sdk_host import run
+
 import json
 from pathlib import Path
 import sys
@@ -36,7 +38,7 @@ def _source(tmp_path: Path, *, router: str | None = None) -> RuntimeSnapshot:
 
 
 def _frontend_call(loader: PackageLoader) -> object:
-    return loader.invoke(Invocation(13, "frontend", "read", {}))
+    return run(loader.invoke(Invocation(13, "frontend", "read", {})))
 
 
 @pytest.mark.parametrize("expression", ["None", "PeriodicResult.completed()", "PeriodicResult.deferred('busy', retry_after_seconds=17)"])
@@ -45,7 +47,7 @@ def test_periodic_accepts_only_its_typed_result_or_no_return(tmp_path: Path, exp
     (tmp_path / "periodic.py").write_text(
         f"from site_package_sdk import PeriodicResult\ndef refresh(): return {expression}\n"
     )
-    result = PackageLoader(snapshot).invoke(Invocation(13, "periodic", "refresh", {}))
+    result = run(PackageLoader(snapshot).invoke(Invocation(13, "periodic", "refresh", {})))
     assert result is None or type(result) is PeriodicResult
 
 
@@ -56,11 +58,11 @@ def test_periodic_rejects_a_frontier_result_before_transaction_commit(tmp_path: 
         "def refresh(): return ProcessUrlResult.deferred('busy', retry_after_seconds=17)\n"
     )
     with pytest.raises(PackageContractError, match="None or PeriodicResult"):
-        PackageLoader(snapshot).invoke(Invocation(13, "periodic", "refresh", {}))
+        run(PackageLoader(snapshot).invoke(Invocation(13, "periodic", "refresh", {})))
 
 
 def _validate(loader: PackageLoader) -> None:
-    loader.invoke(Invocation(13, "lifecycle", "validate", {}))
+    run(loader.invoke(Invocation(13, "lifecycle", "validate", {})))
 
 
 def test_relative_imported_entry_uses_the_same_module_and_singleton(
@@ -113,7 +115,7 @@ def test_missing_entries_fail_only_when_used(tmp_path: Path) -> None:
     (tmp_path / "lifecycle.py").unlink()
     loader = PackageLoader(snapshot)
 
-    assert loader.invoke(Invocation(13, "router", "read", {}, url="https://example.com/")) == 1
+    assert run(loader.invoke(Invocation(13, "router", "read", {}, url="https://example.com/"))) == 1
     with pytest.raises(ModuleNotFoundError, match="frontend"):
         _frontend_call(loader)
     with pytest.raises(ModuleNotFoundError, match="lifecycle"):
@@ -129,7 +131,7 @@ def test_admission_requires_exact_bools(tmp_path: Path) -> None:
     loader = PackageLoader(_source(tmp_path))
 
     with pytest.raises(PackageContractError, match="exact bool"):
-        loader.invoke(Invocation(13, "admission", "can_admit_url", {"urls": ["https://example.com/"]}))
+        run(loader.invoke(Invocation(13, "admission", "can_admit_url", {"urls": ["https://example.com/"]})))
 
 
 @pytest.mark.parametrize("entry", ["frontend", "periodic"])
@@ -138,7 +140,7 @@ def test_validation_imports_each_present_optional_entry(tmp_path: Path, entry: s
     (tmp_path / f"{entry}.py").write_text(f"raise RuntimeError('{entry} import failed')\n", encoding="utf-8")
     loader = PackageLoader(snapshot)
 
-    assert loader.invoke(Invocation(13, "lifecycle", "prepare", {})) is None
+    assert run(loader.invoke(Invocation(13, "lifecycle", "prepare", {}))) is None
     assert f"_aichiver_package.{entry}" not in sys.modules
     with pytest.raises(RuntimeError, match=f"{entry} import failed"):
         _validate(loader)

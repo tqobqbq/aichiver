@@ -40,10 +40,12 @@ def test_every_generated_key_is_an_explicit_by_default_identity() -> None:
         "artifact_files.id",
         "content_type_codes.id",
         "crawl_plans.id",
+        "capture_requests.id",
         "full_domains.id",
         "get_urls.id",
         "llm_jobs.id",
         "post_urls.id",
+        "runtime_failure_events.id",
         "site_ai_packages.id",
         "topic_page_labels.id",
     }
@@ -52,10 +54,12 @@ def test_every_generated_key_is_an_explicit_by_default_identity() -> None:
         assert "SERIAL" not in postgresql_table_ddl(table.name), table.name
 
 
-def test_surrogate_identities_start_at_their_type_minimum() -> None:
+def test_identities_start_at_zero_for_bootstrap_or_at_their_type_minimum() -> None:
     for name, column in _identity_columns().items():
-        # Artifact file numbers are packed into non-negative locators.
-        start = 1 if name == "artifact_files.id" else _TYPE_MINIMUM[type(column.type)]
+        start = (
+            0 if name in {"artifact_files.id", "site_ai_packages.id"}
+            else _TYPE_MINIMUM[type(column.type)]
+        )
         assert (column.identity.start, column.identity.minvalue) == (start, start), (
             name
         )

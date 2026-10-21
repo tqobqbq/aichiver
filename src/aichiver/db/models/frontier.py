@@ -19,6 +19,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from aichiver.db.enums import (
     GetUrlErrorKind,
     PageLabelSource,
+    PageDiscoveryLabel,
     TopicPageLabel,
 )
 from aichiver.db.models.base import (
@@ -105,6 +106,7 @@ class GetUrlState(Base):
         SignedInt16,
         nullable=True,
     )
+    discovery_score: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
     uncertainty: Mapped[int] = mapped_column(
         SignedInt16,
         default=100,
@@ -137,7 +139,7 @@ class GetUrlState(Base):
 
 
 class PostUrl(Base):
-    """One POST endpoint dialect (form vs JSON). Never queued or retried."""
+    """One POST endpoint dialect; explicit requests live in capture_requests."""
 
     __tablename__ = "post_urls"
     __table_args__ = (
@@ -259,9 +261,13 @@ class TopicPageLabelRecord(Base):
     )
     id: Mapped[int] = surrogate_id(SignedInt32)
     url_id: Mapped[int] = mapped_column(SignedInt32, nullable=False)
-    label: Mapped[TopicPageLabel] = mapped_column(
-        SignedInt16Enum(TopicPageLabel),
-        nullable=False,
+    capture_id: Mapped[int | None] = mapped_column(SignedInt64, nullable=True)
+    label: Mapped[TopicPageLabel | None] = mapped_column(
+        SignedInt16Enum(TopicPageLabel), nullable=True,
+    )
+    discovery: Mapped[PageDiscoveryLabel] = mapped_column(
+        SignedInt16Enum(PageDiscoveryLabel), default=PageDiscoveryLabel.UNKNOWN,
+        server_default=text("0"), nullable=False,
     )
     confidence: Mapped[float] = mapped_column(DOUBLE_PRECISION, nullable=False)
     source: Mapped[PageLabelSource] = mapped_column(SignedInt16Enum(PageLabelSource), nullable=False)

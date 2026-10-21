@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aichiver.db.models import SiteAiPackage
+from aichiver.packages.routing import PACKAGE_STATE, package_state
 from aichiver.packages.contract import read_frontend_registration
 from aichiver.packages.frontend.models import (
     FrontendAsset,
@@ -36,8 +37,8 @@ class FrontendRuntime:
         registration = read_frontend_registration(package_zero.source)
         self._deployment_name = None if registration is None else registration.name
         self._deployment = FrontendRelease(0, package_zero.revision)
-        # Package 0's revision is constant, so replace its files at every start.
-        storage.discard_package(0)
+        # Only the deployment fallback has a constant revision across restarts.
+        storage.discard(0, package_zero.revision)
         if registration is not None:
             storage.materialize(
                 package_id=0, source_root=package_zero.source,
@@ -73,15 +74,17 @@ class FrontendRuntime:
         return release
 
     def _registered(self, session: Session, name: str) -> tuple[FrontendRelease, bool]:
-        if name == self._deployment_name:
-            return self._deployment, True
         row = session.execute(
-            select(SiteAiPackage.id, SiteAiPackage.is_active, SiteAiPackage.current_commit_oid)
-            .where(SiteAiPackage.id != 0, SiteAiPackage.frontend_registered_name == name)
+            select(SiteAiPackage.id, PACKAGE_STATE.label("state"), SiteAiPackage.current_commit_oid)
+            .where(SiteAiPackage.frontend_registered_name == name)
         ).one_or_none()
+        if row is None and name == self._deployment_name:
+            package = session.get(SiteAiPackage, 0)
+            if package is not None and package.current_commit_oid is None:
+                return self._deployment, package_state(session, 0) in {"ready", "waiting"}
         if row is None:
             raise FrontendNotFound("frontend registration does not exist")
-        return FrontendRelease(row.id, row.current_commit_oid), row.is_active
+        return FrontendRelease(row.id, row.current_commit_oid), row.state in {"ready", "waiting"}
 
 
 __all__ = ["FrontendRuntime"]

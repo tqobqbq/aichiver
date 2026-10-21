@@ -36,10 +36,10 @@ class PeriodicPlanView:
 
 
 class DirectPeriodicControl:
-    """Implement the SDK ``periodic`` module inside an operation's root transaction.
+    """Implement each SDK ``periodic`` command as one complete stage.
 
     Every command reads and writes this package's ``crawl_plans`` rows at once,
-    so the whole set of changes commits or rolls back with the operation. One
+    so each command commits before returning (except validation/lifecycle). One
     package runs one call at a time (FIFO, drain for lifecycle), and every
     update is a schedule-version CAS against the host's own settlement.
     """

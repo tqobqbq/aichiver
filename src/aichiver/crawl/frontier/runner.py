@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from site_package_sdk import ProcessUrlRequest, ProcessUrlResult
+from aichiver.crawl.processing import FETCH_FACTS, process_result, write_processing_facts
 from aichiver.crawl.frontier.state import (
     PURE_ID_FRONTIER_POLICY,
     SWEEP_START_CURSOR,
@@ -20,31 +21,16 @@ from aichiver.crawl.frontier.state import (
 )
 from aichiver.db.models import ApexDomain, FullDomain, GetUrl, GetUrlState, SiteAiPackage, SweepState
 from aichiver.db.models.base import DATABASE_PROJECT_SECOND, SignedInt64
+from aichiver.db.enums import GetUrlErrorKind
 from aichiver.infra.postgres_locks import CoordinatorLeadership
-from aichiver.integer_limits import SIGNED_INT16_MAX
 from aichiver.learning.scheduling.urgency import UrlUrgencyState
-from aichiver.packages.contracts import (
-    CallObservations,
-    PackageCallCancelled,
-    PackageCallTimedOut,
-    PackageDraining,
-    PackageUnavailable,
-)
-from aichiver.packages.context.packages import APEX_ROUTABLE
+from aichiver.packages.contracts import CallDeferred, CallObservations, call_failure
+from aichiver.packages.routing import APEX_PROCESSABLE
+from aichiver.db.models import CaptureRequest
 from aichiver.packages.failures import exception_error_kind
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.time import decode_project_second, encode_project_second
 from aichiver.url_identity import reconstruct_persisted_url
-
-# The call reached no outcome: leave this round without processing facts.
-_INTERRUPTED = (PackageCallCancelled, PackageCallTimedOut, PackageDraining, PackageUnavailable)
-_PROCESSED = frozenset({"completed", "skipped", "failed"})
-_FETCH_FACTS = (
-    GetUrlState.last_fetch_attempted_at,
-    GetUrlState.last_fetch_success_at,
-    GetUrlState.last_http_status,
-    GetUrlState.last_fetch_error_kind,
-)
 
 
 class FrontierRunner:
@@ -138,7 +124,7 @@ class FrontierRunner:
             _eligible(select(
                 GetUrl.is_https, GetUrl.path, FullDomain.subdomain, ApexDomain.id.label("apex_domain_id"),
                 ApexDomain.apex_hostname, ApexDomain.site_ai_package_id,
-                GetUrlState.last_processing_attempted_at, *_FETCH_FACTS,
+                *FETCH_FACTS,
             ), selection.sweep_started_at).where(GetUrl.id == selection.url_id)
         ).one_or_none()
         db.rollback()
@@ -151,16 +137,17 @@ class FrontierRunner:
             url=url, url_id=selection.url_id, apex_domain_id=row.apex_domain_id, apex_hostname=row.apex_hostname,
         )
         observations = CallObservations()
-        failure: Exception | None = None
+        processing_error_kind: GetUrlErrorKind | None = None
         retry_after: int | None = None
         try:
-            timeout = None if deadline_monotonic is None else deadline_monotonic - time.monotonic()
-            if timeout is not None and timeout <= 0:
-                raise PackageCallTimedOut("frontier action deadline expired")
             result = self.package_runtime.call(
                 row.site_ai_package_id, "router", "process_url", {"request": request},
-                url=url, timeout=timeout, observations=observations,
+                url=url, deadline_monotonic=deadline_monotonic, observations=observations,
             )
+            if isinstance(result, CallDeferred):
+                return self._release(db, selection, {
+                    "url_id": selection.url_id, "status": "pending", "route_state": result.state,
+                })
             if not isinstance(result, ProcessUrlResult):
                 raise TypeError("process_url must return ProcessUrlResult")
         except BaseException as exc:
@@ -169,20 +156,27 @@ class FrontierRunner:
                 with self._lock:
                     self._state.requeue(selection)
                 raise
-            if isinstance(exc, _INTERRUPTED):
+            failure = call_failure(exc, observations)
+            if failure == "unsettled":
+                payload = {"status": "settlement_failed", "error": _bounded_failure(exc)}
+            elif failure == "interrupted":
+                # No outcome: leave this round without processing facts.
                 payload: dict[str, object] = {"status": "cancelled", "error": _bounded_failure(exc)}
                 retry_after = 1
             else:
-                failure = exc
+                processing_error_kind = exception_error_kind(exc)
                 payload = {"status": "failed", "error": _bounded_failure(exc)}
         else:
-            payload = {"status": result.outcome}
-            if result.reason_code is not None:
-                payload["reason_code"] = result.reason_code
+            payload = process_result(result)
             if result.outcome == "deferred":
                 retry_after = payload["retry_after_seconds"] = result.retry_after_seconds
+            elif result.outcome == "failed":
+                self._discard_fast(selection.url_id)
+                processing_error_kind = GetUrlErrorKind(result.error_kind)
+                payload["error_kind"] = processing_error_kind.value
         try:
-            job_id = self._write_facts(db, selection, row, str(payload["status"]), observations, failure)
+            job_id = (None if payload["status"] == "settlement_failed" else
+                      self._write_facts(db, selection, request, row, str(payload["status"]), observations, processing_error_kind))
         except Exception as exc:
             db.rollback()
             payload, retry_after = {"status": "settlement_failed", "error": _bounded_failure(exc)}, None
@@ -203,62 +197,18 @@ class FrontierRunner:
             self._clear_fast_round()
 
     def _write_facts(
-        self, db: Session, selection: FrontierSelection, row, status: str,
-        observations: CallObservations, failure: Exception | None,
+        self, db: Session, selection: FrontierSelection, request: ProcessUrlRequest, row, status: str,
+        observations: CallObservations, processing_error_kind: GetUrlErrorKind | None,
     ) -> int | None:
-        """The package has already committed; write only the coordinator's facts."""
-        from aichiver.authoring.store import AuthoringJobRepository
-
-        processed = status in _PROCESSED
-        fetch_failure = observations.fetch_failure
-        if not processed and fetch_failure is None:
+        if status not in {"completed", "skipped", "failed"} and observations.fetch_failure is None:
             return None
         self._assert_leader()
-        if processed:
-            apex = db.get(ApexDomain, row.apex_domain_id, with_for_update=True)
-            state = db.get(GetUrlState, selection.url_id, with_for_update=True)
-            if state.last_processing_attempted_at != row.last_processing_attempted_at:
-                raise RuntimeError("processing facts changed during the call")
-        if fetch_failure is not None:
-            # Advance the baseline only over this call's own committed fetch success.
-            success = observations.committed_fetch_success
-            baseline = tuple(row._mapping[column] for column in _FETCH_FACTS) if success is None else (
-                success.attempted_at, success.attempted_at, success.http_status, None,
-            )
-            changed = db.execute(
-                update(GetUrlState)
-                .where(GetUrlState.url_id == selection.url_id, *(
-                    column.is_not_distinct_from(value) for column, value in zip(_FETCH_FACTS, baseline)
-                ))
-                .values(
-                    last_fetch_attempted_at=fetch_failure.attempted_at, last_http_status=None,
-                    last_fetch_error_kind=fetch_failure.error_kind,
-                )
-                .execution_options(synchronize_session=False)
-            ).rowcount
-            if not changed:
-                raise RuntimeError("fetch facts changed during the call")
-        job = None
-        if processed:
-            settled_at = decode_project_second(max(db.scalar(select(DATABASE_PROJECT_SECOND)), selection.sweep_started_at))
-            state.last_processing_attempted_at = settled_at
-            if status == "failed":
-                state.last_processing_error_kind = exception_error_kind(failure)
-                state.processing_consecutive_failures = min(
-                    state.processing_consecutive_failures + 1, SIGNED_INT16_MAX,
-                )
-                apex.failure_count += 1
-            else:
-                state.last_processing_error_kind = None
-                state.processing_consecutive_failures = 0
-                if status == "completed":
-                    state.last_processing_success_at = settled_at
-                    state.processing_completed_count += 1
-                    apex.success_count += 1
-            if status != "skipped":
-                job = AuthoringJobRepository(db).maybe_create_automatic(apex)
+        job_id = write_processing_facts(
+            db, request, row, status=status, observations=observations,
+            error_kind=processing_error_kind, not_before=selection.sweep_started_at,
+        )
         db.commit()
-        return None if job is None else job.job_id
+        return job_id
 
     def _release(
         self, db: Session, selection: FrontierSelection, payload: dict[str, object], *,
@@ -405,7 +355,11 @@ def _eligible(query: Select, sweep_started_at: int) -> Select:
         .join(SiteAiPackage, SiteAiPackage.id == ApexDomain.site_ai_package_id)
         .where(
             GetUrlState.suppression_reason.is_(None),
-            APEX_ROUTABLE,
+            APEX_PROCESSABLE,
+            ~select(CaptureRequest.id).where(
+                CaptureRequest.method == "GET", CaptureRequest.url_id == GetUrl.id,
+                CaptureRequest.state.in_(("pending", "running")),
+            ).exists(),
             or_(
                 GetUrlState.last_processing_attempted_at.is_(None),
                 GetUrlState.last_processing_attempted_at < decode_project_second(sweep_started_at),

@@ -3,19 +3,22 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+import gzip
 from threading import Barrier
 
 import pytest
+import httpx
 from sqlalchemy import func, select
 
 from site_package_sdk import ArchiveStoreResult, FetchedResponse
 
 from aichiver.archive.writer import CaptureWriter
+from aichiver.infra.http import DirectHttpClient
 from aichiver.db.models import Artifact, GetCapture, PostCapture, SiteAiPackage
 from aichiver.packages.context.archive import DirectArchive
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.archive.artifacts.shared import store_artifact
-from aichiver.request_identity import MULTIPART_BOUNDARY
+from aichiver.http_content_encoding import ContentDecodingError
 
 pytestmark = pytest.mark.integration
 
@@ -23,7 +26,7 @@ pytestmark = pytest.mark.integration
 @pytest.fixture
 def archive(postgres_session, tmp_path):
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
-    postgres_session.add(SiteAiPackage(id=0, is_active=True))
+    postgres_session.add(SiteAiPackage(id=0))
     postgres_session.flush()
     return DirectArchive(
         postgres_session, storage=storage,
@@ -38,6 +41,23 @@ def _response(**changes):
         final_url="https://archive.example/resource",
     )
     return replace(original, **changes)
+
+
+def test_invalid_external_content_type_archives_exact_body_as_unknown(archive):
+    header = "image/gif, image/gif"
+    body = b"\x00\xfforiginal response\n"
+    def respond(request):
+        return httpx.Response(200, headers={"Content-Type": header}, stream=httpx.ByteStream(body), request=request)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+        response = DirectHttpClient(raw).get("https://archive.example/resource")
+    stored = archive.store(response, if_changed=True)
+    replay = archive.read(url=response.requested_url, capture=stored.capture)
+    assert response.headers["content-type"] == header
+    assert response.content_type is None
+    assert replay.body == body
+    assert replay.content_type == "application/octet-stream"
+    assert replay.status_code == 200
+    assert archive.store(response, if_changed=True) == ArchiveStoreResult(stored.capture, created=False)
 
 
 @pytest.mark.parametrize("payload", [b"", b"\x00\xffsource bytes\n"])
@@ -76,6 +96,7 @@ def test_unchanged_capture_ignores_transient_response_metadata(archive, postgres
     {"body": b"changed"},
     {"status_code": 206},
     {"content_type": "text/html"},
+    {"content_encoding": "identity"},
     {"final_url": "https://cdn.archive.example/final"},
 ))
 def test_changed_bytes_or_persisted_metadata_create_a_capture(archive, postgres_session, changes):
@@ -107,7 +128,7 @@ def test_changed_response_hashes_its_body_once(archive, monkeypatch):
     assert archive.read(url="https://archive.example/resource", capture=second.capture).body == b"changed"
 
 
-def test_multipart_wire_boundaries_do_not_create_new_versions(archive):
+def test_multipart_wire_boundaries_are_preserved_as_distinct_entities(archive):
     def response(boundary):
         return _response(
             body=(
@@ -119,10 +140,33 @@ def test_multipart_wire_boundaries_do_not_create_new_versions(archive):
         )
     first = archive.store(response("wire-one"), if_changed=True)
     second = archive.store(response("wire-two"), if_changed=True)
-    assert second == ArchiveStoreResult(first.capture, created=False)
+    assert second.created and second.capture != first.capture
     replay = archive.read(url="https://archive.example/resource", capture=first.capture)
-    assert MULTIPART_BOUNDARY.encode() in replay.body
-    assert replay.content_type == f'multipart/form-data; boundary="{MULTIPART_BOUNDARY}"'
+    assert replay.body == response("wire-one").body
+    assert replay.content_type == 'multipart/form-data; boundary="wire-one"'
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("valid", [False, True])
+def test_encoded_entity_is_archived_exactly_and_only_decoded_on_request(archive, method, valid):
+    original = b'<html><p>page</p></html>\x00\xff'
+    entity = gzip.compress(original) if valid else original
+    response = _response(
+        request_method=method, request_body=b"query" if method == "POST" else None,
+        request_content_type="text/plain" if method == "POST" else None,
+        body=entity, content_type="text/html", content_encoding="gzip",
+    )
+    stored = archive.store(response, if_changed=True)
+    archive._session.expire_all()
+    saved = archive.read(url=response.requested_url, capture=stored.capture)
+    assert saved.body == entity and saved.content_encoding == "gzip"
+    assert saved.content_type == "text/html"
+    assert archive.store(response, if_changed=True) == ArchiveStoreResult(stored.capture, created=False)
+    if valid:
+        assert saved.decoded_body() == original
+    else:
+        with pytest.raises(ContentDecodingError):
+            saved.decoded_body()
 
 
 def test_post_deduplication_tracks_each_exact_request_identity(archive, postgres_session):
@@ -153,7 +197,7 @@ def test_concurrent_conditional_writes_create_one_capture(
     postgres_session_factory, tmp_path, method,
 ):
     with postgres_session_factory() as db:
-        db.add(SiteAiPackage(id=0, is_active=True))
+        db.add(SiteAiPackage(id=0))
         db.commit()
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1 << 20)
     barrier = Barrier(2)

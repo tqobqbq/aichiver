@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.helpers.routing import route, state
 
 from pathlib import Path
 
@@ -29,15 +30,15 @@ def test_select_and_cancel_only_change_coordination_rows(api) -> None:
     apex = db.get(ApexDomain, 1)
     assert receipt["state"] == "queued"
     assert apex.site_ai_package_id == 0
-    assert apex.pending_site_ai_package_id is None
-    assert apex.site_ai_package_waiting is True
+    assert route(apex).pending_package_id is None
+    assert route(apex).binding_pending is True
 
     canceled = client.post(f"/api/site-ai/jobs/{receipt['job_id']}/cancel")
     assert canceled.status_code == 202
     assert canceled.json()["state"] == "cancelled"
     db.expire_all()
     assert db.get(ApexDomain, 1).site_ai_package_id == 0
-    assert db.get(ApexDomain, 1).site_ai_package_waiting is False
+    assert route(db.get(ApexDomain, 1)).binding_pending is False
 
 
 def test_explicit_existing_target_cannot_bypass_llm_selection(api) -> None:
@@ -56,8 +57,8 @@ def test_explicit_existing_target_cannot_bypass_llm_selection(api) -> None:
     apex = db.get(ApexDomain, 1)
     assert db.query(LlmJob).count() == 0
     assert apex.site_ai_package_id == 0
-    assert apex.pending_site_ai_package_id is None
-    assert apex.site_ai_package_waiting is False
+    assert route(apex).pending_package_id is None
+    assert route(apex).binding_pending is False
 
 
 @pytest.mark.parametrize(
@@ -74,11 +75,6 @@ def test_explicit_existing_target_cannot_bypass_llm_selection(api) -> None:
             "apex_domain_id": 1,
             "operation": "repair",
             "target_package_id": True,
-        },
-        {
-            "apex_domain_id": 1,
-            "operation": "repair",
-            "target_package_id": 0,
         },
         {
             "apex_domain_id": 1,
@@ -105,8 +101,8 @@ def test_start_job_rejects_nonfresh_or_malformed_requests(api, payload) -> None:
     assert response.status_code == 422
     assert db.query(LlmJob).count() == 0
     apex = db.get(ApexDomain, 1)
-    assert apex.pending_site_ai_package_id is None
-    assert apex.site_ai_package_waiting is False
+    assert route(apex).pending_package_id is None
+    assert route(apex).binding_pending is False
 
 
 @pytest.mark.parametrize("job_id", [-(1 << 31), -1, 0, (1 << 31) - 1])
@@ -378,9 +374,6 @@ def _committed_job(
     claim_epoch: int = 1,
 ) -> tuple[LlmJob, str]:
     apex = db.get(ApexDomain, 1)
-    apex.pending_site_ai_package_id = 1
-    apex.site_ai_package_waiting = True
-    db.get(SiteAiPackage, 1).is_active = False
     job = LlmJob(
         apex_domain_id=1,
         target_package_id=1,

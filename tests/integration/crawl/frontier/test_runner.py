@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import json
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import Engine, select
@@ -14,7 +15,7 @@ from aichiver.crawl.frontier.state import SWEEP_START_CURSOR, FrontierSweepPolic
 from aichiver.db.enums import GetUrlErrorKind
 from aichiver.db.models import ApexDomain, FullDomain, GetUrl, GetUrlState, SiteAiPackage, SweepState
 from aichiver.integer_limits import SIGNED_INT32_MIN
-from aichiver.packages.contracts import PackageCallTimedOut
+from aichiver.packages.contracts import PackageCallTimedOut, PackageSettlementFailed
 from aichiver.time import decode_project_second, encode_project_second
 from aichiver.url_identity import path_digest
 
@@ -26,7 +27,7 @@ class _Runtime:
         self.during_call = during_call
         self.requests = []
 
-    def call(self, package_id, entry, function_name, kwargs, *, url, timeout=None, observations=None):
+    def call(self, package_id, entry, function_name, kwargs, *, url, timeout=None, deadline_monotonic=None, observations=None):
         assert entry == "router" and function_name == "process_url"
         self.requests.append(kwargs["request"])
         if self.during_call is not None:
@@ -63,13 +64,13 @@ def no_automatic_authoring(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture()
 def db(postgres_database_engine: Engine) -> Iterator[Session]:
     with Session(postgres_database_engine) as session:
-        session.add(SiteAiPackage(id=0, is_active=True))
+        session.add(SiteAiPackage(id=0))
         session.commit()
         yield session
 
 
 def _add_url(db: Session, *, apex_hostname: str, path: str, url_id: int | None = None) -> GetUrl:
-    apex = ApexDomain(apex_hostname=apex_hostname, site_ai_package_id=0, site_ai_package_waiting=False)
+    apex = ApexDomain(apex_hostname=apex_hostname, site_ai_package_id=0)
     db.add(apex)
     db.flush()
     domain = FullDomain(apex_domain_id=apex.id, subdomain=None)
@@ -102,7 +103,7 @@ def test_selection_is_url_id_ordered(db: Session) -> None:
 
 def test_selection_excludes_inactive_package(db: Session) -> None:
     url = _add_url(db, apex_hostname="inactive.example", path="/one")
-    db.get(SiteAiPackage, 0).is_active = False
+    db.get(SiteAiPackage, 0).runtime_paused = True
     db.commit()
     runner = _runner(db, min_sweep_interval_seconds=3_600)
 
@@ -146,6 +147,50 @@ def test_package_failure_records_one_failed_attempt(db: Session) -> None:
     assert state.last_processing_success_at is None
 
 
+def test_handled_failure_records_processing_failure_without_success(db: Session) -> None:
+    url = _add_url(db, apex_hostname="handled.example", path="/one")
+    runner = _runner(db, runtime=_Runtime(ProcessUrlResult.failed("network_error")))
+
+    payload = runner.run_next(db)
+
+    assert payload == {"url_id": url.id, "status": "failed", "error_kind": "network_error"}
+    state = _state(db, url.id)
+    assert state.last_processing_error_kind == GetUrlErrorKind.NETWORK_ERROR
+    assert state.processing_consecutive_failures == 1
+    assert state.processing_completed_count == 0
+    apex = db.scalar(select(ApexDomain).where(ApexDomain.apex_hostname == "handled.example"))
+    assert (apex.failure_count, apex.success_count) == (1, 0)
+
+
+def test_durable_failure_receipt_is_not_counted_again_by_frontier(db: Session) -> None:
+    url = _add_url(db, apex_hostname="receipt.example", path="/one")
+    sessions = sessionmaker(db.get_bind())
+
+    class RuntimeWithReceipt(_Runtime):
+        def call(self, *args, observations, **kwargs):
+            with sessions.begin() as other:
+                apex = other.scalar(select(ApexDomain).where(ApexDomain.apex_hostname == "receipt.example"))
+                apex.failure_count += 1
+            observations.failure_count_owned = True
+            return ProcessUrlResult.failed("network_error")
+
+    result = _runner(db, runtime=RuntimeWithReceipt()).run_next(db)
+
+    assert result["status"] == "failed"
+    assert _state(db, url.id).processing_consecutive_failures == 1
+    assert db.scalar(select(ApexDomain.failure_count).where(ApexDomain.apex_hostname == "receipt.example")) == 1
+
+
+def test_receipt_settlement_failure_does_not_invent_a_processing_result(db: Session) -> None:
+    url = _add_url(db, apex_hostname="settlement.example", path="/one")
+    runner = _runner(db, runtime=_Runtime(failure=PackageSettlementFailed("receipt commit uncertain")))
+    result = runner.run_next(db)
+    assert result["status"] == "settlement_failed"
+    assert _state(db, url.id).last_processing_attempted_at is None
+    apex = db.scalar(select(ApexDomain).where(ApexDomain.apex_hostname == "settlement.example"))
+    assert (apex.failure_count, apex.success_count) == (0, 0)
+
+
 @pytest.mark.parametrize("failure,result", [
     (None, ProcessUrlResult.deferred("rate_limited", retry_after_seconds=30)),
     (PackageCallTimedOut("deadline"), None),
@@ -161,7 +206,23 @@ def test_deferred_and_interrupted_calls_record_no_processing_attempt(db: Session
     assert runner.status()["in_flight_count"] == runner.status()["queue_size"] == 0
 
 
-def test_processing_facts_changed_during_the_call_release_the_selection(db: Session) -> None:
+@pytest.mark.parametrize("started", [False, True])
+def test_deadline_counts_failure_only_after_execution_started(db: Session, started: bool) -> None:
+    url = _add_url(db, apex_hostname="timeout.example", path="/one")
+
+    def expire(*args, observations, **kwargs):
+        observations.started = started
+        raise PackageCallTimedOut("deadline expired")
+
+    result = _runner(db, runtime=SimpleNamespace(call=expire)).run_next(db)
+    assert result["status"] == ("failed" if started else "cancelled")
+    state = _state(db, url.id)
+    assert (state.last_processing_attempted_at is not None) is started
+    assert state.processing_consecutive_failures == int(started)
+    assert db.scalar(select(ApexDomain.failure_count)) == int(started)
+
+
+def test_another_processing_observation_does_not_discard_a_confirmed_completion(db: Session) -> None:
     url = _add_url(db, apex_hostname="changed.example", path="/one")
     other = sessionmaker(db.get_bind())
 
@@ -174,9 +235,9 @@ def test_processing_facts_changed_during_the_call_release_the_selection(db: Sess
 
     payload = runner.run_next(db)
 
-    assert payload["status"] == "settlement_failed"
-    assert "processing facts changed" in payload["error"]
-    assert _state(db, url.id).last_processing_attempted_at == decode_project_second(5)
+    assert payload["status"] == "completed"
+    assert _state(db, url.id).last_processing_attempted_at > decode_project_second(5)
+    assert _state(db, url.id).processing_completed_count == 1
     assert runner.reserve_next(db) is None
 
 
@@ -262,6 +323,9 @@ def test_url_above_the_fixed_tail_waits_for_the_next_round(db: Session) -> None:
     old = _add_url(db, apex_hostname="tail-old.example", path="/one")
     runner = _runner(db, flush_every=1, min_sweep_interval_seconds=3_600)
     assert runner.execute(db, runner.reserve_next(db))["status"] == "completed"
+    # This test isolates the fixed tail, not whether execution crosses a clock second.
+    _state(db, old.id).last_processing_attempted_at = decode_project_second(runner.status()["sweep_started_at"])
+    db.commit()
     later = _add_url(db, apex_hostname="tail-new.example", path="/two")
 
     assert runner.reserve_next(db) is None
@@ -271,6 +335,19 @@ def test_url_above_the_fixed_tail_waits_for_the_next_round(db: Session) -> None:
     assert restarted.reserve_next(db) is None  # the exhausted round rolls over
     assert restarted.status()["fixed_tail"] == later.id
     assert restarted.reserve_next(db).url_id == old.id
+
+
+def test_blacklist_excludes_existing_urls_without_mutating_them(db: Session) -> None:
+    from aichiver.db.models import ApexBlacklistEntry
+    blocked = _add_url(db, apex_hostname='blocked.com', path='/one')
+    allowed = _add_url(db, apex_hostname='allowed.com', path='/two')
+    apex = db.scalar(select(ApexDomain).where(ApexDomain.apex_hostname == 'blocked.com'))
+    db.add(ApexBlacklistEntry(apex_domain_id=apex.id))
+    db.commit()
+    runner = _runner(db)
+    assert runner.reserve_next(db).url_id == allowed.id
+    assert _state(db, blocked.id).last_processing_attempted_at is None
+    assert _state(db, blocked.id).suppression_reason is None
 
 
 def test_sweep_covers_non_positive_ids_and_resumes_from_a_negative_cursor(db: Session) -> None:
