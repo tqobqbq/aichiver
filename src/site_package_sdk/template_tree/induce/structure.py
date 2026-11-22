@@ -10,7 +10,7 @@ from typing import Iterable
 from urllib.parse import urlparse
 
 from site_package_sdk.template_tree.extract import assert_extract
-from site_package_sdk.template_tree.induce.models import _Iter, _Slot
+from site_package_sdk.template_tree.induce.models import _Iter, _Slot, _StructuralChoice
 from site_package_sdk.template_tree.lex import Tok, tokenize
 from site_package_sdk.template_tree.model import Hole, Template
 from site_package_sdk.template_tree.plan import compile_template
@@ -119,14 +119,17 @@ def _shape_evidence(shapes: list[tuple], members: list[int]) -> dict[str, object
     }
 
 
-def _arms_route_uniquely(
+def _certified_forms(
     proposed: list[tuple[str, Template, list[int], tuple]],
     raw_pages: list[str],
-) -> bool:
+) -> _StructuralChoice | str:
+    proposed = sorted(proposed, key=lambda item: item[0])
+    if len({name for name, _arm, _members, _shape in proposed}) != len(proposed):
+        return "form_identity_collision"
     try:
         plans = [compile_template(arm) for _name, arm, _members, _shape in proposed]
     except ValueError:
-        return False
+        return "arm_routing_ambiguous"
     expected = {
         page_index: arm_index
         for arm_index, (_name, _arm, members, _shape) in enumerate(proposed)
@@ -139,8 +142,14 @@ def _arms_route_uniquely(
             for arm_index, plan in enumerate(plans)
             if arm_index != assigned
         ):
-            return False
-    return True
+            return "arm_routing_ambiguous"
+    return _StructuralChoice(
+        arms=[(name, arm) for name, arm, _members, _shape in proposed],
+        evidence=[
+            {"form": name, "samples": len(members), "dom": _shape_summary(shape)}
+            for name, _arm, members, shape in proposed
+        ],
+    )
 
 
 def _sample_presence(samples: tuple[str, ...]) -> float:
@@ -268,10 +277,11 @@ def _raw_dom_evidence(pages: list[list[Tok]]) -> list[dict[str, object]]:
 
 def _bisect_members(pages: list[list[Tok]], members: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
     sigs = {index: _signature(pages[index]) for index in members}
+    order = {index: _page_order_key(pages[index]) for index in members}
     pairs = [
         (
             _jaccard(sigs[left], sigs[right]),
-            tuple(sorted((_page_order_key(pages[left]), _page_order_key(pages[right])))),
+            tuple(sorted((order[left], order[right]))),
             left,
             right,
         )
@@ -283,7 +293,7 @@ def _bisect_members(pages: list[list[Tok]], members: tuple[int, ...]) -> tuple[t
     right = [right_seed]
     remaining = sorted(
         (index for index in members if index not in {left_seed, right_seed}),
-        key=lambda index: _page_order_key(pages[index]),
+        key=order.__getitem__,
     )
     for index in remaining:
         left_score = statistics.mean(_jaccard(sigs[index], sigs[member]) for member in left)
@@ -292,8 +302,7 @@ def _bisect_members(pages: list[list[Tok]], members: tuple[int, ...]) -> tuple[t
             left.append(index)
         else:
             right.append(index)
-    key = lambda index: _page_order_key(pages[index])
-    return tuple(sorted(left, key=key)), tuple(sorted(right, key=key))
+    return tuple(sorted(left, key=order.__getitem__)), tuple(sorted(right, key=order.__getitem__))
 
 
 def _page_order_key(page: list[Tok]) -> tuple:

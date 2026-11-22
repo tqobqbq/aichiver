@@ -22,7 +22,7 @@ class SourceStore:
         self.exports = CommitExportStore(self.layout, self.repository)
 
     def commit(self, job_id: int, claim_epoch: int, files: dict[str, bytes], *, base: str | None = None) -> str:
-        work = self.workspaces.prepare(job_id=job_id, claim_epoch=claim_epoch, source=None)
+        work = self.workspaces.prepare(job_id=job_id, source=None)
         for name, content in files.items():
             work.joinpath(name).write_bytes(content)
         return self.repository.commit_candidate(job_id=job_id, claim_epoch=claim_epoch, base_commit=base)

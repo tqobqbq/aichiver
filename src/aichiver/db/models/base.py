@@ -8,11 +8,6 @@ from sqlalchemy.orm import DeclarativeBase, MappedColumn, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 from aichiver.db.enums import CodedStrEnum
-from aichiver.integer_limits import (
-    SIGNED_INT16_MIN,
-    SIGNED_INT32_MIN,
-    SIGNED_INT64_MIN,
-)
 from aichiver.time import (
     decode_project_second,
     encode_deadline_project_second,
@@ -40,28 +35,17 @@ SignedInt64 = BigInteger
 # waste a material share of its finite ID space.
 HIGH_THROUGHPUT_SEQUENCE_CACHE = 1024
 
-_SIGNED_MINIMUM = {
-    SignedInt16: SIGNED_INT16_MIN,
-    SignedInt32: SIGNED_INT32_MIN,
-    SignedInt64: SIGNED_INT64_MIN,
-}
-
 
 def surrogate_id(
     id_type: type[Integer],
     *,
     cache: int | None = None,
 ) -> MappedColumn[int]:
-    """Map a surrogate primary key numbered upward from its type minimum.
+    """Map a surrogate primary key numbered upward from zero."""
 
-    Surrogate IDs carry no meaning in their sign or magnitude, so the identity
-    spans the whole signed range instead of only its positive half.
-    """
-
-    minimum = _SIGNED_MINIMUM[id_type]
     return mapped_column(
         id_type,
-        Identity(start=minimum, minvalue=minimum, cache=cache),
+        Identity(start=0, minvalue=0, cache=cache),
         primary_key=True,
     )
 

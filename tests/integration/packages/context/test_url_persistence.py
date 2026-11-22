@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -9,7 +11,7 @@ import sqlalchemy as sa
 from sqlalchemy import event
 from sqlalchemy.orm import Session, sessionmaker
 
-from site_package_sdk import UrlCandidate
+from site_package_sdk import DiscoveredLinkReference, UrlCandidate
 
 from aichiver.db.models import (
     ApexDomain,
@@ -19,6 +21,7 @@ from aichiver.db.models import (
     SiteAiPackage,
 )
 from aichiver.db import url_persistence
+from aichiver.db import batching
 import aichiver.url_identity as url_identity_module
 from aichiver.packages.context.parent import OperationLearning
 from aichiver.db.url_persistence import UrlCreation, UrlIdentityCollisionError, UrlStateMissingError, get_or_create_urls
@@ -111,22 +114,65 @@ def test_submission_statement_count_stays_flat_as_the_batch_grows(
     assert len(set(counts.values())) == 1, counts
 
 
+@pytest.mark.parametrize("include_new", [False, True])
+def test_discovery_reuses_verified_identities_before_persisting_new_urls(
+    postgres_session_factory: sessionmaker[Session],
+    postgres_database_engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    include_new: bool,
+) -> None:
+    from aichiver.packages.context import urls as context_urls
+
+    known = [f"https://discovery.example/known-{index}" for index in range(2)]
+    with postgres_session_factory() as db:
+        _seed_default_package(db)
+        saved = _direct_urls(db).submit_many(UrlCandidate(url) for url in known)
+        db.commit()
+    creating = ["https://discovery.example/new"] if include_new else []
+    targets = known + creating
+    persisted = []
+    original = context_urls.get_or_create_urls
+
+    def record_creations(db, creations):
+        persisted.extend(item.identity.canonical_url for item in creations)
+        return original(db, creations)
+
+    monkeypatch.setattr(context_urls, "get_or_create_urls", record_creations)
+    with postgres_session_factory() as db:
+        with _counted_statements(postgres_database_engine) as statements:
+            result = _direct_urls(db).submit_discovered(
+                DiscoveredLinkReference(url) for url in targets
+            )
+        db.commit()
+    assert persisted == creating
+    assert [item.url_id for item in result.submissions[:2]] == [item.url_id for item in saved]
+    assert [item.outcome for item in result.submissions] == ["existing"] * 2 + ["inserted"] * len(creating)
+    if not include_new:
+        reads = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
+        # Admission reads current routing state, not a second copy of URL identity.
+        routing_reads = [statement for statement in reads if "JOIN site_ai_packages" in statement]
+        assert len(routing_reads) == 1
+        identity_reads = [statement for statement in reads if statement not in routing_reads]
+        for table in ("apex_domains", "full_domains", "get_urls"):
+            assert sum(f"FROM {table}" in statement for statement in identity_reads) == 1, (table, identity_reads)
+
+
 def test_mixed_batch_keeps_existing_state_and_seeds_only_new_rows(
     postgres_session_factory: sessionmaker[Session],
 ) -> None:
     with postgres_session_factory() as db:
         _seed_default_package(db)
         urls = _direct_urls(db)
-        urls.submit(UrlCandidate("https://mixed.example/kept", score=7, topic_score=8))
+        urls.submit(UrlCandidate("https://mixed.example/kept", score=7))
         db.commit()
 
     with postgres_session_factory() as db:
         urls = _direct_urls(db)
         results = urls.submit_many(
             (
-                UrlCandidate("https://mixed.example/kept", score=99, topic_score=99),
-                UrlCandidate("https://other.example/new", score=11, topic_score=12),
-                UrlCandidate("https://mixed.example/new", score=13, topic_score=14),
+                UrlCandidate("https://mixed.example/kept", score=99),
+                UrlCandidate("https://other.example/new", score=11),
+                UrlCandidate("https://mixed.example/new", score=13),
             )
         )
         db.commit()
@@ -137,7 +183,7 @@ def test_mixed_batch_keeps_existing_state_and_seeds_only_new_rows(
             str(url.path): db.get(GetUrlState, int(url.id))
             for url in db.scalars(sa.select(GetUrl))
         }
-        assert (states["/kept"].score, states["/kept"].topic_score) == (7, 8)
+        assert states["/kept"].score == 7
         assert states["/new"].score in {11, 13}
         assert db.scalar(sa.select(sa.func.count(ApexDomain.id))) == 2
         assert db.scalar(sa.select(sa.func.count(FullDomain.id))) == 2
@@ -150,7 +196,7 @@ def test_suppressed_conflict_still_persists_the_rest_of_the_batch(
     with postgres_session_factory() as db:
         _seed_default_package(db)
         urls = _direct_urls(db)
-        urls.submit(UrlCandidate("https://race.example/kept", score=7, topic_score=8))
+        urls.submit(UrlCandidate("https://race.example/kept", score=7))
         db.commit()
 
     original = url_persistence._select_get_urls
@@ -168,8 +214,8 @@ def test_suppressed_conflict_still_persists_the_rest_of_the_batch(
         urls = _direct_urls(db)
         results = urls.submit_many(
             (
-                UrlCandidate("https://race.example/kept", score=99, topic_score=99),
-                UrlCandidate("https://race.example/fresh", score=21, topic_score=22),
+                UrlCandidate("https://race.example/kept", score=99),
+                UrlCandidate("https://race.example/fresh", score=21),
             )
         )
         db.commit()
@@ -180,8 +226,8 @@ def test_suppressed_conflict_still_persists_the_rest_of_the_batch(
             str(url.path): db.get(GetUrlState, int(url.id))
             for url in db.scalars(sa.select(GetUrl))
         }
-        assert (states["/kept"].score, states["/kept"].topic_score) == (7, 8)
-        assert (states["/fresh"].score, states["/fresh"].topic_score) == (21, 22)
+        assert states["/kept"].score == 7
+        assert states["/fresh"].score == 21
 
 
 def test_rejected_candidate_is_decided_before_any_row_is_written(
@@ -242,9 +288,11 @@ def test_root_and_subdomain_identities_resolve_in_one_batch(
         ]
 
 
+@pytest.mark.parametrize("discovered", [False, True])
 def test_digest_collision_fails_closed_on_the_exact_path(
     postgres_session_factory: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
+    discovered: bool,
 ) -> None:
     with postgres_session_factory() as db:
         _seed_default_package(db)
@@ -261,12 +309,40 @@ def test_digest_collision_fails_closed_on_the_exact_path(
     with postgres_session_factory() as db:
         urls = _direct_urls(db)
         with pytest.raises(UrlIdentityCollisionError):
-            urls.submit(UrlCandidate("https://collide.example/second"))
+            if discovered:
+                urls.submit_discovered((DiscoveredLinkReference(
+                    "https://collide.example/second",
+                ),))
+            else:
+                urls.submit(UrlCandidate("https://collide.example/second"))
         db.rollback()
 
 
+def test_post_digest_collision_fails_closed_on_the_exact_path(
+    postgres_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with postgres_session_factory() as db:
+        _seed_default_package(db)
+        url_persistence.get_or_create_post_url(
+            db, "https://collide.example/first", request_content_type="application/json",
+        )
+        db.commit()
+
+    shared_digest = url_identity_module.path_digest("/first")
+    monkeypatch.setattr(url_identity_module, "path_digest", lambda _path: shared_digest)
+    with postgres_session_factory() as db:
+        with pytest.raises(UrlIdentityCollisionError):
+            url_persistence.get_or_create_post_url(
+                db, "https://collide.example/second", request_content_type="application/json",
+            )
+        db.rollback()
+
+
+@pytest.mark.parametrize("discovered", [False, True])
 def test_existing_url_without_its_state_row_fails_closed(
     postgres_session_factory: sessionmaker[Session],
+    discovered: bool,
 ) -> None:
     with postgres_session_factory() as db:
         _seed_default_package(db)
@@ -281,10 +357,15 @@ def test_existing_url_without_its_state_row_fails_closed(
 
     with postgres_session_factory() as db:
         with pytest.raises(UrlStateMissingError, match="1:1 state row"):
-            get_or_create_urls(
-                db,
-                (UrlCreation(url_identity("https://orphan.example/page")),),
-            )
+            if discovered:
+                _direct_urls(db).submit_discovered((DiscoveredLinkReference(
+                    "https://orphan.example/page",
+                ),))
+            else:
+                get_or_create_urls(
+                    db,
+                    (UrlCreation(url_identity("https://orphan.example/page")),),
+                )
         db.rollback()
 
 
@@ -357,7 +438,7 @@ def test_collision_rolls_back_urls_this_batch_inserted(
         assert _paths_with_state(db) == {"/first": True, "/after": True}
 
 
-def test_history_read_matches_only_this_batch_identity(
+def test_existing_read_matches_only_this_batch_identity(
     postgres_session_factory: sessionmaker[Session],
     postgres_database_engine: sa.Engine,
 ) -> None:
@@ -374,8 +455,8 @@ def test_history_read_matches_only_this_batch_identity(
     with postgres_session_factory() as db:
         urls = _direct_urls(db)
         with _fetched_rows(postgres_database_engine) as fetched:
-            histories = urls._read_histories(
-                _prepare_candidates(UrlCandidate(url) for url in wanted)
+            histories = urls._read_existing(
+                _prepare_candidates((url_identity(url), 0) for url in wanted)
             )
         assert {url: histories[url].url_id for url in wanted} == {
             url: int(find_get_url_by_identity(db, url).id) for url in wanted
@@ -384,3 +465,147 @@ def test_history_read_matches_only_this_batch_identity(
     # Matching on (full_domain_id, is_https, path_digest) keeps the candidate
     # set at one row per requested URL instead of an apex-set by path-set product.
     assert max(fetched) <= len(wanted)
+
+
+@pytest.mark.parametrize("size", [511, 512, 513])
+def test_sql_batch_boundary_preserves_all_identities_and_input_order(
+    postgres_session_factory, postgres_database_engine, size,
+) -> None:
+    targets = ["https://batch.example/root"] + [
+        f"https://node-{i}.batch.example/page-{i}" for i in range(size - 1)
+    ]
+    identity_bind_counts = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if " IN (" in statement and (
+            "get_urls.path_digest" in statement or "full_domains.subdomain" in statement
+        ):
+            identity_bind_counts.append(len(parameters))
+
+    event.listen(postgres_database_engine, "before_cursor_execute", record)
+    try:
+        with postgres_session_factory() as db:
+            _seed_default_package(db)
+            urls = _direct_urls(db)
+            inserted = urls.submit_many(UrlCandidate(url, score=i % 101) for i, url in enumerate(targets))
+            db.commit()
+            state = db.get(GetUrlState, inserted[0].url_id)
+            state.processing_completed_count = 2
+            db.commit()
+
+            wanted = list(reversed(targets)) + targets[:2]
+            existing = urls.submit_many(UrlCandidate(url, score=99) for url in wanted)
+            histories = urls._read_existing(_prepare_candidates((url_identity(url), 0) for url in wanted))
+            assert [r.canonical_url for r in existing] == wanted
+            assert [r.outcome for r in existing] == ["existing"] * size + ["duplicate"] * 2
+            assert {r.url_id for r in inserted} == {h.url_id for h in histories.values()}
+            scores = urls.get_states([r.url_id for r in existing])
+            expected = {r.url_id: i % 101 for i, r in enumerate(inserted)}
+            assert [s.score for s in scores] == [expected[r.url_id] for r in existing]
+            assert db.scalar(sa.select(sa.func.count(GetUrl.id))) == size
+            assert db.scalar(sa.select(sa.func.count(GetUrlState.url_id))) == size
+            db.commit()
+    finally:
+        event.remove(postgres_database_engine, "before_cursor_execute", record)
+    assert identity_bind_counts
+    assert max(identity_bind_counts) <= 3 * batching.SQL_BATCH_SIZE
+
+
+@pytest.mark.parametrize("table", ["apex_domains", "full_domains", "get_urls"])
+def test_later_insert_batch_failure_preserves_savepoint_atomicity(
+    postgres_session_factory, postgres_database_engine, monkeypatch, table,
+) -> None:
+    monkeypatch.setattr(batching, "SQL_BATCH_SIZE", 2)
+    with postgres_session_factory() as db:
+        _seed_default_package(db)
+        _direct_urls(db).submit(UrlCandidate("https://kept.example/kept"))
+        db.commit()
+
+    calls = 0
+
+    def fail_second(conn, cursor, statement, parameters, context, executemany):
+        nonlocal calls
+        if statement.startswith(f"INSERT INTO {table} "):
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("injected later SQL batch failure")
+
+    targets = (
+        [f"https://batch-{i}.com/new-{i}" for i in range(5)]
+        if table == "apex_domains" else
+        [f"https://node-{i}.batch.example/new-{i}" for i in range(5)]
+    )
+    with postgres_session_factory() as db:
+        event.listen(postgres_database_engine, "before_cursor_execute", fail_second)
+        try:
+            with pytest.raises(RuntimeError, match="later SQL batch"):
+                get_or_create_urls(db, [UrlCreation(url_identity(url)) for url in targets])
+        finally:
+            event.remove(postgres_database_engine, "before_cursor_execute", fail_second)
+        assert _paths_with_state(db) == {"/kept": True}
+        if table != "get_urls":
+            model = ApexDomain if table == "apex_domains" else FullDomain
+            assert db.scalar(sa.select(sa.func.count(model.id))) == 1
+        _assert_root_still_commits_a_later_url(db)
+    assert calls == 2
+    with postgres_session_factory() as db:
+        assert _paths_with_state(db) == {"/kept": True, "/after": True}
+
+
+def test_state_locks_are_globally_ordered_across_sql_batches(
+    postgres_session_factory, postgres_database_engine, monkeypatch,
+) -> None:
+    monkeypatch.setattr(batching, "SQL_BATCH_SIZE", 2)
+    targets = [f"https://locks.example/{x}" for x in ["z", "a", "m", "c", "x"]]
+    with postgres_session_factory() as db:
+        _seed_default_package(db)
+        for url in targets:
+            get_or_create_urls(db, [UrlCreation(url_identity(url))])
+        db.commit()
+
+    locks = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "get_url_states" in statement and "FOR UPDATE" in statement:
+            locks.extend(sorted(parameters.values()))
+
+    event.listen(postgres_database_engine, "before_cursor_execute", record)
+    try:
+        with postgres_session_factory() as db:
+            get_or_create_urls(db, [UrlCreation(url_identity(url)) for url in reversed(targets)], lock_state=True)
+            db.commit()
+    finally:
+        event.remove(postgres_database_engine, "before_cursor_execute", record)
+    assert len(locks) == 5
+    assert locks == sorted(set(locks))
+
+
+def test_overlapping_writers_deduplicate_across_sql_batches(
+    postgres_session_factory, monkeypatch,
+) -> None:
+    monkeypatch.setattr(batching, "SQL_BATCH_SIZE", 2)
+    targets = [f"https://concurrent.example/{i}" for i in range(6)]
+    with postgres_session_factory() as db:
+        _seed_default_package(db)
+        get_or_create_urls(db, [UrlCreation(url_identity(targets[0]))])
+        db.commit()
+    ready = Barrier(2)
+
+    def write(urls):
+        with postgres_session_factory() as db:
+            db.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            ready.wait(timeout=10)
+            result = get_or_create_urls(db, [UrlCreation(url_identity(url)) for url in urls], lock_state=True)
+            identities = {row.row.path: row.row.id for row in result}
+            inserted = sum(row.inserted for row in result)
+            db.commit()
+            return identities, inserted
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(write, urls) for urls in (targets, list(reversed(targets)))]
+        results = [future.result(timeout=20) for future in futures]
+    assert results[0][0] == results[1][0]
+    assert sum(result[1] for result in results) == 5
+    with postgres_session_factory() as db:
+        assert len(_paths_with_state(db)) == 6
+        assert all(_paths_with_state(db).values())

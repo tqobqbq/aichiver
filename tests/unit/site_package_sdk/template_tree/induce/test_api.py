@@ -47,6 +47,32 @@ def test_default_induction_recovers_after_alignment_budget(monkeypatch):
     assert all(any(assert_extract(template, page).status == "ok" for template in templates) for page in pages)
 
 
+def test_budget_failure_in_second_build_restarts_both_build_attempts(monkeypatch):
+    from importlib import import_module
+
+    from site_package_sdk.template_tree.lex import tokenize
+    from site_package_sdk.template_tree.model import Template
+
+    api = import_module("site_package_sdk.template_tree.induce.api")
+    sparse = api._indexed_lcs
+    calls = []
+
+    def build(_pages, _urls, _page_type, *, allow_iterators, lcs):
+        calls.append((allow_iterators, lcs))
+        if lcs is sparse and not allow_iterators:
+            raise api._LcsBudgetExceeded("second build")
+        return Template(parts=["<main>fixed</main>"], meta={"accepted": lcs is api._lcs})
+
+    monkeypatch.setattr(api, "_build_template", build)
+    monkeypatch.setattr(api, "_candidate_is_self_consistent", lambda template, _pages: template.meta["accepted"])
+    pages = [tokenize("<main>fixed</main>")] * 2
+
+    result = api._certified_candidates(pages, ["", ""], (0, 1), lcs=sparse)
+
+    assert calls == [(True, sparse), (False, sparse), (True, api._lcs)]
+    assert len(result) == 1 and result[0][0] == (0, 1)
+
+
 def test_iterator_recursive_alignment_budget_preserves_extractability(monkeypatch):
     from importlib import import_module
 

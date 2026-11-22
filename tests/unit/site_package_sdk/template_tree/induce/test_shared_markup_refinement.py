@@ -179,6 +179,60 @@ def test_refinement_lifts_common_outer_dom_across_repeated_inner_shapes() -> Non
     _assert_byte_exact(refined, pages)
 
 
+def test_adjacent_literals_do_not_hide_later_refinable_siblings() -> None:
+    from site_package_sdk.template_tree.induce.shared_markup import _maximal_shared_markup_refinement
+
+    left = ("<section><b>A</b></section>", "<section><b>B</b></section>")
+    right = ("<aside><i>One</i></aside>", "<aside><i>Two</i></aside>")
+    original = Template(parts=[
+        "<main>", "<p>a</p>", "<p>b</p>",
+        Hole(field="left_region", content_kind="rich_html", samples=left), "<hr>",
+        Hole(field="right_region", content_kind="rich_html", samples=right), "</main>",
+    ])
+    pages = [f"<main><p>a</p><p>b</p>{a}<hr>{b}</main>" for a, b in zip(left, right, strict=True)]
+
+    refined = _maximal_shared_markup_refinement(original, [tokenize(page) for page in pages])
+
+    assert "<section><b>" in to_codec_html(refined)
+    assert "<aside><i>" in to_codec_html(refined)
+    assert not any(hole.content_kind == "rich_html" for hole in refined.walk_holes())
+    _assert_byte_exact(refined, pages)
+
+
+def test_barren_sample_values_are_built_once_per_refinement_call(monkeypatch) -> None:
+    from importlib import import_module
+
+    shared = import_module("site_package_sdk.template_tree.induce.shared_markup")
+    barren = ("<b>Unshared</b>", "<i>Different</i>")
+    values = ("<section><h2>Alpha</h2></section>", "<section><h2>Beta</h2></section>")
+    original = Template(parts=[
+        "<main>", Hole(field="barren", content_kind="rich_html", samples=barren),
+        "<hr>", Hole(field="region", content_kind="rich_html", samples=values), "</main>",
+    ])
+    pages = [f"<main>{a}<hr>{b}</main>" for a, b in zip(barren, values, strict=True)]
+    build = shared._build_template_within_budget
+    hybrid = shared._hybrid_local_template
+    calls = 0
+
+    def local_build(token_pages, *args, **kwargs):
+        nonlocal calls
+        samples = tuple("".join(token.raw for token in page) for page in token_pages)
+        if samples == barren:
+            calls += 1
+            return Template(parts=[Hole(field="unrefined", content_kind="rich_html", samples=samples)])
+        return build(token_pages, *args, **kwargs)
+
+    monkeypatch.setattr(shared, "_build_template_within_budget", local_build)
+    monkeypatch.setattr(shared, "_hybrid_local_template", lambda samples: None if samples == barren else hybrid(samples))
+
+    refined = shared._maximal_shared_markup_refinement(original, [tokenize(page) for page in pages])
+
+    assert calls == 1
+    assert "<section><h2>" in to_codec_html(refined)
+    assert any(hole.field == "barren" for hole in refined.walk_holes())
+    _assert_byte_exact(refined, pages)
+
+
 def test_refinement_rejects_a_literal_gain_when_lossless_gate_fails(monkeypatch) -> None:
     from importlib import import_module
 
@@ -222,7 +276,11 @@ def test_nested_refinement_path_replaces_only_the_target_part() -> None:
         "root-after",
     ])
 
-    replaced = _replace_template_part(root, (1, 2, 1), ["<i>", Hole(field="leaf"), "</i>"])
+    from site_package_sdk.template_tree.induce.models import _SharedMarkupReplacement
+
+    replaced = _replace_template_part(
+        root, (1, 2, 1), _SharedMarkupReplacement(["<i>", Hole(field="leaf"), "</i>"])
+    )
     body = next(replaced.holes()).body
 
     assert body is not None
@@ -335,12 +393,14 @@ def test_refinement_falls_back_when_sparse_local_alignment_exceeds_budget(monkey
     ])
     calls = 0
 
+    build_module = import_module("site_package_sdk.template_tree.induce.build")
+
     def reject_sparse(_left, _right):
         nonlocal calls
         calls += 1
-        raise induce_module._LcsBudgetExceeded("test")
+        raise build_module._LcsBudgetExceeded("test")
 
-    monkeypatch.setattr(induce_module, "_indexed_lcs", reject_sparse)
+    monkeypatch.setattr(build_module, "_indexed_lcs", reject_sparse)
     refined = induce_module._maximal_shared_markup_refinement(
         original,
         [tokenize(page) for page in pages],

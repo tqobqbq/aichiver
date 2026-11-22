@@ -7,7 +7,6 @@ from aichiver.fixed_point import (
     clamp_unit_interval,
     normalize_one_hop_score,
     normalize_url_score,
-    normalize_url_uncertainty,
     unit_to_url_score,
 )
 
@@ -21,7 +20,6 @@ def test_persisted_scores_are_clamped_only_at_formula_boundaries(
     expected: float,
 ) -> None:
     assert normalize_url_score(value) == expected
-    assert normalize_url_uncertainty(value) == expected
 
 
 def test_unknown_one_hop_is_distinct_from_known_zero() -> None:

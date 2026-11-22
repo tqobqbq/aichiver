@@ -22,9 +22,8 @@ from site_package_sdk.template_tree.canon import (
     TagAnchor,
     anchor_pattern,
     canon_literal,
-    canonicalize,
 )
-from site_package_sdk.template_tree.derive import compile_spec as compile_derive_spec
+from site_package_sdk.template_tree.derive import compile_spec as compile_derive_spec, valid_match_mode
 from site_package_sdk.template_tree.embedded import (
     DecodedProjectionTarget,
     ProjectionTarget,
@@ -34,28 +33,25 @@ from site_package_sdk.template_tree.embedded import (
     validate_alignment,
 )
 from site_package_sdk.template_tree.lex import tokenize
-from site_package_sdk.template_tree.model import ASSERT_DEPTH_VALUES, Hole, Template
-from site_package_sdk.template_tree.record_addresses import validate_stored_record_addresses
+from site_package_sdk.template_tree.model import Hole, Template
+from site_package_sdk.template_tree.record_addresses import frame_writes, validate_stored_record_addresses
 
 _CAPACITY = 256
 _CACHE: OrderedDict[tuple[str, str], "Plan"] = OrderedDict()
 _LOCK = threading.RLock()
-_MATCH_MODES = {"exact", "normalized", "numeric", "regex"}
 _DERIVE_RULE_KEYS = frozenset({"fn", "match", "on_fail"})
 _DERIVE_POLICIES = frozenset({"hard_fail", "fallback_store", "warn", "re_derive"})
 _VOLATILE_SPEC_KEYS = frozenset(
-    {"type", "charset", "min_len", "max_len", "digits", "range", "value_range"}
+    {"type", "charset", "min_len", "max_len", "digits", "range"}
 )
 _VOLATILE_TYPES = frozenset({"string", "number"})
 _VOLATILE_CHARSETS = frozenset({"hex", "token", "base64", "digit", "digits"})
-_NUMERIC_TOL_RE = re.compile(r"\Anumeric(?:\s*(?:±|\+/-|\+-)\s*(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))?\Z")
 
 
 @dataclass(frozen=True, slots=True)
 class AnchorPlan:
     canonical: str
     prefix: str
-    unique_in_template: bool
     unique_in_scope: bool
     pattern: AnchorPattern | None = None
 
@@ -91,27 +87,8 @@ class DynamicAnchorPlan:
 
 @dataclass(frozen=True, slots=True)
 class JsonCarrierPlan:
-    field: str
-    handler: str
-    data_paths: tuple[str, ...]
-    constant_values: tuple[tuple[str, object], ...]
-    constant_paths: tuple[str, ...]
-    decode_paths: tuple[str, ...]
-    path_fields: tuple[tuple[str, str], ...] = ()
-    string_parts: tuple[tuple[str, dict], ...] = ()
-    volatile_paths: tuple[tuple[str, str], ...] = ()
-    projection_targets: tuple[ProjectionTarget, ...] = ()
-    decoded_projection_targets: tuple[DecodedProjectionTarget, ...] = ()
-
-    def align_dict(self) -> dict[str, object]:
-        return {
-            "constant": dict(self.constant_values),
-            "data_paths": list(self.data_paths),
-            "decode": list(self.decode_paths),
-            "path_fields": dict(self.path_fields),
-            "string_parts": dict(self.string_parts),
-            "volatile_paths": dict(self.volatile_paths),
-        }
+    projection_targets: tuple[ProjectionTarget, ...]
+    decoded_projection_targets: tuple[DecodedProjectionTarget, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +168,7 @@ class Plan:
     derives_by_hole: dict[int, DerivePlan]
     record_asserts: tuple[RecordAssertPlan, ...]
     render_ops: tuple[RenderStep, ...]
+    render_steps: dict[int, tuple[RenderStep, ...]]
 
     @property
     def meta(self) -> dict:
@@ -285,6 +263,9 @@ def _build_plan(
         _validate_authoring(template)
     anchors = _compile_anchors(template)
     derives, derives_by_hole = _compile_derives(template)
+    render_ops = _compile_render_ops(template.parts)
+    render_steps: dict[int, tuple[RenderStep, ...]] = {}
+    _collect_render_steps(template, render_ops, render_steps)
     return Plan(
         source_kind=source_kind,
         template=template,
@@ -295,8 +276,9 @@ def _build_plan(
         volatiles=_compile_volatiles(template),
         derives=derives,
         derives_by_hole=derives_by_hole,
-        record_asserts=_compile_record_asserts(template),
-        render_ops=_compile_render_ops(template.parts),
+        record_asserts=_compile_record_asserts(template, validate_authoring=validate_authoring),
+        render_ops=render_ops,
+        render_steps=render_steps,
     )
 
 
@@ -309,23 +291,6 @@ def _validate_authoring(template: Template) -> None:
         child = hole.item or hole.body
         if hole.kind == "iter" and child is not None and _leading_literal_anchor(child) is None:
             raise ValueError(f"iterator_unanchored: {hole.field}")
-        if hole.kind == "iter":
-            minimum = (
-                hole.min_count
-                if hole.min_count is not None
-                else hole.count[0]
-                if hole.count is not None
-                else 1
-            )
-            maximum = hole.max_count
-            if minimum < 0:
-                raise ValueError(f"invalid iterator min_count for {hole.field}: {minimum}")
-            if maximum is not None and maximum < 0:
-                raise ValueError(f"invalid iterator max_count for {hole.field}: {maximum}")
-            if maximum is not None and maximum < minimum:
-                raise ValueError(
-                    f"iterator max_count must be >= min_count for {hole.field}"
-                )
         if (
             hole.kind == "iter"
             and hole.separator is not None
@@ -336,15 +301,7 @@ def _validate_authoring(template: Template) -> None:
             raise ValueError(f"optional_unanchored: {hole.field}")
         if hole.kind == "scope" and child is not None and _leading_literal_anchor(child) is None:
             raise ValueError(f"scope_unanchored: {hole.field}")
-        if hole.kind == "scope" and hole.assert_depth not in ASSERT_DEPTH_VALUES:
-            raise ValueError(
-                f"invalid scope assert_depth for {hole.field}: {hole.assert_depth}"
-            )
-        if hole.kind == "scope" and not isinstance(hole.extract, bool):
-            raise ValueError(f"invalid scope extract flag for {hole.field}: {hole.extract}")
         if hole.kind == "oneof":
-            if len(hole.arms or ()) < 2:
-                raise ValueError(f"oneof_underpopulated: {hole.field}")
             for name, arm in hole.arms:
                 if _leading_literal_anchor(arm) is None:
                     raise ValueError(f"oneof_arm_unanchored: {hole.field}.{name}")
@@ -353,7 +310,6 @@ def _validate_authoring(template: Template) -> None:
                         "oneof arm field collides with reserved discriminator: "
                         f"{hole.field}.{name}.form"
                     )
-    _validate_record_assert_authoring(template)
     _validate_default_authoring(template)
     _validate_embedded_authoring(template)
 
@@ -378,8 +334,7 @@ def _validate_hole_role(hole: Hole) -> None:
 
 
 def _validate_default_authoring(template: Template) -> None:
-    meta = template.meta if isinstance(template.meta, dict) else {}
-    defaults = meta.get("defaults")
+    defaults = template.meta.get("defaults")
     if defaults is not None:
         if not isinstance(defaults, dict):
             raise ValueError("defaults must be an object")
@@ -436,62 +391,15 @@ def _leading_literal_anchor(template: Template) -> str | None:
     return canon_literal(template.parts[0]) or None
 
 
-def _validate_record_assert_authoring(template: Template) -> None:
-    specs = template.meta.get("record_asserts") if isinstance(template.meta, dict) else None
-    if specs is None:
-        return
-    if not isinstance(specs, list):
-        raise ValueError("record_asserts must be a list")
-    known_fields = {"source_url", *stored_record_fields(template)}
-    for spec in specs:
-        if not isinstance(spec, dict) or spec.get("assert") != "equal":
-            raise ValueError("record_asserts entries must be equal assertions")
-        fields = tuple(str(field).strip() for field in spec.get("fields", ()) if str(field).strip())
-        if len(fields) < 2:
-            raise ValueError("record_asserts.equal requires at least two fields")
-        missing = sorted(field for field in fields if field not in known_fields)
-        if missing:
-            raise ValueError(f"record_asserts reference unknown fields: {missing}")
-        tol = str(spec.get("tol") or "exact")
-        if not _valid_match_mode(tol):
-            raise ValueError(f"record_asserts.tol is invalid: {tol}")
-
-
 def stored_record_fields(template: Template) -> set[str]:
     """Return fields stored in this template's current record frame."""
-
-    fields: set[str] = set()
-    for hole in template.holes():
-        if hole.kind == "scope":
-            if hole.body is not None and hole.extract and hole.assert_depth == "deep":
-                fields.update(stored_record_fields(hole.body))
-            continue
-        if hole.kind != "scope" and hole.stored and not hole.opaque and not hole.volatile:
-            if hole.embedded and isinstance(hole.embedded_align, dict):
-                fields.update(_embedded_record_fields(hole))
-            else:
-                fields.add(hole.field)
-    return fields
+    return {field for hole in template.holes() for field in _frame_fields(hole)}
 
 
-def _embedded_record_fields(hole: Hole) -> set[str]:
-    align = hole.embedded_align if isinstance(hole.embedded_align, dict) else {}
-    fields: set[str] = set()
-    path_fields = align.get("path_fields") if isinstance(align.get("path_fields"), dict) else {}
-    string_parts = align.get("string_parts") if isinstance(align.get("string_parts"), dict) else {}
-    for path in align.get("data_paths", ()) or ():
-        text = str(path)
-        spec = string_parts.get(text)
-        if isinstance(spec, dict):
-            fields.update(str(chunk["field"]) for chunk in spec.get("chunks", []) if isinstance(chunk, dict) and chunk.get("field"))
-        else:
-            fields.add(str(path_fields.get(text) or f"{hole.field}.{text}"))
-    return fields
-
-
-def _valid_match_mode(value: str) -> bool:
-    mode = str(value or "").strip()
-    return mode in _MATCH_MODES or _NUMERIC_TOL_RE.fullmatch(mode) is not None
+def _frame_fields(hole: Hole) -> set[str]:
+    if hole.merges_into_parent:
+        return stored_record_fields(hole.body)
+    return {field for field, _source in frame_writes(hole)}
 
 
 def _compile_anchors(template: Template) -> dict[int, AnchorPlan]:
@@ -504,7 +412,6 @@ def _compile_anchors(template: Template) -> dict[int, AnchorPlan]:
         ident: canon_literal(literal, partial_tag_tail=ident in partial_tag_tails)
         for ident, literal in literal_by_ident.items()
     }
-    counts = Counter(value[:64] for value in canonical.values() if value)
     scope_counts: dict[int, Counter[str]] = {}
     for scope_literals in scoped:
         local_counts = Counter(canonical[ident][:64] for ident, _literal in scope_literals if canonical[ident])
@@ -516,7 +423,6 @@ def _compile_anchors(template: Template) -> dict[int, AnchorPlan]:
         out[ident] = AnchorPlan(
             value,
             prefix,
-            counts[prefix] == 1,
             scope_counts.get(ident, Counter())[prefix] == 1,
             None if ident in partial_tag_tails else anchor_pattern(literal_by_ident[ident]),
         )
@@ -598,41 +504,26 @@ def _compile_dynamic_anchor_pattern(
     source: str,
     marker_to_capture: dict[str, int],
 ) -> DynamicAnchorPattern | None:
-    canon = canonicalize(source)
-    text = canon.to_text()
+    base = anchor_pattern(source)
+    if base is None:
+        return None
     pattern: list[str | TagAnchor | DynamicTagPattern] = []
     found = [0] * len(marker_to_capture)
-    cursor = 0
-    for token in canon.depth.tokens:
-        raw = source[token.raw_start:token.raw_end]
-        if not token.name or not raw.rstrip().endswith(">") or token.attrs is None:
+    for part in base:
+        if isinstance(part, str):
+            pattern.append(part)
+            continue
+        attrs = tuple(
+            _compile_dynamic_attribute(name, value, marker_to_capture, found)
+            for name, value in part.attrs
+        )
+        if any(attr is None for attr in attrs):
             return None
-        if token.canon_start > cursor:
-            _append_dynamic_pattern_text(pattern, text[cursor:token.canon_start])
-        lexical = tokenize(raw)
-        if len(lexical) != 1:
-            return None
-        attrs = lexical[0].attrs
-        if len({name for name, _value, _quote in attrs}) != len(attrs):
-            return None
-        compiled_attrs: list[DynamicAttributePlan] = []
-        dynamic = False
-        for name, value, _quote in attrs:
-            compiled = _compile_dynamic_attribute(name, value, marker_to_capture, found)
-            if compiled is None:
-                return None
-            compiled_attrs.append(compiled)
-            dynamic = dynamic or bool(compiled.captures)
-        if dynamic:
-            if token.kind not in {"open", "void"}:
-                return None
-            pattern.append(DynamicTagPattern(token.kind, token.name, tuple(compiled_attrs)))
-        else:
-            pattern.append(TagAnchor(token.kind, token.name, token.attrs))
-        cursor = token.canon_end
-    if cursor < len(text):
-        _append_dynamic_pattern_text(pattern, text[cursor:])
-    if not pattern or any(count != 1 for count in found):
+        pattern.append(
+            DynamicTagPattern(part.kind, part.name, attrs)
+            if any(attr.captures for attr in attrs) else part
+        )
+    if any(count != 1 for count in found):
         return None
     return tuple(pattern)
 
@@ -662,15 +553,6 @@ def _compile_dynamic_attribute(
     pieces.append(re.escape(value[cursor:]))
     pieces.append(r"\Z")
     return DynamicAttributePlan(name, None, re.compile("".join(pieces), re.S), tuple(captures))
-
-
-def _append_dynamic_pattern_text(pattern: list, text: str) -> None:
-    if not text:
-        return
-    if pattern and isinstance(pattern[-1], str):
-        pattern[-1] += text
-    else:
-        pattern.append(text)
 
 
 def _collect_literals(
@@ -724,33 +606,16 @@ def _compile_structure_skeletons(template: Template) -> dict[int, tuple[tuple, .
 def _compile_json_carriers(template: Template) -> dict[int, JsonCarrierPlan]:
     out: dict[int, JsonCarrierPlan] = {}
     for hole in _active_holes(template):
-        if not hole.embedded:
-            continue
-        align = hole.embedded_align if isinstance(hole.embedded_align, dict) else {}
-        if not align:
-            continue
-        constants = align.get("constant") if isinstance(align.get("constant"), dict) else {}
-        out[id(hole)] = JsonCarrierPlan(
-            field=hole.field,
-            handler=hole.embedded,
-            data_paths=tuple(str(item) for item in align.get("data_paths", ()) or ()),
-            constant_values=tuple((str(path), value) for path, value in constants.items()),
-            constant_paths=tuple(str(item) for item in constants),
-            decode_paths=tuple(str(item) for item in align.get("decode", ()) or ()),
-            path_fields=tuple((str(path), str(field)) for path, field in (align.get("path_fields") or {}).items())
-            if isinstance(align.get("path_fields"), dict) else (),
-            string_parts=tuple((str(path), dict(spec)) for path, spec in (align.get("string_parts") or {}).items())
-            if isinstance(align.get("string_parts"), dict) else (),
-            volatile_paths=tuple((str(path), str(field)) for path, field in (align.get("volatile_paths") or {}).items())
-            if isinstance(align.get("volatile_paths"), dict) else (),
-            projection_targets=compile_projection_targets(align),
-            decoded_projection_targets=compile_decoded_projection_targets(align),
-        )
+        if hole.embedded and hole.embedded_align:
+            out[id(hole)] = JsonCarrierPlan(
+                projection_targets=compile_projection_targets(hole.embedded_align),
+                decoded_projection_targets=compile_decoded_projection_targets(hole.embedded_align),
+            )
     return out
 
 
 def _compile_volatiles(template: Template) -> dict[str, VolatilePlan]:
-    specs = template.meta.get("volatiles") if isinstance(template.meta, dict) else None
+    specs = template.meta.get("volatiles")
     if specs is not None and not isinstance(specs, dict):
         raise ValueError("volatiles must be an object")
     authored = specs or {}
@@ -781,7 +646,7 @@ def _volatile_fields(template: Template) -> set[str]:
 
 
 def _compile_derives(template: Template) -> tuple[dict[str, DerivePlan], dict[int, DerivePlan]]:
-    authored = template.meta.get("derives") if isinstance(template.meta, dict) else None
+    authored = template.meta.get("derives")
     if authored is not None and not isinstance(authored, dict):
         raise ValueError("derives must be an object")
     rules = authored or {}
@@ -790,6 +655,7 @@ def _compile_derives(template: Template) -> tuple[dict[str, DerivePlan], dict[in
     dangling = sorted(set(rules) - fields)
     if dangling:
         raise ValueError(f"derives reference fields without derive holes: {dangling}")
+    policies: dict[str, tuple[str, str]] = {}
     for field, rule in rules.items():
         if not isinstance(rule, dict):
             raise ValueError(f"derive rule for {field} must be an object")
@@ -797,11 +663,12 @@ def _compile_derives(template: Template) -> tuple[dict[str, DerivePlan], dict[in
         if unknown:
             raise ValueError(f"derive rule for {field} has unknown key(s): {unknown}")
         match = str(rule.get("match") or "exact")
-        if not _valid_match_mode(match):
+        if not valid_match_mode(match):
             raise ValueError(f"derive match mode for {field} is invalid: {match}")
         policy = str(rule.get("on_fail") or "hard_fail")
         if policy not in _DERIVE_POLICIES:
             raise ValueError(f"derive failure policy for {field} is invalid: {policy}")
+        policies[field] = (match, policy)
     _validate_derive_scopes(template)
 
     by_field: dict[str, DerivePlan] = {}
@@ -813,11 +680,12 @@ def _compile_derives(template: Template) -> tuple[dict[str, DerivePlan], dict[in
                 f"derive rule for {hole.field} conflicts with its hole expression"
             )
         fn = hole.derive
+        match, policy = policies.get(hole.field, ("exact", "hard_fail"))
         plan = DerivePlan(
             field=hole.field,
             fn=fn,
-            match=str(rule.get("match") or "exact"),
-            policy=str(rule.get("on_fail") or "hard_fail"),
+            match=match,
+            policy=policy,
             evaluate=compile_derive_spec(fn),
         )
         by_hole[id(hole)] = plan
@@ -838,14 +706,7 @@ def _validate_derive_scopes(template: Template) -> None:
         for child in hole.subtemplates():
             _validate_derive_scopes(child)
 
-        if hole.kind == "scope":
-            if hole.body is not None and hole.extract and hole.assert_depth == "deep":
-                available.update(stored_record_fields(hole.body))
-        elif hole.stored and not hole.opaque and not hole.volatile:
-            if hole.embedded and isinstance(hole.embedded_align, dict):
-                available.update(_embedded_record_fields(hole))
-            else:
-                available.add(hole.field)
+        available |= _frame_fields(hole)
 
 
 def _derive_field_refs(spec: object) -> set[str]:
@@ -879,18 +740,28 @@ def _active_holes(template: Template):
             yield from _active_holes(child)
 
 
-def _compile_record_asserts(template: Template) -> tuple[RecordAssertPlan, ...]:
-    specs = template.meta.get("record_asserts") if isinstance(template.meta, dict) else None
-    if not isinstance(specs, list):
+def _compile_record_asserts(template: Template, *, validate_authoring: bool) -> tuple[RecordAssertPlan, ...]:
+    specs = template.meta.get("record_asserts")
+    if specs is None:
         return ()
+    if not isinstance(specs, list):
+        raise ValueError("record_asserts must be a list")
+    known_fields = {"source_url", *stored_record_fields(template)} if validate_authoring else None
     out: list[RecordAssertPlan] = []
     for spec in specs:
         if not isinstance(spec, dict) or spec.get("assert") != "equal":
-            continue
-        fields = tuple(str(field) for field in spec.get("fields", ()) if str(field))
+            raise ValueError("record_asserts entries must be equal assertions")
+        fields = tuple(str(field).strip() for field in spec.get("fields", ()) if str(field).strip())
         if len(fields) < 2:
-            continue
-        out.append(RecordAssertPlan(fields=fields, tol=str(spec.get("tol") or "exact"), label="=".join(fields)))
+            raise ValueError("record_asserts.equal requires at least two fields")
+        if known_fields is not None:
+            missing = sorted(field for field in fields if field not in known_fields)
+            if missing:
+                raise ValueError(f"record_asserts reference unknown fields: {missing}")
+        tol = str(spec.get("tol") or "exact")
+        if not valid_match_mode(tol):
+            raise ValueError(f"record_asserts.tol is invalid: {tol}")
+        out.append(RecordAssertPlan(fields=fields, tol=tol, label="=".join(fields)))
     return tuple(out)
 
 
@@ -941,6 +812,27 @@ def _compile_render_ops(parts: list) -> tuple[RenderStep, ...]:
     return tuple(out)
 
 
+def _collect_render_steps(
+    template: Template,
+    ops: tuple[RenderStep, ...],
+    out: dict[int, tuple[RenderStep, ...]],
+) -> None:
+    for part, step in zip(template.parts, ops):
+        if step.kind == "scope" and part.body is not None:
+            out[id(part.body)] = step.child
+        if step.kind in {"scope", "opt"} and part.body is not None:
+            _collect_render_steps(part.body, step.child, out)
+        elif step.kind == "iter":
+            if part.item is not None:
+                _collect_render_steps(part.item, step.child, out)
+            if part.separator is not None:
+                out[id(part.separator)] = step.separator
+                _collect_render_steps(part.separator, step.separator, out)
+        elif step.kind == "oneof":
+            for (_name, arm), (_step_name, child) in zip(part.arms or (), step.arms):
+                _collect_render_steps(arm, child, out)
+
+
 def _render_span_kind(hole: Hole) -> str:
     if hole.embedded:
         return "embedded"
@@ -956,7 +848,7 @@ def _render_span_kind(hole: Hole) -> str:
 def _volatile_plan(field: str, spec: dict[str, object]) -> VolatilePlan:
     typ = str(spec.get("type") or "string")
     pattern = _volatile_pattern(str(spec.get("charset") or "")) if typ == "string" else None
-    rng = spec.get("range", spec.get("value_range"))
+    rng = spec.get("range")
     return VolatilePlan(
         field=field,
         type=typ,
@@ -993,9 +885,7 @@ def _validate_volatile_spec(field: str, spec: dict[str, object]) -> None:
     charset = spec.get("charset")
     if charset is not None and charset not in _VOLATILE_CHARSETS:
         raise ValueError(f"volatile charset for {field} is invalid: {charset}")
-    if "range" in spec and "value_range" in spec:
-        raise ValueError(f"volatile range for {field} has two spellings")
-    value_range = spec.get("range", spec.get("value_range"))
+    value_range = spec.get("range")
     if value_range is not None:
         if not isinstance(value_range, list) or len(value_range) != 2:
             raise ValueError(f"volatile range for {field} must contain [min, max]")

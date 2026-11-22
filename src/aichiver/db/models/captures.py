@@ -3,7 +3,6 @@ from __future__ import annotations
 from uuid import UUID
 
 from sqlalchemy import (
-    Identity,
     Index,
     Text,
     UniqueConstraint,
@@ -16,13 +15,14 @@ from aichiver.artifact_identity import (
     artifact_size_bytes,
 )
 from aichiver.artifact_locator import artifact_file_id, artifact_offset
-from aichiver.db.enums import GetUrlErrorKind
+from aichiver.db.enums import GetUrlErrorKind, UrlKind
 from aichiver.db.models.base import (
     Base,
     SignedInt16,
     SignedInt32,
     SignedInt64,
     SignedInt16Enum,
+    surrogate_id,
 )
 
 
@@ -32,11 +32,7 @@ class ArtifactFile(Base):
     written_bytes: Mapped[int] = mapped_column(SignedInt64, default=0, nullable=False)
     # File numbers are packed into non-negative Artifact locators. Bootstrap
     # consumes file 0; subsequent files count upward from 1.
-    id: Mapped[int] = mapped_column(
-        SignedInt32,
-        Identity(start=0, minvalue=0),
-        primary_key=True,
-    )
+    id: Mapped[int] = surrogate_id(SignedInt32)
 
 
 class Artifact(Base):
@@ -73,6 +69,7 @@ class Artifact(Base):
 
 
 class _CaptureColumns:
+    url_kind: Mapped[UrlKind | None] = mapped_column(SignedInt16Enum(UrlKind), nullable=True)
     id: Mapped[int] = mapped_column(
         SignedInt64,
         primary_key=True,

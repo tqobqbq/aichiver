@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.artifact_identity import artifact_content_key
 from aichiver.artifact_locator import EMPTY_ARTIFACT_FILE_ID, EMPTY_ARTIFACT_ID
-from aichiver.db.models import Artifact, ArtifactFile, SiteAiAuthoringPolicy, SiteAiPackage
+from aichiver.db.models import Artifact, ArtifactFile, LlmSchedulerState, SiteAiAuthoringPolicy, SiteAiPackage
 
 _GENERATED_ROWS = (
     (ArtifactFile, {"written_bytes": 1}),
@@ -17,10 +17,11 @@ _GENERATED_ROWS = (
 )
 
 _REQUIRED_ROWS = (
+    (LlmSchedulerState, {"id": 1, "registered_tail": -1, "completed_cursor": -1}),
     (Artifact, {"id": EMPTY_ARTIFACT_ID, "content_key": artifact_content_key(b"")}),
     (SiteAiAuthoringPolicy, {
         "id": 1, "success_weight": 5, "failure_weight": 1,
-        "thresholds": "50,200,500", "global_notes_auto": True,
+        "thresholds": [50, 200, 500], "global_notes_auto": True,
     }),
 )
 

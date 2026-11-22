@@ -1,27 +1,36 @@
 import type { CaptureId } from '@/shared/api/wire';
 
 export interface CaptureExecuteResult {
-  request_id?: number;
-  state?: string;
-  route_state?: string;
+  request_id: number;
   error?: string | null;
-  url?: string;
-  status?: string;
-  reason?: string;
+  url: string;
+  status: string;
   reason_code?: string;
   error_kind?: string;
   retry_after_seconds?: number;
   captures?: { capture_kind: string; capture_id: CaptureId; finished_at: number }[];
-  next_action?: string;
   capture_kind?: string | null;
   capture_id?: CaptureId | null;
+  finished_at?: number;
 }
 export interface FrontierItem {
   id: number;
   url: string;
+  full_domain_id: number;
+  apex_domain_id: number;
+  apex_hostname: string;
+  site_ai_package_id: number;
+  discovered_kind: string;
+  response_kind: string | null;
+  processing_completed_count: number;
+  last_fetch_success_at: number | null;
   score: number;
-  topic_score: number;
-  uncertainty: number;
+  epistemic: number | null;
+  page_percentile: number | null;
+  best_parent_percentile: number | null;
+  frontier_rank: number;
+  admission_propensity: number;
+  admitted: boolean;
   suppression_reason: string | null;
   last_processing_error_kind: string | null;
   processing_consecutive_failures: number;
@@ -32,18 +41,6 @@ export interface FrontierPagePayload {
   items: FrontierItem[];
   has_more: boolean;
   next_cursor: number | null;
-}
-export interface DomainCaptureItem {
-  kind: 'get' | 'post';
-  id: CaptureId;
-  final_url: string;
-  http_status: number | null;
-  captured_at: number;
-}
-export interface DomainCapturesPayload {
-  items: DomainCaptureItem[];
-  has_more: boolean;
-  next_cursor: string | null;
 }
 export interface CrawlPlanItem {
   id: number;
@@ -64,7 +61,5 @@ export interface CrawlPlansPayload {
 }
 export interface CrawlPlanUpdateRequest {
   expected_schedule_version: number;
-  enabled?: boolean;
-  interval_seconds?: number;
-  run_now?: boolean;
+  enabled: boolean;
 }

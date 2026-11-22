@@ -1,3 +1,5 @@
+
+from tests.helpers.authoring import job_with_conversation
 from tests.helpers.routing import route, state
 from datetime import UTC, datetime
 from unittest.mock import patch
@@ -9,18 +11,20 @@ from sqlalchemy.orm import Session
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.archive.artifacts.shared import store_artifact
 from aichiver.artifact_identity import artifact_content_key
+from aichiver.authoring.execution_policy import ExecutionPolicyRepository, default_execution_policy
 from aichiver.authoring.policy import AuthoringPolicy, AuthoringPolicyRepository
+from aichiver.config import Settings
 from aichiver.db.bootstrap import bootstrap_complete, bootstrap_database
 from aichiver.db.models import (
     ApexDomain,
     Artifact,
     ArtifactFile,
     CrawlPlan,
-    LlmJob,
+    AuthoringWorkflow,
+    LlmExecutionPolicy,
     SiteAiAuthoringPolicy,
     SiteAiPackage,
 )
-from aichiver.integer_limits import SIGNED_INT32_MIN
 
 
 @pytest.fixture
@@ -57,6 +61,33 @@ def test_bootstrap_seeds_required_rows_once(db: Session, storage: LocalArtifactS
     assert db.get(Artifact, 0).content_key == artifact_content_key(b"")
     assert storage.path(0).read_bytes() == b"\0"
     assert [_count(db, model) for model in (SiteAiPackage, SiteAiAuthoringPolicy, ArtifactFile, Artifact)] == [1] * 4
+
+
+@pytest.mark.parametrize("adapter,effort", [("codex", "max"), ("codex", "ultra"), ("claude", "ultra")])
+def test_bootstrap_persists_a_validated_execution_policy(db, storage, monkeypatch, adapter, effort):
+    settings = Settings(
+        _env_file=None, site_ai_llm_adapter=adapter, site_ai_llm_model="configured-model", site_ai_llm_effort=effort,
+    )
+    monkeypatch.setattr("aichiver.config.get_settings", lambda: settings)
+    bootstrap_database(db, storage=storage)
+    db.expire_all()
+    assert ExecutionPolicyRepository().read(db) == default_execution_policy(
+        settings.site_ai_llm, settings.site_ai_turn_timeout_seconds,
+    )
+
+
+@pytest.mark.parametrize("adapter", ["codex", "claude"])
+@pytest.mark.parametrize("model,effort", [(" ", "high"), ("model", "invalid")])
+def test_invalid_bootstrap_policy_is_rejected_before_policy_insert(db, storage, monkeypatch, adapter, model, effort):
+    settings = Settings(
+        _env_file=None, site_ai_llm_adapter=adapter, site_ai_llm_model=model, site_ai_llm_effort=effort,
+    )
+    monkeypatch.setattr("aichiver.config.get_settings", lambda: settings)
+    with pytest.raises(ValueError):
+        bootstrap_database(db, storage=storage)
+    assert db.get(LlmExecutionPolicy, 1) is None
+    db.rollback()
+    assert _count(db, LlmExecutionPolicy) == 0
 
 
 def test_bootstrap_restores_missing_rows_without_replacing_existing_ones(
@@ -183,7 +214,7 @@ def test_apex_defaults_to_package_zero(db: Session, storage: LocalArtifactStorag
     db.add(apex)
     db.commit()
 
-    assert apex.id == SIGNED_INT32_MIN
+    assert apex.id == 0
     assert apex.site_ai_package_id == 0
     assert route(apex).pending_package_id is None
     assert route(apex).binding_pending is False
@@ -202,11 +233,13 @@ def test_plan_and_job_defaults_are_database_backed(db: Session, storage: LocalAr
         interval_seconds=300,
         next_run_at=datetime.now(UTC),
     )
-    job = LlmJob(apex_domain_id=apex.id, target_package_id=owner.id, operation="create", state="generating")
+    job = job_with_conversation(db, apex_domain_id=apex.id, target_package_id=owner.id, operation="create", state="generating")
     db.add_all([plan, job])
     db.commit()
     db.expire_all()
 
+    assert job.id == 0
     assert job.claim_epoch == 0
+    assert plan.id == 0
     assert plan.enabled is True
     assert plan.schedule_version == 0

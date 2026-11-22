@@ -9,7 +9,8 @@ from aichiver.db.models.captures import (
     PostCapture,
 )
 from aichiver.db.models.codes import ContentTypeCode
-from aichiver.db.models.console import LlmExecutionPolicy, LlmJob
+from aichiver.db.models.console import LlmConversation, LlmConversationMessage, LlmExecutionPolicy, AuthoringWorkflow
+from aichiver.db.models.llm_jobs import LlmJob, LlmSchedulerState
 from aichiver.db.models.runtime_failures import RuntimeFailureEvent
 from aichiver.db.models.frontier import (
     CrawlPlan,
@@ -44,7 +45,11 @@ __all__ = [
     "GetCapture",
     "GetUrl",
     "GetUrlState",
+    "AuthoringWorkflow",
     "LlmJob",
+    "LlmSchedulerState",
+    "LlmConversation",
+    "LlmConversationMessage",
     "LlmExecutionPolicy",
     "PostCapture",
     "PostUrl",

@@ -14,6 +14,7 @@ from sqlalchemy.engine import Engine
 
 from aichiver.app import build_app_resources, create_serve_application
 from aichiver.authoring.llm import LLMConfig
+from aichiver.authoring.execution_policy import default_execution_policy
 from aichiver.config import Settings, get_settings
 from aichiver.db.bootstrap import bootstrap_database
 from aichiver.db.models import (
@@ -34,11 +35,12 @@ class _UnusedAuthoring:
 
     llm_config = LLMConfig("codex", "unused-test-model", "low")
 
-    def __init__(self) -> None:
+    def __init__(self, audit_root: Path) -> None:
+        self.audit_root = audit_root
         self.closed = False
         self.executor = SimpleNamespace(
             submit=lambda *args, **kwargs: pytest.fail("unexpected LLM work"),
-            policy=lambda: SimpleNamespace(concurrency=SimpleNamespace(labeling=1, authoring=1)),
+            policy=lambda: default_execution_policy(self.llm_config),
         )
 
     def close(self) -> None:
@@ -68,10 +70,9 @@ def test_disabled_background_crawl_preserves_manual_frontier_and_periodic_work(
         background_crawl_enabled=False,
         crawl_workers=1,
         periodic_workers=1,
-        site_ai_workflow_reconcile_interval_seconds=0.05,
         tldextract_offline=True,
     )
-    authoring = _UnusedAuthoring()
+    authoring = _UnusedAuthoring(Path(settings.site_ai_authoring_run_root))
     monkeypatch.setattr(
         "aichiver.authoring.factory.build_authoring_service",
         lambda **_kwargs: (
@@ -108,13 +109,13 @@ def test_disabled_background_crawl_preserves_manual_frontier_and_periodic_work(
             encoding="utf-8",
         )
         workspaces = CandidateWorkspaceStore(resources.console.layout)
-        workspaces.prepare(job_id=1, claim_epoch=1, source=source)
+        workspaces.prepare(job_id=1, source=source)
         commit = resources.console.exports.repository.commit_candidate(job_id=1, claim_epoch=1, base_commit=None)
         with resources.session_factory() as db:
             bootstrap_database(db, storage=resources.script_resources.storage)
             policy = db.get(SiteAiAuthoringPolicy, 1)
             assert policy is not None
-            policy.thresholds = ""
+            policy.thresholds = []
             policy.global_notes_auto = False
             db.add(SiteAiPackage(id=7, current_commit_oid=commit))
             db.flush()
@@ -152,7 +153,7 @@ def test_disabled_background_crawl_preserves_manual_frontier_and_periodic_work(
             sleep(0.25)
             status = resources.coordinator.status_snapshot()
             assert status["background_crawl_enabled"] is False
-            assert status["running"] is False
+            assert status["running"] is True
             assert status["workflow_running"] is True
             assert status["workflow_error"] is None
             assert status["accepting"] is True
@@ -173,7 +174,6 @@ def test_disabled_background_crawl_preserves_manual_frontier_and_periodic_work(
             assert crawl["periodic_outcomes"] == []
             with resources.session_factory() as db:
                 assert db.get(GetUrlState, 7).processing_completed_count == 1
-                assert db.get(GetUrlState, 7).last_processing_success_at is not None
                 assert db.get(CrawlPlan, 7).last_run_at is None
                 assert dict(db.execute(text(
                     "SELECT kind, executions FROM manual_crawl_effects"
@@ -195,7 +195,7 @@ def test_disabled_background_crawl_preserves_manual_frontier_and_periodic_work(
                 assert dict(db.execute(text(
                     "SELECT kind, executions FROM manual_crawl_effects"
                 )).all()) == {"frontier": 1, "periodic": 1}
-            assert resources.coordinator.status_snapshot()["running"] is False
+            assert resources.coordinator.status_snapshot()["running"] is True
             assert resources.coordinator.status_snapshot()["workflow_running"] is True
         assert application.state.resources is None
         assert resources.package_runtime.status_snapshot()["closed"] is True

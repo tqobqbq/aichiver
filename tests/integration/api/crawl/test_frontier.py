@@ -12,6 +12,7 @@ from aichiver.api.crawl.frontier import router
 from aichiver.crawl.frontier.runner import FrontierRunner
 from aichiver.db.models import ApexDomain, FullDomain, GetUrl, GetUrlState, SiteAiPackage
 from aichiver.url_identity import path_digest
+from tests.helpers.crawl import HeldLeadership
 
 
 @pytest.mark.parametrize("beyond_fixed_tail", [False, True])
@@ -52,6 +53,7 @@ def test_retry_wakes_only_its_url_after_the_sweep_has_finished(
 
     runner = FrontierRunner(
         package_runtime=SimpleNamespace(), session_factory=sessions,
+        leadership=HeldLeadership(),
         min_sweep_interval_seconds=3600,
     )
     with sessions() as db:
@@ -74,9 +76,10 @@ def test_retry_wakes_only_its_url_after_the_sweep_has_finished(
         repeated = client.post(f"/api/frontier/{target}/retry")
 
     assert first.status_code == repeated.status_code == 200
-    assert first.json()["url_id"] == target
+    assert first.json() == {"url_id": target, "queued": True}
+    assert repeated.json() == {"url_id": target, "queued": True}  # still at the front
     after = runner.status()
-    assert after["queue_size"] == 1
+    assert after["new_lane"]["queue_size"] == 1
     for key in ("sweep_started_at", "fixed_tail", "durable_cursor"):
         assert after[key] == before[key]
     with sessions() as db:

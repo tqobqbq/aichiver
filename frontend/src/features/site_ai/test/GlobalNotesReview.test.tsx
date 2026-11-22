@@ -26,7 +26,7 @@ describe('independent global notes review', () => {
         pending = false;
         return {
           job_id: 7, turn_id: review.turn_id,
-          decision: approve ? 'approved' : 'rejected', changed: approve,
+          decision: approve ? 'approved' : 'rejected',
         };
       });
     const packageReview = vi.spyOn(siteAiApi, 'reviewJob');
@@ -52,7 +52,7 @@ describe('independent global notes review', () => {
         current = refreshed;
         throw new Error('Global notes changed');
       })
-      .mockResolvedValue({ job_id: 7, turn_id: 'turn', decision: 'approved', changed: true });
+      .mockResolvedValue({ job_id: 7, turn_id: 'turn', decision: 'approved' });
     renderReviews();
     const user = userEvent.setup();
 

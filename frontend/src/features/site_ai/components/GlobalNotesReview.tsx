@@ -1,8 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { siteAiApi, siteAiKeys } from '../api';
 import type { SiteAiGlobalNotesReview, SiteAiGlobalNotesReviews } from '../types';
-import { QueryState } from '@/shared/components/Console';
-import { Panel } from '@/shared/components/Panel';
+import { PageSection, QueryState } from '@/shared/components/Console';
 import { useToast } from '@/shared/lib/toast';
 
 export const GlobalNotesReview = () => {
@@ -11,7 +10,6 @@ export const GlobalNotesReview = () => {
   const reviews = useQuery({
     queryKey: siteAiKeys.globalNotesReviews,
     queryFn: siteAiApi.globalNotesReviews,
-    refetchInterval: 2500,
   });
   const decide = useMutation({
     mutationFn: ({ review, approve }: { review: SiteAiGlobalNotesReview; approve: boolean }) =>
@@ -33,20 +31,17 @@ export const GlobalNotesReview = () => {
   });
 
   return (
-    <Panel title="GLOBAL_NOTES review">
+    <PageSection title="GLOBAL_NOTES review">
       <p className="muted">Approve replaces the shared notes with this edit. Notes review is independent of package review.</p>
       <QueryState
-        loading={reviews.isPending}
-        error={!reviews.data ? reviews.error : null}
-        staleError={reviews.data ? reviews.error : null}
+        query={reviews}
         empty={reviews.data?.items.length === 0}
         emptyLabel="No notes awaiting review"
-        onRetry={() => void reviews.refetch()}
       >
         {reviews.data?.items.map((review, index) => (
           <details className="detail-section" key={`${review.job_id}:${review.turn_id}`} open>
             <summary>Workflow #{review.job_id} · notes update {index + 1}</summary>
-            {review.conflicted ? <p className="muted">检测到并发修改，候选已保留。请检查它相对当前共享笔记的完整差异后再决定。</p> : null}
+            {review.conflicted ? <p className="muted" lang="zh-CN">检测到并发修改，候选已保留。请检查它相对当前共享笔记的完整差异后再决定。</p> : null}
             <pre className="diff-block" aria-label={`GLOBAL_NOTES diff for workflow #${review.job_id}`}>{review.diff}</pre>
             <div className="site-ai-review-actions">
               <button type="button" disabled={decide.isPending || Boolean(reviews.error)}
@@ -57,6 +52,6 @@ export const GlobalNotesReview = () => {
           </details>
         ))}
       </QueryState>
-    </Panel>
+    </PageSection>
   );
 };

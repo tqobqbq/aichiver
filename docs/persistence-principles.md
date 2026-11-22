@@ -17,31 +17,43 @@ storage 只保存 package 明确提交的 bytes 或显式 archive capture。一�
 
 - `apex_domains`、`full_domains`：域名身份及 apex current/pending/waiting、success/failure/automatic-authoring 计数；
 - `get_urls`：显式提交的、几乎只读的 GET frontier 身份；
-- `get_url_states`：与 GET URL 一对一的评分、抑制和最近 attempt/success 摘要；最新 GET Capture 不存 pointer，由 `(url_id,id)` 推导；
+- `get_url_states`：与 GET URL 一对一的评分、抑制、processing attempt/累计完成数及 fetch attempt/success 摘要；不保留 processing success 时间；最新 GET Capture 不存 pointer，由 `(url_id,id)` 推导；
 - `post_urls`：显式登记或 POST archive capture 所需的 fire-once endpoint 身份；
+- `capture_requests`：显式人工 Capture 的待执行请求、GET/POST 输入及终态回执；POST 请求体留在该调度行中，HTTP 提交限制为 1 MiB，不改变 SDK 归档合同；
 - `sweep_state`：GET id-watermark 的完整 round snapshot：cursor、ProjectSecond 起点、fixed tail、threshold round 与结构化 urgency_policy_state；不保留 per-item completion marker；
 - `crawl_plans`：`site_ai_package_id + apex_domain_id-or-NULL + task_name` 的 package-owned schedule 事实；
 - `site_ai_packages`：稳定 package ID、未解决的 `runtime_paused` 故障状态、nullable
   `current_commit_oid`，以及可选 frontend registration name/static root；
-- `llm_jobs`：authoring job 的运行及终态、target、latest instruction、`candidate_commit_oid` 和 review epoch（`claim_epoch`）；Discovery 的跨域等待仅增加 nullable `wait_for_apex_id`，与 `waiting_dependency` 在同一事务提交；
-- `site_ai_authoring_policy`：单行 success/failure weight、thresholds 和 GLOBAL_NOTES AUTO/MANUAL 设置；
-- topic labels/term candidates 及其单行全局有效字素时钟与曝光总量、秒粒度 apex rate-limit window，
-  以及 `apex_blacklist` membership。
+- `llm_jobs`：单次 LLM 执行的 ID、工作流 ID、阶段及状态；终态不可重新运行。
+- `llm_scheduler_state`：事务注册尾部和连续终态完成游标，取消/失败同样属于终态。
+- `authoring_workflows`：authoring job 的运行及终态、target、latest instruction、`candidate_commit_oid` 和 review epoch（`claim_epoch`）；Discovery 的跨域等待仅增加 nullable `wait_for_apex_id`，与 `waiting_dependency` 在同一事务提交；
+- `site_ai_authoring_policy`：单行 success/failure weight、原生 `INTEGER[] thresholds` 和 GLOBAL_NOTES AUTO/MANUAL 设置；
+- `topic_page_labels`：直接以 `url_id` 为主键的当前有效人工或 LLM 标签，无独立 label ID、sequence 或 recent 索引；术语及其曝光时钟在流式 checkpoint 中；
+- `runtime_failure_events`：仅保存默认 Package 0 的未知执行失败及诊断关联，不重复保存恒定 package ID；
+- `site_accounts`：跨 package 版本共享的数字账号、凭据和完整 Cookie 快照，主键为 `(apex_domain_id, account_id)`；
+- `llm_execution_policy`：当前 LLM 配置与场景执行策略；
+- `apex_rate_limit_policies`：可替换部署默认窗口的逐 apex 限速策略；
+- 秒粒度 `apex_rate_limit_windows` 与 `apex_blacklist` membership。
 
-`llm_jobs` 不保存逐 turn 审计历史。candidate source、diff、trial 内容、LLM transcript 和逐次错误不进数据库。
+规范化主域文本只保存在 `apex_domains.apex_hostname`，其余结构化域名引用使用主域 ID。限速策略主键为
+`apex_domain_id`，窗口主键为 `(apex_domain_id, duration_seconds)`；`authoring_workflows.apex_bindings` 只保存
+`apex_domain_id/from_package_id`，API 关联主域表展示域名。请求 URL 和原始诊断证据不是另一套域名身份表。
+主域身份由统一 registry 独立提交，具体业务、归属、计数和策略写入仍留在其业务事务中。
+
+`authoring_workflows` 不保存逐 turn 审计历史。candidate source、diff、trial 内容、LLM transcript 和逐次错误不进数据库。
 job 终态清理 candidate workspace 与 job refs，数据库保留最小终态事实；同步 package 删除会清理其关联 job。
 
 package 表除非零 package 的唯一 current revision `current_commit_oid` 外，不保存 apex、hostname、source manifest、文件、Git
 tree/blob OID、第二套version、验证次数、failure reason、审核 history或软删除标记。数据库也不保存逐文件 registry、逐 trial
 event或统一 record view。
 
-`site_ai_packages.current_commit_oid` 与 `llm_jobs.candidate_commit_oid` 都保存由同一个 bare `packages.git` owner 验证的 commit
-OID。Package 0 的 current OID 永远为 `NULL`；尚未首次 activation 的非零 package 可以为 `NULL`，active 非零 package 必须有
+`site_ai_packages.current_commit_oid` 与 `authoring_workflows.candidate_commit_oid` 都保存由同一个 bare `packages.git` owner 验证的 commit
+OID。Package 0 首次修复发布前的 current OID 为 `NULL`，之后也使用 Git commit OID；尚未首次 activation 的非零 package 可以为 `NULL`，active 非零 package 必须有
 OID。数据库不保存 candidate/package tree digest、moving accepted ref 或 runtime pointer；Git tree/blob OID只留在Git内部实现中。
 
 Frontend registration 先从 exact commit/deployment source 根的可选 `frontend.json` 解析 name/static_root；当前 name
 保存在 `site_ai_packages.frontend_registered_name`，与 current source 在激活根事务中提交；static_root 只用于从源码物化文件。
-不存在独立 release manifest 或保留期。`llm_jobs` 不复制 name/static_root，lifecycle 也没有 frontend mutation overlay。
+不存在独立 release manifest 或保留期。`authoring_workflows` 不复制 name/static_root，lifecycle 也没有 frontend mutation overlay。
 
 ## PostgreSQL 与整数宽度
 
@@ -56,23 +68,25 @@ ORM 只使用三个会同时写明符号和位数的别名；主键身份由列�
 
 | ORM 别名 | PostgreSQL 类型 | 字节/有符号范围 | 当前用途 |
 |---|---|---|---|
-| `SignedInt16` | `SMALLINT` | 2；-32,768～32,767 | Content-Type code、HTTP status、评分/不确定度、error/category code、crawl-plan 与 GET URL 连续失败数、apex 自动 authoring 计数、singleton key、label source code |
-| `SignedInt32` | `INTEGER` | 4；-2,147,483,648～2,147,483,647 | URL 及其引用列；domain、apex、package、plan、job、label、Artifact-file 身份；ProjectSecond、claim epoch、秒数和限速 cost |
-| `SignedInt64` | `BIGINT` | 8；-2^63～2^63-1 | Capture、packed Artifact 身份及引用列；term candidate 身份；apex success/failure 计数；term mining 的全局有效字素时钟与每个候选的 started/updated/expires 单位；packfile written bytes；sweep cursor/fixed tail 扫描位置 |
+| `SignedInt16` | `SMALLINT` | 2；-32,768～32,767 | Content-Type code、HTTP status、评分/不确定度、error/category code、crawl-plan 与 GET URL 连续失败数、apex 自动 authoring 计数、singleton key、label source code、数字账号槽 |
+| `SignedInt32` | `INTEGER` | 4；-2,147,483,648～2,147,483,647 | URL 及其引用列；domain、apex、package、plan、job、Artifact-file 身份；ProjectSecond、claim epoch、秒数、限速 cost、apex success/failure 计数、authoring 阈值数组元素 |
+| `SignedInt64` | `BIGINT` | 8；-2^63～2^63-1 | Capture、packed Artifact 身份及引用列；runtime failure event 身份；packfile written bytes；sweep cursor/fixed tail 扫描位置 |
 
-身份的符号契约按语义而不是按“是不是主键”划分：URL、Domain/Apex、Job、Plan、Label、Term candidate
+身份的符号契约按语义而不是按“是不是主键”划分：URL、Domain/Apex、Job、Plan
 与 Content-Type code 接受对应 signed 类型完整范围；Site-AI package 使用 signed `INTEGER` 的非负范围，
 0 是默认 package，后续从 1 起递增，只有明确的非默认 workflow 排除 0。Capture 与 Artifact 因冻结位布局必须非负但
 允许 0；ArtifactFile/file ID 和 offset 因 locator 语义非负。singleton、epoch、PID、timeout、容量、
 interval 与冻结 enum code 的正值或范围限制仍按各自算法保留，不能据此恢复普通实体的通用正数 validator。
+标签身份直接继承 URL ID。`account_id` 是脚本选择的 `0..32767` 账号槽，SDK 默认 0，无 sequence，也不另存名称映射。
+apex success/failure 是非负精确累计值，单列上限为 `2_147_483_647`；不采用饱和、截断或回绕补偿。
 
 每个整数列都必须按唯一 fresh metadata 逐列审查；保留的每个整数外键必须与目标列同宽。
 不在原则文档冻结会随 fresh schema 重构变化的列总数；定义与实际建库行为由 ORM 和隔离数据库测试核对。
 
 每个代理主键 sequence 都是 ORM 列上显式的 `Identity`（`GENERATED BY DEFAULT`），不使用隐式
-`SERIAL`/`SMALLSERIAL`。start、minvalue 与 cache 只由该 `Identity` 声明；隔离数据库测试验证实际生成行为，本文不另立逐列清单。sequence 从列类型最小值起分配，使完整 signed 范围可用：`INTEGER` 约 42.9 亿个，
-`SMALLINT` 65,536 个。高吞吐的 `INTEGER` `get_urls.id`、`post_urls.id` 与 `BIGINT` `topic_term_candidates.id`
-使用 `CACHE 1024`，其余低速或窄 sequence 保持 cache 1。`artifact_files.id` 和 `site_ai_packages.id` 从 0 起且最小值为 0：
+`SERIAL`/`SMALLSERIAL`。start、minvalue 与 cache 只由该 `Identity` 声明；隔离数据库测试验证实际生成行为，本文不另立逐列清单。所有 sequence 的 start 与 minvalue 均为 0，向上递增：`INTEGER` 约 21.5 亿个，
+`SMALLINT` 32,768 个。高吞吐的 `INTEGER` `get_urls.id`、`post_urls.id`
+使用 `CACHE 1024`，其余低速或窄 sequence 保持 cache 1。`artifact_files.id` 和 `site_ai_packages.id` 的 0 由初始化占用：
 bootstrap 通过各自 sequence 的首次取号创建 file 0 和默认 package 0，之后正常分配 1、2、3……。file ID 是非负
 Artifact locator 的组成部分，当前 packfile 取最大 file ID；package 采用非负编号，容量为约 21.5 亿个。
 
@@ -82,7 +96,7 @@ bootstrap 在 0 行已存在时跳过取号；仅在表为空时将 sequence 状
 两张 Capture 的非负 `BIGINT` ID 由 ProjectSecond/slot/duration codec 生成，Artifact `BIGINT` ID 由 23/40
 packed locator codec 生成；两者均无 sequence/autoincrement，且均允许 0。
 
-容量假设是约 `10^9` 个 URL 和 `10^11` 个 capture。URL sequence 从 signed int32 最小值起约有 42.9 亿个 ID，
+容量假设是约 `10^9` 个 URL 和 `10^11` 个 capture。URL sequence 从 0 起约有 21.5 亿个 ID，
 覆盖该假设。capture/Artifact 必须用 signed int64。
 Artifact ID 以 23-bit file ID + 40-bit offset 定位；packfile soft limit 必须严格小于 `2^40`，
 file ID 格式空间为 `0..2^23-1`。该 file 上限只作文档/运维不变量，不增加 DB CHECK 或
@@ -95,12 +109,12 @@ file ID 格式空间为 `0..2^23-1`。该 file 上限只作文档/运维不变�
 可用的顶层 boundary：正文不扫描、不改写，也不从 payload 猜测嵌套结构；`multipart/*` 仍原样归档而不拒绝。
 render 只消费这个 marker：有 marker 才把它替换为代码常量 `MULTIPART_BOUNDARY`，无 marker 时即使 media type 是
 `multipart/*` 也不补值。其他 Content-Type 参数和值仍会进入动态 codebook。因此
-`content_type_codes.id` 收缩为 `SMALLINT`，从 -32768 起分配完整 65,536 个 code 且不回收，耗尽时 fail closed；claim epoch 按单调使用上限评估后使用 32 位。Sweep 的 threshold round 使用 32 位，但没有独立 durable round-number 表。
+`content_type_codes.id` 使用 `SMALLINT`，从 0 起分配 32,768 个 code 且不回收，耗尽时 fail closed；claim epoch 按单调使用上限评估后使用 32 位。Sweep 的 threshold round 使用 32 位，但没有独立 durable round-number 表。
 实际行大小仍受 PostgreSQL 对齐、null bitmap、tuple header和索引布局影响，不能只把声明字节数直接相加。
-fresh baseline 中的 heap 物理列序按 8-byte→4-byte→2-byte→boolean→varlena 排列，减少对齐填充；主键、
+高基数状态/标签表的 heap 物理列序按 8-byte→4-byte→2-byte→boolean→varlena 排列，减少对齐填充；主键、
 唯一约束和普通索引的 key 顺序独立保持查询语义，不随 heap 列序改变。
 
-`content_type_codes` 是唯一的动态 codebook：只保留 `id` 和 `name`，不保留创建时间，也不建另外的普通
+`content_type_codes` 是专用的动态 Content-Type codebook：只保留 `id` 和 `name`，不保留创建时间，也不建另外的普通
 索引。顶层 boundary 是否存在直接编码在规范化 `name` 的末尾裸 marker 中，所以 `multipart/mixed` 与
 `multipart/mixed; boundary` 是两个不同身份；数据库没有另一个 flag，也绝不保存任何 boundary token。
 `name TEXT COLLATE "C"` 上的唯一约束会必然产生一个唯一索引，并在并发插入时保证数据库中 name↔id 一一对应，
@@ -121,15 +135,14 @@ replay 身份幂等。该极窄情形中的任何未规范化内层 boundary 因
 优先的确定性解释，保留原 MIME 的固有歧义；固定 token 与 payload 的碰撞同样不作为拒绝理由。
 
 有界状态和类别优先使用 `SMALLINT` adapter，在稳定 wire string 与数字 code 之间转换，不使用 PostgreSQL native enum，
-也不保存重复字符串。GetUrl processing/fetch error kind 的 DB 越界值读取时映射为 `UNKNOWN`；`UNKNOWN` sentinel 不允许由
-官方 writer 持久化。`topic_page_labels.source` 以 coded enum 存为 human=2、llm=1，使权威优先级与 B-tree DESC 顺序一致。
-crawl plan 使用 `enabled BOOLEAN`；`topic_term_candidates.is_approved` 用 nullable `BOOLEAN` 表示 pending/true/false。
-code 一旦发布就永不重排或复用。
+也不保存重复字符串。`SignedInt16Enum` 读到未定义的 code 直接报错（fail closed），不设 `UNKNOWN` 哨兵。
+`topic_page_labels.source` 以 coded enum 存为 human=2、llm=1，使权威优先级与 B-tree DESC 顺序一致。
+crawl plan 使用 `enabled BOOLEAN`。code 一旦发布就永不重排或复用。
 
 ## 约束边界
 
 约束的主要成本是写入 probe、锁、唯一索引和重复校验，而不是每行 heap。只有约束是某项正确性的唯一执行点，
-或被代码直接消费（`ON CONFLICT`、`IntegrityError` 恢复）时才保留，不按“低频表都加约束”堆叠。package 经
+或被代码直接消费（如 `ON CONFLICT`）时才保留，不按“低频表都加约束”堆叠。package 经
 `db.execute` 在本次调用的根事务内执行任意 SQL，也可另开连接，LLM 编写的 package 代码与 raw SQL 一样可以绕过官方 writer；由此产生的悬空引用或
 越界值是已接受风险，读取方必须 fail closed。
 
@@ -141,29 +154,36 @@ FK 只保留以下关系，每条一个理由：
   没有它，写错的 apex 会注册成功却永不调度。
 - `apex_blacklist.apex_domain_id`（兼作主键）：membership 由运维直接写入，FK 是唯一校验；悬空 id 会在加载
   JOIN 时被静默丢弃，使 blacklist fail open。不重复保存 hostname。
+- `site_accounts.apex_domain_id`：账号只接受既有主域整数身份，FK 保证写入不会留下无归属的凭据。
+- `apex_rate_limit_policies.apex_domain_id`、`apex_rate_limit_windows.apex_domain_id`：策略和已计费窗口使用同一个永久主域身份，
+  FK 阻止悬空域名引用；身份先独立提交，配额连接不依赖业务事务尚未提交的行。
 
-后两条引用的 apex 从不删除，使用默认 `NO ACTION`。其余引用都不建 FK，包括 Capture-rate / URL hot path
+上述引用的 apex 从不删除，使用默认 `NO ACTION`。其余引用都不建 FK，包括 Capture-rate / URL hot path
 的全部关系，以及 apex current/pending package、full domain→apex、job→apex/package、page label→URL；
 writer 只写本事务已确认或已锁定的行，reader fail closed，查询所需索引照常保留。
 
-UNIQUE 保留 8 个，每个都有直接消费者，并同时保证跨事务身份唯一：
+UNIQUE 各有直接消费者，并保证跨事务身份唯一：
 
-- `uq_apex_domain_host`、`uq_full_domains_apex_subdomain`、`uq_get_urls_identity`、`uq_topic_term_candidates_term`
-  是 `ON CONFLICT` 的 arbiter；
-- `uq_post_urls_identity`、`uq_artifacts_content_key`、`uq_content_type_codes_name` 是并发插入 `IntegrityError`
-  后重读收敛的依据；
+- `uq_apex_domain_host`、`uq_full_domains_apex_subdomain`、`uq_get_urls_identity` 是 URL/域名写入和 authoring
+  对应 `ON CONFLICT` 的 arbiter；apex 身份独立登记，full-domain/URL/state 写入仍由调用方事务拥有；
+- `uq_post_urls_identity`、`uq_content_type_codes_name` 支持先查、未命中时 `ON CONFLICT DO NOTHING RETURNING`、
+  冲突后重读的 get-or-create；POST 命中仍比较原始 path，摘要碰撞直接报错；
+- `uq_artifacts_content_key` 是 content-key advisory lock 加锁内复查后的唯一兜底；绕过锁直接写表产生的
+  唯一冲突直接报错，不自动恢复；
+- `topic_page_labels` 的 `url_id` 主键保证每个 URL 只有一个当前标签；writer 在 state 行锁下先查后插，reader 的
+  `one_or_none` 依赖该唯一性，不再另建同列 UNIQUE；
 - 部分唯一索引 `uq_site_ai_packages_frontend_name` 是 frontend 名称唯一的唯一保护，activation 不检查其他
   package 是否已占用同名。
 
-同一 apex/package 至多一个未完成 `llm_jobs`，由创建者先锁 apex/package 行再检查未完成 job，并由部分唯一
-索引兜底。Discovery 等待仍占其源 apex 工作流，但 target package 为空，不占目标包 writer；新增依赖边使用
+同一 apex/package 至多一个未完成 `authoring_workflows`，由创建者先锁 apex/package 行再检查未完成 job，并由部分唯一
+索引 `uq_authoring_workflows_apex_workflow`、`uq_authoring_workflows_package_writer` 兜底。Discovery 等待仍占其源 apex 工作流，但 target package 为空，不占目标包 writer；新增依赖边使用
 短事务 advisory lock 序列化循环检查与落库，唤醒只移除边。`crawl_plans` 的 package/apex/task 身份由 per-package advisory lock 下的读取与插入串行化，只保留普通
 索引 `ix_crawl_plans_site_ai_package_id`。
 
 范围、singleton 与 ProjectSecond 规则由 writer 校验，reader 构造状态对象时 fail closed。
-`llm_jobs` 的 CHECK 保证操作与 target/apex 的形状，并保证等待态仅用于 SELECT、依赖非空且非自身，其他状态依赖为空。
-原先直接信任 CHECK 的四处读取已改为读时校验：页面标签 confidence、词候选 start 权重、挖词状态总量，以及挖词状态
-按 `id=1` join。
+`authoring_workflows` 的 CHECK 保证操作与 target/apex 的形状，并保证等待态仅用于 SELECT、依赖非空且非自身，其他状态依赖为空。
+页面标签不保存恒定 confidence 或空 reason codes；真实来源与两标签由写入边界确定。
+旧 SQL 挖词表已由流式 checkpoint 替代，外部 checkpoint 的结构与数值校验保留在恢复边界。
 
 删约束的依据必须是**另有执行点或无人依赖 + reader fail closed**，不是“约束数量”或“省行宽”。
 
@@ -189,17 +209,20 @@ package 显式调用 SDK `archive` 后，由唯一第一方 CaptureWriter 写入
 - `artifacts` / `artifact_files`；
 - 对应 URL/domain/content-type 关系。
 
-这些关系在同一次 package 根事务内写入并提交。POST 请求 bytes 不经过任何中间 row，
-`post_captures.request_artifact_id` 直接引用 Artifact；GET/POST 响应 Artifact 和 Content-Type 是
-capture 的必填事实。Capture 不保存 `started_at`/`finished_at`，而从 ID 解码 finished ProjectSecond 与近似 duration。
+一次 `archive.store` 在同一数据库 stage 内一致性写入这些关系。普通 live 调用在该 SDK 调用返回前提交，
+不等待整次 package 调用结束；后续脚本失败不撤销已提交的 stage。lifecycle、validation 和 admission 保留外层原子事务。
+`post_captures.request_artifact_id` 直接引用请求 Artifact；
+显式人工 Capture 调度还会在 `capture_requests.body` 中保存待发送请求体。HTTP 提交入口将其 UTF-8 bytes
+限制为 1 MiB，超限返回 413，不改变该持久字段。Content-Type 是 Capture 必填事实，失败 Capture 可以没有
+响应 Artifact。Capture 不保存 `started_at`/`finished_at`，而从 ID 解码 finished ProjectSecond 与近似 duration。
 writer 使用 `FetchedResponse.finished_at/elapsed_ns` 编码 ID：SDK HTTP 测量实际发送至完整 body 读取，browser 测量导航至
 页面内容快照完成；限速等待、解析、转换与数据库写入不计入。响应内容转换保留这些获取事实，避免保存延迟改变观测时间。
 合成响应默认使用构造时刻和零耗时；第三方网络库的获取时间不会自动测量。
 
 `archive.store(response, *, if_changed=False)` 将已取得的响应交给宿主保存。
 保存前可使用 `with_content()` 转换响应的保存表示并保留其获取时间。
-默认创建历史 Capture；`if_changed=True` 表示只有最新 exact request identity 的规范化 bytes、Content-Type、status 或
-final URL 变化时才创建 Capture，在 URL identity 行锁内比较最新完整 graph。调用始终返回 `ArchiveStoreResult(capture, created)`；
+默认创建历史 Capture；`if_changed=True` 表示只有最新 exact request identity 的规范化 bytes、Content-Type、status、
+final URL 或 url_kind 变化时才创建 Capture，在 URL identity 行锁内比较最新完整 graph。调用始终返回 `ArchiveStoreResult(capture, created)`；
 相同内容复用旧 ref 且不生成新的 Capture 时间。默认 archive hook 复用同一条件保存入口。Artifact content key 继续负责跨
 Capture byte 去重，两层职责不能混淆。
 
@@ -223,13 +246,17 @@ URL 只以 `canonical_wire_url` 写入和读取。平台不保存或查询 Unico
 request-target identity UTF-8 bytes 的 XXH3-128，以原生 UUID 保存；原始 `path` 仍用于回放和命中后的碰撞复核。
 
 Artifact 以单列原生 `UUID content_key` 作为内容身份，16 bytes 按 `[5-byte big-endian size][11-byte
-XXH3-128 前缀]` 打包；命中或并发唯一冲突后直接复用，不重新读取 packfile 逐字节复核。size 必须小于
+XXH3-128 前缀]` 打包；普通命中或 content-key advisory lock 内复查命中后直接复用，不重新读取 packfile 逐字节复核。
+绕过 writer 的唯一冲突直接失败，不做冲突恢复。size 必须小于
 `2^40`，持久 hash 是 88 bit/22 hex 字符。这不是页面正文去重；不增加 `content_signature`、SimHash、
 duplicate reward或相似页面唯一索引。Artifact 主键是永久物理位置：
 `(file_id << 40) | offset`；不再落 `file_id/offset` 分列或维护它们的索引/外键，也不提供就地
 relocation/repack。一次性初始化建立 ArtifactFile 0、空 Artifact 0 与以 NUL 开头的 pack 0，
-容量允许时后续非空内容从 offset 1 继续追加，否则按普通 rollover 写入下一个文件。本地健康检查验证首字节哨兵、
-`artifact_files.written_bytes` 和物理文件边界，但不扫描所有 Artifact byte range 或推导 overlap/hole。
+容量允许时后续非空内容从 offset 1 继续追加，否则按普通 rollover 写入下一个文件。离线 productization-gate
+的 deep readiness 只比较 `artifact_files.written_bytes` 与物理文件长度，报告缺失、截断和孤儿文件，
+不读取首字节，也不扫描所有 Artifact byte range 或推导 overlap/hole。
+经 replay、archive.read 或 archive.read_artifact 读取的 Artifact 均校验实际字节的 content_key；
+缺失、短读或摘要不符作为存储错误报告，不改变写入去重命中时直接复用的规则。
 
 ## 普通 runtime 不隐式持久化内容
 
@@ -240,16 +267,20 @@ relocation/repack。一次性初始化建立 ArtifactFile 0、空 Artifact 0 与
 | SDK `http` / `browser` 直接 fetch | 不创建 Capture/Artifact；HTTP quota 另用独立短事务预约 |
 | package 自建网络 client/socket | 允许直接使用；本身不会自动创建内容事实 |
 | package 函数返回 | 返回值本身不自动创建内容记录 |
-| 日志/异常 | 仅有界运行诊断，不可装载响应正文绕过本原则 |
+| 抓取日志/异常 | 仅有界运行诊断，不可装载站点响应正文绕过本原则 |
+
+LLM 页面标注审计是显式保存的训练证据：记录送给模型的文本与固定前缀、原始输出、归一化及弃用原因和 Capture 身份，
+不替代站点 Capture/Artifact。有效当前标签与完整审计分开，模型失败、abstain/unknown 或过期证据不能伪造训练负例。
 
 默认 `fetch_url_hook` 只观察 selected frontier URL 的 canonical GET；POST、其他 URL、browser、自建 client 和后续解析异常
-都不冒充该事实。成功 stage 随 package 根事务保存 attempted/success/status 并清 error。
+都不冒充该事实。成功 observation 通过 `urls.stage_fetch_observation` 保存 attempted/success/status 并清 error；
+普通 live 调用在这个 SDK stage 返回前提交，随后解析或其他 stage 失败不会撤销它。只有已确认 COMMIT 才推进宿主的成功 baseline。
 
 2026-10-04 用户确认 transport failure 必须独立保存，并以 selection 冻结的四字段 baseline 做 CAS：
 写 attempted/error、清 status、保留历史 success；package 同时异常时，与 processing failure 在独立短事务原子提交。
 完整合同及 caught/deferred、stale baseline 边界见[密度决策第 11.3 节](persistence-density-decisions.md#113-processingfetch-error-kind)。
-Cell 通过完成的结果或异常响应传回已确认失败，宿主执行上述 CAS；结算 COMMIT 回执不确定时读取已有业务事实，
-不由 IPC 中断猜测 fetch failure，也不以重放 package 代替已提交事实的确认。
+Cell 通过完成的结果或异常响应传回已确认失败，宿主执行上述 CAS。确认的 transport observation 与持久失败 Capture 是
+不同事实；IPC 中断本身既不能证明 fetch failure，也不能证明事务回滚。不确定结果按各调用方的结算规则处理。
 response body 不因 observation 自动持久化，这些字段也不是 transport audit proof。
 
 除上述 standard observation 外，只有 package 主动调用以下 API 才写入内容或新的 URL/capture facts：
@@ -266,38 +297,44 @@ response body 不因 observation 自动持久化，这些字段也不是 transpo
 
 ## Transaction 与外部效果
 
-驻留 Cell 的所有 live 调用正常返回都提交 package 根事务，包括 completed/skipped/deferred、render、periodic 和 frontend。
-返回值须能在宿主 pickle 解码，在提交前传回；异常回滚。Cell 在返回后继续驻留，不等待进程退出才能交付结果。
+普通 live 调用采用短 SDK stages：数据库型 SDK 调用在返回前提交；`db.transaction()` 只将显式 SQL 合并为一个
+业务 stage，禁止其中调用 HTTP、archive 或其他非 db SDK。函数返回后，宿主仍须完成结果后处理、未关闭业务事务检查与
+剩余事务结算。异常只回滚尚未完成的事务，不撤销此前已提交的 stages。render/frontend-read 的只读含义是入口合同，
+不是 rollback-only 执行；Cell 在返回后继续驻留，进程退出不作为提交凭证。
 
-package COMMIT 后，调用方用另一笔事务更新 processing、schedule 和自动 authoring 等主流程事实。两笔事务之间允许崩溃，
+package stages 提交后，调用方用另一笔事务更新 processing、schedule 和自动 authoring 等主流程事实。阶段之间允许崩溃，
 因此 package 数据可能已经存在而主流程尚未结算，系统接受至少一次执行；package 应采用站点原生 identity、唯一约束和幂等写法。
 
-validation 的 prepare/trial 在一次性进程的同一根事务执行，最终始终 rollback。activation 对 exact reviewed commit 运行
-prepare，其效果与 current source、package/apex/job、frontend 和 prepare 注册的 periodic facts 同一 COMMIT。
+validation 的 prepare/trial 在一次性 Cell 的同一外层事务执行，最终始终 rollback。activation 对 exact reviewed commit
+运行 prepare；脚本返回、取消与未关闭事务检查通过后，宿主 `before_commit(Session)` 回调执行 exact job/epoch/package/commit/
+baseline CAS。prepare SQL、periodic facts、current source、package/apex/job 与 frontend registration 一起 COMMIT；该回调不进入 IPC。
 
 Rollback 不能撤销：
 
+- 先前已经提交的 SDK 或业务 stages；
+- 主域 registry 独立提交的中性 `apex_domains` 身份；它只建立默认 Package 0 归属，不准入 URL、不触发 authoring，后续绑定仍由 activation 提交；
 - 网络和外部服务请求，以及独立短事务中已预约的 HTTP quota；
 - 文件、持久 `current.resources()`、subprocess 与通过标准 adapter 或自建 client 触发的外部服务/对象存储写入；
 - package 或 Authoring LLM 通过额外连接独立提交的数据库效果；
 - PostgreSQL sequence 的 `nextval/setval` 或 identity取号；
 - 已经产生但平台不知道结果的外部 effect。
 
-COMMIT 回包不确定不能记成 rollback。Runtime 将本次调用报告为失败；需要确认的调用处只能重读本业务已有的
-processing/schedule/current/job 等事实，不建立通用 Runtime readback 协议。无法可靠读取时保持恢复阻塞；
-重试可能重复已经提交的数据库或外部效果，不提供 exactly-once，也不自动重发 frontend 写操作。
+COMMIT 回包不确定不能记成 rollback；脚本已返回、Cell 空闲或 PID 退出也不能证明业务结算成功。
+未知结果按调用路径处理，不存在通用 Runtime readback 或恢复阻塞协议。Authoring publication 使用 exact job 的锁内读回
+判定已发布、仍待发布或结果未知；frontier 结算不确定时释放 selection，由下一轮扫描已有 processing facts 决定是否再跑。
+显式 Capture 仅在最终回执事务提交成功后保存 `state=failed` 与 `result.status=settlement_failed`；重启恢复的 running 请求
+转为 indeterminate，failed/indeterminate 请求都不自动重发。frontend action 返回 `action_outcome_indeterminate`，不自动重放。
+系统不提供 exactly-once。
 
 ## 流式学习状态
 
-学习持久化仅包含当前模型参数、校准聚合、词形／主题／局部共现聚合、人工词决定与标注优先级聚合。
-`topic_page_labels` 每 URL 一条当前有效标签，不保存训练 X 或正文；更正覆盖当前标签并作为新的在线事件。
-`get_url_states.learning_capture_id` 仅标记最近 fast-feedback 的当前证据资格，防止普通抓取的新版本参与训练。
-有界异步反馈队列只在内存保存等待标注的 X／预测／文本，结算即释放；启动仅恢复 checkpoint，不扫描标签或归档回放。
-业务 Capture／Artifact 仍由归档合同决定，学习器不会另建训练语料副本。
+页面模型 checkpoint 保存标准化统计、在线回归参数、滚动分位和冻结前等待更新的特征向量。标注采样器保存 warm-up 计数，词表保存聚合与人工决定。`topic_page_labels` 每 URL 一条当前有效标签。学习样本正文随队列处理释放；常规模型更新直接消费本次证据。
+
+`get_url_states.learning_capture_id` 标记与当前 GET Capture 对应的可审核页面证据。派发自动标注与写回标签需要核对 Capture 仍为最新。
 
 ## 易失或可重建状态
 
-- 单 deque、in-flight、安全完成前缀及 fast ticket/one-hop evidence；fixed tail/threshold/policy state 已持久化；
+- 首抓与复抓队列、in-flight 集合和安全完成前缀；复抓的 fixed tail、threshold、策略与 cursor 已持久化；
 - 驻留 Cell、模块单例、HTTP 连接与 lazy browser；它们不保存可替代数据库 current 的事实；
 - 候选发现的source-target edge、anchor/DOM诊断和概率拒绝；
 - 普通网络response、package返回、render中间结果和agent transcript；
@@ -308,7 +345,7 @@ processing/schedule/current/job 等事实，不建立通用 Runtime readback 协
 
 非零package的current source事实是数据库`site_ai_packages.current_commit_oid`。bare Git object store不是易失cache，因为数据库可能引用
 其中的commit；数据库与`packages.git`必须协调备份。immutable revision ref只保持object reachable，不表示current状态；runtime
-export和frontend directory不能反向提升为source truth。Package 0直接属于主应用deployment，不建立独立source持久层。
+export和frontend directory不能反向提升为source truth。Package 0 首次修复发布前属于主应用 deployment，修复发布后共用 Git source 持久层。
 
 ## 删除与数据归属
 

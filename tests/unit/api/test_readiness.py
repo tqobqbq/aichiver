@@ -13,7 +13,7 @@ def test_readiness_router_has_one_online_diagnostic_surface() -> None:
 def test_readiness_includes_the_in_memory_production_runtime_state() -> None:
     db = MagicMock()
     storage = object()
-    runtime_status = {"state": "ready", "package_runtime": {"cell_count": 2}}
+    runtime_status = {"package_runtime": {"cell_count": 2}}
     preflight_status = {"status": "not_ready", "reasons": ["CLI agent provider is unavailable"]}
     resources = SimpleNamespace(
         script_resources=SimpleNamespace(storage=storage),

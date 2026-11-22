@@ -81,7 +81,7 @@ def test_browser_preserves_invalid_external_content_type_without_losing_snapshot
     with DirectBrowserClient() as direct:
         monkeypatch.setattr(direct, "_require_browser", require_browser)
         response = direct.fetch("https://example.com/")
-    assert response.content_type is None
+    assert response.content_type == 'text/html; charset="utf-8"'
     assert response.headers == headers
     assert response.body == b"<html>page</html>"
     assert response.status_code == 200
@@ -106,6 +106,56 @@ def test_browser_applies_named_route_and_cookies_only_to_one_context(monkeypatch
         with pytest.raises(ValueError, match="mutually exclusive"):
             direct.fetch("https://example.com/", proxy_route="direct", proxy_url="http://example.test")
         assert len(browser.contexts) == 2
+
+
+def test_browser_dom_snapshot_declares_its_actual_encoding(monkeypatch):
+    from aichiver.parsing.text_encoding import decode_document
+
+    document = '<meta charset="Shift_JIS"><p>日本語 ①</p>'
+
+    async def goto(self, url, **kwargs):
+        async def all_headers():
+            return {
+                "content-type": "text/html; charset=Shift_JIS",
+                "content-encoding": "gzip", "content-length": "123",
+            }
+        return SimpleNamespace(status=200, all_headers=all_headers)
+
+    async def content(self):
+        return document
+
+    async def require_browser():
+        return _Browser()
+
+    monkeypatch.setattr(_Page, "goto", goto)
+    monkeypatch.setattr(_Page, "content", content)
+    with DirectBrowserClient() as direct:
+        monkeypatch.setattr(direct, "_require_browser", require_browser)
+        response = direct.fetch("https://example.com/")
+    assert response.body == document.encode("utf-8")
+    assert response.content_type == 'text/html; charset="utf-8"'
+    assert response.content_encoding is None
+    assert response.headers == {"content-type": "text/html; charset=Shift_JIS"}
+    assert decode_document(response.decoded_body(), response.content_type).text == document
+
+
+def test_browser_returns_full_context_cookie_snapshot(monkeypatch):
+    initial = {"name": "login", "value": "saved", "domain": "example.com", "path": "/"}
+    subresource = {"name": "cdn", "value": "loaded", "domain": "cdn.test", "path": "/"}
+    browser = _Browser()
+
+    async def cookies(self):
+        return [*self.input_cookies, subresource]
+
+    async def require_browser():
+        return browser
+
+    monkeypatch.setattr(_Context, "cookies", cookies)
+    with DirectBrowserClient() as direct:
+        monkeypatch.setattr(direct, "_require_browser", require_browser)
+        response = direct.fetch("https://example.com/", cookies=(initial,))
+    assert response.cookies == (initial, subresource)
+    assert browser.contexts[0].closed
 
 
 def test_browser_timing_covers_navigation_and_snapshot_only(monkeypatch) -> None:

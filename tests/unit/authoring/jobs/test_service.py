@@ -3,8 +3,8 @@ from tests.helpers.routing import route, state
 import time
 import pytest
 from sqlalchemy import select, text
-from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
-from aichiver.authoring.job_models import TargetDecision, TargetKind
+from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
+from aichiver.authoring.generation.terminal import DiscoveryEnvelope
 
 
 def test_discovery_blacklist_finishes_without_generating_and_prevents_reauthoring(workflow):
@@ -15,7 +15,7 @@ def test_discovery_blacklist_finishes_without_generating_and_prevents_reauthorin
 
     env = workflow
     reason = "Observed technical reference has no topic pages or useful discovery paths."
-    env.generator.target = TargetDecision(TargetKind.BLACKLIST, reason=reason)
+    env.generator.target = DiscoveryEnvelope(action="blacklist", package_id=None, apex_id=None, reason=reason)
     job = env.begin()
     assert env.service.run_once(job.job_id)
     ended = env.job(job.job_id)
@@ -56,7 +56,7 @@ def test_blacklist_api_cancels_candidate_and_rebinds_without_altering_shared_pac
         response = client.post('/api/domains/1/blacklist')
         assert response.status_code == 200, response.text
         assert response.json()['site_ai_package_id'] == 0
-        assert client.get('/api/domains/blacklist').json()['items'][0]['apex_hostname'] == 'example.com'
+        assert client.get('/api/domains').json()['items'][0]['blacklisted'] is True
         assert env.job(job.job_id).state == 'cancelled'
         with env.sessions() as db:
             apex = db.get(ApexDomain, 1)
@@ -66,7 +66,7 @@ def test_blacklist_api_cancels_candidate_and_rebinds_without_altering_shared_pac
             assert db.get(ApexBlacklistEntry, 1) is not None
         assert client.post('/api/domains/1/blacklist').status_code == 200
         assert client.delete('/api/domains/1/blacklist').status_code == 200
-        assert client.get('/api/domains/blacklist').json() == {'items': []}
+        assert client.get('/api/domains').json()['items'][0]['blacklisted'] is False
         assert client.post('/api/domains/999/blacklist').status_code == 404
 from aichiver.authoring.state import WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
@@ -87,7 +87,7 @@ def test_refusal_reason_survives_cleanup_and_is_visible_in_console_payloads(work
     console = SiteAiConsoleService(layout=None, exports=None, workflow=workflow.service)
     with workflow.sessions() as db:
         assert console.job(db, job.job_id)["resolution"] == result.resolution
-        assert console.list_jobs(db, before_id=None, limit=20).items[0]["resolution"] == result.resolution
+        assert console.list_jobs(db, before_id=None, limit=20).rows[0]["resolution"] == result.resolution
         # A later terminal cleanup cannot overwrite the first outcome.
         repeated = AuthoringJobRepository(db).finish(job.job_id, state="failed", reason="later")
         assert repeated.resolution == result.resolution
@@ -232,7 +232,7 @@ def test_repair_skips_discovery_and_cancel_restores_current_source(workflow):
 
 def test_new_package_is_inactive_without_an_old_cell_to_drain(workflow):
     env = workflow
-    env.generator.target = TargetDecision(TargetKind.CREATE)
+    env.generator.target = DiscoveryEnvelope(action="create", package_id=None, apex_id=None, reason="new site")
     job = env.begin()
     env.service.run_once(job.job_id)
     review = env.job(job.job_id)
@@ -267,7 +267,7 @@ def test_automatic_authoring_and_counter_are_one_transaction(workflow):
         db.rollback()
     with env.sessions() as db:
         assert db.get(ApexDomain, 1).automatic_authoring_count == 0
-        assert db.scalar(select(LlmJob.id)) is None
+        assert db.scalar(select(AuthoringWorkflow.id)) is None
 
 
 def test_delete_rejects_current_apex_after_draining_then_restores_callability(workflow):
@@ -331,7 +331,7 @@ def test_cancel_interrupts_generation_before_restoring_old_package(
         started.set()
         assert cancelled.wait(5)
         with env.sessions() as db:
-            assert db.get(LlmJob, request.job.job_id).state == "cancelling"
+            assert db.get(AuthoringWorkflow, request.job.job_id).state == "cancelling"
             assert (state(db.get(SiteAiPackage, 1)) == "ready") is False
         raise RuntimeError("authoring turn cancelled")
 
@@ -664,3 +664,5 @@ def test_publication_reclaims_only_noncurrent_frontend_bytes(
     )
     assert env.service.frontend_storage.revisions(1) == expected
     assert env.job(job.job_id).state == ("generating" if failure else "succeeded")
+    with env.sessions() as db:
+        assert db.get(SiteAiPackage, 1).frontend_registered_name == ("console" if failure or registered else None)

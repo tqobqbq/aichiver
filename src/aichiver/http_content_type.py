@@ -5,6 +5,11 @@ import re
 from email.message import Message
 
 
+HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+JAVASCRIPT_MEDIA_TYPES = frozenset({
+    "text/javascript", "application/javascript", "application/x-javascript",
+    "application/ecmascript", "text/ecmascript",
+})
 CONTENT_TYPE_MAX_BYTES = 1_024
 # Internal response metadata has its own budget; a maximal valid HTTP
 # Content-Type still has room for Content-Encoding in the indexed codebook.
@@ -14,6 +19,11 @@ _HTTP_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _RFC2231_PARAMETER_RE = re.compile(r"^.+\*(?:[0-9]+\*?)?$")
 _PERSISTED_TOP_BOUNDARY_MARKER = "boundary"
 _RESPONSE_ENCODING_MARKER = "content-encoding:"
+
+
+def mime_essence(value: str | None) -> str:
+    """Read a declared media type without interpreting its parameters."""
+    return (value or "").partition(";")[0].strip().lower()
 
 
 def normalize_content_type_header(value: object) -> str | None:
@@ -39,12 +49,7 @@ def normalize_content_type_header(value: object) -> str | None:
     message = Message()
     message["content-type"] = stripped
     parameters = message.get_params(header="content-type", unquote=False)
-    if not parameters:
-        return None
-
     media_type = str(parameters[0][0]).strip().lower()
-    if not media_type:
-        return None
     for raw_name in _raw_parameter_names(stripped):
         # ``Message.get_params`` applies RFC 2231 decoding before returning
         # its values.  In particular, it merges continuation fields and turns
@@ -64,10 +69,6 @@ def normalize_content_type_header(value: object) -> str | None:
         if not name or _HTTP_TOKEN_RE.fullmatch(name) is None:
             raise ValueError("Content-Type parameter name must be an HTTP token")
         if name in seen_names:
-            if name == "boundary" and media_type.startswith("multipart/"):
-                raise ValueError(
-                    "multipart Content-Type must include exactly one boundary parameter"
-                )
             raise ValueError(f"Content-Type contains duplicate parameter name: {name}")
         seen_names.add(name)
         value_text = "" if raw_value is None else str(raw_value).strip()
@@ -132,42 +133,6 @@ def encode_persisted_content_type_identity(
             f"{CONTENT_TYPE_MAX_BYTES} UTF-8 bytes after normalization"
         )
     return marked
-
-
-def split_persisted_content_type_identity(value: object) -> tuple[str, bool]:
-    """Return the boundaryless header name and top-level-boundary presence."""
-
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("persisted Content-Type identity must not be empty")
-    # Validate the original bytes-as-text before removing the internal marker;
-    # otherwise CR/LF surrounding the marker could disappear during ``strip``
-    # and turn an invalid external-looking value into a trusted identity.
-    if any(ord(character) < 32 or ord(character) == 127 for character in value):
-        raise ValueError("Content-Type must not contain control characters")
-
-    segments = _raw_parameter_segments(value.strip())
-    ordinary_segments = [segments[0]]
-    marker_count = 0
-    for segment in segments[1:]:
-        raw_name, separator, _raw_value = segment.partition("=")
-        name = raw_name.strip().lower()
-        if name != _PERSISTED_TOP_BOUNDARY_MARKER:
-            ordinary_segments.append(segment)
-            continue
-        if separator:
-            raise ValueError(
-                "persisted Content-Type identity must not contain a boundary value"
-            )
-        marker_count += 1
-
-    if marker_count > 1:
-        raise ValueError(
-            "persisted Content-Type identity must contain at most one boundary marker"
-        )
-    normalized = normalize_content_type_header(";".join(ordinary_segments))
-    if normalized is None:
-        raise ValueError("persisted Content-Type identity must not be empty")
-    return normalized, marker_count == 1
 
 
 def encode_response_content_type_identity(content_type: str, content_encoding: str | None) -> str:
@@ -245,13 +210,13 @@ def normalize_response_content_type_header(value: object) -> str | None:
 
 __all__ = [
     "CONTENT_TYPE_MAX_BYTES",
-    "REQUEST_CONTENT_TYPE_MAX_LENGTH",
-    "RESPONSE_CONTENT_TYPE_IDENTITY_MAX_BYTES",
+    "HTML_MEDIA_TYPES",
+    "JAVASCRIPT_MEDIA_TYPES",
+    "mime_essence",
     "encode_persisted_content_type_identity",
     "encode_response_content_type_identity",
     "normalize_content_type_header",
     "normalize_request_content_type_header",
     "normalize_response_content_type_header",
-    "split_persisted_content_type_identity",
     "split_response_content_type_identity",
 ]

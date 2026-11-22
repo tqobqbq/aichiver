@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from aichiver.cli import gate
-from aichiver.learning.discovery.policy import PolicyError
+from aichiver.learning.policy import PolicyError
 
 
 @pytest.fixture
@@ -40,7 +40,7 @@ def planes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(gate, "load_topic_profile", profile)
     monkeypatch.setattr(gate, "load_topic_learning_policy", policy)
     monkeypatch.setattr(gate, "get_settings", lambda: SimpleNamespace(
-        site_ai_llm_adapter="codex", site_ai_authoring_cgroup_root="/cgroup", site_ai_authoring_run_root="/runs",
+        site_ai_authoring_cgroup_root="/cgroup", site_ai_authoring_run_root="/runs",
     ))
     return state
 
@@ -51,7 +51,7 @@ def test_gate_runs_the_deep_audit_and_the_configured_preflight(planes) -> None:
     assert (result["status"], result["degraded"], result["configuration_errors"]) == ("ready", False, {})
     assert planes.calls == [
         ("db", "storage", True),
-        {"adapter": None, "authoring_cgroup_root": "/cgroup", "run_root": "/runs"},
+        {"authoring_cgroup_root": "/cgroup", "run_root": "/runs"},
     ]
 
 

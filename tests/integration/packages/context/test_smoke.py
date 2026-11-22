@@ -6,8 +6,6 @@ from site_package_sdk import UrlCandidate
 
 from aichiver.db.models import SiteAiPackage
 
-from aichiver.crawl.blacklist import ApexBlacklist
-
 from aichiver.packages.context.urls import DirectUrls
 from aichiver.packages.context.parent import OperationLearning
 
@@ -65,13 +63,7 @@ def test_direct_adapters_postgresql_smoke(postgres_session: Session) -> None:
     urls, _registry = _direct_urls(db)
 
     submitted = urls.submit(
-        UrlCandidate(
-            "https://postgres.example/path",
-            score=3,
-            topic_score=4,
-            one_hop_score=0,
-            uncertainty=5,
-        )
+        UrlCandidate("https://postgres.example/path", score=3)
     )
     assert submitted.outcome == "inserted"
     assert submitted.url_id is not None
@@ -79,17 +71,5 @@ def test_direct_adapters_postgresql_smoke(postgres_session: Session) -> None:
         submitted.url_id,
         expected_score_version=0,
         score=6,
-        topic_score=7,
-        one_hop_score=None,
-        uncertainty=8,
     )
-    assert state.one_hop_score is None
-    assert state.score_version == 1
-
-    from aichiver.db.models import ApexDomain, ApexBlacklistEntry
-    db.add(ApexDomain(id=101, apex_hostname="postgres.com"))
-    db.flush()
-    db.add(ApexBlacklistEntry(apex_domain_id=101))
-    db.flush()
-    blacklist = ApexBlacklist(db)
-    assert blacklist.matches("https://sub.postgres.com/blocked") is True
+    assert (state.score, state.score_version) == (6, 1)

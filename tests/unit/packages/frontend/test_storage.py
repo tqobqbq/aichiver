@@ -41,11 +41,9 @@ def test_storage_reuses_revision_and_reads_assets_with_spa_fallback(tmp_path: Pa
 
     assert _materialize(storage, source, revision) == root == storage.release_root(7, revision)
     asset = storage.resolve(7, revision, "app.js")
-    assert (asset.path.read_bytes(), asset.media_type, asset.spa_fallback) == (
-        b"console.log(1)", "text/javascript", False
-    )
+    assert (asset.path.read_bytes(), asset.media_type) == (b"console.log(1)", "text/javascript")
     fallback = storage.resolve(7, revision, "settings/profile")
-    assert (fallback.relative_path, fallback.spa_fallback) == ("index.html", True)
+    assert fallback.relative_path == "index.html"
     assert f"/frontend/console/_rev/{revision}/".encode() in fallback.path.read_bytes()
     assert [path.name for path in root.parent.iterdir()] == [revision]
 

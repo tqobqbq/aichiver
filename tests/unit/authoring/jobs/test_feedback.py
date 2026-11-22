@@ -11,7 +11,7 @@ def test_feedback_keeps_complete_unicode_and_bounded_model_input(message: str):
     assert len(result.message) <= 600
     encoded = json.dumps(result.to_prompt(), ensure_ascii=False).encode("utf-8")
     assert len(encoded) <= 4000
-    assert json.loads(encoded)["message"] == result.message
+    assert json.loads(encoded)["error"]["message"] == result.message
     assert "�" not in result.message
 
 
@@ -53,11 +53,11 @@ def test_script_failure_feedback_keeps_only_the_package_frames(tmp_path):
         "AssertionError: ['Old title']\n"
         "Remote traceback:"
     )
-    assert feedback.to_prompt()["traceback"] == feedback.traceback
+    assert feedback.to_prompt()["error"]["traceback"] == feedback.traceback
     assert "lifecycle.py" in str(feedback)
     # Host failures and failures without a source carry no frames.
     assert validation_feedback(failure).traceback == ""
-    assert "traceback" not in validation_feedback(ValueError("x"), source).to_prompt()
+    assert validation_feedback(ValueError("x"), source).to_prompt()["error"]["traceback"] == ""
 
 
 def test_script_failure_frames_are_bounded(tmp_path):
@@ -67,3 +67,27 @@ def test_script_failure_frames_are_bounded(tmp_path):
     feedback = validation_feedback(PackageCallFailed("RecursionError", "deep", frames + "RecursionError: deep\n"), tmp_path)
     assert len(feedback.traceback) <= 4000
     assert feedback.traceback.endswith("RecursionError: deep")
+
+
+def test_feedback_retains_phase_counts_but_deduplicates_different_measurements():
+    from aichiver.packages.contracts import ValidationReport
+    from aichiver.packages.failures import validation_error
+
+    first = ValueError("same contradiction")
+    first.validation_report = ValidationReport(
+        1.5, {"db.execute": 2}, phase="trial",
+        stages={"prepare": {"db.execute": 1}, "trial": {"db.execute": 1}},
+        error=validation_error(first),
+    )
+    second = ValueError("same contradiction")
+    second.validation_report = ValidationReport(
+        2.8, {"db.execute": 3}, phase="trial",
+        stages={"prepare": {"db.execute": 1}, "trial": {"db.execute": 2}},
+        error=validation_error(second),
+    )
+
+    feedback = validation_feedback(first)
+    assert validation_feedback(second) in {feedback}
+    assert feedback.to_prompt() == first.validation_report.as_dict()
+    assert feedback.to_prompt()["phase"] == "trial"
+    assert feedback.to_prompt()["stages"]["prepare"] == {"db.execute": 1}

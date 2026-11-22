@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from aichiver.capture.politeness.postgres import window_usage
 from aichiver.capture.request_cost import DOCUMENT_REQUEST_COST, OTHER_REQUEST_COST
-from aichiver.db.models import ApexRateLimitPolicy, ApexRateLimitWindow
+from aichiver.db.apex_identity import apex_ids, ensure_apex_ids
+from aichiver.db.models import ApexRateLimitPolicy
 from aichiver.url_identity import extract_apex_domain
 
 
@@ -34,6 +36,8 @@ class DirectRateLimits:
 
     Admission runs in a separate short transaction, so new settings become
     effective after this call commits. Existing counters are never cleared.
+    A previously unknown domain identity is registered independently first;
+    policy rollback preserves only that neutral identity, not the override.
     """
 
     def __init__(self, session: Session, defaults: tuple[tuple[int, int], ...] | None):
@@ -46,22 +50,15 @@ class DirectRateLimits:
             raise RuntimeError("HTTP quota backend is unavailable")
         apex = extract_apex_domain(f"https://{apex_hostname}/")
         self.session.flush()
-        override = self.session.scalar(select(ApexRateLimitPolicy.windows).where(ApexRateLimitPolicy.apex_hostname == apex))
-        windows = self.defaults if override is None else override
-        now = self.session.scalar(select(func.clock_timestamp()))
-        usage = {row.duration_seconds: row for row in self.session.execute(
-            select(ApexRateLimitWindow.duration_seconds, ApexRateLimitWindow.window_ends_at, ApexRateLimitWindow.used_cost)
-            .where(ApexRateLimitWindow.apex_hostname == apex)
-        )}
-        result = []
-        for duration, capacity in windows:
-            row = usage.get(duration)
-            active = row is not None and row.window_ends_at > now
-            used = row.used_cost if active else 0
-            result.append({"duration_seconds": duration, "capacity": capacity, "used_cost": used,
-                           "remaining_cost": max(0, capacity - used),
-                           "resets_in_seconds": max(0.0, (row.window_ends_at - now).total_seconds()) if active else 0.0})
-        return {"apex_hostname": apex, "source": "default" if override is None else "override", "windows": result,
+        apex_id = apex_ids(self.session, [apex]).get(apex)
+        now, overridden, usage = window_usage(self.session, apex_id, self.defaults)
+        result = [
+            {"duration_seconds": duration, "capacity": capacity, "used_cost": used,
+             "remaining_cost": max(0, capacity - used),
+             "resets_in_seconds": (ends_at - now).total_seconds() if ends_at else 0.0}
+            for duration, capacity, ends_at, used in usage
+        ]
+        return {"apex_hostname": apex, "source": "override" if overridden else "default", "windows": result,
                 "request_costs": {"document_or_extensionless": DOCUMENT_REQUEST_COST, "known_asset_extension": OTHER_REQUEST_COST}}
 
     def set(self, apex_hostname: str, windows: Sequence[tuple[int, int]] | None) -> dict:
@@ -78,11 +75,14 @@ class DirectRateLimits:
         apex = extract_apex_domain(f"https://{apex_hostname}/")
         table = ApexRateLimitPolicy
         if windows is None:
-            self.session.execute(delete(table).where(table.apex_hostname == apex))
+            apex_id = apex_ids(self.session, [apex]).get(apex)
+            self.session.execute(delete(table).where(table.apex_domain_id == apex_id))
         else:
-            statement = insert(table).values(apex_hostname=apex, windows=normalize_windows(windows))
+            windows = normalize_windows(windows)
+            apex_id = ensure_apex_ids(self.session, [apex])[apex]
+            statement = insert(table).values(apex_domain_id=apex_id, windows=windows)
             self.session.execute(statement.on_conflict_do_update(
-                index_elements=[table.apex_hostname], set_={"windows": statement.excluded.windows},
+                index_elements=[table.apex_domain_id], set_={"windows": statement.excluded.windows},
                 where=table.windows != statement.excluded.windows,
             ))
         return self.get(apex)

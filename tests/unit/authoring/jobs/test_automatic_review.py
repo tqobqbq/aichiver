@@ -4,6 +4,7 @@ import pytest
 
 from aichiver.authoring.execution_policy import Scene, default_execution_policy
 from aichiver.authoring.state import (
+    ClaimToken,
     STATE_AWAITING_REVIEW,
     STATE_FAILED,
     STATE_PUBLISHING,
@@ -65,6 +66,9 @@ def test_llm_revision_is_validated_and_reviewed_again_with_the_original_review_p
         == 2
     )
     assert reviewed[0].candidate_commit_oid != reviewed[1].candidate_commit_oid
+    assert [commit for commit, _ in workflow.generator.submissions] == [
+        job.candidate_commit_oid for job in reviewed
+    ]
     assert workflow.generator.requests[1].job.generation_scene == "review_revision"
     assert (
         workflow.generator.requests[1].job.review_instruction
@@ -96,6 +100,13 @@ def test_review_revision_limit_survives_reconciliation_and_has_the_configured_ou
     if on_limit == "manual":
         assert final.manual_review_required
         assert "Still needs changes" in final.resolution
+        from aichiver.packages.console.service import SiteAiConsoleService
+
+        console = SiteAiConsoleService(layout=None, exports=None, workflow=workflow.service)
+        with workflow.sessions() as db:
+            payload = console.list_jobs(db, before_id=None, limit=20).rows[0]
+        assert payload["review_owner"] == "human" and payload["resumable"] is False
+        assert payload["allowed_actions"] == ["accept", "cancel", "modify", "reject"]
         workflow.reconcile()
         assert len(reviewed) == 2
         workflow.service.accept(
@@ -118,7 +129,8 @@ def test_changing_policy_applies_to_an_existing_job_awaiting_review(workflow):
         action="accept", reason="Looks correct"
     )
     policy.scenes[Scene.INITIAL_GENERATION].review_mode = "llm"
-    workflow.reconcile()
+    workflow.reconcile()  # Register the newly required review execution.
+    workflow.reconcile()  # Dispatch that LLM job.
     assert workflow.job(job.job_id).state == STATE_PUBLISHING
     assert len(workflow.generator.requests) == 1
 
@@ -153,3 +165,21 @@ def test_manual_review_after_a_limit_can_request_a_new_round(workflow):
     workflow.service.run_once(job.job_id)
     assert workflow.job(job.job_id).state == STATE_PUBLISHING
     assert not workflow.job(job.job_id).manual_review_required
+
+
+def test_one_review_decision_uses_one_saved_policy(workflow, monkeypatch):
+    configure(workflow, mode="manual")
+    job = workflow.begin()
+    workflow.service.run_once(job.job_id)
+    awaiting = workflow.job(job.job_id)
+    accepting = default_execution_policy()
+    accepting.scenes[Scene.INITIAL_GENERATION].review_mode = "none"
+    snapshots = iter([accepting, default_execution_policy()])
+    monkeypatch.setattr(workflow.service, "execution_policy", lambda: next(snapshots))
+
+    decided = workflow.service._decide_review(
+        awaiting, ClaimToken(awaiting.job_id, awaiting.claim_epoch), None, None,
+    )
+
+    assert decided.state == STATE_PUBLISHING
+    assert next(snapshots).scenes[Scene.INITIAL_GENERATION].review_mode == "manual"

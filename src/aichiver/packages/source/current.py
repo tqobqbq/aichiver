@@ -16,6 +16,10 @@ from aichiver.packages.source.exports import CommitExportStore
 PACKAGE_ZERO_REVISION = "deployment"
 
 
+def current_revision(package_id: int, commit_oid: str | None) -> str | None:
+    return commit_oid or (PACKAGE_ZERO_REVISION if package_id == 0 else None)
+
+
 class CurrentReleaseReader:
     """Resolve published commits, with deployment source as package 0's initial release."""
 
@@ -49,4 +53,4 @@ class CurrentReleaseReader:
         return RuntimeSnapshot(0, self._layout.default_package_root, PACKAGE_ZERO_REVISION)
 
 
-__all__ = ["CurrentReleaseReader", "PACKAGE_ZERO_REVISION"]
+__all__ = ["CurrentReleaseReader", "PACKAGE_ZERO_REVISION", "current_revision"]

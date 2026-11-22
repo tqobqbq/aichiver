@@ -27,6 +27,10 @@ class GlobalNotesConflict(GlobalNotesError):
         self.current = current
 
 
+class GlobalNotesReviewStale(GlobalNotesError):
+    """The operator decided a superseded review diff."""
+
+
 class GlobalNotesMode(StrEnum):
     AUTO = "AUTO"
     MANUAL = "MANUAL"
@@ -46,7 +50,6 @@ class GlobalNotesReview:
     shared_root: Path
     before: str
     after: str
-    decision: str | None = None
     conflicted: bool = False
     revision: int = 0
 
@@ -63,7 +66,6 @@ class GlobalNotesReview:
         )
 
     def approve(self) -> bool:
-        self._require_pending()
         try:
             changed = replace_shared_global_notes(self.shared_root, self.after, expected=self.before)
         except GlobalNotesConflict as exc:
@@ -71,16 +73,7 @@ class GlobalNotesReview:
             self.conflicted = True
             self.revision += 1
             raise
-        self.decision = "approved"
         return changed
-
-    def reject(self) -> None:
-        self._require_pending()
-        self.decision = "rejected"
-
-    def _require_pending(self) -> None:
-        if self.decision is not None:
-            raise GlobalNotesError("global notes review is already decided")
 
 
 def prepare_global_notes_turn(
@@ -162,6 +155,7 @@ __all__ = [
     "GlobalNotesConflict",
     "GlobalNotesMode",
     "GlobalNotesReview",
+    "GlobalNotesReviewStale",
     "GlobalNotesTurn",
     "finish_global_notes_turn",
     "prepare_global_notes_turn",

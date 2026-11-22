@@ -1,5 +1,7 @@
 # 主线二代码修改执行方案
 
+> 历史方案。下文记录旧链接模型、单队列和分阶段 Gate 当时的设计与证据。现行页面模型、双队列和自动标注见 [G2](g2-topic-frontier-loop.md) 与[运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)。
+
 > 设计真相：[页面价值、链接价值与 adaptive frontier](learning-link-value-and-adaptive-frontier-design.md)。
 > 状态：**主要机制、所有模式共用 fast、独立 fetch failure 结算与 operation snapshot 已实施。Production policy 仍为 `mode: disabled`；
 > 真实数据、F0、sealed replay 和 Gate A–E 未评估。**

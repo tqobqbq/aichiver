@@ -5,14 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from sqlalchemy import func, select
+from sqlalchemy import false, func, select
 from sqlalchemy.orm import Session
 
 from aichiver.authoring.state import OP_REPAIR, UNFINISHED_JOB_STATES
-from aichiver.packages.routing import PACKAGE_STATE, PACKAGE_WRITER, package_state
-from aichiver.db.models.console import LlmJob
+from aichiver.db.list_search import SearchMode, hostname_predicate, numeric_id
+from aichiver.db.models.console import AuthoringWorkflow
 from aichiver.db.models.site_ai import ApexDomain, SiteAiPackage
-
+from aichiver.packages.routing import PACKAGE_STATE, PACKAGE_WRITER
 
 RowT = TypeVar("RowT")
 
@@ -21,6 +21,7 @@ RowT = TypeVar("RowT")
 class RowPage(Generic[RowT]):
     rows: list[RowT]
     has_more: bool
+    next_id: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,60 +33,61 @@ class PackageRecord:
     has_writer: bool
 
 
+def _package_query(db: Session):
+    return db.query(SiteAiPackage, PACKAGE_STATE.label("state"), PACKAGE_WRITER.label("has_writer"))
+
+
+def _package_records(db: Session, rows) -> list[PackageRecord]:
+    if not rows:
+        return []
+    package_ids = [int(row.id) for row, _state, _writer in rows]
+    current_counts = dict(db.query(ApexDomain.site_ai_package_id, func.count(ApexDomain.id)).filter(
+        ApexDomain.site_ai_package_id.in_(package_ids),
+    ).group_by(ApexDomain.site_ai_package_id).all())
+    pending_counts = dict(db.query(AuthoringWorkflow.target_package_id, func.count(AuthoringWorkflow.id)).filter(
+        AuthoringWorkflow.target_package_id.in_(package_ids), AuthoringWorkflow.operation != OP_REPAIR,
+        AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES),
+    ).group_by(AuthoringWorkflow.target_package_id).all())
+    return [
+        PackageRecord(
+            row=row, state=state, has_writer=writer,
+            current_count=current_counts.get(int(row.id), 0),
+            pending_count=pending_counts.get(int(row.id), 0),
+        )
+        for row, state, writer in rows
+    ]
+
+
 def list_package_records(
     db: Session,
     *,
-    status: str | None,
     before_id: int | None,
     limit: int,
+    offset: int = 0,
+    q: str = "",
+    match: SearchMode = "exact",
 ) -> RowPage[PackageRecord]:
-    query = db.query(SiteAiPackage, PACKAGE_STATE.label("state"), PACKAGE_WRITER.label("has_writer"))
-    if status is not None:
-        query = query.filter(PACKAGE_STATE == status)
+    query = _package_query(db)
     if before_id is not None:
         query = query.filter(SiteAiPackage.id < before_id)
-    rows = query.order_by(SiteAiPackage.id.desc()).limit(limit + 1).all()
-    page = rows[:limit]
-    package_ids = [int(row.id) for row, _state, _writer in page]
-    current_counts = _binding_counts(
-        db,
-        ApexDomain.site_ai_package_id,
-        package_ids,
-    )
-    pending_counts = dict(db.query(LlmJob.target_package_id, func.count(LlmJob.id)).filter(
-        LlmJob.target_package_id.in_(package_ids), LlmJob.operation != OP_REPAIR,
-        LlmJob.state.in_(UNFINISHED_JOB_STATES),
-    ).group_by(LlmJob.target_package_id).all())
-    return RowPage(
-        rows=[
-            PackageRecord(
-                row=row, state=state, has_writer=writer,
-                current_count=current_counts.get(int(row.id), 0),
-                pending_count=pending_counts.get(int(row.id), 0),
-            )
-            for row, state, writer in page
-        ],
-        has_more=len(rows) > limit,
-    )
+    if q:
+        identity = numeric_id(q)
+        query = query.filter(
+            SiteAiPackage.frontend_registered_name.icontains(q, autoescape=True) if match == "contains"
+            else SiteAiPackage.id == identity if identity is not None
+            else SiteAiPackage.frontend_registered_name == q
+        )
+    rows = query.order_by(SiteAiPackage.id.desc()).offset(offset).limit(limit + 1).all()
+    page = _package_records(db, rows[:limit])
+    has_more = len(rows) > limit
+    return RowPage(rows=page, has_more=has_more, next_id=int(page[-1].row.id) if has_more else None)
 
 
 def package_record(db: Session, package_id: int) -> PackageRecord:
-    row = require_package(db, package_id)
-    return PackageRecord(
-        row=row, state=package_state(db, package_id),
-        has_writer=bool(db.scalar(select(PACKAGE_WRITER).where(SiteAiPackage.id == package_id))),
-        current_count=(
-            db.query(ApexDomain)
-            .filter(ApexDomain.site_ai_package_id == package_id)
-            .count()
-        ),
-        pending_count=(
-            db.query(LlmJob)
-            .filter(LlmJob.target_package_id == package_id, LlmJob.operation != OP_REPAIR,
-                    LlmJob.state.in_(UNFINISHED_JOB_STATES))
-            .count()
-        ),
-    )
+    rows = _package_query(db).filter(SiteAiPackage.id == package_id).all()
+    if not rows:
+        raise LookupError(f"Site-AI package {package_id} does not exist")
+    return _package_records(db, rows)[0]
 
 
 def require_package(db: Session, package_id: int) -> SiteAiPackage:
@@ -100,39 +102,39 @@ def list_job_rows(
     *,
     before_id: int | None,
     limit: int,
-) -> RowPage[LlmJob]:
-    query = db.query(LlmJob)
+    state: str | None = None,
+    offset: int = 0,
+    q: str = "",
+    match: SearchMode = "exact",
+    search_by: str = "job",
+) -> RowPage[AuthoringWorkflow]:
+    query = db.query(AuthoringWorkflow)
+    if state is not None:
+        query = query.filter(AuthoringWorkflow.state == state)
     if before_id is not None:
-        query = query.filter(LlmJob.id < before_id)
-    rows = query.order_by(LlmJob.id.desc()).limit(limit + 1).all()
-    return RowPage(rows=rows[:limit], has_more=len(rows) > limit)
+        query = query.filter(AuthoringWorkflow.id < before_id)
+    if q:
+        identity = numeric_id(q)
+        if search_by in {"package", "conversation"}:
+            column = AuthoringWorkflow.target_package_id if search_by == "package" else AuthoringWorkflow.conversation_id
+            predicate = column == identity if identity is not None else false()
+        elif match == "exact" and identity is not None:
+            predicate = (AuthoringWorkflow.apex_domain_id if search_by == "apex" else AuthoringWorkflow.id) == identity
+        else:
+            host = ApexDomain.apex_hostname.icontains(q, autoescape=True) if match == "contains" else hostname_predicate(q)
+            predicate = AuthoringWorkflow.apex_domain_id.in_(select(ApexDomain.id).where(host))
+        query = query.filter(predicate)
+    rows = query.order_by(AuthoringWorkflow.id.desc()).offset(offset).limit(limit + 1).all()
+    page = rows[:limit]
+    has_more = len(rows) > limit
+    return RowPage(rows=page, has_more=has_more, next_id=int(page[-1].id) if has_more else None)
 
 
-def require_job(db: Session, job_id: int) -> LlmJob:
-    row = db.get(LlmJob, job_id)
+def require_job(db: Session, job_id: int) -> AuthoringWorkflow:
+    row = db.get(AuthoringWorkflow, job_id)
     if row is None:
         raise LookupError(f"Site-AI job {job_id} does not exist")
     return row
-
-
-def _binding_counts(
-    db: Session,
-    package_column: object,
-    package_ids: list[int],
-) -> dict[int, int]:
-    if not package_ids:
-        return {}
-    rows = (
-        db.query(package_column, func.count(ApexDomain.id))
-        .filter(package_column.in_(package_ids))
-        .group_by(package_column)
-        .all()
-    )
-    return {
-        int(package_id): int(count)
-        for package_id, count in rows
-        if package_id is not None
-    }
 
 
 __all__ = [

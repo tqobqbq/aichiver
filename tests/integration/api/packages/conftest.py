@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from aichiver.api.app import create_app
 from aichiver.api.deps import db_session
-from aichiver.db.models import ApexDomain, SiteAiPackage
+from aichiver.db.models import ApexDomain, SiteAiAuthoringPolicy, SiteAiPackage
 from aichiver.packages.console.service import SiteAiConsoleService
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.frontend.storage import FrontendReleaseStorage
@@ -40,24 +40,31 @@ def api(
     repository = PackageRepository(layout)
     repository.ensure()
     workspaces = CandidateWorkspaceStore(layout)
-    workspaces.prepare(job_id=0, claim_epoch=1, source=default)
+    workspaces.prepare(job_id=0, source=default)
     initial = repository.commit_candidate(job_id=0, claim_epoch=1, base_commit=None)
     workspaces.discard_job(0)
     exports = CommitExportStore(layout, repository)
     workflow = WorkflowService(
+        candidate_validator=lambda *args, **kwargs: pytest.fail("unexpected candidate validation"),
         session_scope=postgres_session_factory,
-        package_runtime=SimpleNamespace(drain=lambda _package_id, **kwargs: nullcontext()),
+        package_runtime=SimpleNamespace(
+            drain=lambda _package_id, **kwargs: nullcontext(), status_snapshot=lambda: {"runs": []},
+        ),
         workspaces=workspaces,
         repository=repository,
         exports=exports,
         frontend_storage=FrontendReleaseStorage(layout.frontend_releases),
-        generator=SimpleNamespace(cancel=lambda _job_id: None),
+        generator=SimpleNamespace(cancel=lambda _job_id: None, audit_root=tmp_path / "audit"),
     )
     console = SiteAiConsoleService(layout=layout, exports=exports, workflow=workflow)
     db.add_all(
         [
             SiteAiPackage(id=0),
             SiteAiPackage(id=1, current_commit_oid=initial),
+            SiteAiAuthoringPolicy(
+                id=1, success_weight=5, failure_weight=1,
+                thresholds=[50, 200, 500], global_notes_auto=True,
+            ),
         ]
     )
     db.flush()
@@ -68,6 +75,6 @@ def api(
         console=console, workflow=workflow, session_factory=postgres_session_factory
     )
     app.dependency_overrides[db_session] = lambda: db
-    with TestClient(app) as client:
+    with TestClient(app, headers={"Origin": "http://localhost:8000"}) as client:
         yield client, db, console
     workflow.close()

@@ -1,25 +1,13 @@
 import base64
 import json
-from datetime import UTC, datetime
 
 import pytest
 
 from aichiver.api.pagination import (
     CursorError,
-    cursor_datetime,
     decode_cursor,
     encode_cursor,
 )
-from aichiver.time import unix_microseconds
-
-
-def test_opaque_datetime_cursor_round_trips_pre_epoch_instants() -> None:
-    value = datetime(1969, 12, 31, 23, 59, 59, 500_000, tzinfo=UTC)
-
-    encoded = unix_microseconds(value)
-
-    assert encoded == -500_000
-    assert cursor_datetime({"at": encoded}, "at") == value
 
 
 def _payload(cursor: str) -> dict[str, object]:
@@ -54,3 +42,11 @@ def test_cursor_rejects_changed_filter_values() -> None:
 
     with pytest.raises(CursorError, match="current filters"):
         decode_cursor(cursor, "items", filters={"status": "paused"})
+
+
+@pytest.mark.parametrize("character", ["界", "🌐", "\x01"])
+def test_cursor_accepts_full_archive_filter_length(character):
+    filters = {"capture_kind": "all", "q": character * 4096, "match": "contains"}
+    position = {"kind": "get", "id": 2**63 - 1}
+    cursor = encode_cursor("captures", position, filters=filters)
+    assert decode_cursor(cursor, "captures", filters=filters) == position

@@ -2,21 +2,14 @@
 
 from __future__ import annotations
 
+from site_package_sdk import LearningPrediction
+
 from aichiver.db.models import GetUrl, GetUrlState
-from aichiver.fixed_point import (
-    normalize_one_hop_score,
-    normalize_url_score,
-    normalize_url_uncertainty,
-)
-from aichiver.learning.model.families import FamilyPrediction
+from aichiver.fixed_point import normalize_url_score
 from aichiver.learning.topic.features import PageFeatureExtraction
 
 HIGH_TOPIC_THRESHOLD = 50
-UNCERTAIN_TOPIC_THRESHOLD = 50
-
-
-def is_reviewable_url(state: GetUrlState) -> bool:
-    return not state.suppression_reason
+HIGH_EPISTEMIC_HUNDREDTHS = 100
 
 
 def serialize_review_candidate(
@@ -26,10 +19,8 @@ def serialize_review_candidate(
     original_url: str,
     observed_capture_id: int | None = None,
     page_features: PageFeatureExtraction | None = None,
-    page_prediction: FamilyPrediction | None = None,
+    page_prediction: LearningPrediction | None = None,
 ) -> dict[str, object]:
-    topic_score = state.topic_score
-    uncertainty_score = state.uncertainty
     evidence = _page_evidence(page_features)
     return {
         "url_id": url.id,
@@ -37,30 +28,27 @@ def serialize_review_candidate(
         "observed_capture_id": (
             None if observed_capture_id is None else str(observed_capture_id)
         ),
-        "topic_hit_score": topic_score,
-        "topic_uncertainty_score": uncertainty_score,
-        "priority_score": state.score,
-        "review_reason": review_reason(topic_score=topic_score, uncertainty_score=uncertainty_score),
+        "review_reason": review_reason(score=state.score, epistemic=state.epistemic),
         "page_evidence": evidence,
         "evidence_complete": bool(
             page_features is not None
-            and page_features.vector.has_sufficient_label_evidence
+            and page_features.has_sufficient_label_evidence
         ),
-        "page_direct_model": _page_prediction(page_prediction),
+        "page_model": _page_prediction(page_prediction),
         "current_projection": {
-            "d": normalize_url_score(topic_score),
-            "e1": normalize_one_hop_score(state.one_hop_score),
-            "discovery": normalize_one_hop_score(state.discovery_score),
-            "v": normalize_url_score(state.score),
-            "uncertainty": normalize_url_uncertainty(uncertainty_score),
+            "score": normalize_url_score(state.score),
+            "epistemic": None if state.epistemic is None else state.epistemic / 100,
+            "page_percentile": None if state.page_pct is None else state.page_pct / 1000,
+            "best_parent_percentile": None if state.best_parent_pct is None else state.best_parent_pct / 1000,
+            "admission_propensity": state.admission_propensity / 1000,
         },
     }
 
 
-def review_reason(*, topic_score: int, uncertainty_score: int) -> str:
-    if topic_score >= HIGH_TOPIC_THRESHOLD:
+def review_reason(*, score: int, epistemic: int | None) -> str:
+    if score >= HIGH_TOPIC_THRESHOLD:
         return "high-topic"
-    if uncertainty_score >= UNCERTAIN_TOPIC_THRESHOLD:
+    if epistemic is not None and epistemic >= HIGH_EPISTEMIC_HUNDREDTHS:
         return "uncertain-topic"
     return "frontier-candidate"
 
@@ -68,16 +56,14 @@ def review_reason(*, topic_score: int, uncertainty_score: int) -> str:
 def _page_evidence(features: PageFeatureExtraction | None) -> dict[str, object] | None:
     if features is None:
         return None
-    vector = features.vector
     dom = features.dom
     return {
-        "feature_schema_version": vector.schema_version,
         "readable_text": features.readable_text[:12_000],
         "readable_text_truncated_for_review": len(features.readable_text) > 12_000,
-        "readable_char_count": vector.readable_char_count,
-        "token_count": vector.token_count,
-        "feature_count": len(vector.indices),
-        "feature_vector_truncated": vector.truncated,
+        "readable_char_count": features.readable_char_count,
+        "token_count": features.token_count,
+        "keyword_score": features.keyword_score,
+        "extraction_truncated": features.truncated,
         "keyword_matches": [
             {
                 "term": item.term,
@@ -98,16 +84,13 @@ def _page_evidence(features: PageFeatureExtraction | None) -> dict[str, object] 
     }
 
 
-def _page_prediction(
-    prediction: FamilyPrediction | None,
-) -> dict[str, object] | None:
-    if prediction is None:
+def _page_prediction(prediction: LearningPrediction | None) -> dict[str, object] | None:
+    if prediction is None or not prediction.available:
         return None
     return {
-        "mean": prediction.mean_expected_value,
-        "trust": prediction.trust,
-        "disagreement": prediction.member_disagreement,
-        "evidence_count": prediction.evidence_count,
-        "lineage": prediction.lineage,
-        "served_update_counter": prediction.served_update_counter,
+        "value": prediction.value,
+        "epistemic": prediction.epistemic,
+        "information": prediction.information,
+        "percentile": prediction.percentile,
+        "verify": prediction.verify,
     }

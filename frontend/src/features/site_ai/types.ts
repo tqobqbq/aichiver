@@ -1,7 +1,7 @@
 export interface SiteAiAuthoringPolicy {
   success_weight: number;
   failure_weight: number;
-  thresholds: string;
+  thresholds: number[];
   global_notes_auto: boolean;
 }
 
@@ -14,8 +14,6 @@ interface SiteAiFilesPage {
   items: SiteAiFileItem[];
   offset: number;
   total: number;
-  has_more: boolean;
-  next_offset: number | null;
 }
 export interface SiteAiCandidateFilesPayload extends SiteAiFilesPage {
   candidate_commit_oid: string;
@@ -30,13 +28,9 @@ export interface SiteAiTextFilePage extends SiteAiFileItem {
   encoding: 'utf-8';
   offset: number;
   content_bytes: number;
-  has_more: boolean;
-  next_offset: number | null;
 }
 interface SiteAiBinaryFile extends SiteAiFileItem {
   type: 'bytes';
-  has_more: false;
-  next_offset: null;
 }
 type SiteAiFilePage = SiteAiTextFilePage | SiteAiBinaryFile;
 export type SiteAiCandidateFilePayload = SiteAiFilePage & { candidate_commit_oid: string };
@@ -60,12 +54,12 @@ export type SiteAiJobState =
   | 'rejected';
 export interface SiteAiDeleteReceipt {
   package_id: number;
-  deleted: true;
 }
 export type SiteAiReviewAction = 'modify' | 'reject' | 'accept';
 type SiteAiJobAction = SiteAiReviewAction | 'cancel' | 'resume';
 export interface SiteAiPackageSummary {
   id: number;
+  frontend_name: string | null;
   status: SiteAiPackageStatus;
   has_writer: boolean;
   runtime_paused: boolean;
@@ -80,13 +74,18 @@ export interface SiteAiPackagesPayload {
 }
 /** An additional apex this job routes to its package at activation. */
 export interface SiteAiApexBinding {
+  apex_domain_id: number;
   apex_hostname: string;
-  apex_domain_id: number | null;
-  /** The apex's package when the candidate was submitted; null when the apex did not exist. */
-  from_package_id: number | null;
+  /** The apex's package when submitted; newly registered domains use package 0. */
+  from_package_id: number;
 }
 export interface SiteAiJob {
+  /** Pending/running LLM execution; job_id identifies the enclosing workflow. */
+  llm_job_id: number | null;
+  apex_hostname?: string | null;
+  execution_paused?: boolean;
   job_id: number;
+  conversation_id: number;
   apex_domain_id: number | null;
   target_package_id: number | null;
   wait_for_apex_id: number | null;
@@ -98,9 +97,42 @@ export interface SiteAiJob {
   generation_scene: string;
   review_rounds: number;
   manual_review_required: boolean;
+  review_owner: 'human' | 'automatic' | null;
+  resumable: boolean;
   apex_bindings: SiteAiApexBinding[];
   resolution: string | null;
   allowed_actions: SiteAiJobAction[];
+}
+export interface SiteAiJobDetail extends SiteAiJob {
+  runtime_error: Record<string, unknown> | null;
+  review_evidence?: {
+    submission: { submission_reason?: string; task_context?: { apex_domain?: string; discovery_reason?: string } } | null;
+    validation: { status: string; phase: string; validation_scope?: string; not_covered?: string[]; seconds?: number; sdk_calls?: Record<string, number>; error?: unknown } | null;
+  };
+}
+export interface SiteAiCandidatePreview {
+  state: 'not_started' | 'validating' | 'validated' | 'opening' | 'ready' | 'failed' | 'discarded';
+  snapshot_id?: string;
+  validated_at?: string;
+  validation_origin?: 'submission' | 'revalidation';
+  candidate_commit_oid: string;
+  frontend_name?: string | null;
+  frontend_url?: string;
+  started_at?: string;
+  error?: string;
+  reason?: string;
+  snapshot?: {
+    backend: 'btrfs'; captured_at: string; creation_seconds: number;
+    referenced_bytes: number; exclusive_bytes: number; exclusive_limit_bytes: number;
+    measurement_error?: string;
+  };
+  trial?: {
+    status: string;
+    phase: string;
+    seconds: number;
+    stages: Record<string, Record<string, number>>;
+    error: { type: string; message: string; traceback: string } | null;
+  } | null;
 }
 export interface SiteAiJobsPayload {
   items: SiteAiJob[];
@@ -115,8 +147,6 @@ export interface SiteAiDiffPayload {
   encoding: 'utf-8';
   offset: number;
   content_bytes: number;
-  has_more: boolean;
-  next_offset: number | null;
 }
 export interface SiteAiStartJobRequest {
   apex_domain_id: number;
@@ -145,5 +175,4 @@ export interface SiteAiGlobalNotesDecision {
   job_id: number;
   turn_id: string;
   decision: 'approved' | 'rejected';
-  changed: boolean;
 }

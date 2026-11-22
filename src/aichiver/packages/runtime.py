@@ -7,19 +7,30 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import logging
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Condition, Event, RLock
 import time
+import traceback
 from uuid import uuid4
 
+from sqlalchemy.orm import Session
+
+from site_package_sdk import PeriodicResult, ProcessUrlResult
+
+from aichiver.capture.politeness.contracts import RateLimitDeferred
+from aichiver.integer_limits import SIGNED_INT32_MAX
 from aichiver.packages.cell import CURRENT_CANCELLATION, Cell, RunCancellation
+from aichiver.packages.contract import check_package_structure
 from aichiver.packages.contracts import (
-    CallDeferred, CallObservations, CancellationSignal, Invocation, PackageCallCancelled, RouteState,
-    PackageCallCycle, PackageDraining, PackageRevisionChanged, PackageRuntimeError,
-    PackageUnavailable, PackageSettlementFailed, ValidationReport,
+    CONTROL_FAILURES, CallDeferred, CallObservations, CancellationSignal, HostProcessingError,
+    Invocation, PackageCallCancelled, PackageCallTimedOut, PackageCallCycle, PackageDraining,
+    PackageRevisionChanged, PackageRuntimeError, RouteState, ValidationReport,
 )
 from aichiver.packages.source.contracts import RuntimeSnapshot
+from aichiver.packages.diagnostics import RuntimeDiagnostics
+from aichiver.packages.failures import RuntimeFailureCategory, classify_runtime_failure, validation_error
 from aichiver.packages.template import TemplateProcess
 
 SourceResolver = Callable[[int], RuntimeSnapshot]
@@ -66,7 +77,7 @@ class _Run:
             "state": self.state,
             "queue_seconds": (now if self.started_at is None else self.started_at) - self.accepted_at,
             "execution_seconds": None if self.started_at is None else now - self.started_at,
-            "revision": None if cell is None else cell.revision,
+            "revision": None if cell is None else cell.snapshot.revision,
             "pid": None if cell is None else cell.pid,
         }
 
@@ -91,12 +102,14 @@ class PackageRuntime:
     def __init__(self, source_resolver: SourceResolver, *, environment_factory: EnvironmentFactory,
                  pycache: Path | None = None, cell_target: int = 16,
                  startup_timeout: float = 30.0, shutdown_timeout: float = 5.0,
-                 default_timeout: float | None = 300.0, lifecycle_timeout: float = 300.0,
+                 default_timeout: float | None = 1200.0, lifecycle_timeout: float = 300.0,
                  failure_handler: FailureHandler | None = None,
+                 diagnostics_path: Path | None = None,
                  route_reader: Callable[[Invocation], RouteState] | None = None):
         self._source_resolver = source_resolver
         self._environment_factory = environment_factory
         self._failure_handler = failure_handler
+        self._diagnostics = RuntimeDiagnostics(diagnostics_path)
         self._route_reader = route_reader
         self._owned_pycache = TemporaryDirectory(prefix="aichiver-pycache-") if pycache is None else None
         self._pycache = Path(self._owned_pycache.name) if pycache is None else Path(pycache)
@@ -141,29 +154,16 @@ class PackageRuntime:
                 slot.queue.append(run)
             self._idle.pop(package_id, None)
             self.runs[run.run_id] = run
-        token = _CALL_STACK.set((*stack, package_id))
-        try:
+        with self._tracked(run, lambda: self._finish(slot, run)):
             deferred = self._wait_turn(slot, run, invocation)
             if deferred is not None:
-                result = deferred
-            else:
-                if seconds is not None:
-                    execution_deadline = run.started_at + seconds
-                    control.deadline = (execution_deadline if deadline_monotonic is None else
-                                        min(execution_deadline, deadline_monotonic))
-                invocation = replace(invocation, deadline=control.deadline)
-                result = self._execute(slot, run, invocation, expected_revision, observations or CallObservations())
-        except BaseException as failure:
-            cleanup = self._finish(slot, run)
-            if cleanup is not None:
-                failure.add_note(str(cleanup))
-            raise
-        finally:
-            _CALL_STACK.reset(token)
-        cleanup = self._finish(slot, run)
-        if cleanup is not None:
-            raise cleanup
-        return result
+                return deferred
+            if seconds is not None:
+                execution_deadline = run.started_at + seconds
+                control.deadline = (execution_deadline if deadline_monotonic is None else
+                                    min(execution_deadline, deadline_monotonic))
+            invocation = replace(invocation, deadline=control.deadline)
+            return self._execute(slot, run, invocation, expected_revision, observations or CallObservations())
 
     def cancel(self, run_id: str) -> bool:
         """Stop one call and wait until its host resources have been reclaimed."""
@@ -210,18 +210,37 @@ class PackageRuntime:
                 self._condition.notify_all()
 
     def validate(self, snapshot: RuntimeSnapshot, *, deadline_monotonic: float | None = None,
-                 cancellation: CancellationSignal | None = None) -> ValidationReport:
-        """Import every fixed entry of an exact source and run prepare → trial → ROLLBACK."""
+                 cancellation: CancellationSignal | None = None, retain: bool = False) -> ValidationReport:
+        """Check structure/imports and run prepare → trial; retain only in a private snapshot."""
         started = time.monotonic()
-        observations = self._lifecycle(snapshot, "validate", commit=False, kwargs={},
-                                       deadline_monotonic=deadline_monotonic, cancellation=cancellation)
-        return ValidationReport(time.monotonic() - started, observations.sdk_calls)
+        scope = "snapshot_lifecycle_commit" if retain else "rollback_lifecycle"
+        observations = CallObservations(validation_phase="structure")
+        try:
+            check_package_structure(snapshot.source)
+            observations.validation_phase = "imports"
+            self._lifecycle(snapshot, "preview" if retain else "validate", deadline_monotonic=deadline_monotonic,
+                            cancellation=cancellation, observations=observations)
+        except Exception as failure:
+            failure.validation_report = ValidationReport(
+                time.monotonic() - started, dict(observations.sdk_calls),
+                phase=observations.validation_phase, stages=observations.validation_stages,
+                error=validation_error(failure, snapshot.source),
+                validation_scope=scope,
+            )
+            raise
+        return ValidationReport(
+            time.monotonic() - started, dict(observations.sdk_calls), stages=observations.validation_stages,
+            validation_scope=scope,
+        )
 
-    def prepare(self, snapshot: RuntimeSnapshot, *, activation: Mapping[str, object] | None = None,
-                deadline_monotonic: float | None = None) -> None:
-        """Run an exact source's prepare and COMMIT it with the host activation facts."""
-        self._lifecycle(snapshot, "prepare", commit=True, kwargs=activation or {},
-                        deadline_monotonic=deadline_monotonic, cancellation=None)
+    def prepare(self, snapshot: RuntimeSnapshot, *, before_commit: Callable[[Session], None] | None = None,
+                deadline_monotonic: float | None = None, trial: bool = False,
+                observations: CallObservations | None = None) -> None:
+        """Run an exact source's prepare, then its host callback, in one root transaction."""
+        # Review sandboxes retain trial data in their disposable database. Normal
+        # validation and publication keep their existing rollback/prepare contract.
+        self._lifecycle(snapshot, "preview" if trial else "prepare", before_commit=before_commit,
+                        deadline_monotonic=deadline_monotonic, cancellation=None, observations=observations)
 
     def close(self) -> None:
         with self._condition:
@@ -299,7 +318,7 @@ class PackageRuntime:
             and len(writers) < slot.cell.concurrency
         ):
             return False
-        if slot.cell is None or not slot.cell.reusable:
+        if slot.cell is None or not slot.cell.alive:
             if slot.running:
                 return False
             slot.starting = run
@@ -316,7 +335,13 @@ class PackageRuntime:
         # a running Cell's revision is current. Resolve source only to start one;
         # its database and export I/O must not hold the runtime lock.
         starting = slot.starting is run
-        snapshot = self._source_resolver(run.package_id) if starting else slot.cell.snapshot
+        try:
+            snapshot = self._source_resolver(run.package_id) if starting else slot.cell.snapshot
+        except CONTROL_FAILURES:
+            raise
+        except Exception as failure:
+            observations.host_failure = True
+            raise HostProcessingError(f"host source resolution failed: {type(failure).__name__}: {failure}") from failure
         run.control.raise_if_cancelled()
         if expected_revision is not None and snapshot.revision != expected_revision:
             raise PackageRevisionChanged("package current source changed before the call")
@@ -331,74 +356,121 @@ class PackageRuntime:
                     self._condition.notify_all()
             run.cell = slot.cell
             return self._run_on(run.cell, snapshot, invocation, run, observations)
-        except (PackageCallCancelled, PackageDraining, PackageUnavailable, PackageRevisionChanged, PackageSettlementFailed):
+        except RateLimitDeferred as deferred:
+            # The operation has rolled back its unfinished stage; earlier commits
+            # survive. Quota denial is scheduling control even if a script did not catch it.
+            delay = max(1, math.ceil(deferred.retry_after_seconds))
+            if invocation.entry == "periodic":
+                return PeriodicResult.deferred("rate_limited", retry_after_seconds=min(SIGNED_INT32_MAX, delay))
+            if (invocation.entry, invocation.function_name) == ("router", "process_url"):
+                return ProcessUrlResult.deferred("rate_limited", retry_after_seconds=min(86_400, delay))
+            raise
+        except CONTROL_FAILURES:
+            raise
+        except HostProcessingError:
+            observations.host_failure = True
+            _LOG.exception(
+                "host operation failed package_context=%s entry=%s url=%s phases=%s",
+                snapshot.package_id, invocation.entry, invocation.url, observations.host_phases,
+            )
             raise
         except Exception as failure:
             # Only diagnose an unhandled task failure, after its outer transaction
             # exits. A nested admission error propagates to that task (or to
             # lifecycle validation); reporting it here could lock its parent's rows.
             # Persist the pause before releasing the outer task's FIFO slot.
-            if self._failure_handler is not None and len(_CALL_STACK.get()) == 1:
+            if run.cell is not None and run.cell.exit_diagnostic is not None:
+                failure.exit_diagnostic = run.cell.exit_diagnostic
+            if (self._failure_handler is not None and len(_CALL_STACK.get()) == 1
+                    and classify_runtime_failure(failure) in {RuntimeFailureCategory.UNKNOWN, RuntimeFailureCategory.CRASH}):
                 self._failure_handler(snapshot, invocation, failure)
             raise
 
-    def _lifecycle(self, snapshot: RuntimeSnapshot, function_name: str, *, commit: bool,
-                   kwargs: Mapping[str, object], deadline_monotonic: float | None,
-                   cancellation: CancellationSignal | None) -> CallObservations:
+    def _lifecycle(self, snapshot: RuntimeSnapshot, function_name: str, *,
+                   deadline_monotonic: float | None, cancellation: CancellationSignal | None,
+                   observations: CallObservations | None = None,
+                   before_commit: Callable[[Session], None] | None = None) -> None:
         control = RunCancellation(cancellation if cancellation is not None else CURRENT_CANCELLATION.get())
         deadline = time.monotonic() + self._lifecycle_timeout
         control.deadline = deadline if deadline_monotonic is None else min(deadline, deadline_monotonic)
         control.raise_if_cancelled()
-        invocation = Invocation(
-            snapshot.package_id, "lifecycle", function_name, kwargs,
-            commit=commit, deadline=control.deadline,
-        )
+        invocation = Invocation(snapshot.package_id, "lifecycle", function_name, deadline=control.deadline)
         run = _Run(uuid4().hex, snapshot.package_id, "lifecycle", control,
                    function_name=function_name, state="running")
         run.started_at = run.accepted_at
         with self._condition:
             self._require_open()
             self.runs[run.run_id] = run
-        token = _CALL_STACK.set((*_CALL_STACK.get(), snapshot.package_id))
-        cell = None
-        observations = CallObservations()
+        with self._tracked(run, lambda: self._finish_lifecycle(run)):
+            self._run_on(self._start(snapshot, run), snapshot, invocation, run,
+                         observations or CallObservations(), before_commit=before_commit)
+
+    @contextmanager
+    def _tracked(self, run: _Run, finish: Callable[[], BaseException | None]) -> Iterator[None]:
+        token = _CALL_STACK.set((*_CALL_STACK.get(), run.package_id))
         try:
-            cell = self._start(snapshot, run)
-            run.cell = cell
-            self._run_on(cell, snapshot, invocation, run, observations)
+            yield
         except BaseException as failure:
-            cleanup = self._finish_lifecycle(run, cell)
+            self._diagnostics({
+                "event": "call_exit", **run.status(),
+                "category": classify_runtime_failure(failure).value,
+                "type": type(failure).__name__, "message": str(failure),
+                "failure_owner": getattr(failure, "failure_owner", None),
+                "host_phases": getattr(failure, "host_phases", None),
+                "traceback": "".join(traceback.format_exception(failure)),
+                "process": None if run.cell is None else run.cell.exit_diagnostic,
+            })
+            cleanup = finish()
             if cleanup is not None:
                 failure.add_note(str(cleanup))
             raise
         finally:
             _CALL_STACK.reset(token)
-        cleanup = self._finish_lifecycle(run, cell)
+        cleanup = finish()
         if cleanup is not None:
             raise cleanup
-        return observations
 
     def _start(self, snapshot: RuntimeSnapshot, run: _Run) -> Cell:
         cell = Cell(
             snapshot, template=self._template, pycache=self._pycache,
             startup_timeout=self._startup_timeout, shutdown_timeout=self._shutdown_timeout,
+            diagnostics=self._diagnostics,
         )
         run.cell = cell
         try:
             cell.start(run.control)
-        except BaseException:
+        except BaseException as failure:
+            cell._terminate(failure)
             self._retire(cell, run)
             run.cell = None
             raise
         return cell
 
     def _run_on(self, cell: Cell, snapshot: RuntimeSnapshot, invocation: Invocation,
-                run: _Run, observations: CallObservations) -> object:
-        environment = self._environment_factory(snapshot, self)
+                run: _Run, observations: CallObservations, *,
+                before_commit: Callable[[Session], None] | None = None) -> object:
+        try:
+            environment = self._environment_factory(snapshot, self)
+        except Exception as failure:
+            observations.host_failure = True
+            raise HostProcessingError(f"host environment setup failed: {type(failure).__name__}: {failure}") from failure
         token = CURRENT_CANCELLATION.set(run.control)
         try:
             observations.started = True
-            return cell.run(invocation, environment, run.control, observations)
+            return cell.run(invocation, environment, run.control, observations, before_commit=before_commit)
+        except CONTROL_FAILURES:
+            raise
+        except Exception as failure:
+            if not observations.package_returned and isinstance(failure, (PackageRuntimeError, RateLimitDeferred)):
+                raise
+            observations.host_failure = True
+            if isinstance(failure, PackageCallTimedOut):
+                failure.failure_owner = "host"
+                failure.host_phases = observations.host_phases
+                raise
+            raise HostProcessingError(
+                f"host post-processing failed: {type(failure).__name__}: {failure}"
+            ) from failure
         finally:
             CURRENT_CANCELLATION.reset(token)
 
@@ -414,7 +486,7 @@ class PackageRuntime:
                 if slot.blocked:
                     for queued in slot.queue:
                         queued.deferred = CallDeferred("modifying")
-                if not slot.running and slot.cell is not None and not slot.cell.reusable:
+                if not slot.running and slot.cell is not None and not slot.cell.alive:
                     retire.append(slot.cell)
                     slot.cell = None
             self.runs.pop(run.run_id, None)
@@ -434,17 +506,20 @@ class PackageRuntime:
                 _LOG.exception("retiring an idle package Cell failed")
         return self._settle(run)
 
-    def _finish_lifecycle(self, run: _Run, cell: Cell | None) -> BaseException | None:
-        if cell is not None:
-            self._retire(cell, run)
+    def _finish_lifecycle(self, run: _Run) -> BaseException | None:
+        if run.cell is not None:
+            self._retire(run.cell, run)
         with self._condition:
             self.runs.pop(run.run_id, None)
-            self._condition.notify_all()
         return self._settle(run)
 
     def _settle(self, run: _Run) -> BaseException | None:
         if run.failures:
             run.cleanup_error = BaseExceptionGroup("package call cleanup failed", run.failures)
+            self._diagnostics({
+                "event": "cleanup_error", **run.status(), "category": "host_error",
+                "traceback": "".join(traceback.format_exception(run.cleanup_error)),
+            })
         run.state = "finished" if run.cleanup_error is None else "cleanup_failed"
         run.finished.set()
         return run.cleanup_error
@@ -473,13 +548,13 @@ class PackageRuntime:
         run.control.stop(failure)
         cell = run.cell
         if cell is not None:
-            cell.interrupt()
+            cell.wake()
         with self._condition:
             self._condition.notify_all()
 
     def _require_open(self) -> None:
         if self._closed:
-            raise PackageRuntimeError("PackageRuntime is closed")
+            raise PackageCallCancelled("PackageRuntime is closed")
 
 
 __all__ = ["PackageRuntime", "SourceResolver"]

@@ -56,8 +56,9 @@ def _rewrite_css_tokens(css: str, mapper) -> str:
             if cursor < len(css) and css[cursor] == "(":
                 token, cursor = _css_url(css, index, cursor)
                 raw = token[token.find("(") + 1 : -1].strip()
-                quote_char = raw[0] if raw[:1] in {"'", '"'} and raw[-1:] == raw[:1] else "'"
-                if raw[:1] in {"'", '"'} and raw[-1:] == raw[:1]:
+                quoted = raw[:1] in {"'", '"'} and raw[-1:] == raw[:1]
+                quote_char = raw[0] if quoted else "'"
+                if quoted:
                     raw = raw[1:-1]
                 output.append(f"url({quote_char}{mapper(_css_unescape(raw))}{quote_char})")
                 index = cursor

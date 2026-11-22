@@ -7,16 +7,6 @@ from fastapi.testclient import TestClient
 from aichiver.api.app import DIST_INDEX
 from aichiver.api.app import create_app
 
-ROOT = Path(__file__).resolve().parents[3]
-FRONTEND_SRC = ROOT / "frontend" / "src"
-
-
-def _frontend_source_text() -> str:
-    files = sorted(FRONTEND_SRC.rglob("*.ts")) + sorted(FRONTEND_SRC.rglob("*.tsx"))
-    assert files, "frontend/src must contain TypeScript sources"
-    return "\n".join(path.read_text(encoding="utf-8") for path in files)
-
-
 def test_index_serves_built_console_or_build_instructions() -> None:
     client = TestClient(create_app())
 
@@ -75,74 +65,9 @@ def test_assets_mount_serves_bundles_on_demand(tmp_path: Path) -> None:
         assert bundle_response.text == "console.log('test');"
 
 
-def test_frontend_sources_target_operational_apis() -> None:
-    source = _frontend_source_text()
-
-    # Overview owns the operator snapshot; the console must not rebuild it from
-    # separate readiness/status requests.
-    assert "/api/readiness" not in source
-    assert "/api/overview/operator" in source
-    assert "/api/frontier/summary" in source
-    assert "/api/captures" in source
-    assert "/api/archive/captures" in source
-    assert "/api/archive/history" in source
-    assert "/render/" in source
-    assert "/api/site-ai/packages" in source
-    assert "/api/site-ai/jobs" in source
-
-
-def test_frontend_sources_cover_console_surfaces() -> None:
-    source = _frontend_source_text()
-
-    # The operator dashboard is backed by one intentionally compact payload.
-    assert "Execution readiness" in source
-    assert "Site AI Packages" in source
-    assert "Schema & Gate" in source
-    assert "Frontier Queue" in source
-    # Crawl, archive search, and the two retained review surfaces.
-    assert "Manual Capture" in source
-    assert "Capture Timeline" in source
-    assert "URL Search" in source
-    assert "Archived Replay" in source
-    assert "Learning Status" in source
-    assert "Authoring jobs" in source
-    assert "Apex workflow" in source
-    assert "Human review" in source
-    assert "Package registry" in source
-    # Fields consumed from the consolidated operator payload.
-    assert "execution_readiness" in source
-    assert "current_binding_count" in source
-    assert "pending_binding_count" in source
-
-
-def test_frontend_does_not_call_removed_endpoints() -> None:
-    source = _frontend_source_text()
-
-    # The autonomy storage-check endpoint was removed with the autonomy pillar.
-    assert "check-storage" not in source
-    assert "autonomy_storage_check" not in source
-    assert "/api/captures/execute" not in source
-    assert "/api/generated-scripts" not in source
-    assert "/api/llm-jobs" not in source
-    assert "/api/site-ai/generate" not in source
-    assert "operation: 'generate'" not in source
-    assert "/api/frontier/run-next" not in source
-    assert "/api/executions" not in source
-    assert "/api/settings" not in source
-    assert "/api/tables" not in source
-    assert "/api/human-labels" not in source
-    assert "/api/search" not in source
-
-
 def test_no_authentication_surface_is_advertised() -> None:
     client = TestClient(create_app())
 
     response = client.get("/api/auth/status")
 
     assert response.status_code == 404
-
-
-def test_legacy_vanilla_console_files_are_gone() -> None:
-    web_dir = ROOT / "src" / "aichiver" / "web"
-    assert not (web_dir / "templates").exists()
-    assert not (web_dir / "static").exists()

@@ -1,7 +1,7 @@
 from site_package_sdk.template_tree import assert_extract, extract, induce, render
 from site_package_sdk.template_tree import embedded
 from site_package_sdk.template_tree.codec import to_codec_html
-from site_package_sdk.template_tree.derive import enforce, matches, resolve, validate
+from site_package_sdk.template_tree.derive import matches
 from site_package_sdk.template_tree.model import Hole, Template
 from site_package_sdk.template_tree.safety import is_volatile
 from site_package_sdk.template_tree.tool import profile_codec_holes
@@ -48,19 +48,14 @@ def test_render_fills_holes_byte_faithfully_without_sanitizing():
     assert "<div><b>hi</b></div>" in out
 
 
-def test_derived_field_is_computed_not_stored():
-    h = Hole(field="url", derive=["concat", {"lit": "/p/"}, {"field": "pid"}])
-    assert resolve(h, {"pid": "42"}) == "/p/42"
-    assert validate(h, {"pid": "42"}, "/p/42") is True
-    assert validate(h, {"pid": "42"}, "/p/99") is False
-
-
 def test_tolerant_match_modes():
     assert matches("£51.77", " £51.77 ", mode="normalized")
     assert matches("51.77", "GBP 51.77", mode="numeric")
     assert matches("51.00", "GBP 51.04", mode="numeric±0.05")
     assert matches("51.00", "GBP 51.04", mode="numeric+/-0.05")
     assert not matches("51.00", "GBP 51.06", mode="numeric±0.05")
+    for mode in (" exact ", "numeric ", " numeric±0.1"):
+        assert not matches("51.00", "51.00", mode=mode)
     assert matches(r"\d{3}", "123", mode="regex")
     assert not matches("a", "b", mode="exact")
 
@@ -147,30 +142,25 @@ def test_extract_folds_embedded_json_fields():
     assert rec[sku] == "S7"
 
 
-# --- §9 derived mismatch policy -------------------------------------------- #
-def test_derived_mismatch_policy_branches():
-    h = Hole(field="url", derive=["concat", {"lit": "/p/"}, {"field": "pid"}])
-    assert enforce(h, {"pid": "7"}, "/p/7") == "ok"
-    assert enforce(h, {"pid": "7"}, "/x/7", policy="fallback_store") == "fallback_store"
-    assert enforce(h, {"pid": "7"}, "/x/7", policy="warn") == "warn"
-    assert enforce(h, {"pid": "7"}, "/x/7") == "hard_fail"
-
-
 def test_derive_is_a_closed_vocabulary_with_no_code_execution():
     import pytest
 
-    from site_package_sdk.template_tree.derive import evaluate, validate_spec
-    # any fn outside the vocabulary (incl. the old eval-injection vectors) is inert → ""
-    assert evaluate(["eval", {"lit": "1+1"}], {}) == ""
-    assert evaluate(["__import__", {"lit": "os"}], {}) == ""
-    assert evaluate(["concat", {"field": "x"}, {"lit": "().__class__"}], {"x": "a"}) == "a().__class__"  # treated as text, never run
+    from site_package_sdk.template_tree.derive import compile_spec, validate_spec
+
+    for fn in ("eval", "__import__"):
+        with pytest.raises(ValueError, match="unknown derive function"):
+            compile_spec([fn, {"lit": "1+1"}])
+    assert compile_spec(["concat", {"field": "x"}, {"lit": "().__class__"}])({"x": "a"}) == "a().__class__"  # treated as text, never run
     # vocabulary + composition behaves
-    assert evaluate(["slugify", {"field": "t"}], {"t": "Hello, World!"}) == "hello-world"
-    assert evaluate(["upper", ["strip", {"field": "t"}]], {"t": "  hi "}) == "HI"
-    assert evaluate(["number_format", {"field": "p"}, {"lit": "%.2f"}], {"p": "$51"}) == "51.00"
-    assert evaluate(["eq", {"field": "a"}, {"field": "b"}], {"a": "x", "b": "x"}) == "x"
-    assert evaluate(["date_format", {"field": "d"}, {"lit": "%Y-%m-%d"}, {"lit": "%d/%m/%Y"}], {"d": "2026-06-20"}) == "20/06/2026"
-    assert evaluate(["json_get", {"field": "payload"}, {"lit": "$.product.slug"}], {"payload": '{"product":{"slug":"abc"}}'}) == "abc"
+    assert compile_spec(["slugify", {"field": "t"}])({"t": "Hello, World!"}) == "hello-world"
+    assert compile_spec(["upper", ["strip", {"field": "t"}]])({"t": "  hi "}) == "HI"
+    assert compile_spec(["number_format", {"field": "p"}, {"lit": "%.2f"}])({"p": "$51"}) == "51.00"
+    assert compile_spec(["eq", {"field": "a"}, {"field": "b"}])({"a": "x", "b": "x"}) == "x"
+    assert compile_spec(["date_format", {"field": "d"}, {"lit": "%Y-%m-%d"}, {"lit": "%d/%m/%Y"}])({"d": "2026-06-20"}) == "20/06/2026"
+    assert compile_spec(["json_get", {"field": "payload"}, {"lit": "$.product.slug"}])({"payload": '{"product":{"slug":"abc"}}'}) == "abc"
+    assert compile_spec(["json_get", {"field": "payload"}, {"lit": "$.items[0].id"}])({"payload": '{"items":[{"id":"abc"}]}'}) == "abc"
+    assert compile_spec(["json_get", {"field": "payload"}, {"lit": "$.a[key]"}])({"payload": '{"a":{"key":"value"}}'}) == ""
+    assert compile_spec(["date_format", {"lit": "invalid"}, {"lit": "%Y"}, {"lit": "%d"}])({}) == ""
     with pytest.raises(ValueError, match="expects 1 argument"):
         validate_spec(["slugify"])
     with pytest.raises(ValueError, match="expects 2 argument"):

@@ -8,14 +8,19 @@ from sqlalchemy.orm import Session
 
 from aichiver.capture_identity import CAPTURE_DURATION_MAX, CaptureIdParts, pack_capture_id
 
-from .models import _CAPTURE_MODELS, CapturePersistenceError, CaptureWriteIntent
+from aichiver.db.models import GetCapture, PostCapture
+
+
+class CapturePersistenceError(RuntimeError):
+    """A Capture could not be persisted."""
 
 
 def insert_capture(
     db: Session,
     *,
+    model: type[GetCapture] | type[PostCapture],
     seed: CaptureIdParts,
-    intent: CaptureWriteIntent,
+    values: dict[str, object],
 ) -> int:
     """Insert one Capture without waiting for another candidate owner.
 
@@ -24,26 +29,9 @@ def insert_capture(
     contention advances only duration and never carries into slot or time.
     """
 
-    model = _CAPTURE_MODELS[intent.capture_kind]
-    values: dict[str, object] = {
-        "url_id": intent.url_id,
-        "http_status": intent.http_status,
-        "content_type_code": intent.content_type_code,
-        "final_url_override": intent.final_url_override,
-        "error_kind": intent.error_kind,
-        "error_message": intent.error_message,
-    }
-    if intent.capture_kind == "post":
-        values.update(
-            request_artifact_id=intent.request_artifact_id,
-            response_artifact_id=intent.response_artifact_id,
-        )
-    else:
-        values["artifact_id"] = intent.response_artifact_id
-
     # Negative first keys reserve this two-int32 lock domain. The kind bit
     # lets GET and POST retain independent primary-key allocation.
-    kind_bit = 0 if intent.capture_kind == "get" else CAPTURE_DURATION_MAX + 1
+    kind_bit = 0 if model is GetCapture else CAPTURE_DURATION_MAX + 1
     for duration_tick in range(seed.duration_tick, CAPTURE_DURATION_MAX + 1):
         capture_id = pack_capture_id(seed.finished_project_second, seed.generator_slot, duration_tick)
         parameters = {

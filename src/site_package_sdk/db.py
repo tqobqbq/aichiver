@@ -13,9 +13,12 @@ stage: SQL only, no nesting, HTTP and archive outside. An error rolls back only 
 stage; leave the block before continuing. Earlier stages, files and network effects
 remain. Never send BEGIN/COMMIT/ROLLBACK or close the host session. Each concurrent
 task has its own Session.
-Validation rolls back as a whole; lifecycle prepare commits atomically with
-activation, transaction() blocks included; lifecycle and admission SDK work stays
-sequential in the entry task.
+Validation rolls back its business transaction; lifecycle prepare commits atomically
+with activation, transaction() blocks included. Domain identity registration and HTTP
+quota reservations commit independently, like network and file effects, and survive
+validation rollback. Register a domain through urls.resolve_apex or the normal URL/HTTP
+helpers, never by inserting apex rows in a business transaction. Lifecycle and admission
+SDK work stays sequential in the entry task.
 """
 
 from .rpc import expose

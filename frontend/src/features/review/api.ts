@@ -1,3 +1,4 @@
+import { queryOptions } from '@tanstack/react-query';
 import { getJson, postJson, queryString } from '@/shared/api/client';
 import type {
   LearningStatusPayload,
@@ -6,6 +7,7 @@ import type {
   TermCandidatesPayload,
   TermDecisionPayload,
   TopicCurrentLabelPayload,
+  TopicLabelRecord,
   TopicReviewQueuePayload,
 } from './types';
 
@@ -15,6 +17,8 @@ export const reviewKeys = {
   currentLabel: (urlId: number | null) => ['review', 'topic', 'current-label', urlId] as const,
   terms: ['review', 'topic', 'terms'] as const,
   status: ['review', 'topic', 'status'] as const,
+  labelMutation: ['review', 'human-label'] as const,
+  batchMutation: ['review', 'llm-batch'] as const,
 };
 
 export const reviewApi = {
@@ -23,14 +27,7 @@ export const reviewApi = {
   currentLabel: (urlId: number) =>
     getJson<TopicCurrentLabelPayload>(`/api/topic-review/labels/${urlId}`),
   topicLabel: (payload: PageLabelPayload) =>
-    postJson<{
-      persisted: boolean;
-      id: number | null;
-      url_id: number;
-      label: PageLabelPayload['label'];
-      discovery: PageLabelPayload['discovery'];
-      source: 'human';
-    }>('/api/topic-review/labels', payload),
+    postJson<TopicLabelRecord | null>('/api/topic-review/labels', payload),
   llmLabelsBatch: (cursor: string | null = null, limit = 25) =>
     postJson<LLMBatchResult>('/api/topic-review/llm-labels/batch', { limit, cursor }),
   termCandidates: () =>
@@ -40,3 +37,11 @@ export const reviewApi = {
   learningStatus: () =>
     getJson<LearningStatusPayload>('/api/topic-review/status'),
 };
+
+export const currentLabelOptions = (urlId: number | null) => queryOptions({
+  queryKey: reviewKeys.currentLabel(urlId),
+  queryFn: () => reviewApi.currentLabel(urlId!),
+  enabled: urlId !== null,
+  staleTime: Infinity,
+  meta: { autoRefresh: false },
+});

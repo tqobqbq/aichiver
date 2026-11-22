@@ -8,9 +8,9 @@ from sqlalchemy.orm import Session
 
 from aichiver.archive.persistence import (
     CapturePersistenceError,
-    CaptureWriteIntent,
     insert_capture,
 )
+from aichiver.db.models import GetCapture
 from aichiver.capture_identity import (
     CAPTURE_DURATION_MAX,
     CaptureIdParts,
@@ -26,14 +26,8 @@ class _ScalarResult:
         return self._value
 
 
-def _intent() -> CaptureWriteIntent:
-    return CaptureWriteIntent(
-        capture_kind="get",
-        url_id=2,
-        response_artifact_id=3,
-        content_type_code=4,
-        http_status=200,
-    )
+def _values() -> dict[str, object]:
+    return {"url_id": 2, "artifact_id": 3, "content_type_code": 4, "http_status": 200}
 
 
 def test_insert_capture_attempts_the_seed_once_without_waiting() -> None:
@@ -41,7 +35,7 @@ def test_insert_capture_attempts_the_seed_once_without_waiting() -> None:
     seed = CaptureIdParts(17, 0, 42)
     db.execute.return_value = _ScalarResult(seed.capture_id)
 
-    assert insert_capture(db, seed=seed, intent=_intent()) == seed.capture_id
+    assert insert_capture(db, seed=seed, model=GetCapture, values=_values()) == seed.capture_id
 
     statement = db.execute.call_args.args[0]
     assert db.execute.call_count == 1
@@ -56,7 +50,7 @@ def test_insert_capture_increments_only_duration_after_conflict() -> None:
     next_id = pack_capture_id(17, 0, 43)
     db.execute.side_effect = (_ScalarResult(None), _ScalarResult(next_id))
 
-    assert insert_capture(db, seed=seed, intent=_intent()) == next_id
+    assert insert_capture(db, seed=seed, model=GetCapture, values=_values()) == next_id
 
     first, second = (call.args[0].compile().params["id"] for call in db.execute.call_args_list)
     assert (first, second) == (seed.capture_id, next_id)
@@ -68,7 +62,7 @@ def test_insert_capture_never_swallows_a_non_pk_integrity_error() -> None:
     db.execute.side_effect = failure
 
     with pytest.raises(IntegrityError) as observed:
-        insert_capture(db, seed=CaptureIdParts(17, 0, 42), intent=_intent())
+        insert_capture(db, seed=CaptureIdParts(17, 0, 42), model=GetCapture, values=_values())
 
     assert observed.value is failure
     assert db.execute.call_count == 1
@@ -79,6 +73,6 @@ def test_insert_capture_fails_instead_of_carrying_duration_overflow() -> None:
     db.execute.return_value = _ScalarResult(None)
 
     with pytest.raises(CapturePersistenceError, match="duration field is exhausted"):
-        insert_capture(db, seed=CaptureIdParts(17, 0, CAPTURE_DURATION_MAX - 1), intent=_intent())
+        insert_capture(db, seed=CaptureIdParts(17, 0, CAPTURE_DURATION_MAX - 1), model=GetCapture, values=_values())
 
     assert db.execute.call_count == 2

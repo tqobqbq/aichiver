@@ -45,7 +45,8 @@ def test_direct_http_returns_typed_response_and_keeps_localhost_reachable() -> N
 
     raw = httpx.Client(transport=httpx.MockTransport(respond))
     try:
-        response = DirectHttpClient(raw).get("http://127.0.0.1:9123/test")
+        with DirectHttpClient(raw).operation(None) as direct:
+            response = direct.get("http://127.0.0.1:9123/test")
     finally:
         raw.close()
     assert response.body == b"local"
@@ -65,14 +66,14 @@ def test_direct_http_none_timeout_preserves_client_default() -> None:
         timeout=httpx.Timeout(17.0),
     )
     try:
-        direct = DirectHttpClient(raw)
-        direct.get("https://example.com/get", timeout_seconds=None)
-        direct.post(
-            "https://example.com/post",
-            body=b"payload",
-            timeout_seconds=None,
-        )
-        direct.get("https://example.com/override", timeout_seconds=2.5)
+        with DirectHttpClient(raw).operation(None) as direct:
+            direct.get("https://example.com/get", timeout_seconds=None)
+            direct.post(
+                "https://example.com/post",
+                body=b"payload",
+                timeout_seconds=None,
+            )
+            direct.get("https://example.com/override", timeout_seconds=2.5)
     finally:
         raw.close()
 
@@ -124,27 +125,27 @@ def test_direct_http_request_cookies_keep_scope_and_duplicate_names() -> None:
     )
     raw = httpx.Client(transport=httpx.MockTransport(respond))
     try:
-        direct = DirectHttpClient(raw)
-        direct.get("https://example.com/private/page", cookies=cookies)
-        direct.get("http://example.com/private/page", cookies=cookies)
-        direct.get("https://other.test/private/page", cookies=cookies)
-        direct.get(
-            "https://sub.example.com/private/page",
-            cookies=(
-                {
-                    "name": "scope",
-                    "value": "host-only",
-                    "domain": "example.com",
-                    "path": "/",
-                },
-                {
-                    "name": "scope",
-                    "value": "domain-wide",
-                    "domain": ".example.com",
-                    "path": "/",
-                },
-            ),
-        )
+        with DirectHttpClient(raw).operation(None) as direct:
+            direct.get("https://example.com/private/page", cookies=cookies)
+            direct.get("http://example.com/private/page", cookies=cookies)
+            direct.get("https://other.test/private/page", cookies=cookies)
+            direct.get(
+                "https://sub.example.com/private/page",
+                cookies=(
+                    {
+                        "name": "scope",
+                        "value": "host-only",
+                        "domain": "example.com",
+                        "path": "/",
+                    },
+                    {
+                        "name": "scope",
+                        "value": "domain-wide",
+                        "domain": ".example.com",
+                        "path": "/",
+                    },
+                ),
+            )
     finally:
         raw.close()
 
@@ -173,7 +174,8 @@ def test_direct_http_response_cookies_keep_duplicate_name_scopes() -> None:
 
     raw = httpx.Client(transport=httpx.MockTransport(respond))
     try:
-        response = DirectHttpClient(raw).get("https://example.com/private/page")
+        with DirectHttpClient(raw).operation(None) as direct:
+            response = direct.get("https://example.com/private/page")
     finally:
         raw.close()
 

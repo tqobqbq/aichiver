@@ -1,10 +1,13 @@
 # 主线二：页面价值、链接价值与自适应 Frontier 设计
 
-> 2026-10-17：已确认并授权实施[纯流式模型与词表协同方案](2026-10-17-streaming-learning-and-lexicon.md)。
-> 冲突的历史样本重建、词表准入、标签生命周期及相关性输出以该方案为准；实施状态见新方案检查项。
+> 历史方案。下文记录旧链接模型、单队列和分阶段 Gate 当时的设计与证据。现行页面模型、双队列和自动标注见 [G2](g2-topic-frontier-loop.md) 与[运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)。
+
+> 流式模型与词表的设计来源为[2026-10-17 协同方案](2026-10-17-streaming-learning-and-lexicon.md)。
+> 本页于 2026-11-03 同步已确认的 Learning、Review、Crawl 与 Runtime 当前合同；不恢复历史样本重建或 SQL 词项候选表。
+> 旧实验输入、测试记录和 benchmark/Gate 结论仍归属于各自冻结版本，不随本文更新改写。
 
 > 状态：**主要机制、公共 fast 路径与独立 fetch failure 结算已实施；真实数据、F0、sealed replay 和 Gate A–E 仍未评估。**
-> 当前 policy 为 `mode: disabled`，不加载模型或训练。已确认所有模式共用 ID scan + fast feedback 抓取路径；
+> 当前版本化 policy 为 `mode: active`，用于真实实验；配置启用不代表下述 Gate 已通过。已确认所有模式共用 ID scan + fast feedback 抓取路径；
 > fast 选择和前插不依赖训练或预测可用性；训练证据单独保留，见第 5.1 节。
 > Runtime 与事务以[Package Runtime 合同](site-ai-package-runtime-contract.md)及
 > [Runtime 重构方案](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md)为准。
@@ -36,12 +39,12 @@ fast-feedback
 
 确定边界：
 
-- 页面标签只标页面，不标链接；页面标签暂时继续绑定 `url_id`。
+- 页面标签只标页面，不标链接；每个 `url_id` 只保留一条当前标签，并记录判断依据的 `capture_id`。
 - 页面判断服务于链接判断，HTML 链接判断是主线二核心。
 - HTML 链接和资产引用分开处理。
-- 页面直接模型、HTML 链接直接模型和 HTML 链接一跳探索模型分别训练。
+- 页面直接、HTML 链接直接、HTML 链接一跳探索和 HTML 链接 discovery 四个模型 family 分别训练、校准与保存。
 - 一跳探索只统计目标页面的**直接 HTML 子页面的直接价值**，不递归使用子页面探索值。
-- URL state 在现有分数字段之外只增加 nullable `one_hop_score` 保存当前 E1 估计；`NULL` 表示未知，`0` 表示当前估计或确认没有一跳价值。
+- URL state 的 nullable `one_hop_score` 和 `discovery_score` 分别保存当前 E1 与 discovery 投影；`NULL` 表示未知，不与已确认的 0 混同。
 - 所有模式（包括 disabled/shadow）共用 fast 选择和主队列前插，不按是否训练再开关 fast。
 - 模型可以参与 URL admission；被默认 fast-feedback 辅助流程选中的低分 URL 可以覆盖普通分数门，但仍走同一个 URL 持久化入口。
 - 普通 durable scan 仍按 `get_urls.id ASC`，不建立持久优先队列。
@@ -55,7 +58,7 @@ fast-feedback
 
 默认辅助流程会在**一次完整 helper 调用**中处理整批页面链接，并至多选择一个 fast-feedback URL。项目通过 SDK 注释、文档和 authoring prompt 要求 package 通常每个页面只调用一次完整 helper；fully trusted package 仍可多次调用低层接口，平台不为“整个 `process_url` 永远只有一个 fast URL”建立复杂强制状态机。
 
-## 2. 四类判断组件
+## 2. 模型组件与类型边界
 
 ### 2.1 `PageDirectModel`
 
@@ -69,7 +72,7 @@ D(u) ∈ [0, 1]
 
 - 人工页面标签；
 - LLM 页面标签；
-- `abstain` 不持久化、不训练。
+- `abstain` 不作为页面直接头的监督；仅 `abstain+unknown` 完全不写入，已知 discovery 可独立写入，见第 8 节。
 
 没有人工或 LLM 标签时，页面模型可以给链接模型提供按 trust 加权的软标签，但页面模型自己的预测不能反过来训练页面模型。
 
@@ -115,19 +118,41 @@ E1(target) 使用 E1(child)
 
 因此搜索页、目录页和导航页可以出现 `D` 低而 `E1` 高，但价值不会经过多层导航递归放大。直接头与探索头共用链接特征提取和同一条 fast-feedback 运行流程，但拥有独立权重、更新、checkpoint 与 calibration。
 
-### 2.4 `AssetScorer`
+### 2.4 `HtmlLinkDiscoveryModel`
 
-资产包括图片、音频、视频、附件、stylesheet、script、font、track 等非 HTML 导航引用。第一版使用确定性评分器，不与 HTML 链接模型混用：
+独立预测目标页面作为有用发现入口的价值。页面标签中的 `useful/not_useful/unknown` 提供 discovery 监督，
+它与直接主题标签、已观测直接子页面的 E1 分开；不能把 useful 当成页面相关，也不能把它冒充已知 E1。
+此 head 使用独立的模型、校准与 checkpoint；调度中的 discovery 贡献有固定 0.5 权重，不递归传播。
 
-```text
-asset score =
-    来源页面直接主题价值
-  + 资产 DOM 文本/语义位置
-  + 回放必要性
-  - 类型、尺寸与抓取成本
-```
+### 2.5 网页、资源与附件
 
-正文图片、文章附件和回放关键 CSS/JS 可以获得较高分；导航图标、追踪像素、页脚装饰和高成本低价值媒体获得较低分。只有积累独立资产收益标签后，才评审单独资产模型。
+发现链接时根据元素用途、`download`/`type` 和 Chromium 的扩展名映射暂判类型；`dns-prefetch`、`preconnect` 不产生 URL 候选。
+实际 HTTP 响应通过编译的 Chromium C++ MIME sniffing 和 Content-Disposition 判定纠正类型。HTML/XHTML 为网页；
+图片、音视频、CSS/JS、字体等为资源；PDF、Office、压缩包、安装包及明确下载响应为附件。PDF 可在浏览器展示并不使其成为网页。
+未知扩展名仍可暂判网页；响应事实优先于后续发现的弱提示。源码固定版本、适配边界与构建方法见
+[Chromium 接入说明](../third_party/chromium/README.txt)。
+
+资源、附件共用链接直接主题头，只预测主题价值，不计算 one-hop/discovery，不加探索奖励，不选择 fast-feedback。
+每次发现使用本次来源网页自身主题分 P（独立标签优先，否则页面模型估计）和本次链接主题分 L，两个分数分别过线：
+
+| 类型 | P 最低分 | L 最低分 |
+|---|---:|---:|
+| 资源 | 40 | 40 |
+| 附件 | 70 | 70 |
+
+门槛由 policy 的四个 `*_source_threshold`、`*_link_threshold` 配置；附件的两个门槛必须分别高于资源。
+这些是待真实样本校准的初始化默认值。已明确识别为展示依赖的资源可令 L=P，标记 `dependency` 来源，
+不会成为模型训练标签，也不能凭该分数放行附件。P 或 L 未知则本次不准入；不保存父子引用关系，不等待父页标签传播。
+
+每个 URL 只保存最新发现的类型、P/L、L 来源、准入结果与调度分快照。重复出现按 DOM 顺序取最后一次；跨调用按提交顺序覆盖。
+既不取历史最大值，也不以旧值填补新的未知值。旧 URL 可因新的低分发现撤销准入；只有新行为再更新，父页评价变化不会追溯更新。
+非网页调度分为 min(P,L)，扩展分为空，sweep 的 uncertainty 奖励为零；首次抓取也不能绕过准入。
+
+响应纠正为资源或附件后，先按当前快照重验准入，再读取完整正文。通过则延续同一请求和普通归档，撤销当前 fast ticket，
+跳过其后的标注、词表学习和探索学习；不通过则关闭响应并返回 `skipped(response_not_admitted)`，不计 package 失败。
+异步标注在消费前也检查当前类型，已在途的原始 LLM 返回仍按原有审计机制保存，失效结果不训练。
+HTTP 分类最多使用 1024 个解码前缀字节，压缩探测另有原始字节预算；分块粒度可能多收一个 transport chunk。
+已获准的大正文仍沿用内存收集，尚未改成磁盘流式归档。
 
 ## 3. 页面、一跳探索与 URL 总价值
 
@@ -168,9 +193,9 @@ E1(u) = 1 - exp(-κ × Σ TopK(D(vi)^p))
 - 初始候选为 `K=8`、`p=3..4`，并把 `κ` 调到一个满分子链接约产生 `0.8`、两个约 `0.96`；
 - 精确常量属于 policy，必须通过项目自己的 replay 冻结；高分主导和快速饱和属于产品语义。
 
-### 3.4 URL 总价值
+### 3.4 D/E1 基础组合与调度价值
 
-页面自身或抓取前链接目标的总价值为：
+页面自身或抓取前链接目标的 D/E1 基础价值为：
 
 ```text
 V(u) = 1 - (1 - D(u)) × (1 - E1(u))
@@ -191,30 +216,42 @@ V̂(source → target) =
 - 需要连续经过两层以上低价值中间页才到主题页：不会由 exploration 递归传播高分；
 - 大量低分链接不能靠数量产生高分。
 
-### 3.5 URL 分数字段与 E1 投影
+当前调度在该基础上组合独立 discovery 值 G：
 
-继续复用现有字段，并只增加一个 nullable E1 投影：
+```text
+V_schedule = 1 - (1 - D) × (1 - E1) × (1 - 0.5 × G)
+```
+
+G 不改写 D 或 E1，也不产生递归探索 gold；未知 E1/G 在组合时按 0 计算，持久状态仍保留未知与 0 的区别。
+
+### 3.5 URL 分数字段与投影
+
+当前持久投影为：
 
 ```text
 score
 topic_score
 one_hop_score
+discovery_score
 uncertainty
 score_version
 ```
 
-模型和默认 helper 生成时按以下投影写入 `0..100`：
+模型和默认 helper 按当前模式允许使用的预测写入 `0..100`：
 
 ```text
-topic_score   = round(100 × D 或 D̂)
-one_hop_score = round(100 × E1 或 Ê1)，未知时为 NULL
-score         = round(100 × V 或 V̂)
-uncertainty   = round(100 × (1 - total_value_trust))
+topic_score     = round(100 × D 或 D̂)
+one_hop_score   = round(100 × E1 或 Ê1)，未知时为 NULL
+discovery_score = round(100 × G 或 Ĝ)，未知时为 NULL
+score           = round(100 × V_schedule)
+uncertainty     = round(100 × (1 - total_value_trust))
 ```
 
 `one_hop_score` 与现有分数字段一样使用 SMALLINT，但允许 `NULL`：`NULL` 明确表示尚无 E1 估计，`0` 表示当前估计或确认的一跳价值为零。它不是 expansion gold，也不证明构成它的 child D 已经被权威观测。
 
-新 URL 的 E1 未知时，持久 `score` 暂以 D̂ 作为 grounded lower projection，并让缺失 expansion head 降低 `total_value_trust`；ordinary admission 在写入前仍使用冷启动 optimistic bonus。只持久一个总 `uncertainty`，各 head trust 只存在于当前 prediction/ticket，不再增加 per-head trust 字段。
+新 URL 的 E1 与 discovery 均未知时，持久 `score` 暂以 D̂ 作为基础投影；已知 discovery 则按上式参与调度。
+缺失 head 影响对应可信度，ordinary admission 在写入前仍使用冷启动 optimistic bonus。只持久一个总 `uncertainty`，
+各 head trust 只存在于当前 prediction/ticket，不增加 per-head trust 字段。
 
 不为公共 SDK、数据库或所有 package 自定义写入增加复杂的新范围合同。分数字段仍是 SMALLINT；调度和学习公式读取非空值时统一：
 
@@ -228,18 +265,30 @@ normalized_uncertainty = clamp(uncertainty, 0, 100) / 100
 
 简单状态语义：
 
-- 新 URL 插入时保存本次链接判断给出的 D、E1、V 和总不确定度；learning unavailable 或没有 E1 估计时 `one_hop_score=NULL`；
-- 已存在 URL 继续遵守现有普通 submission 不覆盖状态的规则；
+- 新 URL 插入时保存本次链接判断给出的 D、E1、discovery、调度 V 和总不确定度；不可用的 E1/discovery 保持 NULL；
+- 普通低层 submission 不覆盖已有状态；完整 discovery helper 则按本次发现覆盖最新分类、准入与分数快照，不取历史最大值；
 - URL 自身完成页面判断或一跳探索值修正后，使用现有 `score_version` CAS 同时更新相应投影，可升也可降；
 - 不增加 provenance、首次 admission 原因、propensity 或模型 generation 字段；
 - 不保存在线 admission audit ledger。
 
-页面标签的 operational projection 固定为：
+页面标签的 operational projection 使用当前 D、E1 与 discovery，不保留旧调度分作为下限：
 
-- `strong`：`topic_score=100`，因此 `score=100`、`uncertainty=0`；
-- `weak`：`topic_score=40`；E1 非空时按公式重算 score，E1 未知时只保证 `score >= 40`，不降低旧 score；没有当前 per-head trust 时保留旧 uncertainty；
-- `irrelevant`：`topic_score=0`；E1 非空时按公式重算 score，E1 未知时保留旧 score；没有当前 per-head trust 时保留旧 uncertainty；
-- `abstain`：不持久化 label，不训练，也不修改 URL state。
+- `strong`：D=1、`topic_score=100`，因此 `score=100`、`uncertainty=0`；
+- `weak`：D=0.4、`topic_score=40`；没有当前 per-head trust 时保留旧 uncertainty；
+- `irrelevant`：D=0、`topic_score=0`；没有当前 per-head trust 时保留旧 uncertainty；
+- `abstain` 且 discovery 已知：保留原 D，写入当前 discovery 并重算调度分，不把 abstain 作为页面直接头的监督；
+- 只有 `abstain+unknown` 是 no-op，不写标签行、不修改 URL state，也不产生训练更新。
+
+每次有效写入均按 `scheduling_value(D, E1, discovery)` 重算：
+
+```text
+V_schedule = 1 - (1 - D) × (1 - E1) × (1 - 0.5 × discovery)
+score = round(100 × V_schedule)
+```
+
+未知 E1/discovery 按 0 参与组合，`useful/not_useful` 分别对应 discovery 的 1/0；未知值仍与已确认的 0 区分保存。
+因此 E1、discovery 均未知时，旧 score=70 的页面标为 weak 后为 40，标为 irrelevant 后为 0；不保留上一 Capture 的
+discovery 贡献。标签与投影在同一事务提交并递增 `score_version`。
 
 `irrelevant` 只表示 `D=0`，不能自动等价于 suppression，因为页面仍可能具有高 `E1`。Suppression 保持独立 operator/package 行为。保存的 `topic_score/one_hop_score/score` 只是当前 operational projection；没有权威页面标签或当前合法 page observation 时，不能把这些字段反向当作训练 gold。
 
@@ -282,25 +331,25 @@ G2 保留旧 `weak_top1` 作为离线对照：预测第一名被实测后，用�
 默认完整 helper 的接口为：
 
 ```text
-urls.submit_discovered_html(
+urls.submit_discovered(
     links,
 ) -> DiscoverySubmissionResult
 ```
 
 `DirectUrls` 在本次调用的 context 构造时绑定宿主 learning 与跨 package admission，SDK `learning` 只读请求
-使用唯一 learning owner。SDK 的 `defaults.discovery` 调用同一能力，让默认 package 一次完成：
+使用唯一 learning owner。宿主默认 discovery 调用同一能力，让默认 package 一次完成：
 
 ```text
-解析/规范化全部 HTML links
+按 DOM 顺序解析/规范化全部网页、资源和附件引用
 → target package can_admit_url
 → 读取提交前 history class
 → 模式允许预测时，由宿主唯一 learning owner 批量预测
 → 模式允许模型准入时执行普通 learning admission，否则沿用 target admission
-→ 独立 fast 概率门，再由固定 selector 至多选一个
+→ 资源/附件检查双主题门槛；网页使用近期标注调节 fast 概率，并由同一 selector 至多选一个候选
 → final_admitted = normal_admitted OR selected_for_fast_feedback
-→ 所有 final_admitted 候选调用同一个 DirectUrls 持久化实现
-→ 在本次 context 暂存 fast 选择，package known COMMIT 后由宿主发布并前插主队列
-→ 训练开启时另保留配对证据，目标 completed 且 known COMMIT 后才消费 X/Y
+→ final_admitted 候选创建 URL，已存在 URL 无论接受/拒绝均覆盖最新发现快照
+→ 在本次 context 暂存 fast 选择，所需阶段 known COMMIT 且调用正常结束后由宿主发布并前插主队列
+→ 训练开启时另保留配对证据，目标 completed 且所需阶段 known COMMIT 后才消费 X/Y
 ```
 
 低分但被选为 fast-feedback 的新 URL 不使用第二套插入代码；它只是把 `final_admitted` 从 false 变为 true，随后与普通高分 URL 一起走同一个 `_persist_results()`、同一个 identity/target package admission、同一个 transaction 和同一个 `UrlSubmissionResult`。
@@ -310,9 +359,9 @@ urls.submit_discovered_html(
 避免链接特征长期留在内存。训练关闭时仍照常 fast 抓取，但不产生模型更新。
 
 `DirectUrls` 独立暂存 fast URL ID，`CoordinatorLearningRuntime` 在 known COMMIT 后通过同一队列入口前插。
-训练开关、预测可用性与预测合同只约束附加的学习证据，不再约束 fast 选择或抓取。
+无模型或近期统计时仍保留基础 fast 路径；可用时按下述规则调节采样。训练证据独立消费。
 
-### 5.2 固定 selector 语义
+### 5.2 共用 selector 与标注后补发
 
 候选使用提交前历史分类：
 
@@ -320,24 +369,30 @@ urls.submit_discovered_html(
 2. `NEW`：helper 调用前没有该持久 URL identity；
 3. `EXISTING_FETCHED`：URL 已经成功处理。
 
-默认 helper 对全部已经通过 canonical validity 和 target package admission 的 HTML 候选固定执行：
+默认 helper 对全部已经通过 canonical validity 和 target package admission 的 HTML 候选执行：
 
 ```text
-先以 fast_feedback_probability 判定本次是否选择；未命中直接结束
-→ 命中后独立判定 uniform exploration
-→ 探索分支：全部候选等概率，reservoir sampling，k=1
-→ 非探索分支：选择最高非空历史类别，在类内等概率抽取，k=1
+以基础 fast_feedback_probability、来源页面／出链价值和近期两轴标注比例决定首次触发
+→ 触发或需要为当前标注保留候选时，调用同一个 selector 选一个；不重复提取和选链
+→ 均匀探索分支：全部候选等概率，k=1
+→ 其余分支：随近期正例稀缺程度增加预测选样占比，按链接直接／发现价值权重跨历史类别抽取
+→ 无预测权重或剩余历史分支：最高非空历史类别内等概率抽取，k=1
+→ 首次未触发且后来进入自动标注：候选仅随这个在途任务保留，标注落库后可补发一次
 ```
 
-非探索分支的类别顺序固定为：
+历史回退分支的类别顺序为：
 
 ```text
 EXISTING_UNFETCHED > NEW > EXISTING_FETCHED
 ```
 
-`fast_feedback_probability` 必须满足 `0 <= fast_feedback_probability < 1`，为 0 时不选择；通过此门后，有合格候选才选择一个。
-`uniform_exploration_probability=0` 只关闭跨类别探索，仍保留历史优先选择。用户已确认 fast 概率初始默认值为 `0.8`；
-后续实验调参和 rollout 仍需结合 validation replay 冻结。
+`fast_feedback_probability` 必须满足 `0 <= fast_feedback_probability < 1`，为 0 时首次与补发均关闭。
+配置的 uniform exploration 是全候选均匀探索下限；关闭它不关闭预测分支。当前基础值以配置为准。
+两轴 EMA、冷启动平滑和概率公式见[流式采样说明](2026-10-17-streaming-learning-and-lexicon.md#2026-11-13-自适应采样与标注后补发)。
+首次已有 fast 链接则不补发；没有实际标签、Capture 已过期或全未知结果时不补发。
+普通准入未写入的候选可在补发时经同一 canonical URL persistence 原语创建；当时复查抑制和响应类型。
+提交后使用同一个 fast ingress，普通队列项可提升为 fast，已经 fast 或在执行的项不重复入队。
+候选只存在当前在途内存，不跨重启恢复，也不为历史人工标注读取归档重建候选。
 
 资产不进入该 selector。
 
@@ -361,8 +416,9 @@ Fully trusted package 可以多次调用 helper 或直接使用低层 `submit_ma
 CoordinatorLearningRuntime
   page_direct ensemble
   html_link_direct ensemble
-  html_link_expansion ensemble
-  calibration
+  html_link_one_hop_expansion ensemble
+  html_link_discovery ensemble
+  per-family calibration
   update lock
   checkpoint writer
 ```
@@ -382,8 +438,13 @@ site_package_sdk.learning
 ```text
 predict_page(features)
 predict_links_batch(feature_vectors)
-status/lineage snapshot
+status_lineage()
 ```
+
+`status_lineage()` 只返回 discovery 所需的 `decision_policy` 与不可变 `keyword_matcher` 快照，不遍历或序列化模型 family。
+同一次 operation 的快照由宿主缓存；同步与异步 SDK 请求均经过宿主阶段检查，不以 Cell 本地缓存绕过 SQL-only 业务块限制。
+SDK policy 保留 `predicts`、`updates`、`changes_admission`、`uses_expansion_value` 四个能力属性；宿主模式映射独立维护。
+预测自身仍携带对应模型的 lineage、schema 与服务时 update counter。
 
 不向 package 暴露：
 
@@ -402,7 +463,7 @@ record/update/save/reset/checkpoint writer
 
 ```text
 target operation completed
-AND package root transaction known COMMIT
+AND 所需 SDK 阶段 known COMMIT
 AND 带 authority/trust 的 page/discovery facts 与 ticket/frame 合法
 ```
 
@@ -410,18 +471,27 @@ AND 带 authority/trust 的 page/discovery facts 与 ticket/frame 合法
 feature schema、calibration contract 和允许的陈旧度；parent frame 的 expansion prediction 独立检查。
 不要求整批未选中预测的 lineage 或 update counter 一致，正常的分批模型更新不会因此丢弃选中样本。
 
-每个 head 只有一个 checkpoint 文件 `<learning_checkpoint_dir>/{page-direct,link-direct,link-one-hop}.json`，写临时文件、
-fsync 后原子 rename 覆盖。第一行 header 记录 profile/format、family、feature schema、calibration/bootstrap contract、
-超参数与 member 数，以及 lineage、bootstrap phase、sample count 和 member update counts；第二行是 member 权重与
-calibration 状态。文件缺失、contract 与当前 family 不一致或状态不可用时，该 head 以新 lineage 重新开始，不影响其他
-head。Link head 每 `learning_checkpoint_every_updates` 次更新及关闭时保存有变化的 head。
-Page head 恢复 checkpoint 并在线消费新标签，不从历史标签重建。词典由构造器恢复一次；
-词典、sampling 与模型 checkpoint 复用现有持久文件原语，成功写入后才清除 dirty 状态。
+每个 family 只有一个 checkpoint 文件：`<learning_checkpoint_dir>/{page-direct,link-direct,link-one-hop,link-discovery}.json`。
+写临时文件、fsync 后原子 rename 覆盖。第一行 header 记录 profile/format、family、feature schema、
+calibration/bootstrap contract、超参数与 member 数，以及 lineage、bootstrap phase、sample count 和 member update counts；
+第二行是 member 权重与 calibration 状态。文件缺失、contract 与当前 family 不一致或状态不可用时，该 family
+以新 lineage 重新开始，不影响其他 family。按 `learning_checkpoint_every_updates` 和关闭时机保存有变化的模型；
+被移除的领域词对应模型坐标立即清理并保存，不能因减少锁范围而推迟这个一致性边界。
+Page head 恢复 checkpoint 并在线消费新标签，不从历史标签重建。
+
+词典在构造时恢复一次。`lexicon.json` 损坏或与当前 profile/参数不兼容时，记录错误并将原文件改名为
+`lexicon.json.rejected`，保留原字节但不迁移旧 pin/veto；从 profile-only 词典继续，词项 API 与 LLM 标注 provider
+仍可使用。此策略不改变 `sampling.json` 或模型 checkpoint 的恢复规则。词典、sampling 与模型 checkpoint
+复用现有原子持久文件原语，成功写入后才清除 dirty 状态。
+
+页面预测先在 runtime 锁内取得模型预测及词典引用，再在锁外做词法融合；返回值保留服务时的基础概率与模型元数据。
+模型更新、样本合法性、退役词过滤与 checkpoint 写入仍保留各自必要同步，不以此次锁范围收缩承诺吞吐或 RSS 改善。
 
 Public `ProcessUrlResult.page_reward` 不独自构成训练 authority。默认 context 保存带显式 authority/trust 的
-`PageRewardObservation`、本次 selected discoveries、有界 child summaries 与 completeness marker，已知 package COMMIT
-后由宿主直接发布。Deferred 正常返回也提交并可发布 discovery，但不能作为 completed 成功标签；rollback 或 COMMIT unknown
-不发布。Partial/overflow summary 不能冒充 exact gold。调用处之后的 processing/schedule 事务失败，不会撤销已提交 package effects。
+`PageRewardObservation`、本次 selected discoveries、有界 child summaries 与 completeness marker，所需阶段 known COMMIT
+且调用正常结束后由宿主发布。Deferred 正常返回也可发布已提交 discovery，但不能作为 completed 成功标签；失败阶段
+或 COMMIT unknown 不发布对应暂存提示。Partial/overflow summary 不能冒充 exact gold。调用处之后的 processing/schedule
+事务失败不会撤销已提交 package effects；易失提示丢失也不删除持久 URL。
 
 learning IPC/模型不可用时：
 
@@ -484,9 +554,9 @@ Ticket 只保存当前边和至多一个一跳 parent frame，不保存原始 HT
 所有权随同一主队列和学习结算移动：
 
 ```text
-source package known COMMIT → Parent 保存 evidence，并将 URL 左插主队列
+source 正常结束且阶段 COMMIT → Parent 保存 evidence，并将 URL 左插主队列
 queued/in-flight            → URL 互斥，相关 evidence 留在 Parent
-target completed + COMMIT   → 检查标签和合同，再训练或丢弃
+target completed + 阶段 COMMIT → 检查标签和合同，再训练或丢弃
 处理结束                    → 释放本次 ticket/frame
 restart                     → 易失 evidence 丢失，只损失训练机会
 ```
@@ -506,37 +576,62 @@ PageLabelProvider.label(PageLabelRequest) -> PageLabelDecision
 
 ```text
 label = strong | weak | irrelevant | abstain
-confidence
+discovery = useful | not_useful | unknown
 source = human | llm
 provider/model
 prompt_version
-reason_codes
-evidence
 ```
 
-人工页面审核和 LLM batch 服务统一使用 `TopicReviewService.record_page_label` 写入路径。
-serve 的 `LLMPageLabelProvider` 已通过通用 LLMAdapter 进行一次性“提示 + JSON schema → 结构化结果”调用，
-沿用启动时固定的 authoring adapter/model/effort、本机 Codex auth/settings、墙钟超时与 cgroup 清理。
-审核页手动触发批次并显式继续游标，不自动标注。输出通过严格 JSON、schema 和标签合同校验，provider/model 等来源由宿主填写；
-无效输出或调用失败不能转换成负标签。人工接口只接收 `url_id`、`observed_capture_id`、`label`，
-其 confidence、reason codes 和 provenance 由服务端构造，不再构造无人消费的人工摘录。
-LLM 的非 abstain 输出继续要求 evidence excerpts，作为输出质量约束，不持久化该摘录。
-当前验证使用 fake adapter，真实标签质量仍须评估。基础目标：
+人工页面审核、LLM batch 与 Stream 自动标注统一使用 `TopicReviewService.record_page_label` 写入路径。
+serve 的 `LLMPageLabelProvider` 通过通用 LLMAdapter 进行一次性“提示 + JSON schema → 结构化结果”调用，
+使用应用提供的 LLM 配置与场景策略，不在 Review 内维护第二套 adapter/model/effort 配置；本机 CLI auth/settings、
+墙钟超时与进程树清理沿用共享 provider 边界。审核页的批次由用户触发并显式继续游标，不自动连续翻批；
+Stream 的自动标注是独立入口。输出通过严格 JSON、schema 和标签合同校验，provider/model 等来源由宿主填写；
+无效输出或调用失败不能转换成负标签。人工接口只接收 `url_id`、`observed_capture_id`、`label` 和 `discovery`，
+provenance 由服务端构造。2026-10-22 起人工与 LLM 均只保留两标签和真实来源元数据；
+删除恒定 confidence、空 reason codes 和无人消费的摘录。独立标签训练权重为 1，页面证据充分性与 Capture CAS 继续由宿主检查。
+Fake-adapter 机制测试不代表真实标签质量，后者仍须评估。基础目标：
 
 ```text
 strong      → 1.0
 weak        → 0.4
 irrelevant  → 0.0
-abstain     → 不持久化、不训练
+abstain     → 不作为页面直接标签；discovery 可独立已知
 ```
 
-标签权威顺序固定为：human 永远高于 LLM；同一权威级别内按 `created_at, id` 最新者生效。后写入的 LLM 不能覆盖已有人工判断。`abstain` 只是 provider/UI 本次不判断的返回值，不建立 label row，因此同一 URL 以后仍可能再次进入审核候选。
+每个 URL 只有一条当前标签，包含对应 `capture_id`，不按历史行的 `created_at/id` 排序重建权威状态。
+同一 Capture 的 human 标签不能被 LLM 覆盖；新 Capture 的 LLM 标签可以替换旧 Capture 的 human 标签，人工纠正可以替换任意来源。
+同 Capture 的 LLM 写入被拒绝时，先 rollback 释放 `FOR UPDATE` 锁，再记录 `human_label_current` 审计并返回 `None`，
+不改投影、不调用训练回调。Stream 只在 `record_page_label` 返回标签行时构造独立 observation/discovery；
+被丢弃的 LLM 结果不能再训练一次独立观察。
 
-页面标签继续只绑定 `url_id`，不增加 capture/content digest 绑定。review 写请求携带本次展示的 capture ID 作为瞬时乐观锁；若当前 complete capture 已变化则要求重新 review，capture ID 不写入 label identity。页面训练特征必须来自标签写入前当次可用的页面文本/DOM FeatureVector，并与 label row 一起形成 immutable X；不能从被标签回写修改后的 `GetUrlState.score/topic_score/one_hop_score/uncertainty` 重新构造 X。没有足够页面证据时 provider 必须 abstain；abstain 不读取 capture、不写行。页面模型重建只读取标签对应的 immutable X 与权威 Y，不把 projection 回写后的状态重新当作训练特征。
+review 写请求携带本次展示的 `observed_capture_id`；当前 complete Capture 已变化时返回冲突，客户端重新读取证据后才能重交。
+标签保存当前 Capture ID，但不保存页面 FeatureVector 或新增 content digest identity。页面训练 X 来自该次合法 Capture 的
+文本/DOM，并在写标签前取得，不能从回写后的 `GetUrlState.score/topic_score/one_hop_score/uncertainty` 反向构造训练 gold。
+仅 `abstain+unknown` 不写标签行、不改 state；`abstain` 加已知 discovery 会保留原 D、写入 discovery 并按第 3.5 节重算 V。
+无足够页面证据时不得伪造负标签，LLM batch 用 opaque cursor 显式继续后续候选，不以 no-op 占位行阻止再次审核。
 
-历史查询同时返回该 URL 的当前有界 review snapshot，使已经退出默认 queue 的页面仍能 append correction；snapshot 仍携带瞬时 capture ID，409 后客户端必须重新读取，不能继续用旧 evidence。blind mode 隐藏关键词、规则理由和模型/投影提示。LLM batch 对 abstain 或无证据页面不写占位行，并用与 queue 相同的 opaque cursor 显式继续后续候选，避免头部候选永久阻挡。
+审核 queue 只返回 `url_id/url`，不为每一行读取 Artifact、提取特征或预测。选中页与“当前标签”共用
+`GET /api/topic-review/labels/{url_id}` 的 subject、当前标签及一次新构建的 `review_item`，不再保留单元素历史列表或第二份纠正快照。
+两者共用详情查询；queue/详情不参与定时刷新，显式刷新与 409 后的重读仍保留，词项和 Learning status 不受此限制。
 
-页面模型可以从每个 URL 按上述优先级解析出的最新权威标签重建。link direct/expansion 不保存可重放训练样本，也不承诺对历史 correction 精确撤销旧梯度；不为此增加表、自动反训练或复杂 UI 承诺。必要时 operator 只能在 coordinator 停止后的离线维护流程中显式重置 link heads，从新反馈重新学习；第一版不提供在线 UI reset。
+人工 `POST /api/topic-review/labels` 的 `observed_capture_id` 必须是非空规范十进制字符串，不能先转浏览器 Number；
+响应为已提交的当前标签记录或 JSON null，不再返回镜像回执字段。无训练目标时服务先返回 no-op，不读数据库/页面证据；
+null 不表示删除旧标签。Queue 的 `abstain+unknown` 仅本地隐藏并保留纠正入口，不 POST、不刷新；非空成功回执先取消提交对象的
+在途详情查询再发布该标签缓存，避免旧 GET 覆盖新写入；不额外重取详情，随后推进并在后台刷新 queue。
+409 则等待该对象与 queue 的新证据，不能继续提交旧 Capture。
+
+详情 pending/失败时，全部标签操作与快捷键（包括 abstain）禁用；成功读取但证据不完整时，只允许 queue 本地 abstain。
+纠正表单不允许看似成功的 `abstain+unknown`，只有完整证据且 discovery 已知时才可提交 discovery-only 纠正。
+Blind mode 隐藏当前标签、关键词、规则理由和模型/投影提示，但仍展示 DOM 证据。退出默认 queue 的 URL 仍可读取当前证据并纠正。
+
+手动 LLM batch 是服务级 single-flight，重叠请求返回 409。批内单项的 Capture/响应类型变化计入
+`skipped_evidence_changed_count` 后继续；provider 失败仍中止，已提交的前项不回滚。返回各类 outcome 计数和
+`next_cursor`，不附带无人消费的逐项回执、请求 limit 镜像或重复 processed/has-more 字段。
+
+页面与链接各 head 只恢复 checkpoint 并在线学习，不从历史标签重建，也不承诺对 correction 精确撤销旧梯度；
+不为此增加样本表、自动反训练或复杂 UI 承诺。必要时 operator 只能在 coordinator 停止后的离线维护流程中显式重置，
+从新反馈重新学习；第一版不提供在线 UI reset。
 
 词级挖词仅在新建有效 GET Capture 时按当次证据累计，不保存逐页贡献。用户已确认首次晚到标签不重送旧正文，
 历史标签 correction 不追溯回扣；新标签只影响后续新 Capture 的词统计。
@@ -555,7 +650,7 @@ HTML 链接模型特征优先级：
 
 来源页主题分不能成为 HTML 链接模型主导特征，否则搜索页和目录页会被系统性压低。
 
-资产评分优先级不同：来源页主题分、资产语义角色和类型较重要，alt/caption/邻近文本和 DOM 次之，并加入成本与回放必要性。
+资源与附件使用来源页自身主题分和链接主题分双门槛；只有明确展示依赖可以推导 L=P，不叠加语义位置或回放奖励。
 
 ### 9.2 固定 tokenizer、动态关键词
 
@@ -575,20 +670,21 @@ HTML 链接模型特征优先级：
 或 learned vocabulary。Extractor/schema/checkpoint 记录结构化合同与显式版本。关键词匹配作为高精度规则通道：
 
 - canonical name、aliases、transliterations；
-- approved terms；
-- negative terms。
+- 自动 active 或人工 pin 的领域词；
+- profile 中的负向词规则，人工 veto 的领域词不参与启用。
 
 关键词集合可以动态增加，但 tokenizer 与 feature schema 不动态变化：
 
 ```text
-新建有效 GET Capture 的当前正文与当次可用主题证据
-→ term_mining 累积词级增量，更新当前 TopicTermCandidate 统计
-→ 人工 approve/reject（不作决定时不提交写请求）
-→ advisory 事务锁内校验完整词库并提交最新决定
-→ 原子发布同一版 immutable matcher snapshot
+合法快速反馈的当前正文与当次可用主题证据
+→ 进程内 StreamingLexicon 累积有界、衰减的词级统计
+→ 自动候选状态及人工 pin/veto/clear
+→ 同步更新词典、独立原子保存 lexicon.json 并发布 immutable matcher snapshot
 ```
 
-serve 进程内的 runtime matcher 是词表的唯一来源：启动时由 topic profile 与已批准词构建，term 审核用同一 profile
+这些操作不与 Capture SQL 组成同一事务。
+
+serve 进程内的 runtime matcher 是词表的唯一来源：启动时由 topic profile 与可恢复的 lexicon 状态构建，term 审核用同一 profile
 校验并发布，不再逐次重读 profile 文件。Cell 内默认 SDK 的 page/link feature 与 term mining 都经
 `learning.status_lineage` 首次读取后在当前 operation 内缓存这一快照，apex 视图共享它，下一次调用重新读取。
 审核页的页面证据与标签 `X` 也由它构建，因此页面 head 训练与抓取时预测的
@@ -630,8 +726,7 @@ trust =
 
 FTRL 更新支持 `sample_weight`：
 
-- 人工标签：最高；
-- 经抽检的高可信 LLM 标签：较高；
+- 独立人工/LLM 页面标签：权重均为 1，仍须通过证据和 Capture 校验；
 - 页面模型给 link direct 的软标签：乘页面模型 trust；
 - 精确 expansion：按标签完整度/trust；lower-bound 不冒充精确标量标签；
 - G2 离线对照中的预测第一名纠正：再乘 `weak_expansion_scale × top_dominance`，不进入生产更新。
@@ -765,8 +860,12 @@ sweep_state
 
 - 第一个 sweep 开始时读取当前最大 URL ID 作为 `fixed_tail`；空表时取起点哨兵，该轮立即完成。
 - `cursor=-2147483649`（比最小 URL ID 小 1 的起点哨兵）、`sweep_started_at`、`fixed_tail`、`threshold_round` 和 `urgency_policy_state` 同事务写入。
-- 一个 sweep 内阈值、fixed tail 和结构化 policy state 冻结。
+- 唯一 leader 在 dispatch 前 upsert/覆盖轮次状态；首次建轮与 rollover 共用这条持久化路径，不再比较旧 round 的全部字段或专门读回确认。
+- 一个 sweep 内阈值、fixed tail 和结构化 policy state 冻结；此简化不删除 selected GET fetch failure 的四字段 CAS。
 - 新插入 URL 超过 fixed tail，下一轮再进入普通 scan；被 fast 选中时仍可左插同一 deque 提前处理。
+
+新轮 COMMIT 回执不确定时不专门读回；下一次 rollover 重试覆盖尚未 dispatch 的新轮，重启则读取实际持久化的
+`sweep_state`。不保留旧 round 比较或 coordination-blocked 恢复分类。
 
 ### 13.2 重启
 
@@ -814,22 +913,28 @@ else:
 
 ## 14. 事务与失败语义
 
-Live package 的正常返回先提交自己的 root transaction，包括 completed、skipped、deferred 和 render；异常回滚。
-已知 COMMIT 后才发布 discovery/fast，随后调用处另用短事务结算 processing/schedule/apex/job 事实。两次提交之间崩溃
-可能重复执行，不存在通用 operation ledger；调用处结算失败不能回滚 package 已提交的数据。Validation 始终 rollback，
-activation 的 prepare 与发布事实同事务，详见 Runtime 合同。
+普通 live package 按 SDK 阶段提交，`db.transaction()` 将相关业务 SQL 组成一个阶段；异常只回滚尚未完成的阶段。
+`completed`、`skipped`、`deferred` 与 render 的正常返回都不能把先前多个阶段合并成一笔根事务。正常结束时才发布
+已提交阶段的 discovery/fast 提示；随后调用处另用短事务结算 processing/schedule/apex/job 事实。阶段间或结算前崩溃
+可能重复执行，不存在通用 operation ledger；后处理或结算失败不能回滚 package 已提交的数据。
+Validation 保持外层原子事务并最终 rollback；activation prepare 与发布事实同事务，详见 Runtime 合同。
 
-标准 selected GET 的 transport failure 已确认必须独立保存：按调用前 fetch baseline 做 CAS，operation 同时异常时与
-processing failure 在同一短事务结算，不能因 package 回滚丢失这次网络失败记录，也不能覆盖较新的 fetch observation。
+标准 selected GET 的 transport failure 已确认必须独立保存：按调用前 `last_fetch_attempted_at`、`last_fetch_success_at`、
+`last_http_status`、`last_fetch_error_kind` 四字段 baseline 做 CAS，operation 同时异常时与 processing failure
+在同一短事务结算，不能因 package 未完成阶段回滚而丢失这次网络失败记录，也不能覆盖较新的 fetch observation。
 Cell 已通过完成的响应传回确认失败，由宿主执行独立 CAS。多次 fetch 的本次成功 baseline 推进、grace 内确认失败及
 未知 COMMIT 的完整边界见
-[持久化决定](persistence-density-decisions.md#113-processingfetch-error-kind)。这类失败仍不构成模型负样本。
+[持久化决定](persistence-density-decisions.md#113-processingfetch-error-kind)。Frontier 事实写入或 COMMIT 失败时尝试 rollback，
+返回 `settlement_failed` 并释放 selection；不在同次调用读回，不保留 deferred 已确认的保证，也不进入恢复阻塞。
+下一次正常扫描使用实际落库事实；四字段 CAS 仅防止覆盖并发 fetch，不恢复提交回执。
+显式 Capture 请求只有在最终请求状态提交成功后，才保存 `result.status=settlement_failed`、请求 state=failed；
+遗留 running 在启动恢复时变为 indeterminate，不自动重新执行。不新增 `GetUrlErrorKind`，也不能推断此前 package 阶段已回滚。
+这类失败仍不构成模型负样本。
 
-词级挖词的持久化与 Capture 要求同事务原子完成，不依赖 known-COMMIT 后的模型训练回调。
-处理期间只累积临时词级增量，根事务提交前统一持久化，SAVEPOINT rollback 丢弃对应增量；
-暂存不保留正文、URL 或 Capture 身份。多 Capture 真实交错、嵌套回滚、提交失败和 Session 复用已有 PostgreSQL 回归。
-全局统计锁在归档写入完成后取得；已有 Artifact 直接复用，同秒 Capture ID 竞争使用非阻塞候选仲裁。
-post-COMMIT 通知或最大 Capture ID 游标不提供不丢不重消费保证。
+词统计由进程内 `StreamingLexicon` 在线维护，随合法快速反馈更新并独立写入 `lexicon.json`，不再与 Capture
+共用 SQL 根事务或 SAVEPOINT，也不保存逐页贡献供回滚或历史重建。模型、词典与 sampling 各自保留恢复规则；
+Capture 已提交不等于其后的内存学习更新已持久化。进程退出可能损失训练机会，不承诺 exactly-once，也不增加样本账本。
+快速反馈训练统一由 stream observer 结算；缺少 observer 时不能退回 runtime 内联训练的第二条路径。
 
 在线 link 反馈训练只发生在：
 
@@ -837,7 +942,7 @@ post-COMMIT 通知或最大 Capture ID 游标不提供不丢不重消费保证�
 fast selection 保留合法 ticket/frame
 AND target result == completed
 AND page/aggregate Y 合法
-AND target package root transaction known COMMIT
+AND target 所需 SDK 阶段 known COMMIT
 AND model lineage/feature schema 兼容
 ```
 
@@ -846,7 +951,7 @@ AND model lineage/feature schema 兼容
 - skipped、deferred；
 - fetch/process failure；
 - challenge、非 HTML、解析失败；
-- root rollback 或 COMMIT unknown；
+- 所需阶段 rollback 或 COMMIT unknown；
 - ticket/frame 丢失；
 - 页面标签 abstain；
 - expansion 条件不足；
@@ -866,22 +971,28 @@ learning unavailable：
 - 页面 URL、可读文本和有界页面证据；
 - 规则分、PageDirectModel 预测和 trust（读取进程内已训练的 page head，未训练时不显示）；
 - `strong/weak/irrelevant/abstain`；
-- 人工/LLM来源和历史 correction；
+- 当前人工/LLM 来源与 correction，不提供历史标签重放列表；
 - blind labeling 模式。
 
-词项审核展示当前正例/背景支持与观察量、平滑频率比、资格原因及最新审核元数据，不展示旧窗口或跨轮历史。
-候选 ID 以十进制字符串传输；词项写接口只接受 `{"decision": "approve" | "reject"}`，可用于纠正；
-不作决定时不提交写请求，自动统计门槛不阻止人工决定。`abstain` 仍是页面标签的合法返回值，不是词项写接口的选项。
-`GET /api/topic-review/term-candidates` 只读取当前投影；旧 `POST /api/topic-review/term-candidates/mine` 和
-`mine-topic-terms-content` CLI 已移除，没有 refresh/mine 替代入口。
+词项审核展示当前词级统计、自动候选状态和人工决定，不展示旧窗口或逐页历史；以词项本身定位，不使用数字候选 ID。
+人工操作为 `pin/veto/clear`，自动统计门槛不阻止人工决定；清除决定后重新服从自动资格判断。
+`abstain` 是页面标签的返回值，不是词项操作。
 
-`/api/topic-review/status` 与 Learning Status UI 显示启动时加载的 policy、checkpoint header 和数据库 sweep 摘要，
-不读取实时模型权重/未保存 update count，也不提供在线 link-head reset。Header 状态不证明模型 body 已完整恢复。整体 `/api/readiness` 可以另外读取 AppResources 的运行状态，不能混作学习证据。
+`GET /api/topic-review/term-candidates` 返回 `{items, candidate_total}`：`items` 包含全部人工 pin/veto 项，以及受 limit
+限制的未决定项；未决定项优先展示 active，`candidate_total` 是截断前的全部未决定数。人工总数从完整的 pin/veto 列表派生，
+不另存 `manual_total`。即使统计过期，人工决定仍显示并可纠正；limit 只截断未决定项，不隐藏人工决定。
+limit 默认 50、范围 1..1000；matcher 不可用时返回 503，不提供搜索。
+这是当前词典的只读视图，没有数据库候选表、手动 mine/refresh 入口或逐页回填流程。
+
+`/api/topic-review/status` 只返回 `policy`、`checkpoints`、`sweep`：启动时加载的 policy、已提交 checkpoint header
+和数据库 sweep 摘要。不附带实时 `runtime` 块，不读取模型权重或未保存 update count，也不提供在线 link-head reset。
+Header 状态不证明模型 body 已完整恢复。整体 `/api/readiness` 可另外读取 AppResources 的运行状态，不能混作 durable 学习证据。
 Topic review 展示：
 
-- policy 的 disabled/shadow/training/admission/active/expansion_active；
-- 每个 head 最近成功 checkpoint 的 update count、feature schema、lineage（只读 checkpoint header，不解析模型状态）；
-- checkpoint header 中的 calibration contract；
+- policy 的 disabled/shadow/training/admission/active/expansion_active；缺失或无效时为 `available=false`、`mode=disabled`
+  和启动错误 `error`，后续运行时 degradation 不覆盖该启动错误。服务继续启动，不通过第二次加载或隐藏默认值取得有效 policy；
+- 四个 family 各自的 `missing`、`invalid` 或 `committed` 状态；无效 header 可附 `error_kind`；
+- 最近成功 checkpoint 的 update count、feature schema、lineage 和 calibration contract，只读 header，不解析模型状态；
 - `SweepState` 的 cursor、fixed tail、threshold、结构化 policy state、start 与可计算 completion。
 
 ID scan considered/selected、admission/feedback count、Pipe 请求延迟/失败、主队列实时大小、frame release 和尚未 checkpoint
@@ -980,16 +1091,17 @@ replay，所以 F0 与 Gate A–E 仍是未评估、未通过。
 
 旧轮次曾在本机 PostgreSQL 18.6 的隔离 database/role 中验证 fresh schema、learning feedback、cursor safe-prefix、
 fixed-tail rollover、matcher generation 和事务确认丢失；历史命令与数量从 Git history 查阅，只证明当时工作树。
-本次 Runtime 已改为驻留 Cell 和两个事务，不能把旧 execution-gate/worker settlement 结果迁移为当前证明。
+当前 Runtime 使用常驻 Cell、SDK 阶段提交与调用方独立结算，不能把旧 execution-gate/worker settlement 结果迁移为当前证明。
 
-本轮应分别验证 package known-COMMIT discovery、rollback/COMMIT unknown 不发布、调用处 processing/schedule 结算、
-多线程 safe-prefix、结构化 policy state 的完整 round CAS、restart/rollover 与 evidence 释放。实际结果统一登记于
-[当前状态与债务](current-state-and-architecture-debt.md)，不在此复制易失效的总通过数。
-流式挖词与 Capture 根事务/SAVEPOINT 原子性、多 Capture 并发锁序、阈值相等与过期读取、
-审核和完整词库输入已有历史回归记录；这些记录不替代后续改动的验证，也不代表真实语料质量或容量通过。
+当前实现应分别验证已提交阶段的 discovery 发布、rollback/COMMIT unknown 不发布、调用处 processing/schedule 结算、
+多线程 safe-prefix、唯一 leader 的轮次 upsert/覆盖、selected GET fetch 四字段 CAS、restart/rollover 与 evidence 释放。
+实际结果统一登记于[当前状态与债务](current-state-and-architecture-debt.md)，不在此复制易失效的总通过数。
+旧 SQL 挖词与 Capture 根事务/SAVEPOINT 原子性、多 Capture 并发锁序、阈值相等与过期读取、
+审核和完整词库输入的历史回归仍只证明对应旧实现；不为当前内存 StreamingLexicon 声称数据库原子性，
+也不替代后续验证或真实语料质量、容量证据。
 
 Benchmark authority unit tests 只验证测量机制，不能证明真实数据、模型收益、F0、sealed replay 或 Gate A–E 通过。
-Production policy 仍为 `mode: disabled`。
+版本化 policy 当前为 `mode: active`；真实实验与模型效果验收须分别记录。
 
 ### 16.3 尚未完成的 activation 验证
 
@@ -1006,7 +1118,7 @@ F0 的核心可行性评估必须先于 Gate A，在 train/validation 上完成�
 用户已确认分阶段开放：目标模式须通过对应 Gate 及全部前序 Gate，未通过的后续 Gate 只阻止对应阶段能力开放。
 Gate A→shadow、B→training、C→admission、D→active、E→expansion_active；必要证据见
 [执行方案 Gate 表](learning-link-value-and-adaptive-frontier-execution-plan.md#8-gate-ae)。
-目前真实数据、F0 和 Gate 证据仍缺，policy 保持 `disabled`。分阶段开放规则及所有模式共用 fast feedback 的决定
+目前完整 F0 和 Gate 证据仍缺；版本化 policy 已启用 `active` 进行真实实验。分阶段开放规则及所有模式共用 fast feedback 的决定
 不表示已通过 Gate，也不直接启用模型。
 
 随后按模式开放：
@@ -1039,4 +1151,4 @@ Gate A→shadow、B→training、C→admission、D→active、E→expansion_acti
 - ensemble member 数是否从 3 增到 5；
 - urgency 的 `ε/η/α/base_interval`；
 - round target fraction、deadband、阈值变化上下限和 adapt rate；
-- 人工、LLM和页面软标签的 sample weight。
+- 页面模型软标签的 sample weight；独立人工/LLM 标签当前权重固定为 1。

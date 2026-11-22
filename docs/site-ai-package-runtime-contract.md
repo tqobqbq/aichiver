@@ -52,13 +52,15 @@ Site-AI workflow 不修改该目录，也不创建或删除 Package 0。
 
 job refs 与 immutable package revision refs 只维持 Git 对象可达性。commit-addressed source export 可从该 commit
 重建；导出、验证和 Runtime 使用同一个 `RuntimeSnapshot` 值类型。Frontend bytes 在发布时物化，请求路径不会自动补建
-缺失的 browser tree；只保留 current 文件，包括更新期间 inactive 的原 current。不存在另一份 current pointer 或 package digest。
+缺失的 browser tree；只保留 current 文件，更新期间仍保留原 current。不存在另一份 current pointer 或 package digest。
 一个 Cell 从启动到结束始终加载同一 revision。revision 只在启动 Cell 时解析：activation 与删除都在 drain 内进行并退役 Cell，
 之后的调用才加载新 revision。
 
-最小验证检查 source root、必需固定文件和存在的可选固定文件为普通路径，然后在一次性 Cell 真实 import router、
-lifecycle 及存在的 frontend/periodic，执行 `prepare → trial`。未被这些入口 import 的文件不单独扫描。
-`frontend.json` 存在时解析实际需要的 `name` 和 `static_root`；缺失表示不注册 frontend。
+验证先检查 source root、必需固定文件和存在的可选固定文件为普通路径，
+然后在一次性 Cell 真实 import router、lifecycle 及存在的 frontend/periodic，执行 `prepare → trial`，两个入口均返回 None。
+Python 语法由实际导入路径检查；不递归编译未使用的 `.py` 文件。
+`frontend.json` 存在时解析 `name` 和 `static_root`，并复用发布物化逻辑检查静态目录、index.html、保留路径和资源编码；
+缺失表示不注册 frontend。结构检查不执行候选代码，也不写入发布目录。
 
 平台表定义由当前代码创建，修改 schema 后重建。生成脚本和工具不得删除、重命名或修改主项目表结构
 （包括列、约束、索引与所属序列）；当前表名由 metadata 与迁移表自动注入 prompt。package 可管理自建业务表。
@@ -70,11 +72,13 @@ package 可以直接 import 标准库、第三方依赖和 `aichiver.*`。推荐
 
 每个 package 至多一个常驻 Cell，加载 exact source revision 后运行一个事件循环。
 `router.py` 的 `PROCESS_URL_CONCURRENCY` 为正整数，默认 1；宿主按 FIFO 启动至多该数量的 process_url，
-其余保留在宿主队列；periodic 与 frontend action 独占执行。render、admission 与 frontend.read 是只读入口，不进入队列，
+其余保留在宿主队列；periodic 与 frontend action 独占执行。后到写调用不能越过已经等待的队列头；
+即使 process_url 尚有空位，也不跳过前面的独占写调用。render、admission 与 frontend.read 是只读入口，不进入写队列，
 可与该 package 的任何调用并行，约定只读取数据；lifecycle 使用一次性 Cell。调用取得执行位时读取一次路由状态，
 只读入口在 waiting 状态仍可执行。
 `timeout` 从取得执行权开始，可选 `deadline_monotonic` 包含排队时间。Cell 总数软目标默认 16，
-只按 LRU 退役空闲且队列为空的 Cell。drain 阻止新调用启动、释放排队调用并等待全部在运行调用退出。
+只按 LRU 退役空闲且队列为空的 Cell。drain 阻止新写调用启动、释放排队调用并等待全部在运行调用退出；
+等待写调用期间的只读入口例外见下文“Drain、更新和取消”。
 协程优先协作取消；只有无响应、崩溃、drain 和关闭时结束 Cell。空闲 Cell 的监督线程不轮询；`current.scratch()`
 首次使用时才创建目录。
 
@@ -96,11 +100,14 @@ Cell 把字节码写入宿主的 `runtime/pycache` 目录（`sys.pycache_prefix`
 调用结束清理 scratch；`current.resources()` 不随调用结束或 validation 回滚删除，package 自行管理该目录的并发写入、原子替换和恢复。
 
 没有 `ctx`。宿主能力全部是 SDK 模块函数：`db`、`auth`、`http`、`browser`、`archive`、`urls`、`learning`、`periodic`、
-`packages`、`url_blacklist`，自动作用于当前调用；`current` 在本地提供本次调用的 `scratch()`、`resources()`、
-`deadline()`、`remaining_seconds()` 与 `package_id()`。普通运行按 SDK 阶段提交；相关业务 SQL 用 `db.transaction()` 分组。
+`packages`，自动作用于当前调用；`current` 在本地提供本次调用的 `scratch()`、`resources()`、
+`deadline()`、`remaining_seconds()` 与 `package_id()`。主域黑名单由宿主路由、准入与调度统一处理，没有 SDK 匹配接口。
+普通运行按 SDK 阶段提交；相关业务 SQL 用 `db.transaction()` 分组。
 块内仅允许 SQL，不嵌套；HTTP/archive 等在块外调用，不发送原始事务控制 SQL，也不关闭宿主 Session。
 所有 live 入口获得完整调用作用域，render 也不具有独立的只读事务。站点身份来自参数：`ProcessUrlRequest` 带有 apex，
-admission 的 URL 自身包含 apex。`learning.status_lineage()` 首次读取后在本次调用内缓存，下一次调用重新取得快照。
+admission 的 URL 自身包含 apex。`learning.status_lineage()` 只含 `decision_policy` 与不可变 `keyword_matcher`，
+由宿主 `OperationLearning` 在本次 operation 首次读取时缓存，下一次 operation 重新取得快照；不附带各模型 family 的状态表。
+同步和异步 SDK 每次请求均经过宿主，重复读取也不能绕过 `db.transaction()` 的 SQL-only 限制。
 
 Cell 中的模块级对象在同一 Cell 的调用之间存活，只能作为删除后不影响结果的缓存：不能保存本次调用的数据、在单例上
 保存本次状态、自建 client/连接/浏览器/线程池，或修改 cwd、环境变量、`sys.path`、全局 timeout、logging 和第三方库行为。
@@ -118,15 +125,27 @@ SDK 模块说明、宿主函数签名和 docstring 提供模型接口信息，�
 `http.set_rate_limit(apex_hostname, windows)` 设置 `(duration_seconds, capacity)` 窗口，`None` 恢复部署默认。
 所有窗口均须满足；document/无扩展请求成本为 10，已知静态扩展为 1。duration 为唯一正整数，capacity 至少 10。
 普通运行中策略在本次 SDK 调用返回前提交；通常在 `lifecycle.prepare()` 幂等设置：validation 回滚，activation 提交。
-网络准入使用独立短事务读取已提交策略，因此同一次调用内 `get` 可见待提交值，但新策略在提交后的请求才生效。
+`set` 内返回的 `get` 视图与原子 lifecycle 中的后续读取使用调用方 Session，可见本事务待提交的 override；
+网络准入使用独立短事务，只在策略提交后采用新容量。配额视图与预约共用窗口过期规则：缺失或已到期的窗口显示
+`used_cost=0`、`resets_in_seconds=0`，剩余额度取 `max(0, capacity-used_cost)`。
 重复设置不重置已用额度。所有普通抓取和 SDK HTTP 共用此策略；不同主域各自计量。
+
+持久策略与窗口都引用 `apex_domain_id`；每次显式 GET/POST 先解析目标 URL 的主域身份，不能把入口页面的 ID 用于另一次 CDN 请求。重定向沿用本次预约。
+主域文本只在 `apex_domains` 保存。缺失身份通过独立短事务登记，随后业务和配额连接都能引用同一个已提交 ID，
+不会相互等待未提交的同名主域。登记不准入 URL、不触发 authoring，默认 Package 0 身份可在 validation 回滚后保留；
+限速策略仍随业务事务回滚，已经发生的配额预约仍独立提交。
+
+账号使用 `auth.get_credentials(apex_domain_id, account_id=0)` 等整数接口，主键为主域 ID 和 `0..32767` 的账号槽；
+槽位由脚本选择，与用户名无关，不另建账号别名码表。可使用 request 的既有 ID，或先调用 `urls.resolve_apex(url)`。
+auth 自身不登记主域；账号与 Cookie 写入继续遵守普通 SDK 阶段或 validation/activation 的业务事务边界。
 
 一条连接按 invocation/task/request 标识多路复用。独立读线程只分发消息；每个宿主任务在自己的线程中使用自己的 Session，
 同步数据库和 HTTP 工作不阻塞 Cell 事件循环。脚本协程使用 `site_package_sdk.aio`，同步入口使用普通 SDK。
 同包 admission 回调携带调用与任务标识，在原事务上下文中处理嵌套 SDK 请求；不把 package 模块导入宿主。
 所有消息单次 pickle 编码，普通参数、SDK 值与 bytes 共用通道，不使用共享内存。
 默认网页分析在宿主执行；站点自定义解析仍在脚本。Learning 调用宿主唯一的 CoordinatorLearningRuntime。
-validation/prepare/admission 的 SDK 工作限定在入口任务，保留单一原子事务；日常采集子任务使用独立事务。
+validation/prepare/admission 的 SDK 业务工作限定在入口任务，保留单一原子事务；中性主域登记及 HTTP 配额的独立事务如上。
+日常采集子任务使用独立事务。
 
 ## 值边界与提交顺序
 
@@ -156,18 +175,26 @@ validation/prepare/admission 的 SDK 工作限定在入口任务，保留单一�
 | validation：`prepare + trial` | ROLLBACK | ROLLBACK |
 | activation：`prepare` 与发布事实 | COMMIT | ROLLBACK |
 
+表中描述调用方业务事务。中性主域身份登记和已预约 HTTP 配额不随该事务回滚，账号、限速策略、业务数据和发布事实仍由表中边界控制。
+
 `completed`、`skipped`、`deferred` 都是正常返回，均提交 package 数据。`deferred` 由调用方安排重试：frontier 延后调度，显式请求保存下次执行时间并返回 pending。
+HTTP 配额不足时，`process_url` 与 periodic 立即抛出 `RateLimitDeferred`，不占用 worker 等待。未捕获的限流在 Cell 往返中保留类型和重试时间，宿主转为对应的 deferred 结果；periodic 据此延期且保留原间隔，不暂停包或触发脚本修复。此前已提交阶段保留，未完成事务回滚；真实脚本错误和执行超时仍进入原诊断流程。
 
 默认 package 的 `process_url` 获取并保存原始响应，返回 `ProcessUrlResult.completed(..., page=response)`。
 宿主消费可选的 `page: FetchedResponse`，完成解压/解析、页面特征与价值评估、网页及资源链接提交；
 调用 Capture/URL 接口原本的宿主实现，沿用阶段事务与 admission。处理后清除 page，再向主流程返回最终结果。
-fast-feedback 直接复用本次提取的特征，保留 Capture 身份及当前版本校验；无返回特征时沿用归档证据读取。
+已提交网页的标注抽样直接复用本次提取的正文与预测，保留 Capture 身份及当前版本校验。
 没有 page 的专用脚本结果不触发通用分析，脚本自行完成所需业务与 SDK 提交。页面分析失败保留已归档原始字节。
+宿主通用分析为固定顺序，与脚本侧保留的 HookChain 分开；状态码、空白/challenge 与标注证据门约束页面价值，
+不自动关闭链接发现。页面类型判断以显式 `url_kind` 为准，仅缺失时回退 MIME。
+宿主 discovery 的 DOM 解析与有界 learning 特征解析是不同步骤；后者在可识别的有界 HTML 内复用解析和词法工作，
+不能把局部复用表述成全管线只解析一次。discovery 计数与标注抽样仍在调用正常结束且相关提交已确认后发布，不在每个中间阶段发布。
 
 周期函数使用独立的 `PeriodicResult`：`None`/`completed()` 按固定 interval 结算，
 `deferred(reason_code, retry_after_seconds=...)` 提交业务并把下一次运行设为完成时间加延期，保留原 interval，
 不增加失败且清除旧失败信息。只有 `None` 或 exact `PeriodicResult` 是合法周期返回值，最终确认前校验；
-异常只回滚未完成阶段。计划只用 schedule version CAS；结算失败只释放 reservation，任务在下次到期时再运行（至少一次）。
+异常只回滚未完成阶段。计划保留 schedule version CAS；写入或 COMMIT 失败返回 `settlement_failed` 并释放 reservation，
+不在同次调用读回分类。是否仍到期由实际落库的 plan 决定，下一次到期时仍可能运行（至少一次）。
 普通 rollback 不撤销网络、文件、sequence、子进程、额外数据库连接或 package resources 的效果。
 
 ## 阶段提交、至少一次与不确定提交
@@ -183,13 +210,15 @@ COMMIT acknowledgement 丢失或进程在返回前退出时，调用失败不证
 
 | 不确定位置 | 恢复方式 | 不能推断的事实 |
 |---|---|---|
-| frontier 后续结算 | 释放 selection；下轮扫描按 `last_processing_attempted_at` 决定是否重做 | 任意 package SQL 或外部效果是否只执行一次 |
-| periodic 后续结算 | 释放 reservation；plan 未推进则下次到期再运行 | package task 未产生效果 |
+| frontier 后续结算 | 返回 `settlement_failed`、释放 selection；下轮正常扫描按实际落库的 `last_processing_attempted_at` 等事实判定资格，不在同次调用读回 | 任意 package SQL 或外部效果是否只执行一次 |
+| periodic 后续结算 | 返回 `settlement_failed`、释放 reservation；按实际 plan 的下次到期时间调度，不读回分类 | package task 未产生效果 |
+| 显式 Capture 请求 | 以已提交的请求状态为准；遗留 running 在启动恢复时改为 indeterminate，不自动重新执行 | 最终请求回执丢失意味着源站请求未发出或 package 数据未保存 |
 | activation | 读取 exact current commit 与 job state | 仅凭 Git ref 或缓存存在即发布成功 |
 | package 删除 | 读取 package 行是否仍存在 | 清理失败意味着数据库删除未发生 |
 | frontend action | 只能按该 action 已有业务事实查验 | 响应失败意味着可以安全自动重发 |
 
-frontier/periodic 由唯一 leader 写入调度事实，不做多字段 CAS 读回；不自动重发 frontend 写操作。
+frontier/periodic 由唯一 leader 写入调度事实，轮次 rollover 不做旧 round 的多字段 CAS 读回；
+selected GET 的 fetch failure 仍保留四字段 CAS，不能与轮次状态的简化混同。不自动重发 frontend 写操作。
 
 ## Drain、更新和取消
 
@@ -207,9 +236,13 @@ activation 预先物化 exact reviewed source 的 frontend bytes；一次性 Cel
 current commit、package/apex/job 状态和 frontend 发布事实同一 COMMIT。prepare 中注册的 periodic plan 同属该事务。
 同一事务在 prepare 之后应用 job 的附加主域绑定（`llm_jobs.apex_bindings`，提交时按当时归属规划）：归属未变的主域绑定到本包，
 并结束其排队或等待中的 Discovery；迁出的包停用该主域的定时任务，不再绑定任何主域时一并停用包级定时任务；归属已变的项跳过并写入
-resolution。prepare 因此不能依赖新建主域的行。从其他生成包迁移主域的候选只能经人工审核。
-validation 运行全部固定入口的真实 import 和 `prepare → trial`，最终只保证根事务回滚；成功时返回整个生命周期耗时与
-prepare/trial 合计的 SDK 请求计数。计数不区分两阶段，不能单凭计数证明 trial 覆盖；失败反馈当前只含错误类型、消息和包内 traceback。
+resolution。计划只保存 `apex_domain_id/from_package_id`；缺失主域在提交规划时已经独立登记为默认 Package 0，
+prepare 可以引用该身份，但不能假定尚未提交的目标包绑定已生效。从其他生成包迁移主域的候选只能经人工审核。
+validation 运行全部固定入口的真实 import 和 `prepare → trial`，最终回滚根事务。统一报告包含 status、phase、
+validation_scope、seconds、sdk_calls、各阶段计数 stages 和 error；失败仍保留已执行阶段，错误含限长包内 traceback。
+应用数据库上的 trial 只使用真实在线或留存来源证据，不替换 SDK/传输或注入人工响应、故障和计数探针。
+SQL 回滚不撤销中性主域登记、文件、网络与配额影响；夹具回放、故障注入和跨调用提交验证使用 `--api testing` 的独立可丢弃环境。
+计数不能单独证明业务覆盖；rollback_lifecycle 不证明真实调用间的提交持久性与调度重入。
 activation 只加载执行 prepare 所需的固定模块，不重复验证可选 frontend/periodic 入口；所需依赖由 lifecycle 显式导入。
 frontend registration 从宿主解析的 exact snapshot 取得，发布事实也在宿主根事务内提交。
 
@@ -246,7 +279,8 @@ Pipe EOF、异常退出或无效消息同样进入本次调用的清理路径，
 非零 package 设置 `runtime_paused=true`，故障只交给同目标包的 writer；没有 writer 时创建包级 repair。
 apex 可作为诊断上下文，但不决定包级暂停或修复资格。所有绑定域名及无 apex 的定时任务都读取同一包状态。
 package 0 的已知网络/解压错误不送 LLM；未知错误完整保存在 `runtime_failure_events`，按一小时窗口批量创建原位修复任务。
-诊断证据按错误签名（异常类型与最内层帧）聚合，每组限两条、每条 traceback 限长，全部事件可用证据中的 `evidence_query` 读取。
+该表只服务默认包，不保存恒为 0 的 package_id。诊断证据流式按错误签名（异常类型与最内层帧）聚合，
+每组保留计数、起止时间和两条限长 traceback 样本，全部事件可用证据中的 `evidence_query` 读取。
 批次排队时由 writer 进入 waiting，drain 完成后进入 modifying；没有可用 apex 也能诊断。
 
 暂停和诊断在独立短事务保存；已提交阶段保留，失败仅回滚当前未提交阶段，外部效果不回滚。
@@ -283,20 +317,23 @@ selected GET 的 transport failure 独立保存，不随 package 异常回滚而
 这样保留本次 success 并记录最后的失败，后续阶段回滚不撤销它。未经确认的 COMMIT 不推进 baseline，不能接受任意当前值。
 process 同时失败时，fetch failure 与 processing failure 在同一独立短事务原子提交；caught failure 后返回 deferred
 时，宿主只结算 fetch failure，不记 processing failure。baseline 已变则回滚该结算事务，不能覆盖并发新 observation。
-普通 package 只回滚未完成阶段；不确定 COMMIT 仍须读取 durable facts，不能凭内存重放。
+普通 package 只回滚未完成阶段；四字段 CAS 只防止覆盖其他 fetch 写入，不负责确认 COMMIT 回执。
 
 宿主 RunScope 暂存已确认的 transport failure，以私有 `CallObservations` 随结果或异常交给调用处；
 [FrontierRunner](../src/aichiver/crawl/frontier/runner.py) 负责上述短事务。
-processing/fetch 共同结算的 COMMIT 回执丢失时读取 processing 等业务事实；deferred 的 fetch-only 结算读取预期的
-四字段结果，确认持久化后保持 deferred，不重复调用 package。主动取消、drain、不可用及未开始执行的期限不新增 processing 结果，
-宿主已记录确认的 transport failure 时仅结算 fetch；已开始执行后的期限耗尽按处理失败结算，并同时结算已确认的 fetch failure。
+processing/fetch 共同结算与 deferred 的 fetch-only 结算都直接写事实并 COMMIT；写入或提交异常时尝试 rollback，
+返回 `settlement_failed` 并释放 selection，不附加 retry_after、不在同次调用读回确认，也不保证原 deferred 结果仍成立。
+之后的正常扫描使用实际落库的 URL 事实判定资格，不建立 readback/recovery-blocked 状态机。COMMIT 回执丢失不证明没有写入，
+不能据此按内存重放回执批次，也不承诺任意 package 效果只发生一次。
+主动取消、drain、不可用及未开始执行的期限不新增 processing 结果，宿主已记录确认的 transport failure 时仅结算 fetch；
+已开始执行后的期限耗尽按处理失败结算，并同时结算已确认的 fetch failure。
 只有宿主明确确认 COMMIT 的成功事实才能推进本次成功 baseline。
-请求参数验证、配额/RPC 失败、单纯取消或无响应的 hard kill 不成为 transport observation。无法确认时沿用恢复边界，
-也不承诺任意 package SQL 只执行一次。详见
+请求参数验证、配额/RPC 失败、单纯取消或无响应的 hard kill 不成为 transport observation。
+不确定结算按调用处上述规则释放，不借用 authoring 的 exact-job 读回分类或恢复阻塞。详见
 [持久化决定](persistence-density-decisions.md#113-processingfetch-error-kind)。
 
-默认 HTML discovery 一次提交整页链接，完成 canonical 去重、target admission、批量预测、普通准入和至多一次 fast
-选择，再统一持久化 URL。assets 使用独立评分路径。admission 按目标 package 分组：同 package 的整批 URL 一次回调到本 Cell，
+默认 HTML discovery 一次提交整页链接，完成 canonical 去重、target admission、主题准入与抓取分层，
+再统一持久化 URL。admission 按目标 package 分组：同 package 的整批 URL 一次回调到本 Cell，
 由 router 逐个 URL 执行 `can_admit_url`；跨 package 每个目标 package 一次只读 `admission` 调用，不进入写调用的 FIFO，
 目标调用有自己的事务。两者都要求每个 URL 返回 exact `bool`。
 
@@ -304,43 +341,63 @@ processing/fetch 共同结算的 COMMIT 回执丢失时读取 processing 等业�
 等待其启动。宿主不把黑名单主域的调用交给任何 package：路由把黑名单主域视为 unavailable，frontier 与 periodic 在选择时排除它们，
 显式请求直接以 skipped 结束，admission 返回 false，package render 返回 404。
 
-frontier 只有一个 deque：ID scan 右入，fast 左入，统一左出；同 URL 不同时排队和执行。ID scanner 继续遍历 URL 表，
-adaptive sweep 持久化 fixed tail、threshold、结构化 `urgency_policy_state` 和 cursor，低于阈值只跳过当前轮。
+frontier 有两条 lane，同 URL 不同时排队和执行。new lane 只含从未处理过的已准入 URL，按 `(frontier_rank, url_id)`
+取批，并每隔 `new_lane_restart_seconds` 从最佳 rank 重新扫描，使新发现的高层 URL 超过旧的低层 URL。
+`frontier_rank` 在 URL 被发现时由最佳来源页的页面模型分位决定：T1（来源分位 ≥ `t1_pct`）按分位排序，
+T2 为中间层及模型未就绪时的冷启动层，T3（来源分位 < `t3_pct`）最后抓取。recrawl lane 是对已处理 URL 的
+升序 ID 轮次，adaptive sweep 持久化 fixed tail、threshold、结构化 `urgency_policy_state` 和 cursor，低于阈值只跳过当前轮。
+两条 lane 都有工作时约 `recrawl_share` 的派发来自 recrawl，空闲的 lane 不累积额度。
+唯一 leader 在 dispatch 前 upsert/覆盖轮次；重启不扩大当前 fixed tail，policy 变化按新 round 处理。
+轮次持久化不保留旧多字段 CAS/readback 状态机，selected GET 的 fetch CAS 则保持上述独立职责。
 
-fast 概率要求 `0 <= p < 1`，先独立抽样决定是否 fast，再使用 history priority
-`existing_unfetched > new > existing_fetched` 或均匀探索。独立抽样假设下只能说明已有队列项以概率 1 最终获得机会，
-不承诺确定性的有限等待上界。fast URL 在正常结束且 URL 阶段提交后前插；后续异常或内存入口丢失不丢持久 URL。
-
-fast feedback 是所有 Learning 模式共用的抓取调度，不因 disabled、shadow、training
-等模式另加启停判断。启用训练时，再把快速抓取所得 Y 与内存中的 X 匹配，缩短 X 等待回报的驻留时间；训练开关
-控制模型更新，不控制 fast 调度。[Discovery helper](../src/aichiver/packages/context/urls.py) 独立暂存 fast URL ID；
-预测不可用或未开启训练时仍可选择、持久化及前插，仅不附加对应的训练证据。
+主题准入：来源分位 ≥ `prune_pct` 的网页链接直接准入；否则锚文本或 URL 命中主题词时准入；
+否则以 `random_admission` 概率随机准入并记录 `admission_propensity`，其余链接不持久化。
+已有 URL 再次被发现时准入只放宽、最佳来源分位只取最大、rank 只取最小。资源/附件要求来源分位分别过
+`resource_pct`/`attachment_pct`，展示依赖不能授权附件。显式 `submit/submit_many` 不经过主题准入。
 
 SDK `learning` 使用同一 Pipe 的只读预测与 lineage 请求；唯一可变模型和 checkpoint writer 位于应用进程。
-`FeatureVector` 只接受正式编码的整数键：每个键包含 family、channel 和有界 UTF-8 特征值，不接受 `7` 一类任意编号。
-向量仍须排序、去重并满足数量/字节上限；空向量合法。页面模型使用 page family，链接模型使用 HTML-link family，
-模型入口拒绝跨 family 输入。默认提取器直接生成该格式，自定义特征应使用 `aichiver.learning.feature_keys.encode_feature_key`。
-三族模型、page reward 和有界 one-hop evidence 仍保留。学习/fast 提示在正常调用结束后发布，阶段回滚丢弃暂存提示；
+页面模型是宿主在 CPU 上用静态多语种编码器（potion-multilingual-128M）编码解码正文，加上主题 zero-shot
+相似度与关键词分，经在线 Bayesian logistic 回归给出 value、epistemic（后验 logit 标准差，尚未学到的不确定性）、
+互信息与滚动分位。输入标准化在前若干页面后冻结；冻结前到达的标注被缓存并在冻结时回放。脚本不构造特征向量。
+页面标注由 LLM 对约 `labeling.rate` 的已抓取网页异步完成：warm-up、epistemic、value、random、audit 五个 arm，
+每条标注保存 arm 与入选概率，供离线重加权评估。决策与标注抽样写入 checkpoint 目录的
+`frontier-decisions.jsonl`、`label-decisions.jsonl` 对比日志。
+提示在正常调用结束后发布，阶段回滚丢弃暂存提示；
 提示可丢失，已提交的 URL 仍可由扫描器处理。发布失败不撤销已提交数据；
 completed 的学习标签与 skipped/deferred 区分处理，不能把一次正常提交本身当成成功标签。
 
-当前 [policy](../config/topic-learning-policy.json) 为 `mode: disabled`：按 ID 高召回扫描并共用 fast 抓取，不启用模型准入或训练。
-Learning rollout 的 F0 与 Gate A–E 尚未评估；算法和实验约束见
-[Learning 设计](learning-link-value-and-adaptive-frontier-design.md)，进程、通信和队列所有权以本文为准。
+默认参数由 [policy](../config/topic-learning-policy.json) 定义，实际加载状态以服务 API 为准；编码器文件缺失时学习关闭，
+所有网页链接按冷启动准入。进程、通信和队列所有权以本文为准。
 
 ## Capture、render 与 frontend
 
-Capture 内容由 package 显式调用 SDK `archive`（含 `archive.store_artifact`）写入。manual GET/POST 通过 router 的
-API、CLI、seed 不直接构造正文持久化流程。
+Capture 内容由 package 显式调用 SDK `archive`（含 `archive.store_artifact`）写入。manual GET/POST 先保存显式 Capture
+请求，再由 `CaptureRequestRunner` 经 router 的 `process_url(request)` 执行；API、CLI、seed 不直接构造正文持久化流程。
+显式请求、seed 与 frontier 不使用另一套分析开关或独立归档入口；返回 page 时均由宿主完成通用分析。
+显式 GET 共用处理事实、apex 计数和自动生成判断，POST 不进入普通 GET sweep。
+
+关闭后台 crawl 的 manual mode 仍运行显式 Capture 的到期重试和 workflow；它关闭的是普通 frontier/periodic 后台驱动，
+不是停止全部 coordinator 工作。deferred 请求保存下次运行时间并以 pending 回执返回，不能将 pending 当成已归档成功。
+显式请求结算失败只有在最终请求状态提交成功后，才形成 `result.status=settlement_failed`、请求 state=failed 的终态，
+不新增 `GetUrlErrorKind`，也不虚构 processing 事实。若最终提交也失败，以实际落库状态为准；启动恢复把遗留 running 改为
+indeterminate，不自动重新执行。已 failed 或 indeterminate 的实时 POST 不自动重发；这不禁止读取已归档 POST 的离线回放。
+非 2xx 的预期执行失败仍返回已有请求回执，见 [G1](g1-single-url-archive.md)。
 
 `archive.store(response, *, if_changed=False)` 接受 `FetchedResponse`，
 由宿主唯一第一方 `CaptureWriter` 保存。它始终返回 `ArchiveStoreResult(capture, created)`，默认无条件新增 Capture；
-`if_changed=True` 在相同 URL/request identity 下加锁，比较规范化后的 request/response bytes、content type、status
+`if_changed=True` 在相同 URL/request identity 下加锁，比较规范化后的 request/response bytes、content type、status、url_kind
 和 final URL，相同则返回原 `CaptureRef` 与 `created=False`。默认 process 的 fetch 和 archive hooks 分开执行，
 archive hook 在 fetch 后、后处理/解码/发现前调用同一保存入口；移除 archive hook 即不创建成功 Capture。
 整个 archive SDK 操作完成后提交，锁保持到提交；Artifact bytes 按内容身份去重并在数据库提交前满足存储持久化要求。
 `archive.stage_failure` 在 SDK 返回前独立落库并累计 apex 错误计数；本次已新建 Capture 就标记该行，
 否则另建失败 Capture，不改写去重复用的历史成功。子请求回执不覆盖根请求的失败结算，validation/lifecycle 不保存失败回执。
+
+SDK HTTP 达到重定向上限时抛出 `RedirectLimitError`（`httpx.TooManyRedirects` 子类，不是传输错误），
+其 `partial_response` 携带原获取请求身份、最后收到的响应元信息及实际已读字节；`request` 是尚未发送的下一跳。
+中间重定向正文不读取，因此空字节不证明服务端实体为空。默认获取 hook 用这份响应登记独立失败，
+对选中的 GET 记录获取失败，返回 `failed(runtime_error, reason_code="too_many_redirects")`，
+不进入后续页面分析或该错误的未知故障诊断。自定义脚本处理异常时也应传入真实 `partial_response`，
+不能用 `None` 或历史 Capture 代替；其他未识别的请求/程序异常仍向宿主传播。
 
 `FetchedResponse.finished_at/elapsed_ns` 由 SDK HTTP 的实际请求至完整 body 读取、或 browser 的导航至页面快照完成测得，
 不包含配额等待、解析、转换和入库。获取后的处理或 postprocess hook 使用 `with_content()` 转换内容并保留获取时的时间，writer 由此编码 Capture ID。
@@ -362,9 +419,12 @@ activation 不运行构建。没有 release manifest 表、旧版本保留期或
 JSON 参数，可返回普通 JSON 值或 `FrontendActionResult`，action 在该 package 的 Cell 中按 FIFO 执行。非 current 静态请求返回 410，
 action 返回 409；失败或 action outcome indeterminate 不触发自动重试。激活结果明确后清理非 current 文件，失败遗留由显式维护回收。
 GET/HEAD `/_read/{path}` 直接调用 `frontend.read(path=..., query=...)`，返回 `RenderResult` 的本地 HTML/JSON/媒体字节。
-不要求 Capture；业务表与 Artifact 可直接服务前端。read 与 action 共用 revision/FIFO/事务生命周期，read 约定不修改数据、不回源；
+不要求 Capture；业务表与 Artifact 可直接服务前端。read 与 action 共用 revision 和调用清理，read 不进入写调用 FIFO，约定不修改数据、不回源；
 非 current read 返回 409。动态结果使用 no-store，资源保留路径包含 `_read`。
-Package 0 使用 `deployment`，应用取得 leadership 后在启动时重新物化文件；静态响应使用 `no-store` 且不发送 ETag，避免跨部署复用旧内容。
+脚本/返回值合同错误为 502，执行超时为 504，Cell/宿主处理/结算失败为 503；真实 revision 冲突和不可用原因仍分别处理。
+action 的超时保留 504 + `action_outcome_indeterminate`，Cell/宿主/结算失败保留 503 + 同一 detail，不能据此自动重试写操作。
+Package 0 首次修复发布前使用 `deployment`，应用取得 leadership 后在启动时重新物化文件；该 revision 的静态响应使用 `no-store` 且不发送 ETag。
+修复发布后使用数据库记录的 Git OID，与其他 package 共用 revision 与缓存规则。
 
 SDK 的 HTML、JSON、text 默认管线和
 [Template Tree](template-tree-codec-contract-reference.md) 仍可按需使用。Template Tree 提供 HTML template

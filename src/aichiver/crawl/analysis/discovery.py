@@ -1,156 +1,101 @@
 from __future__ import annotations
 
 from urllib.parse import urljoin, urlsplit
+from contextlib import nullcontext
+from dataclasses import replace
+from typing import TYPE_CHECKING, Callable
 
 from selectolax.parser import HTMLParser
 
-from aichiver.capture.base import is_html_content_type
 from aichiver.http_content_encoding import ContentDecodingError
-from aichiver.learning.discovery.asset_scoring import score_asset
-from aichiver.learning.discovery.link_features import extract_html_link_features
+from aichiver.db.enums import UrlKind
 from aichiver.parsing.html import parse_html
+from aichiver.parsing.text_encoding import decode_document
 from aichiver.parsing.links import (
     ExtractedAsset,
     ExtractedLink,
     extract_document_references,
 )
-from aichiver.url_identity import canonical_wire_url
+from aichiver.url_identity import UrlIdentity, url_identity
+from aichiver.url_kinds import is_page_response
 
-from site_package_sdk.learning import KeywordMatcherSnapshot
 from site_package_sdk.results import ProcessUrlResult
-from .learning_status import (
-    operation_keyword_matcher,
-    operation_learning_snapshot,
-    operation_predicts,
-)
-from .page_value import source_page_score as _source_page_score
-from site_package_sdk.state import (
-    FeatureVector,
-    HtmlLinkReference,
-    UrlCandidate,
-    UrlProcessState,
-)
+from site_package_sdk.state import DiscoveredLinkReference, FetchRequest
+from .page_value import PageObservation, observe_page_value
+
+if TYPE_CHECKING:
+    from aichiver.packages.context.base import DirectOperationContext
 
 
-def decode_page(
-    context: object,
-    state: UrlProcessState,
-) -> UrlProcessState | ProcessUrlResult:
-    response = state.response
-    assert response is not None
-    if not is_html_content_type(response.content_type):
-        state.decoded_text = None
-        state.document = None
-        return state
-    charset = _charset(response.content_type) or "utf-8"
-    try:
-        body = response.decoded_body()
-    except ContentDecodingError as exc:
-        context.stages.call("archive.stage_failure", lambda: context.archive.stage_failure(
-            state.fetch_request, error_kind="content_decoding_error",
-            error_message=str(exc), response=response,
-        ))
-        return ProcessUrlResult.failed("content_decoding_error")
-    try:
-        decoded = body.decode(charset)
-    except (LookupError, UnicodeDecodeError):
-        decoded = body.decode("utf-8", errors="replace")
-    state.decoded_text = decoded
-    state.document = parse_html(decoded)
-    return state
-
-
-def discover_links(
-    context: object,
-    state: UrlProcessState,
-) -> UrlProcessState:
-    response = state.response
-    assert response is not None
-    if state.document is None or state.decoded_text is None:
-        return state
-
-    source_page_score = _source_page_score(state)
-    base_url = _document_base(response.final_url, state.document)
-    extracted = extract_document_references(
-        base_url,
-        state.decoded_text,
-        document=state.document,
-    )
-    snapshot = operation_learning_snapshot(context.learning)
-    matcher = operation_keyword_matcher(snapshot)
-    html = _html_references(
-        extracted.html_links,
-        source_page_score=source_page_score,
-        matcher=matcher,
-        extract_features=operation_predicts(snapshot),
-    )
-    discovery = context.stages.call("urls.submit_discovered_html", lambda: context.urls.submit_discovered_html(html))
-    state.submission_results.extend(discovery.submissions)
-
-    assets = _asset_candidates(
-        extracted.assets,
-        source_page_score=source_page_score,
-        matcher=matcher,
-    )
-    if assets:
-        state.submission_results.extend(context.stages.call("urls.submit_many", lambda: context.urls.submit_many(assets)))
-    return state
-
-
-def _html_references(
-    links: tuple[ExtractedLink, ...],
-    *,
-    source_page_score: int | None,
-    matcher: KeywordMatcherSnapshot | None,
-    extract_features: bool,
-) -> tuple[HtmlLinkReference, ...]:
-    result: list[HtmlLinkReference] = []
-    for link in links:
-        canonical = _canonical_or_none(link.target_url)
-        if canonical is None:
-            continue
-        features = FeatureVector(())
-        if extract_features:
-            extracted = extract_html_link_features(
-                link,
-                source_direct_score=source_page_score,
-                matcher=matcher,
+def process_page(
+    context: DirectOperationContext, result: ProcessUrlResult, *, observe=nullcontext,
+) -> tuple[ProcessUrlResult, PageObservation | None]:
+    if result.outcome != "completed":
+        return result, None
+    response = result.page
+    if not 200 <= response.status_code < 300:
+        return replace(ProcessUrlResult.failed("http_error", reason_code=f"http_{response.status_code}"),
+                       captures=result.captures), None
+    if not is_page_response(response.url_kind, response.effective_mime_type or response.content_type):
+        return replace(result, page=None), None
+    with observe("decode"):
+        try:
+            body = response.decoded_body()
+        except ContentDecodingError as exc:
+            request = FetchRequest(
+                response.requested_url, method=response.request_method,
+                body=response.request_body or b"", content_type=response.request_content_type,
             )
-            features = FeatureVector(extracted.indices)
-        result.append(
-            HtmlLinkReference(canonical, features)
+            error_message = str(exc)
+            context.stages.call("archive.stage_failure", lambda: context.archive.stage_failure(
+                request, error_kind="content_decoding_error", error_message=error_message, response=response,
+            ))
+            return replace(ProcessUrlResult.failed("content_decoding_error"), captures=result.captures), None
+        decoded = decode_document(body, response.content_type).text
+        document = parse_html(decoded)
+    with observe("page_lineage"):
+        snapshot = context.learning.status_lineage()
+    learns = snapshot.frontier is not None
+    page = observe_page_value(
+        context, response, decoded, snapshot.keyword_matcher, tree=document, observe=observe,
+    ) if learns else None
+    base_url = _document_base(response.final_url, document)
+    with observe("link_extraction"):
+        extracted = extract_document_references(base_url, document, evidence="text" if learns else False)
+    with observe("link_references"):
+        references = _discovered_references(
+            extracted.ordered,
+            source_percentile=None if page is None else page.prediction.percentile,
+            check_cancelled=context.cancellation.raise_if_cancelled,
         )
-    return tuple(result)
+    with observe("link_submission"):
+        context.stages.call("urls.submit_discovered", lambda: context.urls.submit_identified_links(references))
+    return replace(result, page=None), page
 
 
-def _asset_candidates(
-    assets: tuple[ExtractedAsset, ...],
+def _discovered_references(
+    references: tuple[ExtractedLink | ExtractedAsset, ...],
     *,
-    source_page_score: int | None,
-    matcher: KeywordMatcherSnapshot | None,
-) -> list[UrlCandidate]:
-    result: list[UrlCandidate] = []
-    seen: set[str] = set()
-    source_score = 0 if source_page_score is None else source_page_score
-    for asset in assets:
-        canonical = _canonical_or_none(asset.target_url)
-        if canonical is None or canonical in seen:
+    source_percentile: float | None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> list[tuple[DiscoveredLinkReference, UrlIdentity]]:
+    result = []
+    for reference in references:
+        if check_cancelled is not None:
+            check_cancelled()
+        try:
+            identity = url_identity(reference.target_url)
+        except (TypeError, ValueError):
             continue
-        seen.add(canonical)
-        scored = score_asset(
-            asset,
-            source_direct_score=source_score,
-            matcher=matcher,
+        asset = isinstance(reference, ExtractedAsset)
+        dependency = asset and reference.presentation_dependency
+        kind = (UrlKind.ATTACHMENT if reference.kind == "attachment" else UrlKind.RESOURCE) if asset else UrlKind.PAGE
+        link = DiscoveredLinkReference(
+            identity.canonical_url, kind=kind, source_percentile=source_percentile,
+            anchor_text=(reference.semantic_text if asset else reference.anchor_text) or "",
+            presentation_dependency=dependency,
         )
-        result.append(
-            UrlCandidate(
-                canonical,
-                score=scored,
-                topic_score=scored,
-                one_hop_score=None,
-                uncertainty=0,
-            )
-        )
+        result.append((link, identity))
     return result
 
 
@@ -163,29 +108,9 @@ def _document_base(final_url: str, document: HTMLParser) -> str:
     return candidate if _is_http_url(candidate) else final_url
 
 
-def _canonical_or_none(value: str) -> str | None:
-    try:
-        return canonical_wire_url(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _is_http_url(value: str) -> bool:
     parts = urlsplit(value)
     return parts.scheme in {"http", "https"} and bool(parts.hostname)
 
 
-def _charset(content_type: str | None) -> str | None:
-    if content_type is None:
-        return None
-    for segment in content_type.split(";")[1:]:
-        name, separator, value = segment.partition("=")
-        if separator and name.strip().casefold() == "charset":
-            return value.strip().strip('"') or None
-    return None
-
-
-__all__ = [
-    "decode_page",
-    "discover_links",
-]
+__all__ = ["process_page"]

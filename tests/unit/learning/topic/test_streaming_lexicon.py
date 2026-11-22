@@ -18,7 +18,7 @@ def test_word_learning_survives_zero_teacher_weight_without_invented_topic_evide
     for _ in range(4):
         lexicon.observe("Aurora expedition arrives.", RELATED, weight=0.0)
     assert "aurora" in lexicon.active_terms()
-    row = next(row for row in lexicon.candidates() if row["term"] == "aurora")
+    row = next(row for row in lexicon.candidates()["items"] if row["term"] == "aurora")
     assert row["soft_support"] == row["independent_support"] == 0
     assert row["direct_score"] == 0
 
@@ -96,12 +96,12 @@ def test_soft_statistics_and_independent_statistics_are_distinct_and_signed():
     for _ in range(5):
         lexicon.observe("Aurora northern expedition.", RELATED)
         lexicon.observe("Casino roulette betting.", UNRELATED)
-    rows = {row["term"]: row for row in lexicon.candidates(100)}
+    rows = {row["term"]: row for row in lexicon.candidates(100)["items"]}
     assert rows["aurora"]["direct_score"] > 0
     assert rows["casino"]["direct_score"] < 0
     assert rows["aurora"]["independent_support"] == 0
     lexicon.observe("Aurora northern expedition.", (1.0, 0.0, 0.0), labeled=True)
-    row = next(row for row in lexicon.candidates(100) if row["term"] == "aurora")
+    row = next(row for row in lexicon.candidates(100)["items"] if row["term"] == "aurora")
     assert row["independent_support"] == 1
 
 
@@ -121,24 +121,6 @@ def test_propagation_reads_direct_scores_only_and_never_changes_evidence():
     assert scores["distant"] == 0
     assert dict(lexicon.scores()) == scores
     assert lexicon.to_payload() == before
-
-
-def test_new_words_affect_next_prediction_and_fusion_preserves_strong_weak_ratio():
-    lexicon = StreamingLexicon()
-    base = (0.2, 0.3, 0.5)
-    initial = lexicon.fuse(base, "aurora")
-    for _ in range(5):
-        lexicon.observe("Aurora northern expedition.", RELATED)
-        lexicon.observe("Casino roulette betting.", UNRELATED)
-    served = lexicon.fuse(base, "aurora")
-    assert initial.probabilities == base
-    assert served.probabilities[2] < base[2]
-    assert served.probabilities[0] / served.probabilities[1] == pytest.approx(2 / 3)
-    assert sum(served.probabilities) == pytest.approx(1)
-    previous = lexicon.fusion_weight
-    lexicon.update_fusion(served, (0.0, 0.0, 1.0))
-    assert lexicon.fusion_weight < previous
-    assert initial.probabilities == base
 
 
 def test_candidate_active_and_manual_capacities_and_expiry_are_real():
@@ -162,7 +144,37 @@ def test_candidate_active_and_manual_capacities_and_expiry_are_real():
     lexicon.review("kept", "veto")
     lexicon.observe("kept kept kept", RELATED)
     assert "kept" not in lexicon.to_payload()["terms"]
-    assert lexicon.candidates()[0]["status"] == "veto"
+    assert lexicon.candidates()["items"][0]["status"] == "veto"
+
+
+def test_candidate_window_keeps_all_manual_decisions_and_prioritizes_active_undecided():
+    lexicon = StreamingLexicon()
+    lexicon.observe("template", RELATED)
+    payload = lexicon.to_payload()
+    template = payload["terms"]["template"]
+    payload["terms"] = {
+        "active-alpha": {**template, "support": 10.0, "word_support": 10.0},
+        "active-zeta": {**template, "support": 10.0, "word_support": 10.0},
+        "candidate-high": {**template, "support": 100.0, "word_support": 0.0},
+    }
+    lexicon = StreamingLexicon.from_payload(payload)
+    for index in range(51):
+        lexicon.review(f"veto-{index:02d}", "veto")
+    lexicon.review("expired pin", "pin")
+    before = lexicon.to_payload()
+
+    result = lexicon.candidates(2)
+
+    manual = result["items"][:52]
+    assert result["candidate_total"] == 3
+    assert {row["term"] for row in manual} == {"expired pin", *(f"veto-{index:02d}" for index in range(51))}
+    assert all(row["status"] in {"pin", "veto"} and row["support"] == 0 for row in manual)
+    assert [row["term"] for row in result["items"][52:]] == ["active-alpha", "active-zeta"]
+    assert lexicon.candidates(0) == {"items": manual, "candidate_total": 3}
+    assert lexicon.candidates(100)["items"][-1]["term"] == "candidate-high"
+    assert lexicon.to_payload() == before
+    lexicon.review("veto-50", "clear")
+    assert "veto-50" not in {row["term"] for row in lexicon.candidates(0)["items"]}
 
 
 def test_checkpoint_roundtrip_keeps_aggregates_without_sample_history():

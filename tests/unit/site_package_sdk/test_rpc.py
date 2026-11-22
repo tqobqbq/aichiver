@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 from multiprocessing import Pipe
@@ -73,15 +74,55 @@ def test_module_functions_act_on_the_current_call_and_name_its_token():
         current.scratch()
 
 
-def test_learning_lineage_is_read_once_per_call():
-    lineage = LearningLineageSnapshot()
-    with sdk_call({"learning.status_lineage": lambda: lineage}) as fake:
-        assert learning.status_lineage() is lineage
-        assert learning.status_lineage() is lineage
-    assert fake.names() == ["learning.status_lineage"]
+def test_sync_and_async_lineage_reads_both_reach_the_host():
+    from site_package_sdk.aio import learning as async_learning
+
     with sdk_call({"learning.status_lineage": LearningLineageSnapshot}) as fake:
-        assert learning.status_lineage() is not lineage
-    assert fake.names() == ["learning.status_lineage"]
+        first = learning.status_lineage()
+        second = learning.status_lineage()
+        third = asyncio.run(async_learning.status_lineage())
+    assert first == second == third
+    assert first is not second
+    assert fake.names() == ["learning.status_lineage"] * 3
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_bound_entry_task_is_released_even_when_it_fails(fail):
+    host, child = Pipe()
+    client = RpcClient(child)
+    call = _call(allow_task_forks=False)
+
+    async def invoke():
+        client.start_call(call)
+        with bind_call(call):
+            try:
+                with client.bind_task(call):
+                    assert client.task_call() is call
+                    if fail:
+                        raise ValueError("entry failed")
+                    await client.finish_call(call)
+            except ValueError:
+                assert fail
+            with pytest.raises(RuntimeError, match="sequentially in the entry task"):
+                client.task_call()
+
+    try:
+        asyncio.run(invoke())
+    finally:
+        host.close()
+        child.close()
+
+
+def test_sync_and_async_discovery_materialize_iterables_before_rpc():
+    from site_package_sdk import DiscoverySubmissionResult, DiscoveredLinkReference, urls
+    from site_package_sdk.aio import urls as async_urls
+
+    link = DiscoveredLinkReference("https://example.com/item", source_percentile=0.9)
+    result = DiscoverySubmissionResult(())
+    with sdk_call({"urls.submit_discovered": lambda links: result}) as fake:
+        assert urls.submit_discovered(item for item in [link]) is result
+        assert asyncio.run(async_urls.submit_discovered(item for item in [link])) is result
+    assert [args for _, args, _ in fake.calls] == [((link,),), ((link,),)]
 
 
 def test_threads_of_one_call_cannot_mix_requests_and_replies():

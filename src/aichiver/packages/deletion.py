@@ -3,7 +3,7 @@
 from __future__ import annotations
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
-from aichiver.db.models import ApexDomain, CrawlPlan, LlmJob, SiteAiPackage
+from aichiver.db.models import ApexDomain, CrawlPlan, LlmConversation, LlmConversationMessage, AuthoringWorkflow, SiteAiPackage
 from aichiver.authoring.state import UNFINISHED_JOB_STATES, WorkflowConflict, WorkflowNotFound
 
 
@@ -36,10 +36,10 @@ def delete_package_facts(db: Session, package_id: int) -> tuple[int, ...]:
     if any(plan.enabled for plan in plans):
         raise WorkflowConflict("package has an enabled plan; disable it first")
     unfinished = db.scalar(
-        select(LlmJob.id)
+        select(AuthoringWorkflow.id)
         .where(
-            LlmJob.target_package_id == package_id,
-            LlmJob.state.in_(UNFINISHED_JOB_STATES),
+            AuthoringWorkflow.target_package_id == package_id,
+            AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES),
         )
         .limit(1)
     )
@@ -48,9 +48,19 @@ def delete_package_facts(db: Session, package_id: int) -> tuple[int, ...]:
             "package has an unfinished authoring job; finish it first"
         )
     job_ids = tuple(
-        db.scalars(select(LlmJob.id).where(LlmJob.target_package_id == package_id))
+        db.scalars(select(AuthoringWorkflow.id).where(AuthoringWorkflow.target_package_id == package_id))
     )
-    db.execute(delete(LlmJob).where(LlmJob.target_package_id == package_id))
+    conversation_ids = tuple(db.scalars(select(AuthoringWorkflow.conversation_id).where(
+        AuthoringWorkflow.target_package_id == package_id,
+    ).distinct()))
+    db.execute(delete(LlmConversationMessage).where(LlmConversationMessage.job_id.in_(job_ids)))
+    # Keep the tiny terminal LLM ledger: deleting IDs above the completed prefix
+    # would turn its next-position test into a gap. No unfinished workflow survives here.
+    db.execute(delete(AuthoringWorkflow).where(AuthoringWorkflow.target_package_id == package_id))
+    db.execute(delete(LlmConversation).where(
+        LlmConversation.id.in_(conversation_ids),
+        ~select(AuthoringWorkflow.id).where(AuthoringWorkflow.conversation_id == LlmConversation.id).exists(),
+    ))
     db.delete(package)
     db.flush()
     return job_ids

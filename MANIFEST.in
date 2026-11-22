@@ -1,0 +1,5 @@
+include native/*.h native/*.cc
+recursive-include native/net *.h
+recursive-include native/web_encoding *.toml *.lock *.rs
+recursive-include third_party/chromium *.json *.txt LICENSE *.cc *.h
+include third_party/web_encoding/NOTICE.txt

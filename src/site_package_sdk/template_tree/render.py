@@ -65,8 +65,9 @@ def _render_plan_into(plan: Plan, ops: tuple[RenderStep, ...], record: dict, out
                     break
         elif step.kind == "scope":
             start = pos
-            pos = _render_plan_into(plan, step.child, record, out, spans, pos)
-            if spans is not None and (step.assert_depth != "deep" or not step.extract):
+            stores = step.assert_depth == "deep" and step.extract
+            pos = _render_plan_into(plan, step.child, record if stores else {}, out, spans, pos)
+            if spans is not None and not stores:
                 spans.append(RenderedSpan(step.field, "scope", start, pos))
         elif step.kind == "field":
             start = pos

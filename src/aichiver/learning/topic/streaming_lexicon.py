@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 
 import regex
 
-from aichiver.extract.primitives.lexical import grapheme_spans, lexical_words, normalize_text, term_occurrence_spans
+from aichiver.extract.primitives.lexical import grapheme_spans, lexical_words, normalize_text
 from aichiver.learning.topic.term_tokens import MAX_TERM_BYTES, MAX_TERM_CODEPOINTS, tokenize_text
 
 
@@ -44,9 +44,6 @@ class LexiconParameters:
     min_cohesion: float = 0.15
     soft_weight: float = 0.2
     propagation_weight: float = 0.35
-    initial_fusion_weight: float = 0.15
-    max_fusion_weight: float = 0.5
-    fusion_learning_rate: float = 0.05
 
     def __post_init__(self) -> None:
         for name in (
@@ -65,10 +62,6 @@ class LexiconParameters:
         for name in ("min_cohesion", "soft_weight", "propagation_weight"):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f"{name} must be in 0..1")
-        if not 0 <= self.initial_fusion_weight <= self.max_fusion_weight <= 1:
-            raise ValueError("invalid fusion weight bounds")
-        if not 0 < self.fusion_learning_rate <= 1:
-            raise ValueError("invalid fusion learning rate")
 
 
 @dataclass(slots=True)
@@ -85,16 +78,6 @@ class _Term:
     neighbors: dict[str, float] = field(default_factory=dict)
     split: tuple[str, str] | None = None
     active: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class LexiconPrediction:
-    """A transient served prediction, sufficient for online fusion feedback."""
-
-    base_probabilities: Probabilities
-    probabilities: Probabilities
-    lexical_score: float
-    fusion_weight: float
 
 
 @dataclass(slots=True)
@@ -128,11 +111,6 @@ class StreamingLexicon:
         self.soft_exposure: Probabilities = _ZERO
         self.labeled_exposure: Probabilities = _ZERO
         self.observations = 0
-        self.fusion_weight = self.parameters.initial_fusion_weight
-        self.fusion_feedback_count = 0
-        self.fusion_feedback_weight = 0.0
-        self.base_error_sum = 0.0
-        self.fused_error_sum = 0.0
         self._active_cache: tuple[str, ...] = ()
         self._scores_cache: tuple[tuple[str, float], ...] | None = None
         self._score_lookup: dict[str, float] = {}
@@ -246,49 +224,6 @@ class StreamingLexicon:
         self._score_lookup = dict(result)
         return self._scores_cache
 
-    def fuse(self, probabilities: Probabilities, text: str) -> LexiconPrediction:
-        matched = {span.term for span in term_occurrence_spans(text, self.active_terms())}
-        return self.fuse_terms(probabilities, matched)
-
-    def fuse_terms(self, probabilities: Probabilities, terms: Iterable[str]) -> LexiconPrediction:
-        base = _probabilities(probabilities)
-        self.scores()
-        scores = self._score_lookup
-        values = sorted(
-            (scores[term] for term in set(terms) if term in scores),
-            key=lambda value: (-abs(value), value),
-        )[:4]
-        lexical_score = _clip(sum(values) / max(1, len(values)), 2.0)
-        related = base[0] + base[1]
-        if not lexical_score or related <= 0.0 or related >= 1.0:
-            final = base
-        else:
-            adjusted = _sigmoid(math.log(related / (1.0 - related)) + self.fusion_weight * lexical_score)
-            final = (adjusted * base[0] / related, adjusted * base[1] / related, 1.0 - adjusted)
-        return LexiconPrediction(base, final, lexical_score, self.fusion_weight)
-
-    def update_fusion(
-        self, prediction: LexiconPrediction, target: Probabilities, *, weight: float = 1.0,
-    ) -> None:
-        """Only independent feedback may calibrate the served fusion."""
-
-        target = _probabilities(target)
-        weight = _weight(weight)
-        if not weight:
-            return
-        expected = target[0] + target[1]
-        served = prediction.probabilities[0] + prediction.probabilities[1]
-        base = prediction.base_probabilities[0] + prediction.base_probabilities[1]
-        self.base_error_sum += weight * (base - expected) ** 2
-        self.fused_error_sum += weight * (served - expected) ** 2
-        self.fusion_feedback_count += 1
-        self.fusion_feedback_weight += weight
-        gradient = (served - expected) * prediction.lexical_score
-        self.fusion_weight = max(0.0, min(
-            self.parameters.max_fusion_weight,
-            self.fusion_weight - self.parameters.fusion_learning_rate * weight * gradient,
-        ))
-
     def review(self, term: str, decision: str) -> None:
         term = _term(term)
         if decision not in {"pin", "veto", "clear"}:
@@ -317,14 +252,14 @@ class StreamingLexicon:
         self._prune()
         self._select_active()
 
-    def candidates(self, limit: int = 50) -> list[dict[str, object]]:
+    def candidates(self, limit: int = 50) -> dict[str, object]:
         direct = self.direct_scores()
         scores = dict(self.scores())
-        rows = []
+        manual, candidates = [], []
         for term in set(self.terms) | set(self.decisions):
             state = self.terms.get(term, _Term())
             decision = self.decisions.get(term)
-            rows.append({
+            (manual if decision else candidates).append({
                 "term": term,
                 "status": decision or ("active" if state.active else "candidate"),
                 "support": state.support,
@@ -336,10 +271,14 @@ class StreamingLexicon:
                 "direct_score": direct.get(term, 0.0),
                 "score": scores.get(term, direct.get(term, 0.0)),
             })
-        rows.sort(key=lambda row: (
-            row["status"] not in {"pin", "veto"}, -float(row["support"]), str(row["term"]),
+        manual.sort(key=lambda row: (-float(row["support"]), str(row["term"])))
+        candidates.sort(key=lambda row: (
+            row["status"] != "active", -float(row["support"]), str(row["term"]),
         ))
-        return rows[:max(0, min(int(limit), 1_000))]
+        return {
+            "items": manual + candidates[:max(0, min(int(limit), 1_000))],
+            "candidate_total": len(candidates),
+        }
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -351,17 +290,11 @@ class StreamingLexicon:
             "soft_exposure": self.soft_exposure,
             "labeled_exposure": self.labeled_exposure,
             "observations": self.observations,
-            "fusion_weight": self.fusion_weight,
-            "fusion_feedback_count": self.fusion_feedback_count,
-            "fusion_feedback_weight": self.fusion_feedback_weight,
-            "base_error_sum": self.base_error_sum,
-            "fused_error_sum": self.fused_error_sum,
         }
 
     def status_snapshot(self) -> dict[str, object]:
         """Bounded aggregate health metrics; byte accounting is not heap RSS."""
         active = self.active_terms()
-        weight = self.fusion_feedback_weight
         return {
             "observations": self.observations,
             "candidate_count": len(self.terms),
@@ -378,11 +311,6 @@ class StreamingLexicon:
             "decision_bytes_limit": self.parameters.decision_bytes,
             "soft_exposure": self.soft_exposure,
             "independent_exposure": self.labeled_exposure,
-            "fusion_weight": self.fusion_weight,
-            "fusion_feedback_count": self.fusion_feedback_count,
-            "fusion_feedback_weight": weight,
-            "base_related_brier": self.base_error_sum / weight if weight else None,
-            "fused_related_brier": self.fused_error_sum / weight if weight else None,
             "bytes_kind": "encoded-state-accounting",
         }
 
@@ -393,18 +321,10 @@ class StreamingLexicon:
         result = cls(LexiconParameters(**payload["parameters"]), anchor_scores=payload["anchors"])
         for name in ("soft_exposure", "labeled_exposure"):
             setattr(result, name, _masses(payload[name]))
-        for name in ("observations", "fusion_feedback_count"):
-            value = payload[name]
-            if not isinstance(value, int) or value < 0:
-                raise ValueError(f"invalid {name}")
-            setattr(result, name, value)
-        for name in ("fusion_weight", "fusion_feedback_weight", "base_error_sum", "fused_error_sum"):
-            value = _finite(payload[name])
-            if value < 0:
-                raise ValueError(f"invalid {name}")
-            setattr(result, name, value)
-        if result.fusion_weight > result.parameters.max_fusion_weight:
-            raise ValueError("invalid fusion weight")
+        observations = payload["observations"]
+        if not isinstance(observations, int) or observations < 0:
+            raise ValueError("invalid observations")
+        result.observations = observations
         decisions = {_term(term): decision for term, decision in payload["decisions"].items()}
         if any(decision not in {"pin", "veto"} for decision in decisions.values()):
             raise ValueError("invalid manual word decision")
@@ -664,8 +584,8 @@ def _entropy(counts: Mapping[str, float]) -> float:
 
 def _term(value: str) -> str:
     normalized = normalize_text(value, preserve_newlines=True)
-    if not normalized or "\n" in normalized or not _CONTENT.search(normalized):
-        raise ValueError("word must contain letters or numbers and no line break")
+    if not normalized or "\n" in normalized:
+        raise ValueError("word must be nonempty and contain no line break")
     if len(normalized) > MAX_TERM_CODEPOINTS or len(normalized.encode("utf-8")) > MAX_TERM_BYTES:
         raise ValueError("word exceeds its size bound")
     return normalized

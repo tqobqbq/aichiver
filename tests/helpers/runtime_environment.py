@@ -38,7 +38,7 @@ class BasicEnvironment:
         self._cancel = cancel or (lambda: None)
 
     @contextmanager
-    def operation(self, invocation, cancellation, admit, observations):
+    def operation(self, invocation, cancellation, admit, observations, *, before_commit=None):
         self._record("open")
         with TemporaryDirectory(prefix="aichiver-test-call-") as scratch:
             context = SimpleNamespace(
@@ -49,10 +49,13 @@ class BasicEnvironment:
                 resources=Path(scratch),
                 host=self._serve,
                 packages=SimpleNamespace(can_admit_url=lambda url: admit([url])[0]),
+                stages=SimpleNamespace(call=lambda method, invoke: invoke()),
             )
             try:
                 yield context
                 if invocation.commit:
+                    if before_commit is not None:
+                        before_commit(context)
                     with cancellation.commit_scope():
                         self._record("commit")
             finally:

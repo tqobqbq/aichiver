@@ -35,8 +35,8 @@ def test_hybrid_candidate_extracts_varying_text_without_freezing_training_labels
 
     training = [_structural_envelope_page(0), _structural_envelope_page(1)]
     heldout = _structural_envelope_page(2, accidental="HELDOUT")
-    forward = _hybrid_structural_templates([tokenize(html) for html in training], ["", ""])
-    reverse = _hybrid_structural_templates([tokenize(html) for html in reversed(training)], ["", ""])
+    forward = _hybrid_structural_templates([tokenize(html) for html in training], ["", ""], dense=None)
+    reverse = _hybrid_structural_templates([tokenize(html) for html in reversed(training)], ["", ""], dense=None)
 
     assert forward
     assert [to_codec_html(template) for template in forward] == [
@@ -83,8 +83,8 @@ def test_hybrid_keyed_row_candidate_refines_all_direct_text_cells() -> None:
         page(2, height="6 ft 10 in", weight="240 lb"),
     ]
     heldout = page(3, height="6 ft 9 in", weight="230 lb")
-    forward = _hybrid_structural_templates([tokenize(html) for html in training], ["", ""])
-    reverse = _hybrid_structural_templates([tokenize(html) for html in reversed(training)], ["", ""])
+    forward = _hybrid_structural_templates([tokenize(html) for html in training], ["", ""], dense=None)
+    reverse = _hybrid_structural_templates([tokenize(html) for html in reversed(training)], ["", ""], dense=None)
 
     assert [to_codec_html(template) for template in forward] == [
         to_codec_html(template) for template in reverse
@@ -289,6 +289,7 @@ def test_hybrid_contextual_keyed_boundary_spans_rich_gap_and_right_literal() -> 
 
 
 def test_hybrid_k5_dense_refinement_is_order_invariant() -> None:
+    from site_package_sdk.template_tree.induce.anchors import _anchor_envelope_templates
     from site_package_sdk.template_tree.induce.hybrid_refinement import _hybrid_structural_templates
     from site_package_sdk.template_tree.lex import tokenize
 
@@ -307,8 +308,15 @@ def test_hybrid_k5_dense_refinement_is_order_invariant() -> None:
         )
         for index in range(5)
     ]
-    forward = _hybrid_structural_templates([tokenize(page) for page in pages], [""] * 5)
-    reverse = _hybrid_structural_templates([tokenize(page) for page in reversed(pages)], [""] * 5)
+    token_pages = [tokenize(page) for page in pages]
+    reverse_pages = list(reversed(token_pages))
+    urls = [""] * 5
+    forward = _hybrid_structural_templates(
+        token_pages, urls, dense=_anchor_envelope_templates(token_pages, urls)[0]
+    )
+    reverse = _hybrid_structural_templates(
+        reverse_pages, urls, dense=_anchor_envelope_templates(reverse_pages, urls)[0]
+    )
 
     assert forward
     assert [to_codec_html(template) for template in forward] == [

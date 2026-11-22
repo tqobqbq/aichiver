@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=68", "wheel", "setuptools-rust>=1.12,<2"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,6 +9,7 @@ description = "Python-first archival crawler for forums, blogs, and personal sit
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+  "migagent>=0.2,<0.3",
   "fastapi>=0.141.1,<1.0",
   "uvicorn[standard]>=0.30,<1.0",
   "sqlalchemy>=2.0,<3.0",
@@ -17,20 +18,22 @@ dependencies = [
   "httpx>=0.27,<1.0",
   "idna>=3.7,<4.0",
   "selectolax>=0.3.26,<1.0",
+  "html5lib>=1.1,<2.0",
   "pydantic>=2.7,<3.0",
   "pydantic-settings>=2.2,<3.0",
-  "jsonschema>=4.23,<5.0",
   "xxhash>=3.5,<4.0",
   "regex>=2024.11,<2027",
   "PyICU>=2.13,<3",
   "tldextract>=5.1,<6.0",
   "brotli>=1.1,<2.0",
-  "charset-normalizer>=3.3,<4.0",
   "zstandard>=0.22,<1.0",
+  "numpy>=2.1,<3",
+  "model2vec>=0.10,<1.0",
 ]
 
 [project.optional-dependencies]
 dev = [
+  "jsonschema>=4.23,<5.0",
   "cryptography>=42.0,<47.0",
   "pytest>=8.0,<9.0",
 ]
@@ -43,9 +46,20 @@ aichiver = "aichiver.main:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
+license-files = ["third_party/chromium/upstream/LICENSE", "third_party/web_encoding/NOTICE.txt"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"aichiver.package_ui" = ["assets/*"]
+
+[[tool.setuptools-rust.ext-modules]]
+target = "aichiver._web_encoding"
+path = "native/web_encoding/Cargo.toml"
+binding = "PyO3"
+args = ["--locked", "--target-dir", "build/rust"]
+debug = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

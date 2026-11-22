@@ -1,11 +1,8 @@
 """One shared, short-lived read model for operator display counts.
 
-Display counts are scale numbers rendered on the overview and crawl pages.
-They are never an input to a decision: commits, job state, plan eligibility,
-archive results and review epochs keep reading live facts.  Because nothing
-depends on them, one aggregate is computed at most once per TTL window and the
-instant it actually ran travels with it, so a page can never present a stale
-number as freshly measured.
+URL scale comes from PostgreSQL's last table-size estimate; unavailable
+statistics remain unknown. Small control tables retain exact counts. None of
+these display values participates in scheduling or other business decisions.
 """
 
 from __future__ import annotations
@@ -15,12 +12,12 @@ from datetime import UTC, datetime
 from threading import Lock
 from time import monotonic
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.orm import Session
 
 from aichiver.authoring.state import TERMINAL_JOB_STATES
-from aichiver.db.models import ApexDomain, GetUrl, GetUrlState, LlmJob, SiteAiPackage
-from aichiver.packages.routing import APEX_WAITING, PACKAGE_PROCESSABLE
+from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
+from aichiver.packages.routing import APEX_WAITING, PACKAGE_STATE
 from aichiver.time import unix_seconds
 
 DISPLAY_COUNTS_TTL_SECONDS = 60.0
@@ -28,15 +25,15 @@ DISPLAY_COUNTS_TTL_SECONDS = 60.0
 
 @dataclass(frozen=True, slots=True)
 class DisplayCounts:
-    """Operator-facing scale counts and the instant they were measured."""
+    """Operator-facing scale counts and the instant they were read."""
 
     computed_at: datetime
-    frontier_total: int
-    frontier_suppressed: int
-    frontier_failed: int
+    frontier_estimated_total: int | None
     package_total: int
-    active_package_count: int
-    updating_package_count: int
+    ready_package_count: int
+    waiting_package_count: int
+    modifying_package_count: int
+    unavailable_package_count: int
     waiting_apex_count: int
     unfinished_job_count: int
 
@@ -44,18 +41,17 @@ class DisplayCounts:
         return {
             "computed_at": unix_seconds(self.computed_at),
             "frontier": {
-                "total": self.frontier_total,
-                "eligible": self.frontier_total - self.frontier_suppressed,
-                "suppressed": self.frontier_suppressed,
-                "failed": self.frontier_failed,
+                "estimated_total": self.frontier_estimated_total,
             },
             "site_ai_packages": {
                 "total": self.package_total,
-                "active": self.active_package_count,
-                "updating": self.updating_package_count,
+                "ready": self.ready_package_count,
+                "waiting": self.waiting_package_count,
+                "modifying": self.modifying_package_count,
+                "unavailable": self.unavailable_package_count,
                 "waiting_apex": self.waiting_apex_count,
             },
-            "llm_jobs": {"unfinished": self.unfinished_job_count},
+            "authoring_workflows": {"unfinished": self.unfinished_job_count},
         }
 
 
@@ -66,42 +62,42 @@ def _scalar_count(entity: object, *conditions: object):
 
 
 def compute_display_counts(db: Session) -> DisplayCounts:
-    """Aggregate every display count in one round trip, without caching."""
+    """Read display counts in one round trip without scanning URL/Capture tables."""
 
-    frontier = (
+    frontier_estimate = literal_column(
+        "(SELECT CASE WHEN reltuples >= 0 THEN reltuples::bigint END "
+        "FROM pg_catalog.pg_class WHERE oid = 'get_urls'::regclass)"
+    )
+    states = select(PACKAGE_STATE.label("state")).select_from(SiteAiPackage).subquery()
+    packages = (
         select(
-            func.count(GetUrl.id).label("total"),
-            func.count(GetUrlState.url_id)
-            .filter(GetUrlState.suppression_reason.is_not(None))
-            .label("suppressed"),
-            func.count(GetUrlState.url_id)
-            .filter(GetUrlState.last_processing_error_kind.is_not(None))
-            .label("failed"),
+            func.count().label("total"),
+            *(func.count().filter(states.c.state == state).label(state)
+              for state in ("ready", "waiting", "modifying", "unavailable")),
         )
-        .select_from(GetUrl)
-        .outerjoin(GetUrlState, GetUrlState.url_id == GetUrl.id)
+        .select_from(states)
         .subquery()
     )
     row = db.execute(
         select(
-            frontier.c.total,
-            frontier.c.suppressed,
-            frontier.c.failed,
-            _scalar_count(SiteAiPackage),
-            _scalar_count(SiteAiPackage, PACKAGE_PROCESSABLE),
-            _scalar_count(SiteAiPackage, ~PACKAGE_PROCESSABLE),
+            frontier_estimate,
+            packages.c.total,
+            packages.c.ready,
+            packages.c.waiting,
+            packages.c.modifying,
+            packages.c.unavailable,
             _scalar_count(ApexDomain, APEX_WAITING),
-            _scalar_count(LlmJob, LlmJob.state.not_in(TERMINAL_JOB_STATES)),
-        )
+            _scalar_count(AuthoringWorkflow, AuthoringWorkflow.state.not_in(TERMINAL_JOB_STATES)),
+        ).select_from(packages)
     ).one()
     return DisplayCounts(
         computed_at=datetime.now(UTC),
-        frontier_total=int(row[0]),
-        frontier_suppressed=int(row[1]),
-        frontier_failed=int(row[2]),
-        package_total=int(row[3]),
-        active_package_count=int(row[4]),
-        updating_package_count=int(row[5]),
+        frontier_estimated_total=None if row[0] is None else int(row[0]),
+        package_total=int(row[1]),
+        ready_package_count=int(row[2]),
+        waiting_package_count=int(row[3]),
+        modifying_package_count=int(row[4]),
+        unavailable_package_count=int(row[5]),
         waiting_apex_count=int(row[6]),
         unfinished_job_count=int(row[7]),
     )

@@ -6,10 +6,9 @@ from pydantic import ValidationError
 
 from aichiver.authoring.generation.terminal import (
     ControlEnvelope,
+    ConversationEnvelope,
     DiscoveryEnvelope,
     RuntimeRepairEnvelope,
-    control_envelope_schema,
-    discovery_envelope_schema,
 )
 
 
@@ -20,7 +19,7 @@ def _strict(schema: dict) -> None:
 
 
 def test_authoring_terminal_protocol_is_exact_submit_or_refuse() -> None:
-    schema = control_envelope_schema()
+    schema = ControlEnvelope.model_json_schema()
 
     _strict(schema)
     assert schema["properties"]["action"]["enum"] == ["submit", "refuse"]
@@ -52,9 +51,9 @@ def test_authoring_terminal_protocol_is_exact_submit_or_refuse() -> None:
     {"action": "blacklist", "package_id": None, "apex_id": None, "reason": "ad network, no subject"},
 ])
 def test_discovery_terminal_states_every_decision_with_its_evidence(wire) -> None:
-    _strict(discovery_envelope_schema())
+    _strict(DiscoveryEnvelope.model_json_schema())
     assert DiscoveryEnvelope.model_validate(wire) == DiscoveryEnvelope(**wire)
-    validate(wire, discovery_envelope_schema())
+    validate(wire, DiscoveryEnvelope.model_json_schema())
 
 
 @pytest.mark.parametrize("wire", [
@@ -73,13 +72,25 @@ def test_discovery_terminal_rejects_targets_that_do_not_match_the_action(wire) -
 def test_resume_is_only_in_runtime_diagnosis_and_requires_a_reason() -> None:
     wire = {"action": "resume", "reason": "Temporary outage; original rule remains valid.", "bind_apexes": []}
     assert RuntimeRepairEnvelope.model_validate(wire).action == "resume"
-    validate(wire, control_envelope_schema(allow_resume=True))
+    validate(wire, RuntimeRepairEnvelope.model_json_schema())
     with pytest.raises(ValidationError):
         ControlEnvelope.model_validate(wire)
     with pytest.raises(SchemaValidationError):
-        validate(wire, control_envelope_schema())
+        validate(wire, ControlEnvelope.model_json_schema())
     for invalid in ({**wire, "reason": "  "}, {**wire, "skip_validation": True}):
         with pytest.raises(SchemaValidationError):
-            validate(invalid, control_envelope_schema(allow_resume=True))
+            validate(invalid, RuntimeRepairEnvelope.model_json_schema())
     with pytest.raises(ValidationError, match="only submit"):
         RuntimeRepairEnvelope.model_validate({**wire, "bind_apexes": ["example.org"]})
+
+
+def test_answer_is_only_a_human_conversation_result_without_bindings() -> None:
+    wire = {"action": "answer", "reason": "The current parser stops when the next link is absent.", "bind_apexes": []}
+    _strict(ConversationEnvelope.model_json_schema())
+    assert ConversationEnvelope.model_validate(wire).action == "answer"
+    validate(wire, ConversationEnvelope.model_json_schema())
+    for model in (ControlEnvelope, RuntimeRepairEnvelope):
+        with pytest.raises(ValidationError):
+            model.model_validate(wire)
+    with pytest.raises(ValidationError, match="only submit"):
+        ConversationEnvelope.model_validate({**wire, "bind_apexes": ["example.org"]})

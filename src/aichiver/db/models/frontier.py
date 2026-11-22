@@ -5,6 +5,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     Boolean,
+    Float,
     ForeignKey,
     Index,
     String,
@@ -12,7 +13,6 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import DOUBLE_PRECISION, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -21,6 +21,8 @@ from aichiver.db.enums import (
     PageLabelSource,
     PageDiscoveryLabel,
     TopicPageLabel,
+    LabelArm,
+    UrlKind,
 )
 from aichiver.db.models.base import (
     Base,
@@ -33,6 +35,10 @@ from aichiver.db.models.base import (
     SignedInt64,
     surrogate_id,
 )
+
+
+FRONTIER_RANK_T2 = 1001
+FRONTIER_RANK_T3 = 1002
 
 
 class GetUrl(Base):
@@ -65,12 +71,17 @@ class GetUrlState(Base):
     """Narrow mutable scheduling and scoring state for exactly one GET URL."""
 
     __tablename__ = "get_url_states"
-    __table_args__ = ()
-
-    last_processing_attempted_at: Mapped[datetime | None] = mapped_column(
-        ProjectSecond, nullable=True
+    __table_args__ = (
+        Index(
+            "ix_get_url_states_new_lane", "frontier_rank", "url_id",
+            postgresql_where=text(
+                "last_processing_attempted_at IS NULL AND admitted AND suppression_reason IS NULL"
+            ),
+        ),
     )
-    last_processing_success_at: Mapped[datetime | None] = mapped_column(
+
+    learning_capture_id: Mapped[int | None] = mapped_column(SignedInt64, nullable=True)
+    last_processing_attempted_at: Mapped[datetime | None] = mapped_column(
         ProjectSecond, nullable=True
     )
     last_fetch_attempted_at: Mapped[datetime | None] = mapped_column(
@@ -90,34 +101,31 @@ class GetUrlState(Base):
         server_default=text("0"),
         nullable=False,
     )
+    processing_completed_count: Mapped[int] = mapped_column(
+        SignedInt32,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
     score: Mapped[int] = mapped_column(
         SignedInt16,
         default=0,
         server_default=text("0"),
         nullable=False,
     )
-    topic_score: Mapped[int] = mapped_column(
-        SignedInt16,
-        default=0,
-        server_default=text("0"),
-        nullable=False,
+    # Page model posterior logit sd in hundredths; the not-yet-learned uncertainty.
+    epistemic: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
+    # This page's model percentile (per mille) when it was last scored.
+    page_pct: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
+    # Best discovering parent's page-model percentile (per mille); None before the model is ready.
+    best_parent_pct: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
+    # New-URL lane order: T1 = 1000 - best_parent_pct, T2 = 1001, T3 = 1002.
+    frontier_rank: Mapped[int] = mapped_column(
+        SignedInt16, default=FRONTIER_RANK_T2, server_default=text(str(FRONTIER_RANK_T2)), nullable=False,
     )
-    one_hop_score: Mapped[int | None] = mapped_column(
-        SignedInt16,
-        nullable=True,
-    )
-    discovery_score: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
-    uncertainty: Mapped[int] = mapped_column(
-        SignedInt16,
-        default=100,
-        server_default=text("100"),
-        nullable=False,
-    )
-    processing_completed_count: Mapped[int] = mapped_column(
-        SignedInt32,
-        default=0,
-        server_default=text("0"),
-        nullable=False,
+    # Probability with which the current admission was granted, in per mille.
+    admission_propensity: Mapped[int] = mapped_column(
+        SignedInt16, default=1000, server_default=text("1000"), nullable=False,
     )
     processing_consecutive_failures: Mapped[int] = mapped_column(
         SignedInt16,
@@ -134,7 +142,11 @@ class GetUrlState(Base):
         SignedInt16Enum(GetUrlErrorKind),
         nullable=True,
     )
-    learning_capture_id: Mapped[int | None] = mapped_column(SignedInt64, nullable=True)
+    discovered_kind: Mapped[UrlKind] = mapped_column(
+        SignedInt16Enum(UrlKind), default=UrlKind.PAGE, server_default=text("0"), nullable=False,
+    )
+    response_kind: Mapped[UrlKind | None] = mapped_column(SignedInt16Enum(UrlKind), nullable=True)
+    admitted: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
     suppression_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
@@ -167,7 +179,7 @@ class PostUrl(Base):
 
 
 class SweepState(Base):
-    """Single-row durable snapshot for one ID-ordered sweep round."""
+    """Single-row durable snapshot of the recrawl round over already processed URLs."""
 
     __tablename__ = "sweep_state"
 
@@ -252,16 +264,14 @@ class FullDomain(Base):
 
 class TopicPageLabelRecord(Base):
     __tablename__ = "topic_page_labels"
-    __table_args__ = (UniqueConstraint("url_id", name="uq_topic_page_labels_url"),)
 
+    capture_id: Mapped[int | None] = mapped_column(SignedInt64, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         ProjectSecond,
         server_default=text(PROJECT_SECOND_NOW_SQL),
         nullable=False,
     )
-    id: Mapped[int] = surrogate_id(SignedInt32)
-    url_id: Mapped[int] = mapped_column(SignedInt32, nullable=False)
-    capture_id: Mapped[int | None] = mapped_column(SignedInt64, nullable=True)
+    url_id: Mapped[int] = mapped_column(SignedInt32, primary_key=True, autoincrement=False)
     label: Mapped[TopicPageLabel | None] = mapped_column(
         SignedInt16Enum(TopicPageLabel), nullable=True,
     )
@@ -269,16 +279,10 @@ class TopicPageLabelRecord(Base):
         SignedInt16Enum(PageDiscoveryLabel), default=PageDiscoveryLabel.UNKNOWN,
         server_default=text("0"), nullable=False,
     )
-    confidence: Mapped[float] = mapped_column(DOUBLE_PRECISION, nullable=False)
     source: Mapped[PageLabelSource] = mapped_column(SignedInt16Enum(PageLabelSource), nullable=False)
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
     model: Mapped[str | None] = mapped_column(String(120), nullable=True)
     prompt_version: Mapped[str] = mapped_column(String(80), nullable=False)
-    reason_codes_json: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
-
-
-Index(
-    "ix_topic_page_labels_recent",
-    TopicPageLabelRecord.created_at.desc(),
-    TopicPageLabelRecord.id.desc(),
-)
+    # Which labeling arm chose this page and with what probability (for unbiased estimates).
+    arm: Mapped[LabelArm] = mapped_column(SignedInt16Enum(LabelArm), nullable=False)
+    propensity: Mapped[float] = mapped_column(Float, nullable=False)

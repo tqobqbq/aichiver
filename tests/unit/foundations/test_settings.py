@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from aichiver.artifact_locator import ARTIFACT_OFFSET_LIMIT
+from aichiver.authoring.execution_policy import default_execution_policy
 from aichiver.capture_identity import CAPTURE_TIMEOUT_MAX_SECONDS
 from aichiver.config import Settings
 
@@ -25,12 +26,12 @@ def test_default_deployment_pair_is_luna_max(monkeypatch: pytest.MonkeyPatch) ->
 
     settings = Settings(_env_file=None)
 
-    assert settings.site_ai_llm_model == "gpt-6-luna"
-    assert settings.site_ai_llm_effort == "max"
+    assert settings.site_ai_llm.model == "gpt-6.1-sol"
+    assert settings.site_ai_llm.effort == "max"
     assert settings.site_ai_llm.adapter == "codex"
 
 
-@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", "ultra"])
 def test_claude_uses_explicit_configuration_and_allows_cli_model_aliases(effort):
     settings = Settings(
         _env_file=None, site_ai_llm_adapter="claude", site_ai_llm_model="my-provider-model", site_ai_llm_effort=effort,
@@ -42,12 +43,35 @@ def test_claude_uses_explicit_configuration_and_allows_cli_model_aliases(effort)
 
 @pytest.mark.parametrize("options", [
     {}, {"site_ai_llm_model": "sonnet"}, {"site_ai_llm_effort": "high"},
-    {"site_ai_llm_model": "sonnet", "site_ai_llm_effort": "ultra"},
-    {"site_ai_llm_model": " ", "site_ai_llm_effort": "high"},
 ])
-def test_claude_missing_or_invalid_configuration_fails_at_startup(options):
+def test_unused_claude_defaults_do_not_block_startup_but_bootstrap_rejects_them(options):
+    settings = Settings(_env_file=None, site_ai_llm_adapter="claude", **{
+        "site_ai_llm_model": None, "site_ai_llm_effort": None, **options,
+    })
+    with pytest.raises(ValueError, match="Claude"):
+        settings.site_ai_llm
+
+
+@pytest.mark.parametrize("adapter", ["codex", "claude"])
+@pytest.mark.parametrize("model,effort", [(" ", "high"), ("model", "invalid"), ("model", "High")])
+def test_bootstrap_policy_rejects_invalid_explicit_cli_defaults(adapter, model, effort):
+    settings = Settings(
+        _env_file=None, site_ai_llm_adapter=adapter, site_ai_llm_model=model, site_ai_llm_effort=effort,
+    )
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, site_ai_llm_adapter="claude", **options)
+        default_execution_policy(settings.site_ai_llm)
+
+
+@pytest.mark.parametrize("adapter", ["codex", "claude"])
+def test_bootstrap_policy_roundtrips_ultra_and_optional_command(adapter):
+    settings = Settings(
+        _env_file=None, site_ai_llm_adapter=adapter, site_ai_llm_model="configured-model", site_ai_llm_effort="ultra",
+    )
+    config = settings.site_ai_llm
+    assert config.command is None
+    profile = default_execution_policy(config).profiles[0]
+    assert (profile.adapter, profile.model, profile.effort) == (adapter, "configured-model", "ultra")
+    assert profile.command == ("codex" if adapter == "codex" else "claude1")
 
 
 def test_claude_configuration_is_available_from_environment(monkeypatch):

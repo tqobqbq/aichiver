@@ -2,17 +2,15 @@
 
 from .latest import (
     latest_get_capture_id,
-    latest_get_capture_ids,
     lock_get_url_state_and_latest_capture,
 )
-from .models import CapturePersistenceError, CaptureWriteIntent
-from .writer import insert_capture
+from .graph import CAPTURE_MODELS
+from .writer import CapturePersistenceError, insert_capture
 
 __all__ = [
     "CapturePersistenceError",
-    "CaptureWriteIntent",
+    "CAPTURE_MODELS",
     "insert_capture",
     "latest_get_capture_id",
-    "latest_get_capture_ids",
     "lock_get_url_state_and_latest_capture",
 ]

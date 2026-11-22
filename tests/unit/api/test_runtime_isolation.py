@@ -7,21 +7,19 @@ from fastapi.testclient import TestClient
 
 from aichiver.api.app import create_app
 from aichiver.api.deps import db_session
+from aichiver.packages.console.queries import RowPage
 
 
 def _client(service: MagicMock) -> TestClient:
     app = create_app()
     app.state.resources = SimpleNamespace(console=service, workflow=None)
     app.dependency_overrides[db_session] = lambda: object()
-    return TestClient(app)
+    return TestClient(app, headers={"Origin": "http://localhost:8000"})
 
 
 def test_package_reads_remain_available_without_authoring() -> None:
     service = MagicMock()
-    service.list_packages.return_value = SimpleNamespace(
-        payload=lambda: {"items": [], "has_more": False},
-        next_id=None,
-    )
+    service.list_packages.return_value = RowPage(rows=[], has_more=False, next_id=None)
 
     with _client(service) as client:
         response = client.get("/api/site-ai/packages")

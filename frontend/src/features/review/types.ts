@@ -1,3 +1,5 @@
+import type { SweepSnapshot } from '@/shared/api/frontier';
+
 export type PageLabel = 'strong' | 'weak' | 'irrelevant' | 'abstain';
 export type DiscoveryLabel = 'useful' | 'not_useful' | 'unknown';
 
@@ -8,20 +10,20 @@ export interface KeywordMatch {
 }
 
 interface PageProjection {
-  d: number;
-  e1: number | null;
-  discovery: number | null;
-  v: number;
+  score: number;
+  epistemic: number | null;
+  page_percentile: number | null;
+  best_parent_percentile: number | null;
+  admission_propensity: number;
 }
 
 interface PageFeatureEvidence {
-  feature_schema_version: number;
   readable_text: string;
   readable_text_truncated_for_review: boolean;
   readable_char_count: number;
   token_count: number;
-  feature_count: number;
-  feature_vector_truncated: boolean;
+  keyword_score: number;
+  extraction_truncated: boolean;
   keyword_matches: KeywordMatch[];
   dom: {
     is_probably_readable: boolean;
@@ -34,13 +36,12 @@ interface PageFeatureEvidence {
   };
 }
 
-interface PageDirectModelSummary {
-  mean: number;
-  trust: number;
-  disagreement: number;
-  evidence_count: number;
-  lineage: string;
-  served_update_counter: number;
+interface PageModelPrediction {
+  value: number;
+  epistemic: number | null;
+  information: number | null;
+  percentile: number | null;
+  verify: boolean;
 }
 
 export interface TopicReviewItem {
@@ -50,101 +51,93 @@ export interface TopicReviewItem {
   review_reason: string;
   evidence_complete: boolean;
   page_evidence: PageFeatureEvidence | null;
-  page_direct_model: PageDirectModelSummary | null;
+  page_model: PageModelPrediction | null;
   current_projection: PageProjection;
 }
 
+export interface TopicReviewSubject {
+  url_id: number;
+  url: string;
+}
+
 export interface TopicReviewQueuePayload {
-  items: TopicReviewItem[];
+  items: TopicReviewSubject[];
   has_more: boolean;
   next_cursor: string | null;
 }
 
 export interface PageLabelPayload {
   url_id: number;
-  observed_capture_id: string | null;
+  observed_capture_id: string;
   label: PageLabel;
   discovery: DiscoveryLabel;
 }
 
 export interface LLMBatchResult {
-  requested_limit: number;
-  processed_count: number;
   persisted_count: number;
   abstained_count: number;
+  human_label_kept_count: number;
   skipped_no_evidence_count: number;
-  has_more: boolean;
+  skipped_input_limit_count: number;
+  skipped_evidence_changed_count: number;
   next_cursor: string | null;
 }
 
 export interface TopicLabelRecord {
-  id: number;
+  url_id: number;
   label: PageLabel;
   discovery: DiscoveryLabel;
   source: 'human' | 'llm';
   provider: string;
   model: string | null;
-  reason_codes: string[];
   created_at: number;
 }
 
 export interface TopicCurrentLabelPayload {
-  subject: { url_id: number; url: string };
-  review_item: TopicReviewItem | null;
+  subject: TopicReviewSubject;
+  review_item: TopicReviewItem;
   label: TopicLabelRecord | null;
 }
 
 export type TermDecision = 'pin' | 'veto' | 'clear';
+export type TermEvidenceStatus = 'contrasting' | 'pending' | 'unobserved';
 
 export interface TermCandidate {
   term: string;
-  status: string;
-  support: number;
-  occurrences: number;
-  independent_support: number;
-  soft_support: number;
-  cohesion: number;
-  boundary_entropy: number;
-  direct_score: number;
-  score: number;
+  status: TermEvidenceStatus | 'pin' | 'veto';
+  evidence_status: TermEvidenceStatus;
+  proposal_source: string | null;
+  discovery_positive_hits: number;
+  positive_hits: number;
+  positive_exposure: number;
+  positive_rate: number | null;
+  negative_hits: number;
+  negative_exposure: number;
+  negative_rate: number | null;
+  rate_difference: number | null;
+  contrast_margin: number | null;
 }
 
-export interface TermCandidatesPayload { items: TermCandidate[] }
+export interface TermCandidatesPayload {
+  items: TermCandidate[];
+  candidate_total: number;
+  pending_items: TermCandidate[];
+  pending_total: number;
+  evidence: {
+    kind: 'subsequent_labeled_observations';
+    positive_observations: number;
+    negative_observations: number;
+    min_positive_hits: number;
+    min_negative_exposure: number;
+  };
+}
 
 export interface TermDecisionPayload {
   decision: TermDecision;
 }
 
-export interface DurableCheckpoint {
-  family: string;
-  state: string;
-  lineage?: string | null;
-  feature_schema_version?: number | null;
-  calibration_contract?: string | null;
-  sample_count?: number;
-  member_update_counts?: number[];
-}
-
-interface DurableSweepStatus {
-  cursor: number;
-  fixed_tail: number;
-  threshold_round: number;
-  urgency_policy_state: string;
-  sweep_started_at: number | string;
-  completion: number;
-}
-
 export interface LearningStatusPayload {
-  policy: {
-    available: boolean;
-    version?: string | null;
-    mode: string;
-    predict?: boolean;
-    update?: boolean;
-    admission?: boolean;
-    ordinary_gate?: boolean;
-    expansion_in_value?: boolean;
-  };
-  checkpoints: { families: DurableCheckpoint[] };
-  sweep: DurableSweepStatus | null;
+  policy: { available: boolean; version: string | null; learning_enabled: boolean; error: string | null };
+  checkpoint: { state: 'committed' | 'missing'; bytes: number | null };
+  sweep: (SweepSnapshot & { completion: number }) | null;
 }

@@ -29,10 +29,6 @@ _LINK_RESOURCE_RELATIONS = frozenset({
     "prefetch", "preload", "stylesheet",
 })
 
-def _unit_sig(unit: list[Tok]) -> tuple:
-    return tuple(_iter_token_key(tok) for tok in unit)
-
-
 def _iter_token_key(tok: Tok) -> tuple:
     if tok.kind not in {"open", "void"}:
         return tok.key
@@ -74,42 +70,59 @@ def _html_space_tokens(value: str) -> frozenset[str]:
     )
 
 
-def _candidate_patterns(pages: list[list[Tok]]) -> set[_IterPattern]:
-    """Repeated sibling patterns with cross-page evidence in the same local region."""
-    if len(pages) < 2:
-        return set()
-    proposed = {run.pattern for page in pages for run in _repeat_runs(page)}
+def _collapse_pages(pages: list[list[Tok]], allow_iterators: bool) -> list[list[_Node]]:
+    """Discover and collapse sibling patterns using one set of page indexes."""
     indexed_pages = [
-        (
-            page,
-            _parent_contexts(page),
-            tuple(_iter_token_key(token) for token in page),
-        )
+        (page, tuple(_iter_token_key(token) for token in page), _alignment_contexts(page))
         for page in pages
     ]
-    out: set[_IterPattern] = set()
-    for pattern in proposed:
-        observations = [
-            _pattern_observation(page, contexts, keys, pattern)
-            for page, contexts, keys in indexed_pages
+    patterns: set[_IterPattern] = set()
+    contexts = []
+    if allow_iterators and len(pages) >= 2:
+        contexts = [_parent_contexts(page) for page in pages]
+        proposed = {
+            run.pattern
+            for (page, keys, _alignment), parent in zip(indexed_pages, contexts, strict=True)
+            for run in _repeat_runs(page, keys, parent)
+        }
+        for pattern in proposed:
+            observations = [
+                _pattern_observation(page, parent, keys, pattern)
+                for (page, keys, _alignment), parent in zip(indexed_pages, contexts, strict=True)
+            ]
+            counts = [count for count, _tail in observations]
+            present = [count for count in counts if count]
+            if len(present) < 2:
+                continue
+            tails = [tail for _count, tail in observations]
+            if (
+                max(present) >= _ITER_MIN
+                or len(set(present)) > 1
+                or len({tail for tail in tails if tail is not None}) > 1
+            ):
+                patterns.add(pattern)
+    if not patterns:
+        return [
+            [_Node(tok, (keys[i], alignment[i])) for i, tok in enumerate(page)]
+            for page, keys, alignment in indexed_pages
         ]
-        counts = [count for count, _tail in observations]
-        present = [count for count in counts if count]
-        if len(present) < 2:
-            continue
-        tails = [tail for _count, tail in observations]
-        if (
-            max(present) >= _ITER_MIN
-            or len(set(present)) > 1
-            or len({tail for tail in tails if tail is not None}) > 1
-        ):
-            out.add(pattern)
-    return out
+    leads: dict[int, set[tuple]] = {}
+    indexed: dict[tuple, _IterPattern] = {}
+    for pattern in patterns:
+        width = len(pattern.sig)
+        lead = pattern.parent, pattern.before, pattern.sig, pattern.separator_sig
+        leads.setdefault(width, set()).add(lead)
+        indexed[(width, lead, pattern.after)] = pattern
+    widths = sorted(leads, reverse=True)
+    return [
+        _collapse_page(page, keys, parent, alignment, leads, indexed, widths)
+        for (page, keys, alignment), parent in zip(indexed_pages, contexts, strict=True)
+    ]
 
 
-def _repeat_runs(toks: list[Tok]) -> list[_RepeatRun]:
-    contexts = _parent_contexts(toks)
-    keys = tuple(_iter_token_key(tok) for tok in toks)
+def _repeat_runs(
+    toks: list[Tok], keys: tuple[tuple, ...], contexts: list[tuple]
+) -> list[_RepeatRun]:
     depths, positions, next_lower = _balance_index(toks)
     runs: list[_RepeatRun] = []
     n, i = len(toks), 0
@@ -138,7 +151,7 @@ def _repeat_runs(toks: list[Tok]) -> list[_RepeatRun]:
                 separator_sig=None,
                 parent=contexts[i],
                 before=toks[i - 1].key if i else None,
-                after=_repeat_after(toks, repeated_end, keys[i:end]),
+                after=_repeat_after(toks, keys, repeated_end, keys[i:end]),
             )
             runs.append(_RepeatRun(pattern, i, width, count))
             i = repeated_end
@@ -285,14 +298,14 @@ def _pattern_observation(
             parent=contexts[i],
             before=toks[i - 1].key if i else None,
             after=(
-                _repeat_after(toks, end, pattern.sig)
+                _repeat_after(toks, keys, end, pattern.sig)
                 if pattern.separator_sig is None
                 else toks[end].key if end < len(toks) else None
             ),
         )
         if observed == pattern:
             tail = (
-                _proper_prefix_tail_width(toks, end, pattern.sig)
+                _proper_prefix_tail_width(keys, end, pattern.sig)
                 if pattern.separator_sig is None
                 else 0
             )
@@ -301,16 +314,18 @@ def _pattern_observation(
     return best
 
 
-def _repeat_after(toks: list[Tok], end: int, signature: tuple) -> tuple | None:
+def _repeat_after(
+    toks: list[Tok], keys: tuple[tuple, ...], end: int, signature: tuple
+) -> tuple | None:
     """Context after a run, ignoring one optional proper-prefix tail."""
-    end += _proper_prefix_tail_width(toks, end, signature)
+    end += _proper_prefix_tail_width(keys, end, signature)
     return toks[end].key if end < len(toks) else None
 
 
-def _proper_prefix_tail_width(toks: list[Tok], end: int, signature: tuple) -> int:
-    remaining = len(toks) - end
+def _proper_prefix_tail_width(keys: tuple[tuple, ...], end: int, signature: tuple) -> int:
+    remaining = len(keys) - end
     for width in range(min(len(signature) - 1, remaining), 0, -1):
-        if _unit_sig(toks[end:end + width]) == signature[:width]:
+        if keys[end:end + width] == signature[:width]:
             return width
     return 0
 
@@ -329,21 +344,16 @@ def _parent_contexts(toks: list[Tok]) -> list[tuple]:
     return contexts
 
 
-def _collapse(toks: list[Tok], patterns: set[_IterPattern]) -> list[_Node]:
+def _collapse_page(
+    toks: list[Tok],
+    keys: tuple[tuple, ...],
+    contexts: list[tuple],
+    alignment_contexts: list[tuple],
+    leads: dict[int, set[tuple]],
+    indexed: dict[tuple, _IterPattern],
+    widths: list[int],
+) -> list[_Node]:
     """Collapse only occurrences in the local region that established the pattern."""
-    contexts = _parent_contexts(toks)
-    alignment_contexts = _alignment_contexts(toks)
-    if not patterns:
-        return [_Node(tok, _alignment_key(tok, alignment_contexts[i])) for i, tok in enumerate(toks)]
-    keys = tuple(_iter_token_key(tok) for tok in toks)
-    leads: dict[int, set[tuple]] = {}
-    indexed: dict[tuple, _IterPattern] = {}
-    for pattern in patterns:
-        width = len(pattern.sig)
-        lead = pattern.parent, pattern.before, pattern.sig, pattern.separator_sig
-        leads.setdefault(width, set()).add(lead)
-        indexed[(width, lead, pattern.after)] = pattern
-    widths = sorted(leads, reverse=True)
     out: list[_Node] = []
     n, i = len(toks), 0
     while i < n:
@@ -374,7 +384,7 @@ def _collapse(toks: list[Tok], patterns: set[_IterPattern]) -> list[_Node]:
                         if keys[end:end + len(separator_sig)] == separator_sig:
                             continue
                     after = (
-                        _repeat_after(toks, end, keys[i:i + width])
+                        _repeat_after(toks, keys, end, keys[i:i + width])
                         if separator_sig is None
                         else toks[end].key if end < n else None
                     )
@@ -387,7 +397,7 @@ def _collapse(toks: list[Tok], patterns: set[_IterPattern]) -> list[_Node]:
             if hit is not None:
                 break
         if hit is None:
-            out.append(_Node(toks[i], _alignment_key(toks[i], alignment_contexts[i])))
+            out.append(_Node(toks[i], (keys[i], alignment_contexts[i])))
             i += 1
             continue
         width, count, pattern = hit
@@ -411,10 +421,6 @@ def _collapse(toks: list[Tok], patterns: set[_IterPattern]) -> list[_Node]:
         out.append(_Node(item, item.key))
         i = end
     return out
-
-
-def _alignment_key(tok: Tok, parent: tuple) -> tuple:
-    return _iter_token_key(tok), parent
 
 
 def _alignment_contexts(toks: list[Tok]) -> list[tuple]:

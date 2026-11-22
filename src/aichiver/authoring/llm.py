@@ -6,9 +6,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Event
-from typing import Protocol
+from typing import Literal, Protocol
 
-FALLBACK_CATEGORIES = frozenset({
+from pydantic import BaseModel
+
+RETRYABLE_CATEGORIES = frozenset({
     "usage_limit", "rate_limit", "provider_unavailable", "model_unavailable",
 })
 
@@ -36,17 +38,18 @@ class LLMRequest:
 
     workspace: Path
     prompt: str
-    schema: Mapping[str, object]
-    config: LLMConfig
+    response_model: type[BaseModel]
+    config: LLMConfig | None
     deadline: float
     continuation: str | None = None
-    fork_from: str | None = None
     # Sent instead of ``prompt`` when the provider continues ``continuation``.
     resume_prompt: str | None = None
+    # An explicit user choice overrides the scene's default for this turn.
+    session_mode: Literal["new", "resume"] | None = None
 
-    def __post_init__(self) -> None:
-        if self.continuation is not None and self.fork_from is not None:
-            raise ValueError("a turn cannot resume and fork a conversation together")
+    @property
+    def schema(self) -> dict[str, object]:
+        return self.response_model.model_json_schema()
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +78,7 @@ class TurnMetrics:
 
 @dataclass(frozen=True, slots=True)
 class LLMResult:
-    value: Mapping[str, object]
+    value: BaseModel
     metrics: TurnMetrics
     continuation: str | None = None
 
@@ -87,7 +90,13 @@ class LLMError(RuntimeError):
 
     @property
     def recoverable(self) -> bool:
-        return self.metrics is not None and self.metrics.failure_category in FALLBACK_CATEGORIES
+        return self.retryable
+
+    @property
+    def retryable(self) -> bool:
+        return self.timed_out or (
+            self.metrics is not None and self.metrics.failure_category in RETRYABLE_CATEGORIES
+        )
 
     @property
     def timed_out(self) -> bool:
@@ -108,6 +117,7 @@ class AdapterContext:
     on_event: Callable[[Mapping[str, object]], None] | None = None
     cancel_event: Event = field(default_factory=Event)
     on_session: Callable[[str | None], None] | None = None
+    on_response: Callable[[Mapping[str, object]], None] | None = None
 
 
 AdapterFactory = Callable[[str, AdapterContext], LLMAdapter]

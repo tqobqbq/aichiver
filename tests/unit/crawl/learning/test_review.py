@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from unittest.mock import MagicMock
+from dataclasses import replace
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -8,20 +9,21 @@ from threading import Barrier, Event, get_ident
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from site_package_sdk import FeatureVector
+from site_package_sdk import LearningPrediction
 
 from aichiver.crawl.learning import review as topic_review
 from aichiver.crawl.learning.providers import (
     PageLabelChoice,
     PageLabelDecision,
-    ProviderEvidence,
+    ProviderDecisionError,
     ProviderProvenance,
 )
 from aichiver.crawl.learning.review import (
+    ManualBatchRunning,
     PageEvidenceUnavailable,
     TopicReviewService,
 )
-from aichiver.db.enums import PageLabelSource, TopicPageLabel
+from aichiver.db.enums import LabelArm, PageDiscoveryLabel, PageLabelSource, TopicPageLabel
 from aichiver.db.models import (
     ApexDomain,
     FullDomain,
@@ -29,71 +31,38 @@ from aichiver.db.models import (
     GetUrlState,
     TopicPageLabelRecord,
 )
-from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
-from aichiver.learning.topic.features import (
-    extract_page_features,
-)
+from tests.helpers.crawl import extract_page_features
 
 
-def test_term_decision_updates_the_streaming_matcher_without_a_database() -> None:
-    service = TopicReviewService(storage=MagicMock())
-    matcher = SimpleNamespace(review=MagicMock(return_value={"term": "福沢祐巳", "decision": "pin"}))
-    result = service.record_term_candidate_decision(term="福沢祐巳", decision="pin", matcher=matcher)
-    assert result == {"term": "福沢祐巳", "decision": "pin"}
-    matcher.review.assert_called_once_with("福沢祐巳", "pin")
-
-
-def test_review_queue_serializes_reviewable_candidates() -> None:
+def test_review_queue_returns_only_identity_without_loading_evidence(monkeypatch) -> None:
     url, url_state = _url(
         10,
         "https://example.com/topic",
         path="/topic",
-        topic_score=80,
-        uncertainty=20,
+        epistemic=20,
         score=70,
     )
-    suppressed, suppressed_state = _url(
-        11, "https://example.com/spam", path="/spam", topic_score=90
-    )
-    suppressed_state.suppression_reason = "review-irrelevant"
     domain = FullDomain(id=1, apex_domain_id=1, subdomain=None)
     apex = ApexDomain(id=1, apex_hostname="example.com")
     db = _Db(
         {
             (GetUrl, GetUrlState, FullDomain, ApexDomain): [
                 (url, url_state, domain, apex),
-                (suppressed, suppressed_state, domain, apex),
             ]
         }
     )
 
-    result = TopicReviewService(storage=MagicMock()).review_queue(db, vocabulary=None, limit=5)
+    service = TopicReviewService(storage=MagicMock())
+    evidence = MagicMock(side_effect=AssertionError("queue must not read artifacts"))
+    monkeypatch.setattr(service, "page_evidence", evidence)
 
-    assert result == {
-        "items": [
-            {
-                "url_id": 10,
-                "url": "https://example.com/topic",
-                "topic_hit_score": 80,
-                "topic_uncertainty_score": 20,
-                "priority_score": 70,
-                "review_reason": "high-topic",
-                "observed_capture_id": None,
-                "page_evidence": None,
-                "evidence_complete": False,
-                "page_direct_model": None,
-                "current_projection": {
-                    "d": 0.8,
-                    "e1": None, "discovery": None,
-                    "v": 0.7,
-                    "uncertainty": 0.2,
-                },
-            }
-        ],
+    assert service.review_queue(db, limit=5) == {
+        "items": [{"url_id": 10, "url": "https://example.com/topic"}],
         "has_more": False,
         "next_cursor": None,
     }
+    evidence.assert_not_called()
 
 
 def test_exact_review_item_keeps_labeled_or_suppressed_pages_correctable() -> None:
@@ -101,8 +70,7 @@ def test_exact_review_item_keeps_labeled_or_suppressed_pages_correctable() -> No
         10,
         "https://example.com/topic",
         path="/topic",
-        topic_score=80,
-        uncertainty=20,
+        epistemic=20,
         score=70,
     )
     state.suppression_reason = "operator-policy"
@@ -112,7 +80,9 @@ def test_exact_review_item_keeps_labeled_or_suppressed_pages_correctable() -> No
         {(GetUrl, GetUrlState, FullDomain, ApexDomain): [(url, state, domain, apex)]}
     )
 
-    item = TopicReviewService(storage=MagicMock()).review_item(db, url_id=10, vocabulary=None)
+    item = TopicReviewService(storage=MagicMock()).review_item(
+        db, url_id=10, vocabulary=None, predictor=MagicMock(),
+    )
 
     assert item["url_id"] == 10
     assert item["url"] == "https://example.com/topic"
@@ -120,50 +90,14 @@ def test_exact_review_item_keeps_labeled_or_suppressed_pages_correctable() -> No
     assert item["evidence_complete"] is False
 
 
-def test_llm_batch_uses_only_never_labeled_rows(monkeypatch) -> None:
-    service = TopicReviewService(storage=MagicMock())
-    observed: dict[str, object] = {}
-    db = object()
-
-    def queue(db, *, limit, after, unlabeled_only):
-        observed.update(
-            db=db,
-            limit=limit,
-            after=after,
-            unlabeled_only=unlabeled_only,
-        )
-        return [], {"url_id": 9}
-
-    monkeypatch.setattr(service, "_review_page", queue)
-
-    vocabulary = KeywordMatcherSnapshot(version="test", primary_terms=("topic",))
-    result = service.label_pages_with_provider(
-        db,
-        provider=object(),  # no item means the provider is intentionally unused
-        vocabulary=vocabulary,
-        limit=7,
-    )
-
-    assert observed == {
-        "db": db,
-        "limit": 7,
-        "after": None,
-        "unlabeled_only": True,
-    }
-    assert result["processed_count"] == 0
-    assert result["has_more"] is True
-    assert result["next_cursor"] == {"url_id": 9}
-
-
-def test_manual_llm_batch_parallelizes_only_provider_calls_and_keeps_output_order(monkeypatch):
+def test_manual_llm_batch_parallelizes_only_provider_calls(monkeypatch):
     service = TopicReviewService(storage=MagicMock())
     caller = get_ident()
     barrier = Barrier(3)
     features = extract_page_features('<article><p>Enough primary page evidence to classify its direct relevance to our topic.</p></article>')
     decision = PageLabelDecision(
-        PageLabelChoice.WEAK, 0.8,
+        PageLabelChoice.WEAK,
         ProviderProvenance(PageLabelSource.LLM, 'test', 'test', 'test'),
-        ('partial',), (ProviderEvidence('content', 'Enough primary page evidence'),),
     )
     page = [(SimpleNamespace(id=index), None, None, None) for index in range(3)]
     monkeypatch.setattr(service, '_review_page', lambda *args, **kwargs: (page, None))
@@ -185,7 +119,6 @@ def test_manual_llm_batch_parallelizes_only_provider_calls_and_keeps_output_orde
         vocabulary=None, limit=3,
     )
     assert result['persisted_count'] == 3
-    assert [row['url_id'] for row in result['items']] == [0, 1, 2]
     assert database_threads == [caller] * 6
 
 
@@ -197,9 +130,8 @@ def test_manual_batch_applies_live_dispatch_limits_without_starting_all_rows(mon
     release = [Event() for _ in range(4)]
     features = extract_page_features('<article><p>Enough primary page evidence to classify its direct relevance to our topic.</p></article>')
     decision = PageLabelDecision(
-        PageLabelChoice.WEAK, 0.8,
+        PageLabelChoice.WEAK,
         ProviderProvenance(PageLabelSource.LLM, 'test', 'test', 'test'),
-        ('partial',), (ProviderEvidence('content', 'Enough primary page evidence'),),
     )
     page = [(SimpleNamespace(id=index), None, None, None) for index in range(4)]
     monkeypatch.setattr(service, '_review_page', lambda *args, **kwargs: (page, None))
@@ -234,22 +166,20 @@ def test_manual_batch_applies_live_dispatch_limits_without_starting_all_rows(mon
         finally:
             for event in release:
                 event.set()
-    assert [row['url_id'] for row in result['items']] == [0, 1, 2, 3]
     assert result['persisted_count'] == 4
 
 
-def test_review_queue_includes_bounded_page_evidence_and_model_projection(
+def test_current_label_shares_one_subject_lookup_and_bounded_evidence_snapshot(
     monkeypatch,
 ) -> None:
     url, state = _url(
         10,
         "https://example.com/topic",
         path="/topic",
-        topic_score=40,
-        uncertainty=30,
+        epistemic=30,
         score=58,
     )
-    state.one_hop_score = 30
+    state.page_pct = 900
     domain = FullDomain(id=1, apex_domain_id=1, subdomain=None)
     apex = ApexDomain(id=1, apex_hostname="example.com")
     db = _Db(
@@ -258,9 +188,9 @@ def test_review_queue_includes_bounded_page_evidence_and_model_projection(
     )
     monkeypatch.setattr(
         topic_review.capture_lookup,
-        "capture_selection",
-        lambda _db, *, capture_kind, capture_id: SimpleNamespace(
-            capture=SimpleNamespace(url_id=10, http_status=200, error_kind=None), response_content_type="text/html",
+        "latest_capture_selection",
+        lambda _db, *, capture_kind, url_id: SimpleNamespace(
+            capture=SimpleNamespace(id=123, url_id=url_id, http_status=200, error_kind=None, url_kind=None), response_content_type="text/html",
         ),
     )
     storage = MagicMock()
@@ -271,56 +201,115 @@ def test_review_queue_includes_bounded_page_evidence_and_model_projection(
     monkeypatch.setattr(
         topic_review.capture_lookup, "read_decoded_selection_bytes", read_bytes,
     )
-    prediction = SimpleNamespace(
-        mean_expected_value=0.61,
-        trust=0.72,
-        member_disagreement=0.08,
-        evidence_count=12,
-        lineage="page-lineage",
-        served_update_counter=33,
-    )
-    predicted_features: list[FeatureVector] = []
+    prediction = LearningPrediction(0.61, epistemic=0.8, information=0.02, percentile=0.9, verify=True)
+    predicted = []
 
-    def review_page_prediction(features: FeatureVector):
+    def predict_page(features):
         # New evidence arriving during serialization must not relabel old X.
         db.latest_capture_ids[10] = 124
-        predicted_features.append(features)
+        predicted.append(features)
         return prediction
 
-    predictor = SimpleNamespace(review_page_prediction=review_page_prediction)
+    predictor = SimpleNamespace(predict_page=predict_page)
 
-    item = TopicReviewService(storage=storage).review_queue(
+    payload = TopicReviewService(storage=storage).current_page_label(
         db,
+        url_id=10,
         vocabulary=KeywordMatcherSnapshot.from_terms(
             version="test", canonical_name="Rosarium", negative_terms=("checkout",),
         ),
-        limit=5,
         predictor=predictor,
-    )["items"][0]
+    )
+    item = payload["review_item"]
+    assert payload["subject"] == {"url_id": 10, "url": "https://example.com/topic"}
+    assert payload["label"] is None
+    assert db.queries.count((GetUrl, GetUrlState, FullDomain, ApexDomain)) == 1
 
     assert read_bytes.call_count == 1
     assert read_bytes.call_args.kwargs["storage"] is storage
     assert item["observed_capture_id"] == "123"
-    assert len(predicted_features) == 1
-    assert type(predicted_features[0]) is FeatureVector
+    assert len(predicted) == 1
     assert item["evidence_complete"] is True
     assert item["page_evidence"]["keyword_matches"] == [
         {"term": "rosarium", "kind": "approved", "occurrences": 1}
     ]
-    assert item["page_direct_model"] == {
-        "mean": 0.61,
-        "trust": 0.72,
-        "disagreement": 0.08,
-        "evidence_count": 12,
-        "lineage": "page-lineage",
-        "served_update_counter": 33,
+    assert item["page_model"] == {
+        "value": 0.61, "epistemic": 0.8, "information": 0.02, "percentile": 0.9, "verify": True,
     }
     assert item["current_projection"] == {
-        "d": 0.4,
-        "e1": 0.3, "discovery": None,
-        "v": 0.58,
-        "uncertainty": 0.3,
+        "score": 0.58, "epistemic": 0.3, "page_percentile": 0.9,
+        "best_parent_percentile": None, "admission_propensity": 1.0,
     }
+
+
+def test_manual_batch_rejects_overlap_until_provider_work_finishes(monkeypatch) -> None:
+    service = TopicReviewService(storage=MagicMock())
+    entered, release = Event(), Event()
+    page = [(SimpleNamespace(id=10), None, None, None)]
+    queue = MagicMock(return_value=(page, None))
+    monkeypatch.setattr(service, "_review_page", queue)
+    monkeypatch.setattr(service, "page_evidence", lambda *a, **kw: topic_review.PageEvidence(123, _features()))
+    monkeypatch.setattr(service, "record_page_label", lambda *a, **kw: SimpleNamespace(id=1))
+
+    def label(request):
+        entered.set()
+        assert release.wait(3)
+        return _decision(PageLabelChoice.WEAK, source=PageLabelSource.LLM)
+
+    provider = SimpleNamespace(label=label, concurrency_limit=lambda: 1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(service.label_pages_with_provider, object(), provider=provider, vocabulary=None, limit=1)
+        try:
+            assert entered.wait(3)
+            with pytest.raises(ManualBatchRunning, match="already running"):
+                service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=1)
+            assert queue.call_count == 1
+        finally:
+            release.set()
+        assert running.result(timeout=3)["persisted_count"] == 1
+    assert service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=1)["persisted_count"] == 1
+
+
+def test_manual_batch_skips_changed_items_and_distinguishes_human_kept_from_abstain(monkeypatch) -> None:
+    service = TopicReviewService(storage=MagicMock())
+    page = [(SimpleNamespace(id=index), None, None, None) for index in range(4)]
+    monkeypatch.setattr(service, "_review_page", lambda *a, **kw: (page, None))
+    monkeypatch.setattr(service, "page_evidence", lambda *a, **kw: topic_review.PageEvidence(123, _features()))
+    def record(_db, *, url_id, **kwargs):
+        if url_id == 0:
+            raise PageEvidenceUnavailable("response type changed")
+        return SimpleNamespace(id=1) if url_id == 3 else None
+    monkeypatch.setattr(service, "record_page_label", record)
+    provider = SimpleNamespace(concurrency_limit=lambda: 2, label=lambda request: _decision(
+        PageLabelChoice.ABSTAIN if request.url_id == 2 else PageLabelChoice.WEAK, source=PageLabelSource.LLM,
+    ))
+    assert service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=4) == {
+        "persisted_count": 1, "abstained_count": 1, "human_label_kept_count": 1,
+        "skipped_no_evidence_count": 0, "skipped_input_limit_count": 0,
+        "skipped_evidence_changed_count": 1, "next_cursor": None,
+    }
+
+
+def test_manual_batch_provider_error_preserves_prior_writes_and_releases_single_flight(monkeypatch) -> None:
+    service = TopicReviewService(storage=MagicMock())
+    page = [(SimpleNamespace(id=index), None, None, None) for index in range(3)]
+    monkeypatch.setattr(service, "_review_page", lambda *a, **kw: (page, None))
+    monkeypatch.setattr(service, "page_evidence", lambda *a, **kw: topic_review.PageEvidence(123, _features()))
+    saved = []
+    def record(_db, *, url_id, **kwargs):
+        saved.append(url_id)
+        return SimpleNamespace(id=url_id)
+    def label(request):
+        if request.url_id == 2:
+            raise ProviderDecisionError("provider failed")
+        return _decision(PageLabelChoice.WEAK, source=PageLabelSource.LLM)
+    monkeypatch.setattr(service, "record_page_label", record)
+    provider = SimpleNamespace(label=label, concurrency_limit=lambda: 1)
+    with pytest.raises(ProviderDecisionError, match="provider failed"):
+        service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=3)
+    assert saved == [0, 1]
+    page.clear()
+    assert service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=3)["persisted_count"] == 0
 
 
 def test_llm_batch_reuses_one_evidence_snapshot(monkeypatch) -> None:
@@ -333,7 +322,7 @@ def test_llm_batch_reuses_one_evidence_snapshot(monkeypatch) -> None:
     ))
     load = MagicMock(return_value=evidence)
     monkeypatch.setattr(service, "page_evidence", load)
-    provider = SimpleNamespace(label=MagicMock(return_value=_decision(
+    provider = SimpleNamespace(concurrency_limit=lambda: 1, label=MagicMock(return_value=_decision(
         PageLabelChoice.WEAK, source=PageLabelSource.LLM,
     )))
     record = MagicMock(return_value=SimpleNamespace(id=9))
@@ -371,6 +360,32 @@ def test_llm_batch_skips_missing_or_insufficient_evidence(monkeypatch, evidence)
     provider.label.assert_not_called()
 
 
+@pytest.mark.parametrize("document,reason", [
+    ("<p>" + "one two three four five " * 24_000 + "</p>", "html_character_limit"),
+    ("<p>" + "one two three four five " * 9_000 + "</p>", "label_text_character_limit"),
+    ("<!--" + "x" * 500_000 + "-->", "html_character_limit"),
+])
+def test_manual_llm_batch_skips_oversized_evidence_without_call_or_write(monkeypatch, document, reason):
+    service = TopicReviewService(storage=MagicMock())
+    url, state = _url(10, "https://example.com/topic", path="/topic")
+    evidence = topic_review.PageEvidence(123, extract_page_features(document))
+    monkeypatch.setattr(service, "_review_page", lambda *_args, **_kwargs: (
+        [(url, state, None, None)], None,
+    ))
+    monkeypatch.setattr(service, "page_evidence", lambda *_args, **_kwargs: evidence)
+    provider = SimpleNamespace(label=MagicMock())
+    record = MagicMock()
+    monkeypatch.setattr(service, "record_page_label", record)
+
+    result = service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=1)
+
+    assert result["skipped_input_limit_count"] == 1
+    assert result["skipped_no_evidence_count"] == result["persisted_count"] == 0
+    assert evidence.features.label_skip_reason == reason
+    provider.label.assert_not_called()
+    record.assert_not_called()
+
+
 def test_record_page_label_keeps_only_current_metadata_and_consumes_x_after_commit(
     monkeypatch,
 ) -> None:
@@ -378,8 +393,7 @@ def test_record_page_label_keeps_only_current_metadata_and_consumes_x_after_comm
         10,
         "https://example.com/topic",
         path="/topic",
-        topic_score=80,
-        uncertainty=20,
+        epistemic=20,
         score=70,
     )
     state.suppression_reason = "operator-policy"
@@ -404,8 +418,7 @@ def test_record_page_label_keeps_only_current_metadata_and_consumes_x_after_comm
     assert not hasattr(row, "feature_blob")
     assert not hasattr(row, "evidence_json")
     assert row.source is PageLabelSource.HUMAN
-    assert row.confidence == 0.75
-    assert (state.score, state.topic_score, state.uncertainty) == (0, 0, 20)
+    assert (state.score, state.epistemic) == (0, 20)
     assert state.suppression_reason == "operator-policy"
     assert state.score_version == 1
     assert db.flushed is True
@@ -415,11 +428,12 @@ def test_record_page_label_keeps_only_current_metadata_and_consumes_x_after_comm
 
 def test_abstain_does_not_touch_the_database_or_projection() -> None:
     db = _Db({})
+    outcomes = []
 
     row = TopicReviewService(storage=MagicMock()).record_page_label(
         db,
         url_id=10,
-        decision=_decision(PageLabelChoice.ABSTAIN),
+        decision=replace(_decision(PageLabelChoice.ABSTAIN), on_outcome=outcomes.append),
         features=_features(),
         expected_capture_id=123,
     )
@@ -430,89 +444,29 @@ def test_abstain_does_not_touch_the_database_or_projection() -> None:
     assert db.flushed is False
     assert db.committed is False
     assert db.rolled_back is False
+    assert outcomes == [{"outcome": "discarded", "reason": "no_training_target"}]
 
 
-def test_page_label_projection_obeys_d_e1_value_semantics() -> None:
-    service = TopicReviewService(storage=MagicMock())
-
-    _url_row, weak_unknown = _url(
-        1, "https://example.com/weak", path="/weak", score=70, uncertainty=31
-    )
-    service._apply_authoritative_page_label(
-        weak_unknown,
-        _label_row(TopicPageLabel.WEAK),
-    )
-    assert (
-        weak_unknown.score,
-        weak_unknown.topic_score,
-        weak_unknown.one_hop_score,
-        weak_unknown.uncertainty,
-    ) == (40, 40, None, 31)
-
-    _url_row, weak_known = _url(
-        2, "https://example.com/weak-e1", path="/weak-e1", score=5, uncertainty=32
-    )
-    weak_known.one_hop_score = 50
-    service._apply_authoritative_page_label(
-        weak_known,
-        _label_row(TopicPageLabel.WEAK),
-    )
-    assert (
-        weak_known.score,
-        weak_known.topic_score,
-        weak_known.one_hop_score,
-        weak_known.uncertainty,
-    ) == (70, 40, 50, 32)
-
-    _url_row, irrelevant_known = _url(
-        3,
-        "https://example.com/irrelevant-e1",
-        path="/irrelevant-e1",
-        score=91,
-        uncertainty=33,
-    )
-    irrelevant_known.one_hop_score = 60
-    irrelevant_known.suppression_reason = "operator-policy"
-    service._apply_authoritative_page_label(
-        irrelevant_known,
-        _label_row(TopicPageLabel.IRRELEVANT),
-    )
-    assert (
-        irrelevant_known.score,
-        irrelevant_known.topic_score,
-        irrelevant_known.one_hop_score,
-        irrelevant_known.uncertainty,
-    ) == (60, 0, 60, 33)
-    assert irrelevant_known.suppression_reason == "operator-policy"
-
-    _url_row, strong = _url(
-        4, "https://example.com/strong", path="/strong", score=3, uncertainty=99
-    )
-    strong.one_hop_score = 12
-    service._apply_authoritative_page_label(
-        strong,
-        _label_row(TopicPageLabel.STRONG),
-    )
-    assert (strong.score, strong.topic_score, strong.one_hop_score, strong.uncertainty) == (
-        100,
-        100,
-        12,
-        0,
-    )
-
-
-def test_latest_valid_label_replaces_human_or_llm_current_state(monkeypatch) -> None:
+@pytest.mark.parametrize("previous_source,previous_capture,source", [
+    ("human", 123, PageLabelSource.HUMAN),
+    ("llm", 123, PageLabelSource.HUMAN),
+    ("llm", 123, PageLabelSource.LLM),
+    ("human", 122, PageLabelSource.LLM),
+])
+def test_valid_label_replaces_current_state_except_same_capture_human(
+    monkeypatch, previous_source, previous_capture, source,
+) -> None:
     _url_row, state = _url(
         10,
         "https://example.com/topic",
         path="/topic",
-        topic_score=100,
-        uncertainty=0,
+        epistemic=0,
         score=100,
     )
     db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
     service = TopicReviewService(storage=MagicMock())
-    human = _label_row(TopicPageLabel.STRONG, row_id=99, source="human")
+    human = _label_row(TopicPageLabel.STRONG, source=previous_source)
+    human.capture_id = previous_capture
     monkeypatch.setattr(
         service,
         "_authoritative_page_label",
@@ -522,17 +476,95 @@ def test_latest_valid_label_replaces_human_or_llm_current_state(monkeypatch) -> 
     row = service.record_page_label(
         db,
         url_id=10,
-        decision=_decision(PageLabelChoice.IRRELEVANT, source=PageLabelSource.LLM),
+        decision=_decision(PageLabelChoice.IRRELEVANT, source=source),
         features=_features(),
         expected_capture_id=123,
     )
 
     assert row is human
     assert row.label is TopicPageLabel.IRRELEVANT
-    assert row.source is PageLabelSource.LLM
-    assert (state.topic_score, state.score_version) == (0, 1)
+    assert row.source is source
+    assert row.capture_id == 123
+    assert (state.score, state.score_version) == (0, 1)
     assert db.added == []
     assert db.committed is True
+
+
+def test_same_capture_human_label_discards_llm_before_projection_or_learning(monkeypatch) -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic", score=100)
+    current = _label_row(TopicPageLabel.STRONG)
+    db = _Db({(GetUrlState,): [state], (TopicPageLabelRecord,): [current]}, latest_capture_ids={10: 123})
+    flush = MagicMock(wraps=db.flush)
+    monkeypatch.setattr(db, "flush", flush)
+    service = TopicReviewService(storage=MagicMock())
+    learn = MagicMock()
+    service.bind_online_label(learn)
+    outcomes = []
+    decision = replace(_decision(PageLabelChoice.IRRELEVANT, source=PageLabelSource.LLM), on_outcome=outcomes.append)
+
+    assert service.record_page_label(db, url_id=10, decision=decision, features=_features(), expected_capture_id=123) is None
+
+    assert current.label is TopicPageLabel.STRONG
+    assert current.source is PageLabelSource.HUMAN
+    assert (state.score, state.score_version) == (100, 0)
+    assert db.rolled_back and not db.committed
+    # Only the lock helper's pre-lock flush occurs, never the label-write flush.
+    flush.assert_called_once_with()
+    assert outcomes == [{"outcome": "discarded", "reason": "human_label_current"}]
+    learn.assert_not_called()
+
+
+def test_insufficient_evidence_cannot_become_negative_gold() -> None:
+    service = TopicReviewService(storage=MagicMock())
+    db = _Db({})
+    features = extract_page_features("<p>tiny</p>")
+    decision = replace(_decision(PageLabelChoice.IRRELEVANT), discovery=PageDiscoveryLabel.NOT_USEFUL)
+    with pytest.raises(ProviderDecisionError, match="requires abstain"):
+        service.record_page_label(db, url_id=10, decision=decision, features=features, expected_capture_id=123)
+    assert service.record_page_label(db, url_id=10, decision=_decision(PageLabelChoice.ABSTAIN),
+                                    features=features, expected_capture_id=123) is None
+    assert db.queries == [] and not db.added and not db.flushed and not db.committed
+
+
+def test_human_noop_never_reads_a_subject_or_capture(monkeypatch) -> None:
+    service = TopicReviewService(storage=MagicMock())
+    evidence = MagicMock(side_effect=AssertionError("no evidence read for abstain"))
+    monkeypatch.setattr(service, "page_evidence", evidence)
+    db = _Db({})
+    assert service.record_human_label(db, url_id=999, capture_id=123, label=PageLabelChoice.ABSTAIN,
+                                     discovery=PageDiscoveryLabel.UNKNOWN, vocabulary=None) is None
+    assert db.queries == [] and not db.committed
+    evidence.assert_not_called()
+
+
+@pytest.mark.parametrize("exists,evidence,error", [
+    (False, None, LookupError),
+    (True, None, PageEvidenceUnavailable),
+    (True, topic_review.PageEvidence(124, extract_page_features("<p>Current page evidence.</p>")), PageEvidenceUnavailable),
+])
+def test_human_label_rejects_missing_subject_or_changed_evidence(monkeypatch, exists, evidence, error) -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic")
+    service = TopicReviewService(storage=MagicMock())
+    read = MagicMock(return_value=evidence)
+    monkeypatch.setattr(service, "page_evidence", read)
+    db = _Db({(GetUrlState,): [state] if exists else []})
+    with pytest.raises(error):
+        service.record_human_label(db, url_id=10, capture_id=123, label=PageLabelChoice.STRONG,
+                                  discovery=PageDiscoveryLabel.UNKNOWN, vocabulary=None)
+    assert read.call_count == int(exists)
+    assert not db.added and not db.committed
+
+
+def test_human_label_returns_the_current_record_with_capture_cas(monkeypatch) -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic")
+    service = TopicReviewService(storage=MagicMock())
+    monkeypatch.setattr(service, "page_evidence", lambda *a, **kw: topic_review.PageEvidence(123, _features()))
+    db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
+    result = service.record_human_label(db, url_id=10, capture_id=123, label=PageLabelChoice.WEAK,
+                                       discovery=PageDiscoveryLabel.USEFUL, vocabulary=None)
+    assert result["capture_id"] == "123"
+    assert (result["label"], result["discovery"], result["source"]) == ("weak", "useful", "human")
+    assert db.committed and (state.score, state.score_version) == (40, 1)
 
 
 def test_record_page_label_fails_closed_when_url_state_is_missing() -> None:
@@ -557,17 +589,17 @@ def test_record_page_label_rejects_evidence_from_a_stale_capture() -> None:
         10,
         "https://example.com/topic",
         path="/topic",
-        topic_score=80,
-        uncertainty=20,
+        epistemic=20,
         score=70,
     )
     db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 124})
+    outcomes = []
 
     with pytest.raises(PageEvidenceUnavailable, match="evidence changed"):
         TopicReviewService(storage=MagicMock()).record_page_label(
             db,
             url_id=10,
-            decision=_decision(PageLabelChoice.STRONG),
+            decision=replace(_decision(PageLabelChoice.STRONG), on_outcome=outcomes.append),
             features=_features(),
             expected_capture_id=123,
         )
@@ -575,27 +607,113 @@ def test_record_page_label_rejects_evidence_from_a_stale_capture() -> None:
     assert db.added == []
     assert db.committed is False
     assert db.rolled_back is True
-    assert (state.score, state.topic_score, state.score_version) == (70, 80, 0)
+    assert (state.score, state.score_version) == (70, 0)
+    assert outcomes == [{"outcome": "discarded", "reason": "stale_capture", "error_kind": "PageEvidenceUnavailable"}]
 
 
-@pytest.mark.parametrize("eligible,notify", [(True, True), (False, True), (True, False)])
-def test_online_label_callback_runs_only_after_commit_for_fast_feedback(eligible, notify) -> None:
+def test_online_label_runs_after_commit_and_records_the_sampling_arm() -> None:
     _, state = _url(10, "https://example.com/topic", path="/topic")
-    state.learning_capture_id = 123 if eligible else 122
     db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
     service = TopicReviewService(storage=MagicMock())
     observed = []
     features = _features()
-    decision = _decision(PageLabelChoice.WEAK)
+    outcomes = []
 
-    def consume(url_id, passed_features, passed_decision):
+    def audit(outcome):
         assert db.committed
-        observed.append((url_id, passed_features, passed_decision))
+        outcomes.append(outcome)
+
+    def consume(passed_features, label):
+        assert db.committed
+        observed.append((passed_features, label))
 
     service.bind_online_label(consume)
-    service.record_page_label(db, url_id=10, decision=decision, features=features,
-        expected_capture_id=123, notify_learning=notify)
-    assert observed == ([(10, features, decision)] if eligible and notify else [])
+    row = service.record_page_label(
+        db, url_id=10, decision=replace(_decision(PageLabelChoice.WEAK), on_outcome=audit), features=features,
+        expected_capture_id=123, arm=LabelArm.RANDOM, propensity=0.006,
+    )
+    assert (row.arm, row.propensity) == (LabelArm.RANDOM, 0.006)
+    assert observed == [(features, "weak")]
+    assert outcomes == [{"outcome": "persisted", "url_id": 10, "capture_id": "123"}]
+
+
+def test_manual_labels_default_to_the_manual_arm() -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic")
+    db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
+    row = TopicReviewService(storage=MagicMock()).record_page_label(
+        db, url_id=10, decision=_decision(PageLabelChoice.STRONG), features=_features(), expected_capture_id=123,
+    )
+    assert (row.arm, row.propensity) == (LabelArm.MANUAL, 1.0)
+
+
+def test_first_persisted_term_label_observes_the_page_text() -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic")
+    db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
+    service = TopicReviewService(storage=MagicMock())
+    features = _features()
+    calls = []
+
+    def term_label(readable_text, label):
+        assert db.committed
+        calls.append((readable_text, label))
+
+    service.bind_term_label(term_label)
+    service.record_page_label(
+        db, url_id=10, expected_capture_id=123, features=features,
+        decision=_decision(PageLabelChoice.WEAK),
+    )
+
+    assert calls == [(features.readable_text, "weak")]
+
+
+@pytest.mark.parametrize("previous_label", [None, TopicPageLabel.STRONG, TopicPageLabel.IRRELEVANT])
+def test_existing_capture_result_never_produces_another_term_observation(previous_label) -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic")
+    previous = _label_row(previous_label)
+    db = _Db(
+        {(GetUrlState,): [state], (TopicPageLabelRecord,): [previous]},
+        latest_capture_ids={10: 123},
+    )
+    service = TopicReviewService(storage=MagicMock())
+    term_label = MagicMock()
+    service.bind_term_label(term_label)
+
+    row = service.record_page_label(
+        db, url_id=10, expected_capture_id=123, features=_features(),
+        decision=_decision(PageLabelChoice.WEAK),
+    )
+
+    assert row is previous and row.label is TopicPageLabel.WEAK
+    term_label.assert_not_called()
+
+
+@pytest.mark.parametrize("failed_callback", ["online", "term"])
+def test_postcommit_learning_callbacks_are_ordered_and_fail_independently(caplog, failed_callback) -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic")
+    state.learning_capture_id = 123
+    db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
+    service = TopicReviewService(storage=MagicMock())
+    calls = []
+
+    def callback(name):
+        def consume(*_args):
+            assert db.committed
+            calls.append(name)
+            if name == failed_callback:
+                raise RuntimeError("learning unavailable")
+        return consume
+
+    service.bind_online_label(callback("online"))
+    service.bind_term_label(callback("term"))
+    row = service.record_page_label(
+        db, url_id=10, expected_capture_id=123, features=_features(),
+        decision=_decision(PageLabelChoice.WEAK),
+    )
+
+    assert row.label is TopicPageLabel.WEAK
+    assert calls == ["online", "term"]
+    assert db.committed and not db.rolled_back
+    assert "after the page label committed" in caplog.text
 
 
 def test_learning_failure_does_not_turn_a_committed_label_into_an_api_failure(caplog) -> None:
@@ -619,10 +737,48 @@ def test_learning_failure_does_not_turn_a_committed_label_into_an_api_failure(ca
 ])
 def test_page_evidence_rejects_errors_non_html_and_challenges(monkeypatch, status, media, body) -> None:
     db = _Db({}, latest_capture_ids={10: 123})
-    monkeypatch.setattr(topic_review.capture_lookup, "capture_selection", lambda *_a, **_k:
-        SimpleNamespace(capture=SimpleNamespace(url_id=10, http_status=status, error_kind=None), response_content_type=media))
+    monkeypatch.setattr(topic_review.capture_lookup, "latest_capture_selection", lambda *_a, **_k:
+        SimpleNamespace(capture=SimpleNamespace(id=123, url_id=10, http_status=status, error_kind=None, url_kind=None), response_content_type=media))
     monkeypatch.setattr(topic_review.capture_lookup, "read_decoded_selection_bytes", lambda *_a, **_k: body)
     assert TopicReviewService(storage=MagicMock()).page_evidence(db, url_id=10, vocabulary=None) is None
+
+
+@pytest.mark.parametrize("kind,media,allowed", [
+    ("page", "application/json", True),
+    ("json", "text/html", False),
+    (None, "application/xhtml+xml; charset=utf-8", True),
+    (None, "text/html", True),
+    (None, "text/plain", False),
+    (None, None, False),
+])
+def test_page_kind_gate_runs_before_artifact_read(monkeypatch, kind, media, allowed) -> None:
+    monkeypatch.setattr(topic_review.capture_lookup, "latest_capture_selection", lambda *a, **kw: SimpleNamespace(
+        capture=SimpleNamespace(id=123, http_status=200, error_kind=None, url_kind=kind),
+        response_content_type=media,
+    ))
+    read = MagicMock(return_value=b"<main><p>A stable article with enough readable evidence for this review.</p></main>")
+    monkeypatch.setattr(topic_review.capture_lookup, "read_decoded_selection_bytes", read)
+    result = TopicReviewService(storage=MagicMock()).page_evidence(object(), url_id=10, vocabulary=None)
+    assert (result is not None) is allowed
+    assert read.call_count == int(allowed)
+
+
+def test_review_evidence_uses_archived_http_charset_before_conflicting_meta(monkeypatch):
+    document = '<meta charset="utf-8"><main>日本語 ① 髙</main>'
+    db = _Db({}, latest_capture_ids={10: 123})
+    monkeypatch.setattr(topic_review.capture_lookup, "latest_capture_selection", lambda *_a, **_k:
+        SimpleNamespace(capture=SimpleNamespace(id=123, url_id=10, http_status=200, error_kind=None, url_kind=None),
+                        response_content_type="text/html; charset=windows-31j"))
+    monkeypatch.setattr(topic_review.capture_lookup, "read_decoded_selection_bytes", lambda *_a, **_k: document.encode("cp932"))
+    seen = []
+
+    def extract(html, vocabulary):
+        seen.append(html)
+        return _features()
+
+    monkeypatch.setattr(topic_review, "extract_vocabulary_page_features", extract)
+    result = TopicReviewService(storage=MagicMock()).page_evidence(db, url_id=10, vocabulary=None)
+    assert result is not None and seen == [document]
 
 
 def _url(
@@ -630,8 +786,7 @@ def _url(
     original_url: str,
     *,
     path: str,
-    topic_score: int = 0,
-    uncertainty: int = 100,
+    epistemic: int | None = None,
     score: int = 0,
 ) -> tuple[GetUrl, GetUrlState]:
     url = GetUrl(
@@ -643,9 +798,9 @@ def _url(
     state = GetUrlState(
         url_id=url_id,
         score=score,
-        topic_score=topic_score,
-        uncertainty=uncertainty,
+        epistemic=epistemic,
         score_version=0,
+        admission_propensity=1000,
         learning_capture_id=123,
     )
     return url, state
@@ -665,32 +820,29 @@ def _decision(
 ) -> PageLabelDecision:
     return PageLabelDecision(
         label=label,
-        confidence=0.75,
         provenance=ProviderProvenance(
             source=source,
             provider="operator-ui" if source is PageLabelSource.HUMAN else "openai",
             model=None if source is PageLabelSource.HUMAN else "gpt-example",
             prompt_version="page-label-rubric-v1",
         ),
-        reason_codes=("insufficient_content",) if label is PageLabelChoice.ABSTAIN else ("reviewed",),
-        evidence=()
-        if label is PageLabelChoice.ABSTAIN
-        else (ProviderEvidence(code="primary_content", excerpt="Bounded evidence."),),
     )
 
 
 def _label_row(
     label: TopicPageLabel,
     *,
-    row_id: int = 1,
     source: str = "human",
 ) -> TopicPageLabelRecord:
     return TopicPageLabelRecord(
-        id=row_id,
         url_id=10,
         created_at=datetime(2026, 8, 23, tzinfo=UTC),
         label=label,
+        discovery=PageDiscoveryLabel.UNKNOWN,
+        capture_id=123,
         source=PageLabelSource(source),
+        provider="test",
+        prompt_version="test",
     )
 
 
@@ -757,6 +909,10 @@ class _Db:
         self.queries.append(models)
         return _Query(self.rows_by_query.get(models, []))
 
+    def execute(self, statement):
+        assert not self.latest_capture_ids
+        return _Query([])
+
     def scalar(self, statement):
         params = statement.compile().params
         url_id = next(
@@ -786,9 +942,7 @@ class _Db:
 
     def flush(self) -> None:
         self.flushed = True
-        for index, row in enumerate(self.added, start=1):
-            if getattr(row, "id", None) is None:
-                row.id = index
+        for row in self.added:
             if getattr(row, "created_at", None) is None:
                 row.created_at = datetime(2026, 8, 23, tzinfo=UTC)
 

@@ -5,8 +5,8 @@
 [Runtime 合同](site-ai-package-runtime-contract.md)为准。
 
 2026-09 的代码重构已接入通用 `AuthoringService`、Codex adapter、冻结输入和 Operator HTTP 驱动。
-2026-10-12 开始以当前代码执行真实 CLI 实验，过程和逐轮结论见
-[`local_experiments/site_ai/pixiv/experiment-20261012.md`](../local_experiments/site_ai/pixiv/experiment-20261012.md)。
+2026-10-12 开始以当前代码执行真实 CLI 实验，过程和逐轮结论见本机
+`local_experiments/site_ai/pixiv/experiment-20261012.md`（Git 忽略）。
 历史轮次和单元测试不能代替当前实现的真实站点、质量或成本验收。
 
 ## 目标与角色
@@ -32,7 +32,8 @@ Generator 负责 Discovery、candidate 和 validation repair；宿主负责 Git�
 实验入口默认为 Haiku 5.5/max，从小而快的组合开始，依据真实质量选择后续组合。
 这个起点不构成已验证的产品默认。Provider 故障不触发隐式模型降级。
 
-生产 adapter/model/effort 在服务启动时固定，同一会话的后续 turn 续接原 session。
+生产启动配置仅用于初始化持久 LLM profiles 与场景策略，不覆盖已有保存值；之后的选择通过 Console/API 更新。
+新的 attempt 使用所选配置，同一 attempt 的后续 turn 续接原 session，并保留 checkpoint 中冻结的实际配置。
 每个 turn 使用本机 CLI、认证与所选 provider transport，时间预算 18000 秒（5 小时），不向模型披露截止时间；不设工具、token 或累计生成预算。
 Codex 使用匿名隔离 CODEX_HOME；Claude 使用独立 CLAUDE_CONFIG_DIR 和 safe-mode，ultracode=false，
 保留内置工具与网络搜索，排除额外项目指令、历史、hooks 和用户插件。不同轮次不继承 CLI 会话。
@@ -75,13 +76,12 @@ rtk proxy env AICHIVER_APP_ORIGIN=http://localhost:8000 \
 在终端一启动本轮唯一应用 owner：
 
 ```bash
-rtk proxy env \
-  AICHIVER_SITE_AI_ROUND_CONFIG=/absolute/experiment-root/example-round/round-config.json \
-  python3 -m uvicorn local_experiments.site_ai.server:create_application \
-  --factory --workers 1 --host 127.0.0.1 --port 8000
+rtk proxy python3 -m local_experiments.site_ai.serve_round \
+  /absolute/experiment-root/example-round/round-config.json \
+  --host :: --port 8000
 ```
 
-该工厂复用正式 lifespan，在 resident coordinator 启动前绑定冻结输入。
+启动器使用冻结源码和 `[::]` 双栈监听；应用工厂复用正式 lifespan，在 resident coordinator 启动前绑定冻结输入。
 它取得同一 deployment leadership，持有唯一 `AppResources` 和 `PackageRuntime`；不要同时启动另一个普通 serve。
 
 在终端二通过 Operator HTTP 提交并查询本轮：
@@ -125,8 +125,10 @@ rtk proxy env AICHIVER_APP_ORIGIN=http://localhost:8000 \
 MANUAL 只提供独立文本 diff 和人工 approve/reject。两者都不依赖 package review、validation 或 activation。
 没有应用层文本上限、SHA、版本历史或 merge；并发按最后一次原子替换获胜。
 
-实验开始时冻结 notes baseline，轮内草稿在各 turn 之间累积，失败和取消也留存。它不会自动成为下一轮记忆。
-独立控制器读取全部证据，删除、合并、纠错并完整重写下一轮 baseline；不能只 approve/reject Generator 原文。
+实验开始时从源码共享文件的最新审核版初始化并冻结 notes baseline，不能机械清空，也不每轮恢复固定历史基线。
+轮内草稿在各 turn 之间累积，失败和取消也留存。轮末以最终笔记为输入，对比本轮初始值，并依据全部证据审核整份内容。
+不符合泛化要求的语句先在实验目录记录原文及理由再删除，保留合格的新增经验，按需合并、纠错；不要求为产生差异而重写正确内容。
+审核后的完整笔记写回源码共享文件，作为下一轮 baseline；原始最终笔记、差异、删除记录与审核依据独立归档。原始草稿不能未经审核直接继承。
 
 ```bash
 rtk proxy python3 -m local_experiments.site_ai.global_notes_controller \
@@ -143,11 +145,13 @@ rtk proxy python3 -m local_experiments.site_ai.global_notes_controller \
 ```
 
 笔记只保留跨站或同类站点可复用、尚未被正式文档表达的经验；不保存本站 URL、ID、字段答案、候选代码、结果排名或轮次叙事。
+轮末对 notes 和 prompt 一起判断泛化性：不仅去掉站点名称，还必须能指导其他站点、其他同类错误的判断。
+避免只围绕已出现的错误追加细枝末节的修补；提炼宽泛但可执行的原则，并把工具、流程和宿主缺陷交给对应层处理。
 实验最终选定的 baseline 成为上线初版 notes，此后使用生产 AUTO/MANUAL。
 
 ## 证据与完成门
 
-宿主每个会话只保存 `events.jsonl`、`result.json` 和 `prompt-*.md`；每 turn 一份 `TurnMetrics`。
+宿主每个执行保存 `events.jsonl`、`session.json`、完整 `prompt-*.md` 与请求引用；checkpoint 合并结构化结果和每 turn 的 `TurnMetrics`，详见 [调度与恢复](llm-job-scheduling.md)。
 实验报告按 job 读取各会话最终的 `turns` 列表，不把反复轮询所得累计指标重复相加。
 报告记录配置、时间、token、工具计数、候选/validation/evaluator 结果及未完成事项。
 使用已有 Git commit 和数据库 ID，不新增装饰性 digest 或另一套持久 round 状态机。
@@ -162,5 +166,5 @@ rtk proxy python3 -m pytest \
   tests/unit/authoring tests/unit/infra/process local_experiments/site_ai
 ```
 
-这些测试覆盖固定配置与会话续接、空 catalog Discovery、冻结输入、notes、HTTP 驱动、超时/取消与进程清理。
+这些测试覆盖持久配置选择与 checkpoint 会话续接、空 catalog Discovery、实验轮冻结输入、notes、HTTP 驱动、超时/取消与进程清理。
 模型比较结论仍须由重构后的真实实验补齐。

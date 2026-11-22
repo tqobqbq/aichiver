@@ -7,12 +7,13 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from site_package_sdk import ProcessUrlRequest
-from aichiver.crawl.processing import FETCH_FACTS, process_result, write_processing_facts
-from aichiver.db.enums import GetUrlErrorKind
+from aichiver.crawl.processing import FETCH_FACTS, process_result, processing_outcome, write_processing_facts
 from aichiver.db.models import ApexBlacklistEntry, ApexDomain, CaptureRequest, FullDomain, GetUrlState, SiteAiPackage
 from aichiver.db.url_persistence import get_or_create_post_url, get_or_create_url
-from aichiver.packages.contracts import CallDeferred, CallObservations, PackageSettlementFailed, call_failure
-from aichiver.packages.failures import exception_error_kind
+from aichiver.packages.contracts import (
+    CallDeferred, CallObservations, HostProcessingError, PackageCallFailed,
+    PackageCallTimedOut, PackageContractError, PackageRuntimeError, PackageSettlementFailed,
+)
 from aichiver.packages.routing import APEX_NOT_BLACKLISTED, APEX_PROCESSABLE
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.url_identity import canonical_wire_url
@@ -104,25 +105,29 @@ class CaptureRequestRunner:
                 state, payload = "pending", {"status": "pending", "route_state": result.state}
             else:
                 payload = process_result(result)
-                settle_status = result.outcome
+                settle_status, error_kind = processing_outcome(result, observations)
                 state = "failed" if result.outcome == "failed" else "completed"
                 if result.outcome == "deferred":
                     state, payload["status"] = "pending", "pending"
                     # ProjectSecond stores whole seconds; round up, never retry early.
                     next_attempt = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=result.retry_after_seconds + 1)
-                elif result.outcome == "failed":
-                    error_kind = GetUrlErrorKind(result.error_kind)
         except Exception as exc:
             # An unconfirmed network/process failure never automatically replays a POST.
             failure = exc
-            state, payload = "failed", {"status": "failed", "error": f"{type(exc).__name__}: {exc}"[:2000]}
-            kind = call_failure(exc, observations)
-            if kind == "interrupted" and not observations.started:
+            settle_status, error_kind = processing_outcome(exc, observations)
+            state, payload = "failed", {
+                "status": "settlement_failed" if settle_status is None else "failed",
+                "failure_kind": (
+                    "timeout" if isinstance(exc, PackageCallTimedOut)
+                    else "script" if isinstance(exc, (PackageCallFailed, PackageContractError))
+                    else "host" if isinstance(exc, (PackageRuntimeError, HostProcessingError))
+                    else "unexpected"
+                ),
+                "error": f"{type(exc).__name__}: {exc}"[:2000],
+            }
+            if settle_status == "cancelled" and not observations.started:
                 state, payload = "pending", {"status": "pending", "reason_code": "not_started"}
                 failure = None
-            if kind != "unsettled":
-                settle_status = "cancelled" if kind == "interrupted" else "failed"
-                error_kind = None if kind == "interrupted" else exception_error_kind(exc)
         if settle_status is not None:
             try:
                 job_id = write_processing_facts(
@@ -135,7 +140,7 @@ class CaptureRequestRunner:
                 db.rollback()
                 failure = PackageSettlementFailed(f"failed to settle URL processing: {exc}")
                 state, next_attempt = "failed", None
-                payload = {"status": "failed", "reason_code": "settlement_failed", "error": str(failure)[:2000]}
+                payload = {"status": "settlement_failed", "error": str(failure)[:2000]}
         db.execute(update(CaptureRequest).where(CaptureRequest.id == identity).values(
             state=state, result=payload, error=payload.get("error") or payload.get("error_kind"),
             next_attempt_at=next_attempt,

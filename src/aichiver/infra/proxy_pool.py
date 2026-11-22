@@ -24,8 +24,7 @@ def parse_proxy_pool(raw: str) -> dict[str, str]:
     routes = payload.get("routes")
     if not isinstance(routes, list) or len(routes) > 32:
         raise ValueError("authoring proxy pool routes are malformed")
-    normalized: list[dict[str, str]] = []
-    names: set[str] = set()
+    result: dict[str, str] = {}
     for route in routes:
         if not isinstance(route, dict) or set(route) != {"name", "url"}:
             raise ValueError("authoring proxy pool route is malformed")
@@ -35,7 +34,7 @@ def parse_proxy_pool(raw: str) -> dict[str, str]:
             type(name) is not str
             or _PROXY_ROUTE_NAME.fullmatch(name) is None
             or name == "direct"
-            or name in names
+            or name in result
             or type(url) is not str
             or not url
             or url != url.strip()
@@ -65,9 +64,8 @@ def parse_proxy_pool(raw: str) -> dict[str, str]:
             parsed.port
         except ValueError as exc:
             raise ValueError("authoring proxy pool route URL is invalid") from exc
-        normalized.append({"name": name, "url": url})
-        names.add(name)
-    return {route["name"]: route["url"] for route in normalized}
+        result[name] = url
+    return result
 
 
 def resolve_proxy(

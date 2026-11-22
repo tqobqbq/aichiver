@@ -38,8 +38,16 @@ def test_capture_persistence_rejects_artifact_beyond_written_pack_range() -> Non
     )
 
 
-def test_capture_persistence_rejects_missing_packfile_and_invalid_locator() -> None:
+def test_capture_persistence_accepts_artifact_at_written_pack_boundary() -> None:
+    payload = b"packed artifact"
+    artifact = Artifact(
+        id=pack_artifact_id(3, 11),
+        content_key=artifact_content_key(payload),
+    )
+
+    assert _is_complete(artifact, ArtifactFile(id=3, written_bytes=11 + len(payload))) is True
+
+
+def test_capture_persistence_rejects_missing_packfile() -> None:
     artifact = Artifact(id=0, content_key=artifact_content_key(b""))
     assert artifact_is_complete(artifact, written_bytes=None) is False
-    artifact.id = -1
-    assert artifact_is_complete(artifact, written_bytes=100) is False

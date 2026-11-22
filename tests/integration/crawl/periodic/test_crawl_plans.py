@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from aichiver.crawl.periodic.runner import PeriodicTaskRunner
 from aichiver.db.models import ApexDomain, CrawlPlan, SiteAiPackage
 from aichiver.packages.contracts import PackageCallFailed, PackageCallTimedOut
+from tests.helpers.crawl import HeldLeadership
 
 _NOW = datetime.now(UTC).replace(microsecond=0)
 
@@ -93,7 +94,7 @@ def test_runner_selects_due_plans_of_active_owners_by_id(db: Session) -> None:
     _plan(db, identifier=40, task_name="disabled", enabled=False)
     _plan(db, identifier=50, task_name="future", next_run_at=_NOW + timedelta(hours=1))
     runtime = _Runtime([None, None])
-    runner = PeriodicTaskRunner(package_runtime=runtime)
+    runner = PeriodicTaskRunner(leadership=HeldLeadership(), package_runtime=runtime)
 
     first = runner.run_next_due(db)
     second = runner.run_next_due(db)
@@ -110,7 +111,7 @@ def test_a_plan_whose_apex_is_routed_elsewhere_neither_runs_nor_blocks_later_pla
     _plan(db, identifier=10, apex_id=moved.id, task_name="moved_refresh")
     _plan(db, identifier=20, task_name="package_refresh")
     runtime = _Runtime([None])
-    runner = PeriodicTaskRunner(package_runtime=runtime)
+    runner = PeriodicTaskRunner(leadership=HeldLeadership(), package_runtime=runtime)
 
     assert runner.run_next_due(db).plan_id == 20
     assert runner.run_next_due(db) is None
@@ -124,7 +125,7 @@ def test_a_plan_whose_apex_is_routed_elsewhere_neither_runs_nor_blocks_later_pla
 def test_failed_package_call_advances_the_plan_once(db: Session, failure: Exception) -> None:
     _plan(db, identifier=10)
     runtime = _Runtime([failure])
-    runner = PeriodicTaskRunner(package_runtime=runtime)
+    runner = PeriodicTaskRunner(leadership=HeldLeadership(), package_runtime=runtime)
 
     assert runner.run_next_due(db).status == "failed"
 
@@ -146,7 +147,7 @@ def test_deadline_advances_plan_only_if_execution_started(db: Session, started: 
         observations.started = started
         raise PackageCallTimedOut("deadline expired")
 
-    runner = PeriodicTaskRunner(package_runtime=SimpleNamespace(call=expire))
+    runner = PeriodicTaskRunner(leadership=HeldLeadership(), package_runtime=SimpleNamespace(call=expire))
     result = runner.run_next_due(db, deadline_monotonic=deadline)
     assert result.status == ("failed" if started else "stale")
     db.refresh(plan)
@@ -168,7 +169,7 @@ def test_concurrent_plan_edit_is_not_overwritten_after_the_package_returns(db: S
         plan.schedule_version = 1
         db.commit()
 
-    runner = PeriodicTaskRunner(package_runtime=_Runtime([change_plan]))
+    runner = PeriodicTaskRunner(leadership=HeldLeadership(), package_runtime=_Runtime([change_plan]))
 
     assert runner.run_next_due(db).status == "stale"
 

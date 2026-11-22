@@ -4,6 +4,21 @@ from site_package_sdk.template_tree import assert_extract, induce
 from site_package_sdk.template_tree.codec import to_codec_html
 
 
+@pytest.mark.parametrize("check", ["_candidate_is_self_consistent", "_candidate_is_lossless"])
+def test_original_and_serialized_plans_share_one_index_per_page(monkeypatch, check):
+    from unittest.mock import Mock
+
+    from site_package_sdk.template_tree.induce import certification
+    from site_package_sdk.template_tree.lex import tokenize
+    from site_package_sdk.template_tree.model import Template
+
+    html = "<span>example</span>"
+    index = Mock(wraps=certification.canonicalize)
+    monkeypatch.setattr(certification, "canonicalize", index)
+    assert getattr(certification, check)(Template(parts=[html]), [tokenize(html)])
+    index.assert_called_once_with(html)
+
+
 def test_induction_never_returns_an_uncertified_single_candidate(monkeypatch):
     from importlib import import_module
 
@@ -12,6 +27,38 @@ def test_induction_never_returns_an_uncertified_single_candidate(monkeypatch):
 
     with pytest.raises(RuntimeError, match="failed self-consistency for a single sample"):
         induce(["<html><body><main>fixed</main></body></html>"])
+
+
+def test_envelope_certification_stops_at_first_ranked_lossless_candidate(monkeypatch):
+    from importlib import import_module
+
+    from site_package_sdk.template_tree.lex import tokenize
+    from site_package_sdk.template_tree.model import Template
+
+    api = import_module("site_package_sdk.template_tree.induce.api")
+    rejected = Template(parts=["<main>builder</main>"])
+    dense = Template(parts=["<main>dense</main>"], meta={"rank": 1})
+    conservative = Template(parts=["<main>conservative</main>"], meta={"rank": 0})
+    hybrid = Template(parts=["<main>hybrid</main>"], meta={"rank": 2})
+    checked = []
+
+    monkeypatch.setattr(api, "_build_template", lambda *_args, **_kwargs: rejected)
+    monkeypatch.setattr(api, "_candidate_is_self_consistent", lambda *_args: False)
+    monkeypatch.setattr(api, "_anchor_envelope_templates", lambda *_args: (dense, conservative))
+    monkeypatch.setattr(api, "_hybrid_structural_templates", lambda *_args, **_kwargs: [hybrid, hybrid])
+    monkeypatch.setattr(api, "_hybrid_candidate_key", lambda template: template.meta["rank"])
+
+    def certify(template, _pages):
+        checked.append(template)
+        return True
+
+    monkeypatch.setattr(api, "_candidate_is_lossless", certify)
+    pages = [tokenize("<main>page</main>")] * 2
+
+    result = api._certified_candidates(pages, ["", ""], (0, 1))
+
+    assert result == [((0, 1), hybrid)]
+    assert checked == [hybrid]
 
 
 def test_induction_self_consistency_gate_does_not_pollute_plan_cache():

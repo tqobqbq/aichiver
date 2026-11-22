@@ -32,8 +32,8 @@ Aichiver 面向论坛、博客和个人站点，提供显式网页保存、可�
 package 拥有站点抓取、发现、自建业务表、归档、render、periodic task 和可选 frontend。平台保存最小 identity、
 调度、发布和必要结算事实。
 
-浏览器扩展、WARC/WACZ、统一 record backend、编号 crawler、逐 trial 历史、通用页面正文去重和旧 generated-script
-控制面不属于当前产品。
+浏览器扩展已于 2026-11-06 纳入待实现需求，确认边界见下节。WARC/WACZ、统一 record backend、编号 crawler、
+逐 trial 历史、通用页面正文去重和旧 generated-script 控制面不属于当前产品。
 
 - PostgreSQL 18 与 `migrations/versions/0001_fresh_schema.py` 是唯一数据库基线。ORM metadata 是 schema 单一来源，
   迁移与测试共用 `db/schema.py:create_schema`：`create_all` 加版本检查和 ProjectSecond 函数 SQL。
@@ -45,8 +45,28 @@ package 拥有站点抓取、发现、自建业务表、归档、render、period
 - URL 使用 `canonical_wire_url`，fragment 不持久化。`path_digest` 是完整 canonical request target UTF-8 bytes 的 XXH3-128；
   命中后仍比较完整 path，碰撞时拒绝混淆身份。
 - `get_urls` 保存冷 identity，一对一 `get_url_states` 保存 score、suppression、processing 和已提交 standard-fetch facts。
+- 规范化主域文本只由 `apex_domains.apex_hostname` 持有，账号、限速和附加绑定计划使用整数主域 ID；完整请求 URL、
+  原始证据与 API 展示仍可带域名。中性主域身份独立登记，不等于 URL 准入、专用 package 绑定或自动生成。
+- `site_accounts` 使用 `(apex_domain_id INTEGER, account_id SMALLINT)` 复合主键；脚本选择 `0..32767` 的账号槽，SDK 默认 0，
+  不存账号别名码表。`success_count/failure_count` 使用 INTEGER，单列精确累计上限为 `2_147_483_647`。
+- `topic_page_labels` 直接以 `url_id` 为主键，每 URL 只保留当前标签；不另存 label ID 或维护 recent 索引。
 - 正确性所需 PK/UNIQUE、必要 FK、CAS、codebook 和 Capture graph verifier 不得被进程缓存或无锁的先查后写替代；
   在数据库行锁或 advisory lock 下串行化的读后写可以承担互斥（见[持久化原则](persistence-principles.md#约束边界)）。
+
+## 浏览器采集（已确认，待实现）
+
+用户要求三个入口：上传页面及资源的响应正文和必要 header 信息、上传渲染后的页面、开启录制上传网络响应。
+浏览器采集接受已解压、必要时已字符解码的响应表示；Content-Encoding/charset 必须描述实际保存的正文。
+这个输入约定不改变现有宿主 HTTP transport 保留未解压实体的行为。
+
+尽可能复用现有 URL、Capture、Artifact 与 Content-Type 结构。回放继续按请求身份和时间选取 Capture，资源地址只在
+回放返回时改写，使用选中父 Capture 的时间继续查找子资源；不在归档时改写或覆盖正文。
+不增加页面 Capture 分组、录制会话表、独立浏览器网络事件层或全局回放顺序，不采集截图。
+插件采集时间应保留实际获取时间，不以上传时间代替。
+
+首发浏览器、采集范围、渲染正文与源响应的共同存储、已取得响应的 package/宿主入库边界，以及 206/304、其他 HTTP 方法、
+WebSocket 等支持范围仍需具体设计与取舍。此前的会话表、观察表、统一请求表与截图建议不构成已确认需求。
+记录及执行顺序见[讨论决定](2026-11-06-browser-capture-decisions.md)和[执行计划](2026-11-06-browser-capture-execution-plan.md)。
 
 ## 应用与可信 Package
 
@@ -101,64 +121,44 @@ router 在 Cell 启动时真实导入，需要的可选模块首次使用时导�
 ## 事务、source 与更新
 
 普通 live 运行按 SDK 阶段提交，包括 process_url、render、frontend 与 periodic；异常只回滚未完成阶段。
-validation/admission/lifecycle 保留外层事务。返回值须能在宿主 pickle 解码（builtin 与 SDK 值），在最终确认前完整传回；
+validation/admission/lifecycle 的业务写入保留外层事务。中性主域身份登记和 HTTP 配额使用独立短事务，
+不随业务回滚撤销；账号、限速策略、URL/Capture、package 业务和发布事实仍遵守原有阶段或外层原子事务。
+返回值须能在宿主 pickle 解码（builtin 与 SDK 值），在最终确认前完整传回；
 不设类型白名单，返回失败不撤销此前阶段。业务调用处直接消费结果，再用自己的事务结算 processing/schedule。
 
 package 提交与宿主后续结算之间允许崩溃，系统接受至少一次执行。package 使用站点原生 identity、唯一约束和幂等写法；
 不建立通用 operation ledger。COMMIT acknowledgement 不确定不能当作零副作用；网络、文件、sequence、subprocess、
 额外连接及持久 `current.resources()` 不随数据库事务回滚。
 
-Package 0 属于主项目 deployment，revision 固定为 `deployment`，不配置或计算源码摘要。非零 source 使用共享 bare `packages.git`；数据库
+Package 0 首次修复发布前使用主项目源码和 `deployment` revision，之后使用数据库记录的 Git OID，不配置或计算源码摘要。发布源码使用共享 bare `packages.git`；数据库
 `site_ai_packages.current_commit_oid` 是 current source 唯一事实。candidate、review、activation 绑定 exact commit，
 Git refs 只维持对象可达性，commit export 可由 Git 重建。Frontend bytes 在发布时物化；当前请求路径不自动重建丢失文件，
-只保留 current 文件，包括更新期间 inactive 的原 current，见[发布流程](rollout.md)。
+只保留 current 文件，更新期间仍保留原 current，见[发布流程](rollout.md)。
 
 validation 在一次性 Cell 执行 `prepare → trial → ROLLBACK`。人工接受后，activation 对 exact reviewed commit 执行
 `prepare`，并与 current source、package/apex/job、frontend 和 prepare 注册的 periodic facts 同一 COMMIT。
 
-已有 package 的 authoring/update、activation 和删除共用 `runtime.drain(package_id)`：拒绝新调用，等待该 package 已接受的
-全部调用完成与清理，退役其 Cell，并保持 blocked。authoring 前持久化 inactive；reject/cancel 恢复旧 current，activation 切换新 current，
-退出 drain 后新调用才加载数据库指定的 current。停止排队中的调用直接移出队列；停止运行中的调用独立于普通 RPC，
-拒绝其新操作并取消受管理调用，终止该 Cell 的进程树；回滚未提交事务及清理完成后才报告停止，不影响其他 package。
-提交与取消有明确先后裁决，已经完成的效果保留。
+已有 package 的 authoring/update、activation 和删除共用 `runtime.drain(package_id)`：退回未开始调用，等待已开始调用完成清理，
+再退役 Cell 并保持 blocked；等待写调用期间的只读入口例外见 [Runtime 合同](site-ai-package-runtime-contract.md#drain更新和取消)。
+路由状态由持久 job 阶段与运行故障暂停派生；普通更新的 reject/cancel 释放 writer，但不解除故障暂停。
+activation 切换新 current 并解除故障暂停；退出 drain 后新调用才加载数据库指定的 current。
+停止排队中的调用直接移出队列；运行中先协作取消调用与宿主操作，无响应时再结束 Cell。未提交事务回滚及清理完成后才报告停止，
+已经提交的阶段保留。提交与取消裁决、清理和同 Cell 其他任务的影响统一遵循上述 Runtime 合同。
 
 删除同步检查非 Package 0、无 current/pending apex、enabled plan 或 unfinished job 引用；提交数据库删除后再清理
 refs、缓存和 resources。清理失败不恢复已删除 package，平台不猜测删除其自建业务表。
 
 ## URL、Frontier 与 Learning
 
-ID scanner 始终遍历 GET URL 表；队列只有一个 deque，ID 右入、已提交的 fast URL 左入、统一左出。
-同 URL 不同时 queued/in-flight。adaptive sweep 保留 fixed tail、threshold、结构化 `urgency_policy_state` 和 cursor，低 urgency
-仅跳过当前轮。内存队列、fast evidence 丢失不丢失持久 URL。
+URL 通过目标 package 的 exact `True` admission 后才进入 Frontier。未知 apex 使用 Package 0。同 package 的一批 URL 在本 Cell 回调一次，跨 package 按目标批量只读调用；每个目标调用独立于来源事务。
 
-URL 只有通过目标 package 的 exact `True` admission 才可写入 frontier，未知 apex 先使用 Package 0。
-admission 按目标 package 批量：同 package 一次回调到本 Cell，跨 package 每个目标一次只读调用；目标事务与源调用事务独立。
-只读调用不等待目标 package 的写调用，嵌套跨 package 调用因此不会在 FIFO 中互相等待。
-默认 HTML discovery 批量完成去重、admission、预测、普通准入和至多一次 fast 选择，assets 使用独立评分路径。
+未处理 URL 按 `(frontier_rank, url_id)` 排序，并周期性从最佳 rank 重扫。复抓队列在固定 tail 内按 ID 顺序扫描已经处理的 URL，依 urgency 决定本轮是否抓取。两队列共享 queued/in-flight 排他状态；都有工作时按 `recrawl_share` 分配复抓机会。复抓保存开始时间、固定 tail、阈值、策略状态和安全完成水位。
 
-fast selection 要求 `0 <= fast_feedback_probability < 1`，先独立抽样，再按 history priority 或均匀探索选择。
-不增加第二条 lane、burst 公平机制或确定性的有限等待保证。前插和学习反馈只在 package COMMIT 明确成功后发布。
-Fast feedback 是所有模式共用的抓取路径，不随 Learning/training 开关关闭，也不为此增加模式判断。
-开启训练时，快速抓取目标页取得结果 Y，与内存中的输入特征 X 配对，缩短 X 等待结果的时间；关闭训练时仍执行 fast 抓取，
-但不因此训练模型。fast 选择与前插不依赖模型预测是否可用；学习证据单独保留并消费。
+默认发现按来源页主题分位决定网页的优先层与准入。来源分位低的网页仍可由 URL/锚文本关键词或随机抽样准入；无可用分位的网页按冷启动准入。资源和附件各有最低来源分位。明确提交的业务 URL 使用目标准入。重复发现仅改善已有 URL 的最佳来源分位、优先层和准入事实；响应类型纠正时另行检查资格。
 
-页面直接价值、HTML link direct、一跳 expansion 和 asset scorer 分开；一跳只使用直接子页面价值，不递归使用 child
-expansion。应用进程唯一拥有可变模型和 checkpoint writer，SDK `learning` 经 Cell 的 Pipe 只读预测及查询 lineage。
-Template Tree 的 HTML 归纳、抽取、render 和 drift 检查继续保留。
+宿主唯一持有静态多语言编码器和在线 Bayesian logistic 页面模型。已抓取网页提供正文、主题相似度和词表信号。模型输出相关概率、不确定性、互信息及滚动分位；包的 `learning` 接口只读。自动标注按 warm-up、epistemic、value、random、audit 选样，有界 FIFO 按实际并发派发。人工与模型判断按 URL 保存当前的 direct/discovery、Capture 和来源；相同 Capture 的人工判断优先。strong 和 weak 作为相关训练目标，irrelevant 作为无关目标。模型不可用时仍可抓取，网页按冷启动准入。
 
-页面、链接直接头输出强相关／弱相关／无关，相关概率是前两项之和。一跳发现价值独立预测。
-模型、ICU 领域词表与局部词关联仅消费 fast-feedback 流；不保存训练正文或特征集合，不启动回放重训。
-默认以有界后台队列抽样 LLM，稳定后降低密度，保留随机抽查、未知特征、分歧与漂移补充。
-独立标签训练页面基础模型，未标注页面的基础概率可低权重训练入链视图和词关联；软证据不增加独立校准支持。
-新有效人工或 LLM 标签按 URL 覆盖当前标签，LLM confidence 只作为样本权重；自动词不改写 LLM 的主题定义。
-达到统计门槛的领域词自动启用，人工可 pin/veto/clear。当前标签纠正是新的在线事件，不追溯撤销全部旧梯度。
-具体容量、状态与验收边界见[纯流式协同学习方案](2026-10-17-streaming-learning-and-lexicon.md)。
-
-[Learning policy](../config/topic-learning-policy.json) 当前为 `mode: disabled`，不启用模型准入或训练。
-用户在 2026-10-04 确认按 Gate 分阶段开放：A→shadow、B→training、C→admission、D→active、E→expansion_active。
-每阶段须通过对应及前序 Gate，并取得其所需的真实评估与运行证据；后续 Gate 未完成不阻止已通过阶段开放。
-具体检查见[Learning 执行方案](learning-link-value-and-adaptive-frontier-execution-plan.md#8-gate-ae)。当前尚无通过证据，
-配置继续 disabled；确认分阶段规则不等于已有 Gate 通过，也不改变所有模式共用 fast feedback 的要求。
+[运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)及[当前策略](../config/topic-learning-policy.json)定义运行参数。早期单队列、链接模型及 Gate A–E 方案保存在[历史设计](learning-link-value-and-adaptive-frontier-design.md)中。模型效果仍需真实数据评估。
 
 ## Capture、Periodic 与 Frontend
 
@@ -173,7 +173,7 @@ HTTP 从发送到读完正文、browser 从导航到取得快照的实测耗时�
 纯合成内容网络耗时为零。Capture ID 使用抓取完成时刻，保留 10 ms 精度及碰撞递增带来的近似性。
 默认 hooks 在 fetch 后立即归档原始响应，再后处理、解码和发现链接。归档、suppression 等数据库型 SDK 操作各自阶段提交，
 后续异常只回滚未完成阶段。相关业务 SQL 与进度用 `db.transaction()` 原子提交；块内不放 HTTP/archive，不嵌套。
-validation 整体回滚，activation prepare 与发布事实原子提交。失败回执在 SDK 返回前保存，本次已新建的 Capture 标记失败，
+validation 业务事务整体回滚，activation prepare 与发布事实原子提交。失败回执在 SDK 返回前保存，本次已新建的 Capture 标记失败，
 复用的历史成功不改写；每个失败尝试只累计相应 apex 一次。
 selected canonical GET 的标准 fetch failure 必须在 package 回滚后仍独立保存；宿主使用 selection 冻结的 fetch 四字段
 baseline 做 CAS，并与 processing failure 在独立短事务中原子结算，不能覆盖较新的 fetch 事实。
@@ -185,9 +185,10 @@ replay 只读已保存 Capture/Artifact；package render 前验证 URL、Capture
 replay、package render 使用独立 origin，不挂载 operator API；package static/action frontend 与 operator console 同源。
 
 `crawl_plans` 由 package ID 拥有，apex 只是可选 context。调度使用内存 reservation，task 返回后独立执行
-schedule version CAS；结算失败只释放 reservation，任务按至少一次再跑。frontend bytes 在 authoring 时构建并提交；activation 只物化已提交 bytes。
+schedule version CAS；结算失败只释放 reservation，任务按至少一次再跑。`task_name` 是真实函数名，保留同包多个函数的独立周期。
+`capture_requests` 的持久输入、等待、恢复和回执机制保持不变。frontend bytes 在 authoring 时构建并提交；activation 只物化已提交 bytes。
 Frontend 仅保留 current 的物化文件，没有 release manifest/retention；URL revision 直接使用 Git commit OID。
-Package 0 使用 `deployment`，启动时替换其物化文件，静态响应禁用缓存。非 current 静态资源返回 410、action 返回 409；
+Package 0 首次修复发布前使用 `deployment`，启动时替换其物化文件，静态响应禁用缓存；修复发布后使用 Git OID。非 current 静态资源返回 410、action 返回 409；
 写操作失败或 outcome unknown 不自动重试。激活结果明确后回收非 current 文件；清理失败交给显式维护入口重试。
 
 `apex_blacklist` 保留独立表，不合并到 `apex_domains.status`。2026-10-04 用户撤回此前合并决定；现有 `banned` 状态仍保留。
@@ -203,6 +204,7 @@ Authoring。充分证据表明整个主域无帮助时输出 blacklist：宿主�
 ## 自动 Authoring 与共享笔记
 
 自动 authoring 使用 apex 成功/失败计数，默认分数 `5 * success + failure` 和阈值 `50,200,500`。
+阈值持久化为 PostgreSQL `INTEGER[]`，API 使用严格整数数组，`[]` 关闭阈值自动生成；界面可继续使用逗号分隔编辑。
 计数事务在 apex 行锁下判断阈值，每次最多创建一个 job；已有未完成 job 时不重复创建。只有自动创建消耗 automatic count，
 失败/reject 不返还；人工 job 不受自动次数限制。空阈值关闭自动创建，修改策略不全表扫描。
 
@@ -225,7 +227,9 @@ TARGET CONTEXT，新会话总是收到完整 prompt。非 Package 0 候选根目
 完整恢复上下文与实际发往适配器的请求分开保存，记录格式见[请求审计](rollout.md#prompt-与请求审计)。
 
 创建或复用 package 的 submit 可在 `bind_apexes` 声明同一业务的其他注册域。宿主在提交时按当前归属生成计划并保存到
-`llm_jobs.apex_bindings`；规范化后重复、本 job 自己的 apex 和已经属于目标包的项忽略，
+`llm_jobs.apex_bindings`，每项仅保存 `apex_domain_id` 与 `from_package_id`，域名在响应时从主域表投影。
+新域名在规划时独立登记为默认 Package 0 身份，Reject/Cancel 不删除该身份，路由迁移仍只在 activation 原子提交。
+规范化后重复、本 job 自己的 apex 和已经属于目标包的项忽略，
 黑名单、有进行中生成任务或所在包有未完成 writer 的主域退回模型。activation 在同一事务中逐项核对：
 归属未变的绑定到本包，同时结束该主域排队或等待中的 Discovery；已变化的项跳过并记入 resolution。从其他生成包迁移主域只能经人工审核，
 迁出的包停用该主域的定时任务，不再绑定任何主域时一并停用包级定时任务；其业务表数据不迁移也不删除。
@@ -255,9 +259,16 @@ clean room 只排除前轮 candidate、输出、报告、失败分析和站点�
 Luna 不使用 ultra，实验起点为 Luna/max。同一 round 在入口冻结模型、effort、Prompt、代码、数据与 notes baseline；
 下一 round 才更改。实验完成、项目正式上线前，依据真实质量、稳定性、时延与成本选择产品默认，当前代码默认不构成产品决定。
 
-实验 Generator 只编辑 round-local GLOBAL_NOTES；每轮结束后由**实验对话控制 LLM**依据完整证据去噪、泛化并重写下一轮
-唯一共享 baseline。当前实验不经过人工笔记审核、显式 promotion 或 package Accept 联动；原始 round notes 不自动继承，
+实验 Generator 只编辑 round-local GLOBAL_NOTES；每轮结束后由**实验对话控制 LLM**读取本轮最终笔记，对比初始值，
+依据完整证据记录并剔除不泛化内容、保留合格新增经验，将审核后的完整笔记写回源码作为下一轮唯一共享 baseline。当前实验不经过人工笔记审核、显式 promotion 或 package Accept 联动；原始 round notes 不自动继承，
 Owner 可直接覆盖控制 LLM 的判断。控制器只位于 `local_experiments/`，站点坐标、candidate 答案、评价结果、模型排名和
 轮次叙事不得进入共享笔记。
+
+真实全流程实验的 GLOBAL_NOTES 从源码 `scripts/site_packages/knowledge/global-notes.md` 的最新审核版初始化，
+与本轮其他启动输入一起冻结，轮内允许变化；不能因清空运行数据而写成空文件，也不能每轮恢复固定历史版本。
+轮末读取最终笔记、对比本轮初始值并审核整份内容，同时评估 prompt 是否站点无关、可跨站点并泛化到其他错误：
+提炼宽泛而可执行的判断原则，不能针对已出现的单一错误堆砌细节修补。
+不符合要求的语句在实验目录记录原文和理由后从审核版删除，合格的新增经验保留；原始轮末文件、差异和审核依据单独归档。
+先判断问题应由笔记、prompt、工具、流程或宿主代码解决。审核后的完整笔记写回上述源码文件，作为下一轮初始值；原始轮内笔记不未经审核直接继承。
 
 适配器与测试通过不能替代真实模型端到端证据；当前缺口见[现状与债务](current-state-and-architecture-debt.md)。

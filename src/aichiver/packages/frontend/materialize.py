@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
+
+from aichiver.packages.layout import is_canonical_relative_path
 
 FRONTEND_BASE_PLACEHOLDER = "__SITE_AI_FRONTEND_BASE__/"
 RESERVED_FRONTEND_SEGMENTS = frozenset({"_rev", "_action", "_read"})
@@ -28,15 +31,32 @@ class FrontendRegistrationIdentity:
     def __post_init__(self) -> None:
         if _NAME_RE.fullmatch(self.name) is None:
             raise FrontendReleaseError("frontend name is not a stable URL segment")
-        _relative_path(self.static_root, "static_root")
+        if not is_canonical_relative_path(self.static_root):
+            raise FrontendReleaseError("static_root must be a canonical relative path")
 
 
 def materialize_frontend(
     *, source_root: Path, registration: FrontendRegistrationIdentity,
-    package_revision: str, destination: Path,
+    package_revision: str, destination: Path, base_path: str | None = None,
 ) -> None:
     """Copy the static tree into ``destination``, binding text assets to this revision."""
 
+    for relative, payload in _frontend_assets(source_root, registration, package_revision, base_path):
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+
+
+def check_frontend(source_root: Path, registration: FrontendRegistrationIdentity) -> None:
+    """Check the same assets as publication without creating a browser tree."""
+    for _ in _frontend_assets(source_root, registration, "validation"):
+        pass
+
+
+def _frontend_assets(
+    source_root: Path, registration: FrontendRegistrationIdentity, package_revision: str,
+    base_path: str | None = None,
+) -> Iterator[tuple[Path, bytes]]:
     static = source_root.joinpath(*PurePosixPath(registration.static_root).parts)
     if not static.resolve().is_relative_to(source_root.resolve()) or not static.is_dir():
         raise FrontendReleaseError("registered static_root is not a directory of the source")
@@ -45,7 +65,7 @@ def materialize_frontend(
     reserved = RESERVED_FRONTEND_SEGMENTS.intersection(path.name for path in static.iterdir())
     if reserved:
         raise FrontendReleaseError(f"frontend tree uses reserved top-level path: {min(reserved)}")
-    base = f"/frontend/{registration.name}/_rev/{package_revision}/"
+    base = base_path or f"/frontend/{registration.name}/_rev/{package_revision}/"
     for source in static.rglob("*"):
         if source.is_dir():
             continue
@@ -55,34 +75,25 @@ def materialize_frontend(
             payload = payload.decode("utf-8").replace(FRONTEND_BASE_PLACEHOLDER, base).encode("utf-8")
         elif FRONTEND_BASE_PLACEHOLDER.encode() in payload:
             raise FrontendReleaseError(f"frontend asset retains the base placeholder: {relative}")
-        target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(payload)
+        yield relative, payload
 
 
-def resolve_frontend_asset(root: Path, relative_path: str) -> tuple[Path, bool]:
-    """Return the requested file, or ``index.html`` as SPA fallback, and whether it fell back."""
+def resolve_frontend_asset(root: Path, relative_path: str) -> Path:
+    """Resolve the requested file or the SPA entry point."""
 
-    path = _relative_path(relative_path.strip("/") or "index.html", "frontend asset path")
-    if path.parts[0] in RESERVED_FRONTEND_SEGMENTS:
+    value = relative_path.strip("/") or "index.html"
+    if not is_canonical_relative_path(value):
+        raise FrontendReleaseError("frontend asset path must be a canonical relative path")
+    path = PurePosixPath(value)
+    if not RESERVED_FRONTEND_SEGMENTS.isdisjoint(path.parts[:1]):
         raise FrontendReleaseError("frontend asset path is reserved")
     candidate = root.joinpath(*path.parts)
     if candidate.is_file():
-        return candidate, False
+        return candidate
     fallback = root / "index.html"
     if fallback.is_file():
-        return fallback, True
+        return fallback
     raise FileNotFoundError(relative_path)
-
-
-def _relative_path(value: str, label: str) -> PurePosixPath:
-    path = PurePosixPath(value)
-    if (
-        not value or "\\" in value or "\x00" in value or path.is_absolute()
-        or path.as_posix() != value or any(part in {".", ".."} for part in path.parts)
-    ):
-        raise FrontendReleaseError(f"{label} must be a canonical relative path")
-    return path
 
 
 __all__ = [
@@ -90,6 +101,7 @@ __all__ = [
     "FrontendRegistrationIdentity",
     "FrontendReleaseError",
     "RESERVED_FRONTEND_SEGMENTS",
+    "check_frontend",
     "materialize_frontend",
     "resolve_frontend_asset",
 ]

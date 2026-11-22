@@ -10,15 +10,20 @@ import time
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import delete, text, update
 
-from aichiver.api.origin import same_origin
+from aichiver.api.deps import app_resources
 from aichiver.db.models import GetUrlState, SweepState
 from aichiver.learning.topic.profile import TopicProfile, load_topic_profile
 from aichiver.config import get_settings
-from aichiver.packages.contracts import PackageRuntimeError
+from aichiver.packages.contracts import (
+    HostProcessingError,
+    PackageCallFailed,
+    PackageCallTimedOut,
+    PackageContractError,
+    PackageRuntimeError,
+)
 from aichiver.authoring.state import (
     STATE_DRAINING,
     STATE_GENERATING,
@@ -33,8 +38,6 @@ if TYPE_CHECKING:
 
 
 async def _operator_request(request: Request) -> None:
-    if not same_origin(request.headers.get("origin", ""), get_settings().app_origin):
-        raise HTTPException(status_code=403, detail="operator request origin mismatch")
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip()
     if content_type.casefold() != "application/json":
         raise HTTPException(status_code=415, detail="operator request requires JSON")
@@ -75,9 +78,7 @@ class RunTopicRequest(SeedTopicRequest):
 @router.post("/scripts/{run_id}/cancel")
 async def cancel_script(run_id: str, request: Request) -> dict[str, object]:
     """Stop a script independently of the coordinator's operation lock."""
-    resources = getattr(request.app.state, "resources", None)
-    if resources is None:
-        raise HTTPException(status_code=503, detail="application is not running")
+    resources = app_resources(request)
     stopped = await asyncio.to_thread(resources.package_runtime.cancel, run_id)
     return {"run_id": run_id, "stopped": stopped}
 
@@ -86,8 +87,8 @@ async def cancel_script(run_id: str, request: Request) -> dict[str, object]:
 def _controlled(
     request: Request, max_seconds: float
 ) -> Iterator[tuple[AppResources, float]]:
-    resources = getattr(request.app.state, "resources", None)
-    if resources is None or not resources.coordinator.accepting:
+    resources = app_resources(request)
+    if not resources.coordinator.accepting:
         raise HTTPException(status_code=503, detail="application is not accepting operations")
     deadline = time.monotonic() + max_seconds
     lock = resources.coordinator.control_lock
@@ -104,7 +105,11 @@ def _controlled(
         yield resources, deadline
     except TimeoutError as exc:
         raise HTTPException(status_code=504, detail="operator operation deadline expired") from exc
-    except PackageRuntimeError as exc:
+    except PackageCallTimedOut as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except (PackageCallFailed, PackageContractError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except (PackageRuntimeError, HostProcessingError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
         lock.release()
@@ -158,21 +163,10 @@ def run_topic(payload: RunTopicRequest, request: Request) -> dict[str, object]:
             automatic_jobs=jobs,
         )
         phases["authoring"] = _authoring(resources, jobs, deadline=deadline)
-        with resources.session_factory() as db:
-            totals = db.execute(text(
-                "SELECT (SELECT count(*) FROM get_urls), "
-                "(SELECT count(*) FROM get_url_states "
-                "WHERE last_processing_success_at IS NOT NULL), "
-                "(SELECT count(*) FROM get_captures)"
-            )).one()
         return {
             "topic": profile.canonical_name,
             "elapsed_seconds": round(time.monotonic() - started, 3),
             "phases": phases,
-            "totals": {
-                "urls": int(totals[0]), "processed_urls": int(totals[1]),
-                "get_captures": int(totals[2]),
-            },
         }
 
 
@@ -189,11 +183,8 @@ def _seed(
         url = canonical_wire_url(seed.url)
         with resources.session_factory() as db:
             identity = resources.capture_requests.submit(db, url=url, max_seconds=_remaining(deadline))
-            result = resources.capture_requests.execute(db, identity, deadline_monotonic=deadline)
-        results.append({
-            **seed.metadata(),
-            "result": jsonable_encoder(result),
-        })
+            result = resources.capture_requests.execute(db, identity, propagate=False, deadline_monotonic=deadline)
+        results.append({**seed.metadata(), "result": result})
     return {
         "topic": profile.canonical_name, "reset": reset,
         "seed_count": len(results), "seeds": results,
@@ -290,12 +281,10 @@ def _remaining(deadline: float) -> float:
 
 _RESET_URL_STATE_VALUES = {
     "score": 0,
-    "topic_score": 0,
-    "discovery_score": None,
-    "uncertainty": 100,
+    "epistemic": None,
+    "page_pct": None,
     "suppression_reason": None,
     "last_processing_attempted_at": None,
-    "last_processing_success_at": None,
     "last_processing_error_kind": None,
     "processing_consecutive_failures": 0,
 }

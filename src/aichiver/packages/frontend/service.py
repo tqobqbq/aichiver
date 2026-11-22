@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -21,18 +19,12 @@ from aichiver.packages.frontend.models import (
 from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.source.contracts import RuntimeSnapshot
 
-if TYPE_CHECKING:
-    from aichiver.packages.runtime import PackageRuntime
-
-
 class FrontendRuntime:
     """Currentness comes from the database; only the package Runtime loads source."""
 
     def __init__(
-        self, *, package_runtime: PackageRuntime, package_zero: RuntimeSnapshot,
-        storage: FrontendReleaseStorage,
+        self, *, package_zero: RuntimeSnapshot, storage: FrontendReleaseStorage,
     ) -> None:
-        self.package_runtime = package_runtime
         self.storage = storage
         registration = read_frontend_registration(package_zero.source)
         self._deployment_name = None if registration is None else registration.name

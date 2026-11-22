@@ -5,6 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Literal
 
+from migagent import Configuration, Profile, ScenePolicy as AgentScenePolicy
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -49,17 +50,17 @@ class PolicyModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class CLIProfile(PolicyModel):
-    id: str = Field(min_length=1, max_length=120)
-    name: str = Field(min_length=1, max_length=120)
+Effort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
+
+
+class CLICommand(PolicyModel):
     adapter: Literal["codex", "claude"]
     command: str = Field(min_length=1)
     model: str = Field(min_length=1)
-    effort: Literal["low", "medium", "high", "xhigh", "max"]
-    timeout_seconds: float = Field(gt=0, allow_inf_nan=False)
+    effort: Effort
     extra_args: list[str] = Field(default_factory=list)
 
-    @field_validator("id", "name", "command", "model")
+    @field_validator("command", "model")
     @classmethod
     def nonblank(cls, value: str) -> str:
         if not value.strip() or "\x00" in value:
@@ -102,9 +103,18 @@ class CLIProfile(PolicyModel):
         )
 
 
-class ScenePolicy(PolicyModel):
-    profiles: list[str] = Field(min_length=1)
-    session_mode: Literal["new", "resume"] = "new"
+class CLIProfile(CLICommand):
+    id: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=120)
+    timeout_seconds: float = Field(gt=0, allow_inf_nan=False)
+
+    @field_validator("id", "name")
+    @classmethod
+    def nonblank_identity(cls, value: str) -> str:
+        return cls.nonblank(value)
+
+
+class ScenePolicy(AgentScenePolicy):
     review_mode: Literal["manual", "llm", "none"] = "manual"
     max_revision_rounds: int = Field(default=3, ge=0, strict=True)
     on_limit: Literal["manual", "stop"] = "manual"
@@ -120,30 +130,25 @@ class ExecutionPolicy(PolicyModel):
     scenes: dict[Scene, ScenePolicy]
     concurrency: ConcurrencyPolicy = Field(default_factory=ConcurrencyPolicy)
 
+    def agent_configuration(self) -> Configuration:
+        """Project the saved settings into the shared runner's policy contract."""
+        return Configuration(
+            profiles=[Profile.model_validate(profile.model_dump()) for profile in self.profiles],
+            scenes={
+                scene.value: AgentScenePolicy.model_validate(rule.model_dump(include=set(AgentScenePolicy.model_fields)))
+                for scene, rule in self.scenes.items()
+            },
+        )
+
     @model_validator(mode="after")
     def check_references(self) -> ExecutionPolicy:
-        ids = [profile.id for profile in self.profiles]
-        if len(ids) != len(set(ids)):
-            raise ValueError("profile IDs must be unique")
+        self.agent_configuration()
         if set(self.scenes) != set(Scene):
             raise ValueError("every LLM scene must have a policy")
         for scene, policy in self.scenes.items():
-            if len(policy.profiles) != len(set(policy.profiles)):
-                raise ValueError(f"{scene.value}: profiles must not repeat")
-            if set(policy.profiles) - set(ids):
-                raise ValueError(f"{scene.value}: unknown profile")
             if scene not in GENERATION_SCENES and policy.review_mode != "manual":
                 raise ValueError(f"{scene.value}: review mode is not applicable")
-            if (
-                scene
-                in {
-                    Scene.DISCOVERY,
-                    Scene.MANUAL_LABELS,
-                    Scene.AUTO_LABELS,
-                    Scene.REVIEW,
-                }
-                and policy.session_mode != "new"
-            ):
+            if scene not in GENERATION_SCENES and policy.session_mode != "new":
                 raise ValueError(
                     f"{scene.value}: this scene starts an independent session"
                 )
@@ -156,7 +161,7 @@ def default_profile(adapter: str = "codex") -> CLIProfile:
         name="默认配置",
         adapter=adapter,
         command="codex" if adapter == "codex" else "claude1",
-        model="gpt-6-luna" if adapter == "codex" else "sonnet",
+        model="gpt-6.1-sol" if adapter == "codex" else "sonnet",
         effort="max",
         timeout_seconds=5400,
     )
@@ -167,15 +172,13 @@ def default_execution_policy(
 ) -> ExecutionPolicy:
     profile = default_profile(config.adapter if config is not None else "codex")
     if config is not None:
-        profile = profile.model_copy(
-            update={
-                "command": config.executable,
-                "model": config.model,
-                "effort": config.effort,
-                "extra_args": list(config.extra_args),
-                "timeout_seconds": timeout,
-            }
-        )
+        profile = CLIProfile.model_validate(profile.model_dump() | {
+            "command": config.executable,
+            "model": config.model,
+            "effort": config.effort,
+            "extra_args": list(config.extra_args),
+            "timeout_seconds": timeout,
+        })
     return ExecutionPolicy(
         profiles=[profile],
         scenes={

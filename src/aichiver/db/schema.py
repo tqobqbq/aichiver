@@ -4,6 +4,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
 from aichiver.db.models import Base
+from aichiver.time import PROJECT_EPOCH_UTC, PROJECT_SECOND_MAX
 
 FINAL_SCHEMA_REVISION = "0001_fresh_schema"
 
@@ -21,18 +22,18 @@ $aichiver_postgresql_version$
 """
 
 PROJECT_SECOND_FUNCTION_NAME = "aichiver_project_second"
-PROJECT_SECOND_FUNCTION_BODY = """
+PROJECT_SECOND_FUNCTION_BODY = f"""
 DECLARE
     encoded numeric;
 BEGIN
     encoded := floor(
         EXTRACT(
             EPOCH FROM (
-                value - TIMESTAMPTZ '2026-08-01 00:00:00+00'
+                value - TIMESTAMPTZ '{PROJECT_EPOCH_UTC.strftime("%Y-%m-%d %H:%M:%S+00")}'
             )
         )
     );
-    IF encoded < 0 OR encoded > 2147483647 THEN
+    IF encoded < 0 OR encoded > {PROJECT_SECOND_MAX} THEN
         RAISE EXCEPTION 'timestamp is outside the ProjectSecond horizon: %', value
             USING ERRCODE = '22003';
     END IF;

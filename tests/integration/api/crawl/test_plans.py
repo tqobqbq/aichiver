@@ -27,7 +27,7 @@ def client_and_session(postgres_database_engine: Engine):
         db.commit()
         app = create_app()
         app.dependency_overrides[db_session] = lambda: db
-        with TestClient(app) as client:
+        with TestClient(app, headers={"Origin": "http://localhost:8000"}) as client:
             yield client, db, int(apex.id)
 
 
@@ -53,18 +53,18 @@ def test_crawl_plan_list_uses_id_cursor_and_unix_seconds(client_and_session) -> 
     first = client.get("/api/crawl-plans", params={"limit": 2}).json()
     second = client.get(
         "/api/crawl-plans",
-        params={"limit": 2, "after_id": first["next_cursor"]},
+        params={"limit": 2, "before_id": first["next_cursor"]},
     ).json()
 
-    assert [item["id"] for item in first["items"]] == [1, 2]
+    assert [item["id"] for item in first["items"]] == [3, 2]
     assert first["items"][0]["site_ai_package_id"] == 0
     assert first["items"][0]["apex_domain_id"] == apex_id
-    assert first["items"][0]["task_name"] == "plan_1"
+    assert first["items"][0]["task_name"] == "plan_3"
     assert first["items"][0]["enabled"] is True
     assert first["items"][0]["schedule_version"] == 0
     assert first["items"][0]["next_run_at"] == int(when.timestamp())
     assert first["has_more"] is True
-    assert [item["id"] for item in second["items"]] == [3]
+    assert [item["id"] for item in second["items"]] == [1]
     assert second["has_more"] is False
 
 

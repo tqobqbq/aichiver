@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable
 
-from aichiver.extract.primitives.lexical import normalize_text, term_occurrence_counts
+from aichiver.extract.primitives.lexical import normalize_text, _term_occurrence_counts_normalized
 from aichiver.learning.topic.term_tokens import (
     MAX_TERM_BYTES as MAX_MATCHER_TERM_BYTES,
     MAX_TERM_CODEPOINTS,
@@ -101,37 +101,13 @@ class KeywordMatcherSnapshot:
         all_terms = (*self.primary_terms, *self.approved_terms, *self.negative_terms, *self.domain_terms)
         if not bounded or not all_terms:
             return KeywordMatch()
-        counts = term_occurrence_counts(bounded, all_terms)
+        counts = _term_occurrence_counts_normalized(normalize_text(bounded), all_terms)
         return KeywordMatch(
             primary_hits=tuple(term for term in self.primary_terms if counts[term] > 0),
             approved_hits=tuple(term for term in self.approved_terms if counts[term] > 0),
             negative_hits=tuple(term for term in self.negative_terms if counts[term] > 0),
             domain_hits=tuple(term for term in self.domain_terms if counts[term] > 0),
         )
-
-
-class AtomicKeywordMatcher:
-    """Single-reference owner; readers never wait for snapshot publication."""
-
-    __slots__ = ("_snapshot",)
-
-    def __init__(self, snapshot: KeywordMatcherSnapshot) -> None:
-        if type(snapshot) is not KeywordMatcherSnapshot:
-            raise TypeError("snapshot must be KeywordMatcherSnapshot")
-        self._snapshot = snapshot
-
-    def snapshot(self) -> KeywordMatcherSnapshot:
-        return self._snapshot
-
-    def replace(self, snapshot: KeywordMatcherSnapshot) -> KeywordMatcherSnapshot:
-        if type(snapshot) is not KeywordMatcherSnapshot:
-            raise TypeError("snapshot must be KeywordMatcherSnapshot")
-        previous = self._snapshot
-        self._snapshot = snapshot
-        return previous
-
-    def match(self, text: str | None) -> KeywordMatch:
-        return self.snapshot().match(text)
 
 
 def _normalize_terms(values: Iterable[str]) -> tuple[str, ...]:
@@ -168,7 +144,6 @@ def _version(value: object) -> str:
 
 
 __all__ = [
-    "AtomicKeywordMatcher",
     "KeywordMatch",
     "KeywordMatcherSnapshot",
     "MAX_MATCHER_TERMS",

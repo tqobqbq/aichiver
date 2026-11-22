@@ -5,18 +5,16 @@
 ```text
 GET    /
 GET    /api/archive/capture-requests/{request_id}
+GET    /api/archive/captures
 POST   /api/archive/captures
-GET    /api/archive/history
 GET    /api/archive/urls
-GET    /api/captures/{capture_kind}/{capture_id}
 GET    /api/crawl-plans
 PATCH  /api/crawl-plans/{plan_id}
 GET    /api/domains
-GET    /api/domains/blacklist
+GET    /api/domains/full
 GET    /api/domains/search
 DELETE /api/domains/{apex_domain_id}/blacklist
 POST   /api/domains/{apex_domain_id}/blacklist
-GET    /api/domains/{apex_domain_id}/captures
 POST   /api/domains/{apex_domain_id}/status
 GET    /api/frontier/page
 GET    /api/frontier/summary
@@ -30,6 +28,13 @@ GET    /api/overview/operator
 GET    /api/readiness
 GET    /api/site-ai/authoring-policy
 PATCH  /api/site-ai/authoring-policy
+GET    /api/site-ai/conversations
+POST   /api/site-ai/conversations
+GET    /api/site-ai/conversations/{conversation_id}
+GET    /api/site-ai/conversations/{conversation_id}/messages
+POST   /api/site-ai/conversations/{conversation_id}/messages
+GET    /api/site-ai/conversations/{conversation_id}/sessions/{session_id}/events
+GET    /api/site-ai/conversations/{conversation_id}/sessions/{session_id}/files/{name}
 GET    /api/site-ai/global-notes/reviews
 POST   /api/site-ai/global-notes/reviews/approve
 POST   /api/site-ai/global-notes/reviews/reject
@@ -40,6 +45,11 @@ POST   /api/site-ai/jobs/{job_id}/cancel
 GET    /api/site-ai/jobs/{job_id}/candidate/diff
 GET    /api/site-ai/jobs/{job_id}/candidate/files
 GET    /api/site-ai/jobs/{job_id}/candidate/files/{relative_path:path}
+DELETE /api/site-ai/jobs/{job_id}/candidate/preview
+GET    /api/site-ai/jobs/{job_id}/candidate/preview
+POST   /api/site-ai/jobs/{job_id}/candidate/preview
+GET    /api/site-ai/jobs/{job_id}/candidate/preview/{commit}/{path:path}
+POST   /api/site-ai/jobs/{job_id}/candidate/preview/{commit}/{path:path}
 POST   /api/site-ai/jobs/{job_id}/resume
 POST   /api/site-ai/jobs/{job_id}/review
 GET    /api/site-ai/llm-config
@@ -70,8 +80,11 @@ GET    /frontend/{name}/{asset_path:path}
 GET    /health
 GET    /openapi.json
 GET    /package-render/{capture_kind}/{capture_id}
+GET    /package-render/{capture_kind}/{capture_id}/document
 GET    /redoc
 GET    /render/{timestamp_text}/{original_url:path}
 POST   /render/{timestamp_text}/{original_url:path}
+GET    /replay/render/{timestamp_text}/{original_url:path}
+POST   /replay/render/{timestamp_text}/{original_url:path}
 GET    /{spa_path:path}
 ```

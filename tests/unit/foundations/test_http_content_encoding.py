@@ -14,9 +14,9 @@ from aichiver.http_content_type import (
     split_response_content_type_identity,
 )
 from site_package_sdk import (
-    DefaultSiteScript, FetchedResponse, ProcessUrlRequest, ProcessUrlResult, create_url_process_state,
+    DefaultSiteScript, FetchedResponse, ProcessUrlRequest, ProcessUrlResult,
 )
-from aichiver.crawl.analysis.discovery import decode_page
+from aichiver.crawl.analysis import process_page
 from tests.helpers.sdk_host import sdk_call
 
 
@@ -84,15 +84,35 @@ def test_parse_decodes_a_copy_and_with_content_clears_old_entity_metadata():
     body = b'<h1>page</h1><a href="/next">next</a>'
     entity = gzip.compress(body)
     response = _response(entity, "gzip")
-    state = create_url_process_state(ProcessUrlRequest(response.requested_url, url_id=1, apex_domain_id=2, apex_hostname="example.com"))
-    state.response = response
-    decode_page(analysis_context(), state)
-    assert state.document.css_first("h1").text() == "page"
-    assert state.decoded_text == body.decode()
-    assert state.response is response and response.body == entity
+    from aichiver.parsing.html import parse_html
+    from aichiver.parsing.text_encoding import decode_document
+    decoded = decode_document(response.decoded_body(), response.content_type).text
+    assert parse_html(decoded).css_first("h1").text() == "page"
+    assert decoded == body.decode()
+    assert response.body == entity
     derived = response.with_content(body=body)
     assert derived.decoded_body() == body
     assert derived.content_encoding is None and not derived.headers
+
+
+@pytest.mark.parametrize("header,codec,lead", [
+    ("text/html", "euc_jp", '<meta charset="euc-jp">'),
+    ('text/html; charset="Shift_JIS"', "cp932", '<meta charset="utf-8">'),
+    ('text/html; charset="windows-31j"', "cp932", '<meta charset="utf-8">'),
+])
+def test_host_decodes_legacy_html_after_decompression_without_changing_archive(header, codec, lead):
+    from dataclasses import replace
+
+    title = "日本語の資料 ①" if codec == "cp932" else "日本語の資料"
+    document = lead + f"<title>{title}</title><p>本文</p>"
+    entity = gzip.compress(document.encode(codec))
+    response = replace(_response(entity, "gzip"), content_type=header)
+    from aichiver.parsing.html import parse_html
+    from aichiver.parsing.text_encoding import decode_document
+    decoded = decode_document(response.decoded_body(), response.content_type).text
+    assert decoded == document
+    assert parse_html(decoded).css_first("title").text() == title
+    assert response.body == entity and response.content_encoding == "gzip"
     assert response.headers["Content-Encoding"] == "gzip"
 
 
@@ -108,8 +128,7 @@ def test_invalid_encoding_preserves_raw_archive_and_stops_before_learning():
     }) as host:
         request = ProcessUrlRequest(response.requested_url, url_id=1, apex_domain_id=2, apex_hostname="example.com")
         result = run(DefaultSiteScript().process_url(request))
-        from aichiver.crawl.analysis import process_page
-        result, _ = process_page(analysis_context(), request, result)
+        result, _ = process_page(analysis_context(), result)
     assert result == ProcessUrlResult(
         "failed", error_kind="content_decoding_error", captures=(CaptureRef("get", 123),)
     )
@@ -124,3 +143,27 @@ def test_invalid_encoding_preserves_raw_archive_and_stops_before_learning():
 def test_browser_or_synthetic_unencoded_body_ignores_server_encoding_header():
     response = replace(_response(b"<h1>DOM</h1>", "gzip"), content_encoding=None)
     assert response.decoded_body() == b"<h1>DOM</h1>"
+
+
+@pytest.mark.parametrize("kind, content_type", [
+    (None, "application/json"), (None, None), ("resource", "text/html"),
+])
+def test_process_page_rejects_non_pages_before_decoding_or_reading_lineage(monkeypatch, kind, content_type):
+    from aichiver.crawl.analysis import discovery
+    from site_package_sdk import CaptureRef
+
+    response = replace(
+        _response(b"not a valid compressed entity", "gzip"),
+        url_kind=kind, content_type=content_type,
+    )
+    result = ProcessUrlResult.completed(CaptureRef("get", 123), page=response)
+
+    def unwanted(*_args, **_kwargs):
+        pytest.fail("non-pages must stop before decode and learning phases")
+
+    monkeypatch.setattr(discovery, "decode_document", unwanted)
+    with sdk_call({"learning.status_lineage": unwanted}) as host:
+        processed, extraction = process_page(analysis_context(), result, observe=unwanted)
+    assert processed == replace(result, page=None)
+    assert extraction is None
+    assert host.names() == []

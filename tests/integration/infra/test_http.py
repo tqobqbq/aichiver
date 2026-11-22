@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from aichiver.capture.politeness.postgres import PostgresApexThrottle
 from aichiver.capture.request_cost import request_cost_for_url
-from aichiver.db.models import ApexRateLimitWindow
+from aichiver.db.models import ApexDomain, ApexRateLimitWindow
 from aichiver.infra.http import DirectHttpClient
 from aichiver.packages.cell import RunCancellation
 from aichiver.url_identity import extract_apex_domain
@@ -44,5 +44,6 @@ def test_http_waits_for_postgres_window_without_charging_denied_attempts(
     with postgres_database_engine.connect() as connection:
         costs = dict(connection.execute(select(
             ApexRateLimitWindow.duration_seconds, ApexRateLimitWindow.used_cost,
-        ).where(ApexRateLimitWindow.apex_hostname == "example.com")).all())
+        ).join(ApexDomain, ApexDomain.id == ApexRateLimitWindow.apex_domain_id)
+          .where(ApexDomain.apex_hostname == "example.com")).all())
     assert costs == {1: 10, 60: 20}

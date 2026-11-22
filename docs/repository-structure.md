@@ -17,10 +17,10 @@
 | `config/` | 版本化非秘密策略 |
 | `tests/` | 后端 unit、contract 与显式启用的 PostgreSQL integration |
 | `benchmarks/g2/` | 独立 benchmark 和历史 sealed evidence，实现不进入生产 wheel |
-| `local_experiments/site_ai/` | 真实模型实验 HTTP driver、round 冻结与 notes 控制器 |
+| `local_experiments/site_ai/` | 本机真实模型实验 HTTP driver、round 冻结与 notes 控制器（Git 忽略） |
 | `docs/` | 当前合同、运行指南及压缩历史记录 |
 
-实验控制器源码可以进入 Git；round 数据、报告、历史副本和 provider 私密文件仍被忽略，不进入 wheel。
+`local_experiments/`、`work/`、`benchmarks/results/` 等实验、运维与结果目录由 `.gitignore` 整体忽略，不进入 Git 或 wheel。
 非零 package 的 bare Git、candidate、resources、runtime source export 与 current frontend 物化文件使用部署数据根，不属于主项目源码。
 source export 可重建；非零 package 的 frontend 请求不自动补建缺失文件，current 物化文件须与数据库和 Git 协调备份。
 Python cache、frontend dist、build 和测试缓存都是可重建产物。
@@ -43,16 +43,20 @@ leadership，再启动共享 Runtime 与 resident coordinator，负责统一关�
 | `src/aichiver/api/authoring/` | Jobs、candidate review、GLOBAL_NOTES 与 authoring policy HTTP 路由 |
 | `src/aichiver/cli/` | 在线 operator HTTP 客户端及独立离线/维护命令 |
 | `src/aichiver/crawl/coordinator.py` | Resident 调度与 workflow 线程，以及共享 control lock |
-| `src/aichiver/crawl/frontier/` | 单队列、ID sweep、fast feedback 与至少一次的 URL 后续结算 |
+| `src/aichiver/crawl/frontier/` | 分层首抓、按 ID 的复抓 sweep、派发份额与 URL 后续结算 |
 | `src/aichiver/crawl/periodic/` | Plan 选择、进程内 reservation 与 schedule-version CAS |
+| `src/aichiver/crawl/capture_requests.py` | 显式 GET/POST 请求、确认延期后的重试与请求状态结算；手动模式仍由同一 coordinator 推进 |
+| `src/aichiver/crawl/processing.py` | 共用处理结果/异常解释与 processing/fetch/apex 事实写入；事务提交由调用方负责 |
+| `src/aichiver/crawl/analysis/` | 固定线性的 `process_page`：网页判断、解码、页面价值、reference/feature 提取和链接提交 |
 | `src/aichiver/infra/postgres_locks.py` | PostgreSQL coordinator leadership |
 | `src/aichiver/archive/writer.py` | 唯一第一方 CaptureWriter |
 | `src/aichiver/archive/` | 归档查询、persistence、Artifact storage 与 replay |
 | `src/aichiver/crawl/learning/` | Learning owner 组装、page reward、review、keyword/model 读取与 term mining |
 | `src/aichiver/application/platform/` | Readiness、overview、display counts 与离线维护 |
 
-API 不构造 Runtime 或 source repository。Package 业务在 package 中执行，processing/schedule 等后续结算留在对应
-调用处。Operator routes 只暴露 seed、bounded topic/periodic run；manual capture 复用 archive endpoint。
+API 不构造 Runtime 或 source repository；入口执行、Runtime 状态和 Stop 都使用同一 `AppResources.package_runtime`。
+Package 业务在 package 中执行，普通 SDK 操作按阶段提交，processing/schedule 等后续结算留在对应调用处。
+Operator routes 只暴露 seed、bounded topic/periodic run；manual capture 复用 archive endpoint。
 
 ## Package、Runtime 与 Authoring
 
@@ -60,7 +64,7 @@ Package 执行与 source 归属 `src/aichiver/packages/`，生成和 jobs 归属
 
 | 路径 | 职责 |
 |---|---|
-| `src/aichiver/packages/runtime.py` | 每 package FIFO、Cell LRU 软目标、drain、取消、validation/activation 一次性 Cell |
+| `src/aichiver/packages/runtime.py` | 每 package 写调用 FIFO 与队外只读调用、process_url 并发额度、Cell LRU 软目标、drain、取消及 lifecycle 一次性 Cell |
 | `src/aichiver/packages/cell.py` | 常驻 Cell 的启动、调用会话、停止监督、进程树清理和 Cell 内调用循环 |
 | `src/aichiver/packages/template.py` | 预导入 runtime/SDK 的模板进程，按需 fork Cell 并返回 pidfd |
 | `src/aichiver/packages/loader.py` | 固定入口真实 import、router select、批量 admission 与可选模块函数调用 |
@@ -74,7 +78,7 @@ Package 执行与 source 归属 `src/aichiver/packages/`，生成和 jobs 归属
 | `src/aichiver/packages/deletion.py` | 同步删除的数据库事实 |
 | `src/aichiver/packages/console/` | 运维界面的 package/job/source 查询与操作 |
 | `src/aichiver/authoring/service.py`、`src/aichiver/authoring/llm.py` | AuthoringService 与 LLMAdapter |
-| `src/aichiver/authoring/jobs.py`、`src/aichiver/authoring/store.py` | 九状态 workflow、review 与 AuthoringJobRepository |
+| `src/aichiver/authoring/jobs.py`、`src/aichiver/authoring/store.py` | Workflow 状态机、review 与 AuthoringJobRepository |
 | `src/aichiver/authoring/generation/`、`src/aichiver/authoring/preflight/` | Prompt、生成输入与 authoring 可用性检查 |
 | `src/aichiver/authoring/global_notes.py` | 正式 GLOBAL_NOTES AUTO/MANUAL |
 | `src/aichiver/authoring/adapters/` | Codex / Claude CLI adapter：每个 turn 直接运行本机 `codex exec` / `claude --print` |
@@ -114,12 +118,14 @@ Capture 写入与 graph 验证位于 `src/aichiver/archive/persistence/`；写�
 
 `local_experiments/site_ai/server.py` 复用正式 serve lifespan，resource factory 在 coordinator 启动前冻结 round 输入。
 实验 driver 只请求 HTTP，跨轮 notes 控制器读取完整证据后原子替换下一轮 baseline；生产 `src/` 不导入实验控制器。
+`local_experiments/site_ai/pixiv/` 顶层保留参数化运行、复核和报告入口；一次性 `rNN` 脚本集中在
+`historical_scripts/`，仅保留当轮复现线索及原验收判断，不作为当前工具入口或回归测试。
 
 运维前端源码位于 `frontend/`，构建到 `src/aichiver/web/dist`。package frontend 的 immutable bytes 放在部署数据根中，
 不进入运维前端产物。前端测试与 feature/source colocate，由 `make frontend-test` 运行。
 
 后端使用 `tests/unit/`、`tests/contract/`、`tests/integration/`，依照被测职责组织。默认 pytest 排除 integration；
-真实数据库测试显式启用并创建隔离测试库。测试 helper 留在 tests，文档测试核对稳定入口和路径，不保护旧行文、内部类名或数量。
+真实数据库测试显式启用并创建隔离测试库。候选审核快照与脚本作者沙盒的产品回归位于 `tests/integration/authoring/preview/`，物理快照用例需配置专用 Btrfs 测试卷。SDK 帮助、HTML 诊断和编写示例在 `tests/unit/authoring/` 中验证。实验控制器测试随各自驱动保留。测试 helper 留在 tests，文档测试核对稳定入口和路径，不保护旧行文、内部类名或数量。
 
 ## 职责图与实际文件组织
 

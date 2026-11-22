@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import pickle
+from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.orm import Session
 
+from aichiver.capture.politeness import postgres
 from aichiver.capture.politeness.contracts import RateLimitDeferred
+from aichiver.capture.politeness.policy import DirectRateLimits
 from aichiver.capture.request_cost import classify_request_kind, request_cost_for_url
 from aichiver.config import Settings
 
@@ -58,3 +63,69 @@ def test_html_dynamic_and_unknown_routes_remain_document_cost(path: str) -> None
 
     assert classify_request_kind(url) == "document"
     assert request_cost_for_url(url) == 10
+
+
+@pytest.mark.parametrize("overridden", [False, True])
+def test_window_usage_normalizes_missing_and_expired_windows(overridden: bool) -> None:
+    now = datetime(2026, 11, 3, tzinfo=UTC)
+    defaults = ((10, 10), (20, 20), (30, 30), (40, 40))
+    override = [[duration, capacity + 10] for duration, capacity in defaults] if overridden else None
+    db = MagicMock(spec=Session)
+    db.execute.return_value.all.return_value = [
+        (now, override, 10, now - timedelta(seconds=1), 1),
+        (now, override, 20, now, 2),
+        (now, override, 30, now + timedelta(seconds=1), 3),
+    ]
+
+    assert postgres.window_usage(db, 7, defaults) == (
+        now, overridden, [
+            (duration, capacity, now + timedelta(seconds=1), 3)
+            if duration == 30 else (duration, capacity, None, 0)
+            for duration, capacity in (defaults if override is None else override)
+        ],
+    )
+    db.execute.assert_called_once()
+    db.scalar.assert_not_called()
+
+
+def test_reservation_reads_database_time_under_lock_and_wraps_reader_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    db = MagicMock(spec=Session)
+    db.__enter__.return_value = db
+    monkeypatch.setattr(postgres, "Session", lambda **_kwargs: db)
+    monkeypatch.setattr(postgres, "intern_apex_ids", lambda _db, _names: {"example.com": 7})
+    failure = OSError("database clock unavailable")
+
+    def execute(statement, _parameters=None):
+        if "statement_timestamp()" not in str(statement):
+            return MagicMock()
+        setup, lock, _snapshot = db.execute.call_args_list
+        assert "set_config('lock_timeout'" in str(setup.args[0])
+        assert "set_config('statement_timeout'" in str(setup.args[0])
+        assert "pg_advisory_xact_lock" in str(lock.args[0])
+        assert lock.args[1] == {"namespace": postgres._QUOTA_LOCK_NAMESPACE, "apex_id": 7}
+        raise failure
+
+    db.execute.side_effect = execute
+    throttle = postgres.PostgresApexThrottle(engine=MagicMock(), windows=((60, 10),))
+
+    with pytest.raises(postgres.RateLimitUnavailable, match="could not be settled") as caught:
+        throttle.reserve("example.com", cost=1)
+
+    assert caught.value.__cause__ is failure
+    db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["get", "set"])
+def test_rate_limit_policy_without_backend_fails_before_database_access(method: str) -> None:
+    db = MagicMock(spec=Session)
+    limits = DirectRateLimits(db, None)
+
+    with pytest.raises(RuntimeError, match="HTTP quota backend is unavailable"):
+        if method == "get":
+            limits.get("example.com")
+        else:
+            limits.set("example.com", None)
+
+    db.flush.assert_not_called()
+    db.execute.assert_not_called()
+    db.scalar.assert_not_called()

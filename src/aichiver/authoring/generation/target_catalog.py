@@ -17,7 +17,7 @@ from aichiver.authoring.state import JobSnapshot
 from aichiver.packages.routing import PACKAGE_PROCESSABLE
 
 from .errors import AuthoringError
-from .prompts import CLEAN_ROOM, platform_schema_policy
+from .prompts import CLEAN_ROOM, COMMAND_GUIDANCE, platform_schema_policy
 
 
 SessionScope = Callable[[], AbstractContextManager[Session]]
@@ -106,12 +106,12 @@ def target_prompt(
     job: JobSnapshot,
     apex_hostname: str,
     *,
-    subject_term: str | None = None,
+    subject_term: str,
 ) -> str:
     subject = json.dumps(
         {
             "apex_hostname": apex_hostname,
-            "subject_term": str(subject_term or "").strip(),
+            "subject_term": subject_term,
             "operator_instruction": job.review_instruction or "",
             "previous_resolution": job.resolution or "",
         },
@@ -122,6 +122,7 @@ def target_prompt(
     return """You are selecting the package for the apex in SUBJECT_JSON.
 Read AICHIVER_APPROVED_KNOWLEDGE_ROOT/script-design-principles.md for the authoritative scope and
 Discovery criteria, and AICHIVER_AUTHORING_QUICKSTART for the procedure and evidence commands.
+""" + COMMAND_GUIDANCE + """
 Detailed site mapping, access strategy, schema design and implementation belong to Authoring.
 
 catalog.json lists every currently reusable nonzero package and its bound apex hostnames;

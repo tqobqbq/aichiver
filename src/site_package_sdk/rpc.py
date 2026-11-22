@@ -12,7 +12,7 @@ from concurrent.futures import Future
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from io import BytesIO
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -46,18 +46,7 @@ def decode(payload: bytes) -> object:
 
 
 def send(connection: Connection, message: object) -> None:
-    try:
-        payload = encode(message)
-    except Exception:
-        # A package-local exception class or exception state can be unpicklable.
-        # Still deliver its diagnostic instead of abandoning the peer's wait.
-        if not isinstance(message, tuple) or not message or message[0] != "error":
-            raise
-        failure = message[1]
-        payload = encode((
-            "error", RuntimeError(f"{type(failure).__name__}: {failure}"), message[2],
-        ))
-    connection.send_bytes(payload)
+    connection.send_bytes(encode(message))
 
 
 def receive(connection: Connection) -> object:
@@ -93,7 +82,6 @@ class Call:
     scratch: Path
     resources: Path
     deadline: float | None
-    memo: dict[str, object] = field(default_factory=dict)
     lane: int = 0
     allow_task_forks: bool = True
 
@@ -181,9 +169,17 @@ class RpcClient:
 
     def start_call(self, call):
         self.active.add(call.token)
-        self._tasks[asyncio.current_task()] = call
         self._children[call.token] = set()
         self._finished[call.token] = []
+
+    @contextmanager
+    def bind_task(self, call):
+        task = asyncio.current_task()
+        self._tasks[task] = call
+        try:
+            yield
+        finally:
+            self._tasks.pop(task)
 
     def create_task(self, loop, coroutine, *, context=None):
         context = copy_context() if context is None else context
@@ -205,7 +201,7 @@ class RpcClient:
         parent = current_call()
         if not parent.allow_task_forks:
             raise RuntimeError("lifecycle and admission SDK work must run sequentially in the entry task")
-        call = replace(parent, lane=next(self._ids), memo={})
+        call = replace(parent, lane=next(self._ids))
         _CALL.set(call)
         self._tasks[task] = call
         def finished(done):
@@ -216,17 +212,14 @@ class RpcClient:
         return call
 
     async def finish_call(self, call):
-        try:
-            while children := tuple(self._children[call.token]):
-                for task in children:
-                    task.cancel()
-                await asyncio.gather(*children, return_exceptions=True)
-            self._children.pop(call.token)
-            await asyncio.sleep(0)
-            for future in self._finished.pop(call.token):
-                self.result(await asyncio.shield(asyncio.wrap_future(future)))
-        finally:
-            self._tasks.pop(asyncio.current_task())
+        while children := tuple(self._children[call.token]):
+            for task in children:
+                task.cancel()
+            await asyncio.gather(*children, return_exceptions=True)
+        self._children.pop(call.token)
+        await asyncio.sleep(0)
+        for future in self._finished.pop(call.token):
+            self.result(await asyncio.shield(asyncio.wrap_future(future)))
 
 
 _client: RpcClient | None = None
@@ -247,9 +240,10 @@ def current_client() -> RpcClient:
 class RemoteFunction:
     """A host function declared by name; calls run in the current package call."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, *, doc: str | None = None) -> None:
         self.name = name
         self.__name__ = name.rsplit(".", 1)[-1]
+        self.__doc__ = doc
 
     def __call__(self, *args: object, **kwargs: object) -> object:
         return current_client().call(self.name, *args, **kwargs)
@@ -258,9 +252,9 @@ class RemoteFunction:
         return await current_client().acall(self.name, *args, **kwargs)
 
 
-def expose(name: str) -> RemoteFunction:
+def expose(name: str, *, doc: str | None = None) -> RemoteFunction:
     """Declare a remote function; its implementation is registered by the host."""
-    return RemoteFunction(name)
+    return RemoteFunction(name, doc=doc)
 
 
 __all__ = [

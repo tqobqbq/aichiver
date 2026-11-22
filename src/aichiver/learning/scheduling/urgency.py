@@ -1,13 +1,15 @@
-"""Deterministic fetch urgency for the ascending-ID frontier scan."""
+"""Deterministic recrawl urgency for the ascending-ID recrawl round."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
 
-from aichiver.fixed_point import clamp_fixed_point, normalize_url_score, normalize_url_uncertainty
+from aichiver.fixed_point import clamp_fixed_point, normalize_url_score
 
 URGENCY_MAX = 1_000_000
+# Posterior logit sd (hundredths) at which a page counts as fully unlearned.
+EPISTEMIC_SATURATION_HUNDREDTHS = 200
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,7 +17,7 @@ class UrlUrgencyState:
     """Only durable facts that are allowed to influence fetch urgency."""
 
     score: int
-    uncertainty: int
+    epistemic: int
     processing_completed_count: int
     last_processing_attempted_at: int | None
     last_fetch_attempted_at: int | None
@@ -54,7 +56,7 @@ def fetch_urgency(
         return 0
 
     value = normalize_url_score(state.score)
-    uncertainty = normalize_url_uncertainty(state.uncertainty)
+    uncertainty = min(1.0, state.epistemic / EPISTEMIC_SATURATION_HUNDREDTHS)
     signal = value + parameters.uncertainty_weight * uncertainty * (1.0 - value)
     interest = parameters.interest_floor + (1.0 - parameters.interest_floor) * signal
     if interest <= 0.0:
@@ -78,4 +80,4 @@ def fetch_urgency(
     return clamp_fixed_point(raw, minimum=0, maximum=parameters.urgency_max)
 
 
-__all__ = ["URGENCY_MAX", "UrgencyParameters", "UrlUrgencyState", "fetch_urgency"]
+__all__ = ["EPISTEMIC_SATURATION_HUNDREDTHS", "URGENCY_MAX", "UrgencyParameters", "UrlUrgencyState", "fetch_urgency"]

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
 from types import SimpleNamespace
 
 import pytest
@@ -9,24 +8,24 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from aichiver.api.authoring.notes import router
-from aichiver.authoring.global_notes import GlobalNotesReview, read_shared_global_notes
+from aichiver.authoring.global_notes import GlobalNotesError, GlobalNotesReview, read_shared_global_notes
+from aichiver.authoring.service import AuthoringService
 
 
 @pytest.fixture
 def notes_api(tmp_path):
     shared = tmp_path / "global-notes.md"
     shared.write_text("Original notes\n", encoding="utf-8")
-    owner = SimpleNamespace(
-        pending_global_notes_reviews={
-            (7, "turn-one"): GlobalNotesReview(
-                tmp_path, "Original notes\n", "First edit\n"
-            ),
-            (7, "turn-two"): GlobalNotesReview(
-                tmp_path, "Original notes\n", "Second edit\n"
-            ),
-        },
-        global_notes_reviews_lock=Lock(),
+    owner = AuthoringService(
+        session_scope=lambda: pytest.fail("notes review must not use the database"),
+        exports=None, selection_root=tmp_path / "selection", run_root=tmp_path / "runs",
+        authoring_cgroup_root=tmp_path / "cgroup", direct_capabilities=None, executor=None,
+        authoring_subject=None, preflight={"status": "not_ready"},
     )
+    owner.pending_global_notes_reviews.update({
+        (7, "turn-one"): GlobalNotesReview(tmp_path, "Original notes\n", "First edit\n"),
+        (7, "turn-two"): GlobalNotesReview(tmp_path, "Original notes\n", "Second edit\n"),
+    })
     app = FastAPI()
     app.include_router(router, prefix="/api/site-ai")
     app.state.resources = SimpleNamespace(authoring=owner)
@@ -105,6 +104,35 @@ def test_stale_approval_keeps_candidate_and_refreshes_review_diff(notes_api) -> 
         json={"job_id": 7, "turn_id": "turn-one", "expected_revision": pending["revision"]},
     ).status_code == 200
     assert read_shared_global_notes(shared_root) == content
+
+
+def test_failed_notes_write_retains_pending_review(notes_api, monkeypatch) -> None:
+    client, owner, shared_root = notes_api
+
+    def fail(*args, **kwargs):
+        raise GlobalNotesError("notes are unavailable")
+
+    monkeypatch.setattr("aichiver.authoring.global_notes.replace_shared_global_notes", fail)
+    response = client.post(
+        "/api/site-ai/global-notes/reviews/approve",
+        json={"job_id": 7, "turn_id": "turn-one", "expected_revision": 0},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == "notes are unavailable"
+    assert (7, "turn-one") in owner.pending_global_notes_reviews
+    assert read_shared_global_notes(shared_root) == "Original notes\n"
+
+
+def test_stale_revision_does_not_change_pending_review(notes_api) -> None:
+    client, owner, shared_root = notes_api
+    response = client.post(
+        "/api/site-ai/global-notes/reviews/reject",
+        json={"job_id": 7, "turn_id": "turn-one", "expected_revision": 1},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Global notes review changed; refresh the diff before deciding"
+    assert owner.pending_global_notes_reviews[(7, "turn-one")].revision == 0
+    assert read_shared_global_notes(shared_root) == "Original notes\n"
 
 
 def test_concurrent_decisions_apply_once(notes_api) -> None:

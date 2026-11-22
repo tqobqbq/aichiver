@@ -1,116 +1,156 @@
 from __future__ import annotations
 
 from aichiver.crawl.frontier.state import (
+    NEW_LANE_START,
     SWEEP_START_CURSOR,
     FrontierCoordinatorState,
     FrontierRoundStats,
     FrontierSelection,
+    Lane,
 )
 from aichiver.integer_limits import SIGNED_INT32_MIN
 
 
-def _frontier(*, fixed_tail: int = 10, durable_cursor: int = 0) -> FrontierCoordinatorState:
+def _frontier(*, fixed_tail: int = 10, recrawl_share: float = 0.25) -> FrontierCoordinatorState:
     return FrontierCoordinatorState(
-        durable_cursor=durable_cursor, sweep_started_at=100, fixed_tail=fixed_tail,
-        threshold_round=10, urgency_policy_state="{}",
+        durable_cursor=0, sweep_started_at=100, fixed_tail=fixed_tail,
+        threshold_round=10, urgency_policy_state="{}", recrawl_share=recrawl_share,
     )
 
 
-def _scan(frontier: FrontierCoordinatorState, url_ids: list[int], through: int, *, now: float = 0.0) -> None:
-    frontier.observe_scan(url_ids, scanned_through=through, considered_count=len(url_ids), now_monotonic=now)
+def _recrawl(frontier: FrontierCoordinatorState, url_ids: list[int], through: int, *, now: float = 0.0) -> None:
+    frontier.observe_recrawl_scan(url_ids, scanned_through=through, considered_count=len(url_ids), now_monotonic=now)
 
 
-def test_fifo_selection_carries_its_round() -> None:
+def _new(frontier: FrontierCoordinatorState, rows: list[tuple[int, int]], *, exhausted: bool = False) -> None:
+    frontier.observe_new_scan(rows, exhausted=exhausted, now_monotonic=0.0)
+
+
+def _drain(frontier: FrontierCoordinatorState) -> list[tuple[Lane, int]]:
+    selections = []
+    while (selection := frontier.dispatch_next()) is not None:
+        selections.append((selection.lane, selection.url_id))
+    return selections
+
+
+def test_new_lane_keeps_rank_order_and_its_keyset_cursor() -> None:
     frontier = _frontier()
-    _scan(frontier, [3, 5], 6)
+    _new(frontier, [(1, 40), (5, 7), (1001, 3)])
+    assert frontier.new_cursor == (1001, 3)
+    assert frontier.dispatch_next() == FrontierSelection(40, 100, Lane.NEW)
+    assert [url_id for _lane, url_id in _drain(frontier)] == [7, 3]
+    assert frontier.in_flight_count(Lane.NEW) == 3
 
-    assert frontier.dispatch_next() == FrontierSelection(3, 100)
-    assert frontier.dispatch_next() == FrontierSelection(5, 100)
-    assert frontier.dispatch_next() is None
-    assert frontier.in_flight_ids == (3, 5)
+
+def test_capped_credit_interleaves_about_the_recrawl_share() -> None:
+    frontier = _frontier(recrawl_share=0.25)
+    _new(frontier, [(1001, url_id) for url_id in range(100, 108)])
+    _recrawl(frontier, [1, 2, 3], 5)
+    lanes = [lane for lane, _url_id in _drain(frontier)]
+    assert lanes[:8] == [Lane.NEW] * 3 + [Lane.RECRAWL] + [Lane.NEW] * 3 + [Lane.RECRAWL]
+    assert lanes.count(Lane.RECRAWL) == 3 and len(lanes) == 11
 
 
-def test_out_of_order_completion_advances_only_the_contiguous_safe_prefix() -> None:
+def test_an_idle_lane_does_not_bank_a_later_burst() -> None:
+    frontier = _frontier(recrawl_share=0.5)
+    _new(frontier, [(1001, url_id) for url_id in range(100, 110)])
+    assert {lane for lane, _url_id in _drain(frontier)} == {Lane.NEW}
+    _new(frontier, [(1001, 200), (1001, 201)])
+    _recrawl(frontier, [1, 2], 5)
+    assert [lane for lane, _url_id in _drain(frontier)][:2] == [Lane.RECRAWL, Lane.NEW]
+
+
+def test_restart_drops_the_stale_new_order_but_keeps_pending_work() -> None:
     frontier = _frontier()
-    _scan(frontier, [3, 5, 7], 8)
-    first, second, third = (frontier.dispatch_next() for _ in range(3))
-    assert frontier.safe_cursor == 2
-
-    frontier.settle(second)
-    frontier.settle(third)
-    assert frontier.safe_cursor == 2
-    frontier.settle(first)
-    assert frontier.safe_cursor == 8
-
-
-def test_requeued_selection_returns_to_the_front_and_holds_the_prefix() -> None:
-    frontier = _frontier()
-    _scan(frontier, [3, 5], 6)
+    _new(frontier, [(1001, 3), (1001, 4)], exhausted=True)
     selection = frontier.dispatch_next()
+    frontier.restart_new_lane(60.0)
+    assert frontier.new_cursor == NEW_LANE_START and not frontier.new_exhausted
+    assert frontier.queue_size(Lane.NEW) == 0 and frontier.new_started_monotonic == 60.0
+    _new(frontier, [(1, 3), (1, 9), (1001, 4)])
+    assert [url_id for _lane, url_id in _drain(frontier)] == [9, 4]
+    assert frontier.is_pending(selection.url_id)
 
-    frontier.requeue(selection)
 
-    assert frontier.queue_ids == (3, 5)
+def test_out_of_order_recrawl_completion_advances_only_the_contiguous_safe_prefix() -> None:
+    frontier = _frontier()
+    _new(frontier, [(1, 1)])
+    _recrawl(frontier, [3, 5, 7], 8)
+    selections = [frontier.dispatch_next() for _ in range(4)]
+    recrawls = [selection for selection in selections if selection.lane is Lane.RECRAWL]
     assert frontier.safe_cursor == 2
+
+    for selection in recrawls[1:]:
+        frontier.settle(selection)
+    assert frontier.safe_cursor == 2
+    frontier.settle(recrawls[0])
+    assert frontier.safe_cursor == 8  # in-flight new-lane URLs never hold the prefix
+
+
+def test_requeued_selection_returns_to_the_front_of_its_lane() -> None:
+    frontier = _frontier(recrawl_share=0.0)
+    _recrawl(frontier, [3, 5], 6)
+    selection = frontier.dispatch_next()
+    frontier.requeue(selection)
+    assert frontier.queue_size(Lane.RECRAWL) == 2 and frontier.safe_cursor == 2
     assert frontier.dispatch_next() == selection
 
 
-def test_defer_settles_the_prefix_and_excludes_the_url_until_its_deadline() -> None:
+def test_prioritize_moves_a_url_to_the_front_of_the_new_lane() -> None:
+    frontier = _frontier(recrawl_share=0.0)
+    _new(frontier, [(1001, 20)])
+    _recrawl(frontier, [3], 4)
+    assert frontier.prioritize(3, now_monotonic=0.0)
+    assert frontier.queue_size(Lane.RECRAWL) == 0 and frontier.safe_cursor == 4
+    assert frontier.prioritize(9, now_monotonic=0.0)
+    assert [url_id for _lane, url_id in _drain(frontier)] == [9, 3, 20]
+    assert not frontier.prioritize(9, now_monotonic=0.0)  # already in flight
+
+
+def test_restart_keeps_operator_retries_at_the_front() -> None:
     frontier = _frontier()
-    _scan(frontier, [3], 4)
+    _new(frontier, [(1001, 4)])
+    assert frontier.prioritize(9, now_monotonic=0.0)
+    frontier.restart_new_lane(60.0)
+    _new(frontier, [(1, 4), (1001, 9)])
+    assert [url_id for _lane, url_id in _drain(frontier)] == [9, 4]
+
+
+def test_defer_settles_the_prefix_and_excludes_the_url_until_its_deadline() -> None:
+    frontier = _frontier(fixed_tail=4)
+    _recrawl(frontier, [3], 4)
     frontier.defer(frontier.dispatch_next(), retry_after_seconds=60, now_monotonic=0.0)
-    assert frontier.safe_cursor == 4
-    assert frontier.exhausted is False  # the tail is not scanned yet
+    assert frontier.safe_cursor == 4 and frontier.recrawl_exhausted
 
     frontier.start_next_sweep(sweep_started_at=200, fixed_tail=4, threshold_round=10, urgency_policy_state="{}")
-    _scan(frontier, [3], 4, now=30.0)
-    assert frontier.queue_ids == ()
-    assert frontier.enqueue_fast(3, now_monotonic=30.0) is False
-    assert frontier.enqueue_fast(3, now_monotonic=61.0) is True
+    _recrawl(frontier, [3], 4, now=30.0)
+    assert frontier.queue_size(Lane.RECRAWL) == 0
+    assert not frontier.prioritize(3, now_monotonic=30.0)
+    assert frontier.prioritize(3, now_monotonic=61.0)
 
 
-def test_round_is_exhausted_only_when_scanned_and_idle() -> None:
+def test_recrawl_round_is_exhausted_only_when_scanned_and_idle() -> None:
     frontier = _frontier(fixed_tail=4)
-    _scan(frontier, [3], 4)
-    assert not frontier.exhausted
+    _recrawl(frontier, [3], 4)
+    assert not frontier.recrawl_exhausted
     selection = frontier.dispatch_next()
-    assert not frontier.exhausted
+    assert not frontier.recrawl_exhausted
     frontier.settle(selection)
-    assert frontier.exhausted
-
-
-def test_fast_enqueue_prepends_without_duplicates_or_scan_statistics() -> None:
-    frontier = _frontier()
-    _scan(frontier, [3], 4)
-
-    assert frontier.enqueue_fast(9, now_monotonic=0.0) is True
-    assert frontier.enqueue_fast(9, now_monotonic=0.0) is False
-    assert frontier.enqueue_fast(3, now_monotonic=0.0) is False
-    assert frontier.queue_ids == (9, 3)
+    assert frontier.recrawl_exhausted
     assert frontier.round_stats == FrontierRoundStats(10, considered_count=1, selected_count=1)
 
 
-def test_fast_ids_hold_the_safe_prefix_only_once_scanned() -> None:
+def test_next_sweep_resets_only_the_recrawl_lane() -> None:
     frontier = _frontier()
-    frontier.enqueue_fast(9, now_monotonic=0.0)
-    _scan(frontier, [], 6)
-    assert frontier.safe_cursor == 6
-    _scan(frontier, [], 10)
-    assert frontier.safe_cursor == 8
-    frontier.settle(frontier.dispatch_next())
-    assert frontier.safe_cursor == 10
+    _new(frontier, [(1001, 50)])
+    _recrawl(frontier, [3], 4)
 
-
-def test_next_sweep_starts_at_the_sentinel_below_every_url_id() -> None:
-    frontier = _frontier()
-    _scan(frontier, [3], 4)
-    frontier.dispatch_next()
-
-    frontier.start_next_sweep(sweep_started_at=200, fixed_tail=SIGNED_INT32_MIN, threshold_round=20, urgency_policy_state="{}")
+    frontier.start_next_sweep(sweep_started_at=200, fixed_tail=SIGNED_INT32_MIN, threshold_round=20,
+                              urgency_policy_state="{}")
 
     assert SWEEP_START_CURSOR < SIGNED_INT32_MIN
     assert frontier.scan_cursor == frontier.safe_cursor == frontier.durable_cursor == SWEEP_START_CURSOR
-    assert frontier.queue_ids == frontier.in_flight_ids == ()
+    assert frontier.queue_size(Lane.RECRAWL) == 0 and frontier.queue_size(Lane.NEW) == 1
     assert frontier.threshold_round == 20
-    _scan(frontier, [SIGNED_INT32_MIN], SIGNED_INT32_MIN)
-    assert frontier.dispatch_next() == FrontierSelection(SIGNED_INT32_MIN, 200)
+    _recrawl(frontier, [SIGNED_INT32_MIN], SIGNED_INT32_MIN)
+    assert set(_drain(frontier)) == {(Lane.NEW, 50), (Lane.RECRAWL, SIGNED_INT32_MIN)}

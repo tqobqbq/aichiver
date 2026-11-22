@@ -11,7 +11,7 @@ from aichiver.authoring.generation.target_catalog import (
     TargetCatalogSnapshot,
     target_prompt,
 )
-from aichiver.authoring.generation.terminal import discovery_envelope_schema
+from aichiver.authoring.generation.terminal import DiscoveryEnvelope
 
 
 def test_discovery_prompt_describes_its_decision_contract_and_tools_without_site_answers() -> None:
@@ -23,7 +23,7 @@ def test_discovery_prompt_describes_its_decision_contract_and_tools_without_site
         subject_term="generic subject",
     )
 
-    schema = discovery_envelope_schema()
+    schema = DiscoveryEnvelope.model_json_schema()
     for action in schema["properties"]["action"]["enum"]:
         assert f'"{action}"' in prompt
     for field in schema["properties"]:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 
-from site_package_sdk.template_tree.induce.build import _build_template
+from site_package_sdk.template_tree.induce.build import _build_template_within_budget
 from site_package_sdk.template_tree.induce.certification import (
     _candidate_is_lossless,
     _candidate_is_self_consistent,
@@ -12,17 +12,12 @@ from site_package_sdk.template_tree.induce.certification import (
     _template_literal_bytes,
 )
 from site_package_sdk.template_tree.induce.hybrid_refinement import _hybrid_local_template
-from site_package_sdk.template_tree.induce.lcs import (
-    _LcsBudgetExceeded,
-    _indexed_lcs,
-    _lcs,
-)
 from site_package_sdk.template_tree.induce.models import (
     _Namer,
     _SharedMarkupReplacement,
 )
 from site_package_sdk.template_tree.lex import Tok, tokenize
-from site_package_sdk.template_tree.model import Hole, Template
+from site_package_sdk.template_tree.model import Hole, Template, append_part
 
 def _maximal_shared_markup_refinement(
     template: Template,
@@ -39,8 +34,9 @@ def _maximal_shared_markup_refinement(
     """
     current = template
     rejected: set[tuple[int, ...]] = set()
+    barren: set[tuple[str, ...]] = set()
     while True:
-        proposal = _next_shared_markup_refinement(current, rejected=rejected)
+        proposal = _next_shared_markup_refinement(current, rejected=rejected, barren=barren)
         if proposal is None:
             return current
         path, candidate = proposal
@@ -57,6 +53,7 @@ def _next_shared_markup_refinement(
     template: Template,
     *,
     rejected: set[tuple[int, ...]],
+    barren: set[tuple[str, ...]],
 ) -> tuple[tuple[int, ...], Template] | None:
     namer = _Namer()
     namer.reserve(hole.field for hole in template.walk_holes())
@@ -65,6 +62,7 @@ def _next_shared_markup_refinement(
         root=template,
         namer=namer,
         rejected=rejected,
+        barren=barren,
         path=(),
     )
 
@@ -75,12 +73,13 @@ def _refine_first_shared_markup(
     root: Template,
     namer: _Namer,
     rejected: set[tuple[int, ...]],
+    barren: set[tuple[str, ...]],
     path: tuple[int, ...],
 ) -> tuple[tuple[int, ...], Template] | None:
     for index, part in enumerate(template.parts):
         part_path = (*path, index)
         if part_path not in rejected:
-            replacement = _shared_markup_replacement(part, namer=namer)
+            replacement = _shared_markup_replacement(part, namer=namer, barren=barren)
             if replacement is not None:
                 return part_path, _replace_template_part(root, part_path, replacement)
         if not isinstance(part, Hole):
@@ -99,6 +98,7 @@ def _refine_first_shared_markup(
                 root=root,
                 namer=namer,
                 rejected=rejected,
+                barren=barren,
                 path=(*part_path, child_index),
             )
             if proposal is not None:
@@ -110,15 +110,16 @@ def _shared_markup_replacement(
     part: object,
     *,
     namer: _Namer,
+    barren: set[tuple[str, ...]],
 ) -> _SharedMarkupReplacement | None:
     if not _refinable_shared_markup_hole(part):
         return None
     values = tuple(value for value in part.samples if value.strip())
-    if not values:
+    if values in barren:
         return None
     value_pages = [tokenize(value) for value in values]
     candidates = [
-        _build_shared_markup_template(value_pages),
+        _build_template_within_budget(value_pages, [""] * len(value_pages), "region"),
         _hybrid_local_template(values),
     ]
     valid = [
@@ -129,6 +130,7 @@ def _shared_markup_replacement(
         and _candidate_is_self_consistent(candidate, value_pages)
     ]
     if not valid:
+        barren.add(values)
         return None
     local = copy.deepcopy(max(valid, key=_hybrid_candidate_key))
     renamed_fields: dict[str, str] = {}
@@ -154,23 +156,6 @@ def _shared_markup_replacement(
         ],
         structural_decisions=decisions,
     )
-
-
-def _build_shared_markup_template(pages: list[list[Tok]]) -> Template:
-    try:
-        return _build_template(
-            pages,
-            [""] * len(pages),
-            "region",
-            lcs=_indexed_lcs,
-        )
-    except _LcsBudgetExceeded:
-        return _build_template(
-            pages,
-            [""] * len(pages),
-            "region",
-            lcs=_lcs,
-        )
 
 
 def _renamed_structural_decisions(
@@ -229,18 +214,8 @@ def _standalone_markup_fragment(value: str) -> bool:
 def _replace_template_part(
     root: Template,
     path: tuple[int, ...],
-    replacement: _SharedMarkupReplacement | list[object],
+    replacement: _SharedMarkupReplacement,
 ) -> Template:
-    replacement_parts = (
-        replacement.parts
-        if isinstance(replacement, _SharedMarkupReplacement)
-        else replacement
-    )
-    replacement_decisions = (
-        replacement.structural_decisions
-        if isinstance(replacement, _SharedMarkupReplacement)
-        else []
-    )
     refined = copy.deepcopy(root)
     current = refined
     cursor = 0
@@ -262,13 +237,14 @@ def _replace_template_part(
         cursor += 2
     index = path[-1]
     source = current.parts[index]
-    current.parts = _merged_parts(
-        [
-            *current.parts[:index],
-            *copy.deepcopy(replacement_parts),
-            *current.parts[index + 1:],
-        ]
-    )
+    merged: list = []
+    for part in [
+        *current.parts[:index],
+        *copy.deepcopy(replacement.parts),
+        *current.parts[index + 1:],
+    ]:
+        append_part(merged, part)
+    current.parts = merged
     source_field = source.field if isinstance(source, Hole) else None
     raw_decisions = refined.meta.get("structural_decisions")
     existing = (
@@ -281,19 +257,9 @@ def _replace_template_part(
         for item in existing
         if source_field is None or item.get("field") != source_field
     ]
-    decisions.extend(copy.deepcopy(replacement_decisions))
+    decisions.extend(copy.deepcopy(replacement.structural_decisions))
     if decisions:
         refined.meta["structural_decisions"] = decisions
     else:
         refined.meta.pop("structural_decisions", None)
     return refined
-
-
-def _merged_parts(parts: list[object]) -> list[object]:
-    merged: list[object] = []
-    for part in parts:
-        if isinstance(part, str) and merged and isinstance(merged[-1], str):
-            merged[-1] += part
-        elif part != "":
-            merged.append(part)
-    return merged

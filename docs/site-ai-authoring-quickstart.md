@@ -22,7 +22,7 @@ write large bodies to files. Use deeper source only to answer a concrete unresol
   hostnames: related domains need not share a substring. Use focused SQL for other questions
   (`psql --dbname "$DATABASE_URL"`), within the current turn's access policy.
 - `python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL" --api` lists topics. `--api TOPIC`,
-  `--api http.get` or `--api types.FetchedResponse` returns current semantics and signatures
+  `--api site lifecycle db`, `--api http.get` or `--api types.FetchedResponse` returns current semantics and signatures
   without executing candidate code.
 - `python3 "$AICHIVER_SITE_AI_AUTHORING_PROXY_TOOL" list`, followed by
   `python3 "$AICHIVER_SITE_AI_AUTHORING_PROXY_TOOL" run --route NAME -- COMMAND`, selects an
@@ -32,7 +32,7 @@ write large bodies to files. Use deeper source only to answer a concrete unresol
 
 ## Discovery: choose the package
 
-1. Read the principles file named in the turn prompt, then `catalog.json` and the relevant
+1. Apply the principles injected in the turn prompt, then read `catalog.json` and the relevant
    released sources it identifies.
 2. Inspect a few retained captures and look up related domains with the evidence tool. Gather
    enough evidence to apply the principles' Discovery criteria.
@@ -43,8 +43,9 @@ write large bodies to files. Use deeper source only to answer a concrete unresol
 
 1. Read the shared notes working copy. Inspect retained captures, then probe remaining questions
    with live access. Record observations in the evidence directory supplied by the host.
-2. Read `--api site`, `--api lifecycle`, `--api db` and the capabilities used by the implementation.
-   For accounts, persistent Cookie storage or login, also read `--api auth` and `--api http`.
+2. Read `--api site lifecycle db` and the capabilities used by the implementation.
+   For accounts or login, query `--api auth.ensure_login` for the callback contract and example;
+   `--api auth` and `--api http` describe storage and HTTP sessions.
 3. Build the first working path required by the principles. Package 0 (`router.py`, `lifecycle.py`,
    `default_site.py`) is an available example. Minimal routing syntax:
 
@@ -68,61 +69,71 @@ write large bodies to files. Use deeper source only to answer a concrete unresol
 
 
    `--api site` describes the methods you may override or implement directly.
-4. Implement trial coverage according to the principles. This example replaces HTTP at its
-   boundary for a coroutine entrypoint and reads back stored data:
+4. Implement validation coverage according to the principles. On the application database,
+   `lifecycle.trial` uses genuine live or retained source evidence through the real implementation.
+   It may read retained Captures and exercise parsing/storage with those facts, or use genuine HTTP.
+   Do not replace SDK/transport functions or inject artificial responses, failures or counter probes
+   in this trial. Validation rolls back its SQL transaction; files, network and quota effects remain.
+
+   Fixture replay, fault injection and committed-call checks belong in a standalone evidence script
+   using the disposable `--api testing` sandbox. This example replaces only external HTTP transport
+   and reads back committed business data before and after restarting the Runtime:
 
    ```python
-   # lifecycle.py
+   # Evidence script outside the generated package; not lifecycle.py.
+   import os
+   from pathlib import Path
    from unittest.mock import patch
 
-   from site_package_sdk import CaptureRef, FetchedResponse, ProcessUrlRequest
-   from site_package_sdk.aio import archive, db, http
-
-   from . import router
+   import httpx
+   from aichiver.authoring.testing import sandbox
+   from site_package_sdk import ProcessUrlRequest
 
    PAGE_URL = "https://example.com/item/1"
-   PAGE = CaptureRef("get", 7123456789)  # listed by the evidence tool
+   PAGE = Path(os.environ["AICHIVER_EVIDENCE_DIR"]) / "retained-body.bin"
 
 
-   def prepare() -> None:
-       return None
+   def transport(client, request):
+       assert str(request.url) == PAGE_URL, request.url
+       return httpx.Response(
+           200, stream=httpx.ByteStream(PAGE.read_bytes()),
+           headers={"Content-Type": "text/html; charset=UTF-8"},
+       )
 
 
-   async def trial() -> None:
-       saved = await archive.read(url=PAGE_URL, capture=PAGE)
-
-       async def fetch(url, **options):
-           assert url == PAGE_URL, url
-           return FetchedResponse(
-               requested_url=url, request_method="GET", request_body=None,
-               request_content_type=None, body=saved.body, status_code=saved.status_code,
-               content_type=saved.content_type, final_url=saved.final_url,
-               content_encoding=saved.content_encoding,
-           )
-
-       request = ProcessUrlRequest(url=PAGE_URL, url_id=0, apex_domain_id=0, apex_hostname="example.com")
-       with patch.object(http, "get", fetch):
-           result = await router.select(PAGE_URL, "process_url", {"request": request})
+   request = ProcessUrlRequest(url=PAGE_URL, url_id=0, apex_domain_id=1, apex_hostname="example.com")
+   with patch.object(httpx.HTTPTransport, "handle_request", transport), sandbox(apexes={1: "example.com"}) as test:
+       result = test.process(request)
        assert result.outcome == "completed", result
-       titles = await db.scalars("SELECT title FROM my_items WHERE source_url = :url", {"url": PAGE_URL})
-       assert titles == ["Expected title"], titles
+       first = test.sql("SELECT title FROM my_items WHERE source_url = :url", {"url": PAGE_URL})
+       assert first == [{"title": "Expected title"}], first
+       test.restart()
+       assert test.sql("SELECT title FROM my_items WHERE source_url = :url", {"url": PAGE_URL}) == first
+       # Exercise the same production entry again for the candidate's reentry contract.
    ```
 
-
-   Patch `site_package_sdk.http` instead for synchronous code. Replace the example identity,
-   query and expected value with evidence for this candidate.
-5. Implement the applicable frontend. Use `--api frontend` for its descriptor and routes;
-   `--api frontend.materialize_frontend` documents the helper for local browser preparation.
-6. Update SITE_NOTES.md using the sections specified in the turn prompt. Apply the principles'
+   Export the retained body and its actual response metadata with the evidence tool first; adapt
+   status, headers, dependency responses, business query and expected value to that evidence.
+   Do not claim reentry, scheduler behavior or complete dependency coverage from this example alone.
+   Keep real SDK/database/Artifact behavior; inspect observations and save evidence before sandbox exit.
+5. Read `--api frontend ui`. Run `python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL" --init-ui NAME`
+   to copy the shared home/settings/operations assets and descriptor before writing custom assets.
+   Wire `aichiver.package_ui.Frontend` into `frontend.read`; the `ui` reference gives exact data shapes,
+   callbacks and a routing example. Add custom pages as relative navigation links and handle their
+   data/media with the usual frontend routes. The tool does not overwrite existing files.
+6. Write OPERATIONS.md for the shared Operations page and update SITE_NOTES.md using the sections specified in the turn prompt. Apply the principles'
    notes and acceptance requirements to its contents and the shared notes working copy.
-7. Run `python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL"` for fixed files, frontend descriptor,
-   Python syntax and the presence of SITE_NOTES.md, without importing candidate code.
-   Use `--validate --package-id TARGET_PACKAGE_ID` on a runnable checkpoint or to investigate a
+7. Run `python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL"` for fixed files, frontend descriptor and static assets,
+   and the presence of SITE_NOTES.md, without importing candidate code. Python syntax is checked along actual
+   import paths during validation, not by compiling every `.py` file.
+   Use `--validate` (the host supplies AICHIVER_TARGET_PACKAGE_ID) on a runnable checkpoint or to investigate a
    lifecycle error; run it serially and do not edit the source meanwhile. Lifecycle effects are
-   documented by `--api lifecycle`. Its report measures the whole validation and combines
-   prepare/trial SDK requests; counts alone do not prove trial coverage.
+   documented by `--api lifecycle`. The report separates prepare/trial SDK requests and retains
+   completed stages on failure. It checks the rollback lifecycle; committed-call persistence
+   and scheduler reentry remain unverified unless separately checked. Counts alone do not prove
+   trial coverage.
 8. Submit using the turn's terminal protocol. For example:
-   `{"action":"submit","reason":"Entities stored and read back; trial checked reentry; published-browser checks remain pending","bind_apexes":[]}`.
+   `{"action":"submit","reason":"Entities stored and read back in trial; committed-call reentry remains unverified","bind_apexes":[]}`.
    Submission does not require a prior `--validate`: the host validates the exact commit and
    returns failures to the conversation. An unchanged commit with the same failure twice ends
    the job with its workspace retained for explicit retry; repeated identical submission-check
@@ -130,51 +141,3 @@ write large bodies to files. Use deeper source only to answer a concrete unresol
 
 For repair turns, use the feedback and scene instructions in the current prompt. Shared Package 0
 uses its specific deliverable contract and the principles' Package 0 applicability rules.
-
-## Account storage and login example
-
-`--api auth` defines account identity, storage, callback results and validation transactions.
-Use its storage functions from package frontend actions to manage accounts. `--api frontend`
-defines those actions; platform account-management HTTP routes are not provided.
-
-This coroutine example checks actual page elements, logs in only on a definite logged-out result,
-then lets `auth.ensure_login` verify the session and save its complete Cookie jar. Replace the
-example URLs, selectors and form fields with observed site behavior. No credentials belong in source.
-
-```python
-from urllib.parse import urlencode
-
-from selectolax.parser import HTMLParser
-from site_package_sdk.aio import auth, http
-
-
-async def ensure_account(account: str) -> str:
-    async def check_login() -> bool | None:
-        page = await http.get("https://example.com/account")
-        if page.status_code != 200:
-            return None
-        document = HTMLParser(page.decoded_body())
-        if document.css_first("[data-current-user]") is not None:
-            return True
-        if document.css_first("form#login") is not None:
-            return False
-        return None
-
-    async def login(credentials) -> None:
-        await http.post(
-            "https://example.com/login",
-            body=urlencode(credentials).encode("utf-8"),
-            content_type="application/x-www-form-urlencoded",
-        )
-
-    return await auth.ensure_login(
-        "example.com", account, check_login=check_login, login=login,
-    )
-```
-
-Use the synchronous `site_package_sdk` modules and ordinary callbacks for synchronous entries.
-The helper's result is a status string, not a truth-value: continue authenticated work only when it
-equals `"authenticated"`. Select the account explicitly; handle other statuses as site business
-outcomes. When bypassing the helper, restore and save complete HTTP sessions with
-`http.set_cookies` / `http.get_cookies` and `auth.get_cookies` / `auth.set_cookies`, as documented
-by their `--api` topics. `FetchedResponse.cookies` is not an HTTP session snapshot.

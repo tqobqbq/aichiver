@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from .auth import _ensure_login_async
 from .rpc import RemoteFunction, expose
+from .urls import _submit_discovered_async
 
 
 def _module(name):
@@ -27,11 +28,10 @@ archive = _module("archive")
 auth = _module("auth")
 auth.ensure_login = _ensure_login_async
 urls = _module("urls")
+urls.submit_discovered = _submit_discovered_async
 learning = _module("learning")
 periodic = _module("periodic")
 packages = _module("packages")
-url_blacklist = _module("url_blacklist")
-learning.status_lineage = expose("learning.status_lineage").aio
 
 
 @asynccontextmanager
@@ -48,4 +48,4 @@ async def _transaction():
 
 db.transaction = _transaction
 
-__all__ = ["archive", "auth", "browser", "db", "http", "learning", "packages", "periodic", "url_blacklist", "urls"]
+__all__ = ["archive", "auth", "browser", "db", "http", "learning", "packages", "periodic", "urls"]

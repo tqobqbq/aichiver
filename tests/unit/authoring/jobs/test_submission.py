@@ -5,16 +5,18 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 
 from aichiver.authoring.execution_policy import Scene, default_execution_policy
-from aichiver.authoring.jobs import _priority
+from aichiver.authoring.execution_jobs import LlmJobRepository
+from aichiver.db.enums import LlmJobPhase
 from aichiver.authoring.llm import LLMError, TurnMetrics
-from aichiver.authoring.job_models import TargetDecision, TargetKind
+from aichiver.authoring.generation.terminal import DiscoveryEnvelope
 from aichiver.authoring.state import (
     OP_CREATE, OP_REPAIR, OP_SELECT, STATE_AWAITING_REVIEW, STATE_FAILED, STATE_QUEUED, JobSnapshot,
 )
 from aichiver.authoring.store import AuthoringJobRepository
-from aichiver.db.models import ApexBlacklistEntry, ApexDomain, SiteAiPackage
+from aichiver.db.models import ApexBlacklistEntry, ApexDomain, AuthoringWorkflow, SiteAiPackage
 
 
 def _drop_site_notes(workflow, monkeypatch, *, times):
@@ -69,7 +71,7 @@ def test_an_exhausted_turn_keeps_its_workspace_for_an_explicit_retry(workflow, m
 
 
 def test_discovery_reasons_reach_the_job_and_skips_explain_themselves(workflow):
-    workflow.generator.target = TargetDecision(TargetKind.EXISTING, 1, "same works as package 1")
+    workflow.generator.target = DiscoveryEnvelope(action="reuse", package_id=1, apex_id=None, reason="same works as package 1")
     job = workflow.begin()
     workflow.service.run_once(job.job_id)
     assert workflow.job(job.job_id).resolution == "Discovery: same works as package 1"
@@ -80,7 +82,7 @@ def test_discovery_reasons_reach_the_job_and_skips_explain_themselves(workflow):
         db.commit()
         skipped = AuthoringJobRepository(db).begin_apex_workflow(2)
         db.commit()
-    workflow.generator.target = TargetDecision(TargetKind.NONE, reason="login wall on every path")
+    workflow.generator.target = DiscoveryEnvelope(action="skip", package_id=None, apex_id=None, reason="login wall on every path")
     workflow.service.run_once(skipped.job_id)
     final = workflow.job(skipped.job_id)
     assert final.state == "cancelled"
@@ -110,11 +112,15 @@ def test_submitted_apex_bindings_are_planned_from_current_routing(workflow):
     workflow.service.run_once(job.job_id)
     planned = workflow.job(job.job_id)
     # The own apex and duplicates are dropped; subdomains map to their apex.
-    assert planned.apex_bindings == [
-        {"apex_hostname": "api-host.net", "apex_domain_id": 3, "from_package_id": 7},
-        {"apex_hostname": "media-host.net", "apex_domain_id": 2, "from_package_id": 0},
-        {"apex_hostname": "new-host.net", "apex_domain_id": None, "from_package_id": None},
-    ]
+    with workflow.sessions() as db:
+        new_apex = db.scalar(select(ApexDomain).where(ApexDomain.apex_hostname == "new-host.net"))
+        assert new_apex.site_ai_package_id == 0
+        new_id = new_apex.id
+    assert planned.apex_bindings == sorted([
+        {"apex_domain_id": 3, "from_package_id": 7},
+        {"apex_domain_id": 2, "from_package_id": 0},
+        {"apex_domain_id": new_id, "from_package_id": 0},
+    ], key=lambda entry: entry["apex_domain_id"])
     assert planned.moves_apexes and planned.state == STATE_AWAITING_REVIEW
 
 
@@ -166,7 +172,7 @@ def _job(job_id, operation, *, runtime_error=None, candidate=None, package=None)
     )
 
 
-def test_llm_capacity_goes_to_runtime_repairs_then_started_candidates_then_discovery():
+def test_llm_capacity_goes_to_runtime_repairs_then_started_candidates_then_discovery(workflow):
     jobs = [
         _job(1, OP_CREATE, package=5),
         _job(2, OP_SELECT),
@@ -176,19 +182,31 @@ def test_llm_capacity_goes_to_runtime_repairs_then_started_candidates_then_disco
         _job(6, OP_REPAIR, package=0, runtime_error="{}"),
         _job(7, OP_REPAIR, package=8),
     ]
-    assert [job.job_id for job in sorted(jobs, key=_priority)] == [6, 4, 3, 7, 2, 5, 1]
+    with workflow.sessions() as db:
+        store = LlmJobRepository(db)
+        for job in jobs:
+            row = AuthoringWorkflow(id=job.job_id, conversation_id=job.job_id,
+                apex_domain_id=job.job_id, target_package_id=job.target_package_id,
+                operation=job.operation, state=job.state, runtime_error=job.runtime_error,
+                candidate_commit_oid=job.candidate_commit_oid)
+            db.add(row)
+            db.flush()
+            store.create(row, LlmJobPhase.DISCOVERY if job.operation == OP_SELECT else LlmJobPhase.AUTHORING)
+        db.commit()
+        candidates = store.page(-1, 6, 10)
+        assert [job.workflow_id for job in sorted(candidates, key=lambda job: job.priority)] == [6, 4, 3, 7, 2, 5, 1]
 
 
 @pytest.mark.parametrize(("state", "blocked"), [(STATE_QUEUED, False), ("generating", True)])
 def test_only_an_unstarted_discovery_of_the_bound_apex_yields_to_the_binding(workflow, state, blocked):
     from sqlalchemy import update
 
-    from aichiver.db.models import LlmJob
+    from aichiver.db.models import AuthoringWorkflow
 
     _apexes(workflow)
     with workflow.sessions() as db:
         other = AuthoringJobRepository(db).begin_apex_workflow(2)
-        db.execute(update(LlmJob).where(LlmJob.id == other.job_id).values(state=state))
+        db.execute(update(AuthoringWorkflow).where(AuthoringWorkflow.id == other.job_id).values(state=state))
         db.commit()
     workflow.generator.bind_apexes = ("media-host.net",)
     job = workflow.begin()
@@ -197,5 +215,5 @@ def test_only_an_unstarted_discovery_of_the_bound_apex_yields_to_the_binding(wor
         assert "has an authoring job in progress" in workflow.generator.requests[1].validation_feedback.message
     else:
         assert workflow.job(job.job_id).apex_bindings == [
-            {"apex_hostname": "media-host.net", "apex_domain_id": 2, "from_package_id": 0},
+            {"apex_domain_id": 2, "from_package_id": 0},
         ]

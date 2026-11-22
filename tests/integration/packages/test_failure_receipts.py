@@ -8,25 +8,27 @@ import httpx
 import pytest
 from sqlalchemy import func, select, text
 
-from site_package_sdk import FetchRequest, FetchedResponse, ProcessUrlRequest, ProcessUrlResult
+from site_package_sdk import CaptureRef, FetchRequest, FetchedResponse, ProcessUrlRequest, ProcessUrlResult
 from aichiver.api.archive.history import _history_item
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
-from aichiver.archive.replay.capture_lookup import capture_selection, read_selection_bytes
-from aichiver.archive.replay.capture_lookup.models import ReplayStorageError
+from aichiver.archive.replay.capture_lookup import ReplayStorageError, capture_selection, read_selection_bytes
 from aichiver.artifact_identity import artifact_content_key
+from aichiver.capture.politeness.postgres import PostgresApexThrottle
+from aichiver.capture.request_cost import request_cost_for_url
 from aichiver.db.enums import GetUrlErrorKind
-from aichiver.db.models import ApexDomain, Artifact, ArtifactFile, GetCapture, PostCapture, SiteAiPackage
+from aichiver.db.models import ApexDomain, Artifact, ArtifactFile, GetCapture, GetUrlState, AuthoringWorkflow, PostCapture, SiteAiPackage
 from aichiver.db.url_persistence import get_or_create_url
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
 from aichiver.packages.cell import RunCancellation
 from aichiver.packages.contracts import (
-    CallObservations, Invocation, PackageCallFailed, PackageContractError, PackageSettlementFailed,
+    CallObservations, HostProcessingError, Invocation, PackageCallFailed, PackageContractError, PackageSettlementFailed,
 )
 from aichiver.packages.environment import ProductionRunEnvironment
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.source.contracts import RuntimeSnapshot
+from aichiver.url_identity import extract_apex_domain
 
 
 @pytest.fixture
@@ -53,13 +55,13 @@ def flow(postgres_session_factory, tmp_path):
     environment = ProductionRunEnvironment(
         RuntimeSnapshot(0, source, "deployment"), runtime=None, session_factory=sessions,
         layout=layout, http=http, browser=browser, storage=storage,
-        page_rewards=lambda db, ids: (None,) * len(ids),
     )
 
-    def operation(*, commit=True, periodic=False):
-        invocation = Invocation(0, "periodic" if periodic else "router", "refresh" if periodic else "process_url",
-                                {"apex_id": request.apex_domain_id} if periodic else {"request": request},
-                                url=None if periodic else request.url, commit=commit)
+    def operation(*, validation=False, periodic=False):
+        invocation = (Invocation(0, "lifecycle", "validate") if validation else
+                      Invocation(0, "periodic" if periodic else "router", "refresh" if periodic else "process_url",
+                                 {"apex_id": request.apex_domain_id} if periodic else {"request": request},
+                                 url=None if periodic else request.url))
         observations = CallObservations()
         return environment.operation(invocation, RunCancellation(), lambda urls: [True] * len(urls), observations), observations
 
@@ -142,7 +144,7 @@ def test_post_failure_preserves_request_body_without_fabricating_response(flow):
 
 
 def test_validation_discards_failure_receipts_and_package_writes(flow):
-    operation, observations = flow.operation(commit=False)
+    operation, observations = flow.operation(validation=True)
     with operation as context:
         context.db.execute("INSERT INTO receipt_effects VALUES ('validation')")
         context.archive.stage_failure(FetchRequest(flow.request.url), error_kind="timeout", response=response(flow))
@@ -293,6 +295,98 @@ def select(url, function_name, kwargs):
         assert db.scalar(text("SELECT count(*) FROM receipt_effects")) == 1
 
 
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_redirect_limit_settles_once_without_diagnosis_and_preserves_history_across_restart(flow, method):
+    from dataclasses import replace
+    from aichiver.crawl.processing import FETCH_FACTS, write_processing_facts
+
+    request = replace(flow.request, method=method, body=b"query" if method == "POST" else b"",
+                      content_type="text/plain" if method == "POST" else None)
+    snapshot = flow.environment.snapshot
+    (snapshot.source / "router.py").write_text('''
+from site_package_sdk import DefaultSiteScript
+def select(url, function_name, kwargs):
+    if function_name == "render":
+        return DefaultSiteScript().render(url, kwargs["capture"])
+    return DefaultSiteScript().process_url(kwargs["request"])
+''')
+    throttle = PostgresApexThrottle(engine=flow.sessions.kw["bind"], windows=((60, 100),))
+    flow.environment.reserve_http = lambda url, deadline: throttle.reserve(
+        extract_apex_domain(url), cost=request_cost_for_url(url), deadline_monotonic=deadline,
+    )
+    bodies, diagnostics = [], []
+    kind, model = ("get", GetCapture) if method == "GET" else ("post", PostCapture)
+    # A later failed observation must never relabel this retained success.
+    operation, _ = flow.operation(periodic=True)
+    with operation as context:
+        old = context.archive.store(response(flow, b"previous full entity", method=method))
+
+    def redirect(request):
+        bodies.append(gzip.compress(f"redirect hop {len(bodies) + 1}".encode()))
+        return httpx.Response(
+            301, headers={"Location": "/again", "Content-Encoding": "gzip", "Content-Type": "text/html; charset=UTF-8"},
+            stream=httpx.ByteStream(bodies[-1]),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(redirect), follow_redirects=True, max_redirects=2) as raw:
+        flow.environment.http = DirectHttpClient(raw)
+        for attempt in (1, 2):
+            observations = CallObservations()
+            with flow.sessions() as db:
+                baseline = db.execute(select(*FETCH_FACTS).where(GetUrlState.url_id == request.url_id)).one()
+            # A new resident Cell for the second attempt exercises process restart.
+            with closing(PackageRuntime(
+                lambda package_id: snapshot, environment_factory=lambda source, runtime: flow.environment,
+                failure_handler=lambda *args: diagnostics.append(args), startup_timeout=10,
+            )) as runtime:
+                result = runtime.call(0, "router", "process_url", {"request": request},
+                                      url=request.url, observations=observations)
+                assert result == ProcessUrlResult.failed("runtime_error", reason_code="too_many_redirects")
+                assert observations.failure_count_owned and not observations.host_failure
+                assert observations.committed_fetch_observation is None
+                assert observations.host_phases == {}  # No page analysis/learning.
+                assert (observations.fetch_failure is not None) == (method == "GET")
+                with flow.sessions.begin() as db:
+                    assert write_processing_facts(
+                        db, request, baseline, status="failed", observations=observations,
+                        error_kind=GetUrlErrorKind.RUNTIME_ERROR,
+                    ) is None
+                with flow.sessions() as db:
+                    captures = db.scalars(select(model).order_by(model.id)).all()
+                    assert len(captures) == attempt + 1
+                    assert db.get(model, old.capture.id).error_kind is None
+                    assert read_selection_bytes(capture_selection(
+                        db, capture_kind=kind, capture_id=old.capture.id,
+                    ), storage=flow.storage) == b"previous full entity"
+                    failed = [c for c in captures if c.error_kind is not None]
+                    assert len(failed) == attempt and len({c.id for c in failed}) == attempt
+                    for capture in failed:
+                        assert capture.http_status == 301 and capture.error_kind == GetUrlErrorKind.RUNTIME_ERROR
+                        assert "maximum allowed redirects" in capture.error_message
+                        assert capture.final_url_override == "https://receipt.example/again"
+                        selected = capture_selection(db, capture_kind=kind, capture_id=capture.id)
+                        assert selected.response_content_encoding == "gzip"
+                        assert selected.artifact.id == 0
+                        assert read_selection_bytes(selected, storage=flow.storage) == b""
+                        if method == "POST":
+                            assert flow.storage.get_bytes(selected.request_artifact.id, selected.request_artifact.size_bytes) == b"query"
+                    capture_id = failed[-1].id
+                    apex = db.get(ApexDomain, request.apex_domain_id)
+                    assert apex.failure_count == attempt and apex.success_count == 0
+                    assert db.scalar(select(func.count()).select_from(AuthoringWorkflow)) == 0
+                    state = db.get(GetUrlState, request.url_id)
+                    assert state.processing_completed_count == 0
+                    if method == "GET":
+                        assert state.last_fetch_attempted_at is not None
+                        assert state.last_fetch_success_at is None
+                        assert state.last_processing_error_kind == GetUrlErrorKind.RUNTIME_ERROR
+                rendered = runtime.call(0, "router", "render", {"capture": CaptureRef(kind, capture_id)}, url=request.url)
+                assert rendered.status_code == 502
+            assert len(bodies) == attempt * 3 and diagnostics == []
+            with flow.sessions() as db:
+                assert db.get(ApexDomain, request.apex_domain_id).failure_count == attempt
+
+
 def test_default_parser_error_preserves_raw_archive_and_prior_stages_through_cell(flow, monkeypatch):
     snapshot = flow.environment.snapshot
     (snapshot.source / "router.py").write_text('''
@@ -314,12 +408,20 @@ def select(url, function_name, kwargs):
     with closing(PackageRuntime(
         lambda package_id: snapshot, environment_factory=lambda source, runtime: flow.environment,
         failure_handler=lambda *args: diagnostics.append(args), startup_timeout=10,
-    )) as runtime, pytest.raises(AssertionError, match="unknown parser defect"):
+    )) as runtime, pytest.raises(HostProcessingError, match="unknown parser defect") as caught:
         runtime.call(0, "router", "process_url", {"request": flow.request},
                      url=flow.request.url, observations=observations)
 
-    assert len(diagnostics) == 1 and observations.failure_count_owned
-    assert observations.committed_fetch_success is not None
+    assert isinstance(caught.value.__cause__, AssertionError)
+    assert not diagnostics and observations.failure_count_owned and observations.host_failure
+    assert observations.host_phases["decode"]["wall_seconds"] >= 0
+    assert observations.committed_fetch_observation is not None
+    from aichiver.crawl.processing import write_processing_facts
+    with flow.sessions.begin() as db:
+        assert write_processing_facts(
+            db, flow.request, None, status="failed", observations=observations,
+            error_kind=GetUrlErrorKind.RUNTIME_ERROR,
+        ) is None
     with flow.sessions() as db:
         captures = db.scalars(select(GetCapture)).all()
         assert len(captures) == 1 and captures[0].error_kind == GetUrlErrorKind.RUNTIME_ERROR
@@ -327,8 +429,71 @@ def select(url, function_name, kwargs):
         assert selected.response_content_encoding == "gzip"
         assert read_selection_bytes(selected, storage=flow.storage) == raw
         apex = db.get(ApexDomain, flow.request.apex_domain_id)
-        assert apex.failure_count == 1 and apex.success_count == 0
+        assert apex.failure_count == 0 and apex.success_count == 0
+        state = db.get(GetUrlState, flow.request.url_id)
+        assert state.processing_completed_count == 0 and state.last_processing_error_kind == GetUrlErrorKind.RUNTIME_ERROR
         assert db.scalar(text("SELECT count(*) FROM receipt_effects")) == 1
+
+
+@pytest.mark.parametrize("element", ['a href="/target"', 'img src="/target.png"'])
+def test_host_loop_deadline_preserves_capture_without_package_diagnosis(flow, monkeypatch, element):
+    from aichiver.crawl.analysis import discovery
+    from aichiver.packages.contracts import PackageCallTimedOut
+
+    snapshot = flow.environment.snapshot
+    (snapshot.source / "router.py").write_text('''
+from site_package_sdk import DefaultSiteScript, db
+def select(url, function_name, kwargs):
+    if function_name == "can_admit_url":
+        return True
+    db.execute("INSERT INTO receipt_effects VALUES ('before host')")
+    return DefaultSiteScript().process_url(kwargs["request"])
+''')
+    raw = gzip.compress(f'<html><{element}><{element}></html>'.encode())
+    monkeypatch.setattr(flow.environment.http, "get", lambda *args, **kwargs: response(flow, raw))
+    loop_name = "_discovered_references"
+    original_loop = getattr(discovery, loop_name)
+    original_identity = discovery.url_identity
+    processed = []
+
+    def expiring_loop(*args, **kwargs):
+        cancellation = kwargs["check_cancelled"].__self__
+
+        def expire_after_first(value):
+            processed.append(value)
+            result = original_identity(value)
+            cancellation.deadline = 0  # Expire inside the loop without sleeping.
+            return result
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(discovery, "url_identity", expire_after_first)
+            return original_loop(*args, **kwargs)
+
+    monkeypatch.setattr(discovery, loop_name, expiring_loop)
+    observations, diagnostics = CallObservations(), []
+    with closing(PackageRuntime(
+        lambda package_id: snapshot, environment_factory=lambda source, runtime: flow.environment,
+        failure_handler=lambda *args: diagnostics.append(args), startup_timeout=10,
+    )) as runtime, pytest.raises(PackageCallTimedOut) as caught:
+        runtime.call(0, "router", "process_url", {"request": flow.request},
+                     url=flow.request.url, observations=observations)
+
+    assert caught.value.failure_owner == "host"
+    assert len(processed) == 1  # The next item must not consume more host budget.
+    assert not diagnostics and observations.host_failure
+    assert observations.host_phases["link_references"]["wall_seconds"] >= 0
+    assert observations.committed_fetch_observation is not None
+    with flow.sessions() as db:
+        capture = db.scalar(select(GetCapture))
+        assert db.scalar(select(func.count()).select_from(GetCapture)) == 1
+        assert capture.error_kind == GetUrlErrorKind.TIMEOUT
+        assert read_selection_bytes(
+            capture_selection(db, capture_kind="get", capture_id=capture.id), storage=flow.storage,
+        ) == raw
+        apex = db.get(ApexDomain, flow.request.apex_domain_id)
+        assert apex.failure_count == 0 and apex.success_count == 0
+        assert db.scalar(text("SELECT count(*) FROM receipt_effects")) == 1
+        assert db.scalar(text("SELECT count(*) FROM get_urls")) == 1
 
 
 @pytest.mark.parametrize("archive_mode", ["none", "new", "reuse"])
@@ -366,12 +531,12 @@ def select(url, function_name, kwargs):
             runtime.call(0, "router", "process_url", {"request": flow.request, "archive_mode": archive_mode},
                          url=flow.request.url, timeout=0.5, observations=observations)
     assert observations.started and observations.failure_count_owned
-    assert len(diagnostics) == 1
+    assert not diagnostics  # Timeout diagnostics are persisted separately from script repairs.
     with flow.sessions() as db:
         captures = db.scalars(select(GetCapture).order_by(GetCapture.id)).all()
         assert len(captures) == (2 if previous_id is not None else 1)
         failed = captures[-1]
-        assert failed.error_kind == GetUrlErrorKind.RUNTIME_ERROR
+        assert failed.error_kind == GetUrlErrorKind.TIMEOUT
         if previous_id is not None:
             assert captures[0].id == previous_id and captures[0].error_kind is None
         if archive_mode == "none":

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from tests.helpers.authoring import job_with_conversation
+
 import base64
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from aichiver.db.models import ApexDomain, LlmJob
+from aichiver.db.models import ApexDomain, AuthoringWorkflow
 from aichiver.packages.console.service import SiteAiConsoleService
 
 FileSpec = tuple[str, int, bytes]
@@ -43,7 +45,7 @@ def test_candidate_browser_is_bound_to_the_database_commit(api) -> None:
     assert content["candidate_commit_oid"] == commit_oid
     assert content["content"] == router_source.decode()
     assert content["encoding"] == "utf-8"
-    assert content["has_more"] is False
+    assert content["content_bytes"] == content["size"]
 
 
 def test_create_diff_is_commit_bound_and_fully_pageable(api) -> None:
@@ -73,9 +75,9 @@ def test_create_diff_is_commit_bound_and_fully_pageable(api) -> None:
         assert response.status_code == 200
         page = response.json()
         pages.append(page)
-        if not page["has_more"]:
+        offset += page["content_bytes"]
+        if offset == page["total_bytes"]:
             break
-        offset = int(page["next_offset"])
 
     content = "".join(str(page["content"]) for page in pages).encode()
     assert pages[0]["base_commit_oid"] is None
@@ -149,9 +151,9 @@ def test_candidate_files_are_losslessly_range_pageable(api) -> None:
             },
         ).json()
         summaries.extend(page["items"])
-        if not page["has_more"]:
+        offset += len(page["items"])
+        if offset == page["total"]:
             break
-        offset = int(page["next_offset"])
 
     assert [(row["path"], row["executable"]) for row in summaries] == [
         ("a.txt", False),
@@ -165,7 +167,7 @@ def test_candidate_files_are_losslessly_range_pageable(api) -> None:
     ).json()
     assert metadata == {
         "candidate_commit_oid": commit_oid, "path": "b.bin", "size": len(binary),
-        "executable": True, "type": "bytes", "has_more": False, "next_offset": None,
+        "executable": True, "type": "bytes",
     }
 
 
@@ -175,9 +177,9 @@ def _committed_job(
     *,
     operation: str,
     files: tuple[FileSpec, ...],
-) -> tuple[LlmJob, str]:
-    apex = db.get(ApexDomain, 1)
-    job = LlmJob(
+) -> tuple[AuthoringWorkflow, str]:
+    db.get(ApexDomain, 1)
+    job = job_with_conversation(db,
         apex_domain_id=1,
         target_package_id=1,
         operation=operation,
@@ -188,7 +190,7 @@ def _committed_job(
     )
     db.add(job)
     db.flush()
-    workspace = console.layout.candidate_workspace(job.id, 1)
+    workspace = console.layout.candidate_workspace(job.id)
     workspace.mkdir(parents=True)
     for relative_path, mode, content in files:
         destination = workspace.joinpath(*Path(relative_path).parts)
@@ -226,8 +228,8 @@ def _read_file_pages(
         assert response.status_code == 200
         page = response.json()
         chunks.append(str(page["content"]).encode())
-        if not page["has_more"]:
+        offset += page["content_bytes"]
+        if offset == page["size"]:
             break
-        assert page["next_offset"] > offset
-        offset = page["next_offset"]
+        assert page["content_bytes"] > 0
     return b"".join(chunks)

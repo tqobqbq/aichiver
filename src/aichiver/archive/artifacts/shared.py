@@ -7,7 +7,6 @@ from sqlalchemy.orm import Session
 
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.artifact_identity import artifact_advisory_lock_key, artifact_content_key
-from aichiver.db.concurrency import add_or_get_on_conflict
 from aichiver.db.models import Artifact
 
 
@@ -35,4 +34,6 @@ def store_artifact(
     if existing is not None:
         return existing
     candidate = Artifact(id=storage.put_bytes(data, db=db), content_key=content_key)
-    return add_or_get_on_conflict(db, candidate, lookup)
+    db.add(candidate)
+    db.flush()
+    return candidate

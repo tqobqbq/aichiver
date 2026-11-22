@@ -3,15 +3,10 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import Mapping
-from datetime import datetime
-
-from fastapi import HTTPException
-
-from aichiver.api.failures import http_failure_detail
-from aichiver.time import datetime_from_unix_microseconds
 
 
-_MAX_CURSOR_BYTES = 2048
+# 4096 JSON control characters can each require six bytes before Base64.
+_MAX_CURSOR_BYTES = 36 * 1024
 
 
 class CursorError(ValueError):
@@ -31,11 +26,11 @@ def encode_cursor(
     }
     raw = json.dumps(
         payload,
-        ensure_ascii=True,
+        ensure_ascii=False,
         allow_nan=False,
         separators=(",", ":"),
         sort_keys=True,
-    ).encode("ascii")
+    ).encode("utf-8")
     encoded = base64.urlsafe_b64encode(raw)
     if len(encoded) > _MAX_CURSOR_BYTES:
         raise CursorError("The cursor state is too large to encode.")
@@ -54,7 +49,7 @@ def decode_cursor(
         padding = "=" * (-len(cursor) % 4)
         raw = base64.b64decode(cursor + padding, altchars=b"-_", validate=True)
         payload = json.loads(raw)
-    except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
+    except ValueError as exc:
         raise CursorError("The cursor is malformed. Reload the list from the first page.") from exc
     if not isinstance(payload, dict) or payload.get("scope") != scope:
         raise CursorError("The cursor does not belong to this list. Reload the list from the first page.")
@@ -91,30 +86,8 @@ def cursor_text(key: Mapping[str, object], field: str, *, maximum: int = 1000) -
     return value
 
 
-def cursor_datetime(key: Mapping[str, object], field: str) -> datetime:
-    microseconds = cursor_int(key, field, minimum=None)
-    try:
-        return datetime_from_unix_microseconds(microseconds)
-    except (OverflowError, OSError, ValueError) as exc:
-        raise CursorError("The cursor has an invalid time position. Reload the list from the first page.") from exc
-
-
-def cursor_http_error(exc: CursorError) -> HTTPException:
-    return HTTPException(
-        status_code=400,
-        detail=http_failure_detail(
-            error_kind="validation_error",
-            reason="invalid_cursor",
-            next_action="fix_request",
-            extras={"message": str(exc)},
-        ),
-    )
-
-
 __all__ = [
     "CursorError",
-    "cursor_datetime",
-    "cursor_http_error",
     "cursor_int",
     "cursor_text",
     "decode_cursor",

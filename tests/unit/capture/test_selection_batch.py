@@ -80,7 +80,15 @@ def test_capture_selections_fails_closed_when_a_requested_row_disappears(
         )
 
 
-def test_capture_selections_checks_the_loaded_capture_layout(monkeypatch) -> None:
+def test_capture_selection_returns_none_only_for_a_missing_graph(monkeypatch) -> None:
+    loader = MagicMock(return_value=[])
+    monkeypatch.setattr(capture_lookup, "load_capture_graphs", loader)
+    assert capture_lookup.capture_selection(MagicMock(), capture_kind="get", capture_id=7) is None
+    loader.assert_called_once()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_capture_selections_checks_the_loaded_capture_layout(monkeypatch, batch) -> None:
     capture_id = pack_capture_id(100, 1, 1)
     graph = CaptureGraph(
         kind="get", capture=GetCapture(id=capture_id), url=None,
@@ -91,9 +99,12 @@ def test_capture_selections_checks_the_loaded_capture_layout(monkeypatch) -> Non
     monkeypatch.setattr(capture_lookup, "load_capture_graphs", lambda *_args: [graph])
 
     with pytest.raises(capture_lookup.ReplayGraphError) as rejected:
-        capture_lookup.capture_selections(
-            MagicMock(),
-            capture_kind="get",
-            capture_ids=[capture_id],
-        )
+        if batch:
+            capture_lookup.capture_selections(
+                MagicMock(), capture_kind="get", capture_ids=[capture_id],
+            )
+        else:
+            capture_lookup.capture_selection(
+                MagicMock(), capture_kind="get", capture_id=capture_id,
+            )
     assert "generator slot" in str(rejected.value.__cause__)

@@ -3,24 +3,30 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable
+import logging
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
 
 from aichiver.keyword_matcher import (
-    AtomicKeywordMatcher, KeywordMatcherSnapshot,
+    KeywordMatcherSnapshot,
     MAX_MATCHER_SNAPSHOT_BYTES, MAX_MATCHER_TERMS,
 )
 from aichiver.infra.durable_fs import atomic_replace_bytes
 from aichiver.learning.topic.profile import TopicProfile
 from aichiver.learning.topic.streaming_lexicon import (
-    LexiconParameters, LexiconPrediction, Probabilities, StreamingLexicon,
+    LexiconParameters, Probabilities, StreamingLexicon,
 )
+from aichiver.learning.topic.term_evidence import TermCandidateEvidence
+from aichiver.learning.topic.term_proposals import prepare_text, propose
+from aichiver.extract.primitives.lexical import normalize_text
+
+
+_LOG = logging.getLogger(__name__)
 
 
 class TopicKeywordMatcherRuntime:
-    """Readers take immutable snapshots; only fast feedback changes statistics."""
+    """Neutral word learning and separately validated topic-term proposals."""
 
     def __init__(
         self,
@@ -49,76 +55,80 @@ class TopicKeywordMatcherRuntime:
             **{term: -2.0 for term in self._base.negative_terms},
         }
         self._lexicon = StreamingLexicon(self._parameters, anchor_scores=self._anchors)
-        self._matcher = AtomicKeywordMatcher(self._base)
+        self._term_evidence = TermCandidateEvidence(self._anchors)
+        self._snapshot = self._base
         self._checkpoint_path = None if checkpoint_path is None else Path(checkpoint_path)
         self._lock = RLock()
         self._dirty = False
-        self._terms_changed: Callable[[tuple[str, ...], tuple[str, ...]], None] | None = None
         if self._checkpoint_path is not None and self._checkpoint_path.exists():
-            self.refresh()
+            try:
+                self.refresh()
+            except (OSError, ValueError, TypeError, KeyError):
+                _LOG.exception(
+                    "Rejecting streaming lexicon checkpoint %s; using profile-only vocabulary",
+                    self._checkpoint_path,
+                )
+                self._checkpoint_path.rename(self._checkpoint_path.with_name(self._checkpoint_path.name + ".rejected"))
 
     def snapshot(self) -> KeywordMatcherSnapshot:
-        return self._matcher.snapshot()
+        return self._snapshot
 
     def base_snapshot(self) -> KeywordMatcherSnapshot:
         """Fixed teacher definition; learned words never redefine the topic."""
         return self._base
 
-    def bind_terms_changed(
-        self, callback: Callable[[tuple[str, ...], tuple[str, ...]], None],
-    ) -> None:
-        self._terms_changed = callback
-
     def observe(
         self, text: str, probabilities: Probabilities, *, labeled: bool = False, weight: float = 1.0,
     ) -> None:
         with self._lock:
-            previous = self.snapshot().domain_terms
             self._lexicon.observe(text, probabilities, labeled=labeled, weight=weight)
             self._publish()
             self._dirty = True
-        self._notify_terms_changed(previous)
 
-    def fuse(self, probabilities: Probabilities, text: str) -> LexiconPrediction:
-        with self._lock:
-            return self._lexicon.fuse(probabilities, text)
+    def observe_term_label(self, text: str, label: str) -> None:
+        """First persisted classification for a Capture, from the review owner.
 
-    def fuse_terms(self, probabilities: Probabilities, terms: Iterable[str]) -> LexiconPrediction:
+        This entry point is independent of fast word/model updates. Predictions
+        and repeated/revised labels must never enter it as new observations.
+        """
+        if label not in {"strong", "weak", "irrelevant"}:
+            raise ValueError("a categorical page label is required")
         with self._lock:
-            return self._lexicon.fuse_terms(probabilities, terms)
-
-    def update_fusion(
-        self, prediction: LexiconPrediction, target: Probabilities, *, weight: float = 1.0,
-    ) -> None:
-        with self._lock:
-            self._lexicon.update_fusion(prediction, target, weight=weight)
+            params = self._term_evidence.parameters
+            text = prepare_text(text, params.observation_chars)
+            positive = label != "irrelevant"
+            offers = propose(text, limit=params.proposals_per_positive) if positive else ()
+            self._term_evidence.observe(
+                text, positive=positive, proposals=offers,
+                excluded=(term for term, decision in self._lexicon.decisions.items() if decision == "veto"),
+            )
             self._dirty = True
+            self.flush()
 
     def review(self, term: str, decision: str) -> dict[str, object]:
         with self._lock:
-            previous = self.snapshot().domain_terms
             self._lexicon.review(term, decision)
+            if decision == "veto":
+                self._term_evidence.discard(normalize_text(term, preserve_newlines=True))
             self._publish()
             self._dirty = True
             self.flush()
-        self._notify_terms_changed(previous)
         return {"term": term, "decision": decision}
 
-    def candidates(self, limit: int = 50) -> list[dict[str, object]]:
+    def candidates(self, limit: int = 50) -> dict[str, object]:
         with self._lock:
-            return self._lexicon.candidates(limit)
+            return self._term_evidence.candidates(self._lexicon.decisions, limit)
 
     def to_payload(self) -> dict[str, object]:
         with self._lock:
-            return self._lexicon.to_payload()
+            return {**self._lexicon.to_payload(), "term_evidence": self._term_evidence.to_payload()}
 
     def status_snapshot(self) -> dict[str, object]:
         with self._lock:
-            return self._lexicon.status_snapshot()
+            return {**self._lexicon.status_snapshot(), "term_review": self._term_evidence.stats()}
 
     def refresh(self) -> KeywordMatcherSnapshot:
         with self._lock:
-            previous = self.snapshot().domain_terms
             if self._checkpoint_path is not None and self._checkpoint_path.exists():
                 maximum = self._parameters.candidate_bytes * 12 + self._parameters.decision_bytes * 4
                 if self._checkpoint_path.stat().st_size > maximum:
@@ -127,10 +137,16 @@ class TopicKeywordMatcherRuntime:
                 lexicon = StreamingLexicon.from_payload(payload)
                 if lexicon.parameters != self._parameters or lexicon.anchors != self._anchors:
                     raise ValueError("streaming lexicon checkpoint belongs to a different topic or policy")
+                # Earlier word statistics sampled proposals and included soft
+                # predictions. None of them can be converted into future counts.
+                evidence = (TermCandidateEvidence.from_payload(payload["term_evidence"])
+                            if "term_evidence" in payload else TermCandidateEvidence(self._anchors))
+                if evidence.fixed != tuple(sorted(self._anchors)) or evidence.parameters != self._term_evidence.parameters:
+                    raise ValueError("term evidence checkpoint belongs to a different topic or policy")
                 self._lexicon = lexicon
+                self._term_evidence = evidence
                 self._dirty = False
             snapshot = self._publish()
-        self._notify_terms_changed(previous)
         return snapshot
 
     def flush(self) -> None:
@@ -140,24 +156,20 @@ class TopicKeywordMatcherRuntime:
             path = self._checkpoint_path
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(
-                self._lexicon.to_payload(), ensure_ascii=False,
+                self.to_payload(), ensure_ascii=False,
                 separators=(",", ":"), allow_nan=False,
             ).encode("utf-8")
             atomic_replace_bytes(path, payload)
             self._dirty = False
 
     def _publish(self) -> KeywordMatcherSnapshot:
-        snapshot = replace(self._base, domain_terms=self._lexicon.active_terms())
-        self._matcher.replace(snapshot)
+        terms = self._lexicon.active_terms()
+        current = self.snapshot()
+        if current.domain_terms == terms:
+            return current
+        snapshot = replace(self._base, domain_terms=terms)
+        self._snapshot = snapshot
         return snapshot
-
-    def _notify_terms_changed(self, previous: tuple[str, ...]) -> None:
-        # Model prediction locks runtime -> lexicon; callbacks must not hold
-        # the lexicon lock while entering the model runtime in reverse order.
-        current = self.snapshot().domain_terms
-        callback = self._terms_changed
-        if callback is not None and previous != current:
-            callback(previous, current)
 
 
 __all__ = ["TopicKeywordMatcherRuntime"]

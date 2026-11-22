@@ -9,10 +9,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from site_package_sdk import FetchedResponse
 from aichiver.archive.writer import CaptureWriter
 from aichiver.archive.replay.capture_lookup import capture_selection, ReplayGraphError
-from aichiver.archive.persistence import (
-    CaptureWriteIntent,
-    insert_capture,
-)
+from aichiver.archive.persistence import insert_capture
 from aichiver.capture_identity import (
     CaptureIdParts,
     pack_capture_id,
@@ -145,13 +142,12 @@ def test_two_postgres_transactions_coordinate_the_same_candidate_with_the_pk(
         artifact = store_artifact(setup, b"concurrent", storage=storage)
         content_type_id = content_type_code(setup, "text/plain")
         setup.flush()
-        intent = CaptureWriteIntent(
-            capture_kind="get",
-            url_id=int(url.id),
-            response_artifact_id=int(artifact.id),
-            content_type_code=content_type_id,
-            http_status=200,
-        )
+        values = {
+            "url_id": int(url.id),
+            "artifact_id": int(artifact.id),
+            "content_type_code": content_type_id,
+            "http_status": 200,
+        }
         setup.commit()
 
     seed = CaptureIdParts(321, 0, 42)
@@ -164,7 +160,7 @@ def test_two_postgres_transactions_coordinate_the_same_candidate_with_the_pk(
         try:
             with postgres_session_factory() as db:
                 start.wait(timeout=5)
-                result = insert_capture(db, seed=seed, intent=intent)
+                result = insert_capture(db, model=GetCapture, seed=seed, values=values)
                 db.commit()
                 with result_lock:
                     results.append(result)

@@ -1,20 +1,21 @@
 """Read-side archive queries owned by the archive application use case.
 
 The HTTP adapter is responsible for validating query parameters and mapping
-errors to status codes.  SQL construction and persisted archive identity
+errors to status codes. SQL construction and persisted archive identity
 lookups live here so they can also be used by non-HTTP callers.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from aichiver.capture_identity import (
-    capture_second_boundary,
-)
+from aichiver.archive.persistence import CAPTURE_MODELS
+from aichiver.capture_identity import capture_second_boundary
+from aichiver.db.list_search import SearchMode, numeric_id, url_search
 from aichiver.db.models import (
     ApexDomain,
     FullDomain,
@@ -23,24 +24,7 @@ from aichiver.db.models import (
     PostCapture,
     PostUrl,
 )
-from aichiver.archive.replay.capture_lookup import (
-    ReplayGraphError,
-    ReplaySelection,
-    capture_selection,
-)
-from aichiver.time import (
-    PROJECT_EPOCH_UTC,
-    PROJECT_SECOND_HORIZON_UTC,
-    PROJECT_SECOND_MAX,
-    unix_seconds,
-)
-from aichiver.url_identity import (
-    url_identity,
-)
-
-
-_PROJECT_EPOCH_UNIX_SECOND = unix_seconds(PROJECT_EPOCH_UTC)
-_PROJECT_HORIZON_UNIX_SECOND = unix_seconds(PROJECT_SECOND_HORIZON_UTC)
+from aichiver.time import PROJECT_EPOCH_UNIX_SECOND, PROJECT_HORIZON_UNIX_SECOND
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,84 +36,19 @@ class UrlIdentityCandidate:
     capture_id: int
 
 
-def post_urls_for_identity(db: Session, url: str) -> tuple[PostUrl, ...]:
-    """Return POST identities matching the canonical persisted URL parts."""
-
-    identity = url_identity(url)
-    rows = (
-        db.query(PostUrl)
-        .join(FullDomain, FullDomain.id == PostUrl.full_domain_id)
-        .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
-        .filter(
-            ApexDomain.apex_hostname == identity.apex_hostname,
-            FullDomain.subdomain == identity.subdomain,
-            PostUrl.is_https.is_(identity.is_https),
-            PostUrl.path_digest == identity.digest,
-            PostUrl.path == identity.path,
-        )
-        .all()
-    )
-    return tuple(rows)
-
-
-def execution_selection(
-    db: Session,
-    *,
-    capture_kind: str,
-    capture_id: int,
-) -> ReplaySelection | None:
-    """Load one graph-verified execution trace root."""
-
-    return capture_selection(
-        db,
-        capture_kind=capture_kind,
-        capture_id=capture_id,
-    )
-
-
-def validate_archive_selection(
-    selection: ReplaySelection,
-    *,
-    url_ids: set[int],
-    original_url: str | None,
-) -> None:
-    """Require a verified selection to match the requested archive identity."""
-
-    if selection.url.id not in url_ids or (
-        original_url is not None and selection.original_url != original_url
-    ):
-        raise ReplayGraphError("Capture belongs to a different URL identity")
-
-
-def url_identity_candidates(
-    db: Session,
-    *,
-    kind: str,
-    after_id: int | None,
-    search: str,
-    http_status: int | None,
-    from_second: int | None,
-    to_second: int | None,
-    limit: int,
+def url_identity_page(
+    db: Session, *, kinds: Sequence[str], before: tuple[int, str] | None,
+    offset: int, limit: int, search: str, match: SearchMode,
+    http_status: int | None, from_second: int | None, to_second: int | None,
 ) -> list[UrlIdentityCandidate]:
-    """Load a bounded page of identities that have at least one capture."""
-
-    url_model, capture_model = _archive_models(kind)
-    statement = url_identity_candidate_statement(
-        kind=kind,
-        url_model=url_model,
-        capture_model=capture_model,
-        after_id=after_id,
-        search=search,
-        http_status=http_status,
-        from_second=from_second,
-        to_second=to_second,
-        limit=limit,
-    )
-    return [
-        UrlIdentityCandidate(kind=kind, url_id=url_id, capture_id=capture_id)
-        for url_id, capture_id in db.execute(statement)
-    ]
+    streams = [url_identity_candidate_statement(
+        kind=kind, capture_model=CAPTURE_MODELS[kind][0], url_model=CAPTURE_MODELS[kind][1],
+        before=before, search=search, match=match, http_status=http_status,
+        from_second=from_second, to_second=to_second, limit=offset + limit,
+    ) for kind in kinds]
+    merged = sa.union_all(*streams).subquery()
+    rows = db.execute(sa.select(merged).order_by(merged.c.url_id.desc(), merged.c.kind.asc()).offset(offset).limit(limit + 1))
+    return [UrlIdentityCandidate(kind=kind, url_id=url_id, capture_id=capture_id) for kind, url_id, capture_id in rows]
 
 
 def url_identity_candidate_statement(
@@ -137,12 +56,13 @@ def url_identity_candidate_statement(
     kind: str,
     url_model: type[GetUrl] | type[PostUrl],
     capture_model: type[GetCapture] | type[PostCapture],
-    after_id: int | None,
+    before: tuple[int, str] | None,
     search: str,
     http_status: int | None,
     from_second: int | None,
     to_second: int | None,
     limit: int,
+    match: SearchMode = "exact",
 ):
     """Build one lateral latest-capture probe per URL identity."""
 
@@ -165,6 +85,7 @@ def url_identity_candidate_statement(
     )
     statement = (
         sa.select(
+            sa.literal(kind).label("kind"),
             url_model.id.label("url_id"),
             latest_capture.c.capture_id,
         )
@@ -173,92 +94,45 @@ def url_identity_candidate_statement(
         .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
         .join(latest_capture, sa.true())
     )
-    if after_id is not None:
-        statement = statement.where(url_model.id > after_id)
+    if before is not None:
+        before_id, before_kind = before
+        statement = statement.where(url_model.id <= before_id if kind > before_kind else url_model.id < before_id)
     if search:
-        statement = statement.where(url_component_search(url_model, search))
-    return statement.order_by(url_model.id.asc()).limit(limit + 1)
+        statement = statement.where(url_search(url_model, search, match))
+    return statement.order_by(url_model.id.desc()).limit(limit + 1)
 
 
-def url_component_search(model: type[GetUrl] | type[PostUrl], value: str):
-    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    pattern = f"%{escaped}%"
-    return sa.or_(
-        ApexDomain.apex_hostname.ilike(pattern, escape="\\"),
-        FullDomain.subdomain.ilike(pattern, escape="\\"),
-        model.path.ilike(pattern, escape="\\"),
-    )
-
-
-def history_capture_ids(
-    db: Session,
-    *,
-    kind: str,
-    url_ids: set[int],
-    kind_order: int,
-    http_status: int | None,
-    from_second: int | None,
-    to_second: int | None,
-    before: tuple[int, int, int] | None,
-    limit: int,
-) -> list[int]:
-    """Return capture ids for one history branch, including lookahead."""
-
-    _, model = _archive_models(kind)
-    query = db.query(model.id).filter(model.url_id.in_(url_ids))
-    time_filter = capture_filter_expression(
-        model,
-        http_status,
-        from_second,
-        to_second,
-    )
-    if time_filter is not None:
-        query = query.filter(time_filter)
-    cursor_filter = capture_cursor_filter(
-        model,
-        kind_order=kind_order,
-        before=before,
-    )
-    if cursor_filter is not None:
-        query = query.filter(cursor_filter)
-    return [
-        row.id
-        for row in query.order_by(model.id.desc()).limit(limit + 1).all()
-    ]
-
-
-def _archive_models(
-    kind: str,
-) -> tuple[type[GetUrl] | type[PostUrl], type[GetCapture] | type[PostCapture]]:
-    if kind == "get":
-        return GetUrl, GetCapture
-    if kind == "post":
-        return PostUrl, PostCapture
-    raise ValueError(f"unsupported archive kind: {kind}")
-
-
-def capture_cursor_filter(
-    model: type[GetCapture] | type[PostCapture],
-    *,
-    kind_order: int,
-    before: tuple[int, int, int] | None,
-):
-    if before is None:
-        return None
-    cursor_second, cursor_kind, cursor_id = before
-    if cursor_second < _PROJECT_EPOCH_UNIX_SECOND:
-        return sa.false()
-    if cursor_second > _PROJECT_HORIZON_UNIX_SECOND:
-        return None
-    project_second = cursor_second - _PROJECT_EPOCH_UNIX_SECOND
-    if kind_order == cursor_kind:
-        return model.id < cursor_id
-    boundary = capture_second_boundary(project_second)
-    if kind_order > cursor_kind:
-        return model.id < boundary
-    if project_second == PROJECT_SECOND_MAX:
-        return None
-    return model.id < capture_second_boundary(project_second + 1)
+def capture_candidates(
+    db: Session, *, kinds: Sequence[str], before: tuple[int, str] | None,
+    offset: int, limit: int, q: str, match: SearchMode,
+    url_id: int | None, apex_domain_id: int | None,
+    http_status: int | None, from_second: int | None, to_second: int | None,
+) -> Sequence[sa.Row[tuple[str, int, int]]]:
+    streams = []
+    identity = numeric_id(q, wide=True) if q and match == "exact" else None
+    search_url = bool(q) and identity is None
+    for kind in kinds:
+        capture, url = CAPTURE_MODELS[kind]
+        statement = sa.select(sa.literal(kind).label("kind"), capture.id, capture.url_id)
+        if search_url or apex_domain_id is not None:
+            statement = statement.join(url, url.id == capture.url_id).join(FullDomain, FullDomain.id == url.full_domain_id)
+        if search_url:
+            statement = statement.join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id).where(url_search(url, q, match))
+        elif identity is not None:
+            statement = statement.where(capture.id == identity)
+        if url_id is not None:
+            statement = statement.where(capture.url_id == url_id)
+        if apex_domain_id is not None:
+            statement = statement.where(FullDomain.apex_domain_id == apex_domain_id)
+        if before is not None:
+            before_id, before_kind = before
+            statement = statement.where(capture.id <= before_id if kind > before_kind else capture.id < before_id)
+        conditions = capture_filter_expression(capture, http_status, from_second, to_second)
+        if conditions is not None:
+            statement = statement.where(conditions)
+        streams.append(statement.order_by(capture.id.desc()).limit(offset + limit + 1))
+    merged = sa.union_all(*streams).subquery()
+    return db.execute(sa.select(merged).order_by(merged.c.id.desc(), merged.c.kind.asc()).offset(offset).limit(limit + 1)).all()
 
 
 def capture_filter_expression(
@@ -271,18 +145,18 @@ def capture_filter_expression(
     if status is not None:
         conditions.append(model.http_status == status)
     if start is not None:
-        if start > _PROJECT_HORIZON_UNIX_SECOND:
+        if start > PROJECT_HORIZON_UNIX_SECOND:
             return sa.false()
-        if start >= _PROJECT_EPOCH_UNIX_SECOND:
+        if start >= PROJECT_EPOCH_UNIX_SECOND:
             conditions.append(
-                model.id >= capture_second_boundary(start - _PROJECT_EPOCH_UNIX_SECOND)
+                model.id >= capture_second_boundary(start - PROJECT_EPOCH_UNIX_SECOND)
             )
     if end is not None:
-        if end < _PROJECT_EPOCH_UNIX_SECOND:
+        if end < PROJECT_EPOCH_UNIX_SECOND:
             return sa.false()
-        if end < _PROJECT_HORIZON_UNIX_SECOND:
+        if end < PROJECT_HORIZON_UNIX_SECOND:
             conditions.append(
-                model.id < capture_second_boundary(end - _PROJECT_EPOCH_UNIX_SECOND + 1)
+                model.id < capture_second_boundary(end - PROJECT_EPOCH_UNIX_SECOND + 1)
             )
     if not conditions:
         return None
@@ -291,13 +165,8 @@ def capture_filter_expression(
 
 __all__ = [
     "UrlIdentityCandidate",
-    "capture_cursor_filter",
+    "capture_candidates",
     "capture_filter_expression",
-    "history_capture_ids",
-    "execution_selection",
-    "post_urls_for_identity",
-    "url_component_search",
     "url_identity_candidate_statement",
-    "url_identity_candidates",
-    "validate_archive_selection",
+    "url_identity_page",
 ]

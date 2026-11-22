@@ -1,23 +1,31 @@
 {
-  "version": "topic-learning-policy-v2",
-  "mode": "active",
-  "value": {
-    "aggregate_top_k": 8,
-    "aggregate_power": 4.0,
-    "aggregate_saturation": 1.6094379124341003,
-    "lower_bound_expansion_floor": 0.8,
-    "weak_expansion_scale": 0.2,
-    "weak_expansion_min_weight": 0.05
+  "version": "topic-learning-policy-v6-tiered-blr",
+  "model": {
+    "prior_intercept": -7.313220387090301,
+    "intercept_variance": 4.0,
+    "weight_variance_total": 4.0,
+    "standardize_pages": 2000,
+    "percentile_window": 5000
   },
-  "admission": {
-    "threshold": 0.6,
-    "floor": 0.2,
-    "cold_exploration": 0.9,
-    "mature_exploration": 0.02
+  "frontier": {
+    "t1_pct": 0.995,
+    "t3_pct": 0.5,
+    "prune_pct": 0.8,
+    "random_admission": 0.05,
+    "resource_pct": 0.8,
+    "attachment_pct": 0.95,
+    "new_lane_restart_seconds": 60.0,
+    "recrawl_share": 0.2
   },
-  "fast_feedback": {
-    "fast_feedback_probability": 0.8,
-    "uniform_exploration_probability": 0.1
+  "labeling": {
+    "rate": 0.03,
+    "epistemic": 0.4,
+    "value": 0.3,
+    "random": 0.2,
+    "audit": 0.1,
+    "warm_labels": 200,
+    "window": 5000,
+    "max_pending": 32
   },
   "sweep": {
     "threshold_initial": 1000000,

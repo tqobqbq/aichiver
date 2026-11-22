@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 import aichiver.packages.console.payloads as payloads
 import aichiver.packages.console.queries as queries
+from aichiver.authoring.execution_policy import ExecutionPolicy
 from aichiver.authoring.state import (
     ACTION_ACCEPT,
     ACTION_MODIFY,
     ACTION_REJECT,
-    OP_CREATE,
     OP_SELECT,
+    STATE_AWAITING_REVIEW,
     WorkflowConflict,
-    WorkflowInvariantError,
+    job_snapshot,
 )
 from aichiver.authoring.store import AuthoringJobRepository
+from aichiver.db.apex_identity import apex_hostnames
+from aichiver.db.models import LlmConversation, AuthoringWorkflow
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.source.exports import CommitExportStore
 
@@ -36,40 +41,91 @@ class SiteAiConsoleService:
         self.exports = exports
         self.workflow = workflow
 
-    def list_packages(
-        self, db: Session, *, status: str | None, before_id: int | None, limit: int,
-    ) -> payloads.Page:
-        result = queries.list_package_records(
-            db, status=status,
-            before_id=before_id, limit=limit,
+    @property
+    def audit_root(self) -> Path:
+        return self.workflow.generator.audit_root
+
+    def start_conversation(self, db: Session, *, package_id: int, instruction: str) -> dict[str, object]:
+        job = AuthoringJobRepository(db).begin_repair(
+            None, package_id, instruction=instruction, conversation_mode="new",
         )
-        return payloads.Page(
-            items=[
-                payloads.package_payload(
-                    record.row, current_count=record.current_count, pending_count=record.pending_count, state=record.state, has_writer=record.has_writer,
-                )
-                for record in result.rows
-            ],
+        db.commit()
+        return {**payloads.receipt(job.job_id, job.state), "conversation_id": job.conversation_id}
+
+    def send_message(
+        self, db: Session, *, conversation_id: int, instruction: str, expected_job_id: int,
+        expected_commit_oid: str | None = None, expected_review_epoch: int | None = None,
+    ) -> dict[str, object]:
+        if db.get(LlmConversation, conversation_id) is None:
+            raise LookupError("conversation does not exist")
+        latest = db.scalar(select(AuthoringWorkflow).where(
+            AuthoringWorkflow.conversation_id == conversation_id,
+        ).order_by(AuthoringWorkflow.id.desc()).limit(1))
+        if latest is None or latest.id != expected_job_id:
+            raise WorkflowConflict("conversation changed; reload before sending")
+        if latest.state == STATE_AWAITING_REVIEW:
+            if expected_commit_oid is None or expected_review_epoch is None:
+                raise WorkflowConflict("reload the candidate before continuing its review")
+            # The existing review controller owns its transaction and serializes
+            # against the worker that is finishing the current turn.
+            db.rollback()
+            job = self.workflow.modify(
+                expected_job_id, instruction=instruction,
+                expected_commit_oid=expected_commit_oid, expected_review_epoch=expected_review_epoch,
+                conversational=True,
+            )
+        else:
+            job = AuthoringJobRepository(db).continue_conversation(
+                conversation_id, instruction=instruction, expected_job_id=expected_job_id,
+            )
+            db.commit()
+        return {**payloads.receipt(job.job_id, job.state), "conversation_id": job.conversation_id}
+
+    def list_packages(
+        self, db: Session, *, before_id: int | None, limit: int, offset: int = 0,
+        q: str = "", match: str = "exact",
+    ) -> queries.RowPage[dict[str, object]]:
+        result = queries.list_package_records(db, before_id=before_id, limit=limit, offset=offset, q=q, match=match)
+        return queries.RowPage(
+            rows=[payloads.package_payload(record) for record in result.rows],
             has_more=result.has_more,
-            next_id=result.rows[-1].row.id if result.has_more else None,
+            next_id=result.next_id,
         )
 
     def package(self, db: Session, package_id: int) -> dict[str, object]:
-        record = queries.package_record(db, package_id)
-        return payloads.package_payload(
-            record.row, current_count=record.current_count, pending_count=record.pending_count, state=record.state, has_writer=record.has_writer,
-        )
+        return payloads.package_payload(queries.package_record(db, package_id))
 
-    def list_jobs(self, db: Session, *, before_id: int | None, limit: int) -> payloads.Page:
-        result = queries.list_job_rows(db, before_id=before_id, limit=limit)
-        return payloads.Page(
-            items=[payloads.job_payload(row) for row in result.rows],
+    def list_jobs(self, db: Session, *, before_id: int | None, limit: int, state: str | None = None,
+                  offset: int = 0, q: str = "", match: str = "exact", search_by: str = "job") -> queries.RowPage[dict[str, object]]:
+        result = queries.list_job_rows(db, before_id=before_id, limit=limit, state=state, offset=offset, q=q, match=match, search_by=search_by)
+        policy = self.workflow.execution_policy() if any(row.state == STATE_AWAITING_REVIEW for row in result.rows) else None
+        names = apex_hostnames(db, (
+            identity for row in result.rows for identity in
+            ([row.apex_domain_id] if row.apex_domain_id is not None else []) + [entry["apex_domain_id"] for entry in row.apex_bindings or ()]
+        ))
+        return queries.RowPage(
+            rows=[self._job_payload(row, policy=policy, apex_names=names) for row in result.rows],
             has_more=result.has_more,
-            next_id=result.rows[-1].id if result.has_more else None,
+            next_id=result.next_id,
         )
 
     def job(self, db: Session, job_id: int) -> dict[str, object]:
-        return payloads.job_payload(queries.require_job(db, job_id))
+        row = queries.require_job(db, job_id)
+        names = apex_hostnames(db, ([row.apex_domain_id] if row.apex_domain_id is not None else []) + [entry["apex_domain_id"] for entry in row.apex_bindings or ()])
+        return self._job_payload(row, apex_names=names, detail=True)
+
+    def _job_payload(
+        self, row: AuthoringWorkflow, *, apex_names: Mapping[int, str],
+        policy: ExecutionPolicy | None = None, detail: bool = False,
+    ) -> dict[str, object]:
+        job = job_snapshot(row)
+        project = payloads.job_detail_payload if detail else payloads.job_payload
+        return project(
+            row,
+            automatic_review=job.state == STATE_AWAITING_REVIEW and self.workflow.automatic_review(job, policy),
+            resumable=self.workflow.resumable(job),
+            apex_names=apex_names,
+        )
 
     def start_job(
         self, db: Session, *, apex_domain_id: int, operation: str,
@@ -77,12 +133,8 @@ class SiteAiConsoleService:
     ) -> dict[str, object]:
         store = AuthoringJobRepository(db)
         if operation == OP_SELECT:
-            if target_package_id is not None:
-                raise WorkflowInvariantError("select chooses its package inside the LLM workflow")
             job = store.begin_apex_workflow(apex_domain_id, instruction=instruction)
         else:
-            if target_package_id is None:
-                raise WorkflowInvariantError("repair requires a target package")
             job = store.begin_repair(apex_domain_id, target_package_id, instruction=instruction)
         db.commit()
         return payloads.receipt(job.job_id, job.state)
@@ -91,8 +143,6 @@ class SiteAiConsoleService:
         self, *, job_id: int, action: str, expected_commit_oid: str,
         expected_review_epoch: int, instruction: str | None,
     ) -> dict[str, object]:
-        if (action == ACTION_MODIFY) != (instruction is not None):
-            raise WorkflowInvariantError("an instruction is required for, and only for, modify")
         review = {
             ACTION_ACCEPT: self.workflow.accept,
             ACTION_REJECT: self.workflow.reject,
@@ -153,22 +203,24 @@ class SiteAiConsoleService:
     def candidate_diff(
         self, db: Session, *, job_id: int, expected_commit_oid: str, offset: int, limit: int,
     ) -> dict[str, object]:
-        row = queries.require_job(db, job_id)
-        if row.candidate_commit_oid != expected_commit_oid or row.target_package_id is None:
-            raise WorkflowConflict("candidate commit changed; reload the review")
-        base_commit = None if row.operation == OP_CREATE else self._package_commit(db, row.target_package_id)
+        row = self._require_candidate(db, job_id, expected_commit_oid)
+        base_commit = row.base_commit_oid
         return payloads.candidate_diff_payload(
             self.exports.repository, candidate_commit_oid=expected_commit_oid,
             base_commit_oid=base_commit, offset=offset, limit=limit,
         )
 
     def _candidate_source(self, db: Session, job_id: int, expected_commit_oid: str) -> Path:
-        row = queries.require_job(db, job_id)
-        if row.candidate_commit_oid != expected_commit_oid or row.target_package_id is None:
-            raise WorkflowConflict("candidate commit changed; reload the review")
+        row = self._require_candidate(db, job_id, expected_commit_oid)
         return self.exports.materialize(
             package_id=row.target_package_id, commit_oid=expected_commit_oid,
         ).source
+
+    def _require_candidate(self, db: Session, job_id: int, expected_commit_oid: str) -> AuthoringWorkflow:
+        row = queries.require_job(db, job_id)
+        if row.candidate_commit_oid != expected_commit_oid or row.target_package_id is None:
+            raise WorkflowConflict("candidate commit changed; reload the review")
+        return row
 
     def _package_source(self, db: Session, package_id: int) -> tuple[Path, str | None]:
         commit = self._package_commit(db, package_id)

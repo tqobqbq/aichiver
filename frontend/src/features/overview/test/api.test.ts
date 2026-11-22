@@ -13,4 +13,11 @@ describe('operator overview API', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/overview/operator');
     expect(fetchMock.mock.calls[1][0]).toBe('/api/overview/operator?refresh=true');
   });
+
+  it('cancels the selected run through the existing operator route', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"run_id":"run-7","stopped":true}', { status: 200 }));
+    expect(await overviewApi.stopRun('run-7')).toEqual({ run_id: 'run-7', stopped: true });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/operator/scripts/run-7/cancel');
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
+  });
 });

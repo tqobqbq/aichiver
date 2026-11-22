@@ -62,17 +62,9 @@ class PackageRepository:
     def commit_candidate(self, *, job_id: int, claim_epoch: int, base_commit: str | None) -> str:
         """Commit the claim workspace on top of its latest candidate or ``base_commit``."""
 
-        work = self.layout.candidate_workspace(job_id, claim_epoch)
-        index = self.layout.candidate_index(job_id, claim_epoch)
         ref = self.layout.job_ref(job_id, claim_epoch)
         parent = self.candidate_commit(job_id, claim_epoch) or base_commit
-        env = {"GIT_INDEX_FILE": str(index), "GIT_WORK_TREE": str(work)}
-        Path(f"{index}.lock").unlink(missing_ok=True)  # left by an interrupted commit of this claim
-        self._git("read-tree", parent or "--empty", env=env)
-        self._git("add", "--all", "--", ".", cwd=work, env=env)
-        # Round-local notes never become package source.
-        self._git("update-index", "--force-remove", "--", GLOBAL_NOTES_FILENAME, cwd=work, env=env)
-        tree = self._text("write-tree", env=env)
+        tree = self.workspace_tree(job_id=job_id, claim_epoch=claim_epoch, base_commit=parent)
         if parent is not None and tree == self._text("rev-parse", f"{parent}^{{tree}}"):
             commit = parent
         else:
@@ -82,6 +74,21 @@ class PackageRepository:
             )
         self._git("update-ref", ref, commit)
         return commit
+
+    def workspace_tree(
+        self, *, job_id: int, claim_epoch: int, base_commit: str | None, source: Path | None = None,
+    ) -> str:
+        """Fingerprint publishable source using the same rules as a submission."""
+        work = source if source is not None else self.layout.candidate_workspace(job_id)
+        index = self.layout.candidate_index(job_id, claim_epoch)
+        index.parent.mkdir(parents=True, exist_ok=True)
+        env = {"GIT_INDEX_FILE": str(index), "GIT_WORK_TREE": str(work)}
+        Path(f"{index}.lock").unlink(missing_ok=True)
+        self._git("read-tree", base_commit or "--empty", env=env)
+        self._git("add", "--all", "--", ".", cwd=work, env=env)
+        # Round-local notes never become package source.
+        self._git("update-index", "--force-remove", "--", GLOBAL_NOTES_FILENAME, cwd=work, env=env)
+        return self._text("write-tree", env=env)
 
     def candidate_commit(self, job_id: int, claim_epoch: int) -> str | None:
         return self._text("for-each-ref", "--format=%(objectname)", self.layout.job_ref(job_id, claim_epoch)) or None

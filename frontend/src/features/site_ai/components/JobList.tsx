@@ -1,81 +1,28 @@
-import { useEffect, useMemo } from 'react';
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
-import { siteAiApi, siteAiKeys } from '../api';
-import type { SiteAiJob, SiteAiJobState } from '../types';
-import { domainKeys } from '@/shared/api/domains';
-import { isLiveQuery } from '@/shared/api/refresh';
-import { CursorLoadMore, QueryState } from '@/shared/components/Console';
-import { Panel } from '@/shared/components/Panel';
-import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
-import { humanizeStatus, statusTone } from '@/shared/lib/status';
+import type { ReactNode } from 'react';
+import type { SiteAiJob } from '../types';
+import { StatusBadge } from '@/shared/components/Console';
+import { RecordIdentity, RecordTable } from '@/shared/components/RecordTable';
+import type { RecordList } from '@/shared/lib/recordList';
+import { statusTone } from '@/shared/lib/status';
+import { SpaLink } from '@/shared/lib/navigation';
+import { conversationHref } from '@/features/conversations/format';
 
-export const ACTIVE_JOB_STATES = new Set<SiteAiJobState>([
-  'queued', 'waiting_dependency', 'draining', 'cancelling', 'generating', 'validating', 'publishing',
-]);
-
-export const JobList = ({
-  selectedJobId,
-  onSelect,
-}: {
+export const JobList = ({ list, selectedJobId, onSelect, toolbar, searchBy }: {
+  list: RecordList<SiteAiJob>;
   selectedJobId: number | null;
   onSelect: (jobId: number) => void;
-}) => {
-  const queryClient = useQueryClient();
-  const jobs = useInfiniteQuery({
-    queryKey: siteAiKeys.jobs,
-    queryFn: ({ pageParam }) => siteAiApi.jobs(pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: cursorFromPage,
-    refetchInterval: (query) => {
-      const pages = query.state.data?.pages ?? [];
-      return pages.some((page) => page.items?.some((job) => ACTIVE_JOB_STATES.has(job.state)))
-        ? 2500
-        : false;
-    },
-  });
-  const jobItems = useMemo(
-    () => flattenCursorPages(jobs.data, (row: SiteAiJob) => String(row.job_id)),
-    [jobs.data],
-  );
-
-  useEffect(() => {
-    if (selectedJobId === null && jobItems.length) onSelect(jobItems[0].job_id);
-  }, [jobItems, onSelect, selectedJobId]);
-  useEffect(() => {
-    if (jobs.dataUpdatedAt === 0) return;
-    void Promise.all([
-      queryClient.invalidateQueries({ queryKey: domainKeys.all, exact: true }),
-      queryClient.invalidateQueries({ queryKey: siteAiKeys.packages, predicate: isLiveQuery }),
-    ]);
-  }, [jobs.dataUpdatedAt, queryClient]);
-
-  return (
-    <Panel title="Authoring jobs" pill={`${jobItems.length}`} pillTone={jobs.isError ? 'bad' : null}>
-      <QueryState
-        loading={jobs.isPending}
-        error={!jobItems.length ? jobs.error : null}
-        empty={!jobItems.length}
-        emptyLabel="No Site-AI authoring jobs"
-      >
-        <div className="data-list dense">
-          {jobItems.map((row) => (
-            <button
-              type="button"
-              className={`data-row button-row-item ${row.job_id === selectedJobId ? 'selected' : ''}`}
-              key={row.job_id}
-              onClick={() => onSelect(row.job_id)}
-            >
-              <div>
-                <strong>#{row.job_id} · {row.operation}</strong>
-                <small>apex {row.apex_domain_id ?? 'package scope'} · package {row.target_package_id ?? 'undecided'}</small>
-                {row.wait_for_apex_id != null && <small>Waiting for apex {row.wait_for_apex_id}</small>}
-              </div>
-              <span className={`pill ${statusTone(row.state)}`}>{humanizeStatus(row.state)}</span>
-            </button>
-          ))}
-        </div>
-        <CursorLoadMore hasMore={jobs.hasNextPage} loading={jobs.isFetchingNextPage} error={cursorLoadError(jobs)} onLoad={() => void jobs.fetchNextPage()} onRetry={() => void jobs.fetchNextPage()} label="More jobs" />
-      </QueryState>
-    </Panel>
-  );
-};
+  toolbar?: ReactNode;
+  searchBy: string;
+}) => <RecordTable title="Authoring workflows" description="Generation, review and publishing workflows. Open a workflow to review its candidate."
+  list={list} rowKey={(row) => String(row.job_id)} selectedKey={selectedJobId == null ? null : String(selectedJobId)}
+  rowTone={(row) => statusTone(row.state)} toolbar={toolbar} searchLabel="查找候选"
+  searchPlaceholder={searchBy === 'package' ? 'Package ID' : searchBy === 'conversation' ? 'Conversation ID' : searchBy === 'apex' ? 'Apex ID or exact hostname' : 'Workflow ID or exact apex hostname'}
+  columns={[
+    { key: 'id', label: 'Workflow', className: 'record-mono', render: (row) => <button type="button" className="record-link" aria-current={row.job_id === selectedJobId} onClick={() => onSelect(row.job_id)}>#{row.job_id} · {row.operation}</button> },
+    { key: 'apex', label: 'Apex / package', render: (row) => <RecordIdentity primary={row.apex_hostname ?? 'Package scope'} secondary={`apex ${row.apex_domain_id ?? '—'} · package ${row.target_package_id ?? 'undecided'}`} /> },
+    { key: 'state', label: 'State / review', render: (row) => <RecordIdentity primary={<StatusBadge status={row.state} />} secondary={row.review_owner ? `${row.review_owner} review · round ${row.review_rounds}` : row.generation_scene} /> },
+    { key: 'candidate', label: 'Candidate / bindings', render: (row) => <RecordIdentity primary={row.candidate_commit_oid?.slice(0, 12) ?? 'No candidate'} secondary={row.apex_bindings.map((binding) => binding.apex_hostname).join(', ') || 'No additional bindings'} /> },
+    { key: 'context', label: 'Progress', render: (row) => <RecordIdentity primary={row.wait_for_apex_id != null ? `Waiting for apex ${row.wait_for_apex_id}` : row.execution_paused ? 'Execution paused' : row.llm_job_id != null ? `LLM job #${row.llm_job_id}` : `Claim ${row.claim_epoch}`} secondary={row.resolution ?? row.review_instruction} /> },
+  ]}
+  actions={(row) => <><button type="button" className="secondary small" onClick={() => onSelect(row.job_id)}>{row.state === 'awaiting_review' ? 'Review' : 'View job'}</button><SpaLink href={conversationHref(row.conversation_id)} aria-label={`查看任务 #${row.job_id} 的对话`}>对话</SpaLink></>}
+/>;

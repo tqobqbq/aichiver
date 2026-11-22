@@ -371,6 +371,7 @@ def test_dynamic_attribute_tag_keeps_fixed_attributes_structural():
     changed_pages = [
         '<main><i>x</i><a class="other" data-kind="detail" href="/p/1"><span>Camera</span></a></main>',
         '<main><i>x</i><a class="card" data-view="detail" href="/p/1"><span>Camera</span></a></main>',
+        '<main><i>x</i><a class="card" data-kind="detail" href="/p/1" href="/p/2"><span>Camera</span></a></main>',
     ]
 
     for page in changed_pages:

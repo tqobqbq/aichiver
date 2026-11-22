@@ -5,7 +5,7 @@ import json
 import pytest
 
 from aichiver.config import Settings
-from aichiver.learning.topic.profile import TopicSeedUrl, load_topic_profile
+from aichiver.learning.topic.profile import TopicProfile, TopicSeedUrl, load_topic_profile
 
 
 def test_load_topic_profile_uses_injected_settings_path(tmp_path) -> None:
@@ -48,6 +48,24 @@ def test_load_topic_profile_uses_injected_settings_path(tmp_path) -> None:
         TopicSeedUrl(url="https://example.com/about"),
     )
     assert profile.approved_terms == ("Example Approved",)
+
+
+@pytest.mark.parametrize("name", ["a" * 4096, "界" * 1365 + "a"])
+def test_subject_accepts_exact_utf8_byte_limit(name) -> None:
+    profile = TopicProfile(
+        canonical_name=name, aliases=(), transliterations=(), negative_terms=(),
+        seed_urls=(TopicSeedUrl(url="https://example.com"),), approved_terms=(),
+    )
+    assert profile.canonical_name == name
+
+
+@pytest.mark.parametrize("name", ["a" * 4097, "界" * 1366])
+def test_subject_rejects_utf8_overflow(name) -> None:
+    with pytest.raises(ValueError, match="authoring subject term is too large"):
+        TopicProfile(
+            canonical_name=name, aliases=(), transliterations=(), negative_terms=(),
+            seed_urls=(TopicSeedUrl(url="https://example.com"),), approved_terms=(),
+        )
 
 
 def test_load_topic_profile_rejects_empty_seed_urls(tmp_path) -> None:

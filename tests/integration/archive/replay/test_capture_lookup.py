@@ -22,12 +22,11 @@ from aichiver.db.models import (
     GetCapture,
     PostCapture,
     SiteAiPackage,
-    SiteAiAuthoringPolicy,
 )
 from aichiver.archive.replay import capture_lookup
 from aichiver.archive.replay.capture_lookup import selection as capture_selection
 from aichiver.request_identity import NormalizedRequestIdentity
-from aichiver.db.url_persistence import get_or_create_post_url, get_or_create_url
+from aichiver.db.url_persistence import find_get_url_by_identity, get_or_create_post_url, get_or_create_url
 from aichiver.time import PROJECT_EPOCH_UTC, encode_project_second, unix_seconds
 
 
@@ -123,7 +122,6 @@ def test_nearest_get_uses_second_distance_then_earlier_second(db: Session) -> No
     assert selected.capture.id == older_probe_result.id
     assert selected.capture.id != newer.id
     assert selected.capture_second == EPOCH_UNIX_SECOND + 90
-    assert selected.probe_candidate_count == 2
 
 
 def test_nearest_get_handles_targets_outside_project_range(db: Session) -> None:
@@ -152,9 +150,7 @@ def test_nearest_get_handles_targets_outside_project_range(db: Session) -> None:
 
     assert before_epoch is not None and before_epoch.capture.id == first.id
     assert before_epoch.capture.http_status == 503
-    assert before_epoch.probe_candidate_count == 1
     assert after_horizon is not None and after_horizon.capture.id == last.id
-    assert after_horizon.probe_candidate_count == 1
 
 
 def test_target_second_uses_right_probe_and_requires_no_same_second_id_contract(
@@ -333,7 +329,7 @@ def test_domain_capture_page_filters_before_loading_complete_graph(db: Session) 
         duration_tick=1,
         payload=b"other",
     )
-    url_row = capture_lookup.get_url_rows(db, "https://example.com/domain-page")[0]
+    url_row = find_get_url_by_identity(db, "https://example.com/domain-page")
     full_domain = db.get(FullDomain, url_row.full_domain_id)
     assert full_domain is not None
 
@@ -440,7 +436,7 @@ def test_request_content_key_lookup_does_not_read_packfile(
     body = b"expected"
     artifact = _artifact(db, body, offset=100)
 
-    from aichiver.archive.replay.capture_lookup.queries import _exact_request_artifact
+    from aichiver.archive.replay.capture_lookup.selection import _exact_request_artifact
 
     assert _exact_request_artifact(db, body) == artifact
 
@@ -470,7 +466,7 @@ def test_get_nearest_is_one_two_probe_sql_round_trip_with_replay_index(
         duration_tick=1,
         payload=b"probe",
     )
-    url_row = capture_lookup.get_url_rows(db, "https://example.com/probe")[0]
+    url_row = find_get_url_by_identity(db, "https://example.com/probe")
     monkeypatch.setattr(
         capture_selection,
         "find_get_url_by_identity",
@@ -649,7 +645,8 @@ def test_package_render_reads_graph_and_route_once_before_releasing_transaction(
 
 @pytest.mark.parametrize("bad_kind,bad_second", [("get", 19), ("post", 19), ("post", 20)])
 def test_domain_page_defers_corrupt_graph_until_it_is_visible(db: Session, bad_kind: str, bad_second: int) -> None:
-    from aichiver.application.domains.service import domain_capture_page
+    from fastapi import HTTPException
+    from aichiver.api.archive.history import list_captures
 
     address = "https://example.com/domain-lookahead"
     visible = _get_capture(db, address, second_offset=20, duration_tick=1, payload=b"visible")
@@ -663,15 +660,16 @@ def test_domain_page_defers_corrupt_graph_until_it_is_visible(db: Session, bad_k
             response_artifact_id=999, content_type_code=1, http_status=200,
         )
         db.add(bad)
-    db.add(SiteAiAuthoringPolicy(
-        id=1, success_weight=5, failure_weight=1, thresholds="50,200,500", global_notes_auto=True,
-    ))
     db.commit()
-    url = capture_lookup.get_url_rows(db, address)[0]
+    url = find_get_url_by_identity(db, address)
     apex_id = db.get(FullDomain, url.full_domain_id).apex_domain_id
 
-    page = domain_capture_page(db, apex_domain_id=apex_id, positions={}, limit=1)
-    assert [entry.capture_id for entry in page.entries] == [visible.id]
-    assert page.has_more is True
-    with pytest.raises(capture_lookup.ReplayGraphError):
-        domain_capture_page(db, apex_domain_id=apex_id, positions=page.next_positions, limit=1)
+    filters = dict(capture_kind="all", url_id=None, apex_domain_id=apex_id, q="", match="exact",
+                   http_status=None, from_second=None, to_second=None, limit=1, offset=0, db=db)
+    page = list_captures(**filters, cursor=None)
+    assert [entry["id"] for entry in page["items"]] == [str(visible.id)]
+    assert page["has_more"] is True
+    assert "domain" not in page
+    with pytest.raises(HTTPException) as error:
+        list_captures(**filters, cursor=page["next_cursor"])
+    assert error.value.status_code == 503

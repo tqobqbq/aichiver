@@ -28,14 +28,14 @@ class Session:
         self.events.append("restore")
         self.cookies = [dict(cookie) for cookie in cookies]
 
-    def save(self, site, account, cookies):
+    def save(self, apex_domain_id, account_id, cookies):
         self.events.append("save")
         self.saved = [dict(cookie) for cookie in cookies]
 
     def handlers(self):
         return {
-            "auth.get_cookies": lambda site, account: [dict(cookie) for cookie in self.saved],
-            "auth.get_credentials": lambda site, account: self.credentials,
+            "auth.get_cookies": lambda apex_domain_id, account_id: [dict(cookie) for cookie in self.saved],
+            "auth.get_credentials": lambda apex_domain_id, account_id: self.credentials,
             "auth.set_cookies": self.save,
             "http.set_cookies": self.restore,
             "http.get_cookies": lambda **proxy: [dict(cookie) for cookie in self.cookies],
@@ -47,7 +47,7 @@ def ensure(request):
     def run(check_login, login, **kwargs):
         if request.param == "sync":
             return auth.ensure_login(
-                "example.com", "reader", check_login=check_login, login=login, **kwargs,
+                17, 0, check_login=check_login, login=login, **kwargs,
             )
 
         async def check_async():
@@ -59,7 +59,7 @@ def ensure(request):
             login(credentials)
 
         return asyncio.run(async_auth.ensure_login(
-            "example.com", "reader", check_login=check_async, login=login_async, **kwargs,
+            17, 0, check_login=check_async, login=login_async, **kwargs,
         ))
 
     return run
@@ -214,7 +214,7 @@ def test_async_callbacks_and_rpc_stay_in_callers_task_and_never_use_sync_rpc(mon
             monkeypatch.setattr(host, "call", sync_call)
             monkeypatch.setattr(host, "acall", async_call)
             assert await async_auth.ensure_login(
-                "example.com", "reader", check_login=check, login=login, proxy_route="member",
+                17, 0, check_login=check, login=login, proxy_route="member",
             ) == "authenticated"
 
         assert tasks and all(task is parent for task in tasks)

@@ -3,11 +3,11 @@ from __future__ import annotations
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from aichiver.authoring.job_models import TargetDecision, TargetKind
+from aichiver.authoring.generation.terminal import DiscoveryEnvelope
 from aichiver.authoring.jobs import WorkflowService
 from aichiver.authoring.state import WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
-from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
+from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
 from aichiver.packages.console.service import SiteAiConsoleService
 from aichiver.packages.routing import apex_routes, package_state
 
@@ -28,7 +28,7 @@ def pair(workflow):
 
 
 def wait(workflow, source):
-    workflow.generator.target = TargetDecision(TargetKind.WAIT, apex_domain_id=2)
+    workflow.generator.target = DiscoveryEnvelope(action="wait", package_id=None, apex_id=2, reason="related apex")
     assert workflow.service.run_once(source.job_id)
     return workflow.job(source.job_id)
 
@@ -66,12 +66,13 @@ def test_restart_and_publication_rediscover_and_reuse_the_same_package(workflow)
     old.close()
     restarted = WorkflowService(
         session_scope=workflow.sessions, package_runtime=workflow.runtime,
+        candidate_validator=old.candidate_validator,
         repository=workflow.repository, exports=old.exports, workspaces=workflow.workspaces,
         frontend_storage=old.frontend_storage, generator=workflow.generator,
     )
     try:
         assert restarted.run_once(source.job_id) is False
-        workflow.generator.target = TargetDecision(TargetKind.CREATE)
+        workflow.generator.target = DiscoveryEnvelope(action="create", package_id=None, apex_id=None, reason="new site")
         restarted.run_once(target.job_id)
         candidate = workflow.job(target.job_id)
         assert candidate.state == "awaiting_review"
@@ -82,12 +83,13 @@ def test_restart_and_publication_rediscover_and_reuse_the_same_package(workflow)
         )
         restarted.run_once(target.job_id)
         assert workflow.job(target.job_id).state == "succeeded"
-        workflow.generator.target = TargetDecision(TargetKind.EXISTING, candidate.target_package_id)
+        workflow.generator.target = DiscoveryEnvelope(action="reuse", package_id=candidate.target_package_id, apex_id=None, reason="same site")
         # Resident reconciliation must wake persisted dependencies before filling slots.
-        restarted.reconcile()
-        for thread in tuple(restarted._threads):
-            thread.join(timeout=5)
-            assert not thread.is_alive()
+        for _ in range(3):  # Wake dependency, run Discovery, then run Authoring.
+            restarted.reconcile()
+            for thread in tuple(restarted._threads):
+                thread.join(timeout=5)
+                assert not thread.is_alive()
         updated = workflow.job(source.job_id)
         assert updated.state == "awaiting_review" and updated.wait_for_apex_id is None
         assert updated.operation == "reuse" and updated.target_package_id == candidate.target_package_id
@@ -108,7 +110,7 @@ def test_terminal_or_removed_target_wakes_waiters_without_repeating_wait(workflo
     source, target = pair(workflow)
     wait(workflow, source)
     if outcome == "rejected":
-        workflow.generator.target = TargetDecision(TargetKind.CREATE)
+        workflow.generator.target = DiscoveryEnvelope(action="create", package_id=None, apex_id=None, reason="new site")
         workflow.service.run_once(target.job_id)
         candidate = workflow.job(target.job_id)
         workflow.service.reject(
@@ -124,7 +126,7 @@ def test_terminal_or_removed_target_wakes_waiters_without_repeating_wait(workflo
             elif outcome == "deleted":
                 db.delete(db.get(ApexDomain, 2))
             db.commit()
-    workflow.generator.target = TargetDecision(TargetKind.NONE)
+    workflow.generator.target = DiscoveryEnvelope(action="skip", package_id=None, apex_id=None, reason="no relevant source")
     assert workflow.service.run_once(source.job_id)
     assert workflow.job(source.job_id).state == "cancelled"
     assert workflow.job(source.job_id).wait_for_apex_id is None
@@ -138,7 +140,7 @@ def test_target_settles_before_wait_registration_requeues_discovery(workflow):
         db.commit()
     after = wait(workflow, source)
     assert after.state == "queued" and after.wait_for_apex_id is None
-    workflow.generator.target = TargetDecision(TargetKind.NONE)
+    workflow.generator.target = DiscoveryEnvelope(action="skip", package_id=None, apex_id=None, reason="no relevant source")
     assert workflow.service.run_once(source.job_id)
     assert len(workflow.generator.discovery) == 2
 
@@ -146,11 +148,63 @@ def test_target_settles_before_wait_registration_requeues_discovery(workflow):
 @pytest.mark.parametrize("apex_id", [1, 3])
 def test_invalid_dependency_is_rejected_without_persisting_a_wait(workflow, apex_id):
     source, _ = pair(workflow)
-    workflow.generator.target = TargetDecision(TargetKind.WAIT, apex_domain_id=apex_id)
+    workflow.generator.target = DiscoveryEnvelope(action="wait", package_id=None, apex_id=apex_id, reason="related apex")
     with pytest.raises(ValueError, match="cycle|no generated package"):
         workflow.service.run_once(source.job_id)
     assert workflow.job(source.job_id).state == "failed"
     assert workflow.job(source.job_id).wait_for_apex_id is None
+
+
+@pytest.mark.parametrize("availability", ["paused", "unpublished"])
+def test_unavailable_cached_reuse_is_cleared_and_rediscovered(workflow, availability):
+    with workflow.sessions() as db:
+        package = db.get(SiteAiPackage, 1)
+        if availability == "paused":
+            package.runtime_paused = True
+        else:
+            package.current_commit_oid = None
+        db.commit()
+    job = workflow.begin()
+    assert workflow.service.run_once(job.job_id)
+    deferred = workflow.job(job.job_id)
+    assert deferred.state == "queued" and deferred.operation == "select"
+    assert deferred.target_package_id is None
+    assert "reconsider the target" in deferred.resolution
+    assert job.job_id not in workflow.service._selections
+    assert not workflow.generator.requests and not workflow.runtime.events
+    workflow.generator.target = DiscoveryEnvelope(
+        action="create", package_id=None, apex_id=None, reason="use an independent package",
+    )
+    workflow.service.run_once(job.job_id)
+    assert workflow.job(job.job_id).state == "awaiting_review"
+    assert workflow.job(job.job_id).operation == "create"
+    assert len(workflow.generator.discovery) == 2
+
+
+def test_paused_repair_writer_keeps_cached_reuse_until_the_writer_settles(workflow):
+    with workflow.sessions() as db:
+        store = AuthoringJobRepository(db)
+        writer = store.runtime_failure(1, workflow.initial, apex_domain_id=1, context={"type": "AssertionError"})
+        job = store.begin_apex_workflow(1)
+        db.commit()
+    assert workflow.service.run_once(job.job_id) is False
+    waiting = workflow.job(job.job_id)
+    assert waiting.state == "generating" and waiting.target_package_id is None
+    assert workflow.service._selections[job.job_id] == workflow.generator.target
+    assert len(workflow.generator.discovery) == 1
+    with workflow.sessions() as db:
+        AuthoringJobRepository(db).finish(writer.job_id, state="failed", reason="repair unavailable")
+        db.commit()
+    assert workflow.service.run_once(job.job_id)
+    assert workflow.job(job.job_id).state == "queued"
+    assert job.job_id not in workflow.service._selections
+    assert len(workflow.generator.discovery) == 1
+    workflow.generator.target = DiscoveryEnvelope(
+        action="skip", package_id=None, apex_id=None, reason="no usable target",
+    )
+    workflow.service.run_once(job.job_id)
+    assert workflow.job(job.job_id).state == "cancelled"
+    assert len(workflow.generator.discovery) == 2
 
 
 def test_dependency_and_wakeup_rollback_remain_recoverable(workflow):
@@ -183,7 +237,7 @@ def test_dependency_and_wakeup_rollback_remain_recoverable(workflow):
 def test_schema_rejects_partial_or_self_dependencies(workflow, state, dependency):
     source, _ = pair(workflow)
     with workflow.sessions() as db:
-        job = db.get(LlmJob, source.job_id)
+        job = db.get(AuthoringWorkflow, source.job_id)
         job.state, job.wait_for_apex_id = state, dependency
-        with pytest.raises(IntegrityError, match="ck_llm_jobs_discovery_dependency"):
+        with pytest.raises(IntegrityError, match="ck_authoring_workflows_discovery_dependency"):
             db.flush()

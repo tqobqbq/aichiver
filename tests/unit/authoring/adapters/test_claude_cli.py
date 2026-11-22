@@ -9,7 +9,7 @@ from dataclasses import replace
 import pytest
 
 from aichiver.authoring.adapters import claude_cli, cli
-from aichiver.authoring.generation.terminal import control_envelope_schema
+from aichiver.authoring.generation.terminal import ControlEnvelope
 from aichiver.authoring.llm import AdapterContext, LLMConfig, LLMError, LLMRequest, create_llm_adapter
 from aichiver.infra.process.tree import AuthoringProcessCancelled
 
@@ -64,7 +64,7 @@ def turn(tmp_path):
     return LLMRequest(
         workspace=tmp_path,
         prompt="Keep $(shell syntax) and `backticks` as prompt text.\n中文",
-        schema=control_envelope_schema(),
+        response_model=ControlEnvelope,
         config=LLMConfig("claude", "sonnet", "high"),
         deadline=time.monotonic() + 30,
     )
@@ -114,7 +114,7 @@ def test_claude_uses_local_settings_stdin_schema_and_explicit_session(turn, tmp_
     assert calls[0]["env"]["AICHIVER_TEST_LOCAL_CONTEXT"] == "kept"
     assert calls[0]["package_id"] == 17 and calls[0]["authoring_cgroup_root"] == context.authoring_cgroup_root
     assert calls[0]["cancel_event"] is context.cancel_event
-    assert first.value == repair.value == _RESULT["structured_output"]
+    assert first.value.model_dump() == repair.value.model_dump() == _RESULT["structured_output"]
     assert first.continuation == repair.continuation == "claude-session"
     assert sessions == ["claude-session"] and audit == _EVENTS * 2
     assert first.metrics.input_tokens == repair.metrics.input_tokens == 45
@@ -124,32 +124,13 @@ def test_claude_uses_local_settings_stdin_schema_and_explicit_session(turn, tmp_
     assert repair.metrics.usage_status == "complete"
 
 
-def test_claude_forks_the_fixed_base_and_returns_only_the_child_identity(turn, tmp_path, monkeypatch):
-    adapter, _, calls, _, sessions = _adapter(tmp_path, monkeypatch)
-    outcome = adapter.run(replace(turn, fork_from='shared-base'))
-    assert calls[0]['argv'][-3:] == ['--resume', 'shared-base', '--fork-session']
-    assert outcome.continuation == 'claude-session'
-    assert sessions == ['claude-session']
-    assert outcome.metrics.input_tokens == 45 and outcome.metrics.cached_input_tokens == 30
-
-
-@pytest.mark.parametrize('identity', [None, 'shared-base'])
-def test_fork_requires_a_distinct_child_identity(turn, tmp_path, monkeypatch, identity):
-    events = [*_EVENTS[1:]] if identity is None else [
-        {'type': 'system', 'subtype': 'init', 'session_id': identity}, *_EVENTS[1:],
-    ]
-    adapter, *_ = _adapter(tmp_path, monkeypatch, events)
-    with pytest.raises(LLMError) as caught:
-        adapter.run(replace(turn, fork_from='shared-base'))
-    assert caught.value.metrics.failure_category == 'invalid_output'
-
-
 @pytest.mark.parametrize(
     "result",
     [
         {**_RESULT, "structured_output": {"action": "finish", "reason": "wrong", "bind_apexes": []}},
         {**_RESULT, "structured_output": {"action": "submit", "reason": " \t\n", "bind_apexes": []}},
         {**_RESULT, "structured_output": {"action": "submit", "reason": "ready", "bind_apexes": [], "extra": True}},
+        {**_RESULT, "structured_output": {"action": "refuse", "reason": "cannot finish", "bind_apexes": ["example.com"]}},
         {**_RESULT, "structured_output": []},
         {key: value for key, value in _RESULT.items() if key != "structured_output"},
         {**_RESULT, "subtype": "error_during_execution", "is_error": True},
@@ -217,7 +198,7 @@ def test_cli_events_are_decoded_once_for_callbacks_metrics_and_final_value(turn,
     result = adapter.run(turn)
 
     assert len(decoded) == len(_EVENTS)
-    assert result.value == _RESULT["structured_output"]
+    assert result.value.model_dump() == _RESULT["structured_output"]
     assert result.metrics.tool_call_count == 1
 
 

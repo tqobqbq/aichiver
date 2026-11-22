@@ -1,12 +1,8 @@
 import type {
-  SiteAiCandidateFilePayload,
-  SiteAiCandidateFilesPayload,
   SiteAiDiffPayload,
   SiteAiFileItem,
   SiteAiFilePayload,
   SiteAiFilesPayload,
-  SiteAiPackageFilePayload,
-  SiteAiPackageFilesPayload,
 } from './types';
 
 interface PageMerge<T> {
@@ -23,11 +19,8 @@ interface SiteAiFileList {
 
 interface BytePage {
   content: string;
-  encoding: 'utf-8';
   offset: number;
   content_bytes: number;
-  has_more: boolean;
-  next_offset: number | null;
 }
 
 interface MergedBytes {
@@ -35,27 +28,36 @@ interface MergedBytes {
   contentBytes: number;
 }
 
-const failed = <T>(message: string): PageMerge<T> => ({
-  error: new Error(message),
-});
-
+const failed = <T>(message: string): PageMerge<T> => ({ error: new Error(message) });
 const merged = <T>(value: T): PageMerge<T> => ({ value, error: null });
-
-const fileListRevision = (page: SiteAiFilesPayload): string | null => (
+const revision = (page: SiteAiFilesPayload | SiteAiFilePayload): string | null => (
   'candidate_commit_oid' in page ? page.candidate_commit_oid : page.current_commit_oid
 );
+const samePackageRevision = (
+  page: SiteAiFilesPayload | SiteAiFilePayload,
+  commitOid: string | null,
+) => !('current_commit_oid' in page) || page.current_commit_oid === commitOid;
 
-const mergeSiteAiFileLists = (
+export const nextFileListOffset = (page: SiteAiFilesPayload): number | undefined => {
+  const end = page.offset + page.items.length;
+  return end < page.total ? end : undefined;
+};
+
+export const nextContentOffset = (page: SiteAiFilePayload | SiteAiDiffPayload): number | undefined => {
+  if ('type' in page && page.type === 'bytes') return undefined;
+  const total = 'total_bytes' in page ? page.total_bytes : page.size;
+  const end = page.offset + page.content_bytes;
+  return end < total ? end : undefined;
+};
+
+export const mergeFileLists = (
   pages: SiteAiFilesPayload[] | undefined,
   expectedCommitOid?: string | null,
 ): PageMerge<SiteAiFileList> => {
   if (!pages?.length) return { error: null };
   const first = pages[0];
-  if (!Number.isInteger(first.total) || first.total < 0) {
-    return failed('The file list has an invalid total. Reload it.');
-  }
-  const commitOid = fileListRevision(first);
-  if (expectedCommitOid !== undefined && commitOid !== expectedCommitOid) {
+  const commitOid = revision(first);
+  if (expectedCommitOid !== undefined && !samePackageRevision(first, expectedCommitOid)) {
     return failed('The package revision changed. Reload it.');
   }
 
@@ -63,7 +65,7 @@ const mergeSiteAiFileLists = (
   const paths = new Set<string>();
   let loaded = 0;
   for (const [index, page] of pages.entries()) {
-    if (fileListRevision(page) !== commitOid || page.total !== first.total) {
+    if (!samePackageRevision(page, commitOid) || page.total !== first.total) {
       return failed('The package revision changed between pages. Reload it.');
     }
     if (page.offset !== loaded || page.items.length > page.total - page.offset) {
@@ -77,44 +79,18 @@ const mergeSiteAiFileLists = (
       items.push(item);
     }
     loaded += page.items.length;
-    const expectedNext = page.has_more ? loaded : null;
-    if (
-      (page.has_more && page.items.length === 0)
-      || page.next_offset !== expectedNext
-      || page.has_more !== (loaded < page.total)
-    ) {
+    if (loaded < page.total && page.items.length === 0) {
       return failed('The file list pagination boundary is invalid. Reload it.');
     }
-    if (index < pages.length - 1 && !page.has_more) {
+    if (index < pages.length - 1 && loaded === page.total) {
       return failed('The file list continued past its final page. Reload it.');
     }
   }
-
-  return merged({
-    commitOid,
-    items,
-    loaded,
-    total: first.total,
-  });
+  return merged({ commitOid, items, loaded, total: first.total });
 };
 
-export const mergeSiteAiCandidateFileLists = (
-  pages: SiteAiCandidateFilesPayload[] | undefined,
-  expectedCommitOid: string,
-): PageMerge<SiteAiFileList> => mergeSiteAiFileLists(pages, expectedCommitOid);
-
-export const mergeSiteAiPackageFileLists = (
-  pages: SiteAiPackageFilesPayload[] | undefined,
-  expectedCommitOid?: string | null,
-): PageMerge<SiteAiFileList> => mergeSiteAiFileLists(pages, expectedCommitOid);
-
 export const validateSiteAiBytePage = <T extends BytePage>(page: T): T => {
-  if (
-    page.encoding !== 'utf-8'
-    || !Number.isInteger(page.content_bytes)
-    || page.content_bytes < 0
-    || new TextEncoder().encode(page.content).byteLength !== page.content_bytes
-  ) {
+  if (new TextEncoder().encode(page.content).byteLength !== page.content_bytes) {
     throw new Error('The response contains malformed UTF-8 content. Reload it.');
   }
   return page;
@@ -144,108 +120,53 @@ const mergeBytePages = <T extends BytePage>(
     if (loaded > totalBytes) {
       return new Error(`The ${subject} page exceeds its declared size. Reload it.`);
     }
-    const expectedMore = loaded < totalBytes;
-    if (
-      (page.has_more && page.content_bytes === 0)
-      || page.has_more !== expectedMore
-      || page.next_offset !== (expectedMore ? loaded : null)
-    ) {
+    if (loaded < totalBytes && page.content_bytes === 0) {
       return new Error(`The ${subject} pagination boundary is invalid. Reload it.`);
     }
-    if (index < pages.length - 1 && !page.has_more) {
+    if (index < pages.length - 1 && loaded === totalBytes) {
       return new Error(`The ${subject} continued past its final page. Reload it.`);
     }
   }
-  return {
-    content: pages.map((page) => page.content).join(''),
-    contentBytes: loaded,
-  };
+  return { content: pages.map((page) => page.content).join(''), contentBytes: loaded };
 };
 
-const fileRevision = (page: SiteAiFilePayload): string | null => (
-  'candidate_commit_oid' in page ? page.candidate_commit_oid : page.current_commit_oid
-);
-
-const mergeSiteAiFilePages = (
+export const mergeFilePages = (
   pages: SiteAiFilePayload[] | undefined,
   expectedCommitOid?: string | null,
 ): PageMerge<SiteAiFilePayload> => {
   if (!pages?.length) return { error: null };
   const first = pages[0];
-  if (!Number.isInteger(first.size) || first.size < 0) {
-    return failed('The file has an invalid size. Reload it.');
-  }
-  const commitOid = fileRevision(first);
-  if (expectedCommitOid !== undefined && commitOid !== expectedCommitOid) {
-    return failed('The file no longer belongs to this review. Reload it.');
+  const commitOid = revision(first);
+  if (expectedCommitOid !== undefined && !samePackageRevision(first, expectedCommitOid)) {
+    return failed('The package revision changed. Reload it.');
   }
   if (first.type === 'bytes') return merged(first);
   const textPages = pages.filter((page) => page.type === 'text');
-  if (textPages.length !== pages.length) {
-    return failed('The file changed between pages. Reload it.');
-  }
+  if (textPages.length !== pages.length) return failed('The file changed between pages. Reload it.');
 
   const content = mergeBytePages(
     textPages,
     first.size,
-    (page, identity) => fileRevision(page) === commitOid
+    (page, identity) => samePackageRevision(page, commitOid)
       && page.path === identity.path
       && page.size === identity.size
-      && page.type === identity.type
-      && page.executable === identity.executable
-      && page.encoding === identity.encoding,
+      && page.executable === identity.executable,
     'file',
   );
   if (content instanceof Error) return { error: content };
-
-  return merged({
-    ...first,
-    content: content.content,
-    content_bytes: content.contentBytes,
-    has_more: content.contentBytes < first.size,
-    next_offset: content.contentBytes < first.size ? content.contentBytes : null,
-  });
+  return merged({ ...first, content: content.content, content_bytes: content.contentBytes });
 };
 
-export const mergeSiteAiCandidateFilePages = (
-  pages: SiteAiCandidateFilePayload[] | undefined,
-  expectedCommitOid: string,
-): PageMerge<SiteAiFilePayload> => mergeSiteAiFilePages(pages, expectedCommitOid);
-
-export const mergeSiteAiPackageFilePages = (
-  pages: SiteAiPackageFilePayload[] | undefined,
-  expectedCommitOid?: string | null,
-): PageMerge<SiteAiFilePayload> => mergeSiteAiFilePages(pages, expectedCommitOid);
-
-export const mergeSiteAiDiffPages = (
-  pages: SiteAiDiffPayload[] | undefined,
-  expectedCandidateCommitOid: string,
-): PageMerge<SiteAiDiffPayload> => {
+export const mergeDiffPages = (pages: SiteAiDiffPayload[] | undefined): PageMerge<SiteAiDiffPayload> => {
   if (!pages?.length) return { error: null };
   const first = pages[0];
-  if (!Number.isInteger(first.total_bytes) || first.total_bytes < 0) {
-    return failed('The diff has an invalid size. Reload it.');
-  }
-  if (first.candidate_commit_oid !== expectedCandidateCommitOid) {
-    return failed('The diff no longer belongs to this candidate. Reload it.');
-  }
-
   const content = mergeBytePages(
     pages,
     first.total_bytes,
-    (page, identity) => page.candidate_commit_oid === identity.candidate_commit_oid
-      && page.base_commit_oid === identity.base_commit_oid
-      && page.total_bytes === identity.total_bytes
-      && page.encoding === identity.encoding,
+    (page, identity) => page.base_commit_oid === identity.base_commit_oid
+      && page.total_bytes === identity.total_bytes,
     'diff',
   );
   if (content instanceof Error) return { error: content };
-
-  return merged({
-    ...first,
-    content: content.content,
-    content_bytes: content.contentBytes,
-    has_more: content.contentBytes < first.total_bytes,
-    next_offset: content.contentBytes < first.total_bytes ? content.contentBytes : null,
-  });
+  return merged({ ...first, content: content.content, content_bytes: content.contentBytes });
 };

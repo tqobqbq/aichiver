@@ -6,125 +6,62 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from urllib.parse import urlsplit
+from pathlib import Path
+
+
+_SOURCE_ROOT = Path(__file__).resolve().parent.parent / "src"
+if str(_SOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SOURCE_ROOT))
+
+from aichiver.infra.proxy_pool import parse_proxy_pool
 
 
 POOL_ENV = "AICHIVER_SITE_AI_AUTHORING_PROXY_POOL_JSON"
-_ROUTE_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
-_PROXY_ENV_NAMES = (
+_ROUTE_ENV_NAMES = (
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
     "http_proxy",
     "https_proxy",
     "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
 )
+_NO_PROXY_ENV_NAMES = ("NO_PROXY", "no_proxy")
 
 
 class ProxyPoolError(ValueError):
     """The host proxy-pool input or requested route is invalid."""
 
 
-@dataclass(frozen=True, slots=True)
-class ProxyRoute:
-    name: str
-    url: str
-
-
-def load_routes(environment: Mapping[str, str] | None = None) -> tuple[ProxyRoute, ...]:
-    source = os.environ if environment is None else environment
-    raw = str(source.get(POOL_ENV, "")).strip() or '{"routes":[]}'
-    if len(raw.encode("utf-8")) > 64 * 1024:
-        raise ProxyPoolError("proxy pool configuration is too large")
+def load_routes() -> dict[str, str]:
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ProxyPoolError("proxy pool configuration must be JSON") from exc
-    if not isinstance(payload, dict) or set(payload) != {"routes"}:
-        raise ProxyPoolError("proxy pool configuration is malformed")
-    values = payload.get("routes")
-    if not isinstance(values, list) or len(values) > 32:
-        raise ProxyPoolError("proxy pool routes are malformed")
-    routes: list[ProxyRoute] = []
-    names: set[str] = set()
-    for value in values:
-        if not isinstance(value, dict) or set(value) != {"name", "url"}:
-            raise ProxyPoolError("proxy pool route is malformed")
-        name = value.get("name")
-        url = value.get("url")
-        if (
-            type(name) is not str
-            or _ROUTE_NAME.fullmatch(name) is None
-            or name == "direct"
-            or name in names
-            or type(url) is not str
-            or not url
-            or url != url.strip()
-            or any(
-                ord(character) < 0x20 or ord(character) == 0x7F
-                for character in url
-            )
-        ):
-            raise ProxyPoolError("proxy pool route is malformed")
-        # ``urlsplit`` raises ValueError for malformed bracketed IPv6 hosts
-        # and a few other authority forms.  Convert that into the same bounded
-        # host-facing error as the remaining route checks; a model-owned
-        # command must never receive a Python traceback from pool parsing.
-        try:
-            parsed = urlsplit(url)
-        except ValueError as exc:
-            raise ProxyPoolError("proxy pool route URL is invalid") from exc
-        if (
-            parsed.scheme not in {"http", "https", "socks5", "socks5h"}
-            or not parsed.hostname
-            or parsed.query
-            or parsed.fragment
-            or parsed.path not in {"", "/"}
-        ):
-            raise ProxyPoolError("proxy pool route URL is invalid")
-        try:
-            parsed.port
-        except ValueError as exc:
-            raise ProxyPoolError("proxy pool route URL is invalid") from exc
-        routes.append(ProxyRoute(name=name, url=url))
-        names.add(name)
-    return tuple(routes)
+        return parse_proxy_pool(os.environ.get(POOL_ENV, ""))
+    except ValueError as exc:
+        raise ProxyPoolError(str(exc)) from exc
 
 
-def _list_payload(routes: tuple[ProxyRoute, ...]) -> dict[str, object]:
+def _list_payload(routes: Mapping[str, str]) -> dict[str, object]:
     return {
         "routes": [
             {"name": "direct", "kind": "direct"},
             *(
-                {"name": route.name, "kind": "proxy"}
-                for route in routes
+                {"name": name, "kind": "proxy"}
+                for name in routes
             ),
         ],
     }
 
 
-def _command_environment(route: ProxyRoute | None) -> dict[str, str]:
+def _command_environment(route: str | None) -> dict[str, str]:
     environment = dict(os.environ)
-    for name in _PROXY_ENV_NAMES:
+    for name in (*_ROUTE_ENV_NAMES, *_NO_PROXY_ENV_NAMES):
         environment.pop(name, None)
     if route is not None:
-        for name in (
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ):
-            environment[name] = route.url
-        environment["NO_PROXY"] = ""
-        environment["no_proxy"] = ""
+        for name in _ROUTE_ENV_NAMES:
+            environment[name] = route
+        for name in _NO_PROXY_ENV_NAMES:
+            environment[name] = ""
     # The selected command only needs the transport variables above.  Do not
     # propagate the pool descriptor itself into arbitrary child processes:
     # this keeps route configuration from being copied into generated logs or
@@ -134,13 +71,13 @@ def _command_environment(route: ProxyRoute | None) -> dict[str, str]:
     return environment
 
 
-def _select_route(name: str, routes: tuple[ProxyRoute, ...]) -> ProxyRoute | None:
+def _select_route(name: str, routes: Mapping[str, str]) -> str | None:
     if name == "direct":
         return None
-    for route in routes:
-        if route.name == name:
-            return route
-    raise ProxyPoolError(f"unknown proxy route: {name}")
+    try:
+        return routes[name]
+    except KeyError:
+        raise ProxyPoolError(f"unknown proxy route: {name}") from None
 
 
 def _parser() -> argparse.ArgumentParser:

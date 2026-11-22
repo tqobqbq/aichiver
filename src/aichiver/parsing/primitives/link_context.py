@@ -79,33 +79,10 @@ class LinkDomContext:
     link_count_bucket: str = "0"
     container_text_length_bucket: str = "0"
 
-    @classmethod
-    def bounded(
-        cls,
-        *,
-        region: str | None = None,
-        tag_path: tuple[str, ...] = (),
-        container_tag: str | None = None,
-        link_position: str | None = None,
-        link_count_bucket: str | None = None,
-        container_text_length_bucket: str | None = None,
-    ) -> "LinkDomContext":
-        return cls(
-            region=_member_or_default(region, DOM_REGIONS, "unknown"),
-            tag_path=tuple(_bounded_tag(tag) for tag in tag_path[-MAX_DOM_PATH_LENGTH:]),
-            container_tag=_bounded_tag(container_tag),
-            link_position=_member_or_default(link_position, LINK_POSITIONS, "unknown"),
-            link_count_bucket=_member_or_default(link_count_bucket, LINK_COUNT_BUCKETS, "0"),
-            container_text_length_bucket=_member_or_default(
-                container_text_length_bucket,
-                TEXT_LENGTH_BUCKETS,
-                "0",
-            ),
-        )
-
 
 def bounded_dom_tag(tag: str | None) -> str:
-    return _bounded_tag(tag)
+    normalized = str(tag or "").lower()
+    return normalized if normalized in DOM_TAGS else "other" if normalized else "unknown"
 
 
 def link_count_bucket(count: int) -> str:
@@ -144,13 +121,3 @@ def link_position(index: int, count: int) -> str:
     if index == count - 1:
         return "last"
     return "middle"
-
-
-def _bounded_tag(tag: str | None) -> str:
-    normalized = str(tag or "").lower()
-    return normalized if normalized in DOM_TAGS else "other" if normalized else "unknown"
-
-
-def _member_or_default(value: str | None, allowed: frozenset[str], default: str) -> str:
-    normalized = str(value or "").lower()
-    return normalized if normalized in allowed else default

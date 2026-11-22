@@ -8,6 +8,8 @@ from sqlalchemy import Engine, event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from site_package_sdk import FetchRequest
+
 import aichiver.db.models as models
 import aichiver.url_identity as url_identity_module
 from aichiver.archive.artifacts.shared import store_artifact
@@ -152,7 +154,7 @@ def test_request_artifacts_are_content_addressed_independently_of_post_content_t
     assert storage.reads == []
 
 
-def test_post_content_type_rejects_unpersistable_values_without_writing_artifacts(
+def test_post_capture_rejects_invalid_content_type_before_persistence(
     request_identity_db,
 ) -> None:
     db, storage = request_identity_db
@@ -164,10 +166,14 @@ def test_post_content_type_rejects_unpersistable_values_without_writing_artifact
     )
     for value in invalid_values:
         with pytest.raises(ValueError, match="Content-Type"):
+            request = FetchRequest(
+                url="https://example.com/items", method="POST", content_type=value,
+            )
+            identity = normalize_request_identity(request.content_type, request.body)
             url_persistence.get_or_create_post_url(
                 db,
-                "https://example.com/items",
-                request_content_type=_request_type(value),
+                request.url,
+                request_content_type=identity.content_type,
             )
 
     assert storage.writes == []

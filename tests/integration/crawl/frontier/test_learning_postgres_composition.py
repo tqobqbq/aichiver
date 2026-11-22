@@ -1,49 +1,43 @@
-"""PostgreSQL and resident Cell proofs for the shared frontier queue."""
+"""Real resident package, PostgreSQL frontier and page-model composition."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import math
 from types import SimpleNamespace
 
-from contextlib import contextmanager
-import json
-from pathlib import Path
-
 import httpx
+import numpy as np
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
 from aichiver.capture.politeness.postgres import PostgresApexThrottle
 from aichiver.crawl.frontier.runner import FrontierRunner
-from aichiver.crawl.learning.page_rewards import resolve_authoritative_page_rewards
 from aichiver.crawl.learning.runtime import CoordinatorLearningRuntime
-from aichiver.db.enums import PageLabelSource, TopicPageLabel
-from aichiver.db.models import GetUrlState, SiteAiAuthoringPolicy, SiteAiPackage, TopicPageLabelRecord
-from aichiver.learning.discovery.policy import topic_learning_policy_from_json
-from aichiver.learning.model.checkpoint import FamilyCheckpointStore
-from aichiver.learning.model.families import ModelFamilies
-from aichiver.packages.layout import PackageLayout
+from aichiver.db.models import GetUrlState, SiteAiAuthoringPolicy, SiteAiPackage
+from aichiver.db.models.frontier import FRONTIER_RANK_T2
+from aichiver.db.url_persistence import find_get_url_by_identity, get_or_create_url
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
+from aichiver.learning.page_model import ModelParameters, PageModel
+from aichiver.learning.policy import load_topic_learning_policy
 from aichiver.packages.environment import ProductionRunEnvironment
 from aichiver.packages.factory import apex_quota_reservation
+from aichiver.packages.layout import PackageLayout
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.source.contracts import RuntimeSnapshot
-from aichiver.db.url_persistence import find_get_url_by_identity, get_or_create_url
+from tests.helpers.crawl import HeldLeadership
 
+pytestmark = pytest.mark.integration
 
 _ROUTER = """
-from site_package_sdk import FeatureVector, HtmlLinkReference, ProcessUrlResult, learning, urls
-from aichiver.learning.feature_keys import (
-    HTML_LINK_FEATURE_FAMILY, PAGE_FEATURE_FAMILY, encode_feature_key,
+from site_package_sdk import DiscoveredLinkReference, ProcessUrlResult, learning, urls
+
+PAGE = (
+    "<main><p>Rosarium notes describe the characters and their school in readable detail, "
+    "with chapter summaries and a list of the people who appear in each volume.</p></main>"
 )
 
-LINK_FEATURES = FeatureVector(tuple(sorted(
-    encode_feature_key(family=HTML_LINK_FEATURE_FAMILY, channel=0, value=value)
-    for value in ("101", "211")
-)))
-PAGE_FEATURES = FeatureVector((
-    encode_feature_key(family=PAGE_FEATURE_FAMILY, channel=0, value="307"),
-))
 
 class Site:
     def can_admit_url(self, url):
@@ -51,9 +45,11 @@ class Site:
 
     def process_url(self, request):
         if request.url.endswith('-source'):
-            target = request.url[:-7] + '-target'
-            urls.submit_discovered_html((
-                HtmlLinkReference(target, LINK_FEATURES),
+            stem = request.url[:-7]
+            urls.submit_discovered((
+                DiscoveredLinkReference(stem + '-mid', source_percentile=0.9),
+                DiscoveredLinkReference(stem + '-top', source_percentile=0.999),
+                DiscoveredLinkReference(stem + '-low', source_percentile=0.6),
             ))
             if request.url.endswith('/rollback-source'):
                 raise RuntimeError('rollback after URL persistence')
@@ -61,10 +57,8 @@ class Site:
                 return ProcessUrlResult.deferred('later', retry_after_seconds=30)
             if request.url.endswith('/skipped-source'):
                 return ProcessUrlResult.skipped('not_needed')
-        if request.url.endswith('-target'):
-            prediction = learning.predict_page(PAGE_FEATURES)
-            urls.stage_page_reward_observation(prediction)
-            return ProcessUrlResult.completed()
+        if request.url.endswith('/page'):
+            urls.stage_page_prediction(learning.predict_page(PAGE))
         if request.url.endswith('/suppress'):
             urls.suppress(request.url_id, 'package_blocked')
         return ProcessUrlResult.completed()
@@ -76,18 +70,28 @@ def select(url, function_name, kwargs):
 """
 
 
-class _Random:
-    def random(self):
-        return 0.0
+class _Encoder:
+    dimension = 4
 
-    def randrange(self, stop):
-        return 0
+    def raw_features(self, text: str, keyword_score: float) -> np.ndarray:
+        vector = np.random.default_rng(sum(map(ord, text)) % 997).normal(size=self.dimension + 1)
+        return np.append(vector, 3.0 * math.log1p(keyword_score))
+
+
+class _Draw:
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+    def random(self) -> float:
+        return self.value
 
 
 class _Environment(ProductionRunEnvironment):
+    draw = 0.99
+
     def _context(self, *args):
         ctx, urls, source = super()._context(*args)
-        urls._rng = _Random()
+        urls._rng = _Draw(self.draw)
         return ctx, urls, source
 
 
@@ -102,23 +106,6 @@ class _CommitAckLost(Session):
         raise OSError("COMMIT acknowledgement lost")
 
 
-def build_environment(snapshot, runtime, config):
-    resources = config["resources"]
-    environment = _PublicationFailure if config.get("publication_failure") else _Environment
-    return environment(
-        snapshot,
-        runtime=runtime,
-        learning=config["learning"],
-        reserve_http=config["reserve_http"],
-        session_factory=resources.session_factory,
-        layout=resources.layout,
-        http=resources.http,
-        browser=resources.browser,
-        storage=resources.storage,
-        page_rewards=resolve_authoritative_page_rewards,
-    )
-
-
 def _no_network(_request):
     raise AssertionError("this package must not fetch")
 
@@ -131,30 +118,31 @@ def _no_storage():
     raise AssertionError("this package must not store artifact bytes")
 
 
+def _learning(root, *, enabled: bool) -> CoordinatorLearningRuntime:
+    policy = load_topic_learning_policy() if enabled else None
+    parameters = ModelParameters(
+        prior_intercept=-2.0, intercept_variance=4.0, weight_variance_total=4.0,
+        standardize_pages=3, percentile_window=100,
+    )
+    return CoordinatorLearningRuntime(
+        policy=policy, encoder=_Encoder() if enabled else None,
+        model=PageModel(_Encoder.dimension + 2, parameters) if enabled else None,
+        checkpoint_path=root / "models" / "page-model.npz", checkpoint_every_updates=10_000,
+    )
+
+
 @contextmanager
-def _deployment(engine, factory, root, *, probability=0.5, mode="training", **faults):
+def _deployment(engine, factory, root, *, learning_enabled=True, draw=0.99, **faults):
     source = root / "source"
     source.mkdir()
-    (source / "router.py").write_text(_ROUTER, encoding="utf-8")
+    (source / "router.py").write_text(faults.get("router", _ROUTER), encoding="utf-8")
     snapshot = RuntimeSnapshot(0, source, "frontier-test-commit")
-    # Override the test's probability explicitly; it is independent of the
-    # deployment's chosen default and remains strictly below one.
-    policy_data = json.loads(Path("config/topic-learning-policy.json").read_text())
-    policy_data["mode"] = mode
-    policy_data["fast_feedback"] = {
-        "fast_feedback_probability": probability,
-        "uniform_exploration_probability": 0.0,
-    }
-    policy = topic_learning_policy_from_json(policy_data)
-    learning = CoordinatorLearningRuntime(
-        policy=policy,
-        checkpoint_store=None if mode == "disabled" else FamilyCheckpointStore(root / "models"),
-        families=None if mode == "disabled" else ModelFamilies.fresh(),
-        checkpoint_every_updates=10_000,
-    )
+    learning = _learning(root, enabled=learning_enabled)
     outcomes = iter(faults.get("transport_outcomes", ()))
 
     def transport(request):
+        if "transport" in faults:
+            return faults["transport"](request)
         if "transport_outcomes" not in faults:
             return (_transport_timeout if faults.get("transport_failure") else _no_network)(request)
         if next(outcomes) == "success":
@@ -164,48 +152,37 @@ def _deployment(engine, factory, root, *, probability=0.5, mode="training", **fa
     raw_http = httpx.Client(transport=httpx.MockTransport(transport))
     layout = PackageLayout(root / "state", source)
     layout.ensure_directories()
-    resources = SimpleNamespace(
-        engine=engine,
-        session_factory=sessionmaker(
-            engine,
-            expire_on_commit=False,
-            class_=faults.get("session_class") or (_CommitAckLost if faults.get("lose_commit_ack") else Session),
-        ),
-        layout=layout,
-        http=DirectHttpClient(raw_http),
-        browser=DirectBrowserClient(),
-        storage=SimpleNamespace(put_bytes=_no_storage, get_bytes=_no_storage),
-    )
-    config = {
-        "resources": resources,
-        "learning": learning,
-        # Mock transport outcomes, not quota exhaustion, drive these tests.
-        "reserve_http": apex_quota_reservation(
-            PostgresApexThrottle(engine=engine, windows=((60, 1_000),))
-        ),
-        **faults,
-    }
+    session_class = faults.get("session_class") or (_CommitAckLost if faults.get("lose_commit_ack") else Session)
+    http, browser = DirectHttpClient(raw_http), DirectBrowserClient()
+    storage = faults.get("storage") or SimpleNamespace(put_bytes=_no_storage, get_bytes=_no_storage)
+    # Mock transport outcomes, not quota exhaustion, drive these tests.
+    reserve_http = apex_quota_reservation(PostgresApexThrottle(engine=engine, windows=((60, 1_000),)))
+    environment = type("Environment", (_PublicationFailure if faults.get("publication_failure") else _Environment,),
+                       {"draw": draw})
+
+    def build_environment(snapshot, runtime):
+        return environment(
+            snapshot, runtime=runtime, learning=learning, reserve_http=reserve_http,
+            session_factory=sessionmaker(engine, expire_on_commit=False, class_=session_class),
+            layout=layout, http=http, browser=browser, storage=storage,
+        )
+
     runtime = PackageRuntime(
-        lambda _package_id: snapshot,
-        environment_factory=lambda source, runtime: build_environment(source, runtime, config),
-        pycache=root / "pycache",
-        startup_timeout=10.0,
-        default_timeout=10.0,
+        lambda _package_id: snapshot, environment_factory=build_environment,
+        pycache=root / "pycache", startup_timeout=10.0, default_timeout=10.0,
     )
     runner = FrontierRunner(
-        package_runtime=runtime,
-        session_factory=factory,
-        fast_feedback=learning,
-        batch_size=16,
-        flush_every=1,
-        min_sweep_interval_seconds=3_600,
+        package_runtime=runtime, session_factory=factory, leadership=HeldLeadership(),
+        batch_size=16, flush_every=1, min_sweep_interval_seconds=3_600,
+        # Rescan the new lane on every reservation so fresh discoveries are visible at once.
+        new_lane_restart_seconds=0.0,
     )
     try:
         yield runner, learning, runtime
     finally:
         runtime.close()
-        resources.browser.close()
-        resources.http.close()
+        browser.close()
+        http.close()
         raw_http.close()
         learning.close()
 
@@ -218,7 +195,7 @@ def _seed_urls(factory, *urls):
         if db.get(SiteAiAuthoringPolicy, 1) is None:
             db.add(SiteAiAuthoringPolicy(
                 id=1, success_weight=1, failure_weight=1,
-                thresholds="", global_notes_auto=False,
+                thresholds=[], global_notes_auto=False,
             ))
             db.flush()
         rows = tuple(get_or_create_url(db, url) for url in urls)
@@ -226,165 +203,138 @@ def _seed_urls(factory, *urls):
         return tuple(row.id for row in rows)
 
 
-def _add_human_label(db: Session, url_id: int) -> None:
-    db.add(
-        TopicPageLabelRecord(
-            url_id=url_id,
-            label=TopicPageLabel.STRONG,
-            confidence=1.0,
-            source=PageLabelSource.HUMAN,
-            provider="postgres-integration",
-            model=None,
-            prompt_version="postgres-proof-v1",
-            reason_codes_json=["authoritative-proof"],
-        )
-    )
+def _url_id(db, url: str) -> int | None:
+    row = find_get_url_by_identity(db, url)
+    return None if row is None else row.id
 
+
+def _drain(runner, db) -> list[int]:
+    selected = []
+    while (selection := runner.reserve_next(db)) is not None:
+        selected.append(selection.url_id)
+    return selected
 
 
 @pytest.mark.parametrize("outcome", ("completed", "skipped", "deferred"))
-def test_known_commit_prepends_persisted_discovery_then_trains_its_own_result(
+def test_committed_discovery_is_tiered_by_parent_percentile_and_prunes_low_parents(
     postgres_database_engine, postgres_session_factory, tmp_path, outcome,
 ):
-    source_url = f"https://learning.example/{outcome}-source"
-    target_url = f"https://learning.example/{outcome}-target"
-    source_id, ordinary_id = _seed_urls(
-        postgres_session_factory, source_url, "https://learning.example/ordinary",
-    )
+    base = f"https://learning.example/{outcome}"
+    source_id, ordinary_id = _seed_urls(postgres_session_factory, f"{base}-source", "https://learning.example/ordinary")
     with _deployment(postgres_database_engine, postgres_session_factory, tmp_path) as (runner, learning, runtime):
         with postgres_session_factory() as db:
             selected = runner.reserve_next(db)
             assert selected is not None and selected.url_id == source_id
-            result = runner.execute(db, selected)
-            assert result["status"] == outcome, result
+            assert runner.execute(db, selected)["status"] == outcome
         with postgres_session_factory() as db:
-            target = find_get_url_by_identity(db, target_url)
-            assert target is not None
-            target_id = target.id
-            assert target_id > runner.status()["fixed_tail"]
-            _add_human_label(db, target_id)
-            db.commit()
-        assert set(learning._fast_tickets) == {target_id}
-        assert learning.families.html_link_direct.update_counter == 0
-        with postgres_session_factory() as db:
-            target = runner.reserve_next(db)
-            assert target.url_id == target_id
-            assert runner.execute(db, target)["status"] == "completed"
-            ordinary = runner.reserve_next(db)
-            assert ordinary.url_id == ordinary_id
-        assert learning.families.html_link_direct.update_counter == 1
-        assert learning._fast_tickets == {}
+            top_id, mid_id = _url_id(db, f"{base}-top"), _url_id(db, f"{base}-mid")
+            assert _url_id(db, f"{base}-low") is None
+            top, mid = db.get(GetUrlState, top_id), db.get(GetUrlState, mid_id)
+            assert (top.frontier_rank, top.best_parent_pct, top.admission_propensity) == (1, 999, 1000)
+            assert (mid.frontier_rank, mid.best_parent_pct) == (FRONTIER_RANK_T2, 900)
+            # T1 by best parent first; T2 in discovery order behind the earlier seed.
+            assert _drain(runner, db) == [top_id, ordinary_id, mid_id]
+        assert learning.frontier_decision_counts() == {"percentile": 2, "pruned": 1, "tier_t1": 1, "tier_t2": 1}
+        log = (learning.checkpoint_path.parent / "frontier-decisions.jsonl").read_text().splitlines()
+        assert len(log) == 1
         assert runtime.status_snapshot()["active_count"] == 0
-        with postgres_session_factory() as db:
-            state = db.get(GetUrlState, target_id)
-            assert state.processing_completed_count == 1
-            assert state.last_processing_success_at is not None
 
 
-@pytest.mark.parametrize("mode", ("disabled", "shadow"))
-def test_known_commit_fast_uses_the_same_queue_without_training(
-    postgres_database_engine, postgres_session_factory, tmp_path, mode,
-):
-    source_id, ordinary_id = _seed_urls(
-        postgres_session_factory,
-        "https://learning.example/fast-source",
-        "https://learning.example/ordinary",
-    )
-    with _deployment(
-        postgres_database_engine, postgres_session_factory, tmp_path, mode=mode,
-    ) as (runner, learning, _runtime):
-        with postgres_session_factory() as db:
-            assert runner.run_next(db)["url_id"] == source_id
-            target = find_get_url_by_identity(db, "https://learning.example/fast-target")
-            target_id = target.id
-            assert runner.reserve_next(db).url_id == target_id
-            assert runner.reserve_next(db).url_id == ordinary_id
-        assert learning._fast_tickets == {}
-        if learning.families is not None:
-            assert all(family.update_counter == 0 for family in learning.families.all())
-
-
-def test_late_failure_preserves_submitted_urls_without_prepending_fast_feedback(
+def test_random_admission_keeps_a_low_parent_link_with_its_propensity(
     postgres_database_engine, postgres_session_factory, tmp_path,
 ):
+    _seed_urls(postgres_session_factory, "https://learning.example/random-source")
+    with _deployment(postgres_database_engine, postgres_session_factory, tmp_path, draw=0.0) as (runner, learning, _):
+        with postgres_session_factory() as db:
+            assert runner.run_next(db)["status"] == "completed"
+        with postgres_session_factory() as db:
+            low = db.get(GetUrlState, _url_id(db, "https://learning.example/random-low"))
+            assert (low.admitted, low.best_parent_pct, low.admission_propensity) == (True, 600, 50)
+        assert learning.frontier_decision_counts()["random"] == 1
+
+
+def test_disabled_learning_admits_every_page_link_without_tiers(
+    postgres_database_engine, postgres_session_factory, tmp_path,
+):
+    _seed_urls(postgres_session_factory, "https://learning.example/plain-source")
+    with _deployment(
+        postgres_database_engine, postgres_session_factory, tmp_path, learning_enabled=False,
+    ) as (runner, learning, _):
+        with postgres_session_factory() as db:
+            assert runner.run_next(db)["status"] == "completed"
+        with postgres_session_factory() as db:
+            ids = [_url_id(db, f"https://learning.example/plain-{name}") for name in ("mid", "top", "low")]
+            states = [db.get(GetUrlState, url_id) for url_id in ids]
+            assert all(state.admitted and state.frontier_rank == FRONTIER_RANK_T2 for state in states)
+            assert _drain(runner, db) == sorted(ids)
+        assert learning.frontier_decision_counts() == {"disabled": 3}
+
+
+def test_staged_page_prediction_updates_the_page_score_and_epistemic(
+    postgres_database_engine, postgres_session_factory, tmp_path,
+):
+    url_id, = _seed_urls(postgres_session_factory, "https://learning.example/page")
+    with _deployment(postgres_database_engine, postgres_session_factory, tmp_path) as (runner, _learning, _):
+        with postgres_session_factory() as db:
+            assert runner.run_next(db)["status"] == "completed"
+        with postgres_session_factory() as db:
+            state = db.get(GetUrlState, url_id)
+            # Before the scale freezes the prior is served without a percentile.
+            assert state.epistemic == 200 and state.page_pct is None and state.score > 0
+
+
+def test_late_failure_preserves_submitted_urls(postgres_database_engine, postgres_session_factory, tmp_path):
     source_url = "https://learning.example/rollback-source"
     _seed_urls(postgres_session_factory, source_url)
-    with _deployment(postgres_database_engine, postgres_session_factory, tmp_path) as (runner, learning, _runtime):
+    with _deployment(postgres_database_engine, postgres_session_factory, tmp_path) as (runner, learning, _):
         with postgres_session_factory() as db:
             result = runner.run_next(db)
             assert result["status"] == "failed", result
             assert "rollback after URL persistence" in result["error"]
-        assert learning._fast_tickets == {}
-        assert runner.status()["queue_size"] == 0
         with postgres_session_factory() as db:
-            target = find_get_url_by_identity(db, "https://learning.example/rollback-target")
-            assert target is not None
-            assert db.get(GetUrlState, target.id).last_processing_attempted_at is None
-            source = find_get_url_by_identity(db, source_url)
-            state = db.get(GetUrlState, source.id)
+            target_id = _url_id(db, "https://learning.example/rollback-top")
+            assert target_id is not None
+            assert db.get(GetUrlState, target_id).last_processing_attempted_at is None
+            state = db.get(GetUrlState, _url_id(db, source_url))
             assert state.processing_completed_count == 0
             assert state.processing_consecutive_failures == 1
+            assert target_id in _drain(runner, db)
+        assert learning.frontier_decision_counts() == {}
 
 
 @pytest.mark.parametrize("fault", ("lose_commit_ack", "publication_failure"))
-def test_lost_post_commit_ingress_leaves_durable_url_for_a_fresh_id_scan(
+def test_lost_post_commit_ingress_leaves_durable_urls_for_the_new_lane(
     postgres_database_engine, postgres_session_factory, tmp_path, fault,
 ):
     source_id, = _seed_urls(postgres_session_factory, "https://learning.example/lost-source")
     with _deployment(
         postgres_database_engine, postgres_session_factory, tmp_path, **{fault: True},
-    ) as (runner, learning, runtime):
+    ) as (runner, _learning, runtime):
         with postgres_session_factory() as db:
             # A missing commit acknowledgement cannot be classified as a confirmed failure.
             expected = "settlement_failed" if fault == "lose_commit_ack" else "failed"
             assert runner.run_next(db)["status"] == expected
-        assert learning._fast_tickets == {}
-        assert runner.status()["queue_size"] == 0
         with postgres_session_factory() as db:
-            target = find_get_url_by_identity(db, "https://learning.example/lost-target")
-            assert target is not None
-            target_id = target.id
-            assert target_id > runner.status()["fixed_tail"]
+            target_id = _url_id(db, "https://learning.example/lost-top")
+            assert target_id is not None
             state = db.get(GetUrlState, source_id)
             assert state.processing_completed_count == 0
             assert state.processing_consecutive_failures == (0 if fault == "lose_commit_ack" else 1)
         restarted = FrontierRunner(
-            package_runtime=runtime, session_factory=postgres_session_factory,
-            min_sweep_interval_seconds=0,
+            package_runtime=runtime, session_factory=postgres_session_factory, leadership=HeldLeadership(),
         )
         with postgres_session_factory() as db:
-            assert restarted.reserve_next(db) is None  # confirmed rollover
-            queued = []
-            while (selection := restarted.reserve_next(db)) is not None:
-                queued.append(selection.url_id)
-        assert target_id in queued
-
-
-def test_probability_zero_persists_discoveries_without_fast_ingress(
-    postgres_database_engine, postgres_session_factory, tmp_path,
-):
-    _seed_urls(postgres_session_factory, "https://learning.example/zero-source")
-    with _deployment(
-        postgres_database_engine, postgres_session_factory, tmp_path, probability=0,
-    ) as (runner, learning, _runtime):
-        with postgres_session_factory() as db:
-            result = runner.run_next(db)
-            assert result["status"] == "completed", result
-        with postgres_session_factory() as db:
-            assert find_get_url_by_identity(db, "https://learning.example/zero-target") is not None
-        assert runner.status()["queue_size"] == 0
-        assert learning._fast_tickets == {}
+            assert target_id in _drain(restarted, db)
 
 
 def test_package_suppresses_its_current_url_in_the_committed_transaction(
     postgres_database_engine, postgres_session_factory, tmp_path,
 ):
     url_id, = _seed_urls(postgres_session_factory, "https://learning.example/suppress")
-    with _deployment(postgres_database_engine, postgres_session_factory, tmp_path) as (runner, _learning, _runtime):
+    with _deployment(postgres_database_engine, postgres_session_factory, tmp_path) as (runner, _learning, _):
         with postgres_session_factory() as db:
             result = runner.run_next(db)
             assert result["status"] == "completed", result
         with postgres_session_factory() as db:
-            state = db.get(GetUrlState, url_id)
-            assert state.suppression_reason == "package_blocked"
-        assert not runner.enqueue_fast(url_id)
+            assert db.get(GetUrlState, url_id).suppression_reason == "package_blocked"
+        assert not runner.prioritize(url_id)

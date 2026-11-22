@@ -3,7 +3,7 @@ from threading import Event, Lock
 
 import pytest
 
-from aichiver.packages.contracts import PackageCallCancelled, PackageCallFailed
+from aichiver.packages.contracts import PackageCallCancelled, PackageCallFailed, PackageCellCrashed
 from tests.unit.packages.test_runtime import _package, _runtime, _wait_for
 
 
@@ -83,6 +83,57 @@ def test_unresponsive_cancellation_retires_shared_cell_but_keeps_queue(tmp_path)
                 with pytest.raises(PackageCallCancelled):
                     result.result(timeout=5)
             assert queued.result(timeout=5) != started["stuck"]
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("mode", ["crash", "cancel"])
+def test_process_exit_and_parent_cancellation_release_waiting_child_lanes(tmp_path, mode):
+    ready = Event()
+    pids, events = [], []
+    snapshot = _package(tmp_path, 1, router='''
+import asyncio
+import os
+from site_package_sdk import expose
+
+async def select(url, function_name, kwargs):
+    if kwargs["mode"] == "done":
+        return os.getpid()
+    child_ready = asyncio.Event()
+
+    async def child():
+        await expose("tests.host").aio("child")
+        child_ready.set()
+        await asyncio.sleep(60)
+
+    asyncio.create_task(child())
+    await child_ready.wait()
+    await expose("tests.host").aio("ready", os.getpid())
+    if kwargs["mode"] == "crash":
+        os._exit(17)
+    await asyncio.sleep(60)
+''')
+
+    def host(_package, name, *args):
+        if name == "ready":
+            pids.append(args[0])
+            ready.set()
+
+    runtime = _runtime({1: snapshot}, host=host, record=events.append)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(call, runtime, "running", mode)
+            assert ready.wait(5)
+            if mode == "cancel":
+                runtime.cancel(next(iter(runtime.runs)))
+            expected = PackageCellCrashed if mode == "crash" else PackageCallCancelled
+            with pytest.raises(expected):
+                result.result(timeout=5)
+        assert events.count("open") == events.count("release") == 2
+        assert "commit" not in events
+        assert runtime.runs == {}
+        next_pid = call(runtime, "next", "done")
+        assert (next_pid == pids[0]) == (mode == "cancel")
     finally:
         runtime.close()
 

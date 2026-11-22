@@ -1,87 +1,39 @@
-import { useMemo, useState } from 'react';
-import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useEffect } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { EyeOff } from 'lucide-react';
 import { CursorLoadMore, PageSection, QueryState, StatusBadge } from '@/shared/components/Console';
-import { ApiError } from '@/shared/api/client';
-import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
-import { useToast } from '@/shared/lib/toast';
-import { reviewApi, reviewKeys } from '../api';
-import { canPersistPageLabel, pageLabelPayload } from '../pagePayload';
-import type { DiscoveryLabel, PageLabel, TopicReviewItem } from '../types';
-import { DiscoveryLabelSelect } from './DiscoveryLabelSelect';
+import { useCursorList } from '@/shared/lib/pagination';
+import { currentLabelOptions, reviewApi, reviewKeys } from '../api';
+import type { TopicReviewSubject } from '../types';
+import type { TopicReviewSession } from '../useTopicReviewSession';
 import { CurrentLabel } from './CurrentLabel';
-import { PageLabelActions } from './PageLabelActions';
+import { PageLabelForm } from './PageLabelForm';
 import { PageReviewCard } from './PageReviewCard';
 
-export const TopicPageReview = () => {
+const subjectKey = (item: TopicReviewSubject) => String(item.url_id);
+
+export const TopicPageReview = ({ session }: { session: TopicReviewSession }) => {
   const queryClient = useQueryClient();
-  const { pushError, pushToast } = useToast();
-  const [blind, setBlind] = useState(false);
-  const [discoveryChoice, setDiscoveryChoice] = useState<{ urlId: number; value: DiscoveryLabel } | null>(null);
-  const [reviewedIds, setReviewedIds] = useState<readonly number[]>([]);
-  const [selectedUrlId, setSelectedUrlId] = useState<number | null>(null);
-  const [historyUrlId, setHistoryUrlId] = useState<number | null>(null);
-  const [correctionItem, setCorrectionItem] = useState<TopicReviewItem | null>(null);
-  const [batchCursor, setBatchCursor] = useState<string | null>(null);
-  const queue = useInfiniteQuery({
+  const { blind, setBlind, reviewedIds, selectedUrlId, setSelectedUrlId, batch, batchCursor, batchPending, labelPending } = session;
+  const { query: queue, items } = useCursorList({
     queryKey: reviewKeys.topicQueue,
-    queryFn: ({ pageParam }) => reviewApi.topicQueue(pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: cursorFromPage,
+    fetchPage: reviewApi.topicQueue,
+    itemKey: subjectKey,
+    meta: { autoRefresh: false },
   });
-  const items = useMemo(
-    () => flattenCursorPages(queue.data, (item: TopicReviewItem) => String(item.url_id)),
-    [queue.data],
-  );
   const available = items.filter((item) => !reviewedIds.includes(item.url_id));
   const current = available.find((item) => item.url_id === selectedUrlId) ?? available[0] ?? null;
-  const hasEvidence = canPersistPageLabel(current);
-  const discovery = discoveryChoice?.urlId === current?.url_id ? discoveryChoice?.value ?? 'unknown' : 'unknown';
+  const currentId = current?.url_id ?? null;
+  const nextId = available[available.findIndex((item) => item.url_id === currentId) + 1]?.url_id;
+  const detail = useQuery(currentLabelOptions(currentId));
+  const payload = detail.data;
 
-  const label = useMutation({
-    mutationFn: ({ item, value, discovery }: { item: TopicReviewItem; value: PageLabel; discovery: DiscoveryLabel }) => (
-      reviewApi.topicLabel(pageLabelPayload(item, value, discovery))
-    ),
-    onSuccess: async (result, variables) => {
-      setReviewedIds((ids) => ids.includes(variables.item.url_id) ? ids : [...ids, variables.item.url_id]);
-      setSelectedUrlId(null);
-      setHistoryUrlId(variables.item.url_id);
-      setCorrectionItem(variables.item);
-      pushToast({
-        kind: 'success',
-        title: result.persisted === false ? 'Abstained; moved to next page' : 'Page label updated',
-      });
-      await queryClient.invalidateQueries({ queryKey: reviewKeys.topicQueue });
-      await queryClient.invalidateQueries({ queryKey: reviewKeys.currentLabel(variables.item.url_id) });
-    },
-    onError: async (error, variables) => {
-      pushError('Page label failed', error);
-      if (error instanceof ApiError && error.status === 409) {
-        setCorrectionItem((item) => item?.url_id === variables.item.url_id ? null : item);
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: reviewKeys.topicQueue }),
-          queryClient.invalidateQueries({ queryKey: reviewKeys.currentLabel(variables.item.url_id) }),
-        ]);
-      }
-    },
-  });
-
-  const batch = useMutation({
-    mutationFn: () => reviewApi.llmLabelsBatch(batchCursor),
-    onSuccess: (result) => {
-      setBatchCursor(result.next_cursor);
-      pushToast({ kind: 'success', title: `LLM batch finished: ${result.persisted_count} labels saved` });
-    },
-    onError: (error) => pushError('LLM batch failed', error),
-    // Earlier pages may have committed even if a later provider call fails.
-    onSettled: () => queryClient.invalidateQueries({ queryKey: reviewKeys.all }),
-  });
-
-  const openCurrentHistory = () => {
-    if (!current) return;
-    setHistoryUrlId(current.url_id);
-    setCorrectionItem(current);
-  };
+  useEffect(() => {
+    if (currentId !== selectedUrlId) setSelectedUrlId(currentId);
+  }, [currentId, selectedUrlId, setSelectedUrlId]);
+  useEffect(() => {
+    if (nextId !== undefined) void queryClient.prefetchQuery(currentLabelOptions(nextId));
+  }, [nextId, queryClient]);
 
   return (
     <div className="review-layout topic-review-layout">
@@ -89,67 +41,41 @@ export const TopicPageReview = () => {
         title="Page Topic Review"
         actions={<>
           <StatusBadge tone="info">{available.length} loaded</StatusBadge>
-          <button type="button" disabled={batch.isPending || label.isPending} onClick={() => batch.mutate()}>
-            {batch.isPending ? 'Labeling pages…' : batchCursor ? 'Continue LLM batch (25 pages)' : 'Run LLM batch (25 pages)'}
+          <button type="button" disabled={batchPending || labelPending} onClick={() => batch.mutate(batchCursor)}>
+            {batchPending ? 'Labeling pages…' : batchCursor ? 'Continue LLM batch (25 pages)' : 'Run LLM batch (25 pages)'}
           </button>
-          {batchCursor ? <button type="button" className="secondary" disabled={batch.isPending} onClick={() => setBatchCursor(null)}>Restart LLM scan</button> : null}
+          {batchCursor ? <button type="button" className="secondary" disabled={batchPending} onClick={() => session.setBatchCursor(null)}>Restart LLM scan</button> : null}
           <label className="toggle compact blind-toggle">
             <input type="checkbox" checked={blind} onChange={(event) => setBlind(event.target.checked)} />
             <EyeOff size={15} aria-hidden="true" /><span>Blind mode</span>
           </label>
           {available.length > 1 && current ? (
-            <select aria-label="Review item" value={current.url_id} onChange={(event) => setSelectedUrlId(Number(event.target.value))}>
-              {available.map((item) => <option key={item.url_id} value={item.url_id}>#{item.url_id} · {(item.url ?? 'URL unavailable').slice(0, 72)}</option>)}
+            <select aria-label="Review item" value={current.url_id} onChange={(event) => session.selectUrl(Number(event.target.value))}>
+              {available.map((item) => <option key={item.url_id} value={item.url_id}>#{item.url_id} · {item.url.slice(0, 72)}</option>)}
             </select>
           ) : null}
         </>}
       >
-        {batch.data ? <p role="status">Last LLM batch: {batch.data.persisted_count} saved, {batch.data.abstained_count} abstained, {batch.data.skipped_no_evidence_count} without evidence.</p> : null}
-        <QueryState
-          loading={queue.isPending}
-          error={!items.length ? queue.error : null}
-          staleError={items.length ? queue.error : null}
-          empty={!current}
-          emptyLabel="No unreviewed pages in the loaded queue"
-          refreshing={queue.isFetching && !queue.isPending && !queue.isFetchingNextPage}
-          onRetry={() => void queue.refetch()}
-        >
-          {current ? (
-            <PageReviewCard
-              item={current}
+        {batch.data ? <p role="status">Last LLM batch: {batch.data.persisted_count} saved, {batch.data.abstained_count} abstained, {batch.data.human_label_kept_count} human labels kept, {batch.data.skipped_no_evidence_count} without evidence, {batch.data.skipped_input_limit_count} over the input limit, {batch.data.skipped_evidence_changed_count} with changed evidence.</p> : null}
+        <QueryState query={queue} empty={!current} emptyLabel="No unreviewed pages in the loaded queue">
+          {current ? <QueryState query={detail}>
+            {payload ? <PageReviewCard
+              item={payload.review_item}
               blind={blind}
-              onHistory={openCurrentHistory}
-              actions={<>
-                {!hasEvidence ? <p className="evidence-warning">Current page evidence is incomplete. Abstain is the only valid decision.</p> : null}
-                <DiscoveryLabelSelect
-                  value={discovery}
-                  disabled={!hasEvidence || label.isPending || batch.isPending}
-                  onChange={(value) => setDiscoveryChoice({ urlId: current.url_id, value })}
-                />
-                <PageLabelActions
-                  keyboard
-                  canPersist={hasEvidence}
-                  disabled={label.isPending || batch.isPending}
-                  onLabel={(value) => label.mutate({ item: current, value, discovery })}
-                />
-              </>}
-            />
-          ) : null}
+              onCurrentLabel={() => session.openLabel(current.url_id)}
+              actions={<PageLabelForm
+                key={`${current.url_id}:${payload.review_item.observed_capture_id}:${payload.review_item.evidence_complete}:${blind}`}
+                item={payload.review_item}
+                defaultDiscovery={blind ? 'unknown' : payload.label?.discovery ?? 'unknown'}
+                disabled={detail.isError || labelPending || batchPending}
+                onLabel={(value, discovery) => session.submitLabel(payload.review_item, value, discovery, 'queue')}
+              />}
+            /> : null}
+          </QueryState> : null}
         </QueryState>
-        <CursorLoadMore
-          hasMore={queue.hasNextPage}
-          loading={queue.isFetchingNextPage}
-          error={cursorLoadError(queue)}
-          onLoad={() => void queue.fetchNextPage()}
-          onRetry={() => void queue.fetchNextPage()}
-          label="Load more pages"
-        />
+        <CursorLoadMore query={queue} label="Load more pages" />
       </PageSection>
-      <CurrentLabel
-        urlId={historyUrlId}
-        correctionItem={correctionItem}
-        onUrlIdChange={(urlId) => { setHistoryUrlId(urlId); setCorrectionItem(null); }}
-      />
+      <CurrentLabel session={session} />
     </div>
   );
 };

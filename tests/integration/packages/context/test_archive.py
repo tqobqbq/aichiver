@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from site_package_sdk import FetchedResponse
 
+from aichiver.db.enums import UrlKind
 from aichiver.db.models import (
     Artifact,
     ArtifactFile,
@@ -71,6 +72,7 @@ def test_direct_archive_postgresql_get_graph_summary_and_transient_metadata(
         "body": b"postprocessed representation",
         "status_code": 206,
         "content_type": "text/plain; charset=UTF-8",
+        "url_kind": UrlKind.ATTACHMENT,
         "final_url": "https://cdn.archive.example/final",
     }
     first = postgres_direct_archive.store(
@@ -133,6 +135,7 @@ def test_direct_archive_postgresql_get_graph_summary_and_transient_metadata(
     assert replayed.body == durable["body"]
     assert replayed.status_code == 206
     assert replayed.final_url == "https://cdn.archive.example/final"
+    assert replayed.url_kind == UrlKind.ATTACHMENT
     assert not hasattr(replayed, "headers")
     assert not hasattr(replayed, "cookies")
     assert "headers" not in GetCapture.__table__.c
@@ -165,6 +168,7 @@ def test_direct_archive_postgresql_post_multipart_graph_and_replay(
         body=response_body,
         status_code=201,
         content_type=f"multipart/mixed; boundary={response_boundary}",
+        url_kind=UrlKind.ATTACHMENT,
         final_url="https://forms.example/results",
         headers={"X-Transient": "response-header-marker"},
         cookies=({"name": "response-cookie-marker", "value": "ignored"},),
@@ -208,11 +212,12 @@ def test_direct_archive_postgresql_post_multipart_graph_and_replay(
     assert replayed.content_type == response.content_type
     assert replayed.status_code == 201
     assert replayed.final_url == "https://forms.example/results"
+    assert replayed.url_kind == UrlKind.ATTACHMENT
     assert "headers" not in PostCapture.__table__.c
     assert "cookies" not in PostCapture.__table__.c
 
 
-def test_direct_archive_postgresql_late_failure_rolls_back_entire_savepoint(
+def test_direct_archive_postgresql_late_failure_rolls_back_business_savepoint(
     postgres_session: Session,
     postgres_direct_archive: DirectArchive,
     monkeypatch: pytest.MonkeyPatch,
@@ -239,7 +244,6 @@ def test_direct_archive_postgresql_late_failure_rolls_back_entire_savepoint(
         postgres_direct_archive.store(response).capture
 
     for model in (
-        ApexDomain,
         FullDomain,
         GetUrl,
         GetUrlState,
@@ -251,6 +255,9 @@ def test_direct_archive_postgresql_late_failure_rolls_back_entire_savepoint(
         assert (
             postgres_session.scalar(sa.select(sa.func.count()).select_from(model)) == 0
         )
+    apex = postgres_session.scalars(sa.select(ApexDomain)).one()
+    assert apex.apex_hostname == "rollback.example"
+    assert apex.site_ai_package_id == apex.success_count == apex.failure_count == 0
     postgres_session.add(
         SiteAiPackage(id=1, current_commit_oid="package-1-commit")
     )
@@ -289,8 +296,10 @@ def test_direct_archive_postgresql_store_follows_root_rollback(
 
     with postgres_session_factory() as reader:
         assert reader.scalar(sa.select(sa.func.count(SiteAiPackage.id))) == 1
+        apex = reader.scalars(sa.select(ApexDomain)).one()
+        assert apex.apex_hostname == "root-rollback.example"
+        assert apex.site_ai_package_id == apex.success_count == apex.failure_count == 0
         for model in (
-            ApexDomain,
             FullDomain,
             GetUrl,
             GetUrlState,

@@ -26,7 +26,7 @@ class FrontendReleaseStorage:
 
     def materialize(
         self, *, package_id: int, source_root: Path,
-        registration: FrontendRegistrationIdentity, package_revision: str,
+        registration: FrontendRegistrationIdentity, package_revision: str, base_path: str | None = None,
     ) -> Path:
         target = self.release_root(package_id, package_revision)
         if not target.is_dir():
@@ -34,7 +34,7 @@ class FrontendReleaseStorage:
             staging.mkdir(parents=True)
             materialize_frontend(
                 source_root=source_root, registration=registration,
-                package_revision=package_revision, destination=staging,
+                package_revision=package_revision, destination=staging, base_path=base_path,
             )
             publish_directory(staging, target)
         return target
@@ -43,10 +43,10 @@ class FrontendReleaseStorage:
         root = self.release_root(package_id, revision)
         if not root.is_dir():
             raise FrontendCurrentUnavailable("current frontend files are missing")
-        path, fallback = resolve_frontend_asset(root, relative_path)
+        path = resolve_frontend_asset(root, relative_path)
         relative = path.relative_to(root).as_posix()
         media_type = mimetypes.guess_type(relative)[0] or "application/octet-stream"
-        return FrontendAsset(path, path.stat().st_size, media_type, relative, fallback)
+        return FrontendAsset(path, path.stat().st_size, media_type, relative)
 
     def revisions(self, package_id: int) -> list[str]:
         """Published revisions and interrupted (dot-prefixed) staging of one package."""

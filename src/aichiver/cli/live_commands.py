@@ -2,24 +2,29 @@
 
 from __future__ import annotations
 
+from argparse import Namespace
 import json
 
 from aichiver.cli.http_client import OperatorHttpClient, OperatorHttpError
 
-LIVE_COMMANDS = frozenset(
-    {
-        "archive-url",
-        "seed-topic",
-        "periodic-run",
-        "run-topic",
-        "readiness-snapshot",
-        "topic-summary",
-    }
-)
+_REQUESTS = {
+    "readiness-snapshot": ("GET", "/api/readiness", lambda _args: None),
+    "topic-summary": ("GET", "/api/frontier/summary", lambda _args: None),
+    "archive-url": ("POST", "/api/archive/captures", lambda args: {
+        "url": args.url, "method": args.method, "body": args.body,
+        "content_type": args.content_type, "proxy_url": args.proxy_url,
+    }),
+    "seed-topic": ("POST", "/api/operator/topic/seed", lambda args: {"reset": args.reset}),
+    "periodic-run": ("POST", "/api/operator/periodic/run", lambda args: {"max_tasks": args.max_tasks}),
+    "run-topic": ("POST", "/api/operator/topic/run", lambda args: {
+        "seed": not args.no_seed, "reset": args.reset, "max_iterations": args.max_iterations,
+    }),
+}
+LIVE_COMMANDS = frozenset(_REQUESTS)
 
 
-def run_live_command(args: object) -> None:
-    command = getattr(args, "command")
+def run_live_command(args: Namespace) -> None:
+    command = args.command
     try:
         method, path, payload, seconds = _request(args)
         with OperatorHttpClient.from_environment() as client:
@@ -50,42 +55,13 @@ def _execution_ready(snapshot: object) -> bool:
     return isinstance(summary, dict) and summary.get("status") == "ready"
 
 
-def _request(args: object) -> tuple[str, str, dict[str, object] | None, float]:
-    command = getattr(args, "command")
-    if command == "readiness-snapshot":
-        return "GET", "/api/readiness", None, 30.0
-    if command == "topic-summary":
-        return "GET", "/api/frontier/summary", None, 30.0
-    seconds = float(getattr(args, "max_seconds"))
-    if command == "archive-url":
-        return "POST", "/api/archive/captures", {
-            "url": getattr(args, "url"),
-            "method": getattr(args, "method"),
-            "body": getattr(args, "body"),
-            "content_type": getattr(args, "content_type"),
-            "proxy_url": getattr(args, "proxy_url"),
-            "max_seconds": seconds,
-        }, seconds
-    if command == "seed-topic":
-        return "POST", "/api/operator/topic/seed", {
-            "reset": getattr(args, "reset"),
-            "max_seconds": seconds,
-        }, seconds
-    if command == "periodic-run":
-        return "POST", "/api/operator/periodic/run", {
-            "max_tasks": getattr(args, "max_tasks"),
-            "max_seconds": seconds,
-        }, seconds
-    if command == "run-topic":
-        seed = not getattr(args, "no_seed")
-        reset = getattr(args, "reset")
-        return "POST", "/api/operator/topic/run", {
-            "seed": seed,
-            "reset": reset,
-            "max_iterations": getattr(args, "max_iterations"),
-            "max_seconds": seconds,
-        }, seconds
-    raise ValueError(f"unsupported operator command: {command}")
+def _request(args: Namespace) -> tuple[str, str, dict[str, object] | None, float]:
+    method, path, build_payload = _REQUESTS[args.command]
+    payload = build_payload(args)
+    seconds = 30.0 if payload is None else args.max_seconds
+    if payload is not None:
+        payload["max_seconds"] = seconds
+    return method, path, payload, seconds
 
 
 __all__ = ["LIVE_COMMANDS", "run_live_command"]

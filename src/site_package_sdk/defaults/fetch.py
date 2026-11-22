@@ -4,7 +4,7 @@ import math
 import httpx
 
 from ..aio import archive, http, urls
-from ..http import FetchError
+from ..http import FetchError, RedirectLimitError
 from ..hooks import HookContractError
 from ..results import ProcessUrlResult
 from ..state import UrlProcessState
@@ -54,17 +54,26 @@ async def fetch_url_hook(
                 86_400, max(1, math.ceil(deferred.retry_after_seconds))
             ),
         )
-    except (httpx.TransportError, TimeoutError, ConnectionError) as failure:
+    except (RedirectLimitError, httpx.TransportError, TimeoutError, ConnectionError) as failure:
         # Request validation, quota callbacks and host cancellation do not
         # establish a transport observation and pass through without staging.
+        kind = exception_error_kind(failure)
         await archive.stage_failure(
-            request, error_kind=exception_error_kind(failure), error_message=str(failure),
-            response=failure.partial_response if isinstance(failure, FetchError) else None,
+            request, error_kind=kind, error_message=str(failure),
+            response=failure.partial_response if isinstance(failure, (FetchError, RedirectLimitError)) else None,
         )
-        if state.request.method == request.method == "GET" and canonical_wire_url(request.url) == state.url:
+        # The receipt already stages the selected GET's network/timeout facts.
+        # Other transport classes still need their original failure observation.
+        if (kind not in {"network_error", "timeout"}
+                and state.request.method == request.method == "GET"
+                and canonical_wire_url(request.url) == state.url):
             await urls.stage_fetch_failure(request.url, failure)
+        if isinstance(failure, RedirectLimitError):
+            return ProcessUrlResult.failed(kind, reason_code="too_many_redirects")
         raise
     state.replace_response(response)
+    if response.skip_reason is not None:
+        return ProcessUrlResult.skipped(response.skip_reason)
     if state.request.method == request.method == "GET" and canonical_wire_url(request.url) == state.url:
         await urls.stage_fetch_observation(response)
     return state

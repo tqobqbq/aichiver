@@ -7,7 +7,7 @@ from typing import Self
 
 import httpx
 
-from aichiver.api.origin import canonical_origin
+from aichiver.url_identity import canonical_origin
 from aichiver.config import ClientSettings
 
 CLEANUP_GRACE_SECONDS = 30.0

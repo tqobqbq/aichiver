@@ -12,7 +12,7 @@
 | Runtime 重构历史 | [Runtime 重构决定与执行方案](2026-09-03-site-ai-runtime-refactor-decisions-and-execution-plan.md) |
 | 当前证据与债务 | [现状](current-state-and-architecture-debt.md) |
 | 精简审计与决定 | [第二轮精简审计及决定](2026-09-24-second-simplification-audit-and-decisions.md) |
-| Learning 算法与评估 | [设计](learning-link-value-and-adaptive-frontier-design.md)、[执行与证据](learning-link-value-and-adaptive-frontier-execution-plan.md) |
+| Learning 算法与评估 | [当前合同](g2-topic-frontier-loop.md)、[早期设计](learning-link-value-and-adaptive-frontier-design.md)、[早期执行与证据](learning-link-value-and-adaptive-frontier-execution-plan.md) |
 | 流式挖词 | [分词、统计合同与历史测量](2026-09-07-term-mining-tokenization-and-streaming-statistics.md) |
 | 主线三当前实验 | [真实 LLM 实验计划](site-ai-authoring-cli-progressive-disclosure-plan.md) |
 | Template Tree | [格式参考](template-tree-codec-contract-reference.md) |

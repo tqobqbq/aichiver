@@ -5,7 +5,7 @@ from aichiver.archive.artifacts.factory import build_artifact_storage
 from aichiver.authoring.preflight.report import build_site_ai_agent_preflight
 from aichiver.config import get_settings
 from aichiver.db.session import SessionLocal
-from aichiver.learning.discovery.policy import PolicyError, load_topic_learning_policy
+from aichiver.learning.policy import PolicyError, load_topic_learning_policy
 from aichiver.learning.topic.profile import load_topic_profile
 
 
@@ -17,7 +17,6 @@ def build_productization_gate() -> dict[str, object]:
     with SessionLocal() as db:
         readiness = build_readiness_snapshot(db, storage=build_artifact_storage(), deep=True)
     authoring = build_site_ai_agent_preflight(
-        adapter=None,
         authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
         run_root=settings.site_ai_authoring_run_root,
     )

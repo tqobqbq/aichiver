@@ -38,7 +38,6 @@ class FrontendAsset:
     size_bytes: int
     media_type: str
     relative_path: str
-    spa_fallback: bool
 
 
 __all__ = [

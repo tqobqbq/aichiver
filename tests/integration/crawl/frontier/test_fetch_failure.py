@@ -16,7 +16,7 @@ from site_package_sdk import ProcessUrlResult
 from aichiver.db.enums import GetUrlErrorKind
 from aichiver.db.models import ApexDomain, GetUrlState
 from aichiver.packages.contracts import (
-    FetchFailureObservation, FetchSuccessObservation, PackageCallTimedOut,
+    FetchFailureObservation, FetchObservation, PackageCallTimedOut,
 )
 from aichiver.time import decode_project_second
 from tests.integration.crawl.frontier.test_learning_postgres_composition import (
@@ -78,20 +78,20 @@ def test_real_cell_fetch_failure_is_independent_of_package_transaction(
         session.commit()
     with _deployment(
         postgres_database_engine, postgres_session_factory, tmp_path,
-        mode="disabled", transport_failure=True,
+        learning_enabled=False, transport_failure=True,
     ) as (runner, _learning, _runtime):
         (tmp_path / "source" / "router.py").write_text(_FETCH_ROUTER)
         with postgres_session_factory() as session:
             result = runner.run_next(session)
-            assert result["status"] == ("deferred" if caught else "failed"), result
+            assert result["status"] == "failed", result
         with postgres_session_factory() as session:
             state = session.get(GetUrlState, url_id)
             assert state.last_fetch_attempted_at > previous_success
             assert state.last_fetch_success_at == previous_success
             assert state.last_http_status is None
             assert state.last_fetch_error_kind == GetUrlErrorKind.TIMEOUT
-            assert (state.last_processing_attempted_at is None) == caught
-            assert state.processing_consecutive_failures == (0 if caught else 1)
+            assert state.last_processing_attempted_at is not None
+            assert state.processing_consecutive_failures == 1
             assert session.scalar(text("SELECT count(*) FROM package_effects")) == 1
 
 
@@ -123,7 +123,7 @@ def test_multiple_fetch_attempts_and_confirmed_failure_during_deadline(
     }[order]
     with _deployment(
         postgres_database_engine, postgres_session_factory, tmp_path,
-        mode="disabled", transport_outcomes=transport_outcomes,
+        learning_enabled=False, transport_outcomes=transport_outcomes,
     ) as (runner, _learning, _runtime):
         (tmp_path / "source" / "router.py").write_text(_FETCH_ROUTER)
         with postgres_session_factory() as session:
@@ -133,7 +133,7 @@ def test_multiple_fetch_attempts_and_confirmed_failure_during_deadline(
                 deadline_monotonic=time.monotonic() + 1 if outcome == "deadline" else None,
             )
             # A call that started and then timed out is a processing failure.
-            expected = {"caught": "deferred", "raised": "failed", "deadline": "failed"}.get(outcome, outcome)
+            expected = "completed" if order == "success-last" else "failed"
             assert result["status"] == expected, result
         with postgres_session_factory() as session:
             state = session.get(GetUrlState, url_id)
@@ -149,7 +149,7 @@ def test_multiple_fetch_attempts_and_confirmed_failure_during_deadline(
             else:
                 assert state.last_http_status is None
                 assert state.last_fetch_error_kind == GetUrlErrorKind.TIMEOUT
-            assert (state.last_processing_attempted_at is None) == (outcome == "caught")
+            assert state.last_processing_attempted_at is not None
             assert session.scalar(text("SELECT count(*) FROM package_effects")) == 1
 
 
@@ -191,14 +191,19 @@ async def select(url, function_name, kwargs):
 
 
 def _first_commit_ack_lost() -> type[Session]:
-    """The package's first COMMIT, its success stage, lands but loses its acknowledgement."""
+    """The first fetch-success stage lands but loses its acknowledgement."""
 
     class FirstCommitAckLost(Session):
         lost = False
 
         def commit(self):
+            # Response classification now commits before the complete transfer.
+            # Inject at the fetch-success stage, not at its earlier type stage.
+            has_success = self.scalar(select(GetUrlState.last_fetch_success_at).where(
+                GetUrlState.last_fetch_success_at.is_not(None),
+            ).limit(1)) is not None
             super().commit()
-            if not FirstCommitAckLost.lost:
+            if has_success and not FirstCommitAckLost.lost:
                 FirstCommitAckLost.lost = True
                 raise OSError("COMMIT acknowledgement lost")
 
@@ -211,7 +216,7 @@ def test_unknown_package_commit_cannot_advance_to_its_unconfirmed_success(
     (url_id,) = _seed_urls(postgres_session_factory, "https://fetch.example/success-first/caught")
     with _deployment(
         postgres_database_engine, postgres_session_factory, tmp_path,
-        mode="disabled", transport_outcomes=("success", "failure"), session_class=_first_commit_ack_lost(),
+        learning_enabled=False, transport_outcomes=("success", "failure"), session_class=_first_commit_ack_lost(),
     ) as (runner, _learning, _runtime):
         (tmp_path / "source" / "router.py").write_text(_ACK_LOST_ROUTER)
         with postgres_session_factory() as session:
@@ -282,7 +287,7 @@ def test_settlement_commit_ack_loss_releases_the_url_without_repeating_the_packa
     state = db.get(GetUrlState, url_id, populate_existing=True)
     assert state.last_fetch_error_kind == GetUrlErrorKind.TIMEOUT
     assert (state.last_processing_attempted_at is None) == caught
-    assert runner.status()["in_flight_count"] == 0
+    assert all(runner.status()[lane]["in_flight_count"] == 0 for lane in ("new_lane", "recrawl_lane"))
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -304,7 +309,7 @@ def test_self_committed_success_advances_failure_cas_without_overwriting_newer_f
                 state.last_fetch_success_at = attempted
                 state.last_http_status = 200
                 package.commit()
-            observations.committed_fetch_success = FetchSuccessObservation(url_id, attempted, 200)
+            observations.committed_fetch_observation = FetchObservation(url_id, attempted, 200, attempted)
             observations.fetch_failure = FetchFailureObservation(url_id, attempted, GetUrlErrorKind.TIMEOUT)
             if newer_observation:
                 with Session(engine) as other:

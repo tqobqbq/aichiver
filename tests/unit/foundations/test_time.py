@@ -10,11 +10,9 @@ from aichiver.time import (
     PROJECT_EPOCH_UTC,
     PROJECT_SECOND_HORIZON_UTC,
     PROJECT_SECOND_MAX,
-    datetime_from_unix_microseconds,
     decode_project_second,
     encode_deadline_project_second,
     encode_project_second,
-    unix_microseconds,
     unix_seconds,
 )
 
@@ -33,28 +31,12 @@ def test_unix_seconds_floors_exact_epoch_seconds(value: datetime, expected: int)
     assert unix_seconds(value) == expected
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (datetime(1969, 12, 31, 23, 59, 59, 1, tzinfo=UTC), -999_999),
-        (datetime(1969, 12, 31, 23, 59, 59, 999_999, tzinfo=UTC), -1),
-        (datetime(1970, 1, 1, tzinfo=UTC), 0),
-        (datetime(1970, 1, 1, 0, 0, 0, 1, tzinfo=UTC), 1),
-        (datetime(1970, 1, 1, 0, 0, 1, 234_567, tzinfo=UTC), 1_234_567),
-    ],
-)
-def test_unix_microseconds_is_exact_and_invertible(value: datetime, expected: int) -> None:
-    assert unix_microseconds(value) == expected
-    assert datetime_from_unix_microseconds(expected) == value
-
-
 def test_epoch_conversion_normalizes_offsets_and_treats_naive_values_as_utc() -> None:
     offset = timezone(timedelta(hours=8))
     local = datetime(1970, 1, 1, 8, 0, 0, 123_456, tzinfo=offset)
     naive_utc = datetime(1970, 1, 1, 0, 0, 0, 123_456)
 
     assert unix_seconds(local) == unix_seconds(naive_utc) == 0
-    assert unix_microseconds(local) == unix_microseconds(naive_utc) == 123_456
 
 
 def test_project_second_format_constants_are_frozen() -> None:

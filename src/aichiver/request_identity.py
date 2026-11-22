@@ -8,13 +8,11 @@ from aichiver.http_content_type import (
     CONTENT_TYPE_MAX_BYTES,
     encode_persisted_content_type_identity,
     normalize_content_type_header,
-    normalize_request_content_type_header,
-    split_persisted_content_type_identity,
 )
 
 
-# Archived bodies carry this one boundary instead of the sender's random one,
-# so equal bodies share one identity. It needs no MIME quoting.
+# Canonical POST request bodies carry this boundary instead of the sender's
+# random one, so equal requests share one identity. It needs no MIME quoting.
 MULTIPART_BOUNDARY = (
     "----Aichiver-v1-7dfcb713a17e4c16b40b697a5558bb73d71003d2f5eebbe0"
 )
@@ -32,9 +30,6 @@ class NormalizedRequestIdentity:
     body: bytes
 
 
-NormalizedHttpBodyIdentity = NormalizedRequestIdentity
-
-
 @dataclass(frozen=True, slots=True)
 class _ParsedContentType:
     normalized: str
@@ -43,55 +38,32 @@ class _ParsedContentType:
     boundary: str | None
 
 
-def normalize_http_body_identity(
-    content_type: str,
-    body: bytes,
-) -> NormalizedHttpBodyIdentity:
-    """Return the persisted identity shared by request and response bodies.
-
-    A valid top-level ``boundary`` parameter, on any media type, triggers the
-    transformation: matching delimiter lines are rewritten to
-    ``MULTIPART_BOUNDARY`` and the parameter is removed from persisted
-    Content-Type.  Without that parameter the body is unchanged and the header
-    receives only the ordinary Content-Type canonicalization.  A truncated
-    body, including one with no delimiter yet, is still a valid archival
-    prefix.
-    """
-
-    if not isinstance(body, bytes):
-        raise TypeError("HTTP body must be bytes")
-    parsed = _parse_content_type(content_type, request=False)
-    return _normalize_parsed_body_identity(parsed, body)
-
-
 def normalize_request_identity(
     content_type: str,
     body: bytes,
-) -> NormalizedHttpBodyIdentity:
-    """Request-bounded wrapper around :func:`normalize_http_body_identity`."""
+) -> NormalizedRequestIdentity:
+    """Return the canonical POST request body and Content-Type identity.
 
+    A valid top-level ``boundary`` parameter, on any media type, triggers the
+    transformation: matching delimiter lines are rewritten to
+    ``MULTIPART_BOUNDARY`` and its value is replaced by a persisted marker.
+    Without that parameter, body bytes are unchanged. Truncated bodies remain
+    valid prefixes. Capture metadata limits are enforced by FetchRequest and
+    FetchedResponse; replay can supply a longer source boundary for the same
+    canonical identity.
+    """
     if not isinstance(body, bytes):
         raise TypeError("request body must be bytes")
-    parsed = _parse_content_type(content_type, request=True)
-    return _normalize_parsed_body_identity(parsed, body)
-
-
-def _normalize_parsed_body_identity(
-    parsed: _ParsedContentType,
-    body: bytes,
-) -> NormalizedHttpBodyIdentity:
+    parsed = _parse_content_type(content_type)
     source = parsed.boundary
     if source is None:
-        return NormalizedHttpBodyIdentity(parsed.normalized, body)
+        return NormalizedRequestIdentity(parsed.normalized, body)
 
     replacement = MULTIPART_BOUNDARY
-    # Wire input whose top-level token already equals the archive token is
-    # information-theoretically indistinguishable from a rendered canonical
-    # body.  Re-scanning it would let a pre-existing ``--replacement`` payload
-    # line become framing on the second pass and could then rewrite unrelated
-    # payload headers.  Prefer stable canonical identity: a genuinely external
-    # or adversarial body that chose this exact public token is therefore also
-    # treated as already normalized, including any nested boundary values.
+    # Treat this token as already canonical. Re-scanning could turn a payload
+    # line matching the canonical delimiter into framing on the second pass
+    # and rewrite unrelated headers. This also preserves external input that
+    # deliberately chose the public canonical token.
     if source == replacement:
         normalized_body = body
     else:
@@ -100,50 +72,11 @@ def _normalize_parsed_body_identity(
             source_boundary=source,
             fixed_boundary=replacement,
         )
-    return NormalizedHttpBodyIdentity(
+    return NormalizedRequestIdentity(
         encode_persisted_content_type_identity(
             _content_type_without_boundary(parsed),
         ),
         normalized_body,
-    )
-
-
-
-def render_http_content_type(content_type: str) -> str:
-    """Restore the archive boundary only where the persisted marker exists.
-
-    The internal bare ``boundary`` parameter records that capture received a
-    real, non-empty top-level boundary without persisting either that random
-    value or the archive value.  Boundaryless multipart input has no marker
-    and is therefore rendered byte/header-faithfully.  A valid already-rendered
-    ``boundary=value`` is also accepted to keep this operation idempotent.
-    """
-
-    try:
-        boundaryless, marker_present = split_persisted_content_type_identity(
-            content_type
-        )
-    except ValueError:
-        # A valid boundary=value header is an already-rendered identity.  The
-        # ordinary external parser validates it before we replace its value.
-        parsed = _parse_content_type(content_type, request=False)
-    else:
-        if not marker_present:
-            return boundaryless
-        parsed = _parse_normalized_content_type(boundaryless)
-        parameters = list(parsed.parameters)
-        parameters.append(("boundary", f'"{MULTIPART_BOUNDARY}"'))
-        return _serialize_content_type(parsed.media_type, parameters)
-
-    if parsed.boundary is None:
-        return parsed.normalized
-    parameters = [
-        (name, value) for name, value in parsed.parameters if name != "boundary"
-    ]
-    parameters.append(("boundary", f'"{MULTIPART_BOUNDARY}"'))
-    return _serialize_content_type(
-        parsed.media_type,
-        parameters,
     )
 
 
@@ -157,23 +90,10 @@ def _validate_multipart_boundary(value: str) -> str:
     return value
 
 
-def _parse_content_type(
-    value: object,
-    *,
-    request: bool,
-) -> _ParsedContentType:
-    normalize_header = (
-        normalize_request_content_type_header
-        if request
-        else normalize_content_type_header
-    )
-    normalized = normalize_header(value)
+def _parse_content_type(value: object) -> _ParsedContentType:
+    normalized = normalize_content_type_header(value)
     if normalized is None:
         raise ValueError("HTTP body content type must not be empty")
-    return _parse_normalized_content_type(normalized, source=value)
-
-
-def _parse_normalized_content_type(normalized: str, *, source: object = None) -> _ParsedContentType:
     message = Message()
     message["content-type"] = normalized
     raw_parameters = message.get_params(header="content-type", unquote=False)
@@ -182,10 +102,9 @@ def _parse_normalized_content_type(normalized: str, *, source: object = None) ->
         (str(name).strip().lower(), "" if raw is None else str(raw).strip())
         for name, raw in raw_parameters[1:]
     )
-    boundary_parameters = [item for item in parameters if item[0] == "boundary"]
     boundary = None
-    if boundary_parameters:
-        boundary = _source_boundary_parameter(source)
+    if any(name == "boundary" for name, _value in parameters):
+        boundary = _source_boundary_parameter(value)
     return _ParsedContentType(
         normalized=normalized,
         media_type=media_type,
@@ -285,11 +204,8 @@ class _CanonicalBoundaryMap:
         index = len(self._values)
         if index >= _MAX_CANONICAL_BOUNDARIES:
             return None
-        try:
-            canonical = str(index).encode("ascii") + self._fixed
-            self._values[source_boundary] = canonical
-        except MemoryError:
-            return None
+        canonical = str(index).encode("ascii") + self._fixed
+        self._values[source_boundary] = canonical
         return canonical
 
 
@@ -420,9 +336,6 @@ def _active_delimiter(
         return closing_index, True, b"--" + padding
     if opening_index is not None:
         return opening_index, False, padding
-    if closing_index is not None:
-        return closing_index, True, b"--" + padding
-    return None
 
 
 def _truncate_active_boundaries(
@@ -515,10 +428,7 @@ def _nested_boundary_value_span(
         ]
     ).replace(b"\t", b" ")
     try:
-        parsed = _parse_content_type(
-            unfolded.decode("ascii").strip(),
-            request=False,
-        )
+        parsed = _parse_content_type(unfolded.decode("ascii").strip())
     except (UnicodeDecodeError, ValueError):
         return None
     if parsed.boundary is None:
@@ -630,9 +540,6 @@ def _iter_lines(body: bytes):
 
 __all__ = [
     "MULTIPART_BOUNDARY",
-    "NormalizedHttpBodyIdentity",
     "NormalizedRequestIdentity",
-    "normalize_http_body_identity",
     "normalize_request_identity",
-    "render_http_content_type",
 ]

@@ -124,6 +124,23 @@ def test_missing_separator_between_items_is_iterator_drift() -> None:
     assert result.extracted == {"items": [{"label": "Alpha"}, {"label": "Beta"}]}
 
 
+def test_separator_without_following_item_is_preserved_as_iterator_drift() -> None:
+    plan = compile_codec_html(to_codec_html(_separated_template()), cache=False)
+    page = (
+        '<ul class="items"><li class="item">Alpha</li>'
+        '<li class="separator">•</li></ul>'
+    )
+
+    result = assert_extract(plan, page)
+
+    assert result.status == "drift"
+    assert [(item.field, item.kind, item.reason) for item in result.drift] == [
+        ("items", "iterator", "separator_without_following_item"),
+    ]
+    assert result.extracted == {"items": [{"label": "Alpha"}]}
+    assert apply_residual(render(plan, result.extracted), result.residual) == page
+
+
 @pytest.mark.parametrize("separator", [Template(parts=[]), Template(parts=[Hole(field="gap")])])
 def test_separator_requires_a_leading_anchor(separator: Template) -> None:
     template = Template(parts=[

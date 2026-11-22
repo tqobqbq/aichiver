@@ -17,10 +17,6 @@ def normalize_one_hop_score(value: int | None) -> float | None:
     return None if value is None else normalize_url_score(value)
 
 
-def normalize_url_uncertainty(value: int) -> float:
-    return normalize_url_score(value)
-
-
 def clamp_unit_interval(value: float) -> float:
     return max(0.0, min(1.0, value))
 
@@ -43,6 +39,5 @@ __all__ = [
     "clamp_unit_interval",
     "normalize_one_hop_score",
     "normalize_url_score",
-    "normalize_url_uncertainty",
     "unit_to_url_score",
 ]

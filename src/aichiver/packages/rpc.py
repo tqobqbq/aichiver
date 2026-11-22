@@ -10,7 +10,6 @@ from sqlalchemy.sql import Executable
 from site_package_sdk import FetchedResponse
 
 from aichiver.capture.politeness.policy import DirectRateLimits
-from aichiver.crawl.blacklist import ApexBlacklist
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
 from aichiver.packages.context.archive import DirectArchive
@@ -37,21 +36,17 @@ def register(name: str):
 class RunScope:
     """Execute one call's SDK requests against its host operation context."""
 
-    def __init__(self, token: int, context: object, cancellation: object) -> None:
-        self.token = token
+    def __init__(self, context: object, cancellation: object) -> None:
         self.context = context
         self.cancellation = cancellation
 
-    def call(self, method: str, args: tuple, kwargs: dict, token: object) -> object:
-        if token != self.token:
-            raise PackageContractError("SDK request belongs to a finished package call")
+    def call(self, method: str, args: tuple, kwargs: dict) -> object:
         self.cancellation.raise_if_cancelled()
         endpoint = ENDPOINTS.get(method)
         if endpoint is None:
             raise PackageContractError(f"unknown host function: {method}")
         invoke = lambda: endpoint(self.context, *args, **kwargs)
-        stages = getattr(self.context, "stages", None)
-        return invoke() if stages is None else stages.call(method, invoke)
+        return self.context.stages.call(method, invoke)
 
 
 def _delegate(name: str, implementation: Callable, *, owner: str | None = None) -> None:
@@ -68,12 +63,11 @@ for _owner, (_implementation, _methods) in {
     "http": (DirectHttpClient, ("get", "post", "get_cookies", "set_cookies")),
     "auth": (DirectAuth, ("list_accounts", "get_credentials", "set_credentials", "get_cookies", "set_cookies", "delete_account")),
     "browser": (DirectBrowserClient, ("fetch",)),
-    "archive": (DirectArchive, ("store", "read", "read_artifact", "stage_failure")),
-    "urls": (DirectUrls, ("submit", "submit_many", "submit_discovered_html", "get_states", "update_scores", "suppress", "unsuppress", "stage_page_reward_observation")),
+    "archive": (DirectArchive, ("store", "read", "store_artifact", "read_artifact", "stage_failure")),
+    "urls": (DirectUrls, ("resolve_apex", "submit", "submit_many", "submit_discovered", "get_states", "update_scores", "suppress", "unsuppress", "stage_page_prediction")),
     "periodic": (DirectPeriodicControl, ("get", "list", "register", "unregister", "enable", "disable")),
     "packages": (DirectPackages, ("can_admit_url",)),
-    "url_blacklist": (ApexBlacklist, ("matches",)),
-    "learning": (OperationLearning, ("predict_page", "predict_links_batch", "status_lineage")),
+    "learning": (OperationLearning, ("predict_page", "status_lineage")),
 }.items():
     for _method in _methods:
         _delegate(f"{_owner}.{_method}", getattr(_implementation, _method))
@@ -136,19 +130,6 @@ def scalars(context, statement: str | Executable, parameters: Mapping[str, Any] 
         return list(result)
     finally:
         result.close()
-
-
-@register("archive.store_artifact")
-def store_artifact(context, data: bytes) -> int:
-    """Store content-deduplicated bytes and return their Artifact ID.
-
-    Example: artifact_id = archive.store_artifact(response.body).
-    Persist identity, media type and acquisition facts in your business tables;
-    archive.read_artifact(artifact_id) reads bytes without a URL or Capture.
-    The Artifact row commits before this SDK call returns in normal runtime;
-    validation and lifecycle prepare keep it in their enclosing transaction.
-    """
-    return context.store_artifact(data)
 
 
 @register("urls.stage_fetch_observation")

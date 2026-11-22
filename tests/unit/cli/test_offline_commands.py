@@ -77,7 +77,7 @@ def test_schema_reset_refuses_to_run_when_serve_owns_leadership(
     reset = MagicMock()
     monkeypatch.setattr(sys, "argv", ["aichiver", "reset-local-schema", "--i-understand-data-loss"])
     monkeypatch.setattr("aichiver.infra.postgres_locks.CoordinatorLeadership.acquire", server_is_running)
-    monkeypatch.setattr("aichiver.cli.operator_commands.run_reset_local_schema", reset)
+    monkeypatch.setattr("aichiver.cli.offline_commands.run_reset_local_schema", reset)
 
     with pytest.raises(SystemExit) as raised:
         main()
@@ -87,7 +87,8 @@ def test_schema_reset_refuses_to_run_when_serve_owns_leadership(
     assert json.loads(capsys.readouterr().out)["error_kind"] == "maintenance_unavailable"
 
 
-def test_replay_capture_remains_an_offline_read(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+@pytest.mark.parametrize("payload", [b"<html>archived</html>", b"\x82\xa0\x82\xa2", b"\x00\xff\x80"])
+def test_replay_capture_remains_an_offline_read(monkeypatch: pytest.MonkeyPatch, capsysbinary, payload) -> None:
     db = object()
     from types import SimpleNamespace
     selection = SimpleNamespace(capture=SimpleNamespace(error_kind=None))
@@ -106,13 +107,36 @@ def test_replay_capture_remains_an_offline_read(monkeypatch: pytest.MonkeyPatch,
     )
     monkeypatch.setattr(
         "aichiver.archive.replay.capture_lookup.read_decoded_selection_bytes",
-        lambda chosen, *, storage: b"<html>archived</html>" if (chosen, storage) == (selection, "storage") else b"",
+        lambda chosen, *, storage: payload if (chosen, storage) == (selection, "storage") else b"",
     )
 
     main()
 
     assert lookups == [(db, {"capture_kind": "get", "capture_id": 7})]
-    assert capsys.readouterr().out == "<html>archived</html>"
+    assert capsysbinary.readouterr().out == payload
+
+
+@pytest.mark.parametrize("payload", [b"\x82\xa0\x82\xa2", b"\x00\xff\x80"])
+def test_replay_capture_writes_original_bytes_and_reports_their_size(monkeypatch, tmp_path, capsys, payload):
+    selection = SimpleNamespace(capture=SimpleNamespace(error_kind=None))
+    output = tmp_path / "nested" / "capture.bin"
+
+    @contextmanager
+    def sessions():
+        yield object()
+
+    monkeypatch.setattr(sys, "argv", [
+        "aichiver", "replay-capture", "--id", "7", "--output", str(output),
+    ])
+    monkeypatch.setattr("aichiver.db.session.SessionLocal", sessions)
+    monkeypatch.setattr("aichiver.archive.artifacts.factory.build_artifact_storage", lambda: "storage")
+    monkeypatch.setattr("aichiver.archive.replay.capture_lookup.capture_selection", lambda *_args, **_kwargs: selection)
+    monkeypatch.setattr("aichiver.archive.replay.capture_lookup.read_decoded_selection_bytes", lambda *_args, **_kwargs: payload)
+
+    main()
+
+    assert output.read_bytes() == payload
+    assert capsys.readouterr().out == f"# capture -> {output} ({len(payload)} bytes)\n"
 
 
 @pytest.mark.parametrize("variable", ["WEB_CONCURRENCY", "UVICORN_WORKERS"])

@@ -9,7 +9,7 @@ fixed number of statements per batch instead of one round trip per URL.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 from uuid import UUID
@@ -19,9 +19,12 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Executable
 
+from aichiver.db.enums import UrlKind
 from aichiver.db.models import ApexDomain, ContentTypeCode, FullDomain, GetUrl, GetUrlState, PostUrl
+from aichiver.db.models.frontier import FRONTIER_RANK_T2
+from aichiver.db.batching import sql_batches
+from aichiver.db.apex_identity import ensure_apex_ids
 from aichiver.db.codebooks import content_type_code
-from aichiver.db.concurrency import add_or_get_on_conflict
 from aichiver.url_identity import UrlIdentity, url_identity
 
 _RowT = TypeVar("_RowT")
@@ -41,13 +44,13 @@ class UrlIdentityRaceError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class InitialUrlState:
-    """Scores written only when this call inserts the GET URL row itself."""
+    """Frontier facts written only when this call inserts the GET URL row itself."""
 
-    score: int
-    topic_score: int
-    one_hop_score: int | None
-    uncertainty: int
-    discovery_score: int | None = None
+    score: int = 0
+    discovered_kind: UrlKind = UrlKind.PAGE
+    best_parent_pct: int | None = None
+    frontier_rank: int = FRONTIER_RANK_T2
+    admission_propensity: int = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,13 +122,13 @@ def get_or_create_full_domains(
 
     if not identities:
         return []
-    apexes = _get_or_create_apex_domains(
+    apexes = ensure_apex_ids(
         db,
         [identity.apex_hostname for identity in identities],
     )
     keys = [
         (
-            int(_resolved(apexes.get(identity.apex_hostname), "apex domain").id),
+            _resolved(apexes.get(identity.apex_hostname), "apex domain"),
             identity.subdomain,
         )
         for identity in identities
@@ -135,15 +138,16 @@ def get_or_create_full_domains(
     if missing:
         created = _insert_missing(
             db,
-            postgresql_insert(FullDomain)
-            .values(
-                [
+            (
+                postgresql_insert(FullDomain)
+                .values([
                     {"apex_domain_id": apex_domain_id, "subdomain": subdomain}
-                    for apex_domain_id, subdomain in missing
-                ]
-            )
-            .on_conflict_do_nothing(constraint="uq_full_domains_apex_subdomain")
-            .returning(FullDomain),
+                    for apex_domain_id, subdomain in batch
+                ])
+                .on_conflict_do_nothing(constraint="uq_full_domains_apex_subdomain")
+                .returning(FullDomain)
+                for batch in sql_batches(missing)
+            ),
         )
         rows |= {_full_domain_key(row): row for row in created}
         if len(created) < len(missing):
@@ -175,28 +179,6 @@ def resolve_full_domains(
     return [None if key is None else rows.get(key) for key in keys]
 
 
-def _get_or_create_apex_domains(
-    db: Session,
-    hostnames: Sequence[str],
-) -> dict[str, ApexDomain]:
-    rows = _select_apex_domains(db, hostnames)
-    missing = [name for name in dict.fromkeys(hostnames) if name not in rows]
-    if missing:
-        created = _insert_missing(
-            db,
-            postgresql_insert(ApexDomain)
-            .values([{"apex_hostname": name} for name in missing])
-            .on_conflict_do_nothing(constraint="uq_apex_domain_host")
-            .returning(ApexDomain),
-        )
-        rows |= {str(row.apex_hostname): row for row in created}
-        if len(created) < len(missing):
-            rows |= _select_apex_domains(
-                db, [name for name in missing if name not in rows]
-            )
-    return rows
-
-
 def _select_apex_domains(
     db: Session,
     hostnames: Sequence[str],
@@ -205,8 +187,9 @@ def _select_apex_domains(
         return {}
     return {
         str(row.apex_hostname): row
+        for batch in sql_batches(dict.fromkeys(hostnames))
         for row in db.scalars(
-            select(ApexDomain).where(ApexDomain.apex_hostname.in_(set(hostnames)))
+            select(ApexDomain).where(ApexDomain.apex_hostname.in_(batch))
         )
     }
 
@@ -215,28 +198,25 @@ def _select_full_domains(
     db: Session,
     keys: Sequence[tuple[int, str | None]],
 ) -> dict[tuple[int, str | None], FullDomain]:
-    named = {key for key in keys if key[1] is not None}
-    rootless = {apex_id for apex_id, subdomain in keys if subdomain is None}
-    conditions = []
-    if named:
-        conditions.append(
-            tuple_(FullDomain.apex_domain_id, FullDomain.subdomain).in_(named)
-        )
-    if rootless:
-        # A NULL subdomain never matches a tuple IN comparison, so the apex
-        # roots of this batch need their own explicit predicate.
-        conditions.append(
-            and_(
-                FullDomain.apex_domain_id.in_(rootless),
-                FullDomain.subdomain.is_(None),
+    rows = {}
+    for batch in sql_batches(dict.fromkeys(keys)):
+        named = [key for key in batch if key[1] is not None]
+        rootless = [apex_id for apex_id, subdomain in batch if subdomain is None]
+        conditions = []
+        if named:
+            conditions.append(
+                tuple_(FullDomain.apex_domain_id, FullDomain.subdomain).in_(named)
             )
+        if rootless:
+            # NULL never matches tuple IN, so roots keep an explicit predicate.
+            conditions.append(and_(
+                FullDomain.apex_domain_id.in_(rootless), FullDomain.subdomain.is_(None),
+            ))
+        rows.update(
+            (_full_domain_key(row), row)
+            for row in db.scalars(select(FullDomain).where(or_(*conditions)))
         )
-    if not conditions:
-        return {}
-    return {
-        _full_domain_key(row): row
-        for row in db.scalars(select(FullDomain).where(or_(*conditions)))
-    }
+    return rows
 
 
 def _select_get_urls(
@@ -247,19 +227,20 @@ def _select_get_urls(
         return {}
     return {
         _get_url_key(row): row
+        for batch in sql_batches(dict.fromkeys(keys))
         for row in db.scalars(
             select(GetUrl).where(
                 tuple_(
                     GetUrl.full_domain_id,
                     GetUrl.is_https,
                     GetUrl.path_digest,
-                ).in_(set(keys))
+                ).in_(batch)
             )
         )
     }
 
 
-def _insert_missing(db: Session, statement: Executable) -> list[Any]:
+def _insert_missing(db: Session, statements: Iterable[Executable]) -> list[Any]:
     """Insert the domain identities this batch still lacks, returning only new rows.
 
     A suppressed unique conflict is not a failure, so losing one identity to a
@@ -270,7 +251,7 @@ def _insert_missing(db: Session, statement: Executable) -> list[Any]:
     """
 
     with db.begin_nested():
-        return db.scalars(statement).all()
+        return [row for statement in statements for row in db.scalars(statement)]
 
 
 def _full_domain_key(row: FullDomain) -> tuple[int, str | None]:
@@ -302,22 +283,23 @@ def _insert_and_settle(
         for key, creation in zip(keys, creations, strict=True)
     }
     with db.begin_nested():
-        created = db.scalars(
-            postgresql_insert(GetUrl)
-            .values(
-                [
+        created = [
+            row for batch in sql_batches(missing)
+            for row in db.scalars(
+                postgresql_insert(GetUrl)
+                .values([
                     {
                         "full_domain_id": full_domain_id,
                         "is_https": is_https,
                         "path_digest": digest,
                         "path": paths[(full_domain_id, is_https, digest)],
                     }
-                    for full_domain_id, is_https, digest in missing
-                ]
+                    for full_domain_id, is_https, digest in batch
+                ])
+                .on_conflict_do_nothing(constraint="uq_get_urls_identity")
+                .returning(GetUrl)
             )
-            .on_conflict_do_nothing(constraint="uq_get_urls_identity")
-            .returning(GetUrl)
-        ).all()
+        ]
         rows = rows | {_get_url_key(row): row for row in created}
         if len(created) < len(missing):
             rows |= _select_get_urls(db, [key for key in missing if key not in rows])
@@ -346,14 +328,17 @@ def _settle(
                 "URL path digest collision does not match persisted path text"
             )
         resolved.append(PersistedUrl(row=row, inserted=int(row.id) in inserted_ids))
-    existing = [
+    existing = sorted({
         int(persisted.row.id) for persisted in resolved if not persisted.inserted
-    ]
+    })
     if existing:
-        statement = select(GetUrlState.url_id).where(GetUrlState.url_id.in_(existing))
-        if lock_state:
-            statement = statement.order_by(GetUrlState.url_id).with_for_update()
-        present = set(db.scalars(statement))
+        # Sort the complete lock set before batching, not each arbitrary chunk.
+        present = set()
+        for batch in sql_batches(existing):
+            statement = select(GetUrlState.url_id).where(GetUrlState.url_id.in_(batch))
+            if lock_state:
+                statement = statement.order_by(GetUrlState.url_id).with_for_update()
+            present.update(db.scalars(statement))
         orphan = next((url_id for url_id in existing if url_id not in present), None)
         if orphan is not None:
             raise UrlStateMissingError(
@@ -382,12 +367,30 @@ def _state_row(url_id: int, initial: InitialUrlState | None) -> GetUrlState:
     if initial is None:
         return GetUrlState(url_id=url_id)
     return GetUrlState(
-        url_id=url_id,
-        score=initial.score,
-        topic_score=initial.topic_score,
-        one_hop_score=initial.one_hop_score,
-        discovery_score=initial.discovery_score,
-        uncertainty=initial.uncertainty,
+        url_id=url_id, score=initial.score, discovered_kind=initial.discovered_kind,
+        best_parent_pct=initial.best_parent_pct, frontier_rank=initial.frontier_rank,
+        admission_propensity=initial.admission_propensity,
+    )
+
+
+def url_identity_predicates(model: type[GetUrl] | type[PostUrl], identity: UrlIdentity):
+    """Match a canonical identity in a query joined to both domain tables."""
+
+    return (
+        ApexDomain.apex_hostname == identity.apex_hostname,
+        FullDomain.subdomain == identity.subdomain,
+        model.is_https.is_(identity.is_https),
+        model.path_digest == identity.digest,
+        model.path == identity.path,
+    )
+
+
+def _identity_query(db: Session, model: type[GetUrl] | type[PostUrl], identity: UrlIdentity):
+    return (
+        db.query(model)
+        .join(FullDomain, FullDomain.id == model.full_domain_id)
+        .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
+        .filter(*url_identity_predicates(model, identity))
     )
 
 
@@ -399,19 +402,7 @@ def find_get_url_by_identity(
 
     identity = url if isinstance(url, UrlIdentity) else url_identity(url)
     with db.no_autoflush:
-        return (
-            db.query(GetUrl)
-            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
-            .filter(
-                ApexDomain.apex_hostname == identity.apex_hostname,
-                FullDomain.subdomain == identity.subdomain,
-                GetUrl.is_https.is_(identity.is_https),
-                GetUrl.path_digest == identity.digest,
-                GetUrl.path == identity.path,
-            )
-            .one_or_none()
-        )
+        return _identity_query(db, GetUrl, identity).one_or_none()
 
 
 def find_post_url_by_identity(
@@ -424,21 +415,9 @@ def find_post_url_by_identity(
     identity = url if isinstance(url, UrlIdentity) else url_identity(url)
     with db.no_autoflush:
         return (
-            db.query(PostUrl)
-            .join(FullDomain, FullDomain.id == PostUrl.full_domain_id)
-            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
-            .join(
-                ContentTypeCode,
-                ContentTypeCode.id == PostUrl.request_content_type_code,
-            )
-            .filter(
-                ApexDomain.apex_hostname == identity.apex_hostname,
-                FullDomain.subdomain == identity.subdomain,
-                PostUrl.is_https.is_(identity.is_https),
-                PostUrl.path_digest == identity.digest,
-                PostUrl.path == identity.path,
-                ContentTypeCode.name == request_content_type,
-            )
+            _identity_query(db, PostUrl, identity)
+            .join(ContentTypeCode, ContentTypeCode.id == PostUrl.request_content_type_code)
+            .filter(ContentTypeCode.name == request_content_type)
             .one_or_none()
         )
 
@@ -464,7 +443,6 @@ def get_or_create_post_url(db, url: str | UrlIdentity, *, request_content_type: 
                 PostUrl.full_domain_id == full_domain.id,
                 PostUrl.is_https.is_(identity.is_https),
                 PostUrl.path_digest == identity.digest,
-                PostUrl.path == identity.path,
                 PostUrl.request_content_type_code == request_code,
             )
             .with_for_update()
@@ -473,15 +451,22 @@ def get_or_create_post_url(db, url: str | UrlIdentity, *, request_content_type: 
 
     row = lookup()
     if row is None:
-        row = add_or_get_on_conflict(
-            db,
-            PostUrl(
+        row = db.scalars(
+            postgresql_insert(PostUrl)
+            .values(
                 full_domain_id=full_domain.id,
                 is_https=identity.is_https,
                 path_digest=identity.digest,
                 path=identity.path,
                 request_content_type_code=request_code,
-            ),
-            lookup,
+            )
+            .on_conflict_do_nothing(constraint="uq_post_urls_identity")
+            .returning(PostUrl)
+        ).one_or_none()
+        if row is None:
+            row = _resolved(lookup(), "POST URL")
+    if row.path != identity.path:
+        raise UrlIdentityCollisionError(
+            "URL path digest collision does not match persisted path text"
         )
     return row

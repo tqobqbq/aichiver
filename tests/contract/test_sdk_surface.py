@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 from pathlib import Path
 import subprocess
 import sys
@@ -43,7 +44,7 @@ def test_every_declared_sdk_export_is_available():
         assert getattr(sdk, name) is not None
     assert {
         "DefaultSiteScript", "archive", "browser", "current", "db", "http",
-        "learning", "packages", "periodic", "url_blacklist", "urls",
+        "learning", "packages", "periodic", "urls",
         "ProcessUrlResult", "CaptureRef", "HookChain", "template_tree",
         "parse_html", "strict_json_loads", "readable_text_preview",
         "normalize_request_identity",
@@ -51,8 +52,23 @@ def test_every_declared_sdk_export_is_available():
     # Host capabilities are module functions of the current call; there is no ctx.
     assert not {
         "Archive", "HttpClient", "BrowserClient", "Urls", "Learning",
-        "PeriodicControl", "PackageRegistry",
+        "PeriodicControl", "PackageRegistry", "readable_text_and_signal", "LearningFamilyLineage",
+        "normalize_http_body_identity", "render_http_content_type", "url_blacklist",
     } & set(sdk.__all__)
+
+
+def test_async_modules_expose_all_sync_public_functions():
+    from site_package_sdk import aio
+    from site_package_sdk.rpc import RemoteFunction
+
+    for name in aio.__all__:
+        sync = getattr(sdk, name)
+        async_module = getattr(aio, name)
+        functions = {
+            key for key in sync.__all__
+            if isinstance(getattr(sync, key), RemoteFunction) or inspect.isfunction(getattr(sync, key))
+        }
+        assert functions == set(vars(async_module)), name
 
 
 def test_sdk_exposes_reusable_parsing_identity_and_template_tree_tools():

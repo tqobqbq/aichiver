@@ -85,7 +85,7 @@
 
 ### S05：Asset 评分保留了没人使用的扩展参数与结果明细
 
-位置：[asset_scoring.py](../src/aichiver/learning/discovery/asset_scoring.py) 第 38、55、132 行；调用者是 [discovery.py](../src/aichiver/crawl/analysis/discovery.py) 的 `_asset_candidates`。
+位置：`src/aichiver/learning/discovery/asset_scoring.py`（审计时路径；2026-10-24 已移除） 第 38、55、132 行；调用者是 [discovery.py](../src/aichiver/crawl/analysis/discovery.py) 的 `_asset_candidates`。
 
 所有生产调用都省略 `estimated_bytes`，因此 `_size_penalty` 及该参数的验证只由测试触发。`AssetScore` 返回八个字段，生产只读取 `.score`；`raw_score`、各分项与 `scorer_version` 没有业务消费者。其 `__post_init__` 还重新 clamp，验证刚刚由同一函数算出的结果。
 
@@ -114,12 +114,12 @@
 
 ### S08：Replay/Archive 层重复校验参数和验证器自己的返回值
 
-位置：[capture_lookup/selection.py](../src/aichiver/archive/replay/capture_lookup/selection.py) 第 38、119、252 行；[queries.py](../src/aichiver/archive/replay/capture_lookup/queries.py) 的 `_candidate_ids`；[archive/queries.py](../src/aichiver/archive/queries.py) 第 97 行。
+位置：[capture_lookup/selection.py](../src/aichiver/archive/replay/capture_lookup/selection.py) 第 38、119、252 行；历史文件 `capture_lookup/queries.py`（2026-11-03 已合并）的 `_candidate_ids`；[archive/queries.py](../src/aichiver/archive/queries.py) 第 97 行。
 
 - HTTP 已约束的 limit、integer id、时间参数又在内部 selection/query 层检查；nearest 查询和 `_candidate_ids` 重复检查同一时间值。应明确入口 owner，只做一次参数检查。
 - `validate_archive_selection` 检查按指定 kind/id 查询出的 selection 是否仍为同一个 kind/id；[package_render.py](../src/aichiver/api/package_render.py) 第 151 行再次做相同自证。删除这一部分，保留 Capture 是否属于请求 URL 的实际关联检查。
 - `response_status` 对已经 graph 验证的状态码重新检查类型/范围，异常值静默回退 200。保留业务允许的 `None → 200` 即可；`response_content_type` 只是单字段 getter，可内联。
-- [validation.py](../src/aichiver/archive/replay/capture_lookup/validation.py) 第 8 行 `capture_second` 同时接受对象或整数，但当前业务调用传的是 Capture 对象。收敛一种签名，取消 `getattr` 猜测。
+- 历史文件 `capture_lookup/validation.py`（2026-11-03 已合并）第 8 行 `capture_second` 同时接受对象或整数，但当前业务调用传的是 Capture 对象。收敛一种签名，取消 `getattr` 猜测。
 - [persistence/graph.py](../src/aichiver/archive/persistence/graph.py) 第 160 行 `artifact_is_complete` 重查 ORM UUID、int、bool 类型。删除数据库已保证的类型检查，保留缺关联行、locator 指向、packfile 已写范围、URL 重建和内容语义检查。
 
 这一组适合做“边界 → 查询 → graph → 消费者”的一次性清理。不能仅搜索 `validate` 后批量删除，graph 检查与内部类型自证的职责不同。

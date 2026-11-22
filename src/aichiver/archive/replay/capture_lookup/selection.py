@@ -1,157 +1,121 @@
-"""Public replay selection and payload read operations."""
+"""Verified Capture selection and retained payload reads."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import select, union_all
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.selectable import Subquery
 
-from aichiver.artifact_identity import artifact_content_key
-from aichiver.http_content_encoding import decode_http_body
-from aichiver.db.models import GetCapture, PostCapture
-from aichiver.request_identity import NormalizedRequestIdentity
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
+from aichiver.archive.persistence.graph import (
+    CAPTURE_MODELS, CaptureGraph, load_capture_graphs, validate_capture_graph,
+)
+from aichiver.artifact_identity import artifact_content_key
+from aichiver.capture_identity import capture_finished_at, capture_second_boundary
+from aichiver.db.models import Artifact, FullDomain, GetCapture, GetUrl, PostCapture, PostUrl
 from aichiver.db.url_persistence import find_get_url_by_identity, find_post_url_by_identity
+from aichiver.http_content_encoding import decode_http_body
+from aichiver.http_content_type import split_response_content_type_identity
+from aichiver.request_identity import NormalizedRequestIdentity
+from aichiver.time import PROJECT_EPOCH_UNIX_SECOND, PROJECT_HORIZON_UNIX_SECOND, unix_seconds
 from aichiver.url_identity import url_identity
 
-from aichiver.archive.persistence.graph import load_capture_graphs
 
-from .graph import (
-    _select_nearest_graph,
-    _selection_from_graph,
-)
-from .models import (
-    ReplayGraphError,
-    ReplaySelection,
-    ReplayStorageError,
-)
-from .queries import _candidate_ids, _exact_request_artifact
-from .validation import (
-    _validate_target_second,
-)
+class ReplayStorageError(RuntimeError):
+    """A selected archive graph or its immutable payload is unavailable."""
+
+
+class ReplayGraphError(ReplayStorageError):
+    """The nearest Capture exists but its required graph is incomplete."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReplaySelection:
+    kind: str
+    capture: GetCapture | PostCapture
+    url: GetUrl | PostUrl
+    artifact: Artifact | None
+    original_url: str
+    capture_second: int
+    response_content_type: str
+    request_artifact: Artifact | None = None
+    request_content_type: str | None = None
+    response_content_encoding: str | None = None
 
 
 def capture_selection(
-    db: Session,
-    *,
-    capture_kind: str,
-    capture_id: int,
+    db: Session, *, capture_kind: str, capture_id: int,
 ) -> ReplaySelection | None:
     """Load and verify one complete Capture graph by its durable identity."""
+    return _load_selections(db, capture_kind, [capture_id]).get(capture_id)
 
-    if capture_kind == "get":
-        ids = (
-            select(GetCapture.id.label("capture_id"))
-            .where(GetCapture.id == capture_id)
-            .subquery("selected_get_capture")
-        )
-        graphs = load_capture_graphs(db, "get", ids)
-    elif capture_kind == "post":
-        ids = (
-            select(PostCapture.id.label("capture_id"))
-            .where(PostCapture.id == capture_id)
-            .subquery("selected_post_capture")
-        )
-        graphs = load_capture_graphs(db, "post", ids)
-    else:
-        raise ValueError("capture kind must be get or post")
-    if not graphs:
-        return None
-    return _selection_from_graph(graphs[0], expected_url=None)
 
 def capture_selections(
-    db: Session,
-    *,
-    capture_kind: str,
-    capture_ids: Iterable[int],
+    db: Session, *, capture_kind: str, capture_ids: Iterable[int],
 ) -> list[ReplaySelection]:
-    """Load a small, caller-ordered set of complete Capture graphs.
-
-    This is the batch counterpart to :func:`capture_selection` for bounded
-    public list views.  Every requested identity must still exist and verify;
-    a missing row is treated as an incomplete graph so callers never publish
-    a partially verified page.
-    """
-
+    """Load a caller-ordered set, rejecting missing or incomplete graphs."""
     ids = list(capture_ids)
     if not ids:
         return []
-
-    if capture_kind == "get":
-        model = GetCapture
-    elif capture_kind == "post":
-        model = PostCapture
-    else:
-        raise ValueError("capture kind must be get or post")
-    selected_ids = (
-        select(model.id.label("capture_id"))
-        .where(model.id.in_(ids))
-        .subquery(f"selected_{capture_kind}_captures")
-    )
-    selections = [
-        _selection_from_graph(graph, expected_url=None)
-        for graph in load_capture_graphs(db, capture_kind, selected_ids)
-    ]
-    by_id = {int(selection.capture.id): selection for selection in selections}
+    by_id = _load_selections(db, capture_kind, ids)
     if any(capture_id not in by_id for capture_id in ids):
         raise ReplayGraphError(
             f"one or more requested {capture_kind} capture graphs are incomplete"
         )
     return [by_id[capture_id] for capture_id in ids]
 
+
+def _load_selections(
+    db: Session, kind: str, capture_ids: list[int],
+) -> dict[int, ReplaySelection]:
+    model = CAPTURE_MODELS[kind][0]
+    selected_ids = (
+        select(model.id.label("capture_id"))
+        .where(model.id.in_(capture_ids))
+        .subquery(f"selected_{kind}_captures")
+    )
+    return {
+        int(graph.capture.id): _selection_from_graph(graph, expected_url=None)
+        for graph in load_capture_graphs(db, kind, selected_ids)
+    }
+
+
 def latest_capture_selection(
     db: Session, *, capture_kind: str, url_id: int,
     request_artifact_id: int | None = None,
 ) -> ReplaySelection | None:
     """Read the latest request-specific Capture and its graph in one statement."""
-    model = GetCapture if capture_kind == "get" else PostCapture
+    model = CAPTURE_MODELS[capture_kind][0]
     predicates = (model.url_id == url_id,)
     if capture_kind == "post":
         predicates += (PostCapture.request_artifact_id == request_artifact_id,)
-    ids = _candidate_ids(model, predicates, None)
-    graphs = load_capture_graphs(db, capture_kind, ids)
+    graphs = load_capture_graphs(db, capture_kind, _candidate_ids(model, predicates, None))
     return _selection_from_graph(graphs[0], expected_url=None) if graphs else None
 
 
-def nearest_get_capture(
-    db: Session,
-    url: str,
-    target_second: int | None,
-) -> ReplaySelection | None:
-    if target_second is not None:
-        _validate_target_second(target_second)
+def nearest_get_capture(db: Session, url: str, target_second: int) -> ReplaySelection | None:
     identity = url_identity(url)
-    original_url = identity.canonical_url
     url_row = find_get_url_by_identity(db, identity)
     if url_row is None:
         return None
     candidate_ids = _candidate_ids(
-        GetCapture,
-        (GetCapture.url_id == int(url_row.id),),
-        target_second,
+        GetCapture, (GetCapture.url_id == int(url_row.id),), target_second,
     )
-    graphs = load_capture_graphs(db, "get", candidate_ids)
-    selected = _select_nearest_graph(graphs, target_second)
+    selected = _select_nearest_graph(load_capture_graphs(db, "get", candidate_ids), target_second)
     return (
-        _selection_from_graph(
-            selected,
-            expected_url=original_url,
-            probe_candidate_count=len(graphs),
-        )
-        if selected is not None
-        else None
+        _selection_from_graph(selected, expected_url=identity.canonical_url)
+        if selected is not None else None
     )
 
+
 def nearest_post_capture(
-    db: Session,
-    url: str,
-    request: NormalizedRequestIdentity,
-    target_second: int,
+    db: Session, url: str, request: NormalizedRequestIdentity, target_second: int,
 ) -> ReplaySelection | None:
-    _validate_target_second(target_second)
     identity = url_identity(url)
-    original_url = identity.canonical_url
     url_row = find_post_url_by_identity(db, identity, request.content_type)
     if url_row is None:
         return None
@@ -160,39 +124,126 @@ def nearest_post_capture(
         return None
     candidate_ids = _candidate_ids(
         PostCapture,
-        (
-            PostCapture.request_artifact_id == int(request_artifact.id),
-            PostCapture.url_id == int(url_row.id),
-        ),
+        (PostCapture.request_artifact_id == int(request_artifact.id),
+         PostCapture.url_id == int(url_row.id)),
         target_second,
     )
-    graphs = load_capture_graphs(db, "post", candidate_ids)
-    selected = _select_nearest_graph(graphs, target_second)
+    selected = _select_nearest_graph(load_capture_graphs(db, "post", candidate_ids), target_second)
     return (
-        _selection_from_graph(
-            selected,
-            expected_url=original_url,
-            probe_candidate_count=len(graphs),
-        )
-        if selected is not None
-        else None
+        _selection_from_graph(selected, expected_url=identity.canonical_url)
+        if selected is not None else None
     )
+
+
+def domain_capture_ids(
+    db: Session, *, capture_kind: str, apex_domain_id: int,
+    max_capture_id: int | None, limit: int,
+) -> list[int]:
+    """Read newest-first domain candidates without inspecting unselected graphs."""
+    capture, url = CAPTURE_MODELS[capture_kind]
+    statement = (
+        select(capture.id)
+        .join(url, url.id == capture.url_id)
+        .join(FullDomain, FullDomain.id == url.full_domain_id)
+        .where(FullDomain.apex_domain_id == apex_domain_id)
+    )
+    if max_capture_id is not None:
+        statement = statement.where(capture.id <= max_capture_id)
+    return list(db.scalars(statement.order_by(capture.id.desc()).limit(limit)))
+
+
+def _exact_request_artifact(db: Session, body: bytes) -> Artifact | None:
+    return (
+        db.query(Artifact)
+        .filter(Artifact.content_key == artifact_content_key(body))
+        .one_or_none()
+    )
+
+
+def _candidate_ids(
+    model: type[GetCapture] | type[PostCapture],
+    identity_predicates: tuple[ColumnElement[bool], ...],
+    target_second: int | None,
+) -> Subquery:
+    """Build one/two bounded index probes, to be outer-joined in one statement."""
+    if target_second is None or target_second > PROJECT_HORIZON_UNIX_SECOND:
+        return (
+            select(model.id.label("capture_id"))
+            .where(*identity_predicates)
+            .order_by(model.id.desc())
+            .limit(1)
+            .subquery("latest_capture")
+        )
+    if target_second < PROJECT_EPOCH_UNIX_SECOND:
+        return (
+            select(model.id.label("capture_id"))
+            .where(*identity_predicates)
+            .order_by(model.id.asc())
+            .limit(1)
+            .subquery("earliest_capture")
+        )
+    boundary = capture_second_boundary(target_second - PROJECT_EPOCH_UNIX_SECOND)
+    left = (
+        select(model.id.label("capture_id"))
+        .where(*identity_predicates, model.id < boundary)
+        .order_by(model.id.desc())
+        .limit(1)
+    )
+    right = (
+        select(model.id.label("capture_id"))
+        .where(*identity_predicates, model.id >= boundary)
+        .order_by(model.id.asc())
+        .limit(1)
+    )
+    return union_all(left, right).subquery("nearest_capture_candidates")
+
+
+def _select_nearest_graph(candidates: list[CaptureGraph], target_second: int) -> CaptureGraph | None:
+    def nearest_key(graph: CaptureGraph) -> tuple[int, int]:
+        second = unix_seconds(capture_finished_at(graph.capture.id))
+        return abs(second - target_second), second
+
+    return min(candidates, key=nearest_key, default=None)
+
+
+def _selection_from_graph(graph: CaptureGraph, *, expected_url: str | None) -> ReplaySelection:
+    try:
+        original_url, second = validate_capture_graph(graph, expected_url=expected_url)
+        content_type, content_encoding = split_response_content_type_identity(graph.response_content_type_name)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ReplayGraphError(
+            f"archived {graph.kind} capture {getattr(graph.capture, 'id', '?')} graph is invalid"
+        ) from exc
+    return ReplaySelection(
+        kind=graph.kind,
+        capture=graph.capture,
+        url=graph.url,
+        artifact=graph.response_artifact,
+        original_url=original_url,
+        capture_second=second,
+        response_content_type=content_type,
+        response_content_encoding=content_encoding,
+        request_artifact=graph.request_artifact,
+        request_content_type=graph.request_content_type_name,
+    )
+
+
+def read_artifact_bytes(artifact: Artifact, *, storage: LocalArtifactStorage) -> bytes:
+    """Read and verify one retained entity, without content decoding."""
+    try:
+        payload = storage.get_bytes(artifact.id, artifact.size_bytes)
+    except OSError as exc:
+        raise ReplayStorageError(f"artifact {artifact.id} payload is unavailable") from exc
+    if artifact_content_key(payload) != artifact.content_key:
+        raise ReplayStorageError(f"artifact {artifact.id} payload digest is invalid")
+    return payload
+
 
 def read_selection_bytes(selection: ReplaySelection, *, storage: LocalArtifactStorage) -> bytes:
     """Read and verify the exact retained entity, without content decoding."""
     if selection.artifact is None:
         raise ReplayStorageError("this failed capture received no response body")
-    try:
-        payload = storage.get_bytes(selection.artifact.id, selection.artifact.size_bytes)
-    except OSError as exc:
-        raise ReplayStorageError(
-            f"archived {selection.kind} capture {selection.capture.id} payload is unavailable"
-        ) from exc
-    if artifact_content_key(payload) != selection.artifact.content_key:
-        raise ReplayStorageError(
-            f"archived {selection.kind} capture {selection.capture.id} payload digest is invalid"
-        )
-    return payload
+    return read_artifact_bytes(selection.artifact, storage=storage)
 
 
 def read_decoded_selection_bytes(selection: ReplaySelection, *, storage: LocalArtifactStorage) -> bytes:
@@ -200,6 +251,7 @@ def read_decoded_selection_bytes(selection: ReplaySelection, *, storage: LocalAr
     return decode_http_body(
         read_selection_bytes(selection, storage=storage), selection.response_content_encoding,
     )
+
 
 def response_status(selection: ReplaySelection) -> int:
     value = selection.capture.http_status

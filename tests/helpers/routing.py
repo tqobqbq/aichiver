@@ -12,9 +12,9 @@ def state(package):
 
 
 def writer(db, package_id, *, state="generating", apex_id=None, operation="repair"):
-    from aichiver.db.models import LlmJob
-    job = LlmJob(target_package_id=package_id, apex_domain_id=apex_id,
-                 operation=operation, state=state)
+    from tests.helpers.authoring import job_with_conversation
+    job = job_with_conversation(db, target_package_id=package_id, apex_domain_id=apex_id,
+                                operation=operation, state=state)
     db.add(job)
     db.flush()
     return job

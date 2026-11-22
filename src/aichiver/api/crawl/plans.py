@@ -6,8 +6,8 @@ from sqlalchemy.orm import Session
 
 from aichiver.api.deps import db_session
 from aichiver.crawl.periodic import plans
+from aichiver.db.list_search import SearchMode
 from aichiver.integer_limits import SIGNED_INT32_MAX
-
 
 router = APIRouter(prefix="/api/crawl-plans", tags=["crawl-plans"])
 
@@ -36,11 +36,14 @@ class CrawlPlanUpdate(BaseModel):
 
 @router.get("")
 def list_crawl_plans(
-    after_id: int | None = None,
+    before_id: int | None = None,
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=2147483647),
+    q: str = Query(default="", max_length=200),
+    match: SearchMode = "exact",
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
-    return plans.list_crawl_plans(db, after_id=after_id, limit=limit)
+    return plans.list_crawl_plans(db, before_id=before_id, limit=limit, offset=offset, q=q.strip(), match=match)
 
 
 @router.patch("/{plan_id}")

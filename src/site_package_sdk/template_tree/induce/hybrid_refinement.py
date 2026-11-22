@@ -10,21 +10,15 @@ from difflib import SequenceMatcher
 from site_package_sdk.template_tree.canon import canon_literal
 from site_package_sdk.template_tree.induce.anchors import (
     _ENVELOPE_INTERIOR_FRACTIONS,
-    _anchor_envelope_templates,
     _common_reference_intervals,
     _conservative_envelope_anchors,
 )
-from site_package_sdk.template_tree.induce.build import _build_template
+from site_package_sdk.template_tree.induce.build import _build_template_within_budget
 from site_package_sdk.template_tree.induce.certification import (
     _candidate_round_trips,
     _hybrid_candidate_key,
     _template_literal_bytes,
     _unique_templates,
-)
-from site_package_sdk.template_tree.induce.lcs import (
-    _LcsBudgetExceeded,
-    _indexed_lcs,
-    _lcs,
 )
 from site_package_sdk.template_tree.induce.models import (
     _EnvelopeAnchor,
@@ -41,7 +35,7 @@ from site_package_sdk.template_tree.induce.structure import (
     _url_patterns,
 )
 from site_package_sdk.template_tree.lex import Tok, tokenize
-from site_package_sdk.template_tree.model import Hole, Template
+from site_package_sdk.template_tree.model import Hole, Template, append_part
 
 _MIN_SAMPLES = 5
 _HYBRID_STRUCTURAL_ATTRS = frozenset({
@@ -53,29 +47,10 @@ _HYBRID_LOCAL_MIN_ANCHOR = 48
 _HYBRID_LOCAL_ANCHOR_LIMIT = 4
 _HYBRID_LOCAL_DOMINANT_PRESENCE = 0.8
 
-def _append_part(parts: list, value: object) -> None:
-    if isinstance(value, str) and parts and isinstance(parts[-1], str):
-        parts[-1] += value
-    elif value != "":
-        parts.append(value)
-
-
-def _hybrid_structural_template(
+def _hybrid_frame(
     pages: list[list[Tok]],
-    urls: list[str],
-    *,
-    refined_gaps: frozenset[int] | None = None,
-    keyed_row: bool = False,
-) -> Template | None:
-    """Build a fine-grained, two-sample-safe structural candidate.
-
-    The conservative envelope intentionally treats each large gap as one rich
-    value. Here the same verified common structural runs are used as outer
-    anchors, while selected gaps are refined into small locally anchored
-    islands. Unrefined content remains a rich hole, so two-page coincidences
-    cannot become runtime anchors and the candidate still goes through the
-    normal raw/serialized self-consistency checks.
-    """
+) -> tuple[list[_EnvelopeAnchor], list[tuple[str, ...]]] | None:
+    """Locate the common outer anchors and gap samples shared by all variants."""
     if len(pages) < 2:
         return None
     token_pages = [[tok.raw for tok in page] for page in pages]
@@ -114,6 +89,19 @@ def _hybrid_structural_template(
         )
         for index in range(1, len(anchors))
     ]
+    return anchors, gap_samples
+
+
+def _hybrid_structural_template(
+    anchors: list[_EnvelopeAnchor],
+    gap_samples: list[tuple[str, ...]],
+    sample_count: int,
+    url_patterns: tuple[str, ...],
+    *,
+    refined_gaps: frozenset[int] | None = None,
+    keyed_row: bool = False,
+) -> Template | None:
+    """Refine selected gaps with an independent naming sequence per variant."""
     keyed_targets: dict[int, dict[str, tuple[_HybridKeyedRow, ...]]] = {}
     if keyed_row:
         keyed_targets = {
@@ -127,8 +115,7 @@ def _hybrid_structural_template(
     namer = _Namer()
     parts: list = []
 
-
-    _append_part(parts, anchors[0].literal)
+    append_part(parts, anchors[0].literal)
     for index, anchor in enumerate(anchors[1:], 1):
         samples = gap_samples[index - 1]
         if keyed_targets:
@@ -146,16 +133,16 @@ def _hybrid_structural_template(
                 else _hybrid_rich_gap(samples, namer)
             )
         for gap_part in gap_parts:
-            _append_part(parts, gap_part)
-        _append_part(parts, anchor.literal)
+            append_part(parts, gap_part)
+        append_part(parts, anchor.literal)
 
     if not any(isinstance(part, Hole) for part in parts):
         return None
     return Template(
         parts=parts,
-        sample_count=len(raw_pages),
-        confidence=round(min(0.8, len(raw_pages) / _MIN_SAMPLES), 3),
-        url_patterns=tuple(_url_patterns(urls)),
+        sample_count=sample_count,
+        confidence=round(min(0.8, sample_count / _MIN_SAMPLES), 3),
+        url_patterns=url_patterns,
     )
 
 
@@ -163,23 +150,29 @@ def _hybrid_structural_templates(
     pages: list[list[Tok]],
     urls: list[str],
     *,
-    dense: Template | None = None,
+    dense: Template | None,
 ) -> list[Template]:
     """Certified dense refinement, gap variants, then one keyed-row variant."""
-    proposed: list[Template | None] = []
-    if len(pages) > 2:
-        if dense is None:
-            dense, _conservative = _anchor_envelope_templates(pages, urls)
-        if dense is not None:
-            refined = _refine_hybrid_envelope(dense, pages)
-            if refined is not None:
-                return [refined]
-    proposed.append(_hybrid_structural_template(pages, urls))
+    if len(pages) > 2 and dense is not None:
+        refined = _refine_hybrid_envelope(dense, pages)
+        if refined is not None:
+            return [refined]
+    frame = _hybrid_frame(pages)
+    if frame is None:
+        return []
+    anchors, gap_samples = frame
+    sample_count = len(pages)
+    url_patterns = tuple(_url_patterns(urls))
+    proposed = [_hybrid_structural_template(anchors, gap_samples, sample_count, url_patterns)]
     proposed.extend(
-        _hybrid_structural_template(pages, urls, refined_gaps=frozenset({index}))
+        _hybrid_structural_template(
+            anchors, gap_samples, sample_count, url_patterns, refined_gaps=frozenset({index})
+        )
         for index in range(1, len(_ENVELOPE_INTERIOR_FRACTIONS) + 2)
     )
-    proposed.append(_hybrid_structural_template(pages, urls, keyed_row=True))
+    proposed.append(_hybrid_structural_template(
+        anchors, gap_samples, sample_count, url_patterns, keyed_row=True
+    ))
     return _unique_templates([template for template in proposed if template is not None])
 
 
@@ -335,11 +328,11 @@ def _compose_hybrid_refinement(
     while index < len(refined.parts):
         replacement = replacements.get(index) if index in selected else None
         if replacement is None:
-            _append_part(parts, refined.parts[index])
+            append_part(parts, refined.parts[index])
             index += 1
             continue
         for part in copy.deepcopy(replacement.parts):
-            _append_part(parts, part)
+            append_part(parts, part)
         index = replacement.end
     refined.parts = parts
     return refined
@@ -364,24 +357,13 @@ def _hybrid_local_template(
     pages = [tokenize(sample) for sample in samples]
     candidates: list[Template] = []
     for allow_iterators in (True, False):
-        try:
-            candidate = _build_template(
-                pages,
-                [],
-                "region",
-                allow_iterators=allow_iterators,
-                lcs=_indexed_lcs,
-                structural_choices=False,
-            )
-        except _LcsBudgetExceeded:
-            candidate = _build_template(
-                pages,
-                [],
-                "region",
-                allow_iterators=allow_iterators,
-                lcs=_lcs,
-                structural_choices=False,
-            )
+        candidate = _build_template_within_budget(
+            pages,
+            [],
+            "region",
+            allow_iterators=allow_iterators,
+            structural_choices=False,
+        )
         if _template_literal_bytes(candidate) > 0:
             candidates.append(candidate)
     keyed = _hybrid_keyed_rows_template(samples, pages=pages)
@@ -433,26 +415,14 @@ def _hybrid_structural_split_template(samples: tuple[str, ...]) -> Template | No
         prefix_pages = [tokenize(prefix) for prefix in prefixes]
         for allow_iterators in (True, False):
             namer = _Namer()
-            try:
-                prefix = _build_template(
-                    prefix_pages,
-                    [],
-                    "region-prefix",
-                    allow_iterators=allow_iterators,
-                    lcs=_indexed_lcs,
-                    namer=namer,
-                    structural_choices=False,
-                )
-            except _LcsBudgetExceeded:
-                prefix = _build_template(
-                    prefix_pages,
-                    [],
-                    "region-prefix",
-                    allow_iterators=allow_iterators,
-                    lcs=_lcs,
-                    namer=namer,
-                    structural_choices=False,
-                )
+            prefix = _build_template_within_budget(
+                prefix_pages,
+                [],
+                "region-prefix",
+                allow_iterators=allow_iterators,
+                namer=namer,
+                structural_choices=False,
+            )
             if not _hybrid_has_dominant_optional_value(prefix):
                 continue
             parts = [*prefix.parts, literal]
@@ -604,25 +574,25 @@ def _hybrid_keyed_rows_gap(
         )
         if any(prefixes):
             for part in _hybrid_gap_parts(prefixes, namer):
-                _append_part(parts, part)
-        _append_part(parts, rows[0].left)
+                append_part(parts, part)
+        append_part(parts, rows[0].left)
         values = tuple(row.value for row in rows)
         if len(set(values)) == 1:
-            _append_part(parts, values[0])
+            append_part(parts, values[0])
         else:
-            _append_part(parts, Hole(
+            append_part(parts, Hole(
                 field=namer.name(label),
                 kind="var",
                 content_kind="atomic",
                 samples=values,
                 presence=_sample_presence(values),
             ))
-        _append_part(parts, rows[0].right)
+        append_part(parts, rows[0].right)
         cursors = ends
     suffixes = tuple(sample[cursor:] for sample, cursor in zip(samples, cursors, strict=True))
     if any(suffixes):
         for part in _hybrid_gap_parts(suffixes, namer):
-            _append_part(parts, part)
+            append_part(parts, part)
     return parts
 
 
@@ -825,7 +795,7 @@ def _hybrid_island_parts(samples: tuple[str, ...], namer: _Namer) -> list:
             ))
         left_anchor = "".join(token.raw for token in left[left_start:left_index])
         right_anchor = "".join(token.raw for token in left[left_index + 1:left_end])
-        _append_part(parts, left_anchor)
+        append_part(parts, left_anchor)
         values = (left[left_index].raw.strip(), right[right_index].raw.strip())
         parts.append(Hole(
             field=namer.name(left[left_index].name or "value"),
@@ -834,7 +804,7 @@ def _hybrid_island_parts(samples: tuple[str, ...], namer: _Namer) -> list:
             samples=values,
             presence=_sample_presence(values),
         ))
-        _append_part(parts, right_anchor)
+        append_part(parts, right_anchor)
         left_cursor, right_cursor = left_end, right_end
     suffix = (
         "".join(token.raw for token in left[left_cursor:]),

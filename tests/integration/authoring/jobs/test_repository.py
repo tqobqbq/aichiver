@@ -1,5 +1,5 @@
 from __future__ import annotations
-from tests.helpers.routing import route, state
+from tests.helpers.routing import state
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -10,11 +10,9 @@ import time
 import pytest
 from sqlalchemy import func, select, text
 
-from aichiver.db.models import ApexDomain, CrawlPlan, LlmJob, SiteAiPackage
-from aichiver.packages.source.contracts import RuntimeSnapshot
-from aichiver.packages.environment import _activate as activate
+from aichiver.db.models import ApexDomain, CrawlPlan, AuthoringWorkflow, SiteAiPackage
 from aichiver.packages.deletion import delete_package_facts
-from aichiver.authoring.state import WorkflowConflict
+from aichiver.authoring.state import ClaimToken, WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
 
 
@@ -99,7 +97,7 @@ def test_row_locks_admit_one_unfinished_writer_per_apex_and_package(
             with pytest.raises(WorkflowConflict, match=message):
                 pending.result(timeout=5)
     with sessions() as db:
-        assert db.scalar(select(func.count()).select_from(LlmJob)) == 1
+        assert db.scalar(select(func.count()).select_from(AuthoringWorkflow)) == 1
 
 
 def test_reclaimed_job_rejects_the_stale_epoch(sessions):
@@ -128,6 +126,57 @@ def _review_job(sessions):
         review = store.mark_awaiting_review(token, "a" * 40)
         db.commit()
         return review
+
+
+@pytest.mark.parametrize("method,source,target", [
+    ("mark_validating", "generating", "validating"),
+    ("request_validation_repair", "generating", "generating"),
+    ("request_validation_repair", "validating", "generating"),
+    ("require_manual_review", "awaiting_review", "awaiting_review"),
+    ("rollback_activation", "publishing", "generating"),
+])
+def test_named_transitions_reject_stale_epochs_and_wrong_states(sessions, method, source, target):
+    job = _review_job(sessions)
+    arguments = {
+        "mark_validating": ("b" * 40, []), "request_validation_repair": (),
+        "require_manual_review": ("review limit reached",), "rollback_activation": ("prepare rolled back",),
+    }[method]
+    with sessions() as db:
+        store = AuthoringJobRepository(db)
+        row = db.get(AuthoringWorkflow, job.job_id)
+        row.state = source
+        db.flush()
+        with pytest.raises(WorkflowConflict):
+            getattr(store, method)(ClaimToken(job.job_id, job.claim_epoch + 1), *arguments)
+        row.state = "queued"
+        db.flush()
+        token = ClaimToken(job.job_id, job.claim_epoch)
+        with pytest.raises(WorkflowConflict):
+            getattr(store, method)(token, *arguments)
+        row.state = source
+        row.review_rounds = 2
+        row.activation_expected_current_package_id = 1
+        row.activation_expected_current_commit_oid = "1" * 40
+        db.flush()
+        after = getattr(store, method)(token, *arguments)
+        assert after.state == target and after.claim_epoch == job.claim_epoch
+        if method == "mark_validating":
+            assert after.candidate_commit_oid == "b" * 40 and after.apex_bindings == []
+        else:
+            assert after.candidate_commit_oid == job.candidate_commit_oid
+        if method == "request_validation_repair":
+            assert after.generation_scene == "validation_repair"
+        if method == "require_manual_review":
+            assert after.manual_review_required and after.resolution == "review limit reached"
+        if method == "rollback_activation":
+            assert after.generation_scene == "activation_repair"
+            assert after.review_instruction == "prepare rolled back"
+            assert after.review_scene is None and after.review_rounds == 0
+            assert after.activation_expected_current_package_id is None
+            assert after.activation_expected_current_commit_oid is None
+        db.rollback()
+    with sessions() as db:
+        assert AuthoringJobRepository(db).get_job(job.job_id) == job
 
 
 def test_concurrent_reviews_cannot_both_change_the_candidate(sessions):
@@ -161,9 +210,8 @@ def test_concurrent_reviews_cannot_both_change_the_candidate(sessions):
         assert after.candidate_commit_oid == job.candidate_commit_oid
 
 
-def test_activation_and_prepare_effects_share_the_callers_transaction(
-    sessions, tmp_path
-):
+@pytest.mark.parametrize("frontend_name", ["console", None])
+def test_activation_and_prepare_effects_share_the_callers_transaction(sessions, frontend_name):
     job = _review_job(sessions)
     with sessions() as db:
         store = AuthoringJobRepository(db)
@@ -175,44 +223,35 @@ def test_activation_and_prepare_effects_share_the_callers_transaction(
         )
         token, _ = store.take_claim(job.job_id)
         db.execute(text("CREATE TABLE prepare_effects (value TEXT NOT NULL)"))
+        db.get(SiteAiPackage, 1).frontend_registered_name = "previous-console"
         db.commit()
-    source = tmp_path / "release"
-    source.mkdir()
-    (source / "router.py").write_text(
-        "def select(url, function_name, kwargs): return None\n"
-    )
-    (source / "lifecycle.py").write_text(
-        "def prepare(): pass\ndef trial(): pass\n"
-    )
-    (source / "frontend.json").write_text(
-        '{"name":"console","static_root":"frontend"}'
-    )
-    snapshot = RuntimeSnapshot(1, source, job.candidate_commit_oid)
-    intent = {
-        "job_id": job.job_id,
-        "claim_epoch": token.epoch,
-        "frontend_name": "console",
-    }
+
+    def activate(db):
+        AuthoringJobRepository(db).activate(
+            job.job_id, token.epoch, package_id=1, commit_oid=job.candidate_commit_oid,
+            frontend_name=frontend_name,
+        )
+
     with sessions() as db:
         db.execute(text("INSERT INTO prepare_effects VALUES ('prepared')"))
-        activate(db, snapshot, intent)
+        activate(db)
         db.rollback()
     with sessions() as db:
         assert db.scalar(text("SELECT count(*) FROM prepare_effects")) == 0
         assert db.get(SiteAiPackage, 1).current_commit_oid == "1" * 40
         assert not (state(db.get(SiteAiPackage, 1)) == "ready")
-        assert db.get(SiteAiPackage, 1).frontend_registered_name is None
-        assert db.get(LlmJob, job.job_id).state == "publishing"
+        assert db.get(SiteAiPackage, 1).frontend_registered_name == "previous-console"
+        assert db.get(AuthoringWorkflow, job.job_id).state == "publishing"
     with sessions() as db:
         db.execute(text("INSERT INTO prepare_effects VALUES ('prepared')"))
-        activate(db, snapshot, intent)
+        activate(db)
         db.commit()
     with sessions() as db:
         assert db.scalar(text("SELECT count(*) FROM prepare_effects")) == 1
         assert db.get(SiteAiPackage, 1).current_commit_oid == job.candidate_commit_oid
         assert (state(db.get(SiteAiPackage, 1)) == "ready")
-        assert db.get(SiteAiPackage, 1).frontend_registered_name == "console"
-        assert db.get(LlmJob, job.job_id).state == "succeeded"
+        assert db.get(SiteAiPackage, 1).frontend_registered_name == frontend_name
+        assert db.get(AuthoringWorkflow, job.job_id).state == "succeeded"
 
 
 def test_delete_waits_for_a_disabled_plan_being_enabled(sessions):

@@ -32,15 +32,6 @@ def test_makefile_keeps_local_runtime_targets_without_docker_targets() -> None:
     assert "app-up:" not in makefile
 
 
-def test_web_search_placeholder_does_not_claim_body_search() -> None:
-    archive_page = (ROOT / "frontend/src/features/archive/Page.tsx").read_text(
-        encoding="utf-8"
-    )
-
-    assert "URL or hostname" in archive_page
-    assert "page text" not in archive_page
-
-
 def test_repository_does_not_define_github_actions_workflows() -> None:
     workflows = ROOT / ".github" / "workflows"
     assert not workflows.exists(), (

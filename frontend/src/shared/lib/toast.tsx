@@ -28,8 +28,8 @@ export const ToastProvider = ({ children }: { children: ReactNode }) => {
     (toast: Omit<Toast, 'id'>) => {
       const id = nextId.current;
       nextId.current += 1;
-      setToasts((current) => [...current.slice(-3), { ...toast, id }]);
-      window.setTimeout(() => dismiss(id), TOAST_LIFETIME_MS);
+      setToasts((current) => [...current, { ...toast, id }]);
+      if (toast.kind === 'success') window.setTimeout(() => dismiss(id), TOAST_LIFETIME_MS);
     },
     [dismiss],
   );
@@ -46,9 +46,9 @@ export const ToastProvider = ({ children }: { children: ReactNode }) => {
   return (
     <ToastContext.Provider value={value}>
       {children}
-      <div className="toast-region" role="status" aria-live="polite">
+      <div className="toast-region">
         {toasts.map((toast) => (
-          <div key={toast.id} className={`toast ${toast.kind}`}>
+          <div key={toast.id} className={`toast ${toast.kind}`} role={toast.kind === 'error' ? 'alert' : 'status'}>
             <div>
               <div className="toast-title">{toast.title}</div>
               {toast.body ? <div className="toast-body">{toast.body}</div> : null}

@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 
 from aichiver.db.codebooks import content_type_code
 from aichiver.db.models import ContentTypeCode
-from aichiver.integer_limits import SIGNED_INT16_MIN
 
 
 @pytest.fixture
@@ -28,10 +27,18 @@ def test_one_id_per_exact_name_including_a_bare_boundary_marker(db: Session) -> 
     marked = content_type_code(db, "multipart/mixed; boundary")
     db.commit()
 
-    assert html == SIGNED_INT16_MIN
-    assert len({html, boundaryless, marked}) == 3
+    assert (html, boundaryless, marked) == (0, 1, 2)
     assert content_type_code(db, "multipart/mixed; boundary") == marked
     assert _names(db) == ["text/html", "multipart/mixed", "multipart/mixed; boundary"]
+
+
+def test_existing_zero_code_does_not_consume_another_sequence_value(db: Session) -> None:
+    assert content_type_code(db, "text/html") == 0
+    db.commit()
+
+    assert content_type_code(db, "text/html") == 0
+    assert content_type_code(db, "text/html") == 0
+    assert content_type_code(db, "application/json") == 1
 
 
 def test_rollback_leaves_no_ghost_id(db: Session) -> None:

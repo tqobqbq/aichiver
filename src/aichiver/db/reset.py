@@ -13,8 +13,10 @@ from aichiver.infra.database_maintenance import migration_bootstrap_lock
 
 def reset_schema(connection: Connection) -> dict[str, object]:
     with migration_bootstrap_lock(connection):
+        _drop_existing_tables(connection)
         with connection.begin():
-            _drop_existing_tables(connection)
+            # Drop the old function after its dependent table defaults are gone.
+            connection.execute(sa.text("DROP FUNCTION IF EXISTS public.aichiver_project_second(timestamptz)"))
             _upgrade_to_head(connection)
     return {"status": "ready", "current_revision": FINAL_SCHEMA_REVISION}
 
@@ -32,13 +34,13 @@ def _drop_existing_tables(connection: Connection) -> None:
     table_names = sorted(inspector.get_table_names())
     preparer = connection.dialect.identifier_preparer
     schema_name = connection.execute(sa.text("SELECT current_schema()")).scalar()
+    connection.rollback()
+    # Packages can own thousands of tables; one transaction would exhaust the
+    # shared lock table, and a half-finished reset is simply rerun.
     for table_name in table_names:
         qualified = _qualified_table(preparer, table_name, schema_name=schema_name)
-        connection.execute(sa.text(f"DROP TABLE IF EXISTS {qualified} CASCADE"))
-    # Drop the old function after its dependent table defaults are gone.
-    connection.execute(
-        sa.text("DROP FUNCTION IF EXISTS public.aichiver_project_second(timestamptz)")
-    )
+        with connection.begin():
+            connection.execute(sa.text(f"DROP TABLE IF EXISTS {qualified} CASCADE"))
 
 
 def _qualified_table(

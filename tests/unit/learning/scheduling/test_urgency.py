@@ -23,7 +23,7 @@ PARAMETERS = UrgencyParameters(
 def _state(**overrides: object) -> UrlUrgencyState:
     values: dict[str, object] = {
         "score": 100,
-        "uncertainty": 0,
+        "epistemic": 0,
         "processing_completed_count": 0,
         "last_processing_attempted_at": 0,
         "last_fetch_attempted_at": None,
@@ -38,7 +38,7 @@ def test_never_processed_url_always_receives_maximum_urgency() -> None:
         last_processing_attempted_at=None,
         last_fetch_attempted_at=99,
         score=-32_768,
-        uncertainty=-32_768,
+        epistemic=0,
     )
     assert fetch_urgency(state, PARAMETERS) == PARAMETERS.urgency_max
     assert fetch_urgency(state, replace(PARAMETERS, urgency_scale=0.0)) == PARAMETERS.urgency_max
@@ -47,18 +47,18 @@ def test_never_processed_url_always_receives_maximum_urgency() -> None:
 def test_fetch_urgency_uses_interest_age_interval_and_fixed_point_scale() -> None:
     assert fetch_urgency(_state(), PARAMETERS) == 1_000
     assert fetch_urgency(_state(score=0), PARAMETERS) == 100
-    assert fetch_urgency(_state(score=0, uncertainty=100), PARAMETERS) == 550
+    assert fetch_urgency(_state(score=0, epistemic=200), PARAMETERS) == 550
 
 
-def test_score_and_uncertainty_are_clamped_at_read_time() -> None:
+def test_score_and_epistemic_saturate_at_read_time() -> None:
     assert fetch_urgency(_state(score=32_767), PARAMETERS) == fetch_urgency(
         _state(score=100),
         PARAMETERS,
     )
     assert fetch_urgency(
-        _state(score=-32_768, uncertainty=32_767),
+        _state(score=-32_768, epistemic=32_767),
         PARAMETERS,
-    ) == fetch_urgency(_state(score=0, uncertainty=100), PARAMETERS)
+    ) == fetch_urgency(_state(score=0, epistemic=200), PARAMETERS)
 
 
 def test_more_completed_processing_monotonically_reduces_urgency() -> None:
@@ -98,7 +98,7 @@ def test_fixed_point_urgency_is_bounded_and_repeatable() -> None:
 def test_failure_facts_are_structurally_excluded_from_urgency_inputs() -> None:
     assert {field.name for field in fields(UrlUrgencyState)} == {
         "score",
-        "uncertainty",
+        "epistemic",
         "processing_completed_count",
         "last_processing_attempted_at",
         "last_fetch_attempted_at",

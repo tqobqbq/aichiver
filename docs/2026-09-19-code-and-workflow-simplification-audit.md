@@ -166,7 +166,7 @@ flowchart TD
 | [Makefile](../Makefile)，第 50、75 行 | AICHIVER_LOCAL_READINESS_MODE 没有读取者 | 删除无效环境赋值 |
 | [db/models/console.py](../src/aichiver/db/models/console.py)，第 41、50 行 | PostgreSQL-only 模型还带 sqlite_where | 删除 SQLite 方言参数，保留 PostgreSQL partial unique index |
 | [db/models/captures.py](../src/aichiver/db/models/captures.py) | sqlalchemy.text 未使用 | 删除导入 |
-| [cli/operator_commands.py](../src/aichiver/cli/operator_commands.py) | `_redact_secret_values` 导入未使用 | 删除导入，保留实际脱敏路径 |
+| `src/aichiver/cli/operator_commands.py`（后续已合并） | `_redact_secret_values` 导入未使用 | 删除导入，保留实际脱敏路径 |
 | [frontier/runner.py](../src/aichiver/crawl/frontier/runner.py) | sqlalchemy.update 未使用 | 删除导入 |
 
 这些属于可直接清理项，不需要增加兼容 alias 或 deprecated 配置。
@@ -185,7 +185,7 @@ flowchart TD
 
 ### 10. 合并规模统计并按需或短时缓存
 
-**证据：** [readiness.py](../src/aichiver/application/platform/readiness.py) 第 84 行 `_build_readiness_snapshot` 即使 light 模式仍对 GET/状态进行精确全表计数，另查 suppression 和治理计数。[api/overview.py](../src/aichiver/api/overview.py) 第 26 行先调用它，又调用 [frontier_queue_summary](../src/aichiver/application/platform/overview.py) 重复统计同一批表；抓取页 [frontier_summary](../src/aichiver/crawl/frontier/operator.py) 也独立计数。[App.tsx](../frontend/src/app/App.tsx) 第 28、55、61 行每 30 秒失效当前路由全部 query。
+**证据：** [readiness.py](../src/aichiver/application/platform/readiness.py) 第 84 行 `_build_readiness_snapshot` 即使 light 模式仍对 GET/状态进行精确全表计数，另查 suppression 和治理计数。[api/overview.py](../src/aichiver/api/overview.py) 第 26 行先调用它，又调用 `application/platform/overview.py:frontier_queue_summary`（后续已删除该层） 重复统计同一批表；抓取页 [frontier_summary](../src/aichiver/crawl/frontier/operator.py) 也独立计数。[App.tsx](../frontend/src/app/App.tsx) 第 28、55、61 行每 30 秒失效当前路由全部 query。
 
 **建议，已获用户同意：**
 
@@ -209,7 +209,7 @@ flowchart TD
 
 ### 12. 一次加载 Capture 图，复用纯校验
 
-**证据：** `src/aichiver/archive/persistence/readback.py`（已删除） 的 `_reconcile_capture_write`、capture_is_persisted、`_complete_capture_graphs` 和请求 URL 查验会反复读取 capture、URL 和引用图。[persistence/graph.py](../src/aichiver/archive/persistence/graph.py) 与 [replay/capture_lookup/validation.py](../src/aichiver/archive/replay/capture_lookup/validation.py) 还维护重叠的身份/Artifact/Content-Type 校验。
+**证据：** `src/aichiver/archive/persistence/readback.py`（已删除） 的 `_reconcile_capture_write`、capture_is_persisted、`_complete_capture_graphs` 和请求 URL 查验会反复读取 capture、URL 和引用图。[persistence/graph.py](../src/aichiver/archive/persistence/graph.py) 与 历史文件 `replay/capture_lookup/validation.py`（2026-11-03 已合并）还维护重叠的身份/Artifact/Content-Type 校验。
 
 **建议：** 明确一个已加载图结构和一组纯验证函数，同一次查证只读取必要图一次。普通 replay 与需要锁的 COMMIT readback 可以有不同加载策略，但共享同一事实解释。
 
@@ -357,7 +357,7 @@ Missing required empty directories: ['data', 'settings']
 **证据与建议：**
 
 - `test_capture_replay_layout.py`（2026-10-04 已删除） 固定文件列表，间接阻止删除已无用的 serialization.py。改为验证 import 边界/职责，必要的目录所有权约束可以保留。
-- [test_artifact_consumers.py](../tests/contract/test_artifact_consumers.py) 直接测试孤立 `_artifact` 序列化。应删除该断言，保留实际写入、读取和身份验证覆盖。
+- `tests/contract/test_artifact_consumers.py`（后续已删除重复覆盖） 直接测试孤立 `_artifact` 序列化。应删除该断言，保留实际写入、读取和身份验证覆盖。
 - [test_settings_views.py](../tests/contract/test_settings_views.py) 仅检查示例 env 名是否作为子串出现在源码，无法发现无人调用的 INCOMPLETE_RESUME 配置。应覆盖实际 Settings 或有效读取入口，不建立更复杂的字符串扫描框架。
 - [test_docs_paths.py](../tests/contract/test_docs_paths.py) 与 [test_repository_structure_doc.py](../tests/contract/test_repository_structure_doc.py) 的路径存在性检查有重叠，可合并共享实现，保留相对链接检查。
 - overlay、best ref 和孤立 context 的专属测试随机制删除；真实的 root COMMIT/ROLLBACK、并发、fault matrix 和 exact commit 审核测试迁移到保留入口。

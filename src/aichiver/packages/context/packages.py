@@ -2,32 +2,33 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Sequence
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aichiver.db.models import ApexDomain
 from aichiver.packages.context.parent import PackageAdmission
 from aichiver.packages.routing import apex_routes
-from aichiver.url_identity import canonical_wire_url, extract_domain_parts
+from aichiver.url_identity import canonical_wire_url, extract_apex_domain
 
 
-def apex_packages(session: Session, hostnames: Iterable[str]) -> dict[str, int]:
-    """Resolve identities without imposing a business operation's state policy."""
-
-    rows = session.execute(
-        select(ApexDomain.apex_hostname, ApexDomain.site_ai_package_id)
-        .where(ApexDomain.apex_hostname.in_(set(hostnames)))
-    ).all()
-    return {row.apex_hostname: row.site_ai_package_id for row in rows}
-
-
-def url_package_id(session: Session, url: str) -> int:
-    apex_hostname, _subdomain = extract_domain_parts(url)
-    if not apex_hostname:
-        raise ValueError("URL has no routable apex identity")
-    return apex_packages(session, (apex_hostname,)).get(apex_hostname, 0)
+def route_admission(
+    session: Session, admission: PackageAdmission, items: Sequence[tuple[str, str]],
+) -> dict[str, bool]:
+    """Admit unique canonical URLs grouped by target package, in first-seen order."""
+    routes = apex_routes(session, dict.fromkeys(hostname for hostname, _ in items))
+    accepted: dict[str, bool] = {}
+    targets: dict[int, list[str]] = {}
+    for hostname, url in items:
+        route = routes.get(hostname)
+        if route is not None and route.blacklisted:
+            accepted[url] = False
+        elif route is not None and route.state in {"modifying", "unavailable"}:
+            accepted[url] = True
+        else:
+            targets.setdefault(0 if route is None else route.package_id, []).append(url)
+    for package_id, urls in targets.items():
+        accepted.update(zip(urls, admission.can_admit_many(package_id=package_id, urls=urls), strict=True))
+    return accepted
 
 
 class DirectPackages:
@@ -39,14 +40,8 @@ class DirectPackages:
 
     def can_admit_url(self, url: str) -> bool:
         canonical = canonical_wire_url(url)
-        hostname, _ = extract_domain_parts(canonical)
-        route = apex_routes(self._session, (hostname,)).get(hostname)
-        if route is not None and route.blacklisted:
-            return False
-        if route is not None and route.state in {"modifying", "unavailable"}:
-            return True
-        package_id = 0 if route is None else route.package_id
-        return self._admission.can_admit_many(package_id=package_id, urls=[canonical])[0]
+        hostname = extract_apex_domain(canonical)
+        return route_admission(self._session, self._admission, [(hostname, canonical)])[canonical]
 
 
-__all__ = ["DirectPackages", "apex_packages", "url_package_id"]
+__all__ = ["DirectPackages", "route_admission"]

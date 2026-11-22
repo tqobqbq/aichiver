@@ -1,3 +1,5 @@
+import pytest
+
 from site_package_sdk.template_tree import assert_extract, induce
 from site_package_sdk.template_tree.codec import to_codec_html
 from site_package_sdk.template_tree.tool import scan_codec_relations
@@ -450,6 +452,51 @@ def test_robots_policy_is_optional_in_dom_and_ignored_in_embedded_state():
 
     assert "{{#if robots_meta_opt}}" in codec
     assert assert_extract(template, page(3, robots=False)).status == "ok"
+
+
+@pytest.mark.parametrize("ending", [">", "/>"])
+@pytest.mark.parametrize("content_first", [False, True])
+def test_varying_robots_directives_are_relaxed_as_whole_tags(ending, content_first):
+    from site_package_sdk.template_tree.codec import from_codec_html
+    from site_package_sdk.template_tree.plan import compile_codec_html
+    from site_package_sdk.template_tree.render import render
+    from site_package_sdk.template_tree.residual import apply_residual
+
+    def page(index, policy):
+        attrs = f'content="{policy}" name="robots"' if content_first else f'name="robots" content="{policy}"'
+        directive = f"<meta {attrs}{ending}" if policy else ""
+        return f"<html><head>{directive}<title>Page {index}</title></head><body><h1>Page {index}</h1></body></html>"
+
+    training = [page(1, "index"), page(2, "noindex")]
+    template = induce(training)[0]
+    codec = to_codec_html(template)
+    plan = compile_codec_html(codec, cache=False)
+
+    assert "{{#if robots_meta_opt}}" in codec
+    assert to_codec_html(from_codec_html(codec)) == codec
+    for html in [*training, page(3, ""), page(4, "nofollow")]:
+        for executable in (template, plan):
+            result = assert_extract(executable, html)
+            assert result.status == "ok"
+            assert apply_residual(render(executable, result.extracted), result.residual) == html
+
+
+def test_partially_present_robots_directives_keep_the_certified_optional_body():
+    from site_package_sdk.template_tree.plan import compile_codec_html
+    from site_package_sdk.template_tree.render import render
+    from site_package_sdk.template_tree.residual import apply_residual
+
+    def page(index, robots):
+        directive = '<meta name="robots" content="index">' if robots else ""
+        return f"<html><head>{directive}<title>Page {index}</title></head><body><h1>Page {index}</h1></body></html>"
+
+    training = [page(1, True), page(2, False)]
+    template = induce(training)[0]
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    for html in [*training, page(3, False)]:
+        result = assert_extract(plan, html)
+        assert result.status == "ok"
+        assert apply_residual(render(plan, result.extracted), result.residual) == html
 
 
 def test_fingerprinted_deployment_assets_and_build_ids_do_not_freeze_codec():

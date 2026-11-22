@@ -5,16 +5,14 @@ from datetime import datetime
 from sqlalchemy import (
     Boolean,
     ForeignKey,
-    Identity,
     Index,
     PrimaryKeyConstraint,
     String,
-    Text,
     UniqueConstraint,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
 from aichiver.db.enums import ApexDomainStatus
 from aichiver.db.models.base import (
@@ -23,7 +21,6 @@ from aichiver.db.models.base import (
     SignedInt16,
     SignedInt16Enum,
     SignedInt32,
-    SignedInt64,
     surrogate_id,
 )
 
@@ -35,13 +32,13 @@ class ApexDomain(Base):
     )
 
     success_count: Mapped[int] = mapped_column(
-        SignedInt64,
+        SignedInt32,
         default=0,
         server_default=text("0"),
         nullable=False,
     )
     failure_count: Mapped[int] = mapped_column(
-        SignedInt64,
+        SignedInt32,
         default=0,
         server_default=text("0"),
         nullable=False,
@@ -74,7 +71,9 @@ class ApexRateLimitPolicy(Base):
 
     __tablename__ = "apex_rate_limit_policies"
 
-    apex_hostname: Mapped[str] = mapped_column(String(255), primary_key=True)
+    apex_domain_id: Mapped[int] = mapped_column(
+        SignedInt32, ForeignKey("apex_domains.id"), primary_key=True, autoincrement=False,
+    )
     windows: Mapped[list[list[int]]] = mapped_column(JSONB, nullable=False)
 
 
@@ -82,15 +81,17 @@ class ApexRateLimitWindow(Base):
     """One database-clock fixed window shared by every crawler process."""
 
     __tablename__ = "apex_rate_limit_windows"
-    __table_args__ = (PrimaryKeyConstraint("apex_hostname", "duration_seconds"),)
+    __table_args__ = (PrimaryKeyConstraint("apex_domain_id", "duration_seconds"),)
 
+    apex_domain_id: Mapped[int] = mapped_column(
+        SignedInt32, ForeignKey("apex_domains.id"), primary_key=True, autoincrement=False,
+    )
     duration_seconds: Mapped[int] = mapped_column(SignedInt32, primary_key=True)
     window_ends_at: Mapped[datetime] = mapped_column(
         ProjectSecond(deadline=True),
         nullable=False,
     )
     used_cost: Mapped[int] = mapped_column(SignedInt32, nullable=False)
-    apex_hostname: Mapped[str] = mapped_column(String(255), primary_key=True)
 
 
 class SiteAiAuthoringPolicy(Base):
@@ -105,7 +106,7 @@ class SiteAiAuthoringPolicy(Base):
         default=1,
     )
     global_notes_auto: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    thresholds: Mapped[str] = mapped_column(Text, nullable=False)
+    thresholds: Mapped[list[int]] = mapped_column(ARRAY(SignedInt32), nullable=False)
 
 
 class SiteAiPackage(Base):
@@ -120,9 +121,7 @@ class SiteAiPackage(Base):
     )
 
     # Bootstrap consumes 0 for the default package before normal allocation.
-    id: Mapped[int] = mapped_column(
-        SignedInt32, Identity(start=0, minvalue=0), primary_key=True,
-    )
+    id: Mapped[int] = surrogate_id(SignedInt32)
     current_commit_oid: Mapped[str | None] = mapped_column(
         String(64),
         nullable=True,

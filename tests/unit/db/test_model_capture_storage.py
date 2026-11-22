@@ -24,6 +24,7 @@ def test_archive_capture_rows_store_only_finalized_capture_facts() -> None:
     assert list(get_capture.c.keys()) == [
         "id",
         "artifact_id",
+        "url_kind",
         "url_id",
         "content_type_code",
         "http_status",
@@ -36,6 +37,7 @@ def test_archive_capture_rows_store_only_finalized_capture_facts() -> None:
         "id",
         "request_artifact_id",
         "response_artifact_id",
+        "url_kind",
         "url_id",
         "content_type_code",
         "http_status",

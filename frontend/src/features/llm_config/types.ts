@@ -9,6 +9,7 @@ export interface CLIProfile {
   timeout_seconds: number;
   extra_args: string[];
 }
+export type CLICommand = Pick<CLIProfile, 'adapter' | 'command' | 'model' | 'effort' | 'extra_args'>;
 export interface ScenePolicy {
   profiles: string[];
   session_mode: 'new' | 'resume';
@@ -34,8 +35,6 @@ export interface LLMConfiguration {
   scenes: {
     id: string;
     label: string;
-    session_supported: boolean;
-    review_supported: boolean;
+    generation: boolean;
   }[];
-  fallback_categories: string[];
 }

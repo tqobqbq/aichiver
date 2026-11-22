@@ -7,11 +7,11 @@ import importlib.util
 import asyncio
 import inspect
 import sys
+from collections.abc import Callable
 from types import ModuleType
 
 from site_package_sdk import PeriodicResult
 
-from aichiver.packages.contract import read_frontend_registration
 from aichiver.packages.contracts import Invocation, PackageContractError
 from aichiver.packages.source.contracts import RuntimeSnapshot
 
@@ -31,17 +31,27 @@ class PackageLoader:
         if type(self.concurrency) is not int or self.concurrency < 1:
             raise PackageContractError("PROCESS_URL_CONCURRENCY must be a positive integer")
 
-    async def invoke(self, invocation: Invocation) -> object:
+    async def invoke(self, invocation: Invocation, *, on_phase: Callable[[str], None] | None = None) -> object:
         if invocation.entry == "lifecycle":
             lifecycle = self._load("lifecycle")
-            if invocation.function_name == "validate":
-                read_frontend_registration(self.root)
+            if invocation.function_name not in {"prepare", "validate", "preview"}:
+                raise PackageContractError("unknown lifecycle dispatch")
+            run_trial = invocation.function_name in {"validate", "preview"}
+            if run_trial:
                 for name in ("periodic", "frontend"):
                     if (self.root / f"{name}.py").exists():
                         self._load(name)
-            await _invoke(lifecycle.prepare)
-            if invocation.function_name == "validate":
-                await _invoke(lifecycle.trial)
+            if on_phase is not None:
+                on_phase("prepare")
+            if await _invoke(lifecycle.prepare) is not None:
+                raise PackageContractError("lifecycle.prepare must return None")
+            if run_trial:
+                if on_phase is not None:
+                    on_phase("trial")
+                if await _invoke(lifecycle.trial) is not None:
+                    raise PackageContractError("lifecycle.trial must return None")
+                if on_phase is not None and invocation.function_name == "validate":
+                    on_phase("rollback")
             return None
         if invocation.entry == "router":
             return await _invoke(self.router.select, invocation.url, invocation.function_name, dict(invocation.kwargs))

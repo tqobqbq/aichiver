@@ -39,12 +39,56 @@ def test_external_response_content_type_preserves_bytes_and_raw_header(header, n
         return httpx.Response(200, headers={"Content-Type": header, "ETag": '"original"'},
                               stream=httpx.ByteStream(body), request=request)
     with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
-        response = DirectHttpClient(raw).get("https://example.com/asset")
+        with DirectHttpClient(raw).operation(None) as client:
+            response = client.get("https://example.com/asset")
     assert response.content_type == normalized
     assert response.headers["content-type"] == header
     assert response.headers["etag"] == '"original"'
     assert response.status_code == 200
     assert response.body == body
+
+
+@pytest.mark.parametrize("headers, expected", [
+    (["text/html; charset=Shift_JIS", "text/html"], 'text/html; charset="Shift_JIS"'),
+    (["text/html", "text/html; charset=Shift_JIS"], "text/html"),
+    (["text/html; charset=Shift_JIS"] * 2, 'text/html; charset="Shift_JIS"'),
+    (["text/css", "text/css"], "text/css"),
+    (["application/x-javascript", "text/html"], "application/x-javascript"),
+    (["image", "text/html"], None),
+])
+def test_duplicate_content_type_uses_first_line_and_keeps_raw_headers(headers, expected):
+    body = '<p>日本語</p>'.encode("cp932")
+
+    def respond(request):
+        return httpx.Response(
+            200, headers=[("Content-Type", value) for value in headers],
+            stream=httpx.ByteStream(body),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+        with DirectHttpClient(raw).operation(None) as client:
+            response = client.get("https://example.com/document")
+    assert response.content_type == expected
+    assert response.headers["content-type"] == ", ".join(headers)
+    assert response.body == body
+    if expected and "Shift_JIS" in expected:
+        from aichiver.parsing.text_encoding import decode_document
+
+        assert decode_document(response.decoded_body(), response.content_type).text == "<p>日本語</p>"
+    if expected in {"text/css", "application/x-javascript"}:
+        assert response.url_kind == "resource"
+        assert response.effective_mime_type == expected
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_http_requests_require_explicit_operation(method):
+    def no_request(_request):
+        pytest.fail("requests without an operation must not reach transport")
+
+    with httpx.Client(transport=httpx.MockTransport(no_request)) as raw:
+        client = DirectHttpClient(raw)
+        with pytest.raises(RuntimeError, match="active operation"):
+            getattr(client, method)("https://example.com/", **({"body": b""} if method == "post" else {}))
 
 
 def test_invalid_caller_post_content_type_is_rejected_before_transport():
@@ -53,8 +97,8 @@ def test_invalid_caller_post_content_type_is_rejected_before_transport():
         observed.append(request)
         return httpx.Response(200, stream=httpx.ByteStream(b""), request=request)
     with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
-        with pytest.raises(ValueError, match="type/subtype"):
-            DirectHttpClient(raw).post("https://example.com/", body=b"request", content_type="image")
+        with DirectHttpClient(raw).operation(None) as client, pytest.raises(ValueError, match="type/subtype"):
+            client.post("https://example.com/", body=b"request", content_type="image")
     assert observed == []
 
 
@@ -76,7 +120,7 @@ def test_default_capture_transport_does_not_inherit_provider_proxy(monkeypatch) 
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            with DirectHttpClient() as client:
+            with DirectHttpClient() as direct, direct.operation(None) as client:
                 response = client.get(f"http://127.0.0.1:{server.server_port}/")
             assert response.status_code == 200
             assert response.body == b"direct site response"
@@ -111,7 +155,7 @@ def test_http_transport_removes_chunk_framing_but_preserves_compressed_entity():
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            with DirectHttpClient() as client:
+            with DirectHttpClient() as direct, direct.operation(None) as client:
                 response = client.get(f"http://127.0.0.1:{server.server_port}/")
             assert response.body == entity
             assert response.content_encoding == "gzip"
@@ -132,7 +176,7 @@ def _mock_http_routes(monkeypatch, respond):
         return client_type(**kwargs)
 
     with client_type(transport=httpx.MockTransport(respond)) as raw:
-        with DirectHttpClient(raw) as client:
+        with DirectHttpClient(raw) as client, client.operation(None):
             monkeypatch.setattr(httpx, "Client", proxy_client)
             yield client
 
@@ -183,7 +227,8 @@ def test_mislabeled_gzip_is_not_decoded_for_redirects_or_final_response(follow_r
         )
 
     with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=follow_redirects) as raw:
-        response = DirectHttpClient(raw).get("https://example.com/initial")
+        with DirectHttpClient(raw).operation(None) as client:
+            response = client.get("https://example.com/initial")
     assert response.body == body
     assert response.headers["content-encoding"] == "gzip"
     assert response.status_code == (404 if follow_redirects else 302)
@@ -192,8 +237,10 @@ def test_mislabeled_gzip_is_not_decoded_for_redirects_or_final_response(follow_r
         assert requests[1].headers["cookie"] == "sid=redirect"
 
 
-def test_raw_redirects_keep_the_redirect_limit_and_close_streams():
+@pytest.mark.parametrize("observe_response", [False, True])
+def test_raw_redirects_keep_last_response_and_close_streams_at_limit(observe_response):
     streams = []
+    received = []
 
     class Stream(httpx.ByteStream):
         closed = False
@@ -202,15 +249,25 @@ def test_raw_redirects_keep_the_redirect_limit_and_close_streams():
             self.closed = True
 
     def respond(request):
-        stream = Stream(b"not gzip")
+        stream = Stream(f"not gzip hop {len(streams) + 1}".encode())
         streams.append(stream)
         return httpx.Response(302, headers={"Location": "/again", "Content-Encoding": "gzip"}, stream=stream)
 
     with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True, max_redirects=2) as raw:
-        with pytest.raises(httpx.TooManyRedirects):
-            DirectHttpClient(raw).get("https://example.com/initial")
+        client = DirectHttpClient(raw)
+        with client.operation(None, on_response=received.append if observe_response else None):
+            with pytest.raises(httpx.TooManyRedirects):
+                client.get("https://example.com/initial")
         assert len(streams) == raw.max_redirects + 1
     assert all(stream.closed for stream in streams)
+    assert len(received) == int(observe_response)
+    if observe_response:
+        response = received[0]
+        assert response.requested_url == "https://example.com/initial"
+        assert response.final_url == "https://example.com/again"
+        assert response.status_code == 302
+        assert response.content_encoding == "gzip"
+        assert response.body == b""  # Intermediate navigation bodies are not consumed.
 
 
 @pytest.mark.parametrize("route", [{}, {"proxy_url": "http://proxy.example:8080"}, {"proxy_route": "direct"}])
@@ -385,7 +442,7 @@ def test_explicit_direct_route_ignores_environment_proxy_and_keeps_default(monke
 
     monkeypatch.setenv("HTTPS_PROXY", "http://environment-proxy.test:8080")
     with client_type(transport=httpx.MockTransport(lambda _request: httpx.Response(200, stream=httpx.ByteStream(b"default")))) as raw:
-        with DirectHttpClient(raw) as direct:
+        with DirectHttpClient(raw) as direct, direct.operation(None):
             monkeypatch.setattr(httpx, "Client", make_client)
             assert direct.get("https://example.com/").body == b"default"
             assert direct.get("https://example.com/", proxy_route="direct").body == b"direct"
@@ -403,7 +460,7 @@ def test_proxy_route_errors_never_send_requests(method, options, message) -> Non
         pytest.fail("invalid route selection must not send a request")
 
     with httpx.Client(transport=httpx.MockTransport(no_request)) as raw:
-        with DirectHttpClient(raw) as direct:
+        with DirectHttpClient(raw) as direct, direct.operation(None):
             kwargs = {"body": b""} if method == "post" else {}
             with pytest.raises(ValueError, match=message):
                 getattr(direct, method)("https://example.com/", **kwargs, **options)

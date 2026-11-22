@@ -1,72 +1,34 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { captureIdFromWire } from '@/shared/api/wire';
-import { reviewApi } from '@/features/review/api';
-import { ToastProvider } from '@/shared/lib/toast';
-import { ReviewPage } from '@/features/review/Page';
+import { detail, mockReview, page, renderPage } from './fixtures';
 
-const renderReviewPage = () => {
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
-      mutations: { retry: false },
-    },
-  });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <ToastProvider>
-        <ReviewPage />
-      </ToastProvider>
-    </QueryClientProvider>,
-  );
-};
+afterEach(() => vi.restoreAllMocks());
 
-afterEach(() => {
-  vi.restoreAllMocks();
-});
-
-describe('Capture ID wire contract', () => {
-  it.each(['', '00', '01', '-1', '1.0', 1, 9007199254740993])(
-    'rejects non-canonical Capture ID %j without coercion',
-    (value) => {
-      expect(() => captureIdFromWire(value)).toThrow('canonical non-negative decimal string');
-    },
-  );
-
-  it('accepts the canonical all-zero Capture bit layout', () => {
-    expect(captureIdFromWire('0')).toBe('0');
-  });
-
-  it('allows signed URL IDs in page-label history', async () => {
-    vi.spyOn(reviewApi, 'topicQueue').mockResolvedValue({
-      items: [{
-        url_id: -1,
-        url: 'https://example.com/signed',
-        observed_capture_id: null,
-        review_reason: 'frontier-candidate',
-        evidence_complete: false,
-        page_evidence: null,
-        page_direct_model: null,
-        current_projection: { discovery: null, d: 0, e1: null, v: 0 },
-      }],
-      has_more: false,
-      next_cursor: null,
-    });
-    const currentLabel = vi.spyOn(reviewApi, 'currentLabel').mockResolvedValue({
-      subject: { url_id: -1, url: 'https://example.com/signed' },
-      review_item: null,
-      label: null,
-    });
-
-    renderReviewPage();
+describe('review subject and Capture identity', () => {
+  it('rejects exponent notation in lookup while accepting a signed URL ID', async () => {
+    const { details } = mockReview();
+    renderPage();
     const user = userEvent.setup();
     const input = await screen.findByLabelText('Open existing subject by ID');
-    expect(input).toHaveAttribute('pattern', '-?(0|[1-9][0-9]*)');
+    await user.type(input, '1e3');
+    await user.click(screen.getByRole('button', { name: 'Open label' }));
+    expect(details).not.toHaveBeenCalled();
+    await user.clear(input);
     await user.type(input, '-1');
     await user.click(screen.getByRole('button', { name: 'Open label' }));
-    await waitFor(() => expect(currentLabel).toHaveBeenCalledWith(-1));
+    await waitFor(() => expect(details.mock.calls).toEqual([[-1]]));
+  });
 
+  it('submits the authoritative Capture decimal string without numeric coercion', async () => {
+    const item = { ...page(1), observed_capture_id: '9007199254740993' };
+    const { details, save } = mockReview([item]);
+    details.mockResolvedValue(detail(item));
+    renderPage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /^weak$/ }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith({
+      url_id: 1, observed_capture_id: '9007199254740993', label: 'weak', discovery: 'unknown',
+    }));
   });
 });

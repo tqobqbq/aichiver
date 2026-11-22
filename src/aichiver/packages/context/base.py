@@ -48,7 +48,6 @@ class DirectOperationContext:
 
     db: DatabaseSession
     auth: object
-    url_blacklist: object
     http: object
     browser: object
     archive: object
@@ -56,7 +55,6 @@ class DirectOperationContext:
     urls: object
     periodic: object
     packages: object
-    store_artifact: Callable[[bytes], int]
     scratch: Path
     resources: Path
     stage_fetch_observation: Callable[[FetchedResponse], None]

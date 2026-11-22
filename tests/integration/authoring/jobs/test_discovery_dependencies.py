@@ -16,7 +16,7 @@ from aichiver.api.domains import router
 from aichiver.application.domains.discovery import search_apexes
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.authoring.generation.target_catalog import TargetCatalog
-from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
+from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
 from scripts import site_ai_authoring_evidence_tool as tool
 
 
@@ -65,7 +65,7 @@ def test_concurrent_opposite_dependencies_cannot_both_commit(sessions):
         results = list(pool.map(register, zip(tokens, (2, 1))))
     assert sorted(results) == ["cycle", "waiting"]
     with sessions() as db:
-        jobs = db.scalars(select(LlmJob)).all()
+        jobs = db.scalars(select(AuthoringWorkflow)).all()
         assert sorted(row.state for row in jobs) == ["generating", "waiting_dependency"]
         waiting = next(row for row in jobs if row.state == "waiting_dependency")
         other = next(row for row in jobs if row.state == "generating")
@@ -74,7 +74,7 @@ def test_concurrent_opposite_dependencies_cannot_both_commit(sessions):
     with sessions() as db:
         assert AuthoringJobRepository(db).wake_dependencies() == 1
         db.commit()
-        assert db.get(LlmJob, waiting.id).wait_for_apex_id is None
+        assert db.get(AuthoringWorkflow, waiting.id).wait_for_apex_id is None
 
 
 def test_transitive_cycle_is_rejected_and_failed_root_wakes_chain(sessions):

@@ -24,8 +24,6 @@ def artifact_content_key(data: bytes) -> UUID:
     rewritten.
     """
 
-    if not isinstance(data, bytes):
-        raise TypeError("artifact data must be bytes")
     return pack_artifact_content_key(
         size_bytes=len(data),
         content_hash=xxhash.xxh3_128_digest(data),
@@ -39,14 +37,10 @@ def pack_artifact_content_key(*, size_bytes: int, content_hash: bytes) -> UUID:
     already-persisted 11-byte prefix returned by :func:`artifact_content_hash`.
     """
 
-    if isinstance(size_bytes, bool) or not isinstance(size_bytes, int):
-        raise TypeError("artifact size_bytes must be an integer")
     if not 0 <= size_bytes < ARTIFACT_SIZE_LIMIT:
         raise ValueError(
             f"artifact size_bytes must be between 0 and {MAX_ARTIFACT_SIZE_BYTES}"
         )
-    if not isinstance(content_hash, bytes):
-        raise TypeError("artifact content_hash must be bytes")
     if len(content_hash) == XXH3_128_DIGEST_BYTES:
         hash_suffix = content_hash[:ARTIFACT_HASH_SUFFIX_BYTES]
     elif len(content_hash) == ARTIFACT_HASH_SUFFIX_BYTES:
@@ -64,28 +58,15 @@ def pack_artifact_content_key(*, size_bytes: int, content_hash: bytes) -> UUID:
 def artifact_size_bytes(content_key: UUID) -> int:
     """Decode the unsigned 40-bit payload size from a packed content key."""
 
-    return _content_key_int(content_key) >> (ARTIFACT_HASH_BYTES * 8)
+    return content_key.int >> (ARTIFACT_HASH_BYTES * 8)
 
 
 def artifact_content_hash(content_key: UUID) -> bytes:
     """Decode the persisted 88-bit XXH3-128 digest prefix."""
 
-    return (_content_key_int(content_key) & _ARTIFACT_HASH_MASK).to_bytes(
+    return (content_key.int & _ARTIFACT_HASH_MASK).to_bytes(
         ARTIFACT_HASH_BYTES,
         "big",
-    )
-
-
-def artifact_content_hash_hex(value: object) -> str:
-    """Return one validated persisted artifact hash as lowercase hex."""
-
-    if (
-        isinstance(value, (bytes, bytearray, memoryview))
-        and len(value) == ARTIFACT_HASH_BYTES
-    ):
-        return bytes(value).hex()
-    raise TypeError(
-        f"Artifact content_hash must be {ARTIFACT_HASH_BYTES}-byte binary data"
     )
 
 
@@ -96,11 +77,5 @@ def artifact_advisory_lock_key(content_key: UUID) -> int:
     the same advisory lock.
     """
 
-    unsigned = (_content_key_int(content_key) >> 24) & ((1 << 64) - 1)
+    unsigned = (content_key.int >> 24) & ((1 << 64) - 1)
     return unsigned if unsigned < (1 << 63) else unsigned - (1 << 64)
-
-
-def _content_key_int(content_key: UUID) -> int:
-    if not isinstance(content_key, UUID):
-        raise TypeError("artifact content_key must be uuid.UUID")
-    return content_key.int

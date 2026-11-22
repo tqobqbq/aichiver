@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from tests.helpers.sdk_host import run
 
-import json
 from pathlib import Path
 import sys
 
@@ -146,31 +145,19 @@ def test_validation_imports_each_present_optional_entry(tmp_path: Path, entry: s
         _validate(loader)
 
 
-@pytest.mark.parametrize(
-    "manifest",
-    [
-        [],
-        {},
-        {"name": "console"},
-        {"name": 1, "static_root": "browser"},
-        {"name": "console", "static_root": None},
-        {"name": "../escape", "static_root": "browser"},
-    ],
-)
-def test_frontend_manifest_requires_used_string_fields(tmp_path: Path, manifest: object) -> None:
+@pytest.mark.parametrize("entry", ["prepare", "trial"])
+def test_lifecycle_rejects_non_none_result(tmp_path, entry):
     snapshot = _source(tmp_path)
-    (tmp_path / "frontend.json").write_text(json.dumps(manifest), encoding="utf-8")
-
-    with pytest.raises(PackageContractError, match="frontend.json"):
+    (tmp_path / "lifecycle.py").write_text(
+        "def prepare():\n    " + ("return False" if entry == "prepare" else "pass") +
+        "\ndef trial():\n    " + ("return False" if entry == "trial" else "pass") + "\n"
+    )
+    with pytest.raises(PackageContractError, match=f"lifecycle.{entry} must return None"):
         _validate(PackageLoader(snapshot))
 
 
-def test_validation_ignores_unused_files_and_frontend_metadata(tmp_path: Path) -> None:
+def test_validation_ignores_unused_files(tmp_path: Path) -> None:
     snapshot = _source(tmp_path)
     (tmp_path / "unused.py").write_text("invalid Python!\n", encoding="utf-8")
-    (tmp_path / "frontend.json").write_text(
-        '{"name":"console","static_root":"browser","unused":true}',
-        encoding="utf-8",
-    )
 
     _validate(PackageLoader(snapshot))

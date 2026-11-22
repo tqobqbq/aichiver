@@ -1,6 +1,6 @@
 import type { InfiniteData } from '@tanstack/react-query';
 import { describe, expect, it } from 'vitest';
-import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
+import { cursorFromPage, flattenCursorPages } from '@/shared/lib/pagination';
 
 interface Row { id: number; value: string }
 interface CursorPage<T, C = string | number | null> {
@@ -30,11 +30,5 @@ describe('cursor pagination helpers', () => {
     expect(cursorFromPage({ items: [], has_more: true, next_cursor: 42 })).toBe(42);
     expect(cursorFromPage({ items: [], has_more: false, next_cursor: 42 })).toBeUndefined();
     expect(cursorFromPage({ items: [], has_more: true, next_cursor: null })).toBeUndefined();
-  });
-
-  it('separates next-page failures from stale refresh failures', () => {
-    const error = new Error('network failed');
-    expect(cursorLoadError({ isFetchNextPageError: true, error })).toBe(error);
-    expect(cursorLoadError({ isFetchNextPageError: false, error })).toBeNull();
   });
 });

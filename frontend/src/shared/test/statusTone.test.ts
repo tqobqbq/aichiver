@@ -1,35 +1,32 @@
 import { describe, expect, it } from 'vitest';
 import { humanizeStatus, statusTone } from '@/shared/lib/status';
+import type { StatusTone } from '@/shared/lib/status';
+
+const groups: Record<StatusTone, string[]> = {
+  ok: ['ready', 'succeeded', 'committed', 'active', 'admission', 'expansion_active', 'strong', 'pin', 'enabled'],
+  info: ['queued', 'generating', 'validating', 'publishing', 'draining', 'cancelling', 'modifying', 'shadow', 'training'],
+  warn: ['awaiting_review', 'waiting_dependency', 'waiting', 'paused', 'not_ready', 'candidate', 'weak'],
+  bad: ['failed', 'rejected', 'invalid', 'banned'],
+  neutral: ['cancelled', 'unavailable', 'missing', 'disabled', 'irrelevant', 'veto'],
+};
 
 describe('statusTone', () => {
-  it('maps healthy statuses to ok', () => {
-    for (const status of ['ready', 'configured', 'healthy', 'ok']) {
-      expect(statusTone(status)).toBe('ok');
-    }
-  });
+  for (const [tone, statuses] of Object.entries(groups)) {
+    it(`maps the approved ${tone} statuses consistently`, () => {
+      for (const status of statuses) expect(statusTone(status)).toBe(tone);
+    });
+  }
 
-  it('maps degraded statuses to warn', () => {
-    for (const status of ['needs_review', 'not_ready', 'warning', 'degraded', 'needs_attention']) {
-      expect(statusTone(status)).toBe('warn');
+  it('keeps unknown and missing states neutral rather than implying activity', () => {
+    for (const status of ['something_else', 'constructor', '', undefined, null]) {
+      expect(statusTone(status)).toBe('neutral');
     }
-  });
-
-  it('maps failure statuses to bad', () => {
-    for (const status of ['error', 'not_configured', 'unsupported']) {
-      expect(statusTone(status)).toBe('bad');
-    }
-  });
-
-  it('falls back to info for unknown or missing statuses', () => {
-    expect(statusTone('something_else')).toBe('info');
-    expect(statusTone(undefined)).toBe('info');
-    expect(statusTone(null)).toBe('info');
   });
 });
 
 describe('humanizeStatus', () => {
   it('replaces underscores and falls back to unknown', () => {
-    expect(humanizeStatus('needs_review')).toBe('needs review');
+    expect(humanizeStatus('awaiting_review')).toBe('awaiting review');
     expect(humanizeStatus(undefined)).toBe('unknown');
   });
 });

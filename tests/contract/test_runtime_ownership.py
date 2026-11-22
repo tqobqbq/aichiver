@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_runtime_is_owned_by_serve_or_short_lived_candidate_validation() -> None:
+def test_runtime_is_owned_by_serve_or_disposable_authoring_checks() -> None:
     constructors = []
     for path in (ROOT / "src/aichiver").rglob("*.py"):
         tree = ast.parse(path.read_text())
@@ -16,6 +16,7 @@ def test_runtime_is_owned_by_serve_or_short_lived_candidate_validation() -> None
     assert sorted(constructors) == [
         "src/aichiver/app.py",
         "src/aichiver/authoring/candidate_validation.py",
+        "src/aichiver/authoring/testing.py",
     ]
 
 

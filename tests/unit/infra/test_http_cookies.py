@@ -156,6 +156,10 @@ def test_proxy_aliases_share_one_cookie_session_and_other_routes_are_isolated(mo
                 client.set_cookies([], proxy_route="relay")
                 assert client.get_cookies(proxy_url="http://proxy.example:8080") == []
                 assert client.get_cookies()[0]["value"] == "default"
+                assert client.get_cookies(proxy_route="direct")[0]["value"] == "direct"
+                client.set_cookies([], proxy_route="direct")
+                assert client.get_cookies(proxy_route="direct") == []
+                assert client.get_cookies()[0]["value"] == "default"
     assert observed == [{"route=default"}, {"route=relay"}, {"route=direct"}]
 
 

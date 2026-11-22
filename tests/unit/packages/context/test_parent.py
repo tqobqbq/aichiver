@@ -1,6 +1,6 @@
 from unittest.mock import Mock
 
-from site_package_sdk import FeatureVector, LearningLineageSnapshot, LearningPrediction
+from site_package_sdk import LearningLineageSnapshot, LearningPrediction
 
 from aichiver.packages.context.parent import OperationLearning, PackageAdmission
 
@@ -20,14 +20,10 @@ def test_lineage_is_frozen_for_one_operation_and_refreshed_for_the_next():
 def test_learning_fails_open_without_or_after_a_failing_owner():
     failing = Mock()
     failing.predict_page.side_effect = RuntimeError("model unavailable")
-    failing.predict_links_batch.side_effect = RuntimeError("model unavailable")
     failing.status_lineage.side_effect = RuntimeError("model unavailable")
     for runtime in (None, failing):
         learning = OperationLearning(runtime, None)
-        assert learning.predict_page(FeatureVector(())) == LearningPrediction.unavailable()
-        assert learning.predict_links_batch([FeatureVector(())]) == [
-            (LearningPrediction.unavailable(), LearningPrediction.unavailable(), LearningPrediction.unavailable()),
-        ]
+        assert learning.predict_page("<p>topic</p>") == LearningPrediction.unavailable()
         assert learning.status_lineage() == LearningLineageSnapshot()
 
 

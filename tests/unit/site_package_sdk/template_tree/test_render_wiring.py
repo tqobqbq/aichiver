@@ -53,6 +53,44 @@ def test_plan_executes_extract_and_render_from_compiled_codec():
     assert render(plan, rec) == page
 
 
+def test_iterator_scopes_and_separators_reuse_the_root_compiled_plan(monkeypatch):
+    from importlib import import_module
+
+    from site_package_sdk.template_tree import assert_extract
+    from site_package_sdk.template_tree.residual import residual_round_trip_equal
+
+    item = Template(parts=[
+        "<li><b>", Hole(field="label"), "</b>",
+        Hole(field="policy", kind="scope", assert_depth="none", body=Template(parts=[
+            "<aside><i>", Hole(field="note"), "</i></aside>",
+        ])),
+        "</li>",
+    ])
+    template = Template(parts=[
+        "<ul>", Hole(field="items", kind="iter", item=item, separator=Template(parts=["<hr>"]), count=(1, 2, 3)),
+        "</ul>",
+    ])
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+
+    def no_child_compilation(*_args, **_kwargs):
+        raise AssertionError("extraction and rendering must reuse compiled child ops")
+
+    for module in ("plan", "render"):
+        monkeypatch.setattr(import_module(f"site_package_sdk.template_tree.{module}"), "compile_template", no_child_compilation)
+    page = (
+        "<ul><li><b>A</b><aside><i>one</i></aside></li><hr>"
+        "<li><b>B</b><aside><i>two</i></aside></li></ul>"
+    )
+    for html, status in ((page, "ok"), (page.replace("</li><hr>", "</li>"), "drift")):
+        result = assert_extract(plan, html)
+
+        assert result.status == status
+        assert result.extracted == {"items": [{"label": "A"}, {"label": "B"}]}
+        if status == "drift":
+            assert [item.reason for item in result.drift] == ["separator_missing"]
+        assert residual_round_trip_equal(render(plan, result.extracted), html, result.residual, result.masks)
+
+
 def test_plan_render_uses_compiled_render_ops():
     plan = compile_codec_html(to_codec_html(Template(parts=["<h1>", Hole(field="title"), "</h1>"])))
     plan.template.parts[:] = ["BROKEN"]

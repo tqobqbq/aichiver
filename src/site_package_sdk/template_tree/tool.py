@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections import Counter
 
 from site_package_sdk.template_tree.codec import from_codec_html, to_codec_html
-from site_package_sdk.template_tree.derive import evaluate, vocabulary
+from site_package_sdk.template_tree.derive import compile_spec, vocabulary
 from site_package_sdk.template_tree.extract import assert_extract
 from site_package_sdk.template_tree.induce import induce
 from site_package_sdk.template_tree.lex import Tok, tokenize
@@ -524,14 +524,11 @@ def _url_join_relation_candidates(
 
 
 def _relation_holds(spec: list, sources: dict[str, tuple[str, ...]], expected: tuple[str, ...]) -> bool:
-    for i, value in enumerate(expected):
-        record = {name: values[i] for name, values in sources.items()}
-        try:
-            if evaluate(spec, record) != value:
-                return False
-        except Exception:
-            return False
-    return True
+    derive = compile_spec(spec)
+    return all(
+        derive({name: values[i] for name, values in sources.items()}) == value
+        for i, value in enumerate(expected)
+    )
 
 
 def _sample_field_values(plan: Plan, samples: list) -> tuple[list[dict[str, list[str]]], list[dict[str, object]]]:
@@ -603,7 +600,7 @@ def _value_head(values: list[str], limit: int = 5) -> list[str]:
 def _merged_meta(templates: list[Template], form_names: list[str]) -> dict:
     merged: dict = {}
     for name, t in zip(form_names, templates, strict=True):
-        for key, value in (t.meta or {}).items():
+        for key, value in t.meta.items():
             if key == "record_schema":
                 continue
             if key == "record_asserts" and value:
@@ -625,7 +622,7 @@ def _merged_meta(templates: list[Template], form_names: list[str]) -> dict:
     schemas = {
         name: t.meta["record_schema"]
         for name, t in zip(form_names, templates, strict=True)
-        if isinstance(t.meta, dict) and t.meta.get("record_schema") is not None
+        if t.meta.get("record_schema") is not None
     }
     if schemas:
         values = list(schemas.values())
@@ -857,7 +854,8 @@ def _sample_record(t: Template) -> dict:
         elif h.kind == "opt":
             record[h.field] = _sample_record(h.body) if h.body is not None else {}
         elif h.kind == "scope":
-            record.update(_sample_record(h.body) if h.body is not None else {})
+            if h.merges_into_parent:
+                record.update(_sample_record(h.body))
         elif h.kind == "oneof":
             name, arm = h.arms[0] if h.arms else ("", None)
             record[h.field] = {"form": name, **(_sample_record(arm) if arm is not None else {})}

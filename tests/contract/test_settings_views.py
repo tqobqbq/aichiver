@@ -10,9 +10,9 @@ from tests.contract.repository_structure_support import ROOT
 def _configured_keys() -> set[str]:
     text = (ROOT / ".env.example").read_text(encoding="utf-8")
     return {
-        line.split("=", 1)[0]
+        line.removeprefix("# ").split("=", 1)[0]
         for line in text.splitlines()
-        if line and not line.startswith("#") and "=" in line
+        if "=" in line and (not line.startswith("#") or line.startswith("# AICHIVER_"))
     }
 
 

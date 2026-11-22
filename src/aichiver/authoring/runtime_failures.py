@@ -17,13 +17,16 @@ from aichiver.url_identity import extract_apex_domain
 
 def runtime_failure_handler(session_factory: Callable):
     def report(snapshot: RuntimeSnapshot, invocation: Invocation, error: Exception) -> None:
-        if snapshot.package_id == 0 and classify_runtime_failure(error) is not RuntimeFailureCategory.UNKNOWN:
+        category = classify_runtime_failure(error)
+        if category not in {RuntimeFailureCategory.UNKNOWN, RuntimeFailureCategory.CRASH}:
             return
         request = invocation.kwargs.get("request")
         apex_id = getattr(request, "apex_domain_id", None)
         if apex_id is None:
             apex_id = invocation.kwargs.get("apex_id")
         context = {
+            "category": category.value,
+            "exit_diagnostic": getattr(error, "exit_diagnostic", None),
             "entry": invocation.entry, "function": invocation.function_name,
             "url": invocation.url, "url_id": getattr(request, "url_id", None),
             "type": error.error_kind if isinstance(error, PackageCallFailed) else type(error).__name__,
@@ -38,7 +41,7 @@ def runtime_failure_handler(session_factory: Callable):
                 ))
             if snapshot.package_id == 0:
                 db.add(RuntimeFailureEvent(
-                    package_id=0, revision=snapshot.revision, apex_domain_id=apex_id,
+                    revision=snapshot.revision, apex_domain_id=apex_id,
                     context=context,
                 ))
             else:

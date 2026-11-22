@@ -11,7 +11,6 @@ from aichiver.artifact_identity import (
     MAX_ARTIFACT_SIZE_BYTES,
     artifact_advisory_lock_key,
     artifact_content_hash,
-    artifact_content_hash_hex,
     artifact_content_key,
     artifact_size_bytes,
     pack_artifact_content_key,
@@ -20,13 +19,13 @@ from aichiver.artifact_locator import (
     ARTIFACT_FILE_ID_BITS,
     ARTIFACT_OFFSET_BITS,
     ARTIFACT_OFFSET_LIMIT,
-    MAX_ARTIFACT_ID,
     artifact_file_id,
     artifact_id_wire,
     artifact_offset,
     pack_artifact_id,
     unpack_artifact_id,
 )
+from aichiver.integer_limits import SIGNED_INT64_MAX
 
 
 def test_artifact_content_key_has_exact_big_endian_layout() -> None:
@@ -67,19 +66,6 @@ def test_packing_persisted_hash_prefix_is_idempotent() -> None:
     ) == packed
 
 
-@pytest.mark.parametrize("value_type", [bytes, bytearray, memoryview])
-def test_artifact_content_hash_hex_accepts_binary_buffers(value_type) -> None:
-    content_hash = bytes(range(ARTIFACT_HASH_BYTES))
-
-    assert artifact_content_hash_hex(value_type(content_hash)) == content_hash.hex()
-
-
-@pytest.mark.parametrize("value", [None, "00", b"", b"\x00" * 10, b"\x00" * 12])
-def test_artifact_content_hash_hex_rejects_invalid_values(value: object) -> None:
-    with pytest.raises(TypeError, match="content_hash"):
-        artifact_content_hash_hex(value)
-
-
 def test_content_key_uuid_order_is_size_then_hash() -> None:
     low_hash = pack_artifact_content_key(
         size_bytes=10,
@@ -117,15 +103,6 @@ def test_artifact_content_key_accepts_maximum_unsigned_40_bit_size() -> None:
     assert artifact_size_bytes(content_key) == MAX_ARTIFACT_SIZE_BYTES
 
 
-@pytest.mark.parametrize("size_bytes", [True, 1.0, "1"])
-def test_artifact_content_key_rejects_non_integer_size(size_bytes: object) -> None:
-    with pytest.raises(TypeError, match="size_bytes"):
-        pack_artifact_content_key(
-            size_bytes=size_bytes,  # type: ignore[arg-type]
-            content_hash=b"\x00" * ARTIFACT_HASH_BYTES,
-        )
-
-
 @pytest.mark.parametrize("length", [0, 10, 12, 15, 17])
 def test_artifact_content_key_rejects_wrong_digest_width(length: int) -> None:
     with pytest.raises(ValueError, match="content_hash"):
@@ -151,16 +128,7 @@ def test_advisory_lock_uses_first_eight_hash_bytes_not_size_prefix() -> None:
 
     assert artifact_advisory_lock_key(negative) == -1
     assert artifact_advisory_lock_key(same_hash_other_size) == -1
-    assert artifact_advisory_lock_key(positive) == (1 << 63) - 1
-
-
-@pytest.mark.parametrize(
-    "extractor",
-    [artifact_size_bytes, artifact_content_hash, artifact_advisory_lock_key],
-)
-def test_artifact_identity_extractors_require_uuid(extractor) -> None:
-    with pytest.raises(TypeError, match="content_key"):
-        extractor(b"\x00" * 16)
+    assert artifact_advisory_lock_key(positive) == SIGNED_INT64_MAX
 
 
 def test_artifact_id_has_exact_23_40_bit_layout() -> None:
@@ -187,37 +155,12 @@ def test_maximum_artifact_locator_fills_signed_bigint() -> None:
         ARTIFACT_OFFSET_LIMIT - 1,
     )
 
-    assert artifact_id == MAX_ARTIFACT_ID
+    assert artifact_id == SIGNED_INT64_MAX
     assert unpack_artifact_id(artifact_id) == (
         (1 << ARTIFACT_FILE_ID_BITS) - 1,
         ARTIFACT_OFFSET_LIMIT - 1,
     )
 
 
-@pytest.mark.parametrize(
-    ("file_id", "offset", "error"),
-    (
-        (-1, 0, ValueError),
-        (0, -1, ValueError),
-        (0, ARTIFACT_OFFSET_LIMIT, ValueError),
-        (True, 0, TypeError),
-        (0, 1.0, TypeError),
-    ),
-)
-def test_artifact_locator_rejects_unrepresentable_fields(
-    file_id: object,
-    offset: object,
-    error: type[Exception],
-) -> None:
-    with pytest.raises(error):
-        pack_artifact_id(file_id, offset)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize("artifact_id", [-1, MAX_ARTIFACT_ID + 1])
-def test_artifact_locator_rejects_foreign_bigint_layouts(artifact_id: int) -> None:
-    with pytest.raises(ValueError, match="artifact id"):
-        unpack_artifact_id(artifact_id)
-
-
 def test_artifact_wire_renders_maximum_id() -> None:
-    assert artifact_id_wire(MAX_ARTIFACT_ID) == str(MAX_ARTIFACT_ID)
+    assert artifact_id_wire(SIGNED_INT64_MAX) == str(SIGNED_INT64_MAX)

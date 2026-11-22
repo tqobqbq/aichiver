@@ -6,12 +6,12 @@ import json
 import pytest
 from sqlalchemy import select
 
-from aichiver.authoring.job_models import ResumeUnchanged
+from aichiver.authoring.generation.terminal import RuntimeRepairEnvelope
 from aichiver.authoring.runtime_failures import runtime_failure_handler
 from aichiver.authoring.state import STATE_FAILED, STATE_SUCCEEDED, WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.db.enums import ApexDomainStatus
-from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
+from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
 from aichiver.packages.contracts import Invocation, PackageCallFailed
 from aichiver.packages.source.contracts import RuntimeSnapshot
 from site_package_sdk import ProcessUrlRequest
@@ -28,7 +28,7 @@ def fail(workflow, *, package_id=1, revision=None):
         invocation, PackageCallFailed("AssertionError", "ordering: expected descending; observed ascent", "source-frame"),
     )
     with workflow.sessions() as db:
-        jobs = db.scalars(select(LlmJob)).all()
+        jobs = db.scalars(select(AuthoringWorkflow)).all()
         return None if not jobs else AuthoringJobRepository(db).get_job(jobs[0].id)
 
 
@@ -43,14 +43,16 @@ def test_runtime_error_pauses_current_release_and_preserves_first_evidence(workf
         assert package.runtime_paused and state(package) == "waiting"
         assert package.current_commit_oid == workflow.initial
         assert route(db.get(ApexDomain, 1)).state == "waiting"
-        assert len(db.scalars(select(LlmJob)).all()) == 1
+        assert len(db.scalars(select(AuthoringWorkflow)).all()) == 1
 
 
 def test_resume_uses_released_source_without_committing_candidate_edits(workflow, monkeypatch):
     job = fail(workflow)
     def diagnose(request):
         (request.workspace / "router.py").write_text("candidate_edits_must_not_run = True\n")
-        return ResumeUnchanged("Observed temporary upstream outage; original rule still holds.")
+        return RuntimeRepairEnvelope(
+            action="resume", reason="Observed temporary upstream outage; original rule still holds.", bind_apexes=[],
+        )
     monkeypatch.setattr(workflow.generator, "generate", diagnose)
     workflow.service.run_once(job.job_id)
     assert workflow.job(job.job_id).state == STATE_SUCCEEDED
@@ -137,7 +139,7 @@ def test_deployment_batch_repairs_zero_and_resume_keeps_deployment_active(workfl
         with workflow.sessions() as db:
             package = db.get(SiteAiPackage, 0)
             assert package.runtime_paused and not (state(package) == "ready")
-        return ResumeUnchanged("Transient failure.")
+        return RuntimeRepairEnvelope(action="resume", reason="Transient failure.", bind_apexes=[])
 
     monkeypatch.setattr(workflow.generator, "generate", resume)
     workflow.service.run_once(job.job_id)
@@ -244,7 +246,7 @@ def test_runtime_failure_does_not_attach_to_independent_discovery(workflow):
         db.commit()
         assert repair.operation == "repair" and repair.target_package_id == 1
         assert repair.job_id != discovery.job_id
-        assert db.get(LlmJob, discovery.job_id).runtime_error is None
+        assert db.get(AuthoringWorkflow, discovery.job_id).runtime_error is None
         assert state(db.get(SiteAiPackage, 1)) == "waiting"
         assert route(db.get(ApexDomain, 1)).binding_pending
 
@@ -266,3 +268,20 @@ def test_package_repair_survives_blacklisting_context_apex_and_can_publish(workf
         assert db.get(ApexDomain, 2).site_ai_package_id == 1
         assert state(db.get(SiteAiPackage, 1)) == "ready"
         assert db.get(SiteAiPackage, 1).current_commit_oid == candidate.candidate_commit_oid
+
+
+@pytest.mark.parametrize("kind", ["cancel", "timeout", "host"])
+@pytest.mark.parametrize("package_id", [0, 1])
+def test_host_stop_timeout_and_host_failure_never_create_script_repair(workflow, kind, package_id):
+    from aichiver.packages.contracts import PackageCallCancelled, PackageCallTimedOut, HostProcessingError
+    from unittest.mock import Mock
+    error = {"cancel": PackageCallCancelled, "timeout": PackageCallTimedOut, "host": HostProcessingError}[kind]("intentional host event")
+    sessions = Mock(wraps=workflow.sessions)
+    runtime_failure_handler(sessions)(
+        RuntimeSnapshot(package_id, workflow.workspaces.layout.default_package_root, workflow.initial),
+        Invocation(package_id, "router", "process_url"), error,
+    )
+    sessions.assert_not_called()
+    with workflow.sessions() as db:
+        assert not db.scalars(select(AuthoringWorkflow)).all()
+        assert not db.get(SiteAiPackage, package_id).runtime_paused

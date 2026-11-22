@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Copy, ExternalLink, Search } from 'lucide-react';
 import { archiveApi, archiveKeys } from './api';
 import type { ArchiveCaptureItem, ArchiveUrlItem } from './types';
-import { captureApi } from '@/shared/api/capture';
+import { CaptureLink } from '@/shared/components/CaptureLink';
 import { replayRenderHref } from '@/shared/api/wire';
-import { CursorLoadMore, JsonBlock, PageSection, QueryState, formatBytes } from '@/shared/components/Console';
-import { formatTimestamp } from '@/shared/lib/format';
-import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
+import { JsonBlock, PageSection, StatusBadge } from '@/shared/components/Console';
+import { formatBytes, formatTimestamp } from '@/shared/lib/format';
+import { useRecordList, type RecordList } from '@/shared/lib/recordList';
+import { RecordIdentity, RecordTable } from '@/shared/components/RecordTable';
+import { CaptureRecords, captureTone } from './CaptureRecords';
 import { useToast } from '@/shared/lib/toast';
+
+const urlIdentityKey = (item: ArchiveUrlItem) => `${item.kind}:${item.id}`;
 
 const optionalSecond = (value: string, label: string): number | undefined => {
   const text = value.trim();
@@ -19,59 +22,79 @@ const optionalSecond = (value: string, label: string): number | undefined => {
   return parsed;
 };
 
-export const ArchivePage = () => {
+const CaptureReplay = ({ url, capture }: { url: string; capture: ArchiveCaptureItem }) => {
   const { pushError, pushToast } = useToast();
-  const [queryInput, setQueryInput] = useState('');
+  const [draft, setDraft] = useState(String(capture.finished_at));
+  const [second, setSecond] = useState<number | null>(capture.error_kind ? null : capture.finished_at);
+  const href = capture.kind === 'get' && second !== null ? replayRenderHref(second, url) : null;
+
+  const commitSecond = () => {
+    try {
+      const parsed = optionalSecond(draft, 'Target');
+      if (parsed !== undefined) setSecond(parsed);
+    } catch (error) {
+      pushError('Invalid replay time', error);
+    }
+  };
+
+  const copyReplay = async () => {
+    if (!href) return;
+    try {
+      await navigator.clipboard.writeText(new URL(href, window.location.origin).href);
+      pushToast({ kind: 'success', title: 'Replay URL copied' });
+    } catch (error) {
+      pushError('Copy failed', error);
+    }
+  };
+
+  return (
+    <PageSection title="Archived Replay" actions={href ? <><button className="icon-button secondary" type="button" onClick={() => void copyReplay()} title="Copy replay URL" aria-label="Copy replay URL"><Copy size={17} /></button><a className="icon-link" href={href} target="_blank" rel="noreferrer" title="Open full replay" aria-label="Open full replay"><ExternalLink size={17} /></a></> : undefined}>
+      <form className="replay-toolbar" onSubmit={(event) => { event.preventDefault(); commitSecond(); }}>
+        {capture.kind === 'get' ? <>
+          <label className="field"><span>Target Unix second</span><input type="number" min="0" step="1" value={draft} onChange={(event) => setDraft(event.target.value)} onBlur={commitSecond} /></label>
+          <button type="submit" className="secondary">Load replay</button>
+        </> : null}
+        <dl><div><dt>Capture</dt><dd><CaptureLink kind={capture.kind} id={capture.id} url={url} /></dd></div><div><dt>Request</dt><dd>{capture.kind === 'post' ? `${capture.request_content_type} · ${formatBytes(capture.request_body_size)}` : 'GET'}</dd></div></dl>
+      </form>
+      {capture.error_kind ? <div className="state error"><strong>Failed: {capture.error_kind}</strong>{capture.error_message ? <span>{capture.error_message}</span> : null}</div> : null}
+      {href ? <iframe key={href} className="replay-frame" title="Archived page replay" src={href} sandbox="allow-scripts allow-forms allow-same-origin allow-modals allow-popups allow-downloads" /> : <div className="state">{capture.kind === 'post' ? 'POST responses replay only when an archived page issues the matching POST request.' : 'Enter a target Unix second to load an archived replay.'}</div>}
+    </PageSection>
+  );
+};
+
+const UrlRecords = ({ list, selected, onSelect }: {
+  list: RecordList<ArchiveUrlItem>;
+  selected: ArchiveUrlItem | null;
+  onSelect: (row: ArchiveUrlItem) => void;
+}) => {
+  return <RecordTable title="URL Identities" description="Archived GET and POST identities. Open an identity to see its complete capture history."
+    list={list} rowKey={urlIdentityKey} rowTone={captureTone} selectedKey={selected ? urlIdentityKey(selected) : null}
+    searchLabel="URL, hostname or path" searchPlaceholder="URL ID, full URL or exact hostname"
+    columns={[
+      { key: 'id', label: 'ID', className: 'record-mono', render: (row) => `#${row.id}` },
+      { key: 'url', label: 'URL', className: 'record-url', render: (row) => <RecordIdentity primary={row.url} secondary={row.request_content_type} /> },
+      { key: 'kind', label: 'Method', render: (row) => <StatusBadge tone={row.kind === 'get' ? 'info' : 'warn'}>{row.kind.toUpperCase()}</StatusBadge> },
+      { key: 'capture', label: 'Latest matching capture', render: (row) => <RecordIdentity primary={row.capture_id} secondary={formatTimestamp(row.finished_at)} /> },
+      { key: 'status', label: 'Result', render: (row) => <StatusBadge tone={captureTone(row)}>{row.error_kind ?? `HTTP ${row.http_status ?? 'n/a'}`}</StatusBadge> },
+    ]}
+    actions={(row) => <button type="button" className="secondary small" aria-label={`View ${row.kind.toUpperCase()} identity #${row.id}${row.request_content_type ? ` · ${row.request_content_type}` : ''}`} aria-current={selected?.kind === row.kind && selected.id === row.id} onClick={() => onSelect(row)}>View captures</button>}
+  />;
+};
+
+export const ArchivePage = () => {
+  const { pushError } = useToast();
   const [kindInput, setKindInput] = useState('all');
   const [statusInput, setStatusInput] = useState('');
   const [fromInput, setFromInput] = useState('');
   const [toInput, setToInput] = useState('');
-  const [searchParams, setSearchParams] = useState<Record<string, string | number> | null>(null);
-  const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
+  const [filters, setFilters] = useState<Record<string, string | number>>({});
+  const [selected, setSelected] = useState<ArchiveUrlItem | null>(null);
   const [selectedCapture, setSelectedCapture] = useState<ArchiveCaptureItem | null>(null);
-  const [timestamp, setTimestamp] = useState('');
-
-  const urls = useInfiniteQuery({
-    queryKey: archiveKeys.urls(searchParams),
-    queryFn: ({ pageParam }) => archiveApi.urls({ ...(searchParams ?? {}), cursor: pageParam }),
-    initialPageParam: null as string | null,
-    getNextPageParam: cursorFromPage,
-    enabled: searchParams !== null,
+  const urls = useRecordList({
+    queryKey: archiveKeys.urls(filters),
+    fetchPage: (params, signal) => archiveApi.urls({ ...params, ...filters }, signal),
   });
-  const historyKind = String(searchParams?.capture_kind ?? 'all');
-  const history = useInfiniteQuery({
-    queryKey: archiveKeys.history(selectedUrl, historyKind),
-    queryFn: ({ pageParam }) => archiveApi.history({ url: selectedUrl, cursor: pageParam, capture_kind: historyKind }),
-    initialPageParam: null as string | null,
-    getNextPageParam: cursorFromPage,
-    enabled: selectedUrl !== null,
-  });
-  const dossier = useQuery({
-    queryKey: archiveKeys.capture(selectedCapture?.kind, selectedCapture?.id),
-    queryFn: () => captureApi.detail((selectedCapture as ArchiveCaptureItem).kind, (selectedCapture as ArchiveCaptureItem).id),
-    enabled: selectedCapture !== null,
-  });
-
-  const urlItems = useMemo(
-    () => flattenCursorPages(urls.data, (item: ArchiveUrlItem) => `${item.kind}:${item.id}`),
-    [urls.data],
-  );
-  const historyItems = useMemo(
-    () => flattenCursorPages(history.data, (item: ArchiveCaptureItem) => `${item.kind}:${item.id}`),
-    [history.data],
-  );
-  useEffect(() => {
-    if (selectedCapture?.finished_at !== null && selectedCapture?.finished_at !== undefined) {
-      setTimestamp(String(selectedCapture.finished_at));
-    }
-  }, [selectedCapture]);
-
-  const replayHref = useMemo(() => {
-    if (!selectedUrl || selectedCapture?.kind !== 'get' || !/^\d+$/.test(timestamp)) return null;
-    const parsed = Number(timestamp);
-    return Number.isSafeInteger(parsed) ? replayRenderHref(parsed, selectedUrl) : null;
-  }, [selectedCapture?.kind, selectedUrl, timestamp]);
-
+  useEffect(() => { setSelected(null); setSelectedCapture(null); }, [urls.search]);
   const submitSearch = (event: FormEvent) => {
     event.preventDefault();
     try {
@@ -80,113 +103,30 @@ export const ArchivePage = () => {
       const from = optionalSecond(fromInput, 'From');
       const to = optionalSecond(toInput, 'To');
       if (from !== undefined && to !== undefined && from > to) throw new Error('From must not be later than To');
-      setSearchParams({
-        q: queryInput.trim(),
-        capture_kind: kindInput,
-        ...(status !== undefined ? { http_status: status } : {}),
-        ...(from !== undefined ? { from_second: from } : {}),
-        ...(to !== undefined ? { to_second: to } : {}),
-      });
-      setSelectedUrl(null);
+      urls.setPage(1);
+      setFilters({ capture_kind: kindInput, ...(status !== undefined ? { http_status: status } : {}), ...(from !== undefined ? { from_second: from } : {}), ...(to !== undefined ? { to_second: to } : {}) });
+      setSelected(null);
       setSelectedCapture(null);
-    } catch (error) {
-      pushError('Invalid archive search', error);
-    }
+    } catch (error) { pushError('Invalid archive search', error); }
   };
-
-  const selectUrl = (item: ArchiveUrlItem) => {
-    setSelectedUrl(item.url);
-    setSelectedCapture(null);
-  };
-
-  const copyReplay = async () => {
-    if (!replayHref) return;
-    try {
-      await navigator.clipboard.writeText(new URL(replayHref, window.location.origin).href);
-      pushToast({ kind: 'success', title: 'Replay URL copied' });
-    } catch (error) {
-      pushError('Copy failed', error);
-    }
-  };
-
-  return (
-    <div className="page-stack">
-      <PageSection title="URL Search">
-        <form className="filter-bar" onSubmit={submitSearch}>
-          <label className="field grow"><span>URL or hostname</span><input type="search" value={queryInput} onChange={(event) => setQueryInput(event.target.value)} placeholder="https://example.com/path" /></label>
-          <label className="field"><span>Capture kind</span><select value={kindInput} onChange={(event) => setKindInput(event.target.value)}><option value="all">GET + POST</option><option value="get">GET</option><option value="post">POST</option></select></label>
-          <label className="field small-field"><span>HTTP status</span><input type="number" min="100" max="599" value={statusInput} onChange={(event) => setStatusInput(event.target.value)} placeholder="Any" /></label>
-          <label className="field time-field"><span>From (Unix second)</span><input type="number" min="0" step="1" value={fromInput} onChange={(event) => setFromInput(event.target.value)} placeholder="Any" /></label>
-          <label className="field time-field"><span>To (Unix second)</span><input type="number" min="0" step="1" value={toInput} onChange={(event) => setToInput(event.target.value)} placeholder="Any" /></label>
-          <button type="submit" disabled={urls.isFetching}><Search size={17} />Search</button>
-        </form>
-      </PageSection>
-
-      <div className="archive-layout">
-        <PageSection title="URL Identities">
-          {searchParams === null ? <div className="state">Search for an archived URL</div> : (
-            <QueryState
-              loading={urls.isPending}
-              error={!urlItems.length ? urls.error : null}
-              staleError={urlItems.length && !urls.isFetchNextPageError ? urls.error : null}
-              empty={!urlItems.length}
-              emptyLabel="No archived URLs match this search"
-              refreshing={urls.isFetching && !urls.isPending && !urls.isFetchingNextPage}
-              onRetry={() => void urls.refetch()}
-            >
-              <div className="select-list">
-                {urlItems.map((item) => (
-                  <button type="button" className={selectedUrl === item.url ? 'selected' : ''} key={`${item.kind}-${item.id}`} onClick={() => selectUrl(item)}>
-                    <span>{item.url}</span><small>{item.kind.toUpperCase()} identity #{item.id}{item.request_content_type_code !== undefined ? ` · Content-Type #${item.request_content_type_code}` : ''}</small>
-                  </button>
-                ))}
-              </div>
-              <CursorLoadMore hasMore={urls.hasNextPage} loading={urls.isFetchingNextPage} error={cursorLoadError(urls)} onLoad={() => void urls.fetchNextPage()} onRetry={() => void urls.fetchNextPage()} />
-            </QueryState>
-          )}
-        </PageSection>
-
-        <PageSection title="Capture Timeline">
-          {!selectedUrl ? <div className="state">Select a URL identity</div> : (
-            <QueryState
-              loading={history.isPending}
-              error={!historyItems.length ? history.error : null}
-              staleError={historyItems.length && !history.isFetchNextPageError ? history.error : null}
-              empty={!historyItems.length}
-              emptyLabel="No captures exist for this URL"
-              refreshing={history.isFetching && !history.isPending && !history.isFetchingNextPage}
-              onRetry={() => void history.refetch()}
-            >
-              <div className="timeline">
-                {historyItems.map((capture) => (
-                  <button type="button" key={`${capture.kind}-${capture.id}`} className={selectedCapture?.kind === capture.kind && selectedCapture.id === capture.id ? 'selected' : ''} onClick={() => setSelectedCapture(capture)}>
-                    <span className="timeline-dot" />
-                    <span className="timeline-main"><strong>{formatTimestamp(capture.finished_at)}</strong><small>{capture.final_url ?? selectedUrl}</small>{capture.kind === 'post' ? <small>{capture.request_content_type ?? 'Unknown Content-Type'} · {capture.request_body_digest ?? 'No request digest'}</small> : null}</span>
-                    <span className="timeline-meta"><span>{capture.kind.toUpperCase()} #{capture.id}</span><span>HTTP {capture.http_status ?? 'n/a'}</span>{capture.error_kind ? <span>Failed: {capture.error_kind}</span> : null}</span>
-                  </button>
-                ))}
-              </div>
-              <CursorLoadMore hasMore={history.hasNextPage} loading={history.isFetchingNextPage} error={cursorLoadError(history)} onLoad={() => void history.fetchNextPage()} onRetry={() => void history.fetchNextPage()} label="Older captures" />
-            </QueryState>
-          )}
-        </PageSection>
-      </div>
-
-      {selectedCapture ? (
-        <div className="archive-detail-layout">
-          <PageSection title="Archived Replay" actions={replayHref ? <><button className="icon-button secondary" type="button" onClick={() => void copyReplay()} title="Copy replay URL" aria-label="Copy replay URL"><Copy size={17} /></button><a className="icon-link" href={replayHref} target="_blank" rel="noreferrer" title="Open full replay"><ExternalLink size={17} /></a></> : undefined}>
-            <div className="replay-toolbar">
-              <label className="field"><span>Target Unix second</span><input type="number" min="0" step="1" value={timestamp} onChange={(event) => setTimestamp(event.target.value)} /></label>
-              <dl><div><dt>Capture</dt><dd>{selectedCapture.kind.toUpperCase()} #{selectedCapture.id}</dd></div><div><dt>Request</dt><dd>{selectedCapture.kind === 'post' ? `${selectedCapture.request_content_type ?? 'unknown'} · ${formatBytes(selectedCapture.request_body_size)}` : 'GET'}</dd></div></dl>
-            </div>
-            {replayHref ? <iframe key={replayHref} className="replay-frame" title="Archived page replay" src={replayHref} sandbox="allow-scripts allow-forms allow-same-origin allow-modals allow-popups allow-downloads" /> : <div className="state">POST responses replay only when an archived page issues the matching POST request.</div>}
-          </PageSection>
-
-          <PageSection title="Capture Detail">
-            <QueryState loading={dossier.isPending} error={!dossier.data ? dossier.error : null} staleError={dossier.data ? dossier.error : null} refreshing={dossier.isFetching && !dossier.isPending} onRetry={() => void dossier.refetch()}><JsonBlock value={dossier.data ?? {}} /></QueryState>
-          </PageSection>
-        </div>
-      ) : null}
-    </div>
-  );
+  const captureFilters = selected ? { capture_kind: selected.kind, url_id: selected.id } : filters;
+  return <div className="page-stack">
+    <PageSection title="Archive filters">
+      <form className="filter-bar" onSubmit={submitSearch}>
+        <label className="field"><span>Capture kind</span><select value={kindInput} onChange={(event) => setKindInput(event.target.value)}><option value="all">GET + POST</option><option value="get">GET</option><option value="post">POST</option></select></label>
+        <label className="field small-field"><span>HTTP status</span><input type="number" min="100" max="599" value={statusInput} onChange={(event) => setStatusInput(event.target.value)} placeholder="Any" /></label>
+        <label className="field time-field"><span>From (Unix second)</span><input type="number" min="0" step="1" value={fromInput} onChange={(event) => setFromInput(event.target.value)} placeholder="Any" /></label>
+        <label className="field time-field"><span>To (Unix second)</span><input type="number" min="0" step="1" value={toInput} onChange={(event) => setToInput(event.target.value)} placeholder="Any" /></label>
+        <button type="submit"><Search size={16} />Apply filters</button>
+        <button type="button" className="secondary" onClick={() => { setKindInput('all'); setStatusInput(''); setFromInput(''); setToInput(''); setFilters({}); urls.setSearch({ q: '', match: 'exact' }); setSelected(null); setSelectedCapture(null); }}>Reset</button>
+      </form>
+    </PageSection>
+    <UrlRecords list={urls} selected={selected} onSelect={(row) => { setSelected(row); setSelectedCapture(null); }} />
+    <CaptureRecords key={`captures:${JSON.stringify(captureFilters)}`} filters={captureFilters} selected={selectedCapture} onSelect={setSelectedCapture}
+      toolbar={selected && <><span className="muted">{selected.kind.toUpperCase()} URL #{selected.id} · complete history</span><button type="button" className="secondary small" onClick={() => { setSelected(null); setSelectedCapture(null); }}>All captures</button></>} />
+    {selectedCapture && <div className="archive-detail-layout">
+      <CaptureReplay key={`${selectedCapture.kind}:${selectedCapture.id}`} url={selectedCapture.url} capture={selectedCapture} />
+      <PageSection title="Capture Detail"><dl><div><dt>Started (approx.)</dt><dd>{formatTimestamp(selectedCapture.started_at)}</dd></div><div><dt>Duration (approx.)</dt><dd>{selectedCapture.duration_seconds.toFixed(2)} s</dd></div></dl><JsonBlock value={selectedCapture} /></PageSection>
+    </div>}
+  </div>;
 };

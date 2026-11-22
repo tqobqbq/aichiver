@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from aichiver.archive.replay.rewriter import (
     rewrite_replay_css,
     rewrite_replay_html,
     rewrite_replay_javascript,
+    rewrite_srcset,
 )
 
 
@@ -287,27 +289,45 @@ window.__inlineModuleArchiveScriptRan = value;
 </script>
 </head><body>
 <img id="static-image" src="{live_origin}/static.png">
-<img id="static-srcset" srcset="{live_origin}/static-srcset.png 1x">
+<img id="static-srcset" srcset="{live_origin}/static-srcset,crop.png 1x">
 </body></html>"""
 
 
-def _worker_source(live_origin: str) -> str:
+def _worker_policy_source(live_origin: str) -> str:
     return f"""
+const unsupported = {{}};
+for (const [name, operation] of [
+  ['WebSocket', () => new WebSocket({live_origin!r}.replace('http:', 'ws:') + '/worker-socket')],
+  ['EventSource', () => new EventSource({live_origin!r} + '/worker-events')],
+  ['DELETE', () => new Request({live_origin!r} + '/worker-delete', {{method: 'DELETE'}})],
+  ['invalidUrl', () => new Request('http://[')]
+]) {{
+  try {{
+    const result = operation();
+    if (result && typeof result.close === 'function') result.close();
+    unsupported[name] = 'allowed';
+  }} catch (error) {{ unsupported[name] = error.name; }}
+}}
+"""
+
+
+def _worker_source(live_origin: str) -> str:
+    return _worker_policy_source(live_origin) + f"""
 importScripts({live_origin!r} + '/imported-worker.js');
 fetch({live_origin!r} + '/worker-fetch')
   .then((response) => response.text())
-  .then(() => postMessage({{imported: self.__archiveImported === true}}))
+  .then(() => postMessage({{imported: self.__archiveImported === true, unsupported}}))
   .catch((error) => postMessage({{error: error.name + ': ' + error.message}}));
 """
 
 
 def _shared_worker_source(live_origin: str) -> str:
-    return f"""
+    return _worker_policy_source(live_origin) + f"""
 self.onconnect = (event) => {{
   const port = event.ports[0];
   fetch({live_origin!r} + '/shared-worker-fetch')
     .then((response) => response.text())
-    .then(() => port.postMessage({{ok: true}}))
+    .then(() => port.postMessage({{ok: true, unsupported}}))
     .catch((error) => port.postMessage({{error: error.name + ': ' + error.message}}));
 }};
 """
@@ -325,7 +345,7 @@ def _exercise_dynamic_surfaces(frame, live_origin: str) -> dict[str, object]:  #
           });
           const imageResults = await Promise.all([
             waitForImage((image) => { image.src = live + '/dynamic-src.png'; }),
-            waitForImage((image) => { image.srcset = live + '/dynamic-srcset.png 1x'; }),
+            waitForImage((image) => { image.srcset = live + '/dynamic-srcset,crop.png 1x'; }),
             waitForImage((image) => { image.setAttribute('src', live + '/dynamic-attribute.png'); })
           ]);
 
@@ -454,6 +474,47 @@ def _exercise_dynamic_surfaces(frame, live_origin: str) -> dict[str, object]:  #
     )
 
 
+def _assert_runtime_srcset_matches_python(frame, scenario: _Scenario) -> None:  # type: ignore[no-untyped-def]
+    values = [
+        "/crop,small.png 1x, /crop,large.png 2x",
+        "/c_scale,w_400/sample.jpg 400w, /large.png 800w",
+        "/photo.png?auto=format,compress&w=400 400w, /large.png 800w",
+        "/one.png,/two.png",
+        ",, \t/small.png\t1x,\n/large.png\r\n2x,\f/wide.png 640w  ",
+        "/non breaking.png 1x, /large.png 2x",
+        "/it's.png 1x, /large.png 2x",
+        "/image.png future(a,b), /large.png 2x",
+        "/small.png,, \t/large.png,,",
+        "/a.png 1x, /a.png future(a,b), /b.png 640w",
+        "data:image/png;base64,abc",
+        "data:image/png;base64,abc 1x, /large.png 2x",
+        "data:image/svg+xml,%3Csvg%3E,a,b%3C/svg%3E, /large.png",
+        f"{scenario.replay_origin}/render/3/{scenario.live_origin}/crop,small.png 1x",
+        " ,\t,\n ",
+        "",
+    ]
+    observed = frame.evaluate(
+        """values => values.map((value) => {
+          const source = document.createElement('source');
+          source.srcset = value;
+          const property = source.getAttribute('srcset');
+          source.setAttribute('srcset', value);
+          const attribute = source.getAttribute('srcset');
+          source.srcset = property;
+          return {property, attribute, repeated: source.getAttribute('srcset')};
+        })""",
+        values,
+    )
+    for value, result in zip(values, observed, strict=True):
+        expected = rewrite_srcset(
+            value,
+            base_url=f"{scenario.live_origin}/page.html",
+            parent_timestamp=_TIMESTAMP,
+            replay_origin=scenario.replay_origin,
+        )
+        assert result == {"property": expected, "attribute": expected, "repeated": expected}
+
+
 def _wait_for_archive_paths(scenario: _Scenario, expected: set[str], timeout: float = 10) -> list[_RequestRecord]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -482,7 +543,13 @@ def test_remote_browser_replay_never_connects_to_the_live_origin(browser_name: s
         manager = playwright.sync_playwright().start()
         try:
             try:
-                browser = getattr(manager, browser_name).launch(headless=True)
+                # These origins are local fixtures. An inherited proxy can
+                # intercept loopback requests before either recorder sees them.
+                browser = getattr(manager, browser_name).launch(
+                    headless=True,
+                    env={key: value for key, value in os.environ.items()
+                         if key.lower() not in {"http_proxy", "https_proxy", "all_proxy"}},
+                )
             except playwright.Error as exc:
                 pytest.skip(f"Playwright {browser_name} is unavailable: {exc}")
             try:
@@ -492,6 +559,7 @@ def test_remote_browser_replay_never_connects_to_the_live_origin(browser_name: s
                     frame for frame in page.frames if frame.url.startswith(f"{scenario.replay_origin}/render/{_TIMESTAMP}/")
                 )
                 payload_frame.wait_for_function("window.__earlyArchiveScriptRan === true")
+                _assert_runtime_srcset_matches_python(payload_frame, scenario)
                 results = _exercise_dynamic_surfaces(payload_frame, scenario.live_origin)
 
                 expected_paths = {
@@ -502,10 +570,10 @@ def test_remote_browser_replay_never_connects_to_the_live_origin(browser_name: s
                     "/module-dependency.js",
                     "/inline-module-dependency.js",
                     "/static.png",
-                    "/static-srcset.png",
+                    "/static-srcset,crop.png",
                     "/static-css.png",
                     "/dynamic-src.png",
-                    "/dynamic-srcset.png",
+                    "/dynamic-srcset,crop.png",
                     "/dynamic-attribute.png",
                     "/dynamic-style-property.png",
                     "/dynamic-style-attribute.png",
@@ -531,6 +599,10 @@ def test_remote_browser_replay_never_connects_to_the_live_origin(browser_name: s
                 assert results["moduleScript"] is True
                 assert results["inlineModuleScript"] is True
                 assert results["imageResults"] == [True, True, True]
+                assert payload_frame.locator("#static-srcset").get_attribute("srcset") == (
+                    f"{scenario.replay_origin}/render/{_TIMESTAMP}/"
+                    f"{scenario.live_origin}/static-srcset,crop.png 1x"
+                )
                 assert results["fetchText"] == "archived"
                 assert results["fetchPostText"] == "archived"
                 assert results["requestText"] == "archived"
@@ -548,9 +620,18 @@ def test_remote_browser_replay_never_connects_to_the_live_origin(browser_name: s
                 }
                 assert results["xhrText"] == "archived"
                 assert results["beaconAccepted"] is True
-                assert results["workerResult"] == {"imported": True}
+                worker_unsupported = {
+                    "WebSocket": "NotSupportedError",
+                    "EventSource": "NotSupportedError",
+                    "DELETE": "NotSupportedError",
+                    "invalidUrl": "TypeError",
+                }
+                assert results["workerResult"] == {"imported": True, "unsupported": worker_unsupported}
                 if results["sharedWorkerResult"]["supported"]:
-                    assert results["sharedWorkerResult"] == {"supported": True, "value": {"ok": True}}
+                    assert results["sharedWorkerResult"] == {
+                        "supported": True,
+                        "value": {"ok": True, "unsupported": worker_unsupported},
+                    }
                 assert results["unsupported"] == {
                     "WebSocket": "NotSupportedError",
                     "EventSource": "NotSupportedError",

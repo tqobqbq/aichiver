@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 
-from site_package_sdk import FeatureVector, LearningLineageSnapshot, LearningPrediction
+from site_package_sdk import LearningLineageSnapshot, LearningPrediction
+from aichiver.learning.topic.features import PageFeatureExtraction, extract_vocabulary_page_features
 from aichiver.packages.contracts import CallDeferred
 
 
@@ -22,21 +23,20 @@ class OperationLearning:
         self._deadline = deadline
         self._lineage: LearningLineageSnapshot | None = None
 
-    def predict_page(self, features: FeatureVector) -> LearningPrediction:
+    def predict_page(self, document: str) -> LearningPrediction:
+        """Package entry: extract the HTML under the call's vocabulary, never observe it."""
         try:
-            return self._runtime.predict_page(features, deadline=self._deadline)
+            extraction = extract_vocabulary_page_features(document, self.status_lineage().keyword_matcher)
+            return self._runtime.predict_page(extraction, deadline=self._deadline)
         except Exception:
             return LearningPrediction.unavailable()
 
-    def predict_links_batch(
-        self, features: Iterable[FeatureVector],
-    ) -> list[tuple[LearningPrediction, LearningPrediction, LearningPrediction]]:
-        features = tuple(features)
+    def observe_page(self, extraction: PageFeatureExtraction) -> LearningPrediction:
+        """Host page path: score a fetched page and count it toward scale and percentiles."""
         try:
-            return list(self._runtime.predict_links_batch(features, deadline=self._deadline))
+            return self._runtime.predict_page(extraction, observe=True, deadline=self._deadline)
         except Exception:
-            unavailable = LearningPrediction.unavailable()
-            return [(unavailable, unavailable, unavailable)] * len(features)
+            return LearningPrediction.unavailable()
 
     def status_lineage(self) -> LearningLineageSnapshot:
         if self._lineage is None:

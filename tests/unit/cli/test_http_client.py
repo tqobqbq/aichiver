@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 
 import httpx
@@ -10,6 +11,18 @@ from aichiver.cli.http_client import OperatorHttpClient, OperatorHttpError
 from aichiver.main import main
 
 _READY = {"execution_readiness": {"status": "ready"}}
+
+
+def test_live_cli_imports_without_the_http_server_stack() -> None:
+    subprocess.run(
+        [sys.executable, "-c", (
+            "import sys; import aichiver.main; "
+            "assert 'fastapi' not in sys.modules; "
+            "assert 'starlette' not in sys.modules; "
+            "assert 'aichiver.app' not in sys.modules"
+        )],
+        check=True, capture_output=True, text=True,
+    )
 
 
 def test_operator_write_uses_the_configured_origin_authentication_and_deadline() -> None:

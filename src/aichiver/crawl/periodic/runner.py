@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Collection
 from dataclasses import dataclass
 from threading import Lock
-import time
 from typing import Literal
 
 from sqlalchemy import and_, or_, select, update
@@ -17,6 +16,7 @@ from aichiver.db.models.base import DATABASE_PROJECT_SECOND
 from aichiver.infra.postgres_locks import CoordinatorLeadership
 from aichiver.integer_limits import SIGNED_INT16_MAX
 from aichiver.packages.contracts import CallDeferred, CallObservations, call_failure
+from aichiver.packages.failures import bounded_call_error
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.routing import APEX_NOT_BLACKLISTED, APEX_WAITING, PACKAGE_PROCESSABLE
 from aichiver.time import decode_project_second
@@ -70,7 +70,7 @@ class PeriodicTaskRunner:
     """
 
     def __init__(
-        self, *, package_runtime: PackageRuntime, leadership: CoordinatorLeadership | None = None,
+        self, *, package_runtime: PackageRuntime, leadership: CoordinatorLeadership,
     ) -> None:
         self.package_runtime = package_runtime
         self.leadership = leadership
@@ -97,20 +97,17 @@ class PeriodicTaskRunner:
         error = result = None
         observations = CallObservations()
         try:
-            timeout = None if deadline_monotonic is None else deadline_monotonic - time.monotonic()
-            if timeout is not None and timeout <= 0:
-                return _outcome(plan, "stale", "operator deadline expired")
             # A plan bound to an apex names it; package-wide plans take no input.
             kwargs = {} if plan.apex_domain_id is None else {"apex_id": plan.apex_domain_id}
             result = self.package_runtime.call(
                 plan.site_ai_package_id, "periodic", plan.task_name, kwargs, deadline_monotonic=deadline_monotonic, observations=observations,
             )
             if isinstance(result, CallDeferred):
-                return _outcome(plan, "stale", None, result.state)
+                return _outcome(plan, "stale", reason_code=result.state)
         except Exception as failure:
             if call_failure(failure, observations) == "interrupted":
-                return _outcome(plan, "stale", _bounded_error(failure))
-            error = _bounded_error(failure)
+                return _outcome(plan, "stale", error=bounded_call_error(failure))
+            error = bounded_call_error(failure)
         retry_after = None if result is None else result.retry_after_seconds
         reason_code = None if result is None else result.reason_code
         self._assert_leader()
@@ -122,8 +119,11 @@ class PeriodicTaskRunner:
                 .values(
                     schedule_version=plan.schedule_version + 1,
                     last_run_at=decode_project_second(now),
-                    # A deferred task uses its retry delay once and keeps its interval.
-                    next_run_at=decode_project_second(now + (retry_after or plan.interval_seconds)),
+                    # A deferral keeps its interval. Round the not-before bound up
+                    # because the database clock above has lost fractional seconds.
+                    next_run_at=decode_project_second(now + (
+                        retry_after + 1 if retry_after is not None else plan.interval_seconds
+                    )),
                     consecutive_failures=(
                         0 if error is None else min(plan.consecutive_failures + 1, SIGNED_INT16_MAX)
                     ),
@@ -134,24 +134,25 @@ class PeriodicTaskRunner:
             db.commit()
         except Exception as failure:
             db.rollback()
-            return _outcome(plan, "settlement_failed", _bounded_error(failure))
+            return _outcome(plan, "settlement_failed", error=bounded_call_error(failure))
         status: PeriodicTaskStatus = (
             "stale" if not changed else "failed" if error is not None
             else "deferred" if retry_after is not None else "committed"
         )
-        return _outcome(plan, status, error, reason_code, retry_after)
+        return _outcome(plan, status, error=error, reason_code=reason_code, retry_after_seconds=retry_after)
 
     def _assert_leader(self) -> None:
-        if self.leadership is not None:
-            self.leadership.assert_held()
+        self.leadership.assert_held()
 
 
-def _outcome(plan, status: PeriodicTaskStatus, *details: object) -> PeriodicTaskOutcome:
-    return PeriodicTaskOutcome(plan.id, plan.site_ai_package_id, plan.apex_domain_id, plan.task_name, status, *details)
-
-
-def _bounded_error(failure: BaseException) -> str:
-    return f"{type(failure).__name__}: {failure}"[:500]
+def _outcome(
+    plan, status: PeriodicTaskStatus, *, error: str | None = None,
+    reason_code: str | None = None, retry_after_seconds: int | None = None,
+) -> PeriodicTaskOutcome:
+    return PeriodicTaskOutcome(
+        plan.id, plan.site_ai_package_id, plan.apex_domain_id, plan.task_name,
+        status, error=error, reason_code=reason_code, retry_after_seconds=retry_after_seconds,
+    )
 
 
 __all__ = ["PeriodicTaskOutcome", "PeriodicTaskRunner", "PeriodicTaskStatus"]

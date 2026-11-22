@@ -10,7 +10,8 @@ from aichiver.db.enums import GetUrlErrorKind
 from aichiver.db.models import ApexDomain, GetUrlState, SweepState
 from aichiver.db.models.base import DATABASE_PROJECT_SECOND
 from aichiver.integer_limits import SIGNED_INT16_MAX
-from aichiver.packages.contracts import CallObservations
+from aichiver.packages.contracts import CallObservations, call_failure
+from aichiver.packages.failures import exception_error_kind
 from aichiver.time import decode_project_second, encode_project_second, unix_seconds
 
 FETCH_FACTS = (
@@ -36,6 +37,24 @@ def process_result(result: ProcessUrlResult) -> dict:
     return payload
 
 
+def processing_outcome(
+    result: ProcessUrlResult | Exception, observations: CallObservations,
+) -> tuple[str | None, GetUrlErrorKind | None]:
+    """Map confirmed results and call failures without changing lane transactions."""
+    if isinstance(result, Exception):
+        kind = call_failure(result, observations)
+        if kind == "unsettled":
+            return None, None
+        if kind == "interrupted":
+            return "cancelled", None
+        return "failed", exception_error_kind(result)
+    return result.outcome, GetUrlErrorKind(result.error_kind) if result.outcome == "failed" else None
+
+
+def has_processing_facts(status: str, observations: CallObservations) -> bool:
+    return status in {"completed", "skipped", "failed"} or observations.fetch_failure is not None
+
+
 def write_processing_facts(
     db: Session, request: ProcessUrlRequest, baseline, *, status: str,
     observations: CallObservations, error_kind: GetUrlErrorKind | None,
@@ -48,10 +67,10 @@ def write_processing_facts(
     """
     from aichiver.authoring.store import AuthoringJobRepository
 
+    if not has_processing_facts(status, observations):
+        return None
     processed = status in {"completed", "skipped", "failed"}
     fetch_failure = observations.fetch_failure
-    if not processed and fetch_failure is None:
-        return None
     state = None
     if processed:
         apex = db.get(ApexDomain, request.apex_domain_id, with_for_update=True)
@@ -61,9 +80,9 @@ def write_processing_facts(
             state = db.get(GetUrlState, request.url_id, with_for_update=True)
     if fetch_failure is not None:
         # Do not replace another call's fetch observation with our older failure.
-        success = observations.committed_fetch_success
+        success = observations.committed_fetch_observation
         previous = tuple(baseline._mapping[column] for column in FETCH_FACTS) if success is None else (
-            success.attempted_at, success.attempted_at, success.http_status, None,
+            success.attempted_at, success.success_at, success.http_status, success.error_kind,
         )
         changed = db.execute(
             update(GetUrlState)
@@ -91,13 +110,14 @@ def write_processing_facts(
             state.last_processing_error_kind = None
             state.processing_consecutive_failures = 0
             if status == "completed":
-                state.last_processing_success_at = settled_at
                 state.processing_completed_count += 1
-    if status == "failed" and not observations.failure_count_owned:
+    if status == "failed" and not observations.failure_count_owned and not observations.host_failure:
         apex.failure_count += 1
-    elif status == "completed":
+    elif status == "completed" and observations.http_status is not None and 200 <= observations.http_status < 300:
         apex.success_count += 1
     job = None
-    if status == "completed" or (status == "failed" and apex.site_ai_package_id != 0):
+    if not observations.host_failure and ((status == "completed" and observations.http_status is not None
+                                          and 200 <= observations.http_status < 300)
+                                         or (status == "failed" and apex.site_ai_package_id != 0)):
         job = AuthoringJobRepository(db).maybe_create_automatic(apex)
     return None if job is None else job.job_id

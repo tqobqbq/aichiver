@@ -11,7 +11,7 @@ from aichiver.artifact_identity import artifact_content_hash, artifact_content_k
 from aichiver.capture_identity import pack_capture_id
 from aichiver.api.app import create_app
 from aichiver.api.deps import db_session
-from aichiver.api.replay import render_router, router
+from aichiver.api.replay import render_router
 from aichiver.archive.replay.capture_lookup import ReplaySelection, ReplayStorageError
 from aichiver.request_identity import (
     MULTIPART_BOUNDARY,
@@ -24,7 +24,6 @@ EPOCH_UNIX_SECOND = unix_seconds(PROJECT_EPOCH_UTC)
 
 def _client(*, replay_origin: bool = False) -> TestClient:
     app = FastAPI()
-    app.include_router(router)
     app.include_router(render_router)
 
     def session_override():
@@ -36,7 +35,10 @@ def _client(*, replay_origin: bool = False) -> TestClient:
     return TestClient(app, base_url=base_url)
 
 
-def _selection(*, kind: str = "get", capture_second: int = 100, status: int = 200, content_type: str = "application/octet-stream") -> ReplaySelection:
+def _selection(
+    *, kind: str = "get", capture_second: int = 100, status: int = 200,
+    content_type: str = "application/octet-stream", url_kind: str | None = None,
+) -> ReplaySelection:
     payload = b"stored"
     content_key = artifact_content_key(payload)
     capture_id = pack_capture_id(
@@ -51,6 +53,7 @@ def _selection(*, kind: str = "get", capture_second: int = 100, status: int = 20
         content_type_code=None,
         error_kind=None,
         error_message=None,
+        url_kind=url_kind,
     )
     artifact = SimpleNamespace(
         id=9,
@@ -66,7 +69,6 @@ def _selection(*, kind: str = "get", capture_second: int = 100, status: int = 20
         original_url="https://example.com/page",
         capture_second=EPOCH_UNIX_SECOND + capture_second,
         response_content_type=content_type,
-        probe_candidate_count=2,
     )
 
 
@@ -74,10 +76,10 @@ def test_app_origin_returns_cross_origin_sandbox_wrapper() -> None:
     response = _client().get("/render/100/https://example.com/a?q=one%20two#part")
 
     assert response.status_code == 200
-    assert 'sandbox="allow-scripts allow-forms allow-same-origin"' in response.text
-    assert "http://replay.localhost:8000/render/100/https://example.com/a?q=one%20two" in response.text
+    assert 'sandbox="allow-scripts allow-forms"' in response.text
+    assert "http://localhost:8000/replay/render/100/https://example.com/a?q=one%20two" in response.text
     assert "window.location.hash" in response.text
-    assert "frame-src http://replay.localhost:8000" in response.headers["content-security-policy"]
+    assert "frame-src http://localhost:8000/replay" in response.headers["content-security-policy"]
 
 
 @pytest.mark.parametrize(
@@ -111,7 +113,7 @@ def test_replay_origin_get_selects_by_target_time_and_rewrites_html() -> None:
     assert response.status_code == 203
     assert f"http://replay.localhost:8000/render/{EPOCH_UNIX_SECOND + 95}/https://example.com/logo.png" in response.text
     assert "data-aichiver-replay-runtime" in response.text
-    assert response.headers["x-archive-candidate-count"] == "2"
+    assert "x-archive-candidate-count" not in response.headers
     assert response.headers["x-archive-capture-timestamp"] == str(EPOCH_UNIX_SECOND + 95)
     assert "connect-src 'self'" in response.headers["content-security-policy"]
     assert "frame-ancestors http://localhost:8000 http://replay.localhost:8000" in response.headers[
@@ -119,6 +121,118 @@ def test_replay_origin_get_selects_by_target_time_and_rewrites_html() -> None:
     ]
     lookup.assert_called_once()
     assert lookup.call_args.args[1:] == ("https://example.com/page", 100)
+
+
+@pytest.mark.parametrize("header,codec,meta", [
+    ("text/html", "euc_jp", "euc-jp"),
+    ("text/html; charset=windows-31j", "cp932", "utf-8"),
+])
+def test_replay_uses_the_same_web_decoder_as_host_and_review(header, codec, meta):
+    source = f'<html><head><meta charset="{meta}"><title>日本語</title></head><body>本文</body></html>'.encode(codec)
+    with (
+        patch("aichiver.api.replay.capture_lookup.nearest_get_capture", return_value=_selection(content_type=header)),
+        patch("aichiver.api.replay.capture_lookup.read_decoded_selection_bytes", return_value=source),
+    ):
+        response = _client(replay_origin=True).get("/render/100/https://example.com/page", headers={"Sec-Fetch-Dest": "iframe"})
+    assert response.status_code == 200
+    assert "日本語" in response.text and "本文" in response.text and "�" not in response.text
+    assert response.headers["content-type"] == "text/html; charset=utf-8"
+
+
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "unknown/unknown", "*/*"])
+def test_replay_uses_persisted_page_kind_with_an_unknown_declaration(content_type: str) -> None:
+    source = '<meta charset="Shift_JIS"><p>日本語</p><img src="/image.png">'.encode("cp932")
+    selection = _selection(content_type=content_type, url_kind="page")
+    with (
+        patch("aichiver.api.replay.capture_lookup.nearest_get_capture", return_value=selection),
+        patch("aichiver.api.replay.capture_lookup.read_decoded_selection_bytes", return_value=source),
+    ):
+        response = _client(replay_origin=True).get(
+            "/render/100/https://example.com/page", headers={"Sec-Fetch-Dest": "iframe"},
+        )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/html; charset=utf-8"
+    assert "日本語" in response.text
+    assert "data-aichiver-replay-runtime" in response.text
+    assert f"/render/{selection.capture_second}/https://example.com/image.png" in response.text
+
+
+@pytest.mark.parametrize("content_type, url_kind, destination, source", [
+    ("text/html", "resource", "iframe", b'<img src="/unchanged.png">\xff'),
+    ("text/html", "attachment", "iframe", b'<img src="/unchanged.png">\xff'),
+    ("application/xhtml+xml", "attachment", "iframe", b'<img src="/unchanged.png"/>'),
+    ("application/vnd.ms-htmlhelp", None, "iframe", b'<img src="/unchanged.png">\xff'),
+    ("text/x-scss", None, "style", b'body{background:url("/unchanged.png")}\xff'),
+    ("application/octet-stream", "attachment", "iframe", b'<img src="/unchanged.png">'),
+])
+def test_non_page_or_unsupported_mime_replay_is_byte_exact(content_type, url_kind, destination, source):
+    selection = _selection(content_type=content_type, url_kind=url_kind)
+    with (
+        patch("aichiver.api.replay.capture_lookup.nearest_get_capture", return_value=selection),
+        patch("aichiver.api.replay.capture_lookup.read_decoded_selection_bytes", return_value=source),
+    ):
+        response = _client(replay_origin=True).get(
+            "/render/100/https://example.com/file", headers={"Sec-Fetch-Dest": destination},
+        )
+    assert response.status_code == 200
+    assert response.content == source
+    assert response.headers["content-type"] == content_type
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.parametrize("media_type", [
+    "text/javascript", "application/javascript", "application/x-javascript",
+    "application/ecmascript", "text/ecmascript",
+])
+def test_replay_rewrites_modules_for_each_supported_javascript_type(media_type: str) -> None:
+    selection = _selection(content_type=f"{media_type}; charset=Shift_JIS", url_kind="resource")
+    source = 'import "/dependency.js"; const label = "日本語";'.encode("cp932")
+    with (
+        patch("aichiver.api.replay.capture_lookup.nearest_get_capture", return_value=selection),
+        patch("aichiver.api.replay.capture_lookup.read_decoded_selection_bytes", return_value=source),
+    ):
+        response = _client(replay_origin=True).get(
+            "/render/100/https://example.com/app.js", headers={"Sec-Fetch-Dest": "script"},
+        )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/javascript; charset=utf-8"
+    assert "日本語" in response.text
+    assert f"/render/{selection.capture_second}/https://example.com/dependency.js" in response.text
+    assert "self.importScripts =" not in response.text
+
+
+@pytest.mark.parametrize("destination", ["worker", "sharedworker"])
+def test_x_javascript_worker_replay_injects_runtime(destination: str) -> None:
+    selection = _selection(content_type="application/x-javascript", url_kind="resource")
+    source = b'fetch("/api");'
+    with (
+        patch("aichiver.api.replay.capture_lookup.nearest_get_capture", return_value=selection),
+        patch("aichiver.api.replay.capture_lookup.read_decoded_selection_bytes", return_value=source),
+    ):
+        response = _client(replay_origin=True).get(
+            "/render/100/https://example.com/worker.js", headers={"Sec-Fetch-Dest": destination},
+        )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/javascript; charset=utf-8"
+    assert "self.importScripts =" in response.text
+    assert "urls.map(toReplayUrl)" in response.text
+    assert response.content.endswith(source)
+
+
+@pytest.mark.parametrize("content_type", ["text/javascript", "application/x-javascript; charset=Shift_JIS"])
+def test_unchanged_javascript_retains_original_bytes_and_declaration(content_type: str) -> None:
+    selection = _selection(content_type=content_type, url_kind="resource")
+    source = 'const label = "日本語";\r\n'.encode("cp932")
+    with (
+        patch("aichiver.api.replay.capture_lookup.nearest_get_capture", return_value=selection),
+        patch("aichiver.api.replay.capture_lookup.read_decoded_selection_bytes", return_value=source),
+    ):
+        response = _client(replay_origin=True).get(
+            "/render/100/https://example.com/app.js", headers={"Sec-Fetch-Dest": "script"},
+        )
+    assert response.status_code == 200
+    assert response.content == source
+    assert response.headers["content-type"] == content_type
 
 
 def test_child_resource_uses_selected_parent_capture_second() -> None:
@@ -182,14 +296,28 @@ def test_replay_explicitly_decodes_an_entity_before_rewriting(valid):
             "worker",
             b'fetch("/must-remain-byte-exact")',
         ),
+        (
+            "application/x-javascript",
+            "sharedworker",
+            b'import "/must-remain-byte-exact";',
+        ),
+        (
+            "text/javascript",
+            "script",
+            b'import "/must-remain-byte-exact";',
+        ),
     ],
 )
+@pytest.mark.parametrize("url_kind", [None, "page"])
 def test_response_boundary_preserves_entity_and_source_boundary(
     persisted_content_type: str,
     fetch_destination: str,
     stored: bytes,
+    url_kind: str | None,
 ) -> None:
-    selection = _selection(content_type=f'{persisted_content_type}; boundary="source-boundary"')
+    selection = _selection(
+        content_type=f'{persisted_content_type}; boundary="source-boundary"', url_kind=url_kind,
+    )
     with (
         patch(
             "aichiver.api.replay.capture_lookup.nearest_get_capture",
@@ -213,8 +341,9 @@ def test_response_boundary_preserves_entity_and_source_boundary(
     assert response.headers["content-type"] == f'{persisted_content_type}; boundary="source-boundary"'
 
 
-def test_boundaryless_multipart_replay_does_not_invent_boundary() -> None:
-    selection = _selection(content_type="multipart/x-mixed-replace")
+@pytest.mark.parametrize("url_kind", [None, "page"])
+def test_boundaryless_multipart_replay_does_not_invent_boundary(url_kind: str | None) -> None:
+    selection = _selection(content_type="multipart/x-mixed-replace", url_kind=url_kind)
     stored = b"opaque multipart bytes without declared framing"
     with (
         patch(
@@ -300,6 +429,35 @@ def test_post_replay_uses_boundaryless_fixed_multipart_identity() -> None:
     ) == 2
 
 
+def test_post_replay_accepts_a_longer_boundary_for_the_same_captured_identity() -> None:
+    from site_package_sdk import FetchRequest
+    from aichiver.request_identity import normalize_request_identity
+
+    profile = "x" * 216
+    captured = FetchRequest(
+        "https://example.com/form", method="POST", body=b"--a--\r\n",
+        content_type=f'multipart/form-data; boundary=a; x="{profile}"',
+    )
+    expected = normalize_request_identity(captured.content_type, captured.body)
+    boundary = "BrowserBoundaryForTheSameArchivedEntity"
+    replay_type = f'multipart/form-data; boundary={boundary}; x="{profile}"'
+    selection = _selection(kind="post", content_type="text/plain")
+    with (
+        patch("aichiver.api.replay.capture_lookup.nearest_post_capture", return_value=selection) as lookup,
+        patch("aichiver.api.replay.capture_lookup.read_decoded_selection_bytes", return_value=b"saved"),
+    ):
+        response = _client(replay_origin=True).post(
+            "/render/100/https://example.com/form",
+            content=f"--{boundary}--\r\n".encode("ascii"),
+            headers={"Content-Type": replay_type, "Sec-Fetch-Dest": "empty"},
+        )
+    assert len(captured.content_type) == 255
+    assert len(replay_type) > 255
+    assert response.status_code == 200
+    assert response.content == b"saved"
+    assert lookup.call_args.args[2] == expected
+
+
 def test_unmatched_get_and_post_fail_locally() -> None:
     client = _client(replay_origin=True)
     with patch("aichiver.api.replay.capture_lookup.nearest_get_capture", return_value=None):
@@ -321,6 +479,37 @@ def test_unmatched_get_and_post_fail_locally() -> None:
     assert get_response.status_code == 404
     assert post_response.status_code == 404
     assert "archived capture" in get_response.json()["detail"]
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_selected_graph_corruption_returns_service_unavailable(method: str) -> None:
+    from aichiver.archive.replay.capture_lookup import ReplayGraphError
+
+    app = create_app()
+    app.dependency_overrides[db_session] = lambda: MagicMock()
+    client = TestClient(app, base_url="http://replay.localhost:8000")
+    with (
+        patch(
+            f"aichiver.api.replay.capture_lookup.nearest_{method.lower()}_capture",
+            side_effect=ReplayGraphError("selected capture graph is incomplete"),
+        ) as lookup,
+        patch("aichiver.api.replay.capture_lookup.read_decoded_selection_bytes") as read,
+    ):
+        response = client.request(
+            method,
+            "/render/100/https://example.com/page",
+            content=b"x=1" if method == "POST" else b"",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "same-site",
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "selected capture graph is incomplete"}
+    lookup.assert_called_once()
+    read.assert_not_called()
 
 
 def test_storage_corruption_is_not_hidden_by_selecting_another_capture() -> None:

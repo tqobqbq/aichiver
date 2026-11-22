@@ -98,13 +98,11 @@ def test_manual_approval_preserves_a_concurrent_update_until_reviewed_again(tmp_
     with pytest.raises(GlobalNotesConflict):
         review.approve()
     assert read_shared_global_notes(root) == "A concurrent writer\n"
-    assert review.decision is None
+    assert review.revision == 1
     assert review.conflicted
     assert "-A concurrent writer\n+Reviewed lesson\n" in review.diff
     assert review.approve()
     assert read_shared_global_notes(root) == "Reviewed lesson\n"
-    with pytest.raises(GlobalNotesError, match="already decided"):
-        review.reject()
 
 
 def test_parallel_auto_edits_keep_the_losing_candidate_for_manual_review(tmp_path: Path) -> None:
@@ -119,7 +117,6 @@ def test_parallel_auto_edits_keep_the_losing_candidate_for_manual_review(tmp_pat
     assert review.conflicted
     assert review.before == read_shared_global_notes(root)
     assert {review.before, review.after} == {"Lesson 0\n", "Lesson 1\n"}
-    review.reject()
     assert read_shared_global_notes(root) == review.before
 
 
@@ -132,19 +129,14 @@ def test_identical_auto_edits_are_reused_without_a_conflict(tmp_path: Path) -> N
     assert read_shared_global_notes(root) == "Same lesson\n"
 
 
-def test_manual_rejection_discards_only_the_edit(tmp_path: Path) -> None:
+def test_pending_manual_edit_does_not_change_shared_notes(tmp_path: Path) -> None:
     root = _baseline_root(tmp_path)
     turn = prepare_global_notes_turn(root, _workspace(tmp_path))
-    turn.path.write_text("Rejected lesson\n", encoding="utf-8")
+    turn.path.write_text("Pending lesson\n", encoding="utf-8")
     review = finish_global_notes_turn(turn, GlobalNotesMode.MANUAL)
     assert review is not None
-
-    review.reject()
-
+    assert review.after == "Pending lesson\n"
     assert read_shared_global_notes(root) == "# Baseline\n"
-    assert review.decision == "rejected"
-    with pytest.raises(GlobalNotesError, match="already decided"):
-        review.approve()
 
 
 def test_manual_diff_separates_lines_without_a_final_newline(tmp_path: Path) -> None:

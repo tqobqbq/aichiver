@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from site_package_sdk.auth import AccountInfo, Credentials
 
 from aichiver.db.models import SiteAccount
-from aichiver.url_identity import registrable_apex
+from aichiver.integer_limits import SIGNED_INT16_MAX, SIGNED_INT32_MIN, SIGNED_INT32_MAX
 
 
 def _redact_database_error(method):
@@ -38,31 +38,32 @@ class DirectAuth:
         self._session = session
 
     @_redact_database_error
-    def list_accounts(self, site: str) -> list[AccountInfo]:
-        """List stable account aliases without exposing passwords or cookies."""
+    def list_accounts(self, apex_domain_id: int) -> list[AccountInfo]:
+        """List numbered accounts without exposing passwords or cookies."""
+        _apex_id(apex_domain_id)
         self._session.flush()
         rows = self._session.execute(
             select(
-                SiteAccount.name,
+                SiteAccount.account_id,
                 SiteAccount.username,
                 SiteAccount.password.is_not(None).label("has_password"),
             )
-            .where(SiteAccount.site == _site(site))
-            .order_by(SiteAccount.name)
+            .where(SiteAccount.apex_domain_id == apex_domain_id)
+            .order_by(SiteAccount.account_id)
         )
         return [
-            {"name": row.name, "username": row.username, "has_password": row.has_password}
+            {"account_id": row.account_id, "username": row.username, "has_password": row.has_password}
             for row in rows
         ]
 
     @_redact_database_error
-    def get_credentials(self, site: str, account: str) -> Credentials | None:
+    def get_credentials(self, apex_domain_id: int, account_id: int = 0) -> Credentials | None:
         """Return a complete username/password pair, or None when unavailable."""
-        site, account = _identity(site, account)
+        _identity(apex_domain_id, account_id)
         self._session.flush()
         row = self._session.execute(
             select(SiteAccount.username, SiteAccount.password).where(
-                SiteAccount.site == site, SiteAccount.name == account,
+                SiteAccount.apex_domain_id == apex_domain_id, SiteAccount.account_id == account_id,
             )
         ).one_or_none()
         if row is None or row.username is None or row.password is None:
@@ -72,8 +73,8 @@ class DirectAuth:
     @_redact_database_error
     def set_credentials(
         self,
-        site: str,
-        account: str,
+        apex_domain_id: int,
+        account_id: int = 0,
         *,
         username: str | None,
         password: str | None,
@@ -84,16 +85,16 @@ class DirectAuth:
             or (isinstance(username, str) and isinstance(password, str))
         ):
             raise ValueError("username and password must both be strings or both be None")
-        self._replace(site, account, username=username, password=password)
+        self._replace(apex_domain_id, account_id, username=username, password=password)
 
     @_redact_database_error
-    def get_cookies(self, site: str, account: str) -> list[dict[str, object]]:
+    def get_cookies(self, apex_domain_id: int, account_id: int = 0) -> list[dict[str, object]]:
         """Return the stored cookie snapshot, or [] when the account is absent."""
-        site, account = _identity(site, account)
+        _identity(apex_domain_id, account_id)
         self._session.flush()
         cookies = self._session.scalar(
             select(SiteAccount.cookies).where(
-                SiteAccount.site == site, SiteAccount.name == account,
+                SiteAccount.apex_domain_id == apex_domain_id, SiteAccount.account_id == account_id,
             )
         )
         return [] if cookies is None else cookies
@@ -101,47 +102,45 @@ class DirectAuth:
     @_redact_database_error
     def set_cookies(
         self,
-        site: str,
-        account: str,
+        apex_domain_id: int,
+        account_id: int,
         cookies: Sequence[Mapping[str, object]],
     ) -> None:
         """Replace the cookie snapshot (including []), preserving credentials."""
-        self._replace(site, account, cookies=_cookies(cookies))
+        self._replace(apex_domain_id, account_id, cookies=_cookies(cookies))
 
     @_redact_database_error
-    def delete_account(self, site: str, account: str) -> bool:
+    def delete_account(self, apex_domain_id: int, account_id: int = 0) -> bool:
         """Delete credentials and cookies together; return whether the account existed."""
-        site, account = _identity(site, account)
+        _identity(apex_domain_id, account_id)
         self._session.flush()
         return self._session.execute(
             delete(SiteAccount)
-            .where(SiteAccount.site == site, SiteAccount.name == account)
-            .returning(SiteAccount.name)
+            .where(SiteAccount.apex_domain_id == apex_domain_id, SiteAccount.account_id == account_id)
+            .returning(SiteAccount.account_id)
         ).scalar_one_or_none() is not None
 
-    def _replace(self, site: str, account: str, **values: object) -> None:
-        site, account = _identity(site, account)
+    def _replace(self, apex_domain_id: int, account_id: int, **values: object) -> None:
+        _identity(apex_domain_id, account_id)
         self._session.flush()
         self._session.execute(
             insert(SiteAccount)
-            .values(site=site, name=account, **values)
+            .values(apex_domain_id=apex_domain_id, account_id=account_id, **values)
             .on_conflict_do_update(
-                index_elements=[SiteAccount.site, SiteAccount.name], set_=values,
+                index_elements=[SiteAccount.apex_domain_id, SiteAccount.account_id], set_=values,
             )
         )
 
 
-def _site(site: str) -> str:
-    apex = registrable_apex(site)
-    if apex is None:
-        raise ValueError("site must be a hostname with a registrable apex")
-    return apex
+def _apex_id(apex_domain_id: int) -> None:
+    if type(apex_domain_id) is not int or not SIGNED_INT32_MIN <= apex_domain_id <= SIGNED_INT32_MAX:
+        raise ValueError("apex_domain_id must be a signed 32-bit integer")
 
 
-def _identity(site: str, account: str) -> tuple[str, str]:
-    if not isinstance(account, str) or not account.strip():
-        raise ValueError("account must be a non-empty stable name")
-    return _site(site), account
+def _identity(apex_domain_id: int, account_id: int) -> None:
+    _apex_id(apex_domain_id)
+    if type(account_id) is not int or not 0 <= account_id <= SIGNED_INT16_MAX:
+        raise ValueError("account_id must be an integer between 0 and 32767")
 
 
 def _cookies(cookies: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:

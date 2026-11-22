@@ -30,7 +30,7 @@ def test_main_print_config_redacts_sensitive_values(capsys) -> None:
     output = capsys.readouterr().out
     payload = json.loads(output)
     assert payload["database_url"] == "[REDACTED]"
-    assert payload["host"] == "0.0.0.0"
+    assert payload["host"] == "::"
     assert "db-secret" not in output
     assert "operator-secret" not in output
 
@@ -39,7 +39,7 @@ def test_main_route_inventory_prints_markdown(capsys) -> None:
     with (
         patch.object(sys, "argv", ["aichiver", "route-inventory"]),
         patch(
-            "aichiver.cli.operator_commands.route_inventory",
+            "aichiver.cli.offline_commands.route_inventory",
             return_value="# inventory\n",
         ) as inventory,
     ):
@@ -73,7 +73,7 @@ def test_main_productization_gate_prints_gate_and_exits_zero_when_ready(capsys) 
     with (
         patch.object(sys, "argv", ["aichiver", "productization-gate"]),
         patch(
-            "aichiver.cli.operator_commands.build_productization_gate",
+            "aichiver.cli.offline_commands.build_productization_gate",
             return_value=gate,
         ) as build_gate,
     ):
@@ -94,7 +94,7 @@ def test_main_productization_gate_exits_nonzero_when_gate_not_ready(capsys) -> N
     with (
         patch.object(sys, "argv", ["aichiver", "productization-gate"]),
         patch(
-            "aichiver.cli.operator_commands.build_productization_gate",
+            "aichiver.cli.offline_commands.build_productization_gate",
             return_value=gate,
         ) as build_gate,
     ):

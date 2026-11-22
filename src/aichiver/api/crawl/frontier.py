@@ -1,14 +1,23 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from aichiver.api.deps import app_resources, db_session
 from aichiver.api.failures import raise_http_failure
 from aichiver.crawl.frontier import operator
 from aichiver.crawl.frontier.operator import FrontierItemNotFound
+from aichiver.db.list_search import SearchMode
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
+
+
+class SuppressRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    reason: str = Field(min_length=1, max_length=120)
+
 
 @router.get("/summary")
 def frontier_summary(
@@ -16,26 +25,27 @@ def frontier_summary(
     refresh: bool = False,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
-    """Serve shared display counts beside the live durable sweep round."""
+    """Serve shared display counts beside the sweep round, live lanes and discovery decisions."""
 
-    counts = app_resources(request).display_counts.read(db, refresh=refresh)
-    return {"counts": counts.to_payload(), "sweep": operator.frontier_sweep(db)}
+    resources = app_resources(request)
+    counts = resources.display_counts.read(db, refresh=refresh)
+    return {
+        "counts": counts.to_payload(), "sweep": operator.frontier_sweep(db),
+        "runner": resources.frontier_runner.status(),
+        "decisions": resources.learning.frontier_decision_counts(),
+    }
 
 
 @router.get("/page")
 def frontier_page(
     db: Session = Depends(db_session),
-    after_url_id: int | None = None,
-    limit: int = 100,
+    before_url_id: int | None = None,
+    limit: int = Query(default=100, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0, le=2147483647),
+    q: str = Query(default="", max_length=4096),
+    match: SearchMode = "exact",
 ) -> dict[str, object]:
-    if limit < 1 or limit > 1000:
-        raise_http_failure(
-            400,
-            error_kind="validation_error",
-            reason="invalid_frontier_page_request",
-            next_action="fix_request",
-        )
-    return operator.frontier_page(db, after_url_id=after_url_id, limit=limit)
+    return operator.frontier_page(db, before_url_id=before_url_id, limit=limit, offset=offset, q=q.strip(), match=match)
 
 
 @router.post("/{frontier_id}/retry")
@@ -44,26 +54,20 @@ def retry_frontier(
 ) -> dict[str, object]:
     resources = app_resources(request)
     try:
-        result = operator.retry_frontier(db, frontier_id)
+        operator.retry_frontier(db, frontier_id)
     except FrontierItemNotFound as exc:
         _raise_frontier_not_found(exc)
-    resources.frontier_runner.enqueue_fast(frontier_id)
-    return result
+    return {"url_id": frontier_id, "queued": resources.frontier_runner.prioritize(frontier_id)}
 
 
 @router.post("/{frontier_id}/suppress")
 def suppress_frontier(
     frontier_id: int,
-    payload: dict[str, object] | None = Body(default=None),
+    payload: SuppressRequest,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
     try:
-        return operator.suppress_frontier(
-            db,
-            frontier_id,
-            reason=str(body.get("reason") or "operator-suppressed"),
-        )
+        return operator.suppress_frontier(db, frontier_id, reason=payload.reason)
     except FrontierItemNotFound as exc:
         _raise_frontier_not_found(exc)
 

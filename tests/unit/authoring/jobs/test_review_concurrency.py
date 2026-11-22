@@ -8,7 +8,8 @@ import pytest
 
 import aichiver.authoring.jobs as jobs_module
 from aichiver.authoring.execution_policy import Scene
-from aichiver.authoring.job_models import PublicationOutcomeUnknown, TargetDecision, TargetKind
+from aichiver.authoring.generation.terminal import DiscoveryEnvelope
+from aichiver.authoring.job_models import PublicationOutcomeUnknown
 from aichiver.authoring.state import WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.db.models import ApexDomain, SiteAiPackage
@@ -45,9 +46,9 @@ def second_job(env, package_id=2):
         db.flush()
         db.add(ApexDomain(id=package_id, apex_hostname=f'package{package_id}.example', site_ai_package_id=package_id))
         db.commit()
-        job = AuthoringJobRepository(db).begin_apex_workflow(package_id)
+        job = AuthoringJobRepository(db).begin_repair(package_id, package_id)
         db.commit()
-    env.generator.target = TargetDecision(TargetKind.EXISTING, package_id)
+    env.generator.target = DiscoveryEnvelope(action="reuse", package_id=package_id, apex_id=None, reason="same site")
     return job
 
 
@@ -105,6 +106,8 @@ def test_same_job_waits_unlocked_and_rechecks_review_identity(workflow, monkeypa
 
     def blocked_wind_down(*args):
         result = advance(*args)
+        if env.job(args[0]).state != 'awaiting_review':
+            return result
         ready.set()
         assert release.wait(5)
         return result
@@ -167,7 +170,7 @@ def test_duplicate_approval_has_one_winner(workflow):
 
 def test_delete_waits_for_rejection_cleanup(workflow, monkeypatch):
     env = workflow
-    env.generator.target = TargetDecision(TargetKind.CREATE)
+    env.generator.target = DiscoveryEnvelope(action="create", package_id=None, apex_id=None, reason="new site")
     job = env.begin()
     env.service.run_once(job.job_id)
     review = env.job(job.job_id)
@@ -202,7 +205,7 @@ def test_delete_waits_for_rejection_cleanup(workflow, monkeypatch):
 
 def test_create_publication_finishes_before_delete_drains_accepted_call(workflow, monkeypatch):
     env = workflow
-    env.generator.target = TargetDecision(TargetKind.CREATE)
+    env.generator.target = DiscoveryEnvelope(action="create", package_id=None, apex_id=None, reason="new site")
     job = env.begin()
     env.service.run_once(job.job_id)
     review = env.job(job.job_id)
@@ -258,7 +261,6 @@ def test_review_changing_an_admitted_job_redispatches_it_to_publication(workflow
     env.service.run_once(job.job_id)
     review = env.job(job.job_id)
     policy = env.service.execution_policy()
-    policy.scenes[Scene.INITIAL_GENERATION].review_mode = 'llm'
     monkeypatch.setattr(env.service, 'execution_policy', lambda: policy)
     job_lock = ObservedLock(env.service._job_locks[job.job_id])
     monkeypatch.setitem(env.service._job_locks, job.job_id, job_lock)
@@ -277,16 +279,16 @@ def test_review_changing_an_admitted_job_redispatches_it_to_publication(workflow
                                 expected_review_epoch=review.claim_epoch)
         try:
             assert reviewing.wait(3)
+            policy.scenes[Scene.INITIAL_GENERATION].review_mode = 'llm'
             env.service.reconcile()
             assert job_lock.contended.wait(3)
             with env.service._running_lock:
-                assert env.service._running[job.job_id].lane == 'authoring'
+                assert env.service._running[job.job_id].lane == 'publication'
         finally:
             release.set()
         assert approving.result(timeout=3).state == 'publishing'
     env.wait_for_workers()
-    assert env.job(job.job_id).state == 'publishing'
-    assert not env.runtime.prepares, 'a stale authoring admission bypassed the publication slot'
+    # The host-only review admission already owns the publication slot.
     env.reconcile()
     assert env.job(job.job_id).state == 'succeeded'
     assert len(env.runtime.prepares) == 1
@@ -308,6 +310,8 @@ def test_cancel_fences_a_same_job_review_waiting_for_process_exit(workflow, monk
 
     def blocked_wind_down(*args):
         result = advance(*args)
+        if env.job(args[0]).state != 'awaiting_review':
+            return result
         ready.set()
         assert release.wait(5)
         return result
@@ -341,13 +345,13 @@ def test_cancel_fences_a_same_job_review_waiting_for_process_exit(workflow, monk
 
 def test_reconcile_advances_publication_and_older_generation_in_independent_slots(workflow):
     env = workflow
-    queued = env.begin()
+    queued = env.begin(repair=True)
     ready = second_job(env)
     env.service.run_once(ready.job_id)
     review = env.job(ready.job_id)
     env.service.accept(ready.job_id, expected_commit_oid=review.candidate_commit_oid,
                        expected_review_epoch=review.claim_epoch)
-    env.generator.target = TargetDecision(TargetKind.EXISTING, 1)
+    env.generator.target = DiscoveryEnvelope(action="reuse", package_id=1, apex_id=None, reason="same site")
     env.reconcile()
     assert env.job(ready.job_id).state == 'succeeded'
     assert env.job(queued.job_id).state == 'awaiting_review'
@@ -460,7 +464,7 @@ def test_reconcile_publishes_newly_accepted_review_while_authoring_capacity_is_f
     review = env.job(reviewed_job.job_id)
     generating_job = second_job(env)
     queued_job = second_job(env, 3)
-    env.generator.target = TargetDecision(TargetKind.EXISTING, 2)
+    env.generator.target = DiscoveryEnvelope(action="reuse", package_id=2, apex_id=None, reason="same site")
     policy = env.service.execution_policy()
     policy = policy.model_copy(update={
         'concurrency': policy.concurrency.model_copy(update={'authoring': 1}),

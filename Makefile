@@ -15,7 +15,7 @@ test-integration:
 productize: test local-readiness local-gate
 
 local-install:
-	python3 -m pip install -e .[dev]
+	python3 -m pip install -e ../migagent -e ".[dev]"
 
 local-migrate:
 	@$(LOCAL_ENV_SOURCE) alembic upgrade head

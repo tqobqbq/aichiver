@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from threading import Lock, RLock
 from typing import TYPE_CHECKING
@@ -16,6 +16,14 @@ if TYPE_CHECKING:
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _PACKAGE_LOCKS: dict[int, RLock] = {}
 _PACKAGE_LOCKS_GUARD = Lock()
+
+
+def is_canonical_relative_path(value: str) -> bool:
+    path = PurePosixPath(value)
+    return (
+        bool(value) and "\\" not in value and "\x00" not in value and not path.is_absolute()
+        and path.as_posix() == value and {".", ".."}.isdisjoint(path.parts)
+    )
 
 
 @contextmanager
@@ -73,8 +81,8 @@ class PackageLayout:
     def candidate(self, job_id: int) -> Path:
         return self.candidates / str(job_id)
 
-    def candidate_workspace(self, job_id: int, claim_epoch: int) -> Path:
-        return self.candidate(job_id) / "claims" / str(claim_epoch) / "work"
+    def candidate_workspace(self, job_id: int) -> Path:
+        return self.candidate(job_id) / "work"
 
     def candidate_index(self, job_id: int, claim_epoch: int) -> Path:
         return self.candidate(job_id) / "claims" / str(claim_epoch) / "git.index"
@@ -107,4 +115,4 @@ def default_package_layout(settings: Settings | None = None) -> PackageLayout:
     )
 
 
-__all__ = ["PackageLayout", "default_package_layout", "package_lock"]
+__all__ = ["PackageLayout", "default_package_layout", "is_canonical_relative_path", "package_lock"]

@@ -10,14 +10,19 @@ from sqlalchemy.orm import Session
 
 from site_package_sdk import CaptureRef, RenderResult
 from aichiver.api.deps import app_resources, db_session
-from aichiver.api.origin import canonical_origin, request_uses_origin
-from aichiver.archive import queries as archive_queries
+from aichiver.api.origin import request_uses_origin
+from aichiver.api.render_sandbox import sandbox_headers
+from aichiver.archive.replay.capture_lookup import ReplayGraphError, capture_selection
+from aichiver.archive.replay.rewriter import rewrite_replay_html
+from aichiver.parsing.text_encoding import decode_document
 from aichiver.db.models import ApexBlacklistEntry, ApexDomain, FullDomain, SiteAiPackage
-from aichiver.request_identity import render_http_content_type
 from aichiver.config import Settings, get_settings
 from aichiver.packages.contracts import (
     CallDeferred,
+    HostProcessingError,
     PackageCallFailed,
+    PackageCallTimedOut,
+    PackageContractError,
     PackageRevisionChanged,
     PackageRuntimeError,
 )
@@ -33,6 +38,7 @@ def package_render_runtime(request: Request) -> PackageRuntime:
 
 
 @router.get("/package-render/{capture_kind}/{capture_id}")
+@router.get("/package-render/{capture_kind}/{capture_id}/document")
 def render_package_capture(
     capture_kind: str,
     capture_id: str,
@@ -42,9 +48,10 @@ def render_package_capture(
     runtime: PackageRuntime = Depends(package_render_runtime),
 ) -> Response:
     settings = get_settings()
-    is_render_origin = request_uses_origin(request, settings.package_render_origin)
+    local_payload = request.url.path.endswith("/document")
+    is_render_origin = local_payload or request_uses_origin(request, settings.package_render_origin)
     is_app_origin = request_uses_origin(request, settings.app_origin)
-    if not is_render_origin and not is_app_origin:
+    if settings.enforce_write_origin and not is_render_origin and not is_app_origin:
         raise HTTPException(status_code=404, detail="not_found")
 
     try:
@@ -53,17 +60,17 @@ def render_package_capture(
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="invalid_render_identity") from exc
 
-    if is_app_origin:
-        return _wrapper(canonical, capture, settings)
+    if not is_render_origin:
+        return _wrapper(canonical, capture, str(request.base_url).rstrip("/"))
 
     try:
         try:
-            selection = archive_queries.execution_selection(
+            selection = capture_selection(
                 db,
                 capture_kind=capture.kind,
                 capture_id=capture.id,
             )
-        except Exception as exc:
+        except ReplayGraphError as exc:
             raise HTTPException(
                 status_code=503,
                 detail="capture_graph_unavailable",
@@ -73,22 +80,17 @@ def render_package_capture(
         if selection.original_url != canonical:
             raise HTTPException(status_code=404, detail="capture_not_found")
 
-        try:
-            route = db.execute(
-                select(
-                    ApexDomain.site_ai_package_id,
-                    SiteAiPackage.current_commit_oid,
-                    ApexBlacklistEntry.apex_domain_id.is_not(None).label("blacklisted"),
-                )
-                .join(FullDomain, FullDomain.apex_domain_id == ApexDomain.id)
-                .join(SiteAiPackage, SiteAiPackage.id == ApexDomain.site_ai_package_id)
-                .outerjoin(ApexBlacklistEntry, ApexBlacklistEntry.apex_domain_id == ApexDomain.id)
-                .where(FullDomain.id == selection.url.full_domain_id)
-            ).one_or_none()
-        except Exception as exc:
-            raise HTTPException(
-                status_code=503, detail="package_render_unavailable"
-            ) from exc
+        route = db.execute(
+            select(
+                ApexDomain.site_ai_package_id,
+                SiteAiPackage.current_commit_oid,
+                ApexBlacklistEntry.apex_domain_id.is_not(None).label("blacklisted"),
+            )
+            .join(FullDomain, FullDomain.apex_domain_id == ApexDomain.id)
+            .join(SiteAiPackage, SiteAiPackage.id == ApexDomain.site_ai_package_id)
+            .outerjoin(ApexBlacklistEntry, ApexBlacklistEntry.apex_domain_id == ApexDomain.id)
+            .where(FullDomain.id == selection.url.full_domain_id)
+        ).one_or_none()
     finally:
         db.rollback()
     # Blacklisted apexes keep their archive but render nothing.
@@ -119,8 +121,12 @@ def render_package_capture(
             raise HTTPException(
                 status_code=409, detail="render_binding_changed"
             ) from exc
-        raise HTTPException(status_code=500, detail="package_render_failed") from exc
-    except PackageRuntimeError as exc:
+        raise HTTPException(status_code=502, detail="package_render_failed") from exc
+    except PackageContractError as exc:
+        raise HTTPException(status_code=502, detail="package_render_unavailable") from exc
+    except PackageCallTimedOut as exc:
+        raise HTTPException(status_code=504, detail="package_render_unavailable") from exc
+    except (PackageRuntimeError, HostProcessingError) as exc:
         raise HTTPException(
             status_code=503, detail="package_render_unavailable"
         ) from exc
@@ -130,22 +136,30 @@ def render_package_capture(
             media_type="text/plain; charset=utf-8", status_code=503,
         )
     if not isinstance(result, RenderResult):
-        raise HTTPException(status_code=500, detail="invalid_package_render_result")
+        raise HTTPException(status_code=502, detail="invalid_package_render_result")
 
-    headers = _payload_headers(settings)
-    headers["Content-Type"] = render_http_content_type(result.media_type)
+    headers = sandbox_headers(str(request.base_url).rstrip("/")) if local_payload else _payload_headers(settings)
+    headers["Content-Type"] = result.media_type
+    body = result.body
+    if local_payload and route.site_ai_package_id == 0 and result.media_type.split(";", 1)[0] == "text/html":
+        body = rewrite_replay_html(
+            decode_document(body, result.media_type).text,
+            base_url=selection.capture.final_url_override or selection.original_url,
+            parent_timestamp=selection.capture_second,
+            replay_origin=str(request.base_url).rstrip("/") + "/replay",
+        ).encode("utf-8")
+        headers["Content-Type"] = "text/html; charset=utf-8"
     return Response(
-        content=result.body,
+        content=body,
         status_code=result.status_code,
         headers=headers,
     )
 
 
-def _wrapper(url: str, capture: CaptureRef, settings: Settings) -> HTMLResponse:
+def _wrapper(url: str, capture: CaptureRef, origin: str) -> HTMLResponse:
     query = urlencode({"url": url})
     source = (
-        f"{settings.package_render_origin}/package-render/"
-        f"{capture.kind}/{quote(str(capture.id), safe='')}?{query}"
+        f"/package-render/{capture.kind}/{quote(str(capture.id), safe='')}/document?{query}"
     )
     title = html.escape(f"Package render: {url}")
     escaped_source = html.escape(source, quote=True)
@@ -155,17 +169,16 @@ def _wrapper(url: str, capture: CaptureRef, settings: Settings) -> HTMLResponse:
         f"<title>{title}</title><style>html,body,iframe{{border:0;height:100%;"
         "margin:0;width:100%}}iframe{display:block}</style></head>"
         f'<body><iframe title="{title}" src="{escaped_source}" '
-        'sandbox="allow-scripts allow-forms allow-same-origin" '
+        'sandbox="allow-scripts allow-forms" '
         'referrerpolicy="no-referrer"></iframe></body></html>'
     )
-    package_origin = canonical_origin(settings.package_render_origin)
     return HTMLResponse(
         document,
         headers={
             "Cache-Control": "no-store",
             "Content-Security-Policy": (
                 "default-src 'none'; style-src 'unsafe-inline'; "
-                f"frame-src {package_origin}; base-uri 'none'; object-src 'none'"
+                "frame-src 'self'; base-uri 'none'; object-src 'none'"
             ),
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
@@ -174,6 +187,7 @@ def _wrapper(url: str, capture: CaptureRef, settings: Settings) -> HTMLResponse:
 
 
 def _payload_headers(settings: Settings) -> dict[str, str]:
+    ancestors = settings.app_origin if settings.enforce_write_origin else "*"
     return {
         "Cache-Control": "no-store",
         "Content-Security-Policy": (
@@ -181,11 +195,11 @@ def _payload_headers(settings: Settings) -> dict[str, str]:
             "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob:; media-src 'self' data: blob:; "
             "connect-src 'self'; form-action 'self'; "
-            f"frame-ancestors {canonical_origin(settings.app_origin)}"
+            f"frame-ancestors {ancestors}"
         ),
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
-        "Cross-Origin-Resource-Policy": "same-site",
+        "Cross-Origin-Resource-Policy": "same-site" if settings.enforce_write_origin else "cross-origin",
     }
 
 

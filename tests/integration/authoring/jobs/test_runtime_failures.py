@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.helpers.crawl import HeldLeadership
 from tests.helpers.routing import route, state
 
 from contextlib import nullcontext
@@ -10,15 +11,15 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import select, text
 
-from aichiver.authoring.job_models import Submission, GenerationRefused, ResumeUnchanged
+from aichiver.authoring.generation.terminal import ControlEnvelope, RuntimeRepairEnvelope
 from aichiver.authoring.jobs import WorkflowService
 from aichiver.authoring.runtime_failures import runtime_failure_handler
 from aichiver.authoring.runtime_failure_batches import enqueue_due_package_zero_failures
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.crawl.periodic.runner import PeriodicTaskRunner
 from aichiver.db.enums import ApexDomainStatus
-from aichiver.db.models import ApexDomain, CrawlPlan, LlmJob, RuntimeFailureEvent, SiteAiPackage
-from aichiver.packages.contracts import PackageCallFailed, PackageDraining, PackageUnavailable
+from aichiver.db.models import ApexDomain, CrawlPlan, AuthoringWorkflow, RuntimeFailureEvent, SiteAiPackage
+from aichiver.packages.contracts import PackageCallFailed
 from aichiver.packages.factory import build_host_resources, production_environment_factory
 from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.layout import PackageLayout
@@ -77,7 +78,7 @@ def runtime_workflow(postgres_session_factory, tmp_path):
     repository = PackageRepository(layout)
     repository.ensure()
     workspaces = CandidateWorkspaceStore(layout)
-    workspaces.prepare(job_id=0, claim_epoch=1, source=source)
+    workspaces.prepare(job_id=0, source=source)
     initial = repository.commit_candidate(job_id=0, claim_epoch=1, base_commit=None)
     repository.retain_revision(1, initial)
     with sessions.begin() as db:
@@ -109,24 +110,26 @@ def runtime_workflow(postgres_session_factory, tmp_path):
         route_reader=RouteReader(sessions),
     )
     generator = SimpleNamespace(generation_conversation=lambda *a, **kw: nullcontext(), requests=[],
+                                record_submission=lambda commit, submission: None,
                                 record_validation=lambda commit, outcome: None)
 
     def repair(request):
         generator.requests.append(request)
         (request.workspace / 'router.py').write_text(ROUTER.replace('observed == 1', 'observed in (1, 2)'))
         (request.workspace / 'SITE_NOTES.md').write_text('# Notes\n')
-        return Submission()
+        return ControlEnvelope(action="submit", reason="accept both observed values", bind_apexes=[])
 
     generator.generate = repair
     service = WorkflowService(
         session_scope=sessions, package_runtime=runtime, repository=repository, exports=exports,
+        candidate_validator=lambda job, snapshot, **options: runtime.validate(snapshot, **options),
         workspaces=workspaces, frontend_storage=FrontendReleaseStorage(layout.frontend_releases),
         generator=generator,
     )
 
     def job():
         with sessions() as db:
-            return AuthoringJobRepository(db).get_job(db.scalar(select(LlmJob.id)))
+            return AuthoringJobRepository(db).get_job(db.scalar(select(AuthoringWorkflow.id)))
 
     def effects():
         with sessions() as db:
@@ -161,7 +164,7 @@ def test_real_call_preserves_committed_stages_and_resumes_only_after_resolution(
     if resolution == 'resume':
         with flow.sessions.begin() as db:
             db.execute(text('UPDATE runtime_test_observation SET value=1'))
-        flow.generator.generate = lambda request: ResumeUnchanged('Transient evidence cleared; source unchanged.')
+        flow.generator.generate = lambda request: RuntimeRepairEnvelope(action='resume', reason='Transient evidence cleared; source unchanged.', bind_apexes=[])
 
     flow.service.run_once(job.job_id)
     if resolution == 'repair':
@@ -193,7 +196,7 @@ def test_nested_failure_is_reported_after_outer_transaction_releases_locks(runti
     with flow.sessions() as db:
         assert db.get(SiteAiPackage, 1).runtime_paused
         assert (state(db.get(SiteAiPackage, 2)) == "ready")
-        assert len(db.scalars(select(LlmJob)).all()) == 1
+        assert len(db.scalars(select(AuthoringWorkflow)).all()) == 1
 
 
 def test_package_zero_periodic_failure_batches_then_repairs_and_publishes_in_place(runtime_workflow):
@@ -202,12 +205,12 @@ def test_package_zero_periodic_failure_batches_then_repairs_and_publishes_in_pla
         db.get(ApexDomain, 1).site_ai_package_id = 0
         db.add(CrawlPlan(site_ai_package_id=0, apex_domain_id=1, task_name='refresh', interval_seconds=60,
                          next_run_at=datetime(2026, 1, 1, tzinfo=UTC)))
-    runner = PeriodicTaskRunner(package_runtime=flow.runtime)
+    runner = PeriodicTaskRunner(package_runtime=flow.runtime, leadership=HeldLeadership())
     with flow.sessions() as db:
         assert runner.run_next_due(db).status == 'failed'
     assert flow.effects() == ['item']
     with flow.sessions() as db:
-        assert db.scalar(select(LlmJob.id)) is None
+        assert db.scalar(select(AuthoringWorkflow.id)) is None
         event = db.scalar(select(RuntimeFailureEvent))
         assert event.context['entry'] == 'periodic'
         assert db.get(ApexDomain, 1).status == ApexDomainStatus.ACTIVE
@@ -242,7 +245,7 @@ def test_refusal_keeps_diagnosis_visible_without_unpausing_failed_release(runtim
     flow = runtime_workflow
     with pytest.raises(PackageCallFailed, match='observed 2'):
         flow.call()
-    flow.generator.generate = lambda request: GenerationRefused('No verifiable repair is available.')
+    flow.generator.generate = lambda request: ControlEnvelope(action='refuse', reason='No verifiable repair is available.', bind_apexes=[])
     flow.service.run_once(flow.job().job_id)
     result = flow.job()
     assert result.state == 'failed'

@@ -14,7 +14,6 @@ from urllib.parse import urlsplit
 
 from site_package_sdk import FetchRequest, FetchedResponse
 
-from aichiver.http_content_type import normalize_response_content_type_header
 from aichiver.url_identity import canonical_wire_url
 from aichiver.infra.proxy_pool import resolve_proxy
 
@@ -66,6 +65,11 @@ class DirectBrowserClient:
         Headers, cookies and proxy apply to that context, including subresources.
         This is a DOM snapshot, not the original response bytes. Use HTTP for
         APIs/binary media and shared per-apex request accounting.
+
+        Returned cookies are the isolated context's full snapshot after loading,
+        including input, redirect, subresource and script cookies, possibly across
+        domains. Pass them to http.set_cookies or auth.set_cookies. Unlike HTTP's
+        final-response Set-Cookie values, this snapshot preserves the whole jar.
         """
         cancellation = self._cancellation.get()
         if cancellation is not None:
@@ -111,7 +115,7 @@ class DirectBrowserClient:
                 if remaining is not None:
                     timeout = min(timeout, remaining)
             async with asyncio.timeout(timeout):
-                work = asyncio.create_task(self._fetch_page(fetch, cancellation))
+                work = asyncio.create_task(self._fetch_page(fetch, cancellation, timeout))
                 while True:
                     if cancellation is not None:
                         cancellation.raise_if_cancelled()
@@ -135,7 +139,7 @@ class DirectBrowserClient:
                 self._tasks.discard(task)
 
     async def _fetch_page(
-        self, fetch: FetchRequest, cancellation: RunCancellation | None
+        self, fetch: FetchRequest, cancellation: RunCancellation | None, timeout: float,
     ) -> FetchedResponse:
         requested = canonical_wire_url(fetch.url)
         browser = await self._require_browser()
@@ -171,12 +175,8 @@ class DirectBrowserClient:
                     cookies.append(cookie)
                 await context.add_cookies(cookies)
             page = await context.new_page()
-            timeout = fetch.timeout_seconds
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
-                remaining = cancellation.remaining_seconds()
-                if remaining is not None:
-                    timeout = min(timeout, remaining)
             started_ns = time.monotonic_ns()
             response = await page.goto(
                 requested, wait_until="networkidle", timeout=max(1, int(timeout * 1000))
@@ -187,14 +187,10 @@ class DirectBrowserClient:
             finished_at = datetime.now(UTC)
             elapsed_ns = time.monotonic_ns() - started_ns
             body = document.encode("utf-8")
-            response_headers = {} if response is None else await response.all_headers()
-            content_type = next(
-                (
-                    value for name, value in response_headers.items()
-                    if name.casefold() == "content-type"
-                ),
-                "text/html; charset=utf-8",
-            )
+            response_headers = {} if response is None else {
+                name: value for name, value in (await response.all_headers()).items()
+                if name not in {"content-encoding", "content-length"}
+            }
             return FetchedResponse(
                 requested_url=requested,
                 request_method="GET",
@@ -202,7 +198,9 @@ class DirectBrowserClient:
                 request_content_type=None,
                 body=body,
                 status_code=None if response is None else response.status,
-                content_type=normalize_response_content_type_header(content_type),
+                # page.content() is a DOM serialization, not the original
+                # response bytes. Its encoding must describe the UTF-8 above.
+                content_type="text/html; charset=utf-8",
                 final_url=canonical_wire_url(page.url),
                 headers=response_headers,
                 cookies=tuple(await context.cookies()),

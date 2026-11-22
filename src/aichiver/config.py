@@ -58,8 +58,10 @@ class ClientSettings(BaseSettings):
 
 class Settings(ClientSettings):
     app_name: str = "Aichiver"
-    host: str = "0.0.0.0"
+    host: str = "::"
     port: int = 8000
+    enforce_write_origin: bool = True
+    console_only: bool = False
     replay_origin: str = "http://replay.localhost:8000"
     package_render_origin: str = "http://package-render.localhost:8000"
     package_render_maintenance_body: str = "This page is temporarily unavailable while its script is being updated."
@@ -81,6 +83,7 @@ class Settings(ClientSettings):
     tldextract_offline: bool = False
 
     learning_checkpoint_dir: str = "data/learning"
+    page_encoder_dir: str = "data/models/potion-multilingual-128M"
     learning_checkpoint_every_updates: int = Field(default=200, gt=0)
     background_crawl_enabled: bool = True
     crawl_workers: int = Field(default=4, gt=0)
@@ -108,11 +111,22 @@ class Settings(ClientSettings):
     site_ai_authoring_run_root: str = str(
         DEFAULT_PROJECT_ROOT.parent / ".aichiver-site-ai" / "agent-runs"
     )
+    # One Btrfs subvolume holding postgres/, artifacts/ and packages/.
+    site_ai_snapshot_root: str | None = None
+    site_ai_snapshot_max_exclusive_bytes: int = Field(default=8 * 1024**3, gt=0)
     site_ai_authoring_cleanup_seconds: float = Field(default=10.0, gt=0)
-    site_ai_workflow_reconcile_interval_seconds: float = Field(default=1.0, gt=0)
+    site_ai_llm_queue_capacity: int = Field(default=128, gt=0)
+    site_ai_llm_queue_low_watermark: int = Field(default=32, ge=0)
+    site_ai_llm_sweep_batch_size: int = Field(default=256, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_llm_queue(self) -> "Settings":
+        if self.site_ai_llm_queue_low_watermark >= self.site_ai_llm_queue_capacity:
+            raise ValueError("LLM queue low watermark must be below capacity")
+        return self
     # JSON {"routes": [{"name", "url"}]} offered to authoring agents' tools.
     site_ai_authoring_proxy_pool_json: SecretStr = SecretStr('{"routes":[]}')
-    # Fixed at startup. Claude requires an explicit model and effort.
+    # Initial database policy only; running calls use the saved scene policy.
     site_ai_llm_adapter: Literal["codex", "claude"] = "codex"
     site_ai_llm_model: str | None = None
     site_ai_llm_effort: str | None = None
@@ -141,23 +155,16 @@ class Settings(ClientSettings):
 
         return normalize_windows(value)
 
-    @model_validator(mode="after")
-    def _validate_llm(self) -> "Settings":
-        if self.site_ai_llm_adapter == "codex":
-            if self.site_ai_llm_model is None:
-                self.site_ai_llm_model = "gpt-6-luna"
-            if self.site_ai_llm_effort is None:
-                self.site_ai_llm_effort = "max"
-        elif (
-            not (self.site_ai_llm_model or "").strip()
-            or self.site_ai_llm_effort not in {"low", "medium", "high", "xhigh", "max"}
-        ):
-            raise ValueError("Claude requires a site_ai_llm_model and a low..max site_ai_llm_effort")
-        return self
-
     @property
     def site_ai_llm(self) -> LLMConfig:
-        return LLMConfig(self.site_ai_llm_adapter, self.site_ai_llm_model, self.site_ai_llm_effort)
+        """Resolve bootstrap defaults without validating unused defaults at startup."""
+        model, effort = self.site_ai_llm_model, self.site_ai_llm_effort
+        if self.site_ai_llm_adapter == "codex":
+            model = "gpt-6.1-sol" if model is None else model
+            effort = "max" if effort is None else effort
+        elif model is None or effort is None:
+            raise ValueError("Claude requires a site_ai_llm_model and a low..ultra site_ai_llm_effort")
+        return LLMConfig(self.site_ai_llm_adapter, model, effort)
 
     @field_validator("database_owner_role")
     @classmethod
@@ -197,6 +204,7 @@ __all__ = [
     "Settings",
     "get_settings",
     "parse_database_url",
+    "require_single_worker",
 ]
 
 

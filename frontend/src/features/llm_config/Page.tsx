@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, Plus, Settings2 } from 'lucide-react';
-import { Panel } from '@/shared/components/Panel';
-import { QueryState } from '@/shared/components/Console';
+import { PageSection, QueryState } from '@/shared/components/Console';
 import { llmConfigApi, llmConfigKey } from './api';
-import type { CLIProfile, ExecutionPolicy, LLMConfiguration, ScenePolicy } from './types';
+import type { CLICommand, CLIProfile, ExecutionPolicy, LLMConfiguration, ScenePolicy } from './types';
 
 const resumeSources: Record<string, string> = {
   initial_generation: '续接站点选择的会话。',
@@ -17,29 +16,27 @@ const resumeSources: Record<string, string> = {
 
 export const LLMConfigurationPage = () => {
   const config = useQuery({ queryKey: llmConfigKey, queryFn: llmConfigApi.get });
-  return <QueryState loading={config.isPending} error={config.error} onRetry={() => void config.refetch()}>
+  return <QueryState query={config}>
     {config.data ? <ConfigurationEditor configuration={config.data} /> : null}
   </QueryState>;
 };
 
 const ConfigurationEditor = ({ configuration }: { configuration: LLMConfiguration }) => {
   const client = useQueryClient();
-  const [policy, setPolicy] = useState<ExecutionPolicy>(() => structuredClone(configuration.policy));
-  const [baseline, setBaseline] = useState(configuration.policy);
+  const [draft, setDraft] = useState<ExecutionPolicy | null>(null);
   const [editing, setEditing] = useState<CLIProfile | null>(null);
-  const [saved, setSaved] = useState(false);
-  const dirty = JSON.stringify(policy) !== JSON.stringify(baseline);
+  const policy = draft ?? configuration.policy;
+  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(configuration.policy);
   const validConcurrency = Object.values(policy.concurrency).every((value) => Number.isSafeInteger(value) && value >= 1);
+  const validRounds = Object.values(policy.scenes).every((scene) => Number.isSafeInteger(scene.max_revision_rounds) && scene.max_revision_rounds >= 0);
   const save = useMutation({
     mutationFn: llmConfigApi.save,
     onSuccess: (value) => {
       client.setQueryData(llmConfigKey, value);
-      setPolicy(structuredClone(value.policy));
-      setBaseline(value.policy);
-      setSaved(true);
+      setDraft(null);
     },
   });
-  const change = (value: ExecutionPolicy) => { setPolicy(value); setSaved(false); };
+  const change = (value: ExecutionPolicy) => setDraft(value);
   const updateScene = (id: string, value: ScenePolicy) => change({ ...policy, scenes: { ...policy.scenes, [id]: value } });
   const createProfileId = () => {
     let number = 1;
@@ -47,9 +44,9 @@ const ConfigurationEditor = ({ configuration }: { configuration: LLMConfiguratio
     return `profile-${number}`;
   };
 
-  return <div className="llm-configuration">
+  return <div className="llm-configuration" lang="zh-CN">
     <p className="muted">保存后立即生效：运行中任务的下一次 LLM 调用会读取最新配置，当前调用继续执行。</p>
-    <Panel title="任务并发">
+    <PageSection title="任务并发">
       <p className="muted">脚本任务与页面标注各自使用独立并发额度，默认各为 5。保存后按新上限启动任务；降低上限时，已运行的任务继续完成。</p>
       <div className="inline-form">
         <label className="field"><span>脚本任务并发数</span><input type="number" min={1} step={1} required
@@ -61,19 +58,19 @@ const ConfigurationEditor = ({ configuration }: { configuration: LLMConfiguratio
             concurrency: { ...policy.concurrency, labeling: Number(event.target.value) },
           })} /></label>
       </div>
-      <p className="muted small">脚本任务包括站点选择、生成、修复及审核，已审核脚本的发布独立进行。手动和自动标注共用页面标注额度。</p>
+      <p className="muted">脚本任务包括站点选择、生成、修复及审核，已审核脚本的发布独立进行。手动和自动标注共用页面标注额度。</p>
       {!validConcurrency ? <p role="alert" className="error">并发数必须为正整数。</p> : null}
-    </Panel>
-    <Panel title="CLI 命令模板">
+    </PageSection>
+    <PageSection title="CLI 命令模板">
       <p className="muted">命令由表单参数拼接。输出协议由系统补齐，提示词通过标准输入传入。</p>
       <div className="llm-template-grid">{configuration.cli_types.map((type) => <div key={type.id}>
         <h3>{type.label}</h3>
         <span className="muted">新会话</span><pre className="code-block">{type.templates.new}</pre>
         <span className="muted">Resume</span><pre className="code-block">{type.templates.resume}</pre>
       </div>)}</div>
-    </Panel>
-    <Panel title="可复用配置" actions={<button type="button" onClick={() => setEditing({
-      ...structuredClone(configuration.cli_types[0].defaults), id: createProfileId(), name: '',
+    </PageSection>
+    <PageSection title="可复用配置" actions={<button type="button" onClick={() => setEditing({
+      ...configuration.cli_types[0].defaults, id: createProfileId(), name: '',
     })}><Plus size={15} />添加配置</button>}>
       <div className="table-scroll"><table><thead><tr>
         <th>名称</th><th>CLI</th><th>模型</th><th>Effort</th><th>超时（秒）</th><th>操作</th>
@@ -81,25 +78,26 @@ const ConfigurationEditor = ({ configuration }: { configuration: LLMConfiguratio
         const references = configuration.scenes.filter((scene) => policy.scenes[scene.id].profiles.includes(profile.id));
         return <tr key={profile.id}><td>{profile.name}</td><td>{profile.adapter === 'codex' ? 'Codex CLI' : 'Claude Code CLI'}</td>
           <td><code>{profile.model}</code></td><td>{profile.effort}</td><td>{profile.timeout_seconds}</td>
-          <td><div className="section-actions"><button className="secondary small" type="button" onClick={() => setEditing(structuredClone(profile))}>编辑 {profile.name}</button>
-            <button className="secondary small" type="button" onClick={() => setEditing({ ...structuredClone(profile), id: createProfileId(), name: `${profile.name} 副本` })}>复制</button>
+          <td><div className="section-actions"><button className="secondary small" type="button" onClick={() => setEditing(profile)}>编辑 {profile.name}</button>
+            <button className="secondary small" type="button" onClick={() => setEditing({ ...profile, id: createProfileId(), name: `${profile.name} 副本` })}>复制</button>
             <button className="secondary small" type="button" disabled={references.length > 0 || policy.profiles.length === 1}
               title={references.length ? `请先从场景中移除：${references.map((scene) => scene.label).join('、')}` : undefined}
               onClick={() => change({ ...policy, profiles: policy.profiles.filter((item) => item.id !== profile.id) })}>删除</button></div></td>
         </tr>;
       })}</tbody></table></div>
-    </Panel>
-    <Panel title="场景执行策略">
-      <p className="muted">按列表顺序执行。只有额度不足、限流、模型不可用或服务不可用时顺延；其他报错终止该次调用。</p>
+    </PageSection>
+    <PageSection title="场景执行策略">
+      <p className="muted">按候选顺序执行。限流、容量不足、临时服务故障、调用超时、额度耗尽或模型不可用时，重试当前配置：从 60 秒起、每次 ×1.5，最多重试 10 次（含首次调用共 11 次）。重试耗尽或遇到其他错误时切换下一个候选，次数和等待时间重新计算；没有下一个候选则报错结束。</p>
       <div className="llm-scene-grid">{configuration.scenes.map((scene) => <SceneEditor key={scene.id}
         scene={scene} value={policy.scenes[scene.id]} profiles={policy.profiles}
         onChange={(value) => updateScene(scene.id, value)} />)}</div>
-    </Panel>
+      {!validRounds ? <p role="alert" className="error">自动返修轮数必须为非负整数。</p> : null}
+    </PageSection>
     <div className="llm-save-bar">
-      <span role="status">{save.isPending ? '正在保存…' : dirty ? '有未保存的修改' : saved ? '已保存，下一次调用生效' : '配置已加载'}</span>
+      <span role="status">{save.isPending ? '正在保存…' : dirty ? '有未保存的修改' : save.isSuccess ? '已保存，下一次调用生效' : '配置已加载'}</span>
       <div className="section-actions"><button className="secondary" type="button" disabled={save.isPending} onClick={() => {
-        setPolicy(structuredClone(configuration.policy)); setBaseline(configuration.policy); setSaved(false); save.reset();
-      }}>放弃修改</button><button type="button" disabled={!dirty || !validConcurrency || save.isPending} onClick={() => save.mutate(policy)}><Settings2 size={15} />保存全部配置</button></div>
+        setDraft(null); save.reset();
+      }}>放弃修改</button><button type="button" disabled={!dirty || !validConcurrency || !validRounds || save.isPending} onClick={() => save.mutate(policy)}><Settings2 size={15} />保存全部配置</button></div>
     </div>
     {save.error ? <p role="alert" className="error">保存失败：{save.error.message}</p> : null}
     {editing ? <ProfileDialog profile={editing} configuration={configuration} onCancel={() => setEditing(null)} onSave={(profile) => {
@@ -131,12 +129,12 @@ const SceneEditor = ({ scene, value, profiles, onChange }: {
       <button className="secondary small" type="button" disabled={value.profiles.length === 1} aria-label={`${scene.label} 移除配置 ${index + 1}`} onClick={() => onChange({ ...value, profiles: value.profiles.filter((item) => item !== id) })}>移除</button>
     </li>)}</ol>
     <button className="secondary small" type="button" disabled={!available.length} onClick={() => onChange({ ...value, profiles: [...value.profiles, available[0].id] })}>添加候选配置</button>
-    {scene.session_supported ? <>
+    {scene.generation ? <>
       <label className="field"><span>会话行为</span><select aria-label={`${scene.label} 会话行为`} value={value.session_mode} onChange={(event) => onChange({ ...value, session_mode: event.target.value as ScenePolicy['session_mode'] })}>
         <option value="new">新 session</option><option value="resume">Resume</option>
-      </select></label><p className="muted small">{resumeSources[scene.id]}没有可用会话或切换 CLI 命令时，新建会话并保留代码与任务上下文。</p>
-    </> : <p className="muted small">独立新会话</p>}
-    {scene.review_supported ? <>
+      </select></label><p className="muted">此选项只决定首次进入本流程时是否承接前一流程。{resumeSources[scene.id]}本流程内重试或切换候选时优先续接当前会话；没有可用会话，或 CLI 类型、命令、附加参数改变时，新建会话并保留代码与任务上下文。</p>
+    </> : <p className="muted">独立新会话</p>}
+    {scene.generation ? <>
       <label className="field"><span>完成后的审核</span><select aria-label={`${scene.label} 审核方式`} value={value.review_mode} onChange={(event) => onChange({ ...value, review_mode: event.target.value as ScenePolicy['review_mode'] })}>
         <option value="manual">人工审核</option><option value="llm">LLM 审核</option><option value="none">不审核，验证通过后自动发布</option>
       </select></label>
@@ -145,7 +143,7 @@ const SceneEditor = ({ scene, value, profiles, onChange }: {
         <label className="field"><span>达到上限后</span><select aria-label={`${scene.label} 达到上限后`} value={value.on_limit} onChange={(event) => onChange({ ...value, on_limit: event.target.value as ScenePolicy['on_limit'] })}>
           <option value="manual">转人工审核</option><option value="stop">停止任务</option>
         </select></label>
-        <p className="muted small">审核使用下方「LLM 审核」的配置顺序。要求修改后自动返修并重审，整个循环沿用本项审核规则。</p>
+        <p className="muted">审核使用下方「LLM 审核」的配置顺序。要求修改后自动返修并重审，整个循环沿用本项审核规则。</p>
       </div> : null}
     </> : null}
   </section>;
@@ -156,10 +154,21 @@ const ProfileDialog = ({ profile, configuration, onSave, onCancel }: {
 }) => {
   const [draft, setDraft] = useState(profile);
   const [args, setArgs] = useState(profile.extra_args.join('\n'));
-  const candidate = { ...draft, extra_args: args.split('\n').filter((value) => value.trim() !== '') };
+  const command = useMemo<CLICommand>(() => ({
+    adapter: draft.adapter, command: draft.command, model: draft.model, effort: draft.effort,
+    extra_args: args.split('\n').filter((value) => value.trim() !== ''),
+  }), [draft.adapter, draft.command, draft.model, draft.effort, args]);
+  const [previewCommand, setPreviewCommand] = useState(command);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setPreviewCommand(command), 250);
+    return () => window.clearTimeout(timer);
+  }, [command]);
+  const candidate = { ...draft, extra_args: command.extra_args };
   const type = configuration.cli_types.find((item) => item.id === draft.adapter)!;
-  const preview = useQuery({ queryKey: ['llm-command-preview', candidate], queryFn: () => llmConfigApi.preview(candidate),
-    enabled: !!draft.name.trim() && !!draft.command.trim() && !!draft.model.trim() && draft.timeout_seconds > 0, retry: false });
+  const preview = useQuery({ queryKey: ['llm-command-preview', previewCommand], queryFn: () => llmConfigApi.preview(previewCommand),
+    staleTime: 'static', enabled: !!previewCommand.command.trim() && !!previewCommand.model.trim(), retry: false });
+  const canApply = !!draft.name.trim() && draft.timeout_seconds > 0
+    && command === previewCommand && !!preview.data && !preview.isFetching && !preview.error;
   useEffect(() => {
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') onCancel(); };
     window.addEventListener('keydown', escape);
@@ -167,12 +176,12 @@ const ProfileDialog = ({ profile, configuration, onSave, onCancel }: {
   }, [onCancel]);
   return <div className="llm-dialog-backdrop"><div role="dialog" aria-modal="true" aria-labelledby="llm-profile-title" className="llm-dialog">
     <h2 id="llm-profile-title">配置参数</h2>
-    <form onSubmit={(event) => { event.preventDefault(); if (preview.data && !preview.isFetching && !preview.error) onSave(candidate); }}>
+    <form onSubmit={(event) => { event.preventDefault(); if (canApply) onSave(candidate); }}>
       <div className="llm-profile-fields">
         <label className="field"><span>配置名称</span><input autoFocus required value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></label>
         <label className="field"><span>CLI 类型</span><select value={draft.adapter} onChange={(event) => {
           const defaults = configuration.cli_types.find((item) => item.id === event.target.value)!.defaults;
-          setDraft({ ...structuredClone(defaults), id: draft.id, name: draft.name }); setArgs('');
+          setDraft({ ...defaults, id: draft.id, name: draft.name }); setArgs('');
         }}>{configuration.cli_types.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>
         <label className="field"><span>CLI 命令 / 可执行文件路径</span><input required value={draft.command} onChange={(event) => setDraft({ ...draft, command: event.target.value })} /></label>
         <label className="field"><span>Model</span><input required value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })} /></label>
@@ -180,14 +189,14 @@ const ProfileDialog = ({ profile, configuration, onSave, onCancel }: {
         <label className="field"><span>超时（秒）</span><input required type="number" min={0.001} step="any" value={draft.timeout_seconds} onChange={(event) => setDraft({ ...draft, timeout_seconds: Number(event.target.value) })} /></label>
       </div>
       <label className="field"><span>额外参数（每行一个参数或参数值）</span><textarea rows={3} value={args} onChange={(event) => setArgs(event.target.value)} placeholder={'--some-option\noption-value'} /></label>
-      <p className="muted small">认证沿用 CLI 本地登录。输出协议、Model 和 Effort 由表单管理。</p>
+      <p className="muted">认证沿用 CLI 本地登录。输出协议、Model 和 Effort 由表单管理。</p>
       <div aria-live="polite"><h3>最终命令预览</h3>{preview.data ? <>
         <span className="muted">新会话</span><pre className="code-block">{preview.data.new}</pre>
         <span className="muted">Resume</span><pre className="code-block">{preview.data.resume}</pre>
-      </> : <p className="muted">填写名称、命令和模型后显示预览。</p>}
+      </> : <p className="muted">填写命令和模型后显示预览。</p>}
       {preview.error ? <p role="alert" className="error">{preview.error.message}</p> : null}</div>
       <div className="section-actions"><button className="secondary" type="button" onClick={onCancel}>取消</button>
-        <button type="submit" disabled={!preview.data || preview.isFetching || !!preview.error}>应用到草稿</button></div>
+        <button type="submit" disabled={!canApply}>应用到草稿</button></div>
     </form>
   </div></div>;
 };

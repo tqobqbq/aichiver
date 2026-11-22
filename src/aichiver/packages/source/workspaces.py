@@ -1,4 +1,4 @@
-"""Claim-scoped writable directories used only while authoring a commit."""
+"""One writable candidate per workflow; immutable submissions live in Git."""
 
 from __future__ import annotations
 
@@ -17,13 +17,12 @@ class CandidateWorkspaceStore:
     def __init__(self, layout: PackageLayout) -> None:
         self.layout = layout
 
-    def prepare(self, *, job_id: int, claim_epoch: int, source: Path | None) -> Path:
-        """Return this claim's workspace, continuing the latest earlier claim's edits."""
+    def prepare(self, *, job_id: int, source: Path | None) -> Path:
+        """All serialized claims continue the same workspace, including interrupted edits."""
 
-        workspace = self.layout.candidate_workspace(job_id, claim_epoch)
+        workspace = self.layout.candidate_workspace(job_id)
         if workspace.is_dir():
             return workspace
-        source = self._latest_prior_workspace(job_id, claim_epoch) or source
         staging = workspace.with_name(f".work.{uuid4().hex}")
         staging.parent.mkdir(parents=True, exist_ok=True)
         if source is None:
@@ -34,14 +33,6 @@ class CandidateWorkspaceStore:
                 path.chmod(path.stat().st_mode | 0o200)
         os.rename(staging, workspace)
         return workspace
-
-    def _latest_prior_workspace(self, job_id: int, claim_epoch: int) -> Path | None:
-        claims = self.layout.candidate(job_id) / "claims"
-        epochs = [
-            int(claim.name) for claim in claims.glob("*")
-            if int(claim.name) < claim_epoch and (claim / "work").is_dir()
-        ] if claims.is_dir() else []
-        return claims / str(max(epochs)) / "work" if epochs else None
 
     def discard_job(self, job_id: int) -> bool:
         return remove_tree(self.layout.candidate(job_id))

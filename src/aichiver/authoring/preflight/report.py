@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 from aichiver.infra.process.resources import (
@@ -18,27 +17,20 @@ _REASONS = {
 
 def build_site_ai_agent_preflight(
     *,
-    adapter: str | None,
     authoring_cgroup_root: str | Path,
     run_root: str | Path,
 ) -> dict[str, object]:
-    """Check host resources and optionally a selected CLI without a model call."""
+    """Check authoring host resources without selecting a CLI or calling a model."""
 
-    command = {"codex": "codex", "claude": "claude1"}.get(adapter)
     checks = {
-        **({"cli_available": command is not None and shutil.which(command) is not None} if adapter is not None else {}),
         "authoring_cgroup_operational": _cgroup_operational(Path(authoring_cgroup_root)),
         "run_root_outside_repo": not Path(run_root).resolve().is_relative_to(DEFAULT_PROJECT_ROOT),
     }
-    reasons = [
-        f"the {command or adapter} CLI is not on PATH" if name == "cli_available" else _REASONS[name]
-        for name, ready in checks.items() if not ready
-    ]
+    reasons = [_REASONS[name] for name, ready in checks.items() if not ready]
     return {
-        "adapter": adapter,
         "status": "not_ready" if reasons else "ready",
         "checks": checks,
-        "reasons": reasons or ["site-ai agent generation preflight is ready"],
+        "reasons": reasons,
     }
 
 

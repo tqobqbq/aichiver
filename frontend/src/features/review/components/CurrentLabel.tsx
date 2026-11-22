@@ -1,63 +1,19 @@
 import { useState, type FormEvent } from 'react';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { PageSection, QueryState, StatusBadge, toneFor } from '@/shared/components/Console';
-import { ApiError } from '@/shared/api/client';
+import { useQuery } from '@tanstack/react-query';
+import { PageSection, QueryState } from '@/shared/components/Console';
 import { formatTimestamp } from '@/shared/lib/format';
 import { useToast } from '@/shared/lib/toast';
-import { reviewApi, reviewKeys } from '../api';
-import { canPersistPageLabel, pageLabelPayload } from '../pagePayload';
-import type { DiscoveryLabel, PageLabel, TopicReviewItem } from '../types';
-import { DiscoveryLabelSelect } from './DiscoveryLabelSelect';
-import { PageLabelActions } from './PageLabelActions';
+import { currentLabelOptions } from '../api';
+import type { TopicReviewSession } from '../useTopicReviewSession';
+import { PageLabelForm } from './PageLabelForm';
 
-const CORRECTION_LABELS = ['strong', 'weak', 'irrelevant', 'abstain'] as const satisfies readonly PageLabel[];
-
-export const CurrentLabel = ({
-  urlId,
-  correctionItem,
-  onUrlIdChange,
-}: {
-  urlId: number | null;
-  correctionItem: TopicReviewItem | null;
-  onUrlIdChange: (urlId: number) => void;
-}) => {
-  const queryClient = useQueryClient();
-  const { pushError, pushToast } = useToast();
+export const CurrentLabel = ({ session }: { session: TopicReviewSession }) => {
+  const { currentLabelUrlId: urlId, blind, labelPending, batchPending } = session;
+  const { pushError } = useToast();
   const [lookup, setLookup] = useState('');
-  const [discoveryChoice, setDiscoveryChoice] = useState<{ urlId: number; value: DiscoveryLabel } | null>(null);
-  const currentLabel = useQuery({
-    queryKey: reviewKeys.currentLabel(urlId),
-    queryFn: () => reviewApi.currentLabel(urlId as number),
-    enabled: urlId !== null,
-  });
+  const currentLabel = useQuery(currentLabelOptions(urlId));
   const payload = currentLabel.data;
-  const authoritative = payload?.label ?? null;
-  const rows = authoritative === null ? [] : [authoritative];
-  const discovery = discoveryChoice?.urlId === urlId ? discoveryChoice?.value ?? 'unknown' : authoritative?.discovery ?? 'unknown';
-  const currentEvidence = (
-    payload?.review_item
-    ?? (correctionItem?.url_id === urlId ? correctionItem : null)
-  );
-  const canCorrect = currentEvidence !== null && currentEvidence.url_id === urlId;
-  const hasEvidence = canCorrect && canPersistPageLabel(currentEvidence);
-
-  const correction = useMutation({
-    mutationFn: (label: PageLabel) => {
-      if (!canCorrect || currentEvidence === null) throw new Error('Current page evidence is unavailable; refresh the page before correcting.');
-      return reviewApi.topicLabel(pageLabelPayload(currentEvidence, label, discovery));
-    },
-    onSuccess: async () => {
-      pushToast({ kind: 'success', title: 'Label updated' });
-      await queryClient.invalidateQueries({ queryKey: reviewKeys.currentLabel(urlId) });
-      await queryClient.invalidateQueries({ queryKey: reviewKeys.topicQueue });
-    },
-    onError: async (error) => {
-      pushError('Correction failed', error);
-      if (error instanceof ApiError && error.status === 409) {
-        await queryClient.invalidateQueries({ queryKey: reviewKeys.currentLabel(urlId) });
-      }
-    },
-  });
+  const record = payload?.label;
 
   const open = (event: FormEvent) => {
     event.preventDefault();
@@ -66,80 +22,44 @@ export const CurrentLabel = ({
       pushError('Label lookup failed', new Error('URL ID must be a safe integer.'));
       return;
     }
-    onUrlIdChange(parsed);
+    session.openLabel(parsed);
   };
 
   return (
-    <PageSection
-      title="Current Label"
-      actions={authoritative ? (
-        <StatusBadge tone={toneFor(authoritative.label)}>
-          {authoritative.label} · {authoritative.discovery} · authoritative {authoritative.source ?? 'source'}
-        </StatusBadge>
-      ) : undefined}
-    >
-      <div className="append-only-notice">
-        The latest valid label replaces the previous label.
-      </div>
-      {payload?.subject ? (
-        <a className="history-subject-link" href={payload.subject.url} target="_blank" rel="noreferrer">
-          URL #{payload.subject.url_id} · {payload.subject.url}
-        </a>
-      ) : null}
+    <PageSection title="Current Label">
+      <div className="append-only-notice">The latest valid label replaces the previous label.</div>
       {urlId === null ? <div className="state">Open a label from a review item or enter a URL ID.</div> : (
-        <QueryState
-          loading={currentLabel.isPending}
-          error={!rows.length ? currentLabel.error : null}
-          staleError={rows.length ? currentLabel.error : null}
-          empty={!rows.length}
-          emptyLabel="No persisted labels for this URL"
-          refreshing={currentLabel.isFetching && !currentLabel.isPending}
-          onRetry={() => void currentLabel.refetch()}
-        >
-          <div className="data-list dense">
-            {rows.map((record) => (
-              <article className="label-history-row" key={record.id}>
-                <div className="data-row">
-                  <div>
-                    <strong>{record.label} · {record.discovery}</strong>
-                    <small>
-                      {formatTimestamp(record.created_at)} · {record.source ?? 'unknown source'} · {record.provider ?? 'unknown provider'}
-                      {record.model ? ` · ${record.model}` : ''}
-                    </small>
-                  </div>
-                  <div className="row-tools">
-                    {record.id === authoritative?.id ? <StatusBadge tone="ok">authoritative</StatusBadge> : null}
-                    <StatusBadge tone={toneFor(record.label)}>#{record.id}</StatusBadge>
-                  </div>
+        <QueryState query={currentLabel}>
+          {payload ? <>
+            <a className="history-subject-link" href={payload.subject.url} target="_blank" rel="noreferrer">
+              URL #{payload.subject.url_id} · {payload.subject.url}
+            </a>
+            {blind ? <p className="muted">Stored labels are hidden in blind mode.</p> : record ? (
+              <div className="data-row">
+                <div>
+                  <strong>{record.label} · {record.discovery}</strong>
+                  <small>
+                    {formatTimestamp(record.created_at)} · {record.source} · {record.provider}
+                    {record.model ? ` · ${record.model}` : ''}
+                  </small>
                 </div>
-                {record.reason_codes?.length ? <p className="reason-codes">{record.reason_codes.join(' · ')}</p> : null}
-              </article>
-            ))}
-          </div>
+              </div>
+            ) : <div className="state compact-state">No persisted labels for this URL</div>}
+            <div className="correction-box">
+              <h3>Update the label</h3>
+              <p className="muted">The new judgment will replace the current label.</p>
+              <PageLabelForm
+                key={`${urlId}:${payload.review_item.observed_capture_id}:${payload.review_item.evidence_complete}:${blind}`}
+                correction
+                item={payload.review_item}
+                defaultDiscovery={blind ? 'unknown' : record?.discovery ?? 'unknown'}
+                disabled={currentLabel.isError || labelPending || batchPending}
+                onLabel={(value, discovery) => session.submitLabel(payload.review_item, value, discovery, 'correction')}
+              />
+            </div>
+          </> : null}
         </QueryState>
       )}
-      <div className="correction-box">
-        <h3>Update the label</h3>
-        <p className="muted-copy">
-          {canCorrect
-            ? 'The new judgment will replace the current label.'
-            : 'Current page evidence is unavailable; refresh the capture before correcting.'}
-        </p>
-        <DiscoveryLabelSelect
-          name="Correct discovery value"
-          value={discovery}
-          disabled={!hasEvidence || correction.isPending}
-          onChange={(value) => { if (urlId !== null) setDiscoveryChoice({ urlId, value }); }}
-        />
-        <PageLabelActions
-          labels={CORRECTION_LABELS}
-          secondary
-          ariaLabelPrefix="Correct to"
-          canPersist={hasEvidence}
-          disabled={correction.isPending || !canCorrect}
-          onLabel={(label) => correction.mutate(label)}
-        />
-      </div>
       <form className="history-lookup" onSubmit={open}>
         <label className="field">
           <span>Open existing subject by ID</span>

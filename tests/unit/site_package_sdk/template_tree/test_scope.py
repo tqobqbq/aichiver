@@ -1,3 +1,5 @@
+import pytest
+
 from site_package_sdk.template_tree import assert_extract, extract, render
 from site_package_sdk.template_tree.codec import from_codec_html, to_codec_html
 from site_package_sdk.template_tree.model import Hole, Template
@@ -61,6 +63,49 @@ def test_structure_tier_is_masked_not_residual():
     assert res.quality["has_unexplained_residual"] is False
     assert apply_residual(rendered, res.residual) != page
     assert residual_round_trip_equal(rendered, page, res.residual, res.masks)
+
+
+@pytest.mark.parametrize(("depth", "stores"), [("deep", False), ("structure", True), ("self", True), ("none", True)])
+@pytest.mark.parametrize("authored", [False, True])
+def test_non_storing_scopes_use_root_defaults_and_derives_with_an_empty_frame(depth, stores, authored):
+    from site_package_sdk.template_tree.plan import compile_codec_html, compile_template
+
+    body = Template(parts=[
+        "<aside><b>", Hole(field="fixed", default=True),
+        "</b><i>", Hole(field="calculated", derive=["concat", {"lit": "derived-"}, {"lit": "value"}]),
+        "</i><u>", Hole(field="title"), "</u></aside>",
+    ])
+    template = Template(
+        parts=[
+            "<main>",
+            Hole(field="policy", kind="scope", body=body, assert_depth=depth, extract=stores),
+            "<h1>", Hole(field="title"), "</h1><footer>", Hole(field="tail"), "</footer></main>",
+        ],
+        meta={"defaults": {"fixed": "root-default"}},
+    )
+    plan = compile_codec_html(to_codec_html(template), cache=False) if authored else compile_template(template)
+    page = (
+        "<main><aside><b>root-default</b><i>derived-value</i>"
+        "<u>Private</u></aside><h1>Parent</h1><footer>After</footer></main>"
+    )
+
+    result = assert_extract(plan, page)
+    rendered = render(plan, result.extracted)
+
+    assert result.status == "ok"
+    assert result.extracted == {"title": "Parent", "tail": "After"}
+    expected = page.replace("<u>Private</u>", "<u></u>")
+    if depth != "deep":
+        expected = expected.replace("<i>derived-value</i>", "<i></i>")
+    assert rendered == expected
+    assert result.residual_breakdown["unexplained_bytes"] == 0
+    assert residual_round_trip_equal(rendered, page, result.residual, result.masks)
+    if depth == "deep":
+        assert not result.masks
+        assert apply_residual(rendered, result.residual) == page
+    else:
+        assert result.masks
+        assert result.residual_breakdown["declared_bytes"] == 0
 
 
 def test_extract_false_tier_asserts_but_does_not_store():

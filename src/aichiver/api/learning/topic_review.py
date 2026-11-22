@@ -1,42 +1,24 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from aichiver.api.deps import app_resources, db_session
-from aichiver.api.pagination import (
-    CursorError,
-    cursor_http_error,
-    cursor_int,
-    decode_cursor,
-    encode_cursor,
-)
-from aichiver.crawl.learning.providers import (
-    PageLabelChoice,
-    ProviderDecisionError,
-    human_page_label_decision,
-)
-from aichiver.crawl.learning.review import (
-    PageEvidenceUnavailable,
-)
-from aichiver.crawl.learning.status import DurableLearningStatusService
+from aichiver.api.pagination import cursor_int, decode_cursor, encode_cursor
+from aichiver.crawl.learning.keyword_matcher import TopicKeywordMatcherRuntime
+from aichiver.crawl.learning.providers import PageLabelChoice, ProviderDecisionError
+from aichiver.crawl.learning.review import ManualBatchRunning, PageEvidenceUnavailable
+from aichiver.crawl.learning.status import learning_status_snapshot
 from aichiver.api.failures import http_failure_detail
 from aichiver.capture_identity import parse_capture_id_wire
-from aichiver.config import get_settings
 from aichiver.db.enums import PageDiscoveryLabel
-from aichiver.integer_limits import (
-    SIGNED_INT32_MAX,
-    SIGNED_INT32_MIN,
-)
+from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
-from aichiver.learning.model.checkpoint import FamilyCheckpointStore
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
-durable_learning_status_service = DurableLearningStatusService()
 
 
 class _ReviewRequest(BaseModel):
@@ -45,15 +27,9 @@ class _ReviewRequest(BaseModel):
 
 class HumanLabelRequest(_ReviewRequest):
     url_id: int = Field(ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX)
-    observed_capture_id: Annotated[int, BeforeValidator(parse_capture_id_wire)] | None
+    observed_capture_id: Annotated[int, BeforeValidator(parse_capture_id_wire)]
     label: PageLabelChoice = Field(strict=False)
     discovery: PageDiscoveryLabel = Field(default=PageDiscoveryLabel.UNKNOWN, strict=False)
-
-    @model_validator(mode="after")
-    def require_capture(self) -> HumanLabelRequest:
-        if (self.label is not PageLabelChoice.ABSTAIN or self.discovery is not PageDiscoveryLabel.UNKNOWN) and self.observed_capture_id is None:
-            raise ValueError("a persisted label requires observed_capture_id")
-        return self
 
 
 class PageLabelBatchRequest(_ReviewRequest):
@@ -66,9 +42,14 @@ class TermDecisionRequest(_ReviewRequest):
     decision: Literal["pin", "veto", "clear"]
 
 
-def _vocabulary(request: Request) -> KeywordMatcherSnapshot | None:
-    matcher = request.app.state.resources.keyword_matcher
+def _vocabulary(matcher: TopicKeywordMatcherRuntime | None) -> KeywordMatcherSnapshot | None:
     return None if matcher is None else matcher.snapshot()
+
+
+def _require_matcher(matcher: TopicKeywordMatcherRuntime | None) -> TopicKeywordMatcherRuntime:
+    if matcher is None:
+        raise HTTPException(status_code=503, detail="topic keyword vocabulary is unavailable")
+    return matcher
 
 
 @router.get("/queue")
@@ -78,17 +59,9 @@ def review_queue(
     limit: int = Query(default=25, ge=1, le=100),
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
-    try:
-        after = _review_cursor(decode_cursor(cursor, "topic-review-queue")) if cursor else None
-    except CursorError as exc:
-        raise cursor_http_error(exc) from exc
-    result = app_resources(request).topic_review.review_queue(
-        db,
-        vocabulary=_vocabulary(request),
-        limit=limit,
-        after=after,
-        predictor=request.app.state.resources.learning,
-    )
+    resources = app_resources(request)
+    after = _review_cursor(decode_cursor(cursor, "topic-review-queue")) if cursor else None
+    result = resources.topic_review.review_queue(db, limit=limit, after=after)
     next_key = result["next_cursor"]
     return {
         **result,
@@ -101,44 +74,23 @@ def record_label(
     request: Request,
     payload: HumanLabelRequest,
     db: Session = Depends(db_session),
-) -> dict[str, object]:
+) -> dict[str, object] | None:
+    resources = app_resources(request)
     try:
-        url_id = payload.url_id
-        choice = payload.label
-        if choice is PageLabelChoice.ABSTAIN and payload.discovery is PageDiscoveryLabel.UNKNOWN:
-            return {
-                "persisted": False,
-                "id": None,
-                "url_id": url_id,
-                "label": choice.value,
-                "discovery": payload.discovery.value,
-                "source": "human",
-            }
-        features = app_resources(request).topic_review.page_features(
-            db, url_id=url_id, vocabulary=_vocabulary(request),
-        )
-        decision = human_page_label_decision(choice, discovery=payload.discovery)
-        row = app_resources(request).topic_review.record_page_label(
+        return resources.topic_review.record_human_label(
             db,
-            url_id=url_id,
-            decision=decision,
-            features=features,
-            expected_capture_id=payload.observed_capture_id,
+            url_id=payload.url_id,
+            capture_id=payload.observed_capture_id,
+            label=payload.label,
+            discovery=payload.discovery,
+            vocabulary=_vocabulary(resources.keyword_matcher),
         )
     except PageEvidenceUnavailable as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (ProviderDecisionError, TypeError, ValueError) as exc:
+    except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {
-        "persisted": row is not None,
-        "id": None if row is None else int(row.id),
-        "url_id": url_id,
-        "label": decision.label.value,
-        "discovery": decision.discovery.value,
-        "source": decision.provenance.source.value,
-    }
 
 
 @router.post("/llm-labels/batch")
@@ -147,44 +99,31 @@ def label_pages_with_llm(
     payload: PageLabelBatchRequest | None = None,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
-    provider = request.app.state.resources.topic_page_label_provider
+    resources = app_resources(request)
+    provider = resources.topic_page_label_provider
     if provider is None:
-        raise HTTPException(
-            status_code=503,
-            detail="page label provider is not configured",
-        )
+        raise HTTPException(status_code=503, detail="page label provider is not configured")
     payload = payload or PageLabelBatchRequest()
+    after = _review_cursor(decode_cursor(payload.cursor, "topic-review-queue")) if payload.cursor else None
     try:
-        cursor = payload.cursor
-        after = (
-            _review_cursor(decode_cursor(cursor, "topic-review-queue"))
-            if cursor
-            else None
-        )
-        result = app_resources(request).topic_review.label_pages_with_provider(
+        result = resources.topic_review.label_pages_with_provider(
             db,
             provider=provider,
-            vocabulary=_vocabulary(request),
+            vocabulary=_vocabulary(resources.keyword_matcher),
             limit=payload.limit,
             after=after,
         )
-        next_key = result["next_cursor"]
-        return {
-            **result,
-            "next_cursor": (
-                encode_cursor("topic-review-queue", next_key)
-                if next_key is not None
-                else None
-            ),
-        }
-    except CursorError as exc:
-        raise cursor_http_error(exc) from exc
+    except ManualBatchRunning as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProviderDecisionError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    except PageEvidenceUnavailable as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    next_key = result["next_cursor"]
+    return {
+        **result,
+        "next_cursor": encode_cursor("topic-review-queue", next_key) if next_key is not None else None,
+    }
 
 
 @router.get("/llm-labels/usage")
@@ -208,17 +147,17 @@ def current_page_label(
     request: Request,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
-    service = app_resources(request).topic_review
+    resources = app_resources(request)
     try:
-        result = service.current_page_label(db, url_id=url_id)
-        item = service.review_item(db, url_id=url_id, vocabulary=_vocabulary(request),
-            predictor=request.app.state.resources.learning)
+        return resources.topic_review.current_page_label(
+            db, url_id=url_id, vocabulary=_vocabulary(resources.keyword_matcher),
+            predictor=resources.learning,
+        )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=http_failure_detail(
             error_kind="not_found", reason="topic_review_url_not_found", next_action="fix_request",
             extras={"message": str(exc)},
         )) from exc
-    return {**result, "review_item": item}
 
 
 @router.get("/term-candidates")
@@ -226,14 +165,8 @@ def term_candidates(
     request: Request,
     limit: int = Query(default=50, ge=1, le=1000),
 ) -> dict[str, object]:
-    matcher = request.app.state.resources.keyword_matcher
-    if matcher is None:
-        raise HTTPException(status_code=503, detail="topic keyword vocabulary is unavailable")
-    return {
-        "items": app_resources(request).topic_review.list_term_candidates(
-            matcher=matcher, limit=limit,
-        )
-    }
+    matcher = _require_matcher(app_resources(request).keyword_matcher)
+    return matcher.candidates(limit=limit)
 
 
 @router.get("/status")
@@ -241,13 +174,8 @@ def durable_learning_status(
     request: Request,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
-    return durable_learning_status_service.snapshot(
-        db,
-        checkpoints=FamilyCheckpointStore(
-            Path(get_settings().learning_checkpoint_dir)
-        ),
-        learning=request.app.state.resources.learning,
-    )
+    resources = app_resources(request)
+    return learning_status_snapshot(db, learning=resources.learning)
 
 
 @router.post("/term-candidates/decision")
@@ -255,32 +183,16 @@ def decide_term_candidate(
     request: Request,
     payload: TermDecisionRequest,
 ) -> dict[str, object]:
-    matcher = request.app.state.resources.keyword_matcher
-    if matcher is None:
-        raise HTTPException(
-            status_code=503,
-            detail="topic keyword vocabulary is unavailable",
-        )
+    matcher = _require_matcher(app_resources(request).keyword_matcher)
     try:
-        row = app_resources(request).topic_review.record_term_candidate_decision(
-            term=payload.term,
-            decision=payload.decision,
-            matcher=matcher,
-        )
+        return matcher.review(payload.term, payload.decision)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return row
 
 
-def _review_cursor(key: dict[str, object]) -> tuple[int, int, int, int]:
+def _review_cursor(key: dict[str, object]) -> tuple[int, int, int]:
     return (
-        cursor_int(key, "topic_score"),
-        cursor_int(key, "uncertainty"),
-        cursor_int(key, "priority"),
-        cursor_int(
-            key,
-            "url_id",
-            minimum=SIGNED_INT32_MIN,
-            maximum=SIGNED_INT32_MAX,
-        ),
+        cursor_int(key, "score"),
+        cursor_int(key, "epistemic"),
+        cursor_int(key, "url_id", minimum=SIGNED_INT32_MIN, maximum=SIGNED_INT32_MAX),
     )

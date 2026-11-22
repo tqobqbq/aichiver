@@ -11,7 +11,7 @@ import pytest
 from aichiver.infra.http import DirectHttpClient
 from aichiver.packages.cell import RunCancellation
 from aichiver.packages.contracts import PackageCallCancelled
-from site_package_sdk import FetchError
+from site_package_sdk import FetchError, RedirectLimitError
 from site_package_sdk import http
 from site_package_sdk.rpc import decode, encode, error_message, raise_remote
 
@@ -58,7 +58,7 @@ def test_real_http_disconnect_retains_raw_entity_without_transfer_framing(chunke
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            with DirectHttpClient() as client:
+            with DirectHttpClient() as direct, direct.operation(None) as client:
                 with pytest.raises(FetchError) as raised:
                     client.get(f"http://127.0.0.1:{server.server_port}/incomplete")
             assert raised.value.error_kind == "RemoteProtocolError"
@@ -91,10 +91,10 @@ def test_failed_read_preserves_exact_received_entity_and_response_metadata(
         })
 
     before = datetime.now(UTC)
-    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw, DirectHttpClient(raw).operation(None) as client:
         options = {"body": b"sent", "content_type": "text/plain"} if method == "post" else {}
         with pytest.raises(FetchError, match="stream interrupted") as raised:
-            getattr(DirectHttpClient(raw), method)("https://example.com/partial", **options)
+            getattr(client, method)("https://example.com/partial", **options)
     failure = raised.value
     assert failure.cause is cause
     assert failure.__cause__ is cause
@@ -125,9 +125,9 @@ def test_failure_before_response_headers_has_no_partial_response(failure_type):
         cause.request = request
         raise cause
 
-    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw, DirectHttpClient(raw).operation(None) as client:
         with pytest.raises(FetchError) as raised:
-            DirectHttpClient(raw).get("https://example.com/offline")
+            client.get("https://example.com/offline")
     assert raised.value.partial_response is None
     assert raised.value.cause is cause
     assert raised.value.error_kind == failure_type.__name__
@@ -143,11 +143,44 @@ def test_failed_redirect_connection_does_not_inherit_previous_response():
             return httpx.Response(302, stream=stream, headers={"Location": "/offline"})
         raise httpx.ConnectError("redirect connection failed", request=request)
 
-    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as raw:
+    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as raw, DirectHttpClient(raw).operation(None) as client:
         with pytest.raises(FetchError) as raised:
-            DirectHttpClient(raw).get("https://example.com/initial")
+            client.get("https://example.com/initial")
     assert requests == ["/initial", "/offline"]
     assert raised.value.partial_response is None
+
+
+@pytest.mark.parametrize("method,status", [("GET", 301), ("POST", 302), ("POST", 307)])
+def test_redirect_limit_preserves_original_request_last_headers_without_reading_body(method, status):
+    requests, streams = [], []
+
+    def respond(request):
+        requests.append((request.method, str(request.url), request.content))
+        stream = FailingStream([], AssertionError("redirect body must not be read"))
+        streams.append(stream)
+        return httpx.Response(status, stream=stream, headers={
+            "Location": f"/hop-{len(requests)}", "Content-Type": "Text/HTML; charset=Shift_JIS",
+            "Content-Encoding": "gzip", "Content-Length": "1000000",
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True, max_redirects=2) as raw, DirectHttpClient(raw).operation(None) as client:
+        with pytest.raises(RedirectLimitError) as raised:
+            options = {"body": b"query", "content_type": "text/plain"} if method == "POST" else {}
+            getattr(client, method.lower())("https://example.com/start", **options)
+    failure = raised.value
+    assert isinstance(failure, httpx.TooManyRedirects) and not isinstance(failure, httpx.TransportError)
+    assert len(requests) == 3 and all(stream.closed for stream in streams)
+    assert str(failure.request.url) == "https://example.com/hop-3"  # Not sent.
+    response = failure.partial_response
+    assert response.requested_url == "https://example.com/start"
+    assert response.final_url == "https://example.com/hop-2"
+    assert response.request_method == method and response.status_code == status
+    assert response.request_body == (b"query" if method == "POST" else None)
+    assert response.content_type == 'text/html; charset="Shift_JIS"'
+    assert response.headers["content-length"] == "1000000"
+    assert response.content_encoding == "gzip" and response.body == b""
+    if method == "POST":
+        assert [x[0] for x in requests] == (["POST"] * 3 if status == 307 else ["POST", "GET", "GET"])
 
 
 @pytest.mark.parametrize("failure_hop", ["/initial", "/final"])
@@ -164,9 +197,14 @@ def test_redirect_read_failure_retains_only_failed_hop_bytes(failure_hop):
             headers={"Location": "/final"} if redirect else {},
         )
 
-    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as raw:
+    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as raw, DirectHttpClient(raw).operation(None) as client:
+        if failure_hop == "/initial":
+            response = client.get("https://example.com/initial")
+            assert response.body == b"earlier hop" and response.status_code == 200
+            assert requests == ["/initial", "/final"] and stream.closed
+            return  # Redirect bodies are never read, so their read errors cannot fire.
         with pytest.raises(FetchError) as raised:
-            DirectHttpClient(raw).get("https://example.com/initial")
+            client.get("https://example.com/initial")
     response = raised.value.partial_response
     assert response.requested_url == "https://example.com/initial"
     assert response.final_url == "https://example.com" + failure_hop
@@ -179,8 +217,8 @@ def test_redirect_read_failure_retains_only_failed_hop_bytes(failure_hop):
 def test_empty_successful_response_is_not_a_transport_failure():
     with httpx.Client(transport=httpx.MockTransport(
         lambda request: httpx.Response(200, stream=httpx.ByteStream(b"")),
-    )) as raw:
-        response = DirectHttpClient(raw).get("https://example.com/empty")
+    )) as raw, DirectHttpClient(raw).operation(None) as client:
+        response = client.get("https://example.com/empty")
     assert response.body == b""
     assert response.status_code == 200
 
@@ -214,9 +252,9 @@ def test_unknown_stream_programming_error_propagates_without_wrapping():
     stream = FailingStream([b"received"], failure)
     with httpx.Client(transport=httpx.MockTransport(
         lambda request: httpx.Response(200, stream=stream),
-    )) as raw:
+    )) as raw, DirectHttpClient(raw).operation(None) as client:
         with pytest.raises(AssertionError) as raised:
-            DirectHttpClient(raw).get("https://example.com/broken")
+            client.get("https://example.com/broken")
     assert raised.value is failure
     assert stream.closed
 
@@ -233,9 +271,9 @@ def test_fetch_error_rpc_round_trip_preserves_cause_and_partial_response(with_re
             "Content-Encoding": "gzip", "Set-Cookie": "sid=partial; Path=/",
         })
 
-    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw, DirectHttpClient(raw).operation(None) as client:
         try:
-            DirectHttpClient(raw).get("https://example.com/stalled")
+            client.get("https://example.com/stalled")
         except FetchError as failure:
             message = decode(encode(error_message(failure)))
     assert http.FetchError is FetchError

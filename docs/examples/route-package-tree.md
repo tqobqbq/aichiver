@@ -51,8 +51,8 @@ def trial() -> None:
     pass
 ```
 
-validation 真实导入所有存在的固定入口后执行 `prepare → trial`，根事务始终回滚。activation 对 exact reviewed
-commit 只执行 `prepare`，并与 current source 及发布事实一起提交。HTTP、文件和额外连接的效果不随其回滚。
+validation 真实导入所有存在的固定入口后执行 `prepare → trial`，业务根事务始终回滚。activation 对 exact reviewed
+commit 只执行 `prepare`，并与 current source 及发布事实一起提交。中性主域身份登记、HTTP 请求与配额、文件和额外连接的效果不随其回滚。
 
 `periodic.py` 和 `frontend.py` 定义普通公开函数 `def function_name(**kwargs)`。plan 的 task name 或 frontend
 请求的 action name 选择该函数；两个模块首次使用才导入，之后与 router 共用 Cell。缺失模块正常表示该可选入口不可用。
@@ -85,7 +85,7 @@ Site-AI workflow 不修改该目录：Package 0 的经审核原位修复以新 c
 ├── packages.git/
 │   ├── refs/jobs/<job_id>/<claim_epoch>/current
 │   └── refs/packages/<package_id>/revisions/<commit_oid>
-├── candidates/<job_id>/claims/<claim_epoch>/work/...
+├── candidates/<workflow_id>/work/...
 ├── resources/<package_id>/...
 └── runtime/
     ├── releases/<package_id>/<commit_oid>/...

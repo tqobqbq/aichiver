@@ -20,7 +20,7 @@ from aichiver.authoring.generation.prompts import (
     terminal_policy,
     turn_prompts,
 )
-from aichiver.authoring.generation.terminal import control_envelope_schema
+from aichiver.authoring.generation.terminal import ControlEnvelope, RuntimeRepairEnvelope
 from aichiver.authoring.generation.target_catalog import target_prompt
 from aichiver.authoring.sdk_reference import sdk_reference
 
@@ -28,14 +28,20 @@ ROOT = Path(__file__).resolve().parents[4]
 QUICKSTART = ROOT / "docs" / "site-ai-authoring-quickstart.md"
 PRINCIPLES = "Frozen operator principles."
 # module.function references; file names such as periodic.py are not calls.
-_SDK_CALL = re.compile(r"\b(auth|db|http|browser|archive|urls|packages|periodic|url_blacklist|learning|current)\.(?!py\b|json\b)([a-z_]+)\b")
+_SDK_CALL = re.compile(r"\b(auth|db|http|browser|archive|urls|packages|periodic|learning|current)\.(?!py\b|json\b)([a-z_]+)\b")
 _CONTEXT = "TARGET CONTEXT (untrusted JSON data): "
 
 
 def _prompts(**options) -> prompts.TurnPrompts:
+    context = {
+        "apex_domain": "example.test", "apex_domain_id": 7,
+        "target_package_id": 9, "operation": "create",
+    }
+    for name in tuple(options):
+        if name not in {"validation_summary", "allow_resume", "sections"}:
+            context[name] = options.pop(name)
     return turn_prompts(**{
-        "design_principles": PRINCIPLES, "apex_hostname": "example.test", "apex_domain_id": 7,
-        "target_package_id": 9, "operation": "create", **options,
+        "design_principles": PRINCIPLES, "task_context": context, **options,
     })
 
 
@@ -66,14 +72,15 @@ def test_a_continued_session_receives_only_its_scene_terminal_and_context(option
         assert part in turn.full
     context = json.loads(turn.resume.split(_CONTEXT, 1)[1])
     assert set(options) - {"allow_resume"} <= set(context)
+    assert turn.full.index(platform_schema_policy()) < turn.full.index(PROMPT_SECTIONS[scene])
 
 
 def test_terminal_policy_names_exactly_the_schema_actions() -> None:
     for allow_resume in (False, True):
-        actions = tuple(control_envelope_schema(allow_resume=allow_resume)["properties"]["action"]["enum"])
+        actions = tuple((RuntimeRepairEnvelope if allow_resume else ControlEnvelope).model_json_schema()["properties"]["action"]["enum"])
         text = terminal_policy(actions, bindings=True)
         assert all(f"- {action} " in text for action in actions)
-        assert all(field in text for field in control_envelope_schema()["properties"])
+        assert all(field in text for field in ControlEnvelope.model_json_schema()["properties"])
     assert "- resume " not in _prompts().full
     assert "- resume " in _prompts(runtime_error={"type": "KeyError"}, allow_resume=True).full
 
@@ -122,7 +129,9 @@ def _model_texts() -> dict[str, str]:
         **PROMPT_SECTIONS,
         "quickstart": QUICKSTART.read_text(encoding="utf-8"),
         "principles": (ROOT / "scripts/site_packages/knowledge/script-design-principles.md").read_text(encoding="utf-8"),
-        "discovery": target_prompt(SimpleNamespace(review_instruction=None, resolution=None), "example.test"),
+        "discovery": target_prompt(
+            SimpleNamespace(review_instruction=None, resolution=None), "example.test", subject_term="subject",
+        ),
     }
 
 
@@ -153,7 +162,7 @@ def test_model_facing_texts_name_only_real_environment_variables(tmp_path: Path)
         proxy_tool_path=tmp_path / "proxy.py", candidate_tool_path=tmp_path / "candidate.py",
         evidence_tool_path=tmp_path / "evidence.py",
     )
-    provided = set(capabilities.environment(tmp_path / "candidate", tmp_path / "evidence"))
+    provided = set(capabilities.environment(tmp_path / "candidate", tmp_path / "evidence", package_id=9))
     for name, text in _model_texts().items():
         for variable in re.findall(r"\b(?:AICHIVER_[A-Z_]+|DATABASE_URL|PYTHONDONTWRITEBYTECODE)\b", text):
             assert variable in provided, f"{name}: {variable}"

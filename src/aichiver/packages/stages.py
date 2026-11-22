@@ -23,8 +23,10 @@ class OperationStages:
             return invoke()
         if self.business and not method.startswith("db."):
             raise PackageContractError("db.transaction() is SQL-only; call HTTP/archive/other SDK helpers outside it")
-        uses_database = (method.startswith(("db.", "auth.", "archive.", "urls.", "periodic.", "packages.", "url_blacklist."))
-                         or method in {"http.get_rate_limit", "http.set_rate_limit"})
+        uses_database = (method != "urls.stage_fetch_failure" and (
+            method.startswith(("db.", "auth.", "archive.", "urls.", "periodic.", "packages."))
+            or method in {"http.get_rate_limit", "http.set_rate_limit"}
+        ))
         if self.atomic and uses_database:
             self.connect()
         if self.atomic or self.business or self._depth or not uses_database:

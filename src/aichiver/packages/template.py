@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gc
 import importlib
+import json
 import os
 import pickle
 import select
@@ -25,7 +26,7 @@ PRELOAD = (
     "site_package_sdk.pipelines.process_url",
     "site_package_sdk.template_tree",
 )
-_REAP_SECONDS = 1.0
+_REAP_SECONDS = 0.05
 _MAX_REQUEST_BYTES = 1 << 20
 
 
@@ -37,14 +38,14 @@ class TemplateProcess:
         self._process: subprocess.Popen | None = None
         self._control: socket.socket | None = None
 
-    def fork(self, payload: object, connection: int) -> tuple[int, int]:
-        """Fork one Cell owning ``connection``; return its pid and pidfd."""
+    def fork(self, payload: object, connection: int) -> tuple[int, int, int]:
+        """Return pid, pidfd and a pipe carrying the parent's waitpid result."""
         request = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
         with self._lock:
             control = self._ensure()
             try:
                 socket.send_fds(control, [request], [connection])
-                reply, fds, _flags, _address = socket.recv_fds(control, 64, 1)
+                reply, fds, _flags, _address = socket.recv_fds(control, 64, 2)
                 if not fds:
                     raise EOFError("the template process exited before forking")
             except (OSError, EOFError):
@@ -52,7 +53,7 @@ class TemplateProcess:
                 # independent processes and keep their own pidfds.
                 self._stop()
                 raise
-            return int(reply), fds[0]
+            return int(reply), fds[0], fds[1]
 
     def close(self) -> None:
         with self._lock:
@@ -103,9 +104,10 @@ def serve(control_fd: int) -> None:
     gc.collect()
     gc.freeze()
     control = socket.socket(fileno=control_fd)
+    exits: dict[int, int] = {}
     while True:
         ready, _, _ = select.select([control], [], [], _REAP_SECONDS)
-        _reap()
+        _reap(exits)
         if not ready:
             continue
         try:
@@ -114,30 +116,49 @@ def serve(control_fd: int) -> None:
             return
         if not request:
             return
+        exit_read, exit_write = os.pipe2(os.O_CLOEXEC)
         pid = os.fork()
         if pid == 0:
             control.close()
+            os.close(exit_read)
+            os.close(exit_write)
+            for descriptor in exits.values():
+                os.close(descriptor)
             try:
                 cell_main(fds[0], *pickle.loads(request))
             finally:
                 os._exit(0)
         os.close(fds[0])
+        exits[pid] = exit_write
         # Opened before any reaping, so the pidfd always names this child.
         pidfd = os.pidfd_open(pid)
         try:
-            socket.send_fds(control, [str(pid).encode("ascii")], [pidfd])
+            socket.send_fds(control, [str(pid).encode("ascii")], [pidfd, exit_read])
         finally:
             os.close(pidfd)
+            os.close(exit_read)
 
 
-def _reap() -> None:
+def _reap(exits: dict[int, int]) -> None:
     while True:
         try:
-            pid, _status = os.waitpid(-1, os.WNOHANG)
+            pid, status = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
             return
         if pid == 0:
             return
+        descriptor = exits.pop(pid, None)
+        if descriptor is not None:
+            try:
+                os.write(descriptor, json.dumps({
+                    "exit_code": os.WEXITSTATUS(status) if os.WIFEXITED(status) else None,
+                    "signal": os.WTERMSIG(status) if os.WIFSIGNALED(status) else None,
+                    "core_dumped": os.WCOREDUMP(status),
+                }).encode())
+            except BrokenPipeError:
+                pass
+            finally:
+                os.close(descriptor)
 
 
 __all__ = ["PRELOAD", "TemplateProcess", "serve"]

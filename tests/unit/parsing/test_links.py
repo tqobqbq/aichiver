@@ -1,5 +1,6 @@
 import pytest
 
+from aichiver.parsing.html import parse_html
 from aichiver.parsing.links import (
     MAX_ANCHOR_TEXT_LENGTH,
     MAX_ASSET_TEXT_LENGTH,
@@ -7,11 +8,12 @@ from aichiver.parsing.links import (
     MAX_CONTEXT_SIDE_LENGTH,
     MAX_SURROUNDING_TEXT_LENGTH,
     extract_document_references,
+    srcset_url_spans,
 )
 
 
 def _html_links(base_url: str, html: str):
-    return extract_document_references(base_url, html).html_links
+    return extract_document_references(base_url, parse_html(html)).html_links
 
 
 def test_extract_links_returns_anchor_context_and_dom_region() -> None:
@@ -381,12 +383,13 @@ def test_extract_document_references_strictly_splits_html_and_assets() -> None:
     </html>
     """
 
-    references = extract_document_references("https://example.com/start", html)
+    references = extract_document_references("https://example.com/start", parse_html(html))
 
     assert [(link.element_tag, link.target_url) for link in references.html_links] == [
         ("link", "https://example.com/page/2"),
         ("a", "https://example.com/story"),
         ("area", "https://example.com/map"),
+        ("iframe", "https://embed.example/frame"),
     ]
     assert [(asset.kind, asset.target_url) for asset in references.assets] == [
         ("stylesheet", "https://example.com/site.css"),
@@ -397,11 +400,46 @@ def test_extract_document_references_strictly_splits_html_and_assets() -> None:
         ("image", "https://example.com/hero-2x.png"),
         ("image", "https://example.com/hero-3x.png"),
         ("script", "https://example.com/app.js"),
-        ("embed", "https://embed.example/frame"),
     ]
     html_targets = {link.target_url for link in references.html_links}
     asset_targets = {asset.target_url for asset in references.assets}
     assert html_targets.isdisjoint(asset_targets)
+
+
+@pytest.mark.parametrize("bad_url", ["https://bad？host/", "https://[broken/image.png"])
+@pytest.mark.parametrize("evidence", [True, False])
+def test_invalid_reference_does_not_discard_valid_page_links(bad_url, evidence):
+    html = f"""
+        <link rel="next" href="{bad_url}">
+        <a href="{bad_url}">Invalid navigation</a>
+        <img src="{bad_url}">
+        <a href="../story">Story</a>
+        <a href="https://例え.テスト/作品">Unicode host</a>
+        <img src="/cover.png">
+    """
+
+    references = extract_document_references(
+        "https://example.com/category/", parse_html(html), evidence=evidence,
+    )
+
+    assert [link.target_url for link in references.html_links] == [
+        "https://example.com/story", "https://例え.テスト/作品",
+    ]
+    assert [asset.target_url for asset in references.assets] == [
+        "https://example.com/cover.png",
+    ]
+
+
+def test_reference_extraction_does_not_hide_unrelated_program_errors(monkeypatch):
+    import aichiver.parsing.links as module
+
+    def broken_join(*args):
+        raise RuntimeError("unrelated parser defect")
+
+    monkeypatch.setattr(module, "urljoin", broken_join)
+
+    with pytest.raises(RuntimeError, match="unrelated parser defect"):
+        extract_document_references("https://example.com/", parse_html('<a href="/story">Story</a>'))
 
 
 @pytest.mark.parametrize("tag", ["img", "source"])
@@ -421,7 +459,7 @@ def test_extract_document_references_strictly_splits_html_and_assets() -> None:
 ])
 def test_srcset_keeps_url_commas_and_skips_complete_descriptors(tag, srcset, expected):
     references = extract_document_references(
-        "https://example.com/start", f'<{tag} srcset="{srcset}">',
+        "https://example.com/start", parse_html(f'<{tag} srcset="{srcset}">'),
     )
 
     assert [asset.raw_reference for asset in references.assets] == expected
@@ -431,12 +469,42 @@ def test_srcset_keeps_url_commas_and_skips_complete_descriptors(tag, srcset, exp
     assert not references.html_links
 
 
+@pytest.mark.parametrize("srcset, expected", [
+    ("data:image/png;base64,iVBORw0KGgo 1x, /large.png 2x", ["data:image/png;base64,iVBORw0KGgo", "/large.png"]),
+    ("data:image/svg+xml,%3Csvg%3E,a,b%3C/svg%3E, /large.png", ["data:image/svg+xml,%3Csvg%3E,a,b%3C/svg%3E", "/large.png"]),
+    ("/small.png, /large.png,", ["/small.png", "/large.png"]),
+    ("/crop,small.png 1x, /crop,large.png 2x", ["/crop,small.png", "/crop,large.png"]),
+    ("/one.png,/two.png", ["/one.png,/two.png"]),
+    (",, \t/small.png\t1x,\n/large.png\r\n2x,\f/wide.png 640w", ["/small.png", "/large.png", "/wide.png"]),
+    ("/image.png future(a,b), /large.png 2x", ["/image.png", "/large.png"]),
+    ("/non breaking.png 1x", ["/non breaking.png"]),
+    (" ,\t,\n ", []),
+])
+def test_srcset_url_spans_keep_exact_url_ranges_without_filtering(srcset, expected):
+    ranges = list(srcset_url_spans(srcset))
+    assert [srcset[start:end] for start, end in ranges] == expected
+    assert ranges == [(srcset.index(url), srcset.index(url) + len(url)) for url in expected]
+
+
+def test_srcset_url_spans_keep_duplicate_urls_and_leave_descriptors_outside_ranges():
+    value = "/a.png 1x, /a.png future(a,b), /b.png 640w"
+    ranges = list(srcset_url_spans(value))
+    assert ranges == [(0, 6), (11, 17), (31, 37)]
+    rewritten = []
+    previous = 0
+    for index, (start, end) in enumerate(ranges):
+        rewritten.extend((value[previous:start], f"/replay/{index}"))
+        previous = end
+    rewritten.append(value[previous:])
+    assert "".join(rewritten) == "/replay/0 1x, /replay/1 future(a,b), /replay/2 640w"
+
+
 def test_long_inline_srcset_image_never_becomes_a_relative_http_url():
     # The live page contained a 133,766-character inline PNG in srcset.
     payload = "iVBORw0KGgo" + "A" * 133_734 + "="
     html = f'<img srcset="data:image/png;base64,{payload} 1x, /fallback.png 2x">'
 
-    references = extract_document_references("http://tohoichi.fc2web.com/top.htm", html)
+    references = extract_document_references("http://tohoichi.fc2web.com/top.htm", parse_html(html))
 
     assert [(asset.raw_reference, asset.target_url) for asset in references.assets] == [
         ("/fallback.png", "http://tohoichi.fc2web.com/fallback.png"),
@@ -451,11 +519,11 @@ def test_extracted_reference_text_and_dom_evidence_are_bounded() -> None:
     html = (
         "<main><section><div><p>"
         f"{before}<a href='/story'>{anchor}</a> after"
-        f"<img src='/hero.png' alt='{alt}'>"
+        f"<a download href='/report.pdf' title='{alt}'>Report</a>"
         "</p></div></section></main>"
     )
 
-    references = extract_document_references("https://example.com/", html)
+    references = extract_document_references("https://example.com/", parse_html(html))
     link = references.html_links[0]
     asset = references.assets[0]
 
@@ -464,7 +532,110 @@ def test_extracted_reference_text_and_dom_evidence_are_bounded() -> None:
     assert len(link.right_context or "") <= MAX_CONTEXT_SIDE_LENGTH
     assert len(link.surrounding_text or "") <= MAX_SURROUNDING_TEXT_LENGTH
     assert len(link.container_text or "") <= MAX_CONTAINER_TEXT_LENGTH
-    assert len(link.dom.tag_path) <= 5
+    assert link.dom.tag_path == ("main", "section", "div", "p", "a")
     assert len(asset.semantic_text or "") <= MAX_ASSET_TEXT_LENGTH
     assert len(asset.surrounding_text or "") <= MAX_SURROUNDING_TEXT_LENGTH
     assert len(asset.dom.tag_path) <= 5
+
+
+def test_url_only_discovery_preserves_targets_without_collecting_any_evidence(monkeypatch):
+    from aichiver.parsing import links as module
+
+    document = parse_html(
+        '<p>Before <a href="../story">Story</a> after <img src="/image.png" alt="Photo">'
+        '<a href="/guide.pdf" download>River guide</a><script src="/main.js"></script></p>'
+    )
+    full = extract_document_references("https://example.com/start/", document)
+    joins = []
+    resolve = module.urljoin
+
+    def joined(base, raw):
+        joins.append(raw)
+        return resolve(base, raw)
+
+    def unwanted(*_args, **_kwargs):
+        pytest.fail("URL-only discovery must not collect text, context or DOM evidence")
+
+    monkeypatch.setattr(module, "urljoin", joined)
+    for name in ("_context_evidence", "_asset_semantic_text", "_surrounding_text", "_link_dom_context", "_dom_region"):
+        monkeypatch.setattr(module, name, unwanted)
+    references = extract_document_references("https://example.com/start/", document, evidence=False)
+
+    assert [(type(item), item.target_url) for item in references.ordered] == [
+        (type(item), item.target_url) for item in full.ordered
+    ]
+    link = references.html_links[0]
+    assert link.dom is link.anchor_text is link.surrounding_text is None
+    assert link.left_context is link.right_context is link.container_text is None
+    assert all(asset.semantic_text is asset.surrounding_text is asset.dom is None for asset in references.assets)
+    assert [asset.presentation_dependency for asset in references.assets] == [True, False, True]
+    assert joins == ["../story", "/image.png", "/guide.pdf", "/main.js"]
+
+
+def test_presentation_dependencies_never_compute_text_or_dom_evidence(monkeypatch):
+    from aichiver.parsing import links as module
+
+    def unwanted(*_args, **_kwargs):
+        pytest.fail("presentation dependencies must not collect semantic or DOM evidence")
+
+    for name in ("_asset_semantic_text", "_surrounding_text", "_link_dom_context", "_dom_region"):
+        monkeypatch.setattr(module, name, unwanted)
+    references = extract_document_references("https://example.com/", parse_html(
+        '<link rel="stylesheet" href="/site.css"><main>'
+        '<figure><img src="/a.jpg" alt="river"><figcaption>Caption</figcaption></figure>'
+        '<script src="/main.js"></script><audio src="/sound.mp3"></audio></main>'
+    ))
+    assert len(references.assets) == 4
+    assert all(asset.presentation_dependency for asset in references.assets)
+    assert all(asset.semantic_text is asset.surrounding_text is asset.dom is None for asset in references.assets)
+
+
+
+def test_context_stops_at_its_character_budget_and_reuses_identical_container(monkeypatch):
+    from aichiver.parsing import links as module
+
+    document = parse_html(
+        '<p><span>DISTANT BEFORE</span><b>' + 'left ' * 120 + '</b>'
+        '<a href="/story">Topic</a><i>' + 'right ' * 120 + '</i><span>DISTANT AFTER</span></p>'
+    )
+    normalized = module._normalized_or_none
+    seen = []
+
+    def normalize(text):
+        assert "DISTANT" not in (text or "")
+        seen.append(text)
+        return normalized(text)
+
+    monkeypatch.setattr(module, "_normalized_or_none", normalize)
+    left, right, surrounding, container = module._context_evidence(document.css_first("a"), "Topic")
+
+    assert left.endswith("left") and right.startswith("right")
+    assert surrounding == container and "Topic" in surrounding
+    assert seen.count('left ' * 120) == seen.count('right ' * 120) == 1
+
+
+def test_empty_anchor_preserves_leading_surrounding_and_nearest_left_context():
+    before = "first " + "middle " * 100 + "nearest"
+    link = extract_document_references(
+        "https://example.com/", parse_html(f'<p>{before}<a href="/story"></a> after</p>'),
+    ).html_links[0]
+
+    assert link.surrounding_text == before[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
+    assert link.container_text == link.surrounding_text
+    assert link.left_context == before[-MAX_CONTEXT_SIDE_LENGTH:].strip()
+    assert link.right_context == "after"
+
+
+@pytest.mark.parametrize("container", ["b", "font", "label"])
+def test_dom_context_bounds_nonstandard_container_tags(container):
+    link = _html_links(
+        "https://example.com/", f'<body><{container}><a href="/story">Story</a></{container}></body>',
+    )[0]
+    assert link.dom.container_tag == "other"
+    assert link.dom.tag_path == ("body", "other", "a")
+
+
+def test_head_navigation_keeps_bounded_container_and_tag_path():
+    link = _html_links("https://example.com/", '<head><link rel="next" href="/next"></head>')[0]
+    assert link.dom.container_tag == "other"
+    assert link.dom.tag_path == ("other", "other")

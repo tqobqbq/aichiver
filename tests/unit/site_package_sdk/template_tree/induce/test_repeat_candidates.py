@@ -13,10 +13,15 @@ from site_package_sdk.template_tree import assert_extract, induce
     ],
 )
 def test_repeat_run_index_matches_balanced_span_semantics(html, expected):
-    from site_package_sdk.template_tree.induce.repeat_candidates import _repeat_runs
+    from site_package_sdk.template_tree.induce.repeat_candidates import (
+        _iter_token_key,
+        _parent_contexts,
+        _repeat_runs,
+    )
     from site_package_sdk.template_tree.lex import tokenize
 
-    runs = _repeat_runs(tokenize(html))
+    tokens = tokenize(html)
+    runs = _repeat_runs(tokens, tuple(_iter_token_key(token) for token in tokens), _parent_contexts(tokens))
 
     assert [(run.start, run.width, run.count) for run in runs] == expected
 
@@ -68,6 +73,40 @@ def test_iterator_pattern_is_scoped_to_its_parent_region():
 
     assert len(iterators) == 1
     assert all(assert_extract(t, html).status == "ok" for html in pages)
+
+
+@pytest.mark.parametrize("allow_iterators", [False, True])
+def test_page_keys_and_contexts_are_reused_during_discovery_and_collapse(monkeypatch, allow_iterators):
+    from importlib import import_module
+
+    from site_package_sdk.template_tree.induce.models import _Iter
+    from site_package_sdk.template_tree.lex import tokenize
+
+    repeats = import_module("site_package_sdk.template_tree.induce.repeat_candidates")
+    pages = [tokenize("<ul>" + "<li>value</li>" * count + "</ul>") for count in (2, 3)]
+    calls = {"_iter_token_key": 0, "_parent_contexts": 0, "_alignment_contexts": 0}
+
+    def count_calls(name):
+        original = getattr(repeats, name)
+
+        def counted(value):
+            calls[name] += 1
+            return original(value)
+
+        return counted
+
+    for name in calls:
+        monkeypatch.setattr(repeats, name, count_calls(name))
+    collapsed = repeats._collapse_pages(pages, allow_iterators)
+
+    assert calls == {
+        "_iter_token_key": sum(len(page) for page in pages),
+        "_parent_contexts": len(pages) if allow_iterators else 0,
+        "_alignment_contexts": len(pages),
+    }
+    assert any(isinstance(node.item, _Iter) for nodes in collapsed for node in nodes) is allow_iterators
+    if not allow_iterators:
+        assert [[node.item for node in nodes] for nodes in collapsed] == pages
 
 
 def test_single_sample_does_not_speculate_iterators():

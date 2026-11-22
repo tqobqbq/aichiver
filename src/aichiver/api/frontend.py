@@ -14,23 +14,23 @@ from starlette.concurrency import run_in_threadpool
 
 from site_package_sdk.results import FrontendActionResult, JsonValue, RenderResult
 from aichiver.api.deps import app_resources, db_session
-from aichiver.api.origin import same_origin
 from aichiver.api.request_body import read_bounded_request_body
-from aichiver.config import get_settings
 from aichiver.packages.contracts import (
     CallDeferred,
+    HostProcessingError,
     PackageCallFailed,
     PackageCallTimedOut,
-    PackageCellCrashed,
     PackageContractError,
     PackageDraining,
     PackageRevisionChanged,
+    PackageRuntimeError,
     PackageUnavailable,
 )
 from aichiver.packages.frontend.materialize import FrontendReleaseError
 from aichiver.packages.frontend.models import (
     FrontendCurrentUnavailable,
     FrontendNotFound,
+    FrontendRelease,
     FrontendReleaseGone,
     FrontendRevisionChanged,
 )
@@ -60,12 +60,10 @@ async def frontend_action(
     package_revision: str,
     request: Request,
     db: Session = Depends(db_session),
-    runtime: FrontendRuntime = Depends(frontend_runtime),
 ) -> JSONResponse:
-    _require_action_origin(request)
     action_request = await _action_request(request)
     result = await _call_frontend(
-        db, runtime, name, package_revision, action_request.action,
+        request, db, name, package_revision, action_request.action,
         {"payload": action_request.payload},
     )
     try:
@@ -75,7 +73,7 @@ async def frontend_action(
             else JSONResponse(content=result)
         )
     except (TypeError, ValueError, RecursionError) as exc:
-        raise HTTPException(status_code=500, detail="frontend_action_failed") from exc
+        raise HTTPException(status_code=502, detail="frontend_action_failed") from exc
     _action_headers(response)
     return response
 
@@ -88,15 +86,14 @@ async def frontend_read(
     path: str,
     request: Request,
     db: Session = Depends(db_session),
-    runtime: FrontendRuntime = Depends(frontend_runtime),
 ) -> Response:
     """Serve local package data through frontend.read(path=..., query=...)."""
     result = await _call_frontend(
-        db, runtime, name, package_revision, "read",
+        request, db, name, package_revision, "read",
         {"path": path, "query": dict(request.query_params)}, read=True,
     )
     if not isinstance(result, RenderResult):
-        raise HTTPException(status_code=500, detail="frontend_read_failed")
+        raise HTTPException(status_code=502, detail="frontend_read_failed")
     response = Response(content=result.body, media_type=result.media_type, status_code=result.status_code)
     _action_headers(response)
     if request.method == "HEAD":
@@ -105,13 +102,19 @@ async def frontend_read(
 
 
 async def _call_frontend(
-    db: Session, runtime: FrontendRuntime, name: str, package_revision: str,
+    request: Request, db: Session, name: str, package_revision: str,
     function_name: str, kwargs: dict, *, read: bool = False,
 ) -> object:
+    resources = app_resources(request)
+
+    def resolve() -> FrontendRelease:
+        try:
+            return resources.frontend_runtime.resolve_action(db, name, package_revision)
+        finally:
+            db.rollback()
+
     try:
-        release = await run_in_threadpool(
-            runtime.resolve_action, db, name, package_revision
-        )
+        release = await run_in_threadpool(resolve)
     except FrontendRevisionChanged as exc:
         raise HTTPException(
             status_code=409,
@@ -122,7 +125,7 @@ async def _call_frontend(
 
     try:
         result = await run_in_threadpool(
-            runtime.package_runtime.call,
+            resources.package_runtime.call,
             release.package_id,
             "frontend",
             function_name,
@@ -137,8 +140,13 @@ async def _call_frontend(
     except (PackageDraining, PackageUnavailable) as exc:
         raise HTTPException(status_code=503, detail="frontend_unavailable") from exc
     except (PackageCallFailed, PackageContractError) as exc:
-        raise HTTPException(status_code=500, detail="frontend_read_failed" if read else "frontend_action_failed") from exc
-    except (PackageCellCrashed, PackageCallTimedOut) as exc:
+        raise HTTPException(status_code=502, detail="frontend_read_failed" if read else "frontend_action_failed") from exc
+    except PackageCallTimedOut as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="frontend_unavailable" if read else "action_outcome_indeterminate",
+        ) from exc
+    except (PackageRuntimeError, HostProcessingError) as exc:
         raise HTTPException(
             status_code=503,
             detail="frontend_unavailable" if read else "action_outcome_indeterminate",
@@ -168,13 +176,7 @@ def revision_frontend_root_without_slash(
         raise HTTPException(status_code=410, detail="frontend_release_gone") from exc
     except FrontendCurrentUnavailable as exc:
         raise HTTPException(status_code=503, detail="frontend_unavailable") from exc
-    location = request.url.path + "/"
-    query = request.scope.get("query_string", b"")
-    if query:
-        location += "?" + bytes(query).decode("ascii")
-    response = RedirectResponse(location, status_code=307)
-    response.headers["Cache-Control"] = "no-store"
-    return response
+    return _redirect(request, request.url.path + "/")
 
 
 @router.get("/frontend/{name}/_rev/{package_revision}/{asset_path:path}")
@@ -201,7 +203,7 @@ def revision_frontend_asset(
         raise HTTPException(status_code=404, detail="frontend_asset_not_found") from exc
 
     etag = _asset_etag(package_revision, asset.relative_path)
-    headers = _static_headers(asset.relative_path, asset.spa_fallback)
+    headers = _static_headers(asset.relative_path)
     if release.package_id == 0 and release.revision == "deployment":
         # A deployment revision is constant across restarts; it cannot validate
         # cached bytes from a previous application deployment.
@@ -272,6 +274,10 @@ def _current_redirect(
     )
     if encoded_path:
         location += encoded_path
+    return _redirect(request, location)
+
+
+def _redirect(request: Request, location: str) -> RedirectResponse:
     query = request.scope.get("query_string", b"")
     if query:
         location += "?" + bytes(query).decode("ascii")
@@ -293,7 +299,6 @@ async def _action_request(request: Request) -> FrontendActionRequest:
         request,
         maximum=_ACTION_BODY_MAX_BYTES,
         too_large_detail="frontend_action_body_too_large",
-        invalid_content_length_detail="invalid_content_length",
     )
     try:
         value = strict_json_loads(body)
@@ -326,12 +331,6 @@ async def _action_request(request: Request) -> FrontendActionRequest:
         ) from exc
 
 
-def _require_action_origin(request: Request) -> None:
-    origin = request.headers.get("origin")
-    if origin is None or not same_origin(origin, get_settings().app_origin):
-        raise HTTPException(status_code=403, detail="frontend_action_origin_rejected")
-
-
 def _asset_etag(package_revision: str, relative_path: str) -> str:
     """Use immutable revision/path identity directly instead of hashing bytes."""
 
@@ -340,9 +339,9 @@ def _asset_etag(package_revision: str, relative_path: str) -> str:
     return f'"{token}"'
 
 
-def _static_headers(relative_path: str, spa_fallback: bool) -> dict[str, str]:
+def _static_headers(relative_path: str) -> dict[str, str]:
     filename = relative_path.rsplit("/", 1)[-1]
-    if relative_path.endswith(".html") or spa_fallback:
+    if relative_path.endswith(".html"):
         cache_control = "no-cache"
     elif _HASHED_ASSET_RE.search(filename):
         cache_control = "public, max-age=31536000, immutable"

@@ -11,6 +11,7 @@ from aichiver.http_content_type import (
     normalize_request_content_type_header,
 )
 from aichiver.http_content_encoding import decode_http_body
+from aichiver.db.enums import UrlKind
 
 from .results import CaptureRef
 
@@ -71,6 +72,9 @@ class FetchedResponse:
     finished_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     elapsed_ns: int = 0
     content_encoding: str | None = None
+    url_kind: UrlKind | None = None
+    effective_mime_type: str | None = None
+    skip_reason: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -87,6 +91,10 @@ class FetchedResponse:
         content_type: str | None = None,
     ) -> FetchedResponse:
         """Return derived, unencoded content without changing this response."""
+        kind = self.url_kind
+        if content_type is not None and kind in {None, UrlKind.PAGE}:
+            from aichiver.url_kinds import kind_from_mime
+            kind = kind_from_mime(content_type)
         return FetchedResponse(
             requested_url=self.requested_url,
             request_method=self.request_method,
@@ -103,6 +111,9 @@ class FetchedResponse:
             cookies=self.cookies,
             finished_at=self.finished_at,
             elapsed_ns=self.elapsed_ns,
+            url_kind=kind,
+            effective_mime_type=self.effective_mime_type if content_type is None else normalize_content_type_header(content_type),
+            skip_reason=self.skip_reason,
         )
 
     def decoded_body(self) -> bytes:
@@ -111,64 +122,58 @@ class FetchedResponse:
 
 
 @dataclass(frozen=True, slots=True)
-class FeatureVector:
-    """Sorted reversible feature keys shared by package and host code."""
+class DiscoveredLinkReference:
+    """One discovered target and event-local evidence, never a persistent parent edge.
 
-    indices: tuple[int, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class HtmlLinkReference:
-    """One resolved HTML navigation target and its local evidence."""
+    ``source_percentile`` is the discovering page's page-model percentile (0–1,
+    from ``learning.predict_page``), or None when the model is not ready.
+    ``anchor_text`` is the link's visible text, used only for keyword checks.
+    """
 
     url: str
-    features: FeatureVector
+    kind: UrlKind = UrlKind.PAGE
+    source_percentile: float | None = None
+    anchor_text: str = ""
+    presentation_dependency: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class LearningPrediction:
-    """One read-only model estimate, or an explicit unavailable result."""
+    """One read-only page-model estimate, or an explicit unavailable result.
 
-    expected_value: float | None
-    model_confidence: float | None
-    trust: float
-    model_lineage: str | None
-    feature_schema_version: int | None
-    calibration_contract: str | None
-    served_update_counter: int | None
-    class_probabilities: tuple[float, float, float] | None = None
-    base_class_probabilities: tuple[float, float, float] | None = None
-    lexical_score: float = 0.0
-    fusion_weight: float = 0.0
+    ``value`` is the posterior predictive relevance probability, ``epistemic``
+    the posterior logit standard deviation (not yet learned), ``information``
+    the expected information gain of one label (mutual information, nats),
+    ``percentile`` the page's rank among recently fetched pages (None until the
+    model is ready), and ``verify`` asks for a second check of a likely positive.
+    """
+
+    value: float | None
+    epistemic: float | None = None
+    information: float | None = None
+    percentile: float | None = None
+    verify: bool = False
 
     @classmethod
     def unavailable(cls) -> LearningPrediction:
-        return cls(None, None, 0.0, None, None, None, None)
+        return cls(None)
 
     @property
     def available(self) -> bool:
-        return self.expected_value is not None
+        return self.value is not None
 
 
 @dataclass(frozen=True, slots=True)
 class UrlCandidate:
     url: str
     score: int = 0
-    topic_score: int = 0
-    one_hop_score: int | None = None
-    discovery_score: int | None = None
-    uncertainty: int = 100
 
 
 @dataclass(frozen=True, slots=True)
 class UrlScoreState:
     url_id: int
     score: int
-    topic_score: int
-    one_hop_score: int | None
-    uncertainty: int
     score_version: int
-    discovery_score: int | None = None
 
 
 class UrlScoreConflict(Exception):
@@ -195,15 +200,9 @@ class UrlSubmissionResult:
 
 @dataclass(frozen=True, slots=True)
 class DiscoverySubmissionResult:
-    """Results for one complete HTML discovery helper call."""
+    """Results for one complete discovery helper call."""
 
     submissions: tuple[UrlSubmissionResult, ...]
-    selected_index: int | None = None
-
-    @property
-    def selected(self) -> UrlSubmissionResult | None:
-        index = self.selected_index
-        return None if index is None else self.submissions[index]
 
 
 @dataclass(slots=True)
@@ -213,14 +212,7 @@ class UrlProcessState:
     response: FetchedResponse | None = None
     decoded_text: str | None = None
     document: object | None = None
-    page_extraction: object | None = None
-    page_features: FeatureVector | None = None
-    page_prediction: LearningPrediction | None = None
-    page_reward: float | None = None
-    submission_results: list[UrlSubmissionResult] = field(default_factory=list)
     capture_refs: list[CaptureRef] = field(default_factory=list)
-    metrics: dict[str, object] = field(default_factory=dict)
-    metadata: dict[str, object] = field(default_factory=dict)
 
     @property
     def request(self) -> ProcessUrlRequest:
@@ -234,10 +226,6 @@ class UrlProcessState:
         self.response = response
         self.decoded_text = None
         self.document = None
-        self.page_extraction = None
-        self.page_features = None
-        self.page_prediction = None
-        self.page_reward = None
 
 
 def create_url_process_state(request: ProcessUrlRequest) -> UrlProcessState:
@@ -248,8 +236,7 @@ __all__ = [
     "DiscoverySubmissionResult",
     "FetchRequest",
     "FetchedResponse",
-    "FeatureVector",
-    "HtmlLinkReference",
+    "DiscoveredLinkReference",
     "LearningPrediction",
     "ProcessUrlRequest",
     "UrlCandidate",

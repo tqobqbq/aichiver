@@ -1,146 +1,45 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
+from aichiver.api.archive.schemas import archive_page_position, verified_capture_page
 from aichiver.api.deps import db_session
 from aichiver.api.pagination import (
-    CursorError,
-    cursor_http_error,
-    cursor_int,
     decode_cursor,
     encode_cursor,
 )
-from aichiver.api.archive.schemas import capture_graph_http_error, verified_capture_page
 from aichiver.archive import queries as archive_queries
-from aichiver.artifact_identity import artifact_content_hash_hex
+from aichiver.archive.replay.capture_lookup import ReplaySelection
 from aichiver.artifact_locator import artifact_id_wire
 from aichiver.capture_identity import (
-    CAPTURE_GENERATOR_SLOT,
     capture_duration,
     capture_finished_at,
     capture_id_wire,
-    unpack_capture_id,
 )
-from aichiver.archive.replay.capture_lookup import (
-    ReplayGraphError,
-    ReplaySelection,
-    get_url_rows,
-)
-from aichiver.config import get_settings
+from aichiver.db.list_search import SearchMode
+from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN, SIGNED_INT64_MAX
 from aichiver.time import unix_seconds
-from aichiver.url_identity import canonical_wire_url, replay_url
-
 
 router = APIRouter()
-_CURSOR_SCOPE = "archive-url-history"
-
-
-@router.get("/history")
-def url_capture_history(
-    url: str,
-    capture_kind: str = "all",
-    http_status: int | None = None,
-    from_second: int | None = Query(default=None, ge=0),
-    to_second: int | None = Query(default=None, ge=0),
-    cursor: str | None = None,
-    limit: int = Query(default=50, ge=1, le=200),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    if capture_kind not in {"all", "get", "post"}:
-        raise HTTPException(
-            status_code=400,
-            detail="capture_kind must be all, get, or post",
-        )
-    original_url = canonical_wire_url(url)
-    get_urls = get_url_rows(db, original_url)
-    post_urls = archive_queries.post_urls_for_identity(db, original_url)
-    if not get_urls and not post_urls:
-        raise HTTPException(status_code=404, detail="archived URL identity not found")
-    filters = {
-        "url": original_url,
-        "capture_kind": capture_kind,
-        "http_status": http_status,
-        "from_second": from_second,
-        "to_second": to_second,
-    }
-    try:
-        cursor_key = (
-            _history_cursor_key(
-                decode_cursor(cursor, _CURSOR_SCOPE, filters=filters)
-            )
-            if cursor
-            else None
-        )
-    except CursorError as exc:
-        raise cursor_http_error(exc) from exc
-    candidates: list[tuple[int, int, int]] = []
-    url_ids_by_kind: dict[str, set[int]] = {}
-    for kind_order, (kind, urls) in enumerate((("get", get_urls), ("post", post_urls))):
-        if not urls or capture_kind not in {"all", kind}:
-            continue
-        url_ids = {int(row.id) for row in urls}
-        url_ids_by_kind[kind] = url_ids
-        capture_ids = archive_queries.history_capture_ids(
-            db, kind=kind, url_ids=url_ids, kind_order=kind_order,
-            http_status=http_status, from_second=from_second,
-            to_second=to_second, before=cursor_key, limit=limit,
-        )
-        candidates.extend(
-            (unpack_capture_id(capture_id).finished_project_second, kind_order, capture_id)
-            for capture_id in capture_ids
-        )
-    candidates.sort(reverse=True)
-    selected = candidates[:limit]
-    selections_by_id: dict[tuple[str, int], ReplaySelection] = {}
-    for kind_order, kind in enumerate(("get", "post")):
-        expected = [
-            (capture_id, url_ids_by_kind[kind], original_url)
-            for _, order, capture_id in selected if order == kind_order
-        ]
-        if expected:
-            selections = verified_capture_page(db, kind=kind, expected=expected)
-            selections_by_id.update(
-                ((kind, selection.capture.id), selection) for selection in selections
-            )
-    page = _history_items([
-        selections_by_id[("get" if order == 0 else "post", capture_id)]
-        for _, order, capture_id in selected
-    ])
-    app_origin = get_settings().app_origin
-    for item in page:
-        item["replay_url"] = replay_url(app_origin, item["finished_at"], original_url)
-    return {
-        "url": original_url,
-        "identities": {
-            "get_url_ids": sorted(row.id for row in get_urls),
-            "post_url_ids": sorted(row.id for row in post_urls),
-        },
-        "items": page,
-        "has_more": len(candidates) > limit,
-        "next_cursor": (
-            encode_cursor(
-                _CURSOR_SCOPE,
-                _history_cursor(page[-1]),
-                filters=filters,
-            )
-            if len(candidates) > limit and page
-            else None
-        ),
-    }
 
 
 def _history_item(selection: ReplaySelection) -> dict[str, object]:
     row = selection.capture
     finished_at = capture_finished_at(int(row.id))
+    duration = capture_duration(int(row.id))
     item: dict[str, object] = {
         "kind": selection.kind,
         "id": capture_id_wire(int(row.id)),
         "url_id": row.url_id,
+        "url": selection.original_url,
         "http_status": row.http_status,
         "final_url": row.final_url_override or selection.original_url,
-        "started_at": unix_seconds(finished_at - capture_duration(int(row.id))),
+        "started_at": unix_seconds(finished_at - duration),
         "finished_at": selection.capture_second,
+        "duration_seconds": duration.total_seconds(),
         "content_type_code": row.content_type_code,
         "error_kind": row.error_kind,
         "error_message": row.error_message,
@@ -149,65 +48,58 @@ def _history_item(selection: ReplaySelection) -> dict[str, object]:
         item["artifact_id"] = None if row.artifact_id is None else artifact_id_wire(int(row.artifact_id))
         return item
     request_artifact = selection.request_artifact
-    request_content_type = selection.request_content_type
-    if request_artifact is None or request_content_type is None:
-        raise ReplayGraphError("POST request graph is incomplete")
     item.update(
         {
             "response_artifact_id": (None if row.response_artifact_id is None
                                      else artifact_id_wire(int(row.response_artifact_id))),
             "request_artifact_id": artifact_id_wire(int(row.request_artifact_id)),
-            "request_content_type": request_content_type,
-            "request_body_digest": artifact_content_hash_hex(
-                request_artifact.content_hash
-            ),
+            "request_content_type": selection.request_content_type,
+            "request_body_digest": request_artifact.content_hash.hex(),
             "request_body_size": request_artifact.size_bytes,
         }
     )
     return item
 
 
-def _history_items(
-    selections: list[ReplaySelection],
-) -> list[dict[str, object]]:
-    try:
-        return [_history_item(selection) for selection in selections]
-    except (ReplayGraphError, TypeError, ValueError, OverflowError) as exc:
-        raise capture_graph_http_error(exc) from exc
-
-
-def _history_key(item: dict[str, object]) -> tuple[int, int, int]:
-    return (
-        item["finished_at"],
-        1 if item["kind"] == "post" else 0,
-        int(item["id"]),
+@router.get("/captures")
+def list_captures(
+    capture_kind: Literal["all", "get", "post"] = "all",
+    url_id: int | None = Query(default=None, ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX),
+    apex_domain_id: int | None = Query(default=None, ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX),
+    q: str = Query(default="", max_length=4096),
+    match: SearchMode = "exact",
+    http_status: int | None = Query(default=None, ge=100, le=599),
+    from_second: int | None = Query(default=None, ge=0),
+    to_second: int | None = Query(default=None, ge=0),
+    cursor: str | None = None,
+    offset: int = Query(default=0, ge=0, le=2147483647),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    filters = {
+        "capture_kind": capture_kind, "url_id": url_id, "apex_domain_id": apex_domain_id,
+        "q": q.strip(), "match": match, "http_status": http_status,
+        "from_second": from_second, "to_second": to_second,
+    }
+    before = archive_page_position(
+        decode_cursor(cursor, "captures", filters=filters), minimum=0, maximum=SIGNED_INT64_MAX,
+    ) if cursor else None
+    kinds = [kind for kind in ("get", "post") if capture_kind in {"all", kind}]
+    rows = archive_queries.capture_candidates(
+        db, kinds=kinds, before=before, offset=offset, limit=limit,
+        q=q.strip(), match=match, url_id=url_id, apex_domain_id=apex_domain_id,
+        http_status=http_status, from_second=from_second, to_second=to_second,
     )
+    selected = rows[:limit]
+    verified = {(kind, selection.capture.id): selection for kind in kinds for selection in verified_capture_page(
+        db, kind=kind, expected=[(row.id, row.url_id) for row in selected if row.kind == kind],
+    )}
+    has_more = len(rows) > limit
+    return {
+        "items": [_history_item(verified[row.kind, row.id]) for row in selected],
+        "has_more": has_more,
+        "next_cursor": encode_cursor("captures", {"id": selected[-1].id, "kind": selected[-1].kind}, filters=filters) if has_more else None,
+    }
 
 
-def _history_cursor(item: dict[str, object]) -> dict[str, object]:
-    second, kind, identifier = _history_key(item)
-    return {"second": second, "kind": kind, "id": identifier}
-
-
-def _history_cursor_key(payload: dict[str, object]) -> tuple[int, int, int]:
-    second = cursor_int(payload, "second")
-    kind = cursor_int(payload, "kind", maximum=1)
-    capture_id = cursor_int(payload, "id")
-    try:
-        parts = unpack_capture_id(capture_id)
-        actual_second = unix_seconds(capture_finished_at(capture_id))
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise CursorError(
-            "The cursor has an invalid Capture identity. Reload the list from the first page."
-        ) from exc
-    if (
-        parts.generator_slot != CAPTURE_GENERATOR_SLOT
-        or actual_second != second
-    ):
-        raise CursorError(
-            "The cursor has an invalid Capture identity. Reload the list from the first page."
-        )
-    return second, kind, capture_id
-
-
-__all__ = ["router", "url_capture_history"]
+__all__ = ["router"]

@@ -1,51 +1,51 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event, Lock
 from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
+from pathlib import Path
 
 import pytest
 
 from aichiver.authoring.llm import LLMConfig, LLMError, LLMResult, TurnMetrics
 from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
+from aichiver.authoring.execution import SceneExecutor
+from aichiver.authoring.execution_policy import default_execution_policy
 from aichiver.crawl.learning.providers import PageLabelChoice, PageLabelRequest, ProviderDecisionError
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
-from aichiver.learning.topic.features import extract_page_features
+from tests.helpers.crawl import extract_page_features
 
 
 def _request(text="Rosarium has sufficient readable primary content for a reliable topic relevance decision."):
     return PageLabelRequest(7, extract_page_features(f"<main><p>{text}</p></main>"))
 
 
-def _provider(tmp_path, run, adapter="codex", *, initializations=None, **options):
+def _payload(request):
+    return json.loads(request.prompt.split("\n", 1)[1])
+
+
+def _provider(tmp_path, run, adapter="codex", **options):
     contexts = []
 
     def adapter_factory(name, context):
         assert name == adapter
         contexts.append(context)
         def invoke(request):
-            if request.fork_from is None:
-                if initializations is not None:
-                    initializations.append(request)
-                return LLMResult(
-                    {"direct": "abstain", "discovery": "unknown"},
-                    TurnMetrics(name, request.config.model, request.config.effort, 0.1),
-                    continuation=str(uuid4()),
-                )
             result = run(request)
-            return LLMResult(result.value, TurnMetrics(name, request.config.model, request.config.effort, 0.1),
+            return LLMResult(request.response_model.model_validate(result.value), TurnMetrics(name, request.config.model, request.config.effort, 0.1),
                              continuation=str(uuid4()))
         return SimpleNamespace(run=invoke)
 
     provider = LLMPageLabelProvider(
-        config=LLMConfig(adapter, "fixed-model", "low"),
+        executor=SceneExecutor(lambda: default_execution_policy(LLMConfig(adapter, "fixed-model", "low"), 30),
+                               adapter_factory=adapter_factory),
         vocabulary=lambda: KeywordMatcherSnapshot(version="v1", primary_terms=("rosarium",)),
-        authoring_cgroup_root=tmp_path / "cgroup", timeout_seconds=30,
-        adapter_factory=adapter_factory,
+        authoring_cgroup_root=tmp_path / "cgroup",
         **options,
     )
     return provider, contexts
@@ -67,12 +67,9 @@ def test_parallel_label_usage_remains_attributed_after_temporary_sessions_close(
     provider.close()
     events = [json.loads(line) for line in log.read_text().splitlines()]
     completed = [event for event in events if event.get("event") == "label_finished"]
-    prefixes = [event for event in events if event.get("event") == "llm_shared_prefix"]
     assert {event["url_id"] for event in completed} == {0, 1, 2}
     assert len({event["request_id"] for event in completed}) == 3
     assert len({event["session_id"] for event in completed}) == 3
-    assert len({event["base_session_id"] for event in prefixes}) == 1
-    assert sum(event["initialization_metrics"] is not None for event in prefixes) == 1
     assert all(event["capture_id"] == str(100 + event["url_id"]) for event in completed)
     assert all("prompt" not in event and "text" not in event for event in events)
     page = provider.usage_events(limit=2)
@@ -80,26 +77,143 @@ def test_parallel_label_usage_remains_attributed_after_temporary_sessions_close(
     assert provider.usage_events(offset=page["next_offset"], limit=100)["items"] == events[2:]
 
 
-def test_native_child_usage_is_kept_with_page_identity_after_session_cleanup(tmp_path):
-    native = {"method": "thread/tokenUsage/updated", "params": {
-        "threadId": "child", "turnId": "child-turn", "tokenUsage": {
-            "last": {"inputTokens": 80, "cachedInputTokens": 32},
-            "total": {"inputTokens": 480, "cachedInputTokens": 160},
-        },
-    }}
-    def run(request):
-        contexts[-1].on_event(native)
-        return _result()
-    log = tmp_path / "usage.jsonl"
-    provider, contexts = _provider(tmp_path, run, usage_log=log)
-    provider.label(replace(_request(), capture_id=123))
-    provider.close()
+@pytest.mark.parametrize("raw", [
+    ' {"direct":"abstain", "discovery":"unknown"}\n',
+    '{"direct":"irrelevant","discovery":"not_useful"}',
+    '{"direct":"abstain","discovery":"useful"}',
+    '{"direct":',
+])
+def test_raw_and_parsed_label_audit_survives_real_adapter_cleanup(tmp_path, monkeypatch, raw):
+    from aichiver.authoring.adapters import cli
 
-    entries = [json.loads(line) for line in log.read_text().splitlines()]
-    recorded = next(event for event in entries if event.get("method") == native["method"])
-    assert recorded["params"] == native["params"]
-    assert recorded["url_id"] == 7 and recorded["capture_id"] == "123"
-    assert recorded["request_id"] == next(e for e in entries if e.get("event") == "label_finished")["request_id"]
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        kwargs["stdout_line_observer"](json.dumps({"type": "thread.started", "thread_id": "session"}))
+        kwargs["stdout_line_observer"](json.dumps({"type": "turn.completed", "usage": {}}))
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(raw)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(cli, "run_process_tree", run)
+    provider = LLMPageLabelProvider(
+        executor=SceneExecutor(default_execution_policy),
+        vocabulary=lambda: KeywordMatcherSnapshot(version="fixed", primary_terms=("rosarium",)),
+        authoring_cgroup_root=tmp_path / "cgroup", usage_log=tmp_path / "audit.jsonl",
+    )
+    request = replace(_request(), capture_id=123)
+    try:
+        if raw.endswith(':'):
+            with pytest.raises(ProviderDecisionError):
+                provider.label(request)
+        else:
+            decision = provider.label(request)
+            decision.record_outcome(outcome="discarded", reason="stale_capture")
+    finally:
+        provider.close()
+    events = provider.usage_events(limit=100)["items"]
+    assert {event["capture_id"] for event in events} == {"123"}
+    assert len({event["request_id"] for event in events}) == 1
+    assert len(calls) == 1 and calls[0][1] == "exec"
+    sent = json.loads(events[0]["input"].split("\n", 1)[1])
+    assert sent["topic"]["primary_terms"] == ["rosarium"] and sent["page"] == request.prompt_payload()
+    responses = [event for event in events if event.get("event") == "llm_response"]
+    assert [event["phase"] for event in responses] == ["task"]
+    assert responses[0]["raw_response"] == raw and responses[0]["executor_attempt"] == 1
+    assert responses[0]["config"]["model"]
+    if raw.endswith(':'):
+        assert events[-1]["event"] == "label_failed"
+        assert events[-1]["discard_reason"] == "invalid_output"
+    else:
+        finished = next(event for event in events if event.get("event") == "label_finished")
+        assert finished["parsed"] == json.loads(raw)
+        assert finished["eligible_for_persistence"] is decision.should_persist
+        assert events[-1]["event"] == "label_outcome" and events[-1]["reason"] == "stale_capture"
+
+
+@pytest.mark.parametrize("document,reason", [
+    ("<p>Rosarium topic evidence has enough readable words.</p>" + " " * 500_000, "html_character_limit"),
+    ("word " * 40_000 + "x", "label_text_character_limit"),
+])
+def test_oversized_evidence_skips_llm_before_initializing_a_session(tmp_path, document, reason):
+    def forbidden(*args, **kwargs):
+        pytest.fail("oversized evidence must never initialize or call the LLM")
+
+    provider = LLMPageLabelProvider(
+        executor=SimpleNamespace(run=forbidden), vocabulary=forbidden,
+        authoring_cgroup_root=tmp_path / "cgroup", usage_log=tmp_path / "usage.jsonl",
+    )
+    try:
+        decision = provider.label(PageLabelRequest(7, extract_page_features(document), capture_id=123))
+    finally:
+        provider.close()
+    assert not decision.should_persist
+    assert decision.provenance.provider == "not-invoked"
+    events = provider.usage_events()["items"]
+    assert len(events) == 1
+    assert events[0]["event"] == "label_skipped" and events[0]["reason"] == reason
+    assert events[0]["capture_id"] == "123"
+
+
+def test_large_allowed_label_sends_the_complete_text_including_its_tail(tmp_path):
+    text = ("word " * 40_000)[:-4] + "tail"
+    assert len(text) == 200_000
+    calls = []
+
+    def run(request):
+        calls.append(_payload(request)["page"])
+        return _result(direct="irrelevant", discovery="not_useful")
+
+    provider, _ = _provider(tmp_path, run)
+    try:
+        decision = provider.label(PageLabelRequest(7, extract_page_features(text)))
+    finally:
+        provider.close()
+    assert calls == [{"text": text}]
+    assert decision.label is PageLabelChoice.IRRELEVANT
+
+
+
+def test_retry_starts_a_fresh_single_turn_exec_for_each_attempt(tmp_path, monkeypatch):
+    from tests.helpers.llm import fake_retry_clock
+    from aichiver.authoring.adapters import cli
+
+    calls = []
+    _, delays = fake_retry_clock(monkeypatch)
+    def run(argv, **kwargs):
+        calls.append(argv)
+        index = len(calls)
+        observer = kwargs["stdout_line_observer"]
+        observer(json.dumps({"type": "thread.started", "thread_id": f"session-{index}"}))
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(
+            '{"direct":"abstain","discovery":"unknown"}',
+        )
+        if index == 1:
+            observer(json.dumps({"type": "turn.failed", "error": {"message": "Selected model is at capacity."}}))
+        else:
+            observer(json.dumps({"type": "turn.completed", "usage": {}}))
+        return subprocess.CompletedProcess(argv, 1 if index == 1 else 0, "", "")
+
+    monkeypatch.setattr(cli, "run_process_tree", run)
+    provider = LLMPageLabelProvider(
+        executor=SceneExecutor(default_execution_policy),
+        vocabulary=lambda: KeywordMatcherSnapshot(version="fixed", primary_terms=("rosarium",)),
+        authoring_cgroup_root=tmp_path / "cgroup", usage_log=tmp_path / "audit.jsonl",
+    )
+    try:
+        decision = provider.label(replace(_request(), capture_id=123))
+    finally:
+        provider.close()
+    assert not decision.should_persist and delays == [60]
+    assert len(calls) == 2
+    assert all(argv[1] == "exec" and "resume" not in argv for argv in calls)
+    assert calls[0][-1] == calls[1][-1] == "-"
+    events = provider.usage_events(limit=100)["items"]
+    responses = [event for event in events if event.get("event") == "llm_response"]
+    assert [(event["phase"], event["executor_attempt"]) for event in responses] == [("task", 1), ("task", 2)]
+    assert [event["session_id"] for event in responses] == ["session-1", "session-2"]
+    finished = next(event for event in events if event.get("event") == "label_finished")
+    assert finished["metrics"]["attempt_count"] == 2
 
 
 @pytest.mark.parametrize("adapter", ["codex", "claude"])
@@ -111,8 +225,7 @@ def test_provider_uses_fixed_configuration_and_host_provenance(tmp_path, adapter
         assert request.workspace.is_dir()
         return _result()
 
-    initializations = []
-    provider, contexts = _provider(tmp_path, run, adapter, initializations=initializations)
+    provider, contexts = _provider(tmp_path, run, adapter)
     decision = provider.label(_request())
     assert decision.label is PageLabelChoice.WEAK
     assert decision.discovery.value == "useful"
@@ -120,12 +233,9 @@ def test_provider_uses_fixed_configuration_and_host_provenance(tmp_path, adapter
     assert decision.provenance.provider == adapter
     assert calls[0].config.model == "fixed-model"
     assert calls[0].config.effort == "low"
-    base_payload = json.loads(initializations[0].prompt.split("\n", 1)[1])
-    assert base_payload["topic"]["primary_terms"] == ["rosarium"]
-    payload = json.loads(calls[0].prompt.split("\n", 1)[1])
-    assert "url_id" not in payload and "score" not in payload
-    assert "Rosarium" in payload["text"]
-    assert calls[0].workspace == initializations[0].workspace
+    payload = _payload(calls[0])
+    assert payload["topic"]["primary_terms"] == ["rosarium"]
+    assert set(payload["page"]) == {"text"} and "Rosarium" in payload["page"]["text"]
     assert calls[0].workspace.exists()
     assert contexts[0].authoring_cgroup_root == tmp_path / "cgroup"
     provider.close()
@@ -137,7 +247,10 @@ def test_provider_uses_fixed_configuration_and_host_provenance(tmp_path, adapter
 
 def test_insufficient_evidence_abstains_without_invoking_the_model(tmp_path):
     provider, _ = _provider(tmp_path, lambda _: pytest.fail("no model call"))
-    assert provider.label(_request("tiny")).should_persist is False
+    decision = provider.label(_request("tiny"))
+    assert decision.should_persist is False
+    assert decision.provenance.model is None
+    assert decision.provenance.provider == "not-invoked"
 
 
 @pytest.mark.parametrize("changes", [

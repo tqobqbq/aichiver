@@ -147,37 +147,20 @@ def _collect_hole_writes(
     if hole.opaque:
         return
     if hole.kind == "scope":
-        if (
-            hole.body is not None
-            and hole.extract
-            and hole.assert_depth == "deep"
-        ):
+        if hole.merges_into_parent:
             _collect_template_writes(
                 hole.body, record_scope, f"{position}.body", guards, writes
             )
         return
 
-    if hole.stored and not hole.volatile:
-        if (
-            hole.kind == "var"
-            and hole.content_kind == "rich_html"
-            and hole.embedded
-            and isinstance(hole.embedded_align, dict)
-        ):
-            for field, source in _embedded_stored_fields(hole):
-                writes.append(
-                    _StoredWrite(
-                        (*record_scope, _AddressPart(field)),
-                        f"{position}.json[{source}]",
-                        guards,
-                    )
-                )
-        else:
-            writes.append(
-                _StoredWrite(
-                    (*record_scope, _AddressPart(hole.field)), position, guards
-                )
+    for field, source in frame_writes(hole):
+        writes.append(
+            _StoredWrite(
+                (*record_scope, _AddressPart(field)),
+                position if source is None else f"{position}.json[{source}]",
+                guards,
             )
+        )
 
     if hole.kind == "iter" and hole.item is not None:
         _collect_template_writes(
@@ -208,8 +191,19 @@ def _collect_hole_writes(
             )
 
 
-def _embedded_stored_fields(hole: Hole):
-    align = hole.embedded_align if isinstance(hole.embedded_align, dict) else {}
+def frame_writes(hole: Hole):
+    """Stored fields and optional JSON sources written by a non-scope hole."""
+    if hole.kind == "scope" or not hole.stored or hole.opaque or hole.volatile:
+        return
+    if not (
+        hole.kind == "var"
+        and hole.content_kind == "rich_html"
+        and hole.embedded
+        and isinstance(hole.embedded_align, dict)
+    ):
+        yield hole.field, None
+        return
+    align = hole.embedded_align
     path_fields = (
         align.get("path_fields")
         if isinstance(align.get("path_fields"), dict)

@@ -1,13 +1,7 @@
 export type CaptureId = string;
 
-const CANONICAL_CAPTURE_ID = /^(?:0|[1-9][0-9]*)$/;
-
-export const captureIdFromWire = (value: unknown): CaptureId => {
-  if (typeof value !== 'string' || !CANONICAL_CAPTURE_ID.test(value)) {
-    throw new TypeError('Capture ID must be a canonical non-negative decimal string');
-  }
-  return value;
-};
+export const packageRenderHref = (kind: string, id: CaptureId, originalUrl: string): string =>
+  `/package-render/${encodeURIComponent(kind)}/${encodeURIComponent(id)}?${new URLSearchParams({ url: originalUrl })}`;
 
 export const replayRenderHref = (timestamp: number, originalUrl: string): string =>
   `/render/${timestamp}/${originalUrl}`;
@@ -19,7 +13,14 @@ export const replayRenderHref = (timestamp: number, originalUrl: string): string
  */
 export interface DisplayCounts {
   computed_at: number;
-  frontier: { total: number; eligible: number; suppressed: number; failed: number };
-  site_ai_packages: { total: number; active: number; updating: number; waiting_apex: number };
-  llm_jobs: { unfinished: number };
+  frontier: { estimated_total: number | null };
+  site_ai_packages: {
+    total: number;
+    ready: number;
+    waiting: number;
+    modifying: number;
+    unavailable: number;
+    waiting_apex: number;
+  };
+  authoring_workflows: { unfinished: number };
 }

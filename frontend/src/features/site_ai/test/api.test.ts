@@ -1,9 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { siteAiApi } from '@/features/site_ai/api';
+import { domainsApi } from '@/shared/api/domains';
 
 afterEach(() => vi.restoreAllMocks());
 
 describe('Site-AI API', () => {
+  it('removes apex blacklist membership through the shared domain endpoint', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('{"id":7,"blacklisted":false}', { status: 200 }),
+    );
+
+    expect(await domainsApi.unblacklist(7)).toEqual({ id: 7, blacklisted: false });
+    expect(fetchMock).toHaveBeenCalledWith('/api/domains/7/blacklist', expect.objectContaining({ method: 'DELETE' }));
+    expect(fetchMock.mock.calls[0][1]?.body).toBeUndefined();
+  });
+
   it('deletes an unreferenced package synchronously', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response('{"package_id":7,"deleted":true}', { status: 200 }),
@@ -13,21 +24,20 @@ describe('Site-AI API', () => {
     expect(fetchMock.mock.calls[0][1]?.body).toBeUndefined();
   });
 
-  it('reads policy without caching and sends only changed fields', async () => {
+  it('reads policy and sends only changed fields', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
 
     await siteAiApi.authoringPolicy();
-    await siteAiApi.updateAuthoringPolicy({ thresholds: '', global_notes_auto: false });
+    await siteAiApi.updateAuthoringPolicy({ thresholds: [], global_notes_auto: false });
 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/site-ai/authoring-policy');
-    expect(fetchMock.mock.calls[0][1]?.cache).toBe('no-store');
     expect(fetchMock.mock.calls[1][1]?.method).toBe('PATCH');
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
-      thresholds: '', global_notes_auto: false,
+      thresholds: [], global_notes_auto: false,
     });
   });
 
-  it('encodes candidate commits, paths, and no-store reads', async () => {
+  it('encodes candidate commits and file paths', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
       JSON.stringify({ type: 'text', encoding: 'utf-8', content: 'π', content_bytes: 2 }),
       { status: 200 },
@@ -43,18 +53,16 @@ describe('Site-AI API', () => {
     expect(fetchMock.mock.calls[1][0]).toBe(
       `/api/site-ai/jobs/7/candidate/files/nested/a%20b.bin?candidate_commit_oid=${commitOid}&offset=64&limit=1024`,
     );
-    expect(fetchMock.mock.calls[0][1]?.cache).toBe('no-store');
-    expect(fetchMock.mock.calls[1][1]?.cache).toBe('no-store');
   });
 
   it('uses the fresh select operation and opaque package cursors', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"job_id": 9}', { status: 200 }));
 
-    await siteAiApi.packages('package/cursor', 'ready', 10);
+    await siteAiApi.packages({ cursor: 'package/cursor' });
     await siteAiApi.startJob({ apex_domain_id: 7, operation: 'select' });
 
     expect(fetchMock.mock.calls[0][0]).toBe(
-      '/api/site-ai/packages?cursor=package%2Fcursor&status=ready&limit=10',
+      '/api/site-ai/packages?cursor=package%2Fcursor',
     );
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
       apex_domain_id: 7,
@@ -73,7 +81,6 @@ describe('Site-AI API', () => {
     expect(fetchMock.mock.calls[0][0]).toBe(
       '/api/site-ai/global-notes/reviews',
     );
-    expect(fetchMock.mock.calls[0][1]?.cache).toBe('no-store');
     expect(fetchMock.mock.calls[1][0]).toBe(
       '/api/site-ai/global-notes/reviews/approve',
     );

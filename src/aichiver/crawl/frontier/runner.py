@@ -6,28 +6,31 @@ from collections.abc import Callable
 import time
 from threading import RLock
 
-from sqlalchemy import Select, func, literal, or_, select, update
+from sqlalchemy import Select, func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from site_package_sdk import ProcessUrlRequest, ProcessUrlResult
-from aichiver.crawl.processing import FETCH_FACTS, process_result, write_processing_facts
+from site_package_sdk import ProcessUrlRequest
+from aichiver.crawl.processing import (
+    FETCH_FACTS, has_processing_facts, process_result, processing_outcome, write_processing_facts,
+)
 from aichiver.crawl.frontier.state import (
-    PURE_ID_FRONTIER_POLICY,
+    RECRAWL_ALL_POLICY,
     SWEEP_START_CURSOR,
     FrontierCoordinatorState,
     FrontierSelection,
     FrontierSweepPolicy,
+    Lane,
 )
 from aichiver.db.models import ApexDomain, FullDomain, GetUrl, GetUrlState, SiteAiPackage, SweepState
 from aichiver.db.models.base import DATABASE_PROJECT_SECOND, SignedInt64
-from aichiver.db.enums import GetUrlErrorKind
+from aichiver.db.enums import GetUrlErrorKind, UrlKind
 from aichiver.infra.postgres_locks import CoordinatorLeadership
 from aichiver.learning.scheduling.urgency import UrlUrgencyState
-from aichiver.packages.contracts import CallDeferred, CallObservations, call_failure
+from aichiver.packages.contracts import CallDeferred, CallObservations
 from aichiver.packages.routing import APEX_PROCESSABLE
 from aichiver.db.models import CaptureRequest
-from aichiver.packages.failures import exception_error_kind
+from aichiver.packages.failures import bounded_call_error
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.time import decode_project_second, encode_project_second
 from aichiver.url_identity import reconstruct_persisted_url
@@ -36,10 +39,12 @@ from aichiver.url_identity import reconstruct_persisted_url
 class FrontierRunner:
     """Use one resident Runtime, then commit the caller's processing facts.
 
-    Only the leader writes ``sweep_state``, so cursor flushes and rollovers are
-    plain writes. A failed or uncertain settlement releases its selection: the
-    URL's own ``last_processing_attempted_at`` decides whether a later scan
-    processes it again, so execution is at least once.
+    Never-attempted URLs come from the new lane in frontier-rank order;
+    attempted URLs come back through the recrawl round. Only the leader writes
+    ``sweep_state``, so cursor flushes and rollovers are plain writes. A failed
+    or uncertain settlement releases its selection: the URL's own
+    ``last_processing_attempted_at`` decides whether a later scan processes it
+    again, so execution is at least once.
     """
 
     def __init__(
@@ -47,13 +52,14 @@ class FrontierRunner:
         *,
         package_runtime: PackageRuntime,
         session_factory: Callable[[], Session],
-        leadership: CoordinatorLeadership | None = None,
+        leadership: CoordinatorLeadership,
         batch_size: int = 100,
         flush_every: int = 1_024,
         flush_interval_seconds: float = 30.0,
         min_sweep_interval_seconds: float = 0.0,
         sweep_policy: FrontierSweepPolicy | None = None,
-        fast_feedback: object | None = None,
+        new_lane_restart_seconds: float = 60.0,
+        recrawl_share: float = 0.2,
     ) -> None:
         self.package_runtime = package_runtime
         self.session_factory = session_factory
@@ -62,14 +68,13 @@ class FrontierRunner:
         self.flush_every = flush_every
         self.flush_interval_seconds = flush_interval_seconds
         self.min_sweep_interval_seconds = min_sweep_interval_seconds
-        self.sweep_policy = sweep_policy or PURE_ID_FRONTIER_POLICY
-        self.fast_feedback = fast_feedback
+        self.sweep_policy = sweep_policy or RECRAWL_ALL_POLICY
+        self.new_lane_restart_seconds = new_lane_restart_seconds
+        self.recrawl_share = recrawl_share
         self._lock = RLock()
         self._state: FrontierCoordinatorState | None = None
         self._settled_since_flush = 0
         self._last_flush_monotonic = self._sweep_started_monotonic = time.monotonic()
-        if fast_feedback is not None:
-            fast_feedback.bind_fast_ingress(self.enqueue_fast)
 
     def status(self) -> dict[str, object] | None:
         """The process-local round, or None before the first selection."""
@@ -87,16 +92,24 @@ class FrontierRunner:
                 "recovered_round": state.round_stats.recovered_round,
                 "considered_count": state.round_stats.considered_count,
                 "selected_count": state.round_stats.selected_count,
-                "queue_size": state.queue_size,
-                "in_flight_count": state.in_flight_count,
+                "new_lane": {
+                    "queue_size": state.queue_size(Lane.NEW),
+                    "in_flight_count": state.in_flight_count(Lane.NEW),
+                    "exhausted": state.new_exhausted,
+                },
+                "recrawl_lane": {
+                    "queue_size": state.queue_size(Lane.RECRAWL),
+                    "in_flight_count": state.in_flight_count(Lane.RECRAWL),
+                },
             }
 
-    def enqueue_fast(self, url_id: int) -> bool:
-        """Put a committed, still eligible URL at the front of the queue."""
+    def prioritize(self, url_id: int) -> bool:
+        """Put a committed, still eligible URL at the front of the new lane."""
         with self._lock, self.session_factory() as db:
             state = self._ensure_state(db)
             eligible = db.scalar(_eligible(select(GetUrl.id), state.sweep_started_at).where(GetUrl.id == url_id))
-            return eligible is not None and state.enqueue_fast(url_id, now_monotonic=time.monotonic())
+            db.rollback()
+            return eligible is not None and state.prioritize(url_id, now_monotonic=time.monotonic())
 
     def run_next(self, db: Session, *, deadline_monotonic: float | None = None) -> dict[str, object] | None:
         selection = self.reserve_next(db)
@@ -107,11 +120,15 @@ class FrontierRunner:
             self._assert_leader()
             state = self._ensure_state(db)
             now = time.monotonic()
+            if (state.new_started_monotonic is None
+                    or now - state.new_started_monotonic >= self.new_lane_restart_seconds):
+                state.restart_new_lane(now)
+            if not state.queue_size(Lane.NEW) and not state.new_exhausted:
+                self._scan_new(db, state, now)
+            if not state.queue_size(Lane.RECRAWL) and state.scan_cursor < state.fixed_tail:
+                self._scan_recrawl(db, state, now)
             selection = state.dispatch_next()
-            if selection is None:
-                self._scan(db, state, now)
-                selection = state.dispatch_next()
-            if selection is None and state.exhausted:
+            if state.recrawl_exhausted:
                 self._flush_locked(db, force=True)
                 if now - self._sweep_started_monotonic >= self.min_sweep_interval_seconds:
                     self._rollover(db, state)
@@ -124,6 +141,7 @@ class FrontierRunner:
             _eligible(select(
                 GetUrl.is_https, GetUrl.path, FullDomain.subdomain, ApexDomain.id.label("apex_domain_id"),
                 ApexDomain.apex_hostname, ApexDomain.site_ai_package_id,
+                GetUrlState.response_kind, GetUrlState.discovered_kind,
                 *FETCH_FACTS,
             ), selection.sweep_started_at).where(GetUrl.id == selection.url_id)
         ).one_or_none()
@@ -137,7 +155,6 @@ class FrontierRunner:
             url=url, url_id=selection.url_id, apex_domain_id=row.apex_domain_id, apex_hostname=row.apex_hostname,
         )
         observations = CallObservations()
-        processing_error_kind: GetUrlErrorKind | None = None
         retry_after: int | None = None
         try:
             result = self.package_runtime.call(
@@ -148,38 +165,28 @@ class FrontierRunner:
                 return self._release(db, selection, {
                     "url_id": selection.url_id, "status": "pending", "route_state": result.state,
                 })
-            if not isinstance(result, ProcessUrlResult):
-                raise TypeError("process_url must return ProcessUrlResult")
+            payload = process_result(result)
+            processing_status, processing_error_kind = processing_outcome(result, observations)
+            retry_after = result.retry_after_seconds
         except BaseException as exc:
-            self._discard_fast(selection.url_id)
             if not isinstance(exc, Exception):
                 with self._lock:
                     self._state.requeue(selection)
                 raise
-            failure = call_failure(exc, observations)
-            if failure == "unsettled":
-                payload = {"status": "settlement_failed", "error": _bounded_failure(exc)}
-            elif failure == "interrupted":
+            processing_status, processing_error_kind = processing_outcome(exc, observations)
+            payload = {
+                "status": "settlement_failed" if processing_status is None else processing_status,
+                "error": bounded_call_error(exc),
+            }
+            if processing_status == "cancelled":
                 # No outcome: leave this round without processing facts.
-                payload: dict[str, object] = {"status": "cancelled", "error": _bounded_failure(exc)}
                 retry_after = 1
-            else:
-                processing_error_kind = exception_error_kind(exc)
-                payload = {"status": "failed", "error": _bounded_failure(exc)}
-        else:
-            payload = process_result(result)
-            if result.outcome == "deferred":
-                retry_after = payload["retry_after_seconds"] = result.retry_after_seconds
-            elif result.outcome == "failed":
-                self._discard_fast(selection.url_id)
-                processing_error_kind = GetUrlErrorKind(result.error_kind)
-                payload["error_kind"] = processing_error_kind.value
         try:
-            job_id = (None if payload["status"] == "settlement_failed" else
-                      self._write_facts(db, selection, request, row, str(payload["status"]), observations, processing_error_kind))
+            job_id = (None if processing_status is None else
+                      self._write_facts(db, selection, request, row, processing_status, observations, processing_error_kind))
         except Exception as exc:
             db.rollback()
-            payload, retry_after = {"status": "settlement_failed", "error": _bounded_failure(exc)}, None
+            payload, retry_after = {"status": "settlement_failed", "error": bounded_call_error(exc)}, None
         else:
             if job_id is not None:
                 payload["automatic_authoring_job_id"] = job_id
@@ -194,13 +201,12 @@ class FrontierRunner:
         with self._lock:
             self._state = None
             self._settled_since_flush = 0
-            self._clear_fast_round()
 
     def _write_facts(
         self, db: Session, selection: FrontierSelection, request: ProcessUrlRequest, row, status: str,
         observations: CallObservations, processing_error_kind: GetUrlErrorKind | None,
     ) -> int | None:
-        if status not in {"completed", "skipped", "failed"} and observations.fetch_failure is None:
+        if not has_processing_facts(status, observations):
             return None
         self._assert_leader()
         job_id = write_processing_facts(
@@ -234,29 +240,54 @@ class FrontierRunner:
             state = FrontierCoordinatorState(
                 durable_cursor=row.cursor, sweep_started_at=encode_project_second(row.sweep_started_at),
                 fixed_tail=row.fixed_tail, threshold_round=row.threshold_round,
-                urgency_policy_state=row.urgency_policy_state, recovered_round=True,
+                urgency_policy_state=row.urgency_policy_state, recrawl_share=self.recrawl_share,
+                recovered_round=True,
             )
             db.rollback()
         else:
             # No round yet, or one written for another policy: start afresh.
-            state = FrontierCoordinatorState(durable_cursor=SWEEP_START_CURSOR, **self._new_round(
-                db, None if row is None else encode_project_second(row.sweep_started_at),
-                policy.threshold_initial,
-            ))
+            state = FrontierCoordinatorState(
+                durable_cursor=SWEEP_START_CURSOR, recrawl_share=self.recrawl_share, **self._new_round(
+                    db, None if row is None else encode_project_second(row.sweep_started_at),
+                    policy.threshold_initial,
+                ),
+            )
         self._state = state
         self._last_flush_monotonic = self._sweep_started_monotonic = time.monotonic()
         return state
 
-    def _scan(self, db: Session, state: FrontierCoordinatorState, now_monotonic: float) -> None:
-        if state.scan_cursor >= state.fixed_tail:
-            return
+    def _scan_new(self, db: Session, state: FrontierCoordinatorState, now_monotonic: float) -> None:
+        rank, url_id = state.new_cursor
+        rows = db.execute(
+            _eligible(select(GetUrlState.frontier_rank, GetUrlState.url_id), state.sweep_started_at)
+            # Repeat the partial index predicate so the planner can use it.
+            .where(
+                GetUrlState.last_processing_attempted_at.is_(None), GetUrlState.admitted,
+                tuple_(GetUrlState.frontier_rank, GetUrlState.url_id) > tuple_(
+                    literal(rank), literal(url_id, SignedInt64),
+                ),
+            )
+            .order_by(GetUrlState.frontier_rank, GetUrlState.url_id)
+            .limit(self.batch_size)
+        ).all()
+        db.rollback()
+        state.observe_new_scan(
+            [(row.frontier_rank, row.url_id) for row in rows],
+            exhausted=len(rows) < self.batch_size, now_monotonic=now_monotonic,
+        )
+
+    def _scan_recrawl(self, db: Session, state: FrontierCoordinatorState, now_monotonic: float) -> None:
         rows = db.execute(
             _eligible(select(
-                GetUrl.id, GetUrlState.score, GetUrlState.uncertainty, GetUrlState.processing_completed_count,
+                GetUrl.id, GetUrlState.score, GetUrlState.epistemic, GetUrlState.processing_completed_count,
                 GetUrlState.last_processing_attempted_at, GetUrlState.last_fetch_attempted_at,
+                func.coalesce(GetUrlState.response_kind, GetUrlState.discovered_kind).label("kind"),
             ), state.sweep_started_at)
             # The round-start sentinel is outside INTEGER; bind as BIGINT.
-            .where(GetUrl.id > literal(state.scan_cursor, SignedInt64), GetUrl.id <= state.fixed_tail)
+            .where(
+                GetUrlState.last_processing_attempted_at.is_not(None),
+                GetUrl.id > literal(state.scan_cursor, SignedInt64), GetUrl.id <= state.fixed_tail,
+            )
             .order_by(GetUrl.id)
             .limit(self.batch_size)
         ).all()
@@ -267,8 +298,10 @@ class FrontierRunner:
             if state.is_pending(row.id):
                 continue
             considered += 1
-            if row.last_processing_attempted_at is None or self.sweep_policy.fetch_urgency(UrlUrgencyState(
-                score=row.score, uncertainty=row.uncertainty,
+            if self.sweep_policy.fetch_urgency(UrlUrgencyState(
+                score=row.score,
+                # Only a page's own model uncertainty earns the exploration bonus.
+                epistemic=(row.epistemic or 0) if row.kind in {None, UrlKind.PAGE} else 0,
                 processing_completed_count=row.processing_completed_count,
                 last_processing_attempted_at=encode_project_second(row.last_processing_attempted_at),
                 last_fetch_attempted_at=(
@@ -278,7 +311,7 @@ class FrontierRunner:
                 sweep_started_at=state.sweep_started_at,
             )) >= state.threshold_round:
                 selected.append(row.id)
-        state.observe_scan(
+        state.observe_recrawl_scan(
             selected, scanned_through=rows[-1].id if len(rows) == self.batch_size else state.fixed_tail,
             considered_count=considered, now_monotonic=now_monotonic,
         )
@@ -311,7 +344,6 @@ class FrontierRunner:
         """Commit a round over every URL that exists now and return its facts."""
         db.rollback()
         self._assert_leader()
-        self._clear_fast_round()
         now = db.scalar(select(DATABASE_PROJECT_SECOND))
         maximum = db.scalar(select(func.max(GetUrl.id)))
         facts = {
@@ -332,17 +364,8 @@ class FrontierRunner:
         db.commit()
         return facts
 
-    def _discard_fast(self, url_id: int) -> None:
-        if self.fast_feedback is not None:
-            self.fast_feedback.discard_fast(url_id)
-
-    def _clear_fast_round(self) -> None:
-        if self.fast_feedback is not None:
-            self.fast_feedback.clear_fast()
-
     def _assert_leader(self) -> None:
-        if self.leadership is not None:
-            self.leadership.assert_held()
+        self.leadership.assert_held()
 
 
 def _eligible(query: Select, sweep_started_at: int) -> Select:
@@ -355,6 +378,7 @@ def _eligible(query: Select, sweep_started_at: int) -> Select:
         .join(SiteAiPackage, SiteAiPackage.id == ApexDomain.site_ai_package_id)
         .where(
             GetUrlState.suppression_reason.is_(None),
+            GetUrlState.admitted.is_(True),
             APEX_PROCESSABLE,
             ~select(CaptureRequest.id).where(
                 CaptureRequest.method == "GET", CaptureRequest.url_id == GetUrl.id,
@@ -366,10 +390,6 @@ def _eligible(query: Select, sweep_started_at: int) -> Select:
             ),
         )
     )
-
-
-def _bounded_failure(failure: BaseException) -> str:
-    return f"{type(failure).__name__}: {failure}"[:500]
 
 
 __all__ = ["FrontierRunner"]

@@ -38,6 +38,24 @@ class GetUrlErrorKind(CodedStrEnum):
     PERMISSION_DENIED = ("permission_denied", 4)
     RUNTIME_ERROR = ("runtime_error", 5)
     CONTENT_DECODING_ERROR = ("content_decoding_error", 6)
+    HTTP_ERROR = ("http_error", 7)
+
+
+class UrlKind(CodedStrEnum):
+    PAGE = ("page", 0)
+    RESOURCE = ("resource", 1)
+    ATTACHMENT = ("attachment", 2)
+
+
+class LabelArm(CodedStrEnum):
+    """Why a page was sent for a label; see the labeling policy."""
+
+    WARM = ("warm", 0)
+    EPISTEMIC = ("epistemic", 1)
+    VALUE = ("value", 2)
+    RANDOM = ("random", 3)
+    AUDIT = ("audit", 4)
+    MANUAL = ("manual", 5)
 
 
 class LlmOperation(CodedStrEnum):
@@ -64,6 +82,23 @@ class LlmState(CodedStrEnum):
 
 
 TERMINAL_LLM_STATES = frozenset({LlmState.SUCCEEDED, LlmState.FAILED, LlmState.CANCELLED, LlmState.REJECTED})
+
+
+class LlmJobState(CodedStrEnum):
+    QUEUED = ("queued", 0)
+    RUNNING = ("running", 1)
+    SUCCEEDED = ("succeeded", 2)
+    FAILED = ("failed", 3)
+    CANCELLED = ("cancelled", 4)
+
+
+class LlmJobPhase(CodedStrEnum):
+    DISCOVERY = ("discovery", 0)
+    AUTHORING = ("authoring", 1)
+    REVIEW = ("review", 2)
+
+
+TERMINAL_LLM_JOB_STATES = frozenset({LlmJobState.SUCCEEDED, LlmJobState.FAILED, LlmJobState.CANCELLED})
 
 
 class TopicPageLabel(CodedStrEnum):

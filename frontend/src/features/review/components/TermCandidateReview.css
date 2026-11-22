@@ -1,0 +1,15 @@
+.term-review-content { display: grid; gap: 16px; }
+.term-evidence-summary { padding: 12px; border: 1px solid var(--border-soft); border-radius: 5px; background: var(--surface-2); }
+.term-evidence-summary h3, .term-list-heading { margin: 0 0 8px; font-size: .85rem; }
+.term-evidence-summary > p { margin: 7px 0 0; font-size: .78rem; line-height: 1.5; }
+.term-evidence-empty { color: var(--muted); }
+.term-discovery { margin-top: 12px; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
+.term-pending { padding-top: 12px; border-top: 1px solid var(--border-soft); }
+.term-pending > summary { cursor: pointer; font-size: .85rem; font-weight: 700; }
+.term-pending[open] > summary { margin-bottom: 10px; }
+.term-review-content .term-decision-actions button { min-width: 0; white-space: normal; }
+
+@media (max-width: 600px) {
+  .term-review-content .term-decision-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .term-review-content .term-decision-actions button:last-child { grid-column: 1 / -1; }
+}

@@ -38,7 +38,7 @@ def authoring_policy(postgres_session_factory):
     from aichiver.db.models import SiteAiAuthoringPolicy
     with postgres_session_factory.begin() as db:
         db.add(SiteAiAuthoringPolicy(id=1, success_weight=1, failure_weight=1,
-                                     thresholds="", global_notes_auto=False))
+                                     thresholds=[], global_notes_auto=False))
 
 
 def test_pending_post_survives_sessions_and_runs_with_all_original_options(postgres_session_factory):
@@ -174,6 +174,180 @@ def test_api_and_background_cannot_execute_the_same_post_twice(postgres_session_
             assert outcome["status"] == "completed", outcome
         assert len(calls) == 1
 
+@pytest.mark.parametrize("settlement_failure", [False, True])
+def test_topic_run_commits_each_seed_and_continues_after_a_failed_item(
+    postgres_session_factory, monkeypatch, settlement_failure,
+):
+    from threading import RLock
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from aichiver.api import operator
+    from aichiver.learning.topic.profile import TopicSeedUrl
+    from aichiver.packages.contracts import PackageCallFailed, PackageSettlementFailed
+
+    calls, persisted = [], []
+
+    def call(*args, observations, **kwargs):
+        request = args[3]["request"]
+        calls.append(request.url)
+        observations.started = True
+        with postgres_session_factory() as db:
+            persisted.append(dict(db.execute(select(CaptureRequest.url, CaptureRequest.state)).all()))
+        if request.url.endswith("/failed"):
+            if settlement_failure:
+                raise PackageSettlementFailed("receipt outcome unknown")
+            raise PackageCallFailed("ValueError", "seed failed")
+        return ProcessUrlResult.completed()
+
+    profile = SimpleNamespace(canonical_name="test", seed_urls=tuple(
+        TopicSeedUrl(f"https://example.com/{name}") for name in ("first", "failed", "last")
+    ))
+    monkeypatch.setattr(operator, "get_settings", lambda: None)
+    monkeypatch.setattr(operator, "load_topic_profile", lambda settings: profile)
+    with postgres_session_factory.begin() as db:
+        db.add(SiteAiPackage(id=0))
+    crawl = []
+    resources = SimpleNamespace(
+        session_factory=postgres_session_factory,
+        capture_requests=CaptureRequestRunner(SimpleNamespace(call=call)),
+        coordinator=SimpleNamespace(
+            accepting=True, control_lock=RLock(), pool=SimpleNamespace(wait_idle=lambda **kwargs: None),
+        ),
+        frontier_runner=SimpleNamespace(
+            run_next=lambda db, **kwargs: crawl.append("run") or {"status": "completed"},
+            flush=lambda db: crawl.append("flush"),
+        ),
+    )
+    app = FastAPI()
+    app.state.resources = resources
+    app.include_router(operator.router)
+    with TestClient(app) as client:
+        response = client.post("/api/operator/topic/run", json={"seed": True, "max_iterations": 1})
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    failure_status = "settlement_failed" if settlement_failure else "failed"
+    seeds = result["phases"]["seed"]
+    assert seeds["seed_count"] == 3 and seeds["stop_reason"] == "completed"
+    assert [seed["result"]["status"] for seed in seeds["seeds"]] == ["completed", failure_status, "completed"]
+    assert calls == [seed.url for seed in profile.seed_urls]
+    assert persisted[1][calls[0]] == "completed"
+    assert persisted[2][calls[0]] == "completed" and persisted[2][calls[1]] == "failed"
+    assert crawl == ["run", "flush"]
+    assert result["phases"]["crawl"]["iterations"] == 1
+    with postgres_session_factory() as db:
+        assert dict(db.execute(select(CaptureRequest.url, CaptureRequest.state)).all()) == {
+            calls[0]: "completed", calls[1]: "failed", calls[2]: "completed",
+        }
+        apex = db.scalar(select(ApexDomain))
+        assert apex.success_count == 0 and apex.failure_count == int(not settlement_failure)  # No HTTP response was observed.
+
+
+def test_manual_coordinator_retries_pending_requests_but_never_uncertain_posts(postgres_session_factory):
+    from aichiver.crawl.coordinator import ResidentCoordinator
+    from aichiver.crawl.frontier.pool import CrawlPool
+
+    calls = []
+
+    def call(*args, observations, **kwargs):
+        request = args[3]["request"]
+        calls.append(request.url)
+        if request.url.endswith("/failed"):
+            observations.started = True
+            raise RuntimeError("connection lost after sending POST")
+        if calls.count(request.url) == 1:
+            return CallDeferred("waiting")
+        return ProcessUrlResult.completed()
+
+    def no_background_work(*args):
+        pytest.fail("manual mode must not dispatch frontier or periodic work")
+
+    runner = CaptureRequestRunner(SimpleNamespace(call=call))
+    with postgres_session_factory() as db:
+        db.add(SiteAiPackage(id=0))
+        db.commit()
+        pending = runner.submit(db, url="https://example.com/pending", method="POST", body=b"original")
+        assert runner.execute(db, pending)["status"] == "pending"
+        failed = runner.submit(db, url="https://example.com/failed", method="POST")
+        assert runner.execute(db, failed, propagate=False)["status"] == "failed"
+        uncertain = runner.submit(db, url="https://example.com/uncertain", method="POST")
+        db.get(CaptureRequest, uncertain).state = "running"
+        db.commit()
+        runner.recover(db)
+
+    pool = CrawlPool(
+        SimpleNamespace(reserve_next=no_background_work, flush=lambda db: None),
+        session_factory=postgres_session_factory, capture_requests=runner,
+        periodic_runner=SimpleNamespace(run_next_due=no_background_work),
+        workers=1, periodic_workers=1, idle_sleep_seconds=0.001, periodic_poll_seconds=0.01,
+    )
+    coordinator = ResidentCoordinator(
+        pool, SimpleNamespace(reconcile=lambda: None, request_stop=lambda: None, wake=lambda: None),
+        background_crawl_enabled=False, runtime_failure_flush=lambda: None, runtime_failure_delay=lambda: None,
+    )
+    coordinator.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with postgres_session_factory() as db:
+                if db.get(CaptureRequest, pending).state == "completed":
+                    break
+            time.sleep(0.01)
+        with postgres_session_factory() as db:
+            assert db.get(CaptureRequest, pending).state == "completed"
+            assert db.get(CaptureRequest, failed).state == "failed"
+            assert db.get(CaptureRequest, uncertain).state == "indeterminate"
+            assert runner.run_next_due(db) is None
+        assert calls == ["https://example.com/pending", "https://example.com/failed", "https://example.com/pending"]
+    finally:
+        coordinator.stop()
+
+
+@pytest.mark.parametrize("failure_stage", ["call", "processing"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("propagate", [False, True])
+def test_settlement_failure_marks_request_failed_without_replay(
+    postgres_session_factory, monkeypatch, failure_stage, method, propagate,
+):
+    from aichiver.db.models import GetUrlState
+    from aichiver.packages.contracts import PackageSettlementFailed
+
+    calls = []
+
+    def call(*args, **kwargs):
+        calls.append(args)
+        if failure_stage == "call":
+            raise PackageSettlementFailed("receipt outcome unknown")
+        return ProcessUrlResult.completed()
+
+    if failure_stage == "processing":
+        def fail_settlement(*args, **kwargs):
+            raise OSError("processing write failed")
+        monkeypatch.setattr("aichiver.crawl.capture_requests.write_processing_facts", fail_settlement)
+    runner = CaptureRequestRunner(SimpleNamespace(call=call))
+    with postgres_session_factory() as db:
+        db.add(SiteAiPackage(id=0))
+        db.commit()
+        identity = runner.submit(db, url="https://example.com/item", method=method)
+        if propagate:
+            with pytest.raises(PackageSettlementFailed):
+                runner.execute(db, identity)
+            outcome = request_status(db.get(CaptureRequest, identity))
+        else:
+            outcome = runner.execute(db, identity, propagate=False)
+        saved = db.get(CaptureRequest, identity)
+        assert outcome["status"] == request_status(saved)["status"] == "settlement_failed"
+        assert saved.state == "failed"
+        assert saved.error
+        assert runner.run_next_due(db) is None
+        assert runner.execute(db, identity)["status"] == "settlement_failed"
+        assert len(calls) == 1
+        if method == "GET":
+            assert db.get(GetUrlState, saved.url_id).last_processing_attempted_at is None
+        apex = db.scalar(select(ApexDomain))
+        assert (apex.success_count, apex.failure_count) == (0, 0)
+
+
 @pytest.fixture
 def live_pipeline(postgres_session_factory, tmp_path):
     """Actual package Cell, SDK, host transaction and storage; only transport is fake."""
@@ -219,7 +393,6 @@ def live_pipeline(postgres_session_factory, tmp_path):
             return ProductionRunEnvironment(
                 snapshot, runtime=runtime, session_factory=postgres_session_factory, layout=layout,
                 http=http, browser=browser, storage=state.storage,
-                page_rewards=lambda db, ids: (None,) * len(ids),
                 reserve_http=lambda url, deadline: state.delays.pop(0) if state.delays else None,
             )
         runtime = PackageRuntime(lambda identity: RuntimeSnapshot(identity, source, "test"),
@@ -390,5 +563,5 @@ def test_overlapping_explicit_gets_both_settle_without_losing_completion_counts(
     assert [result["status"] for result in results] == ["completed", "completed"], results
     with postgres_session_factory() as db:
         assert db.scalar(select(GetUrlState.processing_completed_count)) == 2
-        assert db.scalar(select(ApexDomain.success_count)) == 2
+        assert db.scalar(select(ApexDomain.success_count)) == 0  # Completed business work is not an HTTP success.
 

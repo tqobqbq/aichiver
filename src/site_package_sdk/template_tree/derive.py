@@ -6,9 +6,8 @@ is ``{"field": name}``, ``{"lit": value}`` or a nested call; ``fn`` is one of a
 fixed, auditable set of pure string functions. There is no arbitrary expression
 evaluation, so a derive is safe to accept from the LLM and to review in a diff.
 
-``validate``/``enforce`` are the §9 safety net: at induce time they confirm a
-proposed relation holds across samples; at runtime they re-check it per page with
-a tolerant per-field match (exact → normalized → numeric → regex).
+``compile_spec`` is the single evaluation path for plans and relation scans.
+``matches`` re-checks values with exact, normalized, numeric, or regex tolerance.
 """
 
 from __future__ import annotations
@@ -17,6 +16,8 @@ import re
 from datetime import datetime
 from collections.abc import Callable
 import json
+
+from site_package_sdk.template_tree.embedded import _parse_path
 
 
 # --- closed derive vocabulary: name -> pure fn over already-evaluated string args --- #
@@ -53,9 +54,9 @@ def _date_format(value: str, in_fmt: str, out_fmt: str) -> str:
 def _json_get(value: str, path: str) -> str:
     obj = json.loads(value)
     cur = obj
-    for part in _json_path_parts(path):
+    for part in _parse_path(path):
         if isinstance(cur, dict):
-            cur = cur[part]
+            cur = cur[str(part)]
         elif isinstance(cur, list):
             cur = cur[int(part)]
         else:
@@ -63,28 +64,6 @@ def _json_get(value: str, path: str) -> str:
     if isinstance(cur, (dict, list)):
         return json.dumps(cur, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return "" if cur is None else str(cur)
-
-
-def _json_path_parts(path: str) -> list[str]:
-    text = path.strip()
-    if text.startswith("$."):
-        text = text[2:]
-    elif text.startswith("$"):
-        text = text[1:].lstrip(".")
-    if not text:
-        return []
-    out: list[str] = []
-    for chunk in text.split("."):
-        while "[" in chunk:
-            head, rest = chunk.split("[", 1)
-            if head:
-                out.append(head)
-            idx, tail = rest.split("]", 1)
-            out.append(idx)
-            chunk = tail.lstrip(".")
-        if chunk:
-            out.append(chunk)
-    return out
 
 
 _VOCAB = {
@@ -154,19 +133,6 @@ def _validate_arg(arg) -> None:
     raise ValueError("derive arguments must be nested calls, {'field': name}, or {'lit': value}")
 
 
-def evaluate(spec, record: dict) -> str:
-    """Evaluate a derive S-expression against a record; unknown fn or bad args → ""."""
-    if not isinstance(spec, list) or not spec:
-        return ""
-    fn = _VOCAB.get(spec[0])
-    if fn is None:
-        return ""
-    try:
-        return str(fn(*[_arg(a, record) for a in spec[1:]]))
-    except Exception:
-        return ""
-
-
 def compile_spec(spec) -> Callable[[dict], str]:
     """Compile a derive S-expression to a pure record -> string callable."""
     validate_spec(spec)
@@ -189,32 +155,18 @@ def _compile_call(spec) -> Callable[[dict], str]:
 def _compile_arg(arg) -> Callable[[dict], str]:
     if isinstance(arg, list):
         return _compile_call(arg)
-    if isinstance(arg, dict) and "field" in arg:
+    if "field" in arg:
         field = arg["field"]
         return lambda record: str(record.get(field, ""))
-    if isinstance(arg, dict) and "lit" in arg:
-        value = str(arg["lit"])
-        return lambda _record: value
-    return lambda _record: ""
-
-
-def _arg(a, record: dict) -> str:
-    if isinstance(a, list):
-        return evaluate(a, record)
-    if isinstance(a, dict):
-        if "field" in a:
-            return str(record.get(a["field"], ""))
-        if "lit" in a:
-            return str(a["lit"])
-    return ""
-
-
-def resolve(hole, record: dict) -> str:
-    """Value of a hole for rendering: stored → from record; derived → computed."""
-    return evaluate(hole.derive, record) if hole.derive is not None else str(record.get(hole.field, ""))
+    value = str(arg["lit"])
+    return lambda _record: value
 
 
 _NUMERIC_TOL_RE = re.compile(r"\Anumeric(?:\s*(?:±|\+/-|\+-)\s*(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))?\Z")
+
+
+def valid_match_mode(mode: str) -> bool:
+    return mode in {"exact", "normalized", "regex"} or _NUMERIC_TOL_RE.fullmatch(mode) is not None
 
 
 def matches(expected: str, observed: str, *, mode: str = "exact", eps: float = 1e-9) -> bool:
@@ -234,25 +186,6 @@ def matches(expected: str, observed: str, *, mode: str = "exact", eps: float = 1
     return False
 
 
-def validate(hole, record: dict, observed: str, *, mode: str = "exact") -> bool:
-    """True iff the derivation reproduces the observed value (the §9 safety net)."""
-    return matches(resolve(hole, record), observed, mode=mode)
-
-
-_POLICIES = ("hard_fail", "fallback_store", "warn", "re_derive")
-
-
-def enforce(hole, record: dict, observed: str, *, mode: str = "exact", policy: str = "hard_fail") -> str:
-    """Validate a derived field; on mismatch return the §9 action for the chosen policy.
-
-    Returns ``"ok"`` when it holds, else one of hard_fail | fallback_store | warn | re_derive.
-    The criterion (mode) and the policy are the LLM/spec's call (§9).
-    """
-    if validate(hole, record, observed, mode=mode):
-        return "ok"
-    return policy if policy in _POLICIES else "hard_fail"
-
-
 def _norm(s: str) -> str:
     return " ".join(str(s).split()).casefold()
 
@@ -263,13 +196,8 @@ def _num(s: str):
 
 
 def _numeric_epsilon(mode: str, default: float) -> float | None:
-    match = _NUMERIC_TOL_RE.fullmatch(str(mode).strip())
+    match = _NUMERIC_TOL_RE.fullmatch(mode)
     if match is None:
         return None
     explicit = match.group(1)
-    if explicit is None:
-        return default
-    try:
-        return float(explicit)
-    except ValueError:
-        return None
+    return default if explicit is None else float(explicit)

@@ -1,4 +1,5 @@
 """Authoring exports retain verified Capture bytes without manual packfile reads."""
+from datetime import UTC, datetime
 import gzip
 import json
 import os
@@ -11,11 +12,14 @@ import pytest
 from sqlalchemy import select
 
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
-from aichiver.archive.replay.capture_lookup import ReplayStorageError
-from aichiver.db.models import ApexDomain, SiteAiPackage
+from aichiver.archive.replay.capture_lookup import ReplayGraphError, ReplayStorageError
+from aichiver.archive.writer import CaptureWriter
+from aichiver.artifact_identity import artifact_content_key
+from aichiver.db.enums import GetUrlErrorKind
+from aichiver.db.models import ApexDomain, Artifact, ArtifactFile, SiteAiPackage
 from aichiver.packages.context.archive import DirectArchive
 from scripts import site_ai_authoring_evidence_tool as tool
-from site_package_sdk import FetchedResponse
+from site_package_sdk import FetchRequest, FetchedResponse
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
@@ -71,3 +75,84 @@ def test_export_verified_bytes_and_reject_corruption(postgres_session, tmp_path:
     with pytest.raises(ReplayStorageError):
         tool._export_payload(capture_kind=saved.kind, capture_id=saved.id, output=output)
     assert output.read_bytes() == body
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_failed_attempts_keep_request_identity_absent_empty_and_partial_bodies(
+    postgres_session, tmp_path: Path, monkeypatch, capsys, method,
+):
+    db = postgres_session
+    db.add(SiteAiPackage(id=0))
+    db.flush()
+    storage = LocalArtifactStorage(tmp_path / "archive", packfile_max_bytes=1 << 20)
+    writer = CaptureWriter(db, storage=storage)
+    storage.ensure_empty_packfile()
+    db.add(ArtifactFile(id=0, written_bytes=1))
+    db.add(Artifact(id=0, content_key=artifact_content_key(b"")))
+    db.flush()
+    attempts = []
+    for index, body in enumerate((None, b"", b"\x1f\x8bpartial gzip")):
+        request = FetchRequest(
+            "https://failed-evidence.example/item", method=method,
+            body=f"query={index}".encode() if method == "POST" else b"",
+            content_type="text/plain" if method == "POST" else None,
+        )
+        response = None if body is None else FetchedResponse(
+            requested_url=request.url, request_method=method,
+            request_body=request.body if method == "POST" else None,
+            request_content_type=request.content_type, body=body, status_code=200,
+            content_type="application/octet-stream", content_encoding="gzip",
+            final_url=request.url,
+        )
+        saved = writer.store_failure(
+            request, error_kind=GetUrlErrorKind.NETWORK_ERROR,
+            error_message="response interrupted; any retained body may be incomplete", response=response,
+            finished_at=datetime.now(UTC) if response is None else response.finished_at,
+        ).capture
+        attempts.append((saved, request, body))
+    db.commit()
+    monkeypatch.setenv("AICHIVER_DATABASE_URL", db.bind.url.render_as_string(hide_password=False))
+    monkeypatch.setenv("AICHIVER_ARTIFACT_PACKFILE_ROOT", str(storage.packfiles))
+    apex_id = db.scalar(select(ApexDomain.id).where(ApexDomain.apex_hostname == "failed-evidence.example"))
+
+    listing = tool._captures_payload(apex_domain_id=apex_id, capture_kind="all", limit=8)
+    assert listing["capture_count"] == 3
+    listed = {item["capture"]["id"]: item for item in listing["captures"]}
+    output = tmp_path / "body.bin"
+    for saved, request, body in attempts:
+        fact = listed[saved.id]
+        assert fact["capture"]["error_kind"] == "network_error"
+        assert "incomplete" in fact["capture"]["error_message"]
+        assert fact["capture"]["body_available"] is (body is not None)
+        assert fact["capture"]["http_status"] == (None if body is None else 200)
+        assert fact["request"]["method"] == method
+        assert fact["request"]["content_type"] == request.content_type
+        request_artifact_id = fact["request"]["body_artifact_id"]
+        if method == "POST":
+            assert storage.get_bytes(request_artifact_id, len(request.body)) == request.body
+        else:
+            assert request_artifact_id is None
+        output.write_bytes(b"existing output")
+        result = tool._export_payload(capture_kind=saved.kind, capture_id=saved.id, output=output)
+        assert {key: result[key] for key in fact} == fact
+        if body is None:
+            assert result["status"] == "error"
+            assert result["output"] is None and result["size"] is None
+            assert output.read_bytes() == b"existing output"
+            assert tool.main([
+                "export", "--kind", saved.kind, "--capture-id", str(saved.id), "--output", "-",
+            ]) == 1
+            streams = capsys.readouterr()
+            assert streams.out == ""
+            assert json.loads(streams.err)["capture"] == fact["capture"]
+        else:
+            assert result["status"] == "ok" and result["size"] == len(body)
+            assert output.read_bytes() == body
+            assert fact["artifact"] == {"id": fact["artifact"]["id"], "size": len(body)}
+
+    # A missing referenced Artifact is corruption, not an absent-response fact.
+    partial = listed[attempts[-1][0].id]
+    db.delete(db.get(Artifact, partial["artifact"]["id"]))
+    db.commit()
+    with pytest.raises(ReplayGraphError):
+        tool._captures_payload(apex_domain_id=apex_id, capture_kind="all", limit=8)

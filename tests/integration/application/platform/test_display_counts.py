@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from sqlalchemy import Engine
+from tests.helpers.authoring import job_with_conversation
+
+from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
 from aichiver.application.platform.display_counts import compute_display_counts
@@ -10,7 +12,7 @@ from aichiver.db.models import (
     FullDomain,
     GetUrl,
     GetUrlState,
-    LlmJob,
+    AuthoringWorkflow,
     SiteAiPackage,
 )
 from aichiver.url_identity import path_digest
@@ -52,17 +54,14 @@ def _add_url(
     return url
 
 
-def test_display_counts_separate_suppressed_failed_and_eligible_urls(
+def test_display_counts_use_catalog_estimates_without_scanning_urls(
     postgres_database_engine: Engine,
 ) -> None:
     with Session(postgres_database_engine) as db:
         db.add(SiteAiPackage(id=0))
         db.commit()
         assert compute_display_counts(db).to_payload()["frontier"] == {
-            "total": 0,
-            "eligible": 0,
-            "suppressed": 0,
-            "failed": 0,
+            "estimated_total": None,
         }
 
         _add_url(db, apex_hostname="eligible.example", path="/one")
@@ -79,11 +78,33 @@ def test_display_counts_separate_suppressed_failed_and_eligible_urls(
             last_processing_error_kind="timeout",
         )
 
-        assert compute_display_counts(db).to_payload()["frontier"] == {
-            "total": 3,
-            "eligible": 2,
-            "suppressed": 1,
-            "failed": 1,
+        assert compute_display_counts(db).frontier_estimated_total is None
+        db.execute(text("ANALYZE get_urls"))
+        assert compute_display_counts(db).to_payload()["frontier"] == {"estimated_total": 3}
+
+
+def test_display_counts_use_all_four_package_routing_states(postgres_database_engine: Engine) -> None:
+    with Session(postgres_database_engine) as db:
+        assert compute_display_counts(db).to_payload()["site_ai_packages"] == {
+            "total": 0, "ready": 0, "waiting": 0, "modifying": 0,
+            "unavailable": 0, "waiting_apex": 0,
+        }
+        db.add_all([
+            SiteAiPackage(id=0),
+            SiteAiPackage(id=1, current_commit_oid="a" * 40, runtime_paused=True),
+            SiteAiPackage(id=2),
+            SiteAiPackage(id=3, current_commit_oid="a" * 40),
+            SiteAiPackage(id=4, current_commit_oid="a" * 40),
+        ])
+        db.flush()
+        db.add_all([
+            job_with_conversation(db, target_package_id=3, operation=LlmOperation.REPAIR, state=LlmState.GENERATING),
+            job_with_conversation(db, target_package_id=4, operation=LlmOperation.REPAIR, state=LlmState.QUEUED),
+        ])
+        db.commit()
+        assert compute_display_counts(db).to_payload()["site_ai_packages"] == {
+            "total": 5, "ready": 1, "waiting": 2, "modifying": 1,
+            "unavailable": 1, "waiting_apex": 0,
         }
 
 
@@ -115,7 +136,7 @@ def test_display_counts_track_only_unfinished_jobs_when_terminal_jobs_are_retain
             )
             db.flush()
             db.add(
-                LlmJob(
+                job_with_conversation(db,
                     apex_domain_id=identifier,
                     target_package_id=identifier,
                     operation=LlmOperation.CREATE,

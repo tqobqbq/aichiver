@@ -74,11 +74,18 @@ class JobSnapshot:
     manual_review_required: bool = False
     wait_for_apex_id: int | None = None
     apex_bindings: list[dict] | None = None
+    conversation_id: int | None = None
+    conversation_mode: str | None = None
+    allow_answer: bool = False
+    base_commit_oid: str | None = None
+    llm_job_id: int | None = None
+    validation_feedback: dict | None = None
+    validation_failures: list | None = None
 
     @property
     def moves_apexes(self) -> bool:
         """Whether its bindings take an apex from another generated package."""
-        return any(entry["from_package_id"] not in (None, 0) for entry in self.apex_bindings or ())
+        return any(entry["from_package_id"] != 0 for entry in self.apex_bindings or ())
 
 
 @dataclass(frozen=True, slots=True)

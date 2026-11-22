@@ -19,6 +19,8 @@ from aichiver.db.models import (
 from aichiver.time import decode_project_second, unix_seconds
 from aichiver.url_identity import canonical_wire_url, reconstruct_persisted_url
 
+CAPTURE_MODELS = {"get": (GetCapture, GetUrl), "post": (PostCapture, PostUrl)}
+
 
 @dataclass(frozen=True, slots=True)
 class CaptureGraph:
@@ -45,12 +47,7 @@ def load_capture_graphs(
     Join predicates prove reference equality; nullable projections expose
     missing rows to the verifier without discarding a corrupt Capture.
     """
-    if kind == "get":
-        capture, url = GetCapture, GetUrl
-    elif kind == "post":
-        capture, url = PostCapture, PostUrl
-    else:
-        raise ValueError("capture kind must be get or post")
+    capture, url = CAPTURE_MODELS[kind]
     is_post = kind == "post"
     response = aliased(Artifact, name="response_artifact")
     response_file = aliased(ArtifactFile, name="response_artifact_file")
@@ -76,7 +73,7 @@ def load_capture_graphs(
     # Avoid loading scheduling/authoring facts that are irrelevant to a proof.
     options = [
         load_only(capture.id, capture.url_id, capture.content_type_code,
-                  capture.http_status, capture.final_url_override, capture.error_kind, capture.error_message,
+                  capture.http_status, capture.final_url_override, capture.error_kind, capture.error_message, capture.url_kind,
                   *([capture.request_artifact_id, capture.response_artifact_id]
                     if is_post else [capture.artifact_id])),
         load_only(url.id, url.full_domain_id, url.is_https, url.path,
@@ -154,9 +151,6 @@ def artifact_is_complete(
 ) -> bool:
     if artifact is None or written_bytes is None:
         return False
-    try:
-        _, offset = unpack_artifact_id(artifact.id)
-    except (TypeError, ValueError, OverflowError):
-        return False
+    _, offset = unpack_artifact_id(artifact.id)
     # Size and hash are projections of the UUID, not independently stored values.
     return written_bytes >= offset + artifact_size_bytes(artifact.content_key)

@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 
-from jsonschema import ValidationError, validate
+from pydantic import ValidationError
 
 from aichiver.authoring.llm import (
     AdapterContext,
@@ -28,6 +28,7 @@ def run_cli(
     *,
     consume: Callable[[Mapping[str, object]], None],
     read_value: Callable[[], object],
+    read_raw: Callable[[], object],
     measure: Callable[[bool, str | None], TurnMetrics],
     session_id: Callable[[Mapping[str, object]], str | None],
 ) -> LLMResult:
@@ -93,20 +94,26 @@ def run_cli(
                 "invalid_output" if isinstance(exc, LLMError) else "execution"
             )),
         ) from exc
+    finally:
+        # Capture the provider's final output before parsing/validation, including
+        # malformed output and partial/error results from failed or cancelled calls.
+        if context.on_response is not None:
+            read_error = None
+            try:
+                raw = read_raw()
+            except OSError as exc:
+                raw, read_error = None, type(exc).__name__
+            context.on_response({
+                "raw_response": raw, "read_error": read_error,
+                "session_id": continuation,
+            })
     metrics = measure(False, proc.stderr if proc.returncode else None)
     if proc.returncode:
         category = f" ({metrics.failure_category})" if metrics.failure_category else ""
         raise LLMError(f"{name} exited with status {proc.returncode}{category}", metrics=metrics)
     try:
-        if request.fork_from is not None and (
-            continuation is None or continuation == request.fork_from
-        ):
-            raise ValueError("fork did not return an independent child session")
-        value = read_value()
-        if not isinstance(value, dict):
-            raise ValueError("structured output must be an object")
-        validate(value, dict(request.schema))
-    except (OSError, ValueError, ValidationError) as exc:
+        value = request.response_model.model_validate(read_value())
+    except (OSError, ValueError) as exc:
         if isinstance(exc, (OSError, ValidationError)) or metrics.failure_category is None:
             metrics = replace(metrics, failure_category="invalid_output")
         raise LLMError(f"{name} returned no valid final message", metrics=metrics) from exc

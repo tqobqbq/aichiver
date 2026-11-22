@@ -7,13 +7,26 @@
 
 依赖直接装进系统 Python，不建立虚拟环境；Ubuntu 的系统 Python 带 PEP 668 标记，因此需要显式允许：
 
+源码构建还需要 Rust/Cargo 1.88+（可通过 rustup 安装 stable）。除 Chromium MIME 扩展外，
+构建会按 `native/web_encoding/Cargo.lock` 编译 Firefox 使用的 `encoding_rs` 与 `chardetng`，
+供宿主、审核和回放共用；运行时无需启动浏览器或联网下载编码表。
+
 ```bash
 sudo apt-get install libicu-dev pkg-config g++
-python3 -m pip install --break-system-packages -e ".[dev,playwright]"
+python3 -m pip install --break-system-packages -e ../migagent -e ".[dev,playwright]"
 python3 -m playwright install chromium
 ```
 
 PyICU 提供中文、日文、泰语等多语基础词界；在线领域词表不需要另装 GPU 模型或语言词典。
+
+页面模型使用 CPU 静态编码器 `minishlab/potion-multilingual-128M`（约 510 MB），运行时只从本地目录离线加载，
+默认路径为 `data/models/potion-multilingual-128M`（`AICHIVER_PAGE_ENCODER_DIR` 可改）。首次部署下载一次：
+
+```bash
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('minishlab/potion-multilingual-128M', local_dir='data/models/potion-multilingual-128M')"
+```
+
+目录缺失时服务仍可启动，但页面学习关闭：不打分、不做主题剪枝和 LLM 标注抽样，网页链接全部按冷启动层准入。
 
 启动 PostgreSQL 18。fresh 部署可以使用一个 NOLOGIN owner 和一个应用 LOGIN：
 
@@ -45,10 +58,12 @@ AICHIVER_REPLAY_ORIGIN=http://replay.localhost:8000
 AICHIVER_PACKAGE_RENDER_ORIGIN=http://package-render.localhost:8000
 ```
 
-Package 0 的 revision 固定为 `deployment`，不计算源码摘要。发布新代码后重启服务，不要在同一进程内替换 Package 0 或 SDK 源码。
+Package 0 首次原位修复发布前的 revision 为 `deployment`，不计算部署源码摘要；修复发布后使用数据库中的 commit OID。
+部署目录由应用版本管理，生成修复发布到独立候选和 Git 源码存储；发布应用或 SDK 新代码后重启服务。
 
 三个 origin 必须不同；package static/action frontend 与 operator console 共用 APP origin。反向代理应保留 Host、
 scheme、raw path 和 query，避免改变嵌入 URL 的 `%2F`、`%23` 或 `//` 身份。
+归档列表支持 4096 字符的搜索，游标携带精确筛选条件。部署反向代理时，请求行需能容纳最长约 72 KiB 的编码 URL；本机服务与开发代理为请求头部预留 96 KiB。
 
 Makefile 的本机运行目标会加载 `.env.local`。直接运行 CLI 时先导出同一文件：
 
@@ -84,7 +99,12 @@ sentinel。bootstrap/reset 通过 coordinator leadership 确认服务未运行�
 `serve` 使用官方 `aichiver.app:app`，一个 Uvicorn worker 同时提供 HTTP API、常驻 frontier/periodic 调度及独立 workflow
 线程，拥有唯一 AppResources 和 PackageRuntime。第二个连接同一数据库的 serve 或多 worker 配置会被拒绝。
 
-服务默认监听 `0.0.0.0:8000`。保持服务运行，在另一个终端执行：
+服务默认通过双栈 socket 监听 `[::]:8000`，同时接受 IPv6 和 IPv4 连接。
+`AICHIVER_HOST` 使用不带方括号的 `::`；方括号用于 URL 中的 IPv6 地址。
+通过 FRP 等转发服务使用不固定的外网地址时，可设置 `AICHIVER_ENFORCE_WRITE_ORIGIN=false`，
+让控制台、API 和 package frontend 写请求不再要求匹配 `AICHIVER_APP_ORIGIN`；无需维护 Host 白名单。
+APP origin 仍用于在线 CLI 的连接地址和回放链接，独立 replay/render origin 的路由隔离保持不变。
+保持服务运行，在另一个终端执行：
 
 ```bash
 make local-readiness
@@ -107,7 +127,7 @@ operator 调度先取得 control lock，再在同一 deadline 内等待已派发
 客户端不会自动重试或跟随写请求重定向。响应丢失时先查询服务事实，再决定是否重发。
 
 `/health` 提供进程 liveness，`/api/readiness` 返回平台检查及同一 resources 的 runtime 状态。
-authoring preflight 不可用不妨碍 Package 0 执行。Learning policy 当前仍为 disabled；readiness 不证明 rollout 已通过。
+authoring preflight 不可用不妨碍 Package 0 执行。Learning policy 配置页面模型、分层、标注和复抓参数，实际模型与采样状态通过服务 API 读取。
 `make local-gate` 执行 revision、storage/frontier 完整性诊断和 no-model authoring preflight，不替代真实模型实验。
 
 ## Authoring 与前端
@@ -119,7 +139,7 @@ authoring preflight 不可用不妨碍 Package 0 执行。Learning policy 当前
 配置 `AICHIVER_SITE_AI_LLM_ADAPTER` 为 `codex`（默认）或 `claude`，model 和 effort 分别使用
 `AICHIVER_SITE_AI_LLM_MODEL`、`AICHIVER_SITE_AI_LLM_EFFORT`。这些值仅在首次 bootstrap 时初始化默认 LLM 配置。
 之后在 `/llm-config` 修改可复用配置及场景策略；保存后下一次模型调用生效，无需重启，页面标注可选独立配置。
-Codex 不填写时使用 `gpt-6-luna` / `max`；Claude 必须显式填写，例如：
+Codex 不填写时使用 `gpt-6.1-sol` / `max`；Claude 必须显式填写，例如：
 
 ```dotenv
 AICHIVER_SITE_AI_LLM_ADAPTER=claude
@@ -146,6 +166,7 @@ provider 私密配置不复制进 candidate 或普通日志。正式 notes AUTO/
 [编写指南](script-authoring.md)及[实验计划](site-ai-authoring-cli-progressive-disclosure-plan.md)。
 
 运维前端在 `frontend/` 开发，`make frontend-build` 输出到 `src/aichiver/web/dist`，`make frontend-dev` 启动开发服务器。
+开发服务器默认监听 `[::]:5173`，`npm run preview` 的预览服务器也监听 `::`。
 package frontend 由作者构建并提交到 source，通过可选 `frontend.json` 声明 name/static_root；activation 只物化已提交 bytes。
 
 ## 检查与重建
@@ -175,5 +196,18 @@ REVOKE ALL ON DATABASE aichiver_test FROM PUBLIC;
 make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true
 ```
 
+主域整数引用、数字账号、INT32 计数、标签主键与阈值数组属于 fresh schema 变更，必须由当前代码重建，
+不能只更新应用后继续使用同 revision 的旧库，也不提供旧字段或 SDK 参数兼容层。
+需要保留用户 LLM 设置时，在停止服务前通过配置 API 导出完整配置和场景策略；重建并启动后恢复并读回核对。
+旧生成脚本若仍使用字符串账号接口，应按当前 SDK 重新生成或修正后验证，不直接激活旧脚本。
+实验日志、冻结输入和验收证据应保存在运行状态目录之外，数据库重建不改写历史报告。
+
 该命令删除目标 schema 的数据。离线 replay 不需要启动 serve，可用
 `make replay-capture KIND=get ID=12 OUTPUT=.artifacts/cap-12.html` 读取现有 Capture；只读取归档，不发起网络抓取。
+
+## Chromium MIME 原生依赖
+
+系统环境安装项目时需要 C++23 编译器（例如 g++ 13）与 Python 开发头文件。
+`pip install -e . --no-build-isolation --no-deps --break-system-packages` 会编译固定版本 Chromium 的 MIME 判定子集；
+无需运行浏览器，也不会在运行时下载源码。来源、许可证和适配边界见 [README.txt](../third_party/chromium/README.txt)。
+新的 URL 类型/准入字段属于平台 schema；部署本改动应由当前代码重建数据库，不能直接打开旧实验库继续跑。

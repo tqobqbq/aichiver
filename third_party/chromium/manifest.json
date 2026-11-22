@@ -1,0 +1,16 @@
+{
+  "repository": "https://chromium.googlesource.com/chromium/src",
+  "revision": "4d919f21fc849b2d644eb5866eefd439f957acdf",
+  "files": {
+    "LICENSE": "368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b",
+    "net/base/mime_sniffer.cc": "61476a3f54be492154095c31822d91095b07f40dab8a977c7b117a4cd11576b2",
+    "net/base/mime_sniffer.h": "f455c487245537990230e3970ad0388b391e4a41698c3b411446b2432f7fdcdc",
+    "net/base/mime_sniffer_unittest.cc": "c415feee59026b63c9bc6f8ef0f28ddfa3d6382c1bf99cc2146b2c8c51e078f6",
+    "net/base/mime_util.cc": "e0537b48e307216ae58f773fb2e2172024836a5e945821e848ff8464ad4ca13f",
+    "net/base/mime_util.h": "2eaf40fd2a8bb60b44baef7247bfab79397cc2583a0010df7d69ad5a875a96a5",
+    "net/base/mime_util_unittest.cc": "ea12277ab7671035436a6402f2ae33228193de35b6566571ce012fb9b79e0219",
+    "net/http/http_content_disposition.cc": "e1e84d62467993b4bb37a2e2be6e6428517f87c391a3250927e41fa1184f0808",
+    "net/http/http_content_disposition.h": "097f267a1e135d555f7c6b9ce85f1818982981ca5b0816bf9303e67b00263a69",
+    "net/http/http_content_disposition_unittest.cc": "47b261e283f595eca3eb881537e02c5cc57c9af450df3c8142595a598d3ec091"
+  }
+}

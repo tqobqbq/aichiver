@@ -14,8 +14,18 @@ import httpx
 import pytest
 
 from aichiver.api import operator
+from aichiver.api.app import create_app
+from aichiver.config import Settings
 from aichiver.learning.topic.profile import TopicSeedUrl
-from aichiver.packages.contracts import PackageUnavailable
+from aichiver.packages.contracts import (
+    HostProcessingError,
+    PackageCallFailed,
+    PackageCallTimedOut,
+    PackageCellCrashed,
+    PackageContractError,
+    PackageSettlementFailed,
+    PackageUnavailable,
+)
 from aichiver.authoring.state import STATE_AWAITING_REVIEW, STATE_DRAINING, STATE_PUBLISHING, STATE_QUEUED
 
 
@@ -49,9 +59,8 @@ def setup_operator(monkeypatch: pytest.MonkeyPatch):
             pool=SimpleNamespace(wait_idle=lambda **_kwargs: None),
         ),
     )
-    app = FastAPI()
+    app = create_app(settings=Settings(_env_file=None, app_origin="http://testserver"))
     app.state.resources = resources
-    app.include_router(operator.router)
     monkeypatch.setattr(operator, "get_settings", lambda: SimpleNamespace(app_origin="http://testserver"))
     monkeypatch.setattr(operator, "load_topic_profile", lambda _settings: SimpleNamespace(
         canonical_name="test-topic", seed_urls=(TopicSeedUrl("https://example.com/"),),
@@ -79,6 +88,7 @@ def test_seeding_calls_the_existing_package_runtime_inside_the_control_lock(
     assert response.json()["seeds"][0]["result"] == {"status": "completed", "capture_id": "5"}
     args, kwargs = calls[0]
     assert before + 10 <= kwargs["deadline_monotonic"] <= time.monotonic() + 10
+    assert kwargs["propagate"] is False
     assert args[0] is db
     assert args[1]["url"] == "https://example.com/"
     assert 0 < args[1]["max_seconds"] <= 10.0
@@ -157,7 +167,7 @@ def test_run_topic_only_advances_jobs_created_by_this_slice_and_stops_at_review(
     assert result["phases"]["authoring"] == [{"job_id": 42, "state": "awaiting_review"}]
     assert [call[0] for call in calls] == ["crawl", "flush", "authoring"]
     assert calls[0][1] == calls[-1][1]
-    assert result["totals"] == {"urls": 7, "processed_urls": 5, "get_captures": 2}
+    assert "totals" not in result
     assert not resources.coordinator.control_lock.locked()
 
 
@@ -237,8 +247,8 @@ def test_failed_package_call_releases_the_shared_coordinator_lock(
     def unavailable(*_args, **_kwargs):
         raise PackageUnavailable("package updating")
 
-    resources.capture_requests = SimpleNamespace(submit=lambda db, **kwargs: 1, execute=unavailable)
-    response = client.post("/api/operator/topic/seed", json={})
+    resources.frontier_runner = SimpleNamespace(run_next=unavailable, flush=lambda db: None)
+    response = client.post("/api/operator/topic/run", json={"seed": False})
     assert response.status_code == 503
     assert not resources.coordinator.control_lock.locked()
 
@@ -274,7 +284,8 @@ def test_resident_work_finishes_before_reset_or_capture_and_consumes_the_deadlin
         assert db.committed
         events.append("reset")
 
-    def capture(db, saved, *, deadline_monotonic):
+    def capture(db, saved, *, propagate, deadline_monotonic):
+        assert propagate is False
         assert events == ["idle", "reset"]
         assert saved["max_seconds"] == 6.0
         assert deadline_monotonic == 110.0
@@ -316,6 +327,28 @@ def test_shutdown_refuses_new_operator_actions(setup_operator) -> None:
 def test_operator_payloads_are_bounded_product_operations(setup_operator, payload) -> None:
     _, _, client = setup_operator
     assert client.post("/api/operator/periodic/run", json=payload).status_code == 422
+
+
+@pytest.mark.parametrize("failure,status", [
+    (PackageCallFailed("ValueError", "bad script result"), 502),
+    (PackageContractError("invalid contract"), 502),
+    (PackageCallTimedOut("deadline"), 504),
+    (PackageCellCrashed("cell lost"), 503),
+    (HostProcessingError("host processing failed"), 503),
+    (PackageSettlementFailed("settlement failed"), 503),
+    (PackageUnavailable("package unavailable"), 503),
+])
+def test_operator_maps_package_failures_without_losing_details(setup_operator, failure, status):
+    resources, _, client = setup_operator
+
+    def execute(*_args, **_kwargs):
+        raise failure
+
+    resources.frontier_runner = SimpleNamespace(run_next=execute, flush=lambda db: None)
+    response = client.post("/api/operator/topic/run", json={"seed": False})
+    assert response.status_code == status
+    assert response.json() == {"detail": str(failure)}
+    assert not resources.coordinator.control_lock.locked()
 
 
 def test_operator_requires_same_origin_json(setup_operator) -> None:

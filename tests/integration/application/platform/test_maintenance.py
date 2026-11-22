@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.helpers.authoring import job_with_conversation
+
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from aichiver.application.platform.maintenance import PackageStoreMaintenance
 from aichiver.db.enums import LlmOperation, LlmState
-from aichiver.db.models import ApexDomain, LlmJob, SiteAiPackage
+from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
 from aichiver.packages.frontend.materialize import (
     FRONTEND_BASE_PLACEHOLDER,
     FrontendRegistrationIdentity,
@@ -48,7 +50,7 @@ def store(tmp_path: Path) -> _Store:
     workspaces = CandidateWorkspaceStore(layout)
 
     def commit(job_id: int, claim_epoch: int, body: bytes) -> str:
-        workspaces.prepare(job_id=job_id, claim_epoch=claim_epoch, source=None).joinpath("router.py").write_bytes(body)
+        workspaces.prepare(job_id=job_id, source=None).joinpath("router.py").write_bytes(body)
         return repository.commit_candidate(job_id=job_id, claim_epoch=claim_epoch, base_commit=None)
 
     current = commit(CURRENT_JOB_ID, 1, b"current\n")
@@ -83,11 +85,11 @@ def _seed_database(session_factory: sessionmaker[Session], store: _Store) -> Non
         db.add_all(apexes)
         db.flush()
         db.add_all([
-            LlmJob(
+            job_with_conversation(db,
                 id=CURRENT_JOB_ID, apex_domain_id=apexes[0].id, target_package_id=PACKAGE_ID, claim_epoch=4,
                 operation=LlmOperation.CHANGE, state=LlmState.AWAITING_REVIEW, candidate_commit_oid=store.candidate,
             ),
-            LlmJob(
+            job_with_conversation(db,
                 id=FINISHED_JOB_ID, apex_domain_id=apexes[1].id, target_package_id=PACKAGE_ID, claim_epoch=1,
                 operation=LlmOperation.CREATE, state=LlmState.SUCCEEDED, candidate_commit_oid=store.finished,
             ),

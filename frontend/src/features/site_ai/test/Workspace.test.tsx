@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { siteAiApi } from '@/features/site_ai/api';
+import { siteAiApi, siteAiKeys } from '@/features/site_ai/api';
 import { domainsApi, type DomainItem } from '@/shared/api/domains';
 import type {
   SiteAiJob,
@@ -17,7 +17,7 @@ const domain = (overrides: Partial<DomainItem> = {}): DomainItem => ({
   status: 'active',
   site_ai_package_id: 0,
   pending_site_ai_package_id: null,
-  site_ai_package_waiting: false, route_state: 'ready',
+  site_ai_package_waiting: false, site_ai_package_has_writer: false, blacklisted: false, route_state: 'ready',
   success_count: 40,
   failure_count: 5,
   automatic_authoring_count: 1,
@@ -29,7 +29,7 @@ const domain = (overrides: Partial<DomainItem> = {}): DomainItem => ({
 const packageSummary = (
   overrides: Partial<SiteAiPackageSummary> = {},
 ): SiteAiPackageSummary => ({
-  id: 0,
+  id: 0, frontend_name: null,
   status: 'ready', has_writer: false, runtime_paused: false,
   current_commit_oid: null,
   current_binding_count: 1,
@@ -38,7 +38,9 @@ const packageSummary = (
 });
 
 const job = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
+  llm_job_id: null,
   job_id: 7,
+  conversation_id: 3,
   apex_domain_id: 1,
   target_package_id: 1,
   operation: 'repair',
@@ -49,6 +51,8 @@ const job = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
   generation_scene: 'initial_generation',
   review_rounds: 0,
   manual_review_required: false,
+  review_owner: null,
+  resumable: false,
   apex_bindings: [],
   resolution: null,
   wait_for_apex_id: null,
@@ -59,39 +63,33 @@ const job = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
 const mockApi = ({
   domains = [domain()],
   packages = [packageSummary()],
-  packageDetails = packages,
   jobs = [],
 }: {
   domains?: DomainItem[];
   packages?: SiteAiPackageSummary[];
-  packageDetails?: SiteAiPackageSummary[];
   jobs?: SiteAiJob[];
 } = {}) => {
   vi.spyOn(siteAiApi, 'authoringPolicy').mockResolvedValue({
     success_weight: 5, failure_weight: 1,
-    thresholds: '50,200,500', global_notes_auto: true,
+    thresholds: [50, 200, 500], global_notes_auto: true,
   });
   vi.spyOn(siteAiApi, 'globalNotesReviews').mockResolvedValue({ items: [] });
   vi.spyOn(domainsApi, 'list').mockResolvedValue({ items: domains, has_more: false, next_cursor: null });
   vi.spyOn(siteAiApi, 'packages').mockResolvedValue({ items: packages, has_more: false, next_cursor: null });
-  vi.spyOn(siteAiApi, 'package').mockImplementation(async (packageId) => {
-    const item = packageDetails.find((candidate) => candidate.id === packageId);
-    if (!item) throw new Error(`missing package ${packageId}`);
-    return item;
-  });
   vi.spyOn(siteAiApi, 'jobs').mockResolvedValue({ items: jobs, has_more: false, next_cursor: null });
+  vi.spyOn(siteAiApi, 'preview').mockImplementation(async (_id, commit) => ({ state: 'not_started', candidate_commit_oid: commit, frontend_name: null }));
   vi.spyOn(siteAiApi, 'job').mockImplementation(async (jobId) => {
     const item = jobs.find((candidate) => candidate.job_id === jobId);
     if (!item) throw new Error(`missing job ${jobId}`);
-    return item;
+    return { ...item, runtime_error: null };
   });
+  vi.spyOn(siteAiApi, 'candidateFiles').mockImplementation(async (_id, commitOid) => ({ candidate_commit_oid: commitOid, items: [], offset: 0, total: 0 }));
+  vi.spyOn(siteAiApi, 'jobDiff').mockImplementation(async (_id, commitOid) => ({ candidate_commit_oid: commitOid, base_commit_oid: null, content: '', encoding: 'utf-8', offset: 0, content_bytes: 0, total_bytes: 0 }));
   vi.spyOn(siteAiApi, 'packageFiles').mockResolvedValue({
     current_commit_oid: null,
     items: [],
     offset: 0,
     total: 0,
-    has_more: false,
-    next_offset: null,
   });
 };
 
@@ -102,13 +100,13 @@ const renderWorkspace = () => {
       mutations: { retry: false },
     },
   });
-  return render(
+  return { queryClient, ...render(
     <QueryClientProvider client={queryClient}>
       <ToastProvider>
         <SiteAiWorkspace />
       </ToastProvider>
     </QueryClientProvider>,
-  );
+  ) };
 };
 
 afterEach(() => {
@@ -116,11 +114,33 @@ afterEach(() => {
 });
 
 describe('fresh Site-AI workspace', () => {
+  it('keeps the search when state or scope changes and returns to the first page', async () => {
+    mockApi();
+    renderWorkspace();
+    const user = userEvent.setup();
+    const table = within(screen.getByRole('region', { name: 'Authoring workflows' }));
+    await user.type(table.getByRole('searchbox'), '7');
+    await user.click(table.getByRole('button', { name: 'Search Authoring workflows' }));
+    const jump = table.getByRole('spinbutton', { name: 'Authoring workflows page number' });
+    await user.clear(jump);
+    await user.type(jump, '3');
+    await user.click(table.getByRole('button', { name: 'Go' }));
+    await waitFor(() => expect(siteAiApi.jobs).toHaveBeenLastCalledWith(expect.objectContaining({ q: '7', offset: 50 }), expect.any(AbortSignal)));
+
+    await user.selectOptions(table.getByLabelText('Job state'), 'failed');
+    await waitFor(() => expect(siteAiApi.jobs).toHaveBeenLastCalledWith(expect.objectContaining({ q: '7', state: 'failed', offset: 0 }), expect.any(AbortSignal)));
+    expect(table.getByRole('searchbox')).toHaveValue('7');
+    expect(table.getByText('Page 1')).toBeVisible();
+    await user.selectOptions(table.getByLabelText('Job search field'), 'package');
+    await waitFor(() => expect(siteAiApi.jobs).toHaveBeenLastCalledWith(expect.objectContaining({ q: '7', state: 'failed', search_by: 'package', match: 'exact', offset: 0 }), expect.any(AbortSignal)));
+    expect(table.getByRole('searchbox')).toHaveValue('7');
+  });
+
   it('shows apex authoring counters and automatically saves policy changes', async () => {
     mockApi();
     const update = vi.spyOn(siteAiApi, 'updateAuthoringPolicy').mockResolvedValue({
       success_weight: 5, failure_weight: 1,
-      thresholds: '50,200,500', global_notes_auto: false,
+      thresholds: [50, 200, 500], global_notes_auto: false,
     });
     renderWorkspace();
     const user = userEvent.setup();
@@ -134,18 +154,20 @@ describe('fresh Site-AI workspace', () => {
     expect(screen.getByLabelText('GLOBAL_NOTES')).toHaveValue('manual');
 
     update.mockResolvedValue({
-      success_weight: 5, failure_weight: 1, thresholds: '', global_notes_auto: false,
+      success_weight: 5, failure_weight: 1, thresholds: [], global_notes_auto: false,
     });
     await user.clear(screen.getByLabelText('Thresholds (comma-separated)'));
     await user.tab();
-    await waitFor(() => expect(update).toHaveBeenLastCalledWith({ thresholds: '' }, expect.anything()));
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith({ thresholds: [] }, expect.anything()));
   });
 
   it('starts the server-authoritative select workflow', async () => {
     mockApi();
-    const start = vi.spyOn(siteAiApi, 'startJob').mockResolvedValue({
-      job_id: 9,
-      state: 'generating',
+    const started = job({ job_id: 9, operation: 'select', state: 'queued', target_package_id: null, allowed_actions: ['cancel'] });
+    const start = vi.spyOn(siteAiApi, 'startJob').mockImplementation(async () => {
+      vi.mocked(siteAiApi.jobs).mockResolvedValue({ items: [started], has_more: false, next_cursor: null });
+      vi.mocked(siteAiApi.job).mockResolvedValue({ ...started, runtime_error: null });
+      return { job_id: 9, state: 'queued' };
     });
     renderWorkspace();
     const user = userEvent.setup();
@@ -161,6 +183,9 @@ describe('fresh Site-AI workspace', () => {
       operation: 'select',
       instruction: 'Prefer the shared package',
     }));
+    expect(await screen.findByText('Workflow #9')).toBeVisible();
+    expect(screen.getByRole('button', { name: /#9 · select/ })).toHaveAttribute('aria-current', 'true');
+    expect(siteAiApi.job).toHaveBeenCalledWith(9);
   });
 
   it('explains waiting without creating acquisition failures', async () => {
@@ -175,12 +200,46 @@ describe('fresh Site-AI workspace', () => {
     expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
   });
 
-  it('reads current package state independently of the registry page', async () => {
-    mockApi({
-      domains: [domain({ site_ai_package_id: 41, route_state: 'modifying' })],
-      packages: [packageSummary()],
-      packageDetails: [packageSummary({ id: 41, status: 'modifying', has_writer: true })],
+  it('blocks blacklisted authoring until the apex is removed from the blacklist', async () => {
+    mockApi({ domains: [domain({ blacklisted: true, route_state: 'unavailable' })] });
+    const start = vi.spyOn(siteAiApi, 'startJob');
+    const remove = vi.spyOn(domainsApi, 'unblacklist').mockImplementation(async (id) => {
+      vi.mocked(domainsApi.list).mockResolvedValue({ items: [domain()], has_more: false, next_cursor: null });
+      return { id, blacklisted: false };
     });
+    const { queryClient } = renderWorkspace();
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+
+    expect(await screen.findByText('Blacklisted: generation is blocked until removed.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
+    expect(screen.getByRole('option', { name: 'Repair current package' })).toBeDisabled();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Remove from blacklist' }));
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled());
+    expect(remove).toHaveBeenCalledWith(1);
+    expect(start).not.toHaveBeenCalled();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['domains'] });
+    expect(screen.queryByRole('button', { name: 'Remove from blacklist' })).not.toBeInTheDocument();
+  });
+
+  it('retains blacklist guards and reports an unblacklist failure', async () => {
+    mockApi({ domains: [domain({ blacklisted: true, route_state: 'unavailable' })] });
+    vi.spyOn(domainsApi, 'unblacklist').mockRejectedValue(new Error('removal unavailable'));
+    renderWorkspace();
+
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Remove from blacklist' }));
+
+    expect(await screen.findByText(/removal unavailable/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Remove from blacklist' })).toBeEnabled();
+  });
+
+  it('uses domain writer facts without a separate package detail read', async () => {
+    mockApi({
+      domains: [domain({ site_ai_package_id: 41, site_ai_package_has_writer: true, route_state: 'modifying' })],
+      packages: [packageSummary()],
+    });
+    const fetch = vi.spyOn(globalThis, 'fetch');
     renderWorkspace();
 
     expect(await screen.findByText(
@@ -188,6 +247,7 @@ describe('fresh Site-AI workspace', () => {
     )).toBeVisible();
     expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled();
     expect(screen.getByRole('option', { name: 'Repair current package' })).toBeDisabled();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('shows terminal failure without offering stale review actions', async () => {
@@ -218,7 +278,7 @@ describe('fresh Site-AI workspace', () => {
     const failed = job({ operation: 'select', target_package_id: null, resolution: reason, allowed_actions: ['resume'] });
     mockApi({ jobs: [failed] });
     const resume = vi.spyOn(siteAiApi, 'resumeJob').mockImplementation(async (jobId) => {
-      Object.assign(failed, { state: 'queued', resolution: null, allowed_actions: ['cancel'] });
+      vi.mocked(siteAiApi.jobs).mockResolvedValue({ items: [{ ...failed, state: 'queued', resolution: null, resumable: false, allowed_actions: ['cancel'] }], has_more: false, next_cursor: null });
       return { job_id: jobId, state: 'queued' };
     });
     renderWorkspace();
@@ -232,15 +292,15 @@ describe('fresh Site-AI workspace', () => {
 
   it('lists each additional apex binding with its source package for review', async () => {
     mockApi({ jobs: [job({ state: 'awaiting_review', apex_bindings: [
-      { apex_hostname: 'pximg.net', apex_domain_id: 4, from_package_id: 9 },
-      { apex_hostname: 'new-host.net', apex_domain_id: null, from_package_id: null },
+      { apex_domain_id: 2, apex_hostname: 'pximg.net', from_package_id: 9 },
+      { apex_domain_id: 3, apex_hostname: 'new-host.net', from_package_id: 0 },
     ] })] });
     renderWorkspace();
 
     const bindings = await screen.findByRole('region', { name: 'Additional apex bindings' });
     expect(within(bindings).getByText('pximg.net')).toBeVisible();
     expect(within(bindings).getByText(/从 package 9 迁移，需人工审核/)).toBeVisible();
-    expect(within(bindings).getByText(/新主域/)).toBeVisible();
+    expect(within(bindings).getByText(/当前使用 package 0/)).toBeVisible();
   });
 
   it('shows the persisted dependency and lets the operator cancel waiting', async () => {
@@ -255,4 +315,136 @@ describe('fresh Site-AI workspace', () => {
     await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }));
     expect(cancel).toHaveBeenCalledWith(7);
   });
+
+  it('offers retained recovery for failed repair jobs', async () => {
+    mockApi({ jobs: [job({ resumable: true, allowed_actions: ['resume'] })] });
+    const resume = vi.spyOn(siteAiApi, 'resumeJob').mockResolvedValue({ job_id: 7, state: 'queued' });
+    renderWorkspace();
+    await userEvent.setup().click(await screen.findByRole('button', { name: '继续恢复' }));
+    expect(resume).toHaveBeenCalledWith(7);
+    expect(await screen.findByText('Workflow #7 recovery resumed')).toBeVisible();
+  });
+
+  it('offers only Cancel while automatic review owns the candidate', async () => {
+    mockApi({ jobs: [job({ state: 'awaiting_review', review_owner: 'automatic', candidate_commit_oid: 'a'.repeat(40), allowed_actions: ['cancel'] })] });
+    renderWorkspace();
+    expect(await screen.findByText('Automatic review in progress.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    for (const name of ['Accept', 'Reject', 'Request changes']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+  });
+
+  it('opens human actions after automatic review reaches the revision limit', async () => {
+    mockApi({ jobs: [job({ state: 'awaiting_review', review_owner: 'human', manual_review_required: true, review_rounds: 2, candidate_commit_oid: 'a'.repeat(40), allowed_actions: ['accept', 'reject', 'modify', 'cancel'] })] });
+    renderWorkspace();
+    expect(await screen.findByText('自动审核已达到返修上限，已转人工审核。')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled();
+    expect(screen.queryByText('Automatic review in progress.')).not.toBeInTheDocument();
+  });
+
+  it('clears modification instructions when the selected job changes', async () => {
+    const review = job({ state: 'awaiting_review', review_owner: 'human', candidate_commit_oid: 'a'.repeat(40), allowed_actions: ['modify'] });
+    mockApi({ jobs: [review, { ...review, job_id: 8 }] });
+    renderWorkspace();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText('Modification instruction'), 'Only for job 7');
+    await user.click(screen.getByRole('button', { name: /#8 · repair/ }));
+    expect(screen.getByLabelText('Modification instruction')).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'Request changes' })).toBeDisabled();
+  });
+
+  it('falls back to a live job and removes deleted job diagnostics', async () => {
+    mockApi({ jobs: [job(), job({ job_id: 8 })] });
+    const { queryClient } = renderWorkspace();
+    await screen.findByText('Workflow #7');
+    vi.mocked(siteAiApi.jobs).mockResolvedValue({ items: [job({ job_id: 8 })], has_more: false, next_cursor: null });
+    await act(() => queryClient.invalidateQueries({ queryKey: siteAiKeys.jobLists }));
+    expect(await screen.findByText('Workflow #8')).toBeVisible();
+    expect(screen.queryByText('Workflow #7')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#8 · repair/ })).toHaveAttribute('aria-current', 'true');
+    const previousCalls = vi.mocked(siteAiApi.job).mock.calls.filter(([id]) => id === 7).length;
+    await act(() => queryClient.refetchQueries({ type: 'active' }));
+    expect(vi.mocked(siteAiApi.job).mock.calls.filter(([id]) => id === 7)).toHaveLength(previousCalls);
+  });
+
+  it('follows refreshed policy values only for fields without an editing draft', async () => {
+    mockApi();
+    const { queryClient } = renderWorkspace();
+    const user = userEvent.setup();
+    const success = await screen.findByLabelText('Success weight');
+    await user.clear(success);
+    await user.type(success, '9');
+    await act(async () => queryClient.setQueryData(siteAiKeys.authoringPolicy, {
+      success_weight: 7, failure_weight: 3, thresholds: [100, 200], global_notes_auto: false,
+    }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Success weight')).toBe(success);
+      expect(success).toHaveFocus();
+      expect(success).toHaveValue(9);
+      expect(screen.getByLabelText('Failure weight')).toHaveValue(3);
+      expect(screen.getByLabelText('Thresholds (comma-separated)')).toHaveValue('100,200');
+      expect(screen.getByLabelText('GLOBAL_NOTES')).toHaveValue('manual');
+    });
+  });
+
+  it('retains failed policy edits and shows the error', async () => {
+    mockApi();
+    vi.spyOn(siteAiApi, 'updateAuthoringPolicy').mockRejectedValue(new Error('policy offline'));
+    renderWorkspace();
+    const user = userEvent.setup();
+    const success = await screen.findByLabelText('Success weight');
+    await user.clear(success);
+    await user.type(success, '8');
+    await user.tab();
+    expect(await screen.findByText('Unable to save authoring policy')).toBeVisible();
+    expect(screen.getByText('policy offline')).toBeVisible();
+    expect(success).toHaveValue(8);
+  });
+
+  it('keeps focus and newer input while serial policy saves are pending', async () => {
+    mockApi();
+    let resolve!: (value: Awaited<ReturnType<typeof siteAiApi.updateAuthoringPolicy>>) => void;
+    const update = vi.spyOn(siteAiApi, 'updateAuthoringPolicy')
+      .mockReturnValueOnce(new Promise((done) => { resolve = done; }))
+      .mockResolvedValue({ success_weight: 6, failure_weight: 2, thresholds: [50, 200, 500], global_notes_auto: true });
+    renderWorkspace();
+    const user = userEvent.setup();
+    const success = await screen.findByLabelText('Success weight');
+    const failure = screen.getByLabelText('Failure weight');
+    await user.clear(success);
+    await user.type(success, '6');
+    await user.tab();
+    expect(failure).toHaveFocus();
+    expect(failure).toBeEnabled();
+    await user.clear(failure);
+    await user.type(failure, '2');
+    await user.tab();
+    expect(update).toHaveBeenCalledTimes(1);
+    await user.clear(success);
+    await user.type(success, '9');
+    await act(async () => resolve({ success_weight: 6, failure_weight: 1, thresholds: [50, 200, 500], global_notes_auto: true }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(success).toHaveFocus();
+    expect(success).toHaveValue(9);
+    expect(failure).toHaveValue(2);
+  });
+});
+
+
+it('opens the human review inbox and disables execution while retaining revision evidence', async () => {
+  const pending = job({ job_id: 2, apex_hostname: 'review.example', state: 'awaiting_review', review_owner: 'human', candidate_commit_oid: 'b'.repeat(40), allowed_actions: ['accept', 'reject', 'modify'], execution_paused: true });
+  mockApi({ jobs: [job({ job_id: 99 }), pending] });
+  vi.mocked(siteAiApi.jobs).mockImplementation(async ({ state } = {}) => ({ items: state ? [pending] : [job({ job_id: 99 })], has_more: false, next_cursor: null }));
+  vi.mocked(siteAiApi.job).mockResolvedValue({ ...pending, runtime_error: null, review_evidence: {
+    submission: { submission_reason: 'Retains archived revisions.', task_context: { apex_domain: 'review.example' } },
+    validation: { status: 'ok', phase: 'complete', validation_scope: 'rollback_lifecycle', not_covered: ['committed_call_reentry'], seconds: 0.8 },
+  } });
+  renderWorkspace();
+  await userEvent.setup().selectOptions(screen.getByRole('combobox', { name: 'Job state' }), 'awaiting_review');
+  expect(await screen.findByText('Workflow #2')).toBeVisible();
+  expect(await screen.findByText('Retains archived revisions.')).toBeVisible();
+  expect(screen.getByText('宿主验证通过')).toBeVisible();
+  expect(screen.getByText(/提交后的再次调用/)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Accept' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Request changes' })).toBeDisabled();
+  expect(screen.getByRole('link', { name: '查看完整对话' })).toBeEnabled();
 });

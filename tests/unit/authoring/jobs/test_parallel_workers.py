@@ -1,15 +1,16 @@
-from tests.helpers.routing import route, state
+from tests.helpers.routing import state
 """Bounded real workflows with event-controlled generators, never live LLMs."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event, current_thread
+from unittest.mock import Mock
 import time
 
 import pytest
 
 from aichiver.authoring.execution_policy import default_execution_policy
-from aichiver.authoring.job_models import TargetDecision, TargetKind
+from aichiver.authoring.generation.terminal import DiscoveryEnvelope
 from aichiver.authoring.state import WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.db.models import ApexDomain, SiteAiPackage
@@ -170,7 +171,7 @@ def test_same_job_has_one_claim_and_one_conversation(workflow, monkeypatch):
 def test_same_package_selection_contention_defers_without_failing(workflow, monkeypatch):
     env = workflow
     selected = jobs(env, 2, selection=True)
-    monkeypatch.setattr(env.generator, "select_target", lambda *a, **kw: TargetDecision(TargetKind.EXISTING, 1))
+    monkeypatch.setattr(env.generator, "select_target", lambda *a, **kw: DiscoveryEnvelope(action="reuse", package_id=1, apex_id=None, reason="same site"))
     started, release = block_generators(env, monkeypatch, selected)
     first, second = selected
     try:
@@ -403,3 +404,15 @@ def test_delete_allows_accepted_call_to_materialize_its_export(workflow, monkeyp
         resolving.result(timeout=3)
     with env.sessions() as db:
         assert db.get(SiteAiPackage, 2) is None
+
+
+def test_reconcile_reads_one_policy_for_all_manual_review_jobs(workflow, monkeypatch):
+    for job in jobs(workflow, 3):
+        workflow.service.run_once(job.job_id)
+        assert workflow.job(job.job_id).state == "awaiting_review"
+    policy = Mock(return_value=default_execution_policy())
+    monkeypatch.setattr(workflow.service, "execution_policy", policy)
+
+    workflow.service.reconcile()
+
+    policy.assert_called_once_with()

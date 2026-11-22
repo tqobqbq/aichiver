@@ -1,5 +1,5 @@
 from __future__ import annotations
-from tests.helpers.routing import route, state
+from tests.helpers.routing import state
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -14,7 +14,7 @@ from aichiver.authoring.runtime_failure_batches import enqueue_due_package_zero_
 from aichiver.authoring.runtime_failures import runtime_failure_handler
 from aichiver.authoring.state import STATE_SUCCEEDED
 from aichiver.db.enums import ApexDomainStatus
-from aichiver.db.models import ApexDomain, LlmJob, RuntimeFailureEvent, SiteAiPackage
+from aichiver.db.models import ApexDomain, AuthoringWorkflow, RuntimeFailureEvent, SiteAiPackage
 from aichiver.packages.contracts import Invocation, PackageCallFailed
 from aichiver.packages.source.contracts import RuntimeSnapshot
 from site_package_sdk import ProcessUrlRequest
@@ -37,13 +37,30 @@ def failure_store(postgres_session_factory):
 def _event(sessions, *, when=NOW, apex_id=1, revision="deployment", message="source invariant failed"):
     with sessions.begin() as db:
         row = RuntimeFailureEvent(
-            package_id=0, revision=revision, apex_domain_id=apex_id, occurred_at=when,
+            revision=revision, apex_domain_id=apex_id, occurred_at=when,
             context={"type": "AssertionError", "message": message, "traceback": "exact source frame",
                      "entry": "router", "function": "process_url", "url": "https://example.com/item"},
         )
         db.add(row)
         db.flush()
         return row.id
+
+
+def test_batch_deadline_sleeps_until_due_or_current_writer_finishes(failure_store):
+    from aichiver.authoring.runtime_failure_batches import package_zero_failure_delay
+    from aichiver.authoring.store import AuthoringJobRepository
+
+    assert package_zero_failure_delay(failure_store) is None
+    _event(failure_store, when=datetime.now(UTC) - timedelta(minutes=30))
+    assert 1798 < package_zero_failure_delay(failure_store) <= 1801
+    with failure_store() as db:
+        job = AuthoringJobRepository(db).begin_repair(None, 0)
+        db.commit()
+    assert package_zero_failure_delay(failure_store) is None
+    with failure_store() as db:
+        AuthoringJobRepository(db).finish(job.job_id, state="cancelled")
+        db.commit()
+    assert 1798 < package_zero_failure_delay(failure_store) <= 1801
 
 
 def test_hourly_batch_reserves_one_package_writer_without_creating_packages(failure_store):
@@ -76,7 +93,7 @@ def test_existing_job_does_not_consume_new_failures_or_rewrite_its_evidence(fail
     assert enqueue_due_package_zero_failures(failure_store, now=NOW + timedelta(hours=3)) is None
     with failure_store.begin() as db:
         assert db.get(RuntimeFailureEvent, later).diagnosis_job_id is None
-        row = db.get(LlmJob, job.job_id)
+        row = db.get(AuthoringWorkflow, job.job_id)
         assert row.runtime_error == job.runtime_error
         row.state = STATE_SUCCEEDED
     next_job = enqueue_due_package_zero_failures(failure_store, now=NOW + timedelta(hours=3))
@@ -130,6 +147,30 @@ def test_event_arriving_after_batch_assignment_remains_pending(failure_store, mo
         assert db.get(RuntimeFailureEvent, arrivals[0]).diagnosis_job_id is None
 
 
+def test_batch_summary_counts_events_across_streaming_chunks(failure_store):
+    with failure_store.begin() as db:
+        events = [
+            RuntimeFailureEvent(
+                revision="deployment", apex_domain_id=1,
+                occurred_at=NOW + timedelta(seconds=index),
+                context={"type": "KeyError", "message": str(index), "traceback": _failure_in("parse", str(index))},
+            )
+            for index in range(130)
+        ]
+        db.add_all(events)
+        db.flush()
+        sample_ids = [str(event.id) for event in events[:2]]
+    job = enqueue_due_package_zero_failures(failure_store, now=NOW + timedelta(hours=1))
+    evidence = json.loads(job.runtime_error)
+    assert evidence["event_count"] == 130
+    assert evidence["first_event_at"] == NOW.isoformat()
+    assert evidence["last_event_at"] == (NOW + timedelta(seconds=129)).isoformat()
+    assert evidence["error_types"] == {"KeyError": 130}
+    [group] = evidence["groups"]
+    assert group["count"] == 130
+    assert [sample["event_id"] for sample in group["samples"]] == sample_ids
+
+
 def test_batch_can_diagnose_while_all_apexes_have_independent_discovery(failure_store):
     from tests.helpers.routing import binding
     identity = _event(failure_store)
@@ -141,7 +182,7 @@ def test_batch_can_diagnose_while_all_apexes_have_independent_discovery(failure_
     with failure_store() as db:
         event = db.get(RuntimeFailureEvent, identity)
         assert event.diagnosis_job_id == job.job_id and event.superseded_at is None
-        assert db.scalar(select(func.count()).select_from(LlmJob)) == 3
+        assert db.scalar(select(func.count()).select_from(AuthoringWorkflow)) == 3
 
 
 def test_old_revision_events_are_settled_without_triggering_new_release_repair(failure_store):
@@ -154,7 +195,7 @@ def test_old_revision_events_are_settled_without_triggering_new_release_repair(f
     with failure_store() as db:
         assert db.get(RuntimeFailureEvent, obsolete).superseded_at == NOW + timedelta(hours=1)
         assert db.get(RuntimeFailureEvent, current).superseded_at is None
-        assert db.scalar(select(func.count()).select_from(LlmJob)) == 0
+        assert db.scalar(select(func.count()).select_from(AuthoringWorkflow)) == 0
     job = enqueue_due_package_zero_failures(failure_store, now=NOW + timedelta(minutes=90))
     assert json.loads(job.runtime_error)["event_count"] == 1
     assert json.loads(job.runtime_error)["revision"] == revision
@@ -172,7 +213,7 @@ def test_concurrent_flushes_bind_each_event_to_one_job(failure_store):
         results = list(workers.map(lambda _: flush(), range(2)))
     assert sum(result is not None for result in results) == 1
     with failure_store() as db:
-        assert db.scalar(select(func.count()).select_from(LlmJob)) == 1
+        assert db.scalar(select(func.count()).select_from(AuthoringWorkflow)) == 1
         assert db.scalar(select(RuntimeFailureEvent.diagnosis_job_id)) is not None
 
 
@@ -186,7 +227,7 @@ def test_job_and_event_binding_roll_back_together_when_batch_evidence_fails(fail
     with pytest.raises(RuntimeError, match="evidence unavailable"):
         enqueue_due_package_zero_failures(failure_store, now=NOW + timedelta(hours=1))
     with failure_store() as db:
-        assert db.scalar(select(func.count()).select_from(LlmJob)) == 0
+        assert db.scalar(select(func.count()).select_from(AuthoringWorkflow)) == 0
         assert db.get(RuntimeFailureEvent, identity).diagnosis_job_id is None
 
 
@@ -199,7 +240,7 @@ def test_known_runtime_failures_never_enter_diagnosis_storage(failure_store, tmp
     )
     with failure_store() as db:
         assert db.scalar(select(func.count()).select_from(RuntimeFailureEvent)) == 0
-        assert db.scalar(select(func.count()).select_from(LlmJob)) == 0
+        assert db.scalar(select(func.count()).select_from(AuthoringWorkflow)) == 0
         assert (state(db.get(SiteAiPackage, 0)) == "ready")
 
 
@@ -220,7 +261,7 @@ def test_unknown_runtime_failure_keeps_detailed_evidence_without_immediate_job(f
         }
         assert event.apex_domain_id == 1 and event.revision == "deployment"
         assert event.diagnosis_job_id is None
-        assert db.scalar(select(func.count()).select_from(LlmJob)) == 0
+        assert db.scalar(select(func.count()).select_from(AuthoringWorkflow)) == 0
         assert db.get(ApexDomain, 1).status is ApexDomainStatus.ACTIVE
         assert not db.get(SiteAiPackage, 0).runtime_paused
 
@@ -236,7 +277,7 @@ def test_nonzero_package_keeps_its_existing_immediate_diagnosis_policy(failure_s
         PackageCallFailed("ReadTimeout", "timeout", "source frame"),
     )
     with failure_store() as db:
-        job = db.scalars(select(LlmJob)).one()
+        job = db.scalars(select(AuthoringWorkflow)).one()
         assert job.target_package_id == 1
         assert db.get(SiteAiPackage, 1).runtime_paused
         assert db.scalar(select(func.count()).select_from(RuntimeFailureEvent)) == 0

@@ -1,82 +1,62 @@
-import { useMemo, useState } from 'react';
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Eye, RefreshCcw, ShieldOff } from 'lucide-react';
-import { crawlApi, crawlKeys } from '../api';
-import type { DomainCaptureItem, FrontierItem } from '../types';
-import { domainKeys, domainsApi, type DomainItem } from '@/shared/api/domains';
-import { frontierApi, frontierKeys } from '@/shared/api/frontier';
-import { recomputeMeta } from '@/shared/api/refresh';
-import { CursorLoadMore, PageSection, QueryState, StatusBadge, toneFor } from '@/shared/components/Console';
+import { crawlApi, crawlKeys, type FrontierSummaryPayload } from '../api';
+
+import { domainKeys, domainsApi } from '@/shared/api/domains';
+import { PageSection, QueryState, StatusBadge } from '@/shared/components/Console';
+import { CaptureRecords } from '@/features/archive/CaptureRecords';
+import { RecordIdentity, RecordTable } from '@/shared/components/RecordTable';
+import { statusTone } from '@/shared/lib/status';
+import { CountsStamp, estimatedUrlCount, useDisplayCountsQuery } from '@/shared/components/DisplayCounts';
 import { formatTimestamp } from '@/shared/lib/format';
-import { cursorFromPage, cursorLoadError, flattenCursorPages } from '@/shared/lib/pagination';
+import { useRecordList } from '@/shared/lib/recordList';
 import { useToast } from '@/shared/lib/toast';
+
+const frontierTier = (rank: number): string => (rank <= 1000 ? 'T1' : rank === 1001 ? 'T2' : 'T3');
+const permille = (value: number | null): string => (value === null ? 'n/a' : (value / 1000).toFixed(3));
+
+const DECISION_LABELS: [string, string][] = [
+  ['tier_t1', 'T1'], ['tier_t2', 'T2'], ['tier_t3', 'T3'],
+  ['percentile', 'By parent percentile'], ['keyword', 'By keyword'], ['random', 'Random'],
+  ['pruned', 'Pruned'], ['cold', 'Cold start'],
+];
+
+const FrontierDecisions = ({ summary }: { summary: FrontierSummaryPayload }) => {
+  const { decisions, runner } = summary;
+  return <dl className="status-detail-grid" aria-label="Frontier decisions">
+    {DECISION_LABELS.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{decisions[key] ?? 0}</dd></div>)}
+    {runner ? <>
+      <div><dt>New lane queued</dt><dd>{runner.new_lane.queue_size}{runner.new_lane.exhausted ? ' · scanned' : ''}</dd></div>
+      <div><dt>Recrawl queued</dt><dd>{runner.recrawl_lane.queue_size}</dd></div>
+    </> : null}
+  </dl>;
+};
 
 export const FrontierState = () => {
   const queryClient = useQueryClient();
   const { pushError, pushToast } = useToast();
   const [domainId, setDomainId] = useState<number | null>(null);
-  const frontier = useInfiniteQuery({
-    queryKey: crawlKeys.frontierPage,
-    queryFn: ({ pageParam }) => crawlApi.frontierPage(pageParam),
-    initialPageParam: null as number | null,
-    getNextPageParam: cursorFromPage,
-  });
-  // An explicit recompute makes the backend measure the display counts again;
-  // the sweep round beside them is read live on every request.
-  const recomputeCounts = () => queryClient.fetchQuery({
-    queryKey: frontierKeys.summary,
-    queryFn: () => frontierApi.summary(true),
-    staleTime: 0,
-  }).catch(() => undefined);
-  const frontierSummary = useQuery({
-    queryKey: frontierKeys.summary,
-    queryFn: () => frontierApi.summary(),
-    meta: recomputeMeta(recomputeCounts),
-  });
-  const domains = useInfiniteQuery({
-    queryKey: domainKeys.all,
-    queryFn: ({ pageParam }) => domainsApi.list(pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: cursorFromPage,
-  });
-  const domainCaptures = useInfiniteQuery({
-    queryKey: crawlKeys.domainCaptures(domainId),
-    queryFn: ({ pageParam }) => crawlApi.domainCaptures(domainId as number, pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: cursorFromPage,
-    enabled: domainId !== null,
-  });
-  const frontierItems = useMemo(
-    () => flattenCursorPages(frontier.data, (item: FrontierItem) => String(item.id)),
-    [frontier.data],
-  );
-  const domainItems = useMemo(
-    () => flattenCursorPages(domains.data, (item: DomainItem) => String(item.id)),
-    [domains.data],
-  );
-  const captureItems = useMemo(
-    () => flattenCursorPages(
-      domainCaptures.data,
-      (item: DomainCaptureItem) => `${item.kind}:${item.id}`,
-    ),
-    [domainCaptures.data],
-  );
+  const [tab, setTab] = useState('urls');
+  const frontier = useRecordList({ queryKey: crawlKeys.frontierPage, fetchPage: crawlApi.frontierPage, enabled: tab === 'urls' });
+  const domains = useRecordList({ queryKey: domainKeys.all, fetchPage: domainsApi.list, enabled: tab === 'apex' });
+  const full = useRecordList({ queryKey: domainKeys.full, fetchPage: domainsApi.full, enabled: tab === 'full' });
+  const { query: frontierSummary, recompute: recomputeCounts } = useDisplayCountsQuery(crawlKeys.frontierSummary, crawlApi.frontierSummary);
   const frontierAction = useMutation({
-    mutationFn: ({ id, action, reason }: {
-      id: number;
-      action: 'retry' | 'suppress';
-      reason?: string;
-    }) => action === 'retry'
-      ? crawlApi.retryFrontier(id)
-      : crawlApi.suppressFrontier(id, reason ?? 'operator-suppressed'),
-    onSuccess: (_result, variables) => {
-      pushToast({
+    mutationFn: async (variables: { id: number; action: 'retry' } | { id: number; action: 'suppress'; reason: string }) => {
+      if (variables.action === 'retry') {
+        return { action: 'retry' as const, ...await crawlApi.retryFrontier(variables.id) };
+      }
+      await crawlApi.suppressFrontier(variables.id, variables.reason);
+      return { action: 'suppress' as const };
+    },
+    onSuccess: (result) => {
+      pushToast(result.action === 'suppress' ? { kind: 'success', title: 'Frontier item suppressed' } : {
         kind: 'success',
-        title: variables.action === 'retry'
-          ? 'Frontier item queued again'
-          : 'Frontier item suppressed',
+        title: result.queued ? 'Queued for processing' : 'Retry state cleared; not queued now',
+        body: result.queued ? undefined : 'The URL may not be admitted, its domain or package may be unavailable, or a manual request, queued run, active run or deferral may already exist.',
       });
-      void queryClient.invalidateQueries({ queryKey: frontierKeys.all });
+      return queryClient.invalidateQueries({ queryKey: crawlKeys.frontier });
     },
     onError: (error) => pushError('Frontier update failed', error),
   });
@@ -85,37 +65,68 @@ export const FrontierState = () => {
       crawlApi.updateDomainStatus(id, status),
     onSuccess: () => {
       pushToast({ kind: 'success', title: 'Domain status updated' });
-      void queryClient.invalidateQueries({ queryKey: domainKeys.all });
+      return queryClient.invalidateQueries({ queryKey: domainKeys.all });
     },
     onError: (error) => pushError('Domain update failed', error),
   });
+  const unblacklist = useMutation({
+    mutationFn: (id: number) => domainsApi.unblacklist(id),
+    onSuccess: () => {
+      pushToast({ kind: 'success', title: 'Domain removed from blacklist' });
+      return queryClient.invalidateQueries({ queryKey: domainKeys.all });
+    },
+    onError: (error) => pushError('Could not remove domain from blacklist', error),
+  });
   const suppress = (id: number) => {
-    const reason = window.prompt('Suppression reason', 'operator-suppressed');
-    if (reason !== null && reason.trim()) {
-      frontierAction.mutate({ id, action: 'suppress', reason: reason.trim() });
+    const reason = window.prompt('Suppression reason', 'operator-suppressed')?.trim();
+    if (!reason) return;
+    if ([...reason].length > 120) {
+      pushError('Frontier update failed', new Error('Suppression reason must be at most 120 characters'));
+      return;
     }
+    frontierAction.mutate({ id, action: 'suppress', reason });
   };
 
-  return (
-    <div className="two-column">
-      <PageSection title="Frontier" actions={frontierSummary.data ? <><StatusBadge tone="info">{frontierSummary.data.sweep ? `Cursor ${frontierSummary.data.sweep.persisted_cursor}` : 'No sweep round'}</StatusBadge><StatusBadge tone="info">{frontierSummary.data.counts.frontier.eligible} eligible</StatusBadge><span className="timestamp">Counted {formatTimestamp(frontierSummary.data.counts.computed_at)}</span><button className="secondary small" type="button" disabled={frontierSummary.isFetching} onClick={() => void recomputeCounts()}>Recompute</button></> : frontierSummary.isError ? <StatusBadge tone="bad">Summary unavailable</StatusBadge> : undefined}>
-        <QueryState loading={frontier.isPending} error={!frontierItems.length ? frontier.error : null} staleError={frontierItems.length && !frontier.isFetchNextPageError ? frontier.error : null} empty={!frontierItems.length} emptyLabel="The frontier is empty" refreshing={frontier.isFetching && !frontier.isPending && !frontier.isFetchingNextPage} onRetry={() => void frontier.refetch()}>
-          <div className="data-list dense">
-            {frontierItems.map((item) => <div className="data-row" key={item.id}><div><strong>{item.url}</strong><small>Score {item.score} · topic {item.topic_score} · uncertainty {item.uncertainty} · processing failures {item.processing_consecutive_failures}{item.last_processing_error_kind ? ` · ${item.last_processing_error_kind}` : ''}{item.last_fetch_error_kind ? ` · fetch ${item.last_fetch_error_kind}` : ''}{item.last_http_status ? ` · HTTP ${item.last_http_status}` : ''}{item.suppression_reason ? ` · ${item.suppression_reason}` : ''}</small></div><div className="row-tools"><button className="icon-button secondary" type="button" title="Retry" aria-label={`Retry ${item.url}`} disabled={frontierAction.isPending} onClick={() => frontierAction.mutate({ id: item.id, action: 'retry' })}><RefreshCcw size={16} /></button><button className="icon-button secondary" type="button" title="Suppress" aria-label={`Suppress ${item.url}`} disabled={frontierAction.isPending} onClick={() => suppress(item.id)}><ShieldOff size={16} /></button></div></div>)}
-          </div>
-          <CursorLoadMore hasMore={frontier.hasNextPage} loading={frontier.isFetchingNextPage} error={cursorLoadError(frontier)} onLoad={() => void frontier.fetchNextPage()} onRetry={() => void frontier.fetchNextPage()} />
-        </QueryState>
-      </PageSection>
-
-      <PageSection title="Domains">
-        <QueryState loading={domains.isPending} error={!domainItems.length ? domains.error : null} staleError={domainItems.length && !domains.isFetchNextPageError ? domains.error : null} empty={!domainItems.length} emptyLabel="No domains have been discovered" refreshing={domains.isFetching && !domains.isPending && !domains.isFetchingNextPage} onRetry={() => void domains.refetch()}>
-          <div className="data-list dense">
-            {domainItems.map((item) => <div className={`data-row ${domainId === item.id ? 'selected' : ''}`} key={item.id}><div><strong>{item.apex_hostname}</strong><small>Package #{item.site_ai_package_id}{item.site_ai_package_waiting ? ` · waiting for #${item.pending_site_ai_package_id ?? '?'}` : ''}</small></div><div className="row-tools"><StatusBadge tone={item.site_ai_package_waiting ? 'warn' : toneFor(item.status)}>{item.site_ai_package_waiting ? 'waiting' : (item.status ?? 'unknown')}</StatusBadge><select aria-label={`Status for ${item.apex_hostname}`} value={item.status} disabled={domainStatus.isPending} onChange={(event) => domainStatus.mutate({ id: item.id, status: event.target.value })}><option value="active">Active</option><option value="paused">Paused</option><option value="banned">Banned</option></select><button className="icon-button secondary" type="button" title="View domain captures" aria-label={`View captures for ${item.apex_hostname}`} onClick={() => setDomainId(item.id)}><Eye size={16} /></button></div></div>)}
-          </div>
-          <CursorLoadMore hasMore={domains.hasNextPage} loading={domains.isFetchingNextPage} error={cursorLoadError(domains)} onLoad={() => void domains.fetchNextPage()} onRetry={() => void domains.fetchNextPage()} label="More domains" />
-        </QueryState>
-        {domainId !== null ? <QueryState loading={domainCaptures.isPending} error={!captureItems.length ? domainCaptures.error : null} staleError={captureItems.length && !domainCaptures.isFetchNextPageError ? domainCaptures.error : null} empty={!captureItems.length} emptyLabel="No captures for this domain" refreshing={domainCaptures.isFetching && !domainCaptures.isPending && !domainCaptures.isFetchingNextPage} onRetry={() => void domainCaptures.refetch()}><div className="data-list dense inset-list">{captureItems.map((row) => <div className="data-row" key={`${row.kind}:${row.id}`}><div><strong>{row.final_url}</strong><small>{row.kind.toUpperCase()} #{row.id} · {formatTimestamp(row.captured_at)} · HTTP {row.http_status ?? 'n/a'}</small></div></div>)}</div><CursorLoadMore hasMore={domainCaptures.hasNextPage} loading={domainCaptures.isFetchingNextPage} error={cursorLoadError(domainCaptures)} onLoad={() => void domainCaptures.fetchNextPage()} onRetry={() => void domainCaptures.fetchNextPage()} label="Older domain captures" /></QueryState> : null}
-      </PageSection>
-    </div>
-  );
+  return <div className="page-stack">
+    <PageSection title="Crawl records" actions={frontierSummary.data ? <><StatusBadge tone="info">{frontierSummary.data.sweep ? `Cursor ${frontierSummary.data.sweep.persisted_cursor}` : 'No sweep round'}</StatusBadge><StatusBadge tone="info">{estimatedUrlCount(frontierSummary.data.counts.frontier.estimated_total)}</StatusBadge><CountsStamp computedAt={frontierSummary.data.counts.computed_at} busy={frontierSummary.isFetching || recomputeCounts.isPending} onRecompute={() => recomputeCounts.mutate()} /></> : undefined}>
+      <QueryState query={frontierSummary}>{null}</QueryState>
+      {frontierSummary.data ? <FrontierDecisions summary={frontierSummary.data} /> : null}
+      <div className="segmented" aria-label="Record types">{[['urls', 'URLs'], ['apex', 'Apex domains'], ['full', 'Full domains']].map(([value, label]) => <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)}>{label}</button>)}</div>
+    </PageSection>
+    {tab === 'urls' && <RecordTable title="URLs · Frontier" description="GET identities, collection state and learning signals." list={frontier} rowKey={(row) => String(row.id)}
+      searchPlaceholder="URL ID, full URL or hostname" rowTone={(row) => row.suppression_reason || row.processing_consecutive_failures ? 'bad' : row.admitted ? 'ok' : 'warn'}
+      columns={[
+        { key: 'id', label: 'ID', className: 'record-mono', render: (row) => `#${row.id}` },
+        { key: 'url', label: 'URL / domain', className: 'record-url', render: (row) => <RecordIdentity primary={row.url} secondary={`${row.apex_hostname} · full domain #${row.full_domain_id} · package #${row.site_ai_package_id}`} /> },
+        { key: 'state', label: 'State / type', render: (row) => <RecordIdentity primary={<StatusBadge tone={row.suppression_reason ? 'bad' : row.admitted ? 'ok' : 'warn'}>{row.suppression_reason ? 'Suppressed' : row.admitted ? 'Admitted' : 'Not admitted'}</StatusBadge>} secondary={row.response_kind ?? row.discovered_kind} /> },
+        { key: 'score', label: 'Value / epistemic', className: 'record-number', render: (row) => `${row.score} / ${row.epistemic ?? 'n/a'}` },
+        { key: 'tier', label: 'Tier / parent', render: (row) => <RecordIdentity primary={frontierTier(row.frontier_rank)} secondary={`parent ${permille(row.best_parent_percentile)} · admitted p=${permille(row.admission_propensity)}`} /> },
+        { key: 'fetch', label: 'Last fetch', render: (row) => <RecordIdentity primary={`HTTP ${row.last_http_status ?? 'n/a'}`} secondary={formatTimestamp(row.last_fetch_success_at)} /> },
+        { key: 'processing', label: 'Processing', render: (row) => <RecordIdentity primary={`${row.processing_completed_count} completed · ${row.processing_consecutive_failures} failures`} secondary={row.suppression_reason ?? row.last_processing_error_kind ?? row.last_fetch_error_kind} /> },
+      ]}
+      actions={(item) => <><button className="icon-button secondary" type="button" title="Retry" aria-label={`Retry ${item.url}`} disabled={frontierAction.isPending} onClick={() => frontierAction.mutate({ id: item.id, action: 'retry' })}><RefreshCcw size={16} /></button><button className="icon-button secondary" type="button" title="Suppress" aria-label={`Suppress ${item.url}`} disabled={frontierAction.isPending} onClick={() => suppress(item.id)}><ShieldOff size={16} /></button></>}
+    />}
+    {tab === 'apex' && <RecordTable title="Apex domains" description="Routing, authoring progress and collection controls." list={domains} rowKey={(row) => String(row.id)} rowTone={(row) => row.blacklisted ? 'bad' : statusTone(row.route_state)} searchPlaceholder="Apex ID or full apex hostname"
+      columns={[
+        { key: 'id', label: 'ID', className: 'record-mono', render: (row) => `#${row.id}` },
+        { key: 'host', label: 'Apex / status', render: (row) => <RecordIdentity primary={row.apex_hostname} secondary={<StatusBadge status={row.status} />} /> },
+        { key: 'route', label: 'Route', render: (row) => <StatusBadge status={row.blacklisted ? 'banned' : row.route_state}>{row.blacklisted ? 'Blacklisted' : row.route_state}</StatusBadge> },
+        { key: 'package', label: 'Package binding', render: (row) => <RecordIdentity primary={`Current #${row.site_ai_package_id}`} secondary={row.pending_site_ai_package_id != null ? `Pending #${row.pending_site_ai_package_id}` : 'No pending binding'} /> },
+        { key: 'counts', label: 'Success / failure', className: 'record-number', render: (row) => `${row.success_count} / ${row.failure_count}` },
+        { key: 'authoring', label: 'Authoring', render: (row) => <RecordIdentity primary={`Score ${row.score} · next ${row.next_threshold ?? 'off'}`} secondary={`${row.automatic_authoring_count} automatic runs${row.site_ai_package_has_writer ? ' · writer active' : ''}`} /> },
+      ]}
+      actions={(item) => <>{item.blacklisted && <button type="button" className="secondary small" disabled={unblacklist.isPending} onClick={() => unblacklist.mutate(item.id)}>Remove from blacklist</button>}<select aria-label={`Status for ${item.apex_hostname}`} value={domainStatus.isPending && domainStatus.variables.id === item.id ? domainStatus.variables.status : item.status} disabled={domainStatus.isPending || unblacklist.isPending} onChange={(event) => domainStatus.mutate({ id: item.id, status: event.target.value })}><option value="active">Active</option><option value="paused">Paused</option><option value="banned">Banned</option></select><button className="icon-button secondary" type="button" title="View domain captures" aria-label={`View captures for ${item.apex_hostname}`} aria-expanded={domainId === item.id} onClick={() => setDomainId(domainId === item.id ? null : item.id)}><Eye size={16} /></button></>}
+    />}
+    {tab === 'full' && <RecordTable title="Full domains" description="Host identities and their apex and package bindings." list={full} rowKey={(row) => String(row.id)} rowTone={(row) => statusTone(row.status)} searchPlaceholder="Full domain ID or exact hostname"
+      columns={[
+        { key: 'id', label: 'ID', className: 'record-mono', render: (row) => `#${row.id}` },
+        { key: 'host', label: 'Hostname', render: (row) => <RecordIdentity primary={row.hostname} secondary={row.subdomain ?? 'Apex host'} /> },
+        { key: 'apex', label: 'Apex', render: (row) => <RecordIdentity primary={row.apex_hostname} secondary={`#${row.apex_domain_id}`} /> },
+        { key: 'package', label: 'Package', className: 'record-mono', render: (row) => `#${row.site_ai_package_id}` },
+        { key: 'status', label: 'Status', render: (row) => <StatusBadge status={row.status} /> },
+      ]}
+      actions={(row) => <button type="button" className="secondary small" onClick={() => { frontier.setSearch({ q: row.hostname, match: 'exact' }); setTab('urls'); }}>View URLs</button>}
+    />}
+    {tab === 'apex' && domainId !== null && <CaptureRecords key={domainId} filters={{ apex_domain_id: domainId }} toolbar={<button className="secondary small" type="button" onClick={() => setDomainId(null)}>Close domain captures</button>} />}
+  </div>;
 };

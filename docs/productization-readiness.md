@@ -46,7 +46,7 @@ Authoring 平面运行基础 no-model preflight：`codex` 在 PATH 上、授权 
 本机 Codex 的 auth、provider 与 settings 不在检查范围内，一次真实生成仍需单独 smoke。
 
 `configuration` 段按服务启动时的同一解析规则读取 topic profile 与 learning policy。服务遇到这两个文件无效时只降级
-（关闭关键词特性或按 disabled 运行 learning），因此无效时同样只置 `degraded: true`，`errors` 逐项给出出错字段。
+（关闭关键词特性或停用页面模型），因此无效时同样只置 `degraded: true`，`errors` 逐项给出出错字段。
 服务组装 authoring 时还要求 topic profile 可用；缺失或无效会令服务的 authoring preflight 不就绪。
 `AICHIVER_*` 环境配置本身在 `Settings` 构造时校验，无效时命令直接失败。
 
@@ -60,7 +60,7 @@ Gate 不启动 HTTP 服务，不执行测试或前端构建，也不验证 provi
 `/api/readiness` 同时返回轻量 execution 检查、唯一 AppResources 的 runtime 状态和 authoring preflight。
 轻量检查只做主键读取和 revision 核对，不扫描大表；返回 `not_ready` 时 `readiness-snapshot` 以 1 退出。
 AppResources 统一拥有 PackageRuntime、resident coordinator 和 learning；authoring preflight 失败只停用生成能力。
-Learning 当前 policy 为 `mode: disabled`，模型不可用必须显示 unavailable，不能解释为分数 0。
+Learning policy 配置模型、首抓分层、采样及复抓。模型不可用时预测接口返回 unavailable。
 
 常见阻断包括 PostgreSQL 不可达、schema 未到 head、bootstrap/packfile 不完整、Package 0 未启用、
 CLI 不可用或 authoring cgroup 配置不满足要求。Package 0 的 revision 固定为 `deployment`，无需配置或源码摘要。
@@ -74,7 +74,7 @@ CLI 不可用或 authoring cgroup 配置不满足要求。Package 0 的 revision
 以及 package COMMIT 与调用处结算之间的崩溃、PostgreSQL 并发、activation 提交确认丢失和 frontend currentness。
 `cell_target` 是空闲回收软目标，不是进程数或 RSS 硬上限；受信进程也不是 hostile-code 权限隔离。
 
-主线二真实 train/validation/frozen-test 数据、F0、sealed replay、Gate A–E、calibration、throughput 和 cost 均需另行评估。
+主线二的相关性、校准、召回、吞吐和成本均需真实数据评估。
 `/api/topic-review/status` 投影服务已加载 policy 与持久 checkpoint/sweep，不能用缺失数据、机制测试或实时内存计数代替 rollout 证据。
 真实 authoring 必须使用正式数据库完整 SQL、原 packfile、普通 candidate、Git、direct network 和规定的模型工具，
 不能以只读或 round-local substitute 充当正式路径。

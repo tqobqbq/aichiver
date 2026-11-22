@@ -38,7 +38,7 @@ Selection 可以选择不建立 package、create 或 reuse；针对已有 packag
 job ref 按 `job_id/claim_epoch` 隔离，每个 claim 只有一条 current ref，package revision ref 按 commit 保持已发布 source 可达。
 相同 Git tree 可以复用现有 commit，不建立第二套 source 摘要或 snapshot。
 
-提交前只做轻量结构/语法检查；完整 `--validate` 按需用于定位 import/lifecycle 问题。
+提交前只做轻量结构检查；Python 语法由验证时的实际导入检查，完整 `--validate` 按需用于定位 import/lifecycle 问题。
 提交后的静态检查、动态验证和人工文件浏览都读取 exact commit export，后续 workspace 修改不会改变已验证对象。
 验证在一次性 Cell 内导入所有存在的固定入口，并在一个 root transaction 中执行：
 
@@ -82,13 +82,15 @@ ID 不复用。GLOBAL_NOTES 的 AUTO/MANUAL 更新独立于以上审核，见[�
 Authoring 会话目录区分恢复输入和真正交给适配器的请求：
 
 - `prompt-NN-PHASE.md` 是该 turn 的完整恢复上下文；续接时实际发送的内容可能比它短。
-- `request-NN-AA.json` 是该 turn 第 AA 次 provider 尝试的最终请求，包含 prompt、schema、配置、workspace、
-  continuation/fork_from、场景、full/delta 标记及对应完整上下文文件名。fallback 切换 provider 时另存一份，
+- `request-NN-AA.json` 是该 turn 第 AA 次 provider 尝试的最终请求，包含 prompt 引用或不同于完整上下文的实际 prompt、schema、配置、workspace、
+  continuation、场景、full/delta 标记及对应完整上下文文件名。fallback 切换 provider 时另存一份，
   其中包含实际追加的新会话说明。文件在适配器调用前写入，不证明 provider 已成功接收或完成执行。
-- `events.jsonl` 的 `llm_request_prepared` 给出请求文件名，其他 provider 事件及 `result.json` 用于判断执行结果。
-- `session.json` 仍是恢复的唯一 checkpoint，引用完整 prompt；不会把缺少前序规则的增量请求当作恢复上下文。
+- `events.jsonl` 的 `llm_request_prepared` 给出请求文件名，provider 原始事件保留执行证据；宿主计量只保存在 `session.json`。
+- `session.json` 合并恢复检查点、结构化结果和 turn 计量，引用完整 prompt；不会把缺少前序规则的增量请求当作恢复上下文。
 
-对比模型输入时读取 request 文件；检查完整任务或重启恢复时读取 checkpoint 与其引用的 prompt。
+同一执行 ID 对应固定会话目录；CLI 完成后、工作流状态应用前退出，重启直接使用已保存结果。
+候选工作区每个工作流只保留一个，阶段切换与中断恢复使用相同路径；验证事件引用独立报告文件。
+对比模型输入时读取 request 文件：有 `prompt_file` 则读取它，否则读取内嵌 `prompt`；检查完整任务或重启恢复时读取 checkpoint 与其引用的 prompt。
 
 ## 激活事务
 
@@ -142,7 +144,7 @@ python3 -m aichiver maintain
 `{"error_kind": "maintenance_unavailable"}` 并以 1 退出。一次执行按固定顺序进行：
 
 1. 读取权威数据库事实：非零 package 的 current commit、frontend registration，以及未结束 job 的 claim epoch 与 candidate commit。
-2. 清理失效 claim workspace 与其 job ref、崩溃遗留的 staging、确认不可达的源码导出和 frontend 文件。
+2. 清理已结束工作流的 workspace、失效 claim index 与其 job ref、崩溃遗留的 staging、确认不可达的源码导出和 frontend 文件。
    源码导出保留 current 和未完成 candidate；frontend 只保留仍有 registration 的 current，包括更新期间暂停执行的原 current，
    以便 reject/cancel 后恢复。Package 0 的 deployment 文件由应用启动负责替换，维护命令跳过。
 3. 执行带 14 天 grace 的 cruft GC；current 与未完成 candidate 由 revision/job ref 保持可达。

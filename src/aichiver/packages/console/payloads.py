@@ -3,79 +3,89 @@
 from __future__ import annotations
 
 import codecs
-from dataclasses import dataclass
 import difflib
-from functools import lru_cache
 import json
-from pathlib import Path, PurePosixPath
+from collections.abc import Mapping
+from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from aichiver.authoring.state import (
-    OP_SELECT,
     STATE_AWAITING_REVIEW,
-    STATE_FAILED,
+    STATE_DRAINING,
     STATE_GENERATING,
     STATE_QUEUED,
-    STATE_WAITING_DEPENDENCY,
-    STATE_DRAINING,
     STATE_VALIDATING,
+    STATE_WAITING_DEPENDENCY,
     allowed_review_actions,
 )
-from aichiver.packages.console.contracts import MAX_CONTENT_PAGE_BYTES, MAX_FILE_LIST_PAGE
+from aichiver.packages.layout import is_canonical_relative_path
 from aichiver.packages.source.repository import PackageRepository
 
 if TYPE_CHECKING:
-    from aichiver.db.models.console import LlmJob
-    from aichiver.db.models.site_ai import SiteAiPackage
+    from aichiver.db.models.console import AuthoringWorkflow
+    from aichiver.packages.console.queries import PackageRecord
 
 _CANCELABLE_STATES = frozenset({STATE_GENERATING, STATE_DRAINING, STATE_QUEUED, STATE_VALIDATING, STATE_AWAITING_REVIEW, STATE_WAITING_DEPENDENCY})
 
 
-@dataclass(frozen=True, slots=True)
-class Page:
-    items: list[dict[str, object]]
-    has_more: bool
-    next_id: int | None
-
-    def payload(self) -> dict[str, object]:
-        return {"items": self.items, "has_more": self.has_more}
-
-
-def package_payload(row: SiteAiPackage, *, current_count: int, pending_count: int, state: str, has_writer: bool) -> dict[str, object]:
+def package_payload(record: PackageRecord) -> dict[str, object]:
     return {
-        "id": row.id,
-        "status": state,
-        "runtime_paused": row.runtime_paused,
-        "has_writer": has_writer,
-        "current_commit_oid": row.current_commit_oid,
-        "current_binding_count": current_count,
-        "pending_binding_count": pending_count,
+        "id": record.row.id,
+        "frontend_name": record.row.frontend_registered_name,
+        "status": record.state,
+        "runtime_paused": record.row.runtime_paused,
+        "has_writer": record.has_writer,
+        "current_commit_oid": record.row.current_commit_oid,
+        "current_binding_count": record.current_count,
+        "pending_binding_count": record.pending_count,
     }
 
 
-def job_payload(row: LlmJob) -> dict[str, object]:
-    actions = set(allowed_review_actions(row.operation, row.state, row.candidate_commit_oid))
+def job_payload(
+    row: AuthoringWorkflow, *, automatic_review: bool, resumable: bool,
+    apex_names: Mapping[int, str],
+) -> dict[str, object]:
+    actions = set() if automatic_review else set(allowed_review_actions(row.operation, row.state, row.candidate_commit_oid))
     if row.state in _CANCELABLE_STATES:
         actions.add("cancel")
-    if row.state == STATE_FAILED and row.operation == OP_SELECT:
+    if resumable:
         actions.add("resume")
     return {
         "job_id": row.id,
+        "llm_job_id": row.llm_job_id,
+        "conversation_id": row.conversation_id,
         "apex_domain_id": row.apex_domain_id,
+        "apex_hostname": apex_names.get(row.apex_domain_id),
         "target_package_id": row.target_package_id,
         "wait_for_apex_id": row.wait_for_apex_id,
         "operation": row.operation,
         "state": row.state,
         "review_instruction": row.review_instruction,
-        "runtime_error": None if row.runtime_error is None else json.loads(row.runtime_error),
         "resolution": row.resolution,
         "candidate_commit_oid": row.candidate_commit_oid,
+        "base_commit_oid": row.base_commit_oid,
         "claim_epoch": row.claim_epoch,
         "generation_scene": row.generation_scene,
         "review_rounds": row.review_rounds,
         "manual_review_required": row.manual_review_required,
-        "apex_bindings": row.apex_bindings or [],
+        "review_owner": ("automatic" if automatic_review else "human") if row.state == STATE_AWAITING_REVIEW else None,
+        "resumable": resumable,
+        "apex_bindings": [
+            {**entry, "apex_hostname": apex_names[entry["apex_domain_id"]]}
+            for entry in row.apex_bindings or ()
+        ],
         "allowed_actions": sorted(actions),
+    }
+
+
+def job_detail_payload(
+    row: AuthoringWorkflow, *, automatic_review: bool, resumable: bool,
+    apex_names: Mapping[int, str],
+) -> dict[str, object]:
+    return {
+        **job_payload(row, automatic_review=automatic_review, resumable=resumable, apex_names=apex_names),
+        "runtime_error": None if row.runtime_error is None else json.loads(row.runtime_error),
     }
 
 
@@ -83,29 +93,17 @@ def receipt(job_id: int, state: str) -> dict[str, object]:
     return {"job_id": job_id, "state": str(state)}
 
 
-def normalize_relative_path(value: str) -> str:
-    path = PurePosixPath(value)
-    if (
-        not value or "\\" in value or "\x00" in value or path.is_absolute()
-        or path.as_posix() != value or any(part in {".", ".."} for part in path.parts)
-    ):
-        raise ValueError("package file path is invalid")
-    return value
-
-
 def file_list_payload(
     source: Path, *, identity_key: str, commit_oid: str | None, offset: int, limit: int,
 ) -> dict[str, object]:
     files = _source_files(source) if commit_oid is None else _commit_files(source, commit_oid)
-    _page_bounds(offset, limit, total=len(files), maximum=MAX_FILE_LIST_PAGE)
+    _page_bounds(offset, total=len(files))
     end = min(len(files), offset + limit)
     return {
         identity_key: commit_oid,
         "items": [_file_summary(source, path) for path in files[offset:end]],
         "offset": offset,
         "total": len(files),
-        "has_more": end < len(files),
-        "next_offset": end if end < len(files) else None,
     }
 
 
@@ -113,18 +111,17 @@ def file_payload(
     source: Path, relative_path: str, *, identity_key: str, commit_oid: str | None,
     offset: int, limit: int,
 ) -> dict[str, object]:
-    path = source / normalize_relative_path(relative_path)
+    if not is_canonical_relative_path(relative_path):
+        raise ValueError("package file path is invalid")
+    path = source / relative_path
     if not path.is_file():
         raise LookupError(f"package file does not exist: {relative_path}")
     metadata = _file_summary(source, relative_path)
     total = metadata["size"]
     text = _file_is_text(path) if commit_oid is None else _commit_file_is_text(path, commit_oid)
     if not text:
-        return {
-            identity_key: commit_oid, **metadata, "type": "bytes",
-            "has_more": False, "next_offset": None,
-        }
-    _page_bounds(offset, limit, total=total, maximum=MAX_CONTENT_PAGE_BYTES, minimum=4)
+        return {identity_key: commit_oid, **metadata, "type": "bytes"}
+    _page_bounds(offset, total=total)
     with path.open("rb") as stream:
         stream.seek(offset)
         data = stream.read(limit + 1)
@@ -132,7 +129,7 @@ def file_payload(
         identity_key: commit_oid,
         **metadata,
         "type": "text",
-        **_content_page(data, offset=offset, total=total, limit=limit),
+        **_content_page(data, offset=offset, limit=limit),
     }
 
 
@@ -141,12 +138,12 @@ def candidate_diff_payload(
     base_commit_oid: str | None, offset: int, limit: int,
 ) -> dict[str, object]:
     raw = _commit_diff(repository, base_commit_oid, candidate_commit_oid)
-    _page_bounds(offset, limit, total=len(raw), maximum=MAX_CONTENT_PAGE_BYTES, minimum=4)
+    _page_bounds(offset, total=len(raw))
     return {
         "candidate_commit_oid": candidate_commit_oid,
         "base_commit_oid": base_commit_oid,
         "total_bytes": len(raw),
-        **_content_page(raw[offset:offset + limit + 1], offset=offset, total=len(raw), limit=limit),
+        **_content_page(raw[offset:offset + limit + 1], offset=offset, limit=limit),
     }
 
 
@@ -159,7 +156,7 @@ def _file_summary(root: Path, relative_path: str) -> dict[str, object]:
     }
 
 
-def _content_page(data: bytes, *, offset: int, total: int, limit: int) -> dict[str, object]:
+def _content_page(data: bytes, *, offset: int, limit: int) -> dict[str, object]:
     end = min(len(data), limit)
     if data and data[0] & 0b1100_0000 == 0b1000_0000:
         raise ValueError("offset splits a UTF-8 code point")
@@ -170,16 +167,12 @@ def _content_page(data: bytes, *, offset: int, total: int, limit: int) -> dict[s
         "encoding": "utf-8",
         "offset": offset,
         "content_bytes": end,
-        "has_more": offset + end < total,
-        "next_offset": offset + end if offset + end < total else None,
     }
 
 
-def _page_bounds(offset: int, limit: int, *, total: int, maximum: int, minimum: int = 1) -> None:
+def _page_bounds(offset: int, *, total: int) -> None:
     if offset > total:
         raise ValueError("offset exceeds the content length")
-    if not minimum <= limit <= maximum:
-        raise ValueError(f"limit must be between {minimum} and {maximum}")
 
 
 def _source_files(root: Path) -> list[str]:
@@ -262,12 +255,11 @@ def _quoted_path(path: str) -> str:
 
 
 __all__ = [
-    "Page",
     "candidate_diff_payload",
     "file_list_payload",
     "file_payload",
+    "job_detail_payload",
     "job_payload",
-    "normalize_relative_path",
     "package_payload",
     "receipt",
 ]

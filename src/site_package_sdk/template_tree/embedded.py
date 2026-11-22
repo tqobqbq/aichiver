@@ -578,13 +578,12 @@ class _JsonProjector:
     def __init__(
         self,
         source: str,
-        paths: set[str] | None = None,
         *,
-        targets: tuple[ProjectionTarget, ...] | None = None,
+        targets: tuple[ProjectionTarget, ...],
     ) -> None:
         self.source = source
         self.length = len(source)
-        self.targets = dict(targets) if targets is not None else {_parse_path(path): path for path in paths or set()}
+        self.targets = dict(targets)
         self.target_prefixes = _target_prefixes(self.targets)
         self.out: dict[str, object] = {}
 

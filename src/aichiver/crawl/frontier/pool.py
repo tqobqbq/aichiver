@@ -1,11 +1,10 @@
-"""Resident frontier and periodic coordinator over one executor."""
+"""Resident capture, frontier and periodic coordinator over one executor."""
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import nullcontext
 from threading import Condition, RLock
 from typing import TypeVar
 
@@ -19,7 +18,7 @@ _T = TypeVar("_T")
 
 
 class CrawlPool:
-    """Coordinate frontier and periodic work with disposable DB sessions.
+    """Coordinate explicit captures, frontier and periodic work with disposable DB sessions.
 
     Selection stays on the coordinator thread. Each selected URL runs in a
     shared executor with a fresh session; periodic polls use the same executor
@@ -33,15 +32,15 @@ class CrawlPool:
         session_factory: Callable[[], Session],
         workers: int = 4,
         idle_sleep_seconds: float = 0.05,
-        periodic_runner: PeriodicTaskRunner | None = None,
+        periodic_runner: PeriodicTaskRunner,
         periodic_workers: int = 1,
         periodic_poll_seconds: float = 1.0,
-        capture_requests: CaptureRequestRunner | None = None,
+        capture_requests: CaptureRequestRunner,
     ) -> None:
         self.runner = runner
         self.workers = workers
         self.periodic_runner = periodic_runner
-        self.periodic_workers = periodic_workers if periodic_runner is not None else 0
+        self.periodic_workers = periodic_workers
         self._session_factory = session_factory
         self._idle_sleep_seconds = idle_sleep_seconds
         self._periodic_poll_seconds = periodic_poll_seconds
@@ -59,11 +58,15 @@ class CrawlPool:
                     raise TimeoutError("operator deadline expired waiting for resident work")
                 self._idle.wait(remaining)
 
-    def crawl(self, *, stop_requested: Callable[[], bool], control_lock: RLock | None = None) -> None:
+    def crawl(
+        self, *, stop_requested: Callable[[], bool], control_lock: RLock,
+        background_crawl_enabled: bool = True,
+    ) -> None:
         """Dispatch until stopped; a worker failure ends the call after draining.
 
         The control lock covers selection and dispatch only; execution and
-        settlement never wait while holding it.
+        settlement never wait while holding it. Explicit requests also retry in
+        manual mode, without dispatching periodic or frontier work.
         """
 
         frontier: set[Future] = set()
@@ -72,25 +75,25 @@ class CrawlPool:
         next_capture_poll = 0.0
         next_poll = 0.0
         failures: list[BaseException] = []
-        executor = ThreadPoolExecutor(max_workers=self.workers + self.periodic_workers + (self.capture_requests is not None))
+        executor = ThreadPoolExecutor(max_workers=self.workers + self.periodic_workers + 1)
         try:
             while not stop_requested():
-                if control_lock is None or control_lock.acquire(blocking=False):
+                if control_lock.acquire(blocking=False):
                     try:
-                        if self.capture_requests is not None and not captures and time.monotonic() >= next_capture_poll:
+                        if not captures and time.monotonic() >= next_capture_poll:
                             next_capture_poll = time.monotonic() + self._periodic_poll_seconds
                             captures.add(self._submit(executor, self.capture_requests.run_next_due))
-                        if len(periodic) < self.periodic_workers and time.monotonic() >= next_poll:
-                            next_poll = time.monotonic() + self._periodic_poll_seconds
-                            periodic.add(self._submit(executor, self.periodic_runner.run_next_due))
-                        while len(frontier) < self.workers and not stop_requested():
-                            selection = self._in_session(self.runner.reserve_next)
-                            if selection is None:
-                                break
-                            frontier.add(self._submit(executor, self.runner.execute, selection))
+                        if background_crawl_enabled:
+                            if len(periodic) < self.periodic_workers and time.monotonic() >= next_poll:
+                                next_poll = time.monotonic() + self._periodic_poll_seconds
+                                periodic.add(self._submit(executor, self.periodic_runner.run_next_due))
+                            while len(frontier) < self.workers and not stop_requested():
+                                selection = self._in_session(self.runner.reserve_next)
+                                if selection is None:
+                                    break
+                                frontier.add(self._submit(executor, self.runner.execute, selection))
                     finally:
-                        if control_lock is not None:
-                            control_lock.release()
+                        control_lock.release()
                 if not frontier and not periodic and not captures:
                     time.sleep(self._idle_sleep_seconds)
                     continue
@@ -117,7 +120,7 @@ class CrawlPool:
                 failure for future in frontier | periodic | captures if (failure := future.exception()) is not None
             )
             try:
-                with control_lock or nullcontext():
+                with control_lock:
                     self._in_session(self.runner.flush)
             except BaseException as failure:
                 failures.append(failure)

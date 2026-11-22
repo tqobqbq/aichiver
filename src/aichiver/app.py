@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
@@ -24,7 +24,7 @@ from aichiver.crawl.frontier.runner import FrontierRunner
 from aichiver.crawl.periodic.runner import PeriodicTaskRunner
 from aichiver.crawl.capture_requests import CaptureRequestRunner
 from aichiver.authoring.runtime_failures import runtime_failure_handler
-from aichiver.authoring.runtime_failure_batches import enqueue_due_package_zero_failures
+from aichiver.authoring.runtime_failure_batches import enqueue_due_package_zero_failures, package_zero_failure_delay
 from aichiver.crawl.learning.keyword_matcher import TopicKeywordMatcherRuntime
 from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
 from aichiver.crawl.learning.review import TopicReviewService
@@ -32,10 +32,10 @@ from aichiver.crawl.learning.runtime import (
     CoordinatorLearningRuntime,
     build_coordinator_learning_runtime,
 )
-from aichiver.capture.politeness.postgres import PostgresApexThrottle
 from aichiver.db.session import build_session_factory
-from aichiver.learning.discovery.policy import TopicLearningPolicy
-from aichiver.learning.topic.profile import load_topic_profile
+from aichiver.crawl.learning.label_sampler import LabelSampler
+from aichiver.learning.policy import TopicLearningPolicy
+from aichiver.learning.topic.profile import TopicProfile, load_topic_profile
 from aichiver.learning.scheduling import (
     RoundThresholdController, ThresholdParameters, UrgencyParameters,
     UrlUrgencyState, fetch_urgency,
@@ -52,7 +52,7 @@ from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.routing import RouteReader
 from aichiver.packages.factory import (
-    HostResources, build_host_resources, production_environment_factory,
+    HostResources, build_apex_throttle, build_host_resources, production_environment_factory,
 )
 from aichiver.packages.source.current import CurrentReleaseReader
 from aichiver.packages.source.exports import CommitExportStore
@@ -60,6 +60,7 @@ from aichiver.packages.source.repository import PackageRepository
 from aichiver.packages.source.workspaces import CandidateWorkspaceStore
 
 if TYPE_CHECKING:
+    from aichiver.authoring.review_preview import CandidatePreviewManager
     from aichiver.authoring.service import AuthoringService
     from aichiver.packages.console.service import SiteAiConsoleService
     from aichiver.authoring.jobs import WorkflowService
@@ -85,9 +86,11 @@ class AppResources:
     coordinator: ResidentCoordinator
     script_resources: HostResources
     topic_review: TopicReviewService
-    stream_learning: object | None = None
+    label_sampler: LabelSampler | None = None
     keyword_matcher: TopicKeywordMatcherRuntime | None = None
     topic_page_label_provider: LLMPageLabelProvider | None = None
+    console_only: bool = False
+    candidate_previews: CandidatePreviewManager | None = None
     # Display-only operator counts; never consulted by a decision path.
     display_counts: DisplayCountsCache = field(default_factory=DisplayCountsCache)
     _closed: bool = False
@@ -103,16 +106,18 @@ class AppResources:
         cleanups = [
             self.coordinator.request_stop, self.workflow.request_stop,
         ]
-        if self.stream_learning is not None:
-            cleanups.append(self.stream_learning.request_stop)
+        if self.label_sampler is not None:
+            cleanups.append(self.label_sampler.request_stop)
         if self.topic_page_label_provider is not None:
             cleanups.append(self.topic_page_label_provider.close)
+        if self.candidate_previews is not None:
+            cleanups.append(self.candidate_previews.close)
         cleanups.extend([
             self.package_runtime.close, self.coordinator.stop, self.workflow.close,
             self.authoring.close,
         ])
-        if self.stream_learning is not None:
-            cleanups.append(self.stream_learning.close)
+        if self.label_sampler is not None:
+            cleanups.append(self.label_sampler.close)
         cleanups.extend([
             self.learning.close, self.script_resources.close, self.leadership.close, self.engine.dispose,
         ])
@@ -126,7 +131,7 @@ class AppResources:
 
     def status_snapshot(self) -> dict[str, object]:
         return {
-            "state": "stopped" if self._closed else "ready",
+            "console_only": self.console_only,
             "package_runtime": self.package_runtime.status_snapshot(),
             "coordinator": self.coordinator.status_snapshot(),
             "learning": self.learning.status_snapshot(),
@@ -163,31 +168,36 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         exports = CommitExportStore(layout, repository)
         workspaces = CandidateWorkspaceStore(layout)
         current = CurrentReleaseReader(layout, exports, sessions)
-        keyword_matcher = None
         try:
-            keyword_matcher = TopicKeywordMatcherRuntime(
-                load_topic_profile(settings),
-                checkpoint_path=Path(settings.learning_checkpoint_dir) / "lexicon.json",
-            )
-        except Exception:
-            # A missing profile disables keyword features; an unreadable
-            # vocabulary keeps the profile-only snapshot until the next review.
-            _LOG.exception("Keyword matcher unavailable")
+            topic_profile = load_topic_profile(settings)
+        except (OSError, ValueError) as exc:
+            topic_profile = exc
+            _LOG.exception("Topic profile unavailable")
+        keyword_matcher = None
+        if isinstance(topic_profile, TopicProfile):
+            try:
+                keyword_matcher = TopicKeywordMatcherRuntime(
+                    topic_profile,
+                    checkpoint_path=Path(settings.learning_checkpoint_dir) / "lexicon.json",
+                )
+            except Exception:
+                _LOG.exception("Keyword matcher unavailable")
 
         script_resources = build_host_resources(session_factory=sessions, layout=layout, settings=settings)
         cleanup.callback(script_resources.close)
         topic_review = TopicReviewService(storage=script_resources.storage)
+        if keyword_matcher is not None:
+            topic_review.bind_term_label(keyword_matcher.observe_term_label)
 
         learning = build_coordinator_learning_runtime(
             checkpoint_dir=settings.learning_checkpoint_dir,
             checkpoint_every_updates=settings.learning_checkpoint_every_updates,
-            keyword_matcher_snapshot=None if keyword_matcher is None else keyword_matcher.snapshot,
+            encoder_dir=settings.page_encoder_dir,
+            profile=topic_profile if isinstance(topic_profile, TopicProfile) else None,
+            lexicon=keyword_matcher,
         )
         cleanup.callback(learning.close)
-        throttle = PostgresApexThrottle(
-            engine=engine, windows=settings.crawl_apex_rate_limit_windows,
-            lock_timeout_seconds=settings.crawl_apex_rate_limit_lock_timeout_seconds,
-        )
+        throttle = build_apex_throttle(engine, settings)
         runtime = PackageRuntime(
             current.current,
             route_reader=RouteReader(sessions),
@@ -196,12 +206,13 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
                 script_resources, learning=learning, throttle=throttle,
             ),
             pycache=layout.pycache,
+            diagnostics_path=layout.pycache.parent / "runtime-diagnostics.jsonl",
         )
         cleanup.callback(runtime.close)
         frontier = FrontierRunner(
             package_runtime=runtime, session_factory=sessions, leadership=leadership,
             min_sweep_interval_seconds=settings.sweep_min_round_interval_seconds,
-            sweep_policy=_frontier_sweep_policy(learning.policy), fast_feedback=learning,
+            **_frontier_policy(learning.policy),
         )
         periodic = PeriodicTaskRunner(package_runtime=runtime, leadership=leadership)
         capture_requests = CaptureRequestRunner(runtime)
@@ -209,61 +220,56 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
             capture_requests.recover(db)
         frontend_storage = FrontendReleaseStorage(layout.frontend_releases)
         frontend = FrontendRuntime(
-            package_runtime=runtime, package_zero=current.package_zero(), storage=frontend_storage,
+            package_zero=current.package_zero(), storage=frontend_storage,
         )
 
-        @contextmanager
-        def session_scope():
-            with sessions() as session:
-                yield session
-
         authoring, preflight = build_authoring_service(
-            session_scope=session_scope, exports=exports, layout=layout, settings=settings,
+            session_scope=sessions, exports=exports, layout=layout, settings=settings,
+            topic_profile=topic_profile,
         )
         cleanup.callback(authoring.close)
         page_label_provider = None
         if keyword_matcher is not None:
             page_label_provider = LLMPageLabelProvider(
-                config=authoring.llm_config, vocabulary=keyword_matcher.base_snapshot,
+                vocabulary=keyword_matcher.base_snapshot,
                 authoring_cgroup_root=authoring_cgroups,
-                timeout_seconds=settings.site_ai_turn_timeout_seconds,
                 executor=authoring.executor,
                 concurrency=lambda: authoring.executor.policy().concurrency.labeling,
                 usage_log=layout.state_root / "label-usage.jsonl",
             )
             cleanup.callback(page_label_provider.close)
-        from aichiver.crawl.learning.stream import FastFeedbackLearner
-
-        stream_learning = None
-        if learning.mode.updates:
-            stream_learning = FastFeedbackLearner(
-                learning=learning, matcher=keyword_matcher, review=topic_review,
-                sessions=sessions, provider=page_label_provider,
+            if settings.console_only:
+                page_label_provider.close()
+        label_sampler = None
+        if learning.enabled and page_label_provider is not None and not settings.console_only:
+            label_sampler = LabelSampler(
+                learning=learning, review=topic_review, sessions=sessions, provider=page_label_provider,
+                policy=learning.policy.labeling,
                 checkpoint_path=Path(settings.learning_checkpoint_dir) / "sampling.json",
             )
 
-            def close_stream_on_startup_failure() -> None:
-                stream_learning.request_stop()
+            def close_sampler_on_startup_failure() -> None:
+                label_sampler.request_stop()
                 try:
-                    if page_label_provider is not None:
-                        page_label_provider.close()
+                    page_label_provider.close()
                 finally:
-                    stream_learning.close()
+                    label_sampler.close()
 
-            cleanup.callback(close_stream_on_startup_failure)
-            topic_review.bind_online_label(stream_learning.observe_label)
-        learning.bind_stream_learning(
-            observer=None if stream_learning is None else stream_learning.observe_fast,
-            lexicon=keyword_matcher,
-            status=None if stream_learning is None else stream_learning.status_snapshot,
-        )
-        if keyword_matcher is not None:
-            keyword_matcher.bind_terms_changed(learning.sync_lexicon_features)
+            cleanup.callback(close_sampler_on_startup_failure)
+            learning.bind_page_observer(label_sampler.offer, status=label_sampler.status_snapshot)
+        topic_review.bind_online_label(learning.record_page_label)
+        from aichiver.authoring.review_preview import CandidatePreviewManager
+        previews = CandidatePreviewManager(root=authoring.audit_root / "review-previews", settings=settings, sessions=sessions)
+        cleanup.callback(previews.close)
         workflow = WorkflowService(
-            session_scope=session_scope, package_runtime=runtime, workspaces=workspaces,
+            session_scope=sessions, package_runtime=runtime, workspaces=workspaces,
             repository=repository, exports=exports, frontend_storage=frontend_storage,
             generator=authoring,
             execution_policy=lambda: authoring.executor.policy(),
+            candidate_validator=previews.validate,
+            queue_capacity=settings.site_ai_llm_queue_capacity,
+            queue_low_watermark=settings.site_ai_llm_queue_low_watermark,
+            sweep_batch_size=settings.site_ai_llm_sweep_batch_size,
         )
         cleanup.callback(workflow.close)
         console = SiteAiConsoleService(layout=layout, exports=exports, workflow=workflow)
@@ -275,8 +281,8 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         coordinator = ResidentCoordinator(
             pool, workflow,
             background_crawl_enabled=settings.background_crawl_enabled,
-            reconcile_interval_seconds=settings.site_ai_workflow_reconcile_interval_seconds,
             runtime_failure_flush=lambda: enqueue_due_package_zero_failures(sessions),
+            runtime_failure_delay=lambda: package_zero_failure_delay(sessions),
         )
         resources = AppResources(
             engine=engine, session_factory=sessions, leadership=leadership,
@@ -285,10 +291,12 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
             learning=learning, authoring=authoring, authoring_preflight=preflight,
             workflow=workflow, console=console, coordinator=coordinator,
             keyword_matcher=keyword_matcher,
-            stream_learning=stream_learning,
+            label_sampler=label_sampler,
             topic_page_label_provider=page_label_provider,
             script_resources=script_resources,
             topic_review=topic_review,
+            console_only=settings.console_only,
+            candidate_previews=previews,
         )
         cleanup.pop_all()
         return resources
@@ -308,7 +316,11 @@ def create_serve_application(
             raise
         application.state.resources = resources
         try:
-            resources.coordinator.start()
+            if resources.console_only:
+                resources.coordinator.request_stop()
+                resources.workflow.request_stop()
+            else:
+                resources.coordinator.start()
             yield
         finally:
             close = asyncio.create_task(asyncio.to_thread(resources.close))
@@ -333,9 +345,10 @@ async def _settle(task: asyncio.Task):
                 return task.result()
 
 
-def _frontier_sweep_policy(policy: TopicLearningPolicy) -> FrontierSweepPolicy | None:
-    if not policy.mode.gates_sweep:
-        return None
+def _frontier_policy(policy: TopicLearningPolicy | None) -> dict[str, object]:
+    """Frontier runner keywords; without a policy every URL is fetched and recrawled."""
+    if policy is None:
+        return {}
     sweep = policy.sweep
     urgency_parameters = UrgencyParameters(
         urgency_max=URGENCY_MAX, interest_floor=sweep.interest_floor,
@@ -359,12 +372,16 @@ def _frontier_sweep_policy(policy: TopicLearningPolicy) -> FrontierSweepPolicy |
             considered_count=stats.considered_count, selected_count=stats.selected_count,
         ).next_threshold(threshold_parameters)
 
-    return FrontierSweepPolicy(
-        urgency_policy_state=policy.urgency_policy_state,
-        threshold_initial=sweep.threshold_initial, fetch_urgency=urgency, next_threshold=next_threshold,
-    )
+    return {
+        "sweep_policy": FrontierSweepPolicy(
+            urgency_policy_state=sweep.exact_state, threshold_initial=sweep.threshold_initial,
+            fetch_urgency=urgency, next_threshold=next_threshold,
+        ),
+        "new_lane_restart_seconds": policy.frontier.new_lane_restart_seconds,
+        "recrawl_share": policy.frontier.recrawl_share,
+    }
 
 
 app = create_serve_application()
 
-__all__ = ["AppResources", "app", "build_app_resources", "create_serve_application", "require_single_worker"]
+__all__ = ["AppResources", "app", "build_app_resources", "create_serve_application"]

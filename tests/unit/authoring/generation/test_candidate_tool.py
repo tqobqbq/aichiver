@@ -34,6 +34,19 @@ def test_sdk_reference_uses_current_host_signatures_and_function_contracts() -> 
     assert "periodic.list" in sdk_reference("periodic")["interfaces"]
 
 
+@pytest.mark.parametrize("topic", ["types", "types.FetchedResponse", "db.execute", "archive.store"])
+def test_sdk_help_reflects_records_once_per_topic(monkeypatch, topic) -> None:
+    from unittest.mock import Mock
+
+    from aichiver.authoring import sdk_reference as reference
+
+    expected = reference.sdk_reference(topic)
+    reflect = Mock(wraps=reference._record_types)
+    monkeypatch.setattr(reference, "_record_types", reflect)
+    assert reference.sdk_reference(topic) == expected
+    reflect.assert_called_once_with()
+
+
 def test_sdk_help_describes_host_owned_return_records_without_importing_them() -> None:
     from aichiver.authoring.sdk_reference import sdk_reference
 
@@ -45,9 +58,29 @@ def test_sdk_help_describes_host_owned_return_records_without_importing_them() -
     assert "without importing host code" in record["semantics"]
     # Other public result records follow the same mechanism, rather than a
     # special case for the record encountered in the experiment.
-    assert "types.PageRewardObservation" in sdk_reference("types.PageRewardObservation")["interfaces"]
+    assert "types.LearningPrediction" in sdk_reference("types.LearningPrediction")["interfaces"]
     with pytest.raises(ValueError, match="available:.*PeriodicPlanView"):
         sdk_reference("types.MissingRecord")
+
+
+def test_function_help_is_focused_and_includes_direct_input_and_output_records() -> None:
+    from aichiver.authoring.sdk_reference import sdk_reference
+
+    get = sdk_reference("http.get")
+    assert "types.FetchedResponse.decoded_body" in get["types"]
+    assert "RateLimitDeferred" in get["details"]["http.get"]
+    assert "sameSite" not in json.dumps(get)
+    assert "sameSite" in sdk_reference("http.set_cookies")["details"]["http.set_cookies"]
+    assert "capacity_in_cost_units" not in json.dumps(get)
+    assert "types.ArchiveStoreResult" in sdk_reference("archive.store")["types"]
+    assert "types.FetchedResponse" in sdk_reference("archive.store")["types"]
+    assert "types.PeriodicPlanView" in sdk_reference("periodic.register")["types"]
+    assert "types.SqlResult" in sdk_reference("db.execute")["types"]
+    assert sdk_reference("site.process_url")["interfaces"]["site.process_url"].startswith("async ")
+    # Shared contracts stay intact until their rules have moved to function help.
+    assert "failed Capture can have no body" in sdk_reference("archive.read")["semantics"]
+    assert "not routed yet" in sdk_reference("urls.submit_discovered")["semantics"]
+    assert "PeriodicResult.deferred" in sdk_reference("periodic.register")["semantics"]
 
 
 def test_auth_help_exposes_storage_types_and_local_login_callbacks() -> None:
@@ -65,15 +98,23 @@ def test_auth_help_exposes_storage_types_and_local_login_callbacks() -> None:
     assert "has_password:" in sdk_reference("types.AccountInfo")["interfaces"]["types.AccountInfo"]
     for method in ("http.get_cookies", "http.set_cookies"):
         assert "proxy_route:" in sdk_reference(method)["interfaces"][method]
+    login = sdk_reference("auth.ensure_login")
+    assert "async def ensure_account" in login["details"]["auth.ensure_login"]
+    assert "types.Credentials" in login["types"]
+    assert "async def ensure_account" not in json.dumps(sdk_reference("auth.get_credentials"))
+    assert "registrable domains" in sdk_reference("submission")["semantics"]
 
 
-def _run(candidate: Path) -> subprocess.CompletedProcess[str]:
+def _run(candidate: Path, *args: str, package_id: int | None = 1) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     environment["AICHIVER_CANDIDATE_ROOT"] = str(candidate)
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment.pop("AICHIVER_TARGET_PACKAGE_ID", None)
+    if package_id is not None:
+        environment["AICHIVER_TARGET_PACKAGE_ID"] = str(package_id)
     environment.pop("PYTHONPATH", None)
     return subprocess.run(
-        [sys.executable, str(SCRIPT)],
+        [sys.executable, str(SCRIPT), *args],
         cwd=REPO_ROOT,
         env=environment,
         text=True,
@@ -97,13 +138,20 @@ def test_candidate_tool_checks_entry_files_without_executing_package_code(tmp_pa
         encoding="utf-8",
     )
 
-    completed = _run(candidate)
+    completed = _run(candidate, package_id=0)
     payload = json.loads(completed.stdout)
 
     assert completed.returncode == 0
     assert completed.stderr == ""
-    assert payload == {"status": "ok", "frontend": None, "site_notes": False}
+    assert payload["status"] == "ok"
+    assert payload["phase"] == "structure"
+    assert payload["validation_scope"] == "structure"
+    assert payload["not_covered"] == []
+    assert payload["frontend"] is None and payload["site_notes"] is False
     assert not list(candidate.rglob("__pycache__"))
+    missing_notes = _run(candidate)
+    assert missing_notes.returncode == 1
+    assert "SITE_NOTES.md" in json.loads(missing_notes.stdout)["error"]["message"]
     (candidate / "SITE_NOTES.md").write_text("# Notes\n", encoding="utf-8")
     assert json.loads(_run(candidate).stdout)["site_notes"] is True
 
@@ -115,7 +163,7 @@ def test_candidate_tool_checks_entry_files_without_executing_package_code(tmp_pa
         ("parsers/content.py", "return None\n"),
     ],
 )
-def test_candidate_tool_reports_python_compile_errors(
+def test_candidate_tool_defers_python_syntax_checks_to_runtime(
     tmp_path: Path, filename: str, source: str,
 ) -> None:
     candidate = tmp_path / "candidate"
@@ -133,16 +181,13 @@ def test_candidate_tool_reports_python_compile_errors(
     broken.parent.mkdir(parents=True, exist_ok=True)
     broken.write_text(source, encoding="utf-8")
 
-    completed = _run(candidate)
+    completed = _run(candidate, package_id=0)
     payload = json.loads(completed.stdout)
 
-    assert completed.returncode == 1
+    assert completed.returncode == 0
     assert completed.stderr == ""
-    assert payload["status"] == "error"
-    assert payload["error_type"] == "SyntaxError"
-    assert Path(filename).name in payload["message"]
-    assert "line 1" in payload["message"]
-    assert "Traceback" not in completed.stdout
+    assert payload["status"] == "ok"
+    assert payload["validation_scope"] == "structure"
     assert not list(candidate.rglob("__pycache__"))
 
 
@@ -158,6 +203,63 @@ def test_candidate_tool_returns_bounded_json_error_without_traceback(
     assert completed.returncode == 1
     assert completed.stderr == ""
     assert payload["status"] == "error"
-    assert payload["error_type"] == "ValueError"
-    assert "router.py" in payload["message"]
+    assert payload["error"]["type"] == "PackageContractError"
+    assert "router.py" in payload["error"]["message"]
     assert "Traceback" not in completed.stdout
+
+
+def test_api_can_query_multiple_topics_without_a_candidate_or_target(tmp_path: Path) -> None:
+    result = _run(tmp_path / "absent", "--api", "site", "lifecycle", "db", package_id=None)
+    assert result.returncode == 0, result.stderr
+    assert [item["topic"] for item in json.loads(result.stdout)["references"]] == ["site", "lifecycle", "db"]
+    assert _run(tmp_path / "absent", "--api", package_id=None).returncode == 0
+    unknown = _run(tmp_path / "absent", "--api", "unknown", package_id=None)
+    assert unknown.returncode == 1
+    payload = json.loads(unknown.stdout)
+    assert payload["validation_scope"] == "api"
+    assert payload["not_covered"] == []
+
+
+def test_checks_require_the_host_bound_target(tmp_path: Path) -> None:
+    result = _run(tmp_path, package_id=None)
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert payload["phase"] == "configuration"
+    assert "AICHIVER_TARGET_PACKAGE_ID" in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_validate_uses_bound_target_and_shared_report(tmp_path: Path, monkeypatch, capsys, failed) -> None:
+    from aichiver.authoring import candidate_validation
+    from aichiver.packages.contracts import PackageCallFailed, ValidationError, ValidationReport
+    from scripts import site_ai_authoring_candidate_tool as tool
+
+    (tmp_path / "router.py").write_text("def select(*args): return None\n")
+    (tmp_path / "lifecycle.py").write_text("def prepare(): pass\ndef trial(): pass\n")
+    (tmp_path / "SITE_NOTES.md").write_text("# Notes\n")
+    report = ValidationReport(
+        0.125, {"db.execute": 2}, phase="trial" if failed else "complete",
+        stages={"prepare": {"db.execute": 1}, "trial": {"db.execute": 1}},
+        error=ValidationError("AssertionError", "wrong entity", "lifecycle.py:12") if failed else None,
+    )
+    def validate(root, package_id, settings):
+        assert root == tmp_path and package_id == 37
+        if failed:
+            error = PackageCallFailed("runtime_error", "wrong entity", "full internal traceback")
+            error.validation_report = report
+            raise error
+        return report
+    monkeypatch.setattr(candidate_validation, "validate_candidate", validate)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--validate"])
+    for name, value in {
+        "AICHIVER_CANDIDATE_ROOT": str(tmp_path), "AICHIVER_TARGET_PACKAGE_ID": "37",
+        "AICHIVER_AUTHORING_VALIDATION_SETTINGS_JSON": "{}",
+        "AICHIVER_DATABASE_URL": "postgresql+psycopg://localhost/unused",
+        "AICHIVER_ARTIFACT_PACKFILE_ROOT": str(tmp_path / "packfiles"),
+        "AICHIVER_SITE_AI_AUTHORING_PROXY_POOL_JSON": '{"routes":[]}',
+    }.items():
+        monkeypatch.setenv(name, value)
+    assert tool.main() == int(failed)
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert json.loads(output.out) == report.as_dict()

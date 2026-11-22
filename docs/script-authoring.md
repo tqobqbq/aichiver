@@ -53,8 +53,8 @@ GET 的 url_id 指向 GetUrl，POST 的 url_id 指向 PostUrl，不能混用两�
 [设计原则 §2](../scripts/site_packages/knowledge/script-design-principles.md#2-外部命令与内部任务)。
 处理结果使用 `completed(*capture_refs)`、`skipped(reason_code)`、`failed(error_kind)`
 或 `deferred(reason_code, retry_after_seconds=...)`；`captures` 可携带已保存的归档引用，延期时也可保留部分结果。
-页面 reward 观察通过 `urls.stage_page_reward_observation(...)` 单独提交，不作为 `completed` 的参数。
-预测通过 `learning.predict_page` 取得，链接通过 `urls.submit_discovered_html` 或 `urls.submit_many` 提交。
+页面价值估计通过 `urls.stage_page_prediction(...)` 单独提交，不作为 `completed` 的参数。
+预测通过 `learning.predict_page(document)` 取得，链接通过 `urls.submit_discovered` 或 `urls.submit_many` 提交。
 把评分或链接放进最终返回值不会触发这些操作；`None` 不是 process_url 的成功结果。
 
 `completed()` 表示处理成功，不要求抓取 selected URL 的 HTML 壳：脚本可以只请求业务 API、解析并存入业务表。
@@ -63,7 +63,9 @@ processing 与 selected GET 的 fetch observation 相互独立。`urls.stage_fet
 
 `DefaultSiteScript` 构造请求、fetch、archive 后执行 response postprocess；
 `archive.store(..., if_changed=True)` 复用未变化的成功 Capture，失败尝试仍独立记录。
-默认流程的通用解析、页面特征与链接发现由宿主处理。专用脚本自行完成业务步骤和所需 SDK 提交。
+默认流程把响应交给宿主的线性 `process_page`：网页种类判断、解码、读取 learning lineage、按需观察页面价值，
+再提取 references 并一次提交发现。价值观察的状态/challenge/证据检查不替代链接发现；宿主不再提供另一套可变 hook/state 流程。
+专用脚本自行完成业务步骤和所需 SDK 提交；不返回待分析网页时，宿主不会补抓或补做 HTML 分析。
 特化处理需要哪些解析、价值评估和链接发现，以注入的 [脚本设计原则](../scripts/site_packages/knowledge/script-design-principles.md) 为准。
 每个脚本对象持有自己的 `HookChain`，可按证据替换、增删 hook。hook 签名为 `hook(script, state)`，
 返回 `UrlProcessState` 继续，或 skipped/deferred/failed 提前结束；
@@ -71,14 +73,15 @@ processing 与 selected GET 的 fetch observation 相互独立。`urls.stage_fet
 
 ## 常驻进程、统一 SDK 与事务
 
-每个 package 有一个常驻 Cell 和事件循环。`router.py` 可声明正整数 `PROCESS_URL_CONCURRENCY`（默认 1），
-宿主按 FIFO 启动最多该数量的 `process_url`，其他写调用排队；periodic 与 frontend action 独占执行。
-render、admission 与 frontend.read 是只读入口，不排队，可与任何调用并行，只能读取数据。
+每个 package 至多一个常驻 Cell 和事件循环。`router.py` 可声明正整数 `PROCESS_URL_CONCURRENCY`（默认 1），
+宿主按 FIFO 启动最多该数量的 `process_url`；periodic 与 frontend action 独占写执行位，后来的写调用不能越过队首等待者。
+render、admission 与 frontend.read 是只读入口，不进入写 FIFO、不占用写并发额度，可与读写调用并行，约定只能读取数据。
+只读入口仍经过 Cell 启动协调、路由检查、取消和清理，不是另一个 Runtime，也不新增数据库只读权限或 rollback-only 规则。
 每个并发 asyncio 任务拥有独立的宿主 Session、事务与取消信号；连接池共享，子任务共用本次入口的临时目录。
 调用上限不限制脚本内部的子任务数，内部并发按需另外限制，使用 TaskGroup 等等待全部子任务结束。
 异步入口使用 `from site_package_sdk.aio import http, db, archive`，以 `await http.get(...)`、
 `await db.execute(...)` 和 `async with db.transaction():` 调用；同步入口仍可使用普通 SDK。
-validation/prepare/admission 的 SDK 工作在入口任务中顺序执行，保留 validation 整体回滚和 prepare 原子提交。
+validation/prepare/admission 的 SDK 工作在入口任务中顺序执行，保留 validation 业务事务整体回滚和 prepare 业务事务原子提交。
 运行期 package 代码确定性执行，不调用 LLM。
 
 没有 `ctx`。宿主能力全部是 SDK 模块函数，自动作用于当前调用：
@@ -114,6 +117,8 @@ count = db.scalar(
 ### 跨调用状态
 
 多账号凭据与 Cookie 使用 `site_package_sdk.auth`（协程使用 `site_package_sdk.aio.auth`）。
+账号由 `(apex_domain_id, account_id)` 标识；`account_id` 是脚本选择的 `0..32767` 整数，默认 0，与登录用户名无关。
+优先使用本次 request 的主域 ID；没有现成 ID 时先调用 `urls.resolve_apex(url)`，auth 不接受域名字符串或文本账号别名。
 `--api auth` 是账户标识、存储、登录回调和验证事务语义的来源；
 [quickstart](site-ai-authoring-quickstart.md#account-storage-and-login-example) 给出检查页面元素、登录并复核的组合示例。
 平台只提供 SDK 与存储，账号管理界面和站点登录规则由 package 实现。
@@ -138,16 +143,19 @@ HTTP GET 接受 `headers`、`cookies`、`timeout_seconds`、`proxy_url`；POST �
 `json.loads(response.body)`，不是 `response.json()`。完整实现见
 [HTTP transport](../src/aichiver/infra/http.py)。
 
-自动和显式 process_url 的 SDK HTTP 遇到限流立即延期，释放 Cell，由调用方安排下次运行。
-其他入口仍可在 deadline 内进行可取消等待；限流不能继续时抛出
+自动和显式 process_url、periodic 的 SDK HTTP 遇到配额不足时不在调用内等待，抛出
 `from site_package_sdk import RateLimitDeferred`，延迟在 `exc.retry_after_seconds`。
-脚本应保留可续跑进度，并在适当的调用边界返回延期结果；不要把限速误记为源内容消失或抓取成功。
+其他入口仍可在 deadline 内进行可取消等待；限流不能继续时也使用这个异常。
+脚本应保留可续跑进度，并在适当的调用边界返回延期结果，释放本次执行位，由调用方安排下次运行；
+不要把限速误记为源内容消失或抓取成功。
 `http.get/post`、`browser.fetch`、`ProcessUrlRequest` 和默认 fetch hook 的 `FetchRequest`
 均支持 `proxy_route="NAME"`，从宿主同一代理池解析名称；`proxy_route="direct"`
 明确直连并忽略环境代理。不传代理参数也直连；`proxy_route` 与 `proxy_url` 不能同时传入。
 显式请求持久保存 POST 正文和下次尝试时间，等待或限流期间返回 HTTP 202。
 确认延期才自动重试；异常或进程中断后的 POST 不自动重放。特化脚本必须持久保存续跑进度，防止重复副作用。
-API 的完整 GET 处理与自动调度共用处理事实、主域计数和自动生成判断；仅归档不会被标记为完整处理成功。
+显式请求与自动调度都执行 `process_url(request)`，共用处理结果解释、主域计数和自动生成判断；只有 GET 写入 GET processing 状态。
+后续结算失败返回 `settlement_failed`，显式请求的持久 state 仍为 `failed`；这不表示此前已提交的归档或业务阶段被撤销。
+关闭后台 frontier/periodic 调度不停止显式请求的到期重试，也不放宽 POST 在结果不确定时不得自动重放的规则。
 
 SDK 模块内部就是显式声明，导入时不通信：
 
@@ -196,7 +204,9 @@ with db.transaction():
 块内仅允许 `db` 调用，不可嵌套；HTTP、归档等放在块外。SQL 错误必须先退出块完成回滚，再继续其他操作。
 异常、取消或返回值序列化失败只回滚当前未完成阶段，不能撤销此前成功的 SDK 调用。
 宿主接收完整返回值后确认本次调用结束；completed、skipped、deferred、render 都保留已提交进度。
-重试需要读回进度并使用幂等写入；不能把调用失败当作此前无效果。validation 仍整体回滚，prepare 与 activation 仍原子提交。
+重试需要读回进度并使用幂等写入；不能把调用失败当作此前无效果。validation 的业务事务整体回滚，prepare 与 activation 的业务及发布事实仍原子提交。
+主域身份解析独立提交，回滚后可能留下默认 Package 0 的中性域名行；它不创建 frontier URL、不触发生成，也不提前绑定候选包。
+HTTP 配额仍独立预约，账号、限速策略和业务数据仍随原有阶段或 validation 根事务提交/回滚。
 未处理的线上任务错误随后触发[整站暂停与 LLM 诊断](site-ai-package-runtime-contract.md#运行错误处置)，
 LLM 可提交修复，或在诊断 schema 允许时以 `resume` 和依据明确恢复未修改的原发布版；普通生成和候选验证修复不接受 `resume`。
 Discovery / Authoring 的未处理异常将类型与原因摘要保存到任务 `resolution`，列表和详情直接可见。
@@ -218,7 +228,7 @@ Discovery 输出 `action`、`package_id`、`apex_id` 和理由；`{"action":"wai
 不对旧平台结构在线补列。
 
 事务由宿主管理，通过 `db.transaction()` 分组，不发送原始 BEGIN/COMMIT/ROLLBACK。
-网络、文件、sequence、subprocess 和额外数据库连接的效果不随数据库回滚撤销。
+中性主域身份登记、网络配额、文件、sequence、subprocess 和额外数据库连接的效果不随业务数据库回滚撤销。
 
 `current.scratch()` 是本次调用的临时目录，调用结束即删除；`current.resources()` 是按 package 持久化的可写目录。
 提交源码中的 `resources/` 是不可变发布资产；可变文件写入 `current.resources()`。包自行处理这些文件的并发写入、原子替换、迁移和恢复。
@@ -236,9 +246,17 @@ SDK、静态文件检查和 validation rollback 都不是安全边界，绕过 S
 
 先使用当前 Capture 和有代表性的现场证据，再补齐不同内容族、分页、实体关系、更新语义与停止条件。
 `http`/`browser` 返回 typed `FetchedResponse`；HTTP status 是否有业务价值由 package 决定。
-默认 HTML discovery 解析 final URL 与有效 `<base>`，把整页 `HtmlLinkReference` 一次交给 `urls.submit_discovered_html`。
-该路径统一执行去重、按目标 package 批量 admission、learning 和持久化；需要自定义提交时使用 `urls.submit/submit_many`。
-Learning 特征使用默认提取器或正式 family/channel 编码，`FeatureVector` 不接受任意整数编号；页面与链接特征不能混用。
+默认 HTML discovery 解析 final URL 与有效 `<base>`，把整页 `DiscoveredLinkReference` 一次交给 `urls.submit_discovered`。
+该路径按出现顺序覆盖最新发现，统一执行目标 package admission、类型判定、主题准入、抓取分层和持久化。
+`DiscoveredLinkReference` 的 `kind` 为 page/resource/attachment，`source_percentile` 为来源页页面模型分位（0–1，模型未就绪时为 None），
+`anchor_text` 为链接文字，`presentation_dependency` 仅用于明确展示依赖的资源。来源分位低于剪枝线的网页链接只在
+锚文本或 URL 命中主题词、或被小比例随机探索选中时保留；资源/附件要求来源分位过线，附件门槛更高。
+不要把自动发现的链接改走 `urls.submit/submit_many` 绕过准入；后者用于显式业务提交。
+`FetchedResponse.url_kind` 与 `effective_mime_type` 是响应判定事实，原 `content_type` 和正文仍保留服务器响应。
+默认 HTTP hook 将 `skip_reason` 转为 skipped；自定义 HTTP 流程同样应检查它，不得把未获准的部分正文当作成功归档。
+资源/附件不进入页面标注与词表学习。
+浏览器 helper 返回渲染 DOM，可信脚本自建网络请求仍属于显式业务能力；本文的响应正文准入闸门作用于宿主 HTTP helper 的 selected GET。
+页面模型由宿主从解码正文编码，脚本不构造特征向量。
 URL score 更新使用 `get_states` 与 `update_scores(expected_score_version=...)`；遇到 `UrlScoreConflict` 使用其 current state。
 
 稳定、可查询的实体和关系优先放紧凑 SQL 表。文件存储优先采用契合站点的高效自建方案，适合时复用 Artifact/Capture，同一内容只保存一次，
@@ -279,7 +297,8 @@ def render(self, url, capture):
     return RenderResult(body=saved.body, media_type=saved.content_type, status_code=200)
 ```
 
-Render 同样按 SDK 阶段提交；不要假定 GET/render 自动只读或 rollback-only。
+Render 是只读入口约定，但事务机制仍与普通 live 调用一样按 SDK 阶段处理；宿主不另加只读权限检查或强制 rollback-only。
+脚本应只读取已存数据，不依赖绕过约定的写入，也不在未命中时回源。
 
 ## Lifecycle 与 Periodic
 
@@ -387,9 +406,6 @@ async function action(name, payload = {}) {
 }
 ```
 
-检查前端时使用实际物化后的路径和浏览器可见结果；语法检查或直接调用 Python 函数只验证各自的局部。
-`--api frontend.materialize_frontend` 给出实际物化函数的签名、导入路径和临时目录用法，无需读取实现。
-该函数只转换静态文件；若 read/action 使用替身，明确尚未验证的宿主连接。
 入口校验当前 revision，旧页面不能驱动新代码；package frontend 与 operator console 同源，只适合可信运维页面。
 
 ## Authoring、Notes 与审核
@@ -397,15 +413,24 @@ async function action(name, payload = {}) {
 Authoring 使用正式数据库 SQL、原 packfile、只读源码/SDK/知识、可写 candidate 及真实网络能力。
 其直接 SQL 提交和外部效果可早于 package review；Reject 不撤销这些效果。已有 URL/Capture 是观察证据，不是完整站点范围清单。
 先完成小而完整的路径，再按证据扩展；每次结构性修改运行 `python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL"`。
-该工具检查普通固定文件、frontend descriptor、Python 语法与 `SITE_NOTES.md` 是否存在，不导入或执行包；
-`--validate` 成功时额外报告整个生命周期的耗时和 prepare/trial 合计的 SDK 请求计数，不代表 trial 的独立覆盖。作者可用 shell/Python 自测解析、存储和幂等性，
+目标 package 由宿主通过 `AICHIVER_TARGET_PACKAGE_ID` 提供，不需另传参数。工具检查普通固定文件、
+frontend descriptor 与实际静态资源、非零 package 的 `SITE_NOTES.md`，不导入或执行包。
+Python 语法由 `--validate` 或提交后的实际导入路径检查，不递归编译所有 `.py`。
+`--api site lifecycle db` 可一次读取多个主题；函数查询同时给出直接相关的输入与返回类型。
+`--validate` 与提交验证共用报告，成功与失败均保留阶段、耗时、SDK 总计及 prepare/trial 各阶段计数，
+失败另有错误与包内 traceback。SQL 回滚生命周期检查不能证明真实提交后的持久性和调度重入；计数也不能证明业务覆盖。
+作者可用 shell/Python 自测解析、存储和幂等性，
 宿主负责真实导入、lifecycle validation 和 Repair。非 Package 0 候选根目录必须有 `SITE_NOTES.md`
 （实体与身份、存储图、发现与复查、假设与断言、已验证与未验证、设计原则逐节审查）；截图与探测输出写入
 `$AICHIVER_EVIDENCE_DIR`，不进入 package。创建或复用 package 的 submit 可用 `bind_apexes` 声明同一业务的其他注册域，
-宿主规划为 `llm_jobs.apex_bindings` 并在 activation 时逐项核对后绑定，详见[运行合同](site-ai-package-runtime-contract.md#drain更新和取消)。
+宿主规划为仅含 `apex_domain_id/from_package_id` 的 `authoring_workflows.apex_bindings`，缺失主域先独立登记为默认 Package 0 身份；
+activation 再逐项核对后绑定，API 展示的域名由当前主域表关联取得，详见[运行合同](site-ai-package-runtime-contract.md#drain更新和取消)。
 
 adapter/model/effort 来自每次调用前读取的已保存场景策略；repair turn 续接同一 provider session 时只收到场景说明、终止合同与包含当前验证反馈的
 TARGET CONTEXT。反馈是脱敏、限长后的错误类型和消息，脚本失败另附只含包内帧、路径相对候选根的 traceback（约 4 KB）。
+生成与独立审核共用主题、主域、操作、原始运行错误等任务事实。宿主在提交时将任务上下文、提交理由和本轮证据目录
+保存为 `submission-COMMIT.json`；证据目录是本轮会话目录的引用，不是另建的内容快照。
+审核按 job 与精确 commit 读取提交上下文和 `validation-NN.json`，服务重启后仍可恢复，不借用其他任务或实验轮次的证据。
 宿主提供完整 UTF-8 工作文件 `$AICHIVER_GLOBAL_NOTES_PATH`，并管理共享 baseline 的审核和持久化。
 只写可跨站或同类站复用的经验；具体 URL、ID、selector、字段答案和本次过程留在候选或调用证据中。
 修改工作文件不授权未经审核的跨轮继承；只保留超出已有 prompt/docs 的经验，没有新经验时保持原文。

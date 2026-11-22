@@ -3,11 +3,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 
 from aichiver.config import get_settings
+from aichiver.db.models import Base
 from aichiver.db.reset import reset_schema
-from aichiver.integer_limits import (
-    SIGNED_INT16_MIN,
-    SIGNED_INT32_MIN,
-)
 
 
 def _reset(engine: sa.Engine) -> dict[str, object]:
@@ -75,34 +72,29 @@ def test_fresh_baseline_installs_exact_identity_sequences(
     status = _reset(postgres_engine)
 
     assert status["status"] == "ready", status
-    int32 = ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1)
+    uncached = ("i", "d", 0, 0, 1)
     with postgres_engine.begin() as connection:
         assert _owned_sequence_policy(connection) == {
-            "apex_domains.id": int32,
-            "artifact_files.id": ("i", "d", 0, 0, 1),
-            "content_type_codes.id": (
-                "i",
-                "d",
-                SIGNED_INT16_MIN,
-                SIGNED_INT16_MIN,
-                1,
-            ),
-            "capture_requests.id": int32,
-            "runtime_failure_events.id": ("i", "d", -(1 << 63), -(1 << 63), 1),
-            "crawl_plans.id": int32,
-            "full_domains.id": int32,
-            "get_urls.id": ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1024),
-            "llm_jobs.id": int32,
-            "post_urls.id": ("i", "d", SIGNED_INT32_MIN, SIGNED_INT32_MIN, 1024),
-            "site_ai_packages.id": ("i", "d", 0, 0, 1),
-            "topic_page_labels.id": int32,
+            "apex_domains.id": uncached,
+            "artifact_files.id": uncached,
+            "content_type_codes.id": uncached,
+            "capture_requests.id": uncached,
+            "runtime_failure_events.id": uncached,
+            "crawl_plans.id": uncached,
+            "full_domains.id": uncached,
+            "get_urls.id": ("i", "d", 0, 0, 1024),
+            "authoring_workflows.id": uncached,
+            "llm_conversations.id": uncached,
+            "llm_conversation_messages.id": uncached,
+            "post_urls.id": ("i", "d", 0, 0, 1024),
+            "site_ai_packages.id": uncached,
         }
         assert connection.scalar(
             sa.text(
                 "INSERT INTO content_type_codes (name) VALUES ('text/html') "
                 "RETURNING id"
             )
-        ) == SIGNED_INT16_MIN
+        ) == 0
         assert connection.scalar(
             sa.text(
                 "INSERT INTO artifact_files (written_bytes) VALUES (0) RETURNING id"
@@ -111,3 +103,15 @@ def test_fresh_baseline_installs_exact_identity_sequences(
         assert connection.scalar(
             sa.text("INSERT INTO site_ai_packages DEFAULT VALUES RETURNING id")
         ) == 0
+
+
+def test_all_fresh_identity_sequences_allocate_zero_then_one(
+    postgres_database_engine: sa.Engine,
+) -> None:
+    with postgres_database_engine.begin() as connection:
+        for table in Base.metadata.sorted_tables:
+            if "id" not in table.c or table.c.id.identity is None:
+                continue
+            statement = sa.text("SELECT nextval(pg_get_serial_sequence(:table_name, 'id'))")
+            for expected in (0, 1):
+                assert connection.scalar(statement, {"table_name": table.name}) == expected, table.name

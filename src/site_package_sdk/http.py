@@ -1,49 +1,12 @@
-"""HTTP requests using the host's shared transport and this call's cookies.
-
-``get(url, ...)`` and ``post(url, body=bytes, content_type=..., ...)`` accept headers,
-cookies, timeout_seconds and proxy_url/proxy_route; encode query parameters into the
-URL (there is no ``params``, ``json`` or ``timeout`` keyword). The FetchedResponse
-``body`` holds the original entity bytes without Content-Encoding decompression,
-charset decoding or multipart normalization: call ``decoded_body()`` before parsing
-and ``json.loads`` for JSON (there is no ``response.json()``). ContentDecodingError
-means the declared compression is invalid; the original response can still be
-archived. Browser responses contain derived DOM bytes.
-
-FetchError keeps the transport cause, its class name in ``error_kind`` and
-``partial_response``: None before response headers, otherwise the actual metadata and
-all received raw bytes; a failed later redirect hop never substitutes an earlier
-response. Quota deferral and cancellation are not FetchErrors.
-
-``proxy_route="NAME"`` selects a configured route; ``proxy_route="direct"`` or no
-proxy option connects directly without environment proxies; proxy_route and proxy_url
-are mutually exclusive. Runtime packages select configured route names rather than
-hardcoding deployment proxy endpoints in their source.
-
-``get_cookies(*, proxy_url=None, proxy_route=None) -> list[dict]`` returns the
-current task's complete active session for that proxy, including redirect cookies.
-``set_cookies(cookies, *, proxy_url=None, proxy_route=None) -> None`` replaces that
-entire jar; [] clears it. Neither function sends a request or persists data. Restore
-one account with set_cookies before its requests, then explicitly save get_cookies
-afterwards. All steps must run in the same task with the same proxy selection;
-async child tasks have separate sessions. Both functions also provide ``.aio(...)``.
-
-Cookie dictionaries require name, value and domain; path defaults to "/". Optional
-secure, httpOnly and hostOnly are booleans; sameSite is "Strict", "Lax" or "None";
-expires is Unix seconds (None or -1 means a session cookie). hostOnly defaults to
-true for domain="example.com" and false for domain=".example.com"; snapshots include
-it explicitly. Expired cookies are omitted. Unlike get_cookies, response.cookies
-contains only the final response's Set-Cookie values and must not replace a saved
-session. get/post's cookies= is a per-request overlay, not a saved-session restore.
-
-Every request respects the shared per-apex rate limit. Inside process_url a denial
-raises RateLimitDeferred at once; other entries first wait interruptibly when the delay
-fits the deadline. ``retry_after_seconds`` gives the delay. ``get_rate_limit(hostname)``
-reports the policy, its windows with usage and the request costs (document or
-extensionless 10, known static asset 1); ``set_rate_limit(hostname, windows)`` sets
-``(duration_seconds, capacity)`` windows, each with a unique positive duration and a
-capacity of at least 10, and None restores the defaults. Set it idempotently in
-prepare(): the change commits with its stage and affects later requests, and repeating
-a setting does not reset usage. Subdomains share their apex's policy.
+"""HTTP requests use the host's shared transport and the current task's cookies.
+Select a configured proxy_route name; "direct" or no proxy connects without environment
+proxies. proxy_route and proxy_url are mutually exclusive; do not hardcode deployment
+proxy endpoints. Cookie sessions are separate for each task and proxy selection;
+"direct" has its own session, separate from requests that omit proxy options.
+Each outbound target resolves its own apex ID for the shared quota. Missing domain
+identities and quota charges commit independently of the caller's business transaction;
+validation rollback does not undo them. Rate-limit policy changes still belong to the
+caller and become visible to network reservations only after commit.
 """
 
 from __future__ import annotations
@@ -83,14 +46,59 @@ class FetchError(httpx.TransportError):
         return type(self), (self.cause,), self.__dict__
 
 
-get = expose("http.get")
-post = expose("http.post")
-get_cookies = expose("http.get_cookies")
-set_cookies = expose("http.set_cookies")
+class RedirectLimitError(httpx.TooManyRedirects):
+    """Redirect limit reached, with the last response actually received.
+
+    ``request`` is the next, unsent redirect request. ``partial_response`` keeps
+    the original acquisition identity and the last hop's headers and read bytes.
+    Redirect bodies are not read, so an empty body does not prove an empty entity.
+    """
+
+    def __init__(self, request: httpx.Request, partial_response: FetchedResponse) -> None:
+        super().__init__("Exceeded maximum allowed redirects.", request=request)
+        self.partial_response = partial_response
+
+    def __reduce__(self):
+        return type(self), (self.request, self.partial_response), self.__dict__
+
+
+_REQUEST_HELP = """Encode query parameters in the URL; there are no params/json/timeout keywords.
+The response retains raw entity bytes: archive before decoding, then use decoded_body()
+and an explicit charset/JSON parser. There is no response.json(). Invalid compression
+raises ContentDecodingError when decoding, leaving the original response archivable.
+cookies= overlays this request; use set_cookies to restore a complete session.
+FetchError carries error_kind (the transport cause's class name) and partial_response:
+None before headers, otherwise actual metadata and all received raw bytes for the failed
+hop. RedirectLimitError (a TooManyRedirects subtype, not a TransportError) carries
+partial_response for the last received redirect; its request is the next unsent hop.
+Intermediate bodies are not read. Pass this actual response when staging a handled
+failure; do not substitute None or a historical Capture. The default pipeline returns
+failed with reason_code=too_many_redirects after preserving this failure observation.
+Quota deferral and cancellation are separate. A per-apex quota denial inside
+process_url and periodic tasks raise RateLimitDeferred immediately; other entries wait
+interruptibly if the delay fits the deadline. Its retry_after_seconds gives the delay.
+If it escapes process_url or a periodic task, the host returns the corresponding
+deferred result to the caller without pausing the package or requesting script repair.
+"""
+get = expose("http.get", doc="Fetch a GET response.\n\n" + _REQUEST_HELP)
+post = expose("http.post", doc="Send body=bytes with its content_type and fetch a POST response.\n\n" + _REQUEST_HELP)
+get_cookies = expose("http.get_cookies", doc="""Return the complete active cookie snapshot, including redirects.
+No request or persistence occurs. Restore with set_cookies before the account's requests
+and persist this snapshot afterwards, in the same task and proxy session. Expired cookies
+are omitted. FetchedResponse.cookies contains only the final response's Set-Cookie values
+and cannot replace this snapshot. See --api http.set_cookies for the cookie format.
+""")
+set_cookies = expose("http.set_cookies", doc="""Replace the entire active cookie jar; [] clears it. No request or persistence occurs.
+Cookies require name, value and domain; path defaults to "/". Optional secure, httpOnly
+and hostOnly are booleans; sameSite is "Strict", "Lax" or "None"; expires is Unix seconds
+(None or -1 means a session cookie). hostOnly defaults to true for domain="example.com"
+and false for domain=".example.com"; snapshots include it explicitly. Expired cookies
+are omitted. Keep restoration, requests and saving in the same task and proxy session.
+""")
 get_rate_limit = expose("http.get_rate_limit")
 set_rate_limit = expose("http.set_rate_limit")
 
 __all__ = [
-    "FetchError", "get", "post", "get_cookies", "set_cookies", "get_rate_limit",
+    "FetchError", "RedirectLimitError", "get", "post", "get_cookies", "set_cookies", "get_rate_limit",
     "set_rate_limit",
 ]

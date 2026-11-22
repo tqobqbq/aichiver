@@ -44,24 +44,25 @@ def test_get_url_state_separates_processing_fetch_capture_and_score_facts() -> N
     identity = Base.metadata.tables["get_urls"]
     state = Base.metadata.tables["get_url_states"]
     assert list(state.c.keys()) == [
+        "learning_capture_id",
         "last_processing_attempted_at",
-        "last_processing_success_at",
         "last_fetch_attempted_at",
         "last_fetch_success_at",
         "url_id",
         "score_version",
-        "score",
-        "topic_score",
-        "one_hop_score",
-        "discovery_score",
-        "uncertainty",
         "processing_completed_count",
+        "score",
+        "epistemic",
+        "page_pct",
+        "best_parent_pct",
+        "frontier_rank",
+        "admission_propensity",
         "processing_consecutive_failures",
         "last_http_status",
         "last_processing_error_kind",
         "last_fetch_error_kind",
-        "learning_capture_id",
-        "suppression_reason",
+        "discovered_kind", "response_kind",
+        "admitted", "suppression_reason",
     ]
     assert not identity.foreign_keys
     assert not state.foreign_keys
@@ -70,14 +71,22 @@ def test_get_url_state_separates_processing_fetch_capture_and_score_facts() -> N
     assert state.c.url_id.server_default is None
     assert str(state.c.score_version.server_default.arg) == "0"
     assert type(state.c.score_version.type) is SignedInt32
-    assert state.c.one_hop_score.nullable is True
-    assert state.c.one_hop_score.server_default is None
-    assert type(state.c.one_hop_score.type) is SignedInt16
-    assert state.c.discovery_score.nullable is True
-    assert state.c.discovery_score.server_default is None
-    assert type(state.c.discovery_score.type) is SignedInt16
+    for name in ("epistemic", "page_pct", "best_parent_pct"):
+        assert state.c[name].nullable is True
+        assert state.c[name].server_default is None
+        assert type(state.c[name].type) is SignedInt16
     assert str(state.c.processing_completed_count.server_default.arg) == "0"
     assert type(state.c.processing_completed_count.type) is SignedInt32
+
+
+def test_current_page_labels_use_the_url_identity_without_a_second_key() -> None:
+    table = Base.metadata.tables["topic_page_labels"]
+    assert list(table.primary_key.columns.keys()) == ["url_id"]
+    assert "id" not in table.c
+    assert table.c.url_id.identity is None
+    assert table.c.url_id.autoincrement is False
+    assert unique_columns("topic_page_labels") == set()
+    assert not table.indexes
 
 
 def test_url_identity_uses_https_flag_and_persisted_xxh3_digest() -> None:

@@ -1,4 +1,4 @@
-"""Unhandled package failures retained independently of diagnosis batches."""
+"""Package 0's unknown failures retained independently of diagnosis batches."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ class RuntimeFailureEvent(Base):
     __tablename__ = "runtime_failure_events"
     __table_args__ = (
         Index(
-            "ix_runtime_failure_events_pending", "package_id", "occurred_at", "id",
+            "ix_runtime_failure_events_pending", "occurred_at", "id",
             postgresql_where=text("diagnosis_job_id IS NULL AND superseded_at IS NULL"),
         ),
         Index("ix_runtime_failure_events_diagnosis_job_id", "diagnosis_job_id"),
@@ -27,7 +27,6 @@ class RuntimeFailureEvent(Base):
         ProjectSecond, server_default=text(PROJECT_SECOND_NOW_SQL), nullable=False,
     )
     id: Mapped[int] = surrogate_id(SignedInt64)
-    package_id: Mapped[int] = mapped_column(SignedInt32, nullable=False)
     revision: Mapped[str] = mapped_column(String(64), nullable=False)
     apex_domain_id: Mapped[int | None] = mapped_column(SignedInt32, nullable=True)
     context: Mapped[dict] = mapped_column(JSONB, nullable=False)

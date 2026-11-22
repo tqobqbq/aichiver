@@ -1,32 +1,19 @@
 from __future__ import annotations
 
-from collections import Counter
+import math
 
 import pytest
 
+from tests.helpers.crawl import extract_page_features
 from aichiver.learning.topic.features import (
-    page_feature_channel,
-    PAGE_FEATURE_SCHEMA_VERSION,
     PAGE_MAX_DOCUMENT_CHARS,
-    PAGE_MAX_FEATURES,
-    PAGE_MAX_INPUT_KEYWORDS,
     PAGE_MAX_KEYWORDS_PER_KIND,
     PAGE_MAX_READABLE_CHARS,
-    PageFeatureChannel,
-    PageFeatureVector,
     PageKeywordMatch,
-    extract_page_features,
+    extract_vocabulary_page_features,
 )
-from aichiver.learning.feature_keys import FEATURE_KEY_MAX_VALUE_BYTES, decode_feature_key
+from aichiver.keyword_matcher import MAX_MATCHER_TERMS, KeywordMatcherSnapshot
 
-
-def _page_vector(document: str) -> PageFeatureVector:
-    return extract_page_features(document).vector
-
-
-
-def _channel_counts(vector) -> Counter:
-    return Counter(page_feature_channel(index) for index in vector.indices)
 
 def test_page_features_are_content_only_and_deterministic() -> None:
     first = (
@@ -41,12 +28,51 @@ def test_page_features_are_content_only_and_deterministic() -> None:
         "</a></article></main>"
     )
 
-    first_vector = _page_vector(first)
-    second_vector = _page_vector(second)
+    first_extraction = extract_page_features(first)
 
-    assert first_vector == second_vector
-    assert first_vector.has_sufficient_label_evidence is True
-    assert first_vector.indices
+    assert first_extraction == extract_page_features(second)
+    assert first_extraction.has_sufficient_label_evidence is True
+
+
+@pytest.mark.parametrize("text,approved,negative,domain", [
+    ("River archive and flood plain; casinos are separate.", ("ＲＩＶＥＲ", "flood  plain"), ("casino",), ("archive",)),
+    ("福沢祐巳と小笠原祥子の物語。", ("福沢祐巳",), ("無関係",), ("小笠原祥子",)),
+    ("C++ and cafe\u0301 articles explain naïve tokenization.", (" C++ ", "CAFÉ"), ("spam",), ("naïve",)),
+])
+def test_prepared_vocabulary_matches_content_across_languages(text, approved, negative, domain):
+    vocabulary = KeywordMatcherSnapshot(
+        version="prepared", approved_terms=approved, negative_terms=negative, domain_terms=domain,
+    )
+    document = f"<main><p>{text}</p></main>"
+    result = extract_vocabulary_page_features(document, vocabulary)
+    assert result.keyword_matches
+    assert result.domain_terms
+
+
+@pytest.mark.parametrize("oversize", [False, True])
+def test_full_tree_reuse_preserves_the_learning_source_limit(monkeypatch, oversize):
+    from aichiver.extract import readable_text
+    from aichiver.parsing.html import parse_html
+
+    document = "<article>start</article>"
+    if oversize:
+        document += " " * PAGE_MAX_DOCUMENT_CHARS + "<p>discovery only</p>"
+    full_tree = parse_html(document)
+    parsed = []
+
+    def counted(value):
+        parsed.append(len(value))
+        return parse_html(value)
+
+    monkeypatch.setattr(readable_text, "parse_html", counted)
+    features = extract_vocabulary_page_features(document, None, tree=full_tree)
+    assert parsed == ([PAGE_MAX_DOCUMENT_CHARS] if oversize else [])
+    assert features.readable_text == "start"
+
+
+def test_unencodable_page_text_keeps_matching_valid_vocabulary():
+    extraction = extract_page_features("alpha \udcff beta gamma", domain_terms=("beta",))
+    assert extraction.domain_terms == ("beta",)
 
 
 @pytest.mark.parametrize("text", [
@@ -55,33 +81,32 @@ def test_page_features_are_content_only_and_deterministic() -> None:
     "ภาษาไทยเป็นภาษาที่มีคำศัพท์หลายรูปแบบและใช้เขียนเรื่องราวต่างๆสำหรับผู้อ่านที่สนใจ",
 ])
 def test_complete_unspaced_articles_have_sufficient_label_evidence(text: str) -> None:
-    vector = _page_vector(f"<main><p>{text}</p></main>")
+    extraction = extract_page_features(f"<main><p>{text}</p></main>")
 
-    assert vector.has_sufficient_label_evidence
-    assert vector.token_count >= 5
-
-
-def test_ngram_budget_keeps_all_lengths_and_evidence_near_the_end() -> None:
-    text = "".join(chr(0x4e00 + offset) for offset in range(150)) + "福沢祐巳"
-    vector = _page_vector(f"<main><p>{text}</p></main>")
-    values = {decoded.value for index in vector.indices if (decoded := decode_feature_key(index)).channel == PageFeatureChannel.NO_SPACE_NGRAM}
-
-    assert len(values) <= 128
-    assert {len(value) for value in values} == {2, 3, 4}
-    assert "福沢祐巳" in values
+    assert extraction.has_sufficient_label_evidence
+    assert extraction.token_count >= 5
 
 
-def test_domain_term_is_neutral_additional_evidence_and_does_not_rewrite_base_x() -> None:
-    document = "<main><p>福沢祐巳と小笠原祥子の紹介です。</p></main>"
-    base = extract_page_features(document)
-    expanded = extract_page_features(document, domain_terms=("福沢祐巳",))
+def test_keyword_and_domain_views_share_one_match(monkeypatch):
+    from aichiver.learning.topic import features as module
 
-    assert expanded.domain_terms == ("福沢祐巳",)
-    assert set(base.vector.indices).issubset(expanded.vector.indices)
-    added = set(expanded.vector.indices) - set(base.vector.indices)
-    assert {decode_feature_key(index).value for index in added} == {"福沢祐巳"}
-    assert all(page_feature_channel(index) is PageFeatureChannel.DOMAIN_TERM for index in added)
-    assert expanded.keyword_matches == base.keyword_matches == ()
+    counts = module._term_occurrence_counts_normalized
+    calls = []
+
+    def counted(text, terms, **kwargs):
+        calls.append(tuple(terms))
+        return counts(text, terms, **kwargs)
+
+    monkeypatch.setattr(module, "_term_occurrence_counts_normalized", counted)
+    result = extract_page_features(
+        '<p>Aurora aurora and unrelated casino content.</p>',
+        approved_terms=("Aurora",), negative_terms=("casino",), domain_terms=("aurora", "content"),
+    )
+    assert len(calls) == 1
+    assert result.domain_terms == ("content",)
+    assert result.keyword_matches == (
+        PageKeywordMatch("aurora", "approved", 2), PageKeywordMatch("casino", "negative", 1),
+    )
 
 
 def test_page_extraction_keeps_bounded_keyword_and_dom_evidence() -> None:
@@ -100,12 +125,7 @@ def test_page_extraction_keeps_bounded_keyword_and_dom_evidence() -> None:
     ]
     assert dict(extraction.dom.region_counts)["main"] == 1
     assert dict(extraction.dom.region_counts)["article"] == 1
-    channel_counts = _channel_counts(extraction.vector)
-    assert channel_counts[PageFeatureChannel.TEXT_TOKEN] > 0
-    assert channel_counts[PageFeatureChannel.APPROVED_TERM] == 2
-    assert channel_counts[PageFeatureChannel.NEGATIVE_TERM] == 2
-    assert channel_counts[PageFeatureChannel.DOM_REGION] > 0
-    assert channel_counts[PageFeatureChannel.LAYOUT] > 0
+    assert extraction.keyword_score == 1
 
 
 def test_region_counts_include_non_readable_and_self_closing_regions() -> None:
@@ -145,17 +165,11 @@ def test_page_review_matches_the_last_word_in_a_large_vocabulary(
     )
 
     assert extraction.keyword_matches == (PageKeywordMatch(terms[-1], kind, 1),)
-    channel = (
-        PageFeatureChannel.APPROVED_TERM
-        if kind == "approved"
-        else PageFeatureChannel.NEGATIVE_TERM
-    )
-    assert _channel_counts(extraction.vector)[channel] == 2
-    assert extraction.vector.truncated is False
+    assert extraction.truncated is False
 
 
 def test_page_keyword_budget_applies_to_the_complete_vocabulary() -> None:
-    terms = tuple(f"term{index:04d}" for index in range(PAGE_MAX_INPUT_KEYWORDS))
+    terms = tuple(f"term{index:04d}" for index in range(MAX_MATCHER_TERMS))
     approved, negative = terms[:2048], terms[2048:]
     document = f"<main><p>{approved[-1]} and {negative[-1]} both occur here.</p></main>"
 
@@ -168,7 +182,7 @@ def test_page_keyword_budget_applies_to_the_complete_vocabulary() -> None:
     assert tuple(match.term for match in extraction.keyword_matches) == (
         approved[-1], negative[-1],
     )
-    with pytest.raises(ValueError, match="vocabulary exceeds its term-count bound"):
+    with pytest.raises(ValueError, match="matcher snapshot exceeds"):
         extract_page_features(
             document,
             approved_terms=approved,
@@ -197,48 +211,136 @@ def test_page_keyword_evidence_is_capped_after_deterministic_matching() -> None:
         *approved[:PAGE_MAX_KEYWORDS_PER_KIND],
         *negative[:PAGE_MAX_KEYWORDS_PER_KIND],
     )
-    assert extraction.vector.truncated is True
-    channels = _channel_counts(extraction.vector)
-    assert channels[PageFeatureChannel.APPROVED_TERM] == 96
-    assert channels[PageFeatureChannel.NEGATIVE_TERM] == 96
-    assert len(extraction.vector.indices) <= PAGE_MAX_FEATURES == 896
-
-
-def test_evidence_clipping_marks_truncation_without_filling_feature_channels() -> None:
-    # These valid words exceed the feature-key byte budget, so keyword evidence
-    # is the only budget that the last matching word can exhaust.
-    terms = tuple(
-        "a" * FEATURE_KEY_MAX_VALUE_BYTES + f"{index:03d}"
-        for index in range(257)
-    )
-    at_limit = extract_page_features(
-        f"<main><p>{' '.join(terms[:256])}</p></main>",
-        approved_terms=terms,
-    )
-    over_limit = extract_page_features(
-        f"<main><p>{' '.join(terms)}</p></main>",
-        approved_terms=terms,
-    )
-
-    assert at_limit.vector.truncated is False
-    assert over_limit.keyword_matches == at_limit.keyword_matches
-    assert over_limit.vector.truncated is True
-
-
-def test_page_text_changes_x_while_mutable_state_is_not_an_input() -> None:
-    relevant = _page_vector(
-        "<p>carefully written topic evidence with stable primary content</p>"
-    )
-    irrelevant = _page_vector(
-        "<p>checkout cart boilerplate and generic account navigation</p>"
-    )
-
-    assert relevant != irrelevant
+    assert extraction.truncated is True
 
 
 def test_page_feature_extraction_truncates_work_to_explicit_bounds() -> None:
     extraction = extract_page_features("word " * (PAGE_MAX_DOCUMENT_CHARS // 2))
 
-    assert extraction.vector.truncated is True
+    assert extraction.truncated is True
     assert len(extraction.readable_text) <= PAGE_MAX_READABLE_CHARS
-    assert len(extraction.vector.indices) <= PAGE_MAX_FEATURES
+
+
+@pytest.mark.parametrize("extra,reason", [(0, None), (1, "html_character_limit")])
+def test_label_html_limit_is_inclusive_and_preserves_late_content(extra, reason) -> None:
+    article = "<p>Rosarium has enough readable topic evidence at the end of this document.</p>"
+    document = "<!--" + "x" * (500_000 - 7 - len(article)) + "-->" + article + " " * extra
+    assert len(document) == 500_000 + extra
+    extraction = extract_page_features(document)
+    assert extraction.label_skip_reason == reason
+    if reason is None:
+        assert extraction.label_text.endswith("end of this document.")
+    else:
+        assert extraction.label_text == ""
+
+
+@pytest.mark.parametrize("length,reason", [(200_000, None), (200_001, "label_text_character_limit")])
+def test_label_text_limit_skips_instead_of_returning_a_prefix(length, reason) -> None:
+    text = ("word " * 40_001)[:length - 1] + "x"
+    extraction = extract_page_features(text)
+    assert extraction.label_skip_reason == reason
+    assert extraction.label_text == (text if reason is None else "")
+
+
+def test_html_work_is_one_parse_of_the_bounded_document(monkeypatch):
+    from aichiver.extract import readable_text as module
+
+    parse = module.parse_html
+    parsed = []
+
+    def counted(value):
+        parsed.append(value)
+        return parse(value)
+
+    monkeypatch.setattr(module, "parse_html", counted)
+    document = "<p>Inside the limit.</p><!--" + "x" * PAGE_MAX_DOCUMENT_CHARS + "--><p>Beyond the limit.</p>"
+    extraction = extract_page_features(document)
+    assert parsed == [document[:PAGE_MAX_DOCUMENT_CHARS]]
+    assert extraction.readable_text == "inside the limit."
+    assert extraction.truncated
+    assert extraction.label_skip_reason == "html_character_limit"
+    assert extraction.label_text == ""
+
+
+def test_page_features_recover_omitted_head_body_and_label_evidence():
+    extraction = extract_page_features(
+        "<html><head><title>Archive title</title><body>"
+        "<p>Rosarium is the topic of this detailed article with enough useful words for a label."
+        "<p>The second paragraph supplies more information about this topic and its history.</body>",
+        approved_terms=("Rosarium",),
+    )
+    assert extraction.has_sufficient_label_evidence
+    assert extraction.dom.paragraph_count == extraction.dom.content_block_count == 2
+    assert extraction.dom.is_probably_readable
+    assert extraction.keyword_matches == (PageKeywordMatch("rosarium", "approved", 1),)
+    assert extraction.label_skip_reason is None
+    assert extraction.label_text.startswith("Title: Archive title\nRosarium")
+    assert "archive title" not in extraction.readable_text
+
+
+def test_keyword_matching_reuses_every_readable_word(monkeypatch):
+    from aichiver.learning.topic import features as module
+
+    count_terms = module._term_occurrence_counts_normalized
+    supplied_words = []
+
+    def counted(text, terms, *, words):
+        supplied_words.append(words)
+        assert all(word.value == text[word.start:word.end] for word in words)
+        return count_terms(text, terms, words=words)
+
+    monkeypatch.setattr(module, "_term_occurrence_counts_normalized", counted)
+    result = extract_page_features(
+        "filler " * 5000 + "late sentinel",
+        approved_terms=("late sentinel",), domain_terms=("sentinel",),
+    )
+    assert len(supplied_words) == 1
+    assert len(supplied_words[0]) == result.token_count == 5002
+    assert [word.value for word in supplied_words[0][-2:]] == ["late", "sentinel"]
+    assert result.keyword_matches == (PageKeywordMatch("late sentinel", "approved", 1),)
+    assert result.domain_terms == ("sentinel",)
+
+
+@pytest.mark.parametrize("text,approved,negative,domain", [
+    ("Ｒｉｖｅｒ archive and flood plain; casinos are separate.", ("river", "flood plain"), ("casino",), ("archive",)),
+    ("福沢祐巳と小笠原祥子の物語。𠀀𠀁の資料もあります。", ("福沢祐巳",), ("無関係",), ("小笠原祥子",)),
+    ("ภาษาไทยเป็นภาษาที่มีคำศัพท์หลายรูปแบบ", ("ภาษาไทย",), ("spam",), ("คำศัพท์",)),
+    ("C++ and café articles explain naïve tokenization.", ("c++", "café"), ("spam",), ("naïve",)),
+])
+def test_token_reuse_preserves_multilingual_extraction(monkeypatch, text, approved, negative, domain):
+    from aichiver.learning.topic import features as module
+
+    document = f"<main><p>{text}</p></main>"
+    options = {"approved_terms": approved, "negative_terms": negative, "domain_terms": domain}
+    reused = extract_page_features(document, **options)
+    count_terms = module._term_occurrence_counts_normalized
+    with monkeypatch.context() as previous:
+        previous.setattr(
+            module, "_term_occurrence_counts_normalized",
+            lambda text, terms, **_kwargs: count_terms(text, terms),
+        )
+        repeated = extract_page_features(document, **options)
+    assert reused == repeated
+
+
+def test_clipped_normalized_text_keeps_words_in_the_same_coordinate_space(monkeypatch):
+    from aichiver.learning.topic import features as module
+
+    monkeypatch.setattr(module, "PAGE_MAX_READABLE_CHARS", 2)
+    extraction = extract_page_features("ΐ")
+    assert extraction.readable_text == "\u03b9\u0308"
+    assert extraction.token_count == 1
+    assert extraction.truncated
+
+
+def test_keyword_score_weights_primary_names_over_other_approved_terms():
+    vocabulary = KeywordMatcherSnapshot(
+        version="v", primary_terms=("rosarium", "aurora"), approved_terms=("archive", "history"),
+        negative_terms=("casino",),
+    )
+    extraction = extract_vocabulary_page_features(
+        "<main><p>Rosarium rosarium archive notes about history and one casino.</p></main>", vocabulary,
+    )
+    assert extraction.keyword_score == pytest.approx(3 + 2 + 0.01 * math.log1p(2))
+    assert extract_vocabulary_page_features("<p>Nothing relevant here.</p>", vocabulary).keyword_score == 0
+    assert extract_vocabulary_page_features("<p>Rosarium.</p>", None).keyword_score == 0

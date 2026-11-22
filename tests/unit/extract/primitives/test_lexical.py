@@ -11,7 +11,6 @@ from aichiver.extract.primitives.lexical import (
     term_match_mode,
     term_occurrence_counts,
     term_occurrence_spans,
-    word_phrases,
     word_tokens,
 )
 
@@ -19,6 +18,25 @@ from aichiver.extract.primitives.lexical import (
 def test_uax29_graphemes_keep_combining_and_zwj_sequences_together() -> None:
     assert grapheme_clusters("e\u0301 👩‍🔬") == ("é", " ", "👩‍🔬")
     assert word_tokens("👩‍🔬 science") == ["science"]
+
+
+def test_cached_normalization_keeps_newline_policy_separate() -> None:
+    value = " Ａ\tＢ\r\nＣ "
+    for _ in range(2):
+        assert normalize_text(value) == "a b c"
+        assert normalize_text(value, preserve_newlines=True) == "a b\r\nc"
+
+
+def test_lexical_caches_do_not_retain_long_inputs() -> None:
+    from aichiver.extract.primitives import lexical
+
+    lexical._cached_normalize_text.cache_clear()
+    lexical._cached_term_match_mode.cache_clear()
+    value = "Ａ" * 256
+    assert normalize_text(value) == "a" * 256
+    assert term_match_mode(value) == "word"
+    assert lexical._cached_normalize_text.cache_info().currsize == 0
+    assert lexical._cached_term_match_mode.cache_info().currsize == 0
 
 
 def test_script_switches_preserve_combining_graphemes_and_skip_empty_runs() -> None:
@@ -33,12 +51,12 @@ def test_script_switches_preserve_combining_graphemes_and_skip_empty_runs() -> N
 
 
 def test_word_phrases_require_whitespace_and_word_terms_use_boundaries() -> None:
-    assert word_phrases("climate change research") == [
-        "climate change",
-        "change research",
-        "climate change research",
+    assert [token for token in lexical_feature_tokens("climate change research") if token.startswith("phrase:")] == [
+        "phrase:climate change",
+        "phrase:change research",
+        "phrase:climate change research",
     ]
-    assert word_phrases("climate, change") == []
+    assert not any(token.startswith("phrase:") for token in lexical_feature_tokens("climate, change"))
     assert term_occurrence_counts(
         "cart art article climate change climate-change",
         ("art", "climate change"),
@@ -206,6 +224,15 @@ def test_preserved_linebreak_matching_rejects_multiline_terms() -> None:
         )
 
 
+@pytest.mark.parametrize("gap", ["\x1c", "\x1d", "\x1e", "\x1f"])
+@pytest.mark.parametrize("preserve_newlines", [False, True])
+def test_phrase_presence_filter_keeps_python_whitespace_gaps(gap, preserve_newlines):
+    assert list(term_occurrence_spans(
+        f"alpha{gap}beta", ("absent phrase", "alpha beta"),
+        preserve_newlines=preserve_newlines,
+    )) == [TermSpan("alpha beta", 0, 10)]
+
+
 @pytest.mark.parametrize(
     ("text", "complete_term", "partial_terms"),
     [
@@ -293,3 +320,54 @@ def test_preserved_newlines_keep_word_and_domain_offsets_on_the_mining_text() ->
     words = lexical_words(text, domain_terms=("福沢祐巳",), preserve_newlines=True)
     assert all(text[word.start:word.end] == word.value for word in words)
     assert next(word.start for word in words if word.value == "alpha") == text.index("alpha")
+
+
+@pytest.mark.parametrize("text, terms", [
+    ("cart art article climate\x1cchange climate-change", ("art", "climate change", "missing")),
+    ("a a a a a a and c++ c++", ("a a", "c++")),
+    ("甲︀乙 𠀀𠀁 👩‍🔬 中文hello", ("甲", "甲︀", "𠀀𠀁", "👩‍🔬", "hello")),
+    ("福沢祐巳と小笠原祥子の物語", ("福沢祐巳", "小笠原祥子")),
+])
+def test_precomputed_base_words_keep_counts_spans_and_overlap(monkeypatch, text, terms):
+    from aichiver.extract.primitives import lexical
+
+    normalized = normalize_text(text)
+    normalized_terms = tuple(normalize_text(term) for term in terms)
+    words = lexical._lexical_words_normalized(normalized)
+    counts = term_occurrence_counts(text, terms)
+    spans = list(term_occurrence_spans(text, terms, overlapping=True))
+    tokenize = lexical._lexical_words_normalized
+
+    def no_repeated_document(value):
+        assert value != normalized, "the complete document was tokenized again"
+        return tokenize(value)
+
+    monkeypatch.setattr(lexical, "_lexical_words_normalized", no_repeated_document)
+    assert lexical._term_occurrence_counts_normalized(normalized, normalized_terms, words=words) == counts
+    assert list(lexical._term_occurrence_spans_normalized(
+        normalized, normalized_terms, words=words, overlapping=True,
+    )) == spans
+
+
+def test_term_presence_filter_still_avoids_tokenization_without_matches(monkeypatch):
+    from aichiver.extract.primitives import lexical
+
+    def unwanted(_value):
+        pytest.fail("absent terms must not trigger word segmentation")
+
+    monkeypatch.setattr(lexical, "_lexical_words_normalized", unwanted)
+    assert lexical._term_occurrence_counts_normalized("article body", ("absent",)) == {"absent": 0}
+    assert list(lexical._term_occurrence_spans_normalized("article body", ("absent",))) == []
+
+
+def test_normalized_ngrams_do_not_renormalize_or_split_graphemes(monkeypatch):
+    from aichiver.extract.primitives import lexical
+
+    normalized = normalize_text("甲︀乙丙 𠀀𠀁𠀂 ไทย")
+    expected = lexical.no_space_ngrams(normalized, limit=20)
+
+    def unwanted(_value, **_kwargs):
+        pytest.fail("already-normalized fallback text must not be normalized again")
+
+    monkeypatch.setattr(lexical, "normalize_text", unwanted)
+    assert lexical._no_space_ngrams_normalized(normalized, limit=20) == expected

@@ -22,7 +22,7 @@ def test_global_notes_never_become_package_source(store, tmp_path: Path) -> None
 
     assert exported.joinpath("router.py").read_bytes() == b"router\n"
     assert not exported.joinpath("GLOBAL_NOTES.md").exists()
-    assert store.layout.candidate_workspace(9, 1).joinpath("GLOBAL_NOTES.md").is_file()
+    assert store.layout.candidate_workspace(9).joinpath("GLOBAL_NOTES.md").is_file()
 
 
 def test_claims_stack_on_their_base_and_revisions_stay_listed(store, tmp_path: Path) -> None:

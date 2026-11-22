@@ -3,7 +3,8 @@ from __future__ import annotations
 import pytest
 from starlette.requests import Request
 
-from aichiver.api.origin import canonical_origin, request_uses_origin, same_origin
+from aichiver.api.origin import request_uses_origin, same_origin
+from aichiver.url_identity import canonical_origin
 
 
 @pytest.mark.parametrize(

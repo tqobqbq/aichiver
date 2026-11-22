@@ -21,12 +21,14 @@ from aichiver.packages.frontend.models import FrontendRelease
 from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.frontend.service import FrontendRuntime
 from aichiver.packages.contracts import (
+    HostProcessingError,
     PackageCallFailed,
     PackageCallTimedOut,
     PackageCellCrashed,
     PackageContractError,
     PackageDraining,
     PackageRevisionChanged,
+    PackageSettlementFailed,
     PackageUnavailable,
 )
 
@@ -36,12 +38,15 @@ pytestmark = pytest.mark.integration
 class _PackageRuntime:
     def __init__(
         self,
+        db: Session,
         failure: BaseException | None = None,
         result: object = FrontendActionResult({"accepted": True}, status_code=202),
     ) -> None:
+        self.db = db
         self.failure = failure
         self.result = result
         self.calls: list[tuple[int, str, str, dict[str, object], str]] = []
+        self.request_transactions: list[bool] = []
 
     def call(
         self,
@@ -54,6 +59,7 @@ class _PackageRuntime:
         allow_waiting: bool = False,
     ) -> object:
         self.calls.append((package_id, entry, function_name, kwargs, expected_revision))
+        self.request_transactions.append(self.db.in_transaction())
         if self.failure is not None:
             raise self.failure
         return self.result
@@ -111,10 +117,10 @@ def _fixture(
         source=deployment_source,
         revision="deployment",
     )
-    package_runtime = _PackageRuntime(runtime_failure)
-    runtime = FrontendRuntime(package_runtime=package_runtime, package_zero=deployment, storage=storage)
+    package_runtime = _PackageRuntime(db, runtime_failure)
+    runtime = FrontendRuntime(package_zero=deployment, storage=storage)
     app = create_app()
-    app.state.resources = SimpleNamespace(frontend_runtime=runtime)
+    app.state.resources = SimpleNamespace(frontend_runtime=runtime, package_runtime=package_runtime)
 
     def override_db():
         yield db
@@ -137,6 +143,7 @@ def test_current_url_redirects_to_revision_and_revision_serves_one_tree(
             follow_redirects=False,
         )
         assert redirect.status_code == 307
+        assert redirect.headers["cache-control"] == "no-store"
         assert redirect.headers["location"] == (
             f"/frontend/console/_rev/{manifest.revision}/" "settings/profile?tab=one"
         )
@@ -146,6 +153,7 @@ def test_current_url_redirects_to_revision_and_revision_serves_one_tree(
             follow_redirects=False,
         )
         assert canonical_root.status_code == 307
+        assert canonical_root.headers["cache-control"] == "no-store"
         assert canonical_root.headers["location"].endswith(
             f"/_rev/{manifest.revision}/"
         )
@@ -173,6 +181,32 @@ def test_current_url_redirects_to_revision_and_revision_serves_one_tree(
             headers={"If-None-Match": asset.headers["etag"]},
         )
         assert not_modified.status_code == 304
+        assert package_runtime.calls == []
+    finally:
+        client.close()
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("revision_bound", [False, True])
+def test_redirects_preserve_the_raw_query_and_never_cache(
+    tmp_path: Path, postgres_database_engine: Engine, method: str, revision_bound: bool,
+) -> None:
+    engine, db, manifest, package_runtime, client = _fixture(tmp_path, postgres_database_engine)
+    query = "tab=one&tab=two&path=%2Fraw%20value&plus=+&blank="
+    path = (
+        f"/frontend/console/_rev/{manifest.revision}" if revision_bound
+        else "/frontend/console/settings/my%20view"
+    )
+    expected_path = f"/frontend/console/_rev/{manifest.revision}/"
+    if not revision_bound:
+        expected_path += "settings/my%20view"
+    try:
+        response = client.request(method, path + "?" + query, follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"] == expected_path + "?" + query
+        assert response.headers["cache-control"] == "no-store"
         assert package_runtime.calls == []
     finally:
         client.close()
@@ -208,14 +242,14 @@ def test_package_zero_frontend_uses_deployment_before_first_publication(
         encoding="utf-8",
     )
     storage = FrontendReleaseStorage(tmp_path / "published")
-    package_runtime = _PackageRuntime()
+    package_runtime = _PackageRuntime(db)
     runtime = FrontendRuntime(
-        package_runtime=package_runtime, package_zero=RuntimeSnapshot(0, source, "deployment"), storage=storage,
+        package_zero=RuntimeSnapshot(0, source, "deployment"), storage=storage,
     )
     deployment = FrontendRelease(0, "deployment")
     assert storage.release_root(deployment.package_id, deployment.revision).is_dir()
     app = create_app()
-    app.state.resources = SimpleNamespace(frontend_runtime=runtime)
+    app.state.resources = SimpleNamespace(frontend_runtime=runtime, package_runtime=package_runtime)
 
     def override_db():
         yield db
@@ -306,6 +340,7 @@ def test_action_requires_strict_same_origin_json_and_calls_named_function(
         assert response.status_code == 202
         assert response.json() == {"accepted": True}
         assert response.headers["cache-control"] == "no-store"
+        assert package_runtime.request_transactions == [False]
         assert package_runtime.calls == [
             (
                 manifest.package_id,
@@ -385,12 +420,12 @@ def test_action_accepts_builtin_json_results(
         ),
         (
             PackageCallFailed("RuntimeError", "package action failed"),
-            500,
+            502,
             "frontend_action_failed",
         ),
         (
             PackageContractError("frontend action is not callable"),
-            500,
+            502,
             "frontend_action_failed",
         ),
         (
@@ -410,9 +445,11 @@ def test_action_accepts_builtin_json_results(
         ),
         (
             PackageCallTimedOut("action deadline exceeded"),
-            503,
+            504,
             "action_outcome_indeterminate",
         ),
+        (HostProcessingError("host processing failed"), 503, "action_outcome_indeterminate"),
+        (PackageSettlementFailed("settlement failed"), 503, "action_outcome_indeterminate"),
     ],
 )
 def test_action_runtime_failures_have_stable_http_responses(
@@ -437,6 +474,7 @@ def test_action_runtime_failures_have_stable_http_responses(
         assert response.status_code == status_code
         assert response.json() == {"detail": detail}
         assert len(package_runtime.calls) == 1
+        assert package_runtime.request_transactions == [False]
     finally:
         client.close()
         db.close()
@@ -464,7 +502,9 @@ def test_noncurrent_static_is_gone_and_action_returns_reload_conflict(
         )
         assert action.status_code == 409
         assert action.json()["detail"] == "frontend_revision_changed"
+        assert not db.in_transaction()
         assert client.get(root + "/_read/items/7").status_code == 409
+        assert not db.in_transaction()
         assert package_runtime.calls == []
 
     finally:
@@ -499,7 +539,10 @@ def test_read_serves_local_bytes_with_revision_and_query_contract(
         assert head.content == b""
         assert head.headers["content-length"] == str(len(result.body))
         package_runtime.result = {"wrong": "return type"}
-        assert client.get(str(response.request.url)).json() == {"detail": "frontend_read_failed"}
+        invalid = client.get(str(response.request.url))
+        assert invalid.status_code == 502
+        assert invalid.json() == {"detail": "frontend_read_failed"}
+        assert package_runtime.request_transactions == [False, False, False]
     finally:
         client.close()
         db.close()

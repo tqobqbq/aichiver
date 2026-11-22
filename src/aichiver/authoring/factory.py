@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from aichiver.learning.topic.profile import load_topic_profile
+from aichiver.learning.topic.profile import TopicProfile
 from aichiver.config import Settings
 from aichiver.authoring.generation.capabilities import project_direct_authoring_capabilities
 from aichiver.authoring.generation.workflow_inputs import SessionScope
 from aichiver.authoring.preflight.report import build_site_ai_agent_preflight
 from aichiver.authoring.service import AuthoringService
+from aichiver.authoring.execution import SceneExecutor
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.source.exports import CommitExportStore
 from aichiver.paths import DEFAULT_PROJECT_ROOT
@@ -20,23 +21,18 @@ def build_authoring_service(
     exports: CommitExportStore,
     layout: PackageLayout,
     settings: Settings,
+    topic_profile: TopicProfile | OSError | ValueError,
 ) -> tuple[AuthoringService, dict[str, object]]:
     capabilities = project_direct_authoring_capabilities(settings, project_root=DEFAULT_PROJECT_ROOT)
     preflight = build_site_ai_agent_preflight(
-        adapter=None,
         authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
         run_root=settings.site_ai_authoring_run_root,
     )
-    topic = None
-    try:
-        profile = load_topic_profile(settings)
-        if len(profile.canonical_name.encode("utf-8")) > 4096:
-            raise ValueError("authoring subject term is too large")
-        topic = profile.canonical_name
-    except (OSError, ValueError) as exc:
+    topic = topic_profile.canonical_name if isinstance(topic_profile, TopicProfile) else None
+    if topic is None:
         preflight["status"] = "not_ready"
-        preflight.setdefault("checks", {})["topic_profile_available"] = False
-        preflight.setdefault("reasons", []).append(f"authoring topic profile is unavailable: {type(exc).__name__}")
+        preflight["checks"]["topic_profile_available"] = False
+        preflight["reasons"].append(f"authoring topic profile is unavailable: {type(topic_profile).__name__}")
     def execution_policy():
         with session_scope() as db:
             return ExecutionPolicyRepository().read(db)
@@ -48,10 +44,8 @@ def build_authoring_service(
         run_root=settings.site_ai_authoring_run_root,
         authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
         direct_capabilities=capabilities,
-        llm_config=settings.site_ai_llm,
-        turn_timeout_seconds=settings.site_ai_turn_timeout_seconds,
+        executor=SceneExecutor(execution_policy),
         authoring_subject=topic,
         preflight=preflight,
-        execution_policy=execution_policy,
     )
     return service, preflight

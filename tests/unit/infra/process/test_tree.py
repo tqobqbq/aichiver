@@ -35,7 +35,7 @@ def _real_cgroup_root() -> Path:
 def _alive(pid: int) -> bool:
     try:
         return Path(f"/proc/{pid}/stat").read_text().split(")", 1)[1].split()[0] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
 
 
@@ -44,6 +44,12 @@ def _wait_dead(pid: int) -> None:
     while _alive(pid) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert not _alive(pid)
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, ProcessLookupError])
+def test_alive_handles_process_disappearing_during_stat_read(monkeypatch, error):
+    monkeypatch.setattr(Path, "read_text", Mock(side_effect=error))
+    assert not _alive(123)
 
 
 def test_streaming_drains_large_stdin_stdout_and_stderr_without_deadlock():

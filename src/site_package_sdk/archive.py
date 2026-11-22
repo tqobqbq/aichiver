@@ -4,8 +4,12 @@
 unchanged (encoding metadata lives in the internal Content-Type identity) and returns
 ArchiveStoreResult(capture, created); ``if_changed=True`` reuses the latest Capture of
 the same request when its normalized bytes, Content-Type, status and final URL match.
-Archive before decoding or analysis: each archive call commits before returning, so a
-later failure keeps it. ``read(url=..., capture=CaptureRef)`` returns the original bytes
+HTTP fetching and parsing do not require Capture storage. When retaining a source
+response, archive before decoding or analysis: each archive call commits before
+returning, so a later failure keeps it. Whole-response equality does not deduplicate
+unchanged fields inside changed bodies. Call archive APIs outside SQL-only
+db.transaction(); validation and lifecycle use their documented enclosing transaction.
+``read(url=..., capture=CaptureRef)`` returns the original bytes
 and metadata (``decoded_body()`` for parsing); a failed Capture can have no body and is
 never a successful empty response.
 

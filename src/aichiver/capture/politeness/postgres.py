@@ -4,18 +4,47 @@ from __future__ import annotations
 
 import math
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from aichiver.db.apex_identity import intern_apex_ids
 from aichiver.db.models import ApexRateLimitPolicy, ApexRateLimitWindow
+
+_QUOTA_LOCK_NAMESPACE = 0x41515054
 
 
 class RateLimitUnavailable(RuntimeError):
     """The global admission decision could not be settled with certainty."""
+
+
+def window_usage(
+    db: Session, apex_id: int | None, defaults: tuple[tuple[int, int], ...],
+) -> tuple[datetime, bool, list[tuple[int, int, datetime | None, int]]]:
+    """Read the effective windows, with missing or expired usage normalized to zero."""
+    # A single read observes the effective policy and all windows at the same
+    # database statement time. A synthetic scope keeps the empty/default case.
+    scope = sa.select(sa.literal(apex_id, sa.Integer).label("apex_id")).subquery()
+    policy, table = ApexRateLimitPolicy, ApexRateLimitWindow
+    rows = db.execute(sa.select(
+        sa.func.statement_timestamp(), policy.windows,
+        table.duration_seconds, table.window_ends_at, table.used_cost,
+    ).select_from(scope)
+        .outerjoin(policy, policy.apex_domain_id == scope.c.apex_id)
+        .outerjoin(table, table.apex_domain_id == scope.c.apex_id)).all()
+    now, override = rows[0][:2]
+    active = {
+        duration: (ends_at, used)
+        for _, _, duration, ends_at, used in rows
+        if ends_at is not None and ends_at > now
+    }
+    return now, override is not None, [
+        (duration, capacity, *active.get(duration, (None, 0)))
+        for duration, capacity in (defaults if override is None else override)
+    ]
 
 
 class PostgresApexThrottle:
@@ -43,36 +72,27 @@ class PostgresApexThrottle:
                     sa.text("SELECT set_config('lock_timeout', :timeout, true), set_config('statement_timeout', :timeout, true)"),
                     {"timeout": timeout},
                 )
-                db.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:apex, 0))"), {"apex": apex_hostname})
-                now = db.scalar(sa.select(sa.func.clock_timestamp()))
+                apex_id = intern_apex_ids(db, [apex_hostname])[apex_hostname]
+                db.execute(sa.text("SELECT pg_advisory_xact_lock(:namespace, :apex_id)"),
+                           {"namespace": _QUOTA_LOCK_NAMESPACE, "apex_id": apex_id})
+                now, _, usage = window_usage(db, apex_id, self.windows)
                 table = ApexRateLimitWindow
-                used = {
-                    row.duration_seconds: (row.window_ends_at, row.used_cost)
-                    for row in db.execute(
-                        sa.select(table.duration_seconds, table.window_ends_at, table.used_cost)
-                        .where(table.apex_hostname == apex_hostname)
-                    )
-                }
                 charges = []
                 blocked_until = None
-                override = db.scalar(sa.select(ApexRateLimitPolicy.windows).where(
-                    ApexRateLimitPolicy.apex_hostname == apex_hostname,
-                ))
-                for duration, capacity in self.windows if override is None else override:
-                    ends_at, count = used.get(duration, (None, 0))
-                    if ends_at is None or ends_at <= now:
-                        ends_at, count = now + timedelta(seconds=duration), 0
+                for duration, capacity, ends_at, count in usage:
+                    if ends_at is None:
+                        ends_at = now + timedelta(seconds=duration)
                     if count + cost > capacity:
                         blocked_until = ends_at if blocked_until is None else max(blocked_until, ends_at)
                     charges.append({
-                        "apex_hostname": apex_hostname, "duration_seconds": duration,
+                        "apex_domain_id": apex_id, "duration_seconds": duration,
                         "window_ends_at": ends_at, "used_cost": count + cost,
                     })
                 if blocked_until is not None:
                     return max(0.0, (blocked_until - now).total_seconds())
                 statement = insert(table).values(charges)
                 db.execute(statement.on_conflict_do_update(
-                    index_elements=[table.apex_hostname, table.duration_seconds],
+                    index_elements=[table.apex_domain_id, table.duration_seconds],
                     set_={"window_ends_at": statement.excluded.window_ends_at, "used_cost": statement.excluded.used_cost},
                 ))
                 self._timeout_ms(deadline_monotonic)
@@ -92,4 +112,4 @@ class PostgresApexThrottle:
         return max(1, min(self.lock_timeout_ms, math.ceil(remaining * 1000.0)))
 
 
-__all__ = ["PostgresApexThrottle", "RateLimitUnavailable"]
+__all__ = ["PostgresApexThrottle", "RateLimitUnavailable", "window_usage"]

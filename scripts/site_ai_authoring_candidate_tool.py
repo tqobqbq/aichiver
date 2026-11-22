@@ -7,60 +7,70 @@ import argparse
 import json
 import os
 import sys
-import traceback
+import time
 from pathlib import Path
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SOURCE_ROOT = _REPO_ROOT / "src"
-if _SOURCE_ROOT.is_dir() and str(_SOURCE_ROOT) not in sys.path:
+if str(_SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(_SOURCE_ROOT))
 
-from aichiver.packages.contract import REQUIRED_FILES, read_frontend_registration
-from aichiver.packages.contracts import PackageCallFailed
+from aichiver.authoring.feedback import validation_feedback
+from aichiver.packages.contract import check_package_structure, check_site_notes
+from aichiver.packages.contracts import ValidationReport
 
 
-def _payload() -> dict[str, object]:
-    root = Path(os.environ.get("AICHIVER_CANDIDATE_ROOT") or Path.cwd()).resolve()
-    for name in REQUIRED_FILES:
-        if not (root / name).is_file():
-            raise ValueError(f"package {name} is missing")
-    for path in sorted(root.rglob("*.py")):
-        # Compile in memory: imports and top-level effects belong to host
-        # validation, and the checker must not leave __pycache__ behind.
-        compile(path.read_bytes(), path.relative_to(root).as_posix(), "exec", dont_inherit=True)
-    frontend = read_frontend_registration(root)
+def _payload(root: Path, package_id: int) -> dict[str, object]:
+    frontend = check_package_structure(root)
     return {
-        "status": "ok",
         "frontend": None if frontend is None else {
             "name": frontend.name, "static_root": frontend.static_root,
         },
-        # Required by the host for every generated package (not package 0).
-        "site_notes": (root / "SITE_NOTES.md").is_file(),
+        "site_notes": check_site_notes(root, package_id),
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--api", nargs="?", const="", metavar="TOPIC", help="list SDK topics, or show current signatures for one topic/function/record; does not execute candidate code")
+    action.add_argument("--api", nargs="*", metavar="TOPIC", help="list SDK topics, or show one or more topics/functions/records; does not execute candidate code")
     action.add_argument("--validate", action="store_true", help="run actual prepare and trial with SQL rollback")
-    parser.add_argument("--package-id", type=int, help="target_package_id from TARGET CONTEXT; required with --validate")
+    action.add_argument("--init-ui", metavar="NAME", help="copy shared frontend assets and descriptor; NAME is a stable URL segment, e.g. site-archive; display title uses Frontend.title; no overwrite; see --api ui")
+    parser.add_argument("--static-root", default="web", help="package-relative asset directory for --init-ui (default: web)")
     args = parser.parse_args()
-    if args.validate and args.package_id is None:
-        parser.error("--validate requires --package-id")
+    started = time.monotonic()
+    phase = "api" if args.api is not None else "configuration"
+    root = Path(os.environ.get("AICHIVER_CANDIDATE_ROOT") or Path.cwd()).resolve()
     try:
         returncode = 0
         if args.api is not None:
             from aichiver.authoring.sdk_reference import sdk_reference
 
-            payload = sdk_reference(args.api)
+            topics = list(dict.fromkeys(args.api))
+            payload = (
+                {"references": [sdk_reference(topic) for topic in topics]} if len(topics) > 1
+                else sdk_reference(topics[0] if topics else None)
+            )
+        elif args.init_ui is not None:
+            from aichiver.package_ui import initialize
+
+            phase = "ui_initialization"
+            payload = {"initialized": initialize(root, name=args.init_ui, static_root=args.static_root)}
         else:
-            payload = _payload()
+            package_id = int(os.environ["AICHIVER_TARGET_PACKAGE_ID"])
+            phase = "structure"
+            if not args.validate:
+                payload = _payload(root, package_id)
+                payload.update(ValidationReport(
+                    time.monotonic() - started, {}, phase=phase, validation_scope="structure",
+                ).as_dict())
         if args.validate:
+            check_site_notes(root, package_id)
             from aichiver.authoring.candidate_validation import validate_candidate
             from aichiver.config import Settings
 
+            phase = "configuration"
             configuration = json.loads(os.environ["AICHIVER_AUTHORING_VALIDATION_SETTINGS_JSON"])
             settings = Settings(
                 _env_file=None, **configuration,
@@ -69,16 +79,16 @@ def main() -> int:
                 scripts_root=str(_REPO_ROOT / "scripts"),
                 site_ai_authoring_proxy_pool_json=os.environ["AICHIVER_SITE_AI_AUTHORING_PROXY_POOL_JSON"],
             )
-            report = validate_candidate(Path(os.environ["AICHIVER_CANDIDATE_ROOT"]), args.package_id, settings)
-            payload["validation"] = {"result": "prepare_and_trial_rolled_back", **report.as_dict()}
+            phase = "validation"
+            payload = validate_candidate(root, package_id, settings).as_dict()
+        if args.api is None and payload.get("status") == "ok":
+            from aichiver.authoring.testing import frontend_diagnostics
+
+            if diagnostics := frontend_diagnostics(root):
+                payload["frontend_diagnostics"] = diagnostics
     except Exception as exc:
-        payload = {"status": "error", "error_type": type(exc).__name__, "message": str(exc)[:2_000]}
+        payload = validation_feedback(exc, root, phase=phase, seconds=time.monotonic() - started).to_prompt()
         returncode = 1
-        if args.validate:
-            if isinstance(exc, PackageCallFailed) and exc.remote_traceback:
-                print(exc.remote_traceback, file=sys.stderr)
-            else:
-                traceback.print_exc(file=sys.stderr)
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     return returncode
 

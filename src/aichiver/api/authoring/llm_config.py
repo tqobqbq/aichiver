@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from shlex import join
-from typing import Annotated
+from typing import Annotated, get_args
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
@@ -10,22 +10,23 @@ from sqlalchemy.orm import Session
 from aichiver.api.deps import db_session
 from aichiver.authoring.adapters.claude_cli import claude_argv
 from aichiver.authoring.adapters.codex_cli import codex_argv
-from aichiver.authoring.execution import FALLBACK_CATEGORIES
 from aichiver.authoring.execution_policy import (
     GENERATION_SCENES,
     SCENE_LABELS,
-    CLIProfile,
+    CLICommand,
+    Effort,
     ExecutionPolicy,
     ExecutionPolicyRepository,
     Scene,
     default_profile,
 )
 from aichiver.authoring.llm import LLMRequest
+from aichiver.authoring.generation.terminal import ControlEnvelope
 
 router = APIRouter()
 
 
-def command_preview(profile: CLIProfile) -> dict[str, str]:
+def command_preview(profile: CLICommand) -> dict[str, str]:
     config = profile.llm_config()
     result = {}
     for resumed in (False, True):
@@ -45,7 +46,7 @@ def command_preview(profile: CLIProfile) -> dict[str, str]:
                 LLMRequest(
                     workspace=Path("."),
                     prompt="",
-                    schema={},
+                    response_model=ControlEnvelope,
                     config=config,
                     deadline=0,
                     continuation=session,
@@ -75,7 +76,7 @@ def configuration_payload(policy: ExecutionPolicy) -> dict[str, object]:
                 "label": "Codex CLI" if adapter == "codex" else "Claude Code CLI",
                 "defaults": defaults.model_dump(mode="json"),
                 "templates": command_preview(template),
-                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "efforts": list(get_args(Effort)),
             }
         )
     return {
@@ -85,12 +86,10 @@ def configuration_payload(policy: ExecutionPolicy) -> dict[str, object]:
             {
                 "id": scene.value,
                 "label": SCENE_LABELS[scene],
-                "session_supported": scene in GENERATION_SCENES,
-                "review_supported": scene in GENERATION_SCENES,
+                "generation": scene in GENERATION_SCENES,
             }
             for scene in Scene
         ],
-        "fallback_categories": sorted(FALLBACK_CATEGORIES),
     }
 
 
@@ -109,5 +108,5 @@ def save_llm_config(
 
 
 @router.post("/llm-config/preview")
-def preview_llm_config(profile: CLIProfile) -> dict[str, str]:
+def preview_llm_config(profile: CLICommand) -> dict[str, str]:
     return command_preview(profile)

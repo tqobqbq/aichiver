@@ -5,11 +5,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 import pytest
 
+from aichiver.api.app import create_app
 from aichiver.api.crawl.frontier import frontier_summary, retry_frontier, router
+from aichiver.api.deps import db_session
 from aichiver.application.platform.display_counts import DisplayCounts
-from aichiver.crawl.frontier import operator
+from aichiver.config import get_settings
 from aichiver.db.models import GetUrlState
 
 _SWEEP = {
@@ -20,6 +23,8 @@ _SWEEP = {
     "urgency_policy_state": '{"profile":"0123456789abcdef"}',
 }
 
+_RUNNER = {"new_lane": {"queue_size": 1, "in_flight_count": 0, "exhausted": False}}
+
 
 class _CountsCache:
     def __init__(self) -> None:
@@ -29,12 +34,12 @@ class _CountsCache:
         self.reads.append(refresh)
         return DisplayCounts(
             computed_at=datetime(2026, 9, 19, 12, tzinfo=UTC),
-            frontier_total=10,
-            frontier_suppressed=2,
-            frontier_failed=1,
+            frontier_estimated_total=10,
             package_total=3,
-            active_package_count=2,
-            updating_package_count=1,
+            ready_package_count=2,
+            waiting_package_count=1,
+            modifying_package_count=0,
+            unavailable_package_count=0,
             waiting_apex_count=0,
             unfinished_job_count=5,
         )
@@ -43,7 +48,12 @@ class _CountsCache:
 def _request(cache: _CountsCache | None = None, **resources) -> SimpleNamespace:
     return SimpleNamespace(
         app=SimpleNamespace(
-            state=SimpleNamespace(resources=SimpleNamespace(display_counts=cache, **resources))
+            state=SimpleNamespace(resources=SimpleNamespace(**{
+                "display_counts": cache,
+                "frontier_runner": SimpleNamespace(status=lambda: _RUNNER),
+                "learning": SimpleNamespace(frontier_decision_counts=lambda: {"percentile": 2, "pruned": 1}),
+                **resources,
+            }))
         )
     )
 
@@ -71,53 +81,41 @@ def test_frontier_summary_pairs_shared_counts_with_the_live_sweep() -> None:
     assert payload == {
         "counts": {
             "computed_at": 1_789_819_200,
-            "frontier": {
-                "total": 10,
-                "eligible": 8,
-                "suppressed": 2,
-                "failed": 1,
-            },
+            "frontier": {"estimated_total": 10},
             "site_ai_packages": {
-                "total": 3,
-                "active": 2,
-                "updating": 1,
-                "waiting_apex": 0,
+                "total": 3, "ready": 2, "waiting": 1,
+                "modifying": 0, "unavailable": 0, "waiting_apex": 0,
             },
-            "llm_jobs": {"unfinished": 5},
+            "authoring_workflows": {"unfinished": 5},
         },
         "sweep": _SWEEP,
+        "runner": _RUNNER,
+        "decisions": {"percentile": 2, "pruned": 1},
     }
 
 
 def test_frontier_summary_forwards_an_explicit_refresh() -> None:
     cache = _CountsCache()
 
-    with patch(
-        "aichiver.crawl.frontier.operator.frontier_sweep",
-        return_value=_SWEEP,
-    ):
+    with patch("aichiver.crawl.frontier.operator.frontier_sweep", return_value=_SWEEP):
         frontier_summary(request=_request(cache), refresh=True, db=object())  # type: ignore[arg-type]
 
     assert cache.reads == [True]
 
 
 @pytest.mark.parametrize("commit_fails", [False, True])
-def test_retry_enqueues_only_after_the_url_reset_commits(monkeypatch, commit_fails) -> None:
-    runner = SimpleNamespace(enqueue_fast=Mock(return_value=True))
+@pytest.mark.parametrize("queued", [False, True])
+def test_retry_enqueues_only_after_the_url_reset_commits(commit_fails, queued) -> None:
+    runner = SimpleNamespace(prioritize=Mock(return_value=queued))
     state = GetUrlState(
         url_id=7, suppression_reason="retry-me", processing_consecutive_failures=2,
         last_processing_attempted_at=datetime(2026, 9, 19, tzinfo=UTC),
     )
     db = Mock()
-    monkeypatch.setattr(operator, "_frontier_url_or_404", lambda *_: (
-        SimpleNamespace(id=7), state, object(), object(),
-    ))
-    monkeypatch.setattr(operator, "latest_get_capture_id", lambda *_: None)
-    payload = {"url_id": 7}
-    monkeypatch.setattr(operator, "_serialize_url", lambda *_args, **_kwargs: payload)
+    db.get.return_value = state
 
     def commit():
-        runner.enqueue_fast.assert_not_called()
+        runner.prioritize.assert_not_called()
         assert state.last_processing_attempted_at is None
         assert state.suppression_reason is None
         assert state.processing_consecutive_failures == 0
@@ -129,23 +127,68 @@ def test_retry_enqueues_only_after_the_url_reset_commits(monkeypatch, commit_fai
     if commit_fails:
         with pytest.raises(RuntimeError, match="commit failed"):
             retry_frontier(7, request, db)
-        runner.enqueue_fast.assert_not_called()
+        runner.prioritize.assert_not_called()
     else:
-        assert retry_frontier(7, request, db) is payload
+        assert retry_frontier(7, request, db) == {"url_id": 7, "queued": queued}
         db.commit.assert_called_once()
-        runner.enqueue_fast.assert_called_once_with(7)
+        runner.prioritize.assert_called_once_with(7)
+    db.get.assert_called_once_with(GetUrlState, 7)
+    db.query.assert_not_called()
 
 
-def test_missing_retry_target_never_enqueues(monkeypatch) -> None:
-    runner = SimpleNamespace(enqueue_fast=Mock())
+def test_missing_retry_target_never_enqueues() -> None:
+    runner = SimpleNamespace(prioritize=Mock())
     db = Mock()
-    monkeypatch.setattr(operator, "_frontier_url_or_404", Mock(
-        side_effect=operator.FrontierItemNotFound(7),
-    ))
+    db.get.return_value = None
 
     with pytest.raises(HTTPException) as caught:
         retry_frontier(7, _request(frontier_runner=runner), db)
 
     assert caught.value.status_code == 404
     db.commit.assert_not_called()
-    runner.enqueue_fast.assert_not_called()
+    runner.prioritize.assert_not_called()
+
+
+def _client(db):
+    app = create_app()
+    app.dependency_overrides[db_session] = lambda: db
+    return TestClient(app, headers={"Origin": get_settings().app_origin})
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"reason": ""}, {"reason": "   "},
+                                     {"reason": 123}, {"reason": "x" * 121},
+                                     {"reason": "operator", "extra": True}])
+def test_suppression_requires_a_nonempty_bounded_reason(payload) -> None:
+    db = Mock()
+    response = _client(db).post("/api/frontier/7/suppress", json=payload)
+    assert response.status_code == 422
+    db.get.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_suppression_returns_only_the_committed_receipt() -> None:
+    db = Mock()
+    state = GetUrlState(url_id=7)
+    db.get.return_value = state
+    response = _client(db).post("/api/frontier/7/suppress", json={"reason": "  operator  "})
+    assert response.status_code == 200
+    assert response.json() == {"id": 7, "suppression_reason": "operator"}
+    assert state.suppression_reason == "operator"
+    db.commit.assert_called_once()
+    db.query.assert_not_called()
+
+
+def test_missing_suppression_target_returns_404() -> None:
+    db = Mock()
+    db.get.return_value = None
+    response = _client(db).post("/api/frontier/7/suppress", json={"reason": "operator"})
+    assert response.status_code == 404
+    db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("limit", [0, 1001])
+def test_frontier_page_limit_uses_request_validation(limit) -> None:
+    db = Mock()
+    response = _client(db).get("/api/frontier/page", params={"limit": limit})
+    assert response.status_code == 422
+    db.query.assert_not_called()

@@ -8,13 +8,14 @@ from aichiver.integer_limits import SIGNED_INT32_MAX
 
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SECONDS_PER_DAY = 86_400
-_MICROSECONDS_PER_SECOND = 1_000_000
 
 PROJECT_EPOCH_UTC = datetime(2026, 8, 1, tzinfo=UTC)
 PROJECT_SECOND_MAX = SIGNED_INT32_MAX
 PROJECT_SECOND_HORIZON_UTC = PROJECT_EPOCH_UTC + timedelta(
     seconds=PROJECT_SECOND_MAX
 )
+PROJECT_EPOCH_UNIX_SECOND = int(PROJECT_EPOCH_UTC.timestamp())
+PROJECT_HORIZON_UNIX_SECOND = PROJECT_EPOCH_UNIX_SECOND + PROJECT_SECOND_MAX
 
 
 def _since_epoch(value: datetime) -> timedelta:
@@ -35,17 +36,6 @@ def unix_seconds(value: object) -> int | None:
         return None
     delta = _since_epoch(value)
     return delta.days * _SECONDS_PER_DAY + delta.seconds
-
-
-def unix_microseconds(value: datetime) -> int:
-    delta = _since_epoch(value)
-    seconds = delta.days * _SECONDS_PER_DAY + delta.seconds
-    return seconds * _MICROSECONDS_PER_SECOND + delta.microseconds
-
-
-def datetime_from_unix_microseconds(value: int) -> datetime:
-    seconds, microseconds = divmod(value, _MICROSECONDS_PER_SECOND)
-    return _UNIX_EPOCH + timedelta(seconds=seconds, microseconds=microseconds)
 
 
 def encode_project_second(value: datetime) -> int:
@@ -73,12 +63,12 @@ def decode_project_second(value: int) -> datetime:
 
 __all__ = [
     "PROJECT_EPOCH_UTC",
+    "PROJECT_EPOCH_UNIX_SECOND",
+    "PROJECT_HORIZON_UNIX_SECOND",
     "PROJECT_SECOND_HORIZON_UTC",
     "PROJECT_SECOND_MAX",
-    "datetime_from_unix_microseconds",
     "decode_project_second",
     "encode_deadline_project_second",
     "encode_project_second",
-    "unix_microseconds",
     "unix_seconds",
 ]

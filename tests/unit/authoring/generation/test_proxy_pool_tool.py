@@ -87,6 +87,23 @@ def test_proxy_pool_does_not_propagate_pool_descriptor_to_child() -> None:
     assert completed.stdout.strip() == "<unset>"
 
 
+def test_proxy_environment_clears_every_ambient_route_and_bypass_variable(monkeypatch) -> None:
+    from scripts import site_ai_authoring_proxy_pool as tool
+
+    routes = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    bypass = ("NO_PROXY", "no_proxy")
+    for name in (*routes, *bypass):
+        monkeypatch.setenv(name, "ambient")
+    monkeypatch.setenv(tool.POOL_ENV, POOL)
+    direct = tool._command_environment(None)
+    assert all(name not in direct for name in (*routes, *bypass, tool.POOL_ENV))
+    proxied = tool._command_environment("http://127.0.0.1:20171")
+    assert all(proxied[name] == "http://127.0.0.1:20171" for name in routes)
+    assert all(proxied[name] == "" for name in bypass)
+    assert tool.POOL_ENV not in proxied
+    assert tool.load_routes() == {"local-egress": "http://127.0.0.1:20171"}
+
+
 def test_proxy_pool_rejects_malformed_url_without_traceback() -> None:
     completed = _run(
         "list",
@@ -98,7 +115,7 @@ def test_proxy_pool_rejects_malformed_url_without_traceback() -> None:
 
     assert completed.returncode == 2
     assert completed.stdout == ""
-    assert completed.stderr.strip() == "proxy-pool error: proxy pool route URL is invalid"
+    assert completed.stderr.strip() == "proxy-pool error: authoring proxy pool route URL is invalid"
 
 
 def test_proxy_pool_reports_missing_command_without_traceback() -> None:

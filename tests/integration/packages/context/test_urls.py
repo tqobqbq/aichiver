@@ -91,8 +91,6 @@ def test_submit_postgresql_concurrent_unknown_identity_converges(
                 UrlCandidate(
                     "https://concurrent-unknown.example/resource",
                     score=score,
-                    topic_score=score + 1,
-                    uncertainty=score + 2,
                 )
             )
             db.commit()
@@ -119,10 +117,7 @@ def test_submit_postgresql_concurrent_unknown_identity_converges(
         assert apex.site_ai_package_id == 0
         state = db.scalar(sa.select(GetUrlState))
         assert state is not None
-        assert (state.score, state.topic_score, state.uncertainty) in {
-            (10, 11, 12),
-            (20, 21, 22),
-        }
+        assert state.score in {10, 20}
 
 
 def test_submit_postgresql_unknown_decision_survives_concurrent_custom_bind(
@@ -266,9 +261,6 @@ def test_update_scores_postgresql_two_writers_have_one_cas_winner(
                     url_id,
                     expected_score_version=0,
                     score=score,
-                    topic_score=score + 1,
-                    one_hop_score=score + 3,
-                    uncertainty=score + 2,
                 )
             except UrlScoreConflict as exc:
                 db.rollback()
@@ -291,16 +283,4 @@ def test_update_scores_postgresql_two_writers_have_one_cas_winner(
     with postgres_session_factory() as db:
         persisted = db.get(GetUrlState, url_id)
         assert persisted is not None
-        assert (
-            persisted.score,
-            persisted.topic_score,
-            persisted.one_hop_score,
-            persisted.uncertainty,
-            persisted.score_version,
-        ) == (
-            winner.score,
-            winner.topic_score,
-            winner.one_hop_score,
-            winner.uncertainty,
-            1,
-        )
+        assert (persisted.score, persisted.score_version) == (winner.score, 1)

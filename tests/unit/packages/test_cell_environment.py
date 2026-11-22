@@ -62,7 +62,6 @@ def build_test_environment(snapshot, runtime, config, *, learning=None):
         http=resources.http,
         browser=resources.browser,
         storage=resources.storage,
-        page_rewards=lambda _session, ids: tuple(None for _ in ids),
         learning=learning,
         reserve_http=resources.reserve_http,
     )
@@ -92,17 +91,17 @@ def _no_storage(*_args, **_kwargs):
 
 
 class _Learning:
-    """A learning owner recording post-commit discovery ingress."""
+    """A learning owner recording post-commit frontier decisions."""
 
     def __init__(self, engine, *, fail: bool = False) -> None:
         self.engine = engine
         self.fail = fail
         self.calls = []
 
-    def submit_discovery(self, *args, **kwargs):
+    def record_frontier_decisions(self, entry):
         with self.engine.connect() as connection:
             visible = connection.scalar(text("SELECT COUNT(*) FROM effects"))
-        self.calls.append((visible, args, kwargs))
+        self.calls.append((visible, entry))
         if self.fail:
             raise RuntimeError("temporary learning ingress failure")
 
@@ -387,15 +386,13 @@ def test_discovery_is_published_only_after_known_commit(production_cell):
     invocation = Invocation(7, "frontend", "write", {})
     with environment.operation(invocation, RunCancellation(), _admit_all, CallObservations()) as ctx:
         ctx.db.execute("INSERT INTO effects VALUES ('committed')")
-        # Empty-child discovery still provides an authoritative expansion summary.
-        ctx.urls._discovery_summaries.append("summary")
+        ctx.urls._frontier_counts["percentile"] += 2
         environment.after_call(ProcessUrlResult.completed())
-    assert learning.calls[0][0] == 1
-    assert learning.calls[0][2]["outcome"] == "completed"
+    assert learning.calls == [(1, {"source_url_id": None, "source_percentile": None, "counts": {"percentile": 2}})]
     with pytest.raises(RuntimeError):
         with environment.operation(invocation, RunCancellation(), _admit_all, CallObservations()) as ctx:
             ctx.db.execute("INSERT INTO effects VALUES ('rolled-back')")
-            ctx.urls._discovery_summaries.append("summary")
+            ctx.urls._frontier_counts["pruned"] += 1
             raise RuntimeError("rollback")
     assert len(learning.calls) == 1
 
@@ -411,10 +408,6 @@ def test_admission_uses_this_cell_for_its_package_and_the_runtime_for_others(
             foreign.append((package_id, entry, function_name, kwargs, deadline_monotonic))
             return [False]
 
-    monkeypatch.setattr(
-        "aichiver.packages.context.packages.url_package_id",
-        lambda _session, url: 7 if url == "https://example.org/" else 8,
-    )
     from aichiver.packages.routing import ApexRoute
     monkeypatch.setattr("aichiver.packages.context.packages.apex_routes", lambda db, hosts: {
         host: ApexRoute(7 if host == "example.org" else 8, "ready") for host in hosts
@@ -447,10 +440,10 @@ def test_missing_quota_backend_fails_closed(production_cell):
 @pytest.mark.parametrize("entry, function_name, deferred", [
     ("router", "process_url", True),
     ("frontend", "process_url", False),
-    ("periodic", "run", False),
+    ("periodic", "run", True),
     ("lifecycle", "prepare", False),
 ])
-def test_all_url_operations_defer_quota_without_waiting(
+def test_scheduled_operations_defer_quota_without_waiting(
     production_cell, entry, function_name, deferred,
 ):
     snapshot, config, _ = production_cell
@@ -542,7 +535,7 @@ def fetch(url):
     assert reservations == [request.url, "https://example.net/ready"]
     assert sends == ["https://example.net/ready"]
     assert observations.fetch_failure is None
-    assert observations.committed_fetch_success is None
+    assert observations.committed_fetch_observation is None
 
 
 def test_fetch_summary_uses_the_package_transaction(production_cell):
@@ -595,7 +588,12 @@ def test_fetch_summary_uses_the_package_transaction(production_cell):
 
 @pytest.mark.parametrize("caught", [False, True])
 def test_fetch_failure_reaches_host_observations_on_error_and_deferred(production_cell, caught):
-    snapshot, config, _engine = production_cell
+    snapshot, config, engine = production_cell
+    checkouts = []
+
+    @event.listens_for(engine, "checkout")
+    def record_checkout(*_args):
+        checkouts.append(True)
     (snapshot.source / "router.py").write_text("""
 from site_package_sdk import ProcessUrlResult, urls
 def select(url, function_name, kwargs):
@@ -621,6 +619,7 @@ def select(url, function_name, kwargs):
                 invoke()
     assert observations.fetch_failure.url_id == 12
     assert observations.fetch_failure.error_kind == "timeout"
+    assert checkouts == []
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -659,29 +658,27 @@ def select(url, function_name, kwargs):
             with pytest.raises(PackageCallFailed, match="rollback"):
                 invoke()
     assert observations.fetch_failure.error_kind == "timeout"
-    assert observations.committed_fetch_success is not None
+    assert observations.committed_fetch_observation is not None
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT last_http_status FROM get_url_states")) == 200
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_activation_and_package_prepare_share_one_transaction(production_cell, monkeypatch, fail):
+def test_activation_and_package_prepare_share_one_transaction(production_cell, fail):
     snapshot, config, engine = production_cell
 
-    def activate(session, source, intent):
-        assert source == snapshot
+    def activate(session):
         assert session.scalar(text("SELECT COUNT(*) FROM effects")) == 1
         session.execute(text("INSERT INTO effects VALUES ('activated')"))
-        if intent["fail"]:
+        if fail:
             raise RuntimeError("activation failed")
 
-    monkeypatch.setattr("aichiver.packages.environment._activate", activate)
     with closing(_runtime(snapshot, config)) as runtime:
         if fail:
             with pytest.raises(RuntimeError, match="activation failed"):
-                runtime.prepare(snapshot, activation={"fail": True})
+                runtime.prepare(snapshot, before_commit=activate)
         else:
-            runtime.prepare(snapshot, activation={"fail": False})
+            runtime.prepare(snapshot, before_commit=activate)
     with engine.connect() as connection:
         values = connection.execute(text("SELECT value FROM effects")).scalars().all()
     assert values == ([] if fail else ["prepare", "activated"])
@@ -764,8 +761,64 @@ def test_plain_operation_discovery_is_committed_even_when_ingress_fails(
         Invocation(7, "frontend", "write", {}), RunCancellation(), _admit_all, CallObservations(),
     ) as ctx:
         ctx.db.execute("INSERT INTO effects VALUES ('committed')")
-        ctx.urls._discovery_summaries.append("summary")
+        ctx.urls._frontier_counts["keyword"] += 1
     assert learning.calls[0][0] == 1
-    assert learning.calls[0][2]["outcome"] == "completed"
+    assert learning.calls[0][1]["counts"] == {"keyword": 1}
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT COUNT(*) FROM effects")) == 1
+
+
+@pytest.mark.parametrize("status", [200, 204, 206, 299, 301, 304, 403, 404, 418, 503])
+def test_selected_http_observation_and_result_only_accept_2xx(production_cell, status):
+    snapshot, config, engine = production_cell
+    GetUrlState.__table__.create(engine)
+    with engine.begin() as connection:
+        connection.execute(GetUrlState.__table__.insert().values(url_id=12))
+    (snapshot.source / "router.py").write_text("""
+from site_package_sdk import FetchedResponse, ProcessUrlResult, urls
+def select(url, function_name, kwargs):
+    request = kwargs['request']
+    urls.stage_fetch_observation(FetchedResponse(
+        requested_url=request.url, request_method='GET', request_body=None,
+        request_content_type=None, body=b'evidence', status_code=kwargs['status'],
+        content_type='text/plain', final_url=request.url,
+    ))
+    return ProcessUrlResult.completed()
+""")
+    request = ProcessUrlRequest("https://example.org/", url_id=12, apex_domain_id=3, apex_hostname="example.org")
+    observations = CallObservations()
+    with closing(_runtime(snapshot, config)) as runtime:
+        result = runtime.call(7, "router", "process_url", {"request": request, "status": status},
+                              url=request.url, observations=observations)
+    ok = 200 <= status < 300
+    assert result.outcome == ("completed" if ok else "failed")
+    assert result.error_kind == (None if ok else "http_error")
+    with config['resources'].session_factory() as db:
+        state = db.get(GetUrlState, 12)
+        assert state.last_http_status == status
+        assert (state.last_fetch_success_at is not None) == ok
+        assert state.last_fetch_error_kind == (None if ok else GetUrlErrorKind.HTTP_ERROR)
+
+
+def test_caught_transport_failure_cannot_be_returned_as_completed(production_cell):
+    snapshot, config, _ = production_cell
+    (snapshot.source / 'router.py').write_text("""
+from site_package_sdk import ProcessUrlResult, http
+def select(url, function_name, kwargs):
+    try:
+        http.post(url, body=b'')
+    except Exception:
+        pass
+    return ProcessUrlResult.completed()
+""")
+    def fail(request):
+        raise httpx.ConnectError('upstream unavailable', request=request)
+    config['resources'].reserve_http = lambda *args: None
+    with httpx.Client(transport=httpx.MockTransport(fail)) as raw, DirectHttpClient(raw) as http:
+        config['resources'].http = http
+        request = ProcessUrlRequest('https://example.org/', url_id=None, apex_domain_id=3,
+                                    apex_hostname='example.org', method='POST')
+        with closing(_runtime(snapshot, config)) as runtime:
+            result = runtime.call(7, 'router', 'process_url', {'request': request}, url=request.url)
+        assert result.outcome == 'failed'
+        assert result.error_kind == 'network_error'

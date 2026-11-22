@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 def app_resources(request: Request) -> AppResources:
-    resources = getattr(request.app.state, "resources", None)
+    resources = request.app.state.resources
     if resources is None:
         raise HTTPException(status_code=503, detail="application is unavailable")
     return resources

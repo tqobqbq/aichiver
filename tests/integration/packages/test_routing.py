@@ -1,9 +1,10 @@
-from sqlalchemy import select
+from types import SimpleNamespace
+
+from sqlalchemy import event, select
 import pytest
 
 from aichiver.authoring.store import AuthoringJobRepository
-from aichiver.db.models import ApexDomain, SiteAiPackage
-from aichiver.packages.context.packages import apex_packages
+from aichiver.db.models import ApexBlacklistEntry, ApexDomain, SiteAiPackage
 from aichiver.packages.contracts import Invocation
 from aichiver.packages.routing import APEX_PROCESSABLE, RouteReader
 
@@ -17,7 +18,6 @@ def test_creation_waits_only_for_its_apex_while_repair_waits_for_shared_package(
         db.commit()
         job = AuthoringJobRepository(db).begin_apex_workflow(1)
         db.commit()
-        assert apex_packages(db, ["example.com", "example.org"]) == {"example.com": 0, "example.org": 0}
     routes = RouteReader(sessions)
     first = Invocation(0, "router", "process_url", url="https://example.com/page")
     second = Invocation(0, "router", "process_url", url="https://example.org/page")
@@ -48,6 +48,64 @@ def test_creation_waits_only_for_its_apex_while_repair_waits_for_shared_package(
         store.begin_update(token)
         db.commit()
     assert routes(first) == routes(second) == "modifying"
+
+
+@pytest.mark.parametrize("identity, query_count", [
+    ("request", 1), ("periodic", 1), ("url", 1), ("missing", 2), ("none", 1),
+])
+@pytest.mark.parametrize("blacklisted, package_id, expected", [
+    (False, 0, "ready"), (True, 0, "unavailable"), (False, 7, "unavailable"),
+])
+def test_route_reader_queries_the_apex_directly_and_falls_back_only_when_missing(
+    postgres_session_factory, identity, query_count, blacklisted, package_id, expected,
+):
+    sessions = postgres_session_factory
+    with sessions.begin() as db:
+        db.add_all([SiteAiPackage(id=0), SiteAiPackage(id=7, current_commit_oid="a" * 40)])
+        db.flush()
+        db.add(ApexDomain(id=1, apex_hostname="example.com", site_ai_package_id=0))
+        db.flush()
+        if blacklisted:
+            db.add(ApexBlacklistEntry(apex_domain_id=1))
+        engine = db.get_bind()
+    kwargs = {
+        "request": {"request": SimpleNamespace(apex_domain_id=1, apex_hostname="stale.example")},
+        "periodic": {"apex_id": 1}, "url": {}, "missing": {"apex_id": 99}, "none": {},
+    }[identity]
+    invocation = Invocation(package_id, "periodic" if identity == "periodic" else "router",
+                            "refresh" if identity == "periodic" else "process_url", kwargs,
+                            url=None if identity in {"periodic", "none"} else "https://example.com/page")
+    statements = []
+
+    def executed(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", executed)
+    try:
+        assert RouteReader(sessions)(invocation) == ("ready" if identity in {"missing", "none"} else expected)
+    finally:
+        event.remove(engine, "before_cursor_execute", executed)
+    assert len(statements) == query_count
+
+
+def test_runtime_blacklist_is_live_for_apex_and_subdomains(postgres_session_factory):
+    sessions = postgres_session_factory
+    with sessions.begin() as db:
+        db.add(SiteAiPackage(id=0))
+        db.flush()
+        db.add(ApexDomain(id=1, apex_hostname="example.com", site_ai_package_id=0))
+    routes = RouteReader(sessions)
+    invocations = tuple(
+        Invocation(0, "router", "process_url", url=url)
+        for url in ("https://example.com/page", "https://docs.example.com/page")
+    )
+    assert [routes(invocation) for invocation in invocations] == ["ready", "ready"]
+    with sessions.begin() as db:
+        db.add(ApexBlacklistEntry(apex_domain_id=1))
+    assert [routes(invocation) for invocation in invocations] == ["unavailable", "unavailable"]
+    with sessions.begin() as db:
+        db.delete(db.get(ApexBlacklistEntry, 1))
+    assert [routes(invocation) for invocation in invocations] == ["ready", "ready"]
 
 
 @pytest.mark.parametrize("modifying", [False, True])

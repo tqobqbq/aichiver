@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { crawlApi } from '@/features/crawl/api';
-import { frontierApi } from '@/shared/api/frontier';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -8,12 +7,10 @@ describe('crawl API', () => {
   it('sends manual capture and schedule-version CAS payloads', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
 
-    await crawlApi.capture('https://example.com/', null);
+    await crawlApi.capture('https://example.com/', null, { method: 'get', body: '', contentType: 'application/json' });
     await crawlApi.updatePlan(17, {
       expected_schedule_version: 4,
       enabled: false,
-      interval_seconds: 900,
-      run_now: true,
     });
 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/archive/captures');
@@ -26,7 +23,7 @@ describe('crawl API', () => {
     expect(fetchMock.mock.calls[1][1]?.method).toBe('PATCH');
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
       expected_schedule_version: 4,
-      run_now: true,
+      enabled: false,
     });
   });
 });
@@ -35,8 +32,8 @@ describe('frontier summary read', () => {
   it('asks for a recompute only when the operator requests one', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
 
-    await frontierApi.summary();
-    await frontierApi.summary(true);
+    await crawlApi.frontierSummary();
+    await crawlApi.frontierSummary(true);
 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/frontier/summary');
     expect(fetchMock.mock.calls[1][0]).toBe('/api/frontier/summary?refresh=true');

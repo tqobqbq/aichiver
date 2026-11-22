@@ -32,7 +32,7 @@ def archived_url(
     except ValueError:
         return value
 
-def replay_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin: str) -> str:
+def _runtime_core(*, base_url: str, parent_timestamp: int, replay_origin: str) -> str:
     config = json.dumps(
         {
             "originalBase": base_url,
@@ -41,8 +41,7 @@ def replay_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin
         },
         separators=(",", ":"),
     ).replace("<", "\\u003c")
-    return r"""<script data-aichiver-replay-runtime>
-(() => {
+    return r"""
   'use strict';
   const config = __AICHIVER_CONFIG__;
   const skip = /^(#|data:|mailto:|tel:|javascript:|blob:)/i;
@@ -66,7 +65,7 @@ def replay_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin
     return normalized;
   };
 
-  const NativeRequest = window.Request;
+  const NativeRequest = self.Request;
   const mappedRequest = (input, init) => {
     const source = input instanceof NativeRequest
       ? new NativeRequest(input, init)
@@ -83,19 +82,33 @@ def replay_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin
     if ('duplex' in source) options.duplex = source.duplex;
     return new NativeRequest(mapped, options);
   };
-  window.Request = function(input, init) {
+  self.Request = function(input, init) {
     return mappedRequest(input, init);
   };
-  window.Request.prototype = NativeRequest.prototype;
-  const nativeFetch = window.fetch;
-  window.fetch = function(input, init) {
+  self.Request.prototype = NativeRequest.prototype;
+  const nativeFetch = self.fetch;
+  self.fetch = function(input, init) {
     return nativeFetch.call(this, mappedRequest(input, init));
   };
-  const nativeOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function(method, url, ...rest) {
-    assertMethod(method);
-    return nativeOpen.call(this, method, toReplayUrl(url), ...rest);
-  };
+  if (self.XMLHttpRequest) {
+    const nativeOpen = self.XMLHttpRequest.prototype.open;
+    self.XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+      assertMethod(method);
+      return nativeOpen.call(this, method, toReplayUrl(url), ...rest);
+    };
+  }
+  const wrapWorker = (NativeWorker) => function(url, options) { return new NativeWorker(toReplayUrl(url), options); };
+  if (self.Worker) { const NativeWorker = self.Worker; self.Worker = wrapWorker(NativeWorker); self.Worker.prototype = NativeWorker.prototype; }
+  if (self.SharedWorker) { const NativeSharedWorker = self.SharedWorker; self.SharedWorker = wrapWorker(NativeSharedWorker); self.SharedWorker.prototype = NativeSharedWorker.prototype; }
+  for (const name of ['WebSocket', 'EventSource', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
+    if (self[name]) self[name] = blocked(name);
+  }
+""".replace("__AICHIVER_CONFIG__", config)
+
+
+def replay_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin: str) -> str:
+    core = _runtime_core(base_url=base_url, parent_timestamp=parent_timestamp, replay_origin=replay_origin)
+    return "<script data-aichiver-replay-runtime>\n(() => {" + core + r"""
   if (typeof navigator.sendBeacon === 'function') {
     const nativeBeacon = navigator.sendBeacon.bind(navigator);
     navigator.sendBeacon = (url, data) => nativeBeacon(toReplayUrl(url), data);
@@ -103,11 +116,31 @@ def replay_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin
 
   const mapSrcset = (input) => {
     const value = String(input ?? '');
-    if (/(^|,)\s*data:/i.test(value)) return value;
-    return value.split(',').map((candidate) => {
-      const match = candidate.trim().match(/^(\S+)([\s\S]*)$/);
-      return match ? toReplayUrl(match[1]) + match[2] : candidate;
-    }).join(', ');
+    // Keep the scanner aligned with parsing.links.srcset_url_spans.
+    const whitespace = ' \t\n\f\r';
+    const rewritten = [];
+    let position = 0;
+    let cursor = 0;
+    while (position < value.length) {
+      while (position < value.length && (whitespace + ',').includes(value[position])) position++;
+      const start = position;
+      while (position < value.length && !whitespace.includes(value[position])) position++;
+      if (start === position) break;
+      let end = position;
+      while (value[end - 1] === ',') end--;
+      rewritten.push(value.slice(cursor, start), toReplayUrl(value.slice(start, end)));
+      cursor = end;
+      if (end < position) continue;
+      let parentheses = false;
+      while (position < value.length) {
+        const character = value[position++];
+        if (character === '(') parentheses = true;
+        else if (character === ')') parentheses = false;
+        else if (character === ',' && !parentheses) break;
+      }
+    }
+    rewritten.push(value.slice(cursor));
+    return rewritten.join('');
   };
   const mapCss = (input) => String(input ?? '')
     .replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi, (_all, quote, url) => `url(${quote || "'"}${toReplayUrl(url)}${quote || "'"})`)
@@ -208,66 +241,13 @@ def replay_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin
     window.Audio.prototype = NativeAudio.prototype;
   }
 
-  const wrapWorker = (NativeWorker) => NativeWorker && function(url, options) { return new NativeWorker(toReplayUrl(url), options); };
-  if (window.Worker) { const NativeWorker = window.Worker; window.Worker = wrapWorker(NativeWorker); window.Worker.prototype = NativeWorker.prototype; }
-  if (window.SharedWorker) { const NativeSharedWorker = window.SharedWorker; window.SharedWorker = wrapWorker(NativeSharedWorker); window.SharedWorker.prototype = NativeSharedWorker.prototype; }
   if (navigator.serviceWorker) navigator.serviceWorker.register = blocked('ServiceWorker');
-  if (window.WebSocket) window.WebSocket = blocked('WebSocket');
-  if (window.EventSource) window.EventSource = blocked('EventSource');
-  if (window.WebTransport) window.WebTransport = blocked('WebTransport');
-  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {
-    if (window[name]) window[name] = blocked(name);
-  }
 })();
-</script>""".replace("__AICHIVER_CONFIG__", config)
+</script>"""
 
 def replay_worker_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin: str) -> str:
-    config = json.dumps(
-        {"originalBase": base_url, "parentTimestamp": parent_timestamp, "replayOrigin": replay_origin.rstrip("/")},
-        separators=(",", ":"),
-    )
-    return """(() => {
-  'use strict';
-  const config = __AICHIVER_CONFIG__;
-  const skip = /^(#|data:|mailto:|tel:|javascript:|blob:)/i;
-  const replayRoutePrefix = `${config.replayOrigin}/render/`;
-  const replayPrefix = `${replayRoutePrefix}${config.parentTimestamp}/`;
-  const map = (input) => {
-    const value = String(input ?? '');
-    if (!value || skip.test(value) || value.startsWith(replayRoutePrefix)) return value;
-    const url = new URL(value, config.originalBase);
-    if (!/^https?:$/i.test(url.protocol)) return value;
-    const hash = url.hash; url.hash = '';
-    return replayPrefix + url.href + hash;
-  };
-  const blocked = (name) => function() { throw new DOMException(`${name} is unavailable in archived replay`, 'NotSupportedError'); };
-  const assertMethod = (method) => {
-    const normalized = String(method || 'GET').toUpperCase();
-    if (normalized !== 'GET' && normalized !== 'POST') throw new DOMException('Only GET and POST are replayable', 'NotSupportedError');
-  };
-  const NativeRequest = self.Request;
-  const mappedRequest = (input, init) => {
-    const source = input instanceof NativeRequest
-      ? new NativeRequest(input, init)
-      : new NativeRequest(map(input), init);
-    assertMethod(source.method);
-    const mapped = map(source.url); if (mapped === source.url) return source;
-    const options = {method: source.method, headers: source.headers, mode: source.mode, credentials: source.credentials,
-      cache: source.cache, redirect: source.redirect, referrerPolicy: source.referrerPolicy, keepalive: source.keepalive, signal: source.signal};
-    if (source.method !== 'GET' && source.method !== 'HEAD') options.body = source.body;
-    if ('duplex' in source) options.duplex = source.duplex;
-    return new NativeRequest(mapped, options);
-  };
-  self.Request = function(input, init) { return mappedRequest(input, init); };
-  self.Request.prototype = NativeRequest.prototype;
-  const nativeFetch = self.fetch; self.fetch = (input, init) => nativeFetch(mappedRequest(input, init));
-  const nativeImportScripts = self.importScripts; if (nativeImportScripts) self.importScripts = (...urls) => nativeImportScripts(...urls.map(map));
-  if (self.XMLHttpRequest) {
-    const nativeOpen = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function(method, url, ...rest) { assertMethod(method); return nativeOpen.call(this, method, map(url), ...rest); };
-  }
-  if (self.Worker) { const NativeWorker = self.Worker; self.Worker = function(url, options) { return new NativeWorker(map(url), options); }; self.Worker.prototype = NativeWorker.prototype; }
-  for (const name of ['WebSocket', 'EventSource', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
-    if (self[name]) self[name] = blocked(name);
-  }
-})();\n""".replace("__AICHIVER_CONFIG__", config)
+    core = _runtime_core(base_url=base_url, parent_timestamp=parent_timestamp, replay_origin=replay_origin)
+    return "(() => {" + core + """
+  const nativeImportScripts = self.importScripts;
+  if (nativeImportScripts) self.importScripts = (...urls) => nativeImportScripts(...urls.map(toReplayUrl));
+})();\n"""

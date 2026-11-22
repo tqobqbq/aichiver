@@ -126,7 +126,7 @@ def _collect_scope_records(
             continue
         value = record.get(hole.field)
         if hole.kind == "scope":
-            if hole.body is not None and hole.extract and hole.assert_depth == "deep":
+            if hole.merges_into_parent:
                 _collect_scope_records(hole.body, record, sample_index, scopes)
         elif hole.kind == "iter" and hole.item is not None and isinstance(value, list):
             for item in value:
@@ -149,13 +149,7 @@ def _relation_scope_candidates(template: Template) -> list[_FieldCandidate]:
     for hole in template.holes():
         if _ordinary_atomic_leaf(hole):
             out.append(_FieldCandidate(hole, can_derive=True))
-        elif (
-            hole.kind == "scope"
-            and not hole.opaque
-            and hole.body is not None
-            and hole.extract
-            and hole.assert_depth == "deep"
-        ):
+        elif hole.merges_into_parent:
             # Values from a completed deep scope are merged into the parent
             # record and are legal sources for later parent targets.  A target
             # inside that scope, however, executes before the merge and must be
@@ -179,7 +173,7 @@ def _collapse_template_scopes(
     visited.add(id(template))
     for hole in template.holes():
         if hole.kind == "scope":
-            if hole.body is not None and hole.extract and hole.assert_depth == "deep":
+            if hole.merges_into_parent:
                 _collapse_template_scopes(hole.body, scopes, field_counts, changed, visited)
         elif hole.kind == "iter" and hole.item is not None:
             _collapse_template_scopes(hole.item, scopes, field_counts, changed, visited)
@@ -205,7 +199,7 @@ def _collapse_template_scopes(
     if len(candidates) < 2:
         return
 
-    legal_sources = _derive_scope_fields(template)
+    legal_sources = stored_record_fields(template)
     per_sample = [
         {
             candidate.hole.field: [str(observation.record[candidate.hole.field])]
@@ -269,10 +263,6 @@ def _ordinary_atomic_leaf(hole: Hole) -> bool:
 
 def _is_scalar(value: object) -> bool:
     return value is not None and not isinstance(value, (dict, list, tuple, set))
-
-
-def _derive_scope_fields(template: Template) -> set[str]:
-    return stored_record_fields(template)
 
 
 def _rollback(changed: list[Hole]) -> None:

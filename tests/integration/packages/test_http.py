@@ -113,7 +113,7 @@ def test_calls_share_quota_and_http_pool_but_never_cookies(
         with engine.connect() as connection:
             assert connection.scalar(
                 sa.select(ApexRateLimitWindow.used_cost).where(
-                    ApexRateLimitWindow.apex_hostname == "127.0.0.1"
+                    ApexRateLimitWindow.apex_domain_id == 1
                 )
             ) == 20
     finally:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 import math
@@ -15,13 +15,15 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from site_package_sdk import FetchError, FetchRequest, FetchedResponse
+from site_package_sdk import FetchError, FetchRequest, FetchedResponse, RedirectLimitError
 from aichiver.http_content_type import normalize_response_content_type_header
 from aichiver.infra.proxy_pool import resolve_proxy
 
 from aichiver.capture.politeness.contracts import RateLimitDeferred
 from aichiver.capture.request_cost import request_cost_for_url
 from aichiver.url_identity import canonical_wire_url, extract_apex_domain
+from aichiver.url_kinds import MAX_SNIFF_BYTES, ResponseType, classify_response
+from aichiver.db.enums import UrlKind
 
 if TYPE_CHECKING:
     from aichiver.packages.cell import RunCancellation
@@ -47,6 +49,8 @@ class _Operation:
     reserve_request: Callable[[str], float | None] | None
     wait_for_quota: bool
     on_response: Callable[[FetchedResponse], None] | None = None
+    on_response_type: Callable[[FetchedResponse], bool] | None = None
+    on_failure: Callable[[FetchRequest, BaseException], None] | None = None
     clients: dict[str | None, httpx.Client] = field(default_factory=dict)
 
 
@@ -57,14 +61,10 @@ class DirectHttpClient:
         self,
         client: httpx.Client | None = None,
         *,
-        follow_redirects: bool = True,
-        trust_env: bool = False,
         timeout_seconds: float = 20.0,
         proxy_routes: Mapping[str, str] | None = None,
     ) -> None:
         self._owned = client is None
-        self._follow_redirects = follow_redirects
-        self._trust_env = trust_env
         self._proxy_routes = dict(proxy_routes or {})
         self._proxy_clients: dict[str, httpx.Client] = {}
         self._operation: ContextVar[_Operation | None] = ContextVar(
@@ -74,8 +74,8 @@ class DirectHttpClient:
         self._closed = False
         self._timeout_seconds = timeout_seconds
         self._client = client or httpx.Client(
-            follow_redirects=follow_redirects,
-            trust_env=trust_env,
+            follow_redirects=True,
+            trust_env=False,
             timeout=timeout_seconds,
         )
 
@@ -87,8 +87,10 @@ class DirectHttpClient:
         reserve_request: Callable[[str], float | None] | None = None,
         wait_for_quota: bool = True,
         on_response: Callable[[FetchedResponse], None] | None = None,
+        on_response_type: Callable[[FetchedResponse], bool] | None = None,
+        on_failure: Callable[[FetchRequest, BaseException], None] | None = None,
     ):
-        state = _Operation(cancellation, reserve_request, wait_for_quota, on_response)
+        state = _Operation(cancellation, reserve_request, wait_for_quota, on_response, on_response_type, on_failure)
         token = self._operation.set(state)
         try:
             yield self
@@ -128,8 +130,8 @@ class DirectHttpClient:
                         # Empty text is the internal explicit-direct route;
                         # None keeps the ordinary host transport unchanged.
                         proxy=proxy_url or None,
-                        follow_redirects=self._follow_redirects,
-                        trust_env=self._trust_env if proxy_url else False,
+                        follow_redirects=self._client.follow_redirects,
+                        trust_env=False,
                         timeout=self._client.timeout,
                     )
                     self._proxy_clients[proxy_url] = owner
@@ -232,10 +234,8 @@ class DirectHttpClient:
     def _request(
         self, fetch: FetchRequest, *, proxy_url: str | None
     ) -> FetchedResponse:
+        client = self._session(proxy_url)
         state = self._operation.get()
-        if state is None:
-            with self.operation(None):
-                return self._request(fetch, proxy_url=proxy_url)
         cancellation = state.cancellation
         if cancellation is not None:
             cancellation.raise_if_cancelled()
@@ -255,7 +255,6 @@ class DirectHttpClient:
             request_kwargs["content"] = fetch.body
         if fetch.timeout_seconds is not None:
             request_kwargs["timeout"] = float(fetch.timeout_seconds)
-        client = self._session(proxy_url)
         request_cookies = _request_cookies(fetch.cookies, requested_url=requested)
         request = client.build_request(
             fetch.method,
@@ -316,6 +315,7 @@ class DirectHttpClient:
         hooks.append(before_send)
         response = None
         chunks: list[bytes] = []
+        resolved_type: ResponseType | None = None
 
         def received_response() -> FetchedResponse:
             assert response is not None
@@ -328,36 +328,83 @@ class DirectHttpClient:
                 request_content_type=fetch.content_type,
                 finished_at=datetime.now(UTC),
                 elapsed_ns=time.monotonic_ns() - started_ns,
+                response_type=resolved_type,
             )
 
         try:
             history = []
             while True:
                 if len(history) > client.max_redirects:
-                    raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
+                    partial = received_response()
+                    if state.on_response is not None:
+                        state.on_response(partial)
+                    raise RedirectLimitError(request, partial)
                 # HTTPX's automatic redirect handling calls Response.read(),
                 # which decompresses intermediate bodies even with stream=True.
                 # A new hop must not inherit the prior redirect's response if
                 # its connection fails before receiving headers.
                 response = None
                 chunks = []
+                resolved_type = None
                 response = client.send(request, stream=True, follow_redirects=False)
                 response.history = list(history)
                 redirect = client.follow_redirects and response.next_request is not None
+                if redirect:
+                    # Navigation does not need an intermediate response body.
+                    response.close()
+                    history.append(response)
+                    request = response.next_request
+                    _set_cookie_header(request, client.cookies)
+                    continue
+                first_header = lambda name: next(iter(response.headers.get_list(name)), "")
+                type_args = (
+                    str(response.url), first_header("content-type"),
+                    first_header("content-disposition"), first_header("x-content-type-options"),
+                )
+                resolved_type = classify_response(*type_args)
+                raw = response.iter_raw()
+                if not resolved_type.complete:
+                    # Sniff decoded bytes while retaining the exact raw entity.
+                    # Small decoder feeds avoid decoding the full entity; stop
+                    # as soon as Chromium has enough evidence. Never read a full body to
+                    # determine whether that full body is authorized.
+                    decoder = response._get_content_decoder()
+                    prefix = b""
+                    wire_bytes = 0
+                    for chunk in raw:
+                        if cancellation is not None:
+                            cancellation.raise_if_cancelled()
+                        chunks.append(chunk)
+                        for offset in range(0, len(chunk), 64):
+                            wire_bytes += min(64, len(chunk) - offset)
+                            try:
+                                decoded = decoder.decode(chunk[offset:offset + 64])
+                            except httpx.DecodingError:
+                                resolved_type = ResponseType(UrlKind.ATTACHMENT, "application/octet-stream", True)
+                                break
+                            if decoded:
+                                prefix += decoded[:MAX_SNIFF_BYTES - len(prefix)]
+                                resolved_type = classify_response(*type_args, prefix=prefix)
+                            if resolved_type.complete or wire_bytes >= 65_536:
+                                break
+                        if resolved_type.complete or wire_bytes >= 65_536:
+                            break
+                    if not resolved_type.complete:
+                        resolved_type = classify_response(*type_args, prefix=prefix, eof=True)
+                if state.on_response_type is not None:
+                    prefix_response = received_response()
+                    if not state.on_response_type(prefix_response):
+                        skipped = replace(prefix_response, skip_reason="response_not_admitted")
+                        if state.on_response is not None:
+                            state.on_response(skipped)
+                        return skipped
                 # Transport framing (e.g. HTTP/1.1 chunks) is already removed;
                 # these are entity bytes, still carrying Content-Encoding.
-                for chunk in response.iter_raw():
+                for chunk in raw:
                     if cancellation is not None:
                         cancellation.raise_if_cancelled()
                     chunks.append(chunk)
-                if not redirect:
-                    break
-                response.close()
-                history.append(response)
-                request = response.next_request
-                # HTTPX copies CookieJar without its policy when constructing
-                # redirects. Reapply host-only scope before sending each hop.
-                _set_cookie_header(request, client.cookies)
+                break
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
             fetched = received_response()
@@ -368,6 +415,8 @@ class DirectHttpClient:
             partial = None if response is None else received_response()
             if partial is not None and state.on_response is not None:
                 state.on_response(partial)
+            if state.on_failure is not None:
+                state.on_failure(fetch, failure)
             raise FetchError(
                 failure,
                 partial_response=partial,
@@ -529,6 +578,7 @@ def _fetched_response(
     request_content_type: str | None,
     finished_at: datetime,
     elapsed_ns: int,
+    response_type: ResponseType | None,
 ) -> FetchedResponse:
     cookies = tuple(_response_cookie(cookie) for cookie in response.cookies.jar)
     return FetchedResponse(
@@ -538,13 +588,17 @@ def _fetched_response(
         request_content_type=request_content_type,
         body=body,
         status_code=response.status_code,
-        content_type=normalize_response_content_type_header(response.headers.get("content-type")),
+        content_type=normalize_response_content_type_header(
+            next(iter(response.headers.get_list("content-type")), None),
+        ),
         final_url=canonical_wire_url(str(response.url)),
         headers=dict(response.headers),
         content_encoding=response.headers.get("content-encoding"),
         cookies=cookies,
         finished_at=finished_at,
         elapsed_ns=elapsed_ns,
+        url_kind=None if response_type is None else response_type.kind,
+        effective_mime_type=None if response_type is None else response_type.mime,
     )
 
 

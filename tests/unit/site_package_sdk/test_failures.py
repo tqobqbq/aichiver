@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from tests.helpers.sdk_host import analysis_context, run
+from tests.helpers.sdk_host import run
 
 import gzip
 import json
@@ -35,6 +35,7 @@ def test_manual_capture_retains_failure_evidence_without_changing_exception(meth
     )
     failure = FetchError(cause("transport failed"), partial_response=partial)
     receipts = []
+    observations = []
 
     def fetch(*args, **kwargs):
         raise failure
@@ -42,7 +43,7 @@ def test_manual_capture_retains_failure_evidence_without_changing_exception(meth
     with sdk_call({
         f"http.{method.lower()}": fetch,
         "archive.stage_failure": lambda request, **kwargs: receipts.append((request, kwargs)),
-        "urls.stage_fetch_failure": lambda *args: None,
+        "urls.stage_fetch_failure": lambda *args: observations.append(args),
     }), pytest.raises(FetchError) as raised:
         run(DefaultSiteScript().process_url(ProcessUrlRequest(
             URL, url_id=1, apex_domain_id=2, apex_hostname="example.com",
@@ -54,6 +55,22 @@ def test_manual_capture_retains_failure_evidence_without_changing_exception(meth
     request, evidence = receipts[0]
     assert (request.url, request.method, request.body, request.content_type) == (URL, method, body, content_type)
     assert evidence == {"error_kind": kind, "error_message": "transport failed", "response": partial}
+    assert observations == ([(URL, failure)] if method == "GET" and kind == "runtime_error" else [])
+
+
+@pytest.mark.parametrize("failure", [httpx.RequestError("unknown acquisition failure"),
+                                    httpx.TooManyRedirects("no documented response"),
+                                    ValueError("invalid request")])
+def test_default_fetch_does_not_swallow_other_request_errors(failure):
+    def fetch(*args, **kwargs):
+        raise failure
+
+    with sdk_call({"http.get": fetch}) as host, pytest.raises(type(failure)) as raised:
+        run(DefaultSiteScript().process_url(ProcessUrlRequest(
+            URL, url_id=1, apex_domain_id=2, apex_hostname="example.com",
+        )))
+    assert raised.value is failure
+    assert host.names() == ["http.get"]
 
 
 @pytest.mark.parametrize("body", [None, b"", b"<html>partial HTML"])

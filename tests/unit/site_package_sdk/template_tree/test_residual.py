@@ -6,7 +6,6 @@ from site_package_sdk.template_tree.residual import (
     apply_residual,
     residual_quality,
     residual_bytes,
-    residual_replaced_bytes,
     residual_round_trip_equal,
     validate_residual,
 )
@@ -30,8 +29,7 @@ def test_residual_bytes_counts_utf8_and_surrogateescape_bytes():
     assert residual_bytes([(0, 0, "\udcff")]) == 1
 
 
-def test_residual_replaced_bytes_can_use_rendered_byte_lengths():
-    assert residual_replaced_bytes([(0, 1, "x")], [3]) == 3
+def test_residual_quality_uses_rendered_byte_lengths():
     breakdown, _quality = residual_quality([(0, 1, "x")], page_bytes=10, replaced_byte_lengths=[3])
     assert breakdown["replaced_bytes"] == 3
     assert breakdown["unexplained_replaced_bytes"] == 3

@@ -55,7 +55,8 @@ class DirectAuthoringCapabilities:
             self, "proxy_pool_json", _normalized_proxy_pool_json(self.proxy_pool_json)
         )
 
-    def environment(self, candidate: Path | None = None, evidence: Path | None = None) -> dict[str, str]:
+    def environment(self, candidate: Path | None = None, evidence: Path | None = None,
+                    *, package_id: int | None = None) -> dict[str, str]:
         """Return one turn's model-visible inputs; Discovery has no candidate."""
 
         sources = (
@@ -89,6 +90,8 @@ class DirectAuthoringCapabilities:
             environment[SITE_AI_GLOBAL_NOTES_PATH_ENV] = str(candidate / GLOBAL_NOTES_FILENAME)
         if evidence is not None:
             environment["AICHIVER_EVIDENCE_DIR"] = str(evidence)
+        if package_id is not None:
+            environment["AICHIVER_TARGET_PACKAGE_ID"] = str(package_id)
         if self.validation_settings_json is not None:
             environment["AICHIVER_AUTHORING_VALIDATION_SETTINGS_JSON"] = self.validation_settings_json
         return environment

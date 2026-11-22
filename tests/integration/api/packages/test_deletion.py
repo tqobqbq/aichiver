@@ -1,11 +1,13 @@
 from __future__ import annotations
+
+from tests.helpers.authoring import job_with_conversation
 from tests.helpers.routing import route, state
 
 from datetime import UTC, datetime
 
 import pytest
 
-from aichiver.db.models import ApexDomain, CrawlPlan, LlmJob, SiteAiPackage
+from aichiver.db.models import ApexDomain, CrawlPlan, AuthoringWorkflow, SiteAiPackage
 
 
 def test_delete_is_synchronous_and_does_not_create_a_job(api) -> None:
@@ -17,7 +19,7 @@ def test_delete_is_synchronous_and_does_not_create_a_job(api) -> None:
     assert response.json() == {"package_id": 1, "deleted": True}
     db.expire_all()
     assert db.get(SiteAiPackage, 1) is None
-    assert db.query(LlmJob).count() == 0
+    assert db.query(AuthoringWorkflow).count() == 0
     assert console.exports.repository.revision_refs(1) == []
     assert db.get(ApexDomain, 1).site_ai_package_id == 0
 
@@ -39,7 +41,7 @@ def test_delete_rejects_current_or_pending_bindings(api, binding: str) -> None:
     db.refresh(apex)
     assert (route(apex).pending_package_id if binding == "pending_site_ai_package_id" else apex.site_ai_package_id) == 1
     assert state(db.get(SiteAiPackage, 1)) == ("waiting" if binding == "pending_site_ai_package_id" else "ready")
-    assert db.query(LlmJob).count() == int(binding == "pending_site_ai_package_id")
+    assert db.query(AuthoringWorkflow).count() == int(binding == "pending_site_ai_package_id")
 
 
 def test_delete_requires_enabled_plan_to_be_disabled_first(api) -> None:
@@ -67,7 +69,7 @@ def test_delete_requires_enabled_plan_to_be_disabled_first(api) -> None:
 def test_delete_rejects_an_unfinished_job(api) -> None:
     client, db, _console = api
     db.add(
-        LlmJob(
+        job_with_conversation(db,
             apex_domain_id=1,
             target_package_id=1,
             operation="repair",
@@ -84,7 +86,7 @@ def test_delete_rejects_an_unfinished_job(api) -> None:
 def test_delete_discards_terminal_job_facts(api) -> None:
     client, db, _console = api
     db.add(
-        LlmJob(
+        job_with_conversation(db,
             apex_domain_id=1,
             target_package_id=1,
             operation="repair",
@@ -94,7 +96,7 @@ def test_delete_discards_terminal_job_facts(api) -> None:
     db.commit()
     assert client.delete("/api/site-ai/packages/1").status_code == 200
     db.expire_all()
-    assert db.query(LlmJob).count() == 0
+    assert db.query(AuthoringWorkflow).count() == 0
 
 
 def test_delete_rejects_default_and_missing_packages(api) -> None:

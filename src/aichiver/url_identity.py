@@ -62,8 +62,6 @@ def path_digest(path: str) -> UUID:
     are deliberately not rewritten.
     """
 
-    if not isinstance(path, str):
-        raise TypeError("URL identity path must be text")
     return UUID(bytes=xxhash.xxh3_128_digest(path.encode("utf-8")))
 
 
@@ -81,22 +79,7 @@ def reconstruct_persisted_url(
     ambiguous rows instead of silently inventing a different URL.
     """
 
-    if not isinstance(apex_hostname, str) or not apex_hostname:
-        raise ValueError("persisted apex hostname must be non-empty text")
-    if subdomain is not None and (
-        not isinstance(subdomain, str) or not subdomain
-    ):
-        raise ValueError("persisted subdomain must be non-empty text or None")
-    if not isinstance(is_https, bool):
-        raise TypeError("persisted is_https must be bool")
-    if not isinstance(path, str):
-        raise TypeError("persisted URL path must be text")
-
-    if ":" in apex_hostname and subdomain is not None:
-        raise ValueError("persisted IPv6 hostname cannot have a subdomain")
     hostname = apex_hostname if subdomain is None else f"{subdomain}.{apex_hostname}"
-    if _canonical_host(hostname) != hostname:
-        raise ValueError("persisted hostname components are not canonical")
 
     scheme = "https" if is_https else "http"
     request_target, port = _decode_identity_path(path, scheme=scheme)
@@ -116,8 +99,6 @@ def reconstruct_persisted_url(
 
 def replay_url(origin: str, timestamp: int, original_url: str) -> str:
     """Build a replay link using an origin already normalized at configuration."""
-    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
-        raise ValueError("timestamp must be a non-negative Unix-seconds integer")
     parts = urlsplit(original_url)
     fragment = parts.fragment
     original = canonical_wire_url(urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, "")))
@@ -346,23 +327,6 @@ def registrable_apex(hostname: str) -> str | None:
     return apex or None
 
 
-def extract_domain_parts(url: str) -> tuple[str | None, str | None]:
-    """Return ``(apex_domain, subdomain_or_none)`` for ``url``.
-
-    The apex uses public-suffix-aware extraction; the subdomain is the prefix
-    of the FQDN that lies above the apex (for example ``forum.example.co.uk``
-    yields ``("example.co.uk", "forum")``).
-    """
-
-    host = _bare_hostname(url)
-    if not host:
-        return None, None
-    apex, subdomain = _psl_components(url)
-    if not apex:
-        return host, None
-    return apex, subdomain or None
-
-
 def _psl_components(url: str) -> tuple[str, str | None]:
     result = _public_suffix_extractor()(_normalize_for_psl(url))
     return (
@@ -422,9 +386,9 @@ def url_identity(url: str) -> UrlIdentity:
     canonical = canonical_wire_url(url)
     parts = urlsplit(canonical)
     path = _identity_path(parts)
-    apex, subdomain = extract_domain_parts(canonical)
+    apex, subdomain = _psl_components(canonical)
     if not apex:
-        raise ValueError("canonical URL has no persistable domain identity")
+        apex, subdomain = parts.hostname, None
     return UrlIdentity(
         canonical_url=canonical,
         apex_hostname=apex,

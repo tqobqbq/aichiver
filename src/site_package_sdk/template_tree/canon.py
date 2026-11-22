@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from site_package_sdk.template_tree.lex import tokenize
+from site_package_sdk.template_tree.model import append_part
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,18 +406,9 @@ def anchor_pattern(literal: str) -> AnchorPattern | None:
         if not token.name or not raw.rstrip().endswith(">") or token.attrs is None:
             return None
         if token.canon_start > cursor:
-            _append_pattern_text(parts, text[cursor:token.canon_start])
+            append_part(parts, text[cursor:token.canon_start])
         parts.append(TagAnchor(token.kind, token.name, token.attrs))
         cursor = token.canon_end
     if cursor < len(text):
-        _append_pattern_text(parts, text[cursor:])
+        append_part(parts, text[cursor:])
     return tuple(parts)
-
-
-def _append_pattern_text(parts: list[str | TagAnchor], text: str) -> None:
-    if not text:
-        return
-    if parts and isinstance(parts[-1], str):
-        parts[-1] += text
-    else:
-        parts.append(text)

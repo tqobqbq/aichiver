@@ -64,6 +64,7 @@ class ClaudeCLIAdapter:
             claude_argv(request),
             consume=events.consume,
             read_value=events.value,
+            read_raw=lambda: events.result,
             measure=events.metrics,
             session_id=_session_id,
         )
@@ -87,8 +88,7 @@ def claude_argv(request: LLMRequest) -> list[str]:
         request.config.effort,
         "--json-schema",
         json.dumps(dict(request.schema), ensure_ascii=False, allow_nan=False),
-        *(("--resume", request.fork_from, "--fork-session") if request.fork_from else
-          ("--resume", request.continuation) if request.continuation else ()),
+        *(("--resume", request.continuation) if request.continuation else ()),
     ]
 
 
@@ -121,9 +121,7 @@ class _ClaudeEvents:
     def consume(self, event: Mapping[str, object]) -> None:
         kind = event.get("type")
         if kind == "result":
-            self.result = {name: event.get(name) for name in (
-                "subtype", "is_error", "duration_api_ms", "structured_output", "usage",
-            )}
+            self.result = dict(event)
             self.result_failures = _failure_categories(json.dumps(event.get("errors", []), ensure_ascii=False))
         if kind == "system" and event.get("subtype") == "api_retry":
             self.failures.update(_failure_categories(str(event.get("error", ""))))
@@ -153,9 +151,9 @@ class _ClaudeEvents:
 
     def value(self) -> object:
         result = self.result
-        if result is None or result["subtype"] != "success" or result["is_error"] is not False:
+        if result is None or result.get("subtype") != "success" or result.get("is_error") is not False:
             raise ValueError("Claude did not complete the turn successfully")
-        return result["structured_output"]
+        return result.get("structured_output")
 
     def metrics(self, timed_out: bool, failure: str | None) -> TurnMetrics:
         result = self.result
@@ -165,14 +163,14 @@ class _ClaudeEvents:
         # Assistant output counts are message_start placeholders. Only the
         # per-turn terminal usage owns completed output, never session totals.
         usage["output_tokens"] = 0
-        terminal_usage = _usage(result["usage"]) if result is not None else Counter()
+        terminal_usage = _usage(result.get("usage")) if result is not None else Counter()
         complete = any(terminal_usage.values()) and not timed_out
         if complete:
             usage = terminal_usage
         categories = _failure_categories(failure or "")
-        if result is not None and (result["is_error"] is not False or result["subtype"] != "success"):
+        if result is not None and (result.get("is_error") is not False or result.get("subtype") != "success"):
             categories.update(self.failures)
-            if result["is_error"] or result["subtype"] != "success":
+            if result.get("is_error") or result.get("subtype") != "success":
                 categories.update(self.result_failures)
         elif result is None and failure is not None:
             categories.update(self.failures)
@@ -185,10 +183,10 @@ class _ClaudeEvents:
             cached_input_tokens=usage["cache_read_input_tokens"], output_tokens=usage["output_tokens"],
             reasoning_output_tokens=(
                 _usage(result["usage"].get("output_tokens_details"))["thinking_tokens"]
-                if result is not None and isinstance(result["usage"], dict) else 0
+                if result is not None and isinstance(result.get("usage"), dict) else 0
             ),
             tool_call_count=sum(counts.values()), tool_name_counts=dict(counts),
-            model_invoked=bool(self.messages) or bool(result and result["duration_api_ms"]),
+            model_invoked=bool(self.messages) or bool(result and result.get("duration_api_ms")),
             timed_out=timed_out,
             failure_category=next((name for name, _ in _FAILURE_MARKERS if name in categories), None),
             usage_status="complete" if complete and not self.subagents

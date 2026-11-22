@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from unittest.mock import MagicMock
+from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 
 from types import SimpleNamespace
 
@@ -15,15 +18,17 @@ from aichiver.crawl.learning.label_authority import PageLabelSource
 from aichiver.crawl.learning.providers import (
     PageLabelChoice,
     PageLabelDecision,
-    ProviderEvidence,
+    ProviderDecisionError,
     ProviderProvenance,
 )
 from aichiver.crawl.learning.review import TopicReviewService
 from aichiver.crawl.learning.review import PageEvidence, PageEvidenceUnavailable
 from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
-from aichiver.authoring.llm import LLMConfig, LLMResult, TurnMetrics
+from aichiver.authoring.llm import LLMResult, TurnMetrics
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
-from aichiver.db.enums import PageDiscoveryLabel, TopicPageLabel
+from aichiver.db.enums import LabelArm, PageDiscoveryLabel, TopicPageLabel
+from aichiver.crawl.learning.label_sampler import LabelSampler
+from aichiver.learning.policy import load_topic_learning_policy
 from aichiver.db.models import (
     ApexDomain,
     FullDomain,
@@ -34,13 +39,48 @@ from aichiver.db.models import (
     TopicPageLabelRecord,
 )
 from aichiver.integer_limits import SIGNED_INT32_MAX
+from tests.helpers.crawl import extract_page_features
 from aichiver.learning.topic.features import (
     PageFeatureExtraction,
-    extract_page_features,
 )
 from aichiver.packages.context.parent import OperationLearning
 from aichiver.packages.context.urls import DirectUrls
 from aichiver.url_identity import path_digest
+
+
+def test_review_query_excludes_suppressed_urls_before_pagination(postgres_session_factory):
+    _seed_review_subject(postgres_session_factory)
+    service = TopicReviewService(storage=MagicMock())
+    with postgres_session_factory() as db:
+        page, _ = service._review_page(db, limit=1, after=None, unlabeled_only=False)
+        assert [row[0].id for row in page] == [10]
+        db.get(GetUrlState, 10).suppression_reason = "operator-policy"
+        db.commit()
+        assert service._review_page(db, limit=1, after=None, unlabeled_only=False) == ([], None)
+
+
+def test_sampler_skips_paid_call_for_current_human_label(postgres_session_factory, tmp_path):
+    _seed_review_subject(postgres_session_factory)
+    with postgres_session_factory.begin() as db:
+        db.add(TopicPageLabelRecord(url_id=10, capture_id=123, source=PageLabelSource.HUMAN,
+                                    provider="human", prompt_version="human", arm=LabelArm.MANUAL, propensity=1))
+    provider = MagicMock()
+    sampler = LabelSampler(
+        learning=MagicMock(), review=MagicMock(), sessions=postgres_session_factory, provider=provider,
+        policy=load_topic_learning_policy().labeling, checkpoint_path=tmp_path / "sampling.json",
+    )
+    try:
+        pending = SimpleNamespace(url_id=10, capture_id=123, arm=LabelArm.VALUE, prediction=MagicMock(), propensity=1)
+        sampler._label(pending)
+        provider.label.assert_not_called()
+        assert sampler.status_snapshot()["counts"]["outcome_human_label_current"] == 1
+        with postgres_session_factory.begin() as db:
+            db.get(TopicPageLabelRecord, 10).capture_id = 122
+        assert sampler._skip_reason(pending) is None
+        pending.capture_id = 122
+        assert sampler._skip_reason(pending) == "stale"
+    finally:
+        sampler.close()
 
 
 @pytest.mark.parametrize("change_capture", [False, True])
@@ -60,32 +100,32 @@ def test_llm_batch_persists_current_metadata_and_checks_capture(
                 concurrent.add(GetCapture(
                     id=124, url_id=10, artifact_id=1, content_type_code=1, http_status=200,
                 ))
-        return LLMResult(value={
-            "direct": "weak", "discovery": "useful",
-        }, metrics=TurnMetrics('codex', 'fake-model', 'low', 0.1))
+        return LLMResult(value=request.response_model(direct="weak", discovery="useful"), metrics=TurnMetrics('codex', 'fake-model', 'low', 0.1))
 
     provider = LLMPageLabelProvider(
-        config=LLMConfig("codex", "fake-model", "low"),
         vocabulary=lambda: KeywordMatcherSnapshot(version="test", primary_terms=("topic",)),
-        authoring_cgroup_root=tmp_path / "cgroup", timeout_seconds=30,
+        authoring_cgroup_root=tmp_path / "cgroup",
         executor=SimpleNamespace(run=lambda scene, request, context, **kwargs: structured(request)),
     )
     with postgres_session_factory() as db:
+        result = service.label_pages_with_provider(db, provider=provider, vocabulary=None, limit=5)
         if change_capture:
-            with pytest.raises(PageEvidenceUnavailable, match="evidence changed"):
-                service.label_pages_with_provider(db, provider=provider, vocabulary=None, limit=5)
+            assert result["skipped_evidence_changed_count"] == 1
+            assert result["persisted_count"] == 0
             assert db.query(TopicPageLabelRecord).count() == 0
         else:
-            result = service.label_pages_with_provider(db, provider=provider, vocabulary=None, limit=5)
             assert result["persisted_count"] == 1
             current = db.query(TopicPageLabelRecord).one()
-            assert current.confidence == 1.0
             assert current.discovery is PageDiscoveryLabel.USEFUL
             assert current.capture_id == 123
             assert current.source is PageLabelSource.LLM
             assert not hasattr(current, "feature_blob")
             again = service.label_pages_with_provider(db, provider=provider, vocabulary=None, limit=5)
-            assert again["processed_count"] == 0
+            assert again == {
+                "persisted_count": 0, "abstained_count": 0, "human_label_kept_count": 0,
+                "skipped_no_evidence_count": 0, "skipped_input_limit_count": 0,
+                "skipped_evidence_changed_count": 0, "next_cursor": None,
+            }
     assert len(calls) == 1
 
 
@@ -126,9 +166,6 @@ def test_human_label_version_fences_a_stale_package_score_writer(
                 10,
                 expected_score_version=stale.score_version,
                 score=1,
-                topic_score=2,
-                one_hop_score=None,
-                uncertainty=3,
             )
         package_db.rollback()
 
@@ -136,8 +173,7 @@ def test_human_label_version_fences_a_stale_package_score_writer(
     with postgres_session_factory() as readback:
         state = readback.get(GetUrlState, 10)
         assert state is not None
-        assert (state.score, state.topic_score, state.uncertainty) == (100, 100, 0)
-        assert state.score_version == 1
+        assert (state.score, state.epistemic, state.score_version) == (100, 20, 1)
         persisted = readback.query(TopicPageLabelRecord).one()
         assert persisted.label is TopicPageLabel.STRONG
         assert persisted.source is PageLabelSource.HUMAN
@@ -145,7 +181,29 @@ def test_human_label_version_fences_a_stale_package_score_writer(
         assert not hasattr(persisted, "evidence_json")
 
 
-def test_later_valid_label_replaces_the_single_current_label(
+def test_response_correction_rejects_inflight_label_even_without_a_new_capture(postgres_session_factory):
+    _seed_review_subject(postgres_session_factory)
+    with postgres_session_factory.begin() as db:
+        state = db.get(GetUrlState, 10)
+        state.response_kind = "attachment"
+        state.learning_capture_id = None
+    updates = []
+    outcomes = []
+    service = TopicReviewService(storage=MagicMock())
+    service.bind_online_label(lambda *args: updates.append(args))
+    with postgres_session_factory() as db:
+        with pytest.raises(PageEvidenceUnavailable, match="response type changed"):
+            service.record_page_label(
+                db, url_id=10, expected_capture_id=123, features=_page_features(),
+                decision=replace(_page_decision(PageLabelChoice.STRONG), on_outcome=outcomes.append),
+            )
+        assert db.query(TopicPageLabelRecord).count() == 0
+        assert latest_get_capture_id(db, 10) == 123
+    assert not updates
+    assert outcomes == [{"outcome": "discarded", "reason": "response_not_page", "error_kind": "PageEvidenceUnavailable"}]
+
+
+def test_same_capture_human_wins_but_new_capture_llm_replaces_current_label(
     postgres_session_factory,
 ) -> None:
     _seed_review_subject(postgres_session_factory)
@@ -171,30 +229,133 @@ def test_later_valid_label_replaces_the_single_current_label(
         )
 
         assert human is not None
-        assert llm is not None
-        history = service.current_page_label(
-            review_db,
-            url_id=10,
+        assert llm is None
+        assert review_db.query(TopicPageLabelRecord).one().source is PageLabelSource.HUMAN
+        assert review_db.get(GetUrlState, 10).score_version == 1
+        original_id = human.url_id
+        review_db.add(GetCapture(id=124, url_id=10, artifact_id=1, content_type_code=1, http_status=200))
+        review_db.commit()
+        llm = service.record_page_label(
+            review_db, url_id=10, expected_capture_id=124, features=_page_features(),
+            decision=_page_decision(PageLabelChoice.IRRELEVANT, source=PageLabelSource.LLM),
         )
-
-    assert history["label"]["id"] == human.id
-    assert history["label"]["source"] == PageLabelSource.LLM.value
-    assert history["label"]["id"] == llm.id
-    assert history["label"]["source"] == PageLabelSource.LLM.value
+        assert llm is not None and llm.url_id == original_id
+        assert llm.source is PageLabelSource.LLM and llm.capture_id == 124
     with postgres_session_factory() as readback:
         state = readback.get(GetUrlState, 10)
         assert state is not None
-        assert (
-            state.score,
-            state.topic_score,
-            state.one_hop_score,
-            state.uncertainty,
-            state.score_version,
-        ) == (0, 0, None, 0, 2)
+        assert (state.score, state.score_version) == (0, 2)
         assert readback.query(TopicPageLabelRecord).count() == 1
 
 
-def test_new_capture_with_unknown_discovery_removes_previous_useful_projection(
+def test_inflight_llm_batch_keeps_concurrent_human_label_and_does_not_train_it(
+    postgres_session_factory, monkeypatch,
+) -> None:
+    _seed_review_subject(postgres_session_factory)
+    service = TopicReviewService(storage=MagicMock())
+    features = _page_features()
+    monkeypatch.setattr(service, "page_evidence", lambda db, **kw: PageEvidence(123, features))
+    entered, release = Event(), Event()
+    outcomes, updates = [], []
+    service.bind_online_label(lambda _features, label: updates.append(label))
+
+    def label(request):
+        assert request.capture_id == 123
+        entered.set()
+        assert release.wait(5)
+        return replace(_page_decision(PageLabelChoice.IRRELEVANT, source=PageLabelSource.LLM), on_outcome=outcomes.append)
+
+    def run_batch():
+        with postgres_session_factory() as db:
+            return service.label_pages_with_provider(db, provider=SimpleNamespace(label=label, concurrency_limit=lambda: 1),
+                                                     vocabulary=None, limit=5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(run_batch)
+        try:
+            assert entered.wait(5)
+            with postgres_session_factory() as db:
+                human = service.record_human_label(db, url_id=10, capture_id=123, label=PageLabelChoice.STRONG,
+                                                  discovery=PageDiscoveryLabel.USEFUL, vocabulary=None)
+                assert human["source"] == "human"
+        finally:
+            release.set()
+        result = pending.result(timeout=5)
+    assert result["human_label_kept_count"] == 1
+    assert result["persisted_count"] == result["abstained_count"] == 0
+    assert updates == ["strong"]
+    assert outcomes == [{"outcome": "discarded", "reason": "human_label_current"}]
+    with postgres_session_factory() as db:
+        row = db.query(TopicPageLabelRecord).one()
+        state = db.get(GetUrlState, 10)
+        assert (row.source, row.label, row.discovery) == (PageLabelSource.HUMAN, TopicPageLabel.STRONG, PageDiscoveryLabel.USEFUL)
+        assert (state.score, state.score_version) == (100, 1)
+
+
+@pytest.mark.parametrize("change", ["capture", "response_kind"])
+def test_manual_batch_changed_item_does_not_abort_other_labels(postgres_session_factory, monkeypatch, change) -> None:
+    _seed_review_subject(postgres_session_factory)
+    _add_review_subject(postgres_session_factory, url_id=11, capture_id=124)
+    service = TopicReviewService(storage=MagicMock())
+    features = _page_features()
+    monkeypatch.setattr(service, "page_evidence", lambda db, *, url_id, vocabulary: PageEvidence(latest_get_capture_id(db, url_id), features))
+
+    def label(request):
+        if request.url_id == 10:
+            with postgres_session_factory.begin() as db:
+                if change == "capture":
+                    db.add(GetCapture(id=125, url_id=10, artifact_id=1, content_type_code=1, http_status=200))
+                else:
+                    db.get(GetUrlState, 10).response_kind = "attachment"
+        return _page_decision(PageLabelChoice.WEAK, source=PageLabelSource.LLM)
+
+    with postgres_session_factory() as db:
+        result = service.label_pages_with_provider(db, provider=SimpleNamespace(label=label, concurrency_limit=lambda: 1),
+                                                  vocabulary=None, limit=5)
+    assert result["persisted_count"] == result["skipped_evidence_changed_count"] == 1
+    with postgres_session_factory() as db:
+        assert db.query(TopicPageLabelRecord).one().url_id == 11
+        assert db.get(GetUrlState, 10).score_version == 0
+        assert db.get(GetUrlState, 11).score_version == 1
+
+
+def test_manual_batch_provider_failure_leaves_earlier_commits(postgres_session_factory, monkeypatch) -> None:
+    _seed_review_subject(postgres_session_factory)
+    _add_review_subject(postgres_session_factory, url_id=11, capture_id=124)
+    service = TopicReviewService(storage=MagicMock())
+    features = _page_features()
+    monkeypatch.setattr(service, "page_evidence", lambda db, *, url_id, vocabulary: PageEvidence(latest_get_capture_id(db, url_id), features))
+
+    def label(request):
+        if request.url_id == 11:
+            raise ProviderDecisionError("provider unavailable")
+        return _page_decision(PageLabelChoice.WEAK, source=PageLabelSource.LLM)
+
+    with postgres_session_factory() as db:
+        with pytest.raises(ProviderDecisionError, match="provider unavailable"):
+            service.label_pages_with_provider(db, provider=SimpleNamespace(label=label, concurrency_limit=lambda: 1),
+                                              vocabulary=None, limit=5)
+    with postgres_session_factory() as db:
+        row = db.query(TopicPageLabelRecord).one()
+        assert row.url_id == 10 and row.source is PageLabelSource.LLM
+        assert db.get(GetUrlState, 10).score_version == 1
+        assert db.get(GetUrlState, 11).score_version == 0
+
+
+def test_queue_keeps_llm_labels_but_manual_batch_excludes_all_current_labels(postgres_session_factory) -> None:
+    _seed_review_subject(postgres_session_factory)
+    _add_review_subject(postgres_session_factory, url_id=11, capture_id=124)
+    service = TopicReviewService(storage=MagicMock())
+    with postgres_session_factory() as db:
+        service.record_page_label(db, url_id=10, expected_capture_id=123, features=_page_features(),
+                                  decision=_page_decision(PageLabelChoice.WEAK))
+        service.record_page_label(db, url_id=11, expected_capture_id=124, features=_page_features(),
+                                  decision=_page_decision(PageLabelChoice.WEAK, source=PageLabelSource.LLM))
+        assert service.review_queue(db)["items"] == [{"url_id": 11, "url": "https://example.com/topic-11"}]
+        assert service._review_page(db, limit=1, after=None, unlabeled_only=True) == ([], None)
+
+
+def test_new_capture_label_replaces_the_discovery_annotation_and_score(
     postgres_session_factory,
 ) -> None:
     _seed_review_subject(postgres_session_factory)
@@ -202,12 +363,9 @@ def test_new_capture_with_unknown_discovery_removes_previous_useful_projection(
     with postgres_session_factory() as db:
         service.record_page_label(
             db, url_id=10, expected_capture_id=123, features=_page_features(),
-            decision=_page_decision(
-                PageLabelChoice.IRRELEVANT, discovery=PageDiscoveryLabel.USEFUL,
-            ),
+            decision=_page_decision(PageLabelChoice.WEAK, discovery=PageDiscoveryLabel.USEFUL),
         )
-        state = db.get(GetUrlState, 10)
-        assert (state.score, state.topic_score, state.discovery_score) == (50, 0, 100)
+        assert db.get(GetUrlState, 10).score == 40
 
         db.add(GetCapture(id=124, url_id=10, artifact_id=1, content_type_code=1, http_status=200))
         db.commit()
@@ -218,41 +376,114 @@ def test_new_capture_with_unknown_discovery_removes_previous_useful_projection(
 
     with postgres_session_factory() as db:
         state = db.get(GetUrlState, 10)
-        assert (state.score, state.topic_score, state.discovery_score) == (0, 0, None)
-        assert state.one_hop_score is None
-        assert state.score_version == 2
+        assert (state.score, state.score_version) == (0, 2)
         row = db.query(TopicPageLabelRecord).one()
         assert row.capture_id == 124
         assert row.discovery is PageDiscoveryLabel.UNKNOWN
 
 
-def test_online_feedback_requires_the_current_capture_to_be_fast_feedback(
+def test_online_feedback_follows_commit_for_each_persisted_label(
     postgres_session_factory,
 ) -> None:
     _seed_review_subject(postgres_session_factory)
     service = TopicReviewService(storage=MagicMock())
     calls = []
 
-    def consume(url_id, features, decision):
+    def consume(features, label):
         # A separate transaction observes the label: the callback follows COMMIT.
         with postgres_session_factory() as observer:
-            current = observer.query(TopicPageLabelRecord).filter_by(url_id=url_id).one()
-            assert current.label is decision.persistent_label
-        calls.append((url_id, features, decision))
+            assert observer.query(TopicPageLabelRecord).filter_by(url_id=10).one().label.value == label
+        calls.append(label)
 
     service.bind_online_label(consume)
     with postgres_session_factory() as db:
         service.record_page_label(db, url_id=10, expected_capture_id=123,
             decision=_page_decision(PageLabelChoice.STRONG), features=_page_features())
-        assert len(calls) == 1
+        service.record_page_label(db, url_id=10, expected_capture_id=123,
+            decision=_page_decision(PageLabelChoice.ABSTAIN), features=_page_features())
         db.add(GetCapture(id=124, url_id=10, artifact_id=1, content_type_code=1, http_status=200))
         db.commit()
         service.record_page_label(db, url_id=10, expected_capture_id=124,
             decision=_page_decision(PageLabelChoice.WEAK), features=_page_features())
-        assert len(calls) == 1
-        current = db.query(TopicPageLabelRecord).one()
-        assert current.label is TopicPageLabel.WEAK
+    # An abstention persists no training target.
+    assert calls == ["strong", "weak"]
+
+
+def test_term_observations_use_only_each_captures_first_persisted_result(postgres_session_factory) -> None:
+    _seed_review_subject(postgres_session_factory)
+    service = TopicReviewService(storage=MagicMock())
+    features = _page_features()
+    observed = []
+    service.bind_term_label(lambda readable, label: observed.append((readable, label)))
+
+    with postgres_session_factory() as db:
+        service.record_page_label(
+            db, url_id=10, expected_capture_id=123, features=features,
+            decision=_page_decision(PageLabelChoice.STRONG, source=PageLabelSource.LLM),
+        )
+        assert observed == [(features.readable_text, "strong")]
+        for label in (PageLabelChoice.WEAK, PageLabelChoice.ABSTAIN, PageLabelChoice.STRONG):
+            service.record_page_label(
+                db, url_id=10, expected_capture_id=123, features=features,
+                decision=_page_decision(label, discovery=PageDiscoveryLabel.USEFUL),
+            )
+        assert len(observed) == 1
+
+        # A later capture is a new term-evidence opportunity.
+        db.add(GetCapture(id=124, url_id=10, artifact_id=1, content_type_code=1, http_status=200))
+        db.commit()
+        service.record_page_label(
+            db, url_id=10, expected_capture_id=124, features=features,
+            decision=_page_decision(PageLabelChoice.WEAK),
+        )
+        assert observed == [(features.readable_text, "strong"), (features.readable_text, "weak")]
         assert db.get(GetUrlState, 10).learning_capture_id == 123
+
+        # No per-capture ledger: an initially abstained discovery result closes this opportunity.
+        db.add(GetCapture(id=125, url_id=10, artifact_id=1, content_type_code=1, http_status=200))
+        db.commit()
+        for label in (PageLabelChoice.ABSTAIN, PageLabelChoice.STRONG):
+            service.record_page_label(
+                db, url_id=10, expected_capture_id=125, features=features,
+                decision=_page_decision(label, discovery=PageDiscoveryLabel.USEFUL),
+            )
+        assert len(observed) == 2
+
+    _add_review_subject(postgres_session_factory, url_id=11, capture_id=126)
+    with postgres_session_factory() as db:
+        service.record_page_label(
+            db, url_id=11, expected_capture_id=126, features=features,
+            decision=_page_decision(PageLabelChoice.IRRELEVANT),
+        )
+    assert observed[-1] == (features.readable_text, "irrelevant")
+    assert len(observed) == 3  # Identical text at another URL is a distinct observation.
+
+
+def test_concurrent_same_capture_labels_emit_one_postcommit_term_observation(postgres_session_factory) -> None:
+    _seed_review_subject(postgres_session_factory)
+    service = TopicReviewService(storage=MagicMock())
+    barrier = Barrier(2)
+    observed = []
+
+    def term_label(readable, label):
+        with postgres_session_factory() as observer:
+            assert observer.get(TopicPageLabelRecord, 10).capture_id == 123
+        observed.append((readable, label))
+
+    service.bind_term_label(term_label)
+    features = _page_features()
+
+    def label():
+        with postgres_session_factory() as db:
+            barrier.wait(timeout=5)
+            service.record_page_label(
+                db, url_id=10, expected_capture_id=123, features=features,
+                decision=_page_decision(PageLabelChoice.STRONG, source=PageLabelSource.LLM),
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: label(), range(2)))
+    assert observed == [(features.readable_text, "strong")]
 
 
 def test_label_and_projection_roll_back_together_when_score_fence_is_exhausted(
@@ -276,13 +507,7 @@ def test_label_and_projection_roll_back_together_when_score_fence_is_exhausted(
     with postgres_session_factory() as readback:
         state = readback.get(GetUrlState, 10)
         assert state is not None
-        assert (
-            state.score,
-            state.topic_score,
-            state.one_hop_score,
-            state.uncertainty,
-            state.score_version,
-        ) == (70, 80, None, 20, SIGNED_INT32_MAX)
+        assert (state.score, state.epistemic, state.score_version) == (70, 20, SIGNED_INT32_MAX)
         assert readback.query(TopicPageLabelRecord).count() == 0
 
 
@@ -308,8 +533,7 @@ def test_operator_score_reset_fails_atomically_at_version_limit(
     with postgres_session_factory() as readback:
         state = readback.get(GetUrlState, 10)
         assert state is not None
-        assert (state.score, state.topic_score, state.uncertainty) == (70, 80, 20)
-        assert state.score_version == SIGNED_INT32_MAX
+        assert (state.score, state.epistemic, state.score_version) == (70, 20, SIGNED_INT32_MAX)
 
 
 def _seed_review_subject(
@@ -339,9 +563,7 @@ def _seed_review_subject(
                 GetUrlState(
                     url_id=10,
                     score=70,
-                    topic_score=80,
-                    one_hop_score=None,
-                    uncertainty=20,
+                    epistemic=20,
                     score_version=score_version,
                     learning_capture_id=123,
                 ),
@@ -354,6 +576,18 @@ def _seed_review_subject(
                 ),
             ]
         )
+
+
+def _add_review_subject(postgres_session_factory, *, url_id: int, capture_id: int) -> None:
+    path = f"/topic-{url_id}"
+    with postgres_session_factory.begin() as db:
+        db.add(GetUrl(id=url_id, full_domain_id=1, is_https=True, path=path, path_digest=path_digest(path)))
+        db.flush()
+        db.add_all([
+            GetUrlState(url_id=url_id, score=70, epistemic=20,
+                        score_version=0, learning_capture_id=capture_id),
+            GetCapture(id=capture_id, url_id=url_id, artifact_id=1, content_type_code=1, http_status=200),
+        ])
 
 
 def _page_features() -> PageFeatureExtraction:
@@ -372,18 +606,10 @@ def _page_decision(
     return PageLabelDecision(
         label=label,
         discovery=discovery,
-        confidence=0.9,
         provenance=ProviderProvenance(
             source=source,
             provider="operator-ui" if source is PageLabelSource.HUMAN else "openai",
             model=None if source is PageLabelSource.HUMAN else "gpt-test",
             prompt_version="page-label-rubric-v1",
-        ),
-        reason_codes=("reviewed",),
-        evidence=(
-            ProviderEvidence(
-                code="primary_content",
-                excerpt="Bounded primary-content evidence.",
-            ),
         ),
     )

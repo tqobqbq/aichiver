@@ -1,17 +1,19 @@
 from __future__ import annotations
-from tests.helpers.routing import route, state
+from tests.helpers.routing import state
 from contextlib import contextmanager
 from types import SimpleNamespace
 from threading import Lock
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import JSON, create_engine, text
 from sqlalchemy.orm import sessionmaker
 from aichiver.db.models import (
     Base,
     ApexDomain,
     ApexBlacklistEntry,
     CrawlPlan,
-    LlmJob,
+    AuthoringWorkflow, LlmJob, LlmSchedulerState,
+    LlmConversation,
+    LlmConversationMessage,
     SiteAiPackage,
     SiteAiAuthoringPolicy,
 )
@@ -20,14 +22,8 @@ from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.source.exports import CommitExportStore
 from aichiver.packages.source.repository import PackageRepository
 from aichiver.packages.source.workspaces import CandidateWorkspaceStore
-from aichiver.packages.environment import _activate
 from aichiver.packages.contracts import PackageDraining, ValidationReport
-from aichiver.authoring.job_models import (
-    Submission,
-    GenerationRefused,
-    TargetDecision,
-    TargetKind,
-)
+from aichiver.authoring.generation.terminal import ControlEnvelope, DiscoveryEnvelope
 from aichiver.authoring.jobs import WorkflowService
 from aichiver.authoring.store import AuthoringJobRepository
 
@@ -74,7 +70,7 @@ class Runtime:
             raise ValueError("candidate trial needs repair")
         return ValidationReport(0.01, {"db.execute": 1})
 
-    def prepare(self, snapshot, *, activation, deadline_monotonic=None):
+    def prepare(self, snapshot, *, before_commit=None, deadline_monotonic=None):
         self.prepares.append(snapshot)
         with self.session_factory() as db:
             db.execute(
@@ -82,7 +78,8 @@ class Runtime:
             )
             if self.prepare_failure:
                 raise ValueError("prepare failed")
-            _activate(db, snapshot, activation)
+            if before_commit is not None:
+                before_commit(db)
             db.commit()
         if self.acknowledgement_lost:
             raise ConnectionError("commit acknowledgement lost")
@@ -92,11 +89,12 @@ class Generator:
     def __init__(self, session_factory, runtime):
         self.session_factory = session_factory
         self.runtime = runtime
-        self.target = TargetDecision(TargetKind.EXISTING, 1)
+        self.target = DiscoveryEnvelope(action="reuse", package_id=1, apex_id=None, reason="same site")
         self.requests = []
         self.discovery = []
         self.validations = []
         self.bind_apexes = ()
+        self.submissions = []
         self.stop = False
 
     @contextmanager
@@ -113,6 +111,9 @@ class Generator:
     def record_validation(self, commit_oid, outcome):
         self.validations.append((commit_oid, outcome))
 
+    def record_submission(self, commit_oid, submission):
+        self.submissions.append((commit_oid, submission))
+
     def generate(self, request):
         with self.session_factory() as db:
             package = db.get(SiteAiPackage, request.job.target_package_id)
@@ -121,23 +122,28 @@ class Generator:
             assert request.job.target_package_id in self.runtime.blocked
         self.requests.append(request)
         if self.stop:
-            return GenerationRefused("No verifiable source is available.")
+            return ControlEnvelope(action="refuse", reason="No verifiable source is available.", bind_apexes=[])
         (request.workspace / "router.py").write_text(
             ROUTER + f"revision = {len(self.requests)}\n"
         )
         (request.workspace / "lifecycle.py").write_text(LIFECYCLE)
         (request.workspace / "SITE_NOTES.md").write_text("# Site notes\n")
-        return Submission(self.bind_apexes)
+        return ControlEnvelope(action="submit", reason="candidate is ready", bind_apexes=list(self.bind_apexes))
 
 
 @pytest.fixture
-def workflow(tmp_path):
+def workflow(tmp_path, monkeypatch):
+    # Workflow units use SQLite; PostgreSQL array storage is covered by the
+    # fresh-schema/bootstrap integration tests.
+    monkeypatch.setattr(SiteAiAuthoringPolicy.__table__.c.thresholds, "type", JSON())
     engine = create_engine(f"sqlite:///{tmp_path / 'database.sqlite'}")
     tables = [
         SiteAiPackage,
         ApexDomain,
     ApexBlacklistEntry,
-        LlmJob,
+        AuthoringWorkflow, LlmJob, LlmSchedulerState,
+        LlmConversation,
+        LlmConversationMessage,
         CrawlPlan,
         SiteAiAuthoringPolicy,
     ]
@@ -154,12 +160,13 @@ def workflow(tmp_path):
     repository = PackageRepository(layout)
     repository.ensure()
     workspaces = CandidateWorkspaceStore(layout)
-    workspaces.prepare(job_id=0, claim_epoch=1, source=default)
+    workspaces.prepare(job_id=0, source=default)
     initial = repository.commit_candidate(job_id=0, claim_epoch=1, base_commit=None)
     workspaces.discard_job(0)
     repository.delete_refs(ref for ref, _ in repository.job_claim_refs(0))
     repository.retain_revision(1, initial)
     with sessions() as db:
+        db.add(LlmSchedulerState(id=1))
         db.add_all(
             [
                 SiteAiPackage(id=0),
@@ -173,16 +180,18 @@ def workflow(tmp_path):
                 id=1,
                 success_weight=1,
                 failure_weight=1,
-                thresholds="2,4",
+                thresholds=[2, 4],
                 global_notes_auto=False,
             )
         )
         db.commit()
     runtime = Runtime(sessions)
     generator = Generator(sessions, runtime)
+    generator.audit_root = tmp_path / "audit"
     service = WorkflowService(
         session_scope=sessions,
         package_runtime=runtime,
+        candidate_validator=lambda job, snapshot, **options: runtime.validate(snapshot, **options),
         repository=repository,
         exports=CommitExportStore(layout, repository),
         workspaces=workspaces,

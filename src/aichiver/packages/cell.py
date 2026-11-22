@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from itertools import count
-from queue import Empty, Queue
+from queue import Queue
 import asyncio
+import json
 from multiprocessing.connection import Connection
 import os
 from pathlib import Path
@@ -18,24 +20,27 @@ import sys
 from threading import Event, RLock, Thread
 import time
 import traceback
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError, TimeoutError as DatabasePoolTimeout
 
 from site_package_sdk.rpc import (
     Call, RpcClient, bind_call, bind_client, error_message, raise_remote, receive, send,
 )
 
+from aichiver.capture.politeness.contracts import RateLimitDeferred
 from aichiver.packages.contracts import (
-    CallObservations, CancellationSignal, Invocation, PackageCallCancelled,
+    CallObservations, CancellationSignal, HostProcessingError, Invocation, PackageCallCancelled,
     PackageCallFailed, PackageCallTimedOut, PackageCellCrashed, PackageContractError,
     PackageDraining, PackageRevisionChanged, PackageUnavailable,
 )
 from aichiver.packages.loader import PackageLoader
-from aichiver.packages.failures import exception_type_name
+from aichiver.packages.failures import classify_runtime_failure, exception_type_name
 from aichiver.packages.rpc import RunScope
 
 _POLL_SECONDS = 0.02
 _TRACEBACK_LIMIT = 16_384
 _MESSAGE_LIMIT = 4_096
 _REMOTE_ERRORS = {
+    "host": HostProcessingError,
     "timeout": PackageCallTimedOut,
     "contract": PackageContractError,
     "unavailable": PackageUnavailable,
@@ -118,10 +123,8 @@ class Cell:
     """Multiplex invocation/task messages; each host lane owns one Session."""
 
     def __init__(self, snapshot, *, template, pycache, startup_timeout, shutdown_timeout,
-                 cancellation_grace=0.5):
+                 cancellation_grace=0.5, diagnostics=lambda record: None):
         self.snapshot = snapshot
-        self.package_id = snapshot.package_id
-        self.revision = snapshot.revision
         self.pid = None
         self.calls = 0
         self.concurrency = 1
@@ -139,30 +142,28 @@ class Cell:
         self._cgroup = None
         self._supervisor = None
         self._supervisor_failure = None
+        self._exit_pipe = None
+        self._termination_reason = None
+        self.exit_diagnostic = None
+        self._diagnostics = diagnostics
+        self._signals = []
 
     @property
     def alive(self):
         return self.pid is not None and not (self._exited or self._terminated or self._closed)
 
-    @property
-    def reusable(self):
-        return self.alive
-
-    def interrupt(self):
-        self._wake_supervisor()
-
     def status(self):
-        return {"package_id": self.package_id, "revision": self.revision, "pid": self.pid,
+        return {"package_id": self.snapshot.package_id, "revision": self.snapshot.revision, "pid": self.pid,
                 "state": self.state, "calls": self.calls, "process_url_concurrency": self.concurrency}
 
     def start(self, control):
         host, child = socket.socketpair()
         try:
-            self.pid, self._pidfd = self._template.fork(
+            self.pid, self._pidfd, self._exit_pipe = self._template.fork(
                 (self.snapshot, str(self._pycache), self._cgroup_root), child.fileno())
-        except BaseException:
+        except BaseException as failure:
             host.close()
-            raise
+            raise HostProcessingError(f"cannot start package process: {failure}") from failure
         finally:
             child.close()
         self._connection = Connection(host.detach())
@@ -175,10 +176,14 @@ class Cell:
             control.raise_if_cancelled()
             ready = select.select([self._connection.fileno(), self._pidfd], [], [], _POLL_SECONDS)[0]
             if self._connection.fileno() in ready:
-                message = receive(self._connection)
+                try:
+                    message = receive(self._connection)
+                except (EOFError, OSError) as failure:
+                    control.raise_if_cancelled()
+                    raise PackageCellCrashed("package connection ended during startup") from failure
                 if message[0] == "error":
                     _raise_remote(*message[1:])
-                self.concurrency = message[2]
+                self.concurrency = message[1]
                 break
             if self._pidfd in ready:
                 raise PackageCellCrashed("package process exited during startup")
@@ -188,34 +193,50 @@ class Cell:
         self._supervisor = Thread(target=self._supervise, name=f"package-cell-{self.pid}", daemon=True)
         self._supervisor.start()
 
-    def run(self, invocation, environment, control, observations):
+    def run(self, invocation, environment, control, observations, *, before_commit=None):
         with self._lock:
+            if not self.alive:
+                control.raise_if_cancelled()
+                raise PackageCellCrashed("package process ended before its call")
             self.calls += 1
             lane = _Lane(self.calls, 0, invocation, environment, control, observations)
             self._lanes[lane.token, 0] = lane
             self.state = "busy"
-        self._wake_supervisor()
+        self.wake()
         terminal = False
         try:
-            with environment.operation(invocation, control, lambda urls: self._admit(lane, urls), observations) as context:
-                lane.scope = RunScope(lane.token, context, control)
+            with environment.operation(invocation, control, lambda urls: self._admit(lane, urls),
+                                       observations, before_commit=before_commit) as context:
+                lane.scope = RunScope(context, control)
                 try:
-                    self._send(("call", invocation, _call_facts(lane.token, context, invocation)))
+                    self._send(("call", invocation, _call_facts(lane)))
                     message = self._conversation(lane, "result")
                     terminal = True
-                    control.raise_if_cancelled()
                     if message[0] == "error":
+                        control.raise_if_cancelled()
                         _raise_remote(*message[1:])
                     result = message[1]
+                    observations.package_returned = True
+                    control.raise_if_cancelled()
                     updated = environment.after_call(result)
                     if updated is not None:
                         result = updated
+                except PackageCellCrashed:
+                    control.raise_if_cancelled()
+                    raise
                 finally:
                     if not terminal and self.alive:
                         # Host failures cannot leave a script using a closed scope.
+                        failure = sys.exception()
+                        reason = failure if isinstance(failure, (
+                            PackageCallCancelled, PackageCallTimedOut, PackageCellCrashed, HostProcessingError,
+                        )) else HostProcessingError(f"host call ended before its script: {failure}")
                         control.stop(PackageCallCancelled("host call ended before its script"))
-                        self._send(("cancel", lane.token))
-                        self._terminate()
+                        try:
+                            self._send(("cancel", lane.token))
+                        except PackageCellCrashed:
+                            pass  # A broken connection still needs process cleanup.
+                        self._terminate(reason)
                     # Join before closing the parent's scratch and shared receipts.
                     with self._lock:
                         children = [value for (token, number), value in self._lanes.items()
@@ -234,44 +255,48 @@ class Cell:
                     if self.alive:
                         self.state = "busy" if self._lanes else "idle"
                 lane.finished.set()
-                self._wake_supervisor()
+                self.wake()
 
     def _conversation(self, lane, terminal):
         while True:
-            try:
-                message = lane.queue.get(timeout=_POLL_SECONDS)
-            except Empty:
-                if not self.alive:
-                    lane.control.raise_if_cancelled()
-                    raise PackageCellCrashed("package process ended before its result")
-                continue
+            message = lane.queue.get()
             if message[0] == "service":
                 self._serve(lane, message)
+            elif message[0] == "phase":
+                lane.observations.validation_phase = message[1]
+                if message[1] in {"prepare", "trial"}:
+                    lane.observations.validation_stages.setdefault(message[1], Counter())
             elif message[0] in {terminal, "error"}:
                 return message
             elif message[0] == "abandon":
                 lane.control.raise_if_cancelled()
                 raise PackageCallCancelled("task abandoned")
+            elif message[0] == "cell_ended":
+                lane.control.raise_if_cancelled()
+                raise PackageCellCrashed("package process ended before its result")
             else:
                 raise PackageCellCrashed(f"unexpected task message: {message[0]!r}")
 
     def _serve(self, lane, message):
         _, identity, method, args, kwargs = message
         lane.observations.sdk_calls[method] += 1
+        phase = lane.observations.validation_phase
+        if phase in lane.observations.validation_stages:
+            lane.observations.validation_stages[phase][method] += 1
         try:
-            result = lane.scope.call(method, args, kwargs, lane.token)
+            result = lane.scope.call(method, args, kwargs)
             lane.control.raise_if_cancelled()
             reply = ("ok", result)
         except Exception as failure:
+            if isinstance(failure, (DisconnectionError, InterfaceError, OperationalError, DatabasePoolTimeout)):
+                failure = HostProcessingError(f"host database operation failed: {type(failure).__name__}: {failure}")
+                lane.observations.host_failure = True
             reply = error_message(failure)
         self._send(("reply", identity, reply))
 
     def _admit(self, lane, urls):
         identity = next(self._callbacks)
-        facts = _call_facts(lane.token, lane.scope.context, lane.invocation)
-        facts["lane"] = lane.number
-        facts["allow_task_forks"] = False
-        self._send(("callback", identity, facts, list(urls)))
+        self._send(("callback", identity, _call_facts(lane, callback=True), list(urls)))
         message = self._conversation(lane, "callback_result")
         lane.control.raise_if_cancelled()
         if message[1] != identity:
@@ -314,7 +339,7 @@ class Cell:
         try:
             with lane.environment.operation(lane.invocation, lane.control,
                     lambda urls: self._admit(lane, urls), lane.observations) as context:
-                lane.scope = RunScope(lane.token, context, lane.control)
+                lane.scope = RunScope(context, lane.control)
                 message = self._conversation(lane, "task_end")
                 finish_id, succeeded = message[1:]
                 if not succeeded:
@@ -329,18 +354,13 @@ class Cell:
                     failure = exc
                 # A cancelled lane may exit before its task_end arrives. Keep the
                 # mailbox until the script acknowledges, or the Cell is terminated.
-                while finish_id is None and self.alive:
-                    try:
-                        message = lane.queue.get(timeout=_POLL_SECONDS)
-                    except Empty:
-                        if root.control.is_set():
-                            break
-                        continue
+                while finish_id is None and self.alive and not root.control.is_set():
+                    message = lane.queue.get()
                     if message[0] == "task_end":
                         finish_id = message[1]
                     elif message[0] == "service":
                         self._send(("reply", message[1], error_message(failure)))
-                    elif message[0] == "abandon":
+                    elif message[0] in {"abandon", "cell_ended"}:
                         break
                 if finish_id is not None:
                     reply = ("ok", None) if failure is None or isinstance(failure, PackageCallCancelled) else error_message(failure)
@@ -373,13 +393,13 @@ class Cell:
                         self._dispatch(receive(self._connection))
                     except (EOFError, OSError):
                         self._exited = True
+                        self._end_lanes()
                 if self._pidfd in ready:
                     self._exited = True
+                    self._end_lanes()
                 with self._lock:
                     lanes = tuple(self._lanes.values())
                 for lane in lanes:
-                    if self._exited:
-                        lane.control.stop(PackageCellCrashed("package process exited during a call"))
                     if lane.control.stop_if_expired():
                         lane.environment.cancel()
                         if lane.number == 0 and not self._exited:
@@ -389,18 +409,55 @@ class Cell:
                             elif time.monotonic() - lane.stop_sent >= self._cancellation_grace:
                                 for peer in lanes:
                                     peer.control.stop(PackageCallCancelled("shared Cell restarted after unresponsive cancellation"))
-                                self._terminate()
+                                self._terminate(lane.control._failure)
+                        elif lane.number and lane.control.upstream.is_set() and lane.stop_sent is None:
+                            lane.stop_sent = time.monotonic()
+                            lane.queue.put(("abandon",))
                 if self._exited and not lanes:
                     return
         except BaseException as failure:
             self._supervisor_failure = failure
-            self._terminate()
+            self._terminate(HostProcessingError(f"package supervisor failed: {type(failure).__name__}: {failure}"))
 
-    def _wake_supervisor(self):
-        try:
-            os.eventfd_write(self._wake, 1)
-        except OSError:
-            pass
+    def wake(self):
+        with self._lock:
+            if self._wake is not None:
+                os.eventfd_write(self._wake, 1)
+
+    def _end_lanes(self):
+        """Wake mailbox readers when the process can no longer answer them."""
+        failure = self._termination_reason or PackageCellCrashed("package process exited during a call")
+        self._record_exit(failure)
+        failure.exit_diagnostic = self.exit_diagnostic
+        with self._lock:
+            lanes = tuple(self._lanes.values())
+        for lane in lanes:
+            lane.control.stop_if_expired()
+            lane.control.stop(failure)
+            lane.queue.put(("cell_ended",))
+
+    def _record_exit(self, failure):
+        with self._lock:
+            if self.exit_diagnostic is not None or self.pid is None:
+                return
+            status = {"exit_code": None, "signal": None, "status_unavailable": True}
+            if self._exit_pipe is not None and _wait_readable(self._exit_pipe, self._shutdown_timeout):
+                raw = os.read(self._exit_pipe, 4096)
+                if raw:
+                    status = json.loads(raw)
+            memory = {}
+            if self._cgroup is not None:
+                try:
+                    memory = dict(line.split() for line in (self._cgroup / "memory.events").read_text().splitlines())
+                except FileNotFoundError:
+                    pass
+            self.exit_diagnostic = {
+                "event": "cell_exit", "package_id": self.snapshot.package_id,
+                "revision": self.snapshot.revision, "pid": self.pid,
+                "category": classify_runtime_failure(failure).value, "reason": str(failure),
+                "host_signals": list(self._signals), "memory_events": memory, **status,
+            }
+            self._diagnostics(self.exit_diagnostic)
 
     def close(self):
         with self._lock:
@@ -409,37 +466,48 @@ class Cell:
             self._closed = True
             self.state = "closed"
         self._terminate()
-        self._wake_supervisor()
+        self.wake()
         if self._supervisor is not None:
             self._supervisor.join()
         if self._connection is not None:
             self._connection.close()
-        for descriptor in (self._pidfd, self._wake):
-            if descriptor is not None:
-                os.close(descriptor)
-        self._pidfd = None
+        if self._pidfd is not None:
+            os.close(self._pidfd)
+            self._pidfd = None
+        if self._exit_pipe is not None:
+            os.close(self._exit_pipe)
+            self._exit_pipe = None
+        with self._lock:
+            os.close(self._wake)
+            self._wake = None
         self._remove_cgroup()
         if self._supervisor_failure is not None:
             raise self._supervisor_failure
 
-    def _terminate(self):
+    def _terminate(self, reason=None):
         with self._lock:
             if self._terminated or self._pidfd is None:
                 return
+            if not self._exited:
+                self._termination_reason = reason or PackageCallCancelled("host retired package process")
             self._terminated = True
-        self._signal(signal.SIGTERM)
-        exited = _wait_readable(self._pidfd, self._shutdown_timeout)
-        if self._cgroup is not None:
-            try:
-                (self._cgroup / "cgroup.kill").write_text("1", encoding="ascii")
-            except FileNotFoundError:
-                pass
-        self._signal(signal.SIGKILL)
-        if not exited and not _wait_readable(self._pidfd, self._shutdown_timeout):
-            raise PackageCellCrashed("package process did not exit after SIGKILL")
-        self._exited = True
+        try:
+            self._signal(signal.SIGTERM)
+            exited = _wait_readable(self._pidfd, self._shutdown_timeout)
+            if self._cgroup is not None:
+                try:
+                    (self._cgroup / "cgroup.kill").write_text("1", encoding="ascii")
+                except FileNotFoundError:
+                    pass
+            self._signal(signal.SIGKILL)
+            if not exited and not _wait_readable(self._pidfd, self._shutdown_timeout):
+                raise HostProcessingError("package process did not exit after SIGKILL")
+            self._exited = True
+        finally:
+            self._end_lanes()
 
     def _signal(self, signum: int) -> None:
+        self._signals.append(signal.Signals(signum).name)
         try:
             signal.pidfd_send_signal(self._pidfd, signum)
         except ProcessLookupError:
@@ -471,7 +539,7 @@ def cell_main(fd, snapshot, pycache, cgroup_root):
         _join_cgroup(cgroup_root)
         sys.pycache_prefix = pycache
         loader = PackageLoader(snapshot)
-        send(connection, ("ready", os.getpid(), loader.concurrency))
+        send(connection, ("ready", loader.concurrency))
         asyncio.run(_cell_loop(connection, loader))
     except BaseException as failure:
         try:
@@ -504,9 +572,11 @@ async def _cell_loop(connection, loader):
     async def invoke(invocation, facts):
         call = Call(**facts)
         client.start_call(call)
-        with bind_call(call):
+        with client.bind_task(call), bind_call(call):
             try:
-                result = await loader.invoke(invocation)
+                result = await loader.invoke(
+                    invocation, on_phase=lambda phase: client.send(("phase", call.token, 0, phase)),
+                )
                 reply = ("result", result)
             except asyncio.CancelledError:
                 reply = ("error", *_error_record(PackageCallCancelled("script task cancelled")))
@@ -523,15 +593,11 @@ async def _cell_loop(connection, loader):
 
     async def callback(identity, facts, urls):
         call = Call(**facts)
-        task = asyncio.current_task()
-        client._tasks[task] = call
-        with bind_call(call):
+        with client.bind_task(call), bind_call(call):
             try:
                 reply = ("ok", await loader.admit(urls))
             except BaseException as failure:
                 reply = error_message(failure)
-            finally:
-                client._tasks.pop(task, None)
         client.send(("callback_result", call.token, call.lane, identity, reply))
 
     def dispatch(message):
@@ -566,12 +632,13 @@ async def _cell_loop(connection, loader):
             task.cancel()
 
 
-def _call_facts(token: int, context: object, invocation: Invocation) -> dict[str, object]:
+def _call_facts(lane: _Lane, *, callback: bool = False) -> dict[str, object]:
+    context = lane.scope.context
     return {
-        "token": token, "package_id": invocation.package_id,
+        "token": lane.token, "lane": lane.number, "package_id": lane.invocation.package_id,
         "scratch": context.scratch, "resources": context.resources,
-        "deadline": invocation.deadline,
-        "allow_task_forks": invocation.entry not in {"lifecycle", "admission"},
+        "deadline": lane.invocation.deadline,
+        "allow_task_forks": not callback and lane.invocation.entry not in {"lifecycle", "admission"},
     }
 
 
@@ -608,8 +675,10 @@ def _join_cgroup(root: Path | None) -> None:
         path.rmdir()
 
 
-def _error_record(failure: BaseException) -> tuple[str, str, str, str]:
-    category = next((
+def _error_record(failure: BaseException) -> tuple[str, str, str, str, tuple[str, float, int] | None]:
+    quota = ((failure.apex_hostname, failure.retry_after_seconds, failure.cost)
+             if isinstance(failure, RateLimitDeferred) else None)
+    category = "rate_limited" if quota is not None else next((
         name for name, error in _REMOTE_ERRORS.items() if isinstance(failure, error)
     ), "execution")
     try:
@@ -621,13 +690,21 @@ def _error_record(failure: BaseException) -> tuple[str, str, str, str]:
         exception_type_name(failure),
         message[-_MESSAGE_LIMIT:],
         "".join(traceback.format_exception(failure))[-_TRACEBACK_LIMIT:],
+        quota,
     )
 
 
-def _raise_remote(category: str, kind: str, message: str, remote: str) -> None:
+def _raise_remote(category: str, kind: str, message: str, remote: str,
+                  quota: tuple[str, float, int] | None) -> None:
+    if quota is not None:
+        failure = RateLimitDeferred(*quota)
+        failure.remote_traceback = remote
+        raise failure
     error = _REMOTE_ERRORS.get(category)
     if error is not None:
-        raise error(f"{kind}: {message}")
+        failure = error(f"{kind}: {message}")
+        failure.remote_traceback = remote
+        raise failure
     raise PackageCallFailed(kind, message, remote)
 
 

@@ -33,6 +33,12 @@ class RuntimeRepairEnvelope(ControlEnvelope):
     action: Literal["submit", "refuse", "resume"]
 
 
+class ConversationEnvelope(ControlEnvelope):
+    """A human turn may finish with an explanation without submitting changes."""
+
+    action: Literal["submit", "refuse", "answer"]
+
+
 class DiscoveryEnvelope(BaseModel):
     """The complete Discovery terminal result."""
 
@@ -59,19 +65,10 @@ class ReviewEnvelope(BaseModel):
     reason: str = Reason
 
 
-def control_envelope_schema(*, allow_resume: bool = False) -> dict[str, object]:
-    return (RuntimeRepairEnvelope if allow_resume else ControlEnvelope).model_json_schema()
-
-
-def discovery_envelope_schema() -> dict[str, object]:
-    return DiscoveryEnvelope.model_json_schema()
-
-
 __all__ = [
     "ControlEnvelope",
+    "ConversationEnvelope",
     "DiscoveryEnvelope",
     "ReviewEnvelope",
     "RuntimeRepairEnvelope",
-    "control_envelope_schema",
-    "discovery_envelope_schema",
 ]

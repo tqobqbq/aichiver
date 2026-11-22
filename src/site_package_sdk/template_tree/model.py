@@ -37,11 +37,15 @@ class Hole:
     opaque: bool = False                         # §3.4: LLM-granted — assert the boundary node, ignore its subtree (R5)
     default: bool = False                        # §3.4: render from meta.defaults[name], never extract/store
     assert_depth: str = "deep"                   # §3.4 scope: deep | structure | none (self == opaque); R5 subtraction ladder
-    extract: bool = True                         # §3.4 scope: data-wa--extract=false → assert but don't store the subtree's values
+    extract: bool = True                         # §3.4 deep scope: data-wa--extract=false → assert but don't store values
 
     @property
     def stored(self) -> bool:
         return self.derive is None and not self.default
+
+    @property
+    def merges_into_parent(self) -> bool:
+        return self.kind == "scope" and self.body is not None and self.extract and self.assert_depth == "deep"
 
     def subtemplates(self):
         """Child templates in declaration order (iter item/separator, body, oneof arms)."""
@@ -80,7 +84,7 @@ class Template:
 
 
 def default_value(meta: dict, field: str) -> str:
-    defaults = meta.get("defaults") if isinstance(meta, dict) else None
+    defaults = meta.get("defaults")
     if not isinstance(defaults, dict):
         return ""
     value = defaults.get(field, "")
@@ -88,6 +92,12 @@ def default_value(meta: dict, field: str) -> str:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return "" if value is None else str(value)
 
+
+def append_part(parts: list, value) -> None:
+    if isinstance(value, str) and parts and isinstance(parts[-1], str):
+        parts[-1] += value
+    elif value != "":
+        parts.append(value)
 
 
 def literal_html(parts: list) -> str:

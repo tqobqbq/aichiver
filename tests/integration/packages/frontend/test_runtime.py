@@ -31,7 +31,7 @@ def _deployment(root: Path, name: str = "builtin") -> RuntimeSnapshot:
 
 
 def _runtime(snapshot: RuntimeSnapshot, storage: FrontendReleaseStorage) -> FrontendRuntime:
-    return FrontendRuntime(package_runtime=None, package_zero=snapshot, storage=storage)  # type: ignore[arg-type]
+    return FrontendRuntime(package_zero=snapshot, storage=storage)
 
 
 def _package(db: Session) -> SiteAiPackage:
@@ -114,7 +114,7 @@ def test_currentness_tracks_activation_drain_and_registration_removal(db: Sessio
         runtime.resolve_action(db, "console", before.revision)
     assert runtime.resolve_action(db, "console", "d" * 40).revision == "d" * 40
 
-    job = writer(db, package.id)
+    writer(db, package.id)
     db.flush()
     for resolve in (
         lambda: runtime.resolve_current(db, "console"),

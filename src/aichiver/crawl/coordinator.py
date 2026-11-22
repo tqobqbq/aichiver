@@ -20,13 +20,13 @@ class ResidentCoordinator:
     def __init__(
         self, pool: CrawlPool, workflow: WorkflowService, *,
         background_crawl_enabled: bool = True,
-        reconcile_interval_seconds: float = 1.0,
-        runtime_failure_flush: Callable[[], object] | None = None,
+        runtime_failure_flush: Callable[[], object],
+        runtime_failure_delay: Callable[[], float | None],
     ) -> None:
         self.pool = pool
         self.workflow = workflow
         self._background_crawl_enabled = background_crawl_enabled
-        self._reconcile_interval_seconds = reconcile_interval_seconds
+        self._runtime_failure_delay = runtime_failure_delay
         self._runtime_failure_flush = runtime_failure_flush
         self.control_lock = RLock()
         self._stop = Event()
@@ -42,19 +42,18 @@ class ResidentCoordinator:
     def start(self) -> None:
         if self._thread is not None or self._workflow_thread is not None or self._stop.is_set():
             raise RuntimeError("resident coordinator already started or stopped")
-        if self._background_crawl_enabled:
-            self._thread = Thread(target=self._run, name="aichiver-coordinator", daemon=True)
+        self._thread = Thread(target=self._run, name="aichiver-coordinator", daemon=True)
         self._workflow_thread = Thread(
             target=self._run_workflow, name="aichiver-workflow", daemon=True,
         )
-        if self._thread is not None:
-            self._thread.start()
+        self._thread.start()
         self._workflow_thread.start()
 
     def request_stop(self) -> None:
         """Stop new dispatch without waiting for accepted work to finish."""
 
         self._stop.set()
+        self.workflow.wake()
 
     def stop(self) -> None:
         self.request_stop()
@@ -70,6 +69,7 @@ class ResidentCoordinator:
                 self.pool.crawl(
                     stop_requested=self._stop.is_set,
                     control_lock=self.control_lock,
+                    background_crawl_enabled=self._background_crawl_enabled,
                 )
                 self.error = None
             except BaseException as failure:
@@ -79,13 +79,16 @@ class ResidentCoordinator:
     def _run_workflow(self) -> None:
         while not self._stop.is_set():
             try:
-                if self._runtime_failure_flush is not None:
-                    self._runtime_failure_flush()
+                self._runtime_failure_flush()
                 self.workflow.reconcile()
                 self.workflow_error = None
+                delay = self._runtime_failure_delay()
             except BaseException as failure:
                 self._record_failure(failure, workflow=True)
-            self._stop.wait(self._reconcile_interval_seconds)
+                self._stop.wait(1.0)
+                continue
+            if not self._stop.is_set():
+                self.workflow.wait_for_work(delay)
 
     def _record_failure(self, failure: BaseException, *, workflow: bool) -> None:
         leadership_failure = _leadership_failure(failure)

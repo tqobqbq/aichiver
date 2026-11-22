@@ -10,7 +10,8 @@ import pytest
 from aichiver.infra.postgres_locks import CoordinatorLeadershipUnavailable
 from aichiver.crawl.coordinator import ResidentCoordinator
 from aichiver.crawl.frontier.pool import CrawlPool
-from aichiver.crawl.frontier.state import FrontierSelection
+from aichiver.crawl.frontier.state import FrontierSelection, Lane
+from tests.helpers.crawl import IdleLane
 
 
 class _Session:
@@ -23,7 +24,7 @@ class _Session:
 
 class _Frontier:
     def __init__(self, count: int = 2) -> None:
-        self.selections = deque(FrontierSelection(index, 1) for index in range(1, count + 1))
+        self.selections = deque(FrontierSelection(index, 1, Lane.NEW) for index in range(1, count + 1))
         self.started = {index: Event() for index in range(1, count + 1)}
         self.release = {index: Event() for index in range(1, count + 1)}
         self.executed: list[int] = []
@@ -48,6 +49,7 @@ class _Frontier:
 
 class _Workflow:
     def __init__(self, *, blocking: bool = False) -> None:
+        self.notice = Event()
         self.started = Event()
         self.release = Event()
         self.stopped = Event()
@@ -58,6 +60,13 @@ class _Workflow:
         self.started.set()
         assert self.release.wait(5)
 
+    def wake(self):
+        self.notice.set()
+
+    def wait_for_work(self, timeout=None):
+        self.notice.wait(timeout)
+        self.notice.clear()
+
     def request_stop(self) -> None:
         self.stopped.set()
         self.release.set()
@@ -66,14 +75,19 @@ class _Workflow:
 def _pool(frontier: _Frontier) -> CrawlPool:
     return CrawlPool(
         frontier, session_factory=_Session, workers=1, idle_sleep_seconds=0.001,
+        periodic_runner=IdleLane(), capture_requests=IdleLane(),
     )
+
+
+def _coordinator(pool, workflow, **kwargs) -> ResidentCoordinator:
+    return ResidentCoordinator(pool, workflow, **{"runtime_failure_flush": lambda: None, "runtime_failure_delay": lambda: None, **kwargs})
 
 
 def test_operator_pauses_dispatch_while_workers_and_long_authoring_finish() -> None:
     frontier = _Frontier()
     workflow = _Workflow(blocking=True)
     pool = _pool(frontier)
-    coordinator = ResidentCoordinator(pool, workflow)
+    coordinator = _coordinator(pool, workflow)
     coordinator.start()
     try:
         assert frontier.started[1].wait(2)
@@ -125,7 +139,7 @@ def test_grouped_leadership_loss_stops_resident_dispatch(nested: bool) -> None:
             raise CoordinatorLeadershipUnavailable("leadership lost")
 
     frontier = UnavailableFrontier(count=0)
-    coordinator = ResidentCoordinator(_pool(frontier), workflow)
+    coordinator = _coordinator(_pool(frontier), workflow)
     coordinator.start()
     try:
         assert workflow.stopped.wait(2)
@@ -148,7 +162,7 @@ def test_fatal_workflow_failure_stops_all_dispatched_work(failure: BaseException
             raise failure
 
     workflow = Workflow()
-    coordinator = ResidentCoordinator(
+    coordinator = _coordinator(
         _pool(_Frontier(count=0)), workflow, background_crawl_enabled=False,
     )
     coordinator.start()
@@ -173,9 +187,9 @@ def test_ordinary_workflow_failure_does_not_stop_other_work() -> None:
             recovered.set()
 
     workflow = Workflow()
-    coordinator = ResidentCoordinator(
+    coordinator = _coordinator(
         _pool(_Frontier(count=0)), workflow,
-        background_crawl_enabled=False, reconcile_interval_seconds=0.01,
+        background_crawl_enabled=False,
     )
     coordinator.start()
     try:
@@ -187,7 +201,7 @@ def test_ordinary_workflow_failure_does_not_stop_other_work() -> None:
     assert coordinator.workflow_error is None
 
 
-def test_workflow_reconcile_uses_the_configured_interval() -> None:
+def test_workflow_waits_for_a_notice_without_idle_polling() -> None:
     repeated = Event()
     times: list[float] = []
 
@@ -197,13 +211,15 @@ def test_workflow_reconcile_uses_the_configured_interval() -> None:
             if len(times) == 2:
                 repeated.set()
 
-    coordinator = ResidentCoordinator(
-        _pool(_Frontier(count=0)), Workflow(), reconcile_interval_seconds=0.02,
+    coordinator = _coordinator(
+        _pool(_Frontier(count=0)), Workflow(),
     )
     coordinator.start()
     try:
+        assert not repeated.wait(0.05)
+        assert len(times) == 1
+        coordinator.workflow.wake()
         assert repeated.wait(0.75)
-        assert times[1] - times[0] >= 0.015
     finally:
         coordinator.stop()
 
@@ -212,6 +228,15 @@ def test_manual_mode_keeps_workflow_active_without_frontier_or_periodic_dispatch
     reconciled_twice = Event()
     reconciliations = []
     periodic_calls = []
+    capture_calls = []
+    capture_retried = Event()
+
+    def retry_capture(_db):
+        capture_calls.append(True)
+        if len(capture_calls) == 1:
+            return {"status": "pending"}
+        capture_retried.set()
+        return None
 
     class Workflow(_Workflow):
         def reconcile(self) -> None:
@@ -227,21 +252,25 @@ def test_manual_mode_keeps_workflow_active_without_frontier_or_periodic_dispatch
             scheduler=object(),
             run_next_due=lambda *_args, **_kwargs: periodic_calls.append(True),
         ),
+        capture_requests=SimpleNamespace(run_next_due=retry_capture),
+        periodic_poll_seconds=0.01,
     )
-    coordinator = ResidentCoordinator(
+    coordinator = _coordinator(
         pool, Workflow(), background_crawl_enabled=False,
-        reconcile_interval_seconds=0.01,
+        runtime_failure_delay=lambda: 0.01,
     )
     coordinator.start()
     workflow_thread = coordinator._workflow_thread
     try:
         assert reconciled_twice.wait(2)
+        assert capture_retried.wait(2)
+        assert len(capture_calls) >= 2
         assert frontier.executed == []
         assert periodic_calls == []
         status = coordinator.status_snapshot()
         assert status["accepting"] is True
         assert status["background_crawl_enabled"] is False
-        assert status["running"] is False
+        assert status["running"] is True
         assert status["workflow_running"] is True
         assert status["error"] is None
         assert status["workflow_error"] is None
@@ -266,7 +295,7 @@ def test_runtime_failure_batches_flush_before_workflow_dispatch_without_crawling
             calls.append("dispatch")
             reconciled.set()
 
-    coordinator = ResidentCoordinator(
+    coordinator = _coordinator(
         _pool(_Frontier(count=0)), Workflow(), background_crawl_enabled=False,
         runtime_failure_flush=lambda: calls.append("flush"),
     )

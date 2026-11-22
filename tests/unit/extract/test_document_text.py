@@ -1,14 +1,8 @@
 from __future__ import annotations
 
-import codecs
-
 import pytest
 
-from aichiver.extract.document_text import decode_artifact_document, looks_like_challenge
-
-
-def test_existing_artifact_decoder_retains_utf8_bom_behavior() -> None:
-    assert decode_artifact_document(codecs.BOM_UTF8 + "福沢祐巳".encode()) == "福沢祐巳"
+from aichiver.extract.document_text import looks_like_challenge
 
 
 @pytest.mark.parametrize("document", [

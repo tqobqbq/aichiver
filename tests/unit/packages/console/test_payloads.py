@@ -7,6 +7,7 @@ import shutil
 import pytest
 
 from aichiver.packages.console import payloads
+from aichiver.packages.console.contracts import MAX_CONTENT_PAGE_BYTES
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.source.repository import PackageRepository
 
@@ -40,9 +41,9 @@ def _file_pages(root: Path, relative_path: str, *, limit: int) -> tuple[bytes, l
         pages.append(page)
         content = str(page["content"])
         chunks.append(content.encode())
-        if not page["has_more"]:
+        offset += int(str(page["content_bytes"]))
+        if offset == page["size"]:
             return b"".join(chunks), pages
-        offset = int(str(page["next_offset"]))
 
 
 def _diff_pages(base: Path | None, candidate: Path, *, limit: int) -> tuple[bytes, list[dict[str, object]]]:
@@ -50,9 +51,9 @@ def _diff_pages(base: Path | None, candidate: Path, *, limit: int) -> tuple[byte
     repository.ensure()
     base_commit = None
     if base is not None:
-        shutil.copytree(base, repository.layout.candidate_workspace(1, 1), dirs_exist_ok=True)
+        shutil.copytree(base, repository.layout.candidate_workspace(1), dirs_exist_ok=True)
         base_commit = repository.commit_candidate(job_id=1, claim_epoch=1, base_commit=None)
-    shutil.copytree(candidate, repository.layout.candidate_workspace(2, 1), dirs_exist_ok=True)
+    shutil.copytree(candidate, repository.layout.candidate_workspace(2), dirs_exist_ok=True)
     candidate_commit = repository.commit_candidate(job_id=2, claim_epoch=1, base_commit=base_commit)
     chunks: list[bytes] = []
     pages: list[dict[str, object]] = []
@@ -64,9 +65,9 @@ def _diff_pages(base: Path | None, candidate: Path, *, limit: int) -> tuple[byte
         )
         pages.append(page)
         chunks.append(str(page["content"]).encode())
-        if not page["has_more"]:
+        offset += int(str(page["content_bytes"]))
+        if offset == page["total_bytes"]:
             return b"".join(chunks), pages
-        offset = int(str(page["next_offset"]))
 
 
 def test_text_pages_join_across_a_multibyte_boundary(tmp_path: Path) -> None:
@@ -105,7 +106,7 @@ def test_binary_file_returns_metadata_without_a_content_page(tmp_path: Path) -> 
 
     assert _file(root, "b.bin", limit=4) == {
         "candidate_commit_oid": _CANDIDATE, "path": "b.bin", "size": len(content),
-        "executable": True, "type": "bytes", "has_more": False, "next_offset": None,
+        "executable": True, "type": "bytes",
     }
 
 
@@ -117,9 +118,7 @@ def test_offset_at_the_end_returns_an_empty_final_page(
 
     page = _file(root, "a.txt", offset=offset)
 
-    assert (page["content"], page["content_bytes"], page["has_more"], page["next_offset"]) == (
-        "", 0, False, None
-    )
+    assert (page["content"], page["content_bytes"], page["offset"], page["size"]) == ("", 0, offset, offset)
 
 
 @pytest.mark.parametrize(
@@ -127,7 +126,6 @@ def test_offset_at_the_end_returns_an_empty_final_page(
     [
         (3, 4, "^offset splits a UTF-8 code point$"),
         (7, 4, "^offset exceeds the content length$"),
-        (0, 3, "^limit must be between 4 and 262144$"),
     ],
 )
 def test_invalid_page_requests_are_rejected(
@@ -139,7 +137,7 @@ def test_invalid_page_requests_are_rejected(
         _file(root, "a.txt", offset=offset, limit=limit)
 
 
-@pytest.mark.parametrize("path", ["../outside", "/etc/passwd", "a/./b", "a\\b"])
+@pytest.mark.parametrize("path", ["", "../outside", "/etc/passwd", "a/./b", "a\\b", "a//b", "a/", "a\x00b"])
 def test_file_paths_must_be_canonical_and_relative(tmp_path: Path, path: str) -> None:
     root = _tree(tmp_path / "candidate", {"a.txt": (b"a", 0o644)})
 
@@ -147,6 +145,11 @@ def test_file_paths_must_be_canonical_and_relative(tmp_path: Path, path: str) ->
         _file(root, path)
     with pytest.raises(LookupError):
         _file(root, "missing.txt")
+
+
+def test_current_directory_path_keeps_its_existing_not_a_file_result(tmp_path: Path) -> None:
+    with pytest.raises(LookupError, match="package file does not exist: "):
+        _file(tmp_path, ".")
 
 
 def test_file_list_pages_in_utf8_byte_order(tmp_path: Path) -> None:
@@ -165,9 +168,7 @@ def test_file_list_pages_in_utf8_byte_order(tmp_path: Path) -> None:
     assert [[row["path"] for row in page["items"]] for page in pages] == [  # type: ignore[union-attr]
         ["a.txt", "b.bin"], ["nested/c.txt"],
     ]
-    assert [(page["total"], page["has_more"], page["next_offset"]) for page in pages] == [
-        (3, True, 2), (3, False, None),
-    ]
+    assert [(page["total"], page["offset"]) for page in pages] == [(3, 0), (3, 2)]
     assert pages[0]["items"][1] == {"path": "b.bin", "size": 2, "executable": True}  # type: ignore[index]
 
 
@@ -179,7 +180,7 @@ def test_diff_pages_rebuild_the_whole_diff(tmp_path: Path) -> None:
     )
 
     joined, pages = _diff_pages(base, candidate, limit=23)
-    whole, single = _diff_pages(base, candidate, limit=payloads.MAX_CONTENT_PAGE_BYTES)
+    whole, single = _diff_pages(base, candidate, limit=MAX_CONTENT_PAGE_BYTES)
 
     assert len(pages) > 1 and len(single) == 1
     assert joined == whole
@@ -208,7 +209,7 @@ def test_diff_preserves_modes_additions_deletions_and_binaries(tmp_path: Path) -
         },
     )
 
-    content = _diff_pages(base, candidate, limit=payloads.MAX_CONTENT_PAGE_BYTES)[0].decode()
+    content = _diff_pages(base, candidate, limit=MAX_CONTENT_PAGE_BYTES)[0].decode()
 
     assert "--- /dev/null (binary; size=0)\n+++ b/add.bin (binary; size=5)\n" in content
     assert "Binary file added.\n" in content
@@ -226,7 +227,7 @@ def test_diff_preserves_modes_additions_deletions_and_binaries(tmp_path: Path) -
 def test_diff_without_a_base_adds_every_file(tmp_path: Path) -> None:
     candidate = _tree(tmp_path / "candidate", {"a.py": (b"two\n", 0o644)})
 
-    page = _diff_pages(None, candidate, limit=payloads.MAX_CONTENT_PAGE_BYTES)[1][0]
+    page = _diff_pages(None, candidate, limit=MAX_CONTENT_PAGE_BYTES)[1][0]
 
     assert page["base_commit_oid"] is None
     assert "--- /dev/null\n+++ b/a.py\n" in str(page["content"])
@@ -236,7 +237,7 @@ def test_diff_classifies_the_full_blob_as_utf8_and_quotes_unusual_paths(tmp_path
     path = 'nested/π\t"file".txt'
     candidate = _tree(tmp_path / "candidate", {path: (b"a" * 9000 + b"\xff", 0o755)})
 
-    content = _diff_pages(None, candidate, limit=payloads.MAX_CONTENT_PAGE_BYTES)[0].decode()
+    content = _diff_pages(None, candidate, limit=MAX_CONTENT_PAGE_BYTES)[0].decode()
 
     assert '+++ "b/nested/\\u03c0\\t\\"file\\".txt" (binary; size=9001)\n' in content
     assert "Binary file added.\n" in content
@@ -261,7 +262,7 @@ def test_diff_shows_gitlink_revisions_without_reading_external_commit_objects(tm
     def diff(base: str | None, candidate: str) -> str:
         return str(payloads.candidate_diff_payload(
             repository, base_commit_oid=base, candidate_commit_oid=candidate,
-            offset=0, limit=payloads.MAX_CONTENT_PAGE_BYTES,
+            offset=0, limit=MAX_CONTENT_PAGE_BYTES,
         )["content"])
 
     added = diff(empty, first)

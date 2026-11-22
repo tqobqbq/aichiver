@@ -6,17 +6,17 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from aichiver.authoring.state import OP_REPAIR, UNFINISHED_JOB_STATES
-from aichiver.db.models import ApexBlacklistEntry, ApexDomain, LlmJob, SiteAiPackage
+from aichiver.db.models import ApexBlacklistEntry, ApexDomain, AuthoringWorkflow, SiteAiPackage
 from aichiver.packages.routing import PACKAGE_STATE
 
 
 def search_apexes(db: Session, *, query: str, limit: int = 20) -> dict[str, object]:
     query = query.strip()
-    if not query or len(query) > 255 or not 1 <= limit <= 32:
-        raise ValueError("query must contain 1..255 characters; limit must be 1..32")
-    apex_job_id = (select(LlmJob.id).where(
-        LlmJob.apex_domain_id == ApexDomain.id, LlmJob.operation != OP_REPAIR,
-    ).order_by(LlmJob.state.in_(UNFINISHED_JOB_STATES).desc(), LlmJob.id.desc())
+    if not query:
+        raise ValueError("query must not be blank")
+    apex_job_id = (select(AuthoringWorkflow.id).where(
+        AuthoringWorkflow.apex_domain_id == ApexDomain.id, AuthoringWorkflow.operation != OP_REPAIR,
+    ).order_by(AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES).desc(), AuthoringWorkflow.id.desc())
         .limit(1).correlate(ApexDomain).scalar_subquery())
     rows = db.execute(
         select(ApexDomain, PACKAGE_STATE.label("package_state"), ApexBlacklistEntry.apex_domain_id,
@@ -29,9 +29,9 @@ def search_apexes(db: Session, *, query: str, limit: int = 20) -> dict[str, obje
     page = rows[:limit]
     job_ids = {row.authoring_job_id for row in page if row.authoring_job_id is not None}
     package_ids = [row[0].site_ai_package_id for row in page]
-    jobs = db.scalars(select(LlmJob).where(
-        or_(LlmJob.id.in_(job_ids),
-            LlmJob.target_package_id.in_(package_ids) & LlmJob.state.in_(UNFINISHED_JOB_STATES)),
+    jobs = db.scalars(select(AuthoringWorkflow).where(
+        or_(AuthoringWorkflow.id.in_(job_ids),
+            AuthoringWorkflow.target_package_id.in_(package_ids) & AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES)),
     )).all() if page else []
     by_apex = {job.apex_domain_id: job for job in jobs if job.id in job_ids}
     by_package = {job.target_package_id: job for job in jobs
@@ -53,7 +53,7 @@ def search_apexes(db: Session, *, query: str, limit: int = 20) -> dict[str, obje
     }
 
 
-def _job(job: LlmJob | None) -> dict[str, object] | None:
+def _job(job: AuthoringWorkflow | None) -> dict[str, object] | None:
     return None if job is None else {
         "job_id": job.id, "operation": job.operation, "state": job.state,
         "target_package_id": job.target_package_id, "wait_for_apex_id": job.wait_for_apex_id,

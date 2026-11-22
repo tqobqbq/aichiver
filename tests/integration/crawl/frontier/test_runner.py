@@ -11,13 +11,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from site_package_sdk import ProcessUrlResult
 
 from aichiver.crawl.frontier.runner import FrontierRunner
-from aichiver.crawl.frontier.state import SWEEP_START_CURSOR, FrontierSweepPolicy
-from aichiver.db.enums import GetUrlErrorKind
+from aichiver.crawl.frontier.state import SWEEP_START_CURSOR, FrontierSweepPolicy, Lane
+from aichiver.db.enums import GetUrlErrorKind, UrlKind
 from aichiver.db.models import ApexDomain, FullDomain, GetUrl, GetUrlState, SiteAiPackage, SweepState
 from aichiver.integer_limits import SIGNED_INT32_MIN
 from aichiver.packages.contracts import PackageCallTimedOut, PackageSettlementFailed
 from aichiver.time import decode_project_second, encode_project_second
 from aichiver.url_identity import path_digest
+from tests.helpers.crawl import HeldLeadership
 
 
 class _Runtime:
@@ -41,7 +42,7 @@ def _runner(db, *, runtime=None, **kwargs):
     return FrontierRunner(
         package_runtime=runtime or _Runtime(),
         session_factory=sessionmaker(db.get_bind(), expire_on_commit=False),
-        **kwargs,
+        **{"leadership": HeldLeadership(), **kwargs},
     )
 
 
@@ -97,6 +98,7 @@ def test_selection_is_url_id_ordered(db: Session) -> None:
     second = _add_url(db, apex_hostname="second.example", path="/two")
     runner = _runner(db, min_sweep_interval_seconds=3_600)
 
+    assert first.id == 0
     assert runner.reserve_next(db).url_id == first.id
     assert runner.reserve_next(db).url_id == second.id
 
@@ -109,6 +111,38 @@ def test_selection_excludes_inactive_package(db: Session) -> None:
 
     assert runner.reserve_next(db) is None
     assert runner.status()["safe_cursor"] == url.id
+
+
+def test_revoked_discovery_cannot_bypass_admission_via_first_fetch(db: Session) -> None:
+    url = _add_url(db, apex_hostname="revoked.example", path="/download")
+    state = _state(db, url.id)
+    state.admitted = False
+    assert state.last_fetch_attempted_at is None
+    db.commit()
+    runner = _runner(db, min_sweep_interval_seconds=3_600)
+    assert runner.reserve_next(db) is None
+    assert runner.status()["safe_cursor"] == url.id
+
+
+@pytest.mark.parametrize("kind,epistemic", [("page", 100), ("resource", 0), ("attachment", 0)])
+def test_only_pages_receive_sweep_epistemic_bonus(db: Session, kind, epistemic) -> None:
+    url = _add_url(db, apex_hostname="kinds.example", path="/item")
+    state = _state(db, url.id)
+    state.response_kind = kind
+    state.last_fetch_attempted_at = decode_project_second(1)
+    state.last_processing_attempted_at = decode_project_second(1)
+    state.processing_completed_count = 1
+    state.epistemic = 100
+    db.commit()
+    seen = []
+    policy = FrontierSweepPolicy(
+        urgency_policy_state='{"test":"types"}', threshold_initial=10,
+        fetch_urgency=lambda facts: seen.append(facts.epistemic) or 100,
+        next_threshold=lambda stats: stats.threshold_round,
+    )
+    runner = _runner(db, sweep_policy=policy, min_sweep_interval_seconds=3_600)
+    assert runner.reserve_next(db).url_id == url.id
+    assert seen == [epistemic]
 
 
 @pytest.mark.parametrize("outcome", ["completed", "skipped"])
@@ -127,7 +161,6 @@ def test_settled_outcome_writes_processing_facts(db: Session, outcome: str) -> N
     assert state.last_processing_attempted_at is not None
     assert state.processing_consecutive_failures == 0
     assert state.last_processing_error_kind is None
-    assert (state.last_processing_success_at is not None) == (outcome == "completed")
     assert state.processing_completed_count == (outcome == "completed")
     success_count = db.scalar(select(ApexDomain.success_count).where(ApexDomain.apex_hostname == "settled.example"))
     assert success_count == (outcome == "completed")
@@ -144,7 +177,30 @@ def test_package_failure_records_one_failed_attempt(db: Session) -> None:
     state = _state(db, url.id)
     assert state.last_processing_error_kind == GetUrlErrorKind.VALIDATION_ERROR
     assert state.processing_consecutive_failures == 1
-    assert state.last_processing_success_at is None
+
+
+@pytest.mark.parametrize("result,error", [
+    (None, "TypeError: process_url must return ProcessUrlResult"),
+    (ProcessUrlResult.completed("invalid capture"), "AttributeError:"),
+])
+def test_malformed_result_settles_once_and_releases_the_selection(db: Session, result, error) -> None:
+    url = _add_url(db, apex_hostname="malformed.example", path="/one")
+    runner = _runner(
+        db, runtime=SimpleNamespace(call=lambda *args, **kwargs: result),
+        min_sweep_interval_seconds=3_600,
+    )
+
+    outcome = runner.run_next(db)
+
+    assert outcome["status"] == "failed" and outcome["error"].startswith(error)
+    state = _state(db, url.id)
+    assert state.last_processing_error_kind == GetUrlErrorKind.RUNTIME_ERROR
+    assert state.processing_consecutive_failures == 1
+    assert state.processing_completed_count == 0
+    assert db.scalar(select(ApexDomain.failure_count)) == 1
+    assert all(runner.status()[lane]["in_flight_count"] == 0 for lane in ("new_lane", "recrawl_lane"))
+    assert runner.reserve_next(db) is None
+    assert db.scalar(select(ApexDomain.failure_count)) == 1
 
 
 def test_handled_failure_records_processing_failure_without_success(db: Session) -> None:
@@ -203,7 +259,7 @@ def test_deferred_and_interrupted_calls_record_no_processing_attempt(db: Session
 
     assert payload["status"] == ("deferred" if failure is None else "cancelled")
     assert _state(db, url.id).last_processing_attempted_at is None
-    assert runner.status()["in_flight_count"] == runner.status()["queue_size"] == 0
+    assert all(runner.status()[lane]["in_flight_count"] == runner.status()[lane]["queue_size"] == 0 for lane in ("new_lane", "recrawl_lane"))
 
 
 @pytest.mark.parametrize("started", [False, True])
@@ -241,17 +297,20 @@ def test_another_processing_observation_does_not_discard_a_confirmed_completion(
     assert runner.reserve_next(db) is None
 
 
-def test_fast_ingress_accepts_only_eligible_urls(db: Session) -> None:
-    url = _add_url(db, apex_hostname="fast.example", path="/one")
+def test_prioritize_accepts_only_eligible_urls(db: Session) -> None:
+    url = _add_url(db, apex_hostname="priority.example", path="/one")
     suppressed = _add_url(db, apex_hostname="suppressed.example", path="/two")
     _state(db, suppressed.id).suppression_reason = "operator"
+    unadmitted = _add_url(db, apex_hostname="unadmitted.example", path="/page")
+    _state(db, unadmitted.id).admitted = False
     db.commit()
     runner = _runner(db, min_sweep_interval_seconds=3_600)
 
-    assert runner.enqueue_fast(suppressed.id) is False
-    assert runner.enqueue_fast(url.id) is True
-    assert runner.enqueue_fast(url.id) is False
+    assert runner.prioritize(suppressed.id) is False
+    assert runner.prioritize(unadmitted.id) is False
+    assert runner.prioritize(url.id) is True
     assert runner.reserve_next(db).url_id == url.id
+    assert runner.prioritize(url.id) is False  # already in flight
 
 
 def test_fresh_singleton_persists_all_round_facts(db: Session) -> None:
@@ -263,7 +322,8 @@ def test_fresh_singleton_persists_all_round_facts(db: Session) -> None:
     assert runner.reserve_next(db).url_id == first.id
 
     row = db.get(SweepState, 1, populate_existing=True)
-    assert (row.cursor, row.fixed_tail) == (SWEEP_START_CURSOR, second.id)
+    # No URL was processed yet, so the recrawl lane is scanned through its tail at once.
+    assert (row.cursor, row.fixed_tail) == (second.id, second.id)
     assert row.urgency_policy_state == policy.urgency_policy_state
     assert encode_project_second(row.sweep_started_at) == runner.status()["sweep_started_at"]
     assert runner.status()["recovered_round"] is False
@@ -319,22 +379,25 @@ def test_soft_skip_mutates_no_url_fact(db: Session) -> None:
     assert (status["considered_count"], status["selected_count"]) == (1, 0)
 
 
-def test_url_above_the_fixed_tail_waits_for_the_next_round(db: Session) -> None:
+def test_new_urls_bypass_the_fixed_tail_while_recrawls_wait_for_the_next_round(db: Session) -> None:
     old = _add_url(db, apex_hostname="tail-old.example", path="/one")
-    runner = _runner(db, flush_every=1, min_sweep_interval_seconds=3_600)
+    runner = _runner(db, flush_every=1, min_sweep_interval_seconds=3_600, new_lane_restart_seconds=0.0)
     assert runner.execute(db, runner.reserve_next(db))["status"] == "completed"
     # This test isolates the fixed tail, not whether execution crosses a clock second.
     _state(db, old.id).last_processing_attempted_at = decode_project_second(runner.status()["sweep_started_at"])
     db.commit()
     later = _add_url(db, apex_hostname="tail-new.example", path="/two")
 
+    selection = runner.reserve_next(db)
+    assert (selection.url_id, selection.lane) == (later.id, Lane.NEW)
+    assert runner.execute(db, selection)["status"] == "completed"
     assert runner.reserve_next(db) is None
     assert runner.status()["fixed_tail"] == old.id
 
     restarted = _runner(db, min_sweep_interval_seconds=0)
     assert restarted.reserve_next(db) is None  # the exhausted round rolls over
     assert restarted.status()["fixed_tail"] == later.id
-    assert restarted.reserve_next(db).url_id == old.id
+    assert [restarted.reserve_next(db).url_id for _ in range(2)] == [old.id, later.id]
 
 
 def test_blacklist_excludes_existing_urls_without_mutating_them(db: Session) -> None:
@@ -350,19 +413,21 @@ def test_blacklist_excludes_existing_urls_without_mutating_them(db: Session) -> 
     assert _state(db, blocked.id).suppression_reason is None
 
 
-def test_sweep_covers_non_positive_ids_and_resumes_from_a_negative_cursor(db: Session) -> None:
+def test_recrawl_covers_non_positive_ids_and_resumes_from_a_negative_cursor(db: Session) -> None:
     for url_id in (SIGNED_INT32_MIN, -5, 0, 3):
         _add_url(db, apex_hostname=f"id{url_id}.example", path="/", url_id=url_id)
+        _state(db, url_id).last_processing_attempted_at = decode_project_second(1)
+    db.commit()
     runner = _runner(db, batch_size=2, flush_every=1, min_sweep_interval_seconds=3_600)
 
     for url_id, persisted in ((SIGNED_INT32_MIN, -6), (-5, -5)):
         selection = runner.reserve_next(db)
-        assert selection.url_id == url_id
+        assert (selection.url_id, selection.lane) == (url_id, Lane.RECRAWL)
         assert runner.execute(db, selection)["status"] == "completed"
         assert _durable_cursor(db) == persisted
 
     # Reopen the settled lowest URL: only the durable cursor keeps it out of the resumed round.
-    _state(db, SIGNED_INT32_MIN).last_processing_attempted_at = None
+    _state(db, SIGNED_INT32_MIN).last_processing_attempted_at = decode_project_second(1)
     db.commit()
     restarted = _runner(db, batch_size=2, flush_every=1, min_sweep_interval_seconds=3_600)
     for url_id, persisted in ((0, 2), (3, 3)):

@@ -20,3 +20,11 @@ def test_lexical_tokens_does_not_duplicate_a_two_grapheme_run() -> None:
 
 def test_lexical_tokens_nfkc_normalizes_compatible_forms() -> None:
     assert lexical_tokens("Ｆｉｅｌｄ") == ["field"]
+
+
+def test_lexical_tokens_reuses_complete_graphemes_and_keeps_repeated_bigrams() -> None:
+    text = "𠀀︀𠀁𠀂 𠀀︀𠀁𠀂"
+    assert lexical_tokens(text) == [
+        "𠀀︀", "𠀁", "𠀂", "𠀀︀", "𠀁", "𠀂",
+        "𠀀︀𠀁", "𠀁𠀂", "𠀀︀𠀁", "𠀁𠀂",
+    ]

@@ -22,6 +22,12 @@ def _http_url(value: str) -> str:
     return value
 
 
+def _subject_term(value: str) -> str:
+    if len(value.encode("utf-8")) > 4096:
+        raise ValueError("authoring subject term is too large")
+    return value
+
+
 Text = Annotated[StrictStr, Field(min_length=1)]
 
 
@@ -38,7 +44,7 @@ class TopicSeedUrl:
 
 @dataclass(frozen=True, config=_PROFILE)
 class TopicProfile:
-    canonical_name: Text
+    canonical_name: Annotated[Text, AfterValidator(_subject_term)]
     aliases: tuple[Text, ...]
     transliterations: tuple[Text, ...]
     negative_terms: tuple[Text, ...]

@@ -91,17 +91,17 @@ def test_fresh_schema_has_no_generic_id_or_capture_graph_checks(
                 SELECT
                     last_processing_error_kind,
                     last_fetch_error_kind,
-                    one_hop_score,
+                    best_parent_pct,
                     processing_completed_count,
                     score_version
                 FROM get_url_states
                 WHERE url_id = 1
                 """)).one() == (21, -1, None, -1, -1)
         connection.execute(
-            sa.text("UPDATE get_url_states SET one_hop_score = 0 WHERE url_id = 1")
+            sa.text("UPDATE get_url_states SET best_parent_pct = 0 WHERE url_id = 1")
         )
         assert connection.scalar(
-            sa.text("SELECT one_hop_score FROM get_url_states WHERE url_id = 1")
+            sa.text("SELECT best_parent_pct FROM get_url_states WHERE url_id = 1")
         ) == 0
 
     # Capture graph integrity is intentionally application-verified: raw SQL

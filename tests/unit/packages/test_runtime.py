@@ -3,15 +3,17 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+import signal
 from threading import Barrier, Event
 import time
 
 import pytest
 
-from aichiver.packages.cell import CURRENT_CANCELLATION, RunCancellation
+from aichiver.packages.cell import CURRENT_CANCELLATION, Cell, RunCancellation
 from aichiver.packages.contracts import (
     CallDeferred,
     CallObservations,
+    HostProcessingError,
     PackageCallCancelled,
     PackageCallFailed,
     PackageCallTimedOut,
@@ -25,6 +27,7 @@ from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.source.contracts import RuntimeSnapshot
 from site_package_sdk import ProcessUrlResult
 
+from tests.helpers.crawl import HeldLeadership
 from tests.helpers.runtime_environment import environment
 
 _ROUTER = """
@@ -178,7 +181,7 @@ def _package(
 
 
 def _runtime(snapshots, *, cell_target: int = 16, default_timeout: float = 10.0,
-             failure_handler=None, route_reader=None, **options) -> PackageRuntime:
+             failure_handler=None, route_reader=None, diagnostics_path=None, **options) -> PackageRuntime:
     return PackageRuntime(
         snapshots.__getitem__ if isinstance(snapshots, dict) else snapshots,
         environment_factory=environment(**options),
@@ -187,6 +190,7 @@ def _runtime(snapshots, *, cell_target: int = 16, default_timeout: float = 10.0,
         shutdown_timeout=2.0,
         default_timeout=default_timeout,
         failure_handler=failure_handler,
+        diagnostics_path=diagnostics_path,
         route_reader=route_reader,
     )
 
@@ -296,12 +300,44 @@ def test_failure_is_reported_after_rollback_before_the_next_queued_call(tmp_path
         runtime.close()
 
 
+@pytest.mark.parametrize("package_id", [0, 7])
+@pytest.mark.parametrize("failure_type", [RuntimeError, PackageCallTimedOut])
+@pytest.mark.parametrize("failed_stage", ["result", "commit", "release"])
+def test_post_return_host_failure_does_not_diagnose_or_pause_the_package(tmp_path, package_id, failure_type, failed_stage):
+    reports, events = [], []
+
+    def record(event):
+        events.append(event)
+        if event == failed_stage and events.count(failed_stage) == 1:
+            raise failure_type("host feature processing failed")
+
+    runtime = _runtime(
+        {package_id: _package(tmp_path, package_id)}, record=record,
+        failure_handler=lambda *args: reports.append(args),
+    )
+    observations = CallObservations()
+    try:
+        expected = PackageCallTimedOut if failure_type is PackageCallTimedOut else HostProcessingError
+        with pytest.raises(expected, match="host feature processing failed") as caught:
+            runtime.call(package_id, "router", "count", {}, observations=observations)
+        if failure_type is PackageCallTimedOut:
+            assert caught.value.failure_owner == "host"
+        else:
+            assert type(caught.value.__cause__) is failure_type
+        assert observations.host_failure and observations.started
+        assert reports == [] and events[-1] == "release"
+        assert _call(runtime, package_id, "count")["count"] == 2
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize("failure_type, expected_type, diagnosed", [
     (PackageUnavailable, PackageUnavailable, False),
     (PackageDraining, PackageDraining, False),
     (PackageRevisionChanged, PackageRevisionChanged, False),
     (PackageCallCancelled, PackageCallCancelled, False),
-    (PackageCallTimedOut, PackageCallTimedOut, True),
+    (HostProcessingError, HostProcessingError, False),
+    (PackageCallTimedOut, PackageCallTimedOut, False),
     (PackageContractError, PackageContractError, True),
     (LookupError, PackageCallFailed, True),
 ])
@@ -334,7 +370,7 @@ def test_nested_unavailable_reaches_frontier_deferral_without_diagnosing_source(
     from unittest.mock import Mock
 
     from aichiver.crawl.frontier.runner import FrontierRunner
-    from aichiver.crawl.frontier.state import FrontierCoordinatorState
+    from aichiver.crawl.frontier.state import FrontierCoordinatorState, Lane
 
     source = _package(tmp_path, 1, router=(
         "from site_package_sdk import expose\nhost = expose('tests.host')\n"
@@ -360,22 +396,25 @@ def test_nested_unavailable_reaches_frontier_deferral_without_diagnosing_source(
         is_https=True, path="/", subdomain=None, apex_domain_id=7,
         apex_hostname="example.org", site_ai_package_id=1,
     )
-    runner = FrontierRunner(package_runtime=runtime, session_factory=lambda: db)
+    runner = FrontierRunner(
+        package_runtime=runtime, session_factory=lambda: db,
+        leadership=HeldLeadership(),
+    )
     state = runner._state = FrontierCoordinatorState(
         durable_cursor=0, sweep_started_at=100, fixed_tail=1,
-        threshold_round=0, urgency_policy_state="test",
+        threshold_round=0, urgency_policy_state="test", recrawl_share=0.2,
     )
     now = time.monotonic()
-    state.observe_scan([1], scanned_through=1, considered_count=1, now_monotonic=now)
+    state.observe_recrawl_scan([1], scanned_through=1, considered_count=1, now_monotonic=now)
     selection = state.dispatch_next()
     try:
         result = runner.execute(db, selection)
         assert result["status"] == "cancelled"
         assert "PackageUnavailable" in result["error"]
         assert not reports
-        assert state.in_flight_count == 0
-        assert not state.enqueue_fast(1, now_monotonic=now)
-        assert state.enqueue_fast(1, now_monotonic=time.monotonic() + 2)
+        assert state.in_flight_count(Lane.RECRAWL) == 0
+        assert not state.prioritize(1, now_monotonic=now)
+        assert state.prioritize(1, now_monotonic=time.monotonic() + 2)
         assert db.execute.call_count == 1  # selection read only; no failure facts
         db.commit.assert_not_called()
     finally:
@@ -741,6 +780,228 @@ def test_lifecycle_validation_and_prepare_use_one_shot_cells(tmp_path: Path) -> 
         runtime.close()
 
 
+def test_validation_rejects_invalid_frontend_registration_before_starting_a_cell(tmp_path, monkeypatch):
+    snapshot = _package(tmp_path, 1)
+    (snapshot.source / "frontend.json").write_text('{"name":"../escape","static_root":"web"}')
+    runtime = _runtime({})
+    monkeypatch.setattr(runtime, "_start", lambda *args: pytest.fail("invalid structure must not start a Cell"))
+    try:
+        with pytest.raises(PackageContractError, match="frontend.json") as caught:
+            runtime.validate(snapshot)
+        assert caught.value.validation_report.phase == "structure"
+        assert caught.value.validation_report.sdk_calls == {}
+        assert runtime.runs == {}
+    finally:
+        runtime.close()
+
+
+def test_prepare_callback_stays_in_the_host_and_runs_before_commit(tmp_path):
+    snapshot = _package(tmp_path, 1)
+    events = []
+    runtime = _runtime({}, record=events.append)
+
+    def before_commit(context):
+        assert context.invocation.kwargs == {}
+        assert context.invocation.commit
+        assert events == ["open", "result"]
+        events.append("activate")
+
+    try:
+        runtime.prepare(snapshot, before_commit=before_commit)
+        assert events == ["open", "result", "activate", "commit", "release"]
+    finally:
+        runtime.close()
+
+
+def test_successful_lifecycle_reports_cleanup_failure_after_forgetting_the_run(tmp_path, monkeypatch):
+    snapshot = _package(tmp_path, 1)
+    close = Cell.close
+
+    def fail_close(cell):
+        close(cell)
+        raise RuntimeError("retire failed")
+
+    monkeypatch.setattr(Cell, "close", fail_close)
+    runtime = _runtime({})
+    try:
+        with pytest.raises(BaseExceptionGroup, match="package call cleanup failed") as caught:
+            runtime.prepare(snapshot)
+        assert [str(failure) for failure in caught.value.exceptions] == ["retire failed"]
+        assert runtime.runs == {}
+        assert runtime.status_snapshot()["cells"] == []
+    finally:
+        runtime.close()
+
+
+def test_failed_call_keeps_original_failure_and_notes_cleanup_failure(tmp_path, monkeypatch):
+    close = Cell.close
+
+    def fail_close(cell):
+        close(cell)
+        raise RuntimeError("retire failed")
+
+    monkeypatch.setattr(Cell, "close", fail_close)
+    runtime = _runtime({1: _package(tmp_path, 1)})
+    try:
+        with pytest.raises(PackageCellCrashed) as caught:
+            _call(runtime, 1, "crash")
+        assert any("package call cleanup failed" in note for note in caught.value.__notes__)
+        assert runtime.runs == {}
+        assert runtime.status_snapshot()["cells"] == []
+    finally:
+        runtime.close()
+
+
+def test_waking_a_closed_cell_never_writes_a_reused_descriptor(tmp_path, monkeypatch):
+    cell = Cell(_package(tmp_path, 1), template=None, pycache=tmp_path,
+                startup_timeout=1, shutdown_timeout=1)
+    cell.close()
+    writes = []
+    monkeypatch.setattr("aichiver.packages.cell.os.eventfd_write", lambda *args: writes.append(args))
+    cell.wake()
+    assert writes == []
+
+
+@pytest.mark.parametrize("failing_phase", [None, "prepare", "trial"])
+def test_validation_keeps_separate_phase_calls_and_reports_partial_failures(tmp_path, failing_phase):
+    lifecycle = """
+from site_package_sdk import expose
+context = expose("tests.context")
+
+def prepare():
+    assert context("commit") is False
+    PREPARE_END
+
+def trial():
+    assert context("commit") is False
+    assert context("commit") is False
+    TRIAL_END
+"""
+    for phase in ("prepare", "trial"):
+        lifecycle = lifecycle.replace(
+            f"{phase.upper()}_END",
+            f"raise ValueError('{phase} contradiction')" if failing_phase == phase else "return None",
+        )
+    snapshot = _package(tmp_path, 1, lifecycle=lifecycle)
+    runtime = _runtime({})
+    try:
+        if failing_phase:
+            with pytest.raises(PackageCallFailed) as failure:
+                runtime.validate(snapshot)
+            report = failure.value.validation_report
+            assert report.phase == failing_phase
+            assert report.error.error_type == "ValueError"
+            assert report.error.message == f"{failing_phase} contradiction"
+            assert 'File "lifecycle.py"' in report.error.traceback
+            assert str(snapshot.source) not in report.error.traceback
+        else:
+            report = runtime.validate(snapshot)
+            assert report.phase == "complete"
+            assert report.error is None
+        expected = {"prepare": {"tests.context": 1}}
+        if failing_phase != "prepare":
+            expected["trial"] = {"tests.context": 2}
+        assert report.stages == expected
+        assert report.sdk_calls == {"tests.context": 1 if failing_phase == "prepare" else 3}
+        assert report.seconds > 0
+        assert report.as_dict()["not_covered"] == ["committed_call_reentry"]
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("problem", ["missing_root", "missing_index", "reserved", "encoding", "placeholder"])
+def test_validation_checks_publishable_frontend_before_running_package(tmp_path, problem):
+    snapshot = _package(tmp_path, 1)
+    (snapshot.source / "frontend.json").write_text('{"name":"console","static_root":"browser"}')
+    static = snapshot.source / "browser"
+    if problem != "missing_root":
+        static.mkdir()
+    if problem not in {"missing_root", "missing_index"}:
+        (static / "index.html").write_text("<html></html>")
+    if problem == "reserved":
+        (static / "_read").mkdir()
+    elif problem == "encoding":
+        (static / "app.js").write_bytes(b"\xff")
+    elif problem == "placeholder":
+        (static / "asset.bin").write_bytes(b"__SITE_AI_FRONTEND_BASE__/")
+    runtime = _runtime({})
+    try:
+        with pytest.raises(ValueError) as failure:
+            runtime.validate(snapshot)
+        report = failure.value.validation_report
+        assert report.phase == "structure"
+        assert report.stages == {}
+        assert report.sdk_calls == {}
+        assert not (snapshot.source / "lifecycle-events.txt").exists()
+        assert runtime.runs == {}
+    finally:
+        runtime.close()
+
+
+def test_validation_import_failure_retains_package_frames_before_any_phase(tmp_path):
+    snapshot = _package(tmp_path, 1)
+    (snapshot.source / "frontend.py").write_text("raise ValueError('frontend import contradiction')")
+    runtime = _runtime({})
+    try:
+        with pytest.raises(PackageCallFailed) as failure:
+            runtime.validate(snapshot)
+        report = failure.value.validation_report
+        assert report.phase == "imports"
+        assert report.stages == {}
+        assert report.error.error_type == "ValueError"
+        assert 'File "frontend.py"' in report.error.traceback
+        assert not (snapshot.source / "lifecycle-events.txt").exists()
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("import_helper", [False, True])
+def test_validation_only_checks_python_reached_by_package_imports(tmp_path, import_helper):
+    snapshot = _package(tmp_path, 1)
+    (snapshot.source / "helper.py").write_text("def unfinished(:\n")
+    if import_helper:
+        with (snapshot.source / "lifecycle.py").open("a") as source:
+            source.write("\nfrom . import helper\n")
+    runtime = _runtime({})
+    try:
+        if import_helper:
+            with pytest.raises(PackageCallFailed) as failure:
+                runtime.validate(snapshot)
+            assert failure.value.validation_report.phase == "imports"
+            assert failure.value.validation_report.error.error_type == "SyntaxError"
+            assert not (snapshot.source / "lifecycle-events.txt").exists()
+        else:
+            assert runtime.validate(snapshot).phase == "complete"
+            assert (snapshot.source / "lifecycle-events.txt").read_text().splitlines() == ["prepare:rollback", "trial"]
+    finally:
+        runtime.close()
+
+
+def test_validation_timeout_keeps_original_exception_and_completed_phase_data(tmp_path):
+    snapshot = _package(tmp_path, 1, lifecycle="""
+from site_package_sdk import expose
+context = expose("tests.context")
+def prepare():
+    assert context("commit") is False
+def trial():
+    expose("tests.host")("expire")
+""")
+    def expire(_package_id, _name):
+        # Start the deadline only after trial entered, independent of process startup speed.
+        CURRENT_CANCELLATION.get().deadline = time.monotonic() - 1
+
+    runtime = _runtime({}, host=expire)
+    try:
+        with pytest.raises(PackageCallTimedOut) as failure:
+            runtime.validate(snapshot)
+        report = failure.value.validation_report
+        assert report.error.error_type == "PackageCallTimedOut"
+        assert report.phase == "trial"
+        assert report.stages == {"prepare": {"tests.context": 1}, "trial": {"tests.host": 1}}
+    finally:
+        runtime.close()
+
+
 def test_source_precondition_rejects_stale_calls_before_start(tmp_path: Path) -> None:
     snapshot = _package(tmp_path, 1)
     runtime = _runtime({1: snapshot})
@@ -877,6 +1138,88 @@ def test_child_crash_is_cleaned_before_the_next_call(tmp_path: Path) -> None:
             _call(runtime, 1, "crash")
         assert runtime.status_snapshot()["active_count"] == 0
         assert _call(runtime, 1, "count")["count"] == 1
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize(("end", "cancelled"), [("exit", False), ("close", False), ("exit", True)])
+def test_cell_ending_before_lane_registration_fails_without_waiting(
+    tmp_path, monkeypatch, end, cancelled,
+):
+    runtime = _runtime({1: _package(tmp_path, 1)})
+    selected, resume = Event(), Event()
+    chosen = {}
+    original = Cell.run
+
+    def pause_before_registration(cell, invocation, environment, control, observations, *, before_commit=None):
+        chosen.update(cell=cell, control=control)
+        selected.set()
+        assert resume.wait(timeout=5)
+        return original(cell, invocation, environment, control, observations, before_commit=before_commit)
+
+    try:
+        first = _call(runtime, 1, "count")
+        with monkeypatch.context() as patch:
+            patch.setattr(Cell, "run", pause_before_registration)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(_call, runtime, 1, "count")
+                try:
+                    reached = selected.wait(timeout=5)
+                    if not reached and pending.done():
+                        pending.result(timeout=0)
+                    assert reached
+                    cell = chosen["cell"]
+                    if end == "close":
+                        cell.close()
+                    else:
+                        cell._signal(signal.SIGKILL)
+                        cell._supervisor.join(timeout=5)
+                        assert not cell._supervisor.is_alive()
+                    assert not cell.alive
+                    assert cell._lanes == {}
+                    cancellation = PackageCallCancelled("cancelled before lane registration")
+                    if cancelled:
+                        chosen["control"].stop(cancellation)
+                    resume.set()
+                    expected = PackageCallCancelled if cancelled else PackageCellCrashed
+                    with pytest.raises(expected) as failure:
+                        pending.result(timeout=5)
+                    if cancelled:
+                        assert failure.value is cancellation
+                finally:
+                    resume.set()
+                    if "cell" in chosen:
+                        chosen["cell"]._end_lanes()
+        assert runtime.runs == {}
+        assert _call(runtime, 1, "count")["pid"] != first["pid"]
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("entry,function_name", [("router", "count"), ("periodic", "tick")])
+def test_expired_call_deadline_never_routes_imports_or_starts_work(tmp_path: Path, entry, function_name) -> None:
+    snapshot = _package(tmp_path, 1, router=(
+        "from pathlib import Path\nPath(__file__).with_name('imported').touch()\n"
+        "def select(url, name, kwargs): return None\n"
+    ))
+    observations = CallObservations()
+    events = []
+
+    def unexpected_route(invocation):
+        pytest.fail("an already-expired call must not read routes")
+
+    runtime = _runtime({1: snapshot}, record=events.append, route_reader=unexpected_route)
+    try:
+        with pytest.raises(PackageCallTimedOut):
+            runtime.call(
+                1, entry, function_name, {}, deadline_monotonic=time.monotonic() - 1,
+                observations=observations,
+            )
+        assert not observations.started
+        assert not (snapshot.source / "imported").exists()
+        assert events == []
+        assert runtime.runs == {}
+        assert runtime.status_snapshot()["cells"] == []
     finally:
         runtime.close()
 
@@ -1218,5 +1561,69 @@ def test_execution_budget_starts_after_fifo_wait(tmp_path):
             _wait_for(lambda: (snapshot.source / "first").exists())
             assert _call(runtime, 1, "sleep", {"seconds": 0.05}, timeout=0.2) == 0.05
             assert first.result(timeout=3) == 0.5
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("mode", ["crash", "timeout", "shutdown", "host"])
+def test_durable_exit_diagnostics_separate_process_and_host_failures(tmp_path, mode):
+    import json
+    from aichiver.packages.failures import classify_runtime_failure
+    path = tmp_path / "runtime-diagnostics.jsonl"
+    reports = []
+    snapshot = _package(tmp_path, 1)
+    def record(event):
+        if mode == "host" and event == "result":
+            raise OSError("host storage unavailable")
+    runtime = _runtime({1: snapshot}, diagnostics_path=path, record=record,
+                       failure_handler=lambda *args: reports.append(args[-1]))
+    try:
+        if mode == "shutdown":
+            with ThreadPoolExecutor() as pool:
+                pending = pool.submit(_call, runtime, 1, "announce_sleep", {"seconds": 10})
+                deadline = time.monotonic() + 10
+                while not (snapshot.source / "started").exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                runtime.close()
+                with pytest.raises(PackageCallCancelled):
+                    pending.result(timeout=5)
+        else:
+            expected = {"crash": PackageCellCrashed, "timeout": PackageCallTimedOut, "host": HostProcessingError}[mode]
+            with pytest.raises(expected) as caught:
+                _call(runtime, 1, "crash" if mode == "crash" else "sleep" if mode == "timeout" else "count",
+                      {"seconds": 10} if mode == "timeout" else {}, timeout=0.4 if mode == "timeout" else 10)
+            assert classify_runtime_failure(caught.value).value == {"crash": "process_crash", "timeout": "timeout", "host": "host_error"}[mode]
+    finally:
+        runtime.close()
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    call = next(record for record in records if record["event"] == "call_exit")
+    assert call["category"] == {"crash": "process_crash", "timeout": "timeout", "shutdown": "cancelled", "host": "host_error"}[mode]
+    assert len(reports) == (1 if mode == "crash" else 0)
+    exit_record = next(record for record in records if record["event"] == "cell_exit")
+    assert exit_record["pid"] > 0 and exit_record["revision"] == snapshot.revision
+    if mode == "crash":
+        assert exit_record["exit_code"] == 17
+        assert exit_record["signal"] is None
+        assert reports[0].exit_diagnostic["exit_code"] == 17
+    else:
+        assert exit_record["signal"] == signal.SIGTERM
+
+
+@pytest.mark.parametrize("stage", ["source", "environment"])
+def test_host_setup_failure_does_not_create_script_repair(tmp_path, stage):
+    snapshot = _package(tmp_path, 1)
+    reports = []
+    def unavailable(*args):
+        raise OSError('host storage unavailable')
+    runtime = PackageRuntime(unavailable if stage == 'source' else lambda _id: snapshot,
+        environment_factory=unavailable if stage == 'environment' else environment(),
+        failure_handler=lambda *args: reports.append(args))
+    observations = CallObservations()
+    try:
+        with pytest.raises(HostProcessingError, match='host storage unavailable'):
+            runtime.call(1, 'router', 'count', {}, observations=observations)
+        assert observations.host_failure
+        assert not reports
     finally:
         runtime.close()

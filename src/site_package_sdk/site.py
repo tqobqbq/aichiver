@@ -24,6 +24,9 @@ ProcessUrlResult.completed(*captures) means processing succeeded; it does not cl
 that the selected URL was fetched, and business-table work may complete without a
 Capture. Other results are skipped, failed(error_kind), or deferred(reason_code,
 retry_after_seconds=...). Propagate child deferrals instead of returning completed.
+Only a 2xx response counts as HTTP success. Other statuses return failed(http_error)
+and retain their captures; transport failures are failures even if handled by a script.
+Only an observed 2xx request contributes to the apex success counter.
 Selected-GET observations and link submission are explicit capabilities (--api urls);
 acquisition failure receipts are documented by --api archive.
 """
@@ -49,7 +52,10 @@ class DefaultSiteScript:
         return await run_process_hooks(self, create_url_process_state(request), self.process_hooks)
 
     def render(self, url: str, capture: CaptureRef) -> RenderResult:
+        """Serve saved bytes, using text/html for pages with an unknown declaration."""
         from aichiver.http_content_encoding import ContentDecodingError
+        from aichiver.db.enums import UrlKind
+        from aichiver.url_kinds import kind_from_mime
         from . import archive
 
         saved = archive.read(url=url, capture=capture)
@@ -63,7 +69,10 @@ class DefaultSiteScript:
             return RenderResult.json({
                 "error": "content_decoding_error", "message": str(error),
             }, status_code=502)
-        return RenderResult(body=body, media_type=saved.content_type, status_code=200)
+        media_type = saved.content_type
+        if saved.url_kind == UrlKind.PAGE and kind_from_mime(media_type) != UrlKind.PAGE:
+            media_type = "text/html"
+        return RenderResult(body=body, media_type=media_type, status_code=200)
 
 
 __all__ = [

@@ -6,22 +6,7 @@ from aichiver.db.models import SiteAiAuthoringPolicy
 from aichiver.authoring.policy import (
     AuthoringPolicy,
     AuthoringPolicyRepository,
-    format_thresholds,
-    parse_thresholds,
 )
-
-
-def test_threshold_text_round_trip() -> None:
-    assert parse_thresholds("50,200,500") == (50, 200, 500)
-    assert parse_thresholds(" 50, , 200,500 ") == (50, 200, 500)
-    assert parse_thresholds("") == ()
-    assert format_thresholds((50, 200, 500)) == "50,200,500"
-    assert format_thresholds(()) == ""
-
-
-def test_thresholds_have_no_arbitrary_length_or_int64_limit() -> None:
-    values = (*range(1, 100), 2**80)
-    assert parse_thresholds(format_thresholds(values)) == values
 
 
 def test_nonzero_policy_uses_weighted_counters_and_next_threshold() -> None:
@@ -55,7 +40,7 @@ def test_repository_reads_the_singleton_row() -> None:
         id=1,
         success_weight=5,
         failure_weight=1,
-        thresholds="50,200,500",
+        thresholds=[50, 200, 500],
         global_notes_auto=True,
     )
     assert AuthoringPolicyRepository().read(db) == AuthoringPolicy(
@@ -71,7 +56,7 @@ def test_repository_updates_only_supplied_policy_fields() -> None:
         id=1,
         success_weight=5,
         failure_weight=1,
-        thresholds="50,200,500",
+        thresholds=[50, 200, 500],
         global_notes_auto=True,
     )
     db = MagicMock()
@@ -84,7 +69,7 @@ def test_repository_updates_only_supplied_policy_fields() -> None:
     )
 
     assert saved == AuthoringPolicy(5, 1, (), False)
-    assert policy.thresholds == ""
+    assert policy.thresholds == []
     assert policy.global_notes_auto is False
     assert policy.success_weight == 5
     assert policy.failure_weight == 1

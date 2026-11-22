@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from site_package_sdk.template_tree.canon import canonicalize
 from site_package_sdk.template_tree.codec import to_codec_html
-from site_package_sdk.template_tree.extract import assert_extract
+from site_package_sdk.template_tree.extract import _assert_indexed, assert_extract
 from site_package_sdk.template_tree.lex import Tok
 from site_package_sdk.template_tree.model import Template
 from site_package_sdk.template_tree.plan import compile_codec_html, compile_template
@@ -44,10 +45,10 @@ def _candidate_is_self_consistent(template: Template, pages: list[list[Tok]]) ->
     except ValueError:
         return False
     for page in pages:
-        html = "".join(tok.raw for tok in page)
+        canon = canonicalize("".join(tok.raw for tok in page))
         if (
-            assert_extract(raw_plan, html).status != "ok"
-            or assert_extract(serialized_plan, html).status != "ok"
+            _assert_indexed(raw_plan, canon).status != "ok"
+            or _assert_indexed(serialized_plan, canon).status != "ok"
         ):
             return False
     return True
@@ -60,13 +61,13 @@ def _candidate_is_lossless(template: Template, pages: list[list[Tok]]) -> bool:
     except ValueError:
         return False
     for page in pages:
-        html = "".join(token.raw for token in page)
-        if assert_extract(raw_plan, html).status != "ok":
+        canon = canonicalize("".join(token.raw for token in page))
+        if _assert_indexed(raw_plan, canon).status != "ok":
             return False
-        result = assert_extract(serialized_plan, html)
+        result = _assert_indexed(serialized_plan, canon)
         if result.status != "ok" or not residual_round_trip_equal(
             render(serialized_plan, result.extracted),
-            html,
+            canon.html,
             result.residual,
             result.masks,
         ):

@@ -5,6 +5,7 @@ from __future__ import annotations
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
+from aichiver.db.list_search import SearchMode, numeric_id
 from aichiver.db.models import CrawlPlan
 from aichiver.db.models.base import DATABASE_PROJECT_SECOND
 from aichiver.time import unix_seconds
@@ -25,13 +26,20 @@ class CrawlPlanVersionChanged(RuntimeError):
 def list_crawl_plans(
     db: Session,
     *,
-    after_id: int | None,
+    before_id: int | None,
     limit: int,
+    offset: int = 0,
+    q: str = "",
+    match: SearchMode = "exact",
 ) -> dict[str, object]:
     query = db.query(CrawlPlan)
-    if after_id is not None:
-        query = query.filter(CrawlPlan.id > after_id)
-    rows = query.order_by(CrawlPlan.id.asc()).limit(limit + 1).all()
+    if before_id is not None:
+        query = query.filter(CrawlPlan.id < before_id)
+    if q:
+        identity = numeric_id(q)
+        query = query.filter(CrawlPlan.task_name.icontains(q, autoescape=True) if match == "contains"
+                             else CrawlPlan.id == identity if identity is not None else CrawlPlan.task_name == q)
+    rows = query.order_by(CrawlPlan.id.desc()).offset(offset).limit(limit + 1).all()
     page = rows[:limit]
     return {
         "items": [_serialize(row) for row in page],

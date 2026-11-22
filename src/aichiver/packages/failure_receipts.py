@@ -11,9 +11,10 @@ from sqlalchemy.orm import Session
 
 from site_package_sdk import CaptureRef, FetchRequest, FetchedResponse
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
+from aichiver.archive.persistence import CAPTURE_MODELS
 from aichiver.archive.writer import CaptureWriter
 from aichiver.db.enums import GetUrlErrorKind
-from aichiver.db.models import ApexDomain, GetCapture, PostCapture
+from aichiver.db.models import ApexDomain
 from aichiver.db.url_persistence import get_or_create_full_domains
 from aichiver.url_identity import url_identity
 
@@ -26,6 +27,7 @@ class FailureReceipt:
     response: FetchedResponse | None
     finished_at: datetime
     capture: CaptureRef | None = None
+    count_apex_failure: bool = True
 
 
 def persist_failure_receipts(
@@ -33,20 +35,23 @@ def persist_failure_receipts(
     receipts: Sequence[FailureReceipt],
 ) -> None:
     """One owner, one transaction, no retry: each receipt appends and counts once."""
-    ordered = sorted(receipts, key=lambda receipt: url_identity(receipt.request.url).lock_order)
+    ordered = sorted(
+        ((receipt, url_identity(receipt.request.url)) for receipt in receipts),
+        key=lambda item: item[1].lock_order,
+    )
     with session_factory() as db:
-        identities = [url_identity(receipt.request.url) for receipt in ordered]
-        get_or_create_full_domains(db, identities)
+        get_or_create_full_domains(db, [identity for _receipt, identity in ordered])
         writer = CaptureWriter(db, storage=storage)
-        for receipt, identity in zip(ordered, identities, strict=True):
+        for receipt, identity in ordered:
             # Take apex locks before CaptureWriter takes URL/state locks.
-            db.execute(update(ApexDomain).where(ApexDomain.apex_hostname == identity.apex_hostname).values(
-                failure_count=ApexDomain.failure_count + 1,
-            ))
+            if receipt.count_apex_failure:
+                db.execute(update(ApexDomain).where(ApexDomain.apex_hostname == identity.apex_hostname).values(
+                    failure_count=ApexDomain.failure_count + 1,
+                ))
             # A newly archived response can fail in a later parsing/business stage.
             # Keep that attempt's identity and bytes; never mutate a reused old Capture.
             saved = None if receipt.capture is None else db.get(
-                GetCapture if receipt.capture.kind == "get" else PostCapture,
+                CAPTURE_MODELS[receipt.capture.kind][0],
                 receipt.capture.id, with_for_update=True,
             )
             if saved is not None:

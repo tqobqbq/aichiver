@@ -1,4 +1,5 @@
-import type { InfiniteData } from '@tanstack/react-query';
+import { useMemo } from 'react';
+import { useInfiniteQuery, type InfiniteData, type QueryKey, type UseInfiniteQueryOptions } from '@tanstack/react-query';
 
 interface CursorPage<T, C = string | number | null> {
   items: T[];
@@ -27,5 +28,26 @@ export const flattenCursorPages = <T, C>(
 export const cursorFromPage = <T, C>(page: CursorPage<T, C>): C | undefined =>
   page.has_more ? page.next_cursor ?? undefined : undefined;
 
-export const cursorLoadError = (query: { isFetchNextPageError?: boolean; error: Error | null }): Error | null =>
-  query.isFetchNextPageError ? query.error : null;
+type CursorListOptions<T, C extends string | number> = {
+  queryKey: QueryKey;
+  fetchPage: (cursor: C | null) => Promise<CursorPage<T, C>>;
+  itemKey: (item: T) => string;
+} & Pick<UseInfiniteQueryOptions<CursorPage<T, C>, Error, InfiniteData<CursorPage<T, C>, C | null>, QueryKey, C | null>,
+  'enabled' | 'refetchInterval' | 'meta'>;
+
+/** Keep itemKey stable so unchanged query data also keeps its flattened identity. */
+export const useCursorList = <T, C extends string | number>({
+  fetchPage, itemKey, ...options
+}: CursorListOptions<T, C>) => {
+  const query = useInfiniteQuery<
+    CursorPage<T, C>, Error, InfiniteData<CursorPage<T, C>, C | null>, QueryKey, C | null
+  >({
+    ...options,
+    // TanStack's conditional context leaves generic cursors unknown; both sources below are typed.
+    queryFn: ({ pageParam }) => fetchPage(pageParam as C | null),
+    initialPageParam: null,
+    getNextPageParam: cursorFromPage<T, C>,
+  });
+  const items = useMemo(() => flattenCursorPages(query.data, itemKey), [query.data, itemKey]);
+  return { query, items };
+};

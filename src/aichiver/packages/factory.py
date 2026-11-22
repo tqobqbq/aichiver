@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 from aichiver.archive.artifacts.factory import build_artifact_storage
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
+from aichiver.capture.politeness.postgres import PostgresApexThrottle
 from aichiver.capture.request_cost import request_cost_for_url
-from aichiver.crawl.learning.page_rewards import resolve_authoritative_page_rewards
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
 from aichiver.infra.proxy_pool import parse_proxy_pool
@@ -46,6 +46,13 @@ def build_host_resources(*, session_factory, layout, settings) -> HostResources:
     )
 
 
+def build_apex_throttle(engine, settings) -> PostgresApexThrottle:
+    return PostgresApexThrottle(
+        engine=engine, windows=settings.crawl_apex_rate_limit_windows,
+        lock_timeout_seconds=settings.crawl_apex_rate_limit_lock_timeout_seconds,
+    )
+
+
 def production_environment_factory(resources: HostResources, *, learning=None, throttle=None):
     """Return the Runtime's factory of one production environment per call."""
 
@@ -56,7 +63,6 @@ def production_environment_factory(resources: HostResources, *, learning=None, t
             snapshot, runtime=runtime, session_factory=resources.session_factory,
             layout=resources.layout, http=resources.http, browser=resources.browser,
             storage=resources.storage,
-            page_rewards=resolve_authoritative_page_rewards,
             learning=learning, reserve_http=reserve_http,
             rate_limit_windows=None if throttle is None else throttle.windows,
         )
@@ -76,6 +82,6 @@ def apex_quota_reservation(throttle) -> Callable[[str, float | None], float | No
 
 
 __all__ = [
-    "HostResources", "apex_quota_reservation", "build_host_resources",
+    "HostResources", "apex_quota_reservation", "build_apex_throttle", "build_host_resources",
     "production_environment_factory",
 ]

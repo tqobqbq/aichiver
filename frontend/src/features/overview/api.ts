@@ -1,4 +1,4 @@
-import { getJson, queryString } from '@/shared/api/client';
+import { getJson, postJson, queryString } from '@/shared/api/client';
 import type { OperatorPayload } from './types';
 
 export const overviewKeys = {
@@ -11,4 +11,7 @@ export const overviewApi = {
   // serving its short-lived cache; live readiness is always read fresh.
   operator: (recompute = false) =>
     getJson<OperatorPayload>(`/api/overview/operator${queryString({ refresh: recompute ? 'true' : null })}`),
+  stopRun: (runId: string) => postJson<{ run_id: string; stopped: boolean }>(
+    `/api/operator/scripts/${encodeURIComponent(runId)}/cancel`,
+  ),
 };

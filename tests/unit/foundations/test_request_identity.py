@@ -7,11 +7,8 @@ import aichiver.request_identity as request_identity_module
 from aichiver.http_content_type import normalize_content_type_header
 from aichiver.request_identity import (
     MULTIPART_BOUNDARY,
-    NormalizedHttpBodyIdentity,
     NormalizedRequestIdentity,
-    normalize_http_body_identity,
     normalize_request_identity,
-    render_http_content_type,
 )
 from aichiver.config import Settings
 
@@ -46,10 +43,10 @@ def test_non_multipart_identity_preserves_body_bytes() -> None:
     )
 
 
-def test_generic_response_identity_is_not_limited_by_request_header_bound() -> None:
+def test_post_replay_identity_is_not_limited_by_capture_header_bound() -> None:
     profile = "x" * 300
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         f'multipart/mixed; boundary=source; profile="{profile}"',
         b"--source--\r\n",
     )
@@ -58,6 +55,26 @@ def test_generic_response_identity_is_not_limited_by_request_header_bound() -> N
         f'multipart/mixed; profile="{profile}"; boundary'
     )
     assert identity.body == b"--" + MULTIPART_BOUNDARY.encode("ascii") + b"--\r\n"
+
+
+def test_long_replay_boundary_matches_a_capture_validated_at_the_input_boundary() -> None:
+    from site_package_sdk import FetchRequest
+
+    profile = "x" * 216
+    captured = FetchRequest(
+        "https://example.com/form", method="POST",
+        body=_multipart_body("a"),
+        content_type=f'multipart/form-data; boundary=a; x="{profile}"',
+    )
+    replay_boundary = "BrowserBoundaryForTheSameArchivedEntity"
+    replay_type = f'multipart/form-data; boundary={replay_boundary}; x="{profile}"'
+    assert len(captured.content_type) == 255
+    assert len(normalize_content_type_header(replay_type)) > 255
+    assert normalize_request_identity(captured.content_type, captured.body) == normalize_request_identity(
+        replay_type, _multipart_body(replay_boundary),
+    )
+    with pytest.raises(ValueError, match="at most 255"):
+        FetchRequest("https://example.com/form", method="POST", content_type=replay_type)
 
 
 def test_boundary_parameter_on_non_multipart_triggers_the_same_normalization() -> None:
@@ -74,7 +91,7 @@ def test_boundary_parameter_on_non_multipart_triggers_the_same_normalization() -
 
 def test_invalid_boundary_on_non_multipart_is_still_a_parameter_error() -> None:
     with pytest.raises(ValueError, match="contains invalid characters"):
-        normalize_http_body_identity(
+        normalize_request_identity(
             'application/example; boundary="not[an]rfc-boundary"',
             b"opaque",
         )
@@ -154,19 +171,6 @@ def test_random_multipart_boundaries_collapse_to_one_request_identity() -> None:
     assert first.body.count((b"--" + MULTIPART_BOUNDARY.encode("ascii"))) == 2
 
 
-def test_request_and_response_entrypoints_share_multipart_identity() -> None:
-    content_type = 'multipart/form-data; boundary="BrowserBoundary"; z=last'
-    body = _multipart_body("BrowserBoundary")
-
-    assert normalize_request_identity(
-        content_type,
-        body,
-    ) == normalize_http_body_identity(
-        content_type,
-        body,
-    )
-
-
 def test_boundary_text_outside_delimiter_lines_remains_byte_exact() -> None:
     boundary = "BrowserBoundaryABC123"
     body = _multipart_body(boundary).replace(
@@ -222,11 +226,8 @@ def test_fixed_boundary_identity_normalization_is_idempotent() -> None:
         f"multipart/form-data; boundary={source}",
         _multipart_body(source),
     )
-    rendered_content_type = render_http_content_type(
-        first.content_type,
-    )
     second = normalize_request_identity(
-        rendered_content_type,
+        f'multipart/form-data; boundary="{MULTIPART_BOUNDARY}"',
         first.body,
     )
 
@@ -250,14 +251,12 @@ def test_existing_fixed_top_boundary_does_not_reinterpret_payload_framing(
         b"--BrowserBoundaryABC123--\r\n"
     )
 
-    first = normalize_http_body_identity(
+    first = normalize_request_identity(
         f"{media_type}; boundary={source}",
         body,
     )
-    second = normalize_http_body_identity(
-        render_http_content_type(
-            first.content_type,
-        ),
+    second = normalize_request_identity(
+        f'{media_type}; boundary="{MULTIPART_BOUNDARY}"',
         first.body,
     )
 
@@ -296,7 +295,7 @@ def test_multipart_normalization_preserves_line_endings_and_transport_padding() 
 
 
 def test_quoted_pair_in_top_boundary_is_decoded_before_body_matching() -> None:
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         r'multipart/mixed; boundary="in\:ner"',
         b"--in:ner--\r\n",
     )
@@ -309,7 +308,7 @@ def test_quoted_pair_in_top_boundary_is_decoded_before_body_matching() -> None:
 
 def test_unquoted_backslash_does_not_gain_quoted_pair_semantics() -> None:
     with pytest.raises(ValueError, match="invalid characters"):
-        normalize_http_body_identity(
+        normalize_request_identity(
             r"multipart/mixed; boundary=in\:ner",
             b"--in:ner--\r\n",
         )
@@ -327,7 +326,7 @@ def test_quoted_pair_boundary_still_rejects_invalid_decoded_values(
     content_type: str,
 ) -> None:
     with pytest.raises(ValueError):
-        normalize_http_body_identity(
+        normalize_request_identity(
             content_type,
             b"opaque",
         )
@@ -373,7 +372,7 @@ def test_truncated_multipart_prefix_is_normalized_without_a_closing_delimiter() 
         b"Content-Type: image/jpeg\r\n\r\npartial second frame"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         f"multipart/x-mixed-replace; boundary={source}",
         body,
     )
@@ -387,12 +386,12 @@ def test_truncated_multipart_prefix_is_normalized_without_a_closing_delimiter() 
 def test_truncated_multipart_before_first_delimiter_is_archived_byte_exact() -> None:
     body = b"preamble or a response prefix cut before its first delimiter"
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/mixed; boundary=source",
         body,
     )
 
-    assert identity == NormalizedHttpBodyIdentity(
+    assert identity == NormalizedRequestIdentity(
         content_type="multipart/mixed; boundary",
         body=body,
     )
@@ -407,7 +406,7 @@ def test_nested_multipart_with_distinct_boundary_is_recursively_normalized() -> 
         b"--outer--\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/related; boundary=outer",
         body,
     )
@@ -434,7 +433,7 @@ def test_folded_nested_content_type_rewrites_only_its_boundary_value() -> None:
         b"--outer--\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/related; boundary=outer",
         body,
     )
@@ -464,7 +463,7 @@ def test_quoted_pair_nested_boundary_rewrites_the_complete_raw_span(
         + b"\r\n--in:ner--\r\n--outer--\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/related; boundary=outer",
         body,
     )
@@ -484,7 +483,7 @@ def test_same_nested_boundary_has_no_recoverable_layer_distinction() -> None:
         b"--same--\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/related; boundary=same",
         body,
     )
@@ -525,7 +524,7 @@ def test_dash_suffixed_source_tokens_keep_shallowest_ancestor_priority(
         + b"\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         f"multipart/related; boundary={outer}",
         body,
     )
@@ -551,7 +550,7 @@ def test_deep_boundaries_use_discovery_indices_and_siblings_reuse_mapping() -> N
         b"--outer--\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/related; boundary=outer",
         body,
     )
@@ -576,7 +575,7 @@ def test_payload_content_type_and_delimiter_like_lines_are_not_discovered() -> N
         b"--outer--\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/mixed; boundary=outer",
         body,
     )
@@ -595,7 +594,7 @@ def test_non_multipart_nested_content_type_with_boundary_is_structural() -> None
         b"--outer--\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "application/root; boundary=outer",
         body,
     )
@@ -615,7 +614,7 @@ def test_truncated_part_header_is_preserved_without_child_discovery() -> None:
         b"X-Truncated: yes"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/mixed; boundary=outer",
         body,
     )
@@ -636,7 +635,7 @@ def test_delimiter_before_header_terminator_is_still_normalized() -> None:
         b"--outer--\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/mixed; boundary=outer",
         body,
     )
@@ -661,7 +660,7 @@ def test_boundary_mapping_hard_limit_keeps_subtree_opaque(
         b"--outer--\r\n"
     )
 
-    identity = normalize_http_body_identity(
+    identity = normalize_request_identity(
         "multipart/mixed; boundary=outer",
         body,
     )
@@ -672,63 +671,16 @@ def test_boundary_mapping_hard_limit_keeps_subtree_opaque(
     assert identity.body.count(b"--" + MULTIPART_BOUNDARY.encode("ascii")) == 2
 
 
-def test_render_restores_one_fixed_boundary_and_is_idempotent() -> None:
-    persisted = 'multipart/related; type="application/json"; z="last"; boundary'
-
-    rendered = render_http_content_type(
-        persisted,
-    )
-    rendered_again = render_http_content_type(
-        rendered,
-    )
-
-    assert rendered == (
-        f'multipart/related; boundary="{MULTIPART_BOUNDARY}"; '
-        'type="application/json"; z="last"'
-    )
-    assert rendered_again == rendered
-    assert rendered.count("boundary=") == 1
-
-
-def test_rendered_boundary_value_is_replaced_idempotently_on_any_media_type() -> None:
-    content_type = 'application/example; boundary="caller-value"'
-
-    assert render_http_content_type(
-        content_type,
-    ) == f'application/example; boundary="{MULTIPART_BOUNDARY}"'
-
-
-def test_render_rejects_invalid_boundary_value_instead_of_treating_it_as_marker() -> None:
-    content_type = 'application/example; boundary="not[valid]"'
-
-    with pytest.raises(ValueError, match="invalid characters"):
-        render_http_content_type(content_type)
-
-
-def test_render_restores_marker_on_non_multipart_too() -> None:
-    assert render_http_content_type(
-        'application/example; profile="stream"; boundary',
-    ) == (
-        f'application/example; boundary="{MULTIPART_BOUNDARY}"; profile="stream"'
-    )
-
-
 def test_boundaryless_multipart_is_archived_without_body_or_header_changes() -> None:
     content_type = 'multipart/mixed; profile="stream"'
     body = b"opaque multipart-like bytes\r\n--undeclared--\r\n"
 
-    identity = normalize_http_body_identity(content_type, body)
+    identity = normalize_request_identity(content_type, body)
 
-    assert identity == NormalizedHttpBodyIdentity(
+    assert identity == NormalizedRequestIdentity(
         content_type=content_type,
         body=body,
     )
-
-
-def test_render_does_not_invent_boundary_for_boundaryless_multipart() -> None:
-    assert render_http_content_type(
-        'multipart/mixed; profile="stream"',
-    ) == 'multipart/mixed; profile="stream"'
 
 
 @pytest.mark.parametrize(
@@ -737,7 +689,7 @@ def test_render_does_not_invent_boundary_for_boundaryless_multipart() -> None:
         (
             "multipart/form-data; boundary=one; boundary=two",
             b"--one--",
-            "exactly one boundary",
+            "duplicate parameter name",
         ),
         (
             'multipart/form-data; boundary="source "',

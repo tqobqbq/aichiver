@@ -170,14 +170,6 @@ def residual_bytes(ops: Residual) -> int:
     return sum(text_byte_len(ins) for _, _, ins in ops)
 
 
-def residual_replaced_bytes(ops: Residual, replaced_byte_lengths: list[int] | tuple[int, ...] | None = None) -> int:
-    validate_residual(ops)
-    if replaced_byte_lengths is not None:
-        _validate_replaced_byte_lengths(ops, replaced_byte_lengths)
-        return sum(replaced_byte_lengths)
-    return sum(max(0, end - start) for start, end, _ in ops)
-
-
 def text_byte_len(text: str) -> int:
     """UTF-8 byte length that preserves surrogateescape fallback bytes."""
     return len(text.encode("utf-8", errors="surrogateescape"))
@@ -191,6 +183,19 @@ def residual_quality(
     spans: list[RenderedSpan] | None = None,
 ) -> tuple[dict[str, int], dict[str, object]]:
     validate_residual(ops)
+    return _residual_quality(
+        ops, page_bytes=page_bytes, replaced_byte_lengths=replaced_byte_lengths, spans=spans,
+    )
+
+
+def _residual_quality(
+    ops: Residual,
+    *,
+    page_bytes: int,
+    replaced_byte_lengths: list[int] | tuple[int, ...] | None = None,
+    spans: list[RenderedSpan] | None = None,
+) -> tuple[dict[str, int], dict[str, object]]:
+    """Measure residual ops whose span algebra has already been validated."""
     lengths = tuple(replaced_byte_lengths) if replaced_byte_lengths is not None else tuple(max(0, end - start) for start, end, _ in ops)
     _validate_replaced_byte_lengths(ops, lengths)
     declared_indexes = _declared_op_indexes(ops, spans or [])

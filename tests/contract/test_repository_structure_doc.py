@@ -30,8 +30,10 @@ def test_operational_docs_only_name_existing_test_files() -> None:
     assert missing == []
 
 
-def test_all_markdown_relative_links_resolve() -> None:
-    documents = (ROOT / "README.md", *(ROOT / "docs").rglob("*.md"))
+def test_current_markdown_relative_links_resolve() -> None:
+    # Dated reports cite the checkout inspected for that report.
+    documents = (ROOT / "README.md", *(path for path in (ROOT / "docs").rglob("*.md")
+                                      if not re.match(r"\d{4}-\d{2}-\d{2}-", path.name)))
     missing: list[str] = []
 
     for document in documents:

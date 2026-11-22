@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "productization-gate",
         help=(
-            "Offline check: schema drift, deep execution readiness including "
+            "Offline check: deep execution readiness including "
             "Artifact storage, the no-model authoring preflight, and the topic "
             "profile and learning policy files"
         ),
@@ -83,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     replay_capture_parser = subparsers.add_parser(
         "replay-capture",
-        help="Render a stored capture and print or save the resulting HTML",
+        help="Write a stored capture's decoded response body (Content-Encoding removed) to stdout or a file",
     )
     replay_capture_parser.add_argument(
         "--kind",
@@ -95,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
     replay_capture_parser.add_argument(
         "--output",
         default=None,
-        help="If set, write the rendered HTML to this file path instead of stdout",
+        help="If set, write the response body bytes to this file path instead of stdout",
     )
     seed_topic_parser = subparsers.add_parser(
         "seed-topic",

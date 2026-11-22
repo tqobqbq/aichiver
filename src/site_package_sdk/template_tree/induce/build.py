@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import site_package_sdk.template_tree.embedded as embedded
 from site_package_sdk.template_tree.induce.certification import _candidate_is_self_consistent
-from site_package_sdk.template_tree.induce.lcs import _Lcs, _lcs
+from site_package_sdk.template_tree.induce.lcs import _Lcs, _LcsBudgetExceeded, _indexed_lcs, _lcs
 from site_package_sdk.template_tree.induce.models import (
     _Iter,
     _Namer,
@@ -19,20 +19,18 @@ from site_package_sdk.template_tree.induce.models import (
 )
 from site_package_sdk.template_tree.induce.repeat_candidates import (
     _LINK_RESOURCE_RELATIONS,
-    _candidate_patterns,
-    _collapse,
+    _collapse_pages,
     _html_space_tokens,
 )
 from site_package_sdk.template_tree.induce.structure import (
-    _arms_route_uniquely,
+    _certified_forms,
     _compatible_shape_components,
     _component_core_shape,
-    _dom_token_key,
+    _page_dom_shape,
     _run_token_pages,
     _sample_presence,
     _shape_evidence,
     _shape_similarity,
-    _shape_summary,
     _stable_form_name,
     _url_patterns,
 )
@@ -116,6 +114,13 @@ def _merge_page(
     return out
 
 
+def _build_template_within_budget(pages, urls, page_type, **kwargs) -> Template:
+    try:
+        return _build_template(pages, urls, page_type, lcs=_indexed_lcs, **kwargs)
+    except _LcsBudgetExceeded:
+        return _build_template(pages, urls, page_type, lcs=_lcs, **kwargs)
+
+
 def _build_template(
     pages: list[list[Tok]],
     urls: list[str],
@@ -127,8 +132,7 @@ def _build_template(
     decision_sink: list[dict[str, object]] | None = None,
     structural_choices: bool = True,
 ) -> Template:
-    patterns = _candidate_patterns(pages) if allow_iterators else set()
-    seqs = [_collapse(page, patterns) for page in pages]
+    seqs = _collapse_pages(pages, allow_iterators)
     slots = [_slot(node, 0) for node in seqs[0]]
     for page_index, seq in enumerate(seqs[1:], 1):
         slots = _merge_page(slots, seq, page_index, lcs=lcs)
@@ -352,10 +356,7 @@ def _promote_structural_choice(
     token_pages, raw_pages = _run_token_pages(slots, total)
     if total < 4 or any(not raw.strip() for raw in raw_pages):
         return None
-    shapes = [
-        tuple(key for token in page if (key := _dom_token_key(token)) is not None)
-        for page in token_pages
-    ]
+    shapes = [_page_dom_shape(page) for page in token_pages]
     if any(not shape for shape in shapes) or len(set(shapes)) < 2:
         return None
 
@@ -409,33 +410,16 @@ def _promote_structural_choice(
         )
         proposed.append((form_name, arm, members, core_shape))
 
-    proposed.sort(key=lambda item: item[0])
-    if len({name for name, _arm, _members, _shape in proposed}) != len(proposed):
+    choice = _certified_forms(proposed, raw_pages)
+    if isinstance(choice, str):
         return _StructuralVar(
             samples=tuple(raw_pages),
-            reason="form_identity_collision",
-            evidence=evidence,
-        )
-    if not _arms_route_uniquely(proposed, raw_pages):
-        return _StructuralVar(
-            samples=tuple(raw_pages),
-            reason="arm_routing_ambiguous",
+            reason=choice,
             evidence=evidence,
         )
     if decision_sink is not None:
         decision_sink.extend(nested_decisions)
-    arm_evidence = [
-        {
-            "form": name,
-            "samples": len(members),
-            "dom": _shape_summary(core_shape),
-        }
-        for name, _arm, members, core_shape in proposed
-    ]
-    return _StructuralChoice(
-        arms=[(name, arm) for name, arm, _members, _shape in proposed],
-        evidence=arm_evidence,
-    )
+    return choice
 
 
 def _ignorable_optional(slot: _Slot) -> bool:

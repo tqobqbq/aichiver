@@ -4,21 +4,15 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from aichiver.api.deps import db_session
-from aichiver.api.pagination import (
-    CursorError,
-    cursor_http_error,
-    cursor_int,
-    decode_cursor,
-    encode_cursor,
-)
 from aichiver.api.packages.dependencies import console_errors, console_service
 from aichiver.api.packages.schemas import (
     PackageId,
-    PackageStatus,
-    SourceOffset,
-    SourceListLimit,
     SourceContentLimit,
+    SourceListLimit,
+    SourceOffset,
 )
+from aichiver.api.pagination import cursor_int, decode_cursor, encode_cursor
+from aichiver.db.list_search import SearchMode
 from aichiver.packages.console.contracts import DEFAULT_CONTENT_PAGE_BYTES
 from aichiver.packages.console.service import SiteAiConsoleService
 
@@ -27,33 +21,29 @@ router = APIRouter()
 
 @router.get("/packages")
 def list_packages(
-    status: PackageStatus | None = None,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=2147483647),
+    q: str = Query(default="", max_length=255),
+    match: SearchMode = "exact",
     db: Session = Depends(db_session),
     service: SiteAiConsoleService = Depends(console_service),
 ) -> dict[str, object]:
-    filters = {"status": status}
-    try:
-        before_id = (
-            cursor_int(decode_cursor(cursor, "site-ai-packages", filters=filters), "package_id", minimum=None)
-            if cursor else None
-        )
-    except CursorError as exc:
-        raise cursor_http_error(exc) from exc
-    with console_errors():
-        page = service.list_packages(db, status=status, before_id=before_id, limit=limit)
-    payload = page.payload()
-    payload["next_cursor"] = (
-        encode_cursor(
-            "site-ai-packages",
-            {"package_id": page.next_id},
-            filters=filters,
-        )
-        if page.next_id is not None
-        else None
+    filters = {"q": q.strip(), "match": match}
+    before_id = (
+        cursor_int(decode_cursor(cursor, "site-ai-packages", filters=filters), "package_id", minimum=None)
+        if cursor else None
     )
-    return payload
+    with console_errors():
+        page = service.list_packages(db, before_id=before_id, limit=limit, offset=offset, q=q.strip(), match=match)
+    return {
+        "items": page.rows,
+        "has_more": page.has_more,
+        "next_cursor": (
+            encode_cursor("site-ai-packages", {"package_id": page.next_id}, filters=filters)
+            if page.next_id is not None else None
+        ),
+    }
 
 
 @router.get("/packages/{package_id}")

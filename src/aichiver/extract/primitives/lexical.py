@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from heapq import merge
+from itertools import chain
 from typing import Iterable, Iterator, Literal
 
 import regex
@@ -24,6 +26,7 @@ _WHITESPACE_RE = regex.compile(r"\s+", regex.VERSION1)
 _HORIZONTAL_SPACE_RE = regex.compile(r"\h+", regex.VERSION1)
 _LINE_BREAK_RE = regex.compile(r"\R", regex.VERSION1)
 _WORD_RE = regex.compile(r"[^\W_]+", regex.VERSION1)
+_MAX_CACHED_TEXT_CHARS = 255
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,10 +53,19 @@ def normalize_text(value: str | None, *, preserve_newlines: bool = False) -> str
 
     if not value:
         return ""
+    # Bound retained input size as well as entry count; never cache page bodies.
+    normalize = _cached_normalize_text if len(value) <= _MAX_CACHED_TEXT_CHARS else _normalize_text
+    return normalize(value, preserve_newlines)
+
+
+def _normalize_text(value: str, preserve_newlines: bool) -> str:
     normalized = unicodedata.normalize("NFKC", value).casefold()
     if preserve_newlines:
         return _HORIZONTAL_SPACE_RE.sub(" ", normalized).strip(" ")
     return _WHITESPACE_RE.sub(" ", normalized).strip()
+
+
+_cached_normalize_text = lru_cache(maxsize=4096)(_normalize_text)
 
 
 def grapheme_clusters(value: str | None) -> tuple[str, ...]:
@@ -114,6 +126,8 @@ def _lexical_words_normalized(normalized: str) -> tuple[LexicalWord, ...]:
         return ()
 
     words: list[LexicalWord] = []
+    # Repeated graphemes share script checks within this call, never across pages.
+    script_kind = lru_cache(maxsize=512)(has_no_space_content)
     clusters = iter(grapheme_spans(normalized))
     cluster = next(clusters, None)
     for start, end in _icu_spans(normalized, words=True):
@@ -125,10 +139,10 @@ def _lexical_words_normalized(normalized: str) -> tuple[LexicalWord, ...]:
             while cluster is not None and cluster[1] <= match.start():
                 cluster = next(clusters, None)
             run_start = match.start()
-            run_kind = has_no_space_content(normalized[cluster[0]:cluster[1]])
+            run_kind = script_kind(normalized[cluster[0]:cluster[1]])
             while cluster is not None and cluster[0] < match.end():
                 left, right = cluster
-                next_kind = has_no_space_content(normalized[left:right])
+                next_kind = script_kind(normalized[left:right])
                 if next_kind != run_kind:
                     words.append(LexicalWord(normalized[run_start:left], run_start, left, run_kind))
                     run_start, run_kind = left, next_kind
@@ -153,9 +167,14 @@ def balanced_tokens(values: Iterable[str], limit: int) -> tuple[str, ...]:
 def no_space_ngrams(value: str | None, *, limit: int) -> tuple[str, ...]:
     """Balanced 2–4 grapheme fallback across words, sizes and text positions."""
 
-    normalized = normalize_text(value)
+    return _no_space_ngrams_normalized(normalize_text(value), limit=limit)
+
+
+def _no_space_ngrams_normalized(normalized: str, *, limit: int) -> tuple[str, ...]:
     streams: dict[int, list[str]] = {2: [], 3: [], 4: []}
     run: list[str] = []
+    # Bound transient classification work without retaining the input text.
+    script_kind = lru_cache(maxsize=512)(has_no_space_content)
 
     def flush() -> None:
         for size, tokens in streams.items():
@@ -164,7 +183,7 @@ def no_space_ngrams(value: str | None, *, limit: int) -> tuple[str, ...]:
 
     for start, end in grapheme_spans(normalized):
         cluster = normalized[start:end]
-        if has_no_space_content(cluster):
+        if script_kind(cluster):
             run.append(cluster)
         else:
             flush()
@@ -191,12 +210,12 @@ def lexical_feature_tokens(
     """One bounded word/phrase/domain/fallback contract shared by text fields."""
 
     normalized = normalize_text(value)
-    words = lexical_words(normalized)
+    words = _lexical_words_normalized(normalized)
     channels = (
         tuple(f"word:{word.value}" for word in words),
         tuple(f"phrase:{phrase}" for phrase in _word_phrases(normalized, words)),
         tuple(f"domain:{span.term}" for span in term_occurrence_spans(normalized, domain_terms)),
-        tuple(f"ngram:{gram}" for gram in no_space_ngrams(normalized, limit=limit)),
+        tuple(f"ngram:{gram}" for gram in _no_space_ngrams_normalized(normalized, limit=limit)),
     )
     channels = tuple(tuple(dict.fromkeys(token for token in tokens if len(token.encode('utf-8')) <= max_token_bytes)) for tokens in channels)
     budgets = [0] * len(channels)
@@ -217,25 +236,6 @@ def word_tokens(value: str | None) -> list[str]:
     """Return normalized word-like tokens without subword expansion."""
 
     return [word.value for word in lexical_words(value)]
-
-
-def word_phrases(
-    value: str | None,
-    *,
-    min_words: int = 2,
-    max_words: int = 3,
-) -> list[str]:
-    """Return adjacent whitespace-delimited word phrases.
-
-    Punctuation is a hard boundary.  This prevents a phrase candidate from
-    joining the end of one sentence to the beginning of another merely because
-    readable text was flattened from the DOM.
-    """
-
-    if min_words < 2 or max_words < min_words:
-        raise ValueError("word phrase bounds are invalid")
-    normalized = normalize_text(value)
-    return _word_phrases(normalized, lexical_words(normalized), min_words=min_words, max_words=max_words)
 
 
 def _word_phrases(
@@ -261,6 +261,11 @@ def _word_phrases(
 def term_match_mode(term: str | None) -> TermMatchMode | None:
     """Classify a profile term without invoking a language detector."""
 
+    classify = _cached_term_match_mode if term is None or len(term) <= _MAX_CACHED_TEXT_CHARS else _term_match_mode
+    return classify(term)
+
+
+def _term_match_mode(term: str | None) -> TermMatchMode | None:
     normalized = normalize_text(term)
     if not normalized:
         return None
@@ -275,6 +280,9 @@ def term_match_mode(term: str | None) -> TermMatchMode | None:
     if has_no_space_content(normalized):
         return "no_space"
     return "word" if _WORD_RE.fullmatch(normalized) else "literal"
+
+
+_cached_term_match_mode = lru_cache(maxsize=4096)(_term_match_mode)
 
 
 def term_occurrence_counts(
@@ -298,8 +306,15 @@ def term_occurrence_counts(
     )
     if not normalized_terms:
         return {}
-    counts = {term: 0 for term in normalized_terms}
-    for span in term_occurrence_spans(text, normalized_terms):
+    return _term_occurrence_counts_normalized(normalize_text(text), normalized_terms)
+
+
+def _term_occurrence_counts_normalized(
+    text: str, terms: Iterable[str], *, words: tuple[LexicalWord, ...] | None = None,
+) -> dict[str, int]:
+    """Count normalized text, optionally reusing its complete base-word spans."""
+    counts = dict.fromkeys(terms, 0)
+    for span in _term_occurrence_spans_normalized(text, tuple(counts), words=words):
         counts[span.term] += 1
     return counts
 
@@ -327,12 +342,33 @@ def term_occurrence_spans(
     ))
     if preserve_newlines and any(_LINE_BREAK_RE.search(term) for term in normalized_terms):
         raise ValueError("terms must contain no line breaks")
+    yield from _term_occurrence_spans_normalized(
+        normalized_text, normalized_terms,
+        overlapping=overlapping, preserve_newlines=preserve_newlines,
+    )
+
+
+def _term_occurrence_spans_normalized(
+    normalized_text: str,
+    normalized_terms: tuple[str, ...],
+    *,
+    words: tuple[LexicalWord, ...] | None = None,
+    overlapping: bool = False,
+    preserve_newlines: bool = False,
+) -> Iterator[TermSpan]:
     if not normalized_text or not normalized_terms:
         return
-    words = (
-        _lexical_words_normalized(normalized_text)
-        if preserve_newlines else lexical_words(normalized_text)
+    # Phrase gaps also accept Python whitespace (including control separators
+    # outside regex \s). This projection only filters; original offsets and
+    # all boundary/overlap/line-break checks remain authoritative below.
+    phrase_text = " ".join(normalized_text.split())
+    normalized_terms = tuple(
+        term for term in normalized_terms
+        if term in normalized_text or (" " in term and term in phrase_text)
     )
+    if not normalized_terms:
+        return
+    words = _lexical_words_normalized(normalized_text) if words is None else words
     boundaries = _term_boundaries(normalized_text)
 
     def matches(term: str) -> Iterator[TermSpan]:
@@ -361,9 +397,15 @@ def _term_boundaries(text: str) -> bytearray:
     boundaries = bytearray(len(text) + 1)
     boundaries[0] = 1
     previous_alpha = False
+    # Repeated graphemes share a script classification within this observation.
+    # Keep the cache local: page text and its alphabet never become model state.
+    alphabetic_clusters: dict[str, bool] = {}
     for start, end in grapheme_spans(text):
         cluster = text[start:end]
-        alphabetic = any(char.isalnum() for char in cluster) and not has_no_space_content(cluster)
+        alphabetic = alphabetic_clusters.get(cluster)
+        if alphabetic is None:
+            alphabetic = any(char.isalnum() for char in cluster) and not has_no_space_content(cluster)
+            alphabetic_clusters[cluster] = alphabetic
         if alphabetic and previous_alpha:
             boundaries[start] = 0
         boundaries[end] = 1
@@ -371,46 +413,27 @@ def _term_boundaries(text: str) -> bytearray:
     return boundaries
 
 
-def lexical_tokens(
-    value: str | None,
-    *,
-    include_no_space_ngrams: bool = True,
-    min_no_space_n: int = 2,
-    max_no_space_n: int = 2,
-) -> list[str]:
-    """Compact token stream used by readable-text density evidence.
+def lexical_tokens(value: str | None) -> list[str]:
+    """Compact ICU words and adjacent no-space bigrams for density evidence.
 
-    The default emits ICU base words plus adjacent no-space bigrams, including
-    unknown characters that ICU necessarily emits as separate words.
+    Bigrams include unknown characters that ICU emits as separate words.
     """
 
-    if min_no_space_n < 1 or max_no_space_n < min_no_space_n:
-        raise ValueError("no-space n-gram bounds are invalid")
     normalized = normalize_text(value)
-    result = [word.value for word in lexical_words(normalized)]
-    if not include_no_space_ngrams:
-        return result
+    result = [word.value for word in _lexical_words_normalized(normalized)]
     base_values = set(result)
     run: list[str] = []
-    for start, end in (*grapheme_spans(normalized), (len(normalized), len(normalized))):
+    for start, end in chain(grapheme_spans(normalized), ((len(normalized), len(normalized)),)):
         cluster = normalized[start:end]
         if has_no_space_content(cluster):
             run.append(cluster)
         elif run:
-            result.extend(token for token in _ngrams_for_word("".join(run), min_n=min_no_space_n, max_n=max_no_space_n) if token not in base_values)
+            result.extend(
+                token for index in range(len(run) - 1)
+                if (token := "".join(run[index:index + 2])) not in base_values
+            )
             run.clear()
     return result
-
-
-def _ngrams_for_word(value: str, *, min_n: int, max_n: int) -> Iterator[str]:
-    clusters = grapheme_clusters(value)
-    if min_n < 1 or max_n < min_n:
-        raise ValueError("grapheme n-gram bounds are invalid")
-    for n in range(min_n, max_n + 1):
-        if len(clusters) < n:
-            break
-        for start in range(len(clusters) - n + 1):
-            yield "".join(clusters[start : start + n])
 
 
 def _is_whitespace_gap(text: str, start: int, end: int) -> bool:
@@ -496,6 +519,5 @@ __all__ = [
     "term_match_mode",
     "term_occurrence_counts",
     "term_occurrence_spans",
-    "word_phrases",
     "word_tokens",
 ]

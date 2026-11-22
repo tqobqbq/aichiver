@@ -6,12 +6,16 @@ export const navigate = (path: string, options: { replace?: boolean } = {}) => {
   if (options.replace) window.history.replaceState(null, '', path);
   else window.history.pushState(null, '', path);
   window.dispatchEvent(new Event(ROUTE_EVENT));
+  if (!options.replace) {
+    window.scrollTo(0, 0);
+    window.requestAnimationFrame(() => document.querySelector<HTMLElement>('h1')?.focus({ preventScroll: true }));
+  }
 };
 
-export const usePathname = () => {
-  const [pathname, setPathname] = useState(() => window.location.pathname);
+export const useLocation = () => {
+  const [location, setLocation] = useState(() => window.location.href);
   useEffect(() => {
-    const update = () => setPathname(window.location.pathname);
+    const update = () => setLocation(window.location.href);
     window.addEventListener('popstate', update);
     window.addEventListener(ROUTE_EVENT, update);
     return () => {
@@ -19,10 +23,13 @@ export const usePathname = () => {
       window.removeEventListener(ROUTE_EVENT, update);
     };
   }, []);
-  return pathname;
+  return new URL(location);
 };
 
+export const usePathname = () => useLocation().pathname;
+
 export const SpaLink = ({ href, onClick, ...props }: AnchorHTMLAttributes<HTMLAnchorElement>) => {
+  const pathname = usePathname();
   const follow = (event: MouseEvent<HTMLAnchorElement>) => {
     onClick?.(event);
     if (
@@ -40,5 +47,5 @@ export const SpaLink = ({ href, onClick, ...props }: AnchorHTMLAttributes<HTMLAn
     event.preventDefault();
     navigate(`${target.pathname}${target.search}${target.hash}`);
   };
-  return <a href={href} onClick={follow} {...props} />;
+  return <a href={href} aria-current={href === pathname ? 'page' : undefined} onClick={follow} {...props} />;
 };

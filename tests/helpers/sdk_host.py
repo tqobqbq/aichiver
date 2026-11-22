@@ -63,7 +63,14 @@ def run(value):
     return asyncio.run(value) if inspect.isawaitable(value) else value
 
 
-def analysis_context():
-    from site_package_sdk import archive, learning, urls
-    return SimpleNamespace(archive=archive, learning=learning, urls=urls,
+def analysis_context(*, learning=None):
+    """A page-analysis context over SDK host calls; ``learning`` replaces the host learning capability."""
+    from aichiver.packages.cell import RunCancellation
+    from site_package_sdk import archive, learning as sdk_learning, urls
+    host_urls = SimpleNamespace(
+        submit_identified_links=lambda pairs: urls.submit_discovered(tuple(link for link, _ in pairs)),
+        stage_page_prediction=urls.stage_page_prediction,
+    )
+    return SimpleNamespace(archive=archive, learning=sdk_learning if learning is None else learning, urls=host_urls,
+                           cancellation=RunCancellation(),
                            stages=SimpleNamespace(call=lambda method, invoke: invoke()))

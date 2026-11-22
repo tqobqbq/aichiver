@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 import aichiver.archive.artifacts.local_backend as local_backend
@@ -146,6 +149,54 @@ def test_content_addressed_reuse_writes_the_payload_once(tmp_path, factory) -> N
         assert db.query(Artifact).count() == 1
         assert db.query(ArtifactFile).one().written_bytes == len(b"same payload")
     assert storage.packfile_sizes() == {0: len(b"same payload")}
+
+
+def test_concurrent_managed_allocations_write_one_artifact(tmp_path, factory) -> None:
+    storage = _storage(tmp_path)
+    payload = b"shared concurrent payload"
+    barrier = Barrier(2)
+
+    def store():
+        with factory() as db:
+            barrier.wait(timeout=5)
+            identity = store_artifact(db, payload, storage=storage).id
+            db.commit()
+            return identity
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(store) for _ in range(2)]
+        identities = [future.result(timeout=10) for future in futures]
+
+    assert identities[0] == identities[1]
+    with factory() as db:
+        assert db.query(Artifact).count() == 1
+        assert db.query(ArtifactFile).one().written_bytes == len(payload)
+    assert storage.get_bytes(identities[0], len(payload)) == payload
+
+
+def test_unmanaged_content_insert_conflict_propagates(tmp_path, factory, monkeypatch) -> None:
+    storage = _storage(tmp_path)
+    payload = b"concurrent direct SQL insertion"
+    content_key = artifact_identity.artifact_content_key(payload)
+    put_bytes = storage.put_bytes
+
+    def competing_insert(data, *, db):
+        # Interleave an unmanaged writer after the managed writer's locked lookup.
+        with factory() as external:
+            identity = put_bytes(data, db=external)
+            external.execute(Artifact.__table__.insert().values(id=identity, content_key=content_key))
+            external.commit()
+        return put_bytes(data, db=db)
+
+    monkeypatch.setattr(storage, "put_bytes", competing_insert)
+    with factory() as db:
+        with pytest.raises(IntegrityError):
+            store_artifact(db, payload, storage=storage)
+        db.rollback()
+        retained = db.query(Artifact).one()
+        assert retained.content_key == content_key
+        assert db.query(ArtifactFile).one().written_bytes == len(payload)
+        assert storage.get_bytes(retained.id, len(payload)) == payload
 
 
 def test_committed_reuse_does_not_wait_for_the_content_allocation_lock(tmp_path, factory) -> None:

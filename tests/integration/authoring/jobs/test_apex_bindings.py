@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 from sqlalchemy import select, update
 
 from aichiver.authoring.state import STATE_CANCELLED, STATE_SUCCEEDED
 from aichiver.authoring.store import AuthoringJobRepository
-from aichiver.db.models import ApexDomain, CrawlPlan, SiteAiPackage
-from aichiver.packages.environment import _activate as activate
-from aichiver.packages.source.contracts import RuntimeSnapshot
+from aichiver.db.models import ApexDomain, CrawlPlan, AuthoringWorkflow, SiteAiPackage
 
 TARGET, OTHER = 1, 2
 CANDIDATE = "a" * 40
@@ -67,9 +64,10 @@ def _accepted(sessions, hostnames):
 
 
 def _activate(sessions, job, token) -> None:
-    intent = {"job_id": job.job_id, "claim_epoch": token.epoch, "frontend_name": None}
     with sessions() as db:
-        activate(db, RuntimeSnapshot(TARGET, Path("/nonexistent"), CANDIDATE), intent)
+        AuthoringJobRepository(db).activate(
+            job.job_id, token.epoch, package_id=TARGET, commit_oid=CANDIDATE, frontend_name=None,
+        )
         db.commit()
 
 
@@ -89,12 +87,16 @@ def test_activation_binds_planned_apexes_and_skips_the_ones_whose_routing_change
         discovery = AuthoringJobRepository(db).begin_apex_workflow(2)
         db.commit()
     job, token = _accepted(sessions, ["img.media-host.net", "new-host.net", "api-host.net", "contested-host.net"])
-    assert job.apex_bindings == [
-        {"apex_hostname": "api-host.net", "apex_domain_id": 3, "from_package_id": OTHER},
-        {"apex_hostname": "contested-host.net", "apex_domain_id": 4, "from_package_id": 0},
-        {"apex_hostname": "media-host.net", "apex_domain_id": 2, "from_package_id": 0},
-        {"apex_hostname": "new-host.net", "apex_domain_id": None, "from_package_id": None},
-    ]
+    with sessions() as db:
+        new_apex = db.scalar(select(ApexDomain).where(ApexDomain.apex_hostname == "new-host.net"))
+        assert new_apex.site_ai_package_id == 0
+        new_id = new_apex.id
+    assert job.apex_bindings == sorted([
+        {"apex_domain_id": 3, "from_package_id": OTHER},
+        {"apex_domain_id": 4, "from_package_id": 0},
+        {"apex_domain_id": 2, "from_package_id": 0},
+        {"apex_domain_id": new_id, "from_package_id": 0},
+    ], key=lambda entry: entry["apex_domain_id"])
     with sessions.begin() as db:  # Another workflow takes this apex after the review.
         db.execute(update(ApexDomain).where(ApexDomain.id == 4).values(site_ai_package_id=OTHER))
 
@@ -129,8 +131,27 @@ def test_a_package_left_without_apexes_stops_its_package_wide_plans(sessions):
 def test_bindings_roll_back_with_the_activation_transaction(sessions):
     job, token = _accepted(sessions, ["new-host.net", "media-host.net"])
     before = _routes(sessions)
-    intent = {"job_id": job.job_id, "claim_epoch": token.epoch, "frontend_name": None}
     with sessions() as db:
-        activate(db, RuntimeSnapshot(TARGET, Path("/nonexistent"), CANDIDATE), intent)
+        AuthoringJobRepository(db).activate(
+            job.job_id, token.epoch, package_id=TARGET, commit_oid=CANDIDATE, frontend_name=None,
+        )
         db.rollback()
     assert _routes(sessions) == before
+
+
+def test_submission_registers_identity_without_committing_business_or_binding(sessions):
+    with sessions() as db:
+        store = AuthoringJobRepository(db)
+        job = store.begin_apex_workflow(1)
+        token, _ = store.take_claim(job.job_id)
+        store.start_generation(token)
+        store.select_existing_target(token, TARGET, "same site")
+        job = store.begin_update(token)
+        plan = store.apex_binding_plan(job, ["new-host.net"])
+        assert len(plan) == 1 and plan[0]["from_package_id"] == 0
+        db.rollback()
+    with sessions() as db:
+        registered = db.get(ApexDomain, plan[0]["apex_domain_id"])
+        assert registered.apex_hostname == "new-host.net"
+        assert registered.site_ai_package_id == 0
+        assert db.scalar(select(AuthoringWorkflow.id)) is None

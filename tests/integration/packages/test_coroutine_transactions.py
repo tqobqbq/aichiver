@@ -3,7 +3,7 @@ from contextlib import closing
 from sqlalchemy import text
 
 from aichiver.packages.runtime import PackageRuntime
-from tests.integration.packages.test_failure_receipts import flow
+from tests.integration.packages.test_failure_receipts import flow as flow
 
 
 def test_child_transactions_commit_and_rollback_independently(flow):

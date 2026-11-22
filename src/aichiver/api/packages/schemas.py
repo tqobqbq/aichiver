@@ -1,7 +1,7 @@
 from __future__ import annotations
 from typing import Annotated, Literal
 from fastapi import Path, Query
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 from aichiver.packages.console.contracts import (
     MAX_REVIEW_INSTRUCTION_BYTES,
@@ -9,7 +9,6 @@ from aichiver.packages.console.contracts import (
     MAX_FILE_LIST_PAGE,
 )
 
-PackageStatus = Literal["ready", "waiting", "modifying", "unavailable"]
 StartOperation = Literal["select", "repair"]
 ReviewAction = Literal["modify", "reject", "accept"]
 RequestApexId = Annotated[
@@ -49,6 +48,14 @@ class StartJobRequest(BaseModel):
     target_package_id: RequestPackageId | None = None
     instruction: Instruction | None = None
 
+    @model_validator(mode="after")
+    def validate_target(self) -> StartJobRequest:
+        if self.operation == "select" and self.target_package_id is not None:
+            raise ValueError("select chooses its package inside the LLM workflow")
+        if self.operation == "repair" and self.target_package_id is None:
+            raise ValueError("repair requires a target package")
+        return self
+
 
 class ReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -56,3 +63,11 @@ class ReviewRequest(BaseModel):
     expected_review_epoch: int = Field(strict=True, gt=0)
     expected_candidate_commit_oid: str = Field(min_length=1, max_length=64)
     instruction: Instruction | None = None
+
+    @model_validator(mode="after")
+    def validate_instruction(self) -> ReviewRequest:
+        if (self.action == "modify") != (self.instruction is not None):
+            raise ValueError("an instruction is required for, and only for, modify")
+        if self.instruction is not None and not self.instruction.strip():
+            raise ValueError("review instruction is required")
+        return self

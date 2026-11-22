@@ -7,16 +7,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from aichiver.api.deps import app_resources, db_session
+from aichiver.api.request_body import MAX_CAPTURE_BODY_BYTES
 from aichiver.api.archive.history import router as history_router
 from aichiver.api.archive.identities import router as identities_router
 from aichiver.crawl.capture_requests import request_status
 from aichiver.db.models import CaptureRequest
-from aichiver.packages.contracts import (
-    PackageCallFailed,
-    PackageCallTimedOut,
-    PackageRuntimeError,
-)
-from aichiver.url_identity import canonical_wire_url
+from aichiver.packages.contracts import HostProcessingError, PackageRuntimeError
 
 router = APIRouter(prefix="/api/archive", tags=["archive"])
 router.include_router(identities_router)
@@ -44,11 +40,11 @@ def create_archive_capture(
     if not resources.coordinator.accepting:
         raise HTTPException(status_code=503, detail="application is stopping")
     try:
-        url = canonical_wire_url(payload.url)
-        if payload.method == "get" and (payload.body or payload.content_type is not None):
-            raise ValueError("GET capture cannot include a request body or Content-Type")
+        body = payload.body.encode("utf-8")
+        if payload.method == "post" and len(body) > MAX_CAPTURE_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="POST capture body must not exceed 1 MiB")
         identity = resources.capture_requests.submit(
-            db, url=url, method=payload.method.upper(), body=payload.body.encode("utf-8"),
+            db, url=payload.url, method=payload.method.upper(), body=body,
             content_type=payload.content_type, proxy_url=payload.proxy_url, max_seconds=payload.max_seconds,
         )
     except (TypeError, ValueError) as failure:
@@ -56,16 +52,16 @@ def create_archive_capture(
         raise HTTPException(status_code=400, detail=str(failure)) from failure
     try:
         result = resources.capture_requests.execute(db, identity)
-    except PackageCallTimedOut as failure:
-        raise HTTPException(status_code=504, detail="package capture timed out") from failure
-    except PackageCallFailed as failure:
-        raise HTTPException(status_code=502, detail="package capture failed") from failure
-    except PackageRuntimeError as failure:
-        raise HTTPException(status_code=503, detail="package is unavailable") from failure
+    except (PackageRuntimeError, HostProcessingError):
+        result = request_status(db.get(CaptureRequest, identity))
     if result.get("status") in {"pending", "running"}:
         response.status_code = 202
+    elif result.get("status") == "settlement_failed":
+        response.status_code = 503
     elif result.get("status") == "failed":
-        response.status_code = 502
+        response.status_code = {
+            "script": 502, "timeout": 504, "host": 503, "unexpected": 500,
+        }.get(result.get("failure_kind"), 502)
     return result
 
 

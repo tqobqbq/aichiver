@@ -4,8 +4,6 @@ from tests.helpers.sdk_host import analysis_context, run
 
 from dataclasses import replace
 from datetime import UTC, datetime
-import math
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -19,12 +17,10 @@ from site_package_sdk import (
     FetchError,
     FetchRequest,
     FetchedResponse,
-    FeatureVector,
     HookChain,
     HookContractError,
-    HtmlLinkReference,
+    DiscoveredLinkReference,
     KeywordMatcherSnapshot,
-    LearningDecisionPolicy,
     LearningLineageSnapshot,
     LearningPrediction,
     PeriodicResult,
@@ -37,17 +33,12 @@ from site_package_sdk import (
     UrlProcessState,
 )
 from site_package_sdk.defaults.archive import archive_response_hook
-from aichiver.crawl.analysis.discovery import (
-    _html_references,
-    decode_page,
-    discover_links,
-)
+from aichiver.crawl.analysis import process_page
+from aichiver.crawl.analysis.discovery import _discovered_references
 from site_package_sdk.defaults.fetch import fetch_url_hook
-from aichiver.crawl.analysis.page_value import observe_page_value
-from aichiver.learning.discovery.features import FeatureNamespace
-from aichiver.learning.discovery.link_features import link_feature_index
-from aichiver.learning.topic.features import extract_page_features
-from aichiver.page_reward import PageRewardObservation, PageRewardSource
+from aichiver.learning.policy import load_topic_learning_policy
+from aichiver.learning.topic.features import extract_vocabulary_page_features
+from aichiver.parsing.html import parse_html
 from aichiver.parsing.links import extract_document_references
 from aichiver.packages.contracts import PackageCallCancelled, PackageCallTimedOut, PackageContractError
 from tests.helpers.sdk_host import capabilities, sdk_call
@@ -151,31 +142,25 @@ def _request() -> ProcessUrlRequest:
     )
 
 
-def _predicting_policy() -> LearningDecisionPolicy:
-    return LearningDecisionPolicy(
-        mode="training",
-        aggregate_top_k=8,
-        aggregate_power=4.0,
-        admission_threshold=0.6,
-        admission_floor=0.2,
-        cold_exploration=0.9,
-        mature_exploration=0.02,
-        fast_feedback_probability=0.5,
-        uniform_exploration_probability=0.1,
-    )
+FRONTIER = load_topic_learning_policy().frontier
 
 
-def test_public_learning_functions_do_not_expose_capacity_leases() -> None:
-    from site_package_sdk import learning
+class _Learning:
+    """The host-side learning capability seen by default page analysis."""
 
-    for name in ("reserve_fast_feedback", "cancel_fast_feedback", "commit_fast_feedback"):
-        assert not hasattr(learning, name)
+    def __init__(self, *, frontier=FRONTIER, matcher=None, prediction=None):
+        self.lineage = LearningLineageSnapshot(frontier, matcher)
+        self.prediction = prediction or LearningPrediction.unavailable()
+        self.lineage_calls = 0
+        self.observed = []
 
+    def status_lineage(self) -> LearningLineageSnapshot:
+        self.lineage_calls += 1
+        return self.lineage
 
-def test_public_urls_functions_do_not_expose_page_reward_authority() -> None:
-    from site_package_sdk import urls
-
-    assert not hasattr(urls, "resolve_authoritative_page_reward")
+    def observe_page(self, extraction) -> LearningPrediction:
+        self.observed.append(extraction)
+        return self.prediction
 
 
 def _response(*, body: bytes = b"body", content_type: str | None = "text/plain"):
@@ -234,11 +219,8 @@ def test_learning_protocol_and_new_types_are_exported_by_public_facade() -> None
 
     exported = (
         "DiscoverySubmissionResult",
-        "FeatureVector",
-        "HtmlLinkReference",
+        "DiscoveredLinkReference",
         "KeywordMatcherSnapshot",
-        "LearningDecisionPolicy",
-        "LearningFamilyLineage",
         "LearningLineageSnapshot",
         "LearningPrediction",
     )
@@ -253,32 +235,15 @@ def test_learning_protocol_and_new_types_are_exported_by_public_facade() -> None
     )
 
 
-@pytest.mark.parametrize("probability", [0.0, math.nextafter(1.0, 0.0)])
-def test_public_learning_policy_accepts_fast_feedback_below_one(
-    probability: float,
-) -> None:
-    policy = replace(_predicting_policy(), fast_feedback_probability=probability)
-
-    assert policy.fast_feedback_probability == probability
-
-
-@pytest.mark.parametrize("probability", [0.0, 1.0])
-def test_public_learning_policy_keeps_uniform_exploration_boundaries(
-    probability: float,
-) -> None:
-    policy = replace(
-        _predicting_policy(), uniform_exploration_probability=probability,
-    )
-
-    assert policy.uniform_exploration_probability == probability
-
-
 def test_capture_ref_public_codec_is_lossless_and_namespace_explicit() -> None:
     value = CaptureRef("post", 9_007_199_254_740_993)
     encoded = value.to_public_json()
     assert encoded == {"kind": "post", "id": "9007199254740993"}
     assert CaptureRef.from_public_json(encoded) == value
-    for invalid in (1, "01", "+1", " 1", "1.0", "1e1"):
+    assert CaptureRef.from_public_json({"kind": "get", "id": "9223372036854775807"}) == CaptureRef(
+        "get", 9_223_372_036_854_775_807,
+    )
+    for invalid in (1, "01", "+1", " 1", "1.0", "1e1", "9223372036854775808"):
         with pytest.raises((TypeError, ValueError)):
             CaptureRef.from_public_json({"kind": "get", "id": invalid})
 
@@ -293,6 +258,15 @@ def test_fetched_response_with_content_preserves_content_type_for_none() -> None
     assert preserved.body == b"fixed"
     assert preserved.content_type == 'text/html; charset="utf-8"'
     assert replaced.content_type == "application/octet-stream"
+
+
+def test_derived_content_updates_mime_without_reviving_nonpage_or_skipped_response():
+    page = replace(_response(content_type="text/html"), url_kind="page", effective_mime_type="text/html")
+    binary = page.with_content(body=b"binary", content_type="application/octet-stream")
+    assert binary.url_kind == "attachment" and binary.effective_mime_type == "application/octet-stream"
+    skipped = replace(binary, skip_reason="response_not_admitted")
+    rendered = skipped.with_content(body=b"<p>partial preview</p>", content_type="text/html")
+    assert rendered.url_kind == "attachment" and rendered.skip_reason == "response_not_admitted"
 
 
 def test_caller_content_type_contracts_remain_strict():
@@ -366,10 +340,10 @@ def test_default_fetch_stages_only_the_selected_frontier_get(
 
 
 @pytest.mark.parametrize(
-    ("fetch_request", "expected_failures"),
+    ("fetch_request", "selected_get"),
     (
-        (FetchRequest("https://example.com/path"), 1),
-        (FetchRequest("https://other.example/resource"), 0),
+        (FetchRequest("https://example.com/path"), True),
+        (FetchRequest("https://other.example/resource"), False),
         (
             FetchRequest(
                 "https://example.com/path",
@@ -377,17 +351,26 @@ def test_default_fetch_stages_only_the_selected_frontier_get(
                 body=b"query",
                 content_type="application/octet-stream",
             ),
-            0,
+            False,
         ),
     ),
 )
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_default_fetch_stages_only_selected_frontier_get_failures(
+@pytest.mark.parametrize("failure_type, wrapped, kind", [
+    (TimeoutError, False, "timeout"),
+    (httpx.ReadTimeout, True, "timeout"),
+    (httpx.LocalProtocolError, False, "runtime_error"),
+    (httpx.LocalProtocolError, True, "runtime_error"),
+])
+def test_default_fetch_avoids_duplicate_observations_and_keeps_other_transport_failures(
     fetch_request: FetchRequest,
-    expected_failures: int,
+    selected_get: bool,
+    failure_type,
     wrapped: bool,
+    kind: str,
 ) -> None:
-    failure = FetchError(httpx.ReadTimeout("fetch timeout")) if wrapped else TimeoutError("fetch timeout")
+    failure = failure_type("fetch failed")
+    if wrapped:
+        failure = FetchError(failure)
 
     class Http:
         @staticmethod
@@ -407,13 +390,11 @@ def test_default_fetch_stages_only_selected_frontier_get_failures(
     }
     state = UrlProcessState(_request(), fetch_request=fetch_request)
 
-    with sdk_call(host), pytest.raises(type(failure), match="fetch timeout"):
+    with sdk_call(host), pytest.raises(type(failure), match="fetch failed"):
         run(fetch_url_hook(object(), state))
 
-    assert len(failures) == expected_failures
-    assert receipts == [(fetch_request, {"error_kind": "timeout", "error_message": "fetch timeout", "response": None})]
-    if failures:
-        assert failures == [(fetch_request.url, failure)]
+    assert failures == ([(fetch_request.url, failure)] if selected_get and kind == "runtime_error" else [])
+    assert receipts == [(fetch_request, {"error_kind": kind, "error_message": "fetch failed", "response": None})]
 
 
 @pytest.mark.parametrize("failure_type", (PackageCallCancelled, PackageCallTimedOut, PackageContractError))
@@ -436,28 +417,30 @@ def test_invalid_http_parameters_are_not_staged_as_transport_failure():
     sent = []
     observed = []
     with httpx.Client(transport=httpx.MockTransport(lambda request: sent.append(request))) as client:
+        direct = DirectHttpClient(client)
         host = {
-            **capabilities(http=DirectHttpClient(client)),
+            **capabilities(http=direct),
+            "archive.stage_failure": lambda *args, **kwargs: observed.append((args, kwargs)),
             "urls.stage_fetch_failure": lambda *args: observed.append(args),
         }
         state = UrlProcessState(_request(), fetch_request=FetchRequest(
             _request().url, cookies=({"name": "session", "value": "v", "path": "relative"},),
         ))
-        with sdk_call(host), pytest.raises(ValueError, match="cookie 0 path"):
+        with direct.operation(None), sdk_call(host), pytest.raises(ValueError, match="cookie 0 path"):
             run(fetch_url_hook(object(), state))
     assert sent == []
     assert observed == []
 
 
-def test_default_discovery_splits_html_features_from_rule_scored_assets() -> None:
+def test_default_discovery_preserves_order_types_and_dependency_provenance() -> None:
     class Urls:
         def __init__(self) -> None:
-            self.html: tuple[HtmlLinkReference, ...] = ()
+            self.html: tuple[DiscoveredLinkReference, ...] = ()
             self.assets: list[UrlCandidate] = []
 
-        def submit_discovered_html(
+        def submit_discovered(
             self,
-            links: tuple[HtmlLinkReference, ...],
+            links: tuple[DiscoveredLinkReference, ...],
         ) -> DiscoverySubmissionResult:
             self.html = links
             return DiscoverySubmissionResult(
@@ -477,14 +460,7 @@ def test_default_discovery_splits_html_features_from_rule_scored_assets() -> Non
             ]
 
     urls = Urls()
-    host = capabilities(
-        urls=urls,
-        learning=SimpleNamespace(
-            status_lineage=lambda: LearningLineageSnapshot(
-                decision_policy=_predicting_policy()
-            )
-        ),
-    )
+    host = capabilities(urls=urls)
     response = FetchedResponse(
         requested_url="https://example.com/path",
         request_method="GET",
@@ -492,7 +468,7 @@ def test_default_discovery_splits_html_features_from_rule_scored_assets() -> Non
         request_content_type=None,
         body=(
             b'<html><head><base href="../assets/">'
-            b'<link href="styles/site.css"></head><body>'
+            b'<link rel="stylesheet" href="styles/site.css"></head><body>'
             b'<a href="article">Article</a>'
             b'<img src="images/hero.png">'
             b'<script src="/app.js"></script>'
@@ -511,20 +487,15 @@ def test_default_discovery_splits_html_features_from_rule_scored_assets() -> Non
         content_type="text/html; charset=utf-8",
         final_url="https://example.com/redirect/page.html",
     )
-    state = UrlProcessState(_request(), response=response)
-
-    decode_page(analysis_context(), state)
     with sdk_call(host):
-        returned = discover_links(analysis_context(), state)
+        processed, _ = process_page(
+            analysis_context(learning=_Learning()), ProcessUrlResult.completed(page=response),
+        )
 
-    assert returned is state
+    assert processed.page is None
     assert [item.url for item in urls.html] == [
-        "https://example.com/assets/article",
-        "https://example.com/assets/map/overview",
-    ]
-    assert all(item.features.indices for item in urls.html)
-    assert [candidate.url for candidate in urls.assets] == [
         "https://example.com/assets/styles/site.css",
+        "https://example.com/assets/article",
         "https://example.com/assets/images/hero.png",
         "https://example.com/app.js",
         "https://embed.example/frame",
@@ -533,28 +504,26 @@ def test_default_discovery_splits_html_features_from_rule_scored_assets() -> Non
         "https://example.com/assets/media/audio.mp3",
         "https://example.com/assets/media/captions.vtt",
         "https://example.com/assets/documents/guide.pdf",
+        "https://example.com/assets/map/overview",
     ]
-    assert all(candidate.one_hop_score is None for candidate in urls.assets)
-    assert all(candidate.uncertainty == 0 for candidate in urls.assets)
-    assert state.submission_results == [
-        *[
-            UrlSubmissionResult("existing", item.url, url_id=index)
-            for index, item in enumerate(urls.html, start=1)
-        ],
-        *[
-            UrlSubmissionResult("existing", item.url, url_id=index)
-            for index, item in enumerate(urls.assets, start=3)
-        ],
+    assert [item.kind for item in urls.html] == [
+        "resource", "page", "resource", "resource", "page", "resource", "resource",
+        "resource", "resource", "attachment", "page",
     ]
+    assert not urls.assets  # No discovery is submitted through an ungated API.
+    assert [item.anchor_text for item in urls.html][1] == "Article"
+    assert all(item.anchor_text == "" for item in urls.html if item.presentation_dependency)
 
 
 def test_default_discovery_preserves_canonical_occurrences_for_host_scoring() -> None:
-    class Urls:
-        submitted: tuple[HtmlLinkReference, ...] = ()
+    from aichiver.packages.context.parent import OperationLearning
 
-        def submit_discovered_html(
+    class Urls:
+        submitted: tuple[DiscoveredLinkReference, ...] = ()
+
+        def submit_discovered(
             self,
-            links: tuple[HtmlLinkReference, ...],
+            links: tuple[DiscoveredLinkReference, ...],
         ) -> DiscoverySubmissionResult:
             self.submitted = links
             return DiscoverySubmissionResult(
@@ -579,229 +548,193 @@ def test_default_discovery_preserves_canonical_occurrences_for_host_scoring() ->
         content_type="text/html; charset=utf-8",
         final_url="https://example.com/path",
     )
-    state = UrlProcessState(_request(), response=response)
-
-    host = capabilities(urls=urls, learning=object())
-    decode_page(analysis_context(), state)
+    host = capabilities(urls=urls, learning=OperationLearning(None, None))
     with sdk_call(host):
-        discover_links(analysis_context(), state)
+        process_page(analysis_context(), ProcessUrlResult.completed(page=response))
 
     assert len(urls.submitted) == 1_025
     assert {item.url for item in urls.submitted} == {"https://example.com/path"}
-    assert len(state.submission_results) == 1_025
 
 
-def test_same_target_occurrences_keep_their_own_context_features():
+@pytest.mark.parametrize("kind, content_type, effective_mime_type", [
+    ("page", "application/json", None),
+    (None, "text/html", None),
+    (None, "application/xhtml+xml", None),
+    (None, "application/octet-stream", "text/html"),
+])
+def test_page_processing_uses_one_kind_and_mime_gate(kind, content_type, effective_mime_type):
+    from aichiver.crawl.analysis import process_page
+
+    response = replace(
+        _response(body=b'<a href="/next">Next</a>', content_type=content_type),
+        url_kind=kind, effective_mime_type=effective_mime_type,
+    )
+    submitted = []
+    result = ProcessUrlResult.completed(CaptureRef("get", 91), page=response)
+    with sdk_call({
+        "learning.status_lineage": lambda: LearningLineageSnapshot(),
+        "urls.submit_discovered": lambda references: submitted.append(references),
+    }):
+        processed, extraction = process_page(analysis_context(), result)
+    assert processed == replace(result, page=None)
+    assert extraction is None
+    assert len(submitted) == 1
+    assert [reference.url for reference in submitted[0]] == ["https://example.com/next"]
+
+
+@pytest.mark.parametrize("status, body, expected_targets", [
+    (404, b'<p>Unavailable</p><a href="/next">Next</a>', []),
+    (200, b'<p>verify you are human</p><a href="/next">Next</a>', ["https://example.com/next"]),
+    (200, b" \t\n ", []),
+])
+def test_page_processing_keeps_discovery_but_skips_ineligible_learning(monkeypatch, status, body, expected_targets):
+    from contextlib import contextmanager
+    from aichiver.crawl.analysis import page_value, process_page
+
+    def unwanted(*_args):
+        pytest.fail("non-success, challenge and blank pages must not extract learning features")
+
+    phases = []
+
+    @contextmanager
+    def observed(name):
+        phases.append(name)
+        yield
+
+    monkeypatch.setattr(page_value, "extract_vocabulary_page_features", unwanted)
+    response = replace(_response(body=body, content_type="text/html"), status_code=status)
+    submitted = []
+    with sdk_call({
+        "urls.submit_discovered": lambda references: submitted.append(references),
+    }):
+        processed, extraction = process_page(
+            analysis_context(learning=_Learning()), ProcessUrlResult.completed(page=response), observe=observed,
+        )
+    if status == 404:
+        assert processed == ProcessUrlResult.failed("http_error", reason_code="http_404")
+        assert extraction is None and submitted == [] and phases == []
+        return
+    assert processed == ProcessUrlResult.completed()
+    assert extraction is None
+    assert len(submitted) == 1
+    assert [reference.url for reference in submitted[0]] == expected_targets
+    assert phases == ["decode", "page_lineage", "link_extraction", "link_references", "link_submission"]
+
+
+def test_same_target_occurrences_keep_their_own_anchor_text():
     document = (
         '<nav><a href="/story">Details</a></nav>'
         '<main><a href="/story#characters">Yumi and Sachiko character analysis</a></main>'
     )
-    extracted = extract_document_references("https://example.com/", document)
-    references = _html_references(
-        extracted.html_links, source_page_score=80, matcher=None, extract_features=True,
-    )
-    assert len(references) == 2
+    extracted = extract_document_references("https://example.com/", parse_html(document))
+    references = [link for link, _ in _discovered_references(extracted.html_links, source_percentile=0.8)]
     assert references[0].url == references[1].url == "https://example.com/story"
-    assert references[0].features.indices != references[1].features.indices
+    assert [item.anchor_text for item in references] == ["Details", "Yumi and Sachiko character analysis"]
+    assert {item.source_percentile for item in references} == {0.8}
+
+
+@pytest.mark.parametrize("html,kinds", [
+    ('<img src="/same"><a href="/same">read</a>', ["resource", "page"]),
+    ('<a href="/same">read</a><img src="/same">', ["page", "resource"]),
+])
+def test_discovery_order_spans_page_and_resource_kinds(html, kinds):
+    extracted = extract_document_references("https://example.com/", parse_html(html))
+    references = [link for link, _ in _discovered_references(extracted.ordered, source_percentile=0.8)]
+    assert [item.kind for item in references] == kinds
+    assert len({item.url for item in references}) == 1
 
 
 def test_default_discovery_consumes_one_operation_keyword_snapshot() -> None:
-    class Urls:
-        html: tuple[HtmlLinkReference, ...] = ()
-        assets: list[UrlCandidate] = []
-
-        def submit_discovered_html(
-            self,
-            links: tuple[HtmlLinkReference, ...],
-        ) -> DiscoverySubmissionResult:
-            self.html = links
-            return DiscoverySubmissionResult(
-                tuple(
-                    UrlSubmissionResult("inserted", item.url, url_id=index)
-                    for index, item in enumerate(links, start=1)
-                )
-            )
-
-        def submit_many(
-            self,
-            candidates: list[UrlCandidate],
-        ) -> list[UrlSubmissionResult]:
-            self.assets = candidates
-            return [
-                UrlSubmissionResult("inserted", item.url, url_id=index)
-                for index, item in enumerate(candidates, start=10)
-            ]
-
-    class LearningStatus:
-        calls = 0
-
-        def status_lineage(self) -> LearningLineageSnapshot:
-            self.calls += 1
-            return LearningLineageSnapshot(
-                decision_policy=_predicting_policy(),
-                keyword_matcher=KeywordMatcherSnapshot(
-                    version="topic-keywords-v1-test",
-                    approved_terms=("watershed",),
-                )
-            )
-
-    urls = Urls()
-    learning = LearningStatus()
-    host = capabilities(urls=urls, learning=learning)
-    state = UrlProcessState(
-        _request(),
-        response=_response(
-            body=(
-                b'<html><body><a href="/topic">Watershed notes</a>'
-                b'<img src="/map.png" alt="Watershed map"></body></html>'
-            ),
-            content_type="text/html; charset=utf-8",
+    matcher = KeywordMatcherSnapshot(version="topic-keywords-v1-test", approved_terms=("watershed",))
+    learning = _Learning(matcher=matcher)
+    submitted = []
+    response = _response(
+        body=(
+            b'<html><body><p>Watershed notes collect enough readable words for one page.</p>'
+            b'<a href="/topic">Watershed notes</a><img src="/map.png" alt="Watershed map"></body></html>'
         ),
+        content_type="text/html; charset=utf-8",
     )
+    with sdk_call({"urls.submit_discovered": submitted.append}):
+        process_page(analysis_context(learning=learning), ProcessUrlResult.completed(page=response))
 
-    decode_page(analysis_context(), state)
-    with sdk_call(host):
-        discover_links(analysis_context(), state)
+    assert learning.lineage_calls == 1
+    assert learning.observed[0].keyword_matches[0].term == "watershed"
+    links = submitted[0]
+    assert links[0].anchor_text == "Watershed notes"
+    assert links[1].presentation_dependency and links[1].anchor_text == ""
 
-    expected = link_feature_index(
-        FeatureNamespace.LEXICON,
-        "anchor:approved:watershed",
-    )
-    assert learning.calls == 1
-    assert expected in urls.html[0].features.indices
-    assert urls.assets[0].score >= 10
+
+def test_text_only_discovery_preserves_admission_inputs_without_context_walks(monkeypatch):
+    from aichiver.parsing import links
+
+    root = parse_html('<a href="/x">topic</a><img src="/img"><a download href="/x">file</a>')
+    def project(evidence):
+        extracted = links.extract_document_references("https://example.com", root, evidence=evidence)
+        return _discovered_references(extracted.ordered, source_percentile=0.2)
+
+    expected = project(True)
+    def unwanted(*args, **kwargs):
+        pytest.fail("admission only consumes reference text")
+
+    for name in ("_context_evidence", "_link_dom_context", "_surrounding_text"):
+        monkeypatch.setattr(links, name, unwanted)
+    assert project("text") == expected
 
 
 @pytest.mark.parametrize("unmatched_terms", [0, 256])
-def test_page_value_uses_operation_keywords_and_keeps_model_reward_private(
-    unmatched_terms: int,
-) -> None:
+def test_page_value_stages_the_observed_prediction_and_passes_its_percentile(unmatched_terms: int) -> None:
     document = (
         "<html><body><article>River watershed research explains ecology "
-        "while casino noise appears in this substantive report.</article></body></html>"
+        'while casino noise appears in this substantive report.</article><a href="/next">Next</a></body></html>'
     )
     matcher = KeywordMatcherSnapshot(
         version="topic-keywords-v1-test",
         primary_terms=("river",),
-        approved_terms=(
-            *(f"unused{index:03d}" for index in range(unmatched_terms)),
-            "watershed",
-        ),
+        approved_terms=(*(f"unused{index:03d}" for index in range(unmatched_terms)), "watershed"),
         negative_terms=("casino",),
     )
-    expected = FeatureVector(
-        extract_page_features(
-            document,
-            approved_terms=("river", "watershed"),
-            negative_terms=("casino",),
-        ).vector.indices
-    )
-    prediction = LearningPrediction(
-        expected_value=0.65,
-        model_confidence=0.6,
-        trust=0.7,
-        model_lineage="page-v1",
-        feature_schema_version=1,
-        calibration_contract="calibration-v1",
-        served_update_counter=3,
-        class_probabilities=(0.45, 0.2, 0.35),
-        base_class_probabilities=(0.45, 0.2, 0.35),
-    )
+    prediction = LearningPrediction(0.65, epistemic=0.3, information=0.01, percentile=0.9, verify=True)
+    learning = _Learning(matcher=matcher, prediction=prediction)
+    staged, submitted = [], []
+    response = _response(body=document.encode(), content_type="text/html; charset=utf-8")
+    with sdk_call({"urls.stage_page_prediction": staged.append, "urls.submit_discovered": submitted.append}):
+        processed, page = process_page(analysis_context(learning=learning), ProcessUrlResult.completed(page=response))
 
-    class LearningContext:
-        status_calls = 0
-
-        def status_lineage(self) -> LearningLineageSnapshot:
-            self.status_calls += 1
-            return LearningLineageSnapshot(
-                decision_policy=_predicting_policy(),
-                keyword_matcher=matcher,
-            )
-
-        def predict_page(self, features: FeatureVector) -> LearningPrediction:
-            assert features == expected
-            return prediction
-
-    class Urls:
-        staged: PageRewardObservation | None = None
-
-        def stage_page_reward_observation(
-            self,
-            page_prediction: LearningPrediction,
-        ) -> PageRewardObservation | None:
-            self.staged = PageRewardObservation.from_page_prediction(
-                page_prediction
-            )
-            return self.staged
-
-    learning = LearningContext()
-    urls = Urls()
-    host = capabilities(learning=learning, urls=urls)
-    state = UrlProcessState(
-        _request(),
-        response=_response(
-            body=document.encode(),
-            content_type="text/html; charset=utf-8",
-        ),
-    )
-    decode_page(analysis_context(), state)
-
-    with sdk_call(host):
-        returned = observe_page_value(analysis_context(), state)
-
-    assert returned is state
-    assert state.page_features == expected
-    assert state.page_prediction == prediction
-    assert state.page_reward is None
-    assert urls.staged is not None
-    assert urls.staged.source is PageRewardSource.PAGE_MODEL
-    assert learning.status_calls == 1
+    assert processed == ProcessUrlResult.completed()
+    assert page.extraction == learning.observed[0] == extract_vocabulary_page_features(document, matcher)
+    assert page.extraction.keyword_score > 3
+    assert page.prediction == prediction and staged == [prediction]
+    assert submitted[0][0].source_percentile == 0.9
 
 
-def test_page_value_exposes_only_authoritative_reward() -> None:
+def test_unavailable_page_prediction_is_not_staged() -> None:
     document = (
         "<html><body><article>This stable substantive article contains enough "
-        "readable words for a valid observation.</article></body></html>"
+        'readable words for a valid observation.</article><a href="/next">Next</a></body></html>'
     )
-    prediction = LearningPrediction.unavailable()
-    authoritative = PageRewardObservation(
-        value=0.4,
-        trust=0.8,
-        source=PageRewardSource.HUMAN,
-        authority_label_id=12,
-    )
+    submitted = []
+    response = _response(body=document.encode(), content_type="text/html; charset=utf-8")
+    with sdk_call({"urls.submit_discovered": submitted.append}) as host:
+        processed, page = process_page(analysis_context(learning=_Learning()), ProcessUrlResult.completed(page=response))
 
-    class LearningContext:
-        def status_lineage(self) -> LearningLineageSnapshot:
-            return LearningLineageSnapshot(
-                decision_policy=_predicting_policy()
-            )
+    assert processed == ProcessUrlResult.completed()
+    assert page is not None and not page.prediction.available
+    assert submitted[0][0].source_percentile is None
+    assert host.names() == ["urls.submit_discovered"]
 
-        def predict_page(self, _features: FeatureVector) -> LearningPrediction:
-            return prediction
 
-    class Urls:
-        def stage_page_reward_observation(
-            self,
-            page_prediction: LearningPrediction,
-        ) -> PageRewardObservation:
-            assert page_prediction == prediction
-            return authoritative
+def test_short_page_keeps_extraction_and_discovery_without_learning_observation() -> None:
+    response = _response(body=b'<p>Tiny</p><a href="/next">Next</a>', content_type="text/html")
+    submitted = []
+    with sdk_call({"urls.submit_discovered": submitted.append}) as host:
+        processed, page = process_page(analysis_context(learning=_Learning()), ProcessUrlResult.completed(page=response))
 
-    host = capabilities(learning=LearningContext(), urls=Urls())
-    state = UrlProcessState(
-        _request(),
-        response=_response(
-            body=document.encode(),
-            content_type="text/html; charset=utf-8",
-        ),
-    )
-    decode_page(analysis_context(), state)
-
-    with sdk_call(host):
-        observe_page_value(analysis_context(), state)
-
-    assert state.page_reward == 0.4
+    assert processed == ProcessUrlResult.completed()
+    assert page is not None and not page.extraction.has_sufficient_label_evidence
+    assert [reference.url for reference in submitted[0]] == ["https://example.com/next"]
+    assert submitted[0][0].source_percentile is None
+    assert host.names() == ["urls.submit_discovered"]
 
 
 def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
@@ -836,64 +769,48 @@ def test_disabled_default_page_hook_skips_unconsumed_feature_extraction(
             content_type="text/html; charset=utf-8",
         ),
     )
-    decode_page(analysis_context(), state)
+    submitted = []
+    with sdk_call({**capabilities(learning=LearningContext()),
+                   "urls.submit_discovered": lambda references: submitted.append(references)}):
+        processed, extraction = process_page(analysis_context(), ProcessUrlResult.completed(page=state.response))
 
-    with sdk_call(capabilities(learning=LearningContext())):
-        returned = observe_page_value(analysis_context(), state)
-
-    assert returned is state
-    assert state.page_features is None
-    assert state.page_prediction is None
+    assert processed == ProcessUrlResult.completed()
+    assert extraction is None
+    assert submitted == [()]
 
 
-def test_disabled_default_discovery_uses_empty_link_features(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from aichiver.crawl.analysis import discovery
+def test_page_feature_failure_is_visible_and_keeps_processing(monkeypatch, caplog) -> None:
+    from aichiver.crawl.analysis import page_value
 
-    class LearningContext:
-        @staticmethod
-        def status_lineage() -> LearningLineageSnapshot:
-            return LearningLineageSnapshot()
+    def fail(*_args):
+        raise ValueError("feature extraction failed")
 
-    class Urls:
-        submitted: tuple[HtmlLinkReference, ...] = ()
-
-        def submit_discovered_html(
-            self,
-            links: tuple[HtmlLinkReference, ...],
-        ) -> DiscoverySubmissionResult:
-            self.submitted = links
-            return DiscoverySubmissionResult(
-                tuple(
-                    UrlSubmissionResult("inserted", item.url, url_id=index)
-                    for index, item in enumerate(links, start=1)
-                )
-            )
-
-    monkeypatch.setattr(
-        discovery,
-        "extract_html_link_features",
-        lambda *_args, **_kwargs: pytest.fail(
-            "disabled link learning extracted features"
-        ),
-    )
-    urls = Urls()
-    host = capabilities(learning=LearningContext(), urls=urls)
+    monkeypatch.setattr(page_value, "extract_vocabulary_page_features", fail)
     state = UrlProcessState(
-        _request(),
-        response=_response(
-            body=b'<html><body><a href="/next">Next page</a></body></html>',
-            content_type="text/html; charset=utf-8",
-        ),
+        _request(), response=_response(body=b"<article>A substantive page.</article>", content_type="text/html"),
     )
-    decode_page(analysis_context(), state)
+    submitted = []
+    with sdk_call({"urls.submit_discovered": submitted.append}):
+        processed, extraction = process_page(
+            analysis_context(learning=_Learning()), ProcessUrlResult.completed(page=state.response),
+        )
+    assert processed == ProcessUrlResult.completed()
+    assert extraction is None
+    assert submitted == [()]
+    assert "Page feature extraction failed" in caplog.text
 
-    with sdk_call(host):
-        discover_links(analysis_context(), state)
 
-    assert len(urls.submitted) == 1
-    assert urls.submitted[0].features == FeatureVector(())
+def test_disabled_default_discovery_carries_no_learning_evidence() -> None:
+    submitted = []
+    response = _response(
+        body=b'<html><body><a href="/next">Next page</a><img src="/image.png"></body></html>',
+        content_type="text/html; charset=utf-8",
+    )
+    with sdk_call({"urls.submit_discovered": submitted.append}):
+        process_page(analysis_context(learning=_Learning(frontier=None)), ProcessUrlResult.completed(page=response))
+
+    assert len(submitted[0]) == 2
+    assert all(item.source_percentile is None and item.anchor_text == "" for item in submitted[0])
 
 
 def test_render_result_has_explicit_http_semantics() -> None:

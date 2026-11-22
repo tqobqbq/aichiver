@@ -7,6 +7,8 @@ from urllib.parse import urljoin, urlsplit
 
 from selectolax.parser import HTMLParser
 
+from aichiver.parsing.links import srcset_url_spans
+
 from .css import rewrite_replay_css
 from .javascript import rewrite_replay_javascript
 from .runtime import archived_url, replay_runtime_script
@@ -138,21 +140,19 @@ def rewrite_srcset(
 ) -> str | None:
     if not value:
         return value
-    candidates = _srcset_candidates(value)
     rewritten: list[str] = []
-    for candidate in candidates:
-        stripped = candidate.strip()
-        if not stripped:
-            continue
-        url_value, separator, descriptor = stripped.partition(" ")
+    cursor = 0
+    for start, end in srcset_url_spans(value):
         mapped = archived_url(
-            url_value,
+            value[start:end],
             base_url=base_url,
             parent_timestamp=parent_timestamp,
             replay_origin=replay_origin,
         )
-        rewritten.append(f"{mapped}{separator}{descriptor}" if separator else mapped)
-    return ", ".join(rewritten)
+        rewritten.extend((value[cursor:start], mapped))
+        cursor = end
+    rewritten.append(value[cursor:])
+    return "".join(rewritten)
 
 def _document_base(tree: HTMLParser, fallback: str) -> str:
     for node in tree.css("base[href]"):
@@ -180,30 +180,6 @@ def _rewrite_meta_refresh(
         parent_timestamp=parent_timestamp,
         replay_origin=replay_origin,
     )
-
-def _srcset_candidates(value: str) -> list[str]:
-    candidates: list[str] = []
-    start = 0
-    quote_char: str | None = None
-    parentheses = 0
-    for index, character in enumerate(value):
-        if quote_char:
-            if character == quote_char and (index == 0 or value[index - 1] != "\\"):
-                quote_char = None
-        elif character in {"'", '"'}:
-            quote_char = character
-        elif character == "(":
-            parentheses += 1
-        elif character == ")" and parentheses:
-            parentheses -= 1
-        elif character == "," and not parentheses:
-            current = value[start:index]
-            if current.lstrip().casefold().startswith("data:") and not any(char.isspace() for char in current.strip()):
-                continue
-            candidates.append(current)
-            start = index + 1
-    candidates.append(value[start:])
-    return candidates
 
 def _inject_runtime(html: str, runtime: str) -> str:
     head_open = re.search(r"<head\b[^>]*>", html, flags=re.IGNORECASE)

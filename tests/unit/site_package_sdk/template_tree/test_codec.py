@@ -521,6 +521,34 @@ def test_scope_control_values_are_fail_closed():
         to_codec_html(invalid_template)
 
 
+def test_scope_noextract_rejects_non_deep_controls_at_parse_time():
+    import pytest
+
+    header = (
+        '<script type="application/aichiver+codec">\n'
+        '{"codec_version":1,"page_type":"article","sample_count":1}\n'
+        "</script>\n"
+    )
+    bodies = [
+        f'<main><div data-wa--assert-depth="{depth}" data-wa--extract="false">{{{{title}}}}</div></main>'
+        for depth in ("structure", "self", "none")
+    ]
+    bodies.extend([
+        '<main><div data-wa--optional data-wa--extract="false">{{title}}</div></main>',
+        "<main>{{#scope self:noextract}}<div>{{title}}</div>{{/scope}}</main>",
+    ])
+    for body in bodies:
+        with pytest.raises(ValueError, match='extract="false".*assert-depth="deep"'):
+            from_codec_html(header + body)
+
+    for depth in ("", ' data-wa--assert-depth="deep"'):
+        parsed = from_codec_html(header + f'<main><div{depth} data-wa--extract="false">{{{{title}}}}</div></main>')
+        scope = next(hole for hole in parsed.walk_holes() if hole.kind == "scope")
+        assert scope.assert_depth == "deep" and scope.extract is False
+        emitted = to_codec_html(parsed)
+        assert to_codec_html(from_codec_html(emitted)) == emitted
+
+
 def test_codec_config_and_hole_metadata_are_fail_closed():
     import pytest
 
